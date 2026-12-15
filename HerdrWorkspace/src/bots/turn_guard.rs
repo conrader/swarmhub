@@ -924,7 +924,8 @@ pub(crate) async fn tick_and_steer(
                     .ok()?.pop()
             });
             // Internal only. Even a read, non-notifying bot_history notice appears in chat.
-            if fresh.is_some_and(|current_obs| steer.still_applicable(&current_obs, &w.drafts))
+            if matches!(crate::dispatch::structured::route(&w.history, current, None), Ok(None))
+                && fresh.is_some_and(|current_obs| steer.still_applicable(&current_obs, &w.drafts))
                 && w.core.send_if_working(current, &steer.message).await
                     .is_ok_and(|sent| sent.delivery.started != Some(false))
             {
@@ -1055,6 +1056,7 @@ pub(crate) async fn preempt_antigravity_background_turn(
     bot_id: &str,
     agent: &Terminal,
 ) {
+    if !matches!(crate::dispatch::structured::route(&w.history, agent, None), Ok(None)) { return; }
     let gate = crate::task_turn(w, &agent.address, agent.created_ms).await;
     let Ok(current) = w.core.agent(&agent.address, agent.created_ms).await else {
         return;
@@ -1148,7 +1150,7 @@ async fn preempt_background_turn(
     agent: &Terminal,
     expected_turn: Option<i64>,
 ) -> bool {
-    if agent.require_live().is_err() {
+    if agent.require_live().is_err() || !matches!(crate::dispatch::structured::route(&w.history, agent, None), Ok(None)) {
         return false;
     }
     let working = agent

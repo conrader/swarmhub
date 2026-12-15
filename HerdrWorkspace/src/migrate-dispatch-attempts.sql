@@ -68,3 +68,19 @@ CREATE TABLE IF NOT EXISTS dispatch_evidence (
     UNIQUE(logical_delivery,attempt,cursor),
     FOREIGN KEY(logical_delivery,attempt) REFERENCES dispatch_attempts(logical_delivery,attempt)
 ) WITHOUT ROWID;
+
+-- No row for legacy launches. Provider identity is write-once.
+CREATE TABLE IF NOT EXISTS bot_turn_transports (
+    bot TEXT PRIMARY KEY,
+    turn_transport TEXT NOT NULL DEFAULT 'core'
+        CHECK(turn_transport IN ('core','codex_rpc','agy_acp'))
+);
+CREATE TABLE IF NOT EXISTS structured_launches (
+    launch_key TEXT PRIMARY KEY,
+    turn_transport TEXT NOT NULL CHECK(turn_transport IN ('codex_rpc','agy_acp')),
+    provider_session TEXT,
+    endpoint TEXT,
+    active_logical TEXT,
+    address TEXT,
+    created_ms INTEGER
+);

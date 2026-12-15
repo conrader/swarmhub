@@ -2398,6 +2398,13 @@ async fn start(
         .filter(|agent| agent.require_live().is_ok())
         .filter_map(Terminal::launch_key)
         .collect();
+    // A compatible ordinary helper follows its parent's pinned protocol.
+    // Review helpers retain their separately verified launch contract.
+    let parent_protocol = crate::dispatch::structured::pinned(&*stored(w.history.db())?, &key)
+        .map_err(|_| STORAGE)?;
+    let direct = review_program.is_none() && matches!((parent_protocol, target),
+        (Some(crate::dispatch::structured::Protocol::Codex), crate::runtimes::ModelTarget::Builtin(crate::runtimes::ModelAgent::Codex)) |
+        (Some(crate::dispatch::structured::Protocol::Acp), crate::runtimes::ModelTarget::Builtin(crate::runtimes::ModelAgent::Antigravity)));
     let admitted = stored(record::admit_with_options(
         &mut *stored(w.history.db())?,
         &policy,
@@ -2480,6 +2487,13 @@ async fn start(
         }
         None => false,
     };
+    if direct && let Some(protocol) = parent_protocol {
+        let pinned = protocol.pin(&*stored(w.history.db())?, &helper_key);
+        if pinned.is_err() {
+            let _ = w.history.finish(record, DeliveryState::NotSent, Some(STORAGE), None);
+            return Err(STORAGE.into());
+        }
+    }
     let template_name = template.name.clone();
     let codex_helper = matches!(target, crate::runtimes::ModelTarget::Builtin(crate::runtimes::ModelAgent::Codex));
     crate::gemini_agent::startup::watch(&w.core, w.history.file(), &helper_key, template);
@@ -2512,12 +2526,14 @@ async fn start(
                 vault.session(&helper_key, &terminal_name).map(|token| (token, vault.session_key_id()))
             }))
             .flatten();
+        let first = direct.then(|| message.clone());
         let launched = w
             .core
             .launch(
                 terminal_name,
                 match review_program {
                     Some(program) => core::LaunchSource::Astra(template_name, program, message),
+                    None if direct => core::LaunchSource::Warm(template_name),
                     None if codex_helper =>
                         core::LaunchSource::CodexHelper(template_name, message),
                     None => core::LaunchSource::Template(template_name, message),
@@ -2542,13 +2558,27 @@ async fn start(
             )
             .await;
         match launched {
-            Ok(terminal) => {
+            Ok(mut terminal) => {
+                if let Some(text) = first {
+                    use crate::dispatch::{structured, TurnTransport};
+                    let result = async {
+                        structured::bind(&w.history, &terminal, &helper_key).await?;
+                        let _turn = crate::task_turn(&w, &terminal.address, terminal.created_ms).await;
+                        structured::route(&w.history, &terminal, Some(record))?
+                            .ok_or(Failure::Uncertain)?.submit(&terminal, &text, None).await
+                    }.await;
+                    terminal.first_message = match result {
+                        Ok(_) => Some(core::FirstMessage { sent: true, reason: None }),
+                        Err(Failure::Input(reason)) => Some(core::FirstMessage { sent: false, reason: Some(reason.into()) }),
+                        Err(_) => None,
+                    };
+                }
                 let (state, detail) = match &terminal.first_message {
                     Some(core::FirstMessage { sent: true, .. }) => (DeliveryState::Sent, None),
                     Some(first) => (DeliveryState::NotSent, first.reason.as_deref()),
                     None => (DeliveryState::Unconfirmed, None),
                 };
-                let uncertain = (is_review_helper || codex_helper) && matches!(state, DeliveryState::Unconfirmed);
+                let uncertain = (direct || is_review_helper || codex_helper) && matches!(state, DeliveryState::Unconfirmed);
                 let undelivered = matches!(state, DeliveryState::NotSent).then(|| {
                     detail
                         .unwrap_or("Herdr could not tell that it was ready")

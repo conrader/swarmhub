@@ -83,3 +83,4 @@ pub(crate) fn observe_legacy(
         elapsed.as_micros()
     );
 }
+pub(crate) mod structured;

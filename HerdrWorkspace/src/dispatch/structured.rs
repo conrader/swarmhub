@@ -1,0 +1,844 @@
+//! A Core launch still owns process lifetime. Its wrapper is the sole provider
+//! writer. Core never receives a prompt, even on a failed handshake.
+use super::{TurnTransport, attempts::*};
+use crate::{
+    core::{Failure, Terminal, TerminalSend},
+    history::{self, History, now},
+};
+use rusqlite::{Connection, OptionalExtension, Transaction, params};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::{
+    io,
+    os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt},
+    path::Path,
+    time::Duration,
+};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    net::{UnixListener, UnixStream},
+    time::timeout,
+};
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Protocol {
+    Codex,
+    Acp,
+}
+#[derive(Debug, PartialEq)]
+pub(crate) enum Event {
+    Ignore,
+    Accepted(String),
+    Started(String),
+    Completed(String),
+    Failed,
+}
+impl Protocol {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Codex => "codex_rpc",
+            Self::Acp => "agy_acp",
+        }
+    }
+    pub(crate) fn open(self, id: u64, cwd: &str, model: Option<&str>) -> Value {
+        match self {
+            Self::Codex => {
+                json!({"id":id,"method":"thread/start","params":{"cwd":cwd,"model":model}})
+            }
+            Self::Acp => {
+                json!({"jsonrpc":"2.0","id":id,"method":"session/new","params":{"cwd":cwd,"mcpServers":[]}})
+            }
+        }
+    }
+    pub(crate) fn prompt(self, id: u64, s: &str, text: &str) -> Value {
+        let parts = json!([{"type":"text","text":text}]);
+        match self {
+            Self::Codex => {
+                json!({"id":id,"method":"turn/start","params":{"threadId":s,"input":parts}})
+            }
+            Self::Acp => {
+                json!({"jsonrpc":"2.0","id":id,"method":"session/prompt","params":{"sessionId":s,"prompt":parts}})
+            }
+        }
+    }
+    pub(crate) fn cancel(self, id: u64, s: &str, t: &str) -> Value {
+        match self {
+            Self::Codex => {
+                json!({"id":id,"method":"turn/interrupt","params":{"threadId":s,"turnId":t}})
+            }
+            Self::Acp => {
+                json!({"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":s}})
+            }
+        }
+    }
+    pub(crate) fn deny(self, f: &Value) -> Value {
+        let id = &f["id"];
+        match (self, f["method"].as_str()) {
+            (Self::Acp, Some("session/request_permission")) => {
+                json!({"jsonrpc":"2.0","id":id,"result":{"outcome":{"outcome":"cancelled"}}})
+            }
+            (
+                Self::Codex,
+                Some("item/commandExecution/requestApproval" | "item/fileChange/requestApproval"),
+            ) => json!({"id":id,"result":{"decision":"decline"}}),
+            _ => {
+                json!({"jsonrpc":"2.0","id":id,"error":{"code":-32601,"message":"Unsupported request"}})
+            }
+        }
+    }
+    pub(crate) fn event(self, f: &Value, s: &str, id: u64) -> Event {
+        use Event::*;
+        if self == Self::Acp && f["jsonrpc"] != "2.0" {
+            return Failed;
+        }
+        if f.get("method").is_none() && f["id"] == id {
+            if f.get("error").is_some() {
+                return Failed;
+            }
+            return match self {
+                Self::Codex => f["result"]["turn"]["id"]
+                    .as_str()
+                    .filter(|v| !v.is_empty())
+                    .map(|v| Accepted(v.into()))
+                    .unwrap_or(Failed),
+                Self::Acp
+                    if matches!(
+                        f["result"]["stopReason"].as_str(),
+                        Some(
+                            "end_turn"
+                                | "max_tokens"
+                                | "max_turn_requests"
+                                | "refusal"
+                                | "cancelled"
+                        )
+                    ) =>
+                {
+                    Completed(id.to_string())
+                }
+                _ => Failed,
+            };
+        }
+        let p = &f["params"];
+        match self {
+            Self::Codex if p["threadId"] == s => {
+                let Some(t) = p["turn"]["id"].as_str().filter(|v| !v.is_empty()) else {
+                    return Ignore;
+                };
+                match f["method"].as_str() {
+                    Some("turn/started") => Started(t.into()),
+                    Some("turn/completed") => Completed(t.into()),
+                    _ => Ignore,
+                }
+            }
+            Self::Acp
+                if f["method"] == "session/update"
+                    && p["sessionId"] == s
+                    && matches!(
+                        p["update"]["sessionUpdate"].as_str(),
+                        Some("agent_message_chunk" | "agent_thought_chunk" | "tool_call")
+                    ) =>
+            {
+                Started(id.to_string())
+            }
+            _ => Ignore,
+        }
+    }
+}
+
+fn parse(name: &str) -> rusqlite::Result<Option<Protocol>> {
+    match name {
+        "core" => Ok(None),
+        "codex_rpc" => Ok(Some(Protocol::Codex)),
+        "agy_acp" => Ok(Some(Protocol::Acp)),
+        _ => Err(rusqlite::Error::InvalidQuery),
+    }
+}
+pub(crate) fn configured(db: &Connection, bot: Option<&str>) -> rusqlite::Result<Option<Protocol>> {
+    let value = db
+        .query_row(
+            "SELECT turn_transport FROM bot_turn_transports WHERE bot=?1",
+            [bot],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()?;
+    parse(value.as_deref().unwrap_or("core"))
+}
+pub(crate) fn pinned(db: &Connection, key: &str) -> rusqlite::Result<Option<Protocol>> {
+    let value = db
+        .query_row(
+            "SELECT turn_transport FROM structured_launches WHERE launch_key=?1",
+            [key],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()?;
+    parse(value.as_deref().unwrap_or("core"))
+}
+impl Protocol {
+    pub(crate) fn pin(self, db: &Connection, key: &str) -> rusqlite::Result<()> {
+        db.execute(
+            "INSERT INTO structured_launches(launch_key,turn_transport) VALUES(?1,?2)",
+            params![key, self.name()],
+        )?;
+        Ok(())
+    }
+}
+pub(crate) fn private_socket(path: &Path) -> io::Result<()> {
+    let dir = path
+        .parent()
+        .ok_or(io::ErrorKind::InvalidInput)?
+        .metadata()?;
+    let file = path.symlink_metadata()?;
+    let uid = unsafe { libc::geteuid() };
+    if dir.uid() != uid
+        || dir.mode() & 0o077 != 0
+        || !file.file_type().is_socket()
+        || file.uid() != uid
+    {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    Ok(())
+}
+
+pub(super) fn intent(
+    tx: &mut Transaction<'_>,
+    req: &Request<'_>,
+    at: i64,
+) -> rusqlite::Result<Receipt> {
+    if enqueue(tx, req, at)? != Admission::Created {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
+    let mut r = latest(tx, req.logical)?.ok_or(rusqlite::Error::InvalidQuery)?;
+    for change in [Change::Reserve, Change::Intent] {
+        if !advance(tx, &r, change, at)? {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
+        r = latest(tx, req.logical)?.ok_or(rusqlite::Error::InvalidQuery)?;
+    }
+    Ok(r)
+}
+
+pub(crate) struct Direct<'a> {
+    history: &'a History,
+    key: String,
+    pub protocol: Protocol,
+    pub task: Option<i64>,
+    pub outbox: Option<i64>,
+    pub reference: Option<String>,
+}
+pub(crate) fn route<'a>(
+    h: &'a History,
+    a: &Terminal,
+    task: Option<i64>,
+) -> Result<Option<Direct<'a>>, Failure> {
+    let Some(key) = a.launch_key() else {
+        return Ok(None);
+    };
+    let db = h.reader().map_err(|_| Failure::Uncertain)?;
+    let Some(protocol) = pinned(&db, key).map_err(|_| Failure::Uncertain)? else {
+        return Ok(None);
+    };
+    Ok(Some(Direct {
+        history: h,
+        key: key.into(),
+        protocol,
+        task,
+        outbox: None,
+        reference: None,
+    }))
+}
+impl Direct<'_> {
+    pub(crate) fn endpoint(&self, a: &Terminal) -> rusqlite::Result<(String, String)> {
+        self.history.reader()?.query_row("SELECT endpoint,provider_session FROM structured_launches WHERE launch_key=?1 AND address=?2 AND created_ms=?3 AND turn_transport=?4",
+        params![self.key,a.address,a.created_ms,self.protocol.name()],|r|Ok((r.get(0)?,r.get(1)?)))
+    }
+    pub(crate) fn busy(&self, a: &Terminal) -> rusqlite::Result<bool> {
+        self.history.reader()?.query_row(
+            "SELECT active_logical IS NOT NULL FROM structured_launches
+            WHERE launch_key=?1 AND address=?2 AND created_ms=?3",
+            params![self.key, a.address, a.created_ms],
+            |r| r.get(0),
+        )
+    }
+    fn claim(&self, a: &Terminal, session: &str, text: &str) -> rusqlite::Result<Receipt> {
+        let task = self.task.ok_or(rusqlite::Error::InvalidQuery)?;
+        let mut db = history::connection(self.history.file())?;
+        let mut tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let at = now();
+        let client:Option<String>=tx.query_row("SELECT coalesce(j.client_message_id,(SELECT client_id FROM person_pending WHERE task=j.id),(SELECT client_id FROM task_status WHERE task=j.id))
+            FROM journal j WHERE j.id=?1 AND j.state='pending' AND (j.launch_key=?2 OR (j.address=?3 AND j.created_ms=?4))
+            AND NOT EXISTS(SELECT 1 FROM journal l JOIN bots b ON b.id=l.parent_bot_id WHERE l.launch_key=?2 AND (b.sleeping OR b.removed_ms IS NOT NULL))",
+            params![task,self.key,a.address,a.created_ms],|r|r.get(0))?;
+        let mut sections = vec![Section {
+            task,
+            outbox: self.outbox,
+        }];
+        let mut deadline = at + 60_000;
+        if let Some(id) = self.outbox {
+            deadline = tx.query_row(
+                "SELECT give_up_ms FROM bot_outbox WHERE id=?1 AND task=?2 AND state='typing'",
+                params![id, task],
+                |r| r.get(0),
+            )?;
+            let mut rows=tx.prepare("SELECT o.id FROM bot_outbox o JOIN bot_state b ON b.key='section:'||o.id WHERE o.state='typing' AND json_extract(b.value,'$[0]')=?1 AND json_extract(b.value,'$[1]')=?2 ORDER BY o.id")?;
+            for row in rows.query_map(params![id, task], |r| r.get(0))? {
+                sections.push(Section {
+                    task,
+                    outbox: Some(row?),
+                })
+            }
+        }
+        let logical = format!("task:{task}");
+        let r = intent(
+            &mut tx,
+            &Request {
+                logical: &logical,
+                client_id: client.as_deref(),
+                launch: &self.key,
+                address: &a.address,
+                created_ms: a.created_ms,
+                backend: self.protocol.name(),
+                epoch: 1,
+                session,
+                payload: text.as_bytes(),
+                sections: &sections,
+                deadline_ms: deadline,
+            },
+            at,
+        )?;
+        tx.commit()?;
+        Ok(r)
+    }
+}
+
+pub(crate) trait Wire {
+    async fn send(&mut self, frame: Value) -> io::Result<()>;
+    async fn recv(&mut self) -> io::Result<Value>;
+    async fn read_after_disconnect(&mut self, _: &str, _: &str) -> io::Result<Value> {
+        Err(io::ErrorKind::NotConnected.into())
+    }
+}
+fn invalid() -> io::Error {
+    io::ErrorKind::InvalidData.into()
+}
+pub(crate) async fn request(w: &mut impl Wire, p: Protocol, frame: Value) -> io::Result<Value> {
+    let id = frame["id"].clone();
+    w.send(frame).await?;
+    loop {
+        let f = w.recv().await?;
+        if f.get("method").is_some() {
+            if f.get("id").is_some() {
+                w.send(p.deny(&f)).await?
+            }
+        } else if f["id"] == id {
+            if f.get("error").is_some() {
+                return Err(invalid());
+            }
+            return f.get("result").cloned().ok_or_else(invalid);
+        }
+    }
+}
+
+type Error = Box<dyn std::error::Error>;
+pub(crate) async fn bind(h: &History, a: &Terminal, key: &str) -> Result<(), Failure> {
+    if a.launch_key() != Some(key) {
+        return Err(Failure::Missing);
+    }
+    let db = history::connection(h.file()).map_err(|_| Failure::Uncertain)?;
+    if db.execute("UPDATE structured_launches SET address=?2,created_ms=?3 WHERE launch_key=?1 AND address IS NULL",params![key,a.address,a.created_ms]).ok()!=Some(1){return Err(Failure::Uncertain)}
+    drop(db);
+    timeout(Duration::from_secs(45), async {
+        loop {
+            if route(h, a, None)?.is_some_and(|d| d.endpoint(a).is_ok()) {
+                return Ok(());
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .map_err(|_| Failure::Input("The structured provider did not start."))?
+}
+
+impl Direct<'_> {
+    async fn call(&self, a: &Terminal, op: &str, text: &str) -> Result<String, Failure> {
+        if a.launch_key() != Some(&self.key) {
+            return Err(Failure::Missing);
+        }
+        a.require_live()?;
+        let (endpoint, session) = self.endpoint(a).map_err(|_| Failure::Uncertain)?;
+        private_socket(Path::new(&endpoint)).map_err(|_| Failure::Uncertain)?;
+        let mut stream = UnixStream::connect(endpoint)
+            .await
+            .map_err(|_| Failure::Uncertain)?;
+        let r = if op == "interrupt" {
+            None
+        } else {
+            Some(
+                self.claim(a, &session, text)
+                    .map_err(|_| Failure::Uncertain)?,
+            )
+        };
+        let probe = if self.protocol == Protocol::Acp && op == "submit" {
+            crate::antigravity_agent::Dispatch::begin(self.history, a, self.task, text)
+        } else {
+            None
+        };
+        let target: Option<String> = if op == "interrupt" || op == "steer" {
+            self.history
+                .reader()
+                .and_then(|db| {
+                    db.query_row(
+                        "SELECT active_logical FROM structured_launches WHERE launch_key=?1",
+                        [&self.key],
+                        |r| r.get(0),
+                    )
+                })
+                .map_err(|_| Failure::Uncertain)?
+        } else {
+            None
+        };
+        let frame = json!({"op":op,"session":session,"logical":r.as_ref().map(|r|&r.logical),
+            "text":text,"reference":self.reference,"target":target});
+        let result = timeout(Duration::from_secs(20), async {
+            stream.write_all(format!("{frame}\n").as_bytes()).await?;
+            stream.read_u8().await
+        })
+        .await;
+        if let Some(r) = r {
+            let observed = !matches!(result, Ok(Ok(_)))
+                && probe
+                    .as_ref()
+                    .is_some_and(|probe| probe.observed(self.history));
+            let mut db =
+                history::connection(self.history.file()).map_err(|_| Failure::Uncertain)?;
+            let mut tx = db.transaction().map_err(|_| Failure::Uncertain)?;
+            let current = latest(&tx, &r.logical)
+                .ok()
+                .flatten()
+                .filter(|c| c.epoch == r.epoch && c.attempt == r.attempt)
+                .ok_or(Failure::Uncertain)?;
+            if current.phase == "acknowledged" {
+                return Ok("working".into());
+            }
+            let refused = matches!(result, Ok(Ok(0)));
+            if observed && current.turn.is_none() {
+                let turn = format!("input:{}", current.logical);
+                let digest = Sha256::digest(text);
+                let evidence = Evidence {
+                    logical: &current.logical,
+                    launch: &current.launch,
+                    session: &current.session,
+                    turn: &turn,
+                    attempt: current.attempt,
+                    epoch: current.epoch,
+                    digest: &digest,
+                    event: "transcript",
+                    cursor: current.cursor + 1,
+                    kind: EvidenceKind::Consumed,
+                };
+                if advance(&mut tx, &current, Change::Evidence(evidence), now())
+                    .map_err(|_| Failure::Uncertain)?
+                {
+                    tx.commit().map_err(|_| Failure::Uncertain)?;
+                    return Ok("working".into());
+                }
+            }
+            let changed = advance(
+                &mut tx,
+                &current,
+                if refused {
+                    Change::ZeroWrite
+                } else {
+                    Change::Lost
+                },
+                now(),
+            )
+            .map_err(|_| Failure::Uncertain)?;
+            tx.commit().map_err(|_| Failure::Uncertain)?;
+            if refused && changed {
+                return Err(Failure::Input(
+                    "The provider is busy or the intended turn ended.",
+                ));
+            }
+        } else if matches!(result, Ok(Ok(1))) {
+            return Ok("stopped".into());
+        }
+        Err(Failure::Uncertain)
+    }
+}
+impl TurnTransport for Direct<'_> {
+    async fn submit(
+        &self,
+        a: &Terminal,
+        text: &str,
+        _guard: Option<&str>,
+    ) -> Result<TerminalSend, Failure> {
+        self.call(a, "submit", text).await?;
+        Ok(TerminalSend::confirmed())
+    }
+    async fn steer(&self, a: &Terminal, text: &str) -> Result<TerminalSend, Failure> {
+        if self.protocol == Protocol::Acp {
+            return Err(Failure::Input(
+                "ACP cannot steer. Queue this message for the next turn.",
+            ));
+        }
+        self.call(a, "steer", text).await?;
+        Ok(TerminalSend::confirmed())
+    }
+    async fn interrupt_turn(&self, a: &Terminal) -> Result<String, Failure> {
+        self.call(a, "interrupt", "").await
+    }
+    async fn reconcile(&self, a: &Terminal) -> Result<Terminal, Failure> {
+        let (endpoint, _) = self.endpoint(a).map_err(|_| Failure::Missing)?;
+        private_socket(Path::new(&endpoint)).map_err(|_| Failure::Uncertain)?;
+        let mut current = a.clone();
+        let working = self.busy(a).map_err(|_| Failure::Uncertain)?;
+        current.status = Some(crate::core::Status {
+            state: if working { "working" } else { "idle" }.into(),
+            ..Default::default()
+        });
+        Ok(current)
+    }
+}
+
+struct Pending {
+    id: u64,
+    receipt: Receipt,
+    digest: Vec<u8>,
+    client: Option<UnixStream>,
+    started: Option<String>,
+    marker: String,
+}
+impl Pending {
+    fn evidence(
+        &mut self,
+        db: &mut Connection,
+        turn: &str,
+        kind: EvidenceKind,
+        event: &str,
+    ) -> Result<(), Error> {
+        let mut tx = db.transaction()?;
+        // A timed-out client can mark the committed intent lost while the
+        // provider is still answering. Only refresh that exact writer.
+        if let Some(current) = latest(&tx, &self.receipt.logical)?
+            && current.phase == "uncertain"
+            && current.epoch == self.receipt.epoch
+            && current.attempt == self.receipt.attempt
+            && current.cursor == self.receipt.cursor
+        {
+            self.receipt = current;
+        }
+        let r = &self.receipt;
+        let e = Evidence {
+            logical: &r.logical,
+            launch: &r.launch,
+            session: &r.session,
+            turn,
+            attempt: r.attempt,
+            epoch: r.epoch,
+            digest: &self.digest,
+            event,
+            cursor: r.cursor + 1,
+            kind,
+        };
+        if !advance(&mut tx, r, Change::Evidence(e), now())? {
+            return Err(invalid().into());
+        }
+        let current = latest(&tx, &r.logical)?.ok_or_else(invalid)?;
+        tx.commit()?;
+        self.receipt = current;
+        Ok(())
+    }
+    async fn ack(&mut self, db: &mut Connection, turn: &str) -> Result<(), Error> {
+        self.evidence(db, turn, EvidenceKind::TurnStarted, "started")?;
+        if let Some(mut c) = self.client.take() {
+            let _ = c.write_u8(1).await;
+        }
+        Ok(())
+    }
+}
+
+// Claim exactly one handoff of the committed intent. Even replaying the
+// identical local request cannot make a second provider call.
+fn take(
+    db: &mut Connection,
+    key: &str,
+    session: &str,
+    f: &Value,
+    id: u64,
+    client: UnixStream,
+) -> Result<Pending, Error> {
+    let logical = f["logical"].as_str().ok_or_else(invalid)?;
+    let text = f["text"].as_str().ok_or_else(invalid)?;
+    let digest = Sha256::digest(text).to_vec();
+    let tx = db.transaction()?;
+    if tx.execute("UPDATE dispatch_attempts SET revision=revision+1 WHERE logical_delivery=?1 AND launch_key=?2 AND provider_session=?3
+        AND attempt=1 AND writer_epoch=1 AND revision=2 AND phase='submitting' AND payload_digest=?4 AND deadline_ms>?5",
+        params![logical,key,session,digest,now()])?!=1{return Err(invalid().into())}
+    if f["op"]=="submit" && tx.execute("UPDATE structured_launches SET active_logical=?1 WHERE launch_key=?2 AND active_logical IS NULL",params![logical,key])?!=1{return Err(invalid().into())}
+    let receipt = latest(&tx, logical)?.ok_or_else(invalid)?;
+    tx.commit()?;
+    let marker = text
+        .lines()
+        .find(|line| line.starts_with("[SwarmHub turn "))
+        .unwrap_or_default()
+        .to_owned();
+    Ok(Pending {
+        id,
+        receipt,
+        digest,
+        client: Some(client),
+        started: None,
+        marker,
+    })
+}
+
+async fn read_command(stream: &mut UnixStream) -> io::Result<Value> {
+    let mut line = String::new();
+    BufReader::new(stream.take(4 * 1024 * 1024))
+        .read_line(&mut line)
+        .await?;
+    if !line.ends_with('\n') {
+        return Err(invalid());
+    }
+    Ok(serde_json::from_str(&line)?)
+}
+
+pub(crate) async fn serve(
+    mut wire: impl Wire,
+    p: Protocol,
+    path: &Path,
+    key: &str,
+    session: &str,
+) -> Result<(), Error> {
+    if session.is_empty() {
+        return Err(invalid().into());
+    }
+    let dir = tempfile::Builder::new()
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir()?;
+    let socket = dir.path().join("turn");
+    let listener = UnixListener::bind(&socket)?;
+    std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600))?;
+    let mut db = history::connection(path)?;
+    if db.execute("UPDATE structured_launches SET endpoint=?1,provider_session=?2 WHERE launch_key=?3 AND turn_transport=?4 AND provider_session IS NULL",
+        params![socket.to_str().ok_or_else(invalid)?,session,key,p.name()])?!=1{return Err(invalid().into())}
+    if p == Protocol::Acp {
+        db.execute("INSERT INTO antigravity_sessions(launch,conversation) SELECT id,?2 FROM journal WHERE launch_key=?1
+                    ON CONFLICT(launch) DO NOTHING", params![key,session])?;
+    }
+    let mut seq = 2;
+    let mut active: Option<Pending> = None;
+    let mut steer: Option<Pending> = None;
+    let mut cancel: Option<UnixStream> = None;
+    loop {
+        tokio::select! {
+            incoming=listener.accept()=>{
+                let (mut client,_)=incoming?;
+                if client.peer_cred()?.uid()!=unsafe{libc::geteuid()}{continue}
+                let Ok(Ok(f))=timeout(Duration::from_secs(2),read_command(&mut client)).await else{continue};
+                if f["session"]!=session{continue}
+                seq+=1;
+                match f["op"].as_str(){
+                    Some("submit") if active.is_none() && steer.is_none()=>{
+                        let Ok(pending)=take(&mut db,key,session,&f,seq,client) else{continue};
+                        wire.send(p.prompt(seq,session,f["text"].as_str().ok_or_else(invalid)?)).await?;
+                        active=Some(pending);
+                    }
+                    Some("interrupt") if active.as_ref().is_some_and(|t| f["target"] == t.receipt.logical) && cancel.is_none()=>{
+                        let current=active.as_ref().unwrap();
+                        let turn=match (p,current.receipt.turn.as_deref()){
+                            (Protocol::Codex,None)=>continue,
+                            (_,t)=>t.unwrap_or_default()
+                        };
+                        wire.send(p.cancel(seq,session,turn)).await?;
+                        cancel=Some(client);
+                    }
+                    Some("steer") if p==Protocol::Codex && steer.is_none() && cancel.is_none() && active.as_ref().is_some_and(|t|
+                        f["target"] == t.receipt.logical && t.client.is_none() && f["reference"].as_str().is_some_and(|r|r==crate::CURRENT_TURN || t.marker==format!("[SwarmHub turn {r}]")))=>{
+                        let Ok(pending)=take(&mut db,key,session,&f,seq,client) else{continue};
+                        let turn=&active.as_ref().unwrap().receipt.turn;
+                        wire.send(json!({"id":seq,"method":"turn/steer","params":{"threadId":session,"expectedTurnId":turn,"input":[{"type":"text","text":f["text"]}]}})).await?;
+                        steer=Some(pending);
+                    }
+                    _=>{let _=client.write_u8(0).await;}
+                }
+            }
+            message=wire.recv()=>{
+                let disconnected = message.is_err();
+                let f = match message {
+                    Ok(frame) => frame,
+                    Err(error) => {
+                        // A read can confirm only a previously accepted turn.
+                        // Never issue a new turn or choose a loaded thread here.
+                        let Some(t) = active.as_mut() else { return Err(error.into()) };
+                        let Some(turn) = t.receipt.turn.clone() else { return Err(error.into()) };
+                        let current = timeout(Duration::from_secs(8),
+                            wire.read_after_disconnect(session, &turn)).await??;
+                        if t.client.is_some() && t.receipt.cursor == 1 {
+                            t.ack(&mut db, &turn).await?;
+                        }
+                        if current["status"] == "inProgress" {
+                            // A read-only connection is not subscribed. Close
+                            // the writer rather than losing future controls.
+                            return Err(error.into());
+                        }
+                        json!({"method":"turn/completed","params":{"threadId":session,"turn":current}})
+                    }
+                };
+                if f.get("method").is_some() && f.get("id").is_some(){wire.send(p.deny(&f)).await?;continue}
+                let Some(t)=active.as_mut() else{continue};
+                if let Some(request)=steer.as_mut() && f["id"]==request.id{
+                    if f.get("error").is_some() || f["result"]["turnId"]!=t.receipt.turn.as_deref().ok_or_else(invalid)?{return Err(invalid().into())}
+                    let token=format!("{}:steer:{}",t.receipt.turn.as_deref().unwrap(),request.id);
+                    request.evidence(&mut db,&token,EvidenceKind::Consumed,"steered")?;
+                    if let Some(mut c)=request.client.take(){let _=c.write_u8(1).await;}
+                    steer=None;
+                    continue
+                }
+                match p.event(&f,session,t.id){
+                    Event::Accepted(turn)=>{
+                        t.evidence(&mut db,&turn,EvidenceKind::Acceptance,"accepted")?;
+                        if t.started.as_ref()==Some(&turn){t.ack(&mut db,&turn).await?}
+                    }
+                    Event::Started(turn) if t.client.is_some()=>{
+                        if p == Protocol::Acp {
+                            if let Some(r) = latest(&db, &t.receipt.logical)?
+                                && r.phase == "acknowledged" && r.epoch == t.receipt.epoch
+                                && r.attempt == t.receipt.attempt {
+                                t.receipt = r;
+                                t.client = None;
+                                continue;
+                            }
+                            t.evidence(&mut db,&turn,EvidenceKind::Acceptance,"accepted")?;
+                        }
+                        if t.receipt.turn.as_ref()==Some(&turn){t.ack(&mut db,&turn).await?}
+                        else if t.started.replace(turn).is_some(){return Err(invalid().into())}
+                    }
+                    Event::Completed(turn) if p==Protocol::Acp || t.receipt.turn.as_ref()==Some(&turn)=>{
+                        if db.execute("UPDATE structured_launches SET active_logical=NULL WHERE launch_key=?1 AND active_logical=?2",params![key,t.receipt.logical])?!=1{return Err(invalid().into())}
+                        if let Some(mut c)=cancel.take(){
+                            if f["result"]["stopReason"]=="cancelled" || f["params"]["turn"]["status"]=="interrupted"{let _=c.write_u8(1).await;}
+                        }
+                        active=None;
+                        steer=None;
+                        if disconnected {return Err(io::ErrorKind::NotConnected.into())}
+                    }
+                    Event::Failed=>return Err(invalid().into()),
+                    _=>{}
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::sync::mpsc::{self, Receiver, Sender};
+
+    struct Fixture(Sender<Value>, Receiver<Value>);
+    impl Wire for Fixture {
+        async fn send(&mut self, v: Value) -> io::Result<()> {
+            self.0.send(v).await.map_err(io::Error::other)
+        }
+        async fn recv(&mut self) -> io::Result<Value> {
+            self.1.recv().await.ok_or_else(invalid)
+        }
+    }
+
+    #[tokio::test]
+    async fn private_writer_confirms_once_and_interrupts_only_its_turn() {
+        for p in [Protocol::Codex, Protocol::Acp] {
+            let dir = tempfile::tempdir().unwrap();
+            let history = History::open_at(&dir.path().join("workspace")).unwrap();
+            let (task, key) = history
+                .start_launch("core", "bot", "first", None, "{}", "")
+                .unwrap()
+                .unwrap();
+            let a:Terminal=serde_json::from_value(json!({"address":"t1","created_ms":12,"state":"live","name":"bot","template":"codex","labels":{"swarmhub.launch":key}})).unwrap();
+            {
+                let db = history.db().unwrap();
+                assert_eq!(configured(&db, Some("bot")).unwrap(), None);
+                db.execute(
+                    "INSERT INTO bot_turn_transports VALUES('bot',?1)",
+                    [p.name()],
+                )
+                .unwrap();
+                assert_eq!(configured(&db, Some("bot")).unwrap(), Some(p));
+                assert_eq!(pinned(&db, &key).unwrap(), None);
+                p.pin(&db, &key).unwrap();
+                db.execute("UPDATE bot_turn_transports SET turn_transport='core'", [])
+                    .unwrap();
+                assert_eq!(pinned(&db, &key).unwrap(), Some(p));
+                assert!(p.pin(&db, &key).is_err());
+            }
+            let (out, mut frames) = mpsc::channel(8);
+            let (replies, input) = mpsc::channel(8);
+            let server = serve(Fixture(out, input), p, history.file(), &key, "root");
+            let client = async {
+                bind(&history, &a, &key).await.unwrap();
+                let direct = route(&history, &a, Some(task)).unwrap().unwrap();
+                let submit = direct.submit(&a, "first", None);
+                let respond = async {
+                    let start = frames.recv().await.unwrap();
+                    assert_eq!(start, p.prompt(3, "root", "first"));
+                    if p == Protocol::Codex {
+                        replies.send(json!({"method":"turn/started","params":{"threadId":"root","turn":{"id":"t"}}})).await.unwrap();
+                        replies
+                            .send(json!({"id":3,"result":{"turn":{"id":"t"}}}))
+                            .await
+                            .unwrap();
+                    } else {
+                        replies.send(json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"root","update":{"sessionUpdate":"agent_message_chunk"}}})).await.unwrap();
+                    }
+                };
+                let (result, ()) = tokio::join!(submit, respond);
+                assert_eq!(result.unwrap().delivery.started, Some(true));
+                assert!(direct.submit(&a, "first", None).await.is_err());
+                assert!(direct.submit(&a, "different", None).await.is_err());
+                let interrupt = direct.interrupt_turn(&a);
+                let stop = async {
+                    let frame = frames.recv().await.unwrap();
+                    assert_eq!(frame, p.cancel(4, "root", "t"));
+                    replies.send(if p==Protocol::Codex{
+                        json!({"method":"turn/completed","params":{"threadId":"root","turn":{"id":"t","status":"interrupted"}}})
+                    }else{json!({"jsonrpc":"2.0","id":3,"result":{"stopReason":"cancelled"}})}).await.unwrap();
+                };
+                assert_eq!(tokio::join!(interrupt, stop).0.unwrap(), "stopped");
+                assert!(!direct.busy(&a).unwrap());
+                let (next, _) = history
+                    .start_task("core", &a, "second", None, false, &[])
+                    .unwrap();
+                let followup = route(&history, &a, Some(next)).unwrap().unwrap();
+                let error = async {
+                    let start = frames.recv().await.unwrap();
+                    assert_eq!(start, p.prompt(5, "root", "second"));
+                    // Simulate losing the response after writing.
+                    drop(replies);
+                };
+                let (lost, ()) = tokio::join!(followup.submit(&a, "second", None), error);
+                assert!(matches!(lost, Err(Failure::Uncertain)));
+                assert_eq!(
+                    latest(&history.db().unwrap(), &format!("task:{next}"))
+                        .unwrap()
+                        .unwrap()
+                        .phase,
+                    "uncertain"
+                );
+                assert_eq!(
+                    latest(&history.db().unwrap(), &format!("task:{task}"))
+                        .unwrap()
+                        .unwrap()
+                        .cursor,
+                    2
+                );
+            };
+            let (exit, ()) = timeout(Duration::from_secs(15), async {
+                tokio::join!(server, client)
+            })
+            .await
+            .unwrap();
+            assert!(exit.is_err());
+        }
+    }
+}

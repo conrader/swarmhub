@@ -453,6 +453,9 @@ pub(crate) fn starting(history: &History, agent: &Terminal) -> bool {
 /// OpenCode advertises readiness by binding its launch-specific API endpoint.
 fn reported(history: &History, agent: &Terminal) -> bool {
     if agent.uses_opencode_api() { return crate::opencode_agent::follow_up::ready(history.file(), agent); }
+    if let Ok(Some(direct)) = crate::dispatch::structured::route(history, agent, None) {
+        return direct.endpoint(agent).is_ok();
+    }
     agent.reported()
 }
 
@@ -646,6 +649,21 @@ async fn send_prompt(
             mark(&w.history, launch, "delivered_ms").map_err(|_| Failure::Uncertain)?;
         }
         return Ok(delivery);
+    }
+    if let Some(mut direct) = crate::dispatch::structured::route(&w.history, agent, record)? {
+        if let Wait::Outbox { id, task } = wait {
+            direct.task = Some(task);
+            direct.outbox = Some(id);
+        }
+        let crate::person_profile::Prompt { text, shown } =
+            crate::person_profile::prompt(&w.history, agent.display_name(), prompt)?;
+        wait.before_write(w, agent)?;
+        let sent = direct.submit(agent, &text, guard_state).await?;
+        if let Some(launch) = warm_launch {
+            mark(&w.history, launch, "delivered_ms").map_err(|_| Failure::Uncertain)?;
+        }
+        shown.delivered(&w.history);
+        return Ok(sent.delivery);
     }
     if crate::antigravity_agent::artifact_footer(agent) {
         crate::antigravity_agent::recover_footer(w, agent).await;

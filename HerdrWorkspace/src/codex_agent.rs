@@ -171,6 +171,12 @@ pub fn launch() -> Result<(), Box<dyn std::error::Error>> {
             "the template gives Codex arguments of its own, so it was started exactly as written.",
         );
     }
+    if let Some(protocol) = crate::dispatch::structured::pinned(&history::connection(&journal)?, &key)? {
+        if !plain || protocol != crate::dispatch::structured::Protocol::Codex {
+            return Err("Incompatible Codex RPC launch.".into());
+        }
+        return stream::direct(&journal, &key, path, &server_configs, args.get(1).and_then(|v| v.to_str()));
+    }
     match plain
         .then(|| stream::start(&journal, &key, path, &server_configs))
         .flatten()

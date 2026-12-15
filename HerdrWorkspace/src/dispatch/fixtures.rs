@@ -980,16 +980,32 @@ fn sessions_reject_launch_key_reuse_across_identities() {
 
 #[test]
 fn structured_intent_is_single_use_and_stale_writer_cannot_ack() {
-    use super::structured::intent;
     use super::attempts::*;
-    let mut db=rusqlite::Connection::open_in_memory().unwrap();
-    db.execute_batch(include_str!("../migrate-dispatch-attempts.sql")).unwrap();
-    let req=Request{logical:"request",client_id:Some("id"),launch:"launch",address:"addr",created_ms:1,backend:"agy_acp",epoch:1,session:"s",payload:b"task",sections:&[Section{task:1,outbox:None}],deadline_ms:500};
-    let mut tx=db.transaction().unwrap();
-    let r=intent(&mut tx,&req,10).unwrap();
-    assert_eq!(r.phase,"submitting");
-    assert!(intent(&mut tx,&req,11).is_err());
-    assert!(advance(&mut tx,&r,Change::Fence{epoch:2},12).unwrap());
-    assert!(!advance(&mut tx,&r,Change::Lost,13).unwrap());
-    assert_eq!(latest(&tx,"request").unwrap().unwrap().phase,"uncertain");
+    use super::structured::intent;
+    let mut db = rusqlite::Connection::open_in_memory().unwrap();
+    db.execute_batch(include_str!("../migrate-dispatch-attempts.sql"))
+        .unwrap();
+    let req = Request {
+        logical: "request",
+        client_id: Some("id"),
+        launch: "launch",
+        address: "addr",
+        created_ms: 1,
+        backend: "agy_acp",
+        epoch: 1,
+        session: "s",
+        payload: b"task",
+        sections: &[Section {
+            task: 1,
+            outbox: None,
+        }],
+        deadline_ms: 500,
+    };
+    let mut tx = db.transaction().unwrap();
+    let r = intent(&mut tx, &req, 10).unwrap();
+    assert_eq!(r.phase, "submitting");
+    assert!(intent(&mut tx, &req, 11).is_err());
+    assert!(advance(&mut tx, &r, Change::Fence { epoch: 2 }, 12).unwrap());
+    assert!(!advance(&mut tx, &r, Change::Lost, 13).unwrap());
+    assert_eq!(latest(&tx, "request").unwrap().unwrap().phase, "uncertain");
 }

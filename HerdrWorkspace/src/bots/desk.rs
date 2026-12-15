@@ -1105,6 +1105,9 @@ pub(crate) fn busy_front_desk_turn(w: &Workspace, core_id: &str, agent: &Termina
 /// `"working"` on an otherwise idle composer with no active streaming draft (or an already
 /// published reply for the latest dispatched task).
 pub(crate) async fn effectively_working(w: &Workspace, agent: &Terminal) -> bool {
+    if let Ok(Some(direct)) = crate::dispatch::structured::route(&w.history, agent, None) {
+        return direct.busy(agent).unwrap_or(true);
+    }
     let raw_working = agent
         .status
         .as_ref()
@@ -1551,6 +1554,10 @@ fn fit_riders<T, E>(
 /// with it. An agent of no bot, or a bot with nothing waiting, types `prompt` as it is.
 pub(crate) fn with_person_riders(history: &crate::history::History, agent: &Terminal, prompt: String) -> (String, Vec<i64>) {
     let Some(key) = agent.launch_key() else { return (prompt, Vec::new()) };
+    // Keep these deferred until a carrier can reserve all sections atomically.
+    if !matches!(crate::dispatch::structured::route(history, agent, None), Ok(None)) {
+        return (prompt, Vec::new());
+    }
     let deferred = history.db().ok().and_then(|db| {
         let Ok(Who::Bot(bot)) = super::of_launch(&db, key) else { return None };
         if crate::History::has_person_pending_for_bot(&db, &bot.id).ok()?

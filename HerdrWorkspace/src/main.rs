@@ -1451,6 +1451,10 @@ async fn workspace_state(State(w): State<Workspace>, Query(query): Query<Workspa
     let hello = w.core.identify().await?;
     let (mut agents, templates) = tokio::try_join!(w.core.list(), w.core.templates())?;
     for agent in &mut agents {
+        if let Some(direct) = dispatch::structured::route(&w.history, agent, None)? {
+            if let Ok(updated) = direct.reconcile(agent).await { *agent = updated; }
+            continue;
+        }
         if antigravity_agent::artifact_footer(agent)
             && let Some(updated) = antigravity_agent::recover_footer_if_free(&w, agent).await
         {
@@ -1905,6 +1909,17 @@ async fn launch_agent(
             return Err(ApiError::Conflict("The owner changed before the fixture launch."));
         }
     }
+    let transport = dispatch::structured::configured(&*w.history.reader().map_err(StoreError::from)?, owner.as_deref())
+        .map_err(StoreError::from)?;
+    if let Some(protocol) = transport {
+        use dispatch::structured::Protocol;
+        use runtimes::{ModelTarget::Builtin, ModelAgent};
+        if reviewed.is_some() || fixture.is_some() || !matches!((protocol, catalog.model_target(&template)),
+            (Protocol::Codex, Some(Builtin(ModelAgent::Codex))) |
+            (Protocol::Acp, Some(Builtin(ModelAgent::Antigravity)))) {
+            return Err(ApiError::Conflict("The selected turn transport requires a compatible built-in template."));
+        }
+    }
     let started = if body.warm {
         warm::start(
             &w.history,
@@ -1929,6 +1944,13 @@ async fn launch_agent(
     let (record, key) = started.ok_or(ApiError::Conflict(
         "A session for this profile is already starting.",
     ))?;
+    if let Some(protocol) = transport {
+        let pinned = protocol.pin(&*w.history.db()?, &key);
+        if let Err(error) = pinned {
+            w.history.finish(record, DeliveryState::NotSent, Some("Could not pin turn transport."), None)?;
+            return Err(ApiError::from(StoreError::from(error)).recorded(record));
+        }
+    }
     if !body.warm {
         if person_launch && bots::rotation::background_marker(&body.task).is_none()
             && let Some(bot) = owner.as_deref()
@@ -2013,6 +2035,7 @@ async fn launch_agent(
         let vault_session = w.vault.as_ref().and_then(|vault| {
             vault.bot_session(&key, &body.name, vault_owner.as_deref()).map(|token| (token, vault.session_key_id()))
         });
+        let first = (transport.is_some() && !body.warm).then(|| message.clone());
         gemini_agent::startup::watch(&w.core, w.history.file(), &key, &template);
         match w
             .core
@@ -2027,7 +2050,7 @@ async fn launch_agent(
                         template: body.template,
                         core: fixture.core,
                     }
-                } else if body.warm {
+                } else if body.warm || transport.is_some() {
                     core::LaunchSource::Warm(body.template)
                 } else {
                     core::LaunchSource::Template(body.template, message)
@@ -2060,6 +2083,23 @@ async fn launch_agent(
                 } else {
                     None
                 };
+                if transport.is_some() {
+                    let result = async {
+                        dispatch::structured::bind(&w.history, &terminal, &key).await?;
+                        if let Some(text) = first {
+                            let _turn = task_turn(&w, &terminal.address, terminal.created_ms).await;
+                            dispatch::structured::route(&w.history, &terminal, Some(record))?
+                                .ok_or(Failure::Uncertain)?.submit(&terminal, &text, None).await?;
+                            terminal.first_message = Some(core::FirstMessage { sent: true, reason: None });
+                        }
+                        Ok::<_, Failure>(())
+                    }.await;
+                    if let Err(error) = result {
+                        let (state, detail) = delivery_failure(&error);
+                        w.history.finish(record, state, detail, Some(&terminal)).map_err(|_| Failure::Uncertain)?;
+                        return Err(error);
+                    }
+                }
                 let (state, detail) = match (open_code_first_task, &terminal.first_message) {
                     (Some(Outcome::Ready | Outcome::Submitted), _)
                     | (None, Some(core::FirstMessage { sent: true, .. })) => {
@@ -2576,7 +2616,10 @@ fn validate_steer_target(
             &*w.history.reader().map_err(StoreError::from)?, core_id, &agent.address, agent.created_ms, Some(key),
         ).map_err(StoreError::from)?;
         if task <= 0 || task != expected || kind != bots::turn_guard::ActiveTurnKind::Human
-            || !agent.status.as_ref().is_some_and(|s| matches!(s.state.as_str(), "working" | "running"))
+            || !match dispatch::structured::route(&w.history, agent, None)? {
+                Some(direct) => direct.busy(agent).unwrap_or(false),
+                None => agent.status.as_ref().is_some_and(|s| matches!(s.state.as_str(), "working" | "running")),
+            }
         {
             return Err(ApiError::Conflict("The intended turn is no longer available."));
         }
@@ -2673,6 +2716,26 @@ async fn steer_turn(w: Workspace, (address, created): (String, u64), body: Steer
             let _ = bots::rules::note_person_steer(&db, key);
         }
         return Ok(Json(json!({"delivered":delivery.started != Some(false),"task_id":record})).into_response());
+    }
+    if let Some(mut transport) = dispatch::structured::route(&w.history, &agent, None)? {
+        let record = record_steer_task(&w, arrival, client_id, &hello.core.id, &agent, &masked, &files)?;
+        if transport.protocol == dispatch::structured::Protocol::Acp {
+            // No ACP steer. Queue against the exact session, never a successor bot.
+            if let Err(error) = w.history.enqueue_person_pending_with_triage(
+                None, &hello.core.id, &agent, record, &text, false,
+            ) {
+                set_steer_task_state(&w.history, record, "not_sent")?;
+                return Err(ApiError::Storage(error).recorded(record));
+            }
+            return Ok(Json(json!({"delivered":false,"queued":true,"task_id":record})).into_response());
+        }
+        transport.task = Some(record);
+        transport.reference = Some(body.reference.clone());
+        let result = transport.steer(&agent, &prompt).await.map(|s| s.delivery);
+        finish_steer_task(&w.history, record, result)?;
+        fast_desk::steer_accepted(&w.history, record);
+        if let Ok(db) = w.history.db() { let _ = bots::rules::note_person_steer(&db, key); }
+        return Ok(Json(json!({"delivered":true,"task_id":record})).into_response());
     }
     if is_codex {
         let record = record_steer_task(&w, arrival, client_id, &hello.core.id, &agent, &masked, &files)?;
@@ -3484,7 +3547,10 @@ async fn interrupt(
     let outcome = match api_stop {
         Some(true) => "stopped".to_owned(),
         Some(false) => "still_working".to_owned(),
-        None => w.core.interrupt_turn(&agent).await?,
+        None => match dispatch::structured::route(&w.history, &agent, None)? {
+            Some(direct) => direct.interrupt_turn(&agent).await?,
+            None => w.core.interrupt_turn(&agent).await?,
+        },
     };
     if let Some(told) = gemini {
         let _ = told.await;

@@ -1893,3 +1893,36 @@ The smoke uses scratch XDG directories, a model-free terminal fixture, and stand
 The [desktop smoke](tests/desktop_smoke.py) creates a scratch X11 display and checks that a missing authorization cookie is rejected, a watcher cannot move the pointer, and the display is removed when the agent exits.
 
 The [feature plan](../docs/herdr-workspace.md) maps the remaining interface work to the published Grok Bot workflows.
+
+### Experimental per-bot turn transport
+
+The workspace journal stores the next-launch setting in
+`bot_turn_transports(bot, turn_transport)`. An absent row means `core`.
+For a disposable workspace, use a bot ID from that workspace and one of
+`core`, `codex_rpc`, or `agy_acp`.
+
+```sql
+INSERT INTO bot_turn_transports(bot, turn_transport)
+VALUES (:bot_id, :turn_transport)
+ON CONFLICT(bot) DO UPDATE SET turn_transport=excluded.turn_transport;
+```
+
+Only a fresh compatible built-in launch reads this setting. Its wrapper
+retains the same provider session for follow-ups. Matching ordinary helpers
+inherit their parent's pinned protocol. Review helpers keep their existing
+launch checks. Incompatible main templates and reviewed roles are rejected.
+Set the bot back to `core` to stop enrolling new launches. Let existing
+structured sessions drain before binary rollback. Never remove a launch pin
+to try to make an existing terminal interactive.
+
+Core still owns process lifetime and file staging. Structured wrappers keep
+provider input private. ACP guidance queues for the next turn. Codex guidance
+targets the active root turn. Existing hooks and reviewer configuration
+remain in place. Unhandled native permission requests are declined. A lost
+response must be investigated using `dispatch_attempts` and
+`dispatch_evidence`. A successful socket write does not confirm delivery.
+There is no automatic conversion to Core input or automatic session transfer.
+
+Keep live canaries disabled until independent installed-provider checks cover
+model and hook support, approval behavior, context, files, usage, helpers and
+interrupts. Disposable wire fixtures do not certify a particular CLI build.

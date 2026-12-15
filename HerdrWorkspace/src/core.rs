@@ -126,13 +126,13 @@ impl Serialize for Status {
     }
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 pub struct FirstMessage {
     pub sent: bool,
     pub reason: Option<String>,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 pub struct Terminal {
     pub cols: Option<u16>,
     pub rows: Option<u16>,
@@ -3187,5 +3187,11 @@ mod workspace_tests {
             msg: "Approve plan".into(),
         };
         assert_eq!(serde_json::to_value(&working).unwrap(), json!({"state": "working"}));
+    }
+}
+
+impl TerminalSend {
+    pub(crate) fn confirmed() -> Self {
+        Self { delivery: Delivery { status: Some("working".into()), started: Some(true) }, turn: None }
     }
 }

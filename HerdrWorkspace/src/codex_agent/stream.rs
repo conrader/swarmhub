@@ -2084,23 +2084,169 @@ mod tests {
 #[test]
 fn codex_disposable_contract() {
     use crate::dispatch::structured::{Event, Protocol};
-    let p=Protocol::Codex;
-    assert_eq!(p.open(2,"/tmp",Some("model"))["method"],"thread/start");
+    let p = Protocol::Codex;
+    assert_eq!(p.open(2, "/tmp", Some("model"))["method"], "thread/start");
     for id in 3..1003 {
-        let frame=p.prompt(id,"root","file\n/tmp/a");
-        assert_eq!(frame["params"]["threadId"],"root");
-        assert_eq!(frame["params"]["input"][0]["text"],"file\n/tmp/a");
-        assert_eq!(frame["method"],"turn/start");
-        let turn=json!({"id":format!("turn{id}"),"status":"inProgress"});
-        let reply=json!({"id":id,"result":{"turn":turn}});
-        assert_eq!(p.event(&reply,"root",id),Event::Accepted(format!("turn{id}")));
-        let mut note=json!({"method":"turn/started","params":{"threadId":"root","turn":turn}});
-        assert_eq!(p.event(&note,"child",id),Event::Ignore);
-        assert_eq!(p.event(&note,"root",id),Event::Started(format!("turn{id}")));
-        note["method"]=json!("turn/completed");
-        assert_eq!(p.event(&note,"root",id),Event::Completed(format!("turn{id}")));
+        let frame = p.prompt(id, "root", "file\n/tmp/a");
+        assert_eq!(frame["params"]["threadId"], "root");
+        assert_eq!(frame["params"]["input"][0]["text"], "file\n/tmp/a");
+        assert_eq!(frame["method"], "turn/start");
+        let turn = json!({"id":format!("turn{id}"),"status":"inProgress"});
+        let reply = json!({"id":id,"result":{"turn":turn}});
+        assert_eq!(
+            p.event(&reply, "root", id),
+            Event::Accepted(format!("turn{id}"))
+        );
+        let mut note = json!({"method":"turn/started","params":{"threadId":"root","turn":turn}});
+        assert_eq!(p.event(&note, "child", id), Event::Ignore);
+        assert_eq!(
+            p.event(&note, "root", id),
+            Event::Started(format!("turn{id}"))
+        );
+        note["method"] = json!("turn/completed");
+        assert_eq!(
+            p.event(&note, "root", id),
+            Event::Completed(format!("turn{id}"))
+        );
     }
-    assert_eq!(p.cancel(4,"root","t")["params"],json!({"threadId":"root","turnId":"t"}));
-    assert_eq!(p.deny(&json!({"id":3,"method":"item/commandExecution/requestApproval"}))["result"]["decision"],"decline");
-    assert_eq!(p.event(&json!({"id":3,"error":{"code":-1}}),"root",3),Event::Failed);
+    assert_eq!(
+        p.cancel(4, "root", "t")["params"],
+        json!({"threadId":"root","turnId":"t"})
+    );
+    assert_eq!(
+        p.deny(&json!({"id":3,"method":"item/commandExecution/requestApproval"}))["result"]["decision"],
+        "decline"
+    );
+    assert_eq!(
+        p.event(&json!({"id":3,"error":{"code":-1}}), "root", 3),
+        Event::Failed
+    );
+}
+
+struct DirectWire(Connection, PathBuf);
+impl crate::dispatch::structured::Wire for DirectWire {
+    async fn send(&mut self, frame: Value) -> io::Result<()> {
+        self.0
+            .send(Message::text(frame.to_string()))
+            .await
+            .map_err(io::Error::other)
+    }
+    async fn read_after_disconnect(&mut self, thread: &str, turn: &str) -> io::Result<Value> {
+        use crate::dispatch::structured::{self, Protocol};
+        structured::private_socket(&self.1)?;
+        self.0 = connect(&self.1).await.ok_or(io::ErrorKind::NotConnected)?;
+        let result = structured::request(
+            self,
+            Protocol::Codex,
+            json!({"method":"thread/read","id":1,"params":{"threadId":thread,"includeTurns":true}}),
+        )
+        .await?;
+        let root = &result["thread"];
+        if other_conversation(root) || root["id"] != thread {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        let current = root["turns"]
+            .as_array()
+            .and_then(|turns| turns.last())
+            .filter(|t| {
+                t["id"] == turn
+                    && t["items"]
+                        .as_array()
+                        .is_some_and(|items| items.iter().any(|item| item["type"] == "userMessage"))
+            })
+            .ok_or(io::ErrorKind::InvalidData)?;
+        Ok(current.clone())
+    }
+    async fn recv(&mut self) -> io::Result<Value> {
+        loop {
+            let frame = self
+                .0
+                .next()
+                .await
+                .ok_or(io::ErrorKind::UnexpectedEof)?
+                .map_err(io::Error::other)?;
+            if let Message::Text(text) = frame {
+                return Ok(serde_json::from_str(text.as_str())?);
+            }
+        }
+    }
+}
+
+pub(super) fn direct(
+    journal: &Path,
+    key: &str,
+    exe: &str,
+    configs: &[String],
+    model: Option<&str>,
+) -> Result<(), Failed> {
+    use crate::dispatch::structured::{self, Protocol};
+    start(journal, key, exe, configs).ok_or("Codex RPC unavailable")?;
+    let socket = note_path(journal, key).with_extension("sock");
+    let resolved = fs::canonicalize(&socket)?;
+    structured::private_socket(&resolved)?;
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(async {
+            let mut wire = DirectWire(
+                connect(&resolved).await.ok_or("Codex handshake failed")?,
+                resolved,
+            );
+            let p = Protocol::Codex;
+            let cwd = env::current_dir()?;
+            let result = structured::request(
+                &mut wire,
+                p,
+                p.open(2, cwd.to_str().ok_or("Invalid folder")?, model),
+            )
+            .await?;
+            let thread = &result["thread"];
+            if other_conversation(thread) {
+                return Err("Codex did not bind a root thread".into());
+            }
+            let id = thread["id"].as_str().ok_or("Missing Codex thread")?;
+            structured::serve(wire, p, journal, key, id).await
+        })
+}
+
+#[tokio::test]
+async fn disposable_websocket_initializes_and_opens_one_root() {
+    use crate::dispatch::structured::{self, Protocol};
+    let temp = tempfile::Builder::new()
+        .permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700))
+        .tempdir()
+        .unwrap();
+    let socket = temp.path().join("test.sock");
+    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    structured::private_socket(&socket).unwrap();
+    let server = async {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+        for method in ["initialize", "initialized", "thread/start"] {
+            let frame = ws.next().await.unwrap().unwrap();
+            let req: Value = serde_json::from_str(frame.to_text().unwrap()).unwrap();
+            assert_eq!(req["method"], method);
+            if method != "initialized" {
+                let res = if method == "thread/start" {
+                    json!({"thread":{"id":"root"}})
+                } else {
+                    json!({})
+                };
+                ws.send(Message::text(
+                    json!({"id":req["id"],"result":res}).to_string(),
+                ))
+                .await
+                .unwrap();
+            }
+        }
+    };
+    let client = async {
+        let mut wire = DirectWire(connect(&socket).await.unwrap(), socket.clone());
+        let p = Protocol::Codex;
+        let reply = structured::request(&mut wire, p, p.open(2, "/tmp", None))
+            .await
+            .unwrap();
+        assert_eq!(reply["thread"]["id"], "root");
+    };
+    tokio::join!(server, client);
 }

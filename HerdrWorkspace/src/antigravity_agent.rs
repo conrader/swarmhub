@@ -136,15 +136,20 @@ pub fn launch() -> Result<(), Error> {
     let review_helper = is_helper && plain && crate::codex_agent::is_review_launch(&journal, &key);
     crate::runtimes::ModelAgent::Antigravity.add_model_arg(&mut args)?;
     crate::runtimes::ModelAgent::Antigravity.add_effort_arg(&mut args, plain);
+    let direct = crate::dispatch::structured::pinned(&history::connection(&journal)?, &key)?;
+    if direct.is_some() && (!plain || direct != Some(crate::dispatch::structured::Protocol::Acp)) {
+        return Err("Incompatible ACP launch.".into());
+    }
     apply_session_args(
         &mut args,
         &folder,
         home.as_deref(),
         plain,
-        crate::bot_agent_settings::project_auto(),
+        direct.is_none() && crate::bot_agent_settings::project_auto(),
         review_helper,
     );
     let mut cmd = agy_command(home.as_deref());
+    if direct.is_some() { cmd.arg("acp"); }
     cmd.args(args)
         .env(WORKSPACE, &folder)
         .env(ROOT_PID_ENV, std::process::id().to_string())
@@ -156,6 +161,7 @@ pub fn launch() -> Result<(), Error> {
     } else {
         cmd.env_remove(HELPER_ENV).env_remove(HOOK_EXE_ENV);
     }
+    if direct.is_some() { return acp::launch(cmd, &journal, &key); }
     Err(cmd.exec().into())
 }
 
@@ -1079,6 +1085,9 @@ fn record_session_input(
 }
 
 fn bind_session(db: &Path, launch: &str, session: &Session, home: &Path) -> Result<(), Error> {
+    if !acp::matches_session(&history::connection(db)?, launch, &session.conversation_id)? {
+        return Err("Wrong ACP conversation".into());
+    }
     let snapshot = snapshot(home, &session.conversation_id);
     let mut connection = history::connection(db)?;
     let tx = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -1460,6 +1469,7 @@ fn conversation_allowed_for_stop(
     conversation_id: &str,
     input: Option<&Input>,
 ) -> rusqlite::Result<bool> {
+    if !acp::matches_session(conn, launch, conversation_id)? { return Ok(false); }
     let bound: Option<String> = conn
         .query_row(
             "SELECT s.conversation
