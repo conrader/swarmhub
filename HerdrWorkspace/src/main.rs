@@ -2860,6 +2860,20 @@ async fn send_message_inner(
         history::MessageAdmission::Existing(receipt) => return Ok(duplicate_message_receipt(receipt)),
         history::MessageAdmission::New(record, token) => (record, token),
     };
+    if files.is_empty() && bots::quota_fallback::is_choice(&body.text)
+        && let Some(key) = agent.launch_key()
+        && bots::write(&w.history, |ctx| {
+            let bots::Who::Bot(bot) = bots::of_launch(ctx.db, key)? else { return Ok(false) };
+            if !bots::quota_fallback::answer(ctx.db, ctx.now, &bot.id, &body.text, quote.as_ref().map(|q| q.id))? {
+                return Ok(false);
+            }
+            ctx.db.execute("UPDATE journal SET state='sent',detail='quota_choice' WHERE id=?1", [record])?;
+            Ok(true)
+        })?
+    {
+        bots::desk::kick();
+        return message_receipt(record, Ok(core::Delivery { status: None, started: None }));
+    }
     fast_desk::TaskStatus::resume(&w, record, arrival, &agent);
     // Only the winning admission may upload files. A refused or duplicate POST
     // must leave no terminal copies, even when the client retries the whole body.

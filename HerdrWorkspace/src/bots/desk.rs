@@ -957,7 +957,7 @@ pub(crate) fn maybe_nudge_unanswered(
     let finished_wakeup: bool = ctx.db.query_row(
         "SELECT EXISTS(
              SELECT 1 FROM journal r
-             WHERE r.reply_for = ?1 AND r.kind = 'reply' AND r.detail IS NOT 'fast_desk'
+             WHERE r.reply_for = ?1 AND r.kind = 'reply' AND r.detail IS NOT 'fast_desk' AND r.detail IS NOT 'quota_choice'
                AND r.id > ?2 AND r.reply_to_id IS NULL AND r.answers_task IS NULL
          )",
         params![key, active_task_id],
@@ -1008,12 +1008,12 @@ fn latest_turn_replied(db: &rusqlite::Connection, key: &str) -> bool {
     db.query_row(
         "SELECT EXISTS(
              SELECT 1 FROM journal r
-             WHERE r.reply_for = ?1 AND r.kind = 'reply' AND r.detail IS NOT 'fast_desk'
+             WHERE r.reply_for = ?1 AND r.kind = 'reply' AND r.detail IS NOT 'fast_desk' AND r.detail IS NOT 'quota_choice'
                AND r.id > coalesce((
                    SELECT max(t.id) FROM journal t
                    JOIN journal l ON l.launch_key = ?1
                    WHERE t.kind = 'task'
-                     AND t.state != 'not_sent' AND t.detail IS NOT 'fast_desk_direct' AND t.detail IS NOT 'fast_desk_action'
+                     AND t.state != 'not_sent' AND t.detail IS NOT 'fast_desk_direct' AND t.detail IS NOT 'fast_desk_action' AND t.detail IS NOT 'quota_choice'
                      AND (t.launch_key = ?1
                           OR (t.core_id = l.core_id AND t.address = l.address AND t.created_ms = l.created_ms))
                ), 0)
@@ -1251,7 +1251,7 @@ pub(crate) fn read_replies(w: &Workspace) -> Result<(), crate::history::StoreErr
             .prepare_cached(
                 "SELECT id,reply_for,text FROM journal
                  WHERE id>?1 AND kind='reply' AND reply_for IS NOT NULL AND answers_task IS NULL
-                   AND detail IS NOT 'fast_desk'
+                   AND detail IS NOT 'fast_desk' AND detail IS NOT 'quota_choice'
                    AND NOT EXISTS(SELECT 1 FROM bot_history h WHERE h.journal=journal.id AND h.code='routine_result')
                  ORDER BY id LIMIT 50",
             )?
@@ -5756,6 +5756,46 @@ Started the background server.\n\
             .unwrap();
         assert_eq!(code, "quota_fallback");
 
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn quota_fallback_continue_releases_the_person_fifo_on_the_selected_fallback() {
+        use super::super::quota_fallback;
+        use serde_json::json;
+        use std::sync::{Arc, Mutex};
+
+        let (scratch, history) = testing::journal(&["Alpha"]);
+        let primary = testing::session(&history, "Alpha", "t1");
+        let bot = testing::bot(&history, "Alpha");
+        let mut set = Settings::default();
+        set.fallback_models = vec![super::super::FallbackModel { template: "codex".into(), model: String::new() }];
+        let at = now();
+        let event = quota_fallback::quota_event("antigravity", "RESOURCE_EXHAUSTED", at).unwrap();
+        testing::at(&history, at, &set, |ctx| quota_fallback::on_quota(ctx, &bot, Some(&primary), &event, "quota"));
+        let key = testing::session(&history, "Alpha", "t2");
+        let terminals = Arc::new(Mutex::new(vec![json!({
+            "address":"t2","created_ms":42,"name":bot.agent_name,"state":"live","template":"codex",
+            "status":{"state":"idle"},"labels":{"swarmhub.workspace":"agent","swarmhub.launch":key}
+        })]));
+        let socket = scratch.path().join("quota-person.sock");
+        let sends = Arc::new(Mutex::new(Vec::new()));
+        let server = spawn_mock_error_core(socket.clone(), terminals, Default::default(), sends.clone());
+        let w = test_workspace(&history, socket);
+        read_replies(&w).unwrap();
+        let cards = super::super::card_life::feed(&history.db().unwrap(), at).unwrap();
+        assert_eq!(cards.len(), 1);
+        let submit = |body| crate::bot_messages::admit(&history, &bot.id,
+            serde_json::from_value(body).unwrap(), &[]).unwrap();
+        let first = submit(json!({"text":"First message","client_message_id":"first"}));
+        let head = || crate::History::pending_person_messages(&history.db().unwrap()).unwrap().remove(0);
+        assert!(!deliver_person(&w, &head()).await);
+        submit(json!({"text":"Continue on fallback","client_message_id":"click",
+            "reply_to":{"core":"core","id":cards[0]["journal"]}}));
+        assert_eq!(head().task, first);
+        assert!(deliver_person(&w, &head()).await);
+        assert_eq!(sends.lock().unwrap().len(), 1);
+        assert!(sends.lock().unwrap()[0].to_string().contains("First message"));
         server.abort();
     }
 

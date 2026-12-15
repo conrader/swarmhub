@@ -446,6 +446,22 @@ fn accounts(db: &Connection, program: &str) -> rusqlite::Result<Vec<Account>> {
         .collect()
 }
 
+/// Stable inventory order. Credential presence is the local sign-in signal available
+/// without starting a provider session (including OpenCode's isolated data home).
+pub(crate) fn fallback_accounts(db: &Connection, agent: crate::runtimes::ModelAgent) -> rusqlite::Result<Vec<String>> {
+    let Some(supplier) = supplier(agent.tag()) else { return Ok(Vec::new()) };
+    Ok(accounts(db, supplier.program)?.into_iter()
+        .filter(|a| a.template_name == supplier.template_name(&a.id)
+            && managed_id(&a.template_name).is_some()
+            && if supplier.program == "opencode" {
+                (supplier.credentials_present)(&a.cred_dir)
+            } else {
+                a.sign_in_status != "signed_out"
+            })
+        .map(|a| a.template_name)
+        .collect())
+}
+
 pub(crate) fn template_registered(db: &Connection, template: &str) -> rusqlite::Result<bool> {
     if managed_id(template).is_none() {
         return Ok(true);

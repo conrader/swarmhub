@@ -7,6 +7,7 @@ pub(super) struct Request {
     pub(super) created_at_ms: i64,
     template: Option<String>,
     model: Option<String>,
+    fallback: Option<bots::quota_fallback::Target>,
 }
 
 pub(super) enum Hold {
@@ -44,10 +45,26 @@ pub(super) fn files(w: &Workspace, task: i64) -> Result<Vec<Upload>, StoreError>
 
 impl Request {
     pub(super) fn load(w: &Workspace, task: i64) -> Result<Option<Self>, StoreError> {
-        Ok(w.history.reader()?.query_row(
+        let db = w.history.reader()?;
+        let mut request = db.query_row(
             "SELECT bot,requested_template,requested_model,created_at_ms FROM person_pending WHERE task=?1 AND bot_message=1",
-            [task], |r| Ok(Self { owner:r.get(0)?, template:r.get(1)?, model:r.get(2)?, created_at_ms:r.get(3)? }),
-        ).optional()?)
+            [task], |r| Ok(Self { owner:r.get(0)?, template:r.get(1)?, model:r.get(2)?, created_at_ms:r.get(3)?, fallback: None }),
+        ).optional()?;
+        // A confirmed switch applies to this bot's usual messages, never a request
+        // explicitly pinned to a different template or model. Keep the saved pins intact.
+        if let Some(req) = &mut request
+            && let Some(record) = bots::quota_fallback::active(&db, &req.owner)
+            && record.preference == Some(bots::quota_fallback::Preference::Continue)
+            && req.template.as_ref().is_none_or(|t| t == &record.from.template)
+            && req.model.as_ref().is_none_or(|m| m == &record.from.model
+                || (m == "@provider-default" && record.from.model.is_empty()))
+            && let Some(target) = record.to
+        {
+            req.template = Some(target.template.clone());
+            req.model = (!target.model.is_empty()).then(|| target.model.clone());
+            req.fallback = Some(target);
+        }
+        Ok(request)
     }
 
     fn current(&self, w: &Workspace, task: i64) -> Result<bots::Bot, Hold> {
@@ -62,7 +79,7 @@ impl Request {
             return Err(hold("Waiting for the bot to wake."));
         }
         if bots::quota_fallback::held(&db, &bot.id)
-            || bots::quota_fallback::active(&db, &bot.id).is_some()
+            || bots::quota_fallback::active(&db, &bot.id).and_then(|r| r.to) != self.fallback
         {
             return Err(hold("Waiting for the selected model’s quota."));
         }

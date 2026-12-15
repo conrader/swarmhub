@@ -325,7 +325,7 @@ pub(crate) fn newest_task(
     db.query_row(
         "SELECT max(t.id) FROM journal l JOIN journal t
            ON t.id=l.id OR (t.core_id=l.core_id AND t.address=l.address AND t.created_ms=l.created_ms)
-         WHERE l.launch_key=?1 AND t.kind='task' AND t.state!='not_sent' AND t.detail IS NOT 'fast_desk_direct' AND t.detail IS NOT 'fast_desk_action'
+         WHERE l.launch_key=?1 AND t.kind='task' AND t.state!='not_sent' AND t.detail IS NOT 'fast_desk_direct' AND t.detail IS NOT 'fast_desk_action' AND t.detail IS NOT 'quota_choice'
            AND t.text!='' AND t.id<?2",
         params![key, before.unwrap_or(i64::MAX)],
         |row| row.get(0),
@@ -2470,7 +2470,7 @@ pub(crate) fn on_reply(
     // The turn that ends with this reply began after the reply before it, or after the person's last Stop.
     let previous: i64 = db.query_row(
         "SELECT max(coalesce((SELECT max(id) FROM journal WHERE reply_for=?1 AND kind='reply' AND id<?2
-                                AND answers_task IS NULL AND detail IS NOT 'fast_desk'),0),
+                                AND answers_task IS NULL AND detail IS NOT 'fast_desk' AND detail IS NOT 'quota_choice'),0),
                     coalesce((SELECT CAST(value AS INTEGER) FROM bot_state WHERE key='floor:'||?1),0))",
         params![key, reply],
         |row| row.get(0),

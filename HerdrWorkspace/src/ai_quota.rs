@@ -489,6 +489,28 @@ fn full_until(quota: &Quota, now_ms: i64) -> Option<i64> {
         .max()
 }
 
+/// A managed Antigravity account can have room for Gemini but none for Claude/GPT, or vice versa.
+pub(crate) fn group_exhausted(db: &Connection, template: &str, model: &str, now: i64) -> rusqlite::Result<bool> {
+    let model = model.to_ascii_lowercase();
+    let group = if model.contains("gemini") {
+        "Antigravity Gemini"
+    } else if model.contains("claude") || model.contains("gpt") {
+        "Antigravity Claude and GPT"
+    } else {
+        return Ok(false);
+    };
+    let mut stmt = db.prepare_cached("SELECT reading FROM codex_quota")?;
+    for row in stmt.query_map([], |row| row.get::<_, String>(0))? {
+        if let Ok(q) = serde_json::from_str::<Quota>(&row?)
+            && q.template.as_deref() == Some(template) && q.provider == group
+            && !q.extra_usage && full_until(&q, now).is_some()
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Weekly Antigravity Claude usage threshold at which `--review` helpers avoid burning AG Claude quota.
 pub(crate) const AG_CLAUDE_WEEKLY_GUARD_PERCENT: i64 = 80;
 /// Five-hour Antigravity Claude usage threshold at which `--review` helpers avoid burning AG Claude quota.
