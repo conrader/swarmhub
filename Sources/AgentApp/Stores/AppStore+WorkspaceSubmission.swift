@@ -149,7 +149,7 @@ extension AppStore {
                 row.deliveryReceipt = receipt
                 row.workspaceQuestion = user
                 if !user.workspaceRetired && user.workspaceStatus == nil { user.workspaceLine = "Message received." }
-                user.metadata[Self.herdrTaskIDKey] = Self.herdrTaskIDValue(serverID: server.id, taskID: task)
+                user.confirmWorkspaceTask(task, server: server.id)
                 user.metadata[Submission.reconnect] = nil
                 endWait(user, in: bot)
                 TurnWaitCopy.clearDestination(of: user)

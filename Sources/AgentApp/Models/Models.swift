@@ -181,6 +181,7 @@ final class ChatMessage: ObservableObject, Identifiable, Codable {
     // Transient receipt state never enters the transcript, model context or journal.
     @Published var workspaceLine: String?
     var workspaceStatus: HerdrClient.TaskStatus?
+    var workspaceConfirmedAt: ContinuousClock.Instant?
     var workspaceRead: ContinuousClock.Instant?
     var workspaceTimerArmed = false
     var workspaceRetired = false

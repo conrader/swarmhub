@@ -11,6 +11,12 @@ extension ChatMessage {
         return workspaceLine
     }
 
+    @MainActor
+    func confirmWorkspaceTask(_ task: Int, server: String) {
+        workspaceConfirmedAt = .now
+        metadata[AppStore.herdrTaskIDKey] = AppStore.herdrTaskIDValue(serverID: server, taskID: task)
+    }
+
     /// Revision is an opaque identity, not a counter. Order overlapping reads by
     /// request start so an older roster cannot roll back a newer per-task read.
     @MainActor
@@ -20,6 +26,8 @@ extension ChatMessage {
         guard role == .user, !workspaceRetired, workspaceRead.map({ $0 <= started }) ?? true,
               (awaitingTask && key == nil) || key == AppStore.herdrTaskIDValue(serverID: server, taskID: task) else { return }
         guard let status else {
+            // A read already in flight at confirmation can predate admission.
+            guard workspaceConfirmedAt.map({ $0 <= started }) ?? true else { return }
             workspaceRead = started
             if workspaceStatus != nil { retireWorkspaceStatus() }
             else if workspaceLine != nil { workspaceLine = nil }
@@ -30,6 +38,8 @@ extension ChatMessage {
               workspaceStatus.map({ $0.revision == status.revision && $0.taskId == task }) ?? true,
               !status.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
         workspaceRead = started
+        // The first positive roster can confirm admission before the POST returns.
+        if workspaceConfirmedAt == nil { workspaceConfirmedAt = .now }
         workspaceStatus = status
         if workspaceLine != status.text { workspaceLine = status.text }
     }
@@ -111,7 +121,7 @@ extension AppStore {
                 guard let task = try await client.steerCurrentTurn(of: agent, core: core, text: user.modelText,
                                                                    files: files, clientID: user.id)
                 else { throw HerdrClient.Failure.unconfirmedDelivery }
-                user.metadata[Self.herdrTaskIDKey] = Self.herdrTaskIDValue(serverID: server.id, taskID: task)
+                user.confirmWorkspaceTask(task, server: server.id)
                 user.metadata[SteerKey.steer] = "server"
                 if user.workspaceStatus == nil { user.workspaceLine = nil }
                 save()

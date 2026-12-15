@@ -1382,7 +1382,7 @@ impl<'a> AgentView<'a> {
                 .flatten(),
             opencode_api: terminal.uses_opencode_api(),
             active_human_task: terminal.launch_key().and_then(|key| {
-                if terminal.state != "live" || !terminal.status.as_ref()
+                if terminal.uses_opencode_api() || terminal.state != "live" || !terminal.status.as_ref()
                     .is_some_and(|s| matches!(s.state.as_str(), "working" | "running"))
                     || w.approvals.waits_on(key).unwrap_or(true)
                 {
@@ -3661,6 +3661,29 @@ mod steer_turn_tests {
             port: 0,
             token: "test-token".into(),
         }
+    }
+
+    #[test]
+    fn opencode_api_does_not_advertise_a_steerable_human_task() {
+        let (root, history) = bots::testing::journal(&["Main"]);
+        let key = bots::testing::session(&history, "Main", "t1");
+        let hello = serde_json::from_value(json!({
+            "generation": 1, "version": "test", "core": {"id": "core"}, "methods": []
+        })).unwrap();
+        let mut fixture = json!({
+            "address": "t1", "created_ms": 42, "name": bots::testing::bot(&history, "Main").agent_name,
+            "state": "live", "status": {"state": "working"}, "template": "fixture",
+            "labels": {"swarmhub.workspace": "agent", "swarmhub.launch": key}
+        });
+        let w = test_workspace(root.path().join("core.sock"), history);
+        let terminal = serde_json::from_value(fixture.clone()).unwrap();
+        assert!(AgentView::new(&w, &hello, &terminal, None).active_human_task.is_some());
+
+        fixture["labels"]["swarmhub.direct-template"] = json!("opencode");
+        let direct = serde_json::from_value(fixture).unwrap();
+        let view = AgentView::new(&w, &hello, &direct, None);
+        assert!(view.opencode_api);
+        assert_eq!(view.active_human_task, None);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

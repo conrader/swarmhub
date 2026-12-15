@@ -1150,6 +1150,8 @@ async fn subscription_text(config: &FastDeskConfig, system: &str, user: &str) ->
     static IN_FLIGHT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
     let _permit = IN_FLIGHT.try_acquire().ok()?;
     let home = std::path::PathBuf::from(std::env::var_os("HOME")?);
+    let configured = std::env::var_os("SWARMHUB_ANTIGRAVITY_BIN");
+    let binary = crate::service::subscription_antigravity(&home, configured.as_deref().map(Path::new))?;
     let oauth = std::path::Path::new(".gemini/antigravity-cli/antigravity-oauth-token");
     let source = home.join(oauth);
     if !source.symlink_metadata().is_ok_and(|meta| meta.is_file() && meta.len() <= 64 * 1024) {
@@ -1178,10 +1180,6 @@ async fn subscription_text(config: &FastDeskConfig, system: &str, user: &str) ->
     }).to_string()).ok()?;
     let folder = tempfile::tempdir().ok()?;
     let workspace = folder.path().canonicalize().ok()?;
-    let binary = home.join(".local/bin/agy").canonicalize().ok()?;
-    if binary.file_name()? != "agy" {
-        return None;
-    }
     let mut command = tokio::process::Command::new(binary);
     let settings = json!({
         "trustedWorkspaces": [&workspace],
@@ -3279,7 +3277,7 @@ fn subscription_enabled(path: &Path, env: impl Fn(&str) -> Option<String>) -> bo
         // native path subscription_text already pins, never another runner.
         && env("SWARMHUB_ANTIGRAVITY_BIN").is_none_or(|bin| {
             bin.is_empty() || env("HOME").is_some_and(|home| {
-                Path::new(&home).is_absolute() && Path::new(&home).join(".local/bin/agy") == Path::new(&bin)
+                crate::service::subscription_antigravity(Path::new(&home), Some(Path::new(&bin))).is_some()
             })
         })
         && [
@@ -3502,17 +3500,35 @@ mod status_tests {
     }
 
     #[test]
+    fn subscription_only_trusts_the_installed_agy() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().canonicalize().unwrap();
+        let stock = home.join(".local/bin/agy");
+        let unrelated = home.join("tmp/agy");
+        for bin in [&stock, &unrelated] {
+            std::fs::create_dir_all(bin.parent().unwrap()).unwrap();
+            std::fs::write(bin, "#!/bin/sh\nexit 0\n").unwrap();
+            std::fs::set_permissions(bin, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let enabled = |bin: &Path| subscription_enabled(&home.join("journal"), |name| match name {
+            "HOME" => Some(home.display().to_string()),
+            "SWARMHUB_ANTIGRAVITY_BIN" => Some(bin.display().to_string()),
+            _ => None,
+        });
+        assert!(enabled(&stock));
+        assert!(!enabled(&unrelated));
+        std::fs::remove_file(&stock).unwrap();
+        symlink(&unrelated, &stock).unwrap();
+        assert!(!enabled(&stock));
+        assert!(crate::service::subscription_antigravity(&home, None).is_none());
+    }
+
+    #[test]
     fn subscription_is_fail_closed() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("journal");
         assert!(subscription_enabled(&path, |_| None));
-        for (bin, enabled) in [("/Users/test/.local/bin/agy", true), ("/tmp/agy", false)] {
-            assert_eq!(subscription_enabled(&path, |name| match name {
-                "HOME" => Some("/Users/test".into()),
-                "SWARMHUB_ANTIGRAVITY_BIN" => Some(bin.into()),
-                _ => None,
-            }), enabled);
-        }
         for (name, value) in [
             ("SWARMHUB_FAST_DESK", "0"),
             ("SWARMHUB_FAST_DESK", "false"),

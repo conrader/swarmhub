@@ -1004,10 +1004,32 @@ fn resolve_ai(name: &str, override_path: Option<&Path>, folders: &[PathBuf]) -> 
     }
 }
 
+fn native_antigravity(home: &Path) -> PathBuf {
+    home.join(".local/bin/agy")
+}
+
+/// Subscription credentials may only go to the native installation. Neither
+/// PATH nor a symlink out of the installation can establish a trusted target.
+pub(crate) fn subscription_antigravity(home: &Path, configured: Option<&Path>) -> Option<PathBuf> {
+    if !home.is_absolute() {
+        return None;
+    }
+    let stock = native_antigravity(&home.canonicalize().ok()?);
+    if stock.canonicalize().ok()? != stock || !executable(&stock) {
+        return None;
+    }
+    if let Some(path) = configured.filter(|path| !path.as_os_str().is_empty()) {
+        if !path.is_absolute() || path.canonicalize().ok()? != stock {
+            return None;
+        }
+    }
+    Some(stock)
+}
+
 fn ai_path(places: &Places, program: &Program, folders: &[PathBuf]) -> Option<PathBuf> {
     let override_path = setting(override_name(program)).map(PathBuf::from);
     if override_path.is_none() && program.id == "antigravity" {
-        let native = places.home.join(".local/bin/agy");
+        let native = native_antigravity(&places.home);
         if executable(&native) {
             return Some(native);
         }

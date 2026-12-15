@@ -46,6 +46,32 @@ private func p10Status(_ user: ChatMessage, bot: Bot, state: String = "working",
     #expect(user.workspaceLine == nil)
 }
 
+@MainActor @Test func p10PreAdmissionRosterCannotRetireConfirmedReceipt() {
+    let store = AppStore(storeURL: temporaryStore(), autoStart: false, keyStore: InMemoryKeyStore(), defaults: isolatedDefaults())
+    let bot = Bot(name: "Fixture", backend: .herdr)
+    store.bots = [bot]
+    let server = store.herdrServer(for: bot)
+    let user = ChatMessage(role: .user, content: "yes")
+    bot.messages = [user]
+    store.pinSubmission(user, bot: bot)
+    user.metadata[AppStore.Submission.attempted] = "1"
+
+    // Two overlapping reads start before admission. Only the first sees the new task.
+    let first = ContinuousClock.now.advanced(by: .seconds(-2))
+    let stale = first.advanced(by: .seconds(1))
+    store.projectWorkspaceStatuses([p10Status(user, bot: bot)], on: server, started: first)
+    #expect(user.workspaceLine == "Working.")
+    user.confirmWorkspaceTask(41, server: server.id)
+    store.projectWorkspaceStatuses([], on: server, started: stale)
+    #expect(!user.workspaceRetired)
+    #expect(user.workspaceLine == "Working.")
+    let approval = p10Status(user, bot: bot, state: "awaiting_approval", text: "Waiting for approval.")
+    store.projectWorkspaceStatuses([approval], on: server, started: .now)
+    #expect(user.workspaceLine == "Waiting for approval.")
+    store.projectWorkspaceStatuses([], on: server, started: .now)
+    #expect(user.workspaceRetired)
+}
+
 @MainActor @Test(arguments: ["edit", "cancel", "missing", "linked"])
 func p10SuppressesLateStatusAfterInvalidation(reason: String) {
     let bot = Bot(name: "Fixture", backend: .herdr)

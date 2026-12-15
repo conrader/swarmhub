@@ -67,7 +67,7 @@ extension AppStore {
                 let queuedTurn = HerdrClient.Turn(core: receipt.core, address: receipt.address, createdMs: receipt.createdMs,
                                                 after: receipt.after, launched: false, codexReference: reference, personQueued: true, taskID: taskID)
                 assistant.deliveryReceipt = HerdrDeliveryReceipt(server: receipt.server, turn: queuedTurn, text: text)
-                user.metadata[Self.herdrTaskIDKey] = Self.herdrTaskIDValue(serverID: receipt.server, taskID: taskID)
+                user.confirmWorkspaceTask(taskID, server: receipt.server)
                 delivery = result.queued == true ? .queued : .sent
             } catch {
                 let ambiguous = submitted && TurnOutcome.classify(error: error).ambiguous

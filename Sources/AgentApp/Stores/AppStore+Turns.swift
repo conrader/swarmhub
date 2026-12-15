@@ -288,7 +288,7 @@ extension AppStore {
                    let userID = assistant.metadata[TurnKey.forUser],
                    let user = (group as (any Conversation)? ?? bot).messages.first(where: { $0.id.uuidString == userID }) {
                     assistant.workspaceQuestion = user
-                    user.metadata[Self.herdrTaskIDKey] = Self.herdrTaskIDValue(serverID: receipt.server, taskID: taskID)
+                    user.confirmWorkspaceTask(taskID, server: receipt.server)
                 }
                 if group == nil { updateHerdrDelivery(receipt.personQueued == true ? .queued : .acknowledged, for: assistant, in: bot) }
                 if assistant.metadata[GoalKey.attempt] == nil {
