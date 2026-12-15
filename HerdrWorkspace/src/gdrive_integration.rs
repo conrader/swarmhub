@@ -546,6 +546,7 @@ pub(crate) struct DriveApiClient {
 
 #[derive(Debug, Deserialize)]
 struct RefreshResponse {
+    scope: Option<String>,
     access_token: String,
     #[serde(default)]
     refresh_token: Option<String>,
@@ -728,15 +729,30 @@ impl DriveApiClient {
             .unwrap_or(3600)
             .saturating_sub(60)
             .clamp(30, 3600);
-        let next_payload = VaultTokenPayload {
-            refresh_token: refreshed
-                .refresh_token
-                .filter(|t| valid_credential(t))
-                .unwrap_or(stored.refresh_token),
-            access_token: Some(refreshed.access_token.clone()),
+        let consent = crate::google_scopes::Grant::Drive {
+            write: account.scopes == "read_write",
+        }.validate(refreshed.scope.as_deref());
+        if consent.is_err() {
+            evict_cached_token(&account.id);
+        }
+        let rotation = refreshed.refresh_token.filter(|token| token != &stored.refresh_token);
+        if rotation.as_deref().is_some_and(|token| !valid_credential(token)) {
+            return Err("Google returned an invalid Drive refresh token.".into());
+        }
+        let rotated = rotation.is_some();
+        let mut next_payload = VaultTokenPayload {
+            refresh_token: rotation.unwrap_or(stored.refresh_token),
+            access_token: consent.is_ok().then(|| refreshed.access_token.clone()),
             expires_at_ms: Some(now() + (ttl_secs as i64) * 1000),
         };
-        let _ = store_vault_token(vault, history, &account.vault_token_key, &next_payload);
+        if store_vault_token(vault, history, &account.vault_token_key, &next_payload).is_err() && rotated {
+            // A large access token can put the bundle over Vault's size limit.
+            next_payload.access_token = None;
+            next_payload.expires_at_ms = None;
+            store_vault_token(vault, history, &account.vault_token_key, &next_payload)
+                .map_err(|_| "Could not save rotated Google Drive refresh token to Vault. Reconnect Drive.")?;
+        }
+        consent?;
         if let Ok(mut cache) = token_cache().lock() {
             cache.insert(
                 account.id.clone(),
@@ -2169,9 +2185,11 @@ mod tests {
                     let counter = refresh_counter.clone();
                     async move {
                         assert_eq!(form.get("grant_type").map(String::as_str), Some("refresh_token"));
-                        counter.fetch_add(1, Ordering::SeqCst);
+                        let count = counter.fetch_add(1, Ordering::SeqCst) + 1;
                         Json(json!({
                             "access_token": "ya29.mock-fresh-token",
+                            "scope": gdrive_oauth::oauth_scope_string(count < 3),
+                            "refresh_token": format!("rotation-{count}"),
                             "expires_in": 3600
                         }))
                     }
@@ -2442,6 +2460,19 @@ mod tests {
 
         // Cached access token was reused across calls (only 1 refresh total)
         assert_eq!(refresh_hits.load(Ordering::SeqCst), 1);
+        history.db().unwrap().execute_batch(
+            "CREATE TRIGGER deny_rotation BEFORE UPDATE ON vault_secrets BEGIN SELECT RAISE(ABORT, 'blocked'); END;"
+        ).unwrap();
+        let err = api.obtain_access_token(&history, &vault, &creds, &acc, true).await.unwrap_err();
+        assert!(err.contains("rotated Google Drive"));
+
+        history.db().unwrap().execute_batch("DROP TRIGGER deny_rotation").unwrap();
+        let err = api.obtain_access_token(&history, &vault, &creds, &acc, true).await.unwrap_err();
+        assert!(err.contains("permissions"));
+        let saved = load_vault_token(&vault, &history, &acc.vault_token_key).unwrap().unwrap();
+        assert_eq!(saved.refresh_token, "rotation-3");
+        assert!(saved.access_token.is_none());
+        assert!(!token_cache().lock().unwrap().contains_key(&acc.id));
 
         server.abort();
     }

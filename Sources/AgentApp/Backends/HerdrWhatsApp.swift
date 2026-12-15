@@ -51,10 +51,9 @@ enum HerdrWhatsApp {
         let createdMs: Int64
         let updatedMs: Int64
 
-        var recipientLabel: String {
-            let name = recipientName.trimmingCharacters(in: .whitespacesAndNewlines)
-            return name.isEmpty ? chatJid : name
-        }
+        var recipientLabel: String { chatJid }
+        var canApprove: Bool { status == "pending" }
+        var canDismiss: Bool { status == "approved" }
 
         var createdAt: Date { Date(timeIntervalSince1970: Double(createdMs) / 1_000) }
     }
@@ -79,6 +78,7 @@ enum HerdrWhatsApp {
         let grants: [BotGrant]
         let pendingDrafts: [OutboundDraft]
 
+        var isLoggedOut: Bool { status == "logged_out" }
         var isPairing: Bool { status == "pairing" }
         var isConnected: Bool { status == "connected" }
         var isReconnecting: Bool { status == "reconnecting" }

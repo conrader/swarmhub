@@ -104,7 +104,7 @@ private final class AttributesOnlyKeyStore: KeyStore, @unchecked Sendable {
     #expect(listing.accounts.count == 1)
     let account = listing.accounts[0]
     #expect(account.email == "ops@example.com")
-    #expect(account.scopeBadge == "Read + Send")
+    #expect(account.scopeBadge == "Read-only")
     #expect(account.access(for: "chief") == .readDraft)
     #expect(account.access(for: "Scout") == .read)
     #expect(account.access(for: "Other") == .none)

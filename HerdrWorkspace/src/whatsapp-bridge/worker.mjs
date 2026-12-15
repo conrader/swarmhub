@@ -10,7 +10,7 @@
  *     {"type":"send_result","req_id":"...","ok":true,"msg_id":"...","error":null}
  *
  *   stdin <- Rust supervisor (one JSON object per line):
- *     {"cmd":"send","req_id":"...","chat_jid":"...","body":"..."}
+ *     {"cmd":"send","owner_jid":"...","req_id":"...","chat_jid":"...","body":"..."}
  *     {"cmd":"logout"}
  *     {"cmd":"stop"}
  */
@@ -276,11 +276,7 @@ async function main() {
       const statusCode = lastDisconnect?.error?.output?.statusCode;
       const reason = lastDisconnect?.error?.message || `Disconnected (code ${statusCode ?? "unknown"})`;
       if (statusCode === DisconnectReason.loggedOut) {
-        try {
-          fs.rmSync(authDir, { recursive: true, force: true });
-        } catch {
-          // Ignore cleanup errors.
-        }
+        // Rust owns local cleanup after durable revocation.
         emitStatus("logged_out", { error: "Device was unlinked from WhatsApp." });
         process.exit(0);
       } else {
@@ -308,6 +304,9 @@ rl.on("line", async (rawLine) => {
     const reqId = String(cmd.req_id || "");
     try {
       if (!sock) throw new Error("WhatsApp socket is not connected.");
+      if (!cmd.owner_jid || sock.user?.id !== cmd.owner_jid) {
+        throw new Error("WhatsApp sender identity changed.");
+      }
       const sent = await sock.sendMessage(String(cmd.chat_jid || ""), { text: String(cmd.body || "") });
       emit({
         type: "send_result",
@@ -332,11 +331,7 @@ rl.on("line", async (rawLine) => {
     } catch (err) {
       process.stderr.write(`whatsapp-bridge logout error: ${err?.message || err}\n`);
     }
-    try {
-      fs.rmSync(authDir, { recursive: true, force: true });
-    } catch {
-      // Ignore cleanup errors.
-    }
+    // Rust owns local cleanup after durable revocation.
     emitStatus("logged_out");
     process.exit(0);
   } else if (cmd.cmd === "stop") {

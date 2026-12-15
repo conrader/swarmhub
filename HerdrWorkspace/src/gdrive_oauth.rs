@@ -336,6 +336,7 @@ pub(crate) async fn bounded_response_bytes(
 
 #[derive(Deserialize)]
 struct TokenExchangeResponse {
+    scope: Option<String>,
     access_token: String,
     #[serde(default)]
     refresh_token: Option<String>,
@@ -398,6 +399,7 @@ pub(crate) async fn complete_exchange(
     }
     let token: TokenExchangeResponse = serde_json::from_slice(&body)
         .map_err(|_| "Could not decode Google OAuth token response.".to_owned())?;
+    crate::google_scopes::Grant::Drive { write: flow.write }.validate(token.scope.as_deref())?;
     if !valid_credential(&token.access_token) {
         return Err("Google returned an invalid access token.".into());
     }
@@ -494,7 +496,7 @@ pub(crate) async fn complete_exchange(
             if flow.label.is_empty() {
                 tx.execute(
                     "UPDATE gdrive_accounts
-                     SET scopes = ?2, root_folder_id = ?3, enabled = 1,
+                     SET scopes = ?2, root_folder_id = COALESCE(?3, root_folder_id), enabled = 1,
                          last_sync_ms = ?4, last_error = NULL, updated_ms = ?4
                      WHERE id = ?1",
                     params![account_id, scopes, flow.root_folder_id, ts],
@@ -503,7 +505,7 @@ pub(crate) async fn complete_exchange(
             } else {
                 tx.execute(
                     "UPDATE gdrive_accounts
-                     SET label = ?2, scopes = ?3, root_folder_id = ?4, enabled = 1,
+                     SET label = ?2, scopes = ?3, root_folder_id = COALESCE(?4, root_folder_id), enabled = 1,
                          last_sync_ms = ?5, last_error = NULL, updated_ms = ?5
                      WHERE id = ?1",
                     params![account_id, flow.label, scopes, flow.root_folder_id, ts],
@@ -821,9 +823,17 @@ mod tests {
                 "/token",
                 post(|Form(form): Form<HashMap<String, String>>| async move {
                     assert_eq!(form.get("grant_type").map(String::as_str), Some("authorization_code"));
+                    if form.get("code").is_some_and(|code| code == "partial") {
+                        return Json(serde_json::json!({
+                            "access_token": "partial",
+                            "refresh_token": "cannot-use",
+                            "scope": SCOPE_READONLY
+                        }));
+                    }
                     assert_eq!(form.get("code").map(String::as_str), Some("auth-code-1"));
                     assert!(form.get("code_verifier").is_some_and(|v| !v.is_empty()));
                     Json(serde_json::json!({
+                        "scope": format!("{SCOPE_READ_WRITE} {SCOPE_READONLY}"),
                         "access_token": "ya29.mock-access",
                         "refresh_token": "1//mock-refresh",
                         "expires_in": 3600
@@ -869,11 +879,19 @@ mod tests {
         let token_url = Url::parse(&format!("http://{addr}/token")).unwrap();
         let userinfo_url = Url::parse(&format!("http://{addr}/userinfo")).unwrap();
 
+        let err = complete_exchange(
+            &history, &vault, &creds, flow.clone(), "partial", &client, &token_url, &userinfo_url,
+        ).await.unwrap_err();
+        assert!(err.contains("permissions"));
+        let count: i64 = history.db().unwrap()
+            .query_row("SELECT COUNT(*) FROM gdrive_accounts", [], |r| r.get(0)).unwrap();
+        assert_eq!(count, 0);
+
         let (account_id, email) = complete_exchange(
             &history,
             &vault,
             &creds,
-            flow,
+            flow.clone(),
             "auth-code-1",
             &client,
             &token_url,
@@ -904,6 +922,33 @@ mod tests {
         assert_eq!(db_label, "Work Drive");
         assert_eq!(db_scopes, "read_write");
         assert_eq!(db_root.as_deref(), Some("root123"));
+
+        // The default Connect flow supplies neither label nor folder. Keep the
+        // existing settings and bot grant, but do not inherit write access.
+        db.execute("UPDATE gdrive_accounts SET last_error = 'expired' WHERE id = ?1", [&account_id]).unwrap();
+        db.execute(
+            "INSERT INTO gdrive_bot_grants (account_id, bot_name, access, updated_ms)
+             VALUES (?1, 'Reader', 'read', 1)",
+            [&account_id],
+        ).unwrap();
+        drop(db);
+        let mut repair = flow;
+        repair.write = false;
+        repair.label.clear();
+        repair.root_folder_id = None;
+        let (repaired_id, _) = complete_exchange(
+            &history, &vault, &creds, repair, "auth-code-1", &client, &token_url, &userinfo_url,
+        ).await.unwrap();
+        assert_eq!(repaired_id, account_id);
+        let repaired: bool = history.db().unwrap().query_row(
+            "SELECT EXISTS(SELECT 1 FROM gdrive_accounts a
+             JOIN gdrive_bot_grants g ON g.account_id = a.id
+             WHERE a.id = ?1 AND a.last_error IS NULL AND a.scopes = 'readonly'
+               AND a.root_folder_id = 'root123' AND a.label = 'Work Drive'
+               AND g.bot_name = 'Reader' AND g.access = 'read')",
+            [&account_id], |row| row.get(0),
+        ).unwrap();
+        assert!(repaired);
 
         server.abort();
     }

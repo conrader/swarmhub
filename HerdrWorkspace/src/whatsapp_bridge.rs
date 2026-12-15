@@ -91,6 +91,7 @@ pub(crate) enum WorkerEvent {
 #[serde(tag = "cmd", rename_all = "snake_case")]
 pub(crate) enum WorkerCommand {
     Send {
+        owner_jid: String,
         req_id: String,
         chat_jid: String,
         body: String,
@@ -197,7 +198,19 @@ pub(crate) fn manager_for(history: &History) -> Arc<BridgeManager> {
         .clone()
 }
 
+#[derive(Debug)]
+pub(crate) enum SendError {
+    NotSent(String),
+    Unconfirmed(String),
+}
+
+impl From<String> for SendError {
+    fn from(reason: String) -> Self { Self::NotSent(reason) }
+}
+
 pub(crate) struct BridgeManager {
+    // Serialize supervisor replacement with event processing, including DB writes.
+    lifecycle: Mutex<()>,
     history: History,
     state_dir: PathBuf,
     accounts: Mutex<HashMap<String, AccountRuntime>>,
@@ -216,6 +229,7 @@ impl BridgeManager {
         Arc::new(Self {
             history,
             state_dir,
+            lifecycle: Mutex::new(()),
             accounts: Mutex::new(HashMap::new()),
             pending_sends: Mutex::new(HashMap::new()),
             cached_availability: Mutex::new(None),
@@ -233,6 +247,7 @@ impl BridgeManager {
         Arc::new(Self {
             history,
             state_dir,
+            lifecycle: Mutex::new(()),
             accounts: Mutex::new(HashMap::new()),
             pending_sends: Mutex::new(HashMap::new()),
             cached_availability: Mutex::new(None),
@@ -312,20 +327,42 @@ impl BridgeManager {
 
         for (id, status) in rows {
             let has_creds = self.auth_dir(&id).join("creds.json").exists();
-            if has_creds || matches!(status.as_str(), "connected" | "reconnecting") {
+            if status != "logged_out" && (has_creds || matches!(status.as_str(), "connected" | "reconnecting")) {
                 let _ = self.connect(&id);
             }
         }
     }
 
     pub(crate) fn connect(self: &Arc<Self>, account_id: &str) -> Result<(), String> {
-        // Stop any previous supervisor task for this account first.
+        let _lifecycle = self.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
+        if account_id.is_empty() || sanitize_account_id(account_id) != account_id {
+            return Err("Invalid WhatsApp account ID.".into());
+        }
+        let retired: bool = self.history.db().map_err(|_| "Could not open WhatsApp history.")?
+            .query_row("SELECT status='logged_out' FROM whatsapp_accounts WHERE id=?1",
+                [account_id], |r| r.get(0))
+            .map_err(|_| "Could not verify WhatsApp account.")?;
+        if retired {
+            return Err("This device was unlinked. Connect a new account instead.".into());
+        }
         self.stop_supervisor(account_id, false);
 
         let auth_dir = self.auth_dir(account_id);
-        ensure_private_dir(&auth_dir)
-            .map_err(|e| format!("Could not prepare private WhatsApp auth directory: {e}"))?;
+        if let Err(e) = ensure_private_dir(&auth_dir) {
+            let reason = format!("Could not prepare private WhatsApp auth directory: {e}");
+            self.record_error(account_id, "disconnected", &reason, now());
+            return Err(reason);
+        }
 
+        {
+            let db = self.history.db().map_err(|_| "Could not open WhatsApp history.")?;
+            if !matches!(db.execute(
+                "UPDATE whatsapp_accounts SET enabled=1, status='pairing', last_error=NULL, updated_ms=?2 WHERE id=?1",
+                params![account_id, now()],
+            ), Ok(1)) {
+                return Err("Could not prepare WhatsApp account for pairing.".into());
+            }
+        }
         let (stop_tx, stop_rx) = oneshot::channel();
         {
             let mut guard = self.accounts.lock().unwrap_or_else(|e| e.into_inner());
@@ -336,7 +373,7 @@ impl BridgeManager {
             rt.state.reconnect_attempts = 0;
             rt.stop_tx = Some(stop_tx);
         }
-        self.persist_status(account_id, "pairing", None, None, None, now());
+        self.history.notify_changed();
 
         let manager = Arc::clone(self);
         let id = account_id.to_owned();
@@ -351,7 +388,16 @@ impl BridgeManager {
         Ok(())
     }
 
-    pub(crate) fn disconnect(&self, account_id: &str) {
+    pub(crate) fn disconnect(&self, account_id: &str) -> Result<(), String> {
+        let _lifecycle = self.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
+        let db = self.history.db().map_err(|_| "Could not open WhatsApp history.")?;
+        if !matches!(db.execute(
+            "UPDATE whatsapp_accounts SET enabled=0, status='disconnected', last_error=NULL,
+             updated_ms=?2 WHERE id=?1 AND status!='logged_out'", params![account_id, now()],
+        ), Ok(1)) {
+            return Err("Could not save WhatsApp disconnect.".into());
+        }
+        drop(db);
         self.stop_supervisor(account_id, false);
         {
             let mut guard = self.accounts.lock().unwrap_or_else(|e| e.into_inner());
@@ -361,33 +407,35 @@ impl BridgeManager {
             rt.state.last_error = None;
             rt.commands = None;
         }
-        self.persist_status(account_id, "disconnected", None, None, None, now());
+        self.history.notify_changed();
+        Ok(())
     }
 
-    pub(crate) fn logout(&self, account_id: &str) {
-        self.stop_supervisor(account_id, true);
-        let auth_dir = self.auth_dir(account_id);
-        let _ = fs::remove_dir_all(&auth_dir);
-        {
-            let mut guard = self.accounts.lock().unwrap_or_else(|e| e.into_inner());
-            let rt = guard.entry(account_id.to_owned()).or_default();
-            rt.state.status = "logged_out".into();
-            rt.state.jid = None;
-            rt.state.phone = None;
-            rt.state.qr = None;
-            rt.state.last_error = None;
-            rt.commands = None;
+    pub(crate) fn logout(&self, account_id: &str) -> Result<(), String> {
+        let _lifecycle = self.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
+        // Never ask the worker to unlink, or touch credentials, before commit.
+        self.persist_identity(account_id, None, None, None, now())?;
+        self.finish_logout(account_id, true, None)
+    }
+
+    fn finish_logout(&self, id: &str, explicit: bool, error: Option<String>) -> Result<(), String> {
+        self.stop_supervisor(id, explicit);
+        let cleanup = fs::remove_dir_all(self.auth_dir(id));
+        let failed = matches!(cleanup, Err(ref e) if e.kind() != std::io::ErrorKind::NotFound);
+        let reason = "WhatsApp access revoked, but local session cleanup failed. Retry logout.";
+        let mut guard = self.accounts.lock().unwrap_or_else(|e| e.into_inner());
+        let rt = guard.entry(id.to_owned()).or_default();
+        rt.state = LiveAccountState {
+            status: "logged_out".into(),
+            last_error: if failed { Some(reason.into()) } else { error },
+            ..Default::default()
+        };
+        drop(guard);
+        if failed {
+            self.persist_status(id, "logged_out", Some(reason), now());
+            return Err(reason.into());
         }
-        if let Ok(db) = self.history.db() {
-            let ts = now();
-            let _ = db.execute(
-                "UPDATE whatsapp_accounts
-                 SET status = 'logged_out', jid = NULL, phone_number = NULL, last_error = NULL, updated_ms = ?2
-                 WHERE id = ?1",
-                params![account_id, ts],
-            );
-            self.history.notify_changed();
-        }
+        Ok(())
     }
 
     fn stop_supervisor(&self, account_id: &str, logout: bool) {
@@ -416,19 +464,43 @@ impl BridgeManager {
     pub(crate) async fn send_message(
         &self,
         account_id: &str,
+        owner_jid: &str,
         chat_jid: &str,
         body: &str,
-    ) -> Result<String, String> {
+    ) -> Result<String, SendError> {
+        let (req_id, rx) = self.enqueue_send(account_id, owner_jid, chat_jid, body)?;
+        match tokio::time::timeout(SEND_TIMEOUT, rx).await {
+            Ok(Ok(result)) => result.map_err(SendError::Unconfirmed),
+            Ok(Err(_)) => Err(SendError::Unconfirmed("Bridge disconnected.".into())),
+            Err(_) => {
+                let mut pending = self.pending_sends.lock().unwrap_or_else(|e| e.into_inner());
+                pending.remove(&req_id);
+                Err(SendError::Unconfirmed("Timed out waiting for WhatsApp delivery receipt.".into()))
+            }
+        }
+    }
+
+    fn enqueue_send(
+        &self,
+        account_id: &str,
+        owner_jid: &str,
+        chat_jid: &str,
+        body: &str,
+    ) -> Result<(String, oneshot::Receiver<Result<String, String>>), SendError> {
+        let _lifecycle = self.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
         let cmd_tx = {
             let guard = self.accounts.lock().unwrap_or_else(|e| e.into_inner());
             let Some(rt) = guard.get(account_id) else {
-                return Err("WhatsApp account is not connected.".into());
+                return Err(SendError::NotSent("WhatsApp account is not connected.".into()));
             };
+            if rt.state.jid.as_deref() != Some(owner_jid) {
+                return Err(SendError::NotSent("WhatsApp sender identity changed.".into()));
+            }
             if rt.state.status != "connected" {
                 return Err(format!(
                     "WhatsApp account is {} (must be connected to send).",
                     rt.state.status
-                ));
+                ).into());
             }
             rt.commands
                 .clone()
@@ -444,6 +516,7 @@ impl BridgeManager {
 
         if cmd_tx
             .send(WorkerCommand::Send {
+                owner_jid: owner_jid.to_owned(),
                 req_id: req_id.clone(),
                 chat_jid: chat_jid.to_owned(),
                 body: body.to_owned(),
@@ -452,18 +525,10 @@ impl BridgeManager {
         {
             let mut pending = self.pending_sends.lock().unwrap_or_else(|e| e.into_inner());
             pending.remove(&req_id);
-            return Err("WhatsApp bridge worker closed before accepting send command.".into());
+            return Err(SendError::NotSent("WhatsApp bridge worker closed before accepting send command.".into()));
         }
 
-        match tokio::time::timeout(SEND_TIMEOUT, rx).await {
-            Ok(Ok(result)) => result,
-            Ok(Err(_)) => Err("WhatsApp bridge disconnected before confirming delivery.".into()),
-            Err(_) => {
-                let mut pending = self.pending_sends.lock().unwrap_or_else(|e| e.into_inner());
-                pending.remove(&req_id);
-                Err("Timed out waiting for WhatsApp delivery receipt.".into())
-            }
-        }
+        Ok((req_id, rx))
     }
 
     async fn supervise_account(
@@ -474,9 +539,20 @@ impl BridgeManager {
     ) {
         let mut attempt: usize = 0;
         loop {
-            let session = match self.factory.spawn(&self.state_dir, &account_id, &auth_dir) {
+            let spawned = {
+                let _lifecycle = self.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
+                if !matches!(stop_rx.try_recv(), Err(oneshot::error::TryRecvError::Empty)) {
+                    return;
+                }
+                self.factory.spawn(&self.state_dir, &account_id, &auth_dir)
+            };
+            let session = match spawned {
                 Ok(session) => session,
                 Err(err) => {
+                    let lifecycle = self.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
+                    if !matches!(stop_rx.try_recv(), Err(oneshot::error::TryRecvError::Empty)) {
+                        return;
+                    }
                     self.record_error(&account_id, "disconnected", &err.message, now());
                     if !err.retryable {
                         return;
@@ -484,6 +560,7 @@ impl BridgeManager {
                     let delay = backoff_duration(attempt);
                     attempt = attempt.saturating_add(1);
                     self.record_reconnect_attempt(&account_id, attempt as u32, &err.message, now());
+                    drop(lifecycle);
                     tokio::select! {
                         _ = &mut stop_rx => return,
                         _ = tokio::time::sleep(delay) => continue,
@@ -500,6 +577,10 @@ impl BridgeManager {
             {
                 let mut guard = self.accounts.lock().unwrap_or_else(|e| e.into_inner());
                 let rt = guard.entry(account_id.clone()).or_default();
+                if !matches!(stop_rx.try_recv(), Err(oneshot::error::TryRecvError::Empty)) {
+                    let _ = commands.send(WorkerCommand::Stop);
+                    return;
+                }
                 rt.commands = Some(commands.clone());
             }
 
@@ -521,7 +602,7 @@ impl BridgeManager {
                                 if matches!(&event, WorkerEvent::Status { status, .. } if status == "logged_out") {
                                     logged_out = true;
                                 }
-                                self.handle_event(&account_id, event, now());
+                                self.session_event(&account_id, &commands, event);
                             }
                             None => break,
                         }
@@ -535,16 +616,20 @@ impl BridgeManager {
                             if matches!(&event, WorkerEvent::Status { status, .. } if status == "logged_out") {
                                 logged_out = true;
                             }
-                            self.handle_event(&account_id, event, now());
+                            self.session_event(&account_id, &commands, event);
                         }
                         break;
                     }
                 }
             }
 
+            let lifecycle = self.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
             {
                 let mut guard = self.accounts.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(rt) = guard.get_mut(&account_id) {
+                    if !rt.commands.as_ref().is_some_and(|tx| tx.same_channel(&commands)) {
+                        return;
+                    }
                     rt.commands = None;
                 }
             }
@@ -567,6 +652,7 @@ impl BridgeManager {
                 .and_then(|e| e.reason)
                 .unwrap_or_else(|| "WhatsApp bridge connection interrupted; reconnecting.".into());
             self.record_reconnect_attempt(&account_id, attempt as u32, &reason, now());
+            drop(lifecycle);
 
             tokio::select! {
                 _ = &mut stop_rx => return,
@@ -583,7 +669,7 @@ impl BridgeManager {
             rt.state.last_error = Some(error.to_owned());
             rt.state.qr = None;
         }
-        self.persist_status(account_id, status, None, None, Some(error), at_ms);
+        self.persist_status(account_id, status, Some(error), at_ms);
     }
 
     fn record_reconnect_attempt(&self, account_id: &str, attempts: u32, reason: &str, at_ms: i64) {
@@ -595,7 +681,17 @@ impl BridgeManager {
             rt.state.qr = None;
             rt.state.reconnect_attempts = attempts;
         }
-        self.persist_status(account_id, "reconnecting", None, None, Some(reason), at_ms);
+        self.persist_status(account_id, "reconnecting", Some(reason), at_ms);
+    }
+
+    fn session_event(&self, id: &str, commands: &mpsc::UnboundedSender<WorkerCommand>, event: WorkerEvent) {
+        let _lifecycle = self.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
+        let current = self.accounts.lock().unwrap_or_else(|e| e.into_inner())
+            .get(id).and_then(|rt| rt.commands.as_ref())
+            .is_some_and(|tx| tx.same_channel(commands));
+        if current {
+            self.handle_event(id, event, now());
+        }
     }
 
     /// Processes a single decoded worker event deterministically (used both by the live supervisor
@@ -614,7 +710,7 @@ impl BridgeManager {
                         expires_ms: at_ms + QR_TTL_MS,
                     });
                 }
-                self.persist_status(account_id, "pairing", None, None, None, at_ms);
+                self.persist_status(account_id, "pairing", None, at_ms);
             }
             WorkerEvent::Status {
                 status,
@@ -623,15 +719,36 @@ impl BridgeManager {
                 error,
             } => {
                 let normalized = normalize_status(&status);
+                if normalized == "connected" || normalized == "logged_out" {
+                    let owner = if normalized == "connected" {
+                        let Some(owner) = jid.as_deref().filter(|j| crate::whatsapp_integration::normalize_self_jid(j).is_some()) else {
+                            self.stop_supervisor(account_id, false);
+                            self.record_error(account_id, "disconnected", "Missing WhatsApp sender identity.", at_ms);
+                            return;
+                        };
+                        Some(owner)
+                    } else {
+                        None
+                    };
+                    if let Err(reason) = self.persist_identity(account_id, owner, phone.as_deref(), error.as_deref(), at_ms) {
+                        self.stop_supervisor(account_id, false);
+                        self.record_error(account_id, "disconnected", &reason, at_ms);
+                        return;
+                    }
+                    if normalized == "logged_out" {
+                        let _ = self.finish_logout(account_id, false, error);
+                        return;
+                    }
+                } else {
+                    self.persist_status(account_id, normalized, error.as_deref(), at_ms);
+                }
                 {
                     let mut guard = self.accounts.lock().unwrap_or_else(|e| e.into_inner());
                     let rt = guard.entry(account_id.to_owned()).or_default();
                     rt.state.status = normalized.to_owned();
-                    if let Some(j) = &jid {
-                        rt.state.jid = Some(j.clone());
-                    }
-                    if let Some(p) = &phone {
-                        rt.state.phone = Some(p.clone());
+                    if normalized == "connected" {
+                        rt.state.jid = jid;
+                        rt.state.phone = phone;
                     }
                     rt.state.last_error = error.clone();
                     if normalized != "pairing" {
@@ -640,22 +757,7 @@ impl BridgeManager {
                     if normalized == "connected" {
                         rt.state.reconnect_attempts = 0;
                     }
-                    if normalized == "logged_out" {
-                        rt.state.jid = None;
-                        rt.state.phone = None;
-                    }
                 }
-                if normalized == "logged_out" {
-                    let _ = fs::remove_dir_all(self.auth_dir(account_id));
-                }
-                self.persist_status(
-                    account_id,
-                    normalized,
-                    jid.as_deref(),
-                    phone.as_deref(),
-                    error.as_deref(),
-                    at_ms,
-                );
             }
             WorkerEvent::Message {
                 id,
@@ -670,6 +772,9 @@ impl BridgeManager {
                 timestamp_ms,
                 raw_json,
             } => {
+                if !self.live_state(account_id).is_some_and(|state| state.status == "connected") {
+                    return;
+                }
                 let msg = IngestMessage {
                     id,
                     chat_jid,
@@ -701,7 +806,8 @@ impl BridgeManager {
                 };
                 if let Some(tx) = waiter {
                     let result = if ok {
-                        Ok(msg_id.unwrap_or_else(|| req_id.clone()))
+                        msg_id.filter(|id| !id.trim().is_empty())
+                            .ok_or_else(|| "Missing WhatsApp delivery receipt.".to_owned())
                     } else {
                         Err(error.unwrap_or_else(|| "WhatsApp send failed.".into()))
                     };
@@ -711,27 +817,78 @@ impl BridgeManager {
         }
     }
 
+    // A linked device suffix can change without changing the owner. A NULL
+    // previous JID may represent a legacy logout with unowned data left behind.
+    fn persist_identity(
+        &self,
+        id: &str,
+        owner: Option<&str>,
+        phone: Option<&str>,
+        error: Option<&str>,
+        ts: i64,
+    ) -> Result<(), String> {
+        use crate::whatsapp_integration::normalize_self_jid;
+        if id.is_empty() || sanitize_account_id(id) != id {
+            return Err("Invalid WhatsApp account ID.".into());
+        }
+        let mut db = self.history.db().map_err(|_| "Could not open WhatsApp history.")?;
+        let failure = "Could not save WhatsApp identity and isolate account data.";
+        let tx = db.transaction().map_err(|_| failure)?;
+        // An account ID belongs to one owner for life. Never overwrite an unknown
+        // legacy history or attach a different device owner to existing rows.
+        let (old, retired): (Option<String>, bool) = tx.query_row(
+            "SELECT jid, status='logged_out' FROM whatsapp_accounts WHERE id=?1",
+            [id], |r| Ok((r.get(0)?, r.get(1)?)),
+        ).map_err(|_| failure)?;
+        if let Some(jid) = owner {
+            let new = normalize_self_jid(jid).ok_or("Invalid WhatsApp owner.")?;
+            let matches = match old {
+                Some(previous) => normalize_self_jid(&previous).as_ref() == Some(&new),
+                None => tx.query_row(
+                    "SELECT NOT (EXISTS(SELECT 1 FROM whatsapp_chats WHERE account_id=?1)
+                     OR EXISTS(SELECT 1 FROM whatsapp_messages WHERE account_id=?1)
+                     OR EXISTS(SELECT 1 FROM whatsapp_bot_grants WHERE account_id=?1)
+                     OR EXISTS(SELECT 1 FROM whatsapp_outbound_drafts WHERE account_id=?1))",
+                    [id], |r| r.get(0),
+                ).map_err(|_| failure)?,
+            };
+            if retired || !matches {
+                return Err("Cannot verify the original WhatsApp owner. History preserved. Connect a new account.".into());
+            }
+        } else {
+            tx.execute("DELETE FROM whatsapp_bot_grants WHERE account_id=?1", [id])
+                .map_err(|_| failure)?;
+            tx.execute(
+                "UPDATE whatsapp_outbound_drafts SET status='rejected', updated_ms=?2
+                 WHERE account_id=?1 AND status IN ('pending','approved')",
+                params![id, ts],
+            ).map_err(|_| failure)?;
+        }
+        let status = if owner.is_some() { "connected" } else { "logged_out" };
+        if !matches!(tx.execute(
+            "UPDATE whatsapp_accounts SET status=?2, jid=?3, phone_number=?4,
+             last_connected_ms=?5, last_error=?6, updated_ms=?7,
+             enabled=CASE WHEN ?3 IS NULL THEN 0 ELSE enabled END WHERE id=?1",
+            params![id, status, owner, owner.and(phone), owner.map(|_| ts), error, ts],
+        ), Ok(1)) {
+            return Err(failure.into());
+        }
+        tx.commit().map_err(|_| failure)?;
+        self.history.notify_changed();
+        Ok(())
+    }
+
     fn persist_status(
         &self,
         account_id: &str,
         status: &str,
-        jid: Option<&str>,
-        phone: Option<&str>,
         error: Option<&str>,
         at_ms: i64,
     ) {
         let Ok(db) = self.history.db() else { return };
-        let connected_ms = (status == "connected").then_some(at_ms);
         let _ = db.execute(
-            "UPDATE whatsapp_accounts
-             SET status = ?2,
-                 jid = CASE WHEN ?2 = 'logged_out' THEN NULL ELSE COALESCE(?3, jid) END,
-                 phone_number = CASE WHEN ?2 = 'logged_out' THEN NULL ELSE COALESCE(?4, phone_number) END,
-                 last_connected_ms = COALESCE(?5, last_connected_ms),
-                 last_error = ?6,
-                 updated_ms = ?7
-             WHERE id = ?1",
-            params![account_id, status, jid, phone, connected_ms, error, at_ms],
+            "UPDATE whatsapp_accounts SET status=?2, last_error=?3, updated_ms=?4 WHERE id=?1 AND (status!='logged_out' OR ?2='logged_out')",
+            params![account_id, status, error, at_ms],
         );
         self.history.notify_changed();
     }
@@ -753,7 +910,7 @@ impl BridgeManager {
                 .map_err(|_| "Could not open workspace history database.".to_owned())?;
             let flags: Option<(i64, i64)> = db
                 .query_row(
-                    "SELECT enabled, ingest_groups FROM whatsapp_accounts WHERE id = ?1",
+                    "SELECT enabled, ingest_groups FROM whatsapp_accounts WHERE id = ?1 AND status = 'connected' AND jid IS NOT NULL",
                     [account_id],
                     |row| Ok((row.get(0)?, row.get(1)?)),
                 )

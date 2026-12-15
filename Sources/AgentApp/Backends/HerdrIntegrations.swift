@@ -16,7 +16,7 @@ enum IntegrationProvider: String, CaseIterable, Identifiable, Sendable {
 
     var summary: String {
         switch self {
-        case .gmail: "Read and draft emails"
+        case .gmail: "Read and search emails"
         case .drive: "Search and save files"
         case .calendar: "Check availability and events"
         case .whatsapp: "Read chats and approve replies"
@@ -25,7 +25,8 @@ enum IntegrationProvider: String, CaseIterable, Identifiable, Sendable {
 
     var elevatedAccess: IntegrationAccess {
         switch self {
-        case .gmail, .whatsapp: .readDraft
+        case .gmail: .read
+        case .whatsapp: .readDraft
         case .drive, .calendar: .readWrite
         }
     }
@@ -103,6 +104,12 @@ enum IntegrationOAuthGoal: Equatable {
     case newAccount(existingIDs: Set<String>)
     case elevatedAccess(accountID: String)
 
+    static func connect(_ provider: IntegrationProvider, listing: IntegrationListing) -> Self {
+        // Gmail and Drive repair expired accounts in place, preserving their IDs and grants.
+        let baseline = provider == .gmail || provider == .drive ? listing.connectedAccounts : listing.accounts
+        return .newAccount(existingIDs: Set(baseline.map(\.id)))
+    }
+
     func isComplete(in accounts: [IntegrationAccount]) -> Bool {
         switch self {
         case .newAccount(let existingIDs):
@@ -140,6 +147,10 @@ struct IntegrationListing: Sendable {
     var bots: [String] = []
     var accounts: [IntegrationAccount]
 
+    var resumableWhatsAppAccount: HerdrWhatsApp.Account? {
+        accounts.lazy.compactMap(\.whatsapp).first { !$0.isLoggedOut && !$0.isConnected }
+    }
+
     var connectedAccounts: [IntegrationAccount] { accounts.filter(\.isConnected) }
 }
 
@@ -151,9 +162,9 @@ extension HerdrClient {
             return IntegrationListing(ready: listing.oauthConfigured, vaultReady: listing.vaultConfigured,
                                       redirectURI: listing.redirectUri, accounts: listing.accounts.map { account in
                 IntegrationAccount(id: account.id, name: account.email, enabled: account.enabled,
-                                   updatedMs: account.updatedMs, elevatedAccess: account.canSend,
+                                   updatedMs: account.updatedMs, elevatedAccess: false,
                                    grants: account.grants.reduce(into: [:]) { grants, grant in
-                    grants[grant.botName] = IntegrationAccess(rawValue: grant.access.rawValue)
+                    grants[grant.botName] = grant.access == .none ? IntegrationAccess.none : .read
                 }, lastError: account.lastError)
             })
         case .drive:
@@ -209,7 +220,7 @@ extension HerdrClient {
         let address: String
         switch provider {
         case .gmail:
-            return try await gmailOAuthStart(label: "", send: elevated)
+            return try await gmailOAuthStart(label: "")
         case .drive:
             address = try await gdriveOAuthStart(label: "", write: elevated, rootFolderId: driveFolderID).url
         case .calendar:
@@ -297,7 +308,7 @@ extension HerdrClient {
         case .gmail: try await gmailDeleteAccount(id: id)
         case .drive: _ = try await gdriveDelete(id: id)
         case .calendar: _ = try await gcalDeleteAccount(id: id)
-        case .whatsapp: _ = try await whatsappLogout(accountId: id)
+        case .whatsapp: _ = try await whatsappDisconnect(accountId: id)
         }
     }
 }

@@ -269,7 +269,10 @@ fn account_grants(db: &Connection, account_id: &str) -> Result<Vec<BotGrantView>
         .query_map([account_id], |row| {
             Ok(BotGrantView {
                 bot_name: row.get(0)?,
-                access: row.get(1)?,
+                access: match row.get::<_, String>(1)?.as_str() {
+                    "read_draft" => "read".to_owned(),
+                    access => access.to_owned(),
+                },
             })
         })
         .and_then(|rows| rows.collect::<Result<Vec<_>, _>>())
@@ -279,13 +282,13 @@ fn account_grants(db: &Connection, account_id: &str) -> Result<Vec<BotGrantView>
 
 fn to_account_view(db: &Connection, rec: AccountRecord) -> Result<AccountView, ApiError> {
     let grants = account_grants(db, &rec.id)?;
-    let can_send = gmail_oauth::scopes_allow_send(&rec.scopes);
     Ok(AccountView {
         id: rec.id,
         email: rec.email,
         label: rec.label,
-        scopes: rec.scopes,
-        can_send,
+        // Legacy tokens may include gmail.send, but native delivery has no executor.
+        scopes: gmail_oauth::SCOPE_READONLY.to_owned(),
+        can_send: false,
         enabled: rec.enabled,
         last_history_id: rec.last_history_id,
         last_sync_ms: rec.last_sync_ms,
@@ -2993,7 +2996,7 @@ mod tests {
             .is_err()
         );
 
-        // Upgrade account to read_send -> approved draft dispatches through Gmail API!
+        // Legacy credentials remain usable by the test executor only.
         history
             .db()
             .unwrap()
@@ -3002,6 +3005,13 @@ mod tests {
                 [],
             )
             .unwrap();
+        {
+            let db = history.db().unwrap();
+            let rec = account_by_id(&db, "acc_ro").unwrap().unwrap();
+            let view = to_account_view(&db, rec).unwrap();
+            assert!(!view.can_send);
+            assert_eq!(view.scopes, "readonly");
+        }
         let reply = send_approved_email_with_api(
             &history,
             &vault,

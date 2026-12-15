@@ -12,7 +12,7 @@ enum HerdrGmail {
             switch self {
             case .none: "Off"
             case .read: "Read & Search"
-            case .readDraft: "Read & Draft"
+            case .readDraft: "Read & Search"
             }
         }
     }
@@ -39,7 +39,7 @@ enum HerdrGmail {
         let grants: [BotGrant]
 
         var scopeBadge: String {
-            canSend ? "Read + Send" : "Read-only"
+            "Read-only"
         }
 
         func access(for botName: String) -> Access {
@@ -59,6 +59,40 @@ enum HerdrGmail {
         let url: String
         let redirectUri: String?
         let scopes: String?
+    }
+
+    enum AuthorizationError: Error, Equatable {
+        case invalidLink
+        case callbackPort
+    }
+
+    // Match the workspace's authorization endpoint, loopback callback and requested
+    // grant. URLComponents leaves form-encoded spaces as "+" in query values.
+    static func authorizationURL(_ reply: OAuthStart, localPort: Int?) throws -> URL {
+        guard let parts = URLComponents(string: reply.url),
+              parts.scheme == "https", parts.percentEncodedHost == "accounts.google.com",
+              parts.user == nil, parts.password == nil, parts.port == nil,
+              parts.percentEncodedPath == "/o/oauth2/v2/auth", parts.fragment == nil,
+              let url = parts.url else { throw AuthorizationError.invalidLink }
+        var values: [String: String] = [:]
+        for item in parts.queryItems ?? [] {
+            guard let value = item.value, values.updateValue(value, forKey: item.name) == nil else {
+                throw AuthorizationError.invalidLink
+            }
+        }
+        let prefix = "https://www.googleapis.com/auth/"
+        let expected = Set([prefix + "gmail.readonly", prefix + "userinfo.email"])
+        guard let scope = values["scope"],
+              Set(scope.split(whereSeparator: { $0 == "+" || $0 == " " }).map(String.init)) == expected,
+              values["response_type"] == "code", values["code_challenge_method"] == "S256",
+              ["client_id", "state", "code_challenge"].allSatisfy({ values[$0]?.isEmpty == false }),
+              let redirect = values["redirect_uri"], redirect == reply.redirectUri,
+              let port = URLComponents(string: redirect)?.port, (1...65535).contains(port),
+              redirect == "http://127.0.0.1:\(port)/api/integrations/google/oauth/callback" else {
+            throw AuthorizationError.invalidLink
+        }
+        if let localPort, localPort != port { throw AuthorizationError.callbackPort }
+        return url
     }
 
     struct TestResult: Decodable, Equatable, Sendable {
@@ -96,17 +130,19 @@ extension HerdrClient {
         try await get("/api/integrations/gmail/accounts", timeout: 10)
     }
 
-    func gmailOAuthStart(label: String, send: Bool) async throws -> URL {
+    func gmailOAuthStart(label: String) async throws -> URL {
         var components = URLComponents()
         components.path = "/api/integrations/gmail/oauth/start"
         components.queryItems = [
             URLQueryItem(name: "label", value: label.trimmingCharacters(in: .whitespacesAndNewlines)),
-            URLQueryItem(name: "send", value: send ? "1" : "0"),
+            URLQueryItem(name: "send", value: "0"),
         ]
         guard let path = components.string else { throw Failure.invalidURL }
         let reply: HerdrGmail.OAuthStart = try await get(path, timeout: 10)
-        guard let url = URL(string: reply.url) else { throw Failure.invalidURL }
-        return url
+        // SSH can select a fallback port when the workspace port is already in use.
+        // Never send the browser's callback to a different local listener.
+        let localPort = try await connectedBaseURL().port
+        return try HerdrGmail.authorizationURL(reply, localPort: localPort)
     }
 
     @discardableResult

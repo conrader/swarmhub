@@ -708,6 +708,7 @@ impl GcalApi {
             .map_err(|_| "Google OAuth token refresh returned an unreadable body.".to_owned())?;
         #[derive(Deserialize)]
         struct RefreshResp {
+            scope: Option<String>,
             access_token: String,
             #[serde(default)]
             refresh_token: Option<String>,
@@ -722,21 +723,34 @@ impl GcalApi {
         let expires_at_ms = now().saturating_add(
             (parsed.expires_in.unwrap_or(3600) as i64).saturating_mul(1000),
         );
+        let consent = crate::google_scopes::Grant::Calendar {
+            write: account.scopes == SCOPE_READ_WRITE,
+        }.validate(parsed.scope.as_deref());
+        if consent.is_err() {
+            evict_cached_token(&account.id);
+        }
         let rotated_refresh_token = parsed
             .refresh_token
-            .filter(|t| valid_credential(t) && t != &bundle.refresh_token);
+            .filter(|t| t != &bundle.refresh_token);
+        if rotated_refresh_token.as_deref().is_some_and(|t| !valid_credential(t)) {
+            return Err("Google returned an invalid Calendar refresh token.".into());
+        }
         let refresh_rotated = rotated_refresh_token.is_some();
-        let updated_bundle = TokenBundle {
+        let mut updated_bundle = TokenBundle {
             refresh_token: rotated_refresh_token.unwrap_or(bundle.refresh_token),
-            access_token: Some(parsed.access_token.clone()),
+            access_token: consent.is_ok().then(|| parsed.access_token.clone()),
             expires_at_ms: Some(expires_at_ms),
             scopes: bundle.scopes,
         };
         if write_token_bundle(vault, history, &account.vault_token_key, &updated_bundle).is_err()
             && refresh_rotated
         {
-            return Err("Could not save rotated Google Calendar refresh token to Vault.".to_owned());
+            updated_bundle.access_token = None;
+            updated_bundle.expires_at_ms = None;
+            write_token_bundle(vault, history, &account.vault_token_key, &updated_bundle)
+                .map_err(|_| "Could not save rotated Google Calendar refresh token to Vault.")?;
         }
+        consent?;
         store_cached_token(&account.id, parsed.access_token.clone(), expires_at_ms);
         Ok(parsed.access_token)
     }
@@ -2529,6 +2543,7 @@ mod tests {
                         hits.fetch_add(1, Ordering::SeqCst);
                         AxumJson(json!({
                             "access_token": "ya29.refreshed-token",
+                            "scope": gcal_oauth::oauth_scope_string(true),
                             "expires_in": 3600
                         }))
                     }
@@ -3197,6 +3212,7 @@ mod tests {
                 axum::Json(json!({
                     "access_token": "ya29.new-access",
                     "refresh_token": "1//rotated-refresh",
+                    "scope": gcal_oauth::oauth_scope_string(false),
                     "expires_in": 3600
                 }))
             }),
@@ -3232,6 +3248,17 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.contains("rotated"), "unexpected error: {err}");
+        assert!(read_cached_token("acc-rot", now()).is_none());
+
+        // Preserve the rotated secret without caching a partial access token.
+        history.db().unwrap().execute_batch("DROP TRIGGER block_vault_secret_update").unwrap();
+        let mut elevated = account;
+        elevated.scopes = SCOPE_READ_WRITE.to_owned();
+        let err = api.refresh_access_token(&history, &vault, &creds, &elevated).await.unwrap_err();
+        assert!(err.contains("permissions"));
+        let saved = read_token_bundle(&vault, &history, &elevated.vault_token_key).unwrap().unwrap();
+        assert_eq!(saved.refresh_token, "1//rotated-refresh");
+        assert!(saved.access_token.is_none());
         assert!(read_cached_token("acc-rot", now()).is_none());
 
         server.abort();
