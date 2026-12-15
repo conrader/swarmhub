@@ -1637,9 +1637,8 @@ pub(crate) fn is_background_task_banner(line: &str) -> bool {
 const CODEX_EMPTY_PROMPT: &str = "› Ask Codex to do anything";
 
 fn codex_composer_ready(screen: &str, cwd: Option<&str>) -> bool {
-    // The composer can appear alone during startup. Once other text is visible,
-    // require the same untouched welcome as a retry so a dialog cannot share it.
-    screen.trim() == CODEX_EMPTY_PROMPT || codex_welcome(screen, cwd)
+    // A bare startup composer cannot confirm the expected working directory.
+    (cwd.is_none() && screen.trim() == CODEX_EMPTY_PROMPT) || codex_welcome(screen, cwd)
 }
 
 fn codex_welcome(screen: &str, cwd: Option<&str>) -> bool {
@@ -2147,6 +2146,7 @@ mod tests {
     #[test]
     fn initial_review_accepts_a_bare_composer_or_untouched_welcome() {
         assert!(codex_composer_ready(CODEX_EMPTY_PROMPT, None));
+        assert!(!codex_composer_ready(CODEX_EMPTY_PROMPT, Some("/project")));
         assert!(codex_composer_ready(CODEX_WELCOME, None));
     }
 
@@ -2301,6 +2301,42 @@ mod tests {
         );
         launch("advanced", 1, true, None).await;
         launch("timeout", 1000, false, Some(false)).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn known_cwd_prevents_delivery_on_bare_prompts_followed_by_a_mismatched_welcome() {
+        let mut initial = terminal("idle", 0);
+        initial["template"] = json!("codex");
+        initial["labels"][LAUNCH_LABEL] = json!("review-key");
+        initial["status"]["app"] = json!("codex");
+        let mut agent: Terminal = serde_json::from_value(initial.clone()).unwrap();
+        let (connect, mut connections) = mpsc::unbounded_channel::<UnixStream>();
+        let server = tokio::spawn(async move {
+            let mut reads = 0;
+            while let Some(stream) = connections.recv().await {
+                let mut stream = BufReader::new(stream);
+                let mut line = String::new();
+                stream.read_line(&mut line).await.unwrap();
+                let call: Value = serde_json::from_str(&line).unwrap();
+                let result = match call["method"].as_str().unwrap() {
+                    "terminal.read" => {
+                        reads += 1;
+                        let text = if reads <= 2 { CODEX_EMPTY_PROMPT } else { CODEX_WELCOME };
+                        json!({"text":text,"complete":true})
+                    }
+                    "terminal.get" => initial.clone(),
+                    other => panic!("unexpected RPC {other} before cwd verification"),
+                };
+                let reply = json!({"jsonrpc":"2.0","id":1,"result":result});
+                stream.get_mut().write_all(format!("{reply}\n").as_bytes()).await.unwrap();
+            }
+            reads
+        });
+        CONNECTIONS.scope(connect, Core(PathBuf::new()).deliver_codex_helper(
+            &mut agent, PROMPT, Some("/Users/example/project"),
+        )).await;
+        assert!(server.await.unwrap() >= 4);
+        assert!(!agent.first_message.unwrap().sent);
     }
 
     #[tokio::test(start_paused = true)]
