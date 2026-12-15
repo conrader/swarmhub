@@ -2469,6 +2469,7 @@ async fn start(
         None => false,
     };
     let template_name = template.name.clone();
+    let codex_helper = matches!(target, crate::runtimes::ModelTarget::Builtin(crate::runtimes::ModelAgent::Codex));
     crate::gemini_agent::startup::watch(&w.core, w.history.file(), &helper_key, template);
     let stays = format!(
         "It is stopped {} seconds after it answers unless you send it a follow-up first, or after {} seconds without an answer; an answer stays readable.",
@@ -2505,6 +2506,8 @@ async fn start(
                 terminal_name,
                 match review_program {
                     Some(program) => core::LaunchSource::Astra(template_name, program, message),
+                    None if codex_helper =>
+                        core::LaunchSource::CodexHelper(template_name, message),
                     None => core::LaunchSource::Template(template_name, message),
                 },
                 core::LaunchEnv {
@@ -2533,7 +2536,7 @@ async fn start(
                     Some(first) => (DeliveryState::NotSent, first.reason.as_deref()),
                     None => (DeliveryState::Unconfirmed, None),
                 };
-                let uncertain = is_review_helper && matches!(state, DeliveryState::Unconfirmed);
+                let uncertain = (is_review_helper || codex_helper) && matches!(state, DeliveryState::Unconfirmed);
                 let undelivered = matches!(state, DeliveryState::NotSent).then(|| {
                     detail
                         .unwrap_or("Herdr could not tell that it was ready")
@@ -4936,7 +4939,16 @@ mod tests {
                                 }
                                 serde_json::json!({"status":"working","started":true})
                             }
-                            "terminal.read" => serde_json::json!({"text":"› Ask Codex to do anything","complete":true}),
+                            "terminal.read" => {
+                                let launches = launches.lock().unwrap();
+                                let cwd = launches.last().unwrap()["cwd"].as_str().unwrap();
+                                let screen = format!(">_ OpenAI Codex (v0.177.3)\n{cwd}\n\
+                                    To get started, describe a task or try one of these commands:\n\
+                                    /review - review any changes and find issues\n\
+                                    › Ask Codex to do anything\nGPT-6.3-Astra default · {cwd}\n\
+                                    ← for agents · ? for shortcuts");
+                                serde_json::json!({"text":screen,"complete":true})
+                            }
                             "terminal.get" => {
                                 if lose_receipts && !lost_get.swap(true, Ordering::Relaxed) {
                                     return;

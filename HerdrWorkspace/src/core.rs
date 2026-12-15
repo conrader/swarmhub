@@ -193,6 +193,7 @@ pub struct HelperOf<'a> {
 
 pub enum LaunchSource {
     Template(String, String),
+    CodexHelper(String, String),
     Astra(String, crate::helpers::ReviewProgram, String),
     /// The template's program alone: nothing is typed (`warm`).
     Warm(String),
@@ -727,11 +728,18 @@ impl Core {
         env: LaunchEnv<'_>,
     ) -> Result<Terminal, Failure> {
         let mut astra = None;
+        let mut codex_task = None;
         let mut reviewed = None;
         let (template, task, line, fixture_core) = match source {
             LaunchSource::Astra(template, program, task) => {
                 crate::person_profile::validate_prompt(&task)?;
-                astra = Some((program, task));
+                astra = Some(program);
+                codex_task = Some(task);
+                (template, None, None, None)
+            }
+            LaunchSource::CodexHelper(template, task) => {
+                crate::person_profile::validate_prompt(&task)?;
+                codex_task = Some(task);
                 (template, None, None, None)
             }
             LaunchSource::Template(template, task) => (template, Some(task), None, None),
@@ -857,7 +865,7 @@ impl Core {
             } else {
                 None
             };
-            if let Some((program, _)) = &astra {
+            if let Some(program) = &astra {
                 let (argv, publisher) = program.checked_argv()?;
                 params["env"]["SWARMHUB_PUBLISHER"] = json!(publisher);
                 params["argv"] = json!(argv);
@@ -872,15 +880,15 @@ impl Core {
         {
             return Err(Failure::Uncertain);
         }
-        // A direct program has no Core template body or first message. Wait
-        // for its own idle report and guard submission with the idle condition.
-        if let Some((_program, task)) = astra {
+        // Launch Codex helpers without a task in terminal.run. Only one owner
+        // may type the first message, including on the template route.
+        if let Some(task) = codex_task {
             if !terminal.managed() || terminal.launch_key() != Some(env.key)
                 || terminal.template.as_deref() != Some(template.as_str())
             {
                 return Err(Failure::Uncertain);
             }
-            self.deliver_review(&mut terminal, &task).await;
+            self.deliver_codex_helper(&mut terminal, &task, env.helper.as_ref().and_then(|h| h.cwd)).await;
             return Ok(terminal);
         }
         // Core returns the initial terminal snapshot with its first-message receipt. If it
@@ -903,59 +911,56 @@ impl Core {
         }
     }
 
-    // A direct Codex launch can report idle before its composer has settled.
-    // Only the untouched welcome screen on the same initial turn allows a retry.
-    // A warning in the footer is normal and does not require confirmation.
-    async fn review_at_welcome(&self, original: &Terminal) -> bool {
-        sleep(Duration::from_secs(1)).await;
+    async fn codex_composer(&self, terminal: &Terminal, cwd: Option<&str>) -> Option<String> {
+        let screen = self.read_screen(terminal).await.ok()?;
+        (screen.is_complete() && codex_composer_ready(&screen.text, cwd)).then_some(screen.text)
+    }
+
+    // Core can omit status.app on either read. The verified launch, template,
+    // turn and untouched welcome are still required before a second write.
+    async fn helper_at_welcome(&self, original: &Terminal, welcome: &str, cwd: Option<&str>) -> bool {
+        sleep(Duration::from_secs(2)).await;
         let Ok(screen) = self.read_screen(original).await else {
             return false;
         };
-        if !screen.is_complete() || !codex_welcome(&screen.text) {
+        // A bare startup composer may have become the full welcome. Never
+        // retry on a bare composer alone or after another screen took over.
+        if !screen.is_complete() || !codex_welcome(&screen.text, cwd)
+            || (welcome.trim() != CODEX_EMPTY_PROMPT && screen.text != welcome)
+        {
             return false;
         }
-        // Check identity and turn again after reading the screen. Core checks
-        // idle once more at the write boundary, including during a draft wait.
         self.agent(&original.address, original.created_ms).await.is_ok_and(|current| {
             current.require_live().is_ok()
                 && current.launch_key() == original.launch_key()
                 && current.template == original.template
                 && current.first_message.is_none()
                 && current.turn() == 0
-                && current.status.is_some_and(|s| s.app == "codex" && s.state == "idle")
+                && current.codex_idle()
         })
     }
 
-    async fn review_composer_ready(&self, terminal: &Terminal) -> bool {
-        self.read_screen(terminal).await.is_ok_and(|screen| {
-            screen.is_complete() && codex_composer_ready(&screen.text)
-        })
-    }
-
-    async fn deliver_review(&self, terminal: &mut Terminal, task: &str) {
+    async fn deliver_codex_helper(&self, terminal: &mut Terminal, task: &str, cwd: Option<&str>) {
         let until = Instant::now() + Duration::from_secs(75);
-        let mut settled = false;
+        let mut settled: Option<String> = None;
         let mut failures = 0;
         let reason = loop {
             if terminal.first_message.is_some() {
                 return;
             }
             if terminal.require_live().is_err() {
-                break "The review process exited before delivery.";
+                break "The helper process exited before delivery.";
             }
-            // A direct review always launches Codex, even when Core omits status.app.
-            // Idle can precede the first paint by seconds. Start settling only once
-            // the empty composer is visible, then recheck identity after the second read.
+            // Core may report idle before the remote client has finished startup.
+            // Require two identical frames, then recheck identity before typing.
             if terminal.turn() != 0 {
                 return; // A turn has already run. Its provenance is unknown.
             }
-            let idle = terminal.status.as_ref().is_some_and(|s| {
-                s.state == "idle" && matches!(s.app.as_str(), "" | "codex")
-            });
+            let idle = terminal.codex_idle();
             if Instant::now() >= until {
-                break "The review terminal did not become ready.";
+                break "The helper terminal did not become ready.";
             }
-            if idle && settled {
+            if idle && let Some(welcome) = settled.take() {
                 let mut result = self.send_terminal(terminal, task, Some("idle")).await;
                 // A disconnected RPC may still be in flight. Never replay a
                 // lost receipt or type through a blocked/auth dialog.
@@ -967,8 +972,7 @@ impl Core {
                     _ => false,
                 };
                 if retry && terminal.launch_key().is_some()
-                    && terminal.status.as_ref().is_some_and(|s| s.app == "codex")
-                    && self.review_at_welcome(terminal).await
+                    && self.helper_at_welcome(terminal, &welcome, cwd).await
                 {
                     // A refused retry only settles delivery if Core also
                     // conclusively rejected the first send before typing.
@@ -980,13 +984,22 @@ impl Core {
                         return;
                     }
                 }
+                if !matches!(&result, Ok(sent) if sent.delivery.started != Some(false)) {
+                    // Record the outcome without logging the task, screen or RPC payload.
+                    let outcome = match &result {
+                        Ok(_) => "no-start",
+                        Err(Failure::Rejected(kind, _)) => kind.as_str(),
+                        Err(_) => "no-receipt",
+                    };
+                    eprintln!("Codex helper {} initial delivery: {outcome}", terminal.address);
+                }
                 terminal.first_message = match result {
                     Ok(sent) if sent.delivery.started == Some(false) => None,
                     Ok(_) => Some(FirstMessage { sent: true, reason: None }),
                     Err(error) => match crate::delivery_failure(&error) {
                         (crate::history::State::NotSent, detail) => Some(FirstMessage {
                             sent: false,
-                            reason: Some(detail.unwrap_or("Core could not accept the review task.").into()),
+                            reason: Some(detail.unwrap_or("Core could not accept the helper task.").into()),
                         }),
                         _ => None,
                     },
@@ -997,24 +1010,28 @@ impl Core {
                 break if status.kind.as_deref() == Some("auth") {
                     "Sign in to the agent, then retry this message."
                 } else {
-                    "The review terminal is blocked."
+                    "The helper terminal is blocked."
                 };
             }
-            let ready = idle && self.review_composer_ready(terminal).await;
-            sleep(Duration::from_millis(if ready { 600 } else { 250 })).await;
-            settled = ready && self.review_composer_ready(terminal).await;
+            settled = if idle && let Some(first) = self.codex_composer(terminal, cwd).await {
+                sleep(Duration::from_secs(1)).await;
+                self.codex_composer(terminal, cwd).await.filter(|second| second == &first)
+            } else {
+                sleep(Duration::from_millis(250)).await;
+                None
+            };
             match self.agent(&terminal.address, terminal.created_ms).await {
                 Ok(current) if current.launch_key() == terminal.launch_key()
                     && current.template == terminal.template => {
                     *terminal = current;
                     failures = 0;
                 }
-                Ok(_) | Err(Failure::Missing) => break "The review terminal changed.",
+                Ok(_) | Err(Failure::Missing) => break "The helper terminal changed.",
                 Err(_) => {
-                    settled = false;
+                    settled = None;
                     failures += 1;
                     if failures >= 3 {
-                        break "Core could not confirm the review terminal was ready.";
+                        break "Core could not confirm the helper terminal was ready.";
                     }
                 }
             }
@@ -1619,25 +1636,19 @@ pub(crate) fn is_background_task_banner(line: &str) -> bool {
 
 const CODEX_EMPTY_PROMPT: &str = "› Ask Codex to do anything";
 
-fn codex_composer_ready(screen: &str) -> bool {
+fn codex_composer_ready(screen: &str, cwd: Option<&str>) -> bool {
     // The composer can appear alone during startup. Once other text is visible,
     // require the same untouched welcome as a retry so a dialog cannot share it.
-    screen.trim() == CODEX_EMPTY_PROMPT || codex_welcome(screen)
+    screen.trim() == CODEX_EMPTY_PROMPT || codex_welcome(screen, cwd)
 }
 
-fn codex_welcome(screen: &str) -> bool {
+fn codex_welcome(screen: &str, cwd: Option<&str>) -> bool {
     let lines: Vec<_> = screen.lines().map(str::trim).filter(|line| !line.is_empty()).collect();
     let [title, directory, "To get started, describe a task or try one of these commands:", rest @ ..] =
         lines.as_slice() else {
         return false;
     };
     if !title.starts_with(">_ OpenAI Codex (v") || !title.ends_with(')') {
-        return false;
-    }
-    let Some((_, id)) = directory.rsplit_once("/review-") else {
-        return false;
-    };
-    if id.is_empty() || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
         return false;
     }
     // Only onboarding commands may precede /review. Never skip a dialog.
@@ -1649,16 +1660,26 @@ fn codex_welcome(screen: &str) -> bool {
         return false;
     };
     if !model.starts_with("GPT-") || !shortcuts.contains("? for shortcuts")
-        || shortcuts.contains('›') || model.contains('›') || wrap.len() > 1 {
+        || shortcuts.contains('›') || model.contains('›') || (cwd.is_none() && wrap.len() > 1) {
         return false;
     }
-    // A long absolute path can wrap once. Its continuation must complete
-    // the same review directory shown in the welcome header.
+    // Codex shortens the header with ~ and /…/, but the wrapped footer
+    // retains the absolute cwd. Chained reviews run in the author's worktree.
     let Some((_, path)) = model.split_once(" · ") else {
         return false;
     };
-    let path = format!("{path}{}", wrap.first().copied().unwrap_or_default());
-    path.ends_with(directory.strip_prefix('~').unwrap_or(directory))
+    let path = format!("{path}{}", wrap.concat());
+    if !path.starts_with('/') || cwd.is_some_and(|cwd| Path::new(cwd) != Path::new(&path)) {
+        return false;
+    }
+    let directory = directory.strip_prefix('~').unwrap_or(directory);
+    if let Some((prefix, suffix)) = directory.split_once("/…/") {
+        !suffix.is_empty() && path.strip_suffix(suffix).is_some_and(|head| {
+            head.ends_with('/') && head.contains(&format!("{prefix}/"))
+        })
+    } else {
+        directory.is_empty() || (directory.starts_with('/') && path.ends_with(directory))
+    }
 }
 
 pub(crate) fn is_composer_footer(line: &str) -> bool {
@@ -1775,6 +1796,12 @@ pub(crate) fn composer_input(screen: &str, prompt: &str) -> Option<bool> {
 }
 
 impl Terminal {
+    fn codex_idle(&self) -> bool {
+        self.status.as_ref().is_some_and(|s| {
+            s.state == "idle" && matches!(s.app.as_str(), "" | "codex")
+        })
+    }
+
     fn retry_state(&self) -> Option<&str> {
         let state = self.status.as_ref()?.state.as_str();
         (state == "idle").then_some(state)
@@ -2105,6 +2132,10 @@ mod tests {
   >_ OpenAI Codex (v0.177.3)
      ~/.local/state/swarmhub-herdr/reviews/review-1234
   To get started, describe a task or try one of these commands:
+  /init - create an AGENTS.md file with instructions for Codex
+  /status - show current session configuration
+  /permissions - choose what Codex is allowed to do
+  /model - choose what model and reasoning effort to use
   /review - review any changes and find issues
 
 › Ask Codex to do anything
@@ -2115,28 +2146,28 @@ mod tests {
 
     #[test]
     fn initial_review_accepts_a_bare_composer_or_untouched_welcome() {
-        assert!(codex_composer_ready(CODEX_EMPTY_PROMPT));
-        assert!(codex_composer_ready(CODEX_WELCOME));
+        assert!(codex_composer_ready(CODEX_EMPTY_PROMPT, None));
+        assert!(codex_composer_ready(CODEX_WELCOME, None));
     }
 
     #[test]
     fn initial_review_rejects_trust_dialogs_with_an_empty_composer() {
-        assert!(!codex_composer_ready(&format!("{CODEX_WELCOME}\nDo you trust this folder?")));
+        assert!(!codex_composer_ready(&format!("{CODEX_WELCOME}\nDo you trust this folder?"), None));
         assert!(!codex_composer_ready(&CODEX_WELCOME.replace(
             "/review -", "Do you trust this folder?\n/review -",
-        )));
+        ), None));
     }
 
     #[test]
     fn initial_review_rejects_auth_dialog_with_an_empty_composer() {
-        assert!(!codex_composer_ready(&CODEX_WELCOME.replace("  1234", "  ⚠ Sign in to continue")));
+        assert!(!codex_composer_ready(&CODEX_WELCOME.replace("  1234", "  ⚠ Sign in to continue"), None));
     }
 
     #[test]
     fn initial_review_rejects_confirmation_with_an_empty_composer() {
         assert!(!codex_composer_ready(&CODEX_WELCOME.replace(
             "← for agents", "Confirm access?\n← for agents",
-        )));
+        ), None));
     }
 
     #[test]
@@ -2144,8 +2175,71 @@ mod tests {
         let screen = CODEX_WELCOME
             .replace("/review -", "/status - show current session configuration\n/review -")
             .replace("review-\n  1234", "review-1234");
-        assert!(codex_welcome(&screen));
-        assert!(!codex_welcome(&screen.replace("← for agents", "Confirm access?\n← for agents")));
+        assert!(codex_welcome(&screen, None));
+        assert!(!codex_welcome(&screen.replace("← for agents", "Confirm access?\n← for agents"), None));
+    }
+
+    #[test]
+    fn chained_review_accepts_the_wrapped_worktree_only_for_its_launch() {
+        let cwd = "/Users/example/swarmhub-agents/542eaae3-b6a0-41f3-af1d-e4b223479436/studio/.swarmhub-worktrees/budget-tools-v1-78f7f2";
+        let screen = CODEX_WELCOME
+            .replace("~/.local/state/swarmhub-herdr/reviews/review-1234",
+                "~/swarmhub-agents/…/studio/.swarmhub-worktrees/budget-tools-v1-78f7f2")
+            .replace("/Users/example/.local/state/swarmhub-herdr/reviews/review-\n  1234",
+                &cwd.replace("af1d-", "af1d-\n  "))
+            .replace("                 ⚠ 1 warning · f2 to view", "");
+        assert!(codex_welcome(&screen, Some(cwd)));
+        assert!(!codex_welcome(&screen, Some("/other")));
+        assert!(!codex_welcome(&screen.replacen("studio", "other", 1), Some(cwd)));
+        assert!(!codex_welcome(&screen.replace("  e4b2", "  Confirm access?"), Some(cwd)));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn regular_codex_helper_launch_has_only_one_first_message_writer() {
+        let (connect, mut connections) = mpsc::unbounded_channel::<UnixStream>();
+        let server = tokio::spawn(async move {
+            let mut agent = terminal("idle", 0);
+            agent["template"] = json!("swarmhub-codex");
+            let mut sends = 0;
+            while let Some(stream) = connections.recv().await {
+                let mut stream = BufReader::new(stream);
+                let mut line = String::new();
+                stream.read_line(&mut line).await.unwrap();
+                let call: Value = serde_json::from_str(&line).unwrap();
+                let result = match call["method"].as_str().unwrap() {
+                    "terminal.run" => {
+                        assert_eq!(call["params"]["argv"], json!(["swarmhub-codex"]));
+                        agent["labels"] = call["params"]["labels"].clone();
+                        agent.clone()
+                    }
+                    "terminal.get" => agent.clone(),
+                    "terminal.read" => json!({"text": CODEX_WELCOME
+                        .replace(".local/state/swarmhub-herdr/reviews/review-1234", "project")
+                        .replace(".local/state/swarmhub-herdr/reviews/review-\n  1234", "project")
+                        .replace("GPT-6.3-Astra", "GPT-6.2-Sol"), "complete":true}),
+                    "terminal.send" => {
+                        sends += 1;
+                        assert_eq!(call["params"], json!({"terminal":"t7","if":"idle","text":PROMPT}));
+                        json!({"started":true})
+                    }
+                    other => panic!("unexpected RPC {other}"),
+                };
+                let reply = json!({"jsonrpc":"2.0","id":1,"result":result});
+                stream.get_mut().write_all(format!("{reply}\n").as_bytes()).await.unwrap();
+            }
+            sends
+        });
+        let core = Core(PathBuf::new());
+        let agent = CONNECTIONS.scope(connect, core.launch("helper".into(),
+            LaunchSource::CodexHelper("swarmhub-codex".into(), PROMPT.into()), LaunchEnv {
+                auto_mode: false, review_every_tool: false, key: "fixture", journal: "/fixture/journal",
+                approval_socket: "/fixture/socket", vault_session: None,
+                model: None, effort: None, results: None, opencode_first_task: None,
+                helper: Some(HelperOf { parent: "t1", cwd: Some("/Users/example/project") }),
+                workspace: None,
+            })).await.unwrap();
+        assert_eq!(server.await.unwrap(), 1);
+        assert!(agent.first_message.unwrap().sent);
     }
 
     #[tokio::test(start_paused = true)]
@@ -2197,7 +2291,7 @@ mod tests {
                 }
                 sends
             });
-            CONNECTIONS.scope(connect, Core(PathBuf::new()).deliver_review(&mut agent, key)).await;
+            CONNECTIONS.scope(connect, Core(PathBuf::new()).deliver_codex_helper(&mut agent, key, None)).await;
             assert_eq!(server.await.unwrap(), usize::from(expected == Some(true)));
             assert_eq!(agent.first_message.map(|m| m.sent), expected);
         }
@@ -2212,7 +2306,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn review_retries_only_an_untouched_codex_welcome_once() {
         for (mode, expected) in [
-            ("cancelled", 2), ("no-start", 2), ("twice", 2), ("lost", 1),
+            ("cancelled", 2), ("missing-app", 2), ("startup", 2), ("wrong-app", 1), ("no-start", 2), ("twice", 2), ("lost", 1),
             ("changed", 1), ("working", 1), ("advanced", 1), ("draft", 1),
             ("dialog", 1), ("partial", 1), ("before-review", 1), ("footer", 1),
             ("both-refused", 2), ("uncertain-first", 2), ("lost-retry", 2),
@@ -2220,7 +2314,9 @@ mod tests {
             let mut initial = terminal("idle", 0);
             initial["template"] = json!("codex");
             initial["labels"][LAUNCH_LABEL] = json!("review-key");
-            initial["status"]["app"] = json!("codex");
+            if mode != "missing-app" {
+                initial["status"]["app"] = json!("codex");
+            }
             let mut agent: Terminal = serde_json::from_value(initial.clone()).unwrap();
             let (connect, mut connections) = mpsc::unbounded_channel::<UnixStream>();
             let server = tokio::spawn(async move {
@@ -2243,14 +2339,15 @@ mod tests {
                                 reply["error"] = json!({"message":"not idle","data":{"kind":"status_mismatch"}});
                             } else if sends == 2 && matches!(mode, "both-refused" | "uncertain-first") {
                                 reply["error"] = json!({"message":"approval required","data":{"kind":"blocked"}});
-                            } else if sends == 1 && mode != "no-start" {
+                            } else if sends == 1 && !matches!(mode, "no-start" | "missing-app") {
                                 reply["error"] = json!({"message":"send cancelled before typing","data":{"kind":"cancelled"}});
                             } else {
                                 reply["result"] = json!({"turn":0,"started":sends == 2 && mode != "twice"});
                             }
                         }
                         "terminal.read" if sends == 0 => {
-                            reply["result"] = json!({"text":CODEX_WELCOME,"complete":true});
+                            let text = if mode == "startup" { CODEX_EMPTY_PROMPT } else { CODEX_WELCOME };
+                            reply["result"] = json!({"text":text,"complete":true});
                         }
                         "terminal.read" => {
                             let text = match mode {
@@ -2268,6 +2365,7 @@ mod tests {
                                 "changed" => initial["labels"][LAUNCH_LABEL] = json!("replacement"),
                                 "advanced" => initial["turn"] = json!(1),
                                 "working" => initial["status"]["state"] = json!("working"),
+                                "wrong-app" => initial["status"]["app"] = json!("other"),
                                 _ => {}
                             }
                             reply["result"] = initial.clone();
@@ -2278,7 +2376,7 @@ mod tests {
                 }
                 sends
             });
-            CONNECTIONS.scope(connect, Core(PathBuf::new()).deliver_review(&mut agent, PROMPT)).await;
+            CONNECTIONS.scope(connect, Core(PathBuf::new()).deliver_codex_helper(&mut agent, PROMPT, None)).await;
             assert_eq!(server.await.unwrap(), expected, "{mode}");
             if mode == "both-refused" {
                 let receipt = agent.first_message.unwrap();
@@ -2286,7 +2384,7 @@ mod tests {
                 assert_eq!(receipt.reason.as_deref(), Some("approval required"));
             } else {
                 assert_eq!(agent.first_message.map(|m| m.sent),
-                    matches!(mode, "cancelled" | "no-start").then_some(true), "{mode}");
+                    matches!(mode, "cancelled" | "no-start" | "missing-app" | "startup").then_some(true), "{mode}");
             }
         }
     }
@@ -2333,7 +2431,7 @@ mod tests {
                 initial["first_message"] = json!({"sent":true});
             }
             let mut agent: Terminal = serde_json::from_value(initial).unwrap();
-            CONNECTIONS.scope(connect, Core(PathBuf::new()).deliver_review(&mut agent, PROMPT)).await;
+            CONNECTIONS.scope(connect, Core(PathBuf::new()).deliver_codex_helper(&mut agent, PROMPT, None)).await;
             assert_eq!(agent.launch_key(), Some("original"));
             assert_eq!(agent.first_message.unwrap().sent, mode == "receipt");
             assert_eq!(server.await.unwrap(), expected_calls);
