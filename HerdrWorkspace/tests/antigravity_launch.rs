@@ -65,6 +65,8 @@ fn journal_with_launch(root: &Path, helper: bool) {
         CREATE TABLE task_reply_receipts(task INTEGER PRIMARY KEY, reply INTEGER);",
     )
     .unwrap();
+    db.execute_batch(include_str!("../src/migrate-thread-answers.sql"))
+        .unwrap();
     db.execute_batch(include_str!("../src/migrate-reply-to.sql"))
         .unwrap();
     db.execute_batch(include_str!("../src/migrate-helper-review-kind.sql"))
