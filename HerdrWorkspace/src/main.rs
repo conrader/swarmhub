@@ -640,10 +640,14 @@ struct GoogleOAuthCallbackQuery {
 /// `state` token, so the operator only registers a single Redirect URI in their Google Cloud Console app.
 async fn google_oauth_callback(
     State(w): State<Workspace>,
+    headers: HeaderMap,
     Query(query): Query<GoogleOAuthCallbackQuery>,
 ) -> Response {
     if let Some(state) = query.state.as_deref().filter(|s| !s.is_empty()) {
         if let Ok(Some(pending)) = gmail_oauth::take_pending(w.history.file(), state) {
+            if !callback_host_matches_redirect(&headers, w.port, &pending.redirect_uri) {
+                return StatusCode::FORBIDDEN.into_response();
+            }
             return gmail_oauth::finish_oauth_callback(
                 w,
                 pending,
@@ -653,6 +657,9 @@ async fn google_oauth_callback(
             .await;
         }
         if let Ok(Some(flow)) = gdrive_oauth::take_pending(state) {
+            if !callback_host_matches_redirect(&headers, w.port, &flow.redirect_uri) {
+                return StatusCode::FORBIDDEN.into_response();
+            }
             return gdrive_oauth::finish_oauth_callback(
                 w,
                 flow,
@@ -662,6 +669,9 @@ async fn google_oauth_callback(
             .await;
         }
         if let Ok(Some(attempt)) = gcal_oauth::take_pending(state) {
+            if !callback_host_matches_redirect(&headers, w.port, &attempt.redirect_uri) {
+                return StatusCode::FORBIDDEN.into_response();
+            }
             return gcal_oauth::finish_oauth_callback(
                 w,
                 attempt,
@@ -694,10 +704,13 @@ async fn local_browser(State(state): State<Workspace>, request: Request, next: N
         || request.uri().path() == "/hooks/slack")
         && !request.headers().contains_key(header::ORIGIN);
     let oauth_callback = request.method() == axum::http::Method::GET
-        && (request.uri().path() == gmail_oauth::CALLBACK_PATH
-            || request.uri().path() == gmail_oauth::LEGACY_CALLBACK_PATH
-            || request.uri().path() == gdrive_oauth::LEGACY_CALLBACK_PATH
-            || request.uri().path() == gcal_oauth::LEGACY_CALLBACK_PATH);
+        && is_oauth_callback_path(request.uri().path());
+    let oauth_browser_page = oauth_callback
+        || (request.method() == axum::http::Method::GET
+            && is_oauth_result_path(request.uri().path()));
+    if oauth_browser_page && request.headers().contains_key(header::ORIGIN) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
     let api = request.uri().path().starts_with("/api/") && !oauth_callback;
     let authorized = api && request
         .headers()
@@ -723,7 +736,12 @@ async fn local_browser(State(state): State<Workspace>, request: Request, next: N
             && !request.headers().contains_key(header::ORIGIN)
             && remote_client(request.headers(), &effective_remote_hosts(&state.history)))
         || (request.method() == axum::http::Method::GET
-            && terminal::forwarded_resource(request.uri().path(), request.headers()));
+            && terminal::forwarded_resource(request.uri().path(), request.headers()))
+        || forwarded_oauth_callback(
+            request.method(),
+            request.uri().path(),
+            request.headers(),
+        );
     if !extension
         && !forwarded
         && (!local_host(request.headers(), state.port)
@@ -1164,6 +1182,216 @@ fn ssh_forward_requires_a_loopback_listener_and_the_bridge_origin() {
     assert!(!ssh_forward(&headers, 8788));
     headers.insert(header::HOST, "external.test:49152".parse().unwrap());
     assert!(!ssh_forward(&headers, 8787));
+}
+
+fn is_oauth_callback_path(path: &str) -> bool {
+    matches!(
+        path,
+        gmail_oauth::CALLBACK_PATH
+            | gmail_oauth::LEGACY_CALLBACK_PATH
+            | gdrive_oauth::LEGACY_CALLBACK_PATH
+            | gcal_oauth::LEGACY_CALLBACK_PATH
+    )
+}
+
+fn is_oauth_result_path(path: &str) -> bool {
+    matches!(path, gmail_oauth::CONNECTED_PATH | gmail_oauth::INCOMPLETE_PATH)
+}
+
+fn parse_loopback_host_port(host: &str) -> Option<u16> {
+    let (name, port) = host.rsplit_once(':')?;
+    let loopback = matches!(name, "127.0.0.1" | "[::1]") || name.eq_ignore_ascii_case("localhost");
+    if !loopback {
+        return None;
+    }
+    let parsed = port.parse::<u16>().ok()?;
+    if parsed == 0 || parsed.to_string() != port {
+        return None;
+    }
+    Some(parsed)
+}
+
+fn loopback_host_port(headers: &HeaderMap) -> Option<u16> {
+    let mut values = headers.get_all(header::HOST).iter();
+    let host = values.next()?.to_str().ok()?;
+    if values.next().is_some() {
+        return None;
+    }
+    parse_loopback_host_port(host)
+}
+
+/// A browser completing Google OAuth through an SSH loopback tunnel (e.g. `127.0.0.1:49152 -> :8787`)
+/// sends a top-level GET with the tunnel's loopback `Host` and no `Origin`, `Authorization`, or
+/// `X-SwarmHub-SSH-Forward` header. Only the exact OAuth callback and Gmail result paths pass,
+/// with a single canonical loopback `Host` (`127.0.0.1:<port>`, `localhost:<port>`, `[::1]:<port>`,
+/// `port > 0`) and no `Origin` header (blocking cross-origin XHR/fetch and DNS rebinding).
+fn forwarded_oauth_callback(
+    method: &axum::http::Method,
+    path: &str,
+    headers: &HeaderMap,
+) -> bool {
+    *method == axum::http::Method::GET
+        && (is_oauth_callback_path(path) || is_oauth_result_path(path))
+        && !headers.contains_key(header::ORIGIN)
+        && loopback_host_port(headers).is_some()
+}
+
+/// When an OAuth callback arrives on a forwarded loopback port (`Host` port != `server_port`),
+/// verify that the pending flow's bound `redirect_uri` is also a loopback URL on that same port.
+pub(crate) fn callback_host_matches_redirect(
+    headers: &HeaderMap,
+    server_port: u16,
+    redirect_uri: &str,
+) -> bool {
+    if server_port == 0 || local_host(headers, server_port) {
+        return true;
+    }
+    let Some(host_port) = loopback_host_port(headers) else {
+        return false;
+    };
+    let Ok(parsed) = reqwest::Url::parse(redirect_uri) else {
+        return false;
+    };
+    let loopback_redirect = matches!(parsed.scheme(), "http" | "https")
+        && parsed.host_str().is_some_and(|host| {
+            matches!(host, "127.0.0.1" | "[::1]") || host.eq_ignore_ascii_case("localhost")
+        });
+    loopback_redirect && parsed.port_or_known_default() == Some(host_port)
+}
+
+#[cfg(test)]
+#[test]
+fn forwarded_oauth_callback_accepts_only_loopback_get_without_origin() {
+    use axum::http::Method;
+
+    let make_headers = |host: Option<&str>, origin: Option<&str>| {
+        let mut h = HeaderMap::new();
+        if let Some(host) = host {
+            h.insert(header::HOST, host.parse().unwrap());
+        }
+        if let Some(origin) = origin {
+            h.insert(header::ORIGIN, origin.parse().unwrap());
+        }
+        h
+    };
+
+    for path in [
+        gmail_oauth::CALLBACK_PATH,
+        gmail_oauth::LEGACY_CALLBACK_PATH,
+        gdrive_oauth::LEGACY_CALLBACK_PATH,
+        gcal_oauth::LEGACY_CALLBACK_PATH,
+        gmail_oauth::CONNECTED_PATH,
+        gmail_oauth::INCOMPLETE_PATH,
+    ] {
+        for host in ["127.0.0.1:49152", "localhost:49152", "LOCALHOST:49152", "[::1]:49152"] {
+            assert!(
+                forwarded_oauth_callback(&Method::GET, path, &make_headers(Some(host), None)),
+                "expected pass for {path} with Host: {host}"
+            );
+        }
+        assert!(
+            !forwarded_oauth_callback(
+                &Method::GET,
+                path,
+                &make_headers(Some("127.0.0.1:49152"), Some("https://evil.test"))
+            ),
+            "Origin must be rejected for {path}"
+        );
+        assert!(
+            !forwarded_oauth_callback(
+                &Method::POST,
+                path,
+                &make_headers(Some("127.0.0.1:49152"), None)
+            ),
+            "POST must be rejected for {path}"
+        );
+    }
+
+    for bad_host in [
+        "evil.test:49152",
+        "127.0.0.1.evil.test:49152",
+        "localhost.evil.test:49152",
+        "127.0.0.2:49152",
+        "0.0.0.0:49152",
+        "127.0.0.1:0",
+        "localhost:0",
+        "[::1]:0",
+        "127.0.0.1:+49152",
+        "127.0.0.1:049152",
+        "127.0.0.1",
+        "localhost",
+        "[::1]",
+        "::1:49152",
+    ] {
+        assert!(
+            !forwarded_oauth_callback(
+                &Method::GET,
+                gmail_oauth::CALLBACK_PATH,
+                &make_headers(Some(bad_host), None)
+            ),
+            "Host {bad_host} must be rejected"
+        );
+    }
+
+    // Missing or duplicate Host headers must be rejected.
+    assert!(!forwarded_oauth_callback(
+        &Method::GET,
+        gmail_oauth::CALLBACK_PATH,
+        &make_headers(None, None)
+    ));
+    let mut dup_host = make_headers(Some("127.0.0.1:49152"), None);
+    dup_host.append(header::HOST, "evil.test:49152".parse().unwrap());
+    assert!(!forwarded_oauth_callback(&Method::GET, gmail_oauth::CALLBACK_PATH, &dup_host));
+
+    // Non-callback routes must never pass via forwarded_oauth_callback.
+    for other_path in [
+        "/api/health",
+        "/api/workspace",
+        "/api/integrations/gmail/oauth/start",
+        "/api/integrations/google/oauth/callback/extra",
+        "/",
+    ] {
+        assert!(
+            !forwarded_oauth_callback(
+                &Method::GET,
+                other_path,
+                &make_headers(Some("127.0.0.1:49152"), None)
+            ),
+            "non-callback path {other_path} must be rejected"
+        );
+    }
+
+    // Redirect URI port binding check for forwarded callbacks.
+    assert!(callback_host_matches_redirect(
+        &make_headers(Some("127.0.0.1:49152"), None),
+        8787,
+        "http://127.0.0.1:49152/api/integrations/google/oauth/callback"
+    ));
+    assert!(callback_host_matches_redirect(
+        &make_headers(Some("localhost:49152"), None),
+        8787,
+        "http://127.0.0.1:49152/api/integrations/google/oauth/callback"
+    ));
+    assert!(callback_host_matches_redirect(
+        &make_headers(Some("[::1]:49152"), None),
+        8787,
+        "http://127.0.0.1:49152/api/integrations/google/oauth/callback"
+    ));
+    assert!(!callback_host_matches_redirect(
+        &make_headers(Some("127.0.0.1:49152"), None),
+        8787,
+        "http://127.0.0.1:8787/api/integrations/google/oauth/callback"
+    ));
+    assert!(!callback_host_matches_redirect(
+        &make_headers(Some("127.0.0.1:49152"), None),
+        8787,
+        "https://proxy.example.com:49152/api/integrations/google/oauth/callback"
+    ));
+    assert!(callback_host_matches_redirect(
+        &make_headers(Some("127.0.0.1:8787"), None),
+        8787,
+        "https://proxy.example.com/api/integrations/google/oauth/callback"
+    ));
 }
 
 impl Failure {
@@ -4786,6 +5014,224 @@ Started background server.\n\
         assert_eq!(texts.len(), 2, "expected exact 2 deliveries, got {texts:?}");
         assert!(texts[0].contains("/first"), "expected /first first, got {texts:?}");
         assert!(texts[1].contains("/second"), "expected /second second, got {texts:?}");
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn oauth_callback_allows_forwarded_loopback_host_and_blocks_spoofing() {
+        let (root, history) = crate::bots::testing::journal(&[]);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let forwarded_port: u16 = if address.port() == 49152 { 49153 } else { 49152 };
+        let mut workspace = test_workspace(root.path().join("core.sock"), history);
+        workspace.port = address.port();
+        workspace.token = "test-token".into();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, workspace_router(workspace))
+                .await
+                .unwrap();
+        });
+
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+        let base = format!("http://{address}");
+
+        // 1. Unified and legacy OAuth callbacks (plus Gmail result pages) pass middleware
+        //    on forwarded loopback Host headers without Bearer / SSH-Forward / Origin.
+        for path in [
+            gmail_oauth::CALLBACK_PATH,
+            gmail_oauth::LEGACY_CALLBACK_PATH,
+            gdrive_oauth::LEGACY_CALLBACK_PATH,
+            gcal_oauth::LEGACY_CALLBACK_PATH,
+        ] {
+            for host in [
+                format!("127.0.0.1:{forwarded_port}"),
+                format!("localhost:{forwarded_port}"),
+                format!("[::1]:{forwarded_port}"),
+            ] {
+                let res = client
+                    .get(format!("{base}{path}?state=unknown-state&code=abc"))
+                    .header(header::HOST, &host)
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    res.status(),
+                    StatusCode::OK,
+                    "expected 200 for GET {path} with Host: {host}"
+                );
+                assert_eq!(
+                    res.headers()
+                        .get(header::REFERRER_POLICY)
+                        .and_then(|v| v.to_str().ok()),
+                    Some("no-referrer"),
+                    "expected no-referrer for GET {path} with Host: {host}"
+                );
+            }
+        }
+
+        // Gmail OAuth redirects to /gmail/oauth/connected on success; that page must also load over the tunnel.
+        for host in [
+            format!("127.0.0.1:{forwarded_port}"),
+            format!("localhost:{forwarded_port}"),
+            format!("[::1]:{forwarded_port}"),
+        ] {
+            let res = client
+                .get(format!("{base}{}", gmail_oauth::CONNECTED_PATH))
+                .header(header::HOST, &host)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(
+                res.status(),
+                StatusCode::OK,
+                "expected 200 for GET /gmail/oauth/connected with Host: {host}"
+            );
+        }
+
+        // 2. Pending OAuth state bound to forwarded_port completes through the unified callback,
+        //    while pending state bound to a different port is rejected with 403 on the forwarded host.
+        let creds = google_oauth_broker::Credentials::Custom {
+            client_id: "test-client-id".into(),
+            client_secret: "test-client-secret".into(),
+            source: "test",
+        };
+        let matching_url = gdrive_oauth::global_flows()
+            .begin(
+                &creds,
+                gdrive_oauth::redirect_uri_for_port(forwarded_port),
+                "Tunnel".into(),
+                false,
+                None,
+            )
+            .unwrap();
+        let matching_state = matching_url
+            .query_pairs()
+            .find(|(k, _)| k == "state")
+            .unwrap()
+            .1
+            .into_owned();
+        let res = client
+            .get(format!(
+                "{base}{}?state={matching_state}&error=access_denied",
+                gmail_oauth::CALLBACK_PATH
+            ))
+            .header(header::HOST, format!("127.0.0.1:{forwarded_port}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = res.text().await.unwrap();
+        assert!(
+            body.contains("Google Drive") && body.contains("access_denied"),
+            "expected gdrive callback response, got: {body}"
+        );
+
+        let mismatched_url = gdrive_oauth::global_flows()
+            .begin(
+                &creds,
+                gdrive_oauth::redirect_uri_for_port(address.port()),
+                "Direct".into(),
+                false,
+                None,
+            )
+            .unwrap();
+        let mismatched_state = mismatched_url
+            .query_pairs()
+            .find(|(k, _)| k == "state")
+            .unwrap()
+            .1
+            .into_owned();
+        let res = client
+            .get(format!(
+                "{base}{}?state={mismatched_state}&error=access_denied",
+                gmail_oauth::CALLBACK_PATH
+            ))
+            .header(header::HOST, format!("127.0.0.1:{forwarded_port}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            res.status(),
+            StatusCode::FORBIDDEN,
+            "forwarded host port mismatching pending redirect_uri must return 403"
+        );
+
+        // 3. Rejects non-loopback Host headers with 403 (DNS rebinding / Host spoofing).
+        for bad_host in [
+            format!("evil.test:{forwarded_port}"),
+            format!("127.0.0.1.evil.test:{forwarded_port}"),
+            "127.0.0.1:0".to_owned(),
+        ] {
+            let res = client
+                .get(format!("{base}{}?state=unknown", gmail_oauth::CALLBACK_PATH))
+                .header(header::HOST, &bad_host)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(
+                res.status(),
+                StatusCode::FORBIDDEN,
+                "expected 403 for Host: {bad_host}"
+            );
+        }
+
+        // 4. Rejects Origin header (cross-origin XHR/fetch) with 403 on both forwarded and direct ports.
+        for host in [
+            format!("127.0.0.1:{forwarded_port}"),
+            format!("127.0.0.1:{}", address.port()),
+        ] {
+            let res = client
+                .get(format!("{base}{}?state=unknown", gmail_oauth::CALLBACK_PATH))
+                .header(header::HOST, &host)
+                .header(header::ORIGIN, "https://evil.test")
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(
+                res.status(),
+                StatusCode::FORBIDDEN,
+                "expected 403 when Origin header is present with Host: {host}"
+            );
+        }
+
+        // 5. Rejects non-GET methods (POST) on callback routes with 403.
+        for path in [
+            gmail_oauth::CALLBACK_PATH,
+            gmail_oauth::LEGACY_CALLBACK_PATH,
+            gdrive_oauth::LEGACY_CALLBACK_PATH,
+            gcal_oauth::LEGACY_CALLBACK_PATH,
+        ] {
+            let res = client
+                .post(format!("{base}{path}?state=unknown"))
+                .header(header::HOST, format!("127.0.0.1:{forwarded_port}"))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(
+                res.status(),
+                StatusCode::FORBIDDEN,
+                "expected 403 for POST {path}"
+            );
+        }
+
+        // 6. Non-callback routes with forwarded Host and no ssh-forward/Bearer still return 403.
+        for route in ["/api/health", "/api/workspace"] {
+            let res = client
+                .get(format!("{base}{route}"))
+                .header(header::HOST, format!("127.0.0.1:{forwarded_port}"))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(
+                res.status(),
+                StatusCode::FORBIDDEN,
+                "expected 403 for non-callback route {route} on forwarded Host"
+            );
+        }
 
         server.abort();
     }

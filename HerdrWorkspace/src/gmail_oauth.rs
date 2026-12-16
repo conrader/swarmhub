@@ -13,7 +13,7 @@ use crate::{
 use axum::{
     Json, Router,
     extract::{Query, State},
-    http::{HeaderName, HeaderValue, StatusCode},
+    http::{HeaderMap, HeaderName, HeaderValue, StatusCode},
     response::{Html, IntoResponse, Redirect, Response},
     routing::get,
 };
@@ -41,6 +41,8 @@ const OAUTH_CLIENT_VAULT_ALIAS: &str = "gmail oauth client";
 const CREDENTIALS_FILE_ENV: &str = "SWARMHUB_GMAIL_CREDENTIALS_FILE";
 pub(crate) const CALLBACK_PATH: &str = "/api/integrations/google/oauth/callback";
 pub(crate) const LEGACY_CALLBACK_PATH: &str = "/api/integrations/gmail/oauth/callback";
+pub(crate) const CONNECTED_PATH: &str = "/gmail/oauth/connected";
+pub(crate) const INCOMPLETE_PATH: &str = "/gmail/oauth/incomplete";
 pub(crate) const SCOPE_READONLY: &str = "readonly";
 pub(crate) const SCOPE_READ_SEND: &str = "read_send";
 
@@ -737,8 +739,8 @@ pub(crate) fn routes() -> Router<Workspace> {
     Router::new()
         .route("/api/integrations/gmail/oauth/start", get(oauth_start))
         .route(LEGACY_CALLBACK_PATH, get(oauth_callback))
-        .route("/gmail/oauth/connected", get(connected))
-        .route("/gmail/oauth/incomplete", get(incomplete))
+        .route(CONNECTED_PATH, get(connected))
+        .route(INCOMPLETE_PATH, get(incomplete))
 }
 
 async fn oauth_start(
@@ -840,7 +842,7 @@ fn render_callback_error(reason: &str) -> Response {
 }
 
 fn redirect_connected() -> Response {
-    let mut response = Redirect::to("/gmail/oauth/connected").into_response();
+    let mut response = Redirect::to(CONNECTED_PATH).into_response();
     response.headers_mut().insert(
         HeaderName::from_static("cache-control"),
         HeaderValue::from_static("no-store"),
@@ -895,6 +897,7 @@ async fn finish_oauth_callback_with_endpoints(
 
 async fn oauth_callback(
     State(w): State<Workspace>,
+    headers: HeaderMap,
     Query(query): Query<CallbackQuery>,
 ) -> Response {
     let Some(state) = query
@@ -920,6 +923,9 @@ async fn oauth_callback(
             return render_callback_error(reason);
         }
     };
+    if !crate::callback_host_matches_redirect(&headers, w.port, &pending.redirect_uri) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
     finish_oauth_callback(w, pending, query.code.as_deref(), query.error.as_deref()).await
 }
 

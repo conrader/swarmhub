@@ -13,7 +13,7 @@ use crate::{
 use axum::{
     Json, Router,
     extract::{Query, State},
-    http::{HeaderName, HeaderValue, StatusCode},
+    http::{HeaderMap, HeaderName, HeaderValue, StatusCode},
     response::{Html, IntoResponse, Response},
     routing::get,
 };
@@ -652,6 +652,7 @@ pub(crate) async fn finish_oauth_callback(
 
 async fn oauth_callback(
     State(w): State<Workspace>,
+    headers: HeaderMap,
     Query(query): Query<CallbackQuery>,
 ) -> Response {
     if let Some(err) = query.error.as_deref().filter(|e| !e.trim().is_empty()) {
@@ -674,6 +675,9 @@ async fn oauth_callback(
             return render_callback_response(Err("Could not validate OAuth state.".to_owned()));
         }
     };
+    if !crate::callback_host_matches_redirect(&headers, w.port, &flow.redirect_uri) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
     finish_oauth_callback(w, flow, query.code.as_deref(), query.error.as_deref()).await
 }
 

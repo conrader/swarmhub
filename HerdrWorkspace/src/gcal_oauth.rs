@@ -15,7 +15,7 @@ use crate::{
 use axum::{
     Json, Router,
     extract::{Query, State},
-    http::{HeaderName, HeaderValue, StatusCode},
+    http::{HeaderMap, HeaderName, HeaderValue, StatusCode},
     response::{Html, IntoResponse, Response},
     routing::get,
 };
@@ -483,6 +483,7 @@ pub(crate) async fn finish_oauth_callback(
 
 async fn callback_oauth(
     State(w): State<Workspace>,
+    headers: HeaderMap,
     Query(query): Query<CallbackQuery>,
 ) -> Response {
     if let Some(error) = query.error.as_deref().filter(|e| !e.trim().is_empty()) {
@@ -505,6 +506,9 @@ async fn callback_oauth(
             return render_callback_response(Err("OAuth state storage unavailable.".to_owned()));
         }
     };
+    if !crate::callback_host_matches_redirect(&headers, w.port, &attempt.redirect_uri) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
     finish_oauth_callback(w, attempt, query.code.as_deref(), query.error.as_deref()).await
 }
 
