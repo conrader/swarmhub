@@ -141,11 +141,11 @@ pub(super) fn effective_permissions(policy: &EffectivePolicy) -> String {
         "No standing authorization"
     };
     format!(
-        "[Effective Permissions (authoritative — supersedes generic consent notes)]\n\
+        "[Effective Permissions (authoritative)]\n\
          - Mode: {:?}\n\
-         - Pre-authorized internal spend: up to ${:.2} USD per task on [{}]; no additional approval within scope and cap.\n\
+         - Pre-authorized internal spend: up to ${:.2} USD per task on [{}].\n\
          - Ephemeral internal tokens: {tokens}.\n\
-         - Pre-authorized deploy targets: [{}]; no additional approval for these targets.\n\
+         - Pre-authorized deploy targets: [{}].\n\
          - Hard brakes requiring the person's decision: [{brakes}].\n\
          {DECISION_LOG}",
         policy.autonomy, policy.internal_spend_cap_usd,
@@ -206,7 +206,7 @@ pub(crate) fn standing(
         ));
     }
     note.push_str(&format!(
-        "- Track every task as a Todo. Check `todo_list`. New: `todo_add` with `active: true` or `{cmd} bot todo add --active \"TITLE\"`. Plan with `todo_add_plan` (`parent`, `depends_on`). Priority: leaves before parents, in_progress first, then unblocked queued by sort_order and id. Use `todo_done` only after verifying the requested outcome end to end, `todo_dismiss` for obsolete work, `todo_review` for person approval, or `todo_fail` with a reason if blocked. After each closure or pause immediately take the next ready Todo with `todo_start`. Continue until no actionable Todos remain."
+        "- Track every task as a Todo. Check `todo_list`. New: `todo_add` with `active: true` or `{cmd} bot todo add --active \"TITLE\"`. Plan: `todo_add_plan` (`parent`, `depends_on`). Order: leaves<parents, in_progress first, then unblocked queued by sort_order and id. Use `todo_done` only after verifying the requested outcome end to end, `todo_dismiss` for obsolete work, `todo_review` for person approval, or `todo_fail` with a reason if blocked. After each closure or pause immediately take the next ready Todo with `todo_start`. Continue until no actionable Todos remain. Once daily when idle with open Todos, audit `todo_list` against verified reality: `todo_done` shipped, `todo_dismiss` stale/duplicate."
     ));
     note.push_str("\n- Save multi-step workflows and login-routing checklists with `playbook_upsert` (usernames and Chrome/Vault key names only, never plaintext passwords). Run `playbook_verify` after success.");
     if fleet_configured {
@@ -866,6 +866,7 @@ mod tests {
             "`todo_fail` with a reason if blocked",
             "immediately take the next ready Todo with `todo_start`",
             "until no actionable Todos remain",
+            "Once daily when idle with open Todos, audit `todo_list` against verified reality",
             "Use `todo_done` only after verifying the requested outcome end to end",
             "swarmhub-herdr bot job submit KEY -",
             "bot completion inbox",

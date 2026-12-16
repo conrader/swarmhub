@@ -8,6 +8,11 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 pub(crate) const DONE_WINDOW_MS: i64 = 24 * 60 * 60 * 1_000;
+pub(crate) const CLEANUP_INTERVAL_MS: i64 = 24 * 60 * 60 * 1_000;
+const CLEANUP_SETTLE_MS: i64 = 60_000;
+const CLEANUP_TODO_ID: i64 = 0;
+const CLEANUP_LEAD: &str = "Daily Todo cleanup:";
+const CLEANUP_PROMPT: &str = "Daily Todo cleanup: audit todo_list against verified reality (repo, commits, live state). Mark completed or shipped items todo_done, todo_dismiss superseded, duplicate, or obsolete items, and keep only genuinely active work.";
 pub(crate) const DONE_PER_BOT_LIMIT: i64 = 50;
 const FLEET_LIMIT: i64 = 1000;
 const LIST_TEXT_LIMIT: i64 = 200;
@@ -1445,8 +1450,39 @@ pub(super) fn live_helper(db: &Connection, bot: &Bot, agents: &[Terminal]) -> ru
     Ok(false)
 }
 
-fn prompt(db: &Connection, todo: &BotTodo) -> rusqlite::Result<String> {
-    let mut text = format!("Continue #todo-{} [{}] {}", todo.id, todo.status, todo.title);
+fn cleanup_state_key(bot: &str) -> String {
+    format!("todo_cleanup_ms:{bot}")
+}
+
+fn is_cleanup_prompt(text: &str) -> bool {
+    text.starts_with(CLEANUP_LEAD)
+}
+
+fn last_cleanup_ms(db: &Connection, bot: &str) -> rusqlite::Result<i64> {
+    let raw: Option<String> = db
+        .prepare_cached("SELECT value FROM bot_state WHERE key=?1")?
+        .query_row([cleanup_state_key(bot)], |r| r.get(0))
+        .optional()?;
+    Ok(raw.and_then(|v| v.trim().parse::<i64>().ok()).unwrap_or(0))
+}
+
+fn has_open_non_helper_todos(db: &Connection, bot: &str) -> rusqlite::Result<bool> {
+    db.prepare_cached(
+        "SELECT EXISTS(SELECT 1 FROM bot_todos
+         WHERE bot=?1 AND source!='helper' AND status IN ('queued','in_progress','in_review','failed'))",
+    )?
+    .query_row([bot], |r| r.get(0))
+}
+
+fn prompt(db: &Connection, todo: &BotTodo, include_cleanup: bool) -> rusqlite::Result<String> {
+    let mut text = if include_cleanup {
+        format!(
+            "{CLEANUP_PROMPT}\n\nContinue #todo-{} [{}] {}",
+            todo.id, todo.status, todo.title
+        )
+    } else {
+        format!("Continue #todo-{} [{}] {}", todo.id, todo.status, todo.title)
+    };
     if let Some(detail) = &todo.detail {
         text.push_str(&format!("\n{detail}"));
     }
@@ -1467,41 +1503,77 @@ fn prompt(db: &Connection, todo: &BotTodo) -> rusqlite::Result<String> {
 
 /// A queued prompt may become obsolete while a terminal starts.
 pub(crate) fn delivery_ready(db: &Connection, outbox: i64) -> rusqlite::Result<bool> {
-    let receipt: Option<(String, i64, i64, String)> = db
+    let receipt: Option<(String, i64, i64, i64, String)> = db
         .prepare_cached(
-            "SELECT n.bot,n.todo_id,n.seen_updated_ms,o.text
+            "SELECT n.bot,n.todo_id,n.seen_updated_ms,n.last_nudged_ms,o.text
              FROM bot_todo_nudges n JOIN bot_outbox o ON o.id=n.outbox WHERE n.outbox=?1",
         )?
-        .query_row([outbox], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+        .query_row([outbox], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+        })
         .optional()?;
-    let Some((bot, id, seen, queued)) = receipt else {
+    let Some((bot, id, seen, queued_ms, queued)) = receipt else {
         return Ok(true);
     };
-    if !available(db, &bot, Some(outbox))? || head(db, &bot)? != Some(id) {
+    if !available(db, &bot, Some(outbox))? {
+        return Ok(false);
+    }
+    if id == CLEANUP_TODO_ID {
+        let user_wake: bool = db
+            .prepare_cached("SELECT EXISTS(SELECT 1 FROM bot_todo_wakes WHERE bot=?1)")?
+            .query_row([&bot], |r| r.get(0))?;
+        return Ok(!user_wake
+            && has_open_non_helper_todos(db, &bot)?
+            && last_cleanup_ms(db, &bot)? == seen
+            && queued == CLEANUP_PROMPT);
+    }
+    if head(db, &bot)? != Some(id) {
         return Ok(false);
     }
     let Some(todo) = one(db, &bot, id)? else {
         return Ok(false);
     };
+    let with_cleanup = is_cleanup_prompt(&queued);
+    if with_cleanup && last_cleanup_ms(db, &bot)? >= queued_ms {
+        return Ok(false);
+    }
     // Renaming the parent changes the prompt without touching the child's timestamp.
-    Ok(todo.updated_ms == seen && prompt(db, &todo)? == queued)
+    Ok(todo.updated_ms == seen && prompt(db, &todo, with_cleanup)? == queued)
 }
 
 /// Commit the reservation at the outbox's first confirmed delivery time.
 /// A later request must survive replay of an older delivery receipt.
 pub(super) fn delivered(db: &Connection, outbox: i64) -> rusqlite::Result<()> {
-    if let Some((bot, at)) = db
+    if let Some((bot, todo_id, at)) = db
         .prepare_cached(
             "UPDATE bot_todo_nudges SET last_nudged_ms=(SELECT typed_ms FROM bot_outbox WHERE id=?1)
-             WHERE outbox=?1 RETURNING bot,last_nudged_ms",
+             WHERE outbox=?1 RETURNING bot,todo_id,last_nudged_ms",
         )?
-        .query_row([outbox], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))
+        .query_row([outbox], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?))
+        })
         .optional()?
     {
-        db.execute(
-            "DELETE FROM bot_todo_wakes WHERE bot=?1 AND user_wake_ms<=?2",
-            params![bot, at],
-        )?;
+        if todo_id != CLEANUP_TODO_ID {
+            db.execute(
+                "DELETE FROM bot_todo_wakes WHERE bot=?1 AND user_wake_ms<=?2",
+                params![bot, at],
+            )?;
+        }
+        let is_cleanup = todo_id == CLEANUP_TODO_ID
+            || db
+                .prepare_cached("SELECT text FROM bot_outbox WHERE id=?1")?
+                .query_row([outbox], |r| r.get::<_, String>(0))
+                .optional()?
+                .is_some_and(|text| is_cleanup_prompt(&text));
+        if is_cleanup {
+            db.execute(
+                "INSERT INTO bot_state(key, value) VALUES (?1, ?2)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value
+                 WHERE CAST(bot_state.value AS INTEGER) < CAST(excluded.value AS INTEGER)",
+                params![cleanup_state_key(&bot), at.to_string()],
+            )?;
+        }
     }
     Ok(())
 }
@@ -1520,7 +1592,7 @@ fn next_count(
         .prepare_cached(
             "SELECT n.todo_id,n.seen_updated_ms,coalesce(o.typed_ms,n.last_nudged_ms),n.nudge_count
              FROM bot_todo_nudges n JOIN bot_outbox o ON o.id=n.outbox
-             WHERE n.bot=?1 AND o.state='typed' ORDER BY n.outbox DESC LIMIT 1",
+             WHERE n.bot=?1 AND n.todo_id>0 AND o.state='typed' ORDER BY n.outbox DESC LIMIT 1",
         )?
         .query_row([&todo.bot_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
         .optional()?;
@@ -1601,42 +1673,67 @@ pub(crate) fn advance(ctx: &super::Ctx<'_>) -> rusqlite::Result<usize> {
          FROM bots b LEFT JOIN bot_todo_wakes w ON w.bot=b.id
          WHERE b.removed_ms IS NULL AND NOT b.sleeping AND b.takes_initiative AND b.takes_messages
            AND (w.bot IS NOT NULL OR EXISTS (SELECT 1 FROM bot_todos WHERE bot=b.id
-                AND status IN ('queued','in_progress') AND source!='helper'))
+                AND status IN ('queued','in_progress','in_review','failed') AND source!='helper'))
          ORDER BY requested DESC,activity,b.id",
     )?;
     let mut posted = 0;
     for row in candidates.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get(1)?, r.get(2)?)))? {
         let (bot, requested, activity) = row?;
-        let Some(id) = head(db, &bot)? else {
-            if requested {
-                db.execute("DELETE FROM bot_todo_wakes WHERE bot=?1", [&bot])?;
+        let last_cleanup = last_cleanup_ms(db, &bot)?;
+        let due_cleanup = ctx.now.saturating_sub(last_cleanup) >= CLEANUP_INTERVAL_MS;
+        if let Some(id) = head(db, &bot)? {
+            if let Some(todo) = one(db, &bot, id)?
+                && let Some(count) = next_count(ctx, &todo, activity, requested)?
+            {
+                if !available(db, &bot, None)? {
+                    continue;
+                }
+                let outbox = super::rules::post(
+                    ctx,
+                    super::rules::Post {
+                        bot: &bot,
+                        text: &prompt(db, &todo, due_cleanup)?,
+                        cause: "notice",
+                        ..Default::default()
+                    },
+                )?;
+                db.execute(
+                    "INSERT INTO bot_todo_nudges(outbox,bot,todo_id,seen_updated_ms,last_nudged_ms,nudge_count)
+                     VALUES (?1,?2,?3,?4,?5,?6)",
+                    params![outbox, bot, id, todo.updated_ms, ctx.now, count],
+                )?;
+                posted += 1;
+                if posted + recent == 2 {
+                    break;
+                }
+                continue;
             }
-            continue;
-        };
-        let Some(todo) = one(db, &bot, id)? else { continue };
-        let Some(count) = next_count(ctx, &todo, activity, requested)? else {
-            continue;
-        };
-        if !available(db, &bot, None)? {
-            continue;
+        } else if requested {
+            db.execute("DELETE FROM bot_todo_wakes WHERE bot=?1", [&bot])?;
         }
-        let outbox = super::rules::post(
-            ctx,
-            super::rules::Post {
-                bot: &bot,
-                text: &prompt(db, &todo)?,
-                cause: "notice",
-                ..Default::default()
-            },
-        )?;
-        db.execute(
-            "INSERT INTO bot_todo_nudges(outbox,bot,todo_id,seen_updated_ms,last_nudged_ms,nudge_count)
-             VALUES (?1,?2,?3,?4,?5,?6)",
-            params![outbox, bot, id, todo.updated_ms, ctx.now, count],
-        )?;
-        posted += 1;
-        if posted + recent == 2 {
-            break;
+        if due_cleanup
+            && (activity == 0 || ctx.now - activity >= CLEANUP_SETTLE_MS)
+            && has_open_non_helper_todos(db, &bot)?
+            && available(db, &bot, None)?
+        {
+            let outbox = super::rules::post(
+                ctx,
+                super::rules::Post {
+                    bot: &bot,
+                    text: CLEANUP_PROMPT,
+                    cause: "notice",
+                    ..Default::default()
+                },
+            )?;
+            db.execute(
+                "INSERT INTO bot_todo_nudges(outbox,bot,todo_id,seen_updated_ms,last_nudged_ms,nudge_count)
+                 VALUES (?1,?2,?3,?4,?5,0)",
+                params![outbox, bot, CLEANUP_TODO_ID, last_cleanup, ctx.now],
+            )?;
+            posted += 1;
+            if posted + recent == 2 {
+                break;
+            }
         }
     }
     Ok(posted)
@@ -2106,6 +2203,355 @@ mod tests {
         drop(db);
         assert_eq!(tick(&history, 129_999), 0);
         assert_eq!(tick(&history, 130_000), 1);
+    }
+
+    fn deliver_pending(history: &History, at: i64) -> i64 {
+        let outbox: i64 = history
+            .db()
+            .unwrap()
+            .query_row(
+                "SELECT id FROM bot_outbox WHERE state='pending' ORDER BY id DESC LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        crate::bots::testing::at(history, at, &crate::bots::Settings::default(), |ctx| {
+            crate::bots::rules::typed(ctx, outbox)
+        });
+        outbox
+    }
+
+    #[test]
+    fn daily_cleanup_fires_once_per_24h_and_updates_timestamp_on_delivery() {
+        let (_dir, history) = setup();
+        let base = 1_800_000_000_000_i64;
+        {
+            let db = history.db().unwrap();
+            db.execute_batch(&format!(
+                "INSERT INTO bot_todos(bot,title,status,source,created_ms,updated_ms) VALUES
+                    ('alpha','Old review item','in_review','bot',1,1),
+                    ('alpha','Stale failure','failed','user',1,1);
+                 INSERT INTO journal(core_id,agent,kind,state,text,at_ms)
+                 VALUES('c','alpha-1','reply','received','done',{base});"
+            ))
+            .unwrap();
+            assert_eq!(head(&db, "alpha").unwrap(), None);
+        }
+
+        // Respects the 60s idle settle window after recent activity.
+        assert_eq!(tick(&history, base + CLEANUP_SETTLE_MS - 1), 0);
+
+        // Fires once idle and >= 24h since last cleanup (none yet).
+        let enqueue_at = base + CLEANUP_SETTLE_MS;
+        assert_eq!(tick(&history, enqueue_at), 1);
+        assert_eq!(tick(&history, enqueue_at + 10_000), 0);
+        {
+            let db = history.db().unwrap();
+            let (outbox, text, todo_id): (i64, String, i64) = db
+                .query_row(
+                    "SELECT o.id, o.text, n.todo_id
+                     FROM bot_outbox o JOIN bot_todo_nudges n ON n.outbox=o.id
+                     WHERE o.state='pending'",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .unwrap();
+            assert_eq!(todo_id, CLEANUP_TODO_ID);
+            assert_eq!(text, CLEANUP_PROMPT);
+            assert!(crate::core::validate_task(&text).is_ok());
+            assert!(delivery_ready(&db, outbox).unwrap());
+            // Timestamp is NOT recorded until confirmed delivery.
+            assert_eq!(last_cleanup_ms(&db, "alpha").unwrap(), 0);
+        }
+
+        // Confirmed delivery records todo_cleanup_ms:<bot> in bot_state.
+        let delivered_at = enqueue_at + 5_000;
+        let first_outbox = deliver_pending(&history, delivered_at);
+        {
+            let db = history.db().unwrap();
+            assert_eq!(last_cleanup_ms(&db, "alpha").unwrap(), delivered_at);
+            let stored: String = db
+                .query_row(
+                    "SELECT value FROM bot_state WHERE key='todo_cleanup_ms:alpha'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(stored, delivered_at.to_string());
+        }
+
+        // Does not repeat anywhere within the next 24 hours.
+        assert_eq!(tick(&history, delivered_at + 60_000), 0);
+        assert_eq!(tick(&history, delivered_at + CLEANUP_INTERVAL_MS - 1), 0);
+
+        // Fires again exactly at 24h after delivery.
+        let next_due = delivered_at + CLEANUP_INTERVAL_MS;
+        assert_eq!(tick(&history, next_due), 1);
+        let second_delivered_at = next_due + 2_000;
+        deliver_pending(&history, second_delivered_at);
+        assert_eq!(
+            last_cleanup_ms(&history.db().unwrap(), "alpha").unwrap(),
+            second_delivered_at
+        );
+
+        // Replaying an older delivery receipt never moves todo_cleanup_ms backwards.
+        delivered(&history.db().unwrap(), first_outbox).unwrap();
+        assert_eq!(
+            last_cleanup_ms(&history.db().unwrap(), "alpha").unwrap(),
+            second_delivered_at
+        );
+    }
+
+    #[test]
+    fn daily_cleanup_skips_bots_with_zero_open_non_helper_todos() {
+        let (_dir, history) = setup();
+        let now = 1_800_000_000_000_i64;
+        // Empty todo list -> never fires.
+        assert_eq!(tick(&history, now), 0);
+
+        // Only closed and helper-sourced todos -> still 0 open non-helper todos -> skip.
+        {
+            let db = history.db().unwrap();
+            db.execute_batch(
+                "INSERT INTO bot_todos(bot,title,status,source,created_ms,updated_ms) VALUES
+                    ('alpha','Finished','done','bot',1,1),
+                    ('alpha','Dropped','dismissed','user',1,1),
+                    ('alpha','Helper task','in_progress','helper',1,1),
+                    ('alpha','Helper failed','failed','helper',1,1),
+                    ('alpha','Helper review','in_review','helper',1,1);",
+            )
+            .unwrap();
+        }
+        assert_eq!(tick(&history, now + 100_000), 0);
+        assert_eq!(last_cleanup_ms(&history.db().unwrap(), "alpha").unwrap(), 0);
+
+        // If a bot's last open non-helper todo closes before delivery, the pending cleanup drops
+        // and does not advance todo_cleanup_ms.
+        let item = create(&history.db().unwrap(), "alpha", "Open review", "queued", "bot", None, 1)
+            .unwrap()
+            .unwrap();
+        transition(&history.db().unwrap(), "alpha", item.id, "in_review", None, None, 2)
+            .unwrap()
+            .unwrap();
+        assert_eq!(tick(&history, now + 200_000), 1);
+        let outbox: i64 = history
+            .db()
+            .unwrap()
+            .query_row("SELECT id FROM bot_outbox WHERE state='pending'", [], |r| r.get(0))
+            .unwrap();
+        assert!(delivery_ready(&history.db().unwrap(), outbox).unwrap());
+        transition(&history.db().unwrap(), "alpha", item.id, "done", None, None, now + 200_001)
+            .unwrap()
+            .unwrap();
+        assert!(!delivery_ready(&history.db().unwrap(), outbox).unwrap());
+        assert_eq!(tick(&history, now + 200_002), 0);
+        let db = history.db().unwrap();
+        let state: String = db
+            .query_row("SELECT state FROM bot_outbox WHERE id=?1", [outbox], |r| r.get(0))
+            .unwrap();
+        assert_eq!(state, "dropped");
+        assert_eq!(last_cleanup_ms(&db, "alpha").unwrap(), 0);
+    }
+
+    #[test]
+    fn daily_cleanup_prepends_to_actionable_nudge_and_recovers_after_backoff_pause() {
+        let (_dir, history) = setup();
+        let base = 1_800_000_000_000_i64;
+        let ids = plan(
+            &history.db().unwrap(),
+            serde_json::json!([
+                {"key":"parent","title":"Release"},
+                {"key":"child","title":"Verify build","parent":"parent"}
+            ]),
+        )
+        .unwrap()
+        .keys;
+
+        // First wake combines the daily cleanup reminder with the actionable Todo nudge.
+        assert_eq!(tick(&history, base), 1);
+        let first_outbox = {
+            let db = history.db().unwrap();
+            let (id, text, todo_id): (i64, String, i64) = db
+                .query_row(
+                    "SELECT o.id, o.text, n.todo_id
+                     FROM bot_outbox o JOIN bot_todo_nudges n ON n.outbox=o.id",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .unwrap();
+            assert_eq!(todo_id, ids["child"]);
+            assert!(text.starts_with(CLEANUP_PROMPT));
+            assert!(text.contains(&format!("Continue #todo-{} [queued] Verify build", ids["child"])));
+            assert!(text.contains(&format!("Parent #todo-{} Release", ids["parent"])));
+            assert!(delivery_ready(&db, id).unwrap());
+            id
+        };
+
+        // Renaming the parent still invalidates and re-enqueues the combined prompt cleanly.
+        history
+            .db()
+            .unwrap()
+            .execute(
+                "UPDATE bot_todos SET title='Release v2', updated_ms=?1 WHERE id=?2",
+                params![base + 1, ids["parent"]],
+            )
+            .unwrap();
+        assert!(!delivery_ready(&history.db().unwrap(), first_outbox).unwrap());
+        assert_eq!(tick(&history, base + 2), 1);
+
+        // Delivering the combined nudge records todo_cleanup_ms so retries within 24h omit cleanup.
+        let delivered_1 = base + 10_000;
+        deliver_pending(&history, delivered_1);
+        assert_eq!(last_cleanup_ms(&history.db().unwrap(), "alpha").unwrap(), delivered_1);
+
+        // Retry #2 (+15m) and Retry #3 (+60m) are normal nudges without the daily cleanup prefix.
+        let retry_2 = delivered_1 + 15 * 60_000;
+        assert_eq!(tick(&history, retry_2), 1);
+        let text_2: String = history
+            .db()
+            .unwrap()
+            .query_row(
+                "SELECT text FROM bot_outbox WHERE state='pending'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(!is_cleanup_prompt(&text_2));
+        deliver_pending(&history, retry_2);
+
+        let retry_3 = retry_2 + 60 * 60_000;
+        assert_eq!(tick(&history, retry_3), 1);
+        deliver_pending(&history, retry_3);
+
+        // Regular nudges are now paused (count 3). Nothing fires before 24h after delivered_1.
+        assert_eq!(tick(&history, delivered_1 + CLEANUP_INTERVAL_MS - 1), 0);
+
+        // At 24h after delivered_1, standalone daily cleanup fires even though regular nudges paused.
+        let day_2 = delivered_1 + CLEANUP_INTERVAL_MS;
+        assert_eq!(tick(&history, day_2), 1);
+        let (todo_id, text): (i64, String) = history
+            .db()
+            .unwrap()
+            .query_row(
+                "SELECT n.todo_id, o.text FROM bot_outbox o JOIN bot_todo_nudges n ON n.outbox=o.id
+                 WHERE o.state='pending'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(todo_id, CLEANUP_TODO_ID);
+        assert_eq!(text, CLEANUP_PROMPT);
+    }
+
+    #[test]
+    fn daily_cleanup_respects_human_first_availability_gates_and_lane_7() {
+        let (_dir, history) = setup();
+        let now = 1_800_000_000_000_i64;
+        {
+            let db = history.db().unwrap();
+            db.execute_batch(
+                "INSERT INTO bot_todos(bot,title,status,source,created_ms,updated_ms)
+                 VALUES('alpha','Awaiting signoff','in_review','bot',1,1);
+                 INSERT INTO journal(id,launch_key,core_id,agent,kind,state,text,at_ms)
+                 VALUES(1,'key','c','alpha-1','task','sent','work',1);",
+            )
+            .unwrap();
+        }
+        // Every busy, disabled, and human-first gate blocks standalone daily cleanup.
+        for guard in [
+            "UPDATE bots SET sleeping=1",
+            "UPDATE bots SET takes_initiative=0",
+            "UPDATE bots SET takes_messages=0",
+            "UPDATE bots SET removed_ms=1",
+            "INSERT INTO bot_outbox(bot,cause,text,state,created_ms,give_up_ms) VALUES('alpha','note','x','pending',1,9999999999999)",
+            "INSERT INTO bot_outbox(bot,cause,text,state,created_ms,give_up_ms) VALUES('alpha','notice','x','typing',1,9999999999999)",
+            "INSERT INTO person_pending(bot,core_id,address,created_ms,task,prompt,created_at_ms) VALUES('alpha','c','t',1,1,'p',1)",
+            "INSERT INTO person_pending(bot,core_id,address,created_ms,task,prompt,created_at_ms,state) VALUES('alpha','c','t',1,1,'p',1,'delivering')",
+            "INSERT INTO bot_cards(bot,launch_key,reply,card,question,posted_ms,state,created_ms) VALUES('alpha','key',1,1,'?',1,'open',1)",
+            "INSERT INTO bot_goals(bot,objective,state,step_limit,created_ms,updated_ms) VALUES('alpha','g','running',1,1,1)",
+            "INSERT INTO bot_missions(bot,objective,interval_seconds,next_ms,attempt,report_due_ms,created_ms,updated_ms)
+                VALUES('alpha','m',1,2,'attempt',3,1,1)",
+            "INSERT INTO session_active_task VALUES('key',1,0,1)",
+            "INSERT INTO journal(id,launch_key,core_id,agent,kind,state,text,at_ms) VALUES(2,'h','c','helper','task','sent','help',2);
+             INSERT INTO helpers(launch,parent_key,name,difficulty,template,model) VALUES(2,'key','H','easy','code','small')",
+        ] {
+            crate::bots::testing::at(&history, now, &crate::bots::Settings::default(), |ctx| {
+                ctx.db.execute_batch("SAVEPOINT guard")?;
+                ctx.db.execute_batch(guard)?;
+                assert_eq!(advance(ctx)?, 0, "{guard}");
+                ctx.db.execute_batch("ROLLBACK TO guard; RELEASE guard")
+            });
+        }
+
+        // Once clear, cleanup enqueues on lowest-priority lane 7.
+        assert_eq!(tick(&history, now), 1);
+        let cleanup_outbox: i64 = {
+            let db = history.db().unwrap();
+            let lane_query = format!(
+                "SELECT id, ({}) FROM bot_outbox WHERE state='pending'",
+                crate::bots::desk::lane_sql("bot_outbox")
+            );
+            let (id, lane): (i64, i64) = db
+                .query_row(&lane_query, [], |r| Ok((r.get(0)?, r.get(1)?)))
+                .unwrap();
+            assert_eq!(lane, 7);
+            id
+        };
+
+        // A waiting human message preempts and drops the pending cleanup without setting timestamp.
+        history
+            .db()
+            .unwrap()
+            .execute(
+                "INSERT INTO person_pending(bot,core_id,address,created_ms,task,prompt,created_at_ms)
+                 VALUES('alpha','c','t',1,1,'hi',?1)",
+                [now + 1],
+            )
+            .unwrap();
+        assert!(!delivery_ready(&history.db().unwrap(), cleanup_outbox).unwrap());
+        assert_eq!(tick(&history, now + 2), 0);
+        {
+            let db = history.db().unwrap();
+            let state: String = db
+                .query_row(
+                    "SELECT state FROM bot_outbox WHERE id=?1",
+                    [cleanup_outbox],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(state, "dropped");
+            assert_eq!(last_cleanup_ms(&db, "alpha").unwrap(), 0);
+            db.execute("DELETE FROM person_pending", []).unwrap();
+        }
+
+        // Restart recovery updates todo_cleanup_ms only when journal confirms sent, not not_sent.
+        history
+            .db()
+            .unwrap()
+            .execute(
+                "INSERT INTO bot_todos(bot,title,status,source,created_ms,updated_ms)
+                 VALUES('beta','Beta review','in_review','bot',1,1)",
+                [],
+            )
+            .unwrap();
+        assert_eq!(tick(&history, now + 10), 2);
+        history
+            .db()
+            .unwrap()
+            .execute_batch(&format!(
+                "INSERT INTO journal(id,core_id,agent,kind,state,text,at_ms) VALUES
+                    (10,'c','alpha-1','task','sent','cleanup',{}),
+                    (11,'c','beta-2','task','not_sent','cleanup',{});
+                 UPDATE bot_outbox SET state='typing',task=CASE bot WHEN 'alpha' THEN 10 ELSE 11 END
+                 WHERE state='pending'",
+                now + 11,
+                now + 11
+            ))
+            .unwrap();
+        crate::bots::desk::recover_outbox(&history);
+        let db = history.db().unwrap();
+        assert!(last_cleanup_ms(&db, "alpha").unwrap() > 0);
+        assert_eq!(last_cleanup_ms(&db, "beta").unwrap(), 0);
     }
 
     #[test]
