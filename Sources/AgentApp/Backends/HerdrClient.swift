@@ -179,6 +179,7 @@ struct HerdrClient: Sendable {
         var botSleep: Bool? = nil
         var taskStatuses: [TaskStatus]? = nil
         var botMessageQueue: Bool? = nil
+        var botChoiceReply: Bool? = nil
         var botWorkspaces: Bool? = nil
         var reviewedRolesV1: Bool? = nil
         var routineTransfers: Bool? = nil
@@ -824,7 +825,13 @@ struct HerdrClient: Sendable {
         var errorDescription: String? { "The original session is no longer available for retry. Check the conversation before sending again." }
     }
 
-    private func recoveredDelivery(to target: DeliveryTarget, messageID: String) async throws -> Turn? {
+    enum ReconciledDelivery: Sendable {
+        case accepted(Turn)
+        case notPresent
+        case uncertain(DeliveryTarget?)
+    }
+
+    private func inspectClientMessage(in target: DeliveryTarget, messageID: String, taskID: Int? = nil) async throws -> ReconciledDelivery {
         var before: Int?
         var repliesByTask: [Int: Item] = [:]
         while true {
@@ -835,17 +842,84 @@ struct HerdrClient: Sendable {
                 for id in reply.replyToIds ?? [] { repliesByTask[id] = reply }
                 if let id = reply.answerTo?.id ?? reply.replyToId { repliesByTask[id] = reply }
             }
-            if let task = page.items.last(where: { $0.kind == "task" && $0.clientMessageId == messageID }) {
+            if let task = page.items.last(where: {
+                $0.kind == "task" && ($0.clientMessageId == messageID || (taskID != nil && $0.id == taskID))
+            }) {
                 let reply = repliesByTask[task.id]
-                guard task.state == "sent" || (task.state != "not_sent" && reply != nil) else { return nil }
-                return Turn(core: target.core, address: target.agent.address, createdMs: target.agent.createdMs,
-                            after: max(0, task.id - 1), launched: false, submittedText: task.text,
-                            allowsConcurrentPersonMessages: true, taskID: task.id, recoveredReply: reply)
+                if task.state == "sent" || task.state == "pending" || task.state == "start_not_observed"
+                    || (task.state != "not_sent" && reply != nil) {
+                    let turn = Turn(core: target.core, address: target.agent.address, createdMs: target.agent.createdMs,
+                                    after: max(0, task.id - 1), launched: false, submittedText: task.text,
+                                    personQueued: task.state == "pending" && reply == nil,
+                                    allowsConcurrentPersonMessages: true, taskID: task.id, recoveredReply: reply)
+                    return .accepted(turn)
+                }
+                if task.state != "not_sent" {
+                    return .uncertain(target)
+                }
             }
             guard let next = page.before, before.map({ next < $0 }) ?? true else { break }
             before = next
         }
+        return .notPresent
+    }
+
+    private func recoveredDelivery(to target: DeliveryTarget, messageID: String, taskID: Int? = nil) async throws -> Turn? {
+        if case .accepted(let turn) = try await inspectClientMessage(in: target, messageID: messageID, taskID: taskID) {
+            return turn
+        }
         return nil
+    }
+
+    private static let pathSegmentAllowed = CharacterSet(
+        charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_~"
+    )
+
+    /// Checks whether a message with `clientMessageID` was already accepted by the workspace
+    /// (via durable bot queue receipt or session journal) after a transport timeout or drop.
+    func reconcileDelivery(name: String, botID: UUID?, clientMessageID: String,
+                           status: @escaping @Sendable (HerdrTurnStatus) -> Void = { _ in }) async throws -> ReconciledDelivery {
+        do {
+            return try await Self.withDeliveryTransport(status: status) {
+                try Task.checkCancellation()
+                let current = try await self.workspace(useCache: false)
+                guard let core = current.core else { return .uncertain(nil) }
+                let live = self.liveAgent(named: name, in: current)
+                let target = live.map { DeliveryTarget(core: core, agent: $0.ref) }
+                if let botID, current.botMessageQueue == true,
+                   !clientMessageID.isEmpty,
+                   let encodedID = clientMessageID.addingPercentEncoding(withAllowedCharacters: Self.pathSegmentAllowed) {
+                    let lookup = "/api/bots/\(botID.uuidString.lowercased())/messages/by-client/\(encodedID)"
+                    do {
+                        let receipt: MessageDelivery = try await self.get(lookup)
+                        guard let taskID = receipt.taskId else { return .uncertain(nil) }
+                        let queueStatus: QueueStatus = try await self.get("/api/bots/\(botID.uuidString.lowercased())/messages/\(taskID)")
+                        if !queueStatus.core.isEmpty, !queueStatus.address.isEmpty, queueStatus.createdMs != 0 {
+                            let session = DeliveryTarget(core: queueStatus.core, agent: .init(address: queueStatus.address, createdMs: queueStatus.createdMs))
+                            if let turn = try await self.recoveredDelivery(to: session, messageID: clientMessageID, taskID: taskID) {
+                                return .accepted(turn)
+                            }
+                        }
+                        if queueStatus.state != "not_sent" {
+                            return .uncertain(nil)
+                        }
+                    } catch Failure.http(404, _) {
+                        // Not in durable bot queue; inspect the live session journal below.
+                    }
+                }
+                guard let target else { return .uncertain(nil) }
+                switch try await self.inspectClientMessage(in: target, messageID: clientMessageID) {
+                case .accepted(let turn): return .accepted(turn)
+                case .uncertain: return .uncertain(current.supportsMessageIdempotency ? target : nil)
+                case .notPresent: return .notPresent
+                }
+            }
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            try Task.checkCancellation()
+            return .uncertain(nil)
+        }
     }
 
     struct CancelResult: Decodable { let cancelled: Bool }
@@ -863,11 +937,25 @@ struct HerdrClient: Sendable {
         let detail: String?
     }
 
+    struct ChoiceReplyPayload: Equatable, Sendable {
+        let card: Int?
+        let cardKey: String?
+        let quote: String?
+    }
+
     func enqueue(bot: UUID, id: UUID, text: String, files: [TaskFile], template: String?, model: String?,
-                 replyTo: (id: Int, core: String)? = nil, legacyTaskID: Int? = nil, legacyCreatedMs: Int64? = nil, reconcileOnly: Bool = false, queueOnly: Bool = false) async throws -> MessageDelivery {
+                 replyTo: (id: Int, core: String)? = nil, choiceReply: ChoiceReplyPayload? = nil,
+                 legacyTaskID: Int? = nil, legacyCreatedMs: Int64? = nil, reconcileOnly: Bool = false, queueOnly: Bool = false) async throws -> MessageDelivery {
         let path = "/api/bots/\(bot.uuidString.lowercased())/messages"
         var body: [String: Any] = ["text": text, "client_message_id": id.uuidString]
         if let replyTo { body["reply_to"] = ["id": replyTo.id, "core": replyTo.core] }
+        if let choiceReply {
+            var payload: [String: Any] = [:]
+            if let card = choiceReply.card { payload["card"] = card }
+            if let cardKey = choiceReply.cardKey, !cardKey.isEmpty { payload["card_key"] = cardKey }
+            if let quote = choiceReply.quote, !quote.isEmpty { payload["quote"] = quote }
+            body["choice_reply"] = payload
+        }
         if queueOnly { body["queue_only"] = true }
         if reconcileOnly { body["reconcile_only"] = true }
         body["legacy_task_id"] = legacyTaskID

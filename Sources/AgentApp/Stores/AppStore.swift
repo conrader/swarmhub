@@ -247,6 +247,7 @@ import AppKit
     let herdrPolling = HerdrPollingState()
     // Keep capability observations scoped to the endpoint, including address changes.
     var botQueueCores: [HerdrServer: String] = [:]
+    var botChoiceReplyServers: Set<HerdrServer> = []
     /// Per-server short-TTL cache & in-flight coalescer for `/api/workspace` and `/api/profiles`.
     var herdrWorkspaceCaches: [String: (key: String, cache: HerdrWorkspaceCache)] = [:]
     /// In-flight `refreshHerdrAgentReading` tasks coalesced per `(bot, server, template, shared, model)`.
@@ -969,7 +970,7 @@ import AppKit
             guard let revised, validateHerdrDraft(revised.request(for: UUID(), guidance: stepGuidance), attachments: attachments, bot: bot) else { return false }
         } else { revised = nil }
         if revised == nil, canSubmitToWorkspace(user, bot: bot) {
-            if let turn = turn(in: bot), turn.steerAvailable, user.metadata[TurnWaitCopy.explicitQueue] != "1" {
+            if !user.isChoiceReply, let turn = turn(in: bot), turn.steerAvailable, user.metadata[TurnWaitCopy.explicitQueue] != "1" {
                 return steer(user, bot: bot, turn: turn)
             }
             do { try validateArtifactAccess(user, botID: bot.id) }
@@ -989,7 +990,7 @@ import AppKit
         }
         // A card's answer to a bot that waits at its terminal goes once the terminal is ready, like a message the
         // server refused for that reason; a typed message still offers the terminal.
-        let answersChoice = user.metadata[ChoiceReply.cardKey].map { $0.hasPrefix("picked.") || $0 == ChatChoiceInference.answerKey } ?? false
+        let answersChoice = user.isChoiceReply
         // Only a choice is queued: a draft or page approval delivered later could go against another version.
         let queuedAtPrompt = herdrWaits(bot).waits && answersChoice
         if herdrWaits(bot).waits && !queuedAtPrompt {

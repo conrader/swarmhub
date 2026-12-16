@@ -375,6 +375,58 @@ pub(super) fn close_choice(
     }
 }
 
+/// Atomically closes the matching open `choices` card when a choice-card reply is admitted to the
+/// durable bot message queue (`bot_messages::commit`). Returns true if an open card was closed.
+pub(crate) fn answer_choice(
+    db: &rusqlite::Connection,
+    now: i64,
+    bot: &str,
+    reply: Option<i64>,
+    card: Option<i64>,
+    quote: Option<&str>,
+    answer: &str,
+) -> rusqlite::Result<bool> {
+    if let (Some(reply), Some(card)) = (reply, card)
+        && let Some((id, state)) = db
+            .query_row(
+                "SELECT id,state FROM bot_cards WHERE bot=?1 AND reply=?2 AND card=?3 AND kind='choice'",
+                params![bot, reply, card],
+                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)),
+            )
+            .optional()?
+    {
+        return if state == "open" {
+            close_at(db, now, id, "answered", None)
+        } else {
+            Ok(false)
+        };
+    }
+    let Some(quote) = quote.map(str::trim).filter(|q| !q.is_empty()) else {
+        return Ok(false);
+    };
+    let synthetic = format!("In reply to “{quote}”\n{answer}");
+    let candidates: Vec<(i64, String)> = match reply {
+        Some(reply) => db
+            .prepare_cached(
+                "SELECT id,question FROM bot_cards WHERE bot=?1 AND reply=?2 AND kind='choice' AND state='open' ORDER BY id",
+            )?
+            .query_map(params![bot, reply], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<Result<_, _>>()?,
+        None => db
+            .prepare_cached(
+                "SELECT id,question FROM bot_cards WHERE bot=?1 AND kind='choice' AND state='open' ORDER BY id DESC",
+            )?
+            .query_map([bot], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<Result<_, _>>()?,
+    };
+    for (id, question) in candidates {
+        if clicked(&synthetic, &question) {
+            return close_at(db, now, id, "answered", None);
+        }
+    }
+    Ok(false)
+}
+
 fn close_at(db: &rusqlite::Connection, now: i64, id: i64, state: &str, note: Option<&str>) -> rusqlite::Result<bool> {
     let changed = db.execute(
         "UPDATE bot_cards SET state=?2,note=?3,closed_ms=?4 WHERE id=?1 AND state='open'",
@@ -1459,5 +1511,50 @@ Nested ``` in longer tilde fence.
         assert_eq!(drafts.len(), 2);
         assert_eq!(drafts[0].summary, "WhatsApp to Anna: Tracked tilde draft.");
         assert_eq!(drafts[1].summary, "Slack to #ops: Nested ``` in longer tilde fence.");
+    }
+
+    #[test]
+    fn answer_choice_on_closed_targeted_card_does_not_close_matching_open_sibling() {
+        let two_identical = "```choices\nProceed?\n- Yes\n- No\n```\n\n```choices\nProceed?\n- Yes\n- No\n```";
+        for closed_state in ["answered", "withdrawn", "out_of_date"] {
+            let f = Fixture::new();
+            let reply = f.reply(two_identical, NOON);
+            assert_eq!(f.states(), ["open", "open"]);
+            let db = f.history.db().unwrap();
+            db.execute(
+                "UPDATE bot_cards SET state=?1, closed_ms=?2 WHERE reply=?3 AND card=0 AND kind='choice'",
+                params![closed_state, NOON + MINUTE, reply],
+            )
+            .unwrap();
+            let closed = answer_choice(
+                &db,
+                NOON + 2 * MINUTE,
+                "jarvis-id",
+                Some(reply),
+                Some(0),
+                Some("Jarvis: Proceed?"),
+                "Yes",
+            )
+            .unwrap();
+            assert!(!closed, "already-{closed_state} targeted card must not close a sibling");
+            drop(db);
+            assert_eq!(f.states(), [closed_state, "open"], "{closed_state}");
+            // Explicitly targeting sibling card 1 still closes card 1.
+            let db = f.history.db().unwrap();
+            assert!(
+                answer_choice(
+                    &db,
+                    NOON + 3 * MINUTE,
+                    "jarvis-id",
+                    Some(reply),
+                    Some(1),
+                    Some("Jarvis: Proceed?"),
+                    "Yes",
+                )
+                .unwrap()
+            );
+            drop(db);
+            assert_eq!(f.states(), [closed_state, "answered"], "{closed_state}");
+        }
     }
 }

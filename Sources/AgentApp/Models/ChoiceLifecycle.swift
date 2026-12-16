@@ -141,6 +141,12 @@ enum ChoiceLifecycle {
         return ordinal < indices.count ? "picked.\(indices[ordinal])" : nil
     }
 
+    /// The 0-based `choices` card ordinal for a block key (`picked.<blockIndex>`), matching `bot_cards.card`.
+    static func cardOrdinal(forKey key: String, in content: String) -> Int? {
+        guard key.hasPrefix("picked."), let blockIndex = Int(key.dropFirst("picked.".count)) else { return nil }
+        return replyCards(in: content).choiceBlockIndices.firstIndex(of: blockIndex)
+    }
+
     /// The block index of the `ordinal`th actionable outbound non-email `draft` card of a reply.
     static func key(ofDraft ordinal: Int, in content: String) -> String? {
         var seen = 0

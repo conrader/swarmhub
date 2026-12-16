@@ -1514,7 +1514,7 @@ fn workspace_roster(
     let mut roster = json!({"timezone":timezone,"version":hello.version,"core":hello.core.id,"bridge":update::info(),"agents":agents,"templates":templates,
                "demo":std::env::var("SWARMHUB_DEMO").as_deref() == Ok("1"),
                "runtime_catalog_warning":catalog.warning,
-               "attachments":hello.supports("terminal.put"),"terminal_preview":true,"bot_sleep":true,"bot_workspaces":true,"routine_transfers":true,"launch_attachments":true,"group_workflow_file":true,"codex_turn_steer":true,"terminal_turn_steer":true,"current_turn_steer":true,"helper_results":true,"message_idempotency":true,"bot_message_queue":true,"async_message_ingest":true,"end_if_idle":true,"relaunch_preserves_handoffs":true,"bot_goals":true,"bot_missions":true,"alerts":true,"server_ais":true,
+               "attachments":hello.supports("terminal.put"),"terminal_preview":true,"bot_sleep":true,"bot_workspaces":true,"routine_transfers":true,"launch_attachments":true,"group_workflow_file":true,"codex_turn_steer":true,"terminal_turn_steer":true,"current_turn_steer":true,"helper_results":true,"message_idempotency":true,"bot_message_queue":true,"bot_choice_reply":true,"async_message_ingest":true,"end_if_idle":true,"relaunch_preserves_handoffs":true,"bot_goals":true,"bot_missions":true,"alerts":true,"server_ais":true,
                "remote_hosts":remote_hosts,
                "reviewed_roles_v1":hello.supports_reviewed_role(),
                "workspace_root":core::bot_workspace_root().ok().flatten(),"terminal_attach":hello.supports("terminal.attach"),
@@ -2204,6 +2204,8 @@ struct Message {
     client_message_id: Option<String>,
     turn_reference: Option<String>,
     reply_to: Option<ReplyTarget>,
+    #[serde(default)]
+    choice_reply: Option<ChoiceReplyPayload>,
     expected_core: Option<String>,
     #[serde(default)]
     queue_if_busy: bool,
@@ -2211,6 +2213,17 @@ struct Message {
     queue_only: bool,
     #[serde(default)]
     async_accept: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ChoiceReplyPayload {
+    #[serde(default)]
+    card: Option<i64>,
+    #[serde(default)]
+    card_key: Option<String>,
+    #[serde(default)]
+    quote: Option<String>,
 }
 
 #[derive(Deserialize)]

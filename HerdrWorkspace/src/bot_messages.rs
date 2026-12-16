@@ -240,6 +240,31 @@ fn commit(
     {
         return Err(Failure::Input("Choose a valid model and template.").into());
     }
+    if let Some(choice) = &body.choice_reply {
+        if choice.card.is_some_and(|c| c < 0) {
+            return Err(Failure::Input("Invalid choice card index.").into());
+        }
+        if choice
+            .card_key
+            .as_deref()
+            .is_some_and(|k| k.trim().is_empty() || k.chars().count() > 128)
+        {
+            return Err(Failure::Input("Invalid choice card key.").into());
+        }
+        if choice.quote.as_deref().is_some_and(|q| q.len() > 4096) {
+            return Err(Failure::Input("Choice quote is too long.").into());
+        }
+    }
+    let choice_quote: Option<String> = body.choice_reply.as_ref().and_then(|c| {
+        let cleaned: String = c
+            .quote
+            .as_deref()?
+            .chars()
+            .filter(|ch| !ch.is_control() || matches!(ch, '\n' | '\t'))
+            .collect();
+        let trimmed = cleaned.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_owned())
+    });
     let mut prompt = crate::runtime_task(&body.text, body.turn_reference.as_deref())?;
     let quote = if let Some(target) = body.reply_to {
         let address = tx.query_row(
@@ -254,14 +279,26 @@ fn commit(
             History::direct_reply_quote(&tx, &target.core, &address.0, address.1, target.id)
                 .map_err(StoreError::from)?
                 .ok_or(ApiError::NotFound)?;
-        prompt = format!(
-            "The user is replying to this excerpt from your earlier message (a JSON string for context):\n{}\n\nCurrent task:\n{prompt}",
-            json!(quote.text)
-        );
+        if choice_quote.is_none() {
+            prompt = format!(
+                "The user is replying to this excerpt from your earlier message (a JSON string for context):\n{}\n\nCurrent task:\n{prompt}",
+                json!(quote.text)
+            );
+        }
         Some((target.core, quote))
     } else {
         None
     };
+    let raw_journal_text: String;
+    let reply_excerpt: Option<String>;
+    if let Some(q) = choice_quote.as_deref() {
+        prompt = format!("In reply to “{q}”\n{prompt}");
+        raw_journal_text = format!("In reply to “{q}”\n{}", body.text);
+        reply_excerpt = Some(crate::secret_mask::mask(q));
+    } else {
+        raw_journal_text = body.text.clone();
+        reply_excerpt = quote.as_ref().map(|(_, q)| q.text.clone());
+    }
     core::validate_task(&prompt)?;
     // A reply's Core authenticates the excerpt only. Dispatch can follow the bot
     // to a replacement Core unless the caller explicitly pinned the destination.
@@ -277,8 +314,8 @@ fn commit(
     let task: i64 = tx.query_row(
         "INSERT INTO journal(core_id,agent,kind,state,text,at_ms,task_origin,parent_bot_id,detail,in_reply_to,reply_excerpt)
          VALUES(?1,?2,'task','pending',?3,?4,'user',?5,?8,?6,?7) RETURNING id",
-        params![expected_core,bot.agent_name,crate::secret_mask::mask(&body.text),at,bot.id,
-            quote.as_ref().map(|(_,q)| q.id),quote.as_ref().map(|(_,q)| q.text.as_str()), reason], |r| r.get(0)).map_err(StoreError::from)?;
+        params![expected_core,bot.agent_name,crate::secret_mask::mask(&raw_journal_text),at,bot.id,
+            quote.as_ref().map(|(_,q)| q.id),reply_excerpt.as_deref(), reason], |r| r.get(0)).map_err(StoreError::from)?;
     let tag = format!("[SwarmHub message #{task}]\n");
     if prompt.len() + tag.len() <= core::MAX_TASK_BYTES {
         prompt.insert_str(0, &tag);
@@ -297,8 +334,9 @@ fn commit(
                                    bot_message,client_id,requested_template,requested_model)
          VALUES(?1,?2,'',0,?3,?4,?5,?9,1,?6,?7,?8)",
         params![bot.id,expected_core,task,prompt,at,key,body.requested_template,body.requested_model,preempt_after]).map_err(StoreError::from)?;
+    let quota_text = if quote.is_some() { body.text.as_str() } else { raw_journal_text.as_str() };
     if files.is_empty() && bots::quota_fallback::answer(
-        &tx, at, &bot.id, &body.text, quote.as_ref().map(|(_, q)| q.id),
+        &tx, at, &bot.id, quota_text, quote.as_ref().map(|(_, q)| q.id),
     ).map_err(StoreError::from)? {
         tx.execute("UPDATE journal SET state='sent',detail='quota_choice' WHERE id=?1", [task])
             .map_err(StoreError::from)?;
@@ -307,6 +345,18 @@ fn commit(
         tx.commit().map_err(StoreError::from)?;
         bots::desk::kick();
         return Ok(task);
+    }
+    if let Some(choice) = &body.choice_reply {
+        bots::card_life::answer_choice(
+            &tx,
+            at,
+            &bot.id,
+            quote.as_ref().map(|(_, q)| q.id),
+            choice.card,
+            choice_quote.as_deref(),
+            &body.text,
+        )
+        .map_err(StoreError::from)?;
     }
     let status = crate::fast_desk::TaskStatus::begin(&tx, &bot.id, task, earlier, false)
         .map_err(StoreError::from)?;
@@ -747,6 +797,172 @@ fn bot_thread_follows_replacement_without_pinning_the_quoted_core() {
     let destination: String = history.db().unwrap().query_row(
         "SELECT core_id FROM person_pending WHERE task=?1", [second], |r| r.get(0)).unwrap();
     assert_eq!(destination, "replacement");
+}
+
+#[cfg(test)]
+#[test]
+fn choice_reply_durably_enqueues_closes_card_atomically_and_is_idempotent() {
+    let (_dir, history) = bots::testing::journal(&["Alpha"]);
+    let key = bots::testing::session(&history, "Alpha", "t1");
+    let bot = bots::testing::bot(&history, "Alpha");
+    let reply_text = "Choose how to proceed:\n\n```choices\nKeep the old lease?\n- Keep it\n- Replace it\ndefault: Keep it\ndeadline: 30m\n```\n\n```choices\nEnable auto-backup?\n- Yes\n- No\n```";
+    let reply: i64 = {
+        let db = history.db().unwrap();
+        history::publish_reply_on(&db, &key, "agent", reply_text, None).unwrap();
+        db.query_row("SELECT id FROM journal WHERE reply_for=?1", [&key], |r| r.get(0)).unwrap()
+    };
+    let set = bots::Settings::default();
+    bots::testing::at(&history, history::now(), &set, |ctx| {
+        assert_eq!(bots::card_life::record(ctx, &bot, &key, reply, reply_text).unwrap(), 2);
+        ctx.db
+            .execute(
+                "INSERT INTO bot_card_defaults (bot,launch_key,reply,card,question,option,minutes,due_ms,state,posted_ms,created_ms)
+                 VALUES (?1,?2,?3,0,'Keep the old lease?','Keep it',30,?4,'waiting',?5,?5)",
+                params![bot.id, key, reply, history::now() + 1_800_000, history::now()],
+            )
+            .unwrap();
+        Ok(())
+    });
+    let payload = json!({
+        "text": "Keep it",
+        "client_message_id": "choice-click-1",
+        "reply_to": {"core": "core", "id": reply},
+        "choice_reply": {
+            "card": 0,
+            "card_key": "picked.1",
+            "quote": "Alpha: Keep the old lease?"
+        }
+    });
+    let task = admit(&history, "alpha-id", serde_json::from_value(payload.clone()).unwrap(), &[]).unwrap();
+    // Idempotent retry returns the exact same task ID without inserting a second task.
+    assert_eq!(
+        admit(&history, "alpha-id", serde_json::from_value(payload).unwrap(), &[]).unwrap(),
+        task
+    );
+    {
+        let db = history.db().unwrap();
+        let pending = History::pending_person_messages(&db).unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].task, task);
+        assert!(pending[0].prompt.contains("In reply to “Alpha: Keep the old lease?”\nKeep it"), "{}", pending[0].prompt);
+        let (j_text, in_reply_to, excerpt): (String, Option<i64>, Option<String>) = db
+            .query_row("SELECT text,in_reply_to,reply_excerpt FROM journal WHERE id=?1", [task], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })
+            .unwrap();
+        assert_eq!(j_text, "In reply to “Alpha: Keep the old lease?”\nKeep it");
+        assert_eq!(in_reply_to, Some(reply));
+        assert_eq!(excerpt.as_deref(), Some("Alpha: Keep the old lease?"));
+        let states: Vec<(i64, String)> = db
+            .prepare("SELECT card,state FROM bot_cards WHERE reply=?1 ORDER BY card")
+            .unwrap()
+            .query_map([reply], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(states, vec![(0, "answered".into()), (1, "open".into())]);
+        let default_state: String = db
+            .query_row("SELECT state FROM bot_card_defaults WHERE reply=?1 AND card=0", [reply], |r| r.get(0))
+            .unwrap();
+        assert_eq!(default_state, "answered");
+        // Mark the task delivered to the session and verify card_life::evaluate does NOT falsely close sibling card 1.
+        db.execute("UPDATE journal SET core_id='core',address='t1',created_ms=42,state='sent' WHERE id=?1", [task]).unwrap();
+    }
+    bots::testing::at(&history, history::now(), &set, |ctx| {
+        assert_eq!(bots::card_life::evaluate(ctx).unwrap(), 0);
+        Ok(())
+    });
+    let sibling_state: String = history
+        .db()
+        .unwrap()
+        .query_row("SELECT state FROM bot_cards WHERE reply=?1 AND card=1", [reply], |r| r.get(0))
+        .unwrap();
+    assert_eq!(sibling_state, "open");
+}
+
+#[cfg(test)]
+#[test]
+fn choice_reply_validates_payload_and_closes_without_ordinal_via_quote() {
+    let (_dir, history) = bots::testing::journal(&["Alpha"]);
+    let key = bots::testing::session(&history, "Alpha", "t1");
+    let bot = bots::testing::bot(&history, "Alpha");
+    let reply_text = "```choices\nShip now?\n- Yes\n- No\n```";
+    let reply: i64 = {
+        let db = history.db().unwrap();
+        history::publish_reply_on(&db, &key, "agent", reply_text, None).unwrap();
+        db.query_row("SELECT id FROM journal WHERE reply_for=?1", [&key], |r| r.get(0)).unwrap()
+    };
+    let set = bots::Settings::default();
+    bots::testing::at(&history, history::now(), &set, |ctx| {
+        assert_eq!(bots::card_life::record(ctx, &bot, &key, reply, reply_text).unwrap(), 1);
+        Ok(())
+    });
+    // Reject negative card ordinal and empty card_key.
+    let bad_card: Message = serde_json::from_value(json!({
+        "text": "Yes", "client_message_id": "bad-1", "choice_reply": {"card": -1}
+    })).unwrap();
+    assert!(admit(&history, "alpha-id", bad_card, &[]).is_err());
+    let bad_key: Message = serde_json::from_value(json!({
+        "text": "Yes", "client_message_id": "bad-2", "choice_reply": {"card_key": "  "}
+    })).unwrap();
+    assert!(admit(&history, "alpha-id", bad_key, &[]).is_err());
+    // Quote-only choice_reply (no ordinal, no reply_to) still closes the open card atomically.
+    let ok: Message = serde_json::from_value(json!({
+        "text": "Yes",
+        "client_message_id": "quote-only-1",
+        "choice_reply": {"card_key": "picked.inferred", "quote": "Alpha: Ship now?"}
+    })).unwrap();
+    let task = admit(&history, "alpha-id", ok, &[]).unwrap();
+    assert!(task > 0);
+    let state: String = history
+        .db()
+        .unwrap()
+        .query_row("SELECT state FROM bot_cards WHERE reply=?1 AND card=0", [reply], |r| r.get(0))
+        .unwrap();
+    assert_eq!(state, "answered");
+}
+
+#[cfg(test)]
+#[test]
+fn choice_reply_targeting_closed_card_does_not_close_sibling_with_same_question() {
+    let (_dir, history) = bots::testing::journal(&["Alpha"]);
+    let key = bots::testing::session(&history, "Alpha", "t1");
+    let bot = bots::testing::bot(&history, "Alpha");
+    let reply_text = "```choices\nProceed?\n- Yes\n- No\n```\n\n```choices\nProceed?\n- Yes\n- No\n```";
+    let reply: i64 = {
+        let db = history.db().unwrap();
+        history::publish_reply_on(&db, &key, "agent", reply_text, None).unwrap();
+        db.query_row("SELECT id FROM journal WHERE reply_for=?1", [&key], |r| r.get(0)).unwrap()
+    };
+    let set = bots::Settings::default();
+    bots::testing::at(&history, history::now(), &set, |ctx| {
+        assert_eq!(bots::card_life::record(ctx, &bot, &key, reply, reply_text).unwrap(), 2);
+        Ok(())
+    });
+    let first: Message = serde_json::from_value(json!({
+        "text": "Yes",
+        "client_message_id": "dup-card-0-first",
+        "reply_to": {"core": "core", "id": reply},
+        "choice_reply": {"card": 0, "card_key": "picked.0", "quote": "Alpha: Proceed?"}
+    })).unwrap();
+    assert!(admit(&history, "alpha-id", first, &[]).unwrap() > 0);
+    // A second message targeting the already-answered card 0 must not fall through to quote-match open sibling card 1.
+    let second: Message = serde_json::from_value(json!({
+        "text": "Yes",
+        "client_message_id": "dup-card-0-second",
+        "reply_to": {"core": "core", "id": reply},
+        "choice_reply": {"card": 0, "card_key": "picked.0", "quote": "Alpha: Proceed?"}
+    })).unwrap();
+    assert!(admit(&history, "alpha-id", second, &[]).unwrap() > 0);
+    let db = history.db().unwrap();
+    let states: Vec<(i64, String)> = db
+        .prepare("SELECT card,state FROM bot_cards WHERE reply=?1 ORDER BY card")
+        .unwrap()
+        .query_map([reply], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(states, vec![(0, "answered".into()), (1, "open".into())]);
 }
 
 /// Only the roster and Core are simulated. The browser uploads to the actual HTTP

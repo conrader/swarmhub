@@ -166,6 +166,19 @@ extension AppStore {
                     }
                 }
                 if status.state == "pending" { return true }
+                if status.state == "sent" && status.detail == "quota_choice" {
+                    updateHerdrDelivery(.sent, for: row, in: conversation)
+                    trigger(of: row, in: conversation)?.retireWorkspaceStatus()
+                    row.deliveryReceipt = nil
+                    if row.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                       let rowIndex = conversation.messages.firstIndex(where: { $0 === row }) {
+                        conversation.messages.remove(at: rowIndex)
+                    }
+                    bot.objectWillChange.send()
+                    objectWillChange.send()
+                    save()
+                    return false
+                }
                 if status.state == "not_sent" { outcome = .notSent(status.detail) }
                 else if status.state == "sent" || status.state == "start_not_observed" {
                     journalCore = status.core
