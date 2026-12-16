@@ -123,11 +123,6 @@ impl PendingStore {
         send: bool,
         auth_base: &str,
     ) -> Result<(Url, String), ApiError> {
-        if send && matches!(config, ClientConfig::Broker(_)) {
-            return Err(ApiError::Conflict(
-                "Hosted one-click sign-in supports read-only Gmail access. Gmail send access requires custom Google OAuth credentials. Go to Settings → Integrations → … → Use custom Google OAuth.",
-            ));
-        }
         let label = sanitize_label(label)?;
         let state = random_token_32()?;
         let verifier = random_token_32()?;
@@ -775,38 +770,64 @@ async fn oauth_start(
     })))
 }
 
-pub(crate) async fn finish_oauth_callback(
-    w: Workspace,
-    pending: PendingAuth,
-    code: Option<&str>,
-    error: Option<&str>,
-) -> Response {
-    let success = if let (Some(vault), Some(code)) = (
-        w.vault.as_ref(),
-        code.filter(|c| !c.is_empty() && error.is_none()),
-    ) {
-        complete_pending_with_endpoints(
-            &w.history,
-            vault,
-            pending,
-            &OAuthEndpoints::default(),
-            code,
-        )
-        .await
-        .is_ok()
-    } else {
-        false
-    };
-    redirect_callback_result(success)
+fn html_escape(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(ch),
+        }
+    }
+    out
 }
 
-fn redirect_callback_result(success: bool) -> Response {
-    let mut response = Redirect::to(if success {
-        "/gmail/oauth/connected"
+fn sanitize_error_token(raw: &str) -> String {
+    raw.chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | ' '))
+        .take(64)
+        .collect::<String>()
+        .trim()
+        .to_owned()
+}
+
+fn format_oauth_error(raw: &str) -> String {
+    let token = sanitize_error_token(raw);
+    if token.is_empty() {
+        "Google authorization was not completed.".to_owned()
     } else {
-        "/gmail/oauth/incomplete"
-    })
-    .into_response();
+        format!("Google authorization was not completed ({token}).")
+    }
+}
+
+fn safe_callback_error(err: &ApiError) -> &'static str {
+    match err {
+        ApiError::ConnectedFiles(msg)
+        | ApiError::Conflict(msg)
+        | ApiError::PayloadTooLarge(msg)
+        | ApiError::TooMany(msg)
+        | ApiError::Core(Failure::Input(msg)) => msg,
+        ApiError::Storage(_) => "Could not save Gmail account in SwarmHub storage.",
+        _ => "Could not complete Gmail sign-in.",
+    }
+}
+
+fn render_callback_error(reason: &str) -> Response {
+    let html = format!(
+        "<!doctype html><meta charset=utf-8><title>Gmail setup incomplete</title>\
+         <style>body{{font-family:-apple-system,BlinkMacSystemFont,sans-serif;max-width:520px;margin:64px auto;padding:0 20px;color:#1d1d1f}}h1{{font-size:22px}}p{{color:#515154;line-height:1.5}}</style>\
+         <h1>Gmail setup incomplete</h1>\
+         <p>{}</p><p>Return to SwarmHub Settings → Integrations and try connecting again.</p>",
+        html_escape(reason)
+    );
+    let mut response = (StatusCode::OK, Html(html)).into_response();
+    response.headers_mut().insert(
+        HeaderName::from_static("cache-control"),
+        HeaderValue::from_static("no-store"),
+    );
     response.headers_mut().insert(
         HeaderName::from_static("referrer-policy"),
         HeaderValue::from_static("no-referrer"),
@@ -814,15 +835,86 @@ fn redirect_callback_result(success: bool) -> Response {
     response
 }
 
+fn redirect_connected() -> Response {
+    let mut response = Redirect::to("/gmail/oauth/connected").into_response();
+    response.headers_mut().insert(
+        HeaderName::from_static("cache-control"),
+        HeaderValue::from_static("no-store"),
+    );
+    response.headers_mut().insert(
+        HeaderName::from_static("referrer-policy"),
+        HeaderValue::from_static("no-referrer"),
+    );
+    response
+}
+
+pub(crate) async fn finish_oauth_callback(
+    w: Workspace,
+    pending: PendingAuth,
+    code: Option<&str>,
+    error: Option<&str>,
+) -> Response {
+    finish_oauth_callback_with_endpoints(w, pending, &OAuthEndpoints::default(), code, error).await
+}
+
+async fn finish_oauth_callback_with_endpoints(
+    w: Workspace,
+    pending: PendingAuth,
+    endpoints: &OAuthEndpoints,
+    code: Option<&str>,
+    error: Option<&str>,
+) -> Response {
+    if let Some(err) = error.map(str::trim).filter(|e| !e.is_empty()) {
+        let reason = format_oauth_error(err);
+        eprintln!("gmail oauth callback failed: {reason}");
+        return render_callback_error(&reason);
+    }
+    let Some(code) = code.filter(|c| !c.is_empty()) else {
+        let reason = "Missing OAuth authorization code.";
+        eprintln!("gmail oauth callback failed: {reason}");
+        return render_callback_error(reason);
+    };
+    let Some(vault) = w.vault.as_ref() else {
+        let reason = "SwarmHub Vault is not configured on this server.";
+        eprintln!("gmail oauth callback failed: {reason}");
+        return render_callback_error(reason);
+    };
+    match complete_pending_with_endpoints(&w.history, vault, pending, endpoints, code).await {
+        Ok(_) => redirect_connected(),
+        Err(err) => {
+            let reason = safe_callback_error(&err);
+            eprintln!("gmail oauth callback failed: {reason}");
+            render_callback_error(reason)
+        }
+    }
+}
+
 async fn oauth_callback(
     State(w): State<Workspace>,
     Query(query): Query<CallbackQuery>,
 ) -> Response {
+    if let Some(err) = query.error.as_deref().map(str::trim).filter(|e| !e.is_empty()) {
+        let reason = format_oauth_error(err);
+        eprintln!("gmail oauth callback failed: {reason}");
+        return render_callback_error(&reason);
+    }
     let Some(state) = query.state.as_deref().filter(|s| !s.is_empty()) else {
-        return redirect_callback_result(false);
+        let reason = "Missing OAuth state parameter.";
+        eprintln!("gmail oauth callback failed: {reason}");
+        return render_callback_error(reason);
     };
-    let Ok(Some(pending)) = take_pending(w.history.file(), state) else {
-        return redirect_callback_result(false);
+    let pending = match take_pending(w.history.file(), state) {
+        Ok(Some(pending)) => pending,
+        Ok(None) => {
+            let reason = "This Gmail sign-in link has expired or was already used. Start again from SwarmHub.";
+            eprintln!("gmail oauth callback failed: {reason}");
+            return render_callback_error(reason);
+        }
+        Err(_) => {
+            let reason = "Could not validate OAuth state.";
+            eprintln!("gmail oauth callback failed: {reason}");
+            return render_callback_error(reason);
+        }
     };
     finish_oauth_callback(w, pending, query.code.as_deref(), query.error.as_deref()).await
 }
@@ -837,7 +929,7 @@ async fn incomplete() -> (StatusCode, Html<&'static str>) {
     (
         StatusCode::OK,
         Html(
-            "<!doctype html><meta charset=utf-8><title>Gmail setup incomplete</title><h1>Gmail setup incomplete</h1><p>Return to SwarmHub Settings → Integrations and try connecting again. Ensure your Google OAuth client has the local callback URI authorized.</p>",
+            "<!doctype html><meta charset=utf-8><title>Gmail setup incomplete</title><h1>Gmail setup incomplete</h1><p>Return to SwarmHub Settings → Integrations and try connecting again.</p>",
         ),
     )
 }
@@ -955,18 +1047,34 @@ mod tests {
     }
 
     #[test]
-    fn gmail_broker_rejects_send_before_creating_pending_authorization() {
+    fn gmail_broker_allows_send_and_requests_read_send_scopes() {
         let store = PendingStore::new();
         let config = ClientConfig::Broker("https://broker.example".into());
-        let result = store.begin(
-            Path::new("workspace"), &config, crate::google_oauth_broker::fixture::REDIRECT,
-            "", true, GOOGLE_AUTH_URL,
+        let (url, state) = store
+            .begin(
+                Path::new("workspace"),
+                &config,
+                crate::google_oauth_broker::fixture::REDIRECT,
+                "Ops",
+                true,
+                GOOGLE_AUTH_URL,
+            )
+            .unwrap();
+        assert_eq!(
+            url.as_str().split('?').next().unwrap(),
+            "https://broker.example/v1/google/oauth/start"
         );
-        assert!(matches!(result, Err(ApiError::Conflict(message))
-            if message.contains("read-only Gmail")
-                && message.contains("Gmail send access requires custom Google OAuth credentials")
-                && message.contains("Settings → Integrations → … → Use custom Google OAuth")));
-        assert!(store.entries.lock().unwrap().is_empty());
+        let params: HashMap<String, String> = url
+            .query_pairs()
+            .map(|(k, v)| (k.into_owned(), v.into_owned()))
+            .collect();
+        assert_eq!(params["state"], state);
+        assert!(params["scope"].contains(SCOPE_GMAIL_READONLY));
+        assert!(params["scope"].contains(SCOPE_GMAIL_SEND));
+        assert!(params["scope"].contains(SCOPE_USERINFO_EMAIL));
+        let taken = store.take(Path::new("workspace"), &state).unwrap().unwrap();
+        assert!(taken.send);
+        assert_eq!(taken.label, "Ops");
     }
 
     #[tokio::test]
@@ -1343,6 +1451,167 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM gmail_accounts", [], |row| row.get(0))
             .unwrap();
         assert_eq!(count, 0);
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn render_callback_error_sets_security_headers_and_escapes_html() {
+        let response = render_callback_error(r#"Bad <script>alert("x")</script> & 'err'"#);
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response
+                .headers()
+                .get("cache-control")
+                .and_then(|v| v.to_str().ok()),
+            Some("no-store")
+        );
+        assert_eq!(
+            response
+                .headers()
+                .get("referrer-policy")
+                .and_then(|v| v.to_str().ok()),
+            Some("no-referrer")
+        );
+        let body = axum::body::to_bytes(response.into_body(), 16 * 1024)
+            .await
+            .unwrap();
+        let html = String::from_utf8(body.to_vec()).unwrap();
+        assert!(html.contains("Gmail setup incomplete"));
+        assert!(html.contains("Bad &lt;script&gt;alert(&quot;x&quot;)&lt;/script&gt; &amp; &#39;err&#39;"));
+        assert!(!html.contains("<script>"));
+        assert!(!html.contains("local callback URI"));
+    }
+
+    #[tokio::test]
+    async fn finish_oauth_callback_renders_exact_safe_error_and_redirects_on_success() {
+        let temp = tempfile::tempdir().unwrap();
+        let history = History::open_at(&temp.path().join("workspace")).unwrap();
+        let vault = Vault::fixture();
+        vault
+            .put_connector(
+                &history,
+                OAUTH_CLIENT_VAULT_KEY,
+                r#"{"client_id":"cid","client_secret":"csec"}"#.into(),
+            )
+            .unwrap();
+
+        let mock_app = Router::new()
+            .route(
+                "/token",
+                post(|Form(form): Form<HashMap<String, String>>| async move {
+                    if form.get("code").map(String::as_str) == Some("bad-secret-code-999") {
+                        return (StatusCode::BAD_REQUEST, Json(json!({"error": "invalid_grant"})))
+                            .into_response();
+                    }
+                    (
+                        StatusCode::OK,
+                        Json(json!({
+                            "scope": scope_string(false),
+                            "access_token": "acc-ok",
+                            "refresh_token": "ref-ok",
+                            "expires_in": 3600
+                        })),
+                    )
+                        .into_response()
+                }),
+            )
+            .route(
+                "/profile",
+                get(|| async { Json(json!({"emailAddress": "alice@example.com"})) }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, mock_app).await.unwrap();
+        });
+
+        let endpoints = OAuthEndpoints {
+            auth_url: format!("http://{addr}/auth"),
+            token_url: format!("http://{addr}/token"),
+            profile_url: format!("http://{addr}/profile"),
+            userinfo_url: format!("http://{addr}/userinfo"),
+            https_only: false,
+        };
+        let store = PendingStore::new();
+        let config = load_client_config(&history, Some(&vault)).unwrap().unwrap();
+        let make_pending = || {
+            let (_, state) = store
+                .begin(
+                    history.file(),
+                    &config,
+                    "http://127.0.0.1:8787/api/integrations/google/oauth/callback",
+                    "Work",
+                    false,
+                    &endpoints.auth_url,
+                )
+                .unwrap();
+            store.take(history.file(), &state).unwrap().unwrap()
+        };
+
+        // 1. OAuth error query param is sanitized and rendered directly with security headers.
+        let mut w = crate::steer_turn_tests::test_workspace(temp.path().join("core.sock"), history.clone());
+        w.vault = Some(vault.clone());
+        let res = finish_oauth_callback_with_endpoints(
+            w.clone(),
+            make_pending(),
+            &endpoints,
+            None,
+            Some("access_denied<script>"),
+        )
+        .await;
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(res.headers().get("cache-control").and_then(|v| v.to_str().ok()), Some("no-store"));
+        assert_eq!(res.headers().get("referrer-policy").and_then(|v| v.to_str().ok()), Some("no-referrer"));
+        let html = String::from_utf8(axum::body::to_bytes(res.into_body(), 16 * 1024).await.unwrap().to_vec()).unwrap();
+        assert!(html.contains("access_deniedscript"));
+        assert!(!html.contains("<script>"));
+
+        // 2. Token exchange error surfaces exact safe ApiError reason without leaking code.
+        let res = finish_oauth_callback_with_endpoints(
+            w.clone(),
+            make_pending(),
+            &endpoints,
+            Some("bad-secret-code-999"),
+            None,
+        )
+        .await;
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(res.headers().get("cache-control").and_then(|v| v.to_str().ok()), Some("no-store"));
+        assert_eq!(res.headers().get("referrer-policy").and_then(|v| v.to_str().ok()), Some("no-referrer"));
+        let html = String::from_utf8(axum::body::to_bytes(res.into_body(), 16 * 1024).await.unwrap().to_vec()).unwrap();
+        assert!(html.contains("Google OAuth rejected the authorization code."));
+        assert!(!html.contains("bad-secret-code-999"));
+        assert!(!html.contains("local callback URI"));
+
+        // 3. Missing Vault surfaces clear error.
+        let mut no_vault = w.clone();
+        no_vault.vault = None;
+        let res = finish_oauth_callback_with_endpoints(
+            no_vault,
+            make_pending(),
+            &endpoints,
+            Some("good-code"),
+            None,
+        )
+        .await;
+        assert_eq!(res.status(), StatusCode::OK);
+        let html = String::from_utf8(axum::body::to_bytes(res.into_body(), 16 * 1024).await.unwrap().to_vec()).unwrap();
+        assert!(html.contains("SwarmHub Vault is not configured"));
+
+        // 4. Successful exchange redirects to /gmail/oauth/connected with no-store & no-referrer.
+        let res = finish_oauth_callback_with_endpoints(
+            w,
+            make_pending(),
+            &endpoints,
+            Some("good-code"),
+            None,
+        )
+        .await;
+        assert!(res.status().is_redirection());
+        assert_eq!(res.headers().get("location").and_then(|v| v.to_str().ok()), Some("/gmail/oauth/connected"));
+        assert_eq!(res.headers().get("cache-control").and_then(|v| v.to_str().ok()), Some("no-store"));
+        assert_eq!(res.headers().get("referrer-policy").and_then(|v| v.to_str().ok()), Some("no-referrer"));
 
         server.abort();
     }

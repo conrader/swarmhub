@@ -2902,21 +2902,25 @@ mod tests {
             .1
             .into_owned();
 
-        // 2. Shared callback dispatches Gmail state -> Gmail handler (303 -> /gmail/oauth/incomplete).
+        // 2. Shared callback dispatches Gmail state -> Gmail handler (200 HTML with error reason).
         let gmail_cb = client
             .get(format!("{expected_redirect}?state={gmail_state}&error=access_denied"))
             .send()
             .await
             .unwrap();
-        assert!(gmail_cb.status().is_redirection());
+        assert_eq!(gmail_cb.status(), StatusCode::OK);
         assert_eq!(
-            gmail_cb.headers().get(header::LOCATION).and_then(|v| v.to_str().ok()),
-            Some("/gmail/oauth/incomplete")
+            gmail_cb.headers().get("cache-control").and_then(|v| v.to_str().ok()),
+            Some("no-store")
         );
         assert_eq!(
             gmail_cb.headers().get("referrer-policy").and_then(|v| v.to_str().ok()),
             Some("no-referrer")
         );
+        let gmail_html = gmail_cb.text().await.unwrap();
+        assert!(gmail_html.contains("Gmail setup incomplete"));
+        assert!(gmail_html.contains("access_denied"));
+        assert!(!gmail_html.contains("local callback URI"));
 
         // 3. Shared callback dispatches Google Drive state -> Google Drive handler (200 HTML).
         let gdrive_cb = client

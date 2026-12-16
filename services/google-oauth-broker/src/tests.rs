@@ -175,14 +175,14 @@ async fn oauth_roundtrip() {
             assert_eq!(back[field], val);
         }
     }
-    let gmail_send = format!("{GMAIL} https://www.googleapis.com/auth/gmail.send");
+    let gmail_modify = format!("{GMAIL} https://www.googleapis.com/auth/gmail.modify");
     for (index, bad) in [
         (0, "https://evil.org"),
         (1, ""),
         (2, "short"),
         (3, "plain"),
         (4, "https://www.googleapis.com/auth/gmail.send"),
-        (4, gmail_send.as_str()),
+        (4, gmail_modify.as_str()),
         (5, "gdrive"),
     ] {
         let old = q[index].1;
@@ -275,9 +275,15 @@ async fn rejects_unapproved_google_scopes_on_exchange_and_refresh() {
     for (scope, refresh_ok) in [
         (
             Some(
-                "https://www.googleapis.com/auth/gmail.readonly https://www.googleapis.com/auth/userinfo.email https://www.googleapis.com/auth/gmail.send",
+                "https://www.googleapis.com/auth/gmail.readonly https://www.googleapis.com/auth/userinfo.email https://www.googleapis.com/auth/gmail.modify",
             ),
             false,
+        ),
+        (
+            Some(
+                "https://www.googleapis.com/auth/gmail.readonly https://www.googleapis.com/auth/userinfo.email https://www.googleapis.com/auth/gmail.send",
+            ),
+            true,
         ),
         (Some(""), false),
         (None, true),
@@ -321,5 +327,299 @@ async fn rejects_unsigned_codes_and_unknown_grants() {
             .await
             .unwrap();
         assert!(response.status().is_client_error());
+    }
+}
+
+#[tokio::test]
+async fn accepts_openid_and_email_returned_scopes_on_exchange_and_refresh() {
+    const GMAIL_SEND: &str =
+        "https://www.googleapis.com/auth/gmail.readonly https://www.googleapis.com/auth/gmail.send https://www.googleapis.com/auth/userinfo.email";
+    const DRIVE_RO: &str =
+        "https://www.googleapis.com/auth/drive.readonly https://www.googleapis.com/auth/userinfo.email";
+    const DRIVE_RW: &str =
+        "https://www.googleapis.com/auth/drive https://www.googleapis.com/auth/userinfo.email";
+    const GCAL_RO: &str =
+        "https://www.googleapis.com/auth/calendar.readonly https://www.googleapis.com/auth/userinfo.email";
+    const GCAL_RW: &str =
+        "https://www.googleapis.com/auth/calendar.events https://www.googleapis.com/auth/calendar.readonly https://www.googleapis.com/auth/userinfo.email";
+
+    let key = hmac::Key::new(hmac::HMAC_SHA256, b"key");
+    let cases: &[(&str, &str, &[&'static str])] = &[
+        (
+            "gmail",
+            GMAIL,
+            &[
+                "https://www.googleapis.com/auth/gmail.readonly https://www.googleapis.com/auth/userinfo.email openid",
+                "https://www.googleapis.com/auth/gmail.readonly email openid",
+                "openid https://www.googleapis.com/auth/userinfo.email email https://www.googleapis.com/auth/gmail.readonly",
+            ],
+        ),
+        (
+            "gmail",
+            GMAIL_SEND,
+            &[
+                "https://www.googleapis.com/auth/gmail.readonly https://www.googleapis.com/auth/gmail.send https://www.googleapis.com/auth/userinfo.email openid",
+                "https://www.googleapis.com/auth/gmail.readonly https://www.googleapis.com/auth/gmail.send email openid",
+            ],
+        ),
+        (
+            "gdrive",
+            DRIVE_RO,
+            &[
+                "https://www.googleapis.com/auth/drive.readonly https://www.googleapis.com/auth/userinfo.email openid",
+                "https://www.googleapis.com/auth/drive.readonly email openid",
+            ],
+        ),
+        (
+            "gdrive",
+            DRIVE_RW,
+            &[
+                "https://www.googleapis.com/auth/drive https://www.googleapis.com/auth/userinfo.email openid",
+                "https://www.googleapis.com/auth/drive email openid",
+            ],
+        ),
+        (
+            "gcal",
+            GCAL_RO,
+            &[
+                "https://www.googleapis.com/auth/calendar.readonly https://www.googleapis.com/auth/userinfo.email openid",
+                "https://www.googleapis.com/auth/calendar.readonly email openid",
+            ],
+        ),
+        (
+            "gcal",
+            GCAL_RW,
+            &[
+                "https://www.googleapis.com/auth/calendar.events https://www.googleapis.com/auth/calendar.readonly https://www.googleapis.com/auth/userinfo.email openid",
+                "https://www.googleapis.com/auth/calendar.events https://www.googleapis.com/auth/calendar.readonly email openid",
+            ],
+        ),
+    ];
+
+    for &(service, requested, returned_variants) in cases {
+        let ticket = sign(
+            &key,
+            &Claims {
+                service: service.into(),
+                scopes: requested.into(),
+                client_state: STATE.into(),
+                redirect_uri: REDIRECT.into(),
+                code: Some("x&y".into()),
+                exp: now() + 120,
+            },
+        );
+        let exchange = json!({
+            "grant_type": "authorization_code",
+            "code": ticket,
+            "code_verifier": "v".repeat(43)
+        });
+        let refresh = json!({"grant_type": "refresh_token", "refresh_token": "rotating"});
+        for &returned in returned_variants {
+            let (http, base) = fixture(Some(returned)).await;
+            for (request, expected_token) in [(&exchange, "initial"), (&refresh, "fresh")] {
+                let res = http
+                    .post(format!("{base}/token"))
+                    .json(request)
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    res.status(),
+                    Status::OK,
+                    "expected 200 OK for service={service} returned={returned}"
+                );
+                let body: serde_json::Value = res.json().await.unwrap();
+                assert_eq!(body["access_token"], expected_token);
+            }
+        }
+    }
+
+    // Refresh may also return combined drive + drive.readonly + email + openid.
+    let (http, base) = fixture(Some(
+        "https://www.googleapis.com/auth/drive https://www.googleapis.com/auth/drive.readonly email openid",
+    ))
+    .await;
+    let res = http
+        .post(format!("{base}/token"))
+        .json(&json!({"grant_type": "refresh_token", "refresh_token": "rotating"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), Status::OK);
+}
+
+#[tokio::test]
+async fn rejects_unapproved_returned_scopes_and_strict_start_scopes() {
+    const GCAL_RO: &str =
+        "https://www.googleapis.com/auth/calendar.readonly https://www.googleapis.com/auth/userinfo.email";
+
+    let key = hmac::Key::new(hmac::HMAC_SHA256, b"key");
+    let make_ticket = |service: &str, scopes: &str| {
+        sign(
+            &key,
+            &Claims {
+                service: service.into(),
+                scopes: scopes.into(),
+                client_state: STATE.into(),
+                redirect_uri: REDIRECT.into(),
+                code: Some("x&y".into()),
+                exp: now() + 120,
+            },
+        )
+    };
+    let gmail_exchange = json!({
+        "grant_type": "authorization_code",
+        "code": make_ticket("gmail", GMAIL),
+        "code_verifier": "v".repeat(43)
+    });
+    let gcal_ro_exchange = json!({
+        "grant_type": "authorization_code",
+        "code": make_ticket("gcal", GCAL_RO),
+        "code_verifier": "v".repeat(43)
+    });
+    let refresh = json!({"grant_type": "refresh_token", "refresh_token": "rotating"});
+
+    // Always rejected on both exchange and refresh:
+    for bad_scope in [
+        "openid",
+        "email openid",
+        "https://www.googleapis.com/auth/userinfo.email openid",
+        "https://www.googleapis.com/auth/gmail.send email openid",
+        "https://www.googleapis.com/auth/gmail.readonly email openid profile",
+        "https://www.googleapis.com/auth/gmail.readonly https://www.googleapis.com/auth/userinfo.email https://www.googleapis.com/auth/userinfo.profile openid",
+        "https://www.googleapis.com/auth/gmail.readonly https://www.googleapis.com/auth/gmail.modify email openid",
+    ] {
+        let (http, base) = fixture(Some(bad_scope)).await;
+        for req in [&gmail_exchange, &refresh] {
+            let res = http
+                .post(format!("{base}/token"))
+                .json(req)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(res.status(), BAD, "expected 400 for scope={bad_scope}");
+            assert!(res.bytes().await.unwrap().is_empty());
+        }
+    }
+
+    // gmail.send returned for a readonly Gmail request -> rejected on exchange.
+    let (http, base) = fixture(Some(
+        "https://www.googleapis.com/auth/gmail.readonly https://www.googleapis.com/auth/gmail.send email openid",
+    ))
+    .await;
+    let res = http
+        .post(format!("{base}/token"))
+        .json(&gmail_exchange)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), BAD);
+
+    // Full /start -> /callback -> /token roundtrip for Gmail read+send with openid/email.
+    const GMAIL_SEND: &str =
+        "https://www.googleapis.com/auth/gmail.readonly https://www.googleapis.com/auth/gmail.send https://www.googleapis.com/auth/userinfo.email";
+    let (http, base) = fixture(Some(
+        "https://www.googleapis.com/auth/gmail.readonly https://www.googleapis.com/auth/gmail.send email openid",
+    ))
+    .await;
+    let challenge = B64.encode([42; 32]);
+    let google = location(
+        http.get(format!("{base}/start"))
+            .query(&[
+                ("redirect_uri", REDIRECT),
+                ("state", STATE),
+                ("code_challenge", challenge.as_str()),
+                ("code_challenge_method", "S256"),
+                ("scope", GMAIL_SEND),
+                ("service", "gmail"),
+            ])
+            .send()
+            .await
+            .unwrap(),
+    );
+    let pairs: HashMap<_, _> = google.query_pairs().collect();
+    let cb = location(
+        http.get(format!("{base}/callback"))
+            .query(&[("state", pairs["state"].as_ref()), ("code", "x&y")])
+            .send()
+            .await
+            .unwrap(),
+    );
+    let back: HashMap<_, _> = cb.query_pairs().collect();
+    let send_ticket = back["code"].to_string();
+    for (req, expected) in [
+        (
+            json!({"grant_type": "authorization_code", "code": send_ticket, "code_verifier": "v".repeat(43)}),
+            "initial",
+        ),
+        (
+            json!({"grant_type": "refresh_token", "refresh_token": "rotating"}),
+            "fresh",
+        ),
+    ] {
+        let res = http
+            .post(format!("{base}/token"))
+            .json(&req)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), Status::OK);
+        let body: serde_json::Value = res.json().await.unwrap();
+        assert_eq!(body["access_token"], expected);
+    }
+
+    // Drive returned for a Gmail request -> rejected on exchange.
+    let (http, base) = fixture(Some(
+        "https://www.googleapis.com/auth/drive https://www.googleapis.com/auth/userinfo.email openid",
+    ))
+    .await;
+    let res = http
+        .post(format!("{base}/token"))
+        .json(&gmail_exchange)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), BAD);
+
+    // calendar.events returned for a readonly Calendar request -> rejected on exchange.
+    let (http, base) = fixture(Some(
+        "https://www.googleapis.com/auth/calendar.events https://www.googleapis.com/auth/calendar.readonly email openid",
+    ))
+    .await;
+    let res = http
+        .post(format!("{base}/token"))
+        .json(&gcal_ro_exchange)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), BAD);
+
+    // Strict /start contract: incoming start with openid or bare email is still rejected.
+    let challenge = B64.encode([42; 32]);
+    let (http, base) = fixture(Some(GMAIL)).await;
+    for bad_start_scope in [
+        "https://www.googleapis.com/auth/gmail.readonly https://www.googleapis.com/auth/userinfo.email openid",
+        "https://www.googleapis.com/auth/gmail.readonly email",
+        "https://www.googleapis.com/auth/gmail.readonly email openid",
+        "openid",
+    ] {
+        let res = http
+            .get(format!("{base}/start"))
+            .query(&[
+                ("redirect_uri", REDIRECT),
+                ("state", STATE),
+                ("code_challenge", challenge.as_str()),
+                ("code_challenge_method", "S256"),
+                ("scope", bad_start_scope),
+                ("service", "gmail"),
+            ])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            res.status(),
+            BAD,
+            "expected /start to reject scope={bad_start_scope}"
+        );
     }
 }
