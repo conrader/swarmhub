@@ -7,6 +7,8 @@ use std::{collections::BTreeMap, sync::{Arc, Mutex}};
 
 const MAX_BODY: usize = 3 * 1024;
 const MAX_INJECTION: usize = 6 * 1024;
+const MAX_INJECTION_SLOTS: usize = 2;
+const MAX_ALWAYS_SLOTS: usize = 1;
 const DAY: i64 = 86_400_000;
 const HEADINGS: [&str; 4] = [
     "## Canonical State",
@@ -169,24 +171,29 @@ pub(crate) struct PlaybookSummary {
 }
 
 pub(crate) fn enabled_summaries(db: &Connection, bot: &str) -> rusqlite::Result<Vec<PlaybookSummary>> {
-    let mut rows = enabled_for_bot(db, bot)?;
-    rows.sort_by(|a, b| {
-        b.is_always()
-            .cmp(&a.is_always())
-            .then_with(|| b.priority.cmp(&a.priority))
-            .then_with(|| a.slug.cmp(&b.slug))
-    });
-    Ok(rows
+    let mut entries: Vec<(bool, i64, PlaybookSummary)> = enabled_for_bot(db, bot)?
         .into_iter()
         .map(|row| {
             let always = row.is_always();
-            PlaybookSummary {
-                slug: row.slug,
-                title: row.title,
+            let priority = row.priority;
+            (
                 always,
-            }
+                priority,
+                PlaybookSummary {
+                    slug: row.slug,
+                    title: row.title,
+                    always,
+                },
+            )
         })
-        .collect())
+        .collect();
+    entries.sort_by(|(a_always, a_priority, a), (b_always, b_priority, b)| {
+        b_always
+            .cmp(a_always)
+            .then_with(|| b_priority.cmp(a_priority))
+            .then_with(|| a.slug.cmp(&b.slug))
+    });
+    Ok(entries.into_iter().map(|(_, _, summary)| summary).collect())
 }
 
 fn enabled_for_bot(db: &Connection, bot: &str) -> rusqlite::Result<Vec<Playbook>> {
@@ -298,24 +305,64 @@ pub(crate) fn match_turn(db: &Connection, bot: &str, task: &str, error_tags: &[S
 
 fn match_at(db: &Connection, bot: &str, task: &str, error_tags: &[String], now: i64) -> rusqlite::Result<String> {
     let lower = task.to_lowercase();
-    let mut ranked: Vec<_> = enabled_for_bot(db, bot)?.into_iter().filter_map(|row| {
+    let mut always_candidates = Vec::new();
+    let mut turn_candidates = Vec::new();
+    for row in enabled_for_bot(db, bot)? {
         let (always, hits) = match_info(&row, task, &lower, error_tags);
-        (always || hits > 0).then_some((always, hits, row))
-    }).collect();
-    ranked.sort_by(|(a_always, a_hits, x), (b_always, b_hits, y)| {
-        b_always.cmp(a_always)
-            .then_with(|| b_hits.cmp(a_hits))
-            .then_with(|| y.priority.cmp(&x.priority))
-            .then_with(|| x.slug.cmp(&y.slug))
-    });
-    let mut prefix = String::new();
-    let mut selected = 0;
-    for (_, _, row) in ranked {
+        if !always && hits == 0 {
+            continue;
+        }
         let block = row.render(now);
+        match (always, hits > 0) {
+            (true, true) => {
+                always_candidates.push((hits, row.priority, row.slug.clone(), block.clone()));
+                turn_candidates.push((hits, row.priority, row.slug, block));
+            }
+            (true, false) => always_candidates.push((hits, row.priority, row.slug, block)),
+            (false, true) => turn_candidates.push((hits, row.priority, row.slug, block)),
+            (false, false) => {}
+        }
+    }
+    let rank = |a: &(usize, i64, String, String), b: &(usize, i64, String, String)| {
+        b.0.cmp(&a.0)
+            .then_with(|| b.1.cmp(&a.1))
+            .then_with(|| a.2.cmp(&b.2))
+    };
+    always_candidates.sort_by(rank);
+    turn_candidates.sort_by(rank);
+
+    // Reserve byte budget for the highest-ranked turn-matched playbook so an unconditional
+    // always=true playbook cannot crowd out keyword/regex/error-code matches by slot or size.
+    let turn_reserve = turn_candidates
+        .iter()
+        .map(|(_, _, _, block)| block.len())
+        .find(|&len| len <= MAX_INJECTION)
+        .unwrap_or(0);
+
+    let mut prefix = String::new();
+    let mut selected_slugs = Vec::with_capacity(MAX_INJECTION_SLOTS);
+    let mut always_selected = 0;
+    for (hits, _, slug, block) in always_candidates {
+        let reserve = if hits > 0 { 0 } else { turn_reserve };
+        if prefix.len() + block.len() + reserve <= MAX_INJECTION {
+            prefix.push_str(&block);
+            selected_slugs.push(slug);
+            always_selected += 1;
+            if always_selected == MAX_ALWAYS_SLOTS || selected_slugs.len() == MAX_INJECTION_SLOTS {
+                break;
+            }
+        }
+    }
+    for (_, _, slug, block) in turn_candidates {
+        if selected_slugs.len() == MAX_INJECTION_SLOTS {
+            break;
+        }
+        if selected_slugs.iter().any(|picked| picked == &slug) {
+            continue;
+        }
         if prefix.len() + block.len() <= MAX_INJECTION {
             prefix.push_str(&block);
-            selected += 1;
-            if selected == 2 { break; }
+            selected_slugs.push(slug);
         }
     }
     Ok(prefix)
@@ -676,11 +723,118 @@ mod tests {
             assert!(combined.contains("[Matched Playbook: kw-0"));
 
             // enabled_summaries orders always first, then priority DESC, then slug ASC, and skips disabled/shadowed.
+            let tie_a = Draft {
+                slug: "kw-tie-a".into(),
+                title: "Tie A".into(),
+                triggers: Triggers { keywords: vec!["tie".into()], ..Triggers::default() },
+                priority: 85,
+                stale_after_d: 14,
+                body_md: body.clone(),
+            };
+            let tie_b = Draft {
+                slug: "kw-tie-b".into(),
+                title: "Tie B".into(),
+                triggers: Triggers { keywords: vec!["tie".into()], ..Triggers::default() },
+                priority: 85,
+                stale_after_d: 14,
+                body_md: body.clone(),
+            };
+            command(ctx, Some(&operator), &operator.id, Command::Upsert(tie_b))?.unwrap();
+            command(ctx, Some(&operator), &operator.id, Command::Upsert(tie_a))?.unwrap();
             let summaries = enabled_summaries(ctx.db, &operator.id)?;
             assert_eq!(summaries[0].slug, "profil-zaufany");
             assert!(summaries[0].always);
             assert_eq!(summaries[1].slug, "kw-0");
             assert!(!summaries[1].always);
+            let tie_a_pos = summaries.iter().position(|s| s.slug == "kw-tie-a").unwrap();
+            let tie_b_pos = summaries.iter().position(|s| s.slug == "kw-tie-b").unwrap();
+            assert!(tie_a_pos < tie_b_pos, "equal priority must tie-break by slug ASC");
+            Ok(())
+        }).unwrap();
+    }
+
+    #[test]
+    fn always_playbooks_do_not_starve_turn_matched_playbooks_by_slot_or_budget() {
+        let (_scratch, history) = testing::journal(&["Jarvis", "Operator"]);
+        let bot = testing::bot(&history, "Operator");
+        write(&history, |ctx| {
+            let body = format!(
+                "{}\n- Vault keys\n{}\n1. Verify state\n{}\n1. Execute\n{}\n- Retry once",
+                HEADINGS[0], HEADINGS[1], HEADINGS[2], HEADINGS[3]
+            );
+            // Two always=true playbooks + one lower-priority keyword-matched playbook.
+            for (slug, prio) in [("always-top", 95), ("always-second", 85)] {
+                let draft = Draft {
+                    slug: slug.into(),
+                    title: format!("Standing {slug}"),
+                    triggers: Triggers { always: true, ..Triggers::default() },
+                    priority: prio,
+                    stale_after_d: 14,
+                    body_md: body.clone(),
+                };
+                command(ctx, Some(&bot), &bot.id, Command::Upsert(draft))?.unwrap();
+            }
+            let kw = Draft {
+                slug: "invoice-flow".into(),
+                title: "Invoice flow".into(),
+                triggers: Triggers {
+                    keywords: vec!["invoice".into()],
+                    regex: vec!["(?i)vat-\\d+".into()],
+                    ..Triggers::default()
+                },
+                priority: 40,
+                stale_after_d: 14,
+                body_md: body.clone(),
+            };
+            command(ctx, Some(&bot), &bot.id, Command::Upsert(kw))?.unwrap();
+
+            // Unmatched turn caps unconditional always=true injection to 1 slot (highest priority).
+            let unmatched = match_at(ctx.db, &bot.id, "Sort this grocery list", &[], ctx.now)?;
+            assert_eq!(unmatched.matches("[Matched Playbook:").count(), 1, "{unmatched}");
+            assert!(unmatched.contains("[Matched Playbook: always-top"), "{unmatched}");
+            assert!(!unmatched.contains("always-second"), "{unmatched}");
+
+            // Turn matching keyword/regex gets slot 2 alongside always-top; always-second does not starve it.
+            let matched = match_at(ctx.db, &bot.id, "Process VAT-42 invoice", &[], ctx.now)?;
+            assert_eq!(matched.matches("[Matched Playbook:").count(), 2, "{matched}");
+            assert!(matched.starts_with("[Matched Playbook: always-top"), "{matched}");
+            assert!(matched.contains("[Matched Playbook: invoice-flow"), "{matched}");
+            assert!(!matched.contains("always-second"), "{matched}");
+
+            // Oversized always=true playbook (near MAX_BODY) must not budget-starve an oversized error-code match.
+            command(ctx, Some(&bot), &bot.id, Command::Disable("always-top".into()))?.unwrap();
+            command(ctx, Some(&bot), &bot.id, Command::Disable("always-second".into()))?.unwrap();
+            let mut big_body = body.clone();
+            big_body.push('\n');
+            big_body.push_str(&"x".repeat(MAX_BODY - big_body.len()));
+            let big_always = Draft {
+                slug: "big-always".into(),
+                title: "Big standing".into(),
+                triggers: Triggers { always: true, ..Triggers::default() },
+                priority: 100,
+                stale_after_d: 14,
+                body_md: big_body.clone(),
+            };
+            let big_error = Draft {
+                slug: "big-error".into(),
+                title: "Big error recovery".into(),
+                triggers: Triggers { error_codes: vec!["http:502:api.example".into()], ..Triggers::default() },
+                priority: 50,
+                stale_after_d: 14,
+                body_md: big_body,
+            };
+            command(ctx, Some(&bot), &bot.id, Command::Upsert(big_always))?.unwrap();
+            command(ctx, Some(&bot), &bot.id, Command::Upsert(big_error))?.unwrap();
+
+            // When the error code matches and both cannot fit in MAX_INJECTION, the turn-matched playbook wins.
+            let error_turn = match_at(ctx.db, &bot.id, "Retry API call", &["http:502:api.example".into()], ctx.now)?;
+            assert!(error_turn.len() <= MAX_INJECTION);
+            assert!(error_turn.contains("[Matched Playbook: big-error"), "{error_turn}");
+            assert!(!error_turn.contains("big-always"), "{error_turn}");
+
+            // When no turn-specific playbook matches, big-always is still injected.
+            let plain_turn = match_at(ctx.db, &bot.id, "Routine status check", &[], ctx.now)?;
+            assert!(plain_turn.contains("[Matched Playbook: big-always"), "{plain_turn}");
             Ok(())
         }).unwrap();
     }

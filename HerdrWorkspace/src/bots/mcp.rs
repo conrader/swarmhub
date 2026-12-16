@@ -861,7 +861,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "playbook_upsert",
-            "description": "Save a secret-free Markdown playbook for your bot. Only the main bot may set fleet. Set always: true to inject this playbook on every turn regardless of keyword triggers. Use these H2 sections in order: Canonical State, Preflight (run before delegating or reporting a block), Steps, Known Error Recovery. Begin Preflight and Steps with numbered lists.",
+            "description": "Save a secret-free Markdown playbook for your bot. Only the main bot may set fleet. Set always: true to inject this playbook on every turn regardless of keyword triggers (at most 2 playbooks / 6 KiB are injected per turn; at most 1 always: true playbook is injected unconditionally so keyword/regex/error-code matches keep a slot and budget). Use these H2 sections in order: Canonical State, Preflight (run before delegating or reporting a block), Steps, Known Error Recovery. Begin Preflight and Steps with numbered lists.",
             "inputSchema": {
                 "type": "object", "additionalProperties": false,
                 "properties": {
