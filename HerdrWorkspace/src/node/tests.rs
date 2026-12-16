@@ -971,7 +971,32 @@ async fn supervisor_registration_and_receipt_roll_back_together() {
         .unwrap();
     assert_eq!(counts, (0, 0, 1));
     s.call("leases/release", "release", lease, 200).await;
+    let reaped = s._state.path().join("supervisor-reaped");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !reaped.exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("supervisor did not exit successfully on empty gate EOF");
     assert!(!s.project.path().join("started").exists());
+}
+
+#[tokio::test]
+async fn reaper_failure_rolls_back_and_keeps_writer_usable() {
+    if !bwrap_available() {
+        return;
+    }
+    let s = Server::new("").await;
+    let lease = s.acquire().await;
+    let failure = s._state.path().join("fail-reaper");
+    fs::write(&failure, []).unwrap();
+    let body = json!({"lease":lease,"argv":["true"]});
+    s.call("jobs", "submit", body.clone(), 400).await;
+    fs::remove_file(failure).unwrap();
+    let job = s.call("jobs", "submit", body, 200).await;
+    let path = format!("jobs/{}", job["job_id"].as_str().unwrap());
+    s.wait(&path, "exited").await;
 }
 
 #[tokio::test]

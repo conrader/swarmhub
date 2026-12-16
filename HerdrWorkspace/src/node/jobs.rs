@@ -278,11 +278,42 @@ pub(super) fn start(tx: rusqlite::Transaction<'_>, launch: Launch) -> Result<Pen
     start_with(tx, launch, env::current_exe())
 }
 
+fn spawn_reaper(launch: &Launch) -> io::Result<std::sync::mpsc::Sender<Child>> {
+    let state = launch.dir.clone();
+    let id = launch.id.clone();
+    let (sender, receiver) = std::sync::mpsc::channel::<Child>();
+    #[cfg(test)]
+    if state.join("fail-reaper").exists() {
+        return Err(io::Error::from_raw_os_error(libc::EAGAIN));
+    }
+    thread::Builder::new()
+        .name("node-reaper".into())
+        .spawn(move || {
+            let Ok(mut child) = receiver.recv() else {
+                return; // Launch failed before handoff.
+            };
+            let _status = child.wait();
+            #[cfg(test)]
+            if _status.is_ok_and(|status| status.success()) {
+                let _ = fs::write(state.join("supervisor-reaped"), []);
+            }
+            // The supervisor normally commits before exit. A crash leaves
+            // uncertain evidence and must never return the slot to the pool.
+            if let Ok(db) = self::db(&state) {
+                let _ = unknown(&db, &id);
+            }
+        })?;
+    Ok(sender)
+}
+
 fn start_with(
     tx: rusqlite::Transaction<'_>,
     mut launch: Launch,
     executable: io::Result<PathBuf>,
 ) -> Result<PendingStart> {
+    // Reserve the reaper first. Thread exhaustion rolls back the transaction
+    // before there is a supervisor to kill or a gate to close.
+    let reaper = spawn_reaper(&launch)?;
     let id = launch.id.clone();
     let pending = (|| -> Result<PendingStart> {
         let mut command = Command::new(executable?);
@@ -307,20 +338,17 @@ fn start_with(
                 Ok(())
             });
         }
-        let state = launch.dir.clone();
         let message = serde_json::to_vec(&launch)?;
         let mut child = command.spawn()?;
         let pid = child.id() as i32;
-        let gate = child.stdin.take().ok_or("missing gate")?;
-        let id_for_reaper = id.clone();
-        thread::spawn(move || {
-            let _ = child.wait();
-            // The supervisor normally commits before exit. A crash leaves
-            // uncertain evidence and must never return the slot to the pool.
-            if let Ok(db) = self::db(&state) {
-                let _ = unknown(&db, &id_for_reaper);
-            }
-        });
+        let gate = child.stdin.take();
+        if let Err(std::sync::mpsc::SendError(mut child)) = reaper.send(child) {
+            drop(gate);
+            let _ = child.kill();
+            child.wait()?;
+            return Err("supervisor reaper unavailable".into());
+        }
+        let gate = gate.ok_or("missing gate")?;
         let birth = identity(pid)?.0;
         if tx.execute(
             "UPDATE jobs SET state='starting',supervisor=?,birth=? WHERE id=? AND state='accepted'",
@@ -380,7 +408,11 @@ fn supervisor_entry() {
 }
 
 pub(super) fn supervise() -> Result<()> {
-    let launch: Launch = serde_json::from_reader(io::stdin().lock().take(1024 * 1024))?;
+    let mut gate = io::stdin().lock();
+    if io::BufRead::fill_buf(&mut gate)?.is_empty() {
+        return Ok(()); // Registration rolled back before the gate opened.
+    }
+    let launch: Launch = serde_json::from_reader(gate.take(1024 * 1024))?;
     let mut db = db(&launch.dir)?;
     let pid = std::process::id() as i32;
     if db.query_row("SELECT count(*) FROM jobs WHERE id=? AND state='starting' AND supervisor=? AND birth=? AND boot=?",
