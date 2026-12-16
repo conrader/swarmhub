@@ -2530,7 +2530,7 @@ pub(crate) fn publish_hook_reply_on(
     text: &str,
     event: Option<&str>,
     snapshot: Option<crate::helpers::cli::ChainSnapshot>,
-) -> Result<(bool, Option<ChainEvidence>), StoreError> {
+) -> rusqlite::Result<(bool, Option<ChainEvidence>)> {
     let (saved, inserted) =
         publish_reply_with_links(tx, key, source, text, event, ReplyLinks::Live)?;
     Ok((saved, inserted.zip(snapshot)))
@@ -2543,8 +2543,7 @@ pub(crate) fn publish_reply_on(
     text: &str,
     event_key: Option<&str>,
 ) -> Result<bool, StoreError> {
-    publish_reply_with_links(db, launch_key, source, text, event_key, ReplyLinks::Live)
-        .map(|(saved, _)| saved)
+    Ok(publish_reply_with_links(db, launch_key, source, text, event_key, ReplyLinks::Live)?.0)
 }
 
 /// A delayed transcript reply must never answer a newer active task.
@@ -2555,7 +2554,7 @@ pub(crate) fn publish_recovered_reply_on(
     text: &str,
     event: &str,
     task: i64,
-) -> Result<bool, StoreError> {
+) -> rusqlite::Result<bool> {
     let newer: bool = db.query_row(
         "SELECT EXISTS(SELECT 1 FROM journal t JOIN journal l ON l.launch_key=?1
          WHERE t.core_id=l.core_id AND t.address=l.address AND t.created_ms=l.created_ms
@@ -2579,15 +2578,15 @@ pub(crate) fn publish_interim_reply_on(
     text: &str,
     event_key: &str,
 ) -> Result<bool, StoreError> {
-    publish_reply_with_links(
+    Ok(publish_reply_with_links(
         db,
         launch_key,
         source,
         text,
         Some(event_key),
         ReplyLinks::Interim,
-    )
-    .map(|(saved, _)| saved)
+    )?
+    .0)
 }
 
 fn publish_reply_with_links(
@@ -2597,7 +2596,7 @@ fn publish_reply_with_links(
     text: &str,
     event_key: Option<&str>,
     links: ReplyLinks,
-) -> Result<(bool, Option<i64>), StoreError> {
+) -> rusqlite::Result<(bool, Option<i64>)> {
     let (explicit_ids, clean_text) = parse_reply_to_tag(text);
     let reply_at = now();
     let inserted: Option<(i64, String, Option<String>, Option<i64>)> = db
