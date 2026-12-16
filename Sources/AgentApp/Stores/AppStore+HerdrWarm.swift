@@ -93,16 +93,17 @@ extension AppStore {
         return HerdrProgramName.sidebarModel(id: id, label: nil)
     }
 
-    /// The quota reading matching the currently selected bot (its live session model/template when running,
-    /// else its configured template/model). Nil on Needs Attention, groups, helpers, demos, or unmetered providers.
-    func selectedBotQuota(in quotas: [AIQuota.Row]) -> AIQuota.Selected? {
-        guard !quotas.isEmpty, !showOnlyAttention,
-              selectedGroup == nil,
-              openHerdrHelper == nil,
-              let bot = selectedBot,
-              bot.backend == .herdr,
-              !bot.isDemo,
-              !bot.isReadOnlyArchive else { return nil }
+    struct HerdrBotQuotaContext: Equatable, Sendable {
+        let serverID: String
+        let program: String?
+        let harness: String?
+        let template: String?
+        let modelID: String?
+        let modelLabel: String?
+    }
+
+    /// Resolves the active server, program/harness, template, and model identifiers used to match `bot`'s quota row.
+    func herdrQuotaContext(for bot: Bot) -> HerdrBotQuotaContext {
         let server = herdrServer(for: bot)
         let reading = herdrAgentReadings[bot.id]
         let presence = herdrPresence(for: bot)
@@ -143,17 +144,45 @@ extension AppStore {
             modelID = id
             modelLabel = reading?.model?.label ?? id.flatMap(HerdrModelNames.label)
         }
-        guard let row = AIQuota.matching(
-            in: quotas,
+        return HerdrBotQuotaContext(
             serverID: server.id,
             program: program,
             harness: harness,
             template: template,
             modelID: modelID,
             modelLabel: modelLabel
+        )
+    }
+
+    /// The quota reading matching `bot` (its live session model/template when running, else its configured
+    /// template/model). Nil on demos, archives, non-Herdr bots, or unmetered providers.
+    func botQuota(for bot: Bot, in quotas: [AIQuota.Row]) -> AIQuota.Selected? {
+        guard !quotas.isEmpty,
+              bot.backend == .herdr,
+              !bot.isDemo,
+              !bot.isReadOnlyArchive else { return nil }
+        let context = herdrQuotaContext(for: bot)
+        guard let row = AIQuota.matching(
+            in: quotas,
+            serverID: context.serverID,
+            program: context.program,
+            harness: context.harness,
+            template: context.template,
+            modelID: context.modelID,
+            modelLabel: context.modelLabel
         ) else { return nil }
         let label = sidebarProgram(for: bot) ?? row.quota.provider
         return AIQuota.Selected(label: label, row: row)
+    }
+
+    /// The quota reading matching the currently selected bot (its live session model/template when running,
+    /// else its configured template/model). Nil on Needs Attention, groups, helpers, demos, or unmetered providers.
+    func selectedBotQuota(in quotas: [AIQuota.Row]) -> AIQuota.Selected? {
+        guard !showOnlyAttention,
+              selectedGroup == nil,
+              openHerdrHelper == nil,
+              let bot = selectedBot else { return nil }
+        return botQuota(for: bot, in: quotas)
     }
 
     private func sidebarProgramName(for bot: Bot) -> String? {
