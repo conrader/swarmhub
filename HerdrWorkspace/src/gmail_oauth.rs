@@ -786,12 +786,16 @@ fn html_escape(input: &str) -> String {
 }
 
 fn sanitize_error_token(raw: &str) -> String {
-    raw.chars()
-        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | ' '))
-        .take(64)
-        .collect::<String>()
-        .trim()
-        .to_owned()
+    if !raw.is_empty()
+        && raw.len() <= 64
+        && raw
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    {
+        raw.to_owned()
+    } else {
+        String::new()
+    }
 }
 
 fn format_oauth_error(raw: &str) -> String {
@@ -893,12 +897,12 @@ async fn oauth_callback(
     State(w): State<Workspace>,
     Query(query): Query<CallbackQuery>,
 ) -> Response {
-    if let Some(err) = query.error.as_deref().map(str::trim).filter(|e| !e.is_empty()) {
-        let reason = format_oauth_error(err);
-        eprintln!("gmail oauth callback failed: {reason}");
-        return render_callback_error(&reason);
-    }
-    let Some(state) = query.state.as_deref().filter(|s| !s.is_empty()) else {
+    let Some(state) = query
+        .state
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
         let reason = "Missing OAuth state parameter.";
         eprintln!("gmail oauth callback failed: {reason}");
         return render_callback_error(reason);
@@ -1549,9 +1553,23 @@ mod tests {
             store.take(history.file(), &state).unwrap().unwrap()
         };
 
-        // 1. OAuth error query param is sanitized and rendered directly with security headers.
+        // 1. OAuth error query param is strictly validated and rendered directly with security headers.
         let mut w = crate::steer_turn_tests::test_workspace(temp.path().join("core.sock"), history.clone());
         w.vault = Some(vault.clone());
+        let res = finish_oauth_callback_with_endpoints(
+            w.clone(),
+            make_pending(),
+            &endpoints,
+            None,
+            Some("access_denied"),
+        )
+        .await;
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(res.headers().get("cache-control").and_then(|v| v.to_str().ok()), Some("no-store"));
+        assert_eq!(res.headers().get("referrer-policy").and_then(|v| v.to_str().ok()), Some("no-referrer"));
+        let html = String::from_utf8(axum::body::to_bytes(res.into_body(), 16 * 1024).await.unwrap().to_vec()).unwrap();
+        assert!(html.contains("Google authorization was not completed (access_denied)."));
+
         let res = finish_oauth_callback_with_endpoints(
             w.clone(),
             make_pending(),
@@ -1561,11 +1579,10 @@ mod tests {
         )
         .await;
         assert_eq!(res.status(), StatusCode::OK);
-        assert_eq!(res.headers().get("cache-control").and_then(|v| v.to_str().ok()), Some("no-store"));
-        assert_eq!(res.headers().get("referrer-policy").and_then(|v| v.to_str().ok()), Some("no-referrer"));
         let html = String::from_utf8(axum::body::to_bytes(res.into_body(), 16 * 1024).await.unwrap().to_vec()).unwrap();
-        assert!(html.contains("access_deniedscript"));
+        assert!(html.contains("Google authorization was not completed."));
         assert!(!html.contains("<script>"));
+        assert!(!html.contains("script"));
 
         // 2. Token exchange error surfaces exact safe ApiError reason without leaking code.
         let res = finish_oauth_callback_with_endpoints(
@@ -1612,6 +1629,121 @@ mod tests {
         assert_eq!(res.headers().get("location").and_then(|v| v.to_str().ok()), Some("/gmail/oauth/connected"));
         assert_eq!(res.headers().get("cache-control").and_then(|v| v.to_str().ok()), Some("no-store"));
         assert_eq!(res.headers().get("referrer-policy").and_then(|v| v.to_str().ok()), Some("no-referrer"));
+
+        server.abort();
+    }
+
+    #[test]
+    fn sanitize_error_token_enforces_rfc6749_token_charset() {
+        assert_eq!(sanitize_error_token("access_denied"), "access_denied");
+        assert_eq!(sanitize_error_token("invalid-scope_2"), "invalid-scope_2");
+        assert_eq!(sanitize_error_token(""), "");
+        assert_eq!(sanitize_error_token("Session expired visit evil"), "");
+        assert_eq!(sanitize_error_token(" access_denied"), "");
+        assert_eq!(sanitize_error_token("access_denied<script>"), "");
+        assert_eq!(sanitize_error_token(&"a".repeat(65)), "");
+        assert_eq!(sanitize_error_token(&"a".repeat(64)), "a".repeat(64));
+    }
+
+    #[tokio::test]
+    async fn oauth_callback_validates_state_before_error_and_rejects_spoofed_error_tokens() {
+        let temp = tempfile::tempdir().unwrap();
+        let history = History::open_at(&temp.path().join("workspace")).unwrap();
+        let vault = Vault::fixture();
+        vault
+            .put_connector(
+                &history,
+                OAUTH_CLIENT_VAULT_KEY,
+                r#"{"client_id":"cid","client_secret":"csec"}"#.into(),
+            )
+            .unwrap();
+        let config = load_client_config(&history, Some(&vault)).unwrap().unwrap();
+
+        let mut w = crate::steer_turn_tests::test_workspace(temp.path().join("core.sock"), history.clone());
+        w.vault = Some(vault);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = routes().with_state(w);
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+        let base = format!("http://{addr}{LEGACY_CALLBACK_PATH}");
+
+        // (i) Valid state + RFC 6749 error consumes pending state (replay fails) AND shows `access_denied`.
+        let (_, state_denied) = global_pending()
+            .begin(
+                history.file(),
+                &config,
+                "http://127.0.0.1:8787/api/integrations/gmail/oauth/callback",
+                "Work",
+                false,
+                GOOGLE_AUTH_URL,
+            )
+            .unwrap();
+        let res = client
+            .get(format!("{base}?state={state_denied}&error=access_denied"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(res.headers().get("cache-control").and_then(|v| v.to_str().ok()), Some("no-store"));
+        assert_eq!(res.headers().get("referrer-policy").and_then(|v| v.to_str().ok()), Some("no-referrer"));
+        let html = res.text().await.unwrap();
+        assert!(html.contains("Google authorization was not completed (access_denied)."));
+        assert!(take_pending(history.file(), &state_denied).unwrap().is_none());
+
+        // Replaying the consumed state returns the expired/used error without reflecting `access_denied`.
+        let replay = client
+            .get(format!("{base}?state={state_denied}&error=access_denied"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(replay.status(), StatusCode::OK);
+        let replay_html = replay.text().await.unwrap();
+        assert!(replay_html.contains("expired or was already used"));
+        assert!(!replay_html.contains("access_denied"));
+
+        // (ii) Missing, empty, or invalid state returns generic state error without reflecting `evil`.
+        for qs in ["?error=evil", "?state=&error=evil", "?state=not-a-valid-state&error=evil"] {
+            let res = client.get(format!("{base}{qs}")).send().await.unwrap();
+            assert_eq!(res.status(), StatusCode::OK);
+            assert_eq!(res.headers().get("cache-control").and_then(|v| v.to_str().ok()), Some("no-store"));
+            assert_eq!(res.headers().get("referrer-policy").and_then(|v| v.to_str().ok()), Some("no-referrer"));
+            let html = res.text().await.unwrap();
+            assert!(html.contains("Gmail setup incomplete"));
+            assert!(!html.contains("evil"), "unexpectedly reflected error for {qs}: {html}");
+        }
+
+        // (iii) Valid state + spoofed error with spaces rejects spaces and does not reflect spoofed text.
+        let (_, state_spoof) = global_pending()
+            .begin(
+                history.file(),
+                &config,
+                "http://127.0.0.1:8787/api/integrations/gmail/oauth/callback",
+                "Work",
+                false,
+                GOOGLE_AUTH_URL,
+            )
+            .unwrap();
+        let res = client
+            .get(format!("{base}?state={state_spoof}&error=Session+expired+visit+evil"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(res.headers().get("cache-control").and_then(|v| v.to_str().ok()), Some("no-store"));
+        assert_eq!(res.headers().get("referrer-policy").and_then(|v| v.to_str().ok()), Some("no-referrer"));
+        let html = res.text().await.unwrap();
+        assert!(html.contains("Google authorization was not completed."));
+        assert!(!html.contains("Session"));
+        assert!(!html.contains("visit"));
+        assert!(!html.contains("evil"));
+        assert!(take_pending(history.file(), &state_spoof).unwrap().is_none());
 
         server.abort();
     }
