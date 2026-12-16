@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.8.210 (build 244)
+
+- Fixes a Todo-nudge wake storm by enforcing a monotonic per-Todo nudge cap (`1 → 2 → 3`) that no longer resets on unrelated activity, helper runs, or restarts.
+- Suppresses automatic nudges for `in_progress` Todos that are deterministically waiting on a future ETA, linked future check-in, or active outgoing handoff or ask, resuming immediately once the wait completes.
+- Pairs with workspace server 0.2.117.
+
 ## 0.8.209 (build 243)
 
 - Shows a compact message timestamp (time for today, date and time for earlier messages, with full date tooltip) next to the Reply and Reaction action buttons on chat messages.
