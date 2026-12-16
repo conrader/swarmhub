@@ -16,7 +16,8 @@ ALTER TABLE bot_missions ADD COLUMN last_cleanup_nudge_ms INTEGER;
 UPDATE bot_missions
 SET wake_mode = 'self_timer',
     state = CASE WHEN state = 'paused' AND (pause IS NULL OR pause != 'budget') THEN 'active' ELSE state END,
-    pause = CASE WHEN state = 'paused' AND (pause IS NULL OR pause != 'budget') THEN NULL ELSE pause END
+    pause = CASE WHEN state = 'paused' AND (pause IS NULL OR pause != 'budget') THEN NULL ELSE pause END,
+    missed = CASE WHEN state = 'paused' AND (pause IS NULL OR pause != 'budget') THEN 0 ELSE missed END
 WHERE state IN ('active', 'paused')
   AND bot IN (SELECT id FROM bots WHERE main = 1 AND removed_ms IS NULL);
 

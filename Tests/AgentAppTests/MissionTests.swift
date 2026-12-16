@@ -267,3 +267,49 @@ private let missionJSON = """
     )
     #expect(form.conflicts(with: serverChanged))
 }
+
+@MainActor @Test func newMissionDefaultsWakeModeForMainBotAndSendsDisplayedSelection() async throws {
+    #expect(MissionForm().wakeMode == "main_directed")
+    #expect(MissionForm(isMainBot: true).wakeMode == "self_timer")
+    #expect(MissionForm(isMainBot: true, editedWakeMode: "main_directed").wakeMode == "main_directed")
+
+    let fixture = ServerFixture(readOnly: true) { request in
+        if request.httpMethod == "POST" {
+            let payload = request.bodyData.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+            let mode = payload?["wake_mode"] as? String ?? "main_directed"
+            let created = missionJSON.replacingOccurrences(of: #""missed":0"#, with: #""missed":0,"wake_mode":"\#(mode)""#)
+            return (200, Data("{\"mission\":\(created)}".utf8))
+        }
+        return (200, Data(#"{"mission":null,"journal":[]}"#.utf8))
+    }
+    let store = fixture.store
+    let mainBot = Bot(name: "Jarvis", backend: .herdr)
+    mainBot.canManageBots = true
+    let workerBot = Bot(name: "Worker", backend: .herdr)
+    store.bots = [mainBot, workerBot]
+
+    // Creating a new mission for the main bot defaults to self_timer and sends it explicitly.
+    let mainForm = MissionForm(isMainBot: store.createsHerdrBots(mainBot), editedObjective: "Coordinate fleet")
+    #expect(mainForm.wakeMode == "self_timer")
+    #expect(await store.saveMission(in: mainBot, form: mainForm) == nil)
+    let mainPost = try #require(MockHTTPProtocol.recorded(fixture.host).last?.bodyData)
+    let mainBody = try #require(JSONSerialization.jsonObject(with: mainPost) as? [String: String])
+    #expect(mainBody["wake_mode"] == "self_timer")
+    #expect(store.liveMission(for: mainBot)?.wakeMode == "self_timer")
+
+    // Explicitly choosing main_directed for the main bot sends main_directed.
+    var mainOverride = MissionForm(isMainBot: store.createsHerdrBots(mainBot), editedObjective: "Coordinate fleet")
+    mainOverride.wakeMode = "main_directed"
+    #expect(await store.saveMission(in: mainBot, form: mainOverride) == nil)
+    let overridePost = try #require(MockHTTPProtocol.recorded(fixture.host).last?.bodyData)
+    let overrideBody = try #require(JSONSerialization.jsonObject(with: overridePost) as? [String: String])
+    #expect(overrideBody["wake_mode"] == "main_directed")
+
+    // Creating a new mission for a worker bot defaults to main_directed and sends it explicitly.
+    let workerForm = MissionForm(isMainBot: store.createsHerdrBots(workerBot), editedObjective: "Ship tasks")
+    #expect(workerForm.wakeMode == "main_directed")
+    #expect(await store.saveMission(in: workerBot, form: workerForm) == nil)
+    let workerPost = try #require(MockHTTPProtocol.recorded(fixture.host).last?.bodyData)
+    let workerBody = try #require(JSONSerialization.jsonObject(with: workerPost) as? [String: String])
+    #expect(workerBody["wake_mode"] == "main_directed")
+}

@@ -625,6 +625,13 @@ fn next_waking_ms(now_ms: i64, zone: chrono_tz::Tz) -> i64 {
         .unwrap_or(now_ms + 3_600_000)
 }
 
+/// Returns true when any word-boundary token (delimited by non-alphanumeric, non-underscore chars)
+/// in `text` matches one of `tokens` case-insensitively.
+fn has_delimited_token(text: &str, tokens: &[&str]) -> bool {
+    text.split(|c: char| !(c.is_alphanumeric() || c == '_'))
+        .any(|word| tokens.iter().any(|tok| word.eq_ignore_ascii_case(tok)))
+}
+
 /// Zero-token check for urgent P0/P1 work that overrides overnight quiet hours.
 fn has_urgent_work(db: &rusqlite::Connection) -> rusqlite::Result<bool> {
     let urgent_trigger: bool = db.query_row(
@@ -639,8 +646,8 @@ fn has_urgent_work(db: &rusqlite::Connection) -> rusqlite::Result<bool> {
     if urgent_trigger {
         return Ok(true);
     }
-    db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM bot_todos t
+    let mut stmt = db.prepare_cached(
+        "SELECT t.title, coalesce(t.detail, '') FROM bot_todos t
            JOIN bots b ON b.id = t.bot
           WHERE b.removed_ms IS NULL AND NOT b.sleeping
             AND t.source IN ('user', 'bot')
@@ -652,10 +659,19 @@ fn has_urgent_work(db: &rusqlite::Connection) -> rusqlite::Result<bool> {
             )
             AND (upper(t.title) LIKE '%P0%' OR upper(t.title) LIKE '%P1%'
                  OR upper(coalesce(t.detail, '')) LIKE '%P0%' OR upper(coalesce(t.detail, '')) LIKE '%P1%'
-                 OR upper(t.title) LIKE '%URGENT%'))",
-        [],
-        |r| r.get(0),
-    )
+                 OR upper(t.title) LIKE '%URGENT%')",
+    )?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        let title: String = row.get(0)?;
+        let detail: String = row.get(1)?;
+        if has_delimited_token(&title, &["p0", "p1", "urgent"])
+            || has_delimited_token(&detail, &["p0", "p1"])
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// One bot's row in the pre-computed 0-token Fleet Mission Digest.
@@ -926,6 +942,7 @@ pub(crate) fn fleet_digest(
         })?
         .collect::<Result<_, _>>()?;
 
+    let today = day(now);
     let mut entries = Vec::with_capacity(rows.len());
     for (mission, name, agent_name, sleeping, takes_initiative) in rows {
         let (ready_todos, top_todo) = ready_todos_for_bot(db, &mission.bot)?;
@@ -937,18 +954,22 @@ pub(crate) fn fleet_digest(
         )? as usize;
         let hours_since_last_wake = last_wake_ms(db, &mission)?
             .map(|at| ((now - at).max(0) as f64 / 3_600_000.0 * 10.0).round() / 10.0);
+        let over_budget =
+            mission.wake_mode == WakeMode::MainDirected && mission.is_over_budget(&today);
         let cleanup_cooldown_active = mission
             .last_cleanup_nudge_ms
             .is_some_and(|at| now.saturating_sub(at) < CLEANUP_NUDGE_COOLDOWN_MS);
         let cleanup_due = !sleeping
             && takes_initiative
             && !mission.running
+            && !over_budget
             && stale.count > 0
             && !cleanup_cooldown_active;
         let in_backoff = mission.backoff_until_ms.is_some_and(|until| until > now);
         let skip_recommended = sleeping
             || !takes_initiative
             || mission.running
+            || over_budget
             || (in_backoff && !cleanup_due)
             || (open_person_cards > 0 && ready_todos == 0 && !cleanup_due);
         let eligible = !skip_recommended;
@@ -1038,6 +1059,16 @@ pub(crate) enum Author<'a> {
 }
 
 impl Mission {
+    /// Whether this mission has reached today's daily USD budget, accounting for UTC day rollover.
+    fn is_over_budget(&self, today: &str) -> bool {
+        let spent_today = if self.spend_day.as_deref() == Some(today) {
+            self.spent_today_usd
+        } else {
+            0.0
+        };
+        self.daily_budget_usd.is_some_and(|budget| spent_today >= budget)
+    }
+
     fn format_request(token: &str) -> String {
         format!(r#"Reply with ONLY the one-line JSON report for this cycle ({{"cycle":"{token}","outcome":"…","did":"…"}}). Report the work already done."#)
     }
@@ -1770,7 +1801,7 @@ pub(super) fn needs_capacity(db: &rusqlite::Connection, now: i64) -> rusqlite::R
            AND (m.wake_mode='self_timer' OR m.wake_pending!=0)
            AND (m.wake_pending!=0 OR m.backoff_until_ms IS NULL OR m.backoff_until_ms<=?1)
            AND ((m.state='active' AND (m.next_ms<=?1 OR m.wake_pending!=0)) OR (m.state='paused' AND m.pause='budget'
-                AND (m.spend_day IS NOT ?2 OR m.spent_today_usd<m.daily_budget_usd)))
+                AND (m.spend_day IS NOT ?2 OR m.daily_budget_usd IS NULL OR m.spent_today_usd<m.daily_budget_usd)))
            AND NOT EXISTS(SELECT 1 FROM bot_outbox WHERE bot=m.bot AND state IN ('pending','typing')))",
     )?.query_row(params![now, day(now)], |r| r.get::<_, bool>(0))?;
     Ok(due && admission_open(db, now)?)
@@ -1807,6 +1838,16 @@ pub(super) fn advance(ctx: &Ctx<'_>, agents: Option<&[crate::core::Terminal]>, o
          AND NOT EXISTS (SELECT 1 FROM bots WHERE id=bot_missions.bot AND sleeping)",
         [&today],
     )?;
+    // Auto-resume budget-paused main_directed missions on UTC day rollover (or budget lift)
+    // without auto-starting a cycle unless wake_pending is set.
+    ctx.db.execute(
+        "UPDATE bot_missions SET state='active',pause=NULL,next_ms=min(next_ms,?1),updated_ms=?1
+         WHERE wake_mode='main_directed' AND state='paused' AND pause='budget'
+           AND attempt IS NULL
+           AND (daily_budget_usd IS NULL OR spent_today_usd < daily_budget_usd)
+           AND EXISTS (SELECT 1 FROM bots WHERE id=bot_missions.bot AND removed_ms IS NULL AND NOT sleeping AND takes_initiative)",
+        [ctx.now],
+    )?;
     spread_four_hour_missions(ctx)?;
     let due: Vec<Mission> = ctx
         .db
@@ -1816,7 +1857,8 @@ pub(super) fn advance(ctx: &Ctx<'_>, agents: Option<&[crate::core::Terminal]>, o
                AND NOT EXISTS(SELECT 1 FROM bots WHERE id=bot_missions.bot AND (NOT takes_initiative OR sleeping) AND removed_ms IS NULL)
                AND (wake_mode='self_timer' OR wake_pending!=0)
                AND (wake_pending!=0 OR backoff_until_ms IS NULL OR backoff_until_ms<=?1)
-               AND ((state='active' AND (next_ms<=?1 OR wake_pending!=0)) OR (state='paused' AND pause='budget' AND spent_today_usd < daily_budget_usd))
+               AND ((state='active' AND (next_ms<=?1 OR wake_pending!=0))
+                    OR (state='paused' AND pause='budget' AND (daily_budget_usd IS NULL OR spent_today_usd < daily_budget_usd)))
              ORDER BY next_ms,id LIMIT 64"
         ))?
         .query_map([ctx.now], read_mission)?
@@ -1865,30 +1907,33 @@ pub(super) fn advance(ctx: &Ctx<'_>, agents: Option<&[crate::core::Terminal]>, o
         // Main bot heartbeat: quiet overnight (23:00–07:00 person local TZ unless urgent P0/P1)
         // and 0-token all-quiet skip gate when zero worker bots are eligible and main has no ready todos.
         if bot.main && mission.wake_mode == WakeMode::SelfTimer && !mission.wake_pending {
-            if !in_waking_hours(ctx.now, ctx.zone) && !has_urgent_work(ctx.db)? {
+            let urgent = has_urgent_work(ctx.db)?;
+            if !in_waking_hours(ctx.now, ctx.zone) && !urgent {
                 mission.next_ms = next_waking_ms(ctx.now, ctx.zone);
                 save(ctx, &mission)?;
                 continue;
             }
-            let digest = fleet_digest(ctx.db, &bot.id, ctx.now)?;
-            if !digest.entries.is_empty()
-                && digest.eligible_count == 0
-                && digest.cleanup_due_count == 0
-                && digest.main_ready_todos == 0
-                && digest.main_stale_todos == 0
-            {
-                log(
-                    ctx,
-                    &mission,
-                    "skipped_all_quiet",
-                    &format!(
-                        "Heartbeat skipped (all quiet): 0/{} active workers eligible, 0 cleanup_due, 0 main ready/stale todos.",
-                        digest.entries.len()
-                    ),
-                )?;
-                mission.next_ms = ctx.now + mission.interval_seconds * 1_000;
-                save(ctx, &mission)?;
-                continue;
+            if !urgent {
+                let digest = fleet_digest(ctx.db, &bot.id, ctx.now)?;
+                if !digest.entries.is_empty()
+                    && digest.eligible_count == 0
+                    && digest.cleanup_due_count == 0
+                    && digest.main_ready_todos == 0
+                    && digest.main_stale_todos == 0
+                {
+                    log(
+                        ctx,
+                        &mission,
+                        "skipped_all_quiet",
+                        &format!(
+                            "Heartbeat skipped (all quiet): 0/{} active workers eligible, 0 cleanup_due, 0 main ready/stale todos.",
+                            digest.entries.len()
+                        ),
+                    )?;
+                    mission.next_ms = ctx.now + mission.interval_seconds * 1_000;
+                    save(ctx, &mission)?;
+                    continue;
+                }
             }
         }
         let Some(agents) = sample.take() else { continue };
@@ -3069,18 +3114,18 @@ mod tests {
             db.pragma_query_value(None, "user_version", |r| r.get::<_, usize>(0)).unwrap(),
             target_before
         );
-        // Seed Jarvis (main, paused mission) and NetROAS / Growth (workers, active 4h missions + journal rows).
+        // Seed Jarvis (main, paused 'silent' with missed=3) and NetROAS / Growth (workers, active 4h missions + journal rows).
         db.execute_batch(
             "INSERT INTO bots (id,name,agent_name,main,template,model,instructions,takes_initiative,sleeping,created_ms,updated_ms)
              VALUES
                ('jarvis-id','Jarvis','Jarvis',1,'codex','m','',1,0,1000,1000),
                ('netroas-id','NetROAS','NetROAS',0,'codex','m','',1,0,1000,1000),
                ('growth-id','Growth','Growth',0,'codex','m','',1,0,1000,1000);
-             INSERT INTO bot_missions (id,bot,objective,state,pause,interval_seconds,next_ms,report_due_ms,created_ms,updated_ms)
+             INSERT INTO bot_missions (id,bot,objective,state,pause,interval_seconds,next_ms,missed,report_due_ms,created_ms,updated_ms)
              VALUES
-               (1,'jarvis-id','Coordinate fleet','paused','person',14400,1000,900000,1000,1000),
-               (2,'netroas-id','Optimize paid ads','active',NULL,14400,1000,900000,1000,1000),
-               (3,'growth-id','Grow organic signups','active',NULL,14400,1000,900000,1000,1000);
+               (1,'jarvis-id','Coordinate fleet','paused','silent',14400,1000,3,900000,1000,1000),
+               (2,'netroas-id','Optimize paid ads','active',NULL,14400,1000,0,900000,1000,1000),
+               (3,'growth-id','Grow organic signups','active',NULL,14400,1000,0,900000,1000,1000);
              INSERT INTO bot_mission_log (mission,cycle,kind,text,at_ms)
              VALUES
                (2,1,'did','Audited campaigns',2000),
@@ -3099,6 +3144,7 @@ mod tests {
         assert_eq!(jarvis.wake_mode, WakeMode::SelfTimer);
         assert_eq!(jarvis.state, "active", "main bot heartbeat activates upon cutover");
         assert_eq!(jarvis.pause, None);
+        assert_eq!(jarvis.missed, 0, "activating main bot mission must reset missed=0");
         assert_eq!(jarvis.objective, "Coordinate fleet");
 
         for (id, expected_obj) in [("netroas-id", "Optimize paid ads"), ("growth-id", "Grow organic signups")] {
@@ -3713,5 +3759,291 @@ mod tests {
         assert_eq!(digest_after.eligible_count, 1);
         assert!(f.at(t2, |ctx| wake_by_chief(ctx, &jarvis, "BackedOffStale", None, true)).is_ok());
         assert_eq!(f.mission("BackedOffStale").last_cleanup_nudge_ms, Some(t2));
+    }
+
+    #[test]
+    fn has_urgent_work_requires_delimited_tokens_and_ignores_routine_substrings() {
+        let f = Fixture::new(&["Jarvis", "Worker"]);
+        person(&f, "Jarvis", "Lead fleet", Options::default());
+        person(&f, "Worker", "Ship tasks", Options::default());
+        let worker_id = testing::id_of("Worker");
+        let overnight = NOON + 14 * HOUR; // 02:00 UTC
+
+        // Routine words containing P0/P1/URGENT substrings must NOT count as urgent work.
+        let benign = [
+            ("Finish step1 migration", Some("Verify step1 output")),
+            ("Review top10 accounts", Some("top10 list")),
+            ("Fix http1 keepalive", None),
+            ("Deploy app1 container", Some("check app1 logs")),
+            ("Audit group1 permissions", None),
+            ("Reconnect mcp1 bridge", Some("mcp1 endpoint")),
+            ("Investigate p10 latency", Some("p00 baseline")),
+            ("Fix backup_p1 script", Some("helper_p0_test")),
+            ("Handle nonurgent backlog", Some("insurgent edge case")),
+        ];
+        {
+            let db = f.history.db().unwrap();
+            for (title, detail) in benign {
+                let item = super::super::todos::Placement {
+                    detail: detail.map(str::to_owned),
+                    ..Default::default()
+                }
+                .into_item(title.into(), None, None);
+                super::super::todos::create_one(&db, &worker_id, item, "user", overnight, None)
+                    .unwrap()
+                    .unwrap();
+            }
+            assert!(
+                !has_urgent_work(&db).unwrap(),
+                "substrings like step1/top10/http1/app1/group1/mcp1 must not trigger urgent override"
+            );
+            db.execute(
+                "UPDATE bot_missions SET next_ms=?1 WHERE bot=?2",
+                params![overnight, testing::id_of("Jarvis")],
+            )
+            .unwrap();
+        }
+        assert_eq!(f.at(overnight, advance), 0, "overnight quiet hours must hold for benign substrings");
+        assert_eq!(f.mission("Jarvis").next_ms, overnight + 5 * HOUR);
+
+        // Genuine word-boundary P0/P1/URGENT tokens DO trigger urgent work.
+        for (title, detail) in [
+            ("[P0] DB down", None),
+            ("Fix (P1): billing broken", None),
+            ("Check incident", Some("Escalated P1-blocker in checkout")),
+            ("URGENT: webhook failing", None),
+        ] {
+            let db = f.history.db().unwrap();
+            let item = super::super::todos::Placement {
+                detail: detail.map(str::to_owned),
+                ..Default::default()
+            }
+            .into_item(title.into(), None, None);
+            let created = super::super::todos::create_one(&db, &worker_id, item, "user", overnight, None)
+                .unwrap()
+                .unwrap();
+            assert!(has_urgent_work(&db).unwrap(), "expected urgent match for ({title:?}, {detail:?})");
+            db.execute("UPDATE bot_todos SET status='done' WHERE id=?1", [created.id]).unwrap();
+            assert!(!has_urgent_work(&db).unwrap());
+        }
+    }
+
+    #[test]
+    fn over_budget_main_directed_worker_is_excluded_from_digest_and_all_quiet_until_utc_rollover() {
+        let f = Fixture::new(&["Jarvis", "Worker"]);
+        let jarvis = f.bot("Jarvis");
+        person(&f, "Jarvis", "Coordinate fleet", Options::default());
+        person(
+            &f,
+            "Worker",
+            "Run ads",
+            Options { daily_budget_usd: Some(5.0), ..Options::default() },
+        );
+        let t0 = NOON + 48 * HOUR; // 12:00 UTC
+        let today = day(t0);
+        {
+            let db = f.history.db().unwrap();
+            db.execute(
+                "UPDATE bot_missions SET spend_day=?1, spent_today_usd=5.0 WHERE bot=?2",
+                params![today, testing::id_of("Worker")],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO bot_todos (bot, title, status, source, created_ms, updated_ms)
+                 VALUES (?1, 'Stale campaign audit', 'queued', 'bot', ?2, ?2)",
+                params![testing::id_of("Worker"), t0 - 30 * HOUR],
+            )
+            .unwrap();
+            db.execute(
+                "UPDATE bot_missions SET next_ms=?1 WHERE bot=?2",
+                params![t0, jarvis.id],
+            )
+            .unwrap();
+        }
+
+        // Same UTC day: wake_by_chief rejects and fleet_digest excludes the over-budget worker
+        // from both eligible and cleanup_due so the 0-token all-quiet gate skips Jarvis.
+        let err = f.at(t0, |ctx| wake_by_chief(ctx, &jarvis, "Worker", None, true)).unwrap_err();
+        assert!(err.contains("reached today's mission budget"), "{err}");
+        let digest = fleet_digest(&f.history.db().unwrap(), &jarvis.id, t0).unwrap();
+        assert_eq!(digest.eligible_count, 0);
+        assert_eq!(digest.cleanup_due_count, 0);
+        let entry = digest.entries.iter().find(|e| e.bot == "Worker").unwrap();
+        assert!(!entry.eligible && !entry.cleanup_due && entry.skip_recommended);
+        assert_eq!(f.at(t0, advance), 0, "over-budget worker must not defeat 0-token all-quiet gate");
+        let jarvis_mission_id = f.mission("Jarvis").id;
+        assert_eq!(
+            journal(&f.history.db().unwrap(), jarvis_mission_id, 10)
+                .unwrap()
+                .last()
+                .unwrap()
+                .kind,
+            "skipped_all_quiet"
+        );
+
+        // Next UTC day (even before advance resets spend_day in DB): rollover restores eligibility & cleanup_due.
+        let t_next = t0 + 24 * HOUR;
+        let digest_next = fleet_digest(&f.history.db().unwrap(), &jarvis.id, t_next).unwrap();
+        assert_eq!(digest_next.eligible_count, 1);
+        assert_eq!(digest_next.cleanup_due_count, 1);
+        let entry_next = digest_next.entries.iter().find(|e| e.bot == "Worker").unwrap();
+        assert!(entry_next.eligible && entry_next.cleanup_due && !entry_next.skip_recommended);
+        assert!(f.at(t_next, |ctx| wake_by_chief(ctx, &jarvis, "Worker", None, true)).is_ok());
+    }
+
+    #[test]
+    fn budget_paused_main_directed_auto_resumes_on_utc_rollover_without_self_waking() {
+        let f = Fixture::new(&["Jarvis", "WorkerA", "WorkerB"]);
+        let jarvis = f.bot("Jarvis");
+        person(&f, "Jarvis", "Lead fleet", Options::default());
+        f.at(NOON, |ctx| pause(ctx, &jarvis.id));
+        for name in ["WorkerA", "WorkerB"] {
+            person(
+                &f,
+                name,
+                "Execute tasks",
+                Options { daily_budget_usd: Some(5.0), ..Options::default() },
+            );
+            f.history
+                .db()
+                .unwrap()
+                .execute(
+                    "UPDATE bot_missions SET state='paused', pause='budget', spend_day=?1, spent_today_usd=5.0 WHERE bot=?2",
+                    params![day(NOON), testing::id_of(name)],
+                )
+                .unwrap();
+        }
+
+        // Same UTC day: stays paused for budget.
+        assert!(!f.at(NOON + HOUR, |ctx| needs_capacity(ctx.db, ctx.now)));
+        assert_eq!(f.at(NOON + HOUR, advance), 0);
+        assert_eq!(f.mission("WorkerA").state, "paused");
+        assert_eq!(f.mission("WorkerA").pause.as_deref(), Some("budget"));
+
+        // Next UTC day: WorkerA (wake_pending=0) auto-resumes to active/pause=NULL without starting a cycle,
+        // while WorkerB (wake_pending=1) auto-resumes AND starts its pending cycle.
+        let tomorrow = NOON + 24 * HOUR;
+        f.history
+            .db()
+            .unwrap()
+            .execute(
+                "UPDATE bot_missions SET wake_pending=1 WHERE bot=?1",
+                [testing::id_of("WorkerB")],
+            )
+            .unwrap();
+        assert!(f.at(tomorrow, |ctx| needs_capacity(ctx.db, ctx.now)));
+        assert_eq!(f.at(tomorrow, advance), 1);
+
+        let a = f.mission("WorkerA");
+        assert_eq!(a.state, "active");
+        assert_eq!(a.pause, None);
+        assert_eq!(a.spent_today_usd, 0.0);
+        assert!(!a.running && a.cycle == 0, "main_directed without wake_pending must not auto-start a cycle");
+
+        let b = f.mission("WorkerB");
+        assert_eq!(b.state, "active");
+        assert_eq!(b.pause, None);
+        assert!(b.running && b.cycle == 1, "main_directed with wake_pending=1 must start its pending cycle");
+
+        // WorkerA is now immediately wakeable by chief of staff and visible in fleet_digest.
+        let digest = fleet_digest(&f.history.db().unwrap(), &jarvis.id, tomorrow).unwrap();
+        assert!(digest.entries.iter().any(|e| e.bot == "WorkerA" && e.eligible));
+        assert!(f.at(tomorrow, |ctx| wake_by_chief(ctx, &jarvis, "WorkerA", Some("Resume work"), false)).is_ok());
+
+        // Verify a solo budget-paused main_directed worker (no wake_pending) needs_capacity=false yet still auto-resumes.
+        f.history
+            .db()
+            .unwrap()
+            .execute(
+                "UPDATE bot_missions SET state='paused', pause='budget', attempt=NULL, outbox=NULL, spend_day=?1, spent_today_usd=5.0, wake_pending=0 WHERE bot=?2",
+                params![day(tomorrow), testing::id_of("WorkerA")],
+            )
+            .unwrap();
+        let day_after = tomorrow + 24 * HOUR;
+        assert!(!f.at(day_after, |ctx| needs_capacity(ctx.db, ctx.now)));
+        assert_eq!(f.at(day_after, advance), 0);
+        let a2 = f.mission("WorkerA");
+        assert_eq!(a2.state, "active");
+        assert_eq!(a2.pause, None);
+        assert!(!a2.running);
+    }
+
+    #[test]
+    fn urgent_work_bypasses_all_quiet_skip_gate_day_and_night() {
+        let f = Fixture::new(&["Jarvis", "Worker"]);
+        let jarvis_id = testing::id_of("Jarvis");
+        let worker_id = testing::id_of("Worker");
+        person(&f, "Jarvis", "Coordinate fleet", Options::default());
+        person(&f, "Worker", "Ship tasks", Options::default());
+
+        let day_t = NOON + 2 * HOUR; // 14:00 UTC (waking hours)
+        let night_t = NOON + 14 * HOUR; // 02:00 UTC (overnight quiet hours)
+        {
+            let db = f.history.db().unwrap();
+            // Back off Worker for 48h so fleet_digest has 0 eligible, 0 cleanup_due, 0 main todos.
+            db.execute(
+                "UPDATE bot_missions SET last_cycle_value='no_op', consecutive_low_value=2, backoff_until_ms=?1 WHERE bot=?2",
+                params![NOON + 48 * HOUR, worker_id],
+            )
+            .unwrap();
+            db.execute(
+                "UPDATE bot_missions SET next_ms=?1 WHERE bot=?2",
+                params![day_t, jarvis_id],
+            )
+            .unwrap();
+        }
+        // Baseline: without urgent work, all-quiet skips Jarvis.
+        assert_eq!(f.at(day_t, advance), 0);
+        let jarvis_mission_id = f.mission("Jarvis").id;
+        assert_eq!(
+            journal(&f.history.db().unwrap(), jarvis_mission_id, 10)
+                .unwrap()
+                .last()
+                .unwrap()
+                .kind,
+            "skipped_all_quiet"
+        );
+
+        // Add urgent P0 todo on backed-off Worker: digest STILL has 0 eligible / 0 main todos,
+        // but has_urgent_work is true, so Jarvis MUST wake during waking hours!
+        {
+            let db = f.history.db().unwrap();
+            let item = super::super::todos::Placement::default().into_item("[P0] Production outage".into(), None, None);
+            super::super::todos::create_one(&db, &worker_id, item, "user", day_t, None)
+                .unwrap()
+                .unwrap();
+            // Re-apply backoff (creating a todo clears backoff on that bot) to test the exact case
+            // where all workers are ineligible in fleet_digest yet urgent work exists.
+            db.execute(
+                "UPDATE bot_missions SET backoff_until_ms=?1 WHERE bot=?2",
+                params![NOON + 48 * HOUR, worker_id],
+            )
+            .unwrap();
+            db.execute(
+                "UPDATE bot_missions SET next_ms=?1 WHERE bot=?2",
+                params![day_t, jarvis_id],
+            )
+            .unwrap();
+            let digest = fleet_digest(&db, &jarvis_id, day_t).unwrap();
+            assert_eq!((digest.eligible_count, digest.cleanup_due_count, digest.main_ready_todos), (0, 0, 0));
+            assert!(has_urgent_work(&db).unwrap());
+        }
+        assert_eq!(f.at(day_t, advance), 1, "urgent work must bypass all-quiet skip gate during waking hours");
+        let (_, tok) = f.typed("Jarvis", day_t);
+        f.replies(
+            "Jarvis",
+            day_t + MINUTE,
+            &format!(r#"{{"cycle":"{tok}","outcome":"progress","value":"productive","did":"Triaged P0"}}"#),
+        );
+
+        // Overnight (02:00 UTC) with 0 eligible workers + urgent work: must bypass BOTH quiet hours and all-quiet!
+        f.history
+            .db()
+            .unwrap()
+            .execute("UPDATE bot_missions SET next_ms=?1 WHERE bot=?2", params![night_t, jarvis_id])
+            .unwrap();
+        assert!(!in_waking_hours(night_t, chrono_tz::UTC));
+        assert_eq!(f.at(night_t, advance), 1, "urgent work must bypass both overnight quiet hours and all-quiet gate");
+        assert!(f.mission("Jarvis").running);
     }
 }

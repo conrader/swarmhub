@@ -82,10 +82,12 @@ private struct MissionStatusViewBody: View {
 /// An absent edit follows the last server read. An explicitly empty budget is a request to remove it.
 struct MissionForm {
     var baseline: HerdrClient.ServerMission?
+    var isMainBot = false
     var editedObjective: String?
     var editedRhythm: Int?
     var editedBudget: String?
     var editedWakeMode: String?
+    var defaultWakeMode: String { isMainBot ? "self_timer" : "main_directed" }
     var objective: String {
         get { editedObjective ?? baseline?.objective ?? "" }
         set { editedObjective = newValue }
@@ -99,7 +101,7 @@ struct MissionForm {
         set { editedBudget = newValue }
     }
     var wakeMode: String {
-        get { editedWakeMode ?? baseline?.effectiveWakeMode ?? "main_directed" }
+        get { editedWakeMode ?? baseline?.effectiveWakeMode ?? defaultWakeMode }
         set { editedWakeMode = newValue }
     }
 
@@ -118,7 +120,7 @@ struct MissionSheet: View {
     @EnvironmentObject private var store: AppStore
     let bot: Bot
     let draft: String
-    @State private var form = MissionForm()
+    @State private var form: MissionForm
     @State private var journal: [HerdrClient.MissionEntry] = []
     @State private var note = ""
     @State private var problem: String?
@@ -127,6 +129,12 @@ struct MissionSheet: View {
     @State private var journalState = JournalState.loading
     @FocusState private var directionFocused: Bool
     @State private var confirmsStop = false
+
+    init(bot: Bot, draft: String) {
+        self.bot = bot
+        self.draft = draft
+        _form = State(initialValue: MissionForm(isMainBot: bot.canManageBots))
+    }
 
     private var mission: HerdrClient.ServerMission? { store.liveMission(for: bot) }
     private var rhythms: [Int] { (MissionCopy.rhythms + [form.rhythm]).sorted().reduce(into: []) { if $0.last != $1 { $0.append($1) } } }
@@ -265,6 +273,7 @@ struct MissionSheet: View {
             Button("Stop mission", role: .destructive) { act(.stop, closes: true) }
         } message: { Text("The bot no longer comes back to it. Its journal and numbers stay on the server.") }
         .task {
+            form.isMainBot = store.createsHerdrBots(bot)
             form.baseline = mission
             if !draft.isEmpty { form.editedObjective = draft }
             await readJournal()
