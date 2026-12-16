@@ -2037,6 +2037,14 @@ mod tests {
         let enabled = response(request(Method::PATCH, &item, Some(json!({"enabled":true}))), StatusCode::OK).await;
         assert_eq!(enabled["playbook"]["enabled"], true);
 
+        let always_draft = json!({
+            "slug":"standing-bank","title":"Standing bank flow","priority":75,"stale_after_d":14,
+            "body_md":"Always verify bank vault key first.",
+            "triggers":{"always":true}
+        });
+        let always_saved = response(request(Method::POST, jarvis, Some(always_draft)), StatusCode::OK).await;
+        assert_eq!(always_saved["playbook"]["triggers"]["always"], true);
+
         response(request(Method::PATCH, &format!("{peer}/sign-in"), Some(json!({"enabled":false}))), StatusCode::NOT_FOUND).await;
         response(request(Method::GET, "/api/bots/unknown/playbooks", None), StatusCode::NOT_FOUND).await;
         let mut bad = draft;

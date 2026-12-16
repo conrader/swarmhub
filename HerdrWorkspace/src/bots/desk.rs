@@ -2664,15 +2664,19 @@ async fn deliver(w: &Workspace, item: &Waiting) -> Outcome {
             })
             .unwrap_or_default();
         let dynamic_note = super::launch_dynamic_note(w, &bot.agent_name).ok().flatten();
+        let playbooks = w.history.db().ok()
+            .and_then(|db| super::playbooks::enabled_summaries(&db, &bot.id).ok())
+            .unwrap_or_default();
         (
             format!(
                 "{}\n\n",
-                notes::standing(
+                notes::standing_with_playbooks(
                     &bot,
                     &super::command(),
                     w.fleet_authority().configured().is_ok(),
                     policy.clone(),
                     &connected_ais,
+                    &playbooks,
                 ),
             ),
             dynamic_note,

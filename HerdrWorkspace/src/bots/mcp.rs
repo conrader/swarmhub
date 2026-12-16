@@ -451,14 +451,14 @@ fn parse_tool_call(name: &str, args: &Value) -> Result<Action, String> {
                     let fleet = fields.remove("fleet").map(serde_json::from_value).transpose()
                         .map_err(|_| "Argument `fleet` must be a boolean.")?.unwrap_or(false);
                     if fields.contains_key("triggers") {
-                        return Err("Supply keywords, regex and error_codes as top-level arguments.".into());
+                        return Err("Supply keywords, regex, error_codes and always as top-level arguments.".into());
                     }
-                    let triggers = ["keywords", "regex", "error_codes"].into_iter()
+                    let triggers = ["keywords", "regex", "error_codes", "always"].into_iter()
                         .filter_map(|key| fields.remove(key).map(|value| (key.to_owned(), value)))
                         .collect::<serde_json::Map<_, _>>();
                     fields.insert("triggers".into(), Value::Object(triggers));
                     let draft = serde_json::from_value(Value::Object(fields))
-                        .map_err(|_| "Provide slug, title and body_md as strings, trigger arrays as strings, and priority and stale_after_d as integers.")?;
+                        .map_err(|_| "Provide slug, title and body_md as strings, trigger arrays as strings, always as a boolean, and priority and stale_after_d as integers.")?;
                     scope = fleet.then(|| "*".to_owned());
                     Command::Upsert(draft)
                 }
@@ -861,7 +861,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "playbook_upsert",
-            "description": "Save a secret-free Markdown playbook for your bot. Only the main bot may set fleet. Use these H2 sections in order: Canonical State, Preflight (run before delegating or reporting a block), Steps, Known Error Recovery. Begin Preflight and Steps with numbered lists.",
+            "description": "Save a secret-free Markdown playbook for your bot. Only the main bot may set fleet. Set always: true to inject this playbook on every turn regardless of keyword triggers (at most 2 playbooks / 6 KiB are injected per turn; at most 1 always: true playbook is injected unconditionally so keyword/regex/error-code matches keep a slot and budget). Use these H2 sections in order: Canonical State, Preflight (run before delegating or reporting a block), Steps, Known Error Recovery. Begin Preflight and Steps with numbered lists.",
             "inputSchema": {
                 "type": "object", "additionalProperties": false,
                 "properties": {
@@ -870,6 +870,7 @@ fn tool_definitions() -> Value {
                     "keywords": {"type": "array", "items": {"type": "string"}},
                     "regex": {"type": "array", "items": {"type": "string"}},
                     "error_codes": {"type": "array", "items": {"type": "string"}},
+                    "always": {"type": "boolean"},
                     "priority": {"type": "integer"},
                     "stale_after_d": {"type": "integer"},
                     "body_md": {"type": "string"},
@@ -1894,6 +1895,16 @@ mod tests {
         assert_eq!(shown["bot_id"], bot.id);
         assert!(shown["verified_at_ms"].as_i64().unwrap() > 0);
         assert_eq!(call(&bot, "playbook_disable", slug)["isError"], false);
+        let mut standing_pb = draft.clone();
+        standing_pb["slug"] = json!("standing-flow");
+        standing_pb["always"] = json!(true);
+        assert_eq!(call(&bot, "playbook_upsert", standing_pb)["isError"], false);
+        let shown_always = call(&bot, "playbook_show", json!({"slug":"standing-flow"}));
+        let shown_always: Value = serde_json::from_str(shown_always["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert!(shown_always["triggers_json"].as_str().unwrap().contains(r#""always":true"#));
+        let mut bad_always = draft.clone();
+        bad_always["always"] = json!("yes");
+        assert_eq!(call(&bot, "playbook_upsert", bad_always)["isError"], true);
         let mut invalid = draft;
         invalid["regex"] = json!(["["]);
         assert!(call(&bot, "playbook_upsert", invalid.clone())["content"][0]["text"].as_str().unwrap().contains("regular expression"));

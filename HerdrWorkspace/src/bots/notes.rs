@@ -155,16 +155,30 @@ pub(super) fn effective_permissions(policy: &EffectivePolicy) -> String {
 
 pub(crate) const SLEEP_NOTE: &str = "You are sleeping. Autonomous schedules and peer messages are paused. Answer this direct request only. Wait until woken before promising background follow-ups.";
 
-/// What a bot's agent reads once, with its first task: how to behave towards the person, and the commands.
-/// Kept free of volatile per-launch state (active/sleeping peers, Browser Box holder, standing mission)
-/// so Standing instructions + `notes::standing` stay byte-identical across rotated sessions for prompt caching.
-/// Volatile state is rendered separately by [`dynamic_context`] and appended at the tail of Turn 1.
+#[cfg(test)]
 pub(crate) fn standing(
     bot: &Bot,
     cmd: &str,
     fleet_configured: bool,
     policy: impl Into<EffectivePolicy>,
     connected_ais: &[String],
+) -> String {
+    standing_with_playbooks(bot, cmd, fleet_configured, policy, connected_ais, &[])
+}
+
+/// What a bot's agent reads once, with its first task: how to behave towards the person, and the commands.
+/// Kept free of volatile per-launch state (active/sleeping peers, Browser Box holder, standing mission)
+/// so Standing instructions + `notes::standing_with_playbooks` stay byte-identical across rotated sessions
+/// for prompt caching while the bot's enabled playbooks are unchanged (playbook additions, edits, or
+/// disables alter the standing prefix on subsequent rotations).
+/// Volatile state is rendered separately by [`dynamic_context`] and appended at the tail of Turn 1.
+pub(crate) fn standing_with_playbooks(
+    bot: &Bot,
+    cmd: &str,
+    fleet_configured: bool,
+    policy: impl Into<EffectivePolicy>,
+    connected_ais: &[String],
+    playbooks: &[super::playbooks::PlaybookSummary],
 ) -> String {
     let policy = policy.into();
     let level = policy.autonomy;
@@ -209,6 +223,11 @@ pub(crate) fn standing(
         "- Track every task as a Todo. Check `todo_list`. New: `todo_add` with `active: true` or `{cmd} bot todo add --active \"TITLE\"`. Plan: `todo_add_plan` (`parent`, `depends_on`). Order: leaves<parents, in_progress first, then unblocked queued by sort_order and id. Use `todo_done` only after verifying the requested outcome end to end, `todo_dismiss` for obsolete work, `todo_review` for person approval, or `todo_fail` with a reason if blocked. After each closure or pause immediately take the next ready Todo with `todo_start`. Continue until no actionable Todos remain. Once daily when idle with open Todos, audit `todo_list` against verified reality: `todo_done` shipped, `todo_dismiss` stale/duplicate."
     ));
     note.push_str("\n- Save multi-step workflows and login-routing checklists with `playbook_upsert` (usernames and Chrome/Vault key names only, never plaintext passwords). Run `playbook_verify` after success.");
+    let index = playbook_index(playbooks);
+    if !index.is_empty() {
+        note.push('\n');
+        note.push_str(&index);
+    }
     if fleet_configured {
         note.push_str(&format!("\n- Fixture jobs: `{cmd} bot job submit KEY -`. Review/reserve fixes: `bot job review -`. Escalate at the limit.\n- Recover: `bot completion inbox [JOB:ATTEMPT]`. Ack: `bot completion ack JOB:ATTEMPT` and reuse its key.\n- Park: `{cmd} bot park file ID -`."));
     }
@@ -233,7 +252,7 @@ pub(crate) fn standing(
 }
 
 /// Volatile per-launch state (active peers, sleeping peers, standing mission, Browser Box holder).
-/// Kept out of [`standing`] so the leading prompt prefix stays byte-identical across rotated
+/// Kept out of [`standing_with_playbooks`] so the leading prompt prefix stays byte-identical across rotated
 /// sessions of the same bot; appended cleanly at the tail of Turn 1.
 pub(crate) fn dynamic_context(
     bot: &Bot,
@@ -292,6 +311,68 @@ pub(crate) fn dynamic_context(
     } else {
         format!("{DYNAMIC_LEAD}\n{}", lines.join("\n"))
     }
+}
+
+pub(crate) const PLAYBOOK_INDEX_MAX_ITEMS: usize = 12;
+pub(crate) const PLAYBOOK_INDEX_MAX_BYTES: usize = 600;
+
+/// Compact bounded index of enabled playbooks for standing notes so bots always see standing
+/// workflows across context rotations.
+pub(crate) fn playbook_index(playbooks: &[super::playbooks::PlaybookSummary]) -> String {
+    const MAX_TITLE_BYTES: usize = 56;
+    const HEADER: &str =
+        "- Saved Playbooks (Call playbook_show(slug) before executing matching workflows.):";
+    if playbooks.is_empty() {
+        return String::new();
+    }
+    let footer = |omitted: usize| format!("\n  - (+{omitted} more; call playbook_list)");
+    let mut items: Vec<String> = Vec::new();
+    let mut len = HEADER.len();
+    for pb in playbooks.iter().take(PLAYBOOK_INDEX_MAX_ITEMS) {
+        let slug = crate::secret_mask::mask(&pb.slug);
+        let title_clean = pb.title.split_whitespace().collect::<Vec<_>>().join(" ");
+        let title_masked = crate::secret_mask::mask(&title_clean);
+        let title = super::rotation::clip_bytes(&title_masked, MAX_TITLE_BYTES);
+        let tag = if pb.always { " [always]" } else { "" };
+        let line = crate::secret_mask::mask(&format!("\n  - `{slug}`: {title}{tag}"));
+        let remaining = playbooks.len() - (items.len() + 1);
+        let reserve = if remaining > 0 { footer(remaining).len() } else { 0 };
+        if len + line.len() + reserve > PLAYBOOK_INDEX_MAX_BYTES {
+            break;
+        }
+        len += line.len();
+        items.push(line);
+    }
+    // Truncate only on whole item-line boundaries if full-output masking ever expands past
+    // PLAYBOOK_INDEX_MAX_BYTES, keeping every backtick closed and the (+N more) footer intact.
+    loop {
+        let mut out = String::with_capacity(PLAYBOOK_INDEX_MAX_BYTES);
+        out.push_str(HEADER);
+        for line in &items {
+            out.push_str(line);
+        }
+        let omitted = playbooks.len().saturating_sub(items.len());
+        if omitted > 0 {
+            let more = footer(omitted);
+            if out.len() + more.len() <= PLAYBOOK_INDEX_MAX_BYTES {
+                out.push_str(&more);
+            }
+        }
+        let masked = crate::secret_mask::mask(&out);
+        if masked.len() <= PLAYBOOK_INDEX_MAX_BYTES || items.is_empty() {
+            return masked;
+        }
+        items.pop();
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn playbook_context(
+    db: &rusqlite::Connection,
+    bot: &str,
+) -> rusqlite::Result<String> {
+    let summaries = super::playbooks::enabled_summaries(db, bot)?;
+    Ok(playbook_index(&summaries))
 }
 
 pub(crate) const TODO_LEAD: &str = "Open persistent Todos";
@@ -1325,5 +1406,193 @@ mod tests {
         assert!(dyn_pos < closing_pos, "dynamic context must precede closing command");
         assert!(combined.starts_with("FIRST run: swarmhub-herdr bot accept 101\n"));
         assert_eq!(append_dynamic(&handed, ""), handed);
+    }
+
+    #[test]
+    fn standing_notes_include_compact_saved_playbooks_index_and_skip_disabled() {
+        use super::super::playbooks::{Command, Draft, enabled_summaries, command as pb_cmd};
+        let (_scratch, history) = testing::journal(&["Jarvis", "Operator", "Other"]);
+        let main = testing::bot(&history, "Jarvis");
+        let operator = testing::bot(&history, "Operator");
+        let other = testing::bot(&history, "Other");
+        let body = "## Canonical State\nVault\n## Preflight (run before delegating or reporting a block)\n1. Check vault\n## Steps\n1. Run flow\n## Known Error Recovery\nRetry";
+        let make_draft = |slug: &str, title: &str, priority: i64, always: bool| -> Draft {
+            serde_json::from_value(serde_json::json!({
+                "slug": slug,
+                "title": title,
+                "priority": priority,
+                "triggers": { "always": always },
+                "body_md": body,
+            }))
+            .unwrap()
+        };
+
+        // No playbooks yet -> empty index and standing_with_playbooks matches standing.
+        let db = history.db().unwrap();
+        assert!(playbook_context(&db, &operator.id).unwrap().is_empty());
+        let baseline = standing(&operator, "swarmhub-herdr", true, Autonomy::Balanced, &[]);
+        assert_eq!(
+            standing_with_playbooks(&operator, "swarmhub-herdr", true, Autonomy::Balanced, &[], &[]),
+            baseline
+        );
+        drop(db);
+
+        super::super::write(&history, |ctx| {
+            // Fleet always playbook + fleet playbook shadowed by disabled bot copy + bot-only enabled + bot-only disabled + another bot's playbook.
+            pb_cmd(ctx, Some(&main), "*", Command::Upsert(make_draft("bank-login", "Bank login routing", 60, true)))?.unwrap();
+            pb_cmd(ctx, Some(&main), "*", Command::Upsert(make_draft("fleet-shadowed", "Shadowed fleet flow", 90, false)))?.unwrap();
+            pb_cmd(ctx, Some(&operator), &operator.id, Command::Upsert(make_draft("fleet-shadowed", "Shadowed fleet flow", 90, false)))?.unwrap();
+            pb_cmd(ctx, Some(&operator), &operator.id, Command::Disable("fleet-shadowed".into()))?.unwrap();
+            pb_cmd(ctx, Some(&operator), &operator.id, Command::Upsert(make_draft("profil-zaufany", "Profil Zaufany signing", 80, false)))?.unwrap();
+            pb_cmd(ctx, Some(&operator), &operator.id, Command::Upsert(make_draft("disabled-own", "Disabled local flow", 95, true)))?.unwrap();
+            pb_cmd(ctx, Some(&operator), &operator.id, Command::Disable("disabled-own".into()))?.unwrap();
+            pb_cmd(ctx, Some(&other), &other.id, Command::Upsert(make_draft("other-only", "Other bot secret flow", 99, true)))?.unwrap();
+            Ok(())
+        })
+        .unwrap();
+
+        let db = history.db().unwrap();
+        let summaries = enabled_summaries(&db, &operator.id).unwrap();
+        let index = playbook_context(&db, &operator.id).unwrap();
+        assert_eq!(index, playbook_index(&summaries));
+        assert!(index.len() <= PLAYBOOK_INDEX_MAX_BYTES, "{} bytes", index.len());
+        assert!(index.contains("Saved Playbooks"));
+        assert!(index.contains("Call playbook_show(slug) before executing matching workflows."));
+        assert!(index.contains("- `bank-login`: Bank login routing [always]"), "{index}");
+        assert!(index.contains("- `profil-zaufany`: Profil Zaufany signing"), "{index}");
+        assert!(!index.contains("fleet-shadowed"), "{index}");
+        assert!(!index.contains("disabled-own"), "{index}");
+        assert!(!index.contains("other-only"), "{index}");
+        // Always-loaded playbook appears ahead of non-always playbook.
+        assert!(index.find("bank-login").unwrap() < index.find("profil-zaufany").unwrap());
+
+        let note = standing_with_playbooks(
+            &operator,
+            "swarmhub-herdr",
+            true,
+            Autonomy::Balanced,
+            &[],
+            &summaries,
+        );
+        assert!(note.contains(&index));
+        assert!(note.len() <= 6_000 + PLAYBOOK_INDEX_MAX_BYTES, "{} bytes", note.len());
+        assert!(crate::core::validate_task(&note).is_ok());
+
+        // Stress cap: 20 playbooks with long multi-byte titles stay within <=12 items, <=600 bytes, and standing cap <= 6_600.
+        let many: Vec<super::super::playbooks::PlaybookSummary> = (0..20)
+            .map(|i| super::super::playbooks::PlaybookSummary {
+                slug: format!("workflow-{i:02}"),
+                title: format!("Standing 🚀 workflow number {i} with extra long description text"),
+                always: i == 0,
+            })
+            .collect();
+        let bounded = playbook_index(&many);
+        assert!(bounded.len() <= PLAYBOOK_INDEX_MAX_BYTES, "{} bytes: {bounded}", bounded.len());
+        let listed_items = bounded.lines().filter(|l| l.starts_with("  - `")).count();
+        assert!(listed_items > 0 && listed_items <= PLAYBOOK_INDEX_MAX_ITEMS, "{listed_items}: {bounded}");
+        assert!(bounded.contains("more; call playbook_list)"), "{bounded}");
+        assert!(bounded.contains("- `workflow-00`:"), "{bounded}");
+        assert!(bounded.contains("[always]"), "{bounded}");
+
+        let capped_note = standing_with_playbooks(
+            &operator,
+            "swarmhub-herdr",
+            true,
+            Autonomy::Balanced,
+            &[],
+            &many,
+        );
+        assert!(capped_note.len() <= 6_000 + PLAYBOOK_INDEX_MAX_BYTES, "{} bytes", capped_note.len());
+        assert!(crate::core::validate_task(&capped_note).is_ok());
+
+        // Short titles still cap strictly at PLAYBOOK_INDEX_MAX_ITEMS (12).
+        let many_short: Vec<super::super::playbooks::PlaybookSummary> = (0..16)
+            .map(|i| super::super::playbooks::PlaybookSummary {
+                slug: format!("p{i}"),
+                title: format!("T{i}"),
+                always: false,
+            })
+            .collect();
+        let short_bounded = playbook_index(&many_short);
+        assert_eq!(short_bounded.lines().filter(|l| l.starts_with("  - `")).count(), PLAYBOOK_INDEX_MAX_ITEMS);
+        assert!(short_bounded.contains("(+4 more; call playbook_list)"), "{short_bounded}");
+        assert!(short_bounded.len() <= PLAYBOOK_INDEX_MAX_BYTES);
+    }
+
+    #[test]
+    fn playbook_index_secret_mask_expansion_truncates_on_line_boundaries_and_keeps_footer() {
+        // Short secret-shaped tokens expand when masked (e.g. 15B -> 28B for Slack, 20B -> 31B for AWS).
+        // Constructed via concat! so privacy scanners do not treat fixtures as real credentials.
+        let slack_tok = concat!("xo", "xb-", "1234567890");
+        let aws_tok = concat!("AK", "IA", "IOSFODNN7EXAMPLE");
+
+        // Build 12 playbooks whose unmasked lines would fit within 600 bytes, while masked expansion
+        // exceeds 600 bytes and must drop whole lines cleanly with an intact (+N more) footer.
+        let expanding: Vec<super::super::playbooks::PlaybookSummary> = (0..12)
+            .map(|i| super::super::playbooks::PlaybookSummary {
+                slug: format!("pb-secret-{i:02}"),
+                title: if i % 2 == 0 {
+                    format!("Use {slack_tok} key")
+                } else {
+                    format!("Use {aws_tok} key")
+                },
+                always: i == 0,
+            })
+            .collect();
+
+        let rendered = playbook_index(&expanding);
+        assert!(
+            rendered.len() <= PLAYBOOK_INDEX_MAX_BYTES,
+            "{} bytes > {PLAYBOOK_INDEX_MAX_BYTES}:\n{rendered}",
+            rendered.len()
+        );
+        assert!(!rendered.contains(slack_tok), "raw slack token leaked:\n{rendered}");
+        assert!(!rendered.contains(aws_tok), "raw aws token leaked:\n{rendered}");
+        assert!(rendered.contains("[secret hidden:"), "{rendered}");
+
+        let item_lines: Vec<&str> = rendered.lines().filter(|l| l.starts_with("  - `")).collect();
+        assert!(
+            !item_lines.is_empty() && item_lines.len() < expanding.len(),
+            "expected line-boundary truncation, got {} items:\n{rendered}",
+            item_lines.len()
+        );
+        for line in &item_lines {
+            assert_eq!(
+                line.matches('`').count(),
+                2,
+                "backticks must stay balanced on every line: {line}"
+            );
+        }
+        let omitted = expanding.len() - item_lines.len();
+        let expected_footer = format!("  - (+{omitted} more; call playbook_list)");
+        assert_eq!(
+            rendered.lines().last(),
+            Some(expected_footer.as_str()),
+            "footer must remain intact on last line:\n{rendered}"
+        );
+
+        // Secret inside a slug that expands also preserves balanced backticks and byte cap
+        // (12 unmasked lines fit in <=600B, while masked expansion exceeds 600B).
+        let secret_slugs: Vec<super::super::playbooks::PlaybookSummary> = (0..12)
+            .map(|i| super::super::playbooks::PlaybookSummary {
+                slug: format!("{slack_tok}-{i:02}"),
+                title: format!("Flow {i:02} steps"),
+                always: false,
+            })
+            .collect();
+        let rendered_slugs = playbook_index(&secret_slugs);
+        assert!(rendered_slugs.len() <= PLAYBOOK_INDEX_MAX_BYTES);
+        assert!(!rendered_slugs.contains(slack_tok), "{rendered_slugs}");
+        let slug_items: Vec<&str> = rendered_slugs.lines().filter(|l| l.starts_with("  - `")).collect();
+        assert!(!slug_items.is_empty() && slug_items.len() < secret_slugs.len());
+        for line in &slug_items {
+            assert_eq!(line.matches('`').count(), 2, "unbalanced backtick: {line}");
+        }
+        let slug_omitted = secret_slugs.len() - slug_items.len();
+        assert_eq!(
+            rendered_slugs.lines().last(),
+            Some(format!("  - (+{slug_omitted} more; call playbook_list)").as_str()),
+            "{rendered_slugs}"
+        );
     }
 }
