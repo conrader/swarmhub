@@ -913,9 +913,11 @@ import AppKit
         guard storeRestoreOffer == nil, let bot = selectedBot, !bot.isReadOnlyArchive, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !attachments.isEmpty else { return false }
         if bot.backend == .herdr, !validateHerdrDraft(text, attachments: attachments, bot: bot) { return false }
         if let steerSession {
+            guard usesWorkspaceQueue(bot) else { return false }
+            flushBurst(for: bot, settle: true)
             let user = ChatMessage(role: .user, content: text, createdAt: now(), replyToID: replyTo?.id, attachments: attachments)
             if let replyTo { user.metadata[ChoiceReply.quoteKey] = String(SwarmhubBlock.visibleText(replyTo.content).suffix(1200)) }
-            guard usesWorkspaceQueue(bot), sendWorkspaceSteer(user, bot: bot, session: steerSession) else { return false }
+            guard sendWorkspaceSteer(user, bot: bot, session: steerSession) else { return false }
         } else if !queueFollowUp, burstEligible(bot, replyToID: replyTo?.id) {
             guard holdForBurst(text: text, attachments: attachments, bot: bot, replyToID: replyTo?.id) else { return false }
         } else {

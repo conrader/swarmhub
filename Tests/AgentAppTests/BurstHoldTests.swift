@@ -585,3 +585,298 @@ private func turnPosts(_ bridge: HandoffBridge) -> [HandoffBridge.Sent] {
     // Cancelling when no burst is held returns nil.
     #expect(store.cancelHeldBurst(for: bot) == nil)
 }
+
+// MARK: - Workspace-queued bots (durable queue + burst hold)
+
+@MainActor private func workspaceQueueStore(
+    botID: UUID = UUID(),
+    storeURL: URL? = nil,
+    defaults: UserDefaults? = nil,
+    quiet: Duration = .milliseconds(60),
+    typingQuiet: Duration = .milliseconds(250),
+    handler: @escaping @Sendable (URLRequest) -> (Int, Any)
+) throws -> (store: AppStore, bot: Bot, server: HerdrServer, host: String, session: URLSession) {
+    let resolvedDefaults = defaults ?? isolatedDefaults()
+    let bot = Bot(id: botID, name: "QueueBot", backend: .herdr)
+    let http = MockHTTPProtocol.serve(handler)
+    let store = AppStore(storeURL: storeURL ?? temporaryStore(), autoStart: false, keyStore: InMemoryKeyStore(), defaults: resolvedDefaults)
+    let server = HerdrServer(id: HerdrServer.defaultID, name: "Fixture", kind: .address, address: "http://\(http.host)")
+    store.saveHerdrServer(server, token: "fixture")
+    store.herdrClientSetup = { $0.session = http.session }
+    store.bots = [bot]
+    store.selectedBot = bot
+    store.botQueueCores[server] = "core"
+    resolvedDefaults.set([bot.id.uuidString.lowercased()], forKey: "herdrTeamMembers.\(server.id)")
+    store.burstQuiet = quiet
+    store.burstTypingQuiet = typingQuiet
+    return (store, bot, server, http.host, http.session)
+}
+
+@Test @MainActor func workspaceQueuedBotHoldsTypingAndMergesThreeMessagesIntoOneSubmission() async throws {
+    let botID = UUID()
+    let endpoint = "/api/bots/\(botID.uuidString.lowercased())/messages"
+    let posts = AwaitableLog<Data>()
+    let (store, bot, _, host, _) = try workspaceQueueStore(botID: botID, quiet: .milliseconds(60), typingQuiet: .milliseconds(260)) { request in
+        if request.url?.path == endpoint, let data = request.bodyData {
+            posts.append(data)
+            return (202, ["queued": true, "task_id": 41])
+        }
+        if request.url?.path == endpoint + "/41" {
+            return (200, ["core": "", "address": "", "created_ms": 0, "state": "pending", "detail": "Waiting for work."])
+        }
+        return (404, [:])
+    }
+    try #require(store.usesWorkspaceQueue(bot))
+    #expect(store.burstEligible(bot, replyToID: nil))
+    let image = try burstImage(store)
+
+    // Message #1 is held; no workspace POST fires yet.
+    #expect(store.send(text: "first line"))
+    let firstHeld = try #require(bot.messages.last { $0.isHeldForBurst })
+    let expectedClientID = firstHeld.id.uuidString
+    #expect(store.deliveryStatusLine(for: firstHeld, now: firstHeld.createdAt)?.hasPrefix("Preparing to send") == true)
+    #expect(posts.all.isEmpty)
+
+    // Typing extends the hold past burstQuiet and switches status copy to "Waiting while you type…".
+    try await Task.sleep(for: .milliseconds(25))
+    store.noteComposerTyping(bot, hasDraft: true)
+    #expect(store.deliveryStatusLine(for: firstHeld, now: firstHeld.createdAt)?.hasPrefix("Waiting while you type…") == true)
+    for _ in 0..<2 {
+        try await Task.sleep(for: .milliseconds(90))
+        #expect(posts.all.isEmpty, "typing must keep workspace-queued burst held past burstQuiet")
+        store.noteComposerTyping(bot, hasDraft: true)
+    }
+
+    // Messages #2 and #3 (with an attachment) merge into the same held burst.
+    #expect(store.send(text: "second line"))
+    #expect(store.send(text: "third line", attachments: [image]))
+    #expect(bot.messages.filter(\.isHeldForBurst).count == 3)
+    #expect(posts.all.isEmpty)
+
+    // Once quiet elapses, ONE workspace submission is sent with ONE client_message_id and burstCount == "3".
+    try await waitUntil(timeout: .seconds(5)) { posts.all.count == 1 && store.turns.nextMessages.isEmpty }
+    #expect(store.turns.pendingFlushes[bot.id] == nil)
+    #expect(posts.all.count == 1)
+    let body = try #require(JSONSerialization.jsonObject(with: posts.all[0]) as? [String: Any])
+    #expect(body["client_message_id"] as? String == expectedClientID)
+    #expect(body["text"] as? String == "first line\nsecond line\nthird line")
+    #expect((body["files"] as? [Any])?.count == 1)
+
+    let users = bot.messages.filter { $0.role == .user }
+    #expect(users.count == 1)
+    let merged = try #require(users.first)
+    #expect(merged.id.uuidString == expectedClientID)
+    #expect(merged.content == "first line\nsecond line\nthird line")
+    #expect(merged.attachments.map(\.id) == [image.id])
+    #expect(merged.metadata[QuickAckKey.burstCount] == "3")
+    #expect(merged.metadata[QuickAckKey.held] == nil)
+    #expect(HerdrMessageDelivery(merged) == .queued)
+    #expect(store.burstLog.last?.rows == 3 && store.burstLog.last?.outcome == .queued)
+    #expect(!MockHTTPProtocol.recorded(host).contains { $0.url?.path.contains("acknowledge") == true })
+}
+
+@Test @MainActor func workspaceQueuedBotSendNowAndCancelHeldBurst() async throws {
+    let botID = UUID()
+    let endpoint = "/api/bots/\(botID.uuidString.lowercased())/messages"
+    let posts = AwaitableLog<Data>()
+    let (store, bot, _, _, _) = try workspaceQueueStore(botID: botID, quiet: .seconds(60), typingQuiet: .seconds(60)) { request in
+        if request.url?.path == endpoint, let data = request.bodyData {
+            posts.append(data)
+            return (202, ["queued": true, "task_id": 40 + posts.all.count])
+        }
+        if request.url?.path.hasPrefix(endpoint + "/") == true {
+            return (200, ["core": "", "address": "", "created_ms": 0, "state": "pending"])
+        }
+        return (404, [:])
+    }
+    try #require(store.usesWorkspaceQueue(bot))
+
+    #expect(store.send(text: "part one"))
+    #expect(store.send(text: "part two"))
+    let firstHeld = try #require(bot.messages.first { $0.isHeldForBurst })
+    let lastHeld = try #require(bot.messages.last { $0.isHeldForBurst })
+    #expect(store.heldBurstBot(forLastRow: firstHeld) == nil)
+    #expect(store.heldBurstBot(forLastRow: lastHeld) === bot)
+    #expect(posts.all.isEmpty)
+
+    // Explicit "Send now" flushes immediately into one workspace submission.
+    store.flushBurst(for: bot, settle: true)
+    try await waitUntil(timeout: .seconds(5)) { posts.all.count == 1 && store.turns.nextMessages.isEmpty }
+    let body = try #require(JSONSerialization.jsonObject(with: posts.all[0]) as? [String: Any])
+    #expect(body["client_message_id"] as? String == firstHeld.id.uuidString)
+    #expect(body["text"] as? String == "part one\npart two")
+    #expect(firstHeld.metadata[QuickAckKey.burstCount] == "2")
+
+    // Cancel removes held rows, restores composer draft, and never posts.
+    #expect(store.send(text: "cancel A"))
+    #expect(store.send(text: "cancel B"))
+    store.drafts.set("still typing", for: bot.id)
+    let cancelled = store.cancelHeldBurst(for: bot, restoreDraft: true)
+    #expect(cancelled == "cancel A\ncancel B")
+    #expect(store.turns.bursts[bot.id] == nil)
+    #expect(bot.messages.filter(\.isHeldForBurst).isEmpty)
+    #expect(store.drafts.text(for: bot.id) == "cancel A\ncancel B\nstill typing")
+    try await Task.sleep(for: .milliseconds(100))
+    #expect(posts.all.count == 1)
+}
+
+@Test @MainActor func workspaceQueuedBotNeverFoldsLaterBurstIntoSubmittedMessage() async throws {
+    let botID = UUID()
+    let endpoint = "/api/bots/\(botID.uuidString.lowercased())/messages"
+    let offline = LockedValue(true)
+    let posts = AwaitableLog<Data>()
+    let (store, bot, _, _, _) = try workspaceQueueStore(botID: botID, quiet: .seconds(60), typingQuiet: .seconds(60)) { request in
+        if request.url?.path == endpoint, let data = request.bodyData {
+            posts.append(data)
+            if offline.current { return (503, ["error": "Unavailable"]) }
+            return (202, ["queued": true, "task_id": 40 + posts.all.count])
+        }
+        if request.url?.path.hasPrefix(endpoint + "/by-client/") == true {
+            return (404, [:])
+        }
+        if request.url?.path.hasPrefix(endpoint + "/") == true {
+            return (200, ["core": "", "address": "", "created_ms": 0, "state": "pending"])
+        }
+        return (404, [:])
+    }
+    try #require(store.usesWorkspaceQueue(bot))
+
+    // Burst #1 enters the workspace queue and waits on retry (still in `turns.nextMessages`).
+    #expect(store.send(text: "burst one"))
+    let first = try #require(bot.messages.first { $0.isHeldForBurst })
+    store.flushBurst(for: bot, settle: true)
+    try await waitUntil(timeout: .seconds(5)) { first.metadata[AppStore.Submission.problem] != nil }
+    #expect(store.turns.nextMessages.count == 1)
+    #expect(store.foldableWaitingClaim(for: bot) == nil, "workspace-queued messages must never be mutated by folding")
+
+    // Burst #2 must NOT mutate burst #1; it becomes a separate queued message with its own client_message_id.
+    #expect(store.send(text: "burst two"))
+    let second = try #require(bot.messages.last { $0.isHeldForBurst })
+    store.flushBurst(for: bot, settle: true)
+    #expect(first.content == "burst one")
+    #expect(second.content == "burst two")
+    #expect(first.id != second.id)
+    #expect(store.turns.nextMessages.map(\.bubble.content) == ["burst one", "burst two"])
+
+    // Once the server recovers, both submit separately in order with distinct client_message_ids.
+    _ = offline.swap(false)
+    store.retrySubmission(first)
+    try await waitUntil(timeout: .seconds(5)) { store.turns.nextMessages.isEmpty }
+    let accepted = try posts.all.dropFirst().map { try #require(JSONSerialization.jsonObject(with: $0) as? [String: Any]) }
+    #expect(accepted.compactMap { $0["text"] as? String } == ["burst one", "burst two"])
+    #expect(accepted.compactMap { $0["client_message_id"] as? String } == [first.id.uuidString, second.id.uuidString])
+}
+
+@Test @MainActor func workspaceQueuedBotExplicitQueueAndSteerBypassHoldAndFlushPriorBurstFirst() async throws {
+    let botID = UUID()
+    let endpoint = "/api/bots/\(botID.uuidString.lowercased())/messages"
+    let steerEndpoint = "/api/agents/t1/1/steer"
+    let posts = AwaitableLog<Data>()
+    let steers = AwaitableLog<Data>()
+    let agentName = LockedValue("")
+    let (store, bot, _, _, _) = try workspaceQueueStore(botID: botID, quiet: .seconds(60), typingQuiet: .seconds(60)) { request in
+        let path = request.url?.path ?? ""
+        if path == "/api/workspace" {
+            return (200, [
+                "core": "core",
+                "current_turn_steer": true,
+                "bot_message_queue": true,
+                "task_statuses": [],
+                "templates": [],
+                "agents": [[
+                    "address": "t1",
+                    "name": agentName.current,
+                    "state": "live",
+                    "created_ms": 1,
+                    "status": ["state": "working"],
+                    "active_human_task": 41
+                ]]
+            ])
+        }
+        if path == endpoint, let data = request.bodyData {
+            posts.append(data)
+            return (202, ["queued": true, "task_id": 40 + posts.all.count])
+        }
+        if path == steerEndpoint, let data = request.bodyData {
+            steers.append(data)
+            return (200, ["delivered": true, "task_id": 99])
+        }
+        if path.hasPrefix(endpoint + "/") {
+            return (200, ["core": "core", "address": "t1", "created_ms": 1, "state": "sent"])
+        }
+        return (404, [:])
+    }
+    _ = agentName.swap(bot.herdrAgentName)
+    try #require(store.usesWorkspaceQueue(bot))
+
+    // 1. Explicit queueFollowUp bypasses burst hold and flushes any prior held burst first.
+    #expect(store.send(text: "held first"))
+    #expect(store.turns.bursts[bot.id] != nil)
+    #expect(store.send(text: "explicit queued second", queueFollowUp: true))
+    #expect(store.turns.bursts[bot.id] == nil)
+    try await waitUntil(timeout: .seconds(5)) { posts.all.count == 2 && store.turns.nextMessages.isEmpty }
+    let queuedBodies = try posts.all.map { try #require(JSONSerialization.jsonObject(with: $0) as? [String: Any]) }
+    #expect(queuedBodies.compactMap { $0["text"] as? String } == ["held first", "explicit queued second"])
+    #expect(queuedBodies[0]["queue_only"] == nil || queuedBodies[0]["queue_only"] as? Bool == false)
+    #expect(queuedBodies[1]["queue_only"] as? Bool == true)
+
+    // 2. Explicit steerSession bypasses burst hold and flushes any prior held burst first.
+    #expect(store.send(text: "held before steer"))
+    #expect(store.turns.bursts[bot.id] != nil)
+    let target = WorkspaceSteerTarget(session: .init(address: "t1", createdMs: 1), task: 41)
+    #expect(store.send(text: "steer right now", steerSession: target))
+    #expect(store.turns.bursts[bot.id] == nil)
+    try await waitUntil(timeout: .seconds(5)) { posts.all.count == 3 && steers.all.count == 1 && store.turns.nextMessages.isEmpty }
+    let thirdBody = try #require(JSONSerialization.jsonObject(with: posts.all[2]) as? [String: Any])
+    #expect(thirdBody["text"] as? String == "held before steer")
+    let steerBody = try #require(JSONSerialization.jsonObject(with: steers.all[0]) as? [String: Any])
+    #expect(steerBody["text"] as? String == "steer right now")
+    #expect(steerBody["expected_human_task"] as? Int == 41)
+}
+
+@Test @MainActor func workspaceQueuedHeldRowsFromQuitFlushToWorkspaceQueueOnColdStart() async throws {
+    let url = temporaryStore()
+    let defaults = isolatedDefaults()
+    let botID = UUID()
+    let endpoint = "/api/bots/\(botID.uuidString.lowercased())/messages"
+    let posts = AwaitableLog<Data>()
+    let (first, bot, server, host, session) = try workspaceQueueStore(botID: botID, storeURL: url, defaults: defaults, quiet: .seconds(60)) { request in
+        if request.url?.path == endpoint, let data = request.bodyData {
+            posts.append(data)
+            return (202, ["queued": true, "task_id": 41])
+        }
+        if request.url?.path == endpoint + "/41" {
+            return (200, ["core": "", "address": "", "created_ms": 0, "state": "pending"])
+        }
+        return (404, [:])
+    }
+    #expect(first.send(text: "cold one") && first.send(text: "cold two"))
+    let expectedClientID = try #require(bot.messages.first { $0.isHeldForBurst }?.id.uuidString)
+    first.saveNow()
+    first.turns.bursts[bot.id]?.timer?.cancel()
+
+    // Cold launch: botQueueCores is empty before workspace refresh, yet held rows still route to the workspace queue.
+    func launch() -> AppStore {
+        let store = AppStore(storeURL: url, autoStart: false, keyStore: InMemoryKeyStore(), defaults: defaults)
+        store.saveHerdrServer(server, token: "fixture")
+        store.herdrClientSetup = { $0.session = session }
+        store.launchWorkEnabled = true
+        return store
+    }
+
+    let second = launch()
+    #expect(second.botQueueCores.isEmpty)
+    second.startLaunchWork(makeConnectivity: { nil })
+    try await waitUntil(timeout: .seconds(5)) { posts.all.count == 1 && second.turns.nextMessages.isEmpty }
+    let body = try #require(JSONSerialization.jsonObject(with: posts.all[0]) as? [String: Any])
+    #expect(body["client_message_id"] as? String == expectedClientID)
+    #expect(body["text"] as? String == "cold one\ncold two")
+    #expect(!MockHTTPProtocol.recorded(host).contains { $0.url?.path.contains("/api/agents/") == true })
+    second.saveNow()
+
+    // Third launch must not duplicate the already-flushed burst.
+    let third = launch()
+    third.startLaunchWork(makeConnectivity: { nil })
+    try await Task.sleep(for: .milliseconds(150))
+    #expect(posts.all.count == 1)
+}

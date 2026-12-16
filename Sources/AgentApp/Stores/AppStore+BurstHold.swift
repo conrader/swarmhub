@@ -26,7 +26,7 @@ extension AppStore {
     /// Only plain composer sends to a Herdr bot's direct chat are held. Goal steps, approvals, bot relays and the
     /// sample or mock bots go out as they always did.
     func burstEligible(_ bot: Bot, replyToID: UUID?) -> Bool {
-        guard !usesWorkspaceQueue(bot), burstQuiet > .zero, bot.backend == .herdr, bot.sampleProfile == nil, bots.contains(where: { $0 === bot }),
+        guard burstQuiet > .zero, bot.backend == .herdr, bot.sampleProfile == nil, bots.contains(where: { $0 === bot }),
               !bot.isReadOnlyArchive, storeRestoreOffer == nil else { return false }
         if let goal = bot.goal, goal.serverGoal == nil, goal.state.active { return false }
         return true
@@ -51,6 +51,11 @@ extension AppStore {
         }
         var burst = turns.bursts[bot.id] ?? HeldBurst(rows: [], deadline: .now, timer: nil)
         let row = ChatMessage(role: .user, content: text, createdAt: now(), metadata: [QuickAckKey.held: burst.id.uuidString], replyToID: replyToID, attachments: attachments)
+        // Pin durable workspace-queue destination on the burst's first row so a cold-start flush
+        // before `botQueueCores` refreshes still routes through `canSubmitToWorkspace` / `uploadSubmission`.
+        if burst.rows.isEmpty, usesWorkspaceQueue(bot) {
+            pinSubmission(row, bot: bot)
+        }
         bot.messages.append(row)
         burst.rows.append(row)
         burst.isComposingFollowUp = false
@@ -226,6 +231,7 @@ extension AppStore {
         first.content = rows.map(\.content).filter { !$0.isEmpty }.joined(separator: "\n")
         first.attachments = rows.flatMap(\.attachments)
         first.metadata[QuickAckKey.held] = nil
+        clearUnattemptedSubmission(first)
         if rows.count > 1 { first.metadata[QuickAckKey.burstCount] = String(rows.count) }
         markSteerFailure(first, recipient: nil)
         bot.messages.insert(first, at: min(index, bot.messages.endIndex))
@@ -261,6 +267,7 @@ extension AppStore {
         first.content = rows.map(\.content).filter { !$0.isEmpty }.joined(separator: "\n")
         first.attachments = rows.flatMap(\.attachments)
         first.metadata[QuickAckKey.held] = nil
+        clearUnattemptedSubmission(first)
         if rows.count > 1 { first.metadata[QuickAckKey.burstCount] = String(rows.count) }
         first.metadata[SteerKey.steer] = "failed"
         bot.messages.insert(first, at: min(index, bot.messages.endIndex))
@@ -282,6 +289,7 @@ extension AppStore {
         let accepted = dispatch(first, bot: bot, conversation: bot, waitWhenFull: true)
         let outcome: BurstOutcome
         if !accepted {
+            clearUnattemptedSubmission(first)
             markSteerFailure(first, recipient: nil)
             if !bot.messages.contains(where: { $0 === first }) { bot.messages.insert(first, at: min(index, bot.messages.endIndex)) }
             addWarning(TurnWaitCopy.notSent, in: bot, after: first)
@@ -293,6 +301,13 @@ extension AppStore {
         }
         didFlushBurst(first, rows: rows.count, bot: bot, outcome: outcome, ack: ack, ackMs: ackMs)
         return first
+    }
+
+    private func clearUnattemptedSubmission(_ row: ChatMessage) {
+        guard row.metadata[Submission.attempted] == nil else { return }
+        for key in [Submission.server, Submission.endpoint, Submission.model, Submission.template, Submission.replyCore, Submission.replyID] {
+            row.metadata[key] = nil
+        }
     }
 
     /// How a message that was just dispatched met its bot.
