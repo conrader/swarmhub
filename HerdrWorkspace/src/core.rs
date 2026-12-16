@@ -1644,16 +1644,25 @@ fn codex_composer_ready(screen: &str, cwd: Option<&str>) -> bool {
 }
 
 fn codex_footer_path(model: &str, wrap: &[&str], cwd: Option<&str>) -> Option<String> {
-    if (cwd.is_none() && wrap.len() > 1)
-        || wrap.iter().any(|line| line.contains(['›', '?', '⚠']))
-    {
+    if wrap.iter().any(|line| line.contains(['›', '?', '⚠'])) {
         return None;
     }
-    let (model_name, path) = model.split_once(" · ")?;
+    let (model_name, path_prefix) = model.split_once(" · ")?;
     if !model_name.starts_with("GPT-") || model_name.contains('›') {
         return None;
     }
-    let path = format!("{path}{}", wrap.concat());
+    if cwd.is_none() && !wrap.is_empty() {
+        let [continuation] = wrap else {
+            return None;
+        };
+        if !(path_prefix.starts_with('/') || path_prefix.starts_with("~/"))
+            || continuation.is_empty()
+            || continuation.chars().any(char::is_whitespace)
+        {
+            return None;
+        }
+    }
+    let path = format!("{path_prefix}{}", wrap.concat());
     if !path.starts_with('/') || path.contains('›')
         || cwd.is_some_and(|cwd| Path::new(cwd) != Path::new(&path))
     {
@@ -1676,6 +1685,25 @@ fn codex_compact_composer(screen: &str, cwd: Option<&str>) -> bool {
         && matches!(suffix.trim(), "" | "⚠ 1 warning · f2 to view")
 }
 
+fn is_codex_permissions_status(line: &str) -> bool {
+    let Some(mode) = line.strip_prefix("permissions:") else {
+        return false;
+    };
+    matches!(
+        mode.trim().to_ascii_lowercase().as_str(),
+        "yolo mode"
+            | "full access"
+            | "workspace-write"
+            | "read-only"
+            | "default"
+            | "auto"
+            | "on-request"
+            | "never"
+            | "untrusted"
+            | "danger-full-access"
+    )
+}
+
 fn codex_welcome(screen: &str, cwd: Option<&str>) -> bool {
     let lines: Vec<_> = screen.lines().map(str::trim).filter(|line| !line.is_empty()).collect();
     let [title, directory, after_dir @ ..] = lines.as_slice() else {
@@ -1684,10 +1712,7 @@ fn codex_welcome(screen: &str, cwd: Option<&str>) -> bool {
     if !title.starts_with(">_ OpenAI Codex (v") || !title.ends_with(')') {
         return false;
     }
-    let after_perm = if after_dir
-        .first()
-        .is_some_and(|line| line.starts_with("permissions:") && !line.contains('?'))
-    {
+    let after_perm = if after_dir.first().is_some_and(|line| is_codex_permissions_status(line)) {
         &after_dir[1..]
     } else {
         after_dir
@@ -2289,6 +2314,10 @@ mod tests {
         assert!(codex_welcome(screen, None));
         assert!(!codex_welcome(screen, Some("/Users/konradsierzputowski/other")));
         assert!(!codex_welcome(&screen.replace("permissions: YOLO mode", "Do you trust this folder?"), Some(cwd)));
+        assert!(!codex_welcome(&screen.replace("permissions: YOLO mode", "permissions: ⚠ Approval required"), Some(cwd)));
+        assert!(!codex_welcome(&screen.replace("permissions: YOLO mode", "permissions: › Allow access"), Some(cwd)));
+        assert!(!codex_welcome(&screen.replace("permissions: YOLO mode", "permissions: ⚠ Approval required"), None));
+        assert!(!codex_welcome(&screen.replace("permissions: YOLO mode", "permissions: › Allow access"), None));
         assert!(!codex_welcome(&format!("{screen}\nDo you trust this folder?"), Some(cwd)));
     }
 
@@ -2307,6 +2336,8 @@ mod tests {
         assert!(!codex_composer_ready(&screen.replace("4a95c612cda977e54c8912c", "Confirm access?"), Some(cwd)));
         assert!(!codex_composer_ready(&screen.replace("4a95c612cda977e54c8912c", "Confirm access?"), None));
         assert!(!codex_composer_ready(&screen.replace("4a95c612cda977e54c8912c", "⚠ Sign in to continue"), None));
+        assert!(!codex_composer_ready(&screen.replace("4a95c612cda977e54c8912c", "Sign in to continue"), None));
+        assert!(!codex_composer_ready(&CODEX_COMPACT.replace("← for agents", "Sign in to continue\n  ← for agents"), None));
     }
 
     #[tokio::test(start_paused = true)]
