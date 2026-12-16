@@ -615,10 +615,25 @@ private func turnPosts(_ bridge: HandoffBridge) -> [HandoffBridge.Sent] {
 @Test @MainActor func workspaceQueuedBotHoldsTypingAndMergesThreeMessagesIntoOneSubmission() async throws {
     let botID = UUID()
     let endpoint = "/api/bots/\(botID.uuidString.lowercased())/messages"
-    let posts = AwaitableLog<Data>()
+    let uploadEndpoint = endpoint + "/with-files"
+    struct CapturedUpload: Sendable {
+        let path: String
+        let contentType: String
+        let clientMessageID: String?
+        let text: String?
+        let files: [String: String]
+    }
+    let posts = AwaitableLog<CapturedUpload>()
     let (store, bot, _, host, _) = try workspaceQueueStore(botID: botID, quiet: .milliseconds(60), typingQuiet: .milliseconds(260)) { request in
-        if request.url?.path == endpoint, let data = request.bodyData {
-            posts.append(data)
+        if request.url?.path == endpoint || request.url?.path == uploadEndpoint {
+            let (message, files) = HandoffBridge.parts(request)
+            posts.append(CapturedUpload(
+                path: request.url?.path ?? "",
+                contentType: request.value(forHTTPHeaderField: "Content-Type") ?? "",
+                clientMessageID: message["client_message_id"] as? String,
+                text: message["text"] as? String,
+                files: files
+            ))
             return (202, ["queued": true, "task_id": 41])
         }
         if request.url?.path == endpoint + "/41" {
@@ -653,14 +668,17 @@ private func turnPosts(_ bridge: HandoffBridge) -> [HandoffBridge.Sent] {
     #expect(bot.messages.filter(\.isHeldForBurst).count == 3)
     #expect(posts.all.isEmpty)
 
-    // Once quiet elapses, ONE workspace submission is sent with ONE client_message_id and burstCount == "3".
+    // Once quiet elapses, ONE multipart workspace submission is sent with ONE client_message_id and burstCount == "3".
     try await waitUntil(timeout: .seconds(5)) { posts.all.count == 1 && store.turns.nextMessages.isEmpty }
     #expect(store.turns.pendingFlushes[bot.id] == nil)
     #expect(posts.all.count == 1)
-    let body = try #require(JSONSerialization.jsonObject(with: posts.all[0]) as? [String: Any])
-    #expect(body["client_message_id"] as? String == expectedClientID)
-    #expect(body["text"] as? String == "first line\nsecond line\nthird line")
-    #expect((body["files"] as? [Any])?.count == 1)
+    let upload = posts.all[0]
+    #expect(upload.path == uploadEndpoint)
+    #expect(upload.contentType.hasPrefix("multipart/form-data; boundary="))
+    #expect(upload.clientMessageID == expectedClientID)
+    #expect(upload.text == "first line\nsecond line\nthird line")
+    #expect(upload.files.count == 1)
+    #expect(upload.files.values.first?.isEmpty == false)
 
     let users = bot.messages.filter { $0.role == .user }
     #expect(users.count == 1)
