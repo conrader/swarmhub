@@ -1371,27 +1371,321 @@ pub(crate) fn reconcile_gone_helpers(
     Ok(reconciled)
 }
 
-/// Select across the whole queue, including plans beyond the UI page limit.
-/// A forced start can override dependencies. Open children still own the work.
-fn head(db: &Connection, bot: &str) -> rusqlite::Result<Option<i64>> {
+/// Candidate actionable leaf ids in priority order: `in_progress` first, then unblocked `queued`,
+/// each ordered by `sort_order, id`. Open children still own the work.
+fn actionable_candidates(db: &Connection, bot: &str) -> rusqlite::Result<Vec<(i64, String)>> {
     db.prepare_cached(
-        "SELECT t.id FROM bot_todos t WHERE t.bot=?1 AND t.source!='helper'
+        "SELECT t.id, t.status FROM bot_todos t WHERE t.bot=?1 AND t.source!='helper'
            AND t.status IN ('in_progress','queued')
            AND (t.status='in_progress' OR NOT EXISTS (
                SELECT 1 FROM bot_todo_deps d JOIN bot_todos p ON p.id=d.depends_on_id
                WHERE d.todo_id=t.id AND p.status NOT IN ('done','dismissed')))
            AND NOT EXISTS (SELECT 1 FROM bot_todos c WHERE c.bot=t.bot AND c.parent_id=t.id
                AND c.status NOT IN ('done','dismissed'))
-         ORDER BY t.status='queued',t.sort_order,t.id LIMIT 1",
+         ORDER BY t.status='queued',t.sort_order,t.id",
     )?
-    .query_row([bot], |r| r.get(0))
-    .optional()
+    .query_map([bot], |r| Ok((r.get(0)?, r.get(1)?)))?
+    .collect()
+}
+
+fn is_word_char(ch: char) -> bool {
+    ch.is_alphanumeric() || ch == '_'
+}
+
+fn has_word_boundary_before(text: &str, byte_idx: usize) -> bool {
+    text[..byte_idx]
+        .chars()
+        .next_back()
+        .is_none_or(|ch| !is_word_char(ch))
+}
+
+fn has_word_boundary_after(text: &str, byte_idx: usize) -> bool {
+    text[byte_idx..]
+        .chars()
+        .next()
+        .is_none_or(|ch| !is_word_char(ch))
+}
+
+fn preceded_by_todo_word(prefix: &str) -> bool {
+    let trimmed = prefix.trim_end_matches(|c: char| c.is_ascii_whitespace());
+    let word_start = trimmed
+        .rfind(|c: char| !is_word_char(c))
+        .map_or(0, |idx| {
+            idx + trimmed[idx..].chars().next().map_or(1, char::len_utf8)
+        });
+    trimmed[word_start..].eq_ignore_ascii_case("todo")
+}
+
+/// Matches delimited `#todo-<id>`, `todo-<id>`, or `todo #<id>` (case-insensitive)
+/// with non-word boundaries so `#todo-29` never matches `#todo-2909`.
+fn contains_todo_ref(text: &str, todo_id: i64) -> bool {
+    if todo_id <= 0 {
+        return false;
+    }
+    let id = todo_id.to_string();
+    let lower = text.to_ascii_lowercase();
+    let mut offset = 0;
+    while let Some(rel) = lower[offset..].find("todo") {
+        let start = offset + rel;
+        let after_todo = start + 4;
+        offset = after_todo;
+
+        let lead_ok = if start > 0 && lower.as_bytes()[start - 1] == b'#' {
+            has_word_boundary_before(&lower, start - 1)
+        } else {
+            has_word_boundary_before(&lower, start)
+        };
+        if !lead_ok {
+            continue;
+        }
+
+        let rest = &lower[after_todo..];
+        let digits_start = if let Some(after_dash) = rest.strip_prefix('-') {
+            after_dash.starts_with(&id).then_some(after_todo + 1)
+        } else {
+            let ws_len = rest
+                .bytes()
+                .take_while(|b| b.is_ascii_whitespace())
+                .count();
+            let after_ws = &rest[ws_len..];
+            after_ws
+                .strip_prefix('#')
+                .is_some_and(|after_hash| after_hash.starts_with(&id))
+                .then_some(after_todo + ws_len + 1)
+        };
+
+        if let Some(d_start) = digits_start
+            && has_word_boundary_after(&lower, d_start + id.len())
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Matches a delimited `#<id>` token (e.g. `check-in #627`, `handoff #9499`, `(#9499)`),
+/// excluding todo references (`#todo-<id>` and `todo #<id>`).
+fn contains_hash_id(text: &str, id_num: i64) -> bool {
+    if id_num <= 0 {
+        return false;
+    }
+    let id = id_num.to_string();
+    let mut offset = 0;
+    while let Some(rel) = text[offset..].find('#') {
+        let hash_idx = offset + rel;
+        let after_hash = hash_idx + 1;
+        offset = after_hash;
+
+        if !has_word_boundary_before(text, hash_idx) || preceded_by_todo_word(&text[..hash_idx]) {
+            continue;
+        }
+        if text[after_hash..].starts_with(&id)
+            && has_word_boundary_after(text, after_hash + id.len())
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Case-insensitive delimited match for a bot name (at least 3 chars to avoid tiny noise).
+fn contains_delimited_phrase(text: &str, needle: &str) -> bool {
+    let needle = needle.trim();
+    if needle.chars().count() < 3 {
+        return false;
+    }
+    let haystack = text.to_lowercase();
+    let needle = needle.to_lowercase();
+    let mut offset = 0;
+    while let Some(rel) = haystack[offset..].find(&needle) {
+        let start = offset + rel;
+        let end = start + needle.len();
+        if has_word_boundary_before(&haystack, start) && has_word_boundary_after(&haystack, end) {
+            return true;
+        }
+        let step = haystack[start..].chars().next().map_or(1, char::len_utf8);
+        offset = start + step;
+    }
+    false
+}
+
+fn parse_eta_ms(raw: &str) -> Option<i64> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(s) {
+        return Some(dt.timestamp_millis());
+    }
+    for fmt in ["%Y-%m-%dT%H:%M%#z", "%Y-%m-%d %H:%M%#z"] {
+        if let Ok(dt) = chrono::DateTime::parse_from_str(s, fmt) {
+            return Some(dt.timestamp_millis());
+        }
+    }
+    for fmt in [
+        "%Y-%m-%dT%H:%M:%S",
+        "%Y-%m-%d %H:%M:%S",
+        "%Y-%m-%dT%H:%M",
+        "%Y-%m-%d %H:%M",
+    ] {
+        if let Ok(dt) = chrono::NaiveDateTime::parse_from_str(s, fmt) {
+            return Some(dt.and_utc().timestamp_millis());
+        }
+    }
+    if s.len() == 10
+        && s.as_bytes()[4] == b'-'
+        && s.as_bytes()[7] == b'-'
+        && let Ok(date) = chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d")
+    {
+        return date
+            .and_hms_opt(0, 0, 0)
+            .map(|dt| dt.and_utc().timestamp_millis());
+    }
+    None
+}
+
+fn has_future_eta(eta: Option<&str>, now: i64) -> bool {
+    eta.and_then(parse_eta_ms).is_some_and(|ms| ms > now)
+}
+
+fn todo_mentions_hash_id(todo: &BotTodo, id: i64) -> bool {
+    contains_hash_id(&todo.title, id)
+        || todo
+            .detail
+            .as_deref()
+            .is_some_and(|d| contains_hash_id(d, id))
+}
+
+fn todo_mentions_bot_name(todo: &BotTodo, name: &str) -> bool {
+    contains_delimited_phrase(&todo.title, name)
+        || todo
+            .detail
+            .as_deref()
+            .is_some_and(|d| contains_delimited_phrase(d, name))
+}
+
+fn has_linked_future_checkin(db: &Connection, todo: &BotTodo, now: i64) -> rusqlite::Result<bool> {
+    let mut stmt = db.prepare_cached(
+        "SELECT id, what FROM bot_checkins
+         WHERE bot=?1 AND state='planned' AND enabled=1 AND next_ms IS NOT NULL AND next_ms>?2",
+    )?;
+    let rows = stmt.query_map(params![todo.bot_id, now], |r| {
+        Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+    })?;
+    for row in rows {
+        let (checkin_id, what) = row?;
+        if contains_todo_ref(&what, todo.id) || todo_mentions_hash_id(todo, checkin_id) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn has_linked_open_handoff_or_ask(
+    db: &Connection,
+    todo: &BotTodo,
+    now: i64,
+) -> rusqlite::Result<bool> {
+    let mut stmt = db.prepare_cached(
+        "SELECT m.id, m.state, m.text, m.deadline_ms, r.name
+         FROM bot_messages m
+         LEFT JOIN bots r ON r.id = m.receiver
+         WHERE m.sender=?1 AND m.kind IN ('handoff','ask') AND m.state IN ('open','accepted')",
+    )?;
+    let rows = stmt.query_map([&todo.bot_id], |r| {
+        Ok((
+            r.get::<_, i64>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, Option<i64>>(3)?,
+            r.get::<_, Option<String>>(4)?,
+        ))
+    })?;
+    for row in rows {
+        let (msg_id, state, text, deadline_ms, receiver_name) = row?;
+        if contains_todo_ref(&text, todo.id) || todo_mentions_hash_id(todo, msg_id) {
+            return Ok(true);
+        }
+        let receiver_active =
+            state == "accepted" || (state == "open" && deadline_ms.is_none_or(|d| d > now));
+        if receiver_active
+            && receiver_name
+                .as_deref()
+                .is_some_and(|name| todo_mentions_bot_name(todo, name))
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Returns `true` when an `in_progress` todo is actively waiting on a future planned check-in,
+/// a future ETA, or an open/accepted outgoing handoff/ask. Never suppresses `queued` todos.
+fn is_waiting_in_progress(db: &Connection, todo: &BotTodo, now: i64) -> rusqlite::Result<bool> {
+    if todo.status != "in_progress" {
+        return Ok(false);
+    }
+    if has_future_eta(todo.eta.as_deref(), now) {
+        return Ok(true);
+    }
+    if has_linked_future_checkin(db, todo, now)? {
+        return Ok(true);
+    }
+    if has_linked_open_handoff_or_ask(db, todo, now)? {
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+fn head_any(db: &Connection, bot: &str) -> rusqlite::Result<Option<i64>> {
+    Ok(actionable_candidates(db, bot)?
+        .into_iter()
+        .next()
+        .map(|(id, _)| id))
+}
+
+/// Select across the whole queue, including plans beyond the UI page limit, skipping
+/// `in_progress` items actively waiting on a future check-in, future ETA, or outgoing handoff/ask.
+fn head_at(db: &Connection, bot: &str, now: i64) -> rusqlite::Result<Option<i64>> {
+    for (id, status) in actionable_candidates(db, bot)? {
+        if status != "in_progress" {
+            return Ok(Some(id));
+        }
+        if let Some(todo) = one(db, bot, id)?
+            && !is_waiting_in_progress(db, &todo, now)?
+        {
+            return Ok(Some(id));
+        }
+    }
+    Ok(None)
+}
+
+/// Non-waiting ready todos always win; an explicit human wake (`requested == true`) falls
+/// back to the top actionable todo only when every actionable item is currently waiting.
+fn select_head(
+    db: &Connection,
+    bot: &str,
+    now: i64,
+    requested: bool,
+) -> rusqlite::Result<Option<i64>> {
+    if let Some(id) = head_at(db, bot, now)? {
+        return Ok(Some(id));
+    }
+    if requested {
+        return head_any(db, bot);
+    }
+    Ok(None)
+}
+
+#[cfg(test)]
+fn head(db: &Connection, bot: &str) -> rusqlite::Result<Option<i64>> {
+    head_at(db, bot, crate::history::now())
 }
 
 /// A person can request an immediate look, but cannot bypass another turn or
 /// reorder the queue. Consume the request only when a wake is delivered.
 pub(super) fn user_wake(ctx: &super::Ctx<'_>, bot: &str) -> rusqlite::Result<()> {
-    if head(ctx.db, bot)?.is_some() {
+    if head_any(ctx.db, bot)?.is_some() {
         ctx.db.execute(
             "INSERT INTO bot_todo_wakes VALUES (?1,?2)
              ON CONFLICT(bot) DO UPDATE SET user_wake_ms=excluded.user_wake_ms",
@@ -1512,6 +1806,10 @@ fn prompt(db: &Connection, todo: &BotTodo, include_cleanup: bool) -> rusqlite::R
 
 /// A queued prompt may become obsolete while a terminal starts.
 pub(crate) fn delivery_ready(db: &Connection, outbox: i64) -> rusqlite::Result<bool> {
+    delivery_ready_at(db, outbox, crate::history::now())
+}
+
+pub(crate) fn delivery_ready_at(db: &Connection, outbox: i64, now: i64) -> rusqlite::Result<bool> {
     let receipt: Option<(String, i64, i64, i64, String)> = db
         .prepare_cached(
             "SELECT n.bot,n.todo_id,n.seen_updated_ms,n.last_nudged_ms,o.text
@@ -1527,16 +1825,16 @@ pub(crate) fn delivery_ready(db: &Connection, outbox: i64) -> rusqlite::Result<b
     if !available(db, &bot, Some(outbox))? {
         return Ok(false);
     }
+    let user_wake: bool = db
+        .prepare_cached("SELECT EXISTS(SELECT 1 FROM bot_todo_wakes WHERE bot=?1)")?
+        .query_row([&bot], |r| r.get(0))?;
     if id == CLEANUP_TODO_ID {
-        let user_wake: bool = db
-            .prepare_cached("SELECT EXISTS(SELECT 1 FROM bot_todo_wakes WHERE bot=?1)")?
-            .query_row([&bot], |r| r.get(0))?;
         return Ok(!user_wake
             && has_open_non_helper_todos(db, &bot)?
             && last_cleanup_ms(db, &bot)? == seen
             && queued == CLEANUP_PROMPT);
     }
-    if head(db, &bot)? != Some(id) {
+    if select_head(db, &bot, now, user_wake)? != Some(id) {
         return Ok(false);
     }
     let Some(todo) = one(db, &bot, id)? else {
@@ -1593,45 +1891,66 @@ fn next_count(
     activity: i64,
     requested: bool,
 ) -> rusqlite::Result<Option<i64>> {
-    if requested {
-        return Ok(Some(1));
-    }
-    let previous: Option<(i64, i64, i64, i64)> = ctx
+    // Query monotonic typed-nudge history strictly for this (bot, todo_id, seen_updated_ms).
+    let same_version: Option<(i64, i64)> = match ctx
         .db
         .prepare_cached(
-            "SELECT n.todo_id,n.seen_updated_ms,coalesce(o.typed_ms,n.last_nudged_ms),n.nudge_count
+            "SELECT max(n.nudge_count), max(coalesce(o.typed_ms, n.last_nudged_ms))
              FROM bot_todo_nudges n JOIN bot_outbox o ON o.id=n.outbox
-             WHERE n.bot=?1 AND n.todo_id>0 AND o.state='typed' ORDER BY n.outbox DESC LIMIT 1",
+             WHERE n.bot=?1 AND n.todo_id=?2 AND n.seen_updated_ms=?3 AND o.state='typed'",
         )?
-        .query_row([&todo.bot_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+        .query_row(params![todo.bot_id, todo.id, todo.updated_ms], |r| {
+            Ok((r.get::<_, Option<i64>>(0)?, r.get::<_, Option<i64>>(1)?))
+        })? {
+        (Some(count), Some(last)) => Some((count, last)),
+        _ => None,
+    };
+
+    if requested {
+        let prior = same_version.map_or(0, |(count, _)| count.max(0));
+        return Ok(Some(prior + 1));
+    }
+
+    if let Some((count, last)) = same_version {
+        let retry = match count {
+            1 => 15 * 60_000,
+            2 => 60 * 60_000,
+            _ => return Ok(None),
+        };
+        if ctx.now < last + retry {
+            return Ok(None);
+        }
+        return Ok((activity == 0 || ctx.now - activity >= 60_000).then_some(count + 1));
+    }
+
+    // Never nudged yet for this (bot, todo_id, seen_updated_ms): start at 1.
+    // Shorten settle to 5s only when the bot just made todo/helper progress or moved
+    // from a previous todo; otherwise respect the 60s idle settle window.
+    let previous: Option<(i64, i64, i64)> = ctx
+        .db
+        .prepare_cached(
+            "SELECT n.todo_id, n.seen_updated_ms, coalesce(o.typed_ms, n.last_nudged_ms)
+             FROM bot_todo_nudges n JOIN bot_outbox o ON o.id=n.outbox
+             WHERE n.bot=?1 AND n.todo_id>0 AND o.state='typed'
+             ORDER BY n.outbox DESC LIMIT 1",
+        )?
+        .query_row([&todo.bot_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
         .optional()?;
-    let (progress, human): (i64, i64) = ctx
+    let progress: i64 = ctx
         .db
         .prepare_cached(
             "SELECT max(coalesce((SELECT max(updated_ms) FROM bot_todos WHERE bot=b.id),0),
                     coalesce((SELECT max(j.at_ms) FROM journal p CROSS JOIN helpers h ON h.parent_key=p.launch_key
                         CROSS JOIN journal j ON j.id=h.launch WHERE p.agent=b.agent_name
-                        AND p.launch_key IS NOT NULL AND j.state!='not_sent'),0)),
-                coalesce((SELECT max(at_ms) FROM journal WHERE agent=b.agent_name
-                    AND task_origin='user' AND state='sent'),0)
-         FROM bots b WHERE b.id=?1",
+                        AND p.launch_key IS NOT NULL AND j.state!='not_sent'),0))
+             FROM bots b WHERE b.id=?1",
         )?
-        .query_row([&todo.bot_id], |r| Ok((r.get(0)?, r.get(1)?)))?;
-    let mut settle = 60_000;
-    let mut next = 1;
-    if let Some((id, seen, last, count)) = previous {
-        if id != todo.id || todo.updated_ms > seen || progress > last {
-            settle = 5_000;
-        } else if human <= last {
-            let retry = match count {
-                1 => 15 * 60_000,
-                2 => 60 * 60_000,
-                _ => return Ok(None),
-            };
-            if ctx.now < last + retry {
-                return Ok(None);
-            }
-            next = count + 1;
+        .query_row([&todo.bot_id], |r| r.get(0))?;
+    let settle = if let Some((prev_id, prev_seen, prev_last)) = previous {
+        if prev_id != todo.id || todo.updated_ms > prev_seen || progress > prev_last {
+            5_000
+        } else {
+            60_000
         }
     } else if progress >= activity - 60_000
         && ctx
@@ -1641,9 +1960,11 @@ fn next_count(
             )?
             .query_row(params![todo.bot_id, progress], |r| r.get::<_, bool>(0))?
     {
-        settle = 5_000;
-    }
-    Ok((activity == 0 || ctx.now - activity >= settle).then_some(next))
+        5_000
+    } else {
+        60_000
+    };
+    Ok((activity == 0 || ctx.now - activity >= settle).then_some(1))
 }
 
 /// Called last in the desk's immediate transaction. The outbox check and
@@ -1657,7 +1978,7 @@ pub(crate) fn advance(ctx: &super::Ctx<'_>) -> rusqlite::Result<usize> {
         .query_map([], |r| r.get::<_, i64>(0))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     for id in pending {
-        if !delivery_ready(db, id)? {
+        if !delivery_ready_at(db, id, ctx.now)? {
             db.execute(
                 "UPDATE bot_outbox SET state='dropped',detail='Todo no longer ready' WHERE id=?1",
                 [id],
@@ -1690,7 +2011,7 @@ pub(crate) fn advance(ctx: &super::Ctx<'_>) -> rusqlite::Result<usize> {
         let (bot, requested, activity) = row?;
         let last_cleanup = last_cleanup_ms(db, &bot)?;
         let due_cleanup = ctx.now.saturating_sub(last_cleanup) >= CLEANUP_INTERVAL_MS;
-        if let Some(id) = head(db, &bot)? {
+        if let Some(id) = select_head(db, &bot, ctx.now, requested)? {
             if let Some(todo) = one(db, &bot, id)?
                 && let Some(count) = next_count(ctx, &todo, activity, requested)?
             {
@@ -2146,9 +2467,12 @@ mod tests {
     }
 
     #[test]
-    fn follower_retries_then_pauses_until_progress_helper_or_person() {
+    fn follower_retries_monotonically_and_pauses_until_todo_updates() {
         let (_dir, history) = setup();
-        plan(&history.db().unwrap(), serde_json::json!([{"title":"Ready"}])).unwrap();
+        let primary = plan(&history.db().unwrap(), serde_json::json!([{"title":"Ready"}]))
+            .unwrap()
+            .todos[0]
+            .id;
         assert_eq!(tick(&history, 100_000), 1);
         finish_wake(&history.db().unwrap());
         assert_eq!(tick(&history, 999_999), 0);
@@ -2157,35 +2481,540 @@ mod tests {
         assert_eq!(tick(&history, 4_599_999), 0);
         assert_eq!(tick(&history, 4_600_000), 1);
         finish_wake(&history.db().unwrap());
+
+        // Capped at count=3 for unchanged (bot, todo_id, seen_updated_ms).
         assert_eq!(tick(&history, 50_000_000), 0);
+
+        // (a) Launching & finishing a helper or updating another todo does NOT reset the cap.
+        let other = create(&history.db().unwrap(), "alpha", "Side task", "queued", "bot", None, 50_000_001)
+            .unwrap()
+            .unwrap()
+            .id;
+        transition(&history.db().unwrap(), "alpha", other, "done", None, None, 50_000_002)
+            .unwrap()
+            .unwrap();
+        history.db().unwrap().execute_batch(
+            "INSERT INTO journal(id,launch_key,core_id,agent,kind,state,text,at_ms) VALUES
+               (1,'key','c','alpha-1','task','sent','work',50000003),
+               (2,'h','c','helper','task','sent','help',50000004);
+             INSERT INTO helpers(launch,parent_key,name,difficulty,template,model)
+               VALUES(2,'key','H','easy','code','small');
+             INSERT INTO journal(reply_for,core_id,agent,kind,state,text,at_ms)
+               VALUES('h','c','helper','reply','received','ok',50000005)"
+        ).unwrap();
+        assert_eq!(tick(&history, 50_070_000), 0);
+
+        // (b) An unrelated human message does NOT reset nudge_count on the unchanged todo.
+        history.db().unwrap().execute_batch(
+            "INSERT INTO journal(core_id,agent,kind,state,text,at_ms,task_origin)
+             VALUES('c','alpha-1','task','sent','hi',50071000,'user')"
+        ).unwrap();
+        assert_eq!(tick(&history, 50_140_000), 0);
+
+        // (c) Another todo briefly becoming head and getting nudged does NOT reset the original cap.
+        let urgent = create(&history.db().unwrap(), "alpha", "Urgent", "in_progress", "bot", None, 50_141_000)
+            .unwrap()
+            .unwrap()
+            .id;
+        assert_eq!(tick(&history, 50_210_000), 1);
+        finish_wake(&history.db().unwrap());
+        transition(&history.db().unwrap(), "alpha", urgent, "done", None, None, 50_211_000)
+            .unwrap()
+            .unwrap();
+        // Original primary todo is head again, still unchanged -> remains capped!
+        assert_eq!(tick(&history, 50_300_000), 0);
+
+        // (d) Server restart reading fresh SQLite state preserves the monotonic cap.
+        crate::bots::desk::recover_outbox(&history);
+        assert_eq!(tick(&history, 60_000_000), 0);
+
+        // Legitimately advancing primary.updated_ms starts a fresh 1 -> 2 -> 3 cycle.
         history
             .db()
             .unwrap()
-            .execute("UPDATE bot_todos SET updated_ms=50000001", [])
+            .execute(
+                "UPDATE bot_todos SET updated_ms=60000001 WHERE id=?1",
+                [primary],
+            )
             .unwrap();
-        assert_eq!(tick(&history, 50_000_002), 1);
+        assert_eq!(tick(&history, 60_006_000), 1);
         finish_wake(&history.db().unwrap());
+        // Still monotonic between 1 -> 2 even if an unrelated human message arrives mid-backoff.
         history.db().unwrap().execute_batch(
-            "INSERT INTO journal(id,launch_key,core_id,agent,kind,state,text,at_ms) VALUES
-               (1,'key','c','alpha-1','task','sent','work',50000003),(2,'h','c','helper','task','sent','help',50000004);
-             INSERT INTO helpers(launch,parent_key,name,difficulty,template,model) VALUES(2,'key','H','easy','code','small');
-             INSERT INTO journal(reply_for,core_id,agent,kind,state,text,at_ms) VALUES('h','c','helper','reply','received','ok',50000005)"
+            "INSERT INTO journal(core_id,agent,kind,state,text,at_ms,task_origin)
+             VALUES('c','alpha-1','task','sent','another ping',60010000,'user')"
         ).unwrap();
-        assert_eq!(tick(&history, 50_010_000), 1);
-        finish_wake(&history.db().unwrap());
-        history.db().unwrap().execute_batch(
-            "INSERT INTO journal(core_id,agent,kind,state,text,at_ms,task_origin) VALUES('c','alpha-1','task','sent','hi',50011000,'user')"
-        ).unwrap();
-        assert_eq!(tick(&history, 50_071_000), 1);
+        assert_eq!(tick(&history, 60_905_999), 0);
+        assert_eq!(tick(&history, 60_906_000), 1);
+
         let db = history.db().unwrap();
-        let counts = db
-            .prepare("SELECT nudge_count FROM bot_todo_nudges ORDER BY outbox")
+        let primary_counts = db
+            .prepare("SELECT nudge_count FROM bot_todo_nudges WHERE todo_id=?1 ORDER BY outbox")
             .unwrap()
-            .query_map([], |r| r.get::<_, i64>(0))
+            .query_map([primary], |r| r.get::<_, i64>(0))
             .unwrap()
             .collect::<Result<Vec<_>, _>>()
             .unwrap();
-        assert_eq!(counts, [1, 2, 3, 1, 1, 1]);
+        assert_eq!(primary_counts, [1, 2, 3, 1, 2]);
+    }
+
+    #[test]
+    fn follower_user_wake_increments_nudge_count_monotonically() {
+        let (_dir, history) = setup();
+        let todo_id = plan(&history.db().unwrap(), serde_json::json!([{"title":"Ready"}]))
+            .unwrap()
+            .todos[0]
+            .id;
+
+        // Automatic nudge #1.
+        assert_eq!(tick(&history, 100_000), 1);
+        deliver_pending(&history, 100_005);
+
+        // Explicit user wake on the SAME unchanged version must record count=2 (never reset to 1).
+        history
+            .db()
+            .unwrap()
+            .execute("INSERT INTO bot_todo_wakes VALUES('alpha', 150000)", [])
+            .unwrap();
+        assert_eq!(tick(&history, 150_000), 1);
+        deliver_pending(&history, 150_005);
+
+        // Next automatic nudge waits 60m (since count is now 2) and records count=3.
+        assert_eq!(tick(&history, 150_005 + 15 * 60_000), 0);
+        assert_eq!(tick(&history, 150_005 + 60 * 60_000 - 1), 0);
+        assert_eq!(tick(&history, 150_005 + 60 * 60_000), 1);
+        deliver_pending(&history, 150_005 + 60 * 60_000);
+
+        // Capped for automatic ticks, but another explicit user wake still fires with count=4.
+        let t_capped = 150_005 + 120 * 60_000;
+        assert_eq!(tick(&history, t_capped), 0);
+        history
+            .db()
+            .unwrap()
+            .execute("INSERT INTO bot_todo_wakes VALUES('alpha', ?1)", [t_capped + 10])
+            .unwrap();
+        assert_eq!(tick(&history, t_capped + 10), 1);
+        deliver_pending(&history, t_capped + 15);
+        // Subsequent automatic ticks remain capped.
+        assert_eq!(tick(&history, t_capped + 120 * 60_000), 0);
+
+        let db = history.db().unwrap();
+        let counts: Vec<i64> = db
+            .prepare("SELECT nudge_count FROM bot_todo_nudges WHERE todo_id=?1 ORDER BY outbox")
+            .unwrap()
+            .query_map([todo_id], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(counts, [1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn follower_suppresses_waiting_in_progress_with_linked_future_checkin() {
+        let (_dir, history) = setup();
+        let now = 100_000_i64;
+        let (waiting_id, queued_id) = {
+            let db = history.db().unwrap();
+            let waiting = create(&db, "alpha", "Verify rollout", "in_progress", "bot", None, 1_000)
+                .unwrap()
+                .unwrap();
+            let queued = create(&db, "alpha", "Ready queued work", "queued", "bot", None, 2_000)
+                .unwrap()
+                .unwrap();
+            // Future planned & enabled check-in referencing #todo-<waiting.id>.
+            db.execute(
+                "INSERT INTO bot_checkins(id, bot, what, schedule, next_ms, state, enabled, created_ms)
+                 VALUES(627, 'alpha', ?1, '{\"kind\":\"once\"}', ?2, 'planned', 1, 1000)",
+                params![format!("Recheck metrics (#todo-{}) in 48h", waiting.id), now + 3_600_000],
+            )
+            .unwrap();
+            assert!(is_waiting_in_progress(&db, &waiting, now).unwrap());
+            // Waiting in_progress is skipped; ready queued todo is picked instead.
+            assert_eq!(head_at(&db, "alpha", now).unwrap(), Some(queued.id));
+            (waiting.id, queued.id)
+        };
+
+        assert_eq!(tick(&history, now), 1);
+        {
+            let db = history.db().unwrap();
+            let nudged: i64 = db
+                .query_row("SELECT todo_id FROM bot_todo_nudges ORDER BY outbox DESC LIMIT 1", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(nudged, queued_id);
+            finish_wake(&db);
+            transition(&db, "alpha", queued_id, "done", None, None, now + 1000)
+                .unwrap()
+                .unwrap();
+        }
+        // Only the waiting in_progress todo remains -> suppressed while next_ms > now.
+        assert_eq!(tick(&history, now + 10_000), 0);
+
+        // Once next_ms <= now, the todo is no longer waiting and resumes.
+        assert_eq!(tick(&history, now + 3_600_000), 1);
+        {
+            let db = history.db().unwrap();
+            let nudged: i64 = db
+                .query_row("SELECT todo_id FROM bot_todo_nudges ORDER BY outbox DESC LIMIT 1", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(nudged, waiting_id);
+            finish_wake(&db);
+        }
+
+        // Reverse link via `check-in #CID` in todo.detail, plus boundary test (#todo-29 != #todo-2909).
+        {
+            let db = history.db().unwrap();
+            db.execute(
+                "INSERT INTO bot_todos(id, bot, title, status, source, detail, created_ms, updated_ms)
+                 VALUES(29, 'alpha', 'Boundary task', 'in_progress', 'bot', 'No checkin link', 1000, 1000)",
+                [],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO bot_checkins(id, bot, what, schedule, next_ms, state, enabled, created_ms)
+                 VALUES(700, 'alpha', 'Follow up on #todo-2909 later', '{\"kind\":\"once\"}', ?1, 'planned', 1, 1000)",
+                [now + 9_000_000],
+            )
+            .unwrap();
+            let todo_29 = one(&db, "alpha", 29).unwrap().unwrap();
+            assert!(!is_waiting_in_progress(&db, &todo_29, now).unwrap());
+
+            // Updating detail to mention `check-in #700` links it and suppresses while planned & enabled.
+            db.execute(
+                "UPDATE bot_todos SET detail='Waiting for check-in #700' WHERE id=29",
+                [],
+            )
+            .unwrap();
+            let todo_29 = one(&db, "alpha", 29).unwrap().unwrap();
+            assert!(is_waiting_in_progress(&db, &todo_29, now).unwrap());
+
+            // Disabled check-in does NOT suppress.
+            db.execute("UPDATE bot_checkins SET enabled=0 WHERE id=700", [])
+                .unwrap();
+            assert!(!is_waiting_in_progress(&db, &todo_29, now).unwrap());
+
+            // Queued todo with a linked future check-in is NEVER suppressed.
+            db.execute("UPDATE bot_checkins SET enabled=1 WHERE id=700", [])
+                .unwrap();
+            db.execute("UPDATE bot_todos SET status='queued' WHERE id=29", [])
+                .unwrap();
+            let todo_29_queued = one(&db, "alpha", 29).unwrap().unwrap();
+            assert!(!is_waiting_in_progress(&db, &todo_29_queued, now).unwrap());
+        }
+    }
+
+    #[test]
+    fn follower_suppresses_waiting_in_progress_with_future_eta() {
+        let (_dir, history) = setup();
+        // 2026-12-16T12:00:00Z
+        let now = chrono::DateTime::parse_from_rfc3339("2026-12-16T12:00:00Z")
+            .unwrap()
+            .timestamp_millis();
+        let eta_rfc3339_ms = chrono::DateTime::parse_from_rfc3339("2026-12-16T14:00:00Z")
+            .unwrap()
+            .timestamp_millis();
+        let eta_date_start_ms = chrono::DateTime::parse_from_rfc3339("2026-12-17T00:00:00Z")
+            .unwrap()
+            .timestamp_millis();
+
+        {
+            let db = history.db().unwrap();
+            // Stamp recent cleanup so standalone 24h cleanup does not confound the assertion.
+            db.execute(
+                "INSERT INTO bot_state(key, value) VALUES('todo_cleanup_ms:alpha', ?1)",
+                [now.to_string()],
+            )
+            .unwrap();
+            create(
+                &db,
+                "alpha",
+                "Wait for window",
+                "in_progress",
+                "bot",
+                Some("2026-12-16T14:00:00Z"),
+                now - 10_000,
+            )
+            .unwrap()
+            .unwrap();
+        }
+        // Suppressed before RFC3339 ETA, resumes at ETA.
+        assert_eq!(tick(&history, now), 0);
+        assert_eq!(tick(&history, eta_rfc3339_ms - 1), 0);
+        assert_eq!(tick(&history, eta_rfc3339_ms), 1);
+        finish_wake(&history.db().unwrap());
+
+        // Test ISO date YYYY-MM-DD, past ETA, relative ETA, and queued immunity.
+        {
+            let db = history.db().unwrap();
+            let future_date = create(&db, "alpha", "Tomorrow task", "in_progress", "bot", Some("2026-12-17"), now)
+                .unwrap()
+                .unwrap();
+            assert!(is_waiting_in_progress(&db, &future_date, now).unwrap());
+            assert!(is_waiting_in_progress(&db, &future_date, eta_date_start_ms - 1).unwrap());
+            assert!(!is_waiting_in_progress(&db, &future_date, eta_date_start_ms).unwrap());
+
+            let today_date = create(&db, "alpha", "Today task", "in_progress", "bot", Some("2026-12-16"), now)
+                .unwrap()
+                .unwrap();
+            assert!(!is_waiting_in_progress(&db, &today_date, now).unwrap());
+
+            let past_rfc = create(
+                &db,
+                "alpha",
+                "Past task",
+                "in_progress",
+                "bot",
+                Some("2026-12-16T11:59:59Z"),
+                now,
+            )
+            .unwrap()
+            .unwrap();
+            assert!(!is_waiting_in_progress(&db, &past_rfc, now).unwrap());
+
+            let relative = create(&db, "alpha", "Relative task", "in_progress", "bot", Some("~15m"), now)
+                .unwrap()
+                .unwrap();
+            assert!(!is_waiting_in_progress(&db, &relative, now).unwrap());
+
+            let queued_future = create(
+                &db,
+                "alpha",
+                "Queued future",
+                "queued",
+                "bot",
+                Some("2026-12-20T14:00:00Z"),
+                now,
+            )
+            .unwrap()
+            .unwrap();
+            assert!(!is_waiting_in_progress(&db, &queued_future, now).unwrap());
+        }
+    }
+
+    #[test]
+    fn follower_suppresses_waiting_in_progress_with_outgoing_handoff_or_ask() {
+        let (_dir, history) = setup();
+        let now = 200_000_i64;
+        let (todo_by_ref, todo_by_msg_id, todo_by_name) = {
+            let db = history.db().unwrap();
+            db.execute_batch(
+                "INSERT INTO bots (id, name, agent_name, main, created_ms, updated_ms)
+                 VALUES ('operator', 'Operator', 'operator-4', 0, 1000, 1000),
+                        ('tiny', 'Op', 'op-5', 0, 1000, 1000);
+                 INSERT INTO bot_work(id, started_by, owner, origin, chain, state, started_ms)
+                 VALUES(1, 'alpha', 'alpha', 'test', '[\"alpha\"]', 'open', 1000);",
+            )
+            .unwrap();
+            let t1 = create(&db, "alpha", "Follow up deploy", "in_progress", "bot", None, 1000)
+                .unwrap()
+                .unwrap();
+            let t2 = create_one(
+                &db,
+                "alpha",
+                Placement {
+                    detail: Some("Waiting on handoff #9499 from teammate".into()),
+                    ..Default::default()
+                }
+                .into_item("Deploy release".into(), Some("in_progress".into()), None),
+                "bot",
+                1000,
+                None,
+            )
+            .unwrap()
+            .unwrap();
+            let t3 = create_one(
+                &db,
+                "alpha",
+                Placement {
+                    detail: Some("Waiting on Operator to verify DNS".into()),
+                    ..Default::default()
+                }
+                .into_item("DNS migration".into(), Some("in_progress".into()), None),
+                "bot",
+                1000,
+                None,
+            )
+            .unwrap()
+            .unwrap();
+
+            // 1) Match by #todo-<id> in outgoing ask text.
+            db.execute(
+                "INSERT INTO bot_messages(id, work, kind, sender, receiver, text, state, sent_ms)
+                 VALUES(9100, 1, 'ask', 'alpha', 'beta', ?1, 'open', 1000)",
+                [format!("Please check status for #todo-{} soon", t1.id)],
+            )
+            .unwrap();
+            // 2) Match by #9499 in todo.detail.
+            db.execute(
+                "INSERT INTO bot_messages(id, work, kind, sender, receiver, text, state, sent_ms)
+                 VALUES(9499, 1, 'handoff', 'alpha', 'beta', 'Run rollout script', 'accepted', 1000)",
+                [],
+            )
+            .unwrap();
+            // 3) Match by receiver bot name ('Operator') with accepted handoff.
+            db.execute(
+                "INSERT INTO bot_messages(id, work, kind, sender, receiver, text, state, sent_ms, deadline_ms)
+                 VALUES(9323, 1, 'handoff', 'alpha', 'operator', 'Verify records', 'accepted', 1000, ?1)",
+                [now - 1],
+            )
+            .unwrap();
+            // Short 2-char bot name ('Op') must NOT trigger name matching.
+            db.execute(
+                "INSERT INTO bot_messages(id, work, kind, sender, receiver, text, state, sent_ms)
+                 VALUES(9324, 1, 'handoff', 'alpha', 'tiny', 'Tiny task', 'accepted', 1000)",
+                [],
+            )
+            .unwrap();
+
+            assert!(is_waiting_in_progress(&db, &t1, now).unwrap());
+            assert!(is_waiting_in_progress(&db, &t2, now).unwrap());
+            assert!(is_waiting_in_progress(&db, &t3, now).unwrap());
+
+            // Non-delimited substring ('Cooperator') and short name ('Op') do NOT suppress.
+            let non_match = create_one(
+                &db,
+                "alpha",
+                Placement {
+                    detail: Some("Cooperator and Op mentioned".into()),
+                    ..Default::default()
+                }
+                .into_item("Unrelated".into(), Some("in_progress".into()), None),
+                "bot",
+                1000,
+                None,
+            )
+            .unwrap()
+            .unwrap();
+            assert!(!is_waiting_in_progress(&db, &non_match, now).unwrap());
+            transition(&db, "alpha", non_match.id, "dismissed", None, None, 1001)
+                .unwrap()
+                .unwrap();
+
+            // Open handoff matched only by receiver name stops suppressing once deadline_ms <= now.
+            db.execute(
+                "UPDATE bot_messages SET state='open', deadline_ms=?1 WHERE id=9323",
+                [now],
+            )
+            .unwrap();
+            assert!(!is_waiting_in_progress(&db, &t3, now).unwrap());
+            // Restore deadline > now so all 3 are suppressed.
+            db.execute(
+                "UPDATE bot_messages SET deadline_ms=?1 WHERE id=9323",
+                [now + 60_000],
+            )
+            .unwrap();
+            assert!(is_waiting_in_progress(&db, &t3, now).unwrap());
+
+            (t1.id, t2.id, t3.id)
+        };
+
+        // All 3 in_progress todos are waiting -> zero nudges.
+        assert_eq!(tick(&history, now), 0);
+
+        // Resumes immediately once handoff/ask settles to answered / declined / expired / stopped.
+        for (msg_id, todo_id, terminal_state) in [
+            (9100_i64, todo_by_ref, "answered"),
+            (9499_i64, todo_by_msg_id, "declined"),
+            (9323_i64, todo_by_name, "expired"),
+        ] {
+            let db = history.db().unwrap();
+            db.execute(
+                "UPDATE bot_messages SET state=?1 WHERE id=?2",
+                params![terminal_state, msg_id],
+            )
+            .unwrap();
+            let todo = one(&db, "alpha", todo_id).unwrap().unwrap();
+            assert!(!is_waiting_in_progress(&db, &todo, now).unwrap());
+        }
+        // Also verify 'stopped' clears waiting.
+        {
+            let db = history.db().unwrap();
+            db.execute("UPDATE bot_messages SET state='open' WHERE id=9100", [])
+                .unwrap();
+            let todo = one(&db, "alpha", todo_by_ref).unwrap().unwrap();
+            assert!(is_waiting_in_progress(&db, &todo, now).unwrap());
+            db.execute("UPDATE bot_messages SET state='stopped' WHERE id=9100", [])
+                .unwrap();
+            assert!(!is_waiting_in_progress(&db, &todo, now).unwrap());
+        }
+        // First todo is now eligible and gets nudged immediately.
+        assert_eq!(tick(&history, now + 1), 1);
+    }
+
+    #[test]
+    fn follower_delivery_ready_drops_pending_nudge_when_todo_becomes_waiting() {
+        let (_dir, history) = setup();
+        let now = 300_000_i64;
+        let todo_id = create(&history.db().unwrap(), "alpha", "Active work", "in_progress", "bot", None, 1000)
+            .unwrap()
+            .unwrap()
+            .id;
+
+        // 1) Pending nudge becomes stale when a linked future check-in is added before typing.
+        assert_eq!(tick(&history, now), 1);
+        let outbox_1: i64 = history
+            .db()
+            .unwrap()
+            .query_row("SELECT id FROM bot_outbox WHERE state='pending'", [], |r| r.get(0))
+            .unwrap();
+        assert!(delivery_ready_at(&history.db().unwrap(), outbox_1, now).unwrap());
+
+        history
+            .db()
+            .unwrap()
+            .execute(
+                "INSERT INTO bot_checkins(id, bot, what, schedule, next_ms, state, enabled, created_ms)
+                 VALUES(801, 'alpha', ?1, '{\"kind\":\"once\"}', ?2, 'planned', 1, ?3)",
+                params![format!("Check #todo-{todo_id} later"), now + 3_600_000, now + 1],
+            )
+            .unwrap();
+        assert!(!delivery_ready_at(&history.db().unwrap(), outbox_1, now + 2).unwrap());
+        assert_eq!(tick(&history, now + 2), 0);
+        assert_eq!(
+            history
+                .db()
+                .unwrap()
+                .query_row("SELECT state FROM bot_outbox WHERE id=?1", [outbox_1], |r| r.get::<_, String>(0))
+                .unwrap(),
+            "dropped"
+        );
+
+        // Clear check-in so a second nudge can be queued.
+        history
+            .db()
+            .unwrap()
+            .execute("UPDATE bot_checkins SET state='done' WHERE id=801", [])
+            .unwrap();
+        assert_eq!(tick(&history, now + 10), 1);
+        let outbox_2: i64 = history
+            .db()
+            .unwrap()
+            .query_row("SELECT id FROM bot_outbox WHERE state='pending'", [], |r| r.get(0))
+            .unwrap();
+        assert!(delivery_ready_at(&history.db().unwrap(), outbox_2, now + 10).unwrap());
+
+        // 2) Pending nudge becomes stale when an outgoing accepted handoff is created before typing.
+        history
+            .db()
+            .unwrap()
+            .execute_batch(&format!(
+                "INSERT INTO bot_work(id, started_by, owner, origin, chain, state, started_ms)
+                 VALUES(2, 'alpha', 'alpha', 'test', '[\"alpha\"]', 'open', {});
+                 INSERT INTO bot_messages(id, work, kind, sender, receiver, text, state, sent_ms)
+                 VALUES(9901, 2, 'handoff', 'alpha', 'beta', 'Handle #todo-{todo_id}', 'accepted', {});",
+                now + 11,
+                now + 11
+            ))
+            .unwrap();
+        assert!(!delivery_ready_at(&history.db().unwrap(), outbox_2, now + 12).unwrap());
+        assert_eq!(tick(&history, now + 12), 0);
+        assert_eq!(
+            history
+                .db()
+                .unwrap()
+                .query_row("SELECT state FROM bot_outbox WHERE id=?1", [outbox_2], |r| r.get::<_, String>(0))
+                .unwrap(),
+            "dropped"
+        );
     }
 
     #[test]
