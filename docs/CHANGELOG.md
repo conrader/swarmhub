@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.8.211 (build 245)
+
+- Fixes the hosted Google OAuth broker’s scope validation when Google returns equivalent `openid` and `email` scopes during Gmail sign-in.
+- Surfaces actionable, safe Gmail OAuth callback errors directly on the callback page while enforcing single-use state validation.
+- Enables Gmail send and draft access end-to-end across the hosted OAuth broker, workspace server, and Mac app’s Integrations Hub.
+- Pairs with workspace server 0.2.118.
+
 ## 0.8.210 (build 244)
 
 - Fixes a Todo-nudge wake storm by enforcing a monotonic per-Todo nudge cap (`1 → 2 → 3`) that no longer resets on unrelated activity, helper runs, or restarts.
