@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.8.207 (build 241)
+
+- Removes the hardcoded review model lock so review helpers run on the configured provider and model, pins provider executables on launch, verifies configured review models across providers, and preserves the requested Antigravity model when medium effort is selected.
+- Recognizes OpenAI Codex v0.177.3’s welcome permissions banner and wrapped compact footer during helper startup so Codex sessions become ready reliably without spurious startup timeouts.
+- Uses the Mac’s connected loopback port for Gmail, Google Drive, and Google Calendar OAuth callbacks while keeping custom redirect URIs on the server port, rejecting mismatched callbacks and stale tunnel replies before opening consent.
+- Pairs with workspace server 0.2.114.
+
 ## 0.8.16 (build 50)
 
 - Use `/goal` in a bot chat to keep working toward an objective across replies. Check its progress or stop it from the same chat.
