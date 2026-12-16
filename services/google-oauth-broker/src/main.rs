@@ -12,7 +12,7 @@ use ring::hmac;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::{
-    collections::HashMap,
+    collections::{BTreeSet, HashMap},
     env,
     net::{IpAddr, SocketAddr},
     sync::{Arc, Mutex},
@@ -159,12 +159,68 @@ fn approved_service(scope: &str) -> Result<&'static str, Status> {
     }
     names.sort_unstable();
     match names.as_slice() {
-        ["gmail.readonly", "userinfo.email"] => Ok("gmail"),
+        ["gmail.readonly", "userinfo.email"]
+        | ["gmail.readonly", "gmail.send", "userinfo.email"] => Ok("gmail"),
         ["drive" | "drive.readonly", "userinfo.email"] => Ok("gdrive"),
         ["calendar.readonly", "userinfo.email"]
         | ["calendar.events", "calendar.readonly", "userinfo.email"] => Ok("gcal"),
         _ => Err(BAD),
     }
+}
+
+fn normalize_returned_scopes(scope: &str) -> Result<BTreeSet<&'static str>, Status> {
+    if scope.len() > 512 || scope.trim().is_empty() {
+        return Err(BAD);
+    }
+    let mut names = BTreeSet::new();
+    for s in scope.split_ascii_whitespace() {
+        let canonical = match s {
+            "openid" => continue,
+            "email" | "https://www.googleapis.com/auth/userinfo.email" => "userinfo.email",
+            other => match other
+                .strip_prefix("https://www.googleapis.com/auth/")
+                .ok_or(BAD)?
+            {
+                "gmail.readonly" => "gmail.readonly",
+                "gmail.send" => "gmail.send",
+                "drive" => "drive",
+                "drive.readonly" => "drive.readonly",
+                "calendar.readonly" => "calendar.readonly",
+                "calendar.events" => "calendar.events",
+                _ => return Err(BAD),
+            },
+        };
+        names.insert(canonical);
+    }
+    if names.is_empty() {
+        return Err(BAD);
+    }
+    Ok(names)
+}
+
+fn approved_returned_service(names: &BTreeSet<&'static str>) -> Result<&'static str, Status> {
+    let sorted: Vec<&'static str> = names.iter().copied().collect();
+    match sorted.as_slice() {
+        ["gmail.readonly", "userinfo.email"]
+        | ["gmail.readonly", "gmail.send", "userinfo.email"] => Ok("gmail"),
+        ["drive", "userinfo.email"]
+        | ["drive.readonly", "userinfo.email"]
+        | ["drive", "drive.readonly", "userinfo.email"] => Ok("gdrive"),
+        ["calendar.readonly", "userinfo.email"]
+        | ["calendar.events", "calendar.readonly", "userinfo.email"] => Ok("gcal"),
+        _ => Err(BAD),
+    }
+}
+
+fn safe_error_code(value: Option<&serde_json::Value>) -> &str {
+    value
+        .and_then(serde_json::Value::as_str)
+        .filter(|s| {
+            !s.is_empty()
+                && s.len() <= 64
+                && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        })
+        .unwrap_or("unknown")
 }
 
 #[derive(Deserialize, Serialize)]
@@ -301,7 +357,10 @@ async fn token(
     State(app): State<App>,
     body: Result<Json<Grant>, axum::extract::rejection::JsonRejection>,
 ) -> Result<Response, Status> {
-    let Json(grant) = body.map_err(|e| e.status())?;
+    let Json(grant) = body.map_err(|e| {
+        eprintln!("google-oauth-broker: token rejected (reason=invalid_request)");
+        e.status()
+    })?;
     let mut form = vec![
         ("client_id", app.id.as_str()),
         ("client_secret", &app.secret),
@@ -312,8 +371,13 @@ async fn token(
             code,
             code_verifier,
         } if (43..=128).contains(&code_verifier.len()) && unreserved(code_verifier) => {
-            ticket = verify(&app.key, code, now())?;
-            let google_code = ticket.code.as_deref().filter(|c| valid(c)).ok_or(BAD)?;
+            ticket = verify(&app.key, code, now()).inspect_err(|_| {
+                eprintln!("google-oauth-broker: token rejected (reason=invalid_ticket)");
+            })?;
+            let google_code = ticket.code.as_deref().filter(|c| valid(c)).ok_or_else(|| {
+                eprintln!("google-oauth-broker: token rejected (reason=invalid_ticket_code)");
+                BAD
+            })?;
             form.extend([
                 ("grant_type", "authorization_code"),
                 ("redirect_uri", &app.callback),
@@ -329,7 +393,10 @@ async fn token(
             ]);
             None
         }
-        _ => return Err(BAD),
+        _ => {
+            eprintln!("google-oauth-broker: token rejected (reason=invalid_grant)");
+            return Err(BAD);
+        }
     };
     let mut res = app
         .http
@@ -337,25 +404,51 @@ async fn token(
         .form(&form)
         .send()
         .await
-        .map_err(|_| Status::BAD_GATEWAY)?;
+        .map_err(|_| {
+            eprintln!("google-oauth-broker: upstream token request failed (reason=transport_error)");
+            Status::BAD_GATEWAY
+        })?;
     let status = res.status();
     let mut bytes = Vec::new();
-    while let Some(chunk) = res.chunk().await.map_err(|_| Status::BAD_GATEWAY)? {
+    while let Some(chunk) = res.chunk().await.map_err(|_| {
+        eprintln!("google-oauth-broker: upstream token response failed (reason=read_error)");
+        Status::BAD_GATEWAY
+    })? {
         if bytes.len() + chunk.len() > 65536 {
+            eprintln!("google-oauth-broker: upstream token response failed (reason=response_too_large)");
             return Err(Status::BAD_GATEWAY);
         }
         bytes.extend_from_slice(&chunk);
     }
-    let response: serde_json::Value =
-        serde_json::from_slice(&bytes).map_err(|_| Status::BAD_GATEWAY)?;
+    let response: serde_json::Value = serde_json::from_slice(&bytes).map_err(|_| {
+        eprintln!("google-oauth-broker: upstream token response failed (reason=invalid_json)");
+        Status::BAD_GATEWAY
+    })?;
+    if !status.is_success() {
+        eprintln!(
+            "google-oauth-broker: upstream token error (status={}, error={})",
+            status.as_u16(),
+            safe_error_code(response.get("error"))
+        );
+    }
     if let Some(value) = response.get("scope") {
-        let scope = value.as_str().ok_or(BAD)?;
-        let service = approved_service(scope)?;
+        let Some(scope) = value.as_str() else {
+            eprintln!("google-oauth-broker: token rejected (reason=invalid_scope_type)");
+            return Err(BAD);
+        };
+        let returned = normalize_returned_scopes(scope).inspect_err(|_| {
+            eprintln!("google-oauth-broker: token rejected (reason=unapproved_scope)");
+        })?;
+        let service = approved_returned_service(&returned).inspect_err(|_| {
+            eprintln!("google-oauth-broker: token rejected (reason=unapproved_scope)");
+        })?;
         if let Some(approved) = bounds {
-            let within_request = scope
-                .split_ascii_whitespace()
-                .all(|s| approved.scopes.split_ascii_whitespace().any(|a| a == s));
+            let allowed = normalize_returned_scopes(&approved.scopes).inspect_err(|_| {
+                eprintln!("google-oauth-broker: token rejected (reason=invalid_approved_scope)");
+            })?;
+            let within_request = returned.is_subset(&allowed);
             if service != approved.service || !within_request {
+                eprintln!("google-oauth-broker: token rejected (reason=scope_mismatch)");
                 return Err(BAD);
             }
         }
@@ -365,6 +458,7 @@ async fn token(
             || response.get("refresh_token").is_some())
     {
         // Only refresh responses may omit unchanged scopes when issuing tokens.
+        eprintln!("google-oauth-broker: token rejected (reason=missing_scope)");
         return Err(BAD);
     }
     Ok((status, Json(response)).into_response())

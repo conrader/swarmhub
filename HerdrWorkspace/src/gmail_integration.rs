@@ -269,10 +269,7 @@ fn account_grants(db: &Connection, account_id: &str) -> Result<Vec<BotGrantView>
         .query_map([account_id], |row| {
             Ok(BotGrantView {
                 bot_name: row.get(0)?,
-                access: match row.get::<_, String>(1)?.as_str() {
-                    "read_draft" => "read".to_owned(),
-                    access => access.to_owned(),
-                },
+                access: row.get(1)?,
             })
         })
         .and_then(|rows| rows.collect::<Result<Vec<_>, _>>())
@@ -282,13 +279,13 @@ fn account_grants(db: &Connection, account_id: &str) -> Result<Vec<BotGrantView>
 
 fn to_account_view(db: &Connection, rec: AccountRecord) -> Result<AccountView, ApiError> {
     let grants = account_grants(db, &rec.id)?;
+    let can_send = gmail_oauth::scopes_allow_send(&rec.scopes);
     Ok(AccountView {
         id: rec.id,
         email: rec.email,
         label: rec.label,
-        // Legacy tokens may include gmail.send, but native delivery has no executor.
-        scopes: gmail_oauth::SCOPE_READONLY.to_owned(),
-        can_send: false,
+        scopes: rec.scopes,
+        can_send,
         enabled: rec.enabled,
         last_history_id: rec.last_history_id,
         last_sync_ms: rec.last_sync_ms,
@@ -2696,6 +2693,14 @@ mod tests {
 
         let db = history.db().unwrap();
 
+        // Grants preserve read_draft without downgrading to read.
+        let grants = account_grants(&db, "acc_a").unwrap();
+        assert_eq!(grants.len(), 2);
+        assert_eq!(grants[0].bot_name, "chief");
+        assert_eq!(grants[0].access, "read_draft");
+        assert_eq!(grants[1].bot_name, "scout");
+        assert_eq!(grants[1].access, "read");
+
         // Ungranted bot is strictly denied
         assert!(resolve_granted_account(&db, "stranger", None, None).is_err());
 
@@ -3007,7 +3012,15 @@ mod tests {
             .is_err()
         );
 
-        // Legacy credentials remain usable by the test executor only.
+        {
+            let db = history.db().unwrap();
+            let rec = account_by_id(&db, "acc_ro").unwrap().unwrap();
+            let view = to_account_view(&db, rec).unwrap();
+            assert!(!view.can_send);
+            assert_eq!(view.scopes, "readonly");
+        }
+
+        // Enabling read_send exposes real scopes + can_send and allows approved send.
         history
             .db()
             .unwrap()
@@ -3020,8 +3033,8 @@ mod tests {
             let db = history.db().unwrap();
             let rec = account_by_id(&db, "acc_ro").unwrap().unwrap();
             let view = to_account_view(&db, rec).unwrap();
-            assert!(!view.can_send);
-            assert_eq!(view.scopes, "readonly");
+            assert!(view.can_send);
+            assert_eq!(view.scopes, "read_send");
         }
         let reply = send_approved_email_with_api(
             &history,
@@ -3250,6 +3263,62 @@ mod tests {
         assert!(decoded_raw.contains("From: konrad@example.com"));
         assert!(decoded_raw.contains("To: supplier@example.com"));
         assert!(decoded_raw.contains("Frame Order") || decoded_raw.contains("=?UTF-8?B?"));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn update_grants_route_preserves_read_draft_and_account_view_exposes_can_send() {
+        let temp = tempfile::tempdir().unwrap();
+        let history = History::open_at(&temp.path().join("workspace")).unwrap();
+        let vault = Vault::fixture();
+        seed_account(&history, &vault, "acc_send", "send@example.com", "Send", "read_send", true);
+
+        let mut w = crate::steer_turn_tests::test_workspace(temp.path().join("core.sock"), history);
+        w.vault = Some(vault);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        w.port = listener.local_addr().unwrap().port();
+        let base = format!("http://127.0.0.1:{}", w.port);
+        let token = w.token.clone();
+        let app = crate::workspace_router(w);
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        let put_bytes = http
+            .put(format!("{base}/api/integrations/gmail/accounts/acc_send/grants"))
+            .bearer_auth(&token)
+            .header("Origin", &base)
+            .header("Content-Type", "application/json")
+            .body(json!({ "bot_name": "Chief", "access": "read_draft" }).to_string())
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap();
+        let put_res: Value = serde_json::from_slice(&put_bytes).unwrap();
+        assert_eq!(put_res["grants"][0]["bot_name"], "Chief");
+        assert_eq!(put_res["grants"][0]["access"], "read_draft");
+
+        let list_bytes = http
+            .get(format!("{base}/api/integrations/gmail/accounts"))
+            .bearer_auth(&token)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap();
+        let list_res: Value = serde_json::from_slice(&list_bytes).unwrap();
+        let account = &list_res["accounts"][0];
+        assert_eq!(account["id"], "acc_send");
+        assert_eq!(account["scopes"], "read_send");
+        assert_eq!(account["can_send"], true);
+        assert_eq!(account["grants"][0]["access"], "read_draft");
+
         server.abort();
     }
 
