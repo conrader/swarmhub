@@ -572,7 +572,11 @@ fn parse_tool_call(name: &str, args: &Value) -> Result<Action, String> {
         "mission_board" => cli::Ask::MissionBoard,
         "mission_note" => cli::Ask::MissionNote { text: required_str(args, "text")?.to_owned() },
         "mission_set" => cli::Ask::MissionSet {
-            objective: required_str(args, "objective")?.to_owned(),
+            objective: args
+                .get("objective")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "Missing required string argument `objective`.".to_owned())?
+                .to_owned(),
             reason: required_str(args, "reason")?.to_owned(),
             bot: optional_str(args, "bot"),
         },
@@ -1251,11 +1255,11 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "mission_set",
-            "description": "Set this bot's standing mission, or change it when the person's interest calls for a different direction (at most once a day). The person is told the change and the reason. The chief of staff (main bot) may name another `bot`.",
+            "description": "Set this bot's standing mission, change it when the person's interest calls for a different direction (at most once a day), or pass an empty `objective` to clear it. The person is told the change and the reason. The chief of staff (main bot) may name another `bot`.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "objective": { "type": "string", "description": "The lasting direction, up to 2,000 characters." },
+                    "objective": { "type": "string", "description": "The lasting direction, up to 2,000 characters, or empty string to clear the mission." },
                     "reason": { "type": "string", "description": "Why, in words the person reads." },
                     "bot": { "type": "string", "description": "Another bot's name. Only the main bot may set it." }
                 },
@@ -2359,6 +2363,20 @@ mod tests {
                 &json!({"cycle": "tok-1", "outcome": "progress", "value": "bogus", "did": "x"})
             )
             .is_err()
+        );
+        // Empty objective is allowed in mission_set to clear a mission (reason still required).
+        let clear = parse_tool_call(
+            "mission_set",
+            &json!({"objective": "", "reason": "Direction complete", "bot": "Growth"}),
+        )
+        .unwrap();
+        assert!(matches!(
+            clear,
+            Action::Bot(cli::Ask::MissionSet { ref objective, ref reason, ref bot })
+                if objective.is_empty() && reason == "Direction complete" && bot.as_deref() == Some("Growth")
+        ));
+        assert!(
+            parse_tool_call("mission_set", &json!({"objective": "", "reason": "   "})).is_err()
         );
     }
 }

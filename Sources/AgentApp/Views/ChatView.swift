@@ -920,7 +920,7 @@ private struct ChatActionsMenu: View {
             .help("More actions")
             .accessibilityLabel("More actions")
             .accessibilityIdentifier("chat.actions")
-            .accessibilityValue(store.liveMission(for: bot).map { $0.isPaused ? "Paused" : "Active" } ?? "")
+            .accessibilityValue(store.liveMission(for: bot) != nil ? "Active" : "")
             .accessibilityActions {
                 if bot.backend == .herdr, !bot.isReadOnlyArchive, bot.sampleProfile == nil {
                     Button("Model settings…") { store.openInfoTab(.model) }

@@ -17,9 +17,9 @@ extension HerdrClient {
         let id: Int
         let bot: String
         let objective: String
-        /// `active`, `paused` or `stopped`.
+        /// `active` or `stopped` (older servers before v158 may still send `paused`).
         let state: String
-        /// Why it is paused: `person`, `budget` (until tomorrow) or `silent` (its agent gave no results).
+        /// Legacy pause reason from older servers before v158.
         var pause: String? = nil
         let intervalSeconds: Int
         var dailyBudgetUsd: Double? = nil
@@ -42,7 +42,7 @@ extension HerdrClient {
         var backoffUntilMs: Int64? = nil
 
         var isLive: Bool { state != "stopped" }
-        var isPaused: Bool { state == "paused" }
+        var isOverBudget: Bool { dailyBudgetUsd.map { spentTodayUsd >= $0 } ?? false }
         var effectiveWakeMode: String { wakeMode ?? "self_timer" }
         var isMainDirected: Bool { effectiveWakeMode == "main_directed" }
         func isBackedOff(now: Date) -> Bool {
@@ -66,7 +66,7 @@ extension HerdrClient {
         var journal: [MissionEntry]? = nil
     }
 
-    enum MissionAction: String, Sendable { case pause, resume, run, stop }
+    enum MissionAction: String, Sendable, CaseIterable { case run, stop }
 
     private struct MissionAnswer: Decodable { let mission: ServerMission? }
     private struct MissionKept: Decodable { let kept: Bool }
@@ -165,6 +165,9 @@ enum MissionCopy {
         if let value = mission.lastCycleValue {
             parts.append("Last: \(cycleValue(value))")
         }
+        if mission.isOverBudget {
+            parts.append("Daily budget reached")
+        }
         if let backoff = backoffSummary(mission, now: now) {
             parts.append(backoff)
         }
@@ -172,26 +175,23 @@ enum MissionCopy {
     }
 
     static func status(_ mission: HerdrClient.ServerMission, now: Date) -> String {
-        switch (mission.state, mission.pause) {
-        case ("stopped", _): return "Stopped"
-        case ("paused", "budget"): return "Paused until tomorrow (UTC). Raise the daily budget to resume today."
-        case ("paused", "silent"): return "Paused: its agent gave no results"
-        case ("paused", _): return "Paused"
-        default:
-            if mission.running { return "Working on cycle \(mission.cycle)" }
-            if mission.isMainDirected {
-                var parts = ["Active", "main-directed"]
-                if mission.cycle > 0 { parts.append("cycle \(mission.cycle)") }
-                if let untilMs = mission.backoffUntilMs, mission.isBackedOff(now: now) {
-                    parts.append("backoff \(until(untilMs, now: now))")
-                }
-                return parts.joined(separator: " · ")
-            }
-            if let untilMs = mission.backoffUntilMs, mission.isBackedOff(now: now) {
-                return "Active · cycle \(mission.cycle) · backoff \(until(untilMs, now: now))"
-            }
-            return mission.cycle == 0 ? "Starting" : "Active · cycle \(mission.cycle) · next \(until(mission.nextMs, now: now))"
+        if mission.state == "stopped" { return "Stopped" }
+        if mission.running { return "Working on cycle \(mission.cycle)" }
+        if mission.isOverBudget || (mission.state == "paused" && mission.pause == "budget") {
+            return "Active · daily budget reached (waits until tomorrow UTC)"
         }
+        if mission.isMainDirected {
+            var parts = ["Active", "main-directed"]
+            if mission.cycle > 0 { parts.append("cycle \(mission.cycle)") }
+            if let untilMs = mission.backoffUntilMs, mission.isBackedOff(now: now) {
+                parts.append("backoff \(until(untilMs, now: now))")
+            }
+            return parts.joined(separator: " · ")
+        }
+        if let untilMs = mission.backoffUntilMs, mission.isBackedOff(now: now) {
+            return "Active · cycle \(mission.cycle) · backoff \(until(untilMs, now: now))"
+        }
+        return mission.cycle == 0 ? "Starting" : "Active · cycle \(mission.cycle) · next \(until(mission.nextMs, now: now))"
     }
 
     static func number(_ value: Double) -> String {

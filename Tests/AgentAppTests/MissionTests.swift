@@ -22,7 +22,7 @@ private let missionJSON = """
     {"mission":\(missionJSON),"journal":[{"id":7,"cycle":12,"kind":"learned","text":"Directories answer within a day","at_ms":1796090000000}]}
     """)
     let mission = try #require(page.mission)
-    #expect(mission.isLive && !mission.isPaused && mission.intervalSeconds == 14_400 && mission.dailyBudgetUsd == nil)
+    #expect(mission.isLive && !mission.isOverBudget && mission.intervalSeconds == 14_400 && mission.dailyBudgetUsd == nil)
     #expect(mission.metrics?.first?.weekAgo == 12 && page.journal?.first?.kind == "learned")
     // A bot without a mission, and a feed of a workspace that keeps them.
     #expect(try decodedMission(HerdrClient.MissionPage.self, #"{"mission":null,"journal":[]}"#).mission == nil)
@@ -40,11 +40,26 @@ private let missionJSON = """
     #expect(MissionCopy.metric(mission.metrics![0]) == "GitHub stars: 15 stars (12 a week ago)")
     mission = try decodedMission(HerdrClient.ServerMission.self, missionJSON.replacingOccurrences(of: #""running":false"#, with: #""running":true"#))
     #expect(MissionCopy.status(mission, now: now) == "Working on cycle 12")
-    for (state, pause, text) in [("paused", "\"person\"", "Paused"), ("paused", "\"budget\"", "Paused until tomorrow (UTC). Raise the daily budget to resume today."),
-                                 ("paused", "\"silent\"", "Paused: its agent gave no results"), ("stopped", "null", "Stopped")] {
+    // Active + daily budget reached shows clean non-paused status copy.
+    let overBudgetJSON = missionJSON
+        .replacingOccurrences(of: #""spent_today_usd":0.0"#, with: #""daily_budget_usd":5.0,"spent_today_usd":5.0"#)
+    let overBudget = try decodedMission(HerdrClient.ServerMission.self, overBudgetJSON)
+    #expect(overBudget.isLive && overBudget.isOverBudget)
+    #expect(MissionCopy.status(overBudget, now: now) == "Active · daily budget reached (waits until tomorrow UTC)")
+    #expect(!MissionCopy.status(overBudget, now: now).localizedCaseInsensitiveContains("paused"))
+    #expect(MissionCopy.cadenceSummary(overBudget, now: now) == "Daily budget reached")
+
+    // Older servers sending state=="paused" degrade cleanly without showing "Paused" copy.
+    for (state, pause, expected) in [
+        ("paused", "\"person\"", "Active · cycle 12 · next in 2 h"),
+        ("paused", "\"budget\"", "Active · daily budget reached (waits until tomorrow UTC)"),
+        ("paused", "\"silent\"", "Active · cycle 12 · next in 2 h"),
+        ("stopped", "null", "Stopped"),
+    ] {
         let json = missionJSON.replacingOccurrences(of: #""state":"active","pause":null"#, with: "\"state\":\"\(state)\",\"pause\":\(pause)")
         let changed = try decodedMission(HerdrClient.ServerMission.self, json)
-        #expect(MissionCopy.status(changed, now: now) == text && changed.isLive == (state != "stopped"))
+        #expect(MissionCopy.status(changed, now: now) == expected && changed.isLive == (state != "stopped"))
+        #expect(!MissionCopy.status(changed, now: now).localizedCaseInsensitiveContains("paused"))
     }
 }
 
@@ -88,7 +103,7 @@ private let missionJSON = """
 }
 
 @MainActor private func withMountedMission<V: View>(
-    width: CGFloat, @ViewBuilder view: (Bot) -> V,
+    width: CGFloat, height: CGFloat = 600, @ViewBuilder view: (Bot) -> V,
     check: @MainActor (NSView, AppStore, Bot, HerdrClient.ServerMission) async throws -> Void
 ) async throws {
     let app = NSApplication.shared
@@ -105,7 +120,7 @@ private let missionJSON = """
     store.applyServerMissions([mission], server: store.herdrServer(for: bot))
     store.showInfo = true
 
-    let size = CGSize(width: width, height: 600)
+    let size = CGSize(width: width, height: height)
     let host = NSHostingView(rootView: view(bot).environmentObject(store).defaultAppStorage(store.defaults)
         .environment(\.colorScheme, .light).frame(width: size.width, height: size.height))
     let window = NSWindow(contentRect: CGRect(origin: .zero, size: size), styleMask: [.borderless], backing: .buffered, defer: true)
@@ -178,6 +193,22 @@ private let missionJSON = """
             }
             #expect(store.missionEditor?.bot == bot.id)
             store.missionEditor = nil
+        }
+    }
+
+    @Test func missionStatusAndSheetOmitPauseAndResumeButtons() async throws {
+        try await withMountedMission(width: 600, height: 720) { MissionSheet(bot: $0, draft: "") } check: { host, _, _, _ in
+            let text = try await mountedText(host)
+            #expect(text.contains("Run a cycle now"))
+            #expect(!text.contains("Pause"))
+            #expect(!text.contains("Resume"))
+            #expect(!text.contains("Stop mission"))
+        }
+        try await withMountedMission(width: ChromeMetrics.infoWidth.min) { InfoPanel(bot: $0) } check: { host, _, _, _ in
+            let text = try await mountedText(host)
+            #expect(text.contains("Details"))
+            #expect(!text.contains("Pause"))
+            #expect(!text.contains("Resume"))
         }
     }
 }
@@ -312,4 +343,70 @@ private let missionJSON = """
     let workerPost = try #require(MockHTTPProtocol.recorded(fixture.host).last?.bodyData)
     let workerBody = try #require(JSONSerialization.jsonObject(with: workerPost) as? [String: String])
     #expect(workerBody["wake_mode"] == "main_directed")
+}
+
+@Test func missionActionsExcludePauseAndResume() {
+    #expect(HerdrClient.MissionAction.allCases == [.run, .stop])
+    #expect(HerdrClient.MissionAction.allCases.map(\.rawValue) == ["run", "stop"])
+}
+
+@MainActor @Test func clearingDirectionInMissionFormRemovesExistingMissionOnSave() async throws {
+    // New mission (no baseline): empty direction cannot be saved.
+    let emptyNew = MissionForm(editedObjective: "   ")
+    #expect(!emptyNew.willClearMission)
+    #expect(!emptyNew.canSave())
+
+    // Existing mission: clearing the Direction field enables Save and clears the mission on the server.
+    let fixture = ServerFixture(readOnly: true) { request in
+        if request.httpMethod == "POST" {
+            let payload = request.bodyData.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+            let objective = payload?["objective"] as? String ?? ""
+            if objective.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                let stopped = missionJSON.replacingOccurrences(of: #""state":"active""#, with: #""state":"stopped""#)
+                return (200, Data("{\"mission\":\(stopped)}".utf8))
+            }
+        }
+        return (200, Data("{\"mission\":\(missionJSON),\"journal\":[]}".utf8))
+    }
+    let store = fixture.store
+    let bot = Bot(name: "Growth", backend: .herdr)
+    store.bots = [bot]
+    var form = MissionForm()
+    form.baseline = try #require(await store.loadMission(in: bot)?.mission)
+    #expect(store.liveMission(for: bot) != nil)
+    #expect(!form.willClearMission)
+
+    form.objective = "   \n "
+    #expect(form.willClearMission)
+    #expect(form.canSave())
+    #expect(await store.saveMission(in: bot, form: form) == nil)
+    let post = try #require(MockHTTPProtocol.recorded(fixture.host).last?.bodyData)
+    let body = try #require(JSONSerialization.jsonObject(with: post) as? [String: String])
+    #expect(body == ["objective": ""])
+    #expect(store.liveMission(for: bot) == nil)
+}
+
+@MainActor @Test func clearingDirectionFallsBackToStopEndpointOnOlderServers() async throws {
+    let paths = AwaitableLog<String>()
+    let fixture = ServerFixture(readOnly: true) { request in
+        let path = request.url?.path ?? ""
+        paths.append("\(request.httpMethod ?? "") \(path)")
+        if request.httpMethod == "POST", path.hasSuffix("/mission") {
+            return (422, ["error": "Give the mission in plain text"])
+        }
+        if request.httpMethod == "POST", path.hasSuffix("/mission/stop") {
+            let stopped = missionJSON.replacingOccurrences(of: #""state":"active""#, with: #""state":"stopped""#)
+            return (200, Data("{\"mission\":\(stopped)}".utf8))
+        }
+        return (200, Data("{\"mission\":\(missionJSON),\"journal\":[]}".utf8))
+    }
+    let store = fixture.store
+    let bot = Bot(name: "Legacy", backend: .herdr)
+    store.bots = [bot]
+    var form = MissionForm()
+    form.baseline = try #require(await store.loadMission(in: bot)?.mission)
+    form.objective = ""
+    #expect(await store.saveMission(in: bot, form: form) == nil)
+    #expect(store.liveMission(for: bot) == nil)
+    #expect(paths.all.contains { $0.hasPrefix("POST ") && $0.hasSuffix("/mission/stop") })
 }

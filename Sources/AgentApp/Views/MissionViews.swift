@@ -43,7 +43,6 @@ private struct MissionStatusViewBody: View {
     let store: AppStore
     let bot: Bot
     let mission: HerdrClient.ServerMission
-    @State private var busy = false
 
     var body: some View {
         let hostActive = activeBox?.isActive ?? envHostActive
@@ -52,7 +51,7 @@ private struct MissionStatusViewBody: View {
                 VStack(alignment: .leading, spacing: 4) {
                     Text("Mission · \(MissionCopy.status(mission, now: context.date))").font(.caption.weight(.semibold))
                     if let summary = MissionCopy.cadenceSummary(mission, now: context.date) {
-                        Text(summary).font(.caption).foregroundStyle(mission.isBackedOff(now: context.date) ? AppColor.caution : AppColor.secondaryText)
+                        Text(summary).font(.caption).foregroundStyle(mission.isBackedOff(now: context.date) || mission.isOverBudget ? AppColor.caution : AppColor.secondaryText)
                     }
                     Text(mission.objective).font(.callout).lineLimit(3).help(mission.objective)
                     if let metrics = mission.metrics, !metrics.isEmpty {
@@ -63,12 +62,6 @@ private struct MissionStatusViewBody: View {
                     }
                 }.accessibilityElement(children: .combine)
                 HStack {
-                    if mission.isPaused && mission.pause != "budget" {
-                        Button("Resume") {
-                            busy = true
-                            Task { _ = await store.changeMission(.resume, in: bot); busy = false }
-                        }.disabled(busy).accessibilityLabel("Resume mission")
-                    }
                     Button("Details") { store.missionEditor = MissionEditorRequest(bot: bot.id) }
                         .accessibilityLabel("Mission details").accessibilityIdentifier("chat.mission.details")
                 }.controlSize(.small)
@@ -105,6 +98,22 @@ struct MissionForm {
         set { editedWakeMode = newValue }
     }
 
+    var trimmedObjective: String {
+        objective.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+    /// True when an existing mission's direction has been cleared to remove the mission on save.
+    var willClearMission: Bool {
+        baseline != nil && trimmedObjective.isEmpty
+    }
+
+    func canSave(busy: Bool = false, loaded: Bool = true) -> Bool {
+        guard !busy, loaded else { return false }
+        if willClearMission { return true }
+        return !trimmedObjective.isEmpty
+            && trimmedObjective.count <= MissionCopy.objectiveLimit
+            && MissionCopy.budget(budget) != nil
+    }
+
     func conflicts(with latest: HerdrClient.ServerMission?) -> Bool {
         baseline?.id != latest?.id
             || (editedObjective != nil && baseline?.objective != latest?.objective)
@@ -128,7 +137,6 @@ struct MissionSheet: View {
     private enum JournalState { case loading, available, unavailable }
     @State private var journalState = JournalState.loading
     @FocusState private var directionFocused: Bool
-    @State private var confirmsStop = false
 
     init(bot: Bot, draft: String) {
         self.bot = bot
@@ -138,9 +146,9 @@ struct MissionSheet: View {
 
     private var mission: HerdrClient.ServerMission? { store.liveMission(for: bot) }
     private var rhythms: [Int] { (MissionCopy.rhythms + [form.rhythm]).sorted().reduce(into: []) { if $0.last != $1 { $0.append($1) } } }
-    private var trimmed: String { form.objective.trimmingCharacters(in: .whitespacesAndNewlines) }
+    private var trimmed: String { form.trimmedObjective }
     private var budgetValue: Double?? { MissionCopy.budget(form.budget) }
-    private var canSave: Bool { !trimmed.isEmpty && trimmed.count <= MissionCopy.objectiveLimit && budgetValue != nil && !busy && journalState == .available }
+    private var canSave: Bool { form.canSave(busy: busy, loaded: journalState == .available) }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -156,7 +164,7 @@ struct MissionSheet: View {
                                 if let summary = MissionCopy.cadenceSummary(mission, now: context.date) {
                                     Text(summary)
                                         .font(.caption)
-                                        .foregroundStyle(mission.isBackedOff(now: context.date) ? AppColor.caution : AppColor.secondaryText)
+                                        .foregroundStyle(mission.isBackedOff(now: context.date) || mission.isOverBudget ? AppColor.caution : AppColor.secondaryText)
                                 }
                             }
                         }
@@ -176,7 +184,13 @@ struct MissionSheet: View {
                             .background(AppColor.raised, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                             .editorOutline(focused: directionFocused, corner: 10)
                             .accessibilityLabel("Mission direction").accessibilityHint(MissionCopy.prompt).accessibilityIdentifier("mission.objective")
-                        if trimmed.isEmpty { Text(MissionCopy.prompt).font(.caption).foregroundStyle(AppColor.secondaryText) }
+                        if form.willClearMission {
+                            Text("Clearing the direction removes this mission when saved.")
+                                .font(.caption).foregroundStyle(AppColor.caution)
+                                .accessibilityIdentifier("mission.clearHint")
+                        } else if trimmed.isEmpty {
+                            Text(MissionCopy.prompt).font(.caption).foregroundStyle(AppColor.secondaryText)
+                        }
                         if trimmed.count > MissionCopy.objectiveLimit {
                             Text("Use at most \(MissionCopy.objectiveLimit) characters.").font(.caption).foregroundStyle(AppColor.caution)
                         }
@@ -253,25 +267,16 @@ struct MissionSheet: View {
             Divider()
             HStack {
                 if let mission {
-                    Button("Stop mission", role: .destructive) { confirmsStop = true }.disabled(busy)
-                    if mission.isPaused {
-                        if mission.pause != "budget" { Button("Resume") { act(.resume) }.disabled(busy) }
-                    } else {
-                        Button("Pause") { act(.pause) }.disabled(busy)
-                        Button("Run a cycle now") { act(.run) }.disabled(busy || mission.running)
-                    }
+                    Button("Run a cycle now") { act(.run) }.disabled(busy || mission.running)
                 }
                 Spacer()
                 Button(SimpleCopy.cancel) { dismiss() }.keyboardShortcut(.cancelAction)
-                Button(mission == nil ? "Start mission" : SimpleCopy.save, action: save)
+                Button(mission == nil ? "Start mission" : (form.willClearMission ? "Clear mission" : SimpleCopy.save), action: save)
                     .buttonStyle(.appleProminent).keyboardShortcut(.defaultAction).disabled(!canSave)
                     .accessibilityIdentifier("mission.save")
             }.controlSize(.large).padding(16)
         }
         .frame(width: 600, height: 720).background(AppColor.panel)
-        .confirmationDialog("Stop \(bot.name)’s mission?", isPresented: $confirmsStop) {
-            Button("Stop mission", role: .destructive) { act(.stop, closes: true) }
-        } message: { Text("The bot no longer comes back to it. Its journal and numbers stay on the server.") }
         .task {
             form.isMainBot = store.createsHerdrBots(bot)
             form.baseline = mission
