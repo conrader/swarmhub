@@ -810,13 +810,17 @@ fn named(body: &Bytes) -> Result<String, Refusal> {
     }
 }
 
+fn unknown_machine(name: &str) -> Response {
+    refused(
+        StatusCode::NOT_FOUND,
+        "machine_unknown",
+        &format!("Herdr has no machine named {name}. Load the list again."),
+    )
+}
+
 fn no_such_machine(failure: Failure, name: &str) -> Response {
     match failure {
-        Failure::Rejected(kind, _) if kind == "machine_unknown" => refused(
-            StatusCode::NOT_FOUND,
-            "machine_unknown",
-            &format!("Herdr has no machine named {name}. Load the list again."),
-        ),
+        Failure::Rejected(kind, _) if kind == "machine_unknown" => unknown_machine(name),
         failure => failure.into_response(),
     }
 }
@@ -864,7 +868,27 @@ async fn connect(State(w): State<Workspace>, body: Bytes) -> Response {
         Ok(name) => name,
         Err(response) => return *response,
     };
-    if let Err(response) = ssh_guard(&w, &name, None, false).await { return *response; }
+    // Keep the saved target stable across the lookup and dial during workspace changes.
+    let _turn = CHANGES.lock().await;
+    let nodes = match enrollments(&w) {
+        Ok(nodes) => nodes,
+        Err(response) => return *response,
+    };
+    if node_target(&nodes, &name) {
+        return node_only();
+    }
+    if !nodes.is_empty() {
+        let machines = match w.core.machines().await {
+            Ok(machines) => machines,
+            Err(failure) => return failure.into_response(),
+        };
+        let Some(saved) = machines.iter().find(|m| m.name.eq_ignore_ascii_case(&name)) else {
+            return unknown_machine(&name);
+        };
+        if node_target(&nodes, &saved.target) {
+            return node_only();
+        }
+    }
     let machine = match w.core.dial_machine(&name).await {
         Ok(machine) => machine,
         Err(failure) => return no_such_machine(failure, &name),
@@ -1040,8 +1064,7 @@ async fn create_key(State(w): State<Workspace>, Query(query): Query<KeyQuery>) -
 mod tests {
     use super::*;
 
-    #[tokio::test]
-    async fn enrolled_machines_are_listed_without_core_and_refuse_setup() {
+    fn enrolled_workspace() -> (tempfile::TempDir, Workspace) {
         use std::os::unix::fs::PermissionsExt;
         let scratch = tempfile::tempdir().unwrap();
         let dir = scratch.path().join("workspace");
@@ -1053,6 +1076,39 @@ mod tests {
             "server_sha256":"a".repeat(64),"capabilities":["projects_v1"]
         }]).to_string()).unwrap();
         std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        (scratch, w)
+    }
+
+    #[tokio::test]
+    async fn machines_connect_refuses_saved_alias_to_enrolled_ip_before_dial() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let (scratch, mut w) = enrolled_workspace();
+        let socket = scratch.path().join("core.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        w.core = crate::Core(socket);
+        let core = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(stream);
+            let mut line = String::new();
+            stream.read_line(&mut line).await.unwrap();
+            let request: Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(request["method"], "machine.list");
+            let reply = json!({"jsonrpc":"2.0","id":request["id"],"result":{"machines":[
+                {"name":"old-box","target":"deploy@100.64.0.10:2222"}
+            ]}});
+            stream.get_mut().write_all(format!("{reply}\n").as_bytes()).await.unwrap();
+            listener
+        });
+        let body = Bytes::from_static(br#"{"name":"old-box"}"#);
+        let response = connect(State(w), body).await;
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let listener = core.await.unwrap();
+        assert!(tokio::time::timeout(Duration::from_millis(50), listener.accept()).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn enrolled_machines_are_listed_without_core_and_refuse_setup() {
+        let (_scratch, w) = enrolled_workspace();
         let listing = views(&w).await.unwrap();
         let machine = &listing["machines"][0];
         assert_eq!(machine["transport"], "node");

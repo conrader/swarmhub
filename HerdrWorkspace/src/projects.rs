@@ -870,12 +870,12 @@ fn list_text(projects: &[Project], states: Option<&HashMap<String, String>>) -> 
         return NO_PROJECTS.into();
     }
     let mut text = String::from(
-        "Your projects. Commands and file changes run in the folder on the host shown:\n",
+        "Your projects. Commands and file changes run at the location shown:\n",
     );
     for project in projects {
         let state = match &project.binding {
             Binding::Local => "local".to_owned(),
-            Binding::Node { .. } => "node, use project check to verify".to_owned(),
+            Binding::Node { .. } => "use project check to verify".to_owned(),
             Binding::Core => match states.map(|states| states.get(&project.machine)) {
             None => "state unknown".to_owned(),
             Some(None) => "this machine is no longer added to Herdr; tell the user".to_owned(),
@@ -891,10 +891,13 @@ fn list_text(projects: &[Project], states: Option<&HashMap<String, String>>) -> 
             .to_owned(),
             },
         };
-        text.push_str(&format!(
-            "  {}  on {}, folder {}  ({state})\n",
-            project.name, project.host(), project.folder
-        ));
+        let location = match &project.binding {
+            Binding::Node { node_host, node_project_id, .. } => {
+                format!("node {node_host} · {node_project_id}")
+            }
+            _ => format!("{}, folder {}", project.host(), project.folder),
+        };
+        text.push_str(&format!("  {}  on {location}  ({state})\n", project.name));
         if !project.note.is_empty() {
             text.push_str(&format!("      {}\n", project.note.replace('\n', " ")));
         }
@@ -1471,6 +1474,21 @@ mod tests {
         assert_eq!(db.query_row("SELECT count(*) FROM project_transports", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
         Binding::Local.save(&db, local, 1).unwrap();
         assert_eq!(one(&db, local).unwrap().unwrap().binding, Binding::Local);
+    }
+
+    #[test]
+    fn projects_list_shows_pinned_node_project_instead_of_core_folder() {
+        let (_scratch, history) = journal();
+        let db = history.db().unwrap();
+        let id = project(&db, "shop", "legacy");
+        Binding::Node {
+            node_host: "builder".into(),
+            node_project_id: "storefront".into(),
+            lease_class: None,
+        }.save(&db, id, 1).unwrap();
+        let text = list_text(&all(&db).unwrap(), None);
+        assert!(text.contains("shop  on node builder · storefront"));
+        assert!(!text.contains("/srv/shop"));
     }
 
     #[test]

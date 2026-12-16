@@ -1318,6 +1318,31 @@ mod coordinator {
     }
 
     #[tokio::test]
+    async fn node_deadline_preserves_exit_that_beat_cancellation() {
+        if !bwrap_available() {
+            return;
+        }
+        let line = "printf done; printf warning >&2";
+        let s = Server::new(line).await;
+        let c = s.coordinator(&s.enrollment(), s.port()).await.unwrap();
+        let lease = c.acquire().await.unwrap();
+        let start = std::time::Instant::now();
+        let id = c.submit(&lease, Program::Line(line), 10).await.unwrap();
+        // Force the ordering where exit commits before the deadline handler cancels.
+        tokio::time::timeout(Duration::from_secs(15), async {
+            while c.status(&id).await.unwrap().state != "exited" {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }).await.unwrap();
+        let ran = c.after_deadline(&id, &lease, start).await.unwrap();
+        c.release(&lease).await.unwrap();
+        assert!(!ran.timed_out);
+        assert_eq!(ran.code, Some(0));
+        assert_eq!(STANDARD.decode(ran.stdout).unwrap(), b"done");
+        assert_eq!(STANDARD.decode(ran.stderr).unwrap(), b"warning");
+    }
+
+    #[tokio::test]
     async fn isolated_run_and_caller_cancellation() {
         if !bwrap_available() {
             return;

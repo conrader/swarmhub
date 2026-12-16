@@ -400,8 +400,14 @@ impl NodeClient {
             .await?;
         Ok(())
     }
-    async fn follow(&self, id: &str, l: &Lease, start: Instant) -> Result<Ran> {
-        let mut renewed = start;
+    pub(super) async fn after_deadline(&self, id: &str, l: &Lease, start: Instant) -> Result<Ran> {
+        self.cancel(id).await?;
+        // Replay the bounded spool after verified stop. The job may have beaten cancellation.
+        self.follow(id, l, start, true).await
+    }
+
+    async fn follow(&self, id: &str, l: &Lease, start: Instant, deadline_elapsed: bool) -> Result<Ran> {
+        let mut renewed = if deadline_elapsed { Instant::now() } else { start };
         let mut seq = 0;
         let (mut out, mut err) = (Vec::new(), Vec::new());
         loop {
@@ -449,7 +455,8 @@ impl NodeClient {
                         signal: job.signal,
                         stdout: STANDARD.encode(out),
                         stderr: STANDARD.encode(err),
-                        timed_out: job.state == "timed_out",
+                        timed_out: job.state == "timed_out"
+                            || (deadline_elapsed && job.state == "cancelled"),
                         truncated: job.truncated,
                         ms: start.elapsed().as_millis() as u64,
                     });
@@ -481,15 +488,9 @@ impl NodeClient {
                     let result = tokio::select! {
                         _ = tx.closed() => Err("caller cancelled".into()),
                         _ = tokio::time::sleep(Duration::from_secs(seconds)) => {
-                            client.cancel(&id).await?;
-                            // Cancellation waits for verified stop. Read the bounded
-                            // spool from the beginning to preserve partial output.
-                            let mut ran = client.follow(&id, &l, Instant::now()).await?;
-                            ran.timed_out = true;
-                            ran.ms = start.elapsed().as_millis() as u64;
-                            return Ok(ran);
+                            return client.after_deadline(&id, &l, start).await;
                         }
-                        result = client.follow(&id, &l, start) => result,
+                        result = client.follow(&id, &l, start, false) => result,
                     };
                     if result.is_err() || result.as_ref().is_ok_and(|r| r.timed_out) {
                         client.cancel(&id).await?;
