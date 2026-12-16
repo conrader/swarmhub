@@ -335,12 +335,14 @@ struct HerdrBackend: AgentBackend {
                     } catch let network as URLError where [.timedOut, .networkConnectionLost].contains(network.code) {
                         try Task.checkCancellation()
                         guard let messageID = request.clientMessageID else { throw network }
-                        switch await backend.client.reconcileDelivery(
+                        let reconciled = try await backend.client.reconcileDelivery(
                             name: name,
                             botID: name == backend.agentName ? backend.botID : nil,
                             clientMessageID: messageID,
                             status: report
-                        ) {
+                        )
+                        try Task.checkCancellation()
+                        switch reconciled {
                         case .accepted(let recovered):
                             turn = recovered
                         case .notPresent where !submitted.current:

@@ -455,4 +455,158 @@ struct HerdrTunnelSendTests {
             #expect(outcome.ambiguous, "Timeout/connection loss without server confirmation must stay ambiguous, not claim Message wasn't sent.")
         }
     }
+
+    @Test(arguments: ["pending", "quota_choice"])
+    func reconcileDeliveryBotQueueTaskWithoutSessionReturnsUncertainNilWithoutDirectRetryTarget(mode: String) async throws {
+        let botID = UUID()
+        let botKey = botID.uuidString.lowercased()
+        let name = HerdrBackend.agentName(botName: "Efficiency", botID: botID)
+        let messageID = UUID().uuidString
+        let workspaceCalls = LockedValue(0)
+        let http = MockHTTPProtocol.serve { request in
+            switch request.url?.path {
+            case "/api/workspace":
+                let count = workspaceCalls.swap(workspaceCalls.current + 1) + 1
+                if count == 1 { return (0, URLError(.timedOut)) }
+                return (200, [
+                    "core": "c",
+                    "templates": [],
+                    "bot_message_queue": true,
+                    "message_idempotency": true,
+                    "agents": [["name": name, "address": "t7", "created_ms": 1, "state": "live", "status": ["state": "idle"]]]
+                ])
+            case "/api/bots/\(botKey)/messages/by-client/\(messageID)":
+                return (202, ["queued": true, "task_id": 51])
+            case "/api/bots/\(botKey)/messages/51":
+                if mode == "quota_choice" {
+                    return (200, ["core": "", "address": "", "created_ms": 0, "state": "sent", "detail": "quota_choice"])
+                }
+                return (200, ["core": "", "address": "", "created_ms": 0, "state": "pending"])
+            default:
+                return (404, [:])
+            }
+        }
+        let client = HerdrClient(baseURL: URL(string: "http://\(http.host)")!, token: "fixture", session: http.session)
+        var backend = HerdrBackend(client: client, botName: "Efficiency", botID: botID, template: nil)
+        backend.serverID = "srv"
+        let stream = try await backend.send(.init(
+            sessionID: botID.uuidString,
+            systemPrompt: "",
+            messages: [("user", "Keep it")],
+            clientMessageID: messageID
+        ))
+        do {
+            for try await _ in stream {}
+            Issue.record("Expected transport timeout without direct-session retry target.")
+        } catch is HerdrClient.IdempotentDeliveryUnconfirmed {
+            Issue.record("Bot-queue-owned task (\(mode)) must not return a direct-session retry target.")
+        } catch let urlError as URLError {
+            #expect(urlError.code == .timedOut)
+            #expect(TurnOutcome.classify(error: urlError).ambiguous)
+        }
+        let directReconcile = try await client.reconcileDelivery(name: name, botID: botID, clientMessageID: messageID)
+        if case .uncertain(let target) = directReconcile {
+            #expect(target == nil)
+        } else {
+            Issue.record("Expected .uncertain(nil) for bot-queue task without session, got \(directReconcile)")
+        }
+        #expect(!MockHTTPProtocol.recorded(http.host).contains { $0.url?.path.contains("/api/agents/") == true })
+    }
+
+    @Test(arguments: [URLError.Code.timedOut, URLError.Code.networkConnectionLost])
+    func cancelledTurnDuringReconcileDeliveryDoesNotSurfaceNetworkError(code: URLError.Code) async throws {
+        let botID = UUID()
+        let workspaceCalls = LockedValue(0)
+        let http = MockHTTPProtocol.serve { request in
+            if request.url?.path == "/api/workspace" {
+                let count = workspaceCalls.swap(workspaceCalls.current + 1) + 1
+                if count == 1 { return (0, URLError(code)) }
+                return (0, MockHTTPProtocol.PendingResponse())
+            }
+            return (404, [:])
+        }
+        let client = HerdrClient(baseURL: URL(string: "http://\(http.host)")!, token: "fixture", session: http.session)
+        var backend = HerdrBackend(client: client, botName: "Efficiency", botID: botID, template: nil)
+        backend.serverID = "srv"
+        let stream = try await backend.send(.init(
+            sessionID: botID.uuidString,
+            systemPrompt: "",
+            messages: [("user", "Keep it")],
+            clientMessageID: UUID().uuidString
+        ))
+        let surfacedError = LockedValue<Error?>(nil)
+        let consumer = Task {
+            do {
+                for try await _ in stream {}
+            } catch is CancellationError {
+                // Expected when cancelled.
+            } catch {
+                _ = surfacedError.swap(error)
+            }
+        }
+        try await waitUntil(timeout: .seconds(5)) {
+            MockHTTPProtocol.recorded(http.host).filter { $0.url?.path == "/api/workspace" }.count >= 2
+        }
+        consumer.cancel()
+        await consumer.value
+        #expect(surfacedError.current == nil, "Cancelled turn must not surface \(code): \(String(describing: surfacedError.current))")
+
+        // Direct reconcileDelivery call on an already-cancelled Task also throws CancellationError.
+        let cancelled = Task {
+            withUnsafeCurrentTask { $0?.cancel() }
+            return try await client.reconcileDelivery(
+                name: HerdrBackend.agentName(botName: "Efficiency", botID: botID),
+                botID: botID,
+                clientMessageID: UUID().uuidString
+            )
+        }
+        await #expect(throws: CancellationError.self) {
+            _ = try await cancelled.value
+        }
+    }
+
+    @Test func reconcileDeliveryPercentEncodesClientMessageIDAsSinglePathSegment() async throws {
+        let botID = UUID()
+        let botKey = botID.uuidString.lowercased()
+        let name = HerdrBackend.agentName(botName: "Efficiency", botID: botID)
+        let messageID = "grp/msg?foo=1#bar 2%3"
+        let expectedEncodedPath = "/api/bots/\(botKey)/messages/by-client/grp%2Fmsg%3Ffoo%3D1%23bar%202%253"
+        let http = MockHTTPProtocol.serve { request in
+            let encodedPath = request.url?.path(percentEncoded: true) ?? ""
+            switch encodedPath {
+            case "/api/workspace":
+                return (200, [
+                    "core": "c",
+                    "templates": [],
+                    "bot_message_queue": true,
+                    "agents": [["name": name, "address": "t7", "created_ms": 1, "state": "live", "status": ["state": "idle"]]]
+                ])
+            case expectedEncodedPath:
+                return (202, ["queued": true, "task_id": 61])
+            case "/api/bots/\(botKey)/messages/61":
+                return (200, ["core": "c", "address": "t7", "created_ms": 1, "state": "sent"])
+            case "/api/history/c/t7/1":
+                return (200, ["items": [
+                    ["id": 61, "kind": "task", "state": "sent", "text": "Keep it", "client_message_id": messageID],
+                    ["id": 62, "kind": "reply", "text": "Recovered", "reply_to_id": 61]
+                ]])
+            default:
+                return (404, [:])
+            }
+        }
+        let client = HerdrClient(baseURL: URL(string: "http://\(http.host)")!, token: "fixture", session: http.session)
+        let result = try await client.reconcileDelivery(name: name, botID: botID, clientMessageID: messageID)
+        if case .accepted(let turn) = result {
+            #expect(turn.taskID == 61)
+            #expect(turn.recoveredReply?.text == "Recovered")
+        } else {
+            Issue.record("Expected .accepted turn after percent-encoded lookup, got \(result)")
+        }
+        let lookupRequest = try #require(MockHTTPProtocol.recorded(http.host).first {
+            $0.url?.path(percentEncoded: true).contains("/messages/by-client/") == true
+        })
+        #expect(lookupRequest.url?.path(percentEncoded: true) == expectedEncodedPath)
+        #expect(lookupRequest.url?.query == nil)
+        #expect(lookupRequest.url?.fragment == nil)
+    }
 }

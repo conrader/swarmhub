@@ -871,31 +871,37 @@ struct HerdrClient: Sendable {
         return nil
     }
 
+    private static let pathSegmentAllowed = CharacterSet(
+        charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_~"
+    )
+
     /// Checks whether a message with `clientMessageID` was already accepted by the workspace
     /// (via durable bot queue receipt or session journal) after a transport timeout or drop.
     func reconcileDelivery(name: String, botID: UUID?, clientMessageID: String,
-                           status: @escaping @Sendable (HerdrTurnStatus) -> Void = { _ in }) async -> ReconciledDelivery {
+                           status: @escaping @Sendable (HerdrTurnStatus) -> Void = { _ in }) async throws -> ReconciledDelivery {
         do {
             return try await Self.withDeliveryTransport(status: status) {
+                try Task.checkCancellation()
                 let current = try await self.workspace(useCache: false)
                 guard let core = current.core else { return .uncertain(nil) }
                 let live = self.liveAgent(named: name, in: current)
                 let target = live.map { DeliveryTarget(core: core, agent: $0.ref) }
-                if let botID, current.botMessageQueue == true {
-                    let lookup = "/api/bots/\(botID.uuidString.lowercased())/messages/by-client/\(clientMessageID)"
+                if let botID, current.botMessageQueue == true,
+                   !clientMessageID.isEmpty,
+                   let encodedID = clientMessageID.addingPercentEncoding(withAllowedCharacters: Self.pathSegmentAllowed) {
+                    let lookup = "/api/bots/\(botID.uuidString.lowercased())/messages/by-client/\(encodedID)"
                     do {
                         let receipt: MessageDelivery = try await self.get(lookup)
-                        if let taskID = receipt.taskId {
-                            let queueStatus: QueueStatus = try await self.get("/api/bots/\(botID.uuidString.lowercased())/messages/\(taskID)")
-                            if !queueStatus.core.isEmpty, !queueStatus.address.isEmpty, queueStatus.createdMs != 0 {
-                                let session = DeliveryTarget(core: queueStatus.core, agent: .init(address: queueStatus.address, createdMs: queueStatus.createdMs))
-                                if let turn = try await self.recoveredDelivery(to: session, messageID: clientMessageID, taskID: taskID) {
-                                    return .accepted(turn)
-                                }
+                        guard let taskID = receipt.taskId else { return .uncertain(nil) }
+                        let queueStatus: QueueStatus = try await self.get("/api/bots/\(botID.uuidString.lowercased())/messages/\(taskID)")
+                        if !queueStatus.core.isEmpty, !queueStatus.address.isEmpty, queueStatus.createdMs != 0 {
+                            let session = DeliveryTarget(core: queueStatus.core, agent: .init(address: queueStatus.address, createdMs: queueStatus.createdMs))
+                            if let turn = try await self.recoveredDelivery(to: session, messageID: clientMessageID, taskID: taskID) {
+                                return .accepted(turn)
                             }
-                            if queueStatus.state != "not_sent" {
-                                return .uncertain(current.supportsMessageIdempotency ? target : nil)
-                            }
+                        }
+                        if queueStatus.state != "not_sent" {
+                            return .uncertain(nil)
                         }
                     } catch Failure.http(404, _) {
                         // Not in durable bot queue; inspect the live session journal below.
@@ -908,7 +914,10 @@ struct HerdrClient: Sendable {
                 case .notPresent: return .notPresent
                 }
             }
+        } catch is CancellationError {
+            throw CancellationError()
         } catch {
+            try Task.checkCancellation()
             return .uncertain(nil)
         }
     }

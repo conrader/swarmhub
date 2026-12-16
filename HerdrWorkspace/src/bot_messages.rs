@@ -923,6 +923,49 @@ fn choice_reply_validates_payload_and_closes_without_ordinal_via_quote() {
     assert_eq!(state, "answered");
 }
 
+#[cfg(test)]
+#[test]
+fn choice_reply_targeting_closed_card_does_not_close_sibling_with_same_question() {
+    let (_dir, history) = bots::testing::journal(&["Alpha"]);
+    let key = bots::testing::session(&history, "Alpha", "t1");
+    let bot = bots::testing::bot(&history, "Alpha");
+    let reply_text = "```choices\nProceed?\n- Yes\n- No\n```\n\n```choices\nProceed?\n- Yes\n- No\n```";
+    let reply: i64 = {
+        let db = history.db().unwrap();
+        history::publish_reply_on(&db, &key, "agent", reply_text, None).unwrap();
+        db.query_row("SELECT id FROM journal WHERE reply_for=?1", [&key], |r| r.get(0)).unwrap()
+    };
+    let set = bots::Settings::default();
+    bots::testing::at(&history, history::now(), &set, |ctx| {
+        assert_eq!(bots::card_life::record(ctx, &bot, &key, reply, reply_text).unwrap(), 2);
+        Ok(())
+    });
+    let first: Message = serde_json::from_value(json!({
+        "text": "Yes",
+        "client_message_id": "dup-card-0-first",
+        "reply_to": {"core": "core", "id": reply},
+        "choice_reply": {"card": 0, "card_key": "picked.0", "quote": "Alpha: Proceed?"}
+    })).unwrap();
+    assert!(admit(&history, "alpha-id", first, &[]).unwrap() > 0);
+    // A second message targeting the already-answered card 0 must not fall through to quote-match open sibling card 1.
+    let second: Message = serde_json::from_value(json!({
+        "text": "Yes",
+        "client_message_id": "dup-card-0-second",
+        "reply_to": {"core": "core", "id": reply},
+        "choice_reply": {"card": 0, "card_key": "picked.0", "quote": "Alpha: Proceed?"}
+    })).unwrap();
+    assert!(admit(&history, "alpha-id", second, &[]).unwrap() > 0);
+    let db = history.db().unwrap();
+    let states: Vec<(i64, String)> = db
+        .prepare("SELECT card,state FROM bot_cards WHERE reply=?1 ORDER BY card")
+        .unwrap()
+        .query_map([reply], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(states, vec![(0, "answered".into()), (1, "open".into())]);
+}
+
 /// Only the roster and Core are simulated. The browser uploads to the actual HTTP
 /// handlers, then quits before the desk runs. No agent or external account is used.
 #[cfg(test)]
