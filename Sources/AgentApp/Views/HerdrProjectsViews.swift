@@ -16,7 +16,11 @@ struct HerdrAddMachineFlow: View {
             switch model.adding {
             case .fields: fields
             case .working: StatusCard(kind: .working, title: HerdrProjectsCopy.adding, detail: HerdrProjectsCopy.addingDetail)
-            case .trust(let question): trust(question)
+            case .trust(let question):
+                if let node = model.enrolledNode {
+                    HerdrNodeDetails(machine: node)
+                    Button(HerdrProjectsCopy.cancel) { model.addAgain() }
+                } else { trust(question) }
             case .done(let message, let warnings):
                 StatusCard(kind: .good, title: message) {
                     VStack(alignment: .leading, spacing: 6) {
@@ -31,6 +35,27 @@ struct HerdrAddMachineFlow: View {
     }
 
     @ViewBuilder private var fields: some View {
+        let node = model.enrolledNode
+        if let node {
+            HerdrNodeDetails(machine: node)
+        } else {
+            sshKey
+        }
+        // Keep the fields editable when a partially typed address matches an enrolled node.
+        SettingBlock(title: node == nil ? HerdrProjectsCopy.addressTitle : "Already enrolled",
+                     detail: node == nil ? HerdrProjectsCopy.addressDetail : nil) {
+            HStack(alignment: .top, spacing: 10) {
+                StandaloneField(title: node == nil ? HerdrProjectsCopy.addressLabel : "Address", text: $model.target, prompt: node == nil ? HerdrProjectsCopy.addressPrompt : "", monospaced: true, submit: add)
+                StandaloneField(title: HerdrProjectsCopy.nameLabel, text: $model.name, prompt: HerdrProjectsCopy.namePrompt, submit: add).frame(width: 170)
+            }
+            if node == nil {
+                if let installs = model.listing.adding, !installs.isEmpty { Text(installs).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true) }
+                Button(HerdrProjectsCopy.add, action: add).controlSize(.large).disabled(model.trimmedTarget.isEmpty || !model.canAdd).padding(.top, 4)
+            }
+        }
+    }
+
+    @ViewBuilder private var sshKey: some View {
         if let problem = model.listing.problem, !model.canAdd { StatusCard(kind: .warning, title: problem) }
         SettingBlock(title: HerdrProjectsCopy.keyTitle, detail: HerdrProjectsCopy.keyDetail(serverName)) {
             if let key = model.publicKey {
@@ -46,14 +71,6 @@ struct HerdrAddMachineFlow: View {
                 Text(model.keys?.problem ?? HerdrProjectsCopy.keyMissing).font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
             if let problem = model.keys?.problem, model.publicKey != nil || model.keys?.canCreate == true { Text(problem).font(.caption).foregroundStyle(AppColor.caution).fixedSize(horizontal: false, vertical: true) }
-        }
-        SettingBlock(title: HerdrProjectsCopy.addressTitle, detail: HerdrProjectsCopy.addressDetail) {
-            HStack(alignment: .top, spacing: 10) {
-                StandaloneField(title: HerdrProjectsCopy.addressLabel, text: $model.target, prompt: HerdrProjectsCopy.addressPrompt, monospaced: true, submit: add)
-                StandaloneField(title: HerdrProjectsCopy.nameLabel, text: $model.name, prompt: HerdrProjectsCopy.namePrompt, submit: add).frame(width: 170)
-            }
-            if let installs = model.listing.adding, !installs.isEmpty { Text(installs).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true) }
-            Button(HerdrProjectsCopy.add, action: add).controlSize(.large).disabled(model.trimmedTarget.isEmpty || !model.canAdd).padding(.top, 4)
         }
     }
 
@@ -85,6 +102,19 @@ struct HerdrAddMachineFlow: View {
     }
 }
 
+private struct HerdrNodeDetails: View {
+    let machine: HerdrMachine
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            FactChip(text: "Tailscale node (mTLS)", symbol: "lock.shield")
+            if let id = machine.nodeId { Text("Node ID: \(id)").monospaced() }
+            if !machine.capabilities.isEmpty { Text("Capabilities: \(machine.capabilities.joined(separator: ", "))") }
+        }
+        .font(.caption).foregroundStyle(.secondary).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+    }
+}
+
 /// One project server as a card: its name and state, the workspace's own warnings, and (in Settings) its projects
 /// as rows inside it, each with a small menu, and a way to add one. What is rarely needed (Connect again while it is
 /// connected, Remove) is in the card's menu; a server that is offline shows Connect again as a button.
@@ -111,11 +141,12 @@ struct HerdrMachineCard: View {
                         Text(isWorkspace && onThisMac ? "This Mac" : machine.name).font(.headline)
                         FactChip(text: machine.stateLine, symbol: machine.reachable ? "checkmark.circle.fill" : "exclamationmark.circle.fill", tone: machine.reachable ? .good : .caution)
                     }
-                    if !machine.target.isEmpty { Text(machine.target).font(.callout).foregroundStyle(.secondary).textSelection(.enabled).lineLimit(1).truncationMode(.middle) }
+                    if machine.isNodeTransport { HerdrNodeDetails(machine: machine) }
+                    else if !machine.target.isEmpty { Text(machine.target).font(.callout).foregroundStyle(.secondary).textSelection(.enabled).lineLimit(1).truncationMode(.middle) }
                 }
                 Spacer(minLength: 0)
                 if model.busy.contains(machine.name) { ProgressView().controlSize(.small) }
-                if !isWorkspace {
+                if !isWorkspace, model.allowsSSH(for: machine) {
                     Menu {
                         Button("Connect again") { Task { await model.reconnect(machine) } }
                         Divider()
@@ -149,7 +180,7 @@ struct HerdrMachineCard: View {
                 Label(warning, systemImage: "exclamationmark.triangle.fill").font(.callout).foregroundStyle(AppColor.caution).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
             }
             if let said = model.said[machine.name] { Text(said).font(.callout).foregroundStyle(.secondary).textSelection(.enabled).fixedSize(horizontal: false, vertical: true) }
-            if !machine.reachable { Button("Connect again") { Task { await model.reconnect(machine) } }.disabled(model.busy.contains(machine.name)) }
+            if !machine.reachable, model.allowsSSH(for: machine) { Button("Connect again") { Task { await model.reconnect(machine) } }.disabled(model.busy.contains(machine.name)) }
             if listsProjects {
                 Divider()
                 ForEach(projects) { project in
@@ -189,7 +220,10 @@ struct HerdrProjectRow<Trailing: View>: View {
         HStack(alignment: .center, spacing: 10) {
             Image(systemName: "folder.fill").font(.system(size: 17)).foregroundStyle(AppColor.clay).frame(width: 24).accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 1) {
-                Text(project.name).font(.system(size: 13, weight: .semibold))
+                HStack(spacing: 6) {
+                    Text(project.name).font(.system(size: 13, weight: .semibold))
+                    if let badge = project.transportBadge { FactChip(text: badge) }
+                }
                 Text(project.note.isEmpty ? project.folder : "\(project.note) · \(project.folder)").font(.caption).foregroundStyle(.secondary).lineLimit(2).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
             }
             Spacer(minLength: 8)
@@ -261,7 +295,10 @@ struct HerdrProjectCard<Trailing: View>: View {
         HStack(alignment: .center, spacing: 12) {
             SymbolTile(symbol: "folder.fill", colour: AppColor.clay, size: 32)
             VStack(alignment: .leading, spacing: 2) {
-                Text(project.name).font(.headline)
+                HStack(spacing: 6) {
+                    Text(project.name).font(.headline)
+                    if let badge = project.transportBadge { FactChip(text: badge) }
+                }
                 if !project.note.isEmpty { Text(project.note).font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true) }
                 Text("\(project.folder) on \(project.machine)").font(.caption).foregroundStyle(.secondary).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
                 if project.reachable == false { Text("\(project.machine) is offline right now.").font(.caption).foregroundStyle(AppColor.caution) }

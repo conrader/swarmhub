@@ -59,9 +59,28 @@ import Foundation
         return [local] + machines
     }
     /// The line to paste on the project server: the first key the Herdr server would use.
-    var publicKey: String? { keys?.keys.first?.publicKey }
+    var publicKey: String? { enrolledNode == nil ? keys?.keys.first?.publicKey : nil }
     var canAdd: Bool { listing.canAdd != false }
     var trimmedTarget: String { target.trimmingCharacters(in: .whitespacesAndNewlines) }
+
+    /// Match the add form against enrolled nodes without treating every server in a mixed fleet as a node.
+    var enrolledNode: HerdrMachine? {
+        func host(_ address: String) -> String {
+            let value = address.split(separator: "@").last.map(String.init)?.lowercased() ?? ""
+            if value.hasPrefix("["), let end = value.firstIndex(of: "]") { return String(value.dropFirst().prefix(upTo: end)) }
+            if value.filter({ $0 == ":" }).count == 1 { return String(value.prefix { $0 != ":" }) }
+            return value
+        }
+        let address = host(trimmedTarget)
+        let alias = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        return machines.first { machine in
+            guard machine.isNodeTransport else { return false }
+            if !alias.isEmpty && alias == machine.name { return true }
+            guard !address.isEmpty else { return false }
+            return machine.name.lowercased() == address || machine.host?.lowercased() == address
+                || machine.nodeId == trimmedTarget || host(machine.target) == address
+        }
+    }
 
     /// Reads the servers, the Herdr server's key and the projects. A workspace without these routes says it is older.
     @discardableResult func load() async -> [HerdrProject]? {
@@ -91,7 +110,7 @@ import Foundation
 
     /// Makes the Herdr server's key pair when it has none; the workspace never replaces one.
     func makeKey() async {
-        guard !makingKey else { return }
+        guard enrolledNode == nil, !makingKey else { return }
         makingKey = true; defer { makingKey = false }
         do { keys = try await client().createSSHKey() } catch { keys = HerdrSSHKeys(keys: keys?.keys ?? [], canCreate: keys?.canCreate, whereToPaste: keys?.whereToPaste, problem: HerdrProjectsCopy.reason(error)) }
     }
@@ -108,7 +127,7 @@ import Foundation
 
     private func send(accepting fingerprint: String?) async {
         let target = trimmedTarget
-        guard !target.isEmpty, adding != .working else { return }
+        guard enrolledNode == nil, !target.isEmpty, adding != .working else { return }
         adding = .working
         guard let client = try? client() else { adding = .failed(HerdrBackend.missingToken); return }
         switch await client.addMachine(target: target, name: name.trimmingCharacters(in: .whitespacesAndNewlines), accepting: fingerprint) {
@@ -124,7 +143,12 @@ import Foundation
     /// Back to the fields, keeping what was typed (after a refusal) or empty (after a success).
     func addAgain() { adding = .fields }
 
+    func allowsSSH(for machine: HerdrMachine) -> Bool {
+        !machine.isNodeTransport && !machines.contains { $0.name == machine.name && $0.isNodeTransport }
+    }
+
     func reconnect(_ machine: HerdrMachine) async {
+        guard allowsSSH(for: machine) else { return }
         busy.insert(machine.name); defer { busy.remove(machine.name) }
         do {
             let now = try await client().connectMachine(machine.name)
@@ -135,6 +159,7 @@ import Foundation
 
     /// Makes Herdr forget a server. One that still has projects is refused, in the workspace's sentence.
     func remove(_ machine: HerdrMachine) async {
+        guard allowsSSH(for: machine) else { return }
         busy.insert(machine.name); defer { busy.remove(machine.name) }
         do { listing = try await client().removeMachine(machine.name); said[machine.name] = nil }
         catch { said[machine.name] = HerdrProjectsCopy.reason(error) }

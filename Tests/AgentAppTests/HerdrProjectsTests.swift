@@ -458,3 +458,67 @@ private func gapplanWorkerMachineResponse(_ name: String, fallback: String) thro
     current.newProject(on: remote.name)
     #expect(current.draft?.machine == "local")
 }
+
+@Suite struct HerdrProjectTransportTests {
+    private func decode<T: Decodable>(_ type: T.Type, _ json: String) throws -> T {
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        return try decoder.decode(type, from: Data(json.utf8))
+    }
+
+    @Test func legacyResponsesKeepSSHAndOmitBadges() throws {
+        let machine = try decode(HerdrMachine.self, #"{"name":"box","state":"connected"}"#)
+        #expect(machine.transport == nil && !machine.isNodeTransport)
+        #expect(machine.nodeId == nil && machine.capabilities.isEmpty)
+        let project = try decode(HerdrProject.self, #"{"id":1,"name":"docs","machine":"box","folder":"/docs","note":""}"#)
+        #expect(project.projectTransport == nil && project.transportBadge == nil)
+        #expect(project.nodeHost == nil && project.nodeProjectId == nil)
+    }
+
+    @Test func nodeMetadataAndProjectBadges() throws {
+        let machine = try decode(HerdrMachine.self, #"{"name":"box","transport":"node","node_id":"n1","capabilities":["read","run"]}"#)
+        #expect(machine.isNodeTransport && machine.nodeId == "n1")
+        #expect(machine.capabilities == ["read", "run"])
+        let projects = try decode([HerdrProject].self, """
+        [
+            {"id":1,"name":"docs","machine":"box","folder":"/docs","note":"","project_transport":"node","node_host":"box.ts.net","node_project_id":"p1"},
+            {"id":2,"name":"app","machine":"here","folder":"/app","note":"","project_transport":"local"},
+            {"id":3,"name":"web","machine":"old","folder":"/web","note":"","project_transport":"core"}
+        ]
+        """)
+        #expect(projects.map(\.projectTransport) == ["node", "local", "core"])
+        #expect(projects.map(\.transportBadge) == ["Node", "Local", nil])
+        #expect(projects[0].nodeHost == "box.ts.net" && projects[0].nodeProjectId == "p1")
+    }
+
+    @MainActor @Test func sshActionsRespectEnrollmentInMixedFleets() async throws {
+        let listing = try decode(HerdrMachines.self, """
+        {"machines":[
+            {"name":"box","transport":"node","node_id":"n1","host":"box.ts.net","state":"unreachable"},
+            {"name":"legacy"}, {"name":"other","transport":"core"}
+        ]}
+        """)
+        let keys = HerdrSSHKeys(keys: [.init(publicKey: "fixture")], canCreate: true)
+        let model = HerdrProjectsModel(showing: listing, keys: keys)
+        let node = listing.machines[0]
+        #expect(!model.allowsSSH(for: node))
+        #expect(!model.allowsSSH(for: HerdrMachine(name: "box")))
+        for target in ["box", "n1", " deploy@BOX.ts.net:22 "] {
+            model.target = target
+            #expect(model.enrolledNode == node && model.publicKey == nil)
+            await model.makeKey()
+            await model.add()
+            await model.reconnect(node)
+            #expect(model.keys == keys && model.adding == .fields && model.said.isEmpty)
+        }
+        for machine in listing.machines.dropFirst() {
+            model.target = machine.name
+            #expect(model.allowsSSH(for: machine) && model.publicKey == "fixture")
+            // The offline fixture reports an error only if the action reached the client.
+            await model.reconnect(machine)
+            #expect(model.said[machine.name] != nil)
+        }
+        await model.makeKey()
+        #expect(model.keys?.problem != nil)
+    }
+}

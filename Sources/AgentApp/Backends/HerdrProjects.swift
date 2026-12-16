@@ -4,7 +4,7 @@ import FoundationNetworking
 #endif
 
 // Projects on other servers, as a Herdr server's workspace keeps them (`HerdrWorkspace/README.md`, "Work on projects on
-// other servers"). A project server is a machine the Herdr server reaches over SSH with its own key; a project is a
+// other servers"). A project server is a machine the Herdr server reaches over SSH or node mTLS; a project is a
 // named folder on one; a bot may use the projects chosen for it, which lets its agent run commands and change files
 // in those folders. The workspace does the connecting and keeps the lists: the app shows them and sends what the
 // person decides. Foundation only, like the rest of the Herdr client.
@@ -60,9 +60,13 @@ struct HerdrMachine: Decodable, Sendable, Equatable, Identifiable {
     /// The names of the projects on it.
     var projects: [String] = []
     var worker: HerdrWorkerMachine? = nil
+    var transport: String? = nil
+    var nodeId: String? = nil
+    var capabilities: [String] = []
+    var isNodeTransport: Bool { transport == "node" }
     var id: String { name }
 
-    enum CodingKeys: CodingKey { case name, target, host, version, state, reachable, why, warnings, projects, worker }
+    enum CodingKeys: CodingKey { case name, target, host, version, state, reachable, why, warnings, projects, worker, transport, nodeId, capabilities }
     init(name: String, target: String = "", host: String? = nil, version: String? = nil, state: String = "connected", reachable: Bool = true, warnings: [String] = [], projects: [String] = []) {
         self.name = name; self.target = target; self.host = host; self.version = version; self.state = state; self.reachable = reachable; self.warnings = warnings; self.projects = projects
     }
@@ -73,6 +77,9 @@ struct HerdrMachine: Decodable, Sendable, Equatable, Identifiable {
         version = try c.decodeIfPresent(String.self, forKey: .version); state = try c.decodeIfPresent(String.self, forKey: .state) ?? ""
         reachable = try c.decodeIfPresent(Bool.self, forKey: .reachable) ?? (state == "connected"); why = try c.decodeIfPresent(String.self, forKey: .why)
         warnings = try c.decodeIfPresent([String].self, forKey: .warnings) ?? []; projects = try c.decodeIfPresent([String].self, forKey: .projects) ?? []
+        transport = try c.decodeIfPresent(String.self, forKey: .transport)
+        nodeId = try c.decodeIfPresent(String.self, forKey: .nodeId)
+        capabilities = try c.decodeIfPresent([String].self, forKey: .capabilities) ?? []
         worker = try c.decodeIfPresent(HerdrWorkerMachine.self, forKey: .worker)
     }
 
@@ -136,6 +143,17 @@ struct HerdrProject: Decodable, Sendable, Equatable, Identifiable {
     /// The server's state; `missing` when Herdr has no such machine any more, `unknown` when Core could not be asked.
     var machineState: String? = nil
     var reachable: Bool? = nil
+    var projectTransport: String? = nil
+    var nodeHost: String? = nil
+    var nodeProjectId: String? = nil
+
+    var transportBadge: String? {
+        switch projectTransport {
+        case "node": "Node"
+        case "local": "Local"
+        default: nil
+        }
+    }
 
     /// "shop (on box)", as the workspace itself names a project to an agent.
     var label: String { "\(name) (on \(machine))" }
@@ -328,7 +346,7 @@ enum HerdrProjectNote {
 enum HerdrProjectsCopy {
     static let olderWorkspace = "This server needs an update before project servers can be added. Update the \(AppConstants.name) service on it (swarmhub-herdr), then try again."
     static let title = "Projects"
-    static func intro(_ server: String) -> String { "Choose folders your bots can use on this workspace or an SSH server." }
+    static func intro(_ server: String) -> String { "Choose folders your bots can use on this workspace or a project server." }
     /// Said wherever a project is given to a bot.
     static let consequence = "A bot can run commands and change files in the projects you let it use."
     static func consequence(_ bot: String) -> String { "\(bot) can run commands and change files in the projects you switch on." }
