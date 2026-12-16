@@ -63,8 +63,11 @@ fn bot_context_config(
 pub fn launch() -> Result<(), Box<dyn std::error::Error>> {
     let (journal, key) = session()?;
     let role = launch_role(&journal, &key);
-    let path = env::current_exe()?;
+    let mut path = env::current_exe()?;
     let mut args: Vec<_> = env::args_os().skip(2).collect();
+    if role == LaunchRole::ReviewHelper {
+        path = crate::helpers::resolve_review_publisher(&mut args, path)?;
+    }
     let path = path
         .to_str()
         .filter(|path| !path.chars().any(char::is_control))
@@ -79,22 +82,18 @@ pub fn launch() -> Result<(), Box<dyn std::error::Error>> {
     // (a resumed session, a fixed sandbox) starts directly, with review policy still applied.
     let plain = args.is_empty();
     let auto_enabled = plain && crate::bot_agent_settings::project_auto();
-    crate::runtimes::ModelAgent::Codex.add_model_arg(&mut args)?;
+    let agent = crate::runtimes::ModelAgent::Codex;
+    let has_env_model = agent.env_model()?.is_some();
+    agent.add_model_arg(&mut args)?;
     // Validate before trust discovery or streaming can start any Codex process.
     if role == LaunchRole::Unresolved {
         return Err("Cannot verify the Codex launch identity.".into());
     }
     if role == LaunchRole::ReviewHelper {
-        if !plain {
+        if !has_env_model {
             return Err(crate::helpers::REVIEW_UNVERIFIED.into());
         }
-        let db = history::connection(&journal)?;
-        let verified = crate::helpers::verify_review(&db, crate::helpers::ReviewLaunch::Wrapper(&key))?;
-        if verified.harness.as_deref() != Some(crate::runtimes::ModelAgent::Codex.name())
-            || !matches!(args.as_slice(), [flag, model] if flag == "--model" && model.to_str() == Some(verified.model.as_str()))
-        {
-            return Err(crate::helpers::REVIEW_UNVERIFIED.into());
-        }
+        crate::helpers::verify_wrapper_review(&journal, &key, agent, plain, &args)?;
     }
     let cwd = env::current_dir().ok();
     let reviews_dir =
@@ -232,7 +231,7 @@ pub(crate) fn review_trust_config(cwd: &Path, reviews_dir: &Path) -> Option<Stri
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-enum LaunchRole {
+pub(crate) enum LaunchRole {
     #[default]
     Unresolved,
     NotHelper,
@@ -240,7 +239,7 @@ enum LaunchRole {
     CodingHelper,
 }
 
-fn launch_role(journal: &Path, key: &str) -> LaunchRole {
+pub(crate) fn launch_role(journal: &Path, key: &str) -> LaunchRole {
     history::connection(journal)
         .map(|db| launch_role_from_db(&db, key))
         .unwrap_or_default()
@@ -271,11 +270,6 @@ fn launch_role_from_db(db: &rusqlite::Connection, key: &str) -> LaunchRole {
         },
     )
     .unwrap_or_default()
-}
-
-/// Whether this Codex session is a SwarmHub `--review` helper.
-pub(crate) fn is_review_launch(journal: &Path, key: &str) -> bool {
-    crate::history::connection(journal).is_ok_and(|db| crate::helpers::is_review(&db, key))
 }
 
 /// Read-only, non-interactive Codex sandbox overrides for `--review` helpers: they inspect only

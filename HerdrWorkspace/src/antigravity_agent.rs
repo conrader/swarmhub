@@ -108,15 +108,47 @@ pub fn launch() -> Result<(), Error> {
         ));
     }
     let folder = env::current_dir()?;
-    let is_helper = is_helper_launch(&journal, &key)?;
+    let role = crate::codex_agent::launch_role(&journal, &key);
+    if role == crate::codex_agent::LaunchRole::Unresolved {
+        return Err("Cannot verify the Antigravity launch identity.".into());
+    }
+    let is_helper = matches!(
+        role,
+        crate::codex_agent::LaunchRole::CodingHelper | crate::codex_agent::LaunchRole::ReviewHelper
+    );
+    let review_helper = role == crate::codex_agent::LaunchRole::ReviewHelper;
     let home = env::var_os("HOME")
         .map(PathBuf::from)
         .filter(|path| path.is_absolute());
-    let exe = env::current_exe()?;
+    let mut exe = env::current_exe()?;
+    let mut args: Vec<_> = env::args_os().skip(2).collect();
+    if review_helper {
+        exe = crate::helpers::resolve_review_publisher(&mut args, exe)?;
+    }
     let path = exe
         .to_str()
         .filter(|s| !s.chars().any(char::is_control))
         .ok_or("Invalid workspace program path.")?;
+    let plain = args.is_empty();
+    if review_helper && !plain {
+        return Err(crate::helpers::REVIEW_UNVERIFIED.into());
+    }
+    let agent = crate::runtimes::ModelAgent::Antigravity;
+    let pinned_protocol = crate::dispatch::structured::pinned(&history::connection(&journal)?, &key)?;
+    if let Some(protocol) = pinned_protocol {
+        // ACP cannot enforce the review helper's --settings deny list. Keep
+        // provider trust defaults and cancel permission requests for other sessions.
+        if !plain || review_helper || protocol != crate::dispatch::structured::Protocol::Acp {
+            return Err("Incompatible ACP launch.".into());
+        }
+    }
+    if review_helper {
+        if agent.env_model()?.is_none() {
+            return Err(crate::helpers::REVIEW_UNVERIFIED.into());
+        }
+        agent.add_model_arg(&mut args)?;
+        crate::helpers::verify_wrapper_review(&journal, &key, agent, plain, &args)?;
+    }
     if is_helper {
         install_helper_hook(home.as_deref().ok_or("Missing home directory.")?)?;
     } else {
@@ -126,16 +158,11 @@ pub fn launch() -> Result<(), Error> {
         install_hook(&folder, path)?;
         remove_legacy_browser_plugin(&folder)?;
     }
-    if let Some(home) = home.as_deref()
+    if !review_helper
+        && let Some(home) = home.as_deref()
         && env::var("SWARMHUB_DISABLE_MCP").as_deref() != Ok("1")
     {
         install_global_mcp(home, path, crate::browser_box::browser_for(&journal, &key))?;
-    }
-    let mut args: Vec<_> = env::args_os().skip(2).collect();
-    let plain = args.is_empty();
-    let review_helper = is_helper && crate::codex_agent::is_review_launch(&journal, &key);
-    if review_helper && !plain {
-        return Err(crate::helpers::REVIEW_UNVERIFIED.into());
     }
     let mut cmd = agy_command(home.as_deref());
     cmd
@@ -149,24 +176,11 @@ pub fn launch() -> Result<(), Error> {
     } else {
         cmd.env_remove(HELPER_ENV).env_remove(HOOK_EXE_ENV);
     }
-    let agent = crate::runtimes::ModelAgent::Antigravity;
-    if let Some(protocol) = crate::dispatch::structured::pinned(&history::connection(&journal)?, &key)? {
-        // ACP cannot enforce the review helper's --settings deny list. Keep
-        // provider trust defaults and cancel permission requests for other sessions.
-        if !plain || review_helper || protocol != crate::dispatch::structured::Protocol::Acp {
-            return Err("Incompatible ACP launch.".into());
-        }
+    if pinned_protocol.is_some() {
         return acp::launch(cmd, &journal, &key, agent.env_model()?.as_deref());
     }
-    agent.add_model_arg(&mut args)?;
-    if review_helper {
-        let db = history::connection(&journal)?;
-        let verified = crate::helpers::verify_review(&db, crate::helpers::ReviewLaunch::Wrapper(&key))?;
-        if verified.harness.as_deref() != Some(agent.name())
-            || !matches!(args.as_slice(), [flag, model] if flag == "--model" && model.to_str() == Some(verified.model.as_str()))
-        {
-            return Err(crate::helpers::REVIEW_UNVERIFIED.into());
-        }
+    if !review_helper {
+        agent.add_model_arg(&mut args)?;
     }
     agent.add_effort_arg(&mut args, plain);
     apply_session_args(

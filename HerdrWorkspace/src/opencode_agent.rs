@@ -52,6 +52,9 @@ pub fn models() -> Result<(), Box<dyn std::error::Error>> {
 
 pub fn launch() -> Result<(), Box<dyn std::error::Error>> {
     let (journal, key) = session()?;
+    if crate::codex_agent::launch_role(&journal, &key) == crate::codex_agent::LaunchRole::ReviewHelper {
+        return Err(crate::helpers::REVIEW_UNVERIFIED.into());
+    }
     let (cap, read_only): (Option<i64>, bool) = rusqlite::Connection::open_with_flags(&journal, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?
         .query_row("SELECT session_cap_cents,document_read_only FROM journal WHERE launch_key=?1", [&key], |row| Ok((row.get(0)?, row.get(1)?)))?;
     let mut args = env::args_os().skip(2).collect::<Vec<_>>();

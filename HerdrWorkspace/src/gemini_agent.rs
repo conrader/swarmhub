@@ -64,6 +64,9 @@ fn gemini() -> Command {
 /// `swarmhub-herdr run-gemini`: starts Gemini CLI in this terminal with the hooks that report to SwarmHub.
 pub fn launch() -> Result<(), Box<dyn std::error::Error>> {
     let (journal, key) = session()?;
+    if crate::codex_agent::launch_role(&journal, &key) == crate::codex_agent::LaunchRole::ReviewHelper {
+        return Err(crate::helpers::REVIEW_UNVERIFIED.into());
+    }
     let mut args: Vec<OsString> = env::args_os().skip(2).collect();
     if args
         .first()

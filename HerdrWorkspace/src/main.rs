@@ -314,6 +314,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         if service_cli {
             return service::cli().await;
         }
+        helpers::remember_review_bridge();
         let served = serve().await;
         // A new version that cannot start gives its place back to the one before it (`update`).
         if let Err(error) = &served {

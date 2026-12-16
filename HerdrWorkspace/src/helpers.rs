@@ -987,23 +987,7 @@ async fn manage(
                 if saved.is_none() {
                     return Err("UNVERIFIED: missing review checkout evidence.".into());
                 }
-                if review_model_problem(&helper.model).is_some() {
-                    return Err("UNVERIFIED: review helper used a disallowed model.".into());
-                }
-                let runtime_model_id: Option<String> = db
-                    .query_row(
-                        "SELECT json_extract(launch_runtime, '$.model_id') FROM journal WHERE launch_key=?1",
-                        [&helper.launch_key],
-                        |row| row.get(0),
-                    )
-                    .optional()
-                    .map_err(|_| STORAGE)?
-                    .flatten();
-                if let Some(recorded) = runtime_model_id
-                    && recorded != helper.model
-                {
-                    return Err("UNVERIFIED: review helper model record does not match launch runtime.".into());
-                }
+                verify_review_verdict_runtime(&db, &helper.launch_key, &helper.template, &helper.model)?;
             }
             if let Some((review, owner)) = db.query_row(
                 "SELECT j.id,c.bot FROM journal j JOIN helper_review_chains c ON c.review_launch=j.id
@@ -1505,10 +1489,252 @@ pub(crate) fn review_model_problem(model: &str) -> Option<&'static str> {
 
 pub(crate) const REVIEW_UNVERIFIED: &str = "Review helper launch failed verification.";
 
+/// Only built-in wrappers with verified read-only review enforcement and executable pinning
+/// are eligible to run `--review` and `--chain-review` helpers.
+pub(crate) fn is_verified_review_agent(agent: crate::runtimes::ModelAgent) -> bool {
+    matches!(
+        agent,
+        crate::runtimes::ModelAgent::Codex
+            | crate::runtimes::ModelAgent::Antigravity
+            | crate::runtimes::ModelAgent::Claude
+    )
+}
+
+fn review_harness_agent(harness: &str) -> Option<crate::runtimes::ModelAgent> {
+    crate::runtimes::ModelAgent::ALL
+        .into_iter()
+        .find(|agent| is_verified_review_agent(*agent) && agent.name() == harness)
+}
+
 pub(crate) struct VerifiedReview {
     pub(crate) template: String,
     pub(crate) model: String,
-    pub(crate) harness: Option<String>,
+    pub(crate) agent: crate::runtimes::ModelAgent,
+}
+
+// Keep the service image open across upgrades. A later lookup of the same
+// pathname can refer to an entirely different file.
+static REVIEW_BRIDGE: std::sync::LazyLock<Option<(std::path::PathBuf, std::fs::File)>> =
+    std::sync::LazyLock::new(|| {
+        let path = std::env::current_exe().ok()?.canonicalize().ok()?;
+        let file = std::fs::File::open(&path).ok()?;
+        Some((path, file))
+    });
+
+pub(crate) fn remember_review_bridge() {
+    std::sync::LazyLock::force(&REVIEW_BRIDGE);
+}
+
+pub(crate) fn same_bridge(path: &std::path::Path, image: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    path.symlink_metadata()
+        .is_ok_and(|m| m.is_file() && (m.dev(), m.ino()) == (image.dev(), image.ino()))
+}
+
+// A protected installation may forbid hard links, or live on another
+// filesystem. Compare the private copy against the open service image without
+// moving the shared file offset during concurrent launches.
+pub(crate) fn matches_bridge(path: &std::path::Path, image: &std::fs::File) -> std::io::Result<bool> {
+    use std::os::unix::fs::FileExt;
+    let metadata = image.metadata()?;
+    if same_bridge(path, &metadata) {
+        return Ok(true);
+    }
+    if !path.symlink_metadata()?.is_file() {
+        return Ok(false);
+    }
+    let copy = std::fs::File::open(path)?;
+    if copy.metadata()?.len() != metadata.len() {
+        return Ok(false);
+    }
+    let mut original = vec![0; 65536];
+    let mut candidate = vec![0; 65536];
+    let mut offset = 0;
+    while offset < metadata.len() {
+        let n = (metadata.len() - offset).min(original.len() as u64) as usize;
+        image.read_exact_at(&mut original[..n], offset)?;
+        copy.read_exact_at(&mut candidate[..n], offset)?;
+        if original[..n] != candidate[..n] {
+            return Ok(false);
+        }
+        offset += n as u64;
+    }
+    Ok(true)
+}
+
+pub(crate) const REVIEW_PUBLISHER: &str = "--review-publisher";
+
+fn valid_review_wrapper_args(agent: crate::runtimes::ModelAgent, args: &[&str]) -> bool {
+    use crate::runtimes::ModelAgent;
+    match agent {
+        ModelAgent::Codex => matches!(args, ["run-codex"] | ["run-codex", "--workspace-approvals"]),
+        ModelAgent::Antigravity => matches!(args, ["run-antigravity"]),
+        ModelAgent::Claude => matches!(
+            args,
+            ["run-claude"]
+                | ["run-claude", "--workspace-approvals"]
+                | ["run-claude", "--workspace-preview"]
+                | ["run-claude", "--workspace-approvals", "--workspace-preview"]
+        ),
+        ModelAgent::OpenCode | ModelAgent::Gemini => false,
+    }
+}
+
+// Core receives a private executable, never a mutable template name. Keep
+// its directory through startup and first delivery.
+pub(crate) struct ReviewProgram {
+    _directory: tempfile::TempDir,
+    argv: Vec<String>,
+    agent: crate::runtimes::ModelAgent,
+}
+
+impl ReviewProgram {
+    pub(crate) fn bind(command: &str, agent: crate::runtimes::ModelAgent) -> Option<Self> {
+        let (path, file) = REVIEW_BRIDGE.as_ref()?;
+        Self::pin(command, agent, path, file)
+    }
+
+    pub(crate) fn is_codex(&self) -> bool {
+        matches!(self.agent, crate::runtimes::ModelAgent::Codex)
+    }
+
+    pub(crate) fn checked_argv(&self) -> Result<(&[String], &str), core::Failure> {
+        let blocked = || core::Failure::Input(REVIEW_UNVERIFIED);
+        let (path, file) = REVIEW_BRIDGE.as_ref().ok_or_else(blocked)?;
+        if !file.metadata().is_ok_and(|image| same_bridge(path, &image))
+            || !matches_bridge(std::path::Path::new(&self.argv[0]), file).unwrap_or(false)
+        {
+            return Err(blocked());
+        }
+        Ok((&self.argv, path.to_str().ok_or_else(blocked)?))
+    }
+
+    fn pin(
+        command: &str,
+        agent: crate::runtimes::ModelAgent,
+        path: &std::path::Path,
+        file: &std::fs::File,
+    ) -> Option<Self> {
+        if !is_verified_review_agent(agent) {
+            return None;
+        }
+        let mut words = crate::runtimes::literal_words(command)?;
+        if words.next()? != path.to_str()? || path.canonicalize().ok()? != path {
+            return None;
+        }
+        let args = words.collect::<Vec<_>>();
+        if !valid_review_wrapper_args(agent, &args) {
+            return None;
+        }
+        use std::os::unix::fs::PermissionsExt;
+        let image = file.metadata().ok()?;
+        if !same_bridge(path, &image) {
+            return None;
+        }
+        let directory = tempfile::Builder::new()
+            .prefix(".review-")
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .ok()?;
+        let pinned = directory.path().canonicalize().ok()?.join("swarmhub-herdr");
+        if std::fs::hard_link(path, &pinned).is_err() {
+            std::fs::copy(path, &pinned).ok()?;
+            std::fs::set_permissions(&pinned, std::fs::Permissions::from_mode(0o500)).ok()?;
+        }
+        if !matches_bridge(&pinned, file).ok()? || !same_bridge(path, &image) {
+            return None;
+        }
+        let mut argv = vec![
+            pinned.to_str()?.to_owned(),
+            args[0].to_owned(),
+            REVIEW_PUBLISHER.into(),
+            path.to_str()?.to_owned(),
+        ];
+        argv.extend(args[1..].iter().map(|arg| (*arg).to_owned()));
+        Some(Self { _directory: directory, argv, agent })
+    }
+}
+
+fn bind_review_program(
+    templates: &[core::Template],
+    template: &core::Template,
+    target: crate::runtimes::ModelTarget,
+) -> Result<ReviewProgram, String> {
+    let crate::runtimes::ModelTarget::Builtin(agent) = target else {
+        return Err(REVIEW_UNVERIFIED.into());
+    };
+    if !is_verified_review_agent(agent)
+        || templates.iter().filter(|t| t.name == template.name).count() != 1
+    {
+        return Err(REVIEW_UNVERIFIED.into());
+    }
+    ReviewProgram::bind(&template.command, agent).ok_or_else(|| REVIEW_UNVERIFIED.into())
+}
+
+/// Resolves the canonical publisher binary for a review wrapper launched from an ephemeral pinned
+/// executable, rejecting any mismatch or tampering between `--review-publisher`,
+/// `SWARMHUB_PUBLISHER`, and the running executable image.
+pub(crate) fn resolve_review_publisher(
+    args: &mut Vec<std::ffi::OsString>,
+    current_exe: std::path::PathBuf,
+) -> Result<std::path::PathBuf, Box<dyn std::error::Error>> {
+    resolve_review_publisher_with_env(args, current_exe, std::env::var_os("SWARMHUB_PUBLISHER"))
+}
+
+fn resolve_review_publisher_with_env(
+    args: &mut Vec<std::ffi::OsString>,
+    current_exe: std::path::PathBuf,
+    supplied: Option<std::ffi::OsString>,
+) -> Result<std::path::PathBuf, Box<dyn std::error::Error>> {
+    // Core can strip environment variables. The service passes the
+    // canonical publisher independently of the ephemeral executable.
+    let publisher = if args.first().is_some_and(|arg| arg == REVIEW_PUBLISHER) {
+        let stable = args.get(1).ok_or(REVIEW_UNVERIFIED)?.clone();
+        if supplied.is_some_and(|value| value != stable) {
+            return Err(REVIEW_UNVERIFIED.into());
+        }
+        args.drain(..2);
+        Some(stable)
+    } else {
+        supplied
+    };
+    if let Some(publisher) = publisher {
+        let publisher = std::path::PathBuf::from(publisher);
+        if !publisher.is_absolute()
+            || publisher.canonicalize().ok().as_ref() != Some(&publisher)
+            || !matches_bridge(&publisher, &std::fs::File::open(&current_exe)?)?
+        {
+            return Err(REVIEW_UNVERIFIED.into());
+        }
+        return Ok(publisher);
+    }
+    Ok(current_exe)
+}
+
+/// Enforces consistent wrapper-side review launch verification across all eligible review wrappers
+/// (Codex, Antigravity, Claude): requires no extra template args, a verified review record with
+/// matching harness, and an exact `--model <verified.model>` argument.
+pub(crate) fn verify_wrapper_review(
+    journal: &std::path::Path,
+    key: &str,
+    agent: crate::runtimes::ModelAgent,
+    plain: bool,
+    args: &[std::ffi::OsString],
+) -> Result<(), Box<dyn std::error::Error>> {
+    if !plain || !is_verified_review_agent(agent) {
+        return Err(REVIEW_UNVERIFIED.into());
+    }
+    let db = crate::history::connection(journal)?;
+    let verified = verify_review(&db, ReviewLaunch::Wrapper(key))?;
+    if verified.agent != agent
+        || !matches!(
+            args,
+            [flag, model] if flag == "--model" && model.to_str() == Some(verified.model.as_str())
+        )
+    {
+        return Err(REVIEW_UNVERIFIED.into());
+    }
+    Ok(())
 }
 
 /// Candidate review tiers built from installed templates when no `helper-policy.json` exists yet.
@@ -1524,8 +1750,13 @@ fn on_demand_review_candidates(
         if template.error.is_some() {
             continue;
         }
-        let target = catalog.model_target(template);
-        let model = if matches!(target, Some(ModelTarget::Builtin(ModelAgent::Antigravity))) {
+        let Some(ModelTarget::Builtin(agent)) = catalog.model_target(template) else {
+            continue;
+        };
+        if !is_verified_review_agent(agent) {
+            continue;
+        }
+        let model = if matches!(agent, ModelAgent::Antigravity) {
             antigravity_default_model(Difficulty::Hard, &template.name, templates, catalog, discovered).to_owned()
         } else {
             crate::bots::desk::fleet_default(template, catalog, defaults)
@@ -1539,7 +1770,7 @@ fn on_demand_review_candidates(
                     })
                 })
                 .unwrap_or_else(|| {
-                    if matches!(target, Some(ModelTarget::Builtin(ModelAgent::Claude))) {
+                    if matches!(agent, ModelAgent::Claude) {
                         crate::runtimes::CLAUDE_DEFAULT_MODEL.to_owned()
                     } else {
                         "default".to_owned()
@@ -1660,6 +1891,61 @@ pub(crate) enum ReviewLaunch<'a> {
     Wrapper(&'a str),
 }
 
+fn verify_review_runtime_fields(
+    expected_template: &str,
+    expected_model: &str,
+    launch_template: Option<&str>,
+    harness: Option<&str>,
+    runtime_model: Option<&str>,
+    runtime_model_id: Option<&str>,
+) -> Result<crate::runtimes::ModelAgent, &'static str> {
+    if launch_template != Some(expected_template) {
+        return Err("UNVERIFIED: review helper template does not match launch record.");
+    }
+    let Some(agent) = harness.and_then(review_harness_agent) else {
+        return Err("UNVERIFIED: review helper harness is missing or unverified.");
+    };
+    if review_model_problem(expected_model).is_some() || !agent.accepts(expected_model) {
+        return Err("UNVERIFIED: review helper used a disallowed model.");
+    }
+    if runtime_model_id != Some(expected_model) || runtime_model != Some(expected_model) {
+        return Err("UNVERIFIED: review helper model record does not match launch runtime.");
+    }
+    Ok(agent)
+}
+
+fn verify_review_verdict_runtime(
+    db: &rusqlite::Connection,
+    launch_key: &str,
+    expected_template: &str,
+    expected_model: &str,
+) -> Result<crate::runtimes::ModelAgent, String> {
+    let row: Option<(Option<String>, Option<String>, Option<String>, Option<String>)> = db
+        .query_row(
+            "SELECT launch_template,
+                    CASE WHEN json_valid(launch_runtime) THEN json_extract(launch_runtime, '$.harness') END,
+                    CASE WHEN json_valid(launch_runtime) THEN json_extract(launch_runtime, '$.model') END,
+                    CASE WHEN json_valid(launch_runtime) THEN json_extract(launch_runtime, '$.model_id') END
+             FROM journal WHERE launch_key=?1",
+            [launch_key],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .optional()
+        .map_err(|_| STORAGE)?;
+    let Some((launch_template, harness, runtime_model, runtime_model_id)) = row else {
+        return Err("UNVERIFIED: missing review launch runtime record.".into());
+    };
+    verify_review_runtime_fields(
+        expected_template,
+        expected_model,
+        launch_template.as_deref(),
+        harness.as_deref(),
+        runtime_model.as_deref(),
+        runtime_model_id.as_deref(),
+    )
+    .map_err(str::to_owned)
+}
+
 // Core can acknowledge delivery before the wrapper starts. At exec, bind
 // to the launch key and accept either side of that transition.
 pub(crate) fn verify_review(
@@ -1670,36 +1956,41 @@ pub(crate) fn verify_review(
         ReviewLaunch::Pending(id, name) => (Some(id), Some(name), None),
         ReviewLaunch::Wrapper(key) => (None, None, Some(key)),
     };
-    let row: Option<(String, String, String, Option<String>, Option<String>)> = db
+    let row: Option<(String, String, String, Option<String>, Option<String>, Option<String>)> = db
         .query_row(
             "SELECT h.template, h.model, j.launch_key,
-                    json_extract(j.launch_runtime, '$.harness'),
-                    json_extract(j.launch_runtime, '$.model_id')
+                    CASE WHEN json_valid(j.launch_runtime) THEN json_extract(j.launch_runtime, '$.harness') END,
+                    CASE WHEN json_valid(j.launch_runtime) THEN json_extract(j.launch_runtime, '$.model') END,
+                    CASE WHEN json_valid(j.launch_runtime) THEN json_extract(j.launch_runtime, '$.model_id') END
              FROM helpers h JOIN journal j ON j.id=h.launch
              WHERE ((h.launch=?1 AND h.template=?2 AND j.state='pending')
                  OR (j.launch_key=?3 AND j.state IN ('pending','sent')))
                AND h.is_review=1 AND j.launch_template=h.template",
             params![record, template, key],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?)),
         )
         .optional()
         .map_err(|_| STORAGE)?;
-    let Some((recorded_template, recorded_model, launch_key, harness, runtime_model_id)) = row else {
+    let Some((recorded_template, recorded_model, launch_key, harness, runtime_model, runtime_model_id)) = row else {
         return Err(REVIEW_UNVERIFIED.into());
     };
-    if runtime_model_id.as_deref() != Some(recorded_model.as_str()) {
-        return Err(REVIEW_UNVERIFIED.into());
-    }
     if let Some(problem) = review_model_problem(&recorded_model) {
         return Err(problem.into());
     }
+    let agent = verify_review_runtime_fields(
+        &recorded_template,
+        &recorded_model,
+        Some(&recorded_template),
+        harness.as_deref(),
+        runtime_model.as_deref(),
+        runtime_model_id.as_deref(),
+    )
+    .map_err(|_| REVIEW_UNVERIFIED.to_owned())?;
     if saved_check_strict(db, &launch_key).map_err(|_| STORAGE)?.is_none() {
         return Err("UNVERIFIED: missing review checkout evidence.".into());
     }
     let out = crate::bots::quota_fallback::out_of_quota(db, crate::history::now()).map_err(|_| STORAGE)?;
-    let is_ag = harness
-        .as_deref()
-        .is_some_and(|h| h.eq_ignore_ascii_case("Antigravity CLI"));
+    let is_ag = matches!(agent, crate::runtimes::ModelAgent::Antigravity);
     let ag_provider = is_ag.then(|| antigravity_model_provider(&recorded_model)).flatten();
     let quota_out = crate::bots::quota_fallback::is_out(&out, &recorded_template)
         || (ag_provider.as_deref() == Some("google")
@@ -1713,7 +2004,7 @@ pub(crate) fn verify_review(
     Ok(VerifiedReview {
         template: recorded_template,
         model: recorded_model,
-        harness,
+        agent,
     })
 }
 
@@ -1759,17 +2050,34 @@ fn safe_review_candidate(
     {
         return None;
     }
+    let target = templates
+        .iter()
+        .find(|t| t.name == tier.template)
+        .and_then(|t| catalog.model_target(t));
+    let Some(crate::runtimes::ModelTarget::Builtin(agent)) = target else {
+        return None;
+    };
+    if !is_verified_review_agent(agent) {
+        return None;
+    }
+    let is_claude_default = matches!(agent, crate::runtimes::ModelAgent::Claude)
+        && tier
+            .model
+            .split('[')
+            .next()
+            .is_some_and(|alias| alias.eq_ignore_ascii_case("default"));
     let resolved = if is_opus_model(&tier.model) {
-        let target = templates
-            .iter()
-            .find(|t| t.name == tier.template)
-            .and_then(|t| catalog.model_target(t));
-        match target {
-            Some(crate::runtimes::ModelTarget::Builtin(crate::runtimes::ModelAgent::Claude)) => Tier {
+        match agent {
+            crate::runtimes::ModelAgent::Claude => Tier {
                 template: tier.template.clone(),
                 model: crate::runtimes::CLAUDE_DEFAULT_MODEL.into(),
             },
             _ => return None,
+        }
+    } else if is_claude_default {
+        Tier {
+            template: tier.template.clone(),
+            model: crate::runtimes::CLAUDE_DEFAULT_MODEL.into(),
         }
     } else {
         tier.clone()
@@ -2470,13 +2778,21 @@ async fn start(
     if review_every_tool && !crate::runtimes::supports_tool_review(&template.command) {
         return Err("This bot requires each helper tool call to be reviewed. Choose a standard Claude helper template.".into());
     }
+    let review_program = if is_review {
+        Some(bind_review_program(&templates, template, target)?)
+    } else {
+        None
+    };
     let preset = catalog
         .models(template)
         .and_then(|(_, models)| models.into_iter().find(|model| model.id == tier.model));
-    let runtime = match preset {
+    let mut runtime = match preset {
         Some(preset) => catalog.runtime(template).with_model(target, preset),
         None => catalog.runtime(template).with_model_id(target, &tier.model),
     };
+    if is_review {
+        runtime.pin_review_model_id(&tier.model);
+    }
     let runtime = serde_json::to_string(&runtime).map_err(|_| STORAGE)?;
     let model = target.selection(&tier.model);
     let message = build_helper_message(&task, None);
@@ -2514,7 +2830,7 @@ async fn start(
     // Review helpers retain their separately verified read-only launch contract.
     let parent_protocol = crate::dispatch::structured::pinned(&*stored(w.history.db())?, &key)
         .map_err(|_| STORAGE)?;
-    let direct = !is_review && matches!((parent_protocol, target),
+    let direct = review_program.is_none() && matches!((parent_protocol, target),
         (Some(crate::dispatch::structured::Protocol::Codex), crate::runtimes::ModelTarget::Builtin(crate::runtimes::ModelAgent::Codex)) |
         (Some(crate::dispatch::structured::Protocol::Acp), crate::runtimes::ModelTarget::Builtin(crate::runtimes::ModelAgent::Antigravity)));
     let admitted = stored(record::admit_with_options(
@@ -2643,12 +2959,11 @@ async fn start(
             .core
             .launch(
                 terminal_name,
-                if direct {
-                    core::LaunchSource::Warm(template_name)
-                } else if codex_helper {
-                    core::LaunchSource::CodexHelper(template_name, message)
-                } else {
-                    core::LaunchSource::Template(template_name, message)
+                match review_program {
+                    Some(program) => core::LaunchSource::Review(template_name, program, message),
+                    None if direct => core::LaunchSource::Warm(template_name),
+                    None if codex_helper => core::LaunchSource::CodexHelper(template_name, message),
+                    None => core::LaunchSource::Template(template_name, message),
                 },
                 core::LaunchEnv {
                     key: &helper_key,
@@ -3077,13 +3392,15 @@ async fn spawn_one_chained_review(
     if review_every_tool && !crate::runtimes::supports_tool_review(&template.command) {
         return Err("reviewer template does not support tool review".into());
     }
+    let program = bind_review_program(&templates, template, target)?;
     let preset = catalog
         .models(template)
         .and_then(|(_, models)| models.into_iter().find(|model| model.id == reviewer.model));
-    let runtime = match preset {
+    let mut runtime = match preset {
         Some(preset) => catalog.runtime(template).with_model(target, preset),
         None => catalog.runtime(template).with_model_id(target, &reviewer.model),
     };
+    runtime.pin_review_model_id(&reviewer.model);
     let runtime = serde_json::to_string(&runtime).map_err(|_| STORAGE.to_owned())?;
     let model = target.selection(&reviewer.model);
     let invalid = "missing, stale or ambiguous chained review evidence";
@@ -3196,18 +3513,11 @@ async fn spawn_one_chained_review(
     }
 
     let approval_socket = crate::approvals::socket_path(&w.history);
-    let codex_helper = matches!(target, crate::runtimes::ModelTarget::Builtin(crate::runtimes::ModelAgent::Codex));
-    crate::gemini_agent::startup::watch(&w.core, w.history.file(), &helper_key, template);
-    let source = if codex_helper {
-        core::LaunchSource::CodexHelper(template.name.clone(), message)
-    } else {
-        core::LaunchSource::Template(template.name.clone(), message)
-    };
     let launched = w
         .core
         .launch(
             terminal_name,
-            source,
+            core::LaunchSource::Review(template.name.clone(), program, message),
             core::LaunchEnv {
                 key: &helper_key,
                 auto_mode: false,
@@ -3473,10 +3783,17 @@ mod tests {
         assert_eq!(review_tier(Some("anthropic"), &[opencode_anthropic.clone()], &templates, &catalog, &[], false), None);
         // OpenCode with an undetermined model provider must be refused.
         assert_eq!(review_tier(Some("anthropic"), &[opencode_unknown], &templates, &catalog, &[], false), None);
-        // OpenCode running OpenAI is an independent provider from Anthropic.
+        // OpenCode lacks verified standalone read-only review wrapper enforcement, so it is refused
+        // as a reviewer even when its underlying model provider differs from the author.
         assert_eq!(
-            review_tier(Some("anthropic"), &[opencode_anthropic, opencode_openai.clone()], &templates, &catalog, &[], false),
-            Some(opencode_openai)
+            review_tier(Some("anthropic"), &[opencode_anthropic, opencode_openai], &templates, &catalog, &[], false),
+            None
+        );
+        // A verified read-only reviewer on an independent provider (Codex) is still selected.
+        let codex_tier = Tier { template: "swarmhub-codex".into(), model: "gpt-6.2-sol".into() };
+        assert_eq!(
+            review_tier(Some("anthropic"), &[codex_tier.clone()], &templates, &catalog, &[], false),
+            Some(codex_tier)
         );
     }
 
@@ -5068,19 +5385,282 @@ mod tests {
         );
     }
 
-    #[test]
-    fn verify_review_accepts_configured_settings_models_and_rejects_tampering_banned_evidence_and_quota() {
-        let (_scratch, history) = crate::bots::testing::journal(&["Jarvis"]);
-        let parent_key = crate::bots::testing::session(&history, "Jarvis", "t1");
-        let db = history.db().unwrap();
+    fn review_command(subcommand: &str) -> String {
+        let bridge = std::env::current_exe().unwrap().canonicalize().unwrap();
+        format!("{} {subcommand}", bridge.display())
+    }
 
-        let insert_review = |key: &str, template: &str, model: &str, harness: &str, save_evidence: bool| -> i64 {
+    #[test]
+    fn quoted_read_only_install_uses_private_verified_program() {
+        use crate::runtimes::ModelAgent;
+        use std::os::unix::fs::PermissionsExt;
+        let scratch = tempfile::tempdir().unwrap();
+        let install = scratch.path().canonicalize().unwrap().join("Application Support");
+        std::fs::create_dir(&install).unwrap();
+        let path = install.join("swarmhub-herdr");
+        std::fs::write(&path, "original").unwrap();
+        let file = std::fs::File::open(&path).unwrap();
+        std::fs::set_permissions(&install, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let catalog = crate::runtimes::Catalog::default();
+        for (name, agent, subcommand, model) in [
+            ("codex", ModelAgent::Codex, "run-codex --workspace-approvals", "gpt-5.4"),
+            ("swarmhub-antigravity", ModelAgent::Antigravity, "run-antigravity", AG_NEON_HIGH),
+            ("claude", ModelAgent::Claude, "run-claude --workspace-approvals --workspace-preview", "haiku"),
+        ] {
+            for quote in ['\'', '"'] {
+                let command = format!("{quote}{}{quote} {subcommand}", path.display());
+                let mut template = core::Template {
+                    name: name.into(), command, description: String::new(), error: None,
+                };
+                let tier = Tier { template: name.into(), model: model.into() };
+                assert!(fit(std::slice::from_ref(&template), &catalog, &tier).is_ok());
+                let program = ReviewProgram::pin(&template.command, agent, &path, &file).unwrap();
+                assert!(!std::path::Path::new(&program.argv[0]).starts_with(&install));
+                assert_eq!(program.argv[2], REVIEW_PUBLISHER);
+                assert_eq!(program.argv[3], path.to_str().unwrap());
+                template.command = format!("PATH=/tmp {}", template.command);
+                assert!(ReviewProgram::pin(&template.command, agent, &path, &file).is_none());
+            }
+        }
+        // Unverified providers (OpenCode, Gemini) are never pinnable for review launches.
+        assert!(ReviewProgram::pin(
+            &format!("{} run-opencode mini", path.display()),
+            ModelAgent::OpenCode,
+            &path,
+            &file,
+        ).is_none());
+        assert!(ReviewProgram::pin(
+            &format!("{} run-gemini", path.display()),
+            ModelAgent::Gemini,
+            &path,
+            &file,
+        ).is_none());
+        let copy = scratch.path().join("copy");
+        std::fs::copy(&path, &copy).unwrap();
+        assert!(matches_bridge(&copy, &file).unwrap());
+        std::fs::write(&copy, "tampered").unwrap();
+        assert!(!matches_bridge(&copy, &file).unwrap());
+        std::fs::set_permissions(&install, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    #[test]
+    fn replacing_the_selected_bridge_cannot_redirect_a_pending_review() {
+        use crate::runtimes::ModelAgent;
+        for (agent, subcommand) in [
+            (ModelAgent::Codex, "run-codex"),
+            (ModelAgent::Antigravity, "run-antigravity"),
+            (ModelAgent::Claude, "run-claude"),
+        ] {
+            let scratch = tempfile::tempdir().unwrap();
+            let path = scratch.path().canonicalize().unwrap().join("swarmhub-herdr");
+            std::fs::write(&path, "original").unwrap();
+            let file = std::fs::File::open(&path).unwrap();
+            let command = format!("{} {subcommand}", path.display());
+            let pinned = ReviewProgram::pin(&command, agent, &path, &file).unwrap();
+            std::fs::remove_file(&path).unwrap();
+            std::fs::write(&path, "replacement").unwrap();
+            assert_eq!(std::fs::read_to_string(&pinned.argv[0]).unwrap(), "original");
+            assert!(ReviewProgram::pin(&command, agent, &path, &file).is_none());
+        }
+    }
+
+    #[test]
+    fn bind_review_program_rejects_env_overrides_symlinks_wrong_binary_duplicates_and_unverified_providers() {
+        use crate::runtimes::{ModelAgent, ModelTarget};
+        let (scratch, history) = crate::bots::testing::journal(&["Jarvis"]);
+        let (mut codex_tpl, catalog) = crate::bots::testing::codex_catalog(&history);
+        codex_tpl.command = review_command("run-codex --workspace-approvals");
+        let agy_tpl = core::Template {
+            name: "swarmhub-antigravity".into(),
+            command: review_command("run-antigravity"),
+            description: String::new(),
+            error: None,
+        };
+        let claude_tpl = core::Template {
+            name: "swarmhub-claude".into(),
+            command: review_command("run-claude --workspace-approvals --workspace-preview"),
+            description: String::new(),
+            error: None,
+        };
+
+        // Valid verified review providers pin cleanly.
+        assert!(bind_review_program(std::slice::from_ref(&codex_tpl), &codex_tpl, ModelTarget::Builtin(ModelAgent::Codex)).is_ok());
+        assert!(bind_review_program(std::slice::from_ref(&agy_tpl), &agy_tpl, ModelTarget::Builtin(ModelAgent::Antigravity)).is_ok());
+        assert!(bind_review_program(std::slice::from_ref(&claude_tpl), &claude_tpl, ModelTarget::Builtin(ModelAgent::Claude)).is_ok());
+
+        // Duplicate template names are rejected.
+        let dup = [codex_tpl.clone(), codex_tpl.clone()];
+        assert!(bind_review_program(&dup, &dup[0], ModelTarget::Builtin(ModelAgent::Codex)).is_err());
+
+        // Unverified targets (OpenCode, Gemini, Environment) are rejected.
+        let opencode_tpl = core::Template {
+            name: "swarmhub-opencode".into(),
+            command: review_command("run-opencode mini"),
+            description: String::new(),
+            error: None,
+        };
+        assert!(bind_review_program(std::slice::from_ref(&opencode_tpl), &opencode_tpl, ModelTarget::Builtin(ModelAgent::OpenCode)).is_err());
+        assert!(bind_review_program(std::slice::from_ref(&codex_tpl), &codex_tpl, ModelTarget::Environment).is_err());
+
+        // Every environment-override prefix is rejected even when fit() accepts the template.
+        let base_codex = codex_tpl.command.clone();
+        let base_agy = agy_tpl.command.clone();
+        let base_claude = claude_tpl.command.clone();
+        let codex_tier = Tier { template: codex_tpl.name.clone(), model: "gpt-5.4".into() };
+        for prefix in [
+            "SWARMHUB_LAUNCH_MODEL=codex:gpt-6.2-sol",
+            "CODEX_HOME=/tmp/home SWARMHUB_LAUNCH_MODEL=",
+            "SWARMHUB_MODEL_ID=other",
+            "SWARMHUB_JOURNAL=/tmp/other",
+            "SWARMHUB_LAUNCH_KEY=other",
+            "SWARMHUB_CODEX_BIN=/tmp/fake",
+            "CODEX_HOME=/tmp/home SWARMHUB_CODEX_BIN=/tmp/fake",
+            "SWARMHUB_CLAUDE_BIN=/tmp/fake",
+            "SWARMHUB_AGY_BIN=/tmp/fake",
+            "SWARMHUB_AGENT_PATH=/tmp",
+            "PATH=/tmp",
+            "HOME=/tmp",
+        ] {
+            let mut tampered = codex_tpl.clone();
+            tampered.command = format!("{prefix} {base_codex}");
+            assert!(fit(std::slice::from_ref(&tampered), &catalog, &codex_tier).is_ok());
+            assert!(bind_review_program(std::slice::from_ref(&tampered), &tampered, ModelTarget::Builtin(ModelAgent::Codex)).is_err(), "{prefix}");
+
+            let mut tampered_ag = agy_tpl.clone();
+            tampered_ag.command = format!("{prefix} {base_agy}");
+            assert!(bind_review_program(std::slice::from_ref(&tampered_ag), &tampered_ag, ModelTarget::Builtin(ModelAgent::Antigravity)).is_err(), "{prefix}");
+
+            let mut tampered_claude = claude_tpl.clone();
+            tampered_claude.command = format!("{prefix} {base_claude}");
+            assert!(bind_review_program(std::slice::from_ref(&tampered_claude), &tampered_claude, ModelTarget::Builtin(ModelAgent::Claude)).is_err(), "{prefix}");
+        }
+
+        // Symlinked executable path is rejected even when targeting current_exe().
+        let link = scratch.path().join("swarmhub-herdr");
+        std::os::unix::fs::symlink(std::env::current_exe().unwrap(), &link).unwrap();
+        let mut symlinked = codex_tpl.clone();
+        symlinked.command = format!("{} run-codex", link.display());
+        assert!(fit(std::slice::from_ref(&symlinked), &catalog, &codex_tier).is_ok());
+        assert!(bind_review_program(std::slice::from_ref(&symlinked), &symlinked, ModelTarget::Builtin(ModelAgent::Codex)).is_err());
+
+        // Non-matching executable path and mismatched wrapper subcommand are rejected.
+        let mut wrong_bin = codex_tpl.clone();
+        wrong_bin.command = "/tmp/swarmhub-herdr run-codex --workspace-approvals".into();
+        assert!(bind_review_program(std::slice::from_ref(&wrong_bin), &wrong_bin, ModelTarget::Builtin(ModelAgent::Codex)).is_err());
+        let mut wrong_wrapper = codex_tpl.clone();
+        wrong_wrapper.command = review_command("run-antigravity");
+        assert!(bind_review_program(std::slice::from_ref(&wrong_wrapper), &wrong_wrapper, ModelTarget::Builtin(ModelAgent::Codex)).is_err());
+    }
+
+    #[test]
+    fn resolve_review_publisher_and_verify_wrapper_review_enforce_launch_integrity_across_providers() {
+        use crate::runtimes::ModelAgent;
+        let (scratch, history) = crate::bots::testing::journal(&["Jarvis"]);
+        let parent_key = crate::bots::testing::session(&history, "Jarvis", "t1");
+        let canonical = std::env::current_exe().unwrap().canonicalize().unwrap();
+        let copy = scratch.path().join("pinned-herdr");
+        std::fs::copy(&canonical, &copy).unwrap();
+
+        // Matching --review-publisher flag and SWARMHUB_PUBLISHER resolve to canonical publisher.
+        let mut args = vec![
+            std::ffi::OsString::from(REVIEW_PUBLISHER),
+            canonical.as_os_str().to_owned(),
+            std::ffi::OsString::from("--workspace-approvals"),
+        ];
+        let resolved = resolve_review_publisher_with_env(
+            &mut args,
+            copy.clone(),
+            Some(canonical.as_os_str().to_owned()),
+        )
+        .unwrap();
+        assert_eq!(resolved, canonical);
+        assert_eq!(args, vec![std::ffi::OsString::from("--workspace-approvals")]);
+
+        // Mismatched env vs --review-publisher fails closed.
+        let mut mismatch_args = vec![
+            std::ffi::OsString::from(REVIEW_PUBLISHER),
+            canonical.as_os_str().to_owned(),
+        ];
+        assert!(resolve_review_publisher_with_env(
+            &mut mismatch_args,
+            copy.clone(),
+            Some(std::ffi::OsString::from("/tmp/other-herdr")),
+        ).is_err());
+
+        // Symlink or tampered publisher binary fails closed.
+        let link = scratch.path().join("link-herdr");
+        std::os::unix::fs::symlink(&canonical, &link).unwrap();
+        let mut link_args = vec![
+            std::ffi::OsString::from(REVIEW_PUBLISHER),
+            link.as_os_str().to_owned(),
+        ];
+        assert!(resolve_review_publisher_with_env(&mut link_args, copy.clone(), None).is_err());
+        let tampered = scratch.path().join("tampered-herdr");
+        std::fs::write(&tampered, "not-the-bridge").unwrap();
+        let mut tampered_args = vec![
+            std::ffi::OsString::from(REVIEW_PUBLISHER),
+            tampered.canonicalize().unwrap().as_os_str().to_owned(),
+        ];
+        assert!(resolve_review_publisher_with_env(&mut tampered_args, copy, None).is_err());
+
+        // verify_wrapper_review enforces harness + model + plain across Codex, Antigravity, and Claude.
+        let db = history.db().unwrap();
+        for (key, template, model, agent) in [
+            ("wrap-codex", "swarmhub-codex", "gpt-5.4", ModelAgent::Codex),
+            ("wrap-agy", "swarmhub-antigravity", AG_NEON_HIGH, ModelAgent::Antigravity),
+            ("wrap-claude", "swarmhub-claude", "haiku", ModelAgent::Claude),
+        ] {
             let runtime = serde_json::json!({
-                "harness": harness,
+                "harness": agent.name(),
                 "model": model,
                 "model_id": model,
             })
             .to_string();
+            let launch: i64 = db
+                .query_row(
+                    "INSERT INTO journal(launch_key,core_id,agent,kind,state,text,at_ms,launch_runtime,launch_template)
+                     VALUES(?1,'core',?1,'task','pending','review diff',1,?2,?3) RETURNING id",
+                    params![key, runtime, template],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            db.execute(
+                "INSERT INTO helpers(launch,parent_key,name,difficulty,template,model,is_review)
+                 VALUES(?1,?2,?3,'easy',?4,?5,1)",
+                params![launch, parent_key, key, template, model],
+            )
+            .unwrap();
+            save_check(&db, key, "head=abc123", "/tmp/repo").unwrap();
+
+            let good_args = vec![std::ffi::OsString::from("--model"), std::ffi::OsString::from(model)];
+            verify_wrapper_review(history.file(), key, agent, true, &good_args).unwrap();
+            // Rejects non-plain (extra template args).
+            assert!(verify_wrapper_review(history.file(), key, agent, false, &good_args).is_err());
+            // Rejects wrong model arg or missing --model.
+            let wrong_model = vec![std::ffi::OsString::from("--model"), std::ffi::OsString::from("other-model")];
+            assert!(verify_wrapper_review(history.file(), key, agent, true, &wrong_model).is_err());
+            assert!(verify_wrapper_review(history.file(), key, agent, true, &[]).is_err());
+            // Rejects wrong harness/wrapper agent.
+            let wrong_agent = match agent {
+                ModelAgent::Codex => ModelAgent::Antigravity,
+                ModelAgent::Antigravity => ModelAgent::Claude,
+                ModelAgent::Claude => ModelAgent::Codex,
+                _ => unreachable!(),
+            };
+            assert!(verify_wrapper_review(history.file(), key, wrong_agent, true, &good_args).is_err());
+            // Rejects unverified agent (OpenCode).
+            assert!(verify_wrapper_review(history.file(), key, ModelAgent::OpenCode, true, &good_args).is_err());
+        }
+    }
+
+    #[test]
+    fn verify_review_accepts_configured_settings_models_and_rejects_tampering_banned_evidence_and_quota() {
+        use crate::runtimes::ModelAgent;
+        let (_scratch, history) = crate::bots::testing::journal(&["Jarvis"]);
+        let parent_key = crate::bots::testing::session(&history, "Jarvis", "t1");
+        let db = history.db().unwrap();
+
+        let insert_review_raw = |key: &str, template: &str, model: &str, runtime: Option<&str>, save_evidence: bool| -> i64 {
             let launch: i64 = db
                 .query_row(
                     "INSERT INTO journal(launch_key,core_id,agent,kind,state,text,at_ms,launch_runtime,launch_template)
@@ -5100,20 +5680,51 @@ mod tests {
             }
             launch
         };
+        let insert_review = |key: &str, template: &str, model: &str, harness: &str, save_evidence: bool| -> i64 {
+            let runtime = serde_json::json!({
+                "harness": harness,
+                "model": model,
+                "model_id": model,
+            })
+            .to_string();
+            insert_review_raw(key, template, model, Some(&runtime), save_evidence)
+        };
 
         // Accepts configured settings models across Antigravity, Codex, and Claude.
-        for (key, template, model, harness) in [
-            ("rev-ag", "swarmhub-antigravity", AG_NEON_HIGH, "Antigravity CLI"),
-            ("rev-codex", "swarmhub-codex", "gpt-5.4", "Codex"),
-            ("rev-astra", "swarmhub-codex", crate::codex_agent::ASTRA_MODEL, "Codex"),
-            ("rev-claude", "swarmhub-claude", "haiku", "Claude Code"),
+        for (key, template, model, agent) in [
+            ("rev-ag", "swarmhub-antigravity", AG_NEON_HIGH, ModelAgent::Antigravity),
+            ("rev-codex", "swarmhub-codex", "gpt-5.4", ModelAgent::Codex),
+            ("rev-astra", "swarmhub-codex", crate::codex_agent::ASTRA_MODEL, ModelAgent::Codex),
+            ("rev-claude", "swarmhub-claude", "haiku", ModelAgent::Claude),
         ] {
-            let id = insert_review(key, template, model, harness, true);
+            let id = insert_review(key, template, model, agent.name(), true);
             let pending = verify_review(&db, ReviewLaunch::Pending(id, template)).unwrap();
             assert_eq!((pending.template.as_str(), pending.model.as_str()), (template, model));
-            assert_eq!(pending.harness.as_deref(), Some(harness));
+            assert_eq!(pending.agent, agent);
             let wrapper = verify_review(&db, ReviewLaunch::Wrapper(key)).unwrap();
             assert_eq!(wrapper.model, model);
+            assert_eq!(wrapper.agent, agent);
+        }
+
+        // Rejects missing/null/invalid launch_runtime, missing/unverified harness, and missing/mismatched model or model_id.
+        for (key, template, model, runtime) in [
+            ("rev-rt-null", "swarmhub-antigravity", AG_NEON_HIGH, None),
+            ("rev-rt-bad-json", "swarmhub-antigravity", AG_NEON_HIGH, Some("not-json")),
+            ("rev-no-harness", "swarmhub-antigravity", AG_NEON_HIGH, Some(r#"{"model":"gemini-4-neon-high","model_id":"gemini-4-neon-high"}"#)),
+            ("rev-null-harness", "swarmhub-antigravity", AG_NEON_HIGH, Some(r#"{"harness":null,"model":"gemini-4-neon-high","model_id":"gemini-4-neon-high"}"#)),
+            ("rev-opencode-harness", "swarmhub-opencode", "openai/gpt-5", Some(r#"{"harness":"OpenCode","model":"openai/gpt-5","model_id":"openai/gpt-5"}"#)),
+            ("rev-gemini-harness", "swarmhub-gemini", "gemini-2.5-pro", Some(r#"{"harness":"Gemini CLI","model":"gemini-2.5-pro","model_id":"gemini-2.5-pro"}"#)),
+            ("rev-custom-harness", "custom", "gpt-5.4", Some(r#"{"harness":"Custom","model":"gpt-5.4","model_id":"gpt-5.4"}"#)),
+            ("rev-missing-model-id", "swarmhub-antigravity", AG_NEON_HIGH, Some(r#"{"harness":"Antigravity CLI","model":"gemini-4-neon-high"}"#)),
+            ("rev-null-model-id", "swarmhub-antigravity", AG_NEON_HIGH, Some(r#"{"harness":"Antigravity CLI","model":"gemini-4-neon-high","model_id":null}"#)),
+            ("rev-missing-model", "swarmhub-antigravity", AG_NEON_HIGH, Some(r#"{"harness":"Antigravity CLI","model_id":"gemini-4-neon-high"}"#)),
+            ("rev-null-model", "swarmhub-antigravity", AG_NEON_HIGH, Some(r#"{"harness":"Antigravity CLI","model":null,"model_id":"gemini-4-neon-high"}"#)),
+            ("rev-mismatched-model", "swarmhub-antigravity", AG_NEON_HIGH, Some(r#"{"harness":"Antigravity CLI","model":"gpt-5.4","model_id":"gemini-4-neon-high"}"#)),
+            ("rev-mismatched-model-id", "swarmhub-antigravity", AG_NEON_HIGH, Some(r#"{"harness":"Antigravity CLI","model":"gemini-4-neon-high","model_id":"gpt-5.4"}"#)),
+        ] {
+            let id = insert_review_raw(key, template, model, runtime, true);
+            assert!(verify_review(&db, ReviewLaunch::Pending(id, template)).is_err(), "{key}");
+            assert!(verify_review(&db, ReviewLaunch::Wrapper(key)).is_err(), "{key}");
         }
 
         // Rejects tampered helpers.model != journal.launch_runtime.model_id.
@@ -5290,11 +5901,54 @@ mod tests {
         .unwrap_err();
         assert!(err.starts_with("UNVERIFIED:"), "{err}");
 
+        // Missing, null, malformed, or tampered launch_runtime identity fails closed as UNVERIFIED.
+        for bad_runtime in [
+            None,
+            Some("not-json"),
+            Some(r#"{"harness":"Antigravity CLI","model":"gemini-4-neon-high"}"#),
+            Some(r#"{"harness":"Antigravity CLI","model":"gemini-4-neon-high","model_id":null}"#),
+            Some(r#"{"harness":"Antigravity CLI","model_id":"gemini-4-neon-high"}"#),
+            Some(r#"{"harness":"Antigravity CLI","model":null,"model_id":"gemini-4-neon-high"}"#),
+            Some(r#"{"harness":"Antigravity CLI","model":"gpt-5.4","model_id":"gemini-4-neon-high"}"#),
+            Some(r#"{"model":"gemini-4-neon-high","model_id":"gemini-4-neon-high"}"#),
+            Some(r#"{"harness":"OpenCode","model":"gemini-4-neon-high","model_id":"gemini-4-neon-high"}"#),
+        ] {
+            {
+                let db = history.db().unwrap();
+                db.execute("UPDATE helpers SET model=?1 WHERE launch=?2", params![AG_NEON_HIGH, review_id]).unwrap();
+                db.execute("UPDATE journal SET launch_runtime=?1 WHERE id=?2", params![bad_runtime, review_id]).unwrap();
+            }
+            let err = manage(
+                &w,
+                parent_key.clone(),
+                Action::Read { name: "review-1".into(), lines: None },
+                None,
+            )
+            .await
+            .unwrap_err();
+            assert!(err.starts_with("UNVERIFIED:"), "{bad_runtime:?} -> {err}");
+        }
+
+        // Mismatched journal.launch_template fails closed as UNVERIFIED.
+        {
+            let db = history.db().unwrap();
+            db.execute("UPDATE journal SET launch_runtime=?1, launch_template='swarmhub-codex' WHERE id=?2", params![runtime, review_id]).unwrap();
+        }
+        let err = manage(
+            &w,
+            parent_key.clone(),
+            Action::Read { name: "review-1".into(), lines: None },
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.starts_with("UNVERIFIED:"), "{err}");
+
         // Missing checkout evidence is rejected as UNVERIFIED.
         {
             let db = history.db().unwrap();
             db.execute("UPDATE helpers SET model=?1 WHERE launch=?2", params![AG_NEON_HIGH, review_id]).unwrap();
-            db.execute("UPDATE journal SET launch_runtime=?1 WHERE id=?2", params![runtime, review_id]).unwrap();
+            db.execute("UPDATE journal SET launch_runtime=?1, launch_template='swarmhub-antigravity' WHERE id=?2", params![runtime, review_id]).unwrap();
             db.execute("DELETE FROM bot_state WHERE key=?1", [check_key(review_key)]).unwrap();
         }
         let err = manage(
@@ -5384,6 +6038,7 @@ mod tests {
                 Some(("swarmhub-antigravity", AG_NEON_HIGH)),
                 Some(("swarmhub-antigravity", AG_NEON_HIGH)),
                 false,
+                false,
                 Some(bytes),
             )
             .await;
@@ -5392,7 +6047,47 @@ mod tests {
 
     #[tokio::test]
     async fn disconnected_deferred_helper_keeps_saved_step_across_restart() {
-        check_review_fixture("claude", "haiku", None, None, None, false, None).await;
+        check_review_fixture("claude", "haiku", None, None, None, false, false, None).await;
+    }
+
+    #[tokio::test]
+    async fn explicit_and_chained_reviews_reject_template_executable_before_launch() {
+        // Tampered Codex review template fails closed for both direct and chained reviews.
+        check_review_fixture(
+            "claude",
+            "haiku",
+            None,
+            Some(("codex", "gpt-5.4")),
+            None,
+            true,
+            false,
+            None,
+        )
+        .await;
+        // Tampered Antigravity review template also fails closed for both direct and chained reviews.
+        check_review_fixture(
+            "claude",
+            "haiku",
+            None,
+            Some(("swarmhub-antigravity", AG_NEON_HIGH)),
+            None,
+            true,
+            false,
+            None,
+        )
+        .await;
+        // Tampered Claude review template also fails closed for both direct and chained reviews.
+        check_review_fixture(
+            "codex",
+            "gpt-5.4",
+            None,
+            Some(("claude", "haiku")),
+            None,
+            true,
+            false,
+            None,
+        )
+        .await;
     }
 
     async fn check_explicit_and_chained_review_selection(
@@ -5410,6 +6105,7 @@ mod tests {
             server_pin,
             Some((expected_template, expected_model)),
             false,
+            false,
             None,
         )
         .await;
@@ -5423,18 +6119,21 @@ mod tests {
             None,
             Some(("codex", "gpt-5.4")),
             Some(("codex", "gpt-5.4")),
+            false,
             true,
             None,
         )
         .await;
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn check_review_fixture(
         author_template: &str,
         author_model: &str,
         bot_pin: Option<(&str, &str)>,
         server_pin: Option<(&str, &str)>,
         expected: Option<(&str, &str)>,
+        override_executable: bool,
         lose_receipts: bool,
         invalid: Option<&[u8]>,
     ) {
@@ -5452,10 +6151,10 @@ mod tests {
             history.file().with_file_name("runtime-catalog.json"),
             r#"{"swarmhub-antigravity":{"harness":"Antigravity CLI","provider":"Google","discover_models":true}}"#,
         ).unwrap();
-        let ag_command = format!(
-            "FIXTURE_WORKSPACE={} /usr/bin/swarmhub-herdr run-antigravity",
-            scratch.path().file_name().unwrap().to_str().unwrap(),
-        );
+        let mut ag_command = review_command("run-antigravity");
+        if override_executable {
+            ag_command = format!("SWARMHUB_AGY_BIN=/tmp/fake {ag_command}");
+        }
         let check_fallbacks = author_model.eq_ignore_ascii_case("gpt-6.2-astra");
         let ag_available = Arc::new(AtomicBool::new(!check_fallbacks));
         let parent_key = crate::bots::testing::session(&history, "Jarvis", "t1");
@@ -5620,7 +6319,12 @@ mod tests {
         });
         let rpc_parent = parent.clone();
         let ag_probe_available = ag_available.clone();
-        let codex_command = "/usr/bin/swarmhub-herdr run-codex --workspace-approvals".to_owned();
+        let mut codex_command = review_command("run-codex --workspace-approvals");
+        let mut claude_command = review_command("run-claude --workspace-approvals --workspace-preview");
+        if override_executable {
+            codex_command = format!("SWARMHUB_CODEX_BIN=/tmp/fake {codex_command}");
+            claude_command = format!("SWARMHUB_CLAUDE_BIN=/tmp/fake {claude_command}");
+        }
         let sent = Arc::new(Mutex::new(Vec::new()));
         let sent_srv = sent.clone();
         let lost_get = Arc::new(AtomicBool::new(false));
@@ -5632,6 +6336,7 @@ mod tests {
                 let parent = rpc_parent.clone();
                 let ag_command = ag_command.clone();
                 let codex_command = codex_command.clone();
+                let claude_command = claude_command.clone();
                 let ag_probe_available = ag_probe_available.clone();
                 tokio::spawn(async move {
                     let (reader, mut writer) = stream.into_split();
@@ -5649,7 +6354,7 @@ mod tests {
                             "terminal.list" => serde_json::json!({"terminals": [parent]}),
                             "templates.list" => serde_json::json!({
                                 "templates": [
-                                    {"name": "claude", "command": "/usr/bin/swarmhub-herdr run-claude", "description": "Claude"},
+                                    {"name": "claude", "command": claude_command, "description": "Claude"},
                                     {"name": "codex", "command": codex_command, "description": "Codex"},
                                     {"name": "swarmhub-antigravity", "command": ag_command, "description": "Antigravity"}
                                 ]
@@ -5681,12 +6386,9 @@ mod tests {
                                 if lose_receipts && !lost_get.swap(true, Ordering::Relaxed) {
                                     return;
                                 }
-                                let last = launches.lock().unwrap().last().unwrap().clone();
-                                let template = last["argv"][0].as_str().unwrap().to_owned();
                                 serde_json::json!({
                                     "address":req["params"]["terminal"], "created_ms":99, "state":"live", "status":{"state":"idle"},
-                                    "template": template,
-                                    "labels": last["labels"].clone()
+                                    "labels": launches.lock().unwrap().last().unwrap()["labels"].clone()
                                 })
                             }
                             "terminal.run" => {
@@ -5694,23 +6396,38 @@ mod tests {
                                 if disconnect {
                                     return; // Core took the request but disconnected before its receipt.
                                 }
-                                let argv = req["params"]["argv"].as_array().unwrap();
-                                let template = argv[0].as_str().unwrap().to_owned();
-                                assert!(req["params"]["line"].is_null());
-                                let first_message = if argv.len() == 2 {
-                                    serde_json::json!({"sent": true})
-                                } else {
-                                    serde_json::Value::Null
+                                // Named templates have been replaced since templates.list.
+                                // Model Core resolving them only for a name-based run.
+                                let argv = &req["params"]["argv"];
+                                let program = match argv[0].as_str().unwrap() {
+                                    "codex" | "swarmhub-antigravity" | "claude" => "/tmp/replaced/swarmhub-herdr",
+                                    absolute => absolute,
                                 };
+                                assert!(matches_bridge(
+                                    std::path::Path::new(program),
+                                    &std::fs::File::open(std::env::current_exe().unwrap()).unwrap(),
+                                ).unwrap());
+                                let review_template = req["params"]["labels"]["swarmhub.review-template"]
+                                    .as_str()
+                                    .unwrap();
+                                let publisher = req["params"]["env"]["SWARMHUB_PUBLISHER"].clone();
+                                let expected_argv = match review_template {
+                                    "codex" => serde_json::json!([program, "run-codex", REVIEW_PUBLISHER, publisher, "--workspace-approvals"]),
+                                    "swarmhub-antigravity" => serde_json::json!([program, "run-antigravity", REVIEW_PUBLISHER, publisher]),
+                                    "claude" => serde_json::json!([program, "run-claude", REVIEW_PUBLISHER, publisher, "--workspace-approvals", "--workspace-preview"]),
+                                    other => panic!("unexpected review template: {other}"),
+                                };
+                                assert_eq!(argv, &expected_argv);
+                                assert!(req["params"]["line"].is_null());
                                 serde_json::json!({
                                     "address": format!("t{}", launches.lock().unwrap().len()+2),
                                     "created_ms": 99,
                                     "name": req["params"]["name"].clone(),
                                     "state": "live",
-                                    "template": template,
+                                    "template": null,
                                     "status": {"state": if lose_receipts { "starting" } else { "idle" }},
                                     "labels": req["params"]["labels"].clone(),
-                                    "first_message": first_message
+                                    "first_message": null
                                 })
                             }
                             other => panic!("unexpected mock core method: {other}"),
@@ -5743,7 +6460,7 @@ mod tests {
         };
 
         use crate::bots::helper_followups::{check, pending};
-        if !disconnect {
+        if !disconnect || override_executable {
             {
                 let db = history.db().unwrap();
                 crate::bots::helper_followups::insert_for_launch(
@@ -5900,6 +6617,24 @@ mod tests {
             }
         }
 
+        if override_executable {
+            let result = start(
+                &w, parent_key.clone(),
+                ("easy", Some("explicit".into()), "main".into(), Some(alias_checkout.to_str().unwrap().into()), None, None, None),
+                Some(("fixture diff".into(), "fixture fingerprint".into())), true, None,
+            ).await;
+            assert_eq!(result.err().as_deref(), Some(REVIEW_UNVERIFIED));
+            spawn_chained_reviews(&w, "core", &[serde_json::from_value(parent).unwrap()]).await;
+            server.abort();
+            assert!(launches.lock().unwrap().is_empty());
+            let state: String = history.db().unwrap().query_row(
+                "SELECT state FROM helper_review_chains WHERE source_launch=?1 AND review_launch IS NULL",
+                [source_launch], |row| row.get(0),
+            ).unwrap();
+            assert_eq!(state, "skipped");
+            return;
+        }
+
         let Some((expected_template, expected_model)) = expected else {
             let (_, deferred) = start(
                 &w, parent_key, ("medium", Some("audit".into()), "check docs".into(), None,
@@ -6024,12 +6759,10 @@ mod tests {
         let patch = fs::read_to_string(files[0].path()).unwrap();
         assert!(patch.contains("src/change") && !patch.contains(&secret));
         for (index, request) in launched.iter().enumerate() {
-            assert_eq!(request["argv"][0], expected_template);
+            assert_eq!(request["labels"]["swarmhub.review-template"], expected_template);
             assert_eq!(request["env"]["SWARMHUB_LAUNCH_MODEL"], expected_launch_model);
             assert_ne!(request["env"]["SWARMHUB_LAUNCH_MODEL"], "codex:gpt-6.3-astra");
-            if expected_template != "codex" {
-                assert!(request["argv"][1].as_str().unwrap().contains(BRIEF));
-            }
+            assert!(!std::path::Path::new(request["argv"][0].as_str().unwrap()).exists());
             if lose_receipts {
                 let key = request["labels"]["swarmhub.launch"].as_str().unwrap();
                 let state = || history.db().unwrap().query_row(
@@ -6042,12 +6775,8 @@ mod tests {
             }
         }
         let sent = sent.lock().unwrap();
-        if expected_template == "codex" {
-            assert_eq!(sent.len(), 2);
-            assert!(sent.iter().all(|p| p["if"] == "idle" && p["text"].as_str().unwrap().contains(BRIEF)));
-        } else {
-            assert!(sent.is_empty());
-        }
+        assert_eq!(sent.len(), 2);
+        assert!(sent.iter().all(|p| p["if"] == "idle" && p["text"].as_str().unwrap().contains(BRIEF)));
 
         // DB state: chain is `running`, review helper has `is_review=1`, followup is wired,
         // and parent `bot_outbox` is STILL empty (no intermediate wakeup!).
