@@ -267,7 +267,7 @@ struct MessageRowView: View, @MainActor Equatable {
                                 .foregroundStyle(author?.tintInk ?? .primary).lineLimit(1)
                             Text(shownDate, format: timestampFormat)
                                 .font(.caption.monospacedDigit()).foregroundStyle(AppColor.secondaryText)
-                                .fixedSize().help(shownDate.formatted(date: .complete, time: .standard))
+                                .fixedSize().help(MessageActionTimestamp.tooltip(for: shownDate))
                         }.accessibilityElement(children: .combine)
                         Spacer(minLength: 4)
                     }
@@ -397,10 +397,10 @@ struct MessageRowView: View, @MainActor Equatable {
 
     /// A reply that continued after the person's follow-ups sits below them, so it shows when it continued, not when
     /// its turn started.
-    private var shownDate: Date { message.continuedAt ?? message.createdAt }
+    private var shownDate: Date { MessageActionTimestamp.shownDate(for: message) }
 
     private var timestampFormat: Date.FormatStyle {
-        Calendar.current.isDateInToday(shownDate) ? .dateTime.hour().minute() : .dateTime.month(.abbreviated).day().hour().minute()
+        MessageActionTimestamp.formatStyle(for: shownDate)
     }
 
     private var offersActions: Bool {
@@ -433,19 +433,39 @@ struct MessageRowView: View, @MainActor Equatable {
         }
     }
 
-    private var actions: some View {
+    private var actionTimestamp: some View {
+        Text(shownDate, format: timestampFormat)
+            .font(.caption2.monospacedDigit())
+            .foregroundStyle(AppColor.secondaryText)
+            .lineLimit(1)
+            .fixedSize()
+            .help(MessageActionTimestamp.tooltip(for: shownDate))
+            .accessibilityIdentifier("message.actionTimestamp")
+    }
+
+    private var actionButtons: some View {
         HStack(spacing: 4) {
             Button { showingReactions.toggle() } label: { Image(systemName: "face.smiling") }.accessibilityLabel("Add reaction").help("Tapback")
             Button(action: reply) { Image(systemName: "arrowshape.turn.up.left") }.accessibilityLabel("Reply to message").help("Reply")
             if message.role == .assistant && message.presentation == .text {
                 CopyButton(text: SwarmhubBlock.visibleText(message.finalText), subject: "reply")
             }
-        }.buttonStyle(MessageActionStyle())
-            .popover(isPresented: $showingReactions) {
-                HStack { ForEach(MessageView.tapbacks, id: \.self) { emoji in Button(emoji) { storeRef?.store.toggleReaction(emoji, on: message); showingReactions = false }.buttonStyle(.plain).padding(4).background(message.reactions.contains(emoji) ? AnyShapeStyle(TintShapeStyle().opacity(0.3)) : AnyShapeStyle(.clear), in: RoundedRectangle(cornerRadius: 6))
-                    .overlay { if message.reactions.contains(emoji) { RoundedRectangle(cornerRadius: 6).strokeBorder(.tint, lineWidth: 1.5) } }
-                    .accessibilityAddTraits(message.reactions.contains(emoji) ? .isSelected : []) } }.padding(10)
-            }
+        }
+        .buttonStyle(MessageActionStyle())
+        .popover(isPresented: $showingReactions) {
+            HStack { ForEach(MessageView.tapbacks, id: \.self) { emoji in Button(emoji) { storeRef?.store.toggleReaction(emoji, on: message); showingReactions = false }.buttonStyle(.plain).padding(4).background(message.reactions.contains(emoji) ? AnyShapeStyle(TintShapeStyle().opacity(0.3)) : AnyShapeStyle(.clear), in: RoundedRectangle(cornerRadius: 6))
+                .overlay { if message.reactions.contains(emoji) { RoundedRectangle(cornerRadius: 6).strokeBorder(.tint, lineWidth: 1.5) } }
+                .accessibilityAddTraits(message.reactions.contains(emoji) ? .isSelected : []) } }.padding(10)
+        }
+    }
+
+    private var actions: some View {
+        let placement = MessageActionTimestamp.placement(mine: mine)
+        return HStack(spacing: 6) {
+            if placement == .leading { actionTimestamp }
+            actionButtons
+            if placement == .trailing { actionTimestamp }
+        }
     }
 
     @ViewBuilder private var replyAttachments: some View {
