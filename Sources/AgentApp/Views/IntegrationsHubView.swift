@@ -40,7 +40,7 @@ enum GmailConnect {
         case HerdrGmail.AuthorizationError.invalidLink:
             "The server returned an invalid Gmail authorization link. Check the workspace version and Google OAuth setup, then retry."
         case HerdrGmail.AuthorizationError.callbackPort:
-            "The Gmail callback port doesn’t match this workspace connection. Free the workspace port on this Mac and reconnect the server."
+            "The Google callback port doesn’t match this connection. Update the workspace server and reconnect."
         case let failure as URLError where failure.code == .timedOut:
             "The workspace timed out. Check the connection and try Connect again."
         case HerdrClient.Failure.http(409, _):
@@ -645,7 +645,7 @@ private struct IntegrationsHubContent: View {
                 }
             } catch {
                 guard !Task.isCancelled, isCurrentServer else { return }
-                if provider == .gmail {
+                if provider == .gmail || error as? HerdrGmail.AuthorizationError == .callbackPort {
                     notices[provider] = GmailConnect.failureNotice(error)
                     return
                 }

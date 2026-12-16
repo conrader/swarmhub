@@ -249,8 +249,8 @@ final class MockHTTPProtocol: URLProtocol, @unchecked Sendable {
     nonisolated(unsafe) private static var handlers: [String: Handler] = [:]
     nonisolated(unsafe) private static var requests: [String: AwaitableLog<URLRequest>] = [:]
 
-    static func serve(_ handler: @escaping Handler) -> (host: String, session: URLSession) {
-        let host = "mock-\(UUID().uuidString.lowercased()).test"
+    static func serve(host: String = "mock-\(UUID().uuidString.lowercased()).test",
+                      _ handler: @escaping Handler) -> (host: String, session: URLSession) {
         lock.lock(); handlers[host] = handler; lock.unlock()
         let configuration = URLSessionConfiguration.ephemeral; configuration.protocolClasses = [MockHTTPProtocol.self]
         return (host, URLSession(configuration: configuration))

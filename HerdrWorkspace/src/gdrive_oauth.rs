@@ -528,6 +528,7 @@ fn html_escape(input: &str) -> String {
 
 #[derive(Deserialize)]
 struct StartQuery {
+    callback_port: Option<std::num::NonZeroU16>,
     #[serde(default)]
     label: Option<String>,
     #[serde(default)]
@@ -586,7 +587,8 @@ async fn oauth_start(
         }
     };
 
-    let redirect_uri = redirect_uri_for_port(w.port);
+    let port = query.callback_port.map_or(w.port, |port| port.get());
+    let redirect_uri = redirect_uri_for_port(port);
     let url = global_flows().begin(
         &creds,
         redirect_uri.clone(),

@@ -124,6 +124,7 @@ extension HerdrClient {
     }
 
     func gdriveOAuthStart(label: String, write: Bool, rootFolderId: String?) async throws -> GDriveOAuthStartResponse {
+        let callback = try await GoogleOAuthCallback(base: connectedBaseURL())
         var components = URLComponents()
         components.path = "/api/integrations/gdrive/oauth/start"
         var items = [URLQueryItem(name: "write", value: write ? "1" : "0")]
@@ -134,9 +135,11 @@ extension HerdrClient {
         if let trimmedRoot = rootFolderId?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmedRoot.isEmpty {
             items.append(URLQueryItem(name: "root_folder_id", value: trimmedRoot))
         }
-        components.queryItems = items
+        components.queryItems = items + callback.queryItems
         guard let path = components.string else { throw Failure.invalidURL }
-        return try await gdriveSend(request(path, method: "GET", body: nil, timeout: 15))
+        let reply: GDriveOAuthStartResponse = try await gdriveSend(request(path, method: "GET", body: nil, timeout: 15))
+        try await callback.validate(url: reply.url, redirectUri: reply.redirectUri, on: self)
+        return reply
     }
 
     func gdriveToggle(id: String, enabled: Bool? = nil) async throws -> GDriveAccount {
