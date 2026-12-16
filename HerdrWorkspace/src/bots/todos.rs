@@ -553,6 +553,9 @@ fn insert_plan(
             }
             todos.push(todo);
         }
+        if todos.iter().any(actionable) {
+            let _ = super::missions::reset_backoff(db, bot, now);
+        }
         Ok(Ok(CreatedPlan { todos, keys }))
     })
 }
@@ -732,6 +735,12 @@ pub(crate) fn patch(
                     parent_complete = one(db, bot, parent_id)?.filter(BotTodo::is_open);
                 }
             }
+        }
+        if !unblocked.is_empty()
+            || parent_complete.as_ref().is_some_and(actionable)
+            || (actionable(&todo) && !actionable(&before))
+        {
+            let _ = super::missions::reset_backoff(db, bot, now);
         }
         Ok(Ok(Some(ChangedTodo {
             todo,

@@ -208,3 +208,62 @@ private let missionJSON = """
     #expect(await store.saveMission(in: bot, form: form) != nil)
     #expect(reads.all == ["GET", "GET", "POST", "GET"])
 }
+
+@Test func hybridMissionDecodesWakeModeCycleValueAndBackoffCleanly() throws {
+    let now = Date(timeIntervalSince1970: 1_796_100_000)
+    let backoffMs = Int64((now.timeIntervalSince1970 + 12 * 3_600) * 1000)
+    let hybridJSON = """
+    {"id":9,"bot":"0b2801ec-41db-4b43-8731-4be91848b4e2","objective":"Optimize ROAS","state":"active","pause":null,
+     "interval_seconds":14400,"spent_today_usd":0.0,"cycle":4,"next_ms":1796114400000,"running":false,"stalls":1,"missed":0,
+     "detail":"Checked ad spend","next_step":"Wait for campaign approval","report_due_ms":1796600000000,
+     "created_ms":1796000000000,"updated_ms":1796090000000,
+     "wake_mode":"main_directed","last_cycle_value":"no_op","consecutive_low_value":2,"backoff_until_ms":\(backoffMs)}
+    """
+    let mission = try decodedMission(HerdrClient.ServerMission.self, hybridJSON)
+    #expect(mission.wakeMode == "main_directed" && mission.isMainDirected)
+    #expect(mission.lastCycleValue == "no_op" && mission.consecutiveLowValue == 2)
+    #expect(mission.isBackedOff(now: now))
+    #expect(!mission.isBackedOff(now: now.addingTimeInterval(13 * 3_600)))
+    #expect(MissionCopy.status(mission, now: now) == "Active · main-directed · cycle 4 · backoff in 12 h")
+    #expect(MissionCopy.cadenceSummary(mission, now: now) == "Main-directed · Last: No-op · Backoff in 12 h (2× low-value)")
+    #expect(MissionCopy.kind("skipped_all_quiet") == "Skipped (quiet)")
+    #expect(MissionCopy.wakeMode("main_directed") == "Main-directed")
+    #expect(MissionCopy.wakeMode("self_timer") == "Self-timer")
+    #expect(MissionCopy.cycleValue("productive") == "Productive")
+    #expect(MissionCopy.cycleValue("blocked") == "Blocked")
+
+    // Older server payloads without wake_mode still decode cleanly with safe defaults.
+    let legacy = try decodedMission(HerdrClient.ServerMission.self, missionJSON)
+    #expect(legacy.wakeMode == nil && legacy.effectiveWakeMode == "self_timer" && !legacy.isMainDirected)
+    #expect(MissionCopy.cadenceSummary(legacy, now: now) == nil)
+}
+
+@MainActor @Test func missionFormDetectsWakeModeConflictAndSendsOverrideOnSave() async throws {
+    let fixture = ServerFixture(readOnly: true) { request in
+        let mission = missionJSON.replacingOccurrences(of: #""missed":0"#, with: #""missed":0,"wake_mode":"main_directed""#)
+        if request.httpMethod == "POST" {
+            let updated = missionJSON.replacingOccurrences(of: #""missed":0"#, with: #""missed":0,"wake_mode":"self_timer""#)
+            return (200, Data("{\"mission\":\(updated)}".utf8))
+        }
+        return (200, Data("{\"mission\":\(mission)}".utf8))
+    }
+    let store = fixture.store
+    let bot = Bot(name: "Worker", backend: .herdr)
+    store.bots = [bot]
+    var form = MissionForm()
+    form.baseline = try #require(await store.loadMission(in: bot)?.mission)
+    #expect(form.wakeMode == "main_directed")
+    form.wakeMode = "self_timer"
+    #expect(await store.saveMission(in: bot, form: form) == nil)
+    let post = try #require(MockHTTPProtocol.recorded(fixture.host).last?.bodyData)
+    let body = try #require(JSONSerialization.jsonObject(with: post) as? [String: String])
+    #expect(body["wake_mode"] == "self_timer")
+    #expect(store.liveMission(for: bot)?.wakeMode == "self_timer")
+
+    // Conflict detection fires when server wakeMode changed concurrently.
+    let serverChanged = try decodedMission(
+        HerdrClient.ServerMission.self,
+        missionJSON.replacingOccurrences(of: #""missed":0"#, with: #""missed":0,"wake_mode":"self_timer""#)
+    )
+    #expect(form.conflicts(with: serverChanged))
+}

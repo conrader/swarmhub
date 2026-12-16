@@ -51,6 +51,9 @@ private struct MissionStatusViewBody: View {
             VStack(alignment: .leading, spacing: 8) {
                 VStack(alignment: .leading, spacing: 4) {
                     Text("Mission · \(MissionCopy.status(mission, now: context.date))").font(.caption.weight(.semibold))
+                    if let summary = MissionCopy.cadenceSummary(mission, now: context.date) {
+                        Text(summary).font(.caption).foregroundStyle(mission.isBackedOff(now: context.date) ? AppColor.caution : AppColor.secondaryText)
+                    }
                     Text(mission.objective).font(.callout).lineLimit(3).help(mission.objective)
                     if let metrics = mission.metrics, !metrics.isEmpty {
                         Text(metrics.prefix(3).map(MissionCopy.metric).joined(separator: " · "))
@@ -82,6 +85,7 @@ struct MissionForm {
     var editedObjective: String?
     var editedRhythm: Int?
     var editedBudget: String?
+    var editedWakeMode: String?
     var objective: String {
         get { editedObjective ?? baseline?.objective ?? "" }
         set { editedObjective = newValue }
@@ -94,12 +98,17 @@ struct MissionForm {
         get { editedBudget ?? baseline?.dailyBudgetUsd.map(MissionCopy.number) ?? "" }
         set { editedBudget = newValue }
     }
+    var wakeMode: String {
+        get { editedWakeMode ?? baseline?.effectiveWakeMode ?? "main_directed" }
+        set { editedWakeMode = newValue }
+    }
 
     func conflicts(with latest: HerdrClient.ServerMission?) -> Bool {
         baseline?.id != latest?.id
             || (editedObjective != nil && baseline?.objective != latest?.objective)
             || (editedRhythm != nil && baseline?.intervalSeconds != latest?.intervalSeconds)
             || (editedBudget != nil && baseline?.dailyBudgetUsd != latest?.dailyBudgetUsd)
+            || (editedWakeMode != nil && baseline?.effectiveWakeMode != latest?.effectiveWakeMode)
     }
 }
 
@@ -133,8 +142,15 @@ struct MissionSheet: View {
                         .lineLimit(2).help("\(bot.name)’s mission").accessibilityAddTraits(.isHeader)
                     if let mission {
                         TimelineView(.periodic(from: .now, by: 30)) { context in
-                            Text(MissionCopy.status(mission, now: context.date))
-                                .font(.subheadline).foregroundStyle(AppColor.secondaryText)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(MissionCopy.status(mission, now: context.date))
+                                    .font(.subheadline).foregroundStyle(AppColor.secondaryText)
+                                if let summary = MissionCopy.cadenceSummary(mission, now: context.date) {
+                                    Text(summary)
+                                        .font(.caption)
+                                        .foregroundStyle(mission.isBackedOff(now: context.date) ? AppColor.caution : AppColor.secondaryText)
+                                }
+                            }
                         }
                     }
                 }
@@ -158,11 +174,20 @@ struct MissionSheet: View {
                         }
                     }
                     HStack(alignment: .top, spacing: 24) {
+                        SettingBlock(title: "Wake mode") {
+                            Picker("Wake mode", selection: $form.wakeMode) {
+                                ForEach(MissionCopy.wakeModes, id: \.self) { Text(MissionCopy.wakeMode($0)).tag($0) }
+                            }.labelsHidden().fixedSize()
+                            Text(form.wakeMode == "main_directed"
+                                ? "Woken by the chief of staff when work is ready."
+                                : "Runs on its own periodic heartbeat timer.")
+                                .font(.callout).foregroundStyle(AppColor.secondaryText)
+                        }
                         SettingBlock(title: "Rhythm") {
                             Picker("Rhythm", selection: $form.rhythm) {
                                 ForEach(rhythms, id: \.self) { Text(MissionCopy.rhythm($0)).tag($0) }
                             }.labelsHidden().fixedSize()
-                            Text("How often the bot comes back to it.").font(.callout).foregroundStyle(AppColor.secondaryText)
+                            Text("How often a self-timer mission comes back to it.").font(.callout).foregroundStyle(AppColor.secondaryText)
                         }
                         SettingBlock(title: "Daily budget") {
                             TextField("None", text: $form.budget).textFieldStyle(.roundedBorder).frame(width: 110)

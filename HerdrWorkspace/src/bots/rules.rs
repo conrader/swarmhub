@@ -342,6 +342,9 @@ pub(crate) fn note_person_steer(db: &Connection, key: &str) -> rusqlite::Result<
             [format!("person_steered:{task}")],
         )?;
     }
+    if let super::Who::Bot(bot) = super::of_launch(db, key)? {
+        let _ = super::missions::reset_backoff(db, &bot.id, crate::history::now());
+    }
     Ok(())
 }
 

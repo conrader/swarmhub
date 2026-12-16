@@ -527,6 +527,7 @@ fn record_event(
         "UPDATE triggers SET last_fired_ms=?2,updated_ms=?2 WHERE id=?1",
         params![trigger.id, ctx.now],
     )?;
+    let _ = crate::bots::missions::reset_backoff(ctx.db, &trigger.owner_bot, ctx.now);
     if codejob.is_some() && codejob::hold_follower(ctx, trigger.id, event_id)? {
         return Ok(Some((event_id, true)));
     }
@@ -554,6 +555,19 @@ fn record_event(
         ctx.db.execute("UPDATE trigger_events SET outcome_summary=?2 WHERE id=?1", params![event_id, why])?;
     }
     Ok(Some((event_id, true)))
+}
+
+/// Test helper that dispatches one webhook event through `record_event`.
+#[cfg(test)]
+pub(crate) fn fire_webhook_for_test(
+    ctx: &Ctx<'_>,
+    trigger_id: i64,
+    dedupe_key: &str,
+    severity: &str,
+    summary: &str,
+) -> rusqlite::Result<Option<(i64, bool)>> {
+    let trigger = one(ctx.db, trigger_id)?.expect("trigger exists");
+    record_event(ctx, &trigger, dedupe_key, severity, summary, &serde_json::json!({}), None)
 }
 
 /// Over `trigger_event_batches b`: the event is in a wake the owner may have seen, one that is being typed, was

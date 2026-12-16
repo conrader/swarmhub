@@ -576,6 +576,16 @@ fn parse_tool_call(name: &str, args: &Value) -> Result<Action, String> {
             reason: required_str(args, "reason")?.to_owned(),
             bot: optional_str(args, "bot"),
         },
+        "mission_wake" => cli::Ask::MissionWake {
+            bot: required_str(args, "bot")?.to_owned(),
+            focus: optional_str(args, "focus"),
+            cleanup: args
+                .get("cleanup")
+                .filter(|v| !v.is_null())
+                .map(|v| v.as_bool().ok_or_else(|| "Argument `cleanup` must be a boolean.".to_owned()))
+                .transpose()?
+                .unwrap_or(false),
+        },
         "fleet_note_set" => cli::Ask::FleetNoteSet {
             key: required_str(args, "key")?.to_owned(),
             text: required_str(args, "text")?.to_owned(),
@@ -610,6 +620,13 @@ fn parse_tool_call(name: &str, args: &Value) -> Result<Action, String> {
                 "outcome": outcome,
                 "did": required_str(args, "did")?,
             });
+            if let Some(value) = optional_str(args, "value") {
+                let value = value.to_ascii_lowercase();
+                if !matches!(value.as_str(), "productive" | "blocked" | "no_op") {
+                    return Err("Argument `value` must be one of: productive, blocked, no_op.".into());
+                }
+                report["value"] = json!(value);
+            }
             for key in ["next", "learned", "question"] {
                 if let Some(value) = optional_str(args, key) {
                     report[key] = json!(value);
@@ -1201,6 +1218,7 @@ fn tool_definitions() -> Value {
                 "properties": {
                     "cycle": { "type": "string", "description": "Exact cycle token given in the mission cycle prompt." },
                     "outcome": { "type": "string", "enum": ["progress", "no_progress", "blocked", "complete", "failed"], "description": "Use progress for a new result, no_progress for a monitoring cycle, or blocked for a needed decision. A complete report counts as progress and a failed report counts as a stall." },
+                    "value": { "type": "string", "enum": ["productive", "blocked", "no_op"], "description": "Honest cycle value for deterministic auto-backoff (12h -> 24h -> 72h): productive (real progress), blocked (waiting on decision/dependency), or no_op (nothing actionable changed). Defaults to productive." },
                     "did": { "type": "string", "description": "What this cycle did and its concrete result." },
                     "next": { "type": "string", "description": "What the next cycle should start with." },
                     "learned": { "type": "string", "description": "A fact or decision worth keeping for later cycles." },
@@ -1240,6 +1258,20 @@ fn tool_definitions() -> Value {
                     "bot": { "type": "string", "description": "Another bot's name. Only the main bot may set it." }
                 },
                 "required": ["objective", "reason"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "mission_wake",
+            "description": "Main bot only: start one tracked mission cycle on a worker bot with an optional targeted focus. Only wake bots with genuine unblocked Todos, `cleanup_due` stalling Todos (pass `cleanup: true`), or high-leverage work; never wake skip_recommended bots without an explicit cross-bot priority.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "bot": { "type": "string", "description": "Name of the worker bot to wake." },
+                    "focus": { "type": "string", "description": "Optional targeted focus for this cycle (up to 800 characters)." },
+                    "cleanup": { "type": "boolean", "description": "Set true when nudging a `cleanup_due` bot to audit stalling Todos (stamps the 24h `last_cleanup_nudge_ms` cooldown and directs the bot to verify/close via `todo_done`, drop obsolete items via `todo_dismiss`, or escalate blockers)." }
+                },
+                "required": ["bot"],
                 "additionalProperties": false
             }
         },
@@ -1822,6 +1854,7 @@ mod tests {
             "mission_report",
             "mission_note",
             "mission_set",
+            "mission_wake",
             "fleet_note_set",
             "fleet_note_clear",
             "fleet_note_list",
@@ -2271,5 +2304,45 @@ mod tests {
         ));
         assert!(parse_tool_call("whatsapp_approve", &json!({"draft_id": "abc"})).is_err());
         assert!(parse_tool_call("whatsapp_send", &json!({"chat_jid": "x", "body": "y"})).is_err());
+    }
+
+    #[test]
+    fn mcp_mission_wake_and_report_value_parse_and_validate() {
+        let wake = parse_tool_call("mission_wake", &json!({"bot": "Growth", "focus": "Ship v2"})).unwrap();
+        assert!(matches!(
+            wake,
+            Action::Bot(cli::Ask::MissionWake { ref bot, ref focus, cleanup: false })
+                if bot == "Growth" && focus.as_deref() == Some("Ship v2")
+        ));
+        let cleanup_wake = parse_tool_call(
+            "mission_wake",
+            &json!({"bot": "NetROAS", "focus": "Audit stale queue", "cleanup": true}),
+        )
+        .unwrap();
+        assert!(matches!(
+            cleanup_wake,
+            Action::Bot(cli::Ask::MissionWake { ref bot, ref focus, cleanup: true })
+                if bot == "NetROAS" && focus.as_deref() == Some("Audit stale queue")
+        ));
+        assert!(
+            parse_tool_call("mission_wake", &json!({"bot": "NetROAS", "cleanup": "yes"})).is_err()
+        );
+        let report = parse_tool_call(
+            "mission_report",
+            &json!({"cycle": "tok-1", "outcome": "no_progress", "value": "no_op", "did": "Nothing changed"}),
+        )
+        .unwrap();
+        let Action::Bot(cli::Ask::MissionReport { report_json }) = report else {
+            panic!("expected MissionReport");
+        };
+        let parsed_val: Value = serde_json::from_str(&report_json).unwrap();
+        assert_eq!(parsed_val["value"], "no_op");
+        assert!(
+            parse_tool_call(
+                "mission_report",
+                &json!({"cycle": "tok-1", "outcome": "progress", "value": "bogus", "did": "x"})
+            )
+            .is_err()
+        );
     }
 }

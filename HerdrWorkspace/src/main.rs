@@ -3002,7 +3002,10 @@ async fn send_message_inner(
             _ => None,
         }
     });
-    if bot_id.is_some() {
+    if let Some(ref bid) = bot_id {
+        if let Ok(db) = w.history.db() {
+            let _ = bots::missions::reset_backoff(&db, bid, history::now());
+        }
         let tag = format!("[SwarmHub message #{record}]\n");
         if prompt.len() + tag.len() <= core::MAX_TASK_BYTES {
             prompt.insert_str(0, &tag);

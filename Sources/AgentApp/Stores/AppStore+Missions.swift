@@ -144,7 +144,8 @@ extension AppStore {
                   let amount = MissionCopy.budget(verified.budget) else { return "Check the mission direction and daily budget." }
             let set = try await client.setMission(direction, intervalSeconds: verified.editedRhythm,
                 dailyBudgetUSD: verified.editedBudget == nil ? nil : amount,
-                noBudget: verified.editedBudget != nil && amount == nil, for: bot.id)
+                noBudget: verified.editedBudget != nil && amount == nil,
+                wakeMode: verified.editedWakeMode, for: bot.id)
             if let set { herdrMissions[bot.id] = set }
             return nil
         } catch { return Self.missionFailure(error) }

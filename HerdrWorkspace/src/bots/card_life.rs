@@ -381,6 +381,13 @@ fn close_at(db: &rusqlite::Connection, now: i64, id: i64, state: &str, note: Opt
         params![id, state, note, now],
     )?;
     if changed == 1 {
+        if matches!(state, "answered" | "answered_in_chat")
+            && let Some(bot_id) = db
+                .query_row("SELECT bot FROM bot_cards WHERE id=?1", [id], |r| r.get::<_, String>(0))
+                .optional()?
+        {
+            let _ = super::missions::reset_backoff(db, &bot_id, now);
+        }
         let default_state = if matches!(state, "answered" | "answered_in_chat") { "answered" } else { "superseded" };
         db.execute(
             "UPDATE bot_card_defaults SET state=?2,settled_ms=?3

@@ -34,9 +34,21 @@ extension HerdrClient {
         let detail: String
         let nextStep: String
         var metrics: [Metric]? = nil
+        /// `main_directed` (woken by main bot) or `self_timer` (standalone periodic heartbeat).
+        var wakeMode: String? = nil
+        /// Last cycle value reported for auto-backoff: `productive`, `blocked` or `no_op`.
+        var lastCycleValue: String? = nil
+        var consecutiveLowValue: Int? = nil
+        var backoffUntilMs: Int64? = nil
 
         var isLive: Bool { state != "stopped" }
         var isPaused: Bool { state == "paused" }
+        var effectiveWakeMode: String { wakeMode ?? "self_timer" }
+        var isMainDirected: Bool { effectiveWakeMode == "main_directed" }
+        func isBackedOff(now: Date) -> Bool {
+            guard let backoffUntilMs else { return false }
+            return Double(backoffUntilMs) / 1000 > now.timeIntervalSince1970
+        }
     }
 
     /// A line of a mission's journal.
@@ -64,11 +76,12 @@ extension HerdrClient {
     }
 
     /// Sets the bot's mission, or changes the one it has: its journal and metrics stay.
-    func setMission(_ objective: String, intervalSeconds: Int?, dailyBudgetUSD: Double?, noBudget: Bool = false, for bot: UUID) async throws -> ServerMission? {
+    func setMission(_ objective: String, intervalSeconds: Int?, dailyBudgetUSD: Double?, noBudget: Bool = false, wakeMode: String? = nil, for bot: UUID) async throws -> ServerMission? {
         var body: [String: Any] = ["objective": objective]
         if let intervalSeconds { body["interval_seconds"] = intervalSeconds }
         if let dailyBudgetUSD { body["daily_budget_usd"] = dailyBudgetUSD }
         if noBudget { body["no_budget"] = true }
+        if let wakeMode { body["wake_mode"] = wakeMode }
         let answer: MissionAnswer = try await post("/api/bots/\(bot.uuidString.lowercased())/mission", body)
         return answer.mission
     }
@@ -116,6 +129,48 @@ enum MissionCopy {
         return "in \((seconds + 43_200) / 86_400) d"
     }
 
+    static let wakeModes = ["main_directed", "self_timer"]
+
+    static func wakeMode(_ mode: String) -> String {
+        switch mode {
+        case "main_directed": "Main-directed"
+        case "self_timer": "Self-timer"
+        default: mode.replacingOccurrences(of: "_", with: " ").capitalized
+        }
+    }
+
+    static func cycleValue(_ value: String) -> String {
+        switch value {
+        case "productive": "Productive"
+        case "blocked": "Blocked"
+        case "no_op": "No-op"
+        default: value.replacingOccurrences(of: "_", with: " ").capitalized
+        }
+    }
+
+    static func backoffSummary(_ mission: HerdrClient.ServerMission, now: Date) -> String? {
+        guard mission.isBackedOff(now: now), let untilMs = mission.backoffUntilMs else { return nil }
+        let count = mission.consecutiveLowValue ?? 0
+        if count > 1 {
+            return "Backoff \(until(untilMs, now: now)) (\(count)× low-value)"
+        }
+        return "Backoff \(until(untilMs, now: now))"
+    }
+
+    static func cadenceSummary(_ mission: HerdrClient.ServerMission, now: Date) -> String? {
+        var parts: [String] = []
+        if let mode = mission.wakeMode {
+            parts.append(wakeMode(mode))
+        }
+        if let value = mission.lastCycleValue {
+            parts.append("Last: \(cycleValue(value))")
+        }
+        if let backoff = backoffSummary(mission, now: now) {
+            parts.append(backoff)
+        }
+        return parts.isEmpty ? nil : parts.joined(separator: " · ")
+    }
+
     static func status(_ mission: HerdrClient.ServerMission, now: Date) -> String {
         switch (mission.state, mission.pause) {
         case ("stopped", _): return "Stopped"
@@ -124,6 +179,17 @@ enum MissionCopy {
         case ("paused", _): return "Paused"
         default:
             if mission.running { return "Working on cycle \(mission.cycle)" }
+            if mission.isMainDirected {
+                var parts = ["Active", "main-directed"]
+                if mission.cycle > 0 { parts.append("cycle \(mission.cycle)") }
+                if let untilMs = mission.backoffUntilMs, mission.isBackedOff(now: now) {
+                    parts.append("backoff \(until(untilMs, now: now))")
+                }
+                return parts.joined(separator: " · ")
+            }
+            if let untilMs = mission.backoffUntilMs, mission.isBackedOff(now: now) {
+                return "Active · cycle \(mission.cycle) · backoff \(until(untilMs, now: now))"
+            }
             return mission.cycle == 0 ? "Starting" : "Active · cycle \(mission.cycle) · next \(until(mission.nextMs, now: now))"
         }
     }
@@ -149,6 +215,7 @@ enum MissionCopy {
         case "missed": "Missed"
         case "signal": "Arrived"
         case "changed": "Changed"
+        case "skipped_all_quiet": "Skipped (quiet)"
         default: kind.capitalized
         }
     }

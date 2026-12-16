@@ -200,6 +200,15 @@ pub(crate) enum Ask {
         /// Another bot's name: only the chief of staff sets it.
         bot: Option<String>,
     },
+    MissionWake {
+        /// Worker bot name (or ID): only the chief of staff wakes it.
+        bot: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        focus: Option<String>,
+        /// Stamp 24h cleanup nudge cooldown and direct the bot to audit stalling Todos (#45199/#45429).
+        #[serde(default)]
+        cleanup: bool,
+    },
     FleetNoteSet { key: String, text: String },
     FleetNoteClear { key: String },
     FleetNoteList,
@@ -585,6 +594,77 @@ fn parse(
             },
             _ => return Err("Use bot fleet-note set KEY TEXT, clear KEY or list.".into()),
         },
+        ("bot", "mission") => {
+            const MISSION_USAGE: &str = "Use bot mission status, board, note TEXT, report [--value productive|blocked|no_op] JSON_OR_-, or wake NAME [--focus TEXT] [--cleanup].";
+            match rest {
+                ["status"] => Ask::MissionStatus,
+                ["board"] => Ask::MissionBoard,
+                ["note", words @ ..] => Ask::MissionNote {
+                    text: text(words, "Write the mission note.")?,
+                },
+                ["wake", name, flags @ ..] => {
+                    let mut cleanup = false;
+                    let mut focus_words: Option<Vec<&str>> = None;
+                    let mut i = 0;
+                    while i < flags.len() {
+                        match flags[i] {
+                            "--cleanup" => {
+                                cleanup = true;
+                                i += 1;
+                            }
+                            "--focus" => {
+                                if focus_words.is_some() {
+                                    return Err(MISSION_USAGE.into());
+                                }
+                                let mut collected = Vec::new();
+                                i += 1;
+                                while i < flags.len() {
+                                    if flags[i] == "--cleanup" {
+                                        cleanup = true;
+                                        i += 1;
+                                        break;
+                                    }
+                                    collected.push(flags[i]);
+                                    i += 1;
+                                }
+                                if collected.is_empty() {
+                                    return Err("Write the targeted focus text after --focus.".into());
+                                }
+                                focus_words = Some(collected);
+                            }
+                            _ => return Err(MISSION_USAGE.into()),
+                        }
+                    }
+                    let focus = match focus_words {
+                        Some(words) => Some(text(&words, "Write the targeted focus text after --focus.")?),
+                        None => None,
+                    };
+                    Ask::MissionWake {
+                        bot: (*name).into(),
+                        focus,
+                        cleanup,
+                    }
+                }
+                ["report", "--value", value, words @ ..] => {
+                    let value = value.trim().to_ascii_lowercase();
+                    if !matches!(value.as_str(), "productive" | "blocked" | "no_op") {
+                        return Err("`--value` must be one of: productive, blocked, no_op.".into());
+                    }
+                    let raw = text(words, "Send the mission report JSON (or `-` on stdin).")?;
+                    let mut parsed: serde_json::Value = serde_json::from_str(&raw)
+                        .map_err(|e| format!("Invalid mission report JSON: {e}"))?;
+                    let Some(obj) = parsed.as_object_mut() else {
+                        return Err("Mission report must be a JSON object.".into());
+                    };
+                    obj.insert("value".into(), serde_json::Value::String(value));
+                    Ask::MissionReport { report_json: parsed.to_string() }
+                }
+                ["report", words @ ..] => Ask::MissionReport {
+                    report_json: text(words, "Send the mission report JSON (or `-` on stdin).")?,
+                },
+                _ => return Err(MISSION_USAGE.into()),
+            }
+        }
         ("bot", "card") => {
             const CARD: &str = "Use bot card list, bot card withdraw ID REASON, or bot card keep ID.";
             let card = |word: &&str| id(Some(word)).map_err(|_| "Give the number of the card, as in `bot card keep 12` (see `bot card list`).".to_owned());
@@ -1460,5 +1540,61 @@ mod tests {
             assert!(hint.contains("file paths") && hint.contains("2500"), "{hint}");
         }
         assert!(payload_advisory_for_ask(&Ask::List).is_none());
+    }
+
+    #[test]
+    fn mission_cli_parses_wake_and_report_value() {
+        assert!(matches!(ask("bot", "mission status"), Ask::MissionStatus));
+        assert!(matches!(ask("bot", "mission board"), Ask::MissionBoard));
+        let Ask::MissionWake { bot, focus, cleanup } = ask("bot", "mission wake NetROAS --focus Audit spend") else {
+            panic!("expected MissionWake");
+        };
+        assert_eq!(bot, "NetROAS");
+        assert_eq!(focus.as_deref(), Some("Audit spend"));
+        assert!(!cleanup);
+
+        let Ask::MissionWake { bot, focus, cleanup } = ask("bot", "mission wake Growth") else {
+            panic!("expected MissionWake without focus");
+        };
+        assert_eq!(bot, "Growth");
+        assert_eq!(focus, None);
+        assert!(!cleanup);
+
+        let Ask::MissionWake { bot, focus, cleanup } = ask("bot", "mission wake NetROAS --cleanup") else {
+            panic!("expected MissionWake with --cleanup");
+        };
+        assert_eq!(bot, "NetROAS");
+        assert_eq!(focus, None);
+        assert!(cleanup);
+
+        let Ask::MissionWake { bot, focus, cleanup } =
+            ask("bot", "mission wake NetROAS --focus Audit stale todos --cleanup")
+        else {
+            panic!("expected MissionWake with --focus and trailing --cleanup");
+        };
+        assert_eq!(bot, "NetROAS");
+        assert_eq!(focus.as_deref(), Some("Audit stale todos"));
+        assert!(cleanup);
+
+        let Ask::MissionWake { bot, focus, cleanup } =
+            ask("bot", "mission wake NetROAS --cleanup --focus Clean queue")
+        else {
+            panic!("expected MissionWake with leading --cleanup and --focus");
+        };
+        assert_eq!(bot, "NetROAS");
+        assert_eq!(focus.as_deref(), Some("Clean queue"));
+        assert!(cleanup);
+
+        let Ask::MissionReport { report_json } =
+            ask("bot", r#"mission report --value no_op {"cycle":"abc","outcome":"no_progress","did":"Checked"}"#)
+        else {
+            panic!("expected MissionReport");
+        };
+        let parsed_report: serde_json::Value = serde_json::from_str(&report_json).unwrap();
+        assert_eq!(parsed_report["value"], "no_op");
+        assert!(parsed("bot", r#"mission report --value invalid {"cycle":"a","outcome":"progress","did":"x"}"#).is_err());
+        assert!(parsed("bot", "mission wake").is_err());
+        assert!(parsed("bot", "mission wake NetROAS --focus").is_err());
+        assert!(parsed("bot", "mission wake NetROAS --focus --cleanup").is_err());
     }
 }
