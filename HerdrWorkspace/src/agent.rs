@@ -455,7 +455,8 @@ fn launch_claude() -> Result<(), Box<dyn std::error::Error>> {
             json!({"type":"command","command":command,"timeout":55,"onFailure":"block"})
         );
     }
-    let review_helper = !every_tool && review_launch;
+    // Keep review launches read-only even when per-tool approval is enabled.
+    let review_helper = review_launch;
     // Custom templates can supply their own launch and permission arguments.
     let auto_mode = configure_claude_auto(
         &mut settings,
@@ -687,9 +688,7 @@ fn claude_permission_args(
     review_helper: bool,
     auto_mode: bool,
 ) -> Vec<&'static str> {
-    if every_tool {
-        vec!["--permission-mode", "default"]
-    } else if review_helper {
+    if review_helper {
         vec![
             "--tools",
             "Read,Glob,Grep",
@@ -697,6 +696,8 @@ fn claude_permission_args(
             "dontAsk",
             "--strict-mcp-config",
         ]
+    } else if every_tool {
+        vec!["--permission-mode", "default"]
     } else if auto_mode {
         vec!["--permission-mode", "auto"]
     } else {
@@ -930,16 +931,24 @@ mod auto_tests {
             json!(["Read", "Glob", "Grep"])
         );
 
+        let read_only = vec![
+            "--tools",
+            "Read,Glob,Grep",
+            "--permission-mode",
+            "dontAsk",
+            "--strict-mcp-config",
+        ];
+        assert_eq!(super::claude_permission_args(false, true, false), read_only);
+        assert_eq!(super::claude_permission_args(false, true, true), read_only);
+        // Per-tool approval must never override the read-only review contract.
+        assert_eq!(super::claude_permission_args(true, true, false), read_only);
+        assert_eq!(super::claude_permission_args(true, true, true), read_only);
         assert_eq!(
-            super::claude_permission_args(false, true, false),
-            vec!["--tools", "Read,Glob,Grep", "--permission-mode", "dontAsk", "--strict-mcp-config"]
+            super::claude_permission_args(true, false, false),
+            vec!["--permission-mode", "default"]
         );
         assert_eq!(
-            super::claude_permission_args(false, true, true),
-            vec!["--tools", "Read,Glob,Grep", "--permission-mode", "dontAsk", "--strict-mcp-config"]
-        );
-        assert_eq!(
-            super::claude_permission_args(true, true, true),
+            super::claude_permission_args(true, false, true),
             vec!["--permission-mode", "default"]
         );
         assert_eq!(

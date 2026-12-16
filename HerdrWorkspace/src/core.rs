@@ -14,6 +14,7 @@ const LABEL_VALUE: &str = "agent";
 const VAULT_KID_LABEL: &str = "swarmhub.vault_kid";
 const LAUNCH_LABEL: &str = "swarmhub.launch";
 const REVIEW_TEMPLATE: &str = "swarmhub.review-template";
+const LEGACY_REVIEW_TEMPLATE: &str = "swarmhub.astra-template";
 const TEMPLATE_LABEL: &str = "swarmhub.direct-template";
 /// A terminal that signs an AI program in again (`crate::ai_sign_in`): never a bot's agent, never in the roster.
 const SIGN_IN_VALUE: &str = "sign-in";
@@ -1948,10 +1949,16 @@ impl Terminal {
         if self.template.is_none()
             && self.launch_key().is_some()
             && self.labels.get(LABEL).is_some_and(|label| label == LABEL_VALUE)
-            && let Some(name) = self.labels.get(REVIEW_TEMPLATE)
-            && valid_name(name)
         {
-            self.template = Some(name.clone());
+            if let Some(name) = self.labels.get(REVIEW_TEMPLATE) {
+                if valid_name(name) {
+                    self.template = Some(name.clone());
+                }
+            } else if let Some(name) = self.labels.get(LEGACY_REVIEW_TEMPLATE)
+                && matches!(name.as_str(), "codex" | "swarmhub-codex")
+            {
+                self.template = Some(name.clone());
+            }
         }
         if self.template.is_none() && self.uses_opencode_api() {
             self.template = self.labels.get(TEMPLATE_LABEL).cloned();
@@ -3381,6 +3388,62 @@ Started background server.\n\
             .unwrap()
             .to_owned();
         assert!(!Path::new(&pinned_path).exists());
+    }
+
+    #[test]
+    fn hydrate_template_supports_legacy_astra_label_for_pinned_codex_reviews() {
+        let make = |labels: Value| {
+            let mut t: Terminal = serde_json::from_value(json!({
+                "address": "t9",
+                "created_ms": 55,
+                "name": "review-1-t1",
+                "state": "live",
+                "template": null,
+                "labels": labels
+            }))
+            .unwrap();
+            t.hydrate_template();
+            t
+        };
+
+        for legacy in ["codex", "swarmhub-codex"] {
+            let t = make(json!({
+                LABEL: LABEL_VALUE,
+                LAUNCH_LABEL: "legacy-key",
+                LEGACY_REVIEW_TEMPLATE: legacy
+            }));
+            assert_eq!(t.template.as_deref(), Some(legacy));
+            assert!(t.managed());
+        }
+
+        // New review label takes precedence over the legacy fallback.
+        let both = make(json!({
+            LABEL: LABEL_VALUE,
+            LAUNCH_LABEL: "both-key",
+            REVIEW_TEMPLATE: "swarmhub-claude",
+            LEGACY_REVIEW_TEMPLATE: "swarmhub-codex"
+        }));
+        assert_eq!(both.template.as_deref(), Some("swarmhub-claude"));
+
+        // Non-Codex legacy values or missing workspace/launch labels must not hydrate.
+        let non_codex = make(json!({
+            LABEL: LABEL_VALUE,
+            LAUNCH_LABEL: "bad-key",
+            LEGACY_REVIEW_TEMPLATE: "swarmhub-claude"
+        }));
+        assert_eq!(non_codex.template, None);
+
+        let unowned = make(json!({
+            LAUNCH_LABEL: "unowned-key",
+            LEGACY_REVIEW_TEMPLATE: "swarmhub-codex"
+        }));
+        assert_eq!(unowned.template, None);
+
+        let no_launch = make(json!({
+            LABEL: LABEL_VALUE,
+            LEGACY_REVIEW_TEMPLATE: "swarmhub-codex"
+        }));
+        assert_eq!(no_launch.template, None);
     }
 }
 
