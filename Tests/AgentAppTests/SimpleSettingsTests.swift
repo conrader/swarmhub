@@ -90,6 +90,20 @@ private final class AttributesOnlyKeyStore: KeyStore, @unchecked Sendable {
             { "bot_name": "Chief", "access": "read_draft" },
             { "bot_name": "Scout", "access": "read" }
           ]
+        },
+        {
+          "id": "acc_02",
+          "email": "readonly@example.com",
+          "label": "Archive",
+          "scopes": "readonly",
+          "can_send": false,
+          "enabled": true,
+          "last_history_id": null,
+          "last_sync_ms": null,
+          "last_error": null,
+          "created_ms": 1700000000000,
+          "updated_ms": 1700000000000,
+          "grants": []
         }
       ]
     }
@@ -101,13 +115,17 @@ private final class AttributesOnlyKeyStore: KeyStore, @unchecked Sendable {
     #expect(listing.vaultConfigured)
     #expect(listing.oauthVaultKey == "google oauth client")
     #expect(listing.redirectUri == "http://127.0.0.1:8787/api/integrations/google/oauth/callback")
-    #expect(listing.accounts.count == 1)
+    #expect(listing.accounts.count == 2)
     let account = listing.accounts[0]
     #expect(account.email == "ops@example.com")
-    #expect(account.scopeBadge == "Read-only")
+    #expect(account.scopeBadge == "Read & Send")
     #expect(account.access(for: "chief") == .readDraft)
     #expect(account.access(for: "Scout") == .read)
     #expect(account.access(for: "Other") == .none)
+    #expect(listing.accounts[1].scopeBadge == "Read-only")
+    #expect(HerdrGmail.Access.none.label == "Off")
+    #expect(HerdrGmail.Access.read.label == "Read & Search")
+    #expect(HerdrGmail.Access.readDraft.label == "Read & Draft")
     #expect((try? HerdrGmail.validatedAccountId("acc_01-ok")) == "acc_01-ok")
     #expect((try? HerdrGmail.validatedAccountId("../bad")) == nil)
 }

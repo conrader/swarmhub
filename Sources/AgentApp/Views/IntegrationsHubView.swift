@@ -340,6 +340,8 @@ private struct IntegrationsHubContent: View {
                     } else if let issue = account.connectionIssue {
                         status("Needs attention", color: .orange)
                         Text(issue).font(.caption).foregroundStyle(.secondary)
+                    } else if let scopeBadge = account.scopeBadge {
+                        Text(scopeBadge).font(.caption).foregroundStyle(.secondary)
                     }
                 }
                 Spacer()
@@ -407,8 +409,8 @@ private struct IntegrationsHubContent: View {
                 if account.defaults != nil {
                     Button("Edit defaults…") { defaultsAccount = account }
                 }
-                if provider != .gmail && account.whatsapp == nil && !account.elevatedAccess {
-                    Button("Authorize write access…") {
+                if account.whatsapp == nil && !account.elevatedAccess {
+                    Button(provider == .gmail ? "Authorize sending…" : "Authorize write access…") {
                         connect(provider, upgrading: account.id)
                     }
                     .help("Choose \(account.name) when Google asks which account to authorize.")
@@ -442,7 +444,7 @@ private struct IntegrationsHubContent: View {
     private func botRow(_ bot: String, account: IntegrationAccount, provider: IntegrationProvider) -> some View {
         let access = account.access(for: bot)
         let elevated = provider.elevatedAccess
-        let choices: [IntegrationAccess] = provider != .gmail && (account.elevatedAccess || access == elevated) ? [.none, .read, elevated] : [.none, .read]
+        let choices: [IntegrationAccess] = account.elevatedAccess || access == elevated ? [.none, .read, elevated] : [.none, .read]
         let allowGroups = account.whatsapp?.grant(for: bot).allowGroups ?? false
         return HStack(spacing: 12) {
             Text(bot).font(.callout)
@@ -462,7 +464,7 @@ private struct IntegrationsHubContent: View {
                     try await $0.setIntegrationGrant(provider, id: account.id, bot: bot, access: next, allowGroups: allowGroups)
                 }
             })) {
-                ForEach(choices) { choice in Text(choice.title).tag(choice) }
+                ForEach(choices) { choice in Text(choice.title(for: provider)).tag(choice) }
             }
             .labelsHidden()
             .fixedSize()
@@ -631,7 +633,7 @@ private struct IntegrationsHubContent: View {
                         goal = .connect(provider, listing: listing)
                     }
                     let url = try await client.integrationOAuthURL(
-                        provider, elevated: accountID != nil, driveFolderID: driveFolderID
+                        provider, elevated: accountID != nil || provider == .gmail, driveFolderID: driveFolderID
                     )
                     guard !Task.isCancelled, isCurrentServer, url.scheme == "https", url.host != nil else {
                         throw HerdrClient.Failure.invalidURL

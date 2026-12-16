@@ -9,20 +9,37 @@ struct IntegrationsHubTests {
         #expect(IntegrationCardStatus(accounts: accounts, loadIssue: "Refresh failed") == .loadIssue("Refresh failed"))
     }
 
-    @Test func gmailLimitsLegacyDraftGrantsToRead() async throws {
+    @Test func gmailPreservesDraftGrantsAndSendCapability() async throws {
         let fixture = MockHTTPProtocol.serve { _ in
-            var account = Self.googleAccount(id: "legacy", lastError: "")
-            account["grants"] = [
+            var sendAccount = Self.googleAccount(id: "send-enabled", lastError: "")
+            sendAccount["can_send"] = true
+            sendAccount["scopes"] = "read_send"
+            sendAccount["grants"] = [
                 ["bot_name": "Chief", "access": "read_draft"],
-                ["bot_name": "Scout", "access": "none"],
+                ["bot_name": "Scout", "access": "read"],
+                ["bot_name": "Watcher", "access": "none"],
             ]
-            return (200, Self.integrationResponse(accounts: [account]))
+            let readOnlyAccount = Self.googleAccount(id: "read-only", lastError: "")
+            return (200, Self.integrationResponse(accounts: [sendAccount, readOnlyAccount]))
         }
         let client = HerdrClient(baseURL: URL(string: "https://\(fixture.host)")!, token: "fixture", session: fixture.session)
         let listing = try await client.integrationAccounts(.gmail)
-        let account = try #require(listing.accounts.first)
-        #expect(account.access(for: "Chief") == .read)
-        #expect(account.access(for: "Scout") == .none)
+        let sendAccount = try #require(listing.accounts.first { $0.id == "send-enabled" })
+        #expect(sendAccount.elevatedAccess)
+        #expect(sendAccount.scopeBadge == "Read & Send")
+        #expect(sendAccount.access(for: "Chief") == .readDraft)
+        #expect(sendAccount.access(for: "Scout") == .read)
+        #expect(sendAccount.access(for: "Watcher") == .none)
+
+        let readOnlyAccount = try #require(listing.accounts.first { $0.id == "read-only" })
+        #expect(!readOnlyAccount.elevatedAccess)
+        #expect(readOnlyAccount.scopeBadge == "Read-only")
+
+        #expect(IntegrationProvider.gmail.elevatedAccess == .readDraft)
+        #expect(IntegrationAccess.none.title(for: .gmail) == "Off")
+        #expect(IntegrationAccess.read.title(for: .gmail) == "Read & Search")
+        #expect(IntegrationAccess.readDraft.title(for: .gmail) == "Read & Draft")
+        #expect(IntegrationAccess.read.title(for: .drive) == "Read")
     }
 
     @Test(arguments: [IntegrationProvider.gmail, .drive, .calendar])
