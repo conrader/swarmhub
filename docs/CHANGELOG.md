@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.8.209 (build 243)
+
+- Shows a compact message timestamp (time for today, date and time for earlier messages, with full date tooltip) next to the Reply and Reaction action buttons on chat messages.
+- Restores burst-hold typing wait for workspace-queued bots so rapid follow-up messages merge into a single submission while you are still typing.
+- Keeps missions always active without manual or automatic pausing—clear a mission by saving an empty direction, while daily budget caps continue to defer wakes until UTC midnight rollover and repeated missed cycles are surfaced to the chief of staff.
+- Pairs with workspace server 0.2.116.
+
 ## 0.8.208 (build 242)
 
 - Adds a permanent bottom bar in the Mac chat composer with the active bot’s model picker and live AI quota status.
