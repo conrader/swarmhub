@@ -294,41 +294,63 @@ struct HerdrBackend: AgentBackend {
                     }
                     // Optional history belongs to this turn, alongside the user's question.
                     var context = QuestionContext(text: text, files: files)
-                    if name == backend.agentName, request.deliveryRetryTarget == nil {
-                        let sources: [HerdrHandoffSource]
-                        if let prepare = backend.prepareDirect {
-                            // The previous reply may already be saved while Core still owns the terminal.
-                            let workspace = try await HerdrClient.withDeliveryTransport(status: report) {
-                                try await backend.client.workspaceForDelivery(name: name, allowingPersonQueue: HerdrClient.allowsPersonQueue, status: report)
-                            }
-                            sources = try await prepare(workspace, report)
-                        } else { sources = [backend.handoff].compactMap { $0 } }
-                        context = try await backend.questionContext(text: text, files: files, sources: sources)
-                        _ = backend.handingOver.swap(false)
-                        if !sources.isEmpty { continuation.yield(.status(HerdrTurnStatus.sending.code)) }
-                    }
-                    _ = backend.preparingSession.swap(sessionID)
-                    @Sendable func submit(_ payload: String, _ attachments: [HerdrClient.TaskFile]) async throws -> HerdrClient.Turn {
-                        try await backend.client.deliver(payload, name: name, template: backend.template, model: backend.model, instructions: backend.launchInstructions,
-                                                                reminder: backend.managementReminder(for: text),
-                                                                once: backend.notes, changing: backend.rosters,
-                                                                projects: backend.projects, files: attachments, workspaceID: backend.botID, resync: backend.projectsChanged, synced: { backend.onProjectsSynced?() },
-                                                                clientMessageID: request.clientMessageID, retryTarget: request.deliveryRetryTarget,
-                                                                willSubmit: {
-                                                                    _ = submitted.swap(true)
-                                                                    _ = backend.preparingSession.swap(nil)
-                                                                }, status: report)
-                    }
                     let turn: HerdrClient.Turn
                     do {
-                        turn = try await submit(context.text, context.files)
-                    } catch HerdrClient.Failure.http(let code, let reason) where [413, 422].contains(code) && context.files.count > files.count {
-                        // The server refused these optional files before delivery. Keep the original request intact.
-                        context.omitted += context.included.map { ($0.0, "The server said: " + reason) }
-                        context.included.removeAll()
+                        if name == backend.agentName, request.deliveryRetryTarget == nil {
+                            let sources: [HerdrHandoffSource]
+                            if let prepare = backend.prepareDirect {
+                                // The previous reply may already be saved while Core still owns the terminal.
+                                let workspace = try await HerdrClient.withDeliveryTransport(status: report) {
+                                    try await backend.client.workspaceForDelivery(name: name, allowingPersonQueue: HerdrClient.allowsPersonQueue, status: report)
+                                }
+                                sources = try await prepare(workspace, report)
+                            } else { sources = [backend.handoff].compactMap { $0 } }
+                            context = try await backend.questionContext(text: text, files: files, sources: sources)
+                            _ = backend.handingOver.swap(false)
+                            if !sources.isEmpty { continuation.yield(.status(HerdrTurnStatus.sending.code)) }
+                        }
+                        _ = backend.preparingSession.swap(sessionID)
+                        let submitContext = context
+                        @Sendable func submit(_ payload: String, _ attachments: [HerdrClient.TaskFile]) async throws -> HerdrClient.Turn {
+                            try await backend.client.deliver(payload, name: name, template: backend.template, model: backend.model, instructions: backend.launchInstructions,
+                                                                    reminder: backend.managementReminder(for: text),
+                                                                    once: backend.notes, changing: backend.rosters,
+                                                                    projects: backend.projects, files: attachments, workspaceID: backend.botID, resync: backend.projectsChanged, synced: { backend.onProjectsSynced?() },
+                                                                    clientMessageID: request.clientMessageID, retryTarget: request.deliveryRetryTarget,
+                                                                    willSubmit: {
+                                                                        _ = submitted.swap(true)
+                                                                        _ = backend.preparingSession.swap(nil)
+                                                                    }, status: report)
+                        }
+                        do {
+                            turn = try await submit(submitContext.text, submitContext.files)
+                        } catch HerdrClient.Failure.http(let code, let reason) where [413, 422].contains(code) && context.files.count > files.count {
+                            // The server refused these optional files before delivery. Keep the original request intact.
+                            context.omitted += context.included.map { ($0.0, "The server said: " + reason) }
+                            context.included.removeAll()
+                            try Task.checkCancellation()
+                            _ = submitted.swap(false)
+                            turn = try await submit(text, files)
+                        }
+                    } catch let network as URLError where [.timedOut, .networkConnectionLost].contains(network.code) {
                         try Task.checkCancellation()
-                        _ = submitted.swap(false)
-                        turn = try await submit(text, files)
+                        guard let messageID = request.clientMessageID else { throw network }
+                        switch await backend.client.reconcileDelivery(
+                            name: name,
+                            botID: name == backend.agentName ? backend.botID : nil,
+                            clientMessageID: messageID,
+                            status: report
+                        ) {
+                        case .accepted(let recovered):
+                            turn = recovered
+                        case .notPresent where !submitted.current:
+                            throw StreamBreak(delivered: false, underlying: network, requestStarted: false)
+                        case .notPresent:
+                            throw network
+                        case .uncertain(let target):
+                            if let target { throw HerdrClient.IdempotentDeliveryUnconfirmed(target: target) }
+                            throw network
+                        }
                     }
                     delivered = true
                     if let server = backend.serverID, let text = turn.submittedText {
@@ -399,9 +421,6 @@ struct HerdrBackend: AgentBackend {
                         continuation.finish(throwing: StreamBreak(delivered: true, underlying: error))
                     } else if !submitted.current, error is HerdrTunnel.Failure, HerdrClient.canResumeRead(after: error) {
                         continuation.finish(throwing: StreamBreak(delivered: false, underlying: error, requestStarted: false))
-                    } else if !submitted.current, let network = error as? URLError,
-                              [.timedOut, .networkConnectionLost].contains(network.code) {
-                        continuation.finish(throwing: HerdrClient.Failure.notDelivered("The workspace connection stalled before the message was sent."))
                     } else {
                         continuation.finish(throwing: error)
                     }

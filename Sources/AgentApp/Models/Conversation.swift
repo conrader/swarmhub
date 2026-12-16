@@ -100,6 +100,12 @@ extension ChatMessage {
         return key.hasPrefix("draftSent.") || key.hasPrefix("pageReview.")
     }
 
+    /// Choice-card answers (`picked.<index>`, `picked.inferred`), distinct from draft/page approvals.
+    var isChoiceReply: Bool {
+        guard let key = metadata[ChoiceReply.cardKey] else { return false }
+        return key.hasPrefix("picked.") || key == ChatChoiceInference.answerKey
+    }
+
     var displayedChoiceQuote: String? {
         guard let quote = metadata[ChoiceReply.quoteKey] else { return nil }
         if metadata[ChoiceReply.cardKey]?.hasPrefix("pageReview.") == true,

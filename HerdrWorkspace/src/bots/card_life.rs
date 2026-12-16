@@ -375,6 +375,54 @@ pub(super) fn close_choice(
     }
 }
 
+/// Atomically closes the matching open `choices` card when a choice-card reply is admitted to the
+/// durable bot message queue (`bot_messages::commit`). Returns true if an open card was closed.
+pub(crate) fn answer_choice(
+    db: &rusqlite::Connection,
+    now: i64,
+    bot: &str,
+    reply: Option<i64>,
+    card: Option<i64>,
+    quote: Option<&str>,
+    answer: &str,
+) -> rusqlite::Result<bool> {
+    if let (Some(reply), Some(card)) = (reply, card)
+        && let Some(id) = db
+            .query_row(
+                "SELECT id FROM bot_cards WHERE bot=?1 AND reply=?2 AND card=?3 AND kind='choice' AND state='open'",
+                params![bot, reply, card],
+                |r| r.get::<_, i64>(0),
+            )
+            .optional()?
+    {
+        return close_at(db, now, id, "answered", None);
+    }
+    let Some(quote) = quote.map(str::trim).filter(|q| !q.is_empty()) else {
+        return Ok(false);
+    };
+    let synthetic = format!("In reply to “{quote}”\n{answer}");
+    let candidates: Vec<(i64, String)> = match reply {
+        Some(reply) => db
+            .prepare_cached(
+                "SELECT id,question FROM bot_cards WHERE bot=?1 AND reply=?2 AND kind='choice' AND state='open' ORDER BY id",
+            )?
+            .query_map(params![bot, reply], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<Result<_, _>>()?,
+        None => db
+            .prepare_cached(
+                "SELECT id,question FROM bot_cards WHERE bot=?1 AND kind='choice' AND state='open' ORDER BY id DESC",
+            )?
+            .query_map([bot], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<Result<_, _>>()?,
+    };
+    for (id, question) in candidates {
+        if clicked(&synthetic, &question) {
+            return close_at(db, now, id, "answered", None);
+        }
+    }
+    Ok(false)
+}
+
 fn close_at(db: &rusqlite::Connection, now: i64, id: i64, state: &str, note: Option<&str>) -> rusqlite::Result<bool> {
     let changed = db.execute(
         "UPDATE bot_cards SET state=?2,note=?3,closed_ms=?4 WHERE id=?1 AND state='open'",

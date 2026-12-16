@@ -378,4 +378,81 @@ struct HerdrTunnelSendTests {
         #expect(store.resendTitle(for: waiting) == "Retry")
         #expect(bot.messages.contains { $0.role == .system && $0.content == TurnWaitCopy.predecessorNotConfirmed })
     }
+
+    @Test func legacyDeliverTimeoutReconcilesAlreadyAcceptedMessageByClientID() async throws {
+        let botID = UUID()
+        let name = HerdrBackend.agentName(botName: "Efficiency", botID: botID)
+        let messageID = UUID().uuidString
+        let workspaceCalls = LockedValue(0)
+        let http = MockHTTPProtocol.serve { request in
+            switch request.url?.path {
+            case "/api/workspace":
+                let count = workspaceCalls.swap(workspaceCalls.current + 1) + 1
+                // First workspace read times out before willSubmit(), simulating a stalled pre-submit read
+                // when the message was already accepted on the server under client_message_id.
+                if count == 1 { return (0, URLError(.timedOut)) }
+                return (200, [
+                    "core": "c",
+                    "templates": [],
+                    "message_idempotency": true,
+                    "agents": [["name": name, "address": "t7", "created_ms": 1, "state": "live", "status": ["state": "idle"]]]
+                ])
+            case "/api/history/c/t7/1":
+                return (200, ["items": [
+                    ["id": 40, "kind": "task", "state": "sent", "text": "Keep it", "client_message_id": messageID],
+                    ["id": 41, "kind": "reply", "text": "Already handled", "reply_to_id": 40]
+                ]])
+            default:
+                return (404, [:])
+            }
+        }
+        let client = HerdrClient(baseURL: URL(string: "http://\(http.host)")!, token: "fixture", session: http.session)
+        var backend = HerdrBackend(client: client, botName: "Efficiency", botID: botID, template: nil)
+        backend.serverID = "srv"
+        let stream = try await backend.send(.init(
+            sessionID: botID.uuidString,
+            systemPrompt: "",
+            messages: [("user", "Keep it")],
+            clientMessageID: messageID
+        ))
+        var finalText: String?
+        var completed = false
+        var acceptedTask: Int?
+        for try await event in stream {
+            switch event {
+            case .accepted(let receipt): acceptedTask = receipt.taskID
+            case .replace(let text): finalText = text
+            case .completed: completed = true
+            default: break
+            }
+        }
+        #expect(acceptedTask == 40)
+        #expect(finalText == "Already handled")
+        #expect(completed)
+        #expect(MockHTTPProtocol.recorded(http.host).allSatisfy { $0.httpMethod == "GET" })
+    }
+
+    @Test(arguments: [URLError.Code.timedOut, URLError.Code.networkConnectionLost])
+    func legacyDeliverTimeoutWhenUnreconciledNeverFalselyClaimsNotDelivered(code: URLError.Code) async throws {
+        let botID = UUID()
+        let http = MockHTTPProtocol.serve { _ in (0, URLError(code)) }
+        let client = HerdrClient(baseURL: URL(string: "http://\(http.host)")!, token: "fixture", session: http.session)
+        var backend = HerdrBackend(client: client, botName: "Efficiency", botID: botID, template: nil)
+        backend.serverID = "srv"
+        let stream = try await backend.send(.init(
+            sessionID: botID.uuidString,
+            systemPrompt: "",
+            messages: [("user", "Keep it")],
+            clientMessageID: UUID().uuidString
+        ))
+        do {
+            for try await _ in stream {}
+            Issue.record("Expected an uncertain transport error.")
+        } catch let failure as HerdrClient.Failure {
+            Issue.record("Must not falsely report Failure.notDelivered on \(code): \(failure)")
+        } catch {
+            let outcome = TurnOutcome.classify(error: error)
+            #expect(outcome.ambiguous, "Timeout/connection loss without server confirmation must stay ambiguous, not claim Message wasn't sent.")
+        }
+    }
 }

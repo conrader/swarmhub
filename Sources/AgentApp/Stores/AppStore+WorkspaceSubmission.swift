@@ -5,6 +5,7 @@ extension AppStore {
         static let journalCore = "herdrJournalCore"
         static let replyCore = "submissionReplyCore"
         static let replyID = "submissionReplyID"
+        static let choiceCard = "submissionChoiceCard"
         static let endpoint = "submissionEndpoint"
         static let abandoned = "Stopped checking. This message may already have run. Check the original workspace before sending again."
         static let server = "submissionServer"
@@ -38,7 +39,8 @@ extension AppStore {
 
     func canSubmitToWorkspace(_ user: ChatMessage, bot: Bot) -> Bool {
         guard user.role == .user, !user.isDraftSend, !user.isDraftApproval,
-              user.metadata[ChoiceReply.cardKey] == nil, tracksPredecessor(of: user, in: bot),
+              user.metadata[ChoiceReply.cardKey] == nil || user.isChoiceReply,
+              tracksPredecessor(of: user, in: bot),
               user.metadata[SteerKey.steer] == nil else { return false }
         return user.metadata[Submission.server] != nil || usesWorkspaceQueue(bot)
     }
@@ -58,6 +60,11 @@ extension AppStore {
            let core = source.metadata[Submission.journalCore], !core.isEmpty {
             user.metadata[Submission.replyCore] = core
             user.metadata[Submission.replyID] = String(journal.id)
+        }
+        if user.isChoiceReply, let key = user.metadata[ChoiceReply.cardKey],
+           let id = user.replyToID, let source = bot.messages.first(where: { $0.id == id && $0.role == .assistant }),
+           let ordinal = ChoiceLifecycle.cardOrdinal(forKey: key, in: source.content) {
+            user.metadata[Submission.choiceCard] = String(ordinal)
         }
     }
 
@@ -105,7 +112,27 @@ extension AppStore {
                 if let id = user.metadata[Submission.replyID].flatMap(Int.init), let core = user.metadata[Submission.replyCore] {
                     replyTo = (id, core)
                 }
-                let modelText = user.modelText(includingQuote: replyTo == nil)
+                let supportsChoiceReply = botChoiceReplyServers.contains(server)
+                let choiceReply: HerdrClient.ChoiceReplyPayload?
+                let modelText: String
+                if user.isChoiceReply {
+                    if supportsChoiceReply {
+                        choiceReply = HerdrClient.ChoiceReplyPayload(
+                            card: user.metadata[Submission.choiceCard].flatMap(Int.init),
+                            cardKey: user.metadata[ChoiceReply.cardKey],
+                            quote: user.metadata[ChoiceReply.quoteKey]
+                        )
+                        modelText = user.modelText(includingQuote: false)
+                    } else {
+                        // Older bot_message_queue servers reject unknown fields and match choice clicks by inline quote.
+                        replyTo = nil
+                        choiceReply = nil
+                        modelText = user.modelText(includingQuote: true)
+                    }
+                } else {
+                    choiceReply = nil
+                    modelText = user.modelText(includingQuote: replyTo == nil)
+                }
                 let text = modelText.isEmpty && !user.attachments.isEmpty ? "Read the attached files." : modelText
                 let result: HerdrClient.MessageDelivery
                 if let reconciled { result = reconciled }
@@ -129,9 +156,9 @@ extension AppStore {
                     let botID = bot.id, userID = user.id
                     let template = user.metadata[Submission.template], model = user.metadata[Submission.model]
                     let queueOnly = user.metadata[TurnWaitCopy.explicitQueue] == "1"
-                    result = try await HerdrClient.withDeliveryTransport { [replyTo] in
+                    result = try await HerdrClient.withDeliveryTransport { [replyTo, choiceReply] in
                         try await client.enqueue(bot: botID, id: userID, text: text, files: files,
-                                                 template: template, model: model, replyTo: replyTo,
+                                                 template: template, model: model, replyTo: replyTo, choiceReply: choiceReply,
                                                  legacyTaskID: legacyID, legacyCreatedMs: legacyTime, reconcileOnly: reconcileOnly, queueOnly: queueOnly)
                     }
                 }

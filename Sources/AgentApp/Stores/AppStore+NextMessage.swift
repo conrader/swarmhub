@@ -298,6 +298,8 @@ extension AppStore {
             // A bridge upgrade can coincide with a session change. Hand the still
             // waiting claim to the bot queue before comparing legacy session IDs.
             if workspace.botMessageQueue == true { botQueueCores[server] = workspace.core }
+            if workspace.botChoiceReply == true { botChoiceReplyServers.insert(server) }
+            else { botChoiceReplyServers.remove(server) }
             if canSubmitToWorkspace(next.bubble, bot: bot) { return }
             let name = bot.herdrAgentName
             let agent = client.liveAgent(named: name, in: workspace)
