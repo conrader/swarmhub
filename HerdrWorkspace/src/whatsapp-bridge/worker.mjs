@@ -11,7 +11,7 @@
  *     {"type":"send_result","req_id":"...","ok":true,"msg_id":"...","error":null}
  *
  *   stdin <- Rust supervisor (one JSON object per line):
- *     {"cmd":"send","owner_jid":"...","req_id":"...","chat_jid":"...","body":"..."}
+ *     {"cmd":"send","owner_jid":"...","req_id":"...","chat_jid":"...","body":"...","reply_to":"...","reply_to_sender_jid":"...","reply_to_from_me":false,"reply_to_body":"..."}
  *     {"cmd":"logout"}
  *     {"cmd":"stop"}
  */
@@ -306,7 +306,33 @@ rl.on("line", async (rawLine) => {
       if (!cmd.owner_jid || sock.user?.id !== cmd.owner_jid) {
         throw new Error("WhatsApp sender identity changed.");
       }
-      const sent = await sock.sendMessage(String(cmd.chat_jid || ""), { text: String(cmd.body || "") });
+      const chatJid = String(cmd.chat_jid || "");
+      const options = {};
+      if (typeof cmd.reply_to === "string" && cmd.reply_to.trim()) {
+        const quotedKey = {
+          remoteJid: chatJid,
+          id: cmd.reply_to.trim(),
+          fromMe: Boolean(cmd.reply_to_from_me),
+        };
+        if (chatJid.endsWith("@g.us")) {
+          const participant =
+            typeof cmd.reply_to_sender_jid === "string" && cmd.reply_to_sender_jid.trim()
+              ? cmd.reply_to_sender_jid.trim()
+              : quotedKey.fromMe
+                ? sock.user?.id || ""
+                : "";
+          if (participant) {
+            quotedKey.participant = participant;
+          }
+        }
+        options.quoted = {
+          key: quotedKey,
+          message: {
+            conversation: typeof cmd.reply_to_body === "string" ? cmd.reply_to_body : "",
+          },
+        };
+      }
+      const sent = await sock.sendMessage(chatJid, { text: String(cmd.body || "") }, options);
       emit({
         type: "send_result",
         req_id: reqId,

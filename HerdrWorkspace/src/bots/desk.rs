@@ -719,7 +719,7 @@ async fn tick(
         let agents = mission_agents(w, core_retry).await;
         let overloaded = agents.is_some() && crate::one_minute_load().zip(std::thread::available_parallelism().ok())
             .is_some_and(|(load, cpus)| load >= 1.5 * cpus.get() as f64);
-        let _ = super::write(&w.history, |ctx| {
+        let approved_wa_drafts = super::write(&w.history, |ctx| {
             rules::give_up(ctx)?;
             rules::expire(ctx)?;
             plans::fire_due(ctx)?;
@@ -740,8 +740,22 @@ async fn tick(
             rules::given_back_waiting(ctx)?;
             plans::note_main(ctx)?;
             super::todos::advance(ctx)?;
-            Ok(())
+            crate::whatsapp_integration::ready_approved_draft_ids(ctx.db)
         });
+        if let Ok(approved_wa_drafts) = approved_wa_drafts
+            && !approved_wa_drafts.is_empty()
+        {
+            let history = w.history.clone();
+            let bridge = crate::whatsapp_bridge::manager_for(&w.history);
+            tokio::spawn(async move {
+                crate::whatsapp_integration::dispatch_card_approved_drafts(
+                    &history,
+                    &bridge,
+                    approved_wa_drafts,
+                )
+                .await;
+            });
+        }
     }
     drain_background(w);
 }
@@ -998,7 +1012,7 @@ pub(crate) fn maybe_nudge_unanswered(
     let finished_wakeup: bool = ctx.db.query_row(
         "SELECT EXISTS(
              SELECT 1 FROM journal r
-             WHERE r.reply_for = ?1 AND r.kind = 'reply' AND r.detail IS NOT 'fast_desk' AND r.detail IS NOT 'quota_choice'
+             WHERE r.reply_for = ?1 AND r.kind = 'reply' AND r.detail IS NOT 'fast_desk' AND r.detail IS NOT 'quota_choice' AND r.detail IS NOT 'whatsapp_draft'
                AND r.id > ?2 AND r.reply_to_id IS NULL AND r.answers_task IS NULL
          )",
         params![key, active_task_id],
@@ -1049,7 +1063,7 @@ pub(super) fn latest_turn_replied(db: &rusqlite::Connection, key: &str) -> bool 
     db.query_row(
         "SELECT EXISTS(
              SELECT 1 FROM journal r
-             WHERE r.reply_for = ?1 AND r.kind = 'reply' AND r.detail IS NOT 'fast_desk' AND r.detail IS NOT 'quota_choice'
+             WHERE r.reply_for = ?1 AND r.kind = 'reply' AND r.detail IS NOT 'fast_desk' AND r.detail IS NOT 'quota_choice' AND r.detail IS NOT 'whatsapp_draft'
                AND r.id > coalesce((
                    SELECT max(t.id) FROM journal t
                    JOIN journal l ON l.launch_key = ?1
@@ -1295,7 +1309,7 @@ pub(crate) fn read_replies(w: &Workspace) -> Result<(), crate::history::StoreErr
             .prepare_cached(
                 "SELECT id,reply_for,text FROM journal
                  WHERE id>?1 AND kind='reply' AND reply_for IS NOT NULL AND answers_task IS NULL
-                   AND detail IS NOT 'fast_desk' AND detail IS NOT 'quota_choice'
+                   AND detail IS NOT 'fast_desk' AND detail IS NOT 'quota_choice' AND detail IS NOT 'whatsapp_draft'
                    AND NOT EXISTS(SELECT 1 FROM bot_history h WHERE h.journal=journal.id AND h.code='routine_result')
                  ORDER BY id LIMIT 50",
             )?

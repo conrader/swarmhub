@@ -64,14 +64,35 @@ pub(crate) fn reason(state: &str, note: Option<&str>, posted_ms: i64, now: i64) 
 
 /// Serialized fields of an actionable outbound non-email `draft` card (stored in `bot_cards.options`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-struct DraftFields {
+pub(crate) struct DraftFields {
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    to: Option<String>,
-    body: String,
+    pub(crate) to: Option<String>,
+    pub(crate) body: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    channel: Option<String>,
+    pub(crate) channel: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    from: Option<String>,
+    pub(crate) from: Option<String>,
+}
+
+/// An approved `draft` card matched during `card_life::evaluate_with_approvals`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CardDraftApproval {
+    pub(crate) card_id: i64,
+    pub(crate) edited_body: Option<String>,
+    pub(crate) edited_to: Option<String>,
+    pub(crate) edited_channel: Option<String>,
+    pub(crate) original_to: Option<String>,
+    pub(crate) original_channel: Option<String>,
+}
+
+enum DraftClick {
+    Verbatim,
+    Edited(DraftFields),
+}
+
+enum CardVerdict {
+    Close(&'static str),
+    DraftApproved(DraftClick),
 }
 
 struct AskedDraft {
@@ -334,10 +355,65 @@ pub(crate) fn record_isolated(ctx: &Ctx<'_>, bot: &Bot, key: &str, reply: i64, t
     isolated(ctx, "card_life_record", "record a choice card", || record(ctx, bot, key, reply, text).map(|_| ()));
 }
 
+/// Records a single outbound `draft` card for a server-posted journal reply (e.g. `whatsapp_draft`)
+/// and returns its `bot_cards.id`.
+pub(crate) fn record_draft_for_reply(
+    db: &rusqlite::Connection,
+    bot: &Bot,
+    key: &str,
+    reply: i64,
+    text: &str,
+    now_ms: i64,
+) -> rusqlite::Result<Option<i64>> {
+    let visible = super::blocks::visible(text);
+    let drafts = asked_drafts(&visible);
+    let Some(draft) = drafts.first() else {
+        return Ok(None);
+    };
+    let ended: i64 = db
+        .query_row("SELECT at_ms FROM journal WHERE id=?1", [reply], |row| row.get(0))
+        .optional()?
+        .unwrap_or(now_ms);
+    db.execute(
+        "INSERT INTO bot_cards (bot,launch_key,reply,card,kind,question,options,posted_ms,state,created_ms)
+         VALUES (?1,?2,?3,?4,'draft',?5,?6,?7,'open',?8) ON CONFLICT(reply,kind,card) DO NOTHING",
+        params![bot.id, key, reply, draft.ordinal, draft.summary, draft.fields_json, ended, now_ms],
+    )?;
+    db.query_row(
+        "SELECT id FROM bot_cards WHERE reply=?1 AND kind='draft' AND card=?2",
+        params![reply, draft.ordinal],
+        |row| row.get::<_, i64>(0),
+    )
+    .optional()
+}
+
+/// Closes a `draft` card directly (used when an operator approves or rejects a linked WhatsApp draft).
+pub(crate) fn close_draft_card(
+    db: &rusqlite::Connection,
+    now: i64,
+    id: i64,
+    state: &str,
+    note: Option<&str>,
+) -> rusqlite::Result<bool> {
+    close_at(db, now, id, state, note)
+}
+
 /// One tick's work, isolated: an error here is logged and undone alone, never the rest of the tick.
 pub(crate) fn tick(ctx: &Ctx<'_>) -> rusqlite::Result<()> {
-    isolated(ctx, "card_life", "evaluate choice cards", || evaluate(ctx).map(|_| ()));
+    let _ = tick_with_approvals(ctx)?;
     Ok(())
+}
+
+/// One tick's work, returning any `draft` cards that transitioned to `answered` in this tick
+/// so async outbound dispatch (e.g. WhatsApp bridge send) can run outside the SQLite write lock.
+pub(crate) fn tick_with_approvals(ctx: &Ctx<'_>) -> rusqlite::Result<Vec<CardDraftApproval>> {
+    let mut approvals = Vec::new();
+    isolated(ctx, "card_life", "evaluate choice cards", || {
+        let (_, found) = evaluate_with_approvals(ctx)?;
+        approvals = found;
+        Ok(())
+    });
+    Ok(approvals)
 }
 
 fn isolated(ctx: &Ctx<'_>, savepoint: &str, what: &str, work: impl FnOnce() -> rusqlite::Result<()>) {
@@ -454,6 +530,23 @@ fn close_at(db: &rusqlite::Connection, now: i64, id: i64, state: &str, note: Opt
                  AND (reply,card)=(SELECT reply,card FROM bot_cards WHERE id=?1 AND kind='choice'))",
             [id],
         )?;
+        if matches!(state, "withdrawn" | "session_ended") {
+            let decided_by = if state == "withdrawn" { "bot" } else { "system" };
+            let reason = note
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(if state == "withdrawn" {
+                    "Draft card withdrawn."
+                } else {
+                    "Bot session ended."
+                });
+            db.execute(
+                "UPDATE whatsapp_outbound_drafts
+                 SET status = 'cancelled', decided_by = ?2, error = ?3, updated_ms = ?4
+                 WHERE card_id = CAST(?1 AS TEXT) AND status = 'pending'",
+                params![id, decided_by, reason, now],
+            )?;
+        }
     }
     Ok(changed == 1)
 }
@@ -546,42 +639,84 @@ fn automatic(task: &str) -> bool {
     task.lines().any(|line| AUTOMATIC.iter().any(|lead| line.trim_start().starts_with(lead)))
 }
 
-fn clicked_draft(
+#[allow(clippy::too_many_arguments)]
+fn match_draft_approval(
     db: &rusqlite::Connection,
     bot_id: &str,
     reply: i64,
     draft_count_in_reply: i64,
     mine: Option<&DraftFields>,
     task_text: &str,
+    is_user: bool,
     between: bool,
+    has_intervening_user_task: bool,
     task_id: i64,
-) -> rusqlite::Result<bool> {
+) -> rusqlite::Result<Option<DraftClick>> {
+    if !is_user || automatic(task_text) {
+        return Ok(None);
+    }
     if let Some((quote, body)) = quoted(task_text) {
         let body = body.trim();
-        if body != SEND_DRAFT && !body.starts_with(SEND_EDITED) {
-            return Ok(false);
+        let is_verbatim = body == SEND_DRAFT;
+        let edited_json = body.strip_prefix(SEND_EDITED).map(str::trim);
+        if !is_verbatim && edited_json.is_none() {
+            return Ok(None);
         }
-        if quote.trim_start().starts_with('{') {
-            if let Ok(quoted_draft) = serde_json::from_str::<DraftFields>(quote)
-                && let Some(mine) = mine
-            {
-                return Ok(quoted_draft == *mine);
-            }
-            return Ok(false);
+        let quote_matches = if quote.trim_start().starts_with('{') {
+            serde_json::from_str::<DraftFields>(quote)
+                .ok()
+                .zip(mine)
+                .is_some_and(|(quoted_draft, mine)| quoted_draft == *mine)
+        } else {
+            between && draft_count_in_reply == 1
+        };
+        if !quote_matches {
+            return Ok(None);
         }
-        return Ok(between && draft_count_in_reply == 1);
+        if is_verbatim {
+            return Ok(Some(DraftClick::Verbatim));
+        }
+        if let Some(json) = edited_json {
+            return Ok(serde_json::from_str::<DraftFields>(json).ok().map(DraftClick::Edited));
+        }
+        return Ok(None);
     }
     let trimmed = task_text.trim();
     if trimmed == SEND_DRAFT {
-        return Ok(between && draft_count_in_reply == 1);
+        if between && draft_count_in_reply == 1 {
+            return Ok(Some(DraftClick::Verbatim));
+        }
+        if draft_count_in_reply == 1 && !has_intervening_user_task {
+            let is_wa_draft: bool = db
+                .query_row(
+                    "SELECT detail = 'whatsapp_draft' FROM journal WHERE id = ?1",
+                    [reply],
+                    |row| row.get::<_, Option<bool>>(0),
+                )
+                .optional()?
+                .flatten()
+                .unwrap_or(false);
+            if is_wa_draft {
+                let has_newer_draft: bool = db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM bot_cards WHERE bot=?1 AND kind='draft' AND reply>?2 AND reply<?3)",
+                    params![bot_id, reply, task_id],
+                    |row| row.get(0),
+                )?;
+                if !has_newer_draft {
+                    return Ok(Some(DraftClick::Verbatim));
+                }
+            }
+        }
+        return Ok(None);
     }
     if let Some(json) = trimmed.strip_prefix(SEND_EDITED).map(str::trim) {
+        let Ok(edited) = serde_json::from_str::<DraftFields>(json) else {
+            return Ok(None);
+        };
         if between && draft_count_in_reply == 1 {
-            return Ok(true);
+            return Ok(Some(DraftClick::Edited(edited)));
         }
-        if let Ok(edited) = serde_json::from_str::<DraftFields>(json)
-            && let Some(mine) = mine
-        {
+        if let Some(mine) = mine {
             if !between {
                 let has_newer_draft: bool = db.query_row(
                     "SELECT EXISTS(SELECT 1 FROM bot_cards WHERE bot=?1 AND kind='draft' AND reply>?2 AND reply<?3)",
@@ -589,11 +724,14 @@ fn clicked_draft(
                     |row| row.get(0),
                 )?;
                 if has_newer_draft {
-                    return Ok(false);
+                    return Ok(None);
                 }
             }
             if draft_count_in_reply == 1 {
-                return Ok(edited.channel == mine.channel && (edited.to == mine.to || edited.body == mine.body));
+                if edited.channel == mine.channel && (edited.to == mine.to || edited.body == mine.body) {
+                    return Ok(Some(DraftClick::Edited(edited)));
+                }
+                return Ok(None);
             }
             // Without an "In reply to" quote of the original card, only match if this sibling is uniquely identified.
             let siblings: Vec<DraftFields> = db
@@ -604,20 +742,27 @@ fn clicked_draft(
                 .collect();
             let same_body = siblings.iter().filter(|d| d.channel == edited.channel && d.body == edited.body).count();
             if edited.channel == mine.channel && edited.body == mine.body && same_body == 1 {
-                return Ok(true);
+                return Ok(Some(DraftClick::Edited(edited)));
             }
             let same_target = siblings
                 .iter()
                 .filter(|d| d.channel == edited.channel && (d.to == edited.to || d.body == edited.body))
                 .count();
-            return Ok(same_target == 1 && edited.channel == mine.channel && (edited.to == mine.to || edited.body == mine.body));
+            if same_target == 1 && edited.channel == mine.channel && (edited.to == mine.to || edited.body == mine.body) {
+                return Ok(Some(DraftClick::Edited(edited)));
+            }
         }
     }
-    Ok(false)
+    Ok(None)
 }
 
 /// Closes every open card that no longer holds (see the module's rules). Returns how many closed.
 pub(crate) fn evaluate(ctx: &Ctx<'_>) -> rusqlite::Result<usize> {
+    Ok(evaluate_with_approvals(ctx)?.0)
+}
+
+/// Closes every open card that no longer holds and returns `(closed_count, draft_approvals)`.
+pub(crate) fn evaluate_with_approvals(ctx: &Ctx<'_>) -> rusqlite::Result<(usize, Vec<CardDraftApproval>)> {
     let open: Vec<(i64, String, String, i64, i64, String, String, Option<String>, i64, bool)> = ctx
         .db
         .prepare_cached(
@@ -628,6 +773,7 @@ pub(crate) fn evaluate(ctx: &Ctx<'_>) -> rusqlite::Result<usize> {
         })?
         .collect::<Result<_, _>>()?;
     let mut closed = 0;
+    let mut approvals = Vec::new();
     for (id, bot_id, launch, reply, card, kind, question, options, posted_ms, kept) in open {
         // System quota choices stay actionable across relaunches and unrelated person messages.
         if options.as_deref().is_some_and(|o| o.lines().any(super::quota_fallback::is_choice))
@@ -650,21 +796,49 @@ pub(crate) fn evaluate(ctx: &Ctx<'_>) -> rusqlite::Result<usize> {
             }
             continue;
         }
-        let state = verdict(ctx, &bot_id, &launch, reply, card, &kind, &question, options.as_deref(), posted_ms, kept)?;
-        if let Some(state) = state
-            && close(ctx, id, state, None)?
-        {
-            closed += 1;
+        let mine = if kind == "draft" {
+            options.as_deref().and_then(|json| serde_json::from_str::<DraftFields>(json).ok())
+        } else {
+            None
+        };
+        let decision = verdict(ctx, &bot_id, &launch, reply, card, &kind, &question, mine.as_ref(), posted_ms, kept)?;
+        match decision {
+            Some(CardVerdict::Close(state)) => {
+                if close(ctx, id, state, None)? {
+                    closed += 1;
+                }
+            }
+            Some(CardVerdict::DraftApproved(click)) => {
+                if close(ctx, id, "answered", None)? {
+                    closed += 1;
+                    let (edited_body, edited_to, edited_channel) = match click {
+                        DraftClick::Verbatim => (None, None, None),
+                        DraftClick::Edited(fields) => (Some(fields.body), fields.to, fields.channel),
+                    };
+                    let approval = CardDraftApproval {
+                        card_id: id,
+                        edited_body,
+                        edited_to,
+                        edited_channel,
+                        original_to: mine.as_ref().and_then(|m| m.to.clone()),
+                        original_channel: mine.as_ref().and_then(|m| m.channel.clone()),
+                    };
+                    crate::whatsapp_integration::stage_card_approved_draft(ctx.db, ctx.now, &approval)?;
+                    approvals.push(approval);
+                }
+            }
+            None => {}
         }
     }
-    Ok(closed)
+    Ok((closed, approvals))
 }
 
 // Check only this bot's launches and their session rows. IN also deduplicates
 // the launch task when it is a member of its own session.
 const CARD_TASKS: &str =
     "SELECT t.id,t.text,t.state='sent' AND t.detail IS NOT 'quota_choice' AND t.task_origin IS NOT 'system'
-            AND t.in_reply_to IS NULL AND NOT EXISTS(SELECT 1 FROM direct_task_files f WHERE f.task_id=t.id)
+            AND t.in_reply_to IS NULL AND NOT EXISTS(SELECT 1 FROM direct_task_files f WHERE f.task_id=t.id),
+            COALESCE(t.task_origin = 'user', 0)
      FROM journal t
      WHERE t.id IN (
        SELECT id FROM journal WHERE launch_key IS NOT NULL AND agent=?1 AND id>?2
@@ -686,10 +860,10 @@ fn verdict(
     card: i64,
     kind: &str,
     question: &str,
-    options: Option<&str>,
+    mine: Option<&DraftFields>,
     posted_ms: i64,
     kept: bool,
-) -> rusqlite::Result<Option<&'static str>> {
+) -> rusqlite::Result<Option<CardVerdict>> {
     let is_draft = kind == "draft";
     // A historical default the server already sent for the person still counts as answered.
     if !is_draft {
@@ -699,20 +873,26 @@ fn verdict(
             |row| row.get(0),
         )?;
         if defaulted {
-            return Ok(Some("answered"));
+            return Ok(Some(CardVerdict::Close("answered")));
         }
     }
     // Only a removed bot's session truly ended: a sleeping bot's card waits for it to wake.
     let Some(bot) = super::one(ctx.db, bot_id)? else {
-        return Ok(Some("session_ended"));
+        return Ok(Some(CardVerdict::Close("session_ended")));
     };
     // A delivery being typed has its task in the journal a moment before the outbox row names it: look again next
     // tick rather than take it for the person writing.
-    let in_flight: bool = ctx.db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM bot_outbox WHERE bot=?1 AND task IS NULL AND state IN ('pending','typing'))",
-        [&bot.id],
-        |row| row.get(0),
-    )?;
+    // Draft approvals require explicit `t.task_origin = 'user'`, so a pending/typing system outbox notice
+    // (e.g. a receipt queued for a previous draft) must never block evaluating a person's Send click.
+    let in_flight: bool = if is_draft {
+        false
+    } else {
+        ctx.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM bot_outbox WHERE bot=?1 AND task IS NULL AND state IN ('pending','typing'))",
+            [&bot.id],
+            |row| row.get(0),
+        )?
+    };
     if !in_flight {
         // The bot's next reply after the card's, if any.
         let next: Option<i64> = ctx.db.query_row(
@@ -722,10 +902,10 @@ fn verdict(
             |row| row.get(0),
         )?;
         // What reached any session of this bot after the card, oldest first, not typed by the workspace.
-        let after: Vec<(i64, String)> = ctx
+        let after: Vec<(i64, String, bool)> = ctx
             .db
             .prepare_cached(CARD_TASKS)?
-            .query_map(params![bot.agent_name, reply], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .query_map(params![bot.agent_name, reply], |row| Ok((row.get(0)?, row.get(1)?, row.get(3)?)))?
             .collect::<Result<_, _>>()?;
         if is_draft {
             let draft_count: i64 = ctx.db.query_row(
@@ -733,18 +913,32 @@ fn verdict(
                 [reply],
                 |row| row.get(0),
             )?;
-            let mine = options.and_then(|json| serde_json::from_str::<DraftFields>(json).ok());
-            for (task, text) in &after {
+            let mut has_intervening_user_task = false;
+            for (task, text, is_user) in &after {
                 let between = next.is_none_or(|next| *task < next);
-                if clicked_draft(ctx.db, &bot.id, reply, draft_count, mine.as_ref(), text, between, *task)? {
-                    return Ok(Some("answered"));
+                if let Some(click) = match_draft_approval(
+                    ctx.db,
+                    &bot.id,
+                    reply,
+                    draft_count,
+                    mine,
+                    text,
+                    *is_user,
+                    between,
+                    has_intervening_user_task,
+                    *task,
+                )? {
+                    return Ok(Some(CardVerdict::DraftApproved(click)));
+                }
+                if *is_user && !automatic(text) {
+                    has_intervening_user_task = true;
                 }
             }
         } else {
             let mut wrote = false;
-            for (task, text) in &after {
+            for (task, text, _is_user) in &after {
                 if clicked(text, question) {
-                    return Ok(Some("answered"));
+                    return Ok(Some(CardVerdict::Close("answered")));
                 }
                 let between = next.is_none_or(|next| *task < next);
                 if between && typed(text) {
@@ -752,12 +946,12 @@ fn verdict(
                 }
             }
             if wrote {
-                return Ok(Some("answered_in_chat"));
+                return Ok(Some(CardVerdict::Close("answered_in_chat")));
             }
         }
     }
     if ctx.now >= cutoff(posted_ms, kept) {
-        return Ok(Some("out_of_date"));
+        return Ok(Some(CardVerdict::Close("out_of_date")));
     }
     Ok(None)
 }
@@ -923,6 +1117,11 @@ mod tests {
         /// The person types into the bot's session; the app's click arrives the same way, quoting the card.
         fn person(&self, text: &str) {
             let (task, _) = self.history.start_task("core", &self.terminal, text, None, false, &[]).unwrap();
+            self.history
+                .db()
+                .unwrap()
+                .execute("UPDATE journal SET task_origin='user' WHERE id=?1", [task])
+                .unwrap();
             self.history.finish(task, crate::history::State::Sent, None, None).unwrap();
         }
 
@@ -1563,5 +1762,66 @@ Nested ``` in longer tilde fence.
             drop(db);
             assert_eq!(f.states(), [closed_state, "answered"], "{closed_state}");
         }
+    }
+
+    #[test]
+    fn wa_draft_unquoted_send_it_is_bounded_to_same_turn_and_requires_quote_later() {
+        // 1. Same turn: synthetic whatsapp_draft reply followed by bot's closing reply still accepts unquoted "Send it".
+        let f = Fixture::new();
+        let wa_reply = f.reply(WHATSAPP_DRAFT, NOON);
+        f.history
+            .db()
+            .unwrap()
+            .execute("UPDATE journal SET detail='whatsapp_draft' WHERE id=?1", [wa_reply])
+            .unwrap();
+        f.reply("I prepared the WhatsApp draft above. Click Send it to deliver.", NOON + MINUTE);
+        f.person("Send it");
+        assert_eq!(f.evaluate(NOON + 2 * MINUTE), 1);
+        assert_eq!(f.states(), ["answered"]);
+
+        // 2. Later turn: after an intervening user task + new bot reply (e.g. an email draft),
+        //    unquoted "Send it" MUST NOT hijack the stale WhatsApp draft card!
+        let f = Fixture::new();
+        let wa_reply = f.reply(WHATSAPP_DRAFT, NOON);
+        f.history
+            .db()
+            .unwrap()
+            .execute("UPDATE journal SET detail='whatsapp_draft' WHERE id=?1", [wa_reply])
+            .unwrap();
+        f.reply("Draft ready above.", NOON + MINUTE);
+        f.person("Actually draft an email to Ana instead.");
+        f.reply(EMAIL_DRAFT, NOON + 2 * MINUTE);
+        f.person("Send it");
+        assert_eq!(f.evaluate(NOON + 3 * MINUTE), 0);
+        assert_eq!(f.states(), ["open"]);
+
+        // 3. Explicit quoted card reference still approves the WA draft even after later turns.
+        f.person("In reply to “{\"body\":\"Hi Anna, the van comes at 9.\",\"channel\":\"WhatsApp\",\"to\":\"Anna\"}”\nSend it");
+        assert_eq!(f.evaluate(NOON + 4 * MINUTE), 1);
+        assert_eq!(f.states(), ["answered"]);
+    }
+
+    #[test]
+    fn draft_approval_requires_explicit_user_task_origin() {
+        let f = Fixture::new();
+        f.reply(WHATSAPP_DRAFT, NOON);
+        for origin in [None, Some("system"), Some("bot")] {
+            let (task, _) = f
+                .history
+                .start_task("core", &f.terminal, "Send it", None, false, &[])
+                .unwrap();
+            f.history
+                .db()
+                .unwrap()
+                .execute("UPDATE journal SET task_origin=?2 WHERE id=?1", params![task, origin])
+                .unwrap();
+            f.history.finish(task, crate::history::State::Sent, None, None).unwrap();
+            assert_eq!(f.evaluate(NOON + MINUTE), 0, "origin={origin:?} must not approve draft");
+            assert_eq!(f.states(), ["open"]);
+        }
+        // Only explicit task_origin = 'user' approves the draft card.
+        f.person("Send it");
+        assert_eq!(f.evaluate(NOON + 2 * MINUTE), 1);
+        assert_eq!(f.states(), ["answered"]);
     }
 }

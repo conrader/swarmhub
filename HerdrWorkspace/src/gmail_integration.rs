@@ -3107,6 +3107,152 @@ mod tests {
         assert_eq!(mcp_definitions().len(), 4);
     }
 
+    #[tokio::test]
+    async fn propose_email_non_comms_bot_signed_direct_send_without_comms() {
+        const WORKSPACE: &str = "ws-propose-email-direct";
+
+        let _dir = tempfile::tempdir().unwrap();
+        let history = History::open_at(&_dir.path().join("workspace")).unwrap();
+        let vault = Vault::fixture();
+        vault
+            .put_connector(
+                &history,
+                gmail_oauth::OAUTH_CLIENT_VAULT_KEY,
+                r#"{"client_id":"cid","client_secret":"csec"}"#.into(),
+            )
+            .unwrap();
+        let sent_payloads: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let sent_capture = sent_payloads.clone();
+
+        let mock_app = Router::new().route(
+            "/gmail/v1/users/me/messages/send",
+            post(move |Json(body): Json<Value>| {
+                let sent_capture = sent_capture.clone();
+                async move {
+                    sent_capture.lock().unwrap().push(body);
+                    Json(json!({ "id": "gmail-reactor-direct-001", "threadId": "t_reactor" }))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, mock_app).await.unwrap();
+        });
+        let api = GmailApi {
+            api_base: format!("http://{addr}"),
+            oauth: OAuthEndpoints {
+                auth_url: format!("http://{addr}/auth"),
+                token_url: format!("http://{addr}/token"),
+                profile_url: format!("http://{addr}/profile"),
+                userinfo_url: format!("http://{addr}/userinfo"),
+                https_only: false,
+            },
+        };
+
+        // Connect a Gmail account with send scope and grant it to a non-Comms bot ("Reactor").
+        seed_account(
+            &history,
+            &vault,
+            "acc_personal",
+            "konrad@example.com",
+            "Personal",
+            "read_send",
+            true,
+        );
+        seed_grant(&history, "acc_personal", "Reactor", "read_draft");
+
+        let mut db = history.db().unwrap();
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate).unwrap();
+        tx.execute(
+            "INSERT INTO bots(id, name, agent_name, main, template, instructions, noted_launch, created_ms, updated_ms)
+             VALUES ('reactor-id', 'Reactor', 'Reactor', 0, 'claude', '', 'launch-reactor-mail', 1000, 1000)",
+            [],
+        )
+        .unwrap();
+        let msg_row: i64 = tx
+            .query_row(
+                "INSERT INTO journal (core_id,address,created_ms,agent,kind,state,text,detail,at_ms,launch_key)
+                 VALUES ('c1','reactor-id',1,'Reactor','task','sent','draft email','d',1,'launch-reactor-mail') RETURNING id",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        tx.execute(
+            "INSERT INTO email_drafts(message,launch,recipients,subject,body,fingerprint)
+             VALUES(?1,'launch-reactor-mail','supplier@example.com','Frame Order','Please confirm delivery date.',X'01')",
+            [msg_row],
+        )
+        .unwrap();
+        // Stage owned directly by Reactor's bot ID (zero Comms involvement).
+        let version = outbound::stage_legacy(
+            &tx,
+            msg_row,
+            "reactor-id",
+            0,
+            Payload::Email(Email {
+                sender: "konrad@example.com".into(),
+                to: vec!["supplier@example.com".into()],
+                cc: vec![],
+                bcc: vec![],
+                subject: "Frame Order".into(),
+                in_reply_to: None,
+                thread_id: None,
+                body: "Please confirm delivery date.".into(),
+            }),
+        )
+        .unwrap();
+        let fp_dir = tempfile::tempdir().unwrap();
+        let fixture = crate::fleet_policy::tests::Fixture::new(fp_dir.path(), WORKSPACE, false);
+        let signed = fixture.sign_decision(envelope(
+            WORKSPACE,
+            Principal::Operator,
+            Purpose::AuthorizeOutbound,
+            Target::Park {
+                park: ParkPin {
+                    id: version.park.id.clone(),
+                    revision: format!("{}-{}", version.draft_id, version.version),
+                    manifest_digest: version.park.manifest_digest.clone(),
+                },
+                policy: policy(1, vec![]).reference().unwrap(),
+            },
+            "nonce-reactor-direct-1",
+        ));
+        let signed_json = serde_json::to_string(&signed).unwrap();
+        tx.execute(
+            "INSERT INTO outbound_approvals(park_id,workspace,nonce,signed,recorded_ms)
+             VALUES(?1,?2,?3,?4,?5)",
+            params![version.park.id, WORKSPACE, "nonce-reactor-direct-1", signed_json, now()],
+        )
+        .unwrap();
+        tx.commit().unwrap();
+        drop(db);
+
+        let reply = send_approved_email_with_api(
+            &history,
+            &vault,
+            &api,
+            &version.park.id,
+            "<reactor-direct@outbound.swarmhub.invalid>",
+            1_700_000_000_000,
+        )
+        .await
+        .unwrap();
+        match reply {
+            outbound_gmail::SendReply::Response { status: 200, id } => {
+                assert_eq!(id.as_deref(), Some("gmail-reactor-direct-001"));
+            }
+            other => panic!("expected 200 Accepted, got {other:?}"),
+        }
+        let sent = sent_payloads.lock().unwrap();
+        assert_eq!(sent.len(), 1);
+        let decoded_raw = decode_gmail_base64(sent[0]["raw"].as_str().unwrap()).unwrap();
+        assert!(decoded_raw.contains("From: konrad@example.com"));
+        assert!(decoded_raw.contains("To: supplier@example.com"));
+        assert!(decoded_raw.contains("Frame Order") || decoded_raw.contains("=?UTF-8?B?"));
+        server.abort();
+    }
+
     #[allow(dead_code)]
     fn _ensure_parks_import_used() -> Option<parks::State> {
         None

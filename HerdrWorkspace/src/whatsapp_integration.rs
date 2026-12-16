@@ -5,7 +5,7 @@ use crate::{
     Workspace, bots,
     helpers::{Action, cli as road},
     history::{History, now},
-    whatsapp_bridge::{BridgeManager, IngestMessage, SendError, manager_for, random_hex_id, upsert_message_row},
+    whatsapp_bridge::{BridgeManager, IngestMessage, ReplyQuote, SendError, manager_for, random_hex_id, upsert_message_row},
 };
 use axum::{
     Json, Router,
@@ -14,10 +14,15 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, patch, post, put},
 };
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::sync::Arc;
+use std::{
+    collections::HashSet,
+    fs::File,
+    io::{self, Read},
+    sync::{Arc, Mutex, OnceLock},
+};
 
 const MAX_CHATS_LIMIT: usize = 50;
 const DEFAULT_CHATS_LIMIT: usize = 20;
@@ -27,12 +32,41 @@ const MAX_READ_LIMIT: usize = 50;
 const DEFAULT_READ_LIMIT: usize = 25;
 const MAX_DRAFT_BODY_BYTES: usize = 16 * 1024;
 const MAX_LABEL_CHARS: usize = 80;
+const MAX_REPLY_TO_CHARS: usize = 200;
+const DEDUP_WINDOW_MS: i64 = 10 * 60 * 1_000;
+const RATE_LIMIT_WINDOW_MS: i64 = 60 * 60 * 1_000;
+const RATE_LIMIT_TOTAL_PER_HOUR: i64 = 10;
+const RATE_LIMIT_PER_RECIPIENT_PER_HOUR: i64 = 3;
+const BOT_NOTICE_TTL_MS: i64 = 6 * 60 * 60 * 1_000;
+const UNCONFIRMED_ERROR: &str = "Delivery unconfirmed. Check WhatsApp before resending.";
+pub(crate) const STANDING_ALLOWLIST_FILE: &str = "wa-standing-allowlist.json";
+const MAX_ALLOWLIST_FILE_BYTES: u64 = 64 * 1024;
+
+static DISPATCHING_DRAFTS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+
+struct DraftDispatchGuard(String);
+
+impl DraftDispatchGuard {
+    fn acquire(draft_id: &str) -> Option<Self> {
+        let set = DISPATCHING_DRAFTS.get_or_init(|| Mutex::new(HashSet::new()));
+        let mut guard = set.lock().unwrap_or_else(|e| e.into_inner());
+        guard.insert(draft_id.to_owned()).then(|| Self(draft_id.to_owned()))
+    }
+}
+
+impl Drop for DraftDispatchGuard {
+    fn drop(&mut self) {
+        if let Some(set) = DISPATCHING_DRAFTS.get() {
+            set.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.0);
+        }
+    }
+}
 
 pub(crate) const CLI_USAGE: &str = "WhatsApp:
   swarmhub-herdr whatsapp chats [--account ID] [--limit N]
   swarmhub-herdr whatsapp search QUERY [--account ID] [--chat JID] [--limit N]
   swarmhub-herdr whatsapp read CHAT_JID [--account ID] [--limit N]
-  swarmhub-herdr whatsapp draft CHAT_JID BODY [--account ID] [--recipient NAME] [--mode approval|self_chat]";
+  swarmhub-herdr whatsapp draft CHAT_JID BODY [--account ID] [--recipient NAME] [--reply-to MSG_ID] [--mode approval|auto|self_chat]";
 
 /// Bot-callable WhatsApp operations. Deliberately excludes approve/send/account management so bots
 /// can NEVER self-approve drafts or send directly to third parties.
@@ -68,7 +102,13 @@ pub(crate) enum Command {
         #[serde(default)]
         recipient_name: Option<String>,
         body: String,
-        /// `approval` (default): queue in `whatsapp_outbound_drafts` for operator approval.
+        /// Optional WhatsApp message ID to quote-reply to.
+        #[serde(default)]
+        reply_to: Option<String>,
+        /// `approval` (default): queue in `whatsapp_outbound_drafts` with an actionable draft
+        /// approval card in the calling bot's chat (or send directly if the `(chat_jid, bot)` pair
+        /// is pre-approved in `wa-standing-allowlist.json`).
+        /// `auto`: require a standing-allowlist match and fail closed if not allowlisted.
         /// `self_chat`: also preview the draft into the owner's own self-chat (requires
         /// `self_chat_drafts = 1`); never delivers to third parties.
         #[serde(default)]
@@ -92,12 +132,40 @@ pub(crate) struct OutboundDraft {
     pub chat_jid: String,
     pub recipient_name: String,
     pub body: String,
+    pub reply_to: Option<String>,
     pub status: String,
     pub card_id: Option<String>,
     pub provider_msg_id: Option<String>,
+    pub decided_by: Option<String>,
+    pub policy_ref: Option<String>,
+    pub sent_ms: Option<i64>,
     pub error: Option<String>,
     pub created_ms: i64,
     pub updated_ms: i64,
+}
+
+fn default_allowlist_version() -> u32 {
+    1
+}
+
+/// Operator-configured standing allowlist (`wa-standing-allowlist.json`, next to `workspace.sqlite3`).
+/// Absent or empty by default so clean installs never auto-send to any third party.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct StandingAllowlistFile {
+    #[serde(default = "default_allowlist_version")]
+    pub version: u32,
+    #[serde(default)]
+    pub entries: Vec<StandingAllowlistEntry>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct StandingAllowlistEntry {
+    pub chat_jid: String,
+    pub label: String,
+    pub policy_ref: String,
+    pub allowed_bots: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -269,6 +337,136 @@ fn validate_draft_body(raw: &str) -> Result<String, String> {
     Ok(normalized)
 }
 
+fn validate_reply_to(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if raw != trimmed
+        || trimmed.is_empty()
+        || trimmed.len() > MAX_REPLY_TO_CHARS
+        || !trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_.:-@/+=".contains(&b))
+    {
+        return Err(
+            "reply_to must be a clean non-empty WhatsApp message ID without whitespace or control characters."
+                .into(),
+        );
+    }
+    Ok(trimmed.to_owned())
+}
+
+fn normalize_dedup_body(body: &str) -> String {
+    body.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn load_standing_allowlist(history: &History) -> Result<StandingAllowlistFile, String> {
+    let path = history.file().with_file_name(STANDING_ALLOWLIST_FILE);
+    let file = match File::open(&path) {
+        Ok(file) => file,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            return Ok(StandingAllowlistFile {
+                version: 1,
+                entries: Vec::new(),
+            });
+        }
+        Err(_) => {
+            return Err(format!(
+                "Could not read {STANDING_ALLOWLIST_FILE}; refusing standing-policy auto-send."
+            ));
+        }
+    };
+    let mut raw = String::new();
+    let mut limited = file.take(MAX_ALLOWLIST_FILE_BYTES + 1);
+    limited
+        .read_to_string(&mut raw)
+        .map_err(|_| format!("Could not read {STANDING_ALLOWLIST_FILE} as UTF-8."))?;
+    if raw.len() as u64 > MAX_ALLOWLIST_FILE_BYTES {
+        return Err(format!(
+            "{STANDING_ALLOWLIST_FILE} exceeds the {MAX_ALLOWLIST_FILE_BYTES}-byte limit."
+        ));
+    }
+    let mut parsed: StandingAllowlistFile = serde_json::from_str(&raw)
+        .map_err(|_| format!("{STANDING_ALLOWLIST_FILE} is not valid JSON or has unknown fields."))?;
+    validate_and_normalize_standing_allowlist(&mut parsed)?;
+    Ok(parsed)
+}
+
+fn validate_and_normalize_standing_allowlist(policy: &mut StandingAllowlistFile) -> Result<(), String> {
+    if policy.version != 1 {
+        return Err(format!(
+            "Unsupported {STANDING_ALLOWLIST_FILE} version {} (expected 1).",
+            policy.version
+        ));
+    }
+    let mut seen_jids = HashSet::new();
+    for entry in &mut policy.entries {
+        let jid = validate_chat_jid(&entry.chat_jid)
+            .map_err(|e| format!("Invalid {STANDING_ALLOWLIST_FILE} chat_jid: {e}"))?;
+        if !seen_jids.insert(jid.clone()) {
+            return Err(format!(
+                "Duplicate chat_jid '{}' in {STANDING_ALLOWLIST_FILE}.",
+                entry.chat_jid
+            ));
+        }
+        entry.chat_jid = jid;
+        let label = entry.label.trim().to_owned();
+        if label.is_empty() || label.chars().count() > 120 || label.chars().any(char::is_control) {
+            return Err(format!(
+                "Invalid label for '{}' in {STANDING_ALLOWLIST_FILE}.",
+                entry.chat_jid
+            ));
+        }
+        entry.label = label;
+        let policy_ref = entry.policy_ref.trim().to_owned();
+        if policy_ref.is_empty()
+            || policy_ref.chars().count() > 64
+            || policy_ref.chars().any(char::is_control)
+        {
+            return Err(format!(
+                "Invalid policy_ref for '{}' in {STANDING_ALLOWLIST_FILE}.",
+                entry.chat_jid
+            ));
+        }
+        entry.policy_ref = policy_ref;
+        if entry.allowed_bots.is_empty() {
+            return Err(format!(
+                "Entry '{}' in {STANDING_ALLOWLIST_FILE} must specify at least one allowed bot.",
+                entry.chat_jid
+            ));
+        }
+        for bot in &mut entry.allowed_bots {
+            let trimmed = bot.trim().to_owned();
+            if trimmed.is_empty()
+                || trimmed == "*"
+                || trimmed.chars().count() > 80
+                || trimmed.chars().any(char::is_control)
+            {
+                return Err(format!(
+                    "Invalid allowed_bots entry for '{}' in {STANDING_ALLOWLIST_FILE}.",
+                    entry.chat_jid
+                ));
+            }
+            *bot = trimmed;
+        }
+    }
+    Ok(())
+}
+
+fn match_standing_allowlist<'a>(
+    policy: &'a StandingAllowlistFile,
+    chat_jid: &str,
+    bot: &bots::Bot,
+) -> Option<&'a StandingAllowlistEntry> {
+    policy.entries.iter().find(|entry| {
+        entry.chat_jid == chat_jid
+            && entry.allowed_bots.iter().any(|allowed| {
+                let allowed = allowed.trim();
+                allowed.eq_ignore_ascii_case(&bot.name)
+                    || allowed.eq_ignore_ascii_case(&bot.id)
+                    || allowed.eq_ignore_ascii_case(&bot.agent_name)
+            })
+    })
+}
+
 fn account_summary(
     db: &Connection,
     bridge: &BridgeManager,
@@ -352,8 +550,8 @@ fn account_summary(
         .collect::<rusqlite::Result<Vec<_>>>()?;
 
     let mut draft_stmt = db.prepare(
-        "SELECT id, account_id, bot_name, chat_jid, recipient_name, body, status,
-                card_id, provider_msg_id, error, created_ms, updated_ms
+        "SELECT id, account_id, bot_name, chat_jid, recipient_name, body, reply_to, status,
+                card_id, provider_msg_id, decided_by, policy_ref, sent_ms, error, created_ms, updated_ms
          FROM whatsapp_outbound_drafts
          WHERE account_id = ?1 AND status IN ('pending', 'approved')
          ORDER BY created_ms DESC",
@@ -394,12 +592,16 @@ fn read_draft_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<OutboundDraft> {
         chat_jid: row.get(3)?,
         recipient_name: row.get(4)?,
         body: row.get(5)?,
-        status: row.get(6)?,
-        card_id: row.get(7)?,
-        provider_msg_id: row.get(8)?,
-        error: row.get(9)?,
-        created_ms: row.get(10)?,
-        updated_ms: row.get(11)?,
+        reply_to: row.get(6)?,
+        status: row.get(7)?,
+        card_id: row.get(8)?,
+        provider_msg_id: row.get(9)?,
+        decided_by: row.get(10)?,
+        policy_ref: row.get(11)?,
+        sent_ms: row.get(12)?,
+        error: row.get(13)?,
+        created_ms: row.get(14)?,
+        updated_ms: row.get(15)?,
     })
 }
 
@@ -789,32 +991,280 @@ async fn put_grants_http(
     }
 }
 
-/// Claim once before dispatch. The durable approved claim stays visible
-/// and cannot be retried if delivery is uncertain.
-pub(crate) async fn approve_draft(
+const DRAFT_SELECT_COLS: &str =
+    "id, account_id, bot_name, chat_jid, recipient_name, body, reply_to, status,
+     card_id, provider_msg_id, decided_by, policy_ref, sent_ms, error, created_ms, updated_ms";
+
+fn check_send_guards(
+    tx: &Transaction<'_>,
+    account_id: &str,
+    chat_jid: &str,
+    draft_id: &str,
+    body: &str,
+    now_ms: i64,
+) -> Result<(), (StatusCode, String)> {
+    let target_norm = normalize_dedup_body(body);
+    let dedup_cutoff = now_ms.saturating_sub(DEDUP_WINDOW_MS);
+    {
+        let mut stmt = tx
+            .prepare(
+                "SELECT body FROM whatsapp_outbound_drafts
+                 WHERE account_id = ?1 AND chat_jid = ?2 AND id != ?3
+                   AND (status = 'sent' OR (status = 'approved' AND error IS NOT NULL))
+                   AND COALESCE(sent_ms, updated_ms) >= ?4",
+            )
+            .map_err(|_| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Could not check WhatsApp duplicate guard.".to_owned(),
+                )
+            })?;
+        let recent = stmt
+            .query_map(params![account_id, chat_jid, draft_id, dedup_cutoff], |row| {
+                row.get::<_, String>(0)
+            })
+            .map_err(|_| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Could not query recent WhatsApp sends.".to_owned(),
+                )
+            })?;
+        for item in recent {
+            let prior = item.map_err(|_| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Could not decode recent WhatsApp sends.".to_owned(),
+                )
+            })?;
+            if normalize_dedup_body(&prior) == target_norm {
+                return Err((
+                    StatusCode::CONFLICT,
+                    "Duplicate WhatsApp message blocked: identical text was sent to this chat within the last 10 minutes."
+                        .to_owned(),
+                ));
+            }
+        }
+    }
+
+    let rate_cutoff = now_ms.saturating_sub(RATE_LIMIT_WINDOW_MS);
+    let total_hour: i64 = tx
+        .query_row(
+            "SELECT COUNT(*) FROM whatsapp_outbound_drafts
+             WHERE account_id = ?1 AND id != ?2
+               AND (status = 'sent' OR (status = 'approved' AND error IS NOT NULL))
+               AND COALESCE(sent_ms, updated_ms) >= ?3",
+            params![account_id, draft_id, rate_cutoff],
+            |row| row.get(0),
+        )
+        .map_err(|_| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Could not check WhatsApp hourly rate limit.".to_owned(),
+            )
+        })?;
+    if total_hour >= RATE_LIMIT_TOTAL_PER_HOUR {
+        return Err((
+            StatusCode::TOO_MANY_REQUESTS,
+            format!(
+                "WhatsApp hourly rate limit exceeded ({RATE_LIMIT_TOTAL_PER_HOUR} messages/hour total)."
+            ),
+        ));
+    }
+
+    let recipient_hour: i64 = tx
+        .query_row(
+            "SELECT COUNT(*) FROM whatsapp_outbound_drafts
+             WHERE account_id = ?1 AND chat_jid = ?2 AND id != ?3
+               AND (status = 'sent' OR (status = 'approved' AND error IS NOT NULL))
+               AND COALESCE(sent_ms, updated_ms) >= ?4",
+            params![account_id, chat_jid, draft_id, rate_cutoff],
+            |row| row.get(0),
+        )
+        .map_err(|_| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Could not check WhatsApp per-recipient rate limit.".to_owned(),
+            )
+        })?;
+    if recipient_hour >= RATE_LIMIT_PER_RECIPIENT_PER_HOUR {
+        return Err((
+            StatusCode::TOO_MANY_REQUESTS,
+            format!(
+                "WhatsApp per-recipient rate limit exceeded ({RATE_LIMIT_PER_RECIPIENT_PER_HOUR} messages/hour to this chat)."
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn notify_bot_draft_outcome(db: &Connection, bot_name: &str, text: &str, now_ms: i64) {
+    let bot_row: Option<(String, bool)> = db
+        .query_row(
+            "SELECT id, sleeping FROM bots
+             WHERE lower(name) = lower(?1) OR lower(id) = lower(?1) OR lower(agent_name) = lower(?1)
+             LIMIT 1",
+            [bot_name],
+            |row| Ok((row.get(0)?, row.get::<_, i64>(1)? != 0)),
+        )
+        .optional()
+        .ok()
+        .flatten();
+    let Some((bot_id, sleeping)) = bot_row else {
+        return;
+    };
+    let (state, detail): (&str, Option<&str>) = if sleeping {
+        ("dropped", Some("Skipped while bot is sleeping."))
+    } else {
+        ("pending", None)
+    };
+    let _ = db.execute(
+        "INSERT INTO bot_outbox (bot, text, cause, state, detail, created_ms, give_up_ms)
+         VALUES (?1, ?2, 'notice', ?3, ?4, ?5, ?6)",
+        params![bot_id, text, state, detail, now_ms, now_ms + BOT_NOTICE_TTL_MS],
+    );
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DraftClaimMode {
+    /// Claim a `pending` draft (operator HTTP approval or standing-policy auto-send).
+    Pending,
+    /// Claim a durably staged `approved` draft (`error IS NULL`) created inside a `card_life` tx.
+    StagedApproved,
+}
+
+/// Durably persists a card-approved WhatsApp draft (`status = 'approved'`, `edited_body`, `error = NULL`)
+/// inside the caller's `bot_cards` SQLite write transaction so a crash/restart after commit recovers
+/// pending approved sends without ever re-sending unconfirmed (`error IS NOT NULL`) deliveries.
+pub(crate) fn stage_card_approved_draft(
+    db: &Connection,
+    now_ms: i64,
+    approval: &bots::card_life::CardDraftApproval,
+) -> rusqlite::Result<()> {
+    let linked: Option<(String, String, String)> = db
+        .query_row(
+            "SELECT id, bot_name, chat_jid FROM whatsapp_outbound_drafts
+             WHERE card_id = ?1 AND status = 'pending' LIMIT 1",
+            [approval.card_id.to_string()],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()?;
+    let Some((draft_id, bot_name, chat_jid)) = linked else {
+        return Ok(());
+    };
+    let validated_edit: Option<String> = if let Some(ref raw_edited) = approval.edited_body {
+        let recipient_changed = match (&approval.edited_to, &approval.original_to) {
+            (Some(edited_to), Some(original_to)) => edited_to.trim() != original_to.trim(),
+            _ => false,
+        };
+        let channel_changed = match (&approval.edited_channel, &approval.original_channel) {
+            (Some(edited_ch), Some(original_ch)) => {
+                !edited_ch.trim().eq_ignore_ascii_case(original_ch.trim())
+            }
+            _ => false,
+        };
+        if recipient_changed || channel_changed {
+            let reason = if recipient_changed {
+                "Edited draft changed recipient; blocked for safety. Create a new draft for a different chat."
+            } else {
+                "Edited draft changed channel; blocked for safety."
+            };
+            db.execute(
+                "UPDATE whatsapp_outbound_drafts
+                 SET status = 'failed', decided_by = 'operator', error = ?2, updated_ms = ?3
+                 WHERE id = ?1 AND status = 'pending'",
+                params![draft_id, reason, now_ms],
+            )?;
+            let notice = format!(
+                "[From SwarmHub] WhatsApp draft #{draft_id} to {chat_jid} was NOT sent: {reason}"
+            );
+            notify_bot_draft_outcome(db, &bot_name, &notice, now_ms);
+            return Ok(());
+        }
+        match validate_draft_body(raw_edited) {
+            Ok(body) => Some(body),
+            Err(reason) => {
+                db.execute(
+                    "UPDATE whatsapp_outbound_drafts
+                     SET status = 'failed', decided_by = 'operator', error = ?2, updated_ms = ?3
+                     WHERE id = ?1 AND status = 'pending'",
+                    params![draft_id, reason, now_ms],
+                )?;
+                let notice = format!(
+                    "[From SwarmHub] WhatsApp draft #{draft_id} to {chat_jid} was NOT sent: {reason}"
+                );
+                notify_bot_draft_outcome(db, &bot_name, &notice, now_ms);
+                return Ok(());
+            }
+        }
+    } else {
+        None
+    };
+
+    if let Some(final_body) = validated_edit {
+        db.execute(
+            "UPDATE whatsapp_outbound_drafts
+             SET status = 'approved', body = ?2, decided_by = 'operator', error = NULL, updated_ms = ?3
+             WHERE id = ?1 AND status = 'pending'",
+            params![draft_id, final_body, now_ms],
+        )?;
+    } else {
+        db.execute(
+            "UPDATE whatsapp_outbound_drafts
+             SET status = 'approved', decided_by = 'operator', error = NULL, updated_ms = ?2
+             WHERE id = ?1 AND status = 'pending'",
+            params![draft_id, now_ms],
+        )?;
+    }
+    Ok(())
+}
+
+/// Returns IDs of durably approved WhatsApp drafts awaiting initial bridge dispatch (`error IS NULL`).
+/// Drafts already handed to the bridge carry `error = UNCONFIRMED_ERROR` and are never returned here.
+pub(crate) fn ready_approved_draft_ids(db: &Connection) -> rusqlite::Result<Vec<String>> {
+    let mut stmt = db.prepare_cached(
+        "SELECT id FROM whatsapp_outbound_drafts
+         WHERE status = 'approved' AND error IS NULL
+         ORDER BY updated_ms ASC, created_ms ASC",
+    )?;
+    let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+    rows.collect()
+}
+
+/// Unified claim-and-send pipeline shared by operator HTTP approvals, operator chat card clicks
+/// (`"Send it"` / `"Send this edited draft"`), and standing-allowlist auto-sends.
+///
+/// Claim once before dispatch. Enforces connected sender identity, valid JID/body/reply_to,
+/// 10-minute duplicate text guard, and rolling hourly rate limits (`10` total / `3` per recipient).
+#[allow(clippy::too_many_arguments)]
+async fn execute_claimed_draft(
     history: &History,
     bridge: &Arc<BridgeManager>,
     draft_id: &str,
+    decided_by: &str,
+    policy_ref: Option<&str>,
+    body_override: Option<&str>,
+    notify_bot: bool,
+    claim_mode: DraftClaimMode,
 ) -> Result<OutboundDraft, (StatusCode, String)> {
     let ts = now();
-    let (draft, owner) = {
+    let (draft, owner, final_body, reply_quote) = {
         let mut db = history.db().map_err(|_| {
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "Could not open workspace history.".to_owned(),
             )
         })?;
-        let tx = db.transaction().map_err(|_| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "Could not open draft approval transaction.".to_owned(),
-            )
-        })?;
+        let tx = db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|_| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Could not open draft approval transaction.".to_owned(),
+                )
+            })?;
         let existing = tx
             .query_row(
-                "SELECT id, account_id, bot_name, chat_jid, recipient_name, body, status,
-                        card_id, provider_msg_id, error, created_ms, updated_ms
-                 FROM whatsapp_outbound_drafts WHERE id = ?1",
+                &format!("SELECT {DRAFT_SELECT_COLS} FROM whatsapp_outbound_drafts WHERE id = ?1"),
                 [draft_id],
                 read_draft_row,
             )
@@ -828,35 +1278,125 @@ pub(crate) async fn approve_draft(
         let Some(existing) = existing else {
             return Err((StatusCode::NOT_FOUND, "WhatsApp draft not found.".to_owned()));
         };
-        if existing.status != "pending" {
-            return Err((
-                StatusCode::CONFLICT,
-                format!("Draft is already '{}' and cannot be approved again.", existing.status),
-            ));
+        match claim_mode {
+            DraftClaimMode::Pending => {
+                if existing.status != "pending" {
+                    return Err((
+                        StatusCode::CONFLICT,
+                        format!(
+                            "Draft is already '{}' and cannot be approved again.",
+                            existing.status
+                        ),
+                    ));
+                }
+            }
+            DraftClaimMode::StagedApproved => {
+                if existing.status != "approved" || existing.error.is_some() {
+                    return Err((
+                        StatusCode::CONFLICT,
+                        format!(
+                            "Draft is already '{}' and cannot be dispatched again.",
+                            existing.status
+                        ),
+                    ));
+                }
+            }
         }
         validate_chat_jid(&existing.chat_jid).map_err(|e| (StatusCode::CONFLICT, e))?;
-        let owner: String = tx.query_row(
-            "SELECT jid FROM whatsapp_accounts WHERE id=?1 AND enabled=1 AND status='connected'",
-            [&existing.account_id], |r| r.get(0),
-        ).map_err(|_| (StatusCode::CONFLICT, "Connect the verified sender before approving.".to_owned()))?;
-        let claimed = tx
-            .execute(
-                "UPDATE whatsapp_outbound_drafts
-                 SET status = 'approved', error = 'Delivery unconfirmed. Check WhatsApp before resending.', updated_ms = ?2
-                 WHERE id = ?1 AND status = 'pending'",
-                params![draft_id, ts],
+        let raw_body = body_override.unwrap_or(&existing.body);
+        let final_body = validate_draft_body(raw_body).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+        if let Some(ref reply_to) = existing.reply_to {
+            validate_reply_to(reply_to).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+        }
+        let owner: String = tx
+            .query_row(
+                "SELECT jid FROM whatsapp_accounts WHERE id=?1 AND enabled=1 AND status='connected' AND jid IS NOT NULL",
+                [&existing.account_id],
+                |r| r.get(0),
             )
             .map_err(|_| {
                 (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "Could not mark draft approved.".to_owned(),
+                    StatusCode::CONFLICT,
+                    "Connect the verified sender before approving.".to_owned(),
                 )
             })?;
+        check_send_guards(&tx, &existing.account_id, &existing.chat_jid, draft_id, &final_body, ts)?;
+        let reply_quote: Option<ReplyQuote> = if let Some(ref reply_id) = existing.reply_to {
+            let resolved: Option<(String, bool, String)> = tx
+                .query_row(
+                    "SELECT sender_jid, from_me, body FROM whatsapp_messages
+                     WHERE account_id = ?1 AND chat_jid = ?2 AND id = ?3 LIMIT 1",
+                    params![existing.account_id, existing.chat_jid, reply_id],
+                    |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, i64>(1)? != 0,
+                            r.get::<_, String>(2)?,
+                        ))
+                    },
+                )
+                .optional()
+                .ok()
+                .flatten();
+            let (sender_jid, from_me, body) = match resolved {
+                Some((sender_jid, from_me, body)) => {
+                    let participant = if !sender_jid.trim().is_empty() {
+                        Some(sender_jid)
+                    } else if from_me && existing.chat_jid.ends_with("@g.us") {
+                        Some(owner.clone())
+                    } else {
+                        None
+                    };
+                    (participant, Some(from_me), Some(body))
+                }
+                None => (None, None, None),
+            };
+            Some(ReplyQuote {
+                id: reply_id.clone(),
+                sender_jid,
+                from_me,
+                body,
+            })
+        } else {
+            None
+        };
+        let claimed = match claim_mode {
+            DraftClaimMode::Pending => tx.execute(
+                "UPDATE whatsapp_outbound_drafts
+                 SET status = 'approved',
+                     body = ?2,
+                     decided_by = ?3,
+                     policy_ref = COALESCE(?4, policy_ref),
+                     error = ?5,
+                     updated_ms = ?6
+                 WHERE id = ?1 AND status = 'pending'",
+                params![draft_id, final_body, decided_by, policy_ref, UNCONFIRMED_ERROR, ts],
+            ),
+            DraftClaimMode::StagedApproved => tx.execute(
+                "UPDATE whatsapp_outbound_drafts
+                 SET body = ?2,
+                     decided_by = COALESCE(decided_by, ?3),
+                     policy_ref = COALESCE(?4, policy_ref),
+                     error = ?5,
+                     updated_ms = ?6
+                 WHERE id = ?1 AND status = 'approved' AND error IS NULL",
+                params![draft_id, final_body, decided_by, policy_ref, UNCONFIRMED_ERROR, ts],
+            ),
+        }
+        .map_err(|_| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Could not mark draft approved.".to_owned(),
+            )
+        })?;
         if claimed == 0 {
             return Err((
                 StatusCode::CONFLICT,
                 "Draft was already acted on.".to_owned(),
             ));
+        }
+        if let Some(card_id) = existing.card_id.as_deref().and_then(|s| s.parse::<i64>().ok()) {
+            let _ = bots::card_life::close_draft_card(&tx, ts, card_id, "answered", None);
         }
         tx.commit().map_err(|_| {
             (
@@ -864,14 +1404,20 @@ pub(crate) async fn approve_draft(
                 "Could not commit draft approval.".to_owned(),
             )
         })?;
-        (existing, owner)
+        (existing, owner, final_body, reply_quote)
     };
     history.notify_changed();
 
     // A dismissal during dispatch must not suppress the eventual receipt or failure.
     // Only the caller that claimed this pending draft reaches these updates.
     match bridge
-        .send_message(&draft.account_id, &owner, &draft.chat_jid, &draft.body)
+        .send_message_with_reply(
+            &draft.account_id,
+            &owner,
+            &draft.chat_jid,
+            &final_body,
+            reply_quote.as_ref(),
+        )
         .await
     {
         Ok(msg_id) => {
@@ -882,15 +1428,21 @@ pub(crate) async fn approve_draft(
                     "Message sent, but could not record receipt in history.".to_owned(),
                 )
             })?;
-            if !matches!(db.execute(
-                "UPDATE whatsapp_outbound_drafts
-                 SET status = 'sent', provider_msg_id = ?2, error = NULL, updated_ms = ?3
-                 WHERE id = ?1 AND status IN ('approved', 'rejected')",
-                params![draft_id, msg_id, done_ms],
-            ), Ok(1)) {
-                return Err((StatusCode::INTERNAL_SERVER_ERROR, format!(
-                    "WhatsApp confirmed message {msg_id}, but the receipt could not be saved. Do not resend."
-                )));
+            if !matches!(
+                db.execute(
+                    "UPDATE whatsapp_outbound_drafts
+                     SET status = 'sent', provider_msg_id = ?2, sent_ms = ?3, error = NULL, updated_ms = ?3
+                     WHERE id = ?1 AND status IN ('approved', 'rejected')",
+                    params![draft_id, msg_id, done_ms],
+                ),
+                Ok(1)
+            ) {
+                return Err((
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!(
+                        "WhatsApp confirmed message {msg_id}, but the receipt could not be saved. Do not resend."
+                    ),
+                ));
             }
             // Record the sent message locally so chat history reflects it immediately.
             if upsert_message_row(
@@ -901,24 +1453,37 @@ pub(crate) async fn approve_draft(
                     chat_jid: draft.chat_jid.clone(),
                     chat_name: None,
                     is_group: draft.chat_jid.ends_with("@g.us"),
-                    sender_jid: String::new(),
+                    sender_jid: owner.clone(),
                     sender_name: "Me".into(),
                     from_me: true,
-                    body: draft.body.clone(),
+                    body: final_body.clone(),
                     media_type: None,
                     timestamp_ms: done_ms,
                     raw_json: None,
                 },
                 draft.chat_jid.ends_with("@g.us"),
-            ).is_err() {
-                eprintln!("WhatsApp receipt saved for draft {draft_id}, but local chat history update failed.");
+            )
+            .is_err()
+            {
+                eprintln!(
+                    "WhatsApp receipt saved for draft {draft_id}, but local chat history update failed."
+                );
+            }
+            if notify_bot {
+                let target = if draft.recipient_name.is_empty() || draft.recipient_name == draft.chat_jid {
+                    draft.chat_jid.clone()
+                } else {
+                    format!("{} ({})", draft.recipient_name, draft.chat_jid)
+                };
+                let notice = format!(
+                    "[From SwarmHub] WhatsApp draft #{draft_id} sent to {target}. Receipt: {msg_id} (decided_by={decided_by})."
+                );
+                notify_bot_draft_outcome(&db, &draft.bot_name, &notice, done_ms);
             }
             history.notify_changed();
             let updated = db
                 .query_row(
-                    "SELECT id, account_id, bot_name, chat_jid, recipient_name, body, status,
-                            card_id, provider_msg_id, error, created_ms, updated_ms
-                     FROM whatsapp_outbound_drafts WHERE id = ?1",
+                    &format!("SELECT {DRAFT_SELECT_COLS} FROM whatsapp_outbound_drafts WHERE id = ?1"),
                     [draft_id],
                     read_draft_row,
                 )
@@ -930,23 +1495,130 @@ pub(crate) async fn approve_draft(
                 })?;
             Ok(updated)
         }
-        Err(SendError::Unconfirmed(reason)) => Err((
-            StatusCode::BAD_GATEWAY,
-            format!("Delivery unconfirmed ({reason}). Check WhatsApp before resending."),
-        )),
+        Err(SendError::Unconfirmed(reason)) => {
+            if notify_bot && let Ok(db) = history.db() {
+                let notice = format!(
+                    "[From SwarmHub] WhatsApp draft #{draft_id} to {} delivery is unconfirmed ({reason}). Check WhatsApp before resending.",
+                    draft.chat_jid
+                );
+                notify_bot_draft_outcome(&db, &draft.bot_name, &notice, now());
+                history.notify_changed();
+            }
+            Err((
+                StatusCode::BAD_GATEWAY,
+                format!("Delivery unconfirmed ({reason}). Check WhatsApp before resending."),
+            ))
+        }
         Err(SendError::NotSent(reason)) => {
-            let recorded = history.db().is_ok_and(|db| matches!(db.execute(
-                "UPDATE whatsapp_outbound_drafts
-                 SET status = 'failed', error = ?2, updated_ms = ?3
-                 WHERE id = ?1 AND status IN ('approved', 'rejected')",
-                params![draft_id, reason, now()],
-            ), Ok(1)));
+            let done_ms = now();
+            let recorded = history.db().is_ok_and(|db| {
+                let ok = matches!(
+                    db.execute(
+                        "UPDATE whatsapp_outbound_drafts
+                         SET status = 'failed', error = ?2, updated_ms = ?3
+                         WHERE id = ?1 AND status IN ('approved', 'rejected')",
+                        params![draft_id, reason, done_ms],
+                    ),
+                    Ok(1)
+                );
+                if ok && notify_bot {
+                    let notice = format!(
+                        "[From SwarmHub] WhatsApp draft #{draft_id} to {} was NOT sent: {reason}",
+                        draft.chat_jid
+                    );
+                    notify_bot_draft_outcome(&db, &draft.bot_name, &notice, done_ms);
+                }
+                ok
+            });
             if !recorded {
-                return Err((StatusCode::INTERNAL_SERVER_ERROR,
-                    format!("WhatsApp did not send ({reason}), but the failure could not be saved.")));
+                return Err((
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("WhatsApp did not send ({reason}), but the failure could not be saved."),
+                ));
             }
             history.notify_changed();
             Err((StatusCode::BAD_GATEWAY, reason))
+        }
+    }
+}
+
+/// Claim once before dispatch. The durable approved claim stays visible
+/// and cannot be retried if delivery is uncertain.
+pub(crate) async fn approve_draft(
+    history: &History,
+    bridge: &Arc<BridgeManager>,
+    draft_id: &str,
+) -> Result<OutboundDraft, (StatusCode, String)> {
+    execute_claimed_draft(
+        history,
+        bridge,
+        draft_id,
+        "operator",
+        None,
+        None,
+        true,
+        DraftClaimMode::Pending,
+    )
+    .await
+}
+
+/// Executes WhatsApp sends for durably staged `approved` (`error IS NULL`) drafts answered by
+/// the operator in a bot chat or recovered after a crash/restart.
+pub(crate) async fn dispatch_card_approved_drafts(
+    history: &History,
+    bridge: &Arc<BridgeManager>,
+    draft_ids: Vec<String>,
+) {
+    for draft_id in draft_ids {
+        let Some(_guard) = DraftDispatchGuard::acquire(&draft_id) else {
+            continue;
+        };
+        let staged: Option<(String, String)> = history.db().ok().and_then(|db| {
+            db.query_row(
+                "SELECT bot_name, chat_jid FROM whatsapp_outbound_drafts
+                 WHERE id = ?1 AND status = 'approved' AND error IS NULL LIMIT 1",
+                [&draft_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .ok()
+            .flatten()
+        });
+        let Some((bot_name, chat_jid)) = staged else {
+            continue;
+        };
+        if let Err((_status, reason)) = execute_claimed_draft(
+            history,
+            bridge,
+            &draft_id,
+            "operator",
+            None,
+            None,
+            true,
+            DraftClaimMode::StagedApproved,
+        )
+        .await
+        {
+            // If blocked pre-claim (e.g. 10m duplicate guard, hourly rate limit, disconnected, or validation),
+            // mark the staged draft failed and notify the calling bot so it does not stay stuck.
+            if let Ok(db) = history.db() {
+                let ts = now();
+                if matches!(
+                    db.execute(
+                        "UPDATE whatsapp_outbound_drafts
+                         SET status = 'failed', decided_by = COALESCE(decided_by, 'operator'), error = ?2, updated_ms = ?3
+                         WHERE id = ?1 AND status = 'approved' AND error IS NULL",
+                        params![draft_id, reason, ts],
+                    ),
+                    Ok(1)
+                ) {
+                    let notice = format!(
+                        "[From SwarmHub] WhatsApp draft #{draft_id} to {chat_jid} was NOT sent: {reason}"
+                    );
+                    notify_bot_draft_outcome(&db, &bot_name, &notice, ts);
+                    history.notify_changed();
+                }
+            }
         }
     }
 }
@@ -966,9 +1638,9 @@ pub(crate) fn reject_draft(
     })?;
     let existing = db
         .query_row(
-            "SELECT status FROM whatsapp_outbound_drafts WHERE id = ?1",
+            "SELECT status, card_id FROM whatsapp_outbound_drafts WHERE id = ?1",
             [draft_id],
-            |row| row.get::<_, String>(0),
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?)),
         )
         .optional()
         .map_err(|_| {
@@ -977,7 +1649,7 @@ pub(crate) fn reject_draft(
                 "Could not read WhatsApp draft.".to_owned(),
             )
         })?;
-    let Some(status) = existing else {
+    let Some((status, card_id)) = existing else {
         return Err((StatusCode::NOT_FOUND, "WhatsApp draft not found.".to_owned()));
     };
     let expected = if dismiss_approved { "approved" } else { "pending" };
@@ -992,27 +1664,32 @@ pub(crate) fn reject_draft(
         .filter(|s| !s.is_empty())
         .map(|s| s.chars().take(240).collect::<String>());
     // Dismissal acknowledges uncertainty without implying the send was cancelled.
-    let changed = db.execute(
-        "UPDATE whatsapp_outbound_drafts
-         SET status = 'rejected', error = CASE WHEN status = 'approved' THEN error ELSE ?2 END,
-             updated_ms = ?3
-         WHERE id = ?1 AND status = ?4",
-        params![draft_id, clean_reason, ts, expected],
-    )
-    .map_err(|_| {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "Could not reject draft.".to_owned(),
+    let changed = db
+        .execute(
+            "UPDATE whatsapp_outbound_drafts
+             SET status = 'rejected',
+                 decided_by = COALESCE(decided_by, 'operator'),
+                 error = CASE WHEN status = 'approved' THEN error ELSE ?2 END,
+                 updated_ms = ?3
+             WHERE id = ?1 AND status = ?4",
+            params![draft_id, clean_reason, ts, expected],
         )
-    })?;
+        .map_err(|_| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Could not reject draft.".to_owned(),
+            )
+        })?;
     if changed == 0 {
         return Err((StatusCode::CONFLICT, "Draft was already acted on.".to_owned()));
     }
+    if let Some(cid) = card_id.as_deref().and_then(|s| s.parse::<i64>().ok()) {
+        let note = clean_reason.as_deref().unwrap_or("Rejected by operator");
+        let _ = bots::card_life::close_draft_card(&db, ts, cid, "withdrawn", Some(note));
+    }
     history.notify_changed();
     db.query_row(
-        "SELECT id, account_id, bot_name, chat_jid, recipient_name, body, status,
-                card_id, provider_msg_id, error, created_ms, updated_ms
-         FROM whatsapp_outbound_drafts WHERE id = ?1",
+        &format!("SELECT {DRAFT_SELECT_COLS} FROM whatsapp_outbound_drafts WHERE id = ?1"),
         [draft_id],
         read_draft_row,
     )
@@ -1052,6 +1729,7 @@ async fn reject_draft_http(
 struct ResolvedGrant {
     account_id: String,
     account_label: String,
+    account_phone: Option<String>,
     account_jid: Option<String>,
     self_chat_drafts: bool,
     access: String,
@@ -1066,7 +1744,7 @@ fn resolve_bot_grant(
 ) -> Result<ResolvedGrant, String> {
     let mut stmt = db
         .prepare(
-            "SELECT a.id, a.label, a.jid, a.self_chat_drafts, g.access, g.allow_groups
+            "SELECT a.id, a.label, a.phone_number, a.jid, a.self_chat_drafts, g.access, g.allow_groups
              FROM whatsapp_bot_grants g
              JOIN whatsapp_accounts a ON a.id = g.account_id
              WHERE a.enabled = 1 AND a.jid IS NOT NULL AND a.status = 'connected'
@@ -1080,10 +1758,11 @@ fn resolve_bot_grant(
             Ok(ResolvedGrant {
                 account_id: row.get(0)?,
                 account_label: row.get(1)?,
-                account_jid: row.get(2)?,
-                self_chat_drafts: row.get::<_, i64>(3)? != 0,
-                access: row.get(4)?,
-                allow_groups: row.get::<_, i64>(5)? != 0,
+                account_phone: row.get(2)?,
+                account_jid: row.get(3)?,
+                self_chat_drafts: row.get::<_, i64>(4)? != 0,
+                access: row.get(5)?,
+                allow_groups: row.get::<_, i64>(6)? != 0,
             })
         })
         .map_err(|_| "Could not read WhatsApp grants.".to_owned())?
@@ -1208,10 +1887,10 @@ pub(crate) async fn bot_command_async(
         }
     };
     let bridge = manager_for(&w.history);
-    execute_bot_command(&w.history, &bridge, &bot, command).await
+    execute_bot_command_for_launch(&w.history, &bridge, &bot, Some(key), command).await
 }
 
-/// JSON-RPC MCP tool definitions for WhatsApp (read/search/draft only; never direct send/approve).
+/// JSON-RPC MCP tool definitions for WhatsApp (read/search/draft only; never arbitrary send/approve).
 pub(crate) fn mcp_definitions() -> Vec<Value> {
     vec![
         json!({
@@ -1257,18 +1936,19 @@ pub(crate) fn mcp_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "whatsapp_draft",
-            "description": "Create an immutable outbound WhatsApp draft for operator approval. Bots NEVER send directly to third parties. Requires 'read_draft' access.",
+            "description": "Create an outbound plain-text WhatsApp draft linked to an actionable approval card in this bot's chat (or send directly if the target chat and bot are pre-approved in the operator's standing allowlist). Requires 'read_draft' access.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "chat_jid": { "type": "string", "description": "Destination WhatsApp chat JID." },
                     "body": { "type": "string", "description": "Exact plain-text message body to draft." },
                     "recipient_name": { "type": "string", "description": "Optional human-readable recipient or group name." },
+                    "reply_to": { "type": "string", "description": "Optional WhatsApp message ID to quote-reply to." },
                     "account_id": { "type": "string", "description": "Optional WhatsApp account ID or label." },
                     "mode": {
                         "type": "string",
-                        "enum": ["approval", "self_chat"],
-                        "description": "'approval' (default) queues the draft for operator approval; 'self_chat' also sends a preview to the owner's own self-chat if enabled."
+                        "enum": ["approval", "auto", "self_chat"],
+                        "description": "'approval' (default) posts an approval card in this bot's chat (or auto-sends if allowlisted); 'auto' requires a standing-allowlist match (fails closed otherwise); 'self_chat' also sends a preview to the owner's own self-chat if enabled."
                     }
                 },
                 "required": ["chat_jid", "body"],
@@ -1278,11 +1958,141 @@ pub(crate) fn mcp_definitions() -> Vec<Value> {
     ]
 }
 
+fn sanitize_header_value(raw: &str) -> String {
+    raw.chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn format_whatsapp_draft_card_markdown(
+    chat_jid: &str,
+    recipient: &str,
+    from_label: &str,
+    body: &str,
+    reply_to: Option<&str>,
+) -> String {
+    let safe_recipient = sanitize_header_value(recipient);
+    let to_header = if safe_recipient.is_empty() || safe_recipient == chat_jid {
+        chat_jid.to_owned()
+    } else {
+        format!("{safe_recipient} ({chat_jid})")
+    };
+    let safe_from = sanitize_header_value(from_label);
+    let mut max_ticks = 2usize;
+    let mut run = 0usize;
+    for ch in body.chars() {
+        if ch == '`' {
+            run += 1;
+            max_ticks = max_ticks.max(run);
+        } else {
+            run = 0;
+        }
+    }
+    let fence = "`".repeat(max_ticks + 1);
+    let mut out = String::new();
+    if let Some(msg_id) = reply_to {
+        out.push_str(&format!("WhatsApp draft (replying to message {msg_id}):\n\n"));
+    }
+    out.push_str(&format!("{fence}draft\nchannel: WhatsApp\n"));
+    if !safe_from.is_empty() {
+        out.push_str(&format!("from: {safe_from}\n"));
+    }
+    out.push_str(&format!("to: {to_header}\n\n{body}\n{fence}"));
+    out
+}
+
+fn create_approval_card_in_tx(
+    tx: &Transaction<'_>,
+    bot: &bots::Bot,
+    launch_key: Option<&str>,
+    draft_id: &str,
+    card_text: &str,
+    ts: i64,
+) -> Result<i64, String> {
+    let lookup_by_key = |key: &str| -> Result<Option<(String, String, String, i64, String)>, String> {
+        tx.query_row(
+            "SELECT launch_key, core_id, address, created_ms, agent
+             FROM journal WHERE launch_key = ?1 LIMIT 1",
+            [key],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )
+        .optional()
+        .map_err(|_| "Could not look up bot launch session.".to_owned())
+    };
+
+    let mut resolved_launch: Option<(String, String, String, i64, String)> = None;
+    if let Some(key) = launch_key.map(str::trim).filter(|k| !k.is_empty()) {
+        resolved_launch = lookup_by_key(key)?;
+    }
+    if resolved_launch.is_none()
+        && let Some(key) = bot.noted_launch.as_deref().map(str::trim).filter(|k| !k.is_empty())
+    {
+        resolved_launch = lookup_by_key(key)?;
+    }
+    if resolved_launch.is_none() {
+        resolved_launch = tx
+            .query_row(
+                "SELECT launch_key, core_id, address, created_ms, agent
+                 FROM journal WHERE launch_key IS NOT NULL AND agent = ?1
+                 ORDER BY id DESC LIMIT 1",
+                [&bot.agent_name],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .optional()
+            .map_err(|_| "Could not look up bot launch session.".to_owned())?;
+    }
+
+    let (resolved_key, reply_id) = if let Some((key, core_id, address, created_ms, agent)) = resolved_launch {
+        let reply_id: i64 = tx
+            .query_row(
+                "INSERT INTO journal (reply_for, core_id, address, created_ms, agent, kind, state, text, detail, at_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, 'reply', 'received', ?6, 'whatsapp_draft', ?7)
+                 RETURNING id",
+                params![key, core_id, address, created_ms, agent, card_text, ts],
+                |r| r.get(0),
+            )
+            .map_err(|_| "Could not post WhatsApp draft card to bot chat.".to_owned())?;
+        (key, reply_id)
+    } else {
+        let fallback_key = launch_key
+            .or(bot.noted_launch.as_deref())
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("wa-draft-{draft_id}"));
+        let reply_id: i64 = tx
+            .query_row(
+                "INSERT INTO journal (reply_for, core_id, address, created_ms, agent, kind, state, text, detail, at_ms)
+                 VALUES (NULL, 'whatsapp', ?1, ?2, ?3, 'reply', 'received', ?4, 'whatsapp_draft', ?2)
+                 RETURNING id",
+                params![bot.id, ts, bot.agent_name, card_text],
+                |r| r.get(0),
+            )
+            .map_err(|_| "Could not post WhatsApp draft card to bot chat.".to_owned())?;
+        (fallback_key, reply_id)
+    };
+
+    bots::card_life::record_draft_for_reply(tx, bot, &resolved_key, reply_id, card_text, ts)
+        .map_err(|_| "Could not record WhatsApp draft approval card.".to_owned())?
+        .ok_or_else(|| "Could not parse WhatsApp draft approval card.".to_owned())
+}
+
 /// Core bot tool executor (separated from `Workspace` so unit tests can exercise it directly).
 pub(crate) async fn execute_bot_command(
     history: &History,
     bridge: &Arc<BridgeManager>,
     bot: &bots::Bot,
+    command: Command,
+) -> Result<String, String> {
+    execute_bot_command_for_launch(history, bridge, bot, bot.noted_launch.as_deref(), command).await
+}
+
+pub(crate) async fn execute_bot_command_for_launch(
+    history: &History,
+    bridge: &Arc<BridgeManager>,
+    bot: &bots::Bot,
+    launch_key: Option<&str>,
     command: Command,
 ) -> Result<String, String> {
     match command {
@@ -1462,43 +2272,187 @@ pub(crate) async fn execute_bot_command(
             chat_jid,
             recipient_name,
             body,
+            reply_to,
             mode,
         } => {
             let chat_jid = validate_chat_jid(&chat_jid)?;
             let body = validate_draft_body(&body)?;
+            let reply_to = match reply_to {
+                Some(raw) => Some(validate_reply_to(&raw)?),
+                None => None,
+            };
             let mode = mode
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .unwrap_or("approval")
                 .to_ascii_lowercase();
-            if !matches!(mode.as_str(), "approval" | "self_chat") {
-                return Err("Draft `mode` must be 'approval' or 'self_chat'.".into());
+            if !matches!(mode.as_str(), "approval" | "auto" | "self_chat") {
+                return Err("Draft `mode` must be 'approval', 'auto', or 'self_chat'.".into());
+            }
+
+            let allowlist = if mode == "self_chat" {
+                None
+            } else {
+                Some(load_standing_allowlist(history)?)
+            };
+            let standing_match = allowlist
+                .as_ref()
+                .and_then(|policy| match_standing_allowlist(policy, &chat_jid, bot))
+                .cloned();
+
+            if mode == "auto" && standing_match.is_none() {
+                return Err(format!(
+                    "Permission denied: ({}, {}) is not allowlisted in {STANDING_ALLOWLIST_FILE}.",
+                    chat_jid, bot.name
+                ));
             }
 
             let draft_id = random_hex_id();
             let ts = now();
-            let (grant, resolved_recipient) = {
-                let db = history
+
+            if let Some(entry) = standing_match {
+                let (grant, resolved_recipient) = {
+                    let mut db = history
+                        .db()
+                        .map_err(|_| "Could not open workspace history.".to_owned())?;
+                    let tx = db
+                        .transaction_with_behavior(TransactionBehavior::Immediate)
+                        .map_err(|_| "Could not start WhatsApp draft transaction.".to_owned())?;
+                    let grant = resolve_bot_grant(&tx, bot, account_id.as_deref(), true)?;
+                    if !grant.allow_groups && chat_is_group(&tx, &grant.account_id, &chat_jid) {
+                        return Err(
+                            "Permission denied: group chat drafting is disabled for this bot.".into(),
+                        );
+                    }
+                    let recipient = tx
+                        .query_row(
+                            "SELECT name FROM whatsapp_chats WHERE account_id = ?1 AND jid = ?2",
+                            params![grant.account_id, chat_jid],
+                            |row| row.get::<_, String>(0),
+                        )
+                        .optional()
+                        .map_err(|_| "Could not resolve WhatsApp chat.".to_owned())?
+                        .filter(|s| !s.trim().is_empty())
+                        .or_else(|| {
+                            recipient_name
+                                .map(|s| s.trim().to_owned())
+                                .filter(|s| !s.is_empty())
+                        })
+                        .unwrap_or_else(|| entry.label.clone());
+
+                    tx.execute(
+                        "INSERT INTO whatsapp_outbound_drafts
+                            (id, account_id, bot_name, chat_jid, recipient_name, body, reply_to,
+                             status, card_id, decided_by, policy_ref, created_ms, updated_ms)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'pending', NULL, 'standing-policy', ?8, ?9, ?9)",
+                        params![
+                            draft_id,
+                            grant.account_id,
+                            bot.name,
+                            chat_jid,
+                            recipient,
+                            body,
+                            reply_to,
+                            entry.policy_ref,
+                            ts,
+                        ],
+                    )
+                    .map_err(|_| "Could not store WhatsApp outbound draft.".to_owned())?;
+                    tx.commit()
+                        .map_err(|_| "Could not commit WhatsApp outbound draft.".to_owned())?;
+                    (grant, recipient)
+                };
+
+                match execute_claimed_draft(
+                    history,
+                    bridge,
+                    &draft_id,
+                    "standing-policy",
+                    Some(&entry.policy_ref),
+                    None,
+                    false,
+                    DraftClaimMode::Pending,
+                )
+                .await
+                {
+                    Ok(sent) => {
+                        return Ok(json!({
+                            "draft_id": sent.id,
+                            "account_id": grant.account_id,
+                            "chat_jid": sent.chat_jid,
+                            "recipient_name": resolved_recipient,
+                            "reply_to": sent.reply_to,
+                            "status": sent.status,
+                            "mode": mode,
+                            "card_id": Value::Null,
+                            "provider_msg_id": sent.provider_msg_id,
+                            "decided_by": sent.decided_by,
+                            "policy_ref": sent.policy_ref,
+                            "sent_ms": sent.sent_ms,
+                            "note": format!("Sent directly under standing-policy ({}).", entry.policy_ref),
+                        })
+                        .to_string());
+                    }
+                    Err((_status, reason)) => {
+                        if let Ok(db) = history.db() {
+                            let _ = db.execute(
+                                "UPDATE whatsapp_outbound_drafts
+                                 SET status = 'failed', error = ?2, updated_ms = ?3
+                                 WHERE id = ?1 AND status = 'pending'",
+                                params![draft_id, reason, now()],
+                            );
+                            history.notify_changed();
+                        }
+                        return Err(reason);
+                    }
+                }
+            }
+
+            let (grant, resolved_recipient, card_id) = {
+                let mut db = history
                     .db()
                     .map_err(|_| "Could not open workspace history.".to_owned())?;
-                let grant = resolve_bot_grant(&db, bot, account_id.as_deref(), true)?;
-                if !grant.allow_groups && chat_is_group(&db, &grant.account_id, &chat_jid) {
+                let tx = db
+                    .transaction_with_behavior(TransactionBehavior::Immediate)
+                    .map_err(|_| "Could not start WhatsApp draft transaction.".to_owned())?;
+                let grant = resolve_bot_grant(&tx, bot, account_id.as_deref(), true)?;
+                if !grant.allow_groups && chat_is_group(&tx, &grant.account_id, &chat_jid) {
                     return Err("Permission denied: group chat drafting is disabled for this bot.".into());
                 }
-                let recipient = db.query_row(
-                    "SELECT name FROM whatsapp_chats WHERE account_id = ?1 AND jid = ?2",
-                    params![grant.account_id, chat_jid],
-                    |row| row.get::<_, String>(0),
-                ).optional().map_err(|_| "Could not resolve WhatsApp chat.")?
+                let recipient = tx
+                    .query_row(
+                        "SELECT name FROM whatsapp_chats WHERE account_id = ?1 AND jid = ?2",
+                        params![grant.account_id, chat_jid],
+                        |row| row.get::<_, String>(0),
+                    )
+                    .optional()
+                    .map_err(|_| "Could not resolve WhatsApp chat.")?
                     .filter(|s| !s.trim().is_empty())
                     .or_else(|| recipient_name.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()))
                     .unwrap_or_else(|| chat_jid.clone());
 
-                db.execute(
+                let from_label = grant
+                    .account_phone
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or(&grant.account_label);
+                let card_text = format_whatsapp_draft_card_markdown(
+                    &chat_jid,
+                    &recipient,
+                    from_label,
+                    &body,
+                    reply_to.as_deref(),
+                );
+                let card_id =
+                    create_approval_card_in_tx(&tx, bot, launch_key, &draft_id, &card_text, ts)?;
+                let card_id_str = card_id.to_string();
+
+                tx.execute(
                     "INSERT INTO whatsapp_outbound_drafts
-                        (id, account_id, bot_name, chat_jid, recipient_name, body, status, created_ms, updated_ms)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'pending', ?7, ?7)",
+                        (id, account_id, bot_name, chat_jid, recipient_name, body, reply_to,
+                         status, card_id, created_ms, updated_ms)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'pending', ?8, ?9, ?9)",
                     params![
                         draft_id,
                         grant.account_id,
@@ -1506,12 +2460,16 @@ pub(crate) async fn execute_bot_command(
                         chat_jid,
                         recipient,
                         body,
+                        reply_to,
+                        card_id_str,
                         ts,
                     ],
                 )
                 .map_err(|_| "Could not store WhatsApp outbound draft.".to_owned())?;
+                tx.commit()
+                    .map_err(|_| "Could not commit WhatsApp outbound draft.".to_owned())?;
                 history.notify_changed();
-                (grant, recipient)
+                (grant, recipient, card_id_str)
             };
 
             let mut self_chat_msg_id: Option<String> = None;
@@ -1555,13 +2513,15 @@ pub(crate) async fn execute_bot_command(
 
             Ok(json!({
                 "draft_id": draft_id,
+                "card_id": card_id,
                 "account_id": grant.account_id,
                 "chat_jid": chat_jid,
                 "recipient_name": resolved_recipient,
+                "reply_to": reply_to,
                 "status": "pending",
                 "mode": mode,
                 "self_chat_msg_id": self_chat_msg_id,
-                "note": self_chat_note.unwrap_or_else(|| "Draft queued for operator approval. Bots cannot send directly to third parties.".into()),
+                "note": self_chat_note.unwrap_or_else(|| "Draft approval card posted in chat. Click 'Send it' to deliver via WhatsApp.".into()),
             })
             .to_string())
         }
@@ -1689,6 +2649,7 @@ pub(crate) fn parse_cli(args: &[String]) -> Result<Command, String> {
         "draft" => {
             let mut account_id = None;
             let mut recipient_name = None;
+            let mut reply_to = None;
             let mut mode = None;
             let mut positional = Vec::new();
             let mut i = 0;
@@ -1701,6 +2662,10 @@ pub(crate) fn parse_cli(args: &[String]) -> Result<Command, String> {
                     "--recipient" => {
                         i += 1;
                         recipient_name = Some(rest.get(i).ok_or("Missing value after --recipient.")?.clone());
+                    }
+                    "--reply-to" => {
+                        i += 1;
+                        reply_to = Some(rest.get(i).ok_or("Missing value after --reply-to.")?.clone());
                     }
                     "--mode" => {
                         i += 1;
@@ -1723,6 +2688,7 @@ pub(crate) fn parse_cli(args: &[String]) -> Result<Command, String> {
                 chat_jid,
                 recipient_name,
                 body,
+                reply_to,
                 mode,
             })
         }
@@ -1997,6 +2963,7 @@ mod tests {
                     chat_jid: "15559998888@s.whatsapp.net".into(),
                     recipient_name: Some("Misleading".into()),
                     body: "Yes, let's review at 10am tomorrow.".into(),
+                    reply_to: None,
                     mode: None,
                 },
             )
@@ -2006,6 +2973,7 @@ mod tests {
         .unwrap();
         let draft_id = draft_res["draft_id"].as_str().unwrap().to_owned();
         assert_eq!(draft_res["status"], "pending");
+        assert!(draft_res["card_id"].as_str().is_some_and(|s| !s.is_empty()));
         assert_eq!(draft_res["recipient_name"], "Alice");
         assert_eq!(draft_res["chat_jid"], "15559998888@s.whatsapp.net");
 
@@ -2022,9 +2990,12 @@ mod tests {
                     req_id,
                     chat_jid,
                     body,
+                    reply_to,
+                    ..
                 } => {
                     assert_eq!(chat_jid, "15559998888@s.whatsapp.net");
                     assert_eq!(body, "Yes, let's review at 10am tomorrow.");
+                    assert_eq!(reply_to, None);
                     factory_reply.emit(
                         account_id,
                         WorkerEvent::SendResult {
@@ -2043,6 +3014,8 @@ mod tests {
         responder.await.unwrap();
         assert_eq!(approved.status, "sent");
         assert_eq!(approved.provider_msg_id.as_deref(), Some("wamid.receipt.999"));
+        assert_eq!(approved.decided_by.as_deref(), Some("operator"));
+        assert!(approved.sent_ms.is_some());
 
         // Re-approving the same draft must be rejected with 409 Conflict.
         let dup = approve_draft(&history, &bridge, &draft_id).await.unwrap_err();
@@ -2053,7 +3026,7 @@ mod tests {
         // A second client can dismiss while the worker is still sending.
         history.db().unwrap().execute(
             "INSERT INTO whatsapp_outbound_drafts(id,account_id,bot_name,chat_jid,body,created_ms,updated_ms)
-             VALUES ('late',?1,'Jarvis','123@s.whatsapp.net','hello',1,1)", [account_id],
+             VALUES ('late',?1,'Jarvis','123@s.whatsapp.net','hello-late',1,1)", [account_id],
         ).unwrap();
         let reply = async {
             let Some(WorkerCommand::Send { req_id, .. }) = factory.next_command(account_id).await else {
@@ -2078,13 +3051,13 @@ mod tests {
             "CREATE TRIGGER block_receipt BEFORE UPDATE ON whatsapp_outbound_drafts
              WHEN NEW.status='sent' BEGIN SELECT RAISE(ABORT, 'blocked'); END;"
         ).unwrap();
-        for (id, receipt, expected) in [
-            ("blocked", Some("receipt"), StatusCode::INTERNAL_SERVER_ERROR),
-            ("unknown", None, StatusCode::BAD_GATEWAY),
+        for (id, body, receipt, expected) in [
+            ("blocked", "hello-blocked", Some("receipt"), StatusCode::INTERNAL_SERVER_ERROR),
+            ("unknown", "hello-unknown", None, StatusCode::BAD_GATEWAY),
         ] {
             history.db().unwrap().execute(
                 "INSERT INTO whatsapp_outbound_drafts(id,account_id,bot_name,chat_jid,body,created_ms,updated_ms)
-                 VALUES (?1,?2,'Jarvis','123@s.whatsapp.net','hello',1,1)", params![id,account_id],
+                 VALUES (?1,?2,'Jarvis','123@s.whatsapp.net',?3,1,1)", params![id, account_id, body],
             ).unwrap();
             let reply = async {
                 let Some(WorkerCommand::Send { req_id, .. }) = factory.next_command(account_id).await else {
@@ -2208,6 +3181,7 @@ mod tests {
                 chat_jid: "15553334444@s.whatsapp.net".into(),
                 recipient_name: None,
                 body: "Hi".into(),
+                reply_to: None,
                 mode: None,
             },
         )
@@ -2246,10 +3220,13 @@ mod tests {
                     req_id,
                     chat_jid,
                     body,
+                    reply_to,
+                    ..
                 } => {
                     assert_eq!(chat_jid, "15551112222@s.whatsapp.net", "must deliver ONLY to owner self-chat");
                     assert!(body.contains("SwarmHub Draft #"));
                     assert!(body.contains("Thanks for the deploy update!"));
+                    assert_eq!(reply_to, None);
                     factory_reply.emit(
                         account_id,
                         WorkerEvent::SendResult {
@@ -2274,6 +3251,7 @@ mod tests {
                     chat_jid: "99999@g.us".into(),
                     recipient_name: Some("Ops Group".into()),
                     body: "Thanks for the deploy update!".into(),
+                    reply_to: None,
                     mode: Some("self_chat".into()),
                 },
             )
@@ -2425,6 +3403,8 @@ mod tests {
                 "1555@s.whatsapp.net",
                 "Hello",
                 "there",
+                "--reply-to",
+                "3EB0ABCD1234",
                 "--mode",
                 "self_chat"
             ]))
@@ -2434,7 +3414,27 @@ mod tests {
                 chat_jid: "1555@s.whatsapp.net".into(),
                 recipient_name: None,
                 body: "Hello there".into(),
+                reply_to: Some("3EB0ABCD1234".into()),
                 mode: Some("self_chat".into()),
+            }
+        );
+        assert_eq!(
+            parse_cli(&to_vec(&[
+                "draft",
+                "120363000000000001@g.us",
+                "Order",
+                "ready",
+                "--mode",
+                "auto"
+            ]))
+            .unwrap(),
+            Command::Draft {
+                account_id: None,
+                chat_jid: "120363000000000001@g.us".into(),
+                recipient_name: None,
+                body: "Order ready".into(),
+                reply_to: None,
+                mode: Some("auto".into()),
             }
         );
         assert!(parse_cli(&to_vec(&["approve", "draft-1"])).is_err());
@@ -2773,5 +3773,1138 @@ mod tests {
             "SELECT last_error FROM whatsapp_accounts WHERE id='existing' AND enabled=0", [], |r| r.get(0),
         ).unwrap();
         assert!(reason.contains("auth directory"));
+    }
+
+    async fn setup_connected_fixture(
+        account_id: &str,
+        owner_jid: &str,
+        phone: &str,
+    ) -> (TempDir, History, Arc<MockTransportFactory>, Arc<BridgeManager>) {
+        let (dir, history) = test_history();
+        let factory = MockTransportFactory::new();
+        let bridge = BridgeManager::with_factory(history.clone(), factory.clone());
+        {
+            let db = history.db().unwrap();
+            insert_account(&db, account_id, true, true);
+        }
+        bridge.connect(account_id).unwrap();
+        for _ in 0..40 {
+            if factory.wait_for_session(account_id) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(factory.wait_for_session(account_id));
+        factory.emit(
+            account_id,
+            WorkerEvent::Status {
+                status: "connected".into(),
+                jid: Some(owner_jid.into()),
+                phone: Some(phone.into()),
+                error: None,
+            },
+        );
+        for _ in 0..40 {
+            if bridge
+                .live_state(account_id)
+                .is_some_and(|s| s.status == "connected")
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(bridge.live_state(account_id).unwrap().status, "connected");
+        (dir, history, factory, bridge)
+    }
+
+    fn seed_bot_session(db: &Connection, bot: &mut bots::Bot, launch_key: &str) {
+        bot.noted_launch = Some(launch_key.to_owned());
+        insert_bot_row(db, bot);
+        db.execute(
+            "UPDATE bots SET noted_launch = ?2 WHERE id = ?1",
+            params![bot.id, launch_key],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO journal (launch_key, core_id, address, created_ms, agent, kind, state, text, at_ms, task_origin)
+             VALUES (?1, 'core-1', ?2, 1000, ?3, 'task', 'sent', 'start session', 1000, 'user')",
+            params![launch_key, bot.id, bot.agent_name],
+        )
+        .unwrap();
+    }
+
+    fn insert_person_message(db: &Connection, bot: &bots::Bot, text: &str, at_ms: i64) -> i64 {
+        db.query_row(
+            "INSERT INTO journal (core_id, address, created_ms, agent, kind, state, text, at_ms, task_origin)
+             VALUES ('core-1', ?1, 1000, ?2, 'task', 'sent', ?3, ?4, 'user') RETURNING id",
+            params![bot.id, bot.agent_name, text, at_ms],
+            |r| r.get(0),
+        )
+        .unwrap()
+    }
+
+    fn run_card_life_tick(
+        history: &History,
+        at_ms: i64,
+    ) -> (Vec<bots::card_life::CardDraftApproval>, Vec<String>) {
+        let mut db = history.db().unwrap();
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate).unwrap();
+        let set = bots::Settings::default();
+        let ctx = bots::Ctx {
+            db: &tx,
+            now: at_ms,
+            cmd: "swarmhub-herdr",
+            zone: chrono_tz::UTC,
+            set: &set,
+        };
+        let approvals = bots::card_life::tick_with_approvals(&ctx).unwrap();
+        let ready_ids = ready_approved_draft_ids(&tx).unwrap();
+        tx.commit().unwrap();
+        (approvals, ready_ids)
+    }
+
+    #[tokio::test]
+    async fn card_click_verbatim_edited_reply_to_and_withdrawal_lifecycle() {
+        let (_dir, history, factory, bridge) =
+            setup_connected_fixture("acct-cards", "15550100001:1@s.whatsapp.net", "+15550100001").await;
+        let mut alpha = make_bot("AlphaBot");
+        {
+            let db = history.db().unwrap();
+            seed_bot_session(&db, &mut alpha, "launch-alpha-1");
+            set_grant(&db, "acct-cards", "AlphaBot", "read_draft", true);
+            db.execute(
+                "INSERT INTO whatsapp_chats(account_id, jid, name, is_group)
+                 VALUES ('acct-cards', '15550100002@s.whatsapp.net', 'Alex Example', 0)",
+                [],
+            )
+            .unwrap();
+        }
+
+        // 1. Draft with --mode approval and --reply-to creates linked non-NULL card_id in bot_cards.
+        let out: Value = serde_json::from_str(
+            &execute_bot_command_for_launch(
+                &history,
+                &bridge,
+                &alpha,
+                Some("launch-alpha-1"),
+                Command::Draft {
+                    account_id: None,
+                    chat_jid: "15550100002@s.whatsapp.net".into(),
+                    recipient_name: None,
+                    body: "Order pickup confirmed for 15:00.".into(),
+                    reply_to: Some("3EB0QUOTE123".into()),
+                    mode: Some("approval".into()),
+                },
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        let draft_id = out["draft_id"].as_str().unwrap().to_owned();
+        let card_id: i64 = out["card_id"].as_str().unwrap().parse().unwrap();
+        assert_eq!(out["status"], "pending");
+        assert_eq!(out["reply_to"], "3EB0QUOTE123");
+
+        {
+            let db = history.db().unwrap();
+            let (db_card_id, db_reply_to, db_status): (Option<String>, Option<String>, String) = db
+                .query_row(
+                    "SELECT card_id, reply_to, status FROM whatsapp_outbound_drafts WHERE id = ?1",
+                    [&draft_id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .unwrap();
+            assert_eq!(db_card_id.as_deref(), Some(card_id.to_string().as_str()));
+            assert_eq!(db_reply_to.as_deref(), Some("3EB0QUOTE123"));
+            assert_eq!(db_status, "pending");
+            let (card_kind, card_state): (String, String) = db
+                .query_row(
+                    "SELECT kind, state FROM bot_cards WHERE id = ?1",
+                    [card_id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!(card_kind, "draft");
+            assert_eq!(card_state, "open");
+        }
+
+        // 2. Operator clicks "Send it" -> stages durable approved state in DB tx, then dispatches verbatim body + reply_to, records receipt, notifies bot!
+        insert_person_message(&history.db().unwrap(), &alpha, "Send it", now() + 10);
+        let (approvals, ready_ids) = run_card_life_tick(&history, now() + 20);
+        assert_eq!(approvals.len(), 1);
+        assert_eq!(approvals[0].card_id, card_id);
+        assert_eq!(ready_ids, vec![draft_id.clone()]);
+
+        let factory_reply = factory.clone();
+        let responder = tokio::spawn(async move {
+            match factory_reply.next_command("acct-cards").await.expect("send cmd") {
+                WorkerCommand::Send {
+                    req_id,
+                    chat_jid,
+                    body,
+                    reply_to,
+                    ..
+                } => {
+                    assert_eq!(chat_jid, "15550100002@s.whatsapp.net");
+                    assert_eq!(body, "Order pickup confirmed for 15:00.");
+                    assert_eq!(reply_to.as_deref(), Some("3EB0QUOTE123"));
+                    factory_reply.emit(
+                        "acct-cards",
+                        WorkerEvent::SendResult {
+                            req_id,
+                            ok: true,
+                            msg_id: Some("wamid.verbatim.001".into()),
+                            error: None,
+                        },
+                    );
+                }
+                other => panic!("unexpected cmd: {other:?}"),
+            }
+        });
+        dispatch_card_approved_drafts(&history, &bridge, ready_ids).await;
+        responder.await.unwrap();
+
+        {
+            let db = history.db().unwrap();
+            let (status, msg_id, decided_by, sent_ms): (String, Option<String>, Option<String>, Option<i64>) = db
+                .query_row(
+                    "SELECT status, provider_msg_id, decided_by, sent_ms FROM whatsapp_outbound_drafts WHERE id = ?1",
+                    [&draft_id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )
+                .unwrap();
+            assert_eq!(status, "sent");
+            assert_eq!(msg_id.as_deref(), Some("wamid.verbatim.001"));
+            assert_eq!(decided_by.as_deref(), Some("operator"));
+            assert!(sent_ms.is_some());
+
+            let notice: String = db
+                .query_row(
+                    "SELECT text FROM bot_outbox WHERE bot = ?1 AND cause = 'notice' ORDER BY id DESC LIMIT 1",
+                    [&alpha.id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert!(notice.contains("wamid.verbatim.001"), "{notice}");
+            assert!(notice.contains(&draft_id), "{notice}");
+        }
+
+        // 3. Edited-draft approval send: persists edited body durably in tx and sends approved edited body verbatim!
+        let out2: Value = serde_json::from_str(
+            &execute_bot_command_for_launch(
+                &history,
+                &bridge,
+                &alpha,
+                Some("launch-alpha-1"),
+                Command::Draft {
+                    account_id: None,
+                    chat_jid: "15550100002@s.whatsapp.net".into(),
+                    recipient_name: None,
+                    body: "Original draft text.".into(),
+                    reply_to: None,
+                    mode: Some("approval".into()),
+                },
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        let draft_id2 = out2["draft_id"].as_str().unwrap().to_owned();
+        let card_id2: i64 = out2["card_id"].as_str().unwrap().parse().unwrap();
+        let orig_options: String = history
+            .db()
+            .unwrap()
+            .query_row("SELECT options FROM bot_cards WHERE id = ?1", [card_id2], |r| r.get(0))
+            .unwrap();
+        let mut edited_fields: bots::card_life::DraftFields = serde_json::from_str(&orig_options).unwrap();
+        edited_fields.body = "Edited by operator: pickup at 16:30 instead.".into();
+        let edited_click = format!(
+            "In reply to “{orig_options}”\nSend this edited draft:\n{}",
+            serde_json::to_string(&edited_fields).unwrap()
+        );
+        insert_person_message(&history.db().unwrap(), &alpha, &edited_click, now() + 30);
+        let (approvals2, ready_ids2) = run_card_life_tick(&history, now() + 40);
+        assert_eq!(approvals2.len(), 1);
+        assert_eq!(
+            approvals2[0].edited_body.as_deref(),
+            Some("Edited by operator: pickup at 16:30 instead.")
+        );
+        assert_eq!(ready_ids2, vec![draft_id2.clone()]);
+
+        let factory_reply2 = factory.clone();
+        let responder2 = tokio::spawn(async move {
+            match factory_reply2.next_command("acct-cards").await.expect("send cmd") {
+                WorkerCommand::Send {
+                    req_id,
+                    chat_jid,
+                    body,
+                    reply_to,
+                    ..
+                } => {
+                    assert_eq!(chat_jid, "15550100002@s.whatsapp.net");
+                    assert_eq!(body, "Edited by operator: pickup at 16:30 instead.");
+                    assert_eq!(reply_to, None);
+                    factory_reply2.emit(
+                        "acct-cards",
+                        WorkerEvent::SendResult {
+                            req_id,
+                            ok: true,
+                            msg_id: Some("wamid.edited.002".into()),
+                            error: None,
+                        },
+                    );
+                }
+                other => panic!("unexpected cmd: {other:?}"),
+            }
+        });
+        dispatch_card_approved_drafts(&history, &bridge, ready_ids2).await;
+        responder2.await.unwrap();
+
+        let (status2, body2, msg_id2): (String, String, Option<String>) = history
+            .db()
+            .unwrap()
+            .query_row(
+                "SELECT status, body, provider_msg_id FROM whatsapp_outbound_drafts WHERE id = ?1",
+                [&draft_id2],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(status2, "sent");
+        assert_eq!(body2, "Edited by operator: pickup at 16:30 instead.");
+        assert_eq!(msg_id2.as_deref(), Some("wamid.edited.002"));
+
+        // 4. Card withdrawal marks draft cancelled and blocks any send!
+        let out3: Value = serde_json::from_str(
+            &execute_bot_command_for_launch(
+                &history,
+                &bridge,
+                &alpha,
+                Some("launch-alpha-1"),
+                Command::Draft {
+                    account_id: None,
+                    chat_jid: "15550100002@s.whatsapp.net".into(),
+                    recipient_name: None,
+                    body: "Will be withdrawn.".into(),
+                    reply_to: None,
+                    mode: Some("approval".into()),
+                },
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        let draft_id3 = out3["draft_id"].as_str().unwrap().to_owned();
+        let card_id3: i64 = out3["card_id"].as_str().unwrap().parse().unwrap();
+        {
+            let mut db = history.db().unwrap();
+            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate).unwrap();
+            let set = bots::Settings::default();
+            let ctx = bots::Ctx {
+                db: &tx,
+                now: now() + 50,
+                cmd: "swarmhub-herdr",
+                zone: chrono_tz::UTC,
+                set: &set,
+            };
+            bots::card_life::withdraw(&ctx, &alpha, card_id3, "Resolved by phone")
+                .unwrap()
+                .unwrap();
+            tx.commit().unwrap();
+        }
+        let status3: String = history
+            .db()
+            .unwrap()
+            .query_row(
+                "SELECT status FROM whatsapp_outbound_drafts WHERE id = ?1",
+                [&draft_id3],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(status3, "cancelled");
+        let blocked = approve_draft(&history, &bridge, &draft_id3).await.unwrap_err();
+        assert_eq!(blocked.0, StatusCode::CONFLICT);
+    }
+
+    #[tokio::test]
+    async fn duplicate_guard_rate_limits_and_unauthorized_bot_denial() {
+        let (_dir, history, factory, bridge) =
+            setup_connected_fixture("acct-limits", "15550100001:1@s.whatsapp.net", "+15550100001").await;
+        let mut relay = make_bot("RelayBot");
+        let ungranted = make_bot("RandomBot");
+        {
+            let db = history.db().unwrap();
+            seed_bot_session(&db, &mut relay, "launch-relay-1");
+            insert_bot_row(&db, &ungranted);
+            set_grant(&db, "acct-limits", "RelayBot", "read_draft", true);
+        }
+
+        // Unauthorized bot (missing grant) is denied.
+        let unauth = execute_bot_command(
+            &history,
+            &bridge,
+            &ungranted,
+            Command::Draft {
+                account_id: None,
+                chat_jid: "15550100101@s.whatsapp.net".into(),
+                recipient_name: None,
+                body: "Should be denied".into(),
+                reply_to: None,
+                mode: Some("approval".into()),
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(unauth.contains("Permission denied"), "{unauth}");
+
+        // Invalid reply_to and unknown media fields are rejected fail-closed.
+        let bad_reply = execute_bot_command(
+            &history,
+            &bridge,
+            &relay,
+            Command::Draft {
+                account_id: None,
+                chat_jid: "15550100101@s.whatsapp.net".into(),
+                recipient_name: None,
+                body: "Hello".into(),
+                reply_to: Some("bad id with spaces".into()),
+                mode: None,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(bad_reply.contains("reply_to"), "{bad_reply}");
+        assert!(serde_json::from_value::<Command>(json!({
+            "tool": "draft",
+            "chat_jid": "15550100101@s.whatsapp.net",
+            "body": "Hello",
+            "media": "/tmp/pic.png"
+        }))
+        .is_err());
+
+        // Helper to spawn responder for one send.
+        let send_one = |factory: Arc<MockTransportFactory>, receipt: &'static str| {
+            tokio::spawn(async move {
+                let Some(WorkerCommand::Send { req_id, .. }) = factory.next_command("acct-limits").await else {
+                    panic!("expected send");
+                };
+                factory.emit(
+                    "acct-limits",
+                    WorkerEvent::SendResult {
+                        req_id,
+                        ok: true,
+                        msg_id: Some(receipt.into()),
+                        error: None,
+                    },
+                );
+            })
+        };
+
+        // 1. Send message #1 to recipient A.
+        let d1: Value = serde_json::from_str(
+            &execute_bot_command(
+                &history,
+                &bridge,
+                &relay,
+                Command::Draft {
+                    account_id: None,
+                    chat_jid: "15550100101@s.whatsapp.net".into(),
+                    recipient_name: None,
+                    body: "Invoice is ready.".into(),
+                    reply_to: None,
+                    mode: Some("approval".into()),
+                },
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        let t = send_one(factory.clone(), "wamid.1");
+        approve_draft(&history, &bridge, d1["draft_id"].as_str().unwrap())
+            .await
+            .unwrap();
+        t.await.unwrap();
+
+        // 2. Duplicate text within 10 minutes (even with different whitespace) is blocked!
+        let dup_draft: Value = serde_json::from_str(
+            &execute_bot_command(
+                &history,
+                &bridge,
+                &relay,
+                Command::Draft {
+                    account_id: None,
+                    chat_jid: "15550100101@s.whatsapp.net".into(),
+                    recipient_name: None,
+                    body: "  Invoice   is\nready. ".into(),
+                    reply_to: None,
+                    mode: Some("approval".into()),
+                },
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        let dup_err = approve_draft(&history, &bridge, dup_draft["draft_id"].as_str().unwrap())
+            .await
+            .unwrap_err();
+        assert_eq!(dup_err.0, StatusCode::CONFLICT);
+        assert!(dup_err.1.contains("Duplicate"), "{}", dup_err.1);
+
+        // 3. Per-recipient hourly limit (3/hr): sends #2 and #3 succeed, #4 is rejected with 429!
+        for (idx, body, receipt) in [
+            (2, "Second update to A.", "wamid.2"),
+            (3, "Third update to A.", "wamid.3"),
+        ] {
+            let d: Value = serde_json::from_str(
+                &execute_bot_command(
+                    &history,
+                    &bridge,
+                    &relay,
+                    Command::Draft {
+                        account_id: None,
+                        chat_jid: "15550100101@s.whatsapp.net".into(),
+                        recipient_name: None,
+                        body: body.into(),
+                        reply_to: None,
+                        mode: Some("approval".into()),
+                    },
+                )
+                .await
+                .unwrap(),
+            )
+            .unwrap();
+            let t = send_one(factory.clone(), receipt);
+            approve_draft(&history, &bridge, d["draft_id"].as_str().unwrap())
+                .await
+                .unwrap_or_else(|e| panic!("send {idx} failed: {e:?}"));
+            t.await.unwrap();
+        }
+        let fourth: Value = serde_json::from_str(
+            &execute_bot_command(
+                &history,
+                &bridge,
+                &relay,
+                Command::Draft {
+                    account_id: None,
+                    chat_jid: "15550100101@s.whatsapp.net".into(),
+                    recipient_name: None,
+                    body: "Fourth update to A should hit 3/hr per-recipient cap.".into(),
+                    reply_to: None,
+                    mode: Some("approval".into()),
+                },
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        let per_recip_err = approve_draft(&history, &bridge, fourth["draft_id"].as_str().unwrap())
+            .await
+            .unwrap_err();
+        assert_eq!(per_recip_err.0, StatusCode::TOO_MANY_REQUESTS);
+        assert!(per_recip_err.1.contains("per-recipient"), "{}", per_recip_err.1);
+
+        // 4. Rolling hourly total limit (10/hr): fill remaining 7 across other recipients, then #11 hits 429!
+        let ts = now();
+        {
+            let db = history.db().unwrap();
+            for n in 4..=10 {
+                db.execute(
+                    "INSERT INTO whatsapp_outbound_drafts
+                        (id, account_id, bot_name, chat_jid, recipient_name, body, status, provider_msg_id, decided_by, sent_ms, created_ms, updated_ms)
+                     VALUES (?1, 'acct-limits', 'RelayBot', ?2, 'Other', ?3, 'sent', ?4, 'operator', ?5, ?5, ?5)",
+                    params![
+                        format!("seed-{n}"),
+                        format!("155501001{n:02}@s.whatsapp.net"),
+                        format!("Unique msg {n}"),
+                        format!("wamid.seed.{n}"),
+                        ts,
+                    ],
+                )
+                .unwrap();
+            }
+        }
+        let eleventh: Value = serde_json::from_str(
+            &execute_bot_command(
+                &history,
+                &bridge,
+                &relay,
+                Command::Draft {
+                    account_id: None,
+                    chat_jid: "15550100199@s.whatsapp.net".into(),
+                    recipient_name: None,
+                    body: "Eleventh message total in an hour must be blocked.".into(),
+                    reply_to: None,
+                    mode: Some("approval".into()),
+                },
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        let total_err = approve_draft(&history, &bridge, eleventh["draft_id"].as_str().unwrap())
+            .await
+            .unwrap_err();
+        assert_eq!(total_err.0, StatusCode::TOO_MANY_REQUESTS);
+        assert!(total_err.1.contains("10 messages/hour"), "{}", total_err.1);
+    }
+
+    #[tokio::test]
+    async fn standing_allowlist_direct_delivery_and_negative_controls() {
+        let (_dir, history, factory, bridge) =
+            setup_connected_fixture("acct-policy", "15550100001:1@s.whatsapp.net", "+15550100001").await;
+        let mut alpha = make_bot("AlphaBot");
+        let mut beta = make_bot("BetaBot");
+        let mut gamma = make_bot("GammaBot");
+        {
+            let db = history.db().unwrap();
+            seed_bot_session(&db, &mut alpha, "launch-alpha");
+            seed_bot_session(&db, &mut beta, "launch-beta");
+            seed_bot_session(&db, &mut gamma, "launch-gamma");
+            set_grant(&db, "acct-policy", "AlphaBot", "read_draft", true);
+            set_grant(&db, "acct-policy", "BetaBot", "read_draft", true);
+            set_grant(&db, "acct-policy", "GammaBot", "read_draft", true);
+        }
+
+        // Clean install (no allowlist file): --mode auto MUST fail closed; --mode approval creates card.
+        let clean_auto = execute_bot_command(
+            &history,
+            &bridge,
+            &alpha,
+            Command::Draft {
+                account_id: None,
+                chat_jid: "120363000000000001@g.us".into(),
+                recipient_name: Some("Demo Ops Group".into()),
+                body: "Clean install must not auto-send.".into(),
+                reply_to: None,
+                mode: Some("auto".into()),
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(clean_auto.contains("not allowlisted"), "{clean_auto}");
+
+        // Write operator standing allowlist next to workspace.sqlite3 (with surrounding whitespace on
+        // policy_ref/label/allowed_bots to verify load-time normalization).
+        let policy_path = history.file().with_file_name(STANDING_ALLOWLIST_FILE);
+        std::fs::write(
+            &policy_path,
+            serde_json::to_string_pretty(&json!({
+                "version": 1,
+                "entries": [
+                    {
+                        "chat_jid": "120363000000000001@g.us",
+                        "label": "  Demo Ops Group  ",
+                        "policy_ref": "  #10001  ",
+                        "allowed_bots": ["RelayBot", " AlphaBot "]
+                    },
+                    {
+                        "chat_jid": "120363000000000002@g.us",
+                        "label": "Demo Feedback Group",
+                        "policy_ref": "#10001",
+                        "allowed_bots": ["RelayBot", "AlphaBot"]
+                    },
+                    {
+                        "chat_jid": "100000000000001@lid",
+                        "label": "Alex Example / DemoCo",
+                        "policy_ref": "#10002",
+                        "allowed_bots": ["RelayBot", "BetaBot"]
+                    }
+                ]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        // 1. Positive: AlphaBot -> Demo Ops Group (@g.us) with --reply-to sends directly with standing-policy audit & ZERO card!
+        let f1 = factory.clone();
+        let responder1 = tokio::spawn(async move {
+            match f1.next_command("acct-policy").await.expect("send cmd") {
+                WorkerCommand::Send {
+                    req_id,
+                    chat_jid,
+                    body,
+                    reply_to,
+                    ..
+                } => {
+                    assert_eq!(chat_jid, "120363000000000001@g.us");
+                    assert_eq!(body, "Firmware v2.4 deployed to unit #7.");
+                    assert_eq!(reply_to.as_deref(), Some("3EB0UNIT99"));
+                    f1.emit(
+                        "acct-policy",
+                        WorkerEvent::SendResult {
+                            req_id,
+                            ok: true,
+                            msg_id: Some("wamid.standing.1".into()),
+                            error: None,
+                        },
+                    );
+                }
+                other => panic!("unexpected cmd: {other:?}"),
+            }
+        });
+        let res: Value = serde_json::from_str(
+            &execute_bot_command(
+                &history,
+                &bridge,
+                &alpha,
+                Command::Draft {
+                    account_id: None,
+                    chat_jid: "120363000000000001@g.us".into(),
+                    recipient_name: None,
+                    body: "Firmware v2.4 deployed to unit #7.".into(),
+                    reply_to: Some("3EB0UNIT99".into()),
+                    mode: Some("approval".into()),
+                },
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        responder1.await.unwrap();
+        assert_eq!(res["status"], "sent");
+        assert_eq!(res["provider_msg_id"], "wamid.standing.1");
+        assert_eq!(res["decided_by"], "standing-policy");
+        assert_eq!(res["policy_ref"], "#10001");
+        assert_eq!(res["recipient_name"], "Demo Ops Group");
+        assert!(res["card_id"].is_null(), "standing-policy must create zero approval cards");
+        assert!(res["sent_ms"].as_i64().is_some());
+
+        {
+            let db = history.db().unwrap();
+            let card_count: i64 = db.query_row("SELECT COUNT(*) FROM bot_cards", [], |r| r.get(0)).unwrap();
+            assert_eq!(card_count, 0, "zero approval cards should exist after standing-policy send");
+            let outbox_count: i64 = db.query_row("SELECT COUNT(*) FROM bot_outbox", [], |r| r.get(0)).unwrap();
+            assert_eq!(outbox_count, 0, "standing-policy must never enqueue bot outbox");
+            let (decided_by, policy_ref): (Option<String>, Option<String>) = db
+                .query_row(
+                    "SELECT decided_by, policy_ref FROM whatsapp_outbound_drafts WHERE id = ?1",
+                    [res["draft_id"].as_str().unwrap()],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!(decided_by.as_deref(), Some("standing-policy"));
+            assert_eq!(policy_ref.as_deref(), Some("#10001"));
+        }
+
+        // 2. Duplicate guard is STILL enforced on standing-policy!
+        let dup_standing = execute_bot_command(
+            &history,
+            &bridge,
+            &alpha,
+            Command::Draft {
+                account_id: None,
+                chat_jid: "120363000000000001@g.us".into(),
+                recipient_name: None,
+                body: "Firmware v2.4 deployed to unit #7.".into(),
+                reply_to: None,
+                mode: Some("auto".into()),
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(dup_standing.contains("Duplicate"), "{dup_standing}");
+
+        // 3. Negative: Unlisted bot (GammaBot) targeting allowlisted JID is NOT auto-sent!
+        //    In --mode auto -> rejected; in --mode approval -> falls back to pending approval card!
+        let gamma_auto = execute_bot_command(
+            &history,
+            &bridge,
+            &gamma,
+            Command::Draft {
+                account_id: None,
+                chat_jid: "120363000000000001@g.us".into(),
+                recipient_name: None,
+                body: "GammaBot should not auto-send to Demo Ops Group.".into(),
+                reply_to: None,
+                mode: Some("auto".into()),
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(gamma_auto.contains("not allowlisted"), "{gamma_auto}");
+
+        let gamma_approval: Value = serde_json::from_str(
+            &execute_bot_command(
+                &history,
+                &bridge,
+                &gamma,
+                Command::Draft {
+                    account_id: None,
+                    chat_jid: "120363000000000001@g.us".into(),
+                    recipient_name: None,
+                    body: "GammaBot falls back to approval card.".into(),
+                    reply_to: None,
+                    mode: Some("approval".into()),
+                },
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(gamma_approval["status"], "pending");
+        assert!(gamma_approval["card_id"].as_str().is_some());
+
+        // 4. Negative: Unlisted JID for allowlisted bot (AlphaBot) falls back to approval card / fails in auto mode.
+        let unlisted_auto = execute_bot_command(
+            &history,
+            &bridge,
+            &alpha,
+            Command::Draft {
+                account_id: None,
+                chat_jid: "15550100299@s.whatsapp.net".into(),
+                recipient_name: None,
+                body: "Unlisted DM.".into(),
+                reply_to: None,
+                mode: Some("auto".into()),
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(unlisted_auto.contains("not allowlisted"), "{unlisted_auto}");
+
+        let unlisted_approval: Value = serde_json::from_str(
+            &execute_bot_command(
+                &history,
+                &bridge,
+                &alpha,
+                Command::Draft {
+                    account_id: None,
+                    chat_jid: "15550100299@s.whatsapp.net".into(),
+                    recipient_name: None,
+                    body: "Unlisted DM approval card.".into(),
+                    reply_to: None,
+                    mode: Some("approval".into()),
+                },
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(unlisted_approval["status"], "pending");
+        assert!(unlisted_approval["card_id"].as_str().is_some());
+
+        // 5. Positive: BetaBot -> Alex Example (@lid) ref #10002 sends directly, and 3/hr per-recipient cap applies!
+        for (i, receipt) in [(1, "wamid.lid.1"), (2, "wamid.lid.2"), (3, "wamid.lid.3")] {
+            let fl = factory.clone();
+            let resp = tokio::spawn(async move {
+                let Some(WorkerCommand::Send { req_id, chat_jid, .. }) = fl.next_command("acct-policy").await else {
+                    panic!("expected send");
+                };
+                assert_eq!(chat_jid, "100000000000001@lid");
+                fl.emit(
+                    "acct-policy",
+                    WorkerEvent::SendResult {
+                        req_id,
+                        ok: true,
+                        msg_id: Some(receipt.into()),
+                        error: None,
+                    },
+                );
+            });
+            let out: Value = serde_json::from_str(
+                &execute_bot_command(
+                    &history,
+                    &bridge,
+                    &beta,
+                    Command::Draft {
+                        account_id: None,
+                        chat_jid: "100000000000001@lid".into(),
+                        recipient_name: None,
+                        body: format!("Alex status update #{i}"),
+                        reply_to: None,
+                        mode: Some("auto".into()),
+                    },
+                )
+                .await
+                .unwrap(),
+            )
+            .unwrap();
+            resp.await.unwrap();
+            assert_eq!(out["status"], "sent");
+            assert_eq!(out["decided_by"], "standing-policy");
+            assert_eq!(out["policy_ref"], "#10002");
+        }
+        let lid_4th = execute_bot_command(
+            &history,
+            &bridge,
+            &beta,
+            Command::Draft {
+                account_id: None,
+                chat_jid: "100000000000001@lid".into(),
+                recipient_name: None,
+                body: "Fourth Alex update in an hour must be blocked.".into(),
+                reply_to: None,
+                mode: Some("auto".into()),
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(lid_4th.contains("per-recipient"), "{lid_4th}");
+
+        // 6. Malformed allowlist file fails closed!
+        std::fs::write(&policy_path, "{ not valid json").unwrap();
+        let corrupt = execute_bot_command(
+            &history,
+            &bridge,
+            &alpha,
+            Command::Draft {
+                account_id: None,
+                chat_jid: "120363000000000001@g.us".into(),
+                recipient_name: None,
+                body: "Should fail closed on corrupt allowlist.".into(),
+                reply_to: None,
+                mode: Some("approval".into()),
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(corrupt.contains(STANDING_ALLOWLIST_FILE), "{corrupt}");
+    }
+
+    #[tokio::test]
+    async fn card_approval_persists_durably_recovers_after_restart_and_never_retries_unconfirmed() {
+        let (_dir, history, factory, bridge) =
+            setup_connected_fixture("acct-durable", "15550100001:1@s.whatsapp.net", "+15550100001").await;
+        let mut alpha = make_bot("AlphaBot");
+        {
+            let db = history.db().unwrap();
+            seed_bot_session(&db, &mut alpha, "launch-durable-1");
+            set_grant(&db, "acct-durable", "AlphaBot", "read_draft", true);
+        }
+
+        let out: Value = serde_json::from_str(
+            &execute_bot_command_for_launch(
+                &history,
+                &bridge,
+                &alpha,
+                Some("launch-durable-1"),
+                Command::Draft {
+                    account_id: None,
+                    chat_jid: "15550100002@s.whatsapp.net".into(),
+                    recipient_name: Some("Alex Example".into()),
+                    body: "Initial body.".into(),
+                    reply_to: None,
+                    mode: Some("approval".into()),
+                },
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        let draft_id = out["draft_id"].as_str().unwrap().to_owned();
+        let card_id: i64 = out["card_id"].as_str().unwrap().parse().unwrap();
+        let orig_options: String = history
+            .db()
+            .unwrap()
+            .query_row("SELECT options FROM bot_cards WHERE id = ?1", [card_id], |r| r.get(0))
+            .unwrap();
+        let mut edited_fields: bots::card_life::DraftFields = serde_json::from_str(&orig_options).unwrap();
+        edited_fields.body = "Durably persisted edited body.".into();
+        let edited_click = format!(
+            "In reply to “{orig_options}”\nSend this edited draft:\n{}",
+            serde_json::to_string(&edited_fields).unwrap()
+        );
+        insert_person_message(&history.db().unwrap(), &alpha, &edited_click, now() + 10);
+
+        // 1. Rolled-back transaction must leave both card and draft untouched and yield zero ready drafts.
+        {
+            let mut db = history.db().unwrap();
+            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate).unwrap();
+            let set = bots::Settings::default();
+            let ctx = bots::Ctx {
+                db: &tx,
+                now: now() + 20,
+                cmd: "swarmhub-herdr",
+                zone: chrono_tz::UTC,
+                set: &set,
+            };
+            let _ = bots::card_life::tick_with_approvals(&ctx).unwrap();
+            tx.rollback().unwrap();
+        }
+        assert!(ready_approved_draft_ids(&history.db().unwrap()).unwrap().is_empty());
+
+        // 2. Committed tick durably persists status='approved', edited body, error=NULL.
+        // Drop in-memory return values to simulate a crash before dispatch runs!
+        let _ = run_card_life_tick(&history, now() + 20);
+        {
+            let db = history.db().unwrap();
+            let (status, body, err): (String, String, Option<String>) = db
+                .query_row(
+                    "SELECT status, body, error FROM whatsapp_outbound_drafts WHERE id = ?1",
+                    [&draft_id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .unwrap();
+            assert_eq!(status, "approved");
+            assert_eq!(body, "Durably persisted edited body.");
+            assert!(err.is_none());
+        }
+
+        // 3. Simulated restart: next tick's ready_approved_draft_ids recovers the staged draft and dispatches it!
+        let recovered = ready_approved_draft_ids(&history.db().unwrap()).unwrap();
+        assert_eq!(recovered, vec![draft_id.clone()]);
+        let f_reply = factory.clone();
+        let responder = tokio::spawn(async move {
+            match f_reply.next_command("acct-durable").await.expect("send cmd") {
+                WorkerCommand::Send { req_id, body, .. } => {
+                    assert_eq!(body, "Durably persisted edited body.");
+                    f_reply.emit(
+                        "acct-durable",
+                        WorkerEvent::SendResult {
+                            req_id,
+                            ok: true,
+                            msg_id: Some("wamid.recovered.1".into()),
+                            error: None,
+                        },
+                    );
+                }
+                other => panic!("unexpected cmd: {other:?}"),
+            }
+        });
+        dispatch_card_approved_drafts(&history, &bridge, recovered).await;
+        responder.await.unwrap();
+
+        // 4. An unconfirmed approved draft (error IS NOT NULL) must NEVER be returned by ready_approved_draft_ids.
+        {
+            let db = history.db().unwrap();
+            db.execute(
+                "INSERT INTO whatsapp_outbound_drafts
+                    (id, account_id, bot_name, chat_jid, recipient_name, body, status, error, created_ms, updated_ms)
+                 VALUES ('unconfirmed-1', 'acct-durable', 'AlphaBot', '15550100002@s.whatsapp.net', 'Alex', 'Maybe sent', 'approved', ?1, 1000, 1000)",
+                [UNCONFIRMED_ERROR],
+            )
+            .unwrap();
+            assert!(ready_approved_draft_ids(&db).unwrap().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn reply_to_resolves_group_participant_from_me_and_body_from_messages() {
+        let (_dir, history, factory, bridge) =
+            setup_connected_fixture("acct-quote", "15550100001:1@s.whatsapp.net", "+15550100001").await;
+        let mut alpha = make_bot("AlphaBot");
+        {
+            let db = history.db().unwrap();
+            seed_bot_session(&db, &mut alpha, "launch-quote-1");
+            set_grant(&db, "acct-quote", "AlphaBot", "read_draft", true);
+            upsert_message_row(
+                &db,
+                "acct-quote",
+                &IngestMessage {
+                    id: "3EB0GROUPMSG".into(),
+                    chat_jid: "120363000000000001@g.us".into(),
+                    chat_name: Some("Demo Ops Group".into()),
+                    is_group: true,
+                    sender_jid: "15550100099@s.whatsapp.net".into(),
+                    sender_name: "Sam Example".into(),
+                    from_me: false,
+                    body: "Is the deployment complete?".into(),
+                    media_type: None,
+                    timestamp_ms: 2_000,
+                    raw_json: None,
+                },
+                true,
+            )
+            .unwrap();
+        }
+
+        let out: Value = serde_json::from_str(
+            &execute_bot_command(
+                &history,
+                &bridge,
+                &alpha,
+                Command::Draft {
+                    account_id: None,
+                    chat_jid: "120363000000000001@g.us".into(),
+                    recipient_name: None,
+                    body: "Yes, deployed cleanly.".into(),
+                    reply_to: Some("3EB0GROUPMSG".into()),
+                    mode: Some("approval".into()),
+                },
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        let draft_id = out["draft_id"].as_str().unwrap().to_owned();
+
+        let f_reply = factory.clone();
+        let responder = tokio::spawn(async move {
+            match f_reply.next_command("acct-quote").await.expect("send cmd") {
+                WorkerCommand::Send {
+                    req_id,
+                    chat_jid,
+                    reply_to,
+                    reply_to_sender_jid,
+                    reply_to_from_me,
+                    reply_to_body,
+                    ..
+                } => {
+                    assert_eq!(chat_jid, "120363000000000001@g.us");
+                    assert_eq!(reply_to.as_deref(), Some("3EB0GROUPMSG"));
+                    assert_eq!(reply_to_sender_jid.as_deref(), Some("15550100099@s.whatsapp.net"));
+                    assert_eq!(reply_to_from_me, Some(false));
+                    assert_eq!(reply_to_body.as_deref(), Some("Is the deployment complete?"));
+                    f_reply.emit(
+                        "acct-quote",
+                        WorkerEvent::SendResult {
+                            req_id,
+                            ok: true,
+                            msg_id: Some("wamid.quoted.1".into()),
+                            error: None,
+                        },
+                    );
+                }
+                other => panic!("unexpected cmd: {other:?}"),
+            }
+        });
+        approve_draft(&history, &bridge, &draft_id).await.unwrap();
+        responder.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn create_approval_card_falls_back_past_stale_launch_and_noted_launch() {
+        let (_dir, history, _factory, bridge) =
+            setup_connected_fixture("acct-fallback", "15550100001:1@s.whatsapp.net", "+15550100001").await;
+        let mut alpha = make_bot("AlphaBot");
+        {
+            let db = history.db().unwrap();
+            seed_bot_session(&db, &mut alpha, "launch-real-latest");
+            set_grant(&db, "acct-fallback", "AlphaBot", "read_draft", true);
+        }
+        // Simulate both explicit launch_key and bot.noted_launch being stale (absent from journal).
+        alpha.noted_launch = Some("stale-noted-key".into());
+        let out: Value = serde_json::from_str(
+            &execute_bot_command_for_launch(
+                &history,
+                &bridge,
+                &alpha,
+                Some("stale-explicit-key"),
+                Command::Draft {
+                    account_id: None,
+                    chat_jid: "15550100002@s.whatsapp.net".into(),
+                    recipient_name: Some("Alex Example".into()),
+                    body: "Fallback launch check.".into(),
+                    reply_to: None,
+                    mode: Some("approval".into()),
+                },
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        let card_id: i64 = out["card_id"].as_str().unwrap().parse().unwrap();
+        let db = history.db().unwrap();
+        let (card_launch, reply_for, core_id): (String, Option<String>, String) = db
+            .query_row(
+                "SELECT c.launch_key, j.reply_for, j.core_id
+                 FROM bot_cards c JOIN journal j ON j.id = c.reply
+                 WHERE c.id = ?1",
+                [card_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(card_launch, "launch-real-latest");
+        assert_eq!(reply_for.as_deref(), Some("launch-real-latest"));
+        assert_eq!(core_id, "core-1");
     }
 }

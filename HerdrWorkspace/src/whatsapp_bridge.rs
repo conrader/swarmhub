@@ -92,6 +92,14 @@ pub(crate) enum WorkerEvent {
     },
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ReplyQuote {
+    pub id: String,
+    pub sender_jid: Option<String>,
+    pub from_me: Option<bool>,
+    pub body: Option<String>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "cmd", rename_all = "snake_case")]
 pub(crate) enum WorkerCommand {
@@ -100,6 +108,14 @@ pub(crate) enum WorkerCommand {
         req_id: String,
         chat_jid: String,
         body: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reply_to: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reply_to_sender_jid: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reply_to_from_me: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reply_to_body: Option<String>,
     },
     Logout,
     Stop,
@@ -518,7 +534,19 @@ impl BridgeManager {
         chat_jid: &str,
         body: &str,
     ) -> Result<String, SendError> {
-        let (req_id, rx) = self.enqueue_send(account_id, owner_jid, chat_jid, body)?;
+        self.send_message_with_reply(account_id, owner_jid, chat_jid, body, None)
+            .await
+    }
+
+    pub(crate) async fn send_message_with_reply(
+        &self,
+        account_id: &str,
+        owner_jid: &str,
+        chat_jid: &str,
+        body: &str,
+        reply_to: Option<&ReplyQuote>,
+    ) -> Result<String, SendError> {
+        let (req_id, rx) = self.enqueue_send(account_id, owner_jid, chat_jid, body, reply_to)?;
         match tokio::time::timeout(SEND_TIMEOUT, rx).await {
             Ok(Ok(result)) => result.map_err(SendError::Unconfirmed),
             Ok(Err(_)) => Err(SendError::Unconfirmed("Bridge disconnected.".into())),
@@ -536,6 +564,7 @@ impl BridgeManager {
         owner_jid: &str,
         chat_jid: &str,
         body: &str,
+        reply_to: Option<&ReplyQuote>,
     ) -> Result<(String, oneshot::Receiver<Result<String, String>>), SendError> {
         let _lifecycle = self.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
         let cmd_tx = {
@@ -570,6 +599,10 @@ impl BridgeManager {
                 req_id: req_id.clone(),
                 chat_jid: chat_jid.to_owned(),
                 body: body.to_owned(),
+                reply_to: reply_to.map(|q| q.id.clone()),
+                reply_to_sender_jid: reply_to.and_then(|q| q.sender_jid.clone()),
+                reply_to_from_me: reply_to.and_then(|q| q.from_me),
+                reply_to_body: reply_to.and_then(|q| q.body.clone()),
             })
             .is_err()
         {

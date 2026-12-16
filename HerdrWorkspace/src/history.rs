@@ -1786,6 +1786,7 @@ pub(crate) fn migrations() -> &'static [&'static str] {
         include_str!("migrate-vault-wakes.sql"),
         include_str!("migrate-project-transports.sql"),
         include_str!("migrate-mission-hybrid.sql"),
+        include_str!("migrate-whatsapp-direct-drafts.sql"),
     ]
 }
 

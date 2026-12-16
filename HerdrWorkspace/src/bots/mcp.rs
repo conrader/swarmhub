@@ -851,6 +851,7 @@ fn parse_tool_call(name: &str, args: &Value) -> Result<Action, String> {
                 chat_jid: required_str(args, "chat_jid")?.to_owned(),
                 recipient_name: optional_str(args, "recipient_name"),
                 body: required_str(args, "body")?.to_owned(),
+                reply_to: optional_str(args, "reply_to"),
                 mode: optional_str(args, "mode"),
             },
         },
@@ -2304,14 +2305,17 @@ mod tests {
         ));
         let draft = parse_tool_call(
             "whatsapp_draft",
-            &json!({"chat_jid": "1555@s.whatsapp.net", "body": "Hi", "mode": "approval"}),
+            &json!({"chat_jid": "1555@s.whatsapp.net", "body": "Hi", "reply_to": "3EB0MSG1", "mode": "approval"}),
         )
         .unwrap();
         assert!(matches!(
             draft,
             Action::Bot(cli::Ask::Whatsapp {
-                command: crate::whatsapp_integration::Command::Draft { .. }
-            })
+                command: crate::whatsapp_integration::Command::Draft {
+                    ref reply_to,
+                    ..
+                }
+            }) if reply_to.as_deref() == Some("3EB0MSG1")
         ));
         assert!(parse_tool_call("whatsapp_approve", &json!({"draft_id": "abc"})).is_err());
         assert!(parse_tool_call("whatsapp_send", &json!({"chat_jid": "x", "body": "y"})).is_err());

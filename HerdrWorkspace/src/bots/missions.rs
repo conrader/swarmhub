@@ -3103,7 +3103,7 @@ mod tests {
         db.pragma_update(None, "foreign_keys", true).unwrap();
         // Run all migrations up to v155 (before migrate-mission-hybrid.sql).
         let scripts = crate::history::migrations();
-        let target_before = crate::history::latest_version() - 1;
+        let target_before = 155;
         for script in scripts {
             let ver = crate::history::declared_version(script).unwrap();
             if ver <= target_before {
