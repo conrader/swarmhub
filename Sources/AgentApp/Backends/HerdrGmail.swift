@@ -12,7 +12,7 @@ enum HerdrGmail {
             switch self {
             case .none: "Off"
             case .read: "Read & Search"
-            case .readDraft: "Read & Search"
+            case .readDraft: "Read & Draft"
             }
         }
     }
@@ -39,7 +39,7 @@ enum HerdrGmail {
         let grants: [BotGrant]
 
         var scopeBadge: String {
-            "Read-only"
+            canSend ? "Read & Send" : "Read-only"
         }
 
         func access(for botName: String) -> Access {
@@ -70,7 +70,7 @@ enum HerdrGmail {
     // Match the workspace's authorization endpoint, loopback callback and requested
     // grant. URLComponents leaves form-encoded spaces as "+" in query values.
     static func authorizationURL(
-        _ reply: OAuthStart, localPort: Int,
+        _ reply: OAuthStart, localPort: Int, send: Bool = true,
         brokerOrigin: String = ProcessInfo.processInfo.environment["SWARMHUB_GOOGLE_OAUTH_BROKER_URL"] ?? "https://oauth.swarmhub.org"
     ) throws -> URL {
         guard let parts = URLComponents(string: reply.url),
@@ -93,7 +93,8 @@ enum HerdrGmail {
             }
         }
         let prefix = "https://www.googleapis.com/auth/"
-        let expected = Set([prefix + "gmail.readonly", prefix + "userinfo.email"])
+        var expected = Set([prefix + "gmail.readonly", prefix + "userinfo.email"])
+        if send { expected.insert(prefix + "gmail.send") }
         guard let scope = values["scope"],
               Set(scope.split(whereSeparator: { $0 == "+" || $0 == " " }).map(String.init)) == expected,
               values["response_type"] == "code", values["code_challenge_method"] == "S256",
@@ -207,17 +208,17 @@ extension HerdrClient {
         try await get("/api/integrations/gmail/accounts", timeout: 10)
     }
 
-    func gmailOAuthStart(label: String) async throws -> URL {
+    func gmailOAuthStart(label: String, send: Bool = true) async throws -> URL {
         let callback = try await GoogleOAuthCallback(base: connectedBaseURL())
         var components = URLComponents()
         components.path = "/api/integrations/gmail/oauth/start"
         components.queryItems = [
             URLQueryItem(name: "label", value: label.trimmingCharacters(in: .whitespacesAndNewlines)),
-            URLQueryItem(name: "send", value: "0"),
+            URLQueryItem(name: "send", value: send ? "1" : "0"),
         ] + callback.queryItems
         guard let path = components.string else { throw Failure.invalidURL }
         let reply: HerdrGmail.OAuthStart = try await get(path, timeout: 10)
-        return try await HerdrGmail.authorizationURL(reply, localPort: callback.confirmedPort(on: self))
+        return try await HerdrGmail.authorizationURL(reply, localPort: callback.confirmedPort(on: self), send: send)
     }
 
     @discardableResult

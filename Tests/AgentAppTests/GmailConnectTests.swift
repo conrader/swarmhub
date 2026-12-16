@@ -16,8 +16,8 @@ struct GmailConnectTests {
     }
 
     @Test(arguments: [true, false])
-    func startAlwaysRequestsReadOnly(_ elevated: Bool) async throws {
-        let address = Self.address(send: false)
+    func startHonorsRequestedSendScope(_ elevated: Bool) async throws {
+        let address = Self.address(send: elevated)
         let fixture = MockHTTPProtocol.serve { _ in
             (200, ["url": address, "redirect_uri": Self.callback])
         }
@@ -27,14 +27,27 @@ struct GmailConnectTests {
         let requests = MockHTTPProtocol.recorded(fixture.host)
         #expect(requests.count == 1)
         #expect(requests.first?.url?.path == "/api/integrations/gmail/oauth/start")
-        #expect(requests.first?.url?.query == "label=&send=0")
+        #expect(requests.first?.url?.query == "label=&send=\(elevated ? "1" : "0")")
         #expect(requests.first?.timeoutInterval == 10)
+    }
+
+    @Test func gmailOAuthStartDefaultsToSendEnabled() async throws {
+        let address = Self.address(send: true)
+        let fixture = MockHTTPProtocol.serve { _ in
+            (200, ["url": address, "redirect_uri": Self.callback])
+        }
+        let client = HerdrClient(baseURL: URL(string: "https://\(fixture.host):8787")!, token: "fixture", session: fixture.session)
+        let url = try await client.gmailOAuthStart(label: "Ops")
+        #expect(url.absoluteString == address)
+        let requests = MockHTTPProtocol.recorded(fixture.host)
+        #expect(requests.count == 1)
+        #expect(requests.first?.url?.query == "label=Ops&send=1")
     }
 
     @Test(arguments: ["http", "https"])
     func implicitPortRejectsUnrelatedCallback(_ scheme: String) async {
         let fixture = MockHTTPProtocol.serve { _ in
-            (200, ["url": Self.address(send: false), "redirect_uri": Self.callback])
+            (200, ["url": Self.address(send: true), "redirect_uri": Self.callback])
         }
         let client = HerdrClient(baseURL: URL(string: "\(scheme)://\(fixture.host)")!, token: "fixture", session: fixture.session)
         await #expect(throws: HerdrGmail.AuthorizationError.callbackPort) {
@@ -42,41 +55,70 @@ struct GmailConnectTests {
         }
     }
 
-    @Test func rejectsInvalidBrowserDestinationsAndUnexpectedGrants() {
-        let valid = Self.address(send: false)
+    @Test func rejectsInvalidBrowserDestinationsAndUnexpectedGrants() throws {
+        let validReadOnly = Self.address(send: false)
+        let validSend = Self.address(send: true)
+
+        #expect(try HerdrGmail.authorizationURL(
+            HerdrGmail.OAuthStart(url: validSend, redirectUri: Self.callback, scopes: nil),
+            localPort: 8787, send: true
+        ).absoluteString == validSend)
+        #expect(try HerdrGmail.authorizationURL(
+            HerdrGmail.OAuthStart(url: validSend, redirectUri: Self.callback, scopes: nil),
+            localPort: 8787
+        ).absoluteString == validSend)
+        #expect(try HerdrGmail.authorizationURL(
+            HerdrGmail.OAuthStart(url: validReadOnly, redirectUri: Self.callback, scopes: nil),
+            localPort: 8787, send: false
+        ).absoluteString == validReadOnly)
+
         for address in [
-            valid.replacingOccurrences(of: "https://", with: "http://"),
-            valid.replacingOccurrences(of: "accounts.google.com", with: "accounts.google.com.example.test"),
-            valid.replacingOccurrences(of: "accounts.google.com", with: "user@accounts.google.com"),
-            valid.replacingOccurrences(of: "/v2/auth", with: "/v2/other"),
-            valid.replacingOccurrences(of: "127.0.0.1", with: "example.test"),
-            valid + "&state=duplicate", valid + "#other", Self.address(send: true),
+            validReadOnly.replacingOccurrences(of: "https://", with: "http://"),
+            validReadOnly.replacingOccurrences(of: "accounts.google.com", with: "accounts.google.com.example.test"),
+            validReadOnly.replacingOccurrences(of: "accounts.google.com", with: "user@accounts.google.com"),
+            validReadOnly.replacingOccurrences(of: "/v2/auth", with: "/v2/other"),
+            validReadOnly.replacingOccurrences(of: "127.0.0.1", with: "example.test"),
+            validReadOnly + "&state=duplicate", validReadOnly + "#other", validSend,
         ] {
             let reply = HerdrGmail.OAuthStart(url: address, redirectUri: Self.callback, scopes: nil)
             #expect(throws: HerdrGmail.AuthorizationError.invalidLink) {
-                try HerdrGmail.authorizationURL(reply, localPort: 8787)
+                try HerdrGmail.authorizationURL(reply, localPort: 8787, send: false)
             }
         }
-        let reply = HerdrGmail.OAuthStart(url: valid, redirectUri: Self.callback, scopes: nil)
+        for address in [
+            validSend.replacingOccurrences(of: "https://", with: "http://"),
+            validSend.replacingOccurrences(of: "accounts.google.com", with: "accounts.google.com.example.test"),
+            validSend.replacingOccurrences(of: "accounts.google.com", with: "user@accounts.google.com"),
+            validSend.replacingOccurrences(of: "/v2/auth", with: "/v2/other"),
+            validSend.replacingOccurrences(of: "127.0.0.1", with: "example.test"),
+            validSend + "&state=duplicate", validSend + "#other", validReadOnly,
+        ] {
+            let reply = HerdrGmail.OAuthStart(url: address, redirectUri: Self.callback, scopes: nil)
+            #expect(throws: HerdrGmail.AuthorizationError.invalidLink) {
+                try HerdrGmail.authorizationURL(reply, localPort: 8787, send: true)
+            }
+        }
+        let reply = HerdrGmail.OAuthStart(url: validSend, redirectUri: Self.callback, scopes: nil)
         #expect(throws: HerdrGmail.AuthorizationError.callbackPort) {
-            try HerdrGmail.authorizationURL(reply, localPort: 49152)
+            try HerdrGmail.authorizationURL(reply, localPort: 49152, send: true)
         }
     }
 
-    @Test func brokerRequiresTrustedHTTPSOriginAndMatchingCallback() throws {
+    @Test(arguments: [true, false])
+    func brokerRequiresTrustedHTTPSOriginAndMatchingCallback(_ send: Bool) throws {
         let origin = "https://oauth.example.test:9443"
-        let address = Self.address(send: false).replacingOccurrences(
+        let address = Self.address(send: send).replacingOccurrences(
             of: "https://accounts.google.com/o/oauth2/v2/auth?client_id=fixture&",
             with: origin + "/v1/google/oauth/start?")
         let reply = HerdrGmail.OAuthStart(url: address, redirectUri: Self.callback, scopes: nil)
-        #expect(try HerdrGmail.authorizationURL(reply, localPort: 8787, brokerOrigin: origin).absoluteString == address)
+        #expect(try HerdrGmail.authorizationURL(reply, localPort: 8787, send: send, brokerOrigin: origin).absoluteString == address)
         for other in ["https://oauth.example.test", "https://other.example.test:9443", "http://oauth.example.test:9443", "off"] {
             #expect(throws: HerdrGmail.AuthorizationError.invalidLink) {
-                try HerdrGmail.authorizationURL(reply, localPort: 8787, brokerOrigin: other)
+                try HerdrGmail.authorizationURL(reply, localPort: 8787, send: send, brokerOrigin: other)
             }
         }
         #expect(throws: HerdrGmail.AuthorizationError.callbackPort) {
-            try HerdrGmail.authorizationURL(reply, localPort: 8788, brokerOrigin: origin)
+            try HerdrGmail.authorizationURL(reply, localPort: 8788, send: send, brokerOrigin: origin)
         }
     }
 
@@ -117,7 +159,7 @@ struct GmailConnectTests {
 @Suite(.serialized) @MainActor
 struct GmailMountedTests {
     enum Scenario: CaseIterable, Sendable {
-        case missingVault, missingOAuth, cancel, timeout, rejected, unexpectedSend, cancelBrowser, repair
+        case missingVault, missingOAuth, cancel, timeout, rejected, missingSend, cancelBrowser, repair
     }
 
     @Test(arguments: Scenario.allCases)
@@ -125,7 +167,7 @@ struct GmailMountedTests {
         let gmail = "/api/integrations/gmail/accounts"
         let drive = "/api/integrations/gdrive/accounts"
         let start = "/api/integrations/gmail/oauth/start"
-        let address = GmailConnectTests.address(send: scenario == .unexpectedSend).replacingOccurrences(of: "8787", with: "80")
+        let address = GmailConnectTests.address(send: scenario != .missingSend).replacingOccurrences(of: "8787", with: "80")
         let callback = GmailConnectTests.callback.replacingOccurrences(of: "8787", with: "80")
         let fixture = ServerFixture { request in
             guard let url = request.url, let host = url.host else { return (404, [:]) }
@@ -142,7 +184,7 @@ struct GmailMountedTests {
                 return (200, listing)
             case start:
                 if scenario == .timeout { return (0, URLError(.timedOut)) }
-                return (200, ["url": address, "redirect_uri": callback, "scopes": "readonly"])
+                return (200, ["url": address, "redirect_uri": callback, "scopes": scenario == .missingSend ? "readonly" : "read_send"])
             case "/api/integrations/gcal/accounts", "/api/integrations/whatsapp/accounts":
                 return (200, IntegrationsHubTests.integrationResponse(accounts: []))
             default:
@@ -185,7 +227,7 @@ struct GmailMountedTests {
                 let cancel = try #require(element("Cancel", role: .button, in: host))
                 try #require(cancel.accessibilityPerformPress?() == true)
                 message = "Checking connections"
-            case .unexpectedSend: message = "invalid Gmail authorization"
+            case .missingSend: message = "invalid Gmail authorization"
             case .missingVault: message = "configure Vault"
             case .missingOAuth: message = "Use custom Google OAuth"
             case .timeout: message = "try Connect again"
@@ -206,13 +248,58 @@ struct GmailMountedTests {
             }
             let starts = MockHTTPProtocol.recorded(fixture.host).filter { $0.url?.path == start }
             let opensBrowser = scenario == .repair || scenario == .rejected || scenario == .cancelBrowser
-            let startsOAuth = opensBrowser || scenario == .timeout || scenario == .unexpectedSend
+            let startsOAuth = opensBrowser || scenario == .timeout || scenario == .missingSend
             #expect(starts.count == (startsOAuth ? 1 : 0))
             for request in starts {
-                #expect(request.url?.query == "label=&send=0")
+                #expect(request.url?.query == "label=&send=1")
             }
             #expect(opened.map(\.absoluteString) == (opensBrowser ? [address] : []))
-            #expect(opened.allSatisfy { !$0.absoluteString.contains("gmail.send") })
+            #expect(opened.allSatisfy { $0.absoluteString.contains("gmail.send") })
+        }
+    }
+
+    @Test func readOnlyGmailAccountCanAuthorizeSendingInDetailView() async throws {
+        let gmail = "/api/integrations/gmail/accounts"
+        let start = "/api/integrations/gmail/oauth/start"
+        let address = GmailConnectTests.address(send: true).replacingOccurrences(of: "8787", with: "80")
+        let callback = GmailConnectTests.callback.replacingOccurrences(of: "8787", with: "80")
+        let fixture = ServerFixture { request in
+            guard let url = request.url, let host = url.host else { return (404, [:]) }
+            switch url.path {
+            case gmail:
+                let reads = MockHTTPProtocol.recorded(host).filter { $0.url?.path == gmail }.count
+                var account = IntegrationsHubTests.googleAccount(id: "ops", lastError: "")
+                account["can_send"] = reads >= 3
+                account["scopes"] = reads >= 3 ? "read_send" : "readonly"
+                return (200, IntegrationsHubTests.integrationResponse(accounts: [account]))
+            case start:
+                return (200, ["url": address, "redirect_uri": callback, "scopes": "read_send"])
+            case "/api/integrations/gdrive/accounts", "/api/integrations/gcal/accounts", "/api/integrations/whatsapp/accounts":
+                return (200, IntegrationsHubTests.integrationResponse(accounts: []))
+            default:
+                return (404, [:])
+            }
+        }
+        var opened: [URL] = []
+        let hub = IntegrationsHubView(openBrowser: { url in
+            opened.append(url)
+            return true
+        })
+        try await withAccessibleBlock(hub, fixture: fixture, size: .init(width: 700, height: 560)) { host in
+            try await waitUntil(timeout: .seconds(5)) { element("Manage Gmail", role: .button, in: host) != nil }
+            let manage = try #require(element("Manage Gmail", role: .button, in: host))
+            try #require(manage.accessibilityPerformPress?() == true)
+            try await waitUntil(timeout: .seconds(5)) { element("Authorize sending…", role: .button, in: host) != nil }
+            let before = try await mountedText(host)
+            #expect(before.contains("Read-only"))
+            let upgrade = try #require(element("Authorize sending…", role: .button, in: host))
+            try #require(upgrade.accessibilityPerformPress?() == true)
+            try await waitUntil(timeout: .seconds(5)) { element("Authorize sending…", role: .button, in: host) == nil }
+            let after = try await mountedText(host)
+            #expect(after.contains("Read & Send"))
+            #expect(opened.map(\.absoluteString) == [address])
+            let starts = MockHTTPProtocol.recorded(fixture.host).filter { $0.url?.path == start }
+            #expect(starts.map { $0.url?.query } == ["label=&send=1"])
         }
     }
 }
@@ -220,7 +307,7 @@ struct GmailMountedTests {
 struct HerdrGmailOAuthTests {
     @Test func rejectsCallbackAfterTunnelReplacement() async throws {
         let fixture = MockHTTPProtocol.serve { _ in
-            (200, ["url": GmailConnectTests.address(send: false), "redirect_uri": GmailConnectTests.callback])
+            (200, ["url": GmailConnectTests.address(send: true), "redirect_uri": GmailConnectTests.callback])
         }
         let log = MockHTTPProtocol.log(fixture.host)
         let client = HerdrClient(baseURL: URL(string: "http://\(fixture.host):8787")!, token: "fixture",
@@ -235,11 +322,12 @@ struct HerdrGmailOAuthTests {
             let fixture = MockHTTPProtocol.serve(host: host) { request in
                 let query = request.url.flatMap { URLComponents(url: $0, resolvingAgainstBaseURL: false) }?.queryItems
                 let label = query?.first { $0.name == "label" }?.value
+                let send = query?.first { $0.name == "send" }?.value == "1"
                 let port = label == "legacy" ? "8787" : "54321"
                 return (200, [
-                    "url": GmailConnectTests.address(send: false).replacingOccurrences(of: "8787", with: port),
+                    "url": GmailConnectTests.address(send: send).replacingOccurrences(of: "8787", with: port),
                     "redirect_uri": GmailConnectTests.callback.replacingOccurrences(of: "8787", with: port),
-                    "scopes": "read",
+                    "scopes": send ? "read_send" : "read",
                 ])
             }
             let client = HerdrClient(baseURL: URL(string: "http://\(host):8787")!, token: "fixture",
