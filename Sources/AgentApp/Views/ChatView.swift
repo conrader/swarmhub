@@ -679,7 +679,13 @@ private struct ChatComposerHost: View {
                          Task { @MainActor in
                              _ = await store.deliverVoiceMemo(result, to: bot, recorder: store.meetingRecorder)
                          }
-                     })
+                     },
+                     statusBar: composerStatusBar)
+    }
+
+    private var composerStatusBar: AnyView? {
+        guard bot.sampleProfile != nil || (bot.backend == .herdr && !bot.isReadOnlyArchive) else { return nil }
+        return AnyView(ComposerModelQuotaBar(store: store, bot: bot).id(bot.id))
     }
 
     private var openDeliveryTerminal: (() -> Void)? {

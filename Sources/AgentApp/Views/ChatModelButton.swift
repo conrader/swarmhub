@@ -6,18 +6,32 @@ struct ChatModelButton: View {
     @Binding var failure: String?
 
     private var reading: HerdrAgentReading? { store.herdrPolling.botBox(for: bot.id).reading }
+
+    var body: some View {
+        Menu(reading?.headerModel ?? "Model") {
+            ChatModelChoicesContent(store: store, bot: bot, failure: $failure, source: "chat_model_button")
+        }
+        .disabled(store.checkingHerdrModelChoices.contains(bot.id))
+        .accessibilityIdentifier("chat.bot.model.choices")
+    }
+}
+
+/// Shared dynamic model switcher menu items used by both the header actions menu and the composer bottom bar.
+/// All templates and models come dynamically from the server's catalog (`HerdrAgentReading`); no model names are hardcoded.
+struct ChatModelChoicesContent: View {
+    let store: AppStore
+    let bot: Bot
+    @Binding var failure: String?
+    var source: String = "chat_model_button"
+    var settingsAccessibilityID: String? = "chat.bot.model"
+
+    private var reading: HerdrAgentReading? { store.herdrPolling.botBox(for: bot.id).reading }
     private var templates: [HerdrClient.Template] {
         guard let reading, reading.catalogServer == store.herdrServer(for: bot) else { return [] }
         return reading.templates.filter { bot.canSwitch(to: $0) }
     }
 
     var body: some View {
-        Menu(reading?.headerModel ?? "Model") { choices }
-            .disabled(store.checkingHerdrModelChoices.contains(bot.id))
-            .accessibilityIdentifier("chat.bot.model.choices")
-    }
-
-    @ViewBuilder private var choices: some View {
         let labels = HerdrProgramName.labels(for: templates)
         ForEach(templates, id: \.name) { template in
             let title = labels[template.name] ?? template.pickerLabel
@@ -34,8 +48,12 @@ struct ChatModelButton: View {
             }
         }
         Divider()
-        Button("Model settings…") { store.openInfoTab(.model) }
-            .accessibilityIdentifier("chat.bot.model")
+        if let settingsAccessibilityID {
+            Button("Model settings…") { store.openInfoTab(.model) }
+                .accessibilityIdentifier(settingsAccessibilityID)
+        } else {
+            Button("Model settings…") { store.openInfoTab(.model) }
+        }
     }
 
     private func modelChoice(_ title: String, template: HerdrClient.Template, model: String) -> some View {
@@ -49,7 +67,7 @@ struct ChatModelButton: View {
         guard store.checkingHerdrModelChoices.insert(bot.id).inserted else {
             UIClickDiagnostics.shared.recordActionDropped(
                 action: "choose_model",
-                source: "chat_model_button",
+                source: source,
                 reason: "check_in_flight",
                 botID: bot.id,
                 botName: bot.name
@@ -58,7 +76,7 @@ struct ChatModelButton: View {
         }
         UIClickDiagnostics.shared.recordUIAction(
             action: "choose_model",
-            source: "chat_model_button",
+            source: source,
             botID: bot.id,
             botName: bot.name,
             target: "\(template.name):\(model)"
@@ -103,7 +121,7 @@ struct ChatModelButton: View {
                       previousTemplate == store.herdrTemplate(for: bot), previousModel == store.herdrModel(for: bot) else {
                     UIClickDiagnostics.shared.recordActionDropped(
                         action: "choose_model",
-                        source: "chat_model_button",
+                        source: source,
                         reason: "bot_or_model_changed_mid_check",
                         botID: bot.id,
                         botName: bot.name

@@ -51,6 +51,8 @@ struct ComposerView: View {
     var voiceMemo: QuickVoiceMemoController? = nil
     var voiceMemoTargetBotID: UUID? = nil
     var onDeliverVoiceMemo: ((QuickVoiceMemoResult) -> Void)? = nil
+    /// Permanent compact bottom bar rendered inside the composer card (selected model + live AI quota).
+    var statusBar: AnyView? = nil
     @State private var slashMenu = SlashMenu()
     @State private var commandNotice: String?
     @State private var cancelNotice: String?
@@ -218,6 +220,22 @@ struct ComposerView: View {
                         .accessibilityHidden(true)
                 }
                 composerCard
+                if let statusBar {
+                    Rectangle().fill(AppColor.separator).frame(height: 1 / displayScale)
+                        .accessibilityHidden(true)
+                    statusBar
+                        .background(
+                            Color.primary.opacity(0.025),
+                            in: UnevenRoundedRectangle(
+                                topLeadingRadius: 0,
+                                bottomLeadingRadius: ReadingMetrics.editorRadius,
+                                bottomTrailingRadius: ReadingMetrics.editorRadius,
+                                topTrailingRadius: 0,
+                                style: .continuous
+                            )
+                        )
+                        .chromeProbe("composer_status_bar")
+                }
             }
             .background(AppColor.raised, in: RoundedRectangle(cornerRadius: ReadingMetrics.editorRadius, style: .continuous))
             .shadow(color: .black.opacity(0.07), radius: 10, y: 3)
@@ -687,6 +705,8 @@ enum ComposerMetrics {
     static let spacing: CGFloat = 7
     static let minLines = 1
     static let minInput = control
+    /// Fixed height of the permanent bottom model + quota bar, keeping transitions from loading to live % jitter-free.
+    static let statusBarHeight: CGFloat = 28
     /// The draft's tallest size (about eight lines); beyond it the editor scrolls.
     static let maxInput: CGFloat = 140
     static let textInset: CGFloat = 4.5
