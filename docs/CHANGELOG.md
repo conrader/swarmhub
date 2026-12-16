@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.8.208 (build 242)
+
+- Adds a permanent bottom bar in the Mac chat composer with the active bot’s model picker and live AI quota status.
+- Removes hardcoded model overrides, bans, and vendor default routing across the workspace server and Mac app so bots, helpers, and reviewers honor your configured models and catalog discovery while preserving cross-provider executable pinning and fail-closed review verification.
+- Introduces the hybrid Mission and Heartbeat redesign with chief-of-staff directed workers (`main_directed`), standalone fleet heartbeats (`self_timer`), fleet digest coordination, structured cycle value reporting with automatic exponential backoff (12h → 24h → 72h) and instant reset on new work, and stale Todo cleanup.
+- Adds direct WhatsApp draft approval cards with quote-reply support, per-bot delivery policies and rate limits, durable approval reconciliation, and audit metadata.
+- Adds a compact Saved Playbooks index in bot standing instructions along with `always: true` standing playbooks that stay injected automatically.
+- Adds native once-per-24h Todo list cleanup so completed, duplicate, and obsolete items stay tidy automatically.
+- Hardens choice-card delivery with durable HTTP 202 acceptance and timeout reconciliation so selections are never dropped and closed cards do not close open siblings.
+- Fixes Antigravity human-first preemption self-deadlocks, unstarted kill-race recovery, and reply capture for unbound Antigravity sessions.
+- Pairs with workspace server 0.2.115.
+
 ## 0.8.207 (build 241)
 
 - Removes the hardcoded review model lock so review helpers run on the configured provider and model, pins provider executables on launch, verifies configured review models across providers, and preserves the requested Antigravity model when medium effort is selected.
