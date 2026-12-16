@@ -178,9 +178,11 @@ impl Request {
                 // takes that gate itself). A requested model switch can also be waiting.
                 if agent.status.as_ref().is_some_and(|s| matches!(s.state.as_str(), "working" | "running"))
                     && w.history.reader().is_ok_and(|db| {
-                        super::super::turn_guard::due_waiter(&db, core, &bot.id, &agent)
-                            .is_ok_and(|head| head.is_some_and(|(id, _)| id == task))
+                        !super::latest_turn_replied(&db, key)
+                            && super::super::turn_guard::due_waiter(&db, core, &bot.id, &agent)
+                                .is_ok_and(|head| head.is_some_and(|(id, _)| id == task))
                     })
+                    && super::effectively_working(w, &agent).await
                 {
                     if crate::antigravity_agent::working(&agent) {
                         super::super::turn_guard::preempt_antigravity_background_turn(w, core, &bot.id, &agent).await;

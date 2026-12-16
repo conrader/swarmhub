@@ -1042,7 +1042,7 @@ pub(crate) fn maybe_nudge_unanswered(
     Ok(true)
 }
 
-fn latest_turn_replied(db: &rusqlite::Connection, key: &str) -> bool {
+pub(super) fn latest_turn_replied(db: &rusqlite::Connection, key: &str) -> bool {
     db.query_row(
         "SELECT EXISTS(
              SELECT 1 FROM journal r
@@ -1944,7 +1944,40 @@ async fn deliver_person(w: &Workspace, item: &crate::history::PersonPending) -> 
     let prompt = staged.unwrap_or(prompt);
     let wait = if durable.is_some() { warm::Wait::BotMessage { task: item.task } } else if starting { warm::Wait::Queued } else { warm::Wait::Held };
     let sent = w.send_to_agent_waiting(&agent, prompt, None, Some(item.task), wait).await;
+    // Kill-race recovery for durable bot messages: only release back to `pending` when Core
+    // proves the exact terminal incarnation died without advancing `turn` AND Antigravity's
+    // bound transcript still ends at the exact pre-send `after_step` (see safety invariant in
+    // `antigravity_agent::dispatch_unstarted_after_exit`). Any ambiguity stays `StartNotObserved`.
+    let proven_dead_unstarted = if durable.is_some()
+        && batch.len() == 1
+        && sent.as_ref().is_ok_and(|delivery| delivery.started == Some(false))
+    {
+        let dead_without_turn = match w.core.agent(&agent.address, agent.created_ms).await {
+            Ok(current) => {
+                current.launch_key() == agent.launch_key()
+                    && current.require_live().is_err()
+                    && current.turn() == agent.turn()
+            }
+            Err(Failure::Missing) => true,
+            Err(_) => false,
+        };
+        dead_without_turn
+            && crate::antigravity_agent::dispatch_unstarted_after_exit(&w.history, &agent, item.task)
+    } else {
+        false
+    };
     let Ok(mut db) = w.history.db() else { return false };
+    if proven_dead_unstarted {
+        if let Some(key) = agent.launch_key() {
+            let _ = db.execute(
+                "DELETE FROM antigravity_dispatches WHERE task=?1 AND launch=?2",
+                params![item.task, key],
+            );
+        }
+        let _ = History::release_person_burst(&mut db, &batch, agent.launch_key(), active);
+        kick();
+        return false;
+    }
     let (queue_state, state, detail) = match &sent {
         Ok(delivery) if delivery.started == Some(false) => ("delivered", State::StartNotObserved, None),
         Ok(_) => ("delivered", State::Sent, None),
@@ -6719,6 +6752,325 @@ Started the background server.\n\
             .query_row("SELECT count(*) FROM bot_flags WHERE kind='auth'", [], |r| r.get(0))
             .unwrap();
         assert_eq!(flag_count, 1, "mid-session auth expiry must alert without startup debounce");
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn deliver_person_replied_agy_bg_task_with_rewind_hint_delivers_without_preempt_or_escape() {
+        use std::sync::{Arc, Mutex};
+        use serde_json::json;
+
+        let (scratch, history) = testing::journal(&["Alpha"]);
+        let key = testing::session(&history, "Alpha", "t5xc");
+        let bot = testing::bot(&history, "Alpha");
+        let t5xc_screen = "\
+Done — finished background check-in.\n\
+────────────────────────────────────────────────────────────────────────────────\n\
+>\n\
+────────────────────────────────────────────────────────────────────────────────\n\
+● [06:01:12] npm run dev ... running\n\
+  press esc again to rewind\n\
+  ? for shortcuts                                 auto · Gemini 4 Neon · high · 1 task(s) · /tasks\n";
+        let terminals = Arc::new(Mutex::new(vec![json!({
+            "address": "t5xc", "created_ms": 42, "name": bot.agent_name, "state": "live",
+            "template": "antigravity", "turn": 3,
+            "status": {"app": "antigravity", "state": "working"},
+            "labels": {"swarmhub.workspace": "agent", "swarmhub.launch": key},
+            "test_screen": t5xc_screen
+        })]));
+        let killed = Arc::new(Mutex::new(Vec::new()));
+        let sends = Arc::new(Mutex::new(Vec::new()));
+        let socket = scratch.path().join("t5xc-rewind.sock");
+        let server = spawn_mock_error_core(socket.clone(), terminals, killed, sends.clone());
+        let w = test_workspace(&history, socket);
+
+        // Background outbox turn already replied before the human message arrives.
+        {
+            let db = history.db().unwrap();
+            db.execute_batch(&format!(
+                "INSERT INTO journal(id,core_id,address,created_ms,agent,kind,state,text,at_ms)
+                 VALUES (10,'core','t5xc',42,'{}','task','sent','Check-in',2000);
+                 INSERT INTO bot_outbox(bot,cause,text,state,task,created_ms,give_up_ms)
+                 VALUES ('{}','checkin','Check-in','typed',10,2000,9999999);",
+                bot.agent_name, bot.id
+            ))
+            .unwrap();
+            crate::history::publish_reply_on(&db, &key, "antigravity", "Done.", None).unwrap();
+        }
+        let task = crate::bot_messages::admit(
+            &history,
+            &bot.id,
+            serde_json::from_value(json!({"text":"Konrad follow-up","client_message_id":"k-45141"}))
+                .unwrap(),
+            &[],
+        )
+        .unwrap();
+        let head = crate::History::pending_person_messages(&history.db().unwrap())
+            .unwrap()
+            .remove(0);
+        assert_eq!(head.task, task);
+        assert!(deliver_person(&w, &head).await);
+        let calls = sends.lock().unwrap();
+        assert_eq!(calls.len(), 1, "only the human message should be sent, never AGY_PREEMPT_STEER");
+        assert!(calls[0]["text"].as_str().unwrap().contains("Konrad follow-up"));
+        assert!(calls[0].get("if").is_none());
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn deliver_person_recovers_proven_dead_unstarted_agy_kill_race_and_fails_closed_otherwise() {
+        use std::sync::{Arc, Mutex};
+        use serde_json::json;
+        use tokio::{
+            io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+            net::UnixListener,
+        };
+
+        let (scratch, history) = testing::journal(&["Alpha"]);
+        let bot = testing::bot(&history, "Alpha");
+        // Use a managed Antigravity account template so `account_home` resolves inside `scratch`.
+        let template = "swarmhub-agy-0123456789ab";
+        let conv_id = "11111111-1111-4111-8111-111111111111";
+        let account_root = crate::ai_accounts::credential_dir(history.file(), template).unwrap();
+        let transcript_dir = account_root
+            .join(".gemini/antigravity-cli/brain")
+            .join(conv_id)
+            .join(".system_generated/logs");
+        std::fs::create_dir_all(&transcript_dir).unwrap();
+        let transcript_file = transcript_dir.join("transcript.jsonl");
+        let base_transcript = format!(
+            "{{\"step_index\":4,\"type\":\"PLANNER_RESPONSE\",\"source\":\"MODEL\",\"status\":\"DONE\",\"created_at\":\"2026-12-16T05:00:00Z\"}}\n"
+        );
+        std::fs::write(&transcript_file, &base_transcript).unwrap();
+
+        let key1 = testing::session(&history, "Alpha", "t5xc");
+        {
+            let db = history.db().unwrap();
+            db.execute(
+                "UPDATE journal SET launch_runtime=?1, usage_thread=?2, launch_template=?3 WHERE launch_key=?4",
+                params![
+                    json!({"harness":"Antigravity CLI"}).to_string(),
+                    conv_id,
+                    template,
+                    key1
+                ],
+            )
+            .unwrap();
+        }
+
+        // Scriptable mock Core: configures what happens to a terminal during `terminal.send`.
+        #[derive(Clone)]
+        enum SendEffect {
+            KillUnchanged,
+            StayLiveNoStart,
+            KillWithTurnAdvance,
+            KillAfterTranscriptAppend(std::path::PathBuf),
+            Succeed,
+        }
+        let effect = Arc::new(Mutex::new(SendEffect::KillUnchanged));
+        let terminals = Arc::new(Mutex::new(vec![json!({
+            "address": "t5xc", "created_ms": 42, "name": bot.agent_name, "state": "live",
+            "template": template, "turn": 3,
+            "status": {"app": "antigravity", "state": "idle"},
+            "labels": {"swarmhub.workspace": "agent", "swarmhub.launch": key1}
+        })]));
+        let sends = Arc::new(Mutex::new(Vec::new()));
+        let socket = scratch.path().join("kill-race.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let term_srv = terminals.clone();
+        let sends_srv = sends.clone();
+        let effect_srv = effect.clone();
+        let server = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let terminals = term_srv.clone();
+                let sends = sends_srv.clone();
+                let effect = effect_srv.clone();
+                tokio::spawn(async move {
+                    let (reader, mut writer) = stream.into_split();
+                    let mut lines = BufReader::new(reader).lines();
+                    while let Ok(Some(line)) = lines.next_line().await {
+                        let req: serde_json::Value = serde_json::from_str(&line).unwrap();
+                        let id = req["id"].clone();
+                        let result = match req["method"].as_str().unwrap_or("") {
+                            "hello" => json!({
+                                "generation": 1, "version": "test", "core": {"id": "core"},
+                                "methods": [
+                                    "templates.list", "terminal.get", "terminal.list",
+                                    "terminal.run", "terminal.read", "terminal.send",
+                                    "terminal.interrupt", "terminal.kill", "terminal.keys",
+                                    "terminal.put"
+                                ]
+                            }),
+                            "templates.list" => json!({"templates": [
+                                {"name": template, "description": "test"},
+                                {"name": "antigravity", "description": "test"}
+                            ]}),
+                            "terminal.list" => json!({"terminals": terminals.lock().unwrap().clone()}),
+                            "terminal.get" => {
+                                let addr = req["params"]["terminal"].as_str().unwrap_or("");
+                                terminals
+                                    .lock()
+                                    .unwrap()
+                                    .iter()
+                                    .find(|t| t["address"].as_str() == Some(addr))
+                                    .cloned()
+                                    .unwrap_or_else(|| json!({"address": addr, "state": "exited"}))
+                            }
+                            "terminal.read" => json!({"text": ">\n", "complete": true}),
+                            "terminal.send" => {
+                                sends.lock().unwrap().push(req["params"].clone());
+                                let addr = req["params"]["terminal"].as_str().unwrap_or("").to_owned();
+                                let mode = effect.lock().unwrap().clone();
+                                let mut list = terminals.lock().unwrap();
+                                match mode {
+                                    SendEffect::KillUnchanged => {
+                                        if let Some(t) = list.iter_mut().find(|t| t["address"] == addr) {
+                                            t["state"] = json!("exited");
+                                        }
+                                        json!({"status": "idle", "started": false, "turn": 3})
+                                    }
+                                    SendEffect::StayLiveNoStart => {
+                                        json!({"status": "idle", "started": false, "turn": 3})
+                                    }
+                                    SendEffect::KillWithTurnAdvance => {
+                                        if let Some(t) = list.iter_mut().find(|t| t["address"] == addr) {
+                                            t["state"] = json!("exited");
+                                            t["turn"] = json!(4);
+                                        }
+                                        json!({"status": "idle", "started": false, "turn": 3})
+                                    }
+                                    SendEffect::KillAfterTranscriptAppend(path) => {
+                                        let mut existing = std::fs::read_to_string(&path).unwrap();
+                                        existing.push_str(
+                                            "{\"step_index\":5,\"type\":\"USER_INPUT\",\"source\":\"USER_EXPLICIT\",\"status\":\"DONE\",\"content\":\"Partial transcript\",\"created_at\":\"2026-12-16T06:03:41Z\"}\n",
+                                        );
+                                        std::fs::write(&path, existing).unwrap();
+                                        if let Some(t) = list.iter_mut().find(|t| t["address"] == addr) {
+                                            t["state"] = json!("exited");
+                                        }
+                                        json!({"status": "idle", "started": false, "turn": 3})
+                                    }
+                                    SendEffect::Succeed => {
+                                        json!({"status": "working", "started": true, "turn": 1})
+                                    }
+                                }
+                            }
+                            other => panic!("unexpected mock core method: {other}"),
+                        };
+                        let resp =
+                            json!({"jsonrpc": "2.0", "id": id, "result": result}).to_string();
+                        let _ = writer.write_all(resp.as_bytes()).await;
+                        let _ = writer.write_all(b"\n").await;
+                    }
+                });
+            }
+        });
+        let w = test_workspace(&history, socket);
+
+        // 1. Positive case: t5xc dies mid-send (exit, turn unchanged, transcript still at step 4)
+        //    -> #45108 is released back to pending and delivered to replacement session t60t.
+        let task1 = crate::bot_messages::admit(
+            &history,
+            &bot.id,
+            serde_json::from_value(json!({"text":"Message 45108","client_message_id":"k-45108"}))
+                .unwrap(),
+            &[],
+        )
+        .unwrap();
+        let head = || crate::History::pending_person_messages(&history.db().unwrap()).unwrap();
+        assert!(!deliver_person(&w, &head()[0]).await);
+        assert_eq!(head().len(), 1, "proven dead unstarted dispatch must stay pending");
+        assert_eq!(head()[0].task, task1);
+        assert_eq!(
+            history.db().unwrap().query_row(
+                "SELECT state, address FROM journal WHERE id=?1",
+                [task1],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
+            ).unwrap(),
+            ("pending".into(), None),
+        );
+
+        // Replacement session t60t comes online -> #45108 delivers cleanly to t60t.
+        let key2 = testing::session(&history, "Alpha", "t60t");
+        *effect.lock().unwrap() = SendEffect::Succeed;
+        *terminals.lock().unwrap() = vec![json!({
+            "address": "t60t", "created_ms": 42, "name": bot.agent_name, "state": "live",
+            "template": template, "turn": 0,
+            "status": {"app": "antigravity", "state": "idle"},
+            "labels": {"swarmhub.workspace": "agent", "swarmhub.launch": key2}
+        })];
+        assert!(deliver_person(&w, &head()[0]).await);
+        assert!(head().is_empty());
+        assert_eq!(sends.lock().unwrap().last().unwrap()["terminal"], "t60t");
+
+        // 2. Fail-closed case A: terminal stays LIVE with started=false -> MUST NOT release.
+        let bind_launch = |addr: &str, mode: SendEffect| {
+            let key = testing::session(&history, "Alpha", addr);
+            history.db().unwrap().execute(
+                "UPDATE journal SET launch_runtime=?1, usage_thread=?2, launch_template=?3 WHERE launch_key=?4",
+                params![json!({"harness":"Antigravity CLI"}).to_string(), conv_id, template, key],
+            ).unwrap();
+            *effect.lock().unwrap() = mode;
+            *terminals.lock().unwrap() = vec![json!({
+                "address": addr, "created_ms": 42, "name": bot.agent_name, "state": "live",
+                "template": template, "turn": 3,
+                "status": {"app": "antigravity", "state": "idle"},
+                "labels": {"swarmhub.workspace": "agent", "swarmhub.launch": key}
+            })];
+            key
+        };
+
+        let _ = bind_launch("t701", SendEffect::StayLiveNoStart);
+        let task_live = crate::bot_messages::admit(
+            &history,
+            &bot.id,
+            serde_json::from_value(json!({"text":"Live uncertain","client_message_id":"k-live"}))
+                .unwrap(),
+            &[],
+        )
+        .unwrap();
+        assert!(deliver_person(&w, &head()[0]).await);
+        assert!(head().is_empty(), "live terminal with started=false must NOT be released");
+        assert_eq!(
+            history.db().unwrap().query_row("SELECT state FROM journal WHERE id=?1", [task_live], |r| r.get::<_, String>(0)).unwrap(),
+            "start_not_observed",
+        );
+
+        // 3. Fail-closed case B: terminal exited WITH turn advanced -> MUST NOT release.
+        let _ = bind_launch("t702", SendEffect::KillWithTurnAdvance);
+        let task_adv = crate::bot_messages::admit(
+            &history,
+            &bot.id,
+            serde_json::from_value(json!({"text":"Turn advanced","client_message_id":"k-adv"}))
+                .unwrap(),
+            &[],
+        )
+        .unwrap();
+        assert!(deliver_person(&w, &head()[0]).await);
+        assert!(head().is_empty(), "exited terminal whose turn incremented must NOT be released");
+        assert_eq!(
+            history.db().unwrap().query_row("SELECT state FROM journal WHERE id=?1", [task_adv], |r| r.get::<_, String>(0)).unwrap(),
+            "start_not_observed",
+        );
+
+        // 4. Fail-closed case C: terminal exited with turn unchanged, but transcript advanced
+        //    to step 5 during send -> MUST NOT release (never double-deliver a started prompt).
+        let _ = bind_launch("t703", SendEffect::KillAfterTranscriptAppend(transcript_file.clone()));
+        let task_step = crate::bot_messages::admit(
+            &history,
+            &bot.id,
+            serde_json::from_value(json!({"text":"Started before kill","client_message_id":"k-step"}))
+                .unwrap(),
+            &[],
+        )
+        .unwrap();
+        assert!(deliver_person(&w, &head()[0]).await);
+        assert!(head().is_empty(), "transcript step advance during send must fail closed");
+        assert_eq!(
+            history.db().unwrap().query_row("SELECT state FROM journal WHERE id=?1", [task_step], |r| r.get::<_, String>(0)).unwrap(),
+            "start_not_observed",
+        );
 
         server.abort();
     }
