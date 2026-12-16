@@ -51,6 +51,9 @@ private struct MissionStatusViewBody: View {
             VStack(alignment: .leading, spacing: 8) {
                 VStack(alignment: .leading, spacing: 4) {
                     Text("Mission · \(MissionCopy.status(mission, now: context.date))").font(.caption.weight(.semibold))
+                    if let summary = MissionCopy.cadenceSummary(mission, now: context.date) {
+                        Text(summary).font(.caption).foregroundStyle(mission.isBackedOff(now: context.date) ? AppColor.caution : AppColor.secondaryText)
+                    }
                     Text(mission.objective).font(.callout).lineLimit(3).help(mission.objective)
                     if let metrics = mission.metrics, !metrics.isEmpty {
                         Text(metrics.prefix(3).map(MissionCopy.metric).joined(separator: " · "))
@@ -79,9 +82,12 @@ private struct MissionStatusViewBody: View {
 /// An absent edit follows the last server read. An explicitly empty budget is a request to remove it.
 struct MissionForm {
     var baseline: HerdrClient.ServerMission?
+    var isMainBot = false
     var editedObjective: String?
     var editedRhythm: Int?
     var editedBudget: String?
+    var editedWakeMode: String?
+    var defaultWakeMode: String { isMainBot ? "self_timer" : "main_directed" }
     var objective: String {
         get { editedObjective ?? baseline?.objective ?? "" }
         set { editedObjective = newValue }
@@ -94,12 +100,17 @@ struct MissionForm {
         get { editedBudget ?? baseline?.dailyBudgetUsd.map(MissionCopy.number) ?? "" }
         set { editedBudget = newValue }
     }
+    var wakeMode: String {
+        get { editedWakeMode ?? baseline?.effectiveWakeMode ?? defaultWakeMode }
+        set { editedWakeMode = newValue }
+    }
 
     func conflicts(with latest: HerdrClient.ServerMission?) -> Bool {
         baseline?.id != latest?.id
             || (editedObjective != nil && baseline?.objective != latest?.objective)
             || (editedRhythm != nil && baseline?.intervalSeconds != latest?.intervalSeconds)
             || (editedBudget != nil && baseline?.dailyBudgetUsd != latest?.dailyBudgetUsd)
+            || (editedWakeMode != nil && baseline?.effectiveWakeMode != latest?.effectiveWakeMode)
     }
 }
 
@@ -109,7 +120,7 @@ struct MissionSheet: View {
     @EnvironmentObject private var store: AppStore
     let bot: Bot
     let draft: String
-    @State private var form = MissionForm()
+    @State private var form: MissionForm
     @State private var journal: [HerdrClient.MissionEntry] = []
     @State private var note = ""
     @State private var problem: String?
@@ -118,6 +129,12 @@ struct MissionSheet: View {
     @State private var journalState = JournalState.loading
     @FocusState private var directionFocused: Bool
     @State private var confirmsStop = false
+
+    init(bot: Bot, draft: String) {
+        self.bot = bot
+        self.draft = draft
+        _form = State(initialValue: MissionForm(isMainBot: bot.canManageBots))
+    }
 
     private var mission: HerdrClient.ServerMission? { store.liveMission(for: bot) }
     private var rhythms: [Int] { (MissionCopy.rhythms + [form.rhythm]).sorted().reduce(into: []) { if $0.last != $1 { $0.append($1) } } }
@@ -133,8 +150,15 @@ struct MissionSheet: View {
                         .lineLimit(2).help("\(bot.name)’s mission").accessibilityAddTraits(.isHeader)
                     if let mission {
                         TimelineView(.periodic(from: .now, by: 30)) { context in
-                            Text(MissionCopy.status(mission, now: context.date))
-                                .font(.subheadline).foregroundStyle(AppColor.secondaryText)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(MissionCopy.status(mission, now: context.date))
+                                    .font(.subheadline).foregroundStyle(AppColor.secondaryText)
+                                if let summary = MissionCopy.cadenceSummary(mission, now: context.date) {
+                                    Text(summary)
+                                        .font(.caption)
+                                        .foregroundStyle(mission.isBackedOff(now: context.date) ? AppColor.caution : AppColor.secondaryText)
+                                }
+                            }
                         }
                     }
                 }
@@ -158,11 +182,20 @@ struct MissionSheet: View {
                         }
                     }
                     HStack(alignment: .top, spacing: 24) {
+                        SettingBlock(title: "Wake mode") {
+                            Picker("Wake mode", selection: $form.wakeMode) {
+                                ForEach(MissionCopy.wakeModes, id: \.self) { Text(MissionCopy.wakeMode($0)).tag($0) }
+                            }.labelsHidden().fixedSize()
+                            Text(form.wakeMode == "main_directed"
+                                ? "Woken by the chief of staff when work is ready."
+                                : "Runs on its own periodic heartbeat timer.")
+                                .font(.callout).foregroundStyle(AppColor.secondaryText)
+                        }
                         SettingBlock(title: "Rhythm") {
                             Picker("Rhythm", selection: $form.rhythm) {
                                 ForEach(rhythms, id: \.self) { Text(MissionCopy.rhythm($0)).tag($0) }
                             }.labelsHidden().fixedSize()
-                            Text("How often the bot comes back to it.").font(.callout).foregroundStyle(AppColor.secondaryText)
+                            Text("How often a self-timer mission comes back to it.").font(.callout).foregroundStyle(AppColor.secondaryText)
                         }
                         SettingBlock(title: "Daily budget") {
                             TextField("None", text: $form.budget).textFieldStyle(.roundedBorder).frame(width: 110)
@@ -240,6 +273,7 @@ struct MissionSheet: View {
             Button("Stop mission", role: .destructive) { act(.stop, closes: true) }
         } message: { Text("The bot no longer comes back to it. Its journal and numbers stay on the server.") }
         .task {
+            form.isMainBot = store.createsHerdrBots(bot)
             form.baseline = mission
             if !draft.isEmpty { form.editedObjective = draft }
             await readJournal()

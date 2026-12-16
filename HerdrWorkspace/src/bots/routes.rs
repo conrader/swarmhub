@@ -749,6 +749,8 @@ struct NewMission {
     /// Take the daily budget away.
     #[serde(default)]
     no_budget: bool,
+    #[serde(default)]
+    wake_mode: Option<missions::WakeMode>,
 }
 
 #[derive(Deserialize)]
@@ -774,7 +776,7 @@ async fn mission(State(w): State<Workspace>, Path(id): Path<String>, Query(query
 /// Sets the bot's mission, or changes the one it has. The workspace types its cycles from here on, around the clock.
 async fn set_mission(State(w): State<Workspace>, Path(id): Path<String>, bytes: Bytes) -> Response {
     answered((|| {
-        let wanted: NewMission = body(&bytes, "Send the objective in words, and optionally interval_seconds, daily_budget_usd or no_budget.")?;
+        let wanted: NewMission = body(&bytes, "Send the objective in words, and optionally interval_seconds, daily_budget_usd, no_budget or wake_mode.")?;
         let set = for_bot(&w, &id, |ctx, bot| {
             missions::set(
                 ctx,
@@ -784,6 +786,7 @@ async fn set_mission(State(w): State<Workspace>, Path(id): Path<String>, bytes: 
                     interval_seconds: wanted.interval_seconds,
                     daily_budget_usd: wanted.daily_budget_usd,
                     no_budget: wanted.no_budget,
+                    wake_mode: wanted.wake_mode,
                 },
                 missions::Author::Person,
             )

@@ -336,11 +336,14 @@ fn perform(ctx: &super::Ctx<'_>, key: &str, ask: Ask) -> rusqlite::Result<Result
         Ask::Promises => Ok(plans::promise_text(ctx, &bot)?),
         Ask::GoalStatus => Ok(goals::status_text(ctx.db, &bot)?),
         Ask::MissionStatus => Ok(super::missions::status_text(ctx, &bot)?),
-        Ask::MissionBoard => Ok(super::missions::board(ctx.db, Some(&bot.id), 12_000)?),
+        Ask::MissionBoard => Ok(super::missions::board(ctx.db, Some(&bot.id), ctx.now, ctx.zone, 12_000)?),
         Ask::MissionReport { report_json } => super::missions::report_direct(ctx, &bot, &report_json)?,
         Ask::MissionNote { text } => super::missions::note(ctx, &bot, &text)?,
         Ask::MissionSet { objective, reason, bot: target } => {
             super::missions::set_by_bot(ctx, &bot, &objective, &reason, target.as_deref())?
+        }
+        Ask::MissionWake { bot: target, focus, cleanup } => {
+            super::missions::wake_by_chief(ctx, &bot, &target, focus.as_deref(), cleanup)?
         }
         Ask::FleetNoteList => Ok(crate::fleet_notes::list_text(ctx.db)?),
         Ask::TriggerQuiet { seconds, max_seconds } => crate::triggers::set_quiet_by_bot(ctx, &bot, seconds, max_seconds)?,

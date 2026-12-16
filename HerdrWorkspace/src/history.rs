@@ -1118,14 +1118,18 @@ impl History {
         } else {
             0
         };
-        Ok(db.query_row(
+        let id = db.query_row(
             "INSERT INTO person_pending
                  (bot, core_id, address, created_ms, task, prompt, state, created_at_ms, preempt_after_ms)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'pending', ?7, ?8)
              RETURNING id",
             params![bot, core_id, agent.address, agent.created_ms, task, prompt, at, preempt_after],
             |row| row.get(0),
-        )?)
+        )?;
+        if let Some(bot_id) = bot {
+            let _ = crate::bots::missions::reset_backoff(&db, bot_id, at);
+        }
+        Ok(id)
     }
 
     pub(crate) fn release_fast_desk_preemption(&self, task: i64) -> Result<bool, StoreError> {
@@ -1781,6 +1785,7 @@ pub(crate) fn migrations() -> &'static [&'static str] {
         include_str!("migrate-bot-todo-nudges.sql"),
         include_str!("migrate-vault-wakes.sql"),
         include_str!("migrate-project-transports.sql"),
+        include_str!("migrate-mission-hybrid.sql"),
     ]
 }
 

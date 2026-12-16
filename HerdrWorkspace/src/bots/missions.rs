@@ -23,6 +23,7 @@ use super::{
     Bot, Ctx, notes, plans,
     rules::{About, Post, clean, entry, post},
 };
+use chrono::{Datelike, TimeZone, Timelike};
 use rusqlite::{OptionalExtension, Row, params};
 use serde::{Deserialize, Serialize};
 
@@ -50,10 +51,91 @@ const JOURNAL_KEPT: i64 = 20;
 const JOURNAL_RECENT: i64 = 10;
 const JOURNAL_CHARS: usize = 6_000;
 const BOARD_CHARS: usize = 4_000;
+/// Deterministic auto-backoff progression on consecutive low-value (`blocked` / `no_op`) cycles: 12h -> 24h -> 72h.
+pub(crate) const BACKOFF_1_MS: i64 = 12 * 3_600_000;
+pub(crate) const BACKOFF_2_MS: i64 = 24 * 3_600_000;
+pub(crate) const BACKOFF_3_MS: i64 = 72 * 3_600_000;
+/// Stalling-Todo cleanup thresholds (Konrad #45429):
+/// queued/in_progress untouched >24h, or in_progress untouched >6h with no active helper/handoff.
+pub(crate) const STALE_TODO_MS: i64 = 24 * 3_600_000;
+pub(crate) const STALE_IN_PROGRESS_MS: i64 = 6 * 3_600_000;
+/// Per-bot cooldown between cleanup nudges so Jarvis never spams stalling-todo wakes.
+pub(crate) const CLEANUP_NUDGE_COOLDOWN_MS: i64 = 24 * 3_600_000;
+/// Directive injected when Jarvis wakes a bot with `mission_wake --cleanup` (#45199/#45429).
+const CLEANUP_FOCUS_INSTRUCTION: &str = "Todo cleanup audit (#45199/#45429): review stalling Todos with `todo_list`. Verify and close completed items with `todo_done`, drop obsolete/superseded items with `todo_dismiss`, or escalate real blockers cleanly.";
+/// Single main-bot heartbeat waking hours in the person's local timezone (07:00–23:00; quiet overnight unless urgent P0/P1).
+const WAKING_START_HOUR: u32 = 7;
+const WAKING_END_HOUR: u32 = 23;
+/// Pre-computed SQLite Fleet Mission Digest budget: strictly < 2 KB (2,048 bytes).
+pub(crate) const FLEET_DIGEST_MAX_BYTES: usize = 2_000;
 /// A cycle is typed as one task: Core takes at most 16 KB.
 pub(super) const REQUEST_BYTES: usize = crate::core::MAX_TASK_BYTES - 1;
 /// Enough for the short cycle that fetches its context via MCP.
 pub(super) const MIN_REQUEST_BYTES: usize = 512;
+
+/// How a bot's mission wakes for cycles.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum WakeMode {
+    /// Woken on demand by the chief of staff (`mission_wake`) or event-driven wakes; no blind self-timer.
+    MainDirected,
+    /// Standalone periodic heartbeat timer (default for the main bot; optional per-bot override).
+    SelfTimer,
+}
+
+impl WakeMode {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::MainDirected => "main_directed",
+            Self::SelfTimer => "self_timer",
+        }
+    }
+
+    pub(crate) fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "main_directed" => Some(Self::MainDirected),
+            "self_timer" => Some(Self::SelfTimer),
+            _ => None,
+        }
+    }
+}
+
+/// Structured cycle value reported by a bot for deterministic auto-backoff.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum CycleValue {
+    Productive,
+    Blocked,
+    NoOp,
+}
+
+impl CycleValue {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Productive => "productive",
+            Self::Blocked => "blocked",
+            Self::NoOp => "no_op",
+        }
+    }
+
+    pub(crate) fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "productive" => Some(Self::Productive),
+            "blocked" => Some(Self::Blocked),
+            "no_op" => Some(Self::NoOp),
+            _ => None,
+        }
+    }
+}
+
+pub(crate) fn backoff_duration_ms(consecutive_low_value: i64) -> i64 {
+    match consecutive_low_value {
+        ..=0 => 0,
+        1 => BACKOFF_1_MS,
+        2 => BACKOFF_2_MS,
+        _ => BACKOFF_3_MS,
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -89,6 +171,8 @@ struct Report {
     cycle: String,
     outcome: Outcome,
     did: String,
+    #[serde(default)]
+    value: Option<CycleValue>,
     #[serde(default)]
     next: Option<String>,
     #[serde(default)]
@@ -156,7 +240,7 @@ pub(crate) struct Metric {
 pub(crate) struct Entry {
     pub id: i64,
     pub cycle: i64,
-    /// `did`, `learned`, `note`, `question`, `missed`, `signal` or `changed`.
+    /// `did`, `learned`, `note`, `question`, `missed`, `signal`, `changed` or `skipped_all_quiet`.
     pub kind: String,
     pub text: String,
     pub at_ms: i64,
@@ -191,6 +275,19 @@ pub(crate) struct Mission {
     pub report_due_ms: i64,
     pub created_ms: i64,
     pub updated_ms: i64,
+    /// `main_directed` (woken by chief of staff) or `self_timer` (standalone heartbeat).
+    pub wake_mode: WakeMode,
+    /// Value reported by the most recent cycle: `productive`, `blocked` or `no_op`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_cycle_value: Option<CycleValue>,
+    /// Consecutive `blocked` / `no_op` cycles driving deterministic auto-backoff (12h -> 24h -> 72h).
+    pub consecutive_low_value: i64,
+    /// Backoff expiry timestamp (ms since epoch), cleared instantly on human/card/trigger/todo events.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub backoff_until_ms: Option<i64>,
+    /// Last time the chief of staff nudged this bot via `mission_wake --cleanup` (24h anti-spam cooldown).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_cleanup_nudge_ms: Option<i64>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub metrics: Vec<Metric>,
     #[serde(skip)]
@@ -211,13 +308,20 @@ pub(crate) struct Mission {
     last_spend_usd: Option<f64>,
     #[serde(skip)]
     changed_ms: Option<i64>,
+    #[serde(skip)]
+    wake_pending: bool,
+    #[serde(skip)]
+    wake_focus: Option<String>,
 }
 
-const MISSION: &str = "id,bot,objective,state,pause,interval_seconds,daily_budget_usd,cycle,next_ms,attempt,late_attempt,outbox,tries,reporting,stalls,missed,detail,next_step,spend_day,spent_today_usd,last_spend_usd,report_due_ms,changed_ms,created_ms,updated_ms,format_retried";
+const MISSION: &str = "id,bot,objective,state,pause,interval_seconds,daily_budget_usd,cycle,next_ms,attempt,late_attempt,outbox,tries,reporting,stalls,missed,detail,next_step,spend_day,spent_today_usd,last_spend_usd,report_due_ms,changed_ms,created_ms,updated_ms,format_retried,wake_mode,last_cycle_value,consecutive_low_value,backoff_until_ms,wake_pending,wake_focus,last_cleanup_nudge_ms";
 
 fn read_mission(row: &Row<'_>) -> rusqlite::Result<Mission> {
     let attempt: Option<String> = row.get(9)?;
     let reporting: i64 = row.get(13)?;
+    let wake_mode_raw: String = row.get(26)?;
+    let last_value_raw: Option<String> = row.get(27)?;
+    let wake_pending: i64 = row.get(30)?;
     Ok(Mission {
         id: row.get(0)?,
         bot: row.get(1)?,
@@ -246,6 +350,13 @@ fn read_mission(row: &Row<'_>) -> rusqlite::Result<Mission> {
         changed_ms: row.get(22)?,
         created_ms: row.get(23)?,
         updated_ms: row.get(24)?,
+        wake_mode: WakeMode::parse(&wake_mode_raw).unwrap_or(WakeMode::MainDirected),
+        last_cycle_value: last_value_raw.as_deref().and_then(CycleValue::parse),
+        consecutive_low_value: row.get(28)?,
+        backoff_until_ms: row.get(29)?,
+        last_cleanup_nudge_ms: row.get(32)?,
+        wake_pending: wake_pending != 0,
+        wake_focus: row.get(31)?,
         metrics: Vec::new(),
     })
 }
@@ -255,7 +366,9 @@ fn save(ctx: &Ctx<'_>, mission: &Mission) -> rusqlite::Result<()> {
         "UPDATE bot_missions SET objective=?2,state=?3,pause=?4,interval_seconds=?5,daily_budget_usd=?6,cycle=?7,
                 next_ms=?8,attempt=?9,late_attempt=?10,outbox=?11,tries=?12,reporting=?13,stalls=?14,missed=?15,
                 detail=?16,next_step=?17,spend_day=?18,spent_today_usd=?19,last_spend_usd=?20,report_due_ms=?21,
-                changed_ms=?22,updated_ms=?23,format_retried=?24 WHERE id=?1",
+                changed_ms=?22,updated_ms=?23,format_retried=?24,wake_mode=?25,last_cycle_value=?26,
+                consecutive_low_value=?27,backoff_until_ms=?28,wake_pending=?29,wake_focus=?30,
+                last_cleanup_nudge_ms=?31 WHERE id=?1",
         params![
             mission.id,
             mission.objective,
@@ -280,7 +393,14 @@ fn save(ctx: &Ctx<'_>, mission: &Mission) -> rusqlite::Result<()> {
             mission.report_due_ms,
             mission.changed_ms,
             ctx.now,
-            mission.format_retried
+            mission.format_retried,
+            mission.wake_mode.as_str(),
+            mission.last_cycle_value.map(CycleValue::as_str),
+            mission.consecutive_low_value,
+            mission.backoff_until_ms,
+            i64::from(mission.wake_pending),
+            mission.wake_focus,
+            mission.last_cleanup_nudge_ms
         ],
     )?;
     Ok(())
@@ -441,6 +561,492 @@ pub(crate) struct Options {
     pub daily_budget_usd: Option<f64>,
     /// Take the daily budget away.
     pub no_budget: bool,
+    pub wake_mode: Option<WakeMode>,
+}
+
+/// Instant 0-token backoff reset: clears backoff_until_ms and consecutive_low_value
+/// for any live mission on `bot`.
+pub(crate) fn reset_backoff(db: &rusqlite::Connection, bot: &str, now: i64) -> rusqlite::Result<usize> {
+    db.execute(
+        "UPDATE bot_missions
+         SET backoff_until_ms = NULL, consecutive_low_value = 0, updated_ms = ?2
+         WHERE bot = ?1 AND state IN ('active', 'paused')
+           AND (backoff_until_ms IS NOT NULL OR consecutive_low_value != 0)",
+        params![bot, now],
+    )
+}
+
+/// Whether `now_ms` falls within waking hours (`07:00..23:00`) in the person's local timezone.
+pub(crate) fn in_waking_hours(now_ms: i64, zone: chrono_tz::Tz) -> bool {
+    let Some(dt) = chrono::DateTime::from_timestamp_millis(now_ms) else {
+        return true;
+    };
+    let hour = dt.with_timezone(&zone).hour();
+    (WAKING_START_HOUR..WAKING_END_HOUR).contains(&hour)
+}
+
+/// The next 07:00 local time in `zone` at or after `now_ms`.
+fn next_waking_ms(now_ms: i64, zone: chrono_tz::Tz) -> i64 {
+    let Some(dt) = chrono::DateTime::from_timestamp_millis(now_ms) else {
+        return now_ms + 3_600_000;
+    };
+    let local = dt.with_timezone(&zone);
+    let target_date = if local.hour() < WAKING_START_HOUR {
+        local.date_naive()
+    } else {
+        match local.date_naive().succ_opt() {
+            Some(next) => next,
+            None => return now_ms + 3_600_000,
+        }
+    };
+    let local_wake = zone
+        .with_ymd_and_hms(
+            target_date.year(),
+            target_date.month(),
+            target_date.day(),
+            WAKING_START_HOUR,
+            0,
+            0,
+        )
+        .earliest()
+        .or_else(|| {
+            zone.with_ymd_and_hms(
+                target_date.year(),
+                target_date.month(),
+                target_date.day(),
+                WAKING_START_HOUR + 1,
+                0,
+                0,
+            )
+            .earliest()
+        });
+    local_wake
+        .map(|at| at.timestamp_millis().max(now_ms + 60_000))
+        .unwrap_or(now_ms + 3_600_000)
+}
+
+/// Returns true when any word-boundary token (delimited by non-alphanumeric, non-underscore chars)
+/// in `text` matches one of `tokens` case-insensitively.
+fn has_delimited_token(text: &str, tokens: &[&str]) -> bool {
+    text.split(|c: char| !(c.is_alphanumeric() || c == '_'))
+        .any(|word| tokens.iter().any(|tok| word.eq_ignore_ascii_case(tok)))
+}
+
+/// Zero-token check for urgent P0/P1 work that overrides overnight quiet hours.
+fn has_urgent_work(db: &rusqlite::Connection) -> rusqlite::Result<bool> {
+    let urgent_trigger: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM trigger_events e
+           JOIN triggers t ON t.id = e.trigger_id
+           JOIN bots b ON b.id = t.owner_bot
+          WHERE e.severity = 'urgent' AND e.state = 'dispatched'
+            AND b.removed_ms IS NULL AND NOT b.sleeping)",
+        [],
+        |r| r.get(0),
+    )?;
+    if urgent_trigger {
+        return Ok(true);
+    }
+    let mut stmt = db.prepare_cached(
+        "SELECT t.title, coalesce(t.detail, '') FROM bot_todos t
+           JOIN bots b ON b.id = t.bot
+          WHERE b.removed_ms IS NULL AND NOT b.sleeping
+            AND t.source IN ('user', 'bot')
+            AND t.status IN ('queued', 'in_progress')
+            AND NOT EXISTS (
+                SELECT 1 FROM bot_todo_deps d
+                JOIN bot_todos dep ON dep.id = d.depends_on_id
+                WHERE d.todo_id = t.id AND dep.status NOT IN ('done', 'dismissed')
+            )
+            AND (upper(t.title) LIKE '%P0%' OR upper(t.title) LIKE '%P1%'
+                 OR upper(coalesce(t.detail, '')) LIKE '%P0%' OR upper(coalesce(t.detail, '')) LIKE '%P1%'
+                 OR upper(t.title) LIKE '%URGENT%')",
+    )?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        let title: String = row.get(0)?;
+        let detail: String = row.get(1)?;
+        if has_delimited_token(&title, &["p0", "p1", "urgent"])
+            || has_delimited_token(&detail, &["p0", "p1"])
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// One bot's row in the pre-computed 0-token Fleet Mission Digest.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub(crate) struct FleetDigestEntry {
+    pub bot: String,
+    pub ready_todos: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub top_todo: Option<String>,
+    /// Stalling `queued`/`in_progress` Todos (>24h untouched, or >6h `in_progress` with no active helper/handoff).
+    pub stale_todos: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stale_oldest_hours: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub top_stale_todo: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_cleanup_nudge_ms: Option<i64>,
+    /// True when an awake active bot has `stale_todos > 0` and has not been nudged for cleanup within 24h.
+    pub cleanup_due: bool,
+    pub open_person_cards: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_cycle_value: Option<CycleValue>,
+    pub consecutive_low_value: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hours_since_last_wake: Option<f64>,
+    pub eligible: bool,
+    pub skip_recommended: bool,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub next_step: String,
+}
+
+/// Pre-computed SQLite Fleet Mission Digest (<2 KB, 0 LLM tokens).
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct FleetDigest {
+    pub entries: Vec<FleetDigestEntry>,
+    pub eligible_count: usize,
+    pub cleanup_due_count: usize,
+    pub main_ready_todos: usize,
+    pub main_stale_todos: usize,
+    pub worker_count: usize,
+    pub text: String,
+}
+
+struct StaleTodos {
+    count: usize,
+    oldest_age_hours: Option<f64>,
+    top_title: Option<String>,
+}
+
+fn has_active_helper_or_handoff(
+    db: &rusqlite::Connection,
+    bot_id: &str,
+    agent_name: &str,
+) -> rusqlite::Result<bool> {
+    let active_handoff: bool = db
+        .prepare_cached(
+            "SELECT EXISTS(
+                 SELECT 1 FROM bot_messages
+                 WHERE (sender = ?1 OR receiver = ?1)
+                   AND kind = 'handoff'
+                   AND state IN ('open', 'accepted')
+             )",
+        )?
+        .query_row([bot_id], |r| r.get(0))?;
+    if active_handoff {
+        return Ok(true);
+    }
+    db.prepare_cached(
+        "SELECT EXISTS(
+             SELECT 1 FROM helpers h
+             JOIN journal j ON j.id = h.launch
+             JOIN journal p ON p.launch_key = h.parent_key
+             WHERE (p.agent = ?2 OR j.parent_bot_id = ?1)
+               AND j.state != 'not_sent'
+               AND NOT EXISTS (
+                   SELECT 1 FROM bot_todos m
+                   WHERE m.helper_launch = j.id
+                     AND m.status IN ('done', 'dismissed', 'failed', 'in_review')
+               )
+               AND NOT EXISTS (
+                   SELECT 1 FROM helper_replies r
+                   WHERE r.reply_for = j.launch_key
+                     AND r.id > j.id
+                     AND r.boundary >= coalesce((
+                         SELECT max(s.id) FROM journal s
+                         WHERE s.core_id = j.core_id
+                           AND s.address = j.address
+                           AND s.created_ms = j.created_ms
+                           AND s.kind = 'task'
+                           AND s.state != 'not_sent'
+                     ), j.id)
+               )
+         )",
+    )?
+    .query_row(params![bot_id, agent_name], |r| r.get(0))
+}
+
+fn stale_todos_for_bot(
+    db: &rusqlite::Connection,
+    bot_id: &str,
+    agent_name: &str,
+    now: i64,
+) -> rusqlite::Result<StaleTodos> {
+    let cutoff_24h = now.saturating_sub(STALE_TODO_MS);
+    let cutoff_6h = now.saturating_sub(STALE_IN_PROGRESS_MS);
+    let active_work = has_active_helper_or_handoff(db, bot_id, agent_name)?;
+    let rows: Vec<(String, i64)> = db
+        .prepare_cached(
+            "SELECT t.title, t.updated_ms
+             FROM bot_todos t
+             WHERE t.bot = ?1
+               AND t.source IN ('user', 'bot')
+               AND (
+                   (t.status IN ('queued', 'in_progress') AND t.updated_ms < ?2)
+                   OR (?4 = 0 AND t.status = 'in_progress' AND t.updated_ms < ?3)
+               )
+             ORDER BY t.updated_ms ASC, t.id ASC",
+        )?
+        .query_map(params![bot_id, cutoff_24h, cutoff_6h, i64::from(active_work)], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })?
+        .collect::<Result<_, _>>()?;
+    let oldest_age_hours = rows.first().map(|(_, updated_ms)| {
+        ((now - *updated_ms).max(0) as f64 / 3_600_000.0 * 10.0).round() / 10.0
+    });
+    let top_title = rows.first().map(|(title, _)| plans::one_line(title, 60));
+    Ok(StaleTodos {
+        count: rows.len(),
+        oldest_age_hours,
+        top_title,
+    })
+}
+
+fn ready_todos_for_bot(db: &rusqlite::Connection, bot_id: &str) -> rusqlite::Result<(usize, Option<String>)> {
+    let titles: Vec<String> = db
+        .prepare_cached(
+            "SELECT t.title
+             FROM bot_todos t
+             WHERE t.bot = ?1
+               AND t.source IN ('user', 'bot')
+               AND t.status IN ('queued', 'in_progress')
+               AND NOT EXISTS (
+                   SELECT 1 FROM bot_todo_deps d
+                   JOIN bot_todos dep ON dep.id = d.depends_on_id
+                   WHERE d.todo_id = t.id AND dep.status NOT IN ('done', 'dismissed')
+               )
+             ORDER BY
+               CASE t.status WHEN 'in_progress' THEN 0 ELSE 1 END,
+               t.sort_order,
+               t.created_ms,
+               t.id",
+        )?
+        .query_map([bot_id], |r| r.get(0))?
+        .collect::<Result<_, _>>()?;
+    let top = titles.first().map(|title| plans::one_line(title, 60));
+    Ok((titles.len(), top))
+}
+
+fn last_wake_ms(db: &rusqlite::Connection, mission: &Mission) -> rusqlite::Result<Option<i64>> {
+    let from_log: Option<i64> = db
+        .prepare_cached(
+            "SELECT max(at_ms) FROM bot_mission_log WHERE mission=?1 AND kind IN ('did','missed')",
+        )?
+        .query_row([mission.id], |r| r.get(0))
+        .optional()?
+        .flatten();
+    let from_outbox: Option<i64> = db
+        .prepare_cached(
+            "SELECT max(coalesce(typed_ms, created_ms)) FROM bot_outbox WHERE mission=?1 AND state IN ('typed','typing','pending')",
+        )?
+        .query_row([mission.id], |r| r.get(0))
+        .optional()?
+        .flatten();
+    Ok(match (from_log, from_outbox) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => (mission.cycle > 0).then_some(mission.updated_ms),
+    })
+}
+
+fn format_digest_entry(
+    entry: &FleetDigestEntry,
+    top_chars: usize,
+    stale_chars: usize,
+    next_chars: usize,
+    now: i64,
+) -> String {
+    let tag = if entry.cleanup_due {
+        "eligible,cleanup_due"
+    } else if entry.skip_recommended {
+        "skip_recommended"
+    } else {
+        "eligible"
+    };
+    let todos = match (&entry.top_todo, top_chars > 0) {
+        (Some(top), true) if entry.ready_todos > 0 => {
+            format!("{} ({})", entry.ready_todos, plans::one_line(top, top_chars))
+        }
+        _ => entry.ready_todos.to_string(),
+    };
+    let val = entry.last_cycle_value.map_or("none", CycleValue::as_str);
+    let wake = entry
+        .hours_since_last_wake
+        .map_or_else(|| "never".to_owned(), |h| format!("{h:.1}h"));
+    let mut line = format!(
+        "- {} | {} | todos:{} | cards:{} | val:{}({}) | ago:{}",
+        entry.bot, tag, todos, entry.open_person_cards, val, entry.consecutive_low_value, wake
+    );
+    if entry.stale_todos > 0 {
+        let age = entry
+            .stale_oldest_hours
+            .map_or_else(String::new, |h| format!("{h:.1}h"));
+        let stale_part = match (&entry.top_stale_todo, stale_chars > 0) {
+            (Some(top), true) => format!("{}({}: {})", entry.stale_todos, age, plans::one_line(top, stale_chars)),
+            _ if !age.is_empty() => format!("{}({age})", entry.stale_todos),
+            _ => entry.stale_todos.to_string(),
+        };
+        line.push_str(&format!(" | stale:{stale_part}"));
+        if let Some(nudged_at) = entry.last_cleanup_nudge_ms {
+            let nudged_h = ((now - nudged_at).max(0) as f64 / 3_600_000.0 * 10.0).round() / 10.0;
+            line.push_str(&format!(" | nudged:{nudged_h:.1}h"));
+        }
+    }
+    if !entry.next_step.is_empty() && next_chars > 0 {
+        line.push_str(&format!(" | next:{}", plans::one_line(&entry.next_step, next_chars)));
+    }
+    line
+}
+
+/// Build the compact (<2 KB) 0-token Fleet Mission Digest from SQLite across all non-main active missions.
+pub(crate) fn fleet_digest(
+    db: &rusqlite::Connection,
+    main_bot_id: &str,
+    now: i64,
+) -> rusqlite::Result<FleetDigest> {
+    let worker_count: usize = db.query_row(
+        "SELECT count(*) FROM bots WHERE id != ?1 AND removed_ms IS NULL",
+        [main_bot_id],
+        |r| r.get::<_, i64>(0),
+    )? as usize;
+    let main_agent_name: String = db
+        .query_row("SELECT agent_name FROM bots WHERE id = ?1", [main_bot_id], |r| r.get(0))
+        .optional()?
+        .unwrap_or_default();
+    let (main_ready_todos, _) = ready_todos_for_bot(db, main_bot_id)?;
+    let main_stale_todos = stale_todos_for_bot(db, main_bot_id, &main_agent_name, now)?.count;
+    let rows: Vec<(Mission, String, String, bool, bool)> = db
+        .prepare_cached(&format!(
+            "SELECT {}, b.name, b.agent_name, b.sleeping, b.takes_initiative
+             FROM bot_missions m
+             JOIN bots b ON b.id = m.bot
+             WHERE b.id != ?1 AND b.removed_ms IS NULL AND m.state = 'active'
+             ORDER BY m.id",
+            MISSION
+                .split(',')
+                .map(|c| format!("m.{c}"))
+                .collect::<Vec<_>>()
+                .join(",")
+        ))?
+        .query_map([main_bot_id], |row| {
+            let mission = read_mission(row)?;
+            let name: String = row.get(33)?;
+            let agent_name: String = row.get(34)?;
+            let sleeping: bool = row.get(35)?;
+            let takes_initiative: bool = row.get(36)?;
+            Ok((mission, name, agent_name, sleeping, takes_initiative))
+        })?
+        .collect::<Result<_, _>>()?;
+
+    let today = day(now);
+    let mut entries = Vec::with_capacity(rows.len());
+    for (mission, name, agent_name, sleeping, takes_initiative) in rows {
+        let (ready_todos, top_todo) = ready_todos_for_bot(db, &mission.bot)?;
+        let stale = stale_todos_for_bot(db, &mission.bot, &agent_name, now)?;
+        let open_person_cards: usize = db.query_row(
+            "SELECT count(*) FROM bot_cards WHERE bot=?1 AND state='open'",
+            [&mission.bot],
+            |r| r.get::<_, i64>(0),
+        )? as usize;
+        let hours_since_last_wake = last_wake_ms(db, &mission)?
+            .map(|at| ((now - at).max(0) as f64 / 3_600_000.0 * 10.0).round() / 10.0);
+        let over_budget =
+            mission.wake_mode == WakeMode::MainDirected && mission.is_over_budget(&today);
+        let cleanup_cooldown_active = mission
+            .last_cleanup_nudge_ms
+            .is_some_and(|at| now.saturating_sub(at) < CLEANUP_NUDGE_COOLDOWN_MS);
+        let cleanup_due = !sleeping
+            && takes_initiative
+            && !mission.running
+            && !over_budget
+            && stale.count > 0
+            && !cleanup_cooldown_active;
+        let in_backoff = mission.backoff_until_ms.is_some_and(|until| until > now);
+        let skip_recommended = sleeping
+            || !takes_initiative
+            || mission.running
+            || over_budget
+            || (in_backoff && !cleanup_due)
+            || (open_person_cards > 0 && ready_todos == 0 && !cleanup_due);
+        let eligible = !skip_recommended;
+        entries.push(FleetDigestEntry {
+            bot: notes::line(&name),
+            ready_todos,
+            top_todo,
+            stale_todos: stale.count,
+            stale_oldest_hours: stale.oldest_age_hours,
+            top_stale_todo: stale.top_title,
+            last_cleanup_nudge_ms: mission.last_cleanup_nudge_ms,
+            cleanup_due,
+            open_person_cards,
+            last_cycle_value: mission.last_cycle_value,
+            consecutive_low_value: mission.consecutive_low_value,
+            hours_since_last_wake,
+            eligible,
+            skip_recommended,
+            next_step: plans::one_line(&mission.next_step, 120),
+        });
+    }
+
+    // Prioritize eligible bots (with cleanup_due & ready work first), then longest idle, then skip_recommended.
+    entries.sort_by(|a, b| {
+        b.eligible
+            .cmp(&a.eligible)
+            .then_with(|| b.cleanup_due.cmp(&a.cleanup_due))
+            .then_with(|| b.ready_todos.cmp(&a.ready_todos))
+            .then_with(|| b.stale_todos.cmp(&a.stale_todos))
+            .then_with(|| {
+                b.hours_since_last_wake
+                    .unwrap_or(f64::INFINITY)
+                    .total_cmp(&a.hours_since_last_wake.unwrap_or(f64::INFINITY))
+            })
+            .then_with(|| a.bot.cmp(&b.bot))
+    });
+
+    let eligible_count = entries.iter().filter(|e| e.eligible).count();
+    let cleanup_due_count = entries.iter().filter(|e| e.cleanup_due).count();
+    let header = format!(
+        "Fleet Mission Digest (eligible: {eligible_count}/{} active; cleanup_due: {cleanup_due_count}; main todos: {main_ready_todos} ready, {main_stale_todos} stale):",
+        entries.len()
+    );
+    let mut lines = vec![header];
+    let mut used = lines[0].len();
+    const FOOTER_RESERVE: usize = 56;
+    let body_budget = FLEET_DIGEST_MAX_BYTES.saturating_sub(FOOTER_RESERVE);
+
+    for (idx, entry) in entries.iter().enumerate() {
+        let candidate = [(60, 48, 120), (32, 32, 48), (0, 20, 24), (0, 0, 0)]
+            .into_iter()
+            .map(|(top_c, stale_c, next_c)| format_digest_entry(entry, top_c, stale_c, next_c, now))
+            .find(|line| used + 1 + line.len() <= body_budget);
+        if let Some(line) = candidate {
+            used += 1 + line.len();
+            lines.push(line);
+        } else {
+            let remaining = entries.len() - idx;
+            let footer = format!("(+{remaining} more omitted; call `mission_board` for all)");
+            if used + 1 + footer.len() <= FLEET_DIGEST_MAX_BYTES {
+                lines.push(footer);
+            }
+            break;
+        }
+    }
+
+    let text = lines.join("\n");
+    debug_assert!(text.len() <= FLEET_DIGEST_MAX_BYTES);
+    Ok(FleetDigest {
+        entries,
+        eligible_count,
+        cleanup_due_count,
+        main_ready_todos,
+        main_stale_todos,
+        worker_count,
+        text,
+    })
 }
 
 /// Who sets or changes a mission.
@@ -453,6 +1059,16 @@ pub(crate) enum Author<'a> {
 }
 
 impl Mission {
+    /// Whether this mission has reached today's daily USD budget, accounting for UTC day rollover.
+    fn is_over_budget(&self, today: &str) -> bool {
+        let spent_today = if self.spend_day.as_deref() == Some(today) {
+            self.spent_today_usd
+        } else {
+            0.0
+        };
+        self.daily_budget_usd.is_some_and(|budget| spent_today >= budget)
+    }
+
     fn format_request(token: &str) -> String {
         format!(r#"Reply with ONLY the one-line JSON report for this cycle ({{"cycle":"{token}","outcome":"…","did":"…"}}). Report the work already done."#)
     }
@@ -460,20 +1076,31 @@ impl Mission {
     /// What is typed into the bot's agent for the cycle with this token.
     fn request(&self, ctx: &Ctx<'_>, bot: &Bot, token: &str, budget: usize) -> rusqlite::Result<String> {
         let db = ctx.db;
+        let cadence_note = match self.wake_mode {
+            WakeMode::SelfTimer => format!(
+                "(The person did not write this now. A mission is a lasting direction, not a task that ends: SwarmHub brings you back to it every {}, around the clock. This is one cycle.)",
+                every(self.interval_seconds)
+            ),
+            WakeMode::MainDirected => {
+                "(The person did not write this now. A mission is a lasting direction; the chief of staff woke you for this targeted cycle.)".to_owned()
+            }
+        };
         let mut text = format!(
-            "[Mission cycle {}, from SwarmHub] Your standing mission: {}\n\
-             (The person did not write this now. A mission is a lasting direction, not a task that ends: SwarmHub brings you back to it every {}, around the clock. This is one cycle.)\n",
+            "[Mission cycle {}, from SwarmHub] Your standing mission: {}\n{cadence_note}\n",
             self.cycle,
             self.objective,
-            every(self.interval_seconds)
         );
+        if let Some(focus) = self.wake_focus.as_deref().filter(|f| !f.trim().is_empty()) {
+            text.push_str(&format!("Targeted focus from the chief of staff for this cycle: {focus}\n"));
+        }
         if bot.main {
             text.push_str(
                 "You are the person's chief of staff. Your cycle is about the whole team, not specialist work: do not do what a specialist bot owns.\n\
-                 This cycle: 1) answer open mission questions that are yours to decide with a tell to that bot, and collect the ones only the person can decide into one batch for him; \
-                 2) for a mission that stalls, misses cycles or is paused, find out why and unblock or redirect its bot; \
-                 3) settle overlap or conflict between missions, and set or change a bot's mission (MCP `mission_set` with `bot`) when the person's interest calls for it; \
-                 4) pass on what arrived (mail, WhatsApp, events, numbers) to the bot whose mission it serves.\n",
+                 This cycle: 1) review the pre-computed 0-token Fleet Mission Digest below (no polling tool calls needed) and wake ONLY bots with genuine unblocked Todos, `cleanup_due` stalling Todos (pass `cleanup: true` / `--cleanup` to direct them to verify & `todo_done` completed items, `todo_dismiss` obsolete/superseded items, or escalate blockers per #45199/#45429), or high-leverage mission opportunities (typically 0–3 bots per heartbeat) using MCP `mission_wake` (with a targeted `focus`); NEVER wake `skip_recommended` bots unless a cross-bot priority explicitly overrides backoff; \
+                 2) answer open mission questions that are yours to decide with a tell to that bot, and collect the ones only the person can decide into one batch for him; \
+                 3) for a mission that stalls, misses cycles or is paused, find out why and unblock or redirect its bot; \
+                 4) settle overlap or conflict between missions, and set or change a bot's mission (MCP `mission_set` with `bot`) when the person's interest calls for it; \
+                 5) pass on what arrived (mail, WhatsApp, events, numbers) to the bot whose mission it serves.\n",
             );
         } else {
             text.push_str(
@@ -485,8 +1112,8 @@ impl Mission {
         text.push_str(&format!(
             "Your standing rules say what needs the person's yes. An approval applies only to its stated action. Never retry or substitute a denied action. Do not wait idle for an answer: work on something else for the mission meanwhile.\n\
              End your reply with one JSON line for this cycle (or call the `mission_report` MCP tool):\n\
-             {{\"cycle\":\"{token}\",\"outcome\":\"progress|no_progress|blocked\",\"did\":\"what you did and its concrete result\",\"next\":\"what the next cycle should start with\",\"learned\":\"optional: a fact or decision worth keeping\",\"question\":\"only when blocked: the one decision you need\",\"metrics\":[{{\"name\":\"GitHub stars\",\"value\":14,\"unit\":\"stars\"}}]}}\n\
-             progress needs a concrete new result; requests, handoffs and status checks alone are no_progress. blocked means a decision is needed: ask once in `question` and still do other work. Report the numbers the mission is judged by in `metrics`, under the same names every cycle.\n\
+             {{\"cycle\":\"{token}\",\"outcome\":\"progress|no_progress|blocked\",\"value\":\"productive|blocked|no_op\",\"did\":\"what you did and its concrete result\",\"next\":\"what the next cycle should start with\",\"learned\":\"optional: a fact or decision worth keeping\",\"question\":\"only when blocked: the one decision you need\",\"metrics\":[{{\"name\":\"GitHub stars\",\"value\":14,\"unit\":\"stars\"}}]}}\n\
+             progress needs a concrete new result; requests, handoffs and status checks alone are no_progress. blocked means a decision is needed: ask once in `question` and still do other work. Tag `value` honestly for auto-backoff: `productive` for real progress, `blocked` when waiting on a decision/external dependency, or `no_op` when nothing actionable changed. Report the numbers the mission is judged by in `metrics`, under the same names every cycle.\n\
              Keep durable facts, decisions and rulings with MCP `mission_note`: a later session of yours remembers only what the journal holds.\n{}",
             super::notes::STILL_WAITING
         ));
@@ -528,12 +1155,19 @@ impl Mission {
         if text.len() > budget {
             // The objective or metrics alone can take thousands of UTF-8 bytes.
             return Ok(format!(
-                "[Mission cycle {}, from SwarmHub] Read `mission_status` for your direction, journal and numbers{}. Follow your standing rules, do the next authorized action and call `mission_report` with cycle \"{token}\", outcome and did.{}{} {}",
+                "[Mission cycle {}, from SwarmHub] Read `mission_status` for your direction, journal and numbers{}. Follow your standing rules, do the next authorized action and call `mission_report` with cycle \"{token}\", outcome, value and did.{}{} {}",
                 self.cycle, if bot.main { " and `mission_board` for the team" } else { "" },
                 if self.reporting { " Write the weekly report for the person." } else { "" },
                 if self.stalls >= STALL_REVIEW { " Review the stalled approach first." } else { "" },
                 super::notes::STILL_WAITING_SHORT
             ));
+        }
+        if bot.main {
+            let digest = fleet_digest(db, &bot.id, ctx.now)?;
+            let digest_block = format!("\n{}\n", digest.text);
+            if text.len() + digest_block.len() <= budget {
+                text.push_str(&digest_block);
+            }
         }
         let kept: Vec<Entry> = db
             .prepare_cached(
@@ -576,7 +1210,7 @@ impl Mission {
         let heading = "\nMission board (every other bot's mission):\n";
         if board_room >= heading.len() + 60 {
             text.push_str(heading);
-            text.push_str(&board(db, Some(&bot.id), board_room - heading.len() - 60)?);
+            text.push_str(&board(db, Some(&bot.id), ctx.now, ctx.zone, board_room - heading.len() - 60)?);
         }
         Ok(text)
     }
@@ -585,6 +1219,8 @@ impl Mission {
     fn miss(&mut self, ctx: &Ctx<'_>, why: &str) -> rusqlite::Result<()> {
         self.missed += 1;
         self.attempt = None;
+        self.wake_focus = None;
+        self.wake_pending = false;
         self.detail = why.chars().take(TEXT_CHARS).collect();
         self.next_ms = ctx.now + self.interval_seconds * 1_000;
         log(ctx, self, "missed", why)?;
@@ -627,11 +1263,25 @@ impl Mission {
         self.attempt = None;
         self.late_attempt = None;
         self.missed = 0;
+        self.wake_pending = false;
+        self.wake_focus = None;
         self.detail = did;
         self.next_step = report.next.as_deref().and_then(|next| clean(next, TEXT_CHARS)).unwrap_or_default();
         self.next_ms = ctx.now + self.interval_seconds * 1_000;
         if self.reporting {
             self.report_due_ms = ctx.now + REPORT_MS;
+        }
+        let cycle_value = report.value.unwrap_or(CycleValue::Productive);
+        self.last_cycle_value = Some(cycle_value);
+        match cycle_value {
+            CycleValue::Productive => {
+                self.consecutive_low_value = 0;
+                self.backoff_until_ms = None;
+            }
+            CycleValue::Blocked | CycleValue::NoOp => {
+                self.consecutive_low_value += 1;
+                self.backoff_until_ms = Some(ctx.now + backoff_duration_ms(self.consecutive_low_value));
+            }
         }
         let mut news = None;
         match report.outcome {
@@ -788,6 +1438,9 @@ pub(crate) fn set(
                     mission.next_ms = mission.next_ms.min(ctx.now + interval * 1_000);
                     mission.interval_seconds = interval;
                 }
+                if let Some(wake_mode) = options.wake_mode {
+                    mission.wake_mode = wake_mode;
+                }
                 if options.no_budget {
                     mission.daily_budget_usd = None;
                 } else if options.daily_budget_usd.is_some() {
@@ -815,9 +1468,14 @@ pub(crate) fn set(
         }
         None => {
             let interval = options.interval_seconds.unwrap_or(DEFAULT_INTERVAL);
+            let wake_mode = options.wake_mode.unwrap_or(if bot.main {
+                WakeMode::SelfTimer
+            } else {
+                WakeMode::MainDirected
+            });
             let id: i64 = ctx.db.query_row(
-                "INSERT INTO bot_missions (bot,objective,interval_seconds,daily_budget_usd,next_ms,report_due_ms,changed_ms,created_ms,updated_ms)
-                 VALUES (?1,?2,?3,?4,?5,?6,?7,?5,?5) RETURNING id",
+                "INSERT INTO bot_missions (bot,objective,interval_seconds,daily_budget_usd,next_ms,report_due_ms,changed_ms,created_ms,updated_ms,wake_mode)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?5,?5,?8) RETURNING id",
                 params![
                     bot.id,
                     objective,
@@ -825,17 +1483,22 @@ pub(crate) fn set(
                     if options.no_budget { None } else { options.daily_budget_usd },
                     ctx.now,
                     ctx.now + REPORT_MS,
-                    by.as_ref().map(|_| ctx.now)
+                    by.as_ref().map(|_| ctx.now),
+                    wake_mode.as_str()
                 ],
                 |row| row.get(0),
             )?;
             let mission = one(ctx.db, id)?.expect("the mission was just saved");
             if let Some(who) = &by {
                 log(ctx, &mission, "changed", &format!("Mission set by {who}. Reason: {reason}"))?;
+                let cadence_summary = match wake_mode {
+                    WakeMode::SelfTimer => format!("{name} works on it every {}.", every(interval)),
+                    WakeMode::MainDirected => format!("The chief of staff wakes {name} for mission cycles when ready."),
+                };
                 told(
                     ctx,
                     &mission,
-                    &format!("{who} set {name}'s mission: {} Reason: {reason} {name} works on it every {}. Change or stop it in the mission panel.", plans::one_line(&objective, 400), every(interval)),
+                    &format!("{who} set {name}'s mission: {} Reason: {reason} {cadence_summary} Change or stop it in the mission panel.", plans::one_line(&objective, 400)),
                     true,
                 )?;
             }
@@ -889,6 +1552,8 @@ pub(crate) fn resume(ctx: &Ctx<'_>, bot: &str) -> rusqlite::Result<Option<Missio
         return Ok(None);
     };
     mission.missed = 0;
+    mission.consecutive_low_value = 0;
+    mission.backoff_until_ms = None;
     if mission.spend_day.as_deref() != Some(&day(ctx.now)) {
         mission.spend_day = Some(day(ctx.now));
         mission.spent_today_usd = 0.0;
@@ -905,12 +1570,14 @@ pub(crate) fn resume(ctx: &Ctx<'_>, bot: &str) -> rusqlite::Result<Option<Missio
     one(ctx.db, mission.id)
 }
 
-/// The next cycle of an active mission is due now.
+/// The next cycle of an active mission is due now (also works for `main_directed` missions).
 pub(crate) fn run_now(ctx: &Ctx<'_>, bot: &str) -> rusqlite::Result<Option<Mission>> {
     let Some(mut mission) = live(ctx.db, bot)?.filter(|mission| mission.state == "active" && mission.attempt.is_none()) else {
         return Ok(None);
     };
     mission.next_ms = ctx.now;
+    mission.backoff_until_ms = None;
+    mission.wake_pending = true;
     save(ctx, &mission)?;
     one(ctx.db, mission.id)
 }
@@ -926,9 +1593,161 @@ pub(crate) fn stop(ctx: &Ctx<'_>, bot: &str) -> rusqlite::Result<Option<Mission>
     mission.attempt = None;
     mission.late_attempt = None;
     mission.outbox = None;
+    mission.wake_pending = false;
+    mission.wake_focus = None;
     mission.detail = "Stopped by you.".into();
     save(ctx, &mission)?;
     one(ctx.db, mission.id)
+}
+
+/// Main-bot-only targeted dispatch (`mission_wake` MCP / `bot mission wake NAME [--focus TEXT] [--cleanup]`):
+/// starts one tracked mission cycle on the chosen worker bot with optional focus (`cycle++`,
+/// tracked attempt token so `mission_report(value=...)` updates auto-backoff). When `cleanup` is true,
+/// enforces the 24h per-bot `last_cleanup_nudge_ms` cooldown, stamps `last_cleanup_nudge_ms = now`,
+/// and directs the worker to audit stalling Todos (#45199/#45429).
+pub(crate) fn wake_by_chief(
+    ctx: &Ctx<'_>,
+    caller: &Bot,
+    target_name: &str,
+    focus: Option<&str>,
+    cleanup: bool,
+) -> rusqlite::Result<Result<String, String>> {
+    if !caller.main {
+        return Ok(Err(
+            "Only the chief of staff (the main bot) can wake another bot's mission.".into(),
+        ));
+    }
+    let query = target_name.trim();
+    if query.is_empty() {
+        return Ok(Err("Give the name of the bot to wake.".into()));
+    }
+    let target = super::all(ctx.db)?.into_iter().find(|other| {
+        other.name.eq_ignore_ascii_case(query) || other.id.eq_ignore_ascii_case(query)
+    });
+    let Some(target) = target else {
+        return Ok(Err(format!("There is no bot named {}.", notes::line(query))));
+    };
+    let name = notes::line(&target.name);
+    if target.id == caller.id {
+        return Ok(Err(
+            "Cannot wake yourself with `mission_wake`; your own heartbeat handles your cycles."
+                .into(),
+        ));
+    }
+    if target.sleeping {
+        return Ok(Err(format!("{name} is sleeping until woken.")));
+    }
+    if !target.takes_initiative {
+        return Ok(Err(format!(
+            "{name} has takes_initiative off and cannot run autonomous mission cycles."
+        )));
+    }
+    let cleaned_focus = match focus {
+        Some(raw) if !raw.trim().is_empty() => match clean(raw, TEXT_CHARS) {
+            Some(cleaned) => Some(cleaned),
+            None => {
+                return Ok(Err(format!(
+                    "Give `focus` in plain text of at most {TEXT_CHARS} characters."
+                )));
+            }
+        },
+        _ => None,
+    };
+    let Some(mut mission) = live(ctx.db, &target.id)? else {
+        return Ok(Err(format!("{name} has no live mission.")));
+    };
+    if mission.state != "active" {
+        return Ok(Err(format!(
+            "{name}'s mission is {} (not active).",
+            mission.state
+        )));
+    }
+    if mission.attempt.is_some() {
+        return Ok(Err(format!(
+            "{name} is already working on mission cycle {}.",
+            mission.cycle
+        )));
+    }
+    if cleanup
+        && let Some(last_nudge) = mission.last_cleanup_nudge_ms
+        && ctx.now.saturating_sub(last_nudge) < CLEANUP_NUDGE_COOLDOWN_MS
+    {
+        return Ok(Err(format!(
+            "{name} was already nudged for todo cleanup within the last 24 hours (cooldown until {}).",
+            notes::clock(last_nudge + CLEANUP_NUDGE_COOLDOWN_MS, ctx.zone)
+        )));
+    }
+    let today = day(ctx.now);
+    if mission.spend_day.as_deref() != Some(&today) {
+        mission.spend_day = Some(today);
+        mission.spent_today_usd = 0.0;
+    }
+    if let Some(budget) = mission.daily_budget_usd
+        && mission.spent_today_usd >= budget
+    {
+        return Ok(Err(format!(
+            "{name} reached today's mission budget (${:.2} of ${budget:.2}).",
+            mission.spent_today_usd
+        )));
+    }
+    let effective_focus = if cleanup {
+        Some(match &cleaned_focus {
+            Some(f) => format!("{f} — {CLEANUP_FOCUS_INSTRUCTION}"),
+            None => CLEANUP_FOCUS_INSTRUCTION.to_owned(),
+        })
+    } else {
+        cleaned_focus.clone()
+    };
+    let attempt = token();
+    mission.cycle += 1;
+    mission.reporting = ctx.now >= mission.report_due_ms;
+    mission.wake_pending = false;
+    mission.wake_focus = effective_focus;
+    if cleanup {
+        mission.last_cleanup_nudge_ms = Some(ctx.now);
+    }
+    let text = mission.request(ctx, &target, &attempt, REQUEST_BYTES)?;
+    let outbox = post(
+        ctx,
+        Post {
+            bot: &mission.bot,
+            text: &text,
+            cause: "note",
+            mission: Some(mission.id),
+            ..Post::default()
+        },
+    )?;
+    mission.attempt = Some(attempt);
+    mission.late_attempt = None;
+    mission.outbox = Some(outbox);
+    mission.format_retried = false;
+    mission.tries = 1;
+    save(ctx, &mission)?;
+    let signal = match (cleanup, &cleaned_focus) {
+        (true, Some(f)) => format!(
+            "Woken by {} (chief of staff) for todo cleanup: {f}",
+            notes::line(&caller.name)
+        ),
+        (true, None) => format!(
+            "Woken by {} (chief of staff) for todo cleanup.",
+            notes::line(&caller.name)
+        ),
+        (false, Some(f)) => format!("Woken by {} (chief of staff): {f}", notes::line(&caller.name)),
+        (false, None) => format!("Woken by {} (chief of staff).", notes::line(&caller.name)),
+    };
+    log(ctx, &mission, "signal", &signal)?;
+    let focus_suffix = cleaned_focus
+        .as_deref()
+        .map_or(String::new(), |f| format!(" Focus: {f}"));
+    let cleanup_suffix = if cleanup {
+        " Cleanup audit requested (24h cooldown stamped)."
+    } else {
+        ""
+    };
+    Ok(Ok(format!(
+        "Woke {name} for mission cycle {}. It will report back with `mission_report`.{cleanup_suffix}{focus_suffix}",
+        mission.cycle
+    )))
 }
 
 /// One cutover per workspace, in the same transaction as admission. Within each collision group,
@@ -939,7 +1758,7 @@ fn spread_four_hour_missions(ctx: &Ctx<'_>) -> rusqlite::Result<()> {
     }
     let rows = ctx.db.prepare_cached(
         "SELECT m.id,m.next_ms FROM bot_missions m JOIN bots b ON b.id=m.bot
-         WHERE m.state='active' AND m.attempt IS NULL AND m.interval_seconds=?1
+         WHERE m.state='active' AND m.attempt IS NULL AND m.wake_mode='self_timer' AND m.interval_seconds=?1
            AND b.removed_ms IS NULL AND NOT b.sleeping AND b.takes_initiative
            AND (m.daily_budget_usd IS NULL OR m.spent_today_usd<m.daily_budget_usd)
          ORDER BY m.next_ms,m.id",
@@ -979,8 +1798,10 @@ pub(super) fn needs_capacity(db: &rusqlite::Connection, now: i64) -> rusqlite::R
     let due = db.prepare_cached(
         "SELECT EXISTS(SELECT 1 FROM bot_missions m JOIN bots b ON b.id=m.bot
          WHERE m.attempt IS NULL AND b.removed_ms IS NULL AND NOT b.sleeping AND b.takes_initiative
-           AND ((m.state='active' AND m.next_ms<=?1) OR (m.state='paused' AND m.pause='budget'
-                AND (m.spend_day IS NOT ?2 OR m.spent_today_usd<m.daily_budget_usd)))
+           AND (m.wake_mode='self_timer' OR m.wake_pending!=0)
+           AND (m.wake_pending!=0 OR m.backoff_until_ms IS NULL OR m.backoff_until_ms<=?1)
+           AND ((m.state='active' AND (m.next_ms<=?1 OR m.wake_pending!=0)) OR (m.state='paused' AND m.pause='budget'
+                AND (m.spend_day IS NOT ?2 OR m.daily_budget_usd IS NULL OR m.spent_today_usd<m.daily_budget_usd)))
            AND NOT EXISTS(SELECT 1 FROM bot_outbox WHERE bot=m.bot AND state IN ('pending','typing')))",
     )?.query_row(params![now, day(now)], |r| r.get::<_, bool>(0))?;
     Ok(due && admission_open(db, now)?)
@@ -1017,13 +1838,27 @@ pub(super) fn advance(ctx: &Ctx<'_>, agents: Option<&[crate::core::Terminal]>, o
          AND NOT EXISTS (SELECT 1 FROM bots WHERE id=bot_missions.bot AND sleeping)",
         [&today],
     )?;
+    // Auto-resume budget-paused main_directed missions on UTC day rollover (or budget lift)
+    // without auto-starting a cycle unless wake_pending is set.
+    ctx.db.execute(
+        "UPDATE bot_missions SET state='active',pause=NULL,next_ms=min(next_ms,?1),updated_ms=?1
+         WHERE wake_mode='main_directed' AND state='paused' AND pause='budget'
+           AND attempt IS NULL
+           AND (daily_budget_usd IS NULL OR spent_today_usd < daily_budget_usd)
+           AND EXISTS (SELECT 1 FROM bots WHERE id=bot_missions.bot AND removed_ms IS NULL AND NOT sleeping AND takes_initiative)",
+        [ctx.now],
+    )?;
     spread_four_hour_missions(ctx)?;
     let due: Vec<Mission> = ctx
         .db
         .prepare_cached(&format!(
             "SELECT {MISSION} FROM bot_missions
-             WHERE attempt IS NULL AND NOT EXISTS(SELECT 1 FROM bots WHERE id=bot_missions.bot AND (NOT takes_initiative OR sleeping) AND removed_ms IS NULL)
-             AND ((state='active' AND next_ms<=?1) OR (state='paused' AND pause='budget' AND spent_today_usd < daily_budget_usd))
+             WHERE attempt IS NULL
+               AND NOT EXISTS(SELECT 1 FROM bots WHERE id=bot_missions.bot AND (NOT takes_initiative OR sleeping) AND removed_ms IS NULL)
+               AND (wake_mode='self_timer' OR wake_pending!=0)
+               AND (wake_pending!=0 OR backoff_until_ms IS NULL OR backoff_until_ms<=?1)
+               AND ((state='active' AND (next_ms<=?1 OR wake_pending!=0))
+                    OR (state='paused' AND pause='budget' AND (daily_budget_usd IS NULL OR spent_today_usd < daily_budget_usd)))
              ORDER BY next_ms,id LIMIT 64"
         ))?
         .query_map([ctx.now], read_mission)?
@@ -1035,6 +1870,7 @@ pub(super) fn advance(ctx: &Ctx<'_>, agents: Option<&[crate::core::Terminal]>, o
         let Some(bot) = super::one(ctx.db, &mission.bot)? else {
             mission.state = "stopped".into();
             mission.pause = None;
+            mission.wake_pending = false;
             mission.detail = "The bot was removed.".into();
             save(ctx, &mission)?;
             continue;
@@ -1058,6 +1894,7 @@ pub(super) fn advance(ctx: &Ctx<'_>, agents: Option<&[crate::core::Terminal]>, o
         {
             mission.state = "paused".into();
             mission.pause = Some("budget".into());
+            mission.wake_pending = false;
             save(ctx, &mission)?;
             told(
                 ctx,
@@ -1066,6 +1903,38 @@ pub(super) fn advance(ctx: &Ctx<'_>, agents: Option<&[crate::core::Terminal]>, o
                 false,
             )?;
             continue;
+        }
+        // Main bot heartbeat: quiet overnight (23:00–07:00 person local TZ unless urgent P0/P1)
+        // and 0-token all-quiet skip gate when zero worker bots are eligible and main has no ready todos.
+        if bot.main && mission.wake_mode == WakeMode::SelfTimer && !mission.wake_pending {
+            let urgent = has_urgent_work(ctx.db)?;
+            if !in_waking_hours(ctx.now, ctx.zone) && !urgent {
+                mission.next_ms = next_waking_ms(ctx.now, ctx.zone);
+                save(ctx, &mission)?;
+                continue;
+            }
+            if !urgent {
+                let digest = fleet_digest(ctx.db, &bot.id, ctx.now)?;
+                if !digest.entries.is_empty()
+                    && digest.eligible_count == 0
+                    && digest.cleanup_due_count == 0
+                    && digest.main_ready_todos == 0
+                    && digest.main_stale_todos == 0
+                {
+                    log(
+                        ctx,
+                        &mission,
+                        "skipped_all_quiet",
+                        &format!(
+                            "Heartbeat skipped (all quiet): 0/{} active workers eligible, 0 cleanup_due, 0 main ready/stale todos.",
+                            digest.entries.len()
+                        ),
+                    )?;
+                    mission.next_ms = ctx.now + mission.interval_seconds * 1_000;
+                    save(ctx, &mission)?;
+                    continue;
+                }
+            }
         }
         let Some(agents) = sample.take() else { continue };
         if under_pressure(ctx.db, agents, overloaded)? {
@@ -1076,6 +1945,7 @@ pub(super) fn advance(ctx: &Ctx<'_>, agents: Option<&[crate::core::Terminal]>, o
         let attempt = token();
         mission.cycle += 1;
         mission.reporting = ctx.now >= mission.report_due_ms;
+        mission.wake_pending = false;
         let text = mission.request(ctx, &bot, &attempt, REQUEST_BYTES)?;
         let outbox = post(
             ctx,
@@ -1162,7 +2032,7 @@ pub(crate) fn report_direct(ctx: &Ctx<'_>, bot: &Bot, report_json: &str) -> rusq
         return Ok(Err("This bot has no mission.".into()));
     };
     let Ok(report) = serde_json::from_str::<Report>(report_json) else {
-        return Ok(Err("Send cycle, outcome (progress, no_progress or blocked) and did; next, learned, question and metrics are optional.".into()));
+        return Ok(Err("Send cycle, outcome (progress, no_progress or blocked) and did; value (productive, blocked or no_op), next, learned, question and metrics are optional.".into()));
     };
     if report.did.trim().is_empty() {
         return Ok(Err("Say in `did` what this cycle did and its concrete result.".into()));
@@ -1185,10 +2055,17 @@ pub(crate) fn report_direct(ctx: &Ctx<'_>, bot: &Bot, report_json: &str) -> rusq
     if let Some((line, notify)) = after {
         told(ctx, &mission, &line, notify)?;
     }
+    let backoff_note = mission
+        .backoff_until_ms
+        .filter(|&until| until > ctx.now)
+        .map_or(String::new(), |until| format!(" Backoff until {}.", notes::clock(until, ctx.zone)));
+    let next_note = match mission.wake_mode {
+        WakeMode::SelfTimer => format!(" The next cycle is due {}.", notes::clock(mission.next_ms, ctx.zone)),
+        WakeMode::MainDirected => " Mode is main_directed (chief of staff wakes next cycle).".to_owned(),
+    };
     Ok(Ok(format!(
-        "Recorded the report for mission cycle {}. The next cycle is due {}.",
+        "Recorded the report for mission cycle {}.{next_note}{backoff_note}",
         mission.cycle,
-        notes::clock(mission.next_ms, ctx.zone)
     )))
 }
 
@@ -1305,7 +2182,13 @@ pub(crate) fn overdue(ctx: &Ctx<'_>) -> rusqlite::Result<usize> {
 }
 
 /// Every other bot's live mission, for the chief of staff: one line each, in at most `limit` bytes.
-pub(crate) fn board(db: &rusqlite::Connection, except: Option<&str>, limit: usize) -> rusqlite::Result<String> {
+pub(crate) fn board(
+    db: &rusqlite::Connection,
+    except: Option<&str>,
+    now: i64,
+    zone: chrono_tz::Tz,
+    limit: usize,
+) -> rusqlite::Result<String> {
     let missions: Vec<Mission> = db
         .prepare_cached(&format!("SELECT {MISSION} FROM bot_missions WHERE state IN ('active','paused') ORDER BY id"))?
         .query_map([], read_mission)?
@@ -1319,10 +2202,25 @@ pub(crate) fn board(db: &rusqlite::Connection, except: Option<&str>, limit: usiz
             ("paused", Some(why)) => format!("paused ({why})"),
             (state, _) => state.to_owned(),
         };
+        let mut meta = vec![
+            state,
+            mission.wake_mode.as_str().to_owned(),
+            format!("cycle {}", mission.cycle),
+            format!("every {}", every(mission.interval_seconds)),
+        ];
+        if let Some(val) = mission.last_cycle_value {
+            if mission.consecutive_low_value > 0 {
+                meta.push(format!("value: {} ({}x)", val.as_str(), mission.consecutive_low_value));
+            } else {
+                meta.push(format!("value: {}", val.as_str()));
+            }
+        }
+        if let Some(until) = mission.backoff_until_ms.filter(|&u| u > now) {
+            meta.push(format!("backoff until {}", notes::clock(until, zone)));
+        }
         let mut line = format!(
-            "- {name} [{state}, cycle {}, every {}]: {}",
-            mission.cycle,
-            every(mission.interval_seconds),
+            "- {name} [{}]: {}",
+            meta.join(", "),
             plans::one_line(&mission.objective, 160)
         );
         if !mission.detail.is_empty() {
@@ -1357,15 +2255,20 @@ pub(crate) fn board(db: &rusqlite::Connection, except: Option<&str>, limit: usiz
 /// The line about its mission a bot's agent reads once, with its standing notes.
 pub(crate) fn standing(db: &rusqlite::Connection, bot: &Bot) -> rusqlite::Result<String> {
     let mut line = match live(db, &bot.id)? {
-        Some(mission) => format!(
-            "\n- Your standing mission: {} SwarmHub brings you back to it every {} (a mission cycle). Keep durable facts and decisions with MCP `mission_note`; `mission_status` shows the journal. If the person's interest calls for a different direction, change it with `mission_set` and say why: he is told.",
-            plans::one_line(&mission.objective, 600),
-            every(mission.interval_seconds)
-        ),
+        Some(mission) => {
+            let cadence = match mission.wake_mode {
+                WakeMode::SelfTimer => format!("SwarmHub brings you back to it every {} (a mission cycle).", every(mission.interval_seconds)),
+                WakeMode::MainDirected => "The chief of staff wakes you for mission cycles when work is ready (in addition to messages, triggers and todos).".to_owned(),
+            };
+            format!(
+                "\n- Your standing mission: {} {cadence} Keep durable facts and decisions with MCP `mission_note`; `mission_status` shows the journal. If the person's interest calls for a different direction, change it with `mission_set` and say why: he is told.",
+                plans::one_line(&mission.objective, 600),
+            )
+        }
         None => "\n- You have no standing mission. A mission is a lasting direction you work on in cycles around the clock; unlike a goal it does not end. When the person gives you one, record it with MCP `mission_set` (objective, reason).".into(),
     };
     if bot.main {
-        line.push_str("\n- You are the person's chief of staff: the other bots' mission questions and stalled missions come to you first. `mission_board` shows every bot's mission. Answer what is yours to decide, bring the person only what he must decide, in one batch, and set or change a bot's mission with `mission_set` when his interest calls for it.");
+        line.push_str("\n- You are the person's chief of staff: the other bots' mission questions and stalled missions come to you first. `mission_board` shows every bot's mission, and `mission_wake` wakes a worker bot for one targeted cycle when it has genuine unblocked work or `cleanup_due` stalling Todos (pass `cleanup: true` / `--cleanup`). Answer what is yours to decide, bring the person only what he must decide, in one batch, and set or change a bot's mission with `mission_set` when his interest calls for it.");
     }
     Ok(line)
 }
@@ -1376,15 +2279,28 @@ pub(crate) fn status_text(ctx: &Ctx<'_>, bot: &Bot) -> rusqlite::Result<String> 
     let Some(mission) = latest(ctx.db, &bot.id, ctx.now)? else {
         return Ok(if stale.is_empty() { "This bot has no mission.".into() } else { format!("This bot has no mission.\n{stale}") });
     };
-    let mut lines = vec![format!(
-        "Mission #{} · state: {}{} · cycle {} · every {} · next cycle {}",
+    let next_desc = match mission.wake_mode {
+        WakeMode::SelfTimer => format!("every {} · next cycle {}", every(mission.interval_seconds), notes::clock(mission.next_ms, ctx.zone)),
+        WakeMode::MainDirected => "main-directed (woken by chief of staff)".to_owned(),
+    };
+    let mut header = format!(
+        "Mission #{} · state: {}{} · wake_mode: {} · cycle {} · {next_desc}",
         mission.id,
         mission.state,
         mission.pause.as_deref().map_or(String::new(), |why| format!(" ({why})")),
+        mission.wake_mode.as_str(),
         mission.cycle,
-        every(mission.interval_seconds),
-        notes::clock(mission.next_ms, ctx.zone)
-    )];
+    );
+    if let Some(val) = mission.last_cycle_value {
+        header.push_str(&format!(" · last_value: {}", val.as_str()));
+        if mission.consecutive_low_value > 0 {
+            header.push_str(&format!(" ({} consecutive low-value)", mission.consecutive_low_value));
+        }
+    }
+    if let Some(until) = mission.backoff_until_ms.filter(|&u| u > ctx.now) {
+        header.push_str(&format!(" · backoff until {}", notes::clock(until, ctx.zone)));
+    }
+    let mut lines = vec![header];
     if !stale.is_empty() { lines.push(stale); }
     lines.push(format!("Objective: {}", mission.objective));
     if let Some(budget) = mission.daily_budget_usd {
@@ -1482,7 +2398,9 @@ mod tests {
                 })).unwrap();
                 sessions.push(((*name).to_owned(), key, terminal));
             }
-            Self { _scratch: scratch, history, set: Settings::default(), sessions }
+            let mut set = Settings::default();
+            set.timezone = "UTC".to_owned();
+            Self { _scratch: scratch, history, set, sessions }
         }
 
         fn bot(&self, name: &str) -> Bot {
@@ -1534,12 +2452,16 @@ mod tests {
         f.at(NOON, |ctx| set(ctx, &bot, objective, &options, Author::Person)).unwrap()
     }
 
+    fn self_timer() -> Options {
+        Options { wake_mode: Some(WakeMode::SelfTimer), ..Options::default() }
+    }
+
     #[test]
     fn four_hour_cutover_spreads_future_collisions_once_without_wakes() {
         let names = ["A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L"];
         let f = Fixture::new(&names);
         for name in names {
-            person(&f, name, "Check sources", Options::default());
+            person(&f, name, "Check sources", self_timer());
         }
         let first = NOON + 5 * MINUTE;
         f.history.db().unwrap().execute("UPDATE bot_missions SET next_ms=?1+id*1000", [first]).unwrap();
@@ -1560,7 +2482,7 @@ mod tests {
     fn cutover_keeps_minute_apart_starts_and_spreads_only_the_collision() {
         let f = Fixture::new(&["A", "B", "C", "D"]);
         for (name, offset) in [("A", MINUTE), ("B", 2 * MINUTE), ("C", 5 * MINUTE), ("D", 6 * MINUTE - 1)] {
-            let mission = person(&f, name, "Check sources", Options::default());
+            let mission = person(&f, name, "Check sources", self_timer());
             f.history.db().unwrap().execute("UPDATE bot_missions SET next_ms=?1 WHERE id=?2",
                 params![NOON + offset, mission.id]).unwrap();
         }
@@ -1575,7 +2497,7 @@ mod tests {
     fn cutover_excludes_sleeping_disabled_paused_and_over_budget_missions() {
         let f = Fixture::new(&["Owner", "Sleeping", "Disabled", "Paused", "Spent"]);
         for name in ["Owner", "Sleeping", "Disabled", "Paused", "Spent"] {
-            person(&f, name, "Check sources", Options::default());
+            person(&f, name, "Check sources", self_timer());
         }
         let sleeping = f.bot("Sleeping");
         f.at(NOON, |ctx| {
@@ -1601,7 +2523,7 @@ mod tests {
         let names = ["A", "B", "C", "D", "E", "F", "G", "H"];
         let f = Fixture::new(&names);
         for name in names {
-            person(&f, name, "Check sources", Options::default());
+            person(&f, name, "Check sources", self_timer());
         }
         for (i, name) in names.iter().enumerate() {
             let at = NOON + i as i64 * 30 * MINUTE;
@@ -1618,7 +2540,7 @@ mod tests {
         let f = Fixture::new(&["A", "B", "C"]);
         assert_eq!(f.at(NOON, advance), 0);
         for name in ["A", "B", "C"] {
-            person(&f, name, "Check sources", Options::default());
+            person(&f, name, "Check sources", self_timer());
         }
         assert_eq!(f.at(NOON, advance), 1);
         assert!(f.mission("A").running);
@@ -1768,24 +2690,33 @@ mod tests {
     fn monitoring_metrics_break_the_stall_streak_via_json_and_mcp() {
         let f = Fixture::new(&["Growth"]);
         let bot = f.bot("Growth");
-        person(&f, "Growth", "Monitor counts", Options::default());
+        f.at(NOON - 4 * HOUR, |ctx| {
+            set(
+                ctx,
+                &bot,
+                "Monitor counts",
+                &Options { interval_seconds: Some(2 * 3_600), ..Options::default() },
+                Author::Person,
+            )
+        })
+        .unwrap();
         let metrics = r#","metrics":[{"name":"checks","value":12}]"#;
         for (n, tool) in [false, true].into_iter().enumerate() {
-            let now = NOON + n as i64 * 10 * HOUR;
+            let now = NOON - 4 * HOUR + n as i64 * 6 * HOUR;
             f.cycle("Growth", now, "no_progress", "Nothing new", r#","metrics":[{"name":" ","value":0}]"#);
             assert_eq!(f.mission("Growth").stalls, 1);
             if tool {
-                assert_eq!(f.at(now + 5 * HOUR, advance), 1);
-                let (_, token) = f.typed("Growth", now + 5 * HOUR);
+                assert_eq!(f.at(now + 3 * HOUR, advance), 1);
+                let (_, token) = f.typed("Growth", now + 3 * HOUR);
                 let report = format!(r#"{{"cycle":"{token}","outcome":"no_progress","did":"Measured"{metrics}}}"#);
-                f.at(now + 5 * HOUR, |ctx| report_direct(ctx, &bot, &report)).unwrap();
-                f.replies("Growth", now + 5 * HOUR + MINUTE, "Measured.");
+                f.at(now + 3 * HOUR, |ctx| report_direct(ctx, &bot, &report)).unwrap();
+                f.replies("Growth", now + 3 * HOUR + MINUTE, "Measured.");
             } else {
-                f.cycle("Growth", now + 5 * HOUR, "no_progress", "Measured", metrics);
+                f.cycle("Growth", now + 3 * HOUR, "no_progress", "Measured", metrics);
             }
             assert_eq!(f.mission("Growth").stalls, 0);
         }
-        f.cycle("Growth", NOON + 20 * HOUR, "failed", "Check failed", metrics);
+        f.cycle("Growth", NOON + 8 * HOUR, "failed", "Check failed", metrics);
         assert_eq!(f.mission("Growth").stalls, 1);
     }
 
@@ -1813,7 +2744,7 @@ mod tests {
     #[test]
     fn the_chief_of_staff_takes_questions_first_and_reads_the_board() {
         let f = Fixture::new(&["Jarvis", "Growth"]);
-        person(&f, "Growth", "Make the app known", Options::default());
+        person(&f, "Growth", "Make the app known", self_timer());
         f.cycle("Growth", NOON, "blocked", "Drafted the Product Hunt page", ",\"question\":\"May I launch on Product Hunt this Tuesday?\"");
         // The mission goes on; the question is in the bot's chat without an alert, and with the chief of staff.
         assert_eq!(f.mission("Growth").state, "active");
@@ -1830,7 +2761,8 @@ mod tests {
         assert_eq!(f.at(NOON + 2 * MINUTE, advance), 1);
         let (text, _) = f.typed("Jarvis", NOON + 2 * MINUTE);
         assert!(text.contains("You are the person's chief of staff"), "{text}");
-        assert!(text.contains("- Growth [active, cycle 1, every 4 hours]: Make the app known Last: Drafted the Product Hunt page Open question: May I launch on Product Hunt this Tuesday?"), "{text}");
+        assert!(text.contains("Fleet Mission Digest"), "{text}");
+        assert!(text.contains("- Growth [active, self_timer, cycle 1, every 4 hours, value: productive]: Make the app known Last: Drafted the Product Hunt page Open question: May I launch on Product Hunt this Tuesday?"), "{text}");
 
         // Only the chief of staff sets another bot's mission, and the person is told.
         let (jarvis, growth) = (f.bot("Jarvis"), f.bot("Growth"));
@@ -1863,8 +2795,8 @@ mod tests {
 
     #[test]
     fn missed_cycles_pause_the_mission_and_a_late_report_still_counts() {
-        let f = Fixture::new(&["Growth"]);
-        person(&f, "Growth", "Make the app known", Options { interval_seconds: Some(3 * 3_600), ..Options::default() });
+        let f = Fixture::new(&["Chief", "Growth"]);
+        person(&f, "Growth", "Make the app known", Options { interval_seconds: Some(3 * 3_600), wake_mode: Some(WakeMode::SelfTimer), ..Options::default() });
         assert_eq!(f.at(NOON, advance), 1);
         let (_, token) = f.typed("Growth", NOON);
         assert_eq!(f.at(NOON + HOUR, overdue), 0, "a cycle may take its time");
@@ -1940,7 +2872,7 @@ mod tests {
             .query_row("SELECT text FROM bot_outbox WHERE bot=?1 AND mission IS NOT NULL", [&jarvis.id], |row| row.get(0)).unwrap();
         assert!(crate::core::validate_task(&typed).is_ok(), "{} bytes", typed.len());
         assert!(typed.contains("more: `mission_board` shows all)") && typed.contains("What you learned and decided"));
-        let whole = board(&f.history.db().unwrap(), Some(&jarvis.id), usize::MAX).unwrap();
+        let whole = board(&f.history.db().unwrap(), Some(&jarvis.id), NOON + HOUR, chrono_tz::UTC, usize::MAX).unwrap();
         assert_eq!(whole.lines().count(), 30);
     }
 
@@ -2008,9 +2940,9 @@ mod tests {
 
     #[test]
     fn utc_rollover_counts_reports_while_paused_on_the_day_received() {
-        let f = Fixture::new(&["Growth"]);
-        let launch = &f.sessions[0].1;
-        person(&f, "Growth", "Check sources", Options { daily_budget_usd: Some(5.0), ..Options::default() });
+        let f = Fixture::new(&["Chief", "Growth"]);
+        let launch = &f.sessions[1].1;
+        person(&f, "Growth", "Check sources", Options { daily_budget_usd: Some(5.0), wake_mode: Some(WakeMode::SelfTimer), ..Options::default() });
         let midnight = (NOON / BOT_CHANGE_MS + 1) * BOT_CHANGE_MS;
         usage(&f, launch, "one", 5.0, midnight - 2 * MINUTE);
         assert_eq!(f.at(midnight - 2 * MINUTE, advance), 0);
@@ -2084,7 +3016,7 @@ mod tests {
         let chief = toggle("Chief", false);
         let growth = toggle("Growth", false);
         assert!(f.at(NOON, |ctx| set_by_bot(ctx, &growth, "Check claims", "Verify", None)).is_err());
-        person(&f, "Growth", "Check claims", Options::default());
+        person(&f, "Growth", "Check claims", self_timer());
         assert_eq!(f.at(NOON, advance), 0);
         toggle("Growth", true);
         assert!(f.at(NOON, |ctx| set_by_bot(ctx, &chief, "Find sources", "Verify", Some("Growth"))).is_err());
@@ -2161,5 +3093,957 @@ mod tests {
         f.replies("Growth", week + MINUTE, &format!("This week: 3 pitches, 1 article.\n{{\"cycle\":\"{token}\",\"outcome\":\"progress\",\"did\":\"Wrote the weekly report\"}}"));
         assert_eq!(lines(&f.history, "Growth", "said").last().unwrap(), &(Some("mission".into()), "This week: 3 pitches, 1 article.".into(), true));
         assert_eq!(f.mission("Growth").report_due_ms, week + MINUTE + REPORT_MS);
+    }
+
+    #[test]
+    fn migration_v156_sets_workers_main_directed_activates_main_and_preserves_journals() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("workspace.sqlite3");
+        let db = rusqlite::Connection::open(&path).unwrap();
+        db.pragma_update(None, "foreign_keys", true).unwrap();
+        // Run all migrations up to v155 (before migrate-mission-hybrid.sql).
+        let scripts = crate::history::migrations();
+        let target_before = crate::history::latest_version() - 1;
+        for script in scripts {
+            let ver = crate::history::declared_version(script).unwrap();
+            if ver <= target_before {
+                db.execute_batch(script).unwrap();
+            }
+        }
+        assert_eq!(
+            db.pragma_query_value(None, "user_version", |r| r.get::<_, usize>(0)).unwrap(),
+            target_before
+        );
+        // Seed Jarvis (main, paused 'silent' with missed=3) and NetROAS / Growth (workers, active 4h missions + journal rows).
+        db.execute_batch(
+            "INSERT INTO bots (id,name,agent_name,main,template,model,instructions,takes_initiative,sleeping,created_ms,updated_ms)
+             VALUES
+               ('jarvis-id','Jarvis','Jarvis',1,'codex','m','',1,0,1000,1000),
+               ('netroas-id','NetROAS','NetROAS',0,'codex','m','',1,0,1000,1000),
+               ('growth-id','Growth','Growth',0,'codex','m','',1,0,1000,1000);
+             INSERT INTO bot_missions (id,bot,objective,state,pause,interval_seconds,next_ms,missed,report_due_ms,created_ms,updated_ms)
+             VALUES
+               (1,'jarvis-id','Coordinate fleet','paused','silent',14400,1000,3,900000,1000,1000),
+               (2,'netroas-id','Optimize paid ads','active',NULL,14400,1000,0,900000,1000,1000),
+               (3,'growth-id','Grow organic signups','active',NULL,14400,1000,0,900000,1000,1000);
+             INSERT INTO bot_mission_log (mission,cycle,kind,text,at_ms)
+             VALUES
+               (2,1,'did','Audited campaigns',2000),
+               (3,1,'learned','SEO drives trials',2000);",
+        )
+        .unwrap();
+
+        // Run full migration to v156.
+        crate::history::migrate(&db, None).unwrap();
+        assert_eq!(
+            db.pragma_query_value(None, "user_version", |r| r.get::<_, usize>(0)).unwrap(),
+            crate::history::latest_version()
+        );
+
+        let jarvis = latest(&db, "jarvis-id", NOON).unwrap().unwrap();
+        assert_eq!(jarvis.wake_mode, WakeMode::SelfTimer);
+        assert_eq!(jarvis.state, "active", "main bot heartbeat activates upon cutover");
+        assert_eq!(jarvis.pause, None);
+        assert_eq!(jarvis.missed, 0, "activating main bot mission must reset missed=0");
+        assert_eq!(jarvis.objective, "Coordinate fleet");
+
+        for (id, expected_obj) in [("netroas-id", "Optimize paid ads"), ("growth-id", "Grow organic signups")] {
+            let m = latest(&db, id, NOON).unwrap().unwrap();
+            assert_eq!(m.wake_mode, WakeMode::MainDirected);
+            assert_eq!(m.state, "active");
+            assert_eq!(m.objective, expected_obj);
+            assert_eq!(m.consecutive_low_value, 0);
+            assert_eq!(m.backoff_until_ms, None);
+            assert_eq!(m.last_cycle_value, None);
+        }
+        // Existing journal rows are preserved, and skipped_all_quiet is allowed.
+        assert_eq!(journal(&db, 2, 10).unwrap().len(), 1);
+        assert_eq!(journal(&db, 3, 10).unwrap().len(), 1);
+        db.execute(
+            "INSERT INTO bot_mission_log (mission,cycle,kind,text,at_ms) VALUES (1,0,'skipped_all_quiet','All quiet',3000)",
+            [],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn worker_main_directed_never_self_wakes_and_main_respects_waking_hours_and_urgent_override() {
+        let f = Fixture::new(&["Jarvis", "Worker", "Standalone"]);
+        let jarvis_m = person(&f, "Jarvis", "Lead fleet", Options::default());
+        let worker_m = person(&f, "Worker", "Ship tasks", Options::default());
+        let standalone_m = person(&f, "Standalone", "Poll feeds", self_timer());
+        assert_eq!(jarvis_m.wake_mode, WakeMode::SelfTimer);
+        assert_eq!(worker_m.wake_mode, WakeMode::MainDirected);
+        assert_eq!(standalone_m.wake_mode, WakeMode::SelfTimer);
+
+        // Overnight at 02:00 UTC (NOON is 12:00 UTC -> +14h is 02:00 UTC next day).
+        let overnight = NOON + 14 * HOUR;
+        assert!(!in_waking_hours(overnight, chrono_tz::UTC));
+        // Pause Standalone so only Jarvis and Worker are active.
+        f.at(NOON, |ctx| pause(ctx, &testing::id_of("Standalone")));
+        f.history
+            .db()
+            .unwrap()
+            .execute("UPDATE bot_missions SET next_ms=?1", [overnight])
+            .unwrap();
+        // Overnight without urgent work: Jarvis defers to 07:00 UTC, Worker never self-wakes (0 tokens).
+        assert_eq!(f.at(overnight, advance), 0);
+        assert!(!f.mission("Jarvis").running);
+        assert!(!f.mission("Worker").running);
+        assert!(pending(&f.history).is_empty());
+        let expected_7am = overnight + 5 * HOUR;
+        assert_eq!(f.mission("Jarvis").next_ms, expected_7am);
+
+        // Urgent P0 todo overrides overnight quiet hours when due.
+        let worker_id = testing::id_of("Worker");
+        let item = super::super::todos::Placement::default().into_item("P0 prod outage".into(), None, None);
+        super::super::todos::create_one(&f.history.db().unwrap(), &worker_id, item, "user", overnight, None)
+            .unwrap()
+            .unwrap();
+        f.history
+            .db()
+            .unwrap()
+            .execute("UPDATE bot_missions SET next_ms=?1 WHERE bot=?2", params![overnight, testing::id_of("Jarvis")])
+            .unwrap();
+        assert_eq!(f.at(overnight, advance), 1);
+        assert!(f.mission("Jarvis").running);
+        assert!(!f.mission("Worker").running, "main_directed worker still does not blind-timer wake");
+    }
+
+    #[test]
+    fn deterministic_auto_backoff_progresses_12h_24h_72h_and_resets_on_productive() {
+        let f = Fixture::new(&["Jarvis", "Worker"]);
+        let jarvis = f.bot("Jarvis");
+        let worker = f.bot("Worker");
+        person(&f, "Worker", "Grow pipeline", Options::default());
+
+        let wake_and_report = |now: i64, value: Option<&str>, outcome: &str| {
+            f.at(now, |ctx| wake_by_chief(ctx, &jarvis, "Worker", Some("Check pipeline"), false))
+                .unwrap();
+            let (_, token) = f.typed("Worker", now);
+            let val_field = value.map_or(String::new(), |v| format!(r#","value":"{v}""#));
+            let json = format!(r#"{{"cycle":"{token}","outcome":"{outcome}"{val_field},"did":"Cycle work"}}"#);
+            f.at(now + MINUTE, |ctx| report_direct(ctx, &worker, &json)).unwrap();
+        };
+
+        // 1st low-value (no_op) -> 12h backoff.
+        let t1 = NOON;
+        wake_and_report(t1, Some("no_op"), "no_progress");
+        let m1 = f.mission("Worker");
+        assert_eq!(m1.last_cycle_value, Some(CycleValue::NoOp));
+        assert_eq!(m1.consecutive_low_value, 1);
+        assert_eq!(m1.backoff_until_ms, Some(t1 + MINUTE + 12 * HOUR));
+
+        // 2nd consecutive low-value (blocked) -> 24h backoff.
+        let t2 = t1 + 13 * HOUR;
+        wake_and_report(t2, Some("blocked"), "blocked");
+        let m2 = f.mission("Worker");
+        assert_eq!(m2.last_cycle_value, Some(CycleValue::Blocked));
+        assert_eq!(m2.consecutive_low_value, 2);
+        assert_eq!(m2.backoff_until_ms, Some(t2 + MINUTE + 24 * HOUR));
+
+        // 3rd consecutive low-value (no_op) -> 72h backoff.
+        let t3 = t2 + 25 * HOUR;
+        wake_and_report(t3, Some("no_op"), "no_progress");
+        let m3 = f.mission("Worker");
+        assert_eq!(m3.consecutive_low_value, 3);
+        assert_eq!(m3.backoff_until_ms, Some(t3 + MINUTE + 72 * HOUR));
+
+        // 4th consecutive low-value stays capped at 72h.
+        let t4 = t3 + 73 * HOUR;
+        wake_and_report(t4, Some("blocked"), "blocked");
+        let m4 = f.mission("Worker");
+        assert_eq!(m4.consecutive_low_value, 4);
+        assert_eq!(m4.backoff_until_ms, Some(t4 + MINUTE + 72 * HOUR));
+
+        // Productive cycle (or omitted value default) resets consecutive_low_value=0 and backoff_until_ms=None.
+        let t5 = t4 + 73 * HOUR;
+        wake_and_report(t5, Some("productive"), "progress");
+        let m5 = f.mission("Worker");
+        assert_eq!(m5.last_cycle_value, Some(CycleValue::Productive));
+        assert_eq!(m5.consecutive_low_value, 0);
+        assert_eq!(m5.backoff_until_ms, None);
+
+        // Omitted value defaults to productive for backward compatibility.
+        let t6 = t5 + 5 * HOUR;
+        wake_and_report(t6, None, "progress");
+        let m6 = f.mission("Worker");
+        assert_eq!(m6.last_cycle_value, Some(CycleValue::Productive));
+        assert_eq!(m6.consecutive_low_value, 0);
+        assert_eq!(m6.backoff_until_ms, None);
+    }
+
+    #[test]
+    fn instant_zero_token_backoff_reset_on_human_message_card_answer_trigger_and_ready_todo() {
+        let f = Fixture::new(&["Jarvis", "Worker"]);
+        let worker = f.bot("Worker");
+        person(&f, "Worker", "Run outreach", self_timer());
+
+        let put_in_backoff = || {
+            f.history
+                .db()
+                .unwrap()
+                .execute(
+                    "UPDATE bot_missions SET last_cycle_value='no_op', consecutive_low_value=2, backoff_until_ms=?1 WHERE bot=?2",
+                    params![NOON + 24 * HOUR, worker.id],
+                )
+                .unwrap();
+            assert_eq!(f.mission("Worker").consecutive_low_value, 2);
+            assert!(f.mission("Worker").backoff_until_ms.is_some());
+            // While backed off, self-timer does NOT wake.
+            assert_eq!(f.at(NOON + 5 * HOUR, advance), 0);
+        };
+
+        // 1. Human message (enqueue_person_pending) resets backoff instantly.
+        put_in_backoff();
+        let (_, _, ref worker_term) = f.sessions[1];
+        let (task_id, _) = f.history.start_task("core", worker_term, "Hey Worker, check this", None, false, &[]).unwrap();
+        f.history.enqueue_person_pending(Some(&worker.id), "core", worker_term, task_id, "Hey Worker, check this").unwrap();
+        assert_eq!(f.mission("Worker").consecutive_low_value, 0);
+        assert_eq!(f.mission("Worker").backoff_until_ms, None);
+
+        // 2. Answering one of the bot's open bot_cards resets backoff instantly.
+        put_in_backoff();
+        {
+            let db = f.history.db().unwrap();
+            db.execute(
+                "INSERT INTO bot_cards (bot,launch_key,reply,card,kind,question,posted_ms,state,created_ms)
+                 VALUES (?1,?2,900,0,'choice','Approve spend?',?3,'open',?3)",
+                params![worker.id, f.sessions[1].1, NOON],
+            )
+            .unwrap();
+            assert!(super::super::card_life::close_choice(&db, NOON + HOUR, &worker.id, 900, "answered", None).unwrap());
+        }
+        assert_eq!(f.mission("Worker").consecutive_low_value, 0);
+        assert_eq!(f.mission("Worker").backoff_until_ms, None);
+
+        // 3. Server trigger firing resets backoff instantly.
+        put_in_backoff();
+        let trigger_id = {
+            let db = f.history.db().unwrap();
+            let req = crate::triggers::CreateTrigger {
+                name: "Webhook".into(),
+                owner_bot: worker.id.clone(),
+                source_kind: "webhook".into(),
+                config_json: "{}".into(),
+                remediation_scope: Some("investigate_only".into()),
+                poll_interval_secs: None,
+                cooldown_secs: Some(60),
+                max_consecutive_failures: None,
+                daily_action_cap: Some(10),
+                webhook_secret: None,
+            };
+            let (trigger, _) = crate::triggers::create(&db, &req, NOON).unwrap().unwrap();
+            trigger.id
+        };
+        f.at(NOON + HOUR, |ctx| {
+            crate::triggers::fire_webhook_for_test(ctx, trigger_id, "dedupe-1", "normal", "Order received")
+        });
+        assert_eq!(f.mission("Worker").consecutive_low_value, 0);
+        assert_eq!(f.mission("Worker").backoff_until_ms, None);
+
+        // 4a. Creating a new ready Todo resets backoff instantly.
+        put_in_backoff();
+        let ready = super::super::todos::Placement::default().into_item("Ship report".into(), None, None);
+        let blocker = super::super::todos::create_one(&f.history.db().unwrap(), &worker.id, ready, "user", NOON + HOUR, None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(f.mission("Worker").consecutive_low_value, 0);
+        assert_eq!(f.mission("Worker").backoff_until_ms, None);
+
+        // 4b. Creating a blocked Todo does NOT reset backoff, but completing its blocker unblocks it and DOES reset backoff!
+        put_in_backoff();
+        let blocked_item = super::super::todos::Placement {
+            depends_on: vec![blocker.id],
+            ..Default::default()
+        }
+        .into_item("Follow-up after report".into(), None, None);
+        let _child = super::super::todos::create_one(&f.history.db().unwrap(), &worker.id, blocked_item, "user", NOON + 2 * HOUR, None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(f.mission("Worker").consecutive_low_value, 2, "blocked todo alone must not clear backoff");
+        super::super::todos::patch(
+            &f.history.db().unwrap(),
+            &worker.id,
+            blocker.id,
+            super::super::todos::TodoPatch { status: Some("done".into()), ..Default::default() },
+            NOON + 3 * HOUR,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(f.mission("Worker").consecutive_low_value, 0, "unblocking a queued todo must clear backoff");
+        assert_eq!(f.mission("Worker").backoff_until_ms, None);
+    }
+
+    #[test]
+    fn fleet_digest_stays_under_2kb_and_all_quiet_gate_skips_jarvis_with_zero_tokens() {
+        let f = Fixture::new(&["Jarvis", "BackedOff", "BlockedCard", "Sleeping", "CardPlusTodo"]);
+        let jarvis = f.bot("Jarvis");
+        person(&f, "Jarvis", "Coordinate team", Options::default());
+        for name in ["BackedOff", "BlockedCard", "Sleeping", "CardPlusTodo"] {
+            person(&f, name, "Worker objective", Options::default());
+        }
+        // Put BackedOff into 12h backoff, BlockedCard with open person card & 0 todos, Sleeping to sleep,
+        // and CardPlusTodo with open card AND 1 ready todo (eligible!).
+        let sleeping = f.bot("Sleeping");
+        {
+            let db = f.history.db().unwrap();
+            db.execute(
+                "UPDATE bot_missions SET last_cycle_value='no_op', consecutive_low_value=1, backoff_until_ms=?1, next_step=?2 WHERE bot=?3",
+                params![NOON + 12 * HOUR, "x".repeat(200), testing::id_of("BackedOff")],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO bot_cards (bot,launch_key,reply,card,kind,question,posted_ms,state,created_ms)
+                 VALUES (?1,'k1',10,0,'choice','Wait?',?2,'open',?2),
+                        (?3,'k2',11,0,'choice','Wait2?',?2,'open',?2)",
+                params![testing::id_of("BlockedCard"), NOON, testing::id_of("CardPlusTodo")],
+            )
+            .unwrap();
+            testing::set_sleeping(&db, &sleeping, true, NOON).unwrap();
+            let todo = super::super::todos::Placement::default().into_item("Unblocked task".into(), None, None);
+            super::super::todos::create_one(&db, &testing::id_of("CardPlusTodo"), todo, "user", NOON, None)
+                .unwrap()
+                .unwrap();
+        }
+
+        let digest = fleet_digest(&f.history.db().unwrap(), &jarvis.id, NOON + HOUR).unwrap();
+        assert!(digest.text.len() < 2048, "digest must be <2 KB, got {}", digest.text.len());
+        assert_eq!(digest.eligible_count, 1);
+        let by_name = |n: &str| digest.entries.iter().find(|e| e.bot == n).unwrap();
+        assert!(by_name("BackedOff").skip_recommended && !by_name("BackedOff").eligible);
+        assert!(by_name("BackedOff").next_step.chars().count() <= 120);
+        assert!(by_name("BlockedCard").skip_recommended && !by_name("BlockedCard").eligible);
+        assert!(by_name("Sleeping").skip_recommended && !by_name("Sleeping").eligible);
+        assert!(by_name("CardPlusTodo").eligible && !by_name("CardPlusTodo").skip_recommended);
+        assert_eq!(by_name("CardPlusTodo").ready_todos, 1);
+        assert_eq!(by_name("CardPlusTodo").open_person_cards, 1);
+
+        // Now mark CardPlusTodo's todo done -> ZERO eligible bots, ZERO Jarvis ready todos -> all-quiet skip!
+        {
+            let db = f.history.db().unwrap();
+            db.execute("UPDATE bot_todos SET status='done' WHERE bot=?1", [testing::id_of("CardPlusTodo")]).unwrap();
+        }
+        assert_eq!(f.at(NOON + HOUR, advance), 0, "0-token all-quiet skip gate must skip waking Jarvis");
+        assert!(!f.mission("Jarvis").running);
+        assert!(pending(&f.history).is_empty());
+        let jarvis_mission_id = f.mission("Jarvis").id;
+        let log_entries = journal(&f.history.db().unwrap(), jarvis_mission_id, 10).unwrap();
+        assert_eq!(log_entries.last().unwrap().kind, "skipped_all_quiet");
+        assert_eq!(f.mission("Jarvis").next_ms, NOON + HOUR + DEFAULT_INTERVAL * 1_000);
+
+        // Add a ready Todo on Jarvis itself -> even with 0 eligible workers, Jarvis wakes!
+        let j_todo = super::super::todos::Placement::default().into_item("Review weekly priorities".into(), None, None);
+        super::super::todos::create_one(&f.history.db().unwrap(), &jarvis.id, j_todo, "user", NOON + 6 * HOUR, None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(f.at(NOON + 6 * HOUR, advance), 1);
+        let (prompt, _) = f.typed("Jarvis", NOON + 6 * HOUR);
+        assert!(prompt.contains("Fleet Mission Digest"), "{prompt}");
+        assert!(prompt.contains("mission_wake"), "{prompt}");
+        assert!(prompt.contains("skip_recommended"), "{prompt}");
+
+        // Scale test: 35 active worker bots with 120-char UTF-8 next_steps still stay strictly < 2 KB.
+        let many: Vec<String> = std::iter::once("Main".to_owned()).chain((0..35).map(|i| format!("Worker{i:02}"))).collect();
+        let refs: Vec<&str> = many.iter().map(String::as_str).collect();
+        let big = Fixture::new(&refs);
+        for name in &refs[1..] {
+            person(&big, name, "Mission", Options::default());
+            big.history.db().unwrap().execute(
+                "UPDATE bot_missions SET next_step=?1 WHERE bot=?2",
+                params!["ż".repeat(140), testing::id_of(name)],
+            ).unwrap();
+        }
+        let big_digest = fleet_digest(&big.history.db().unwrap(), &testing::id_of("Main"), NOON).unwrap();
+        assert!(big_digest.text.len() < 2048, "35-bot digest was {} bytes", big_digest.text.len());
+        assert_eq!(big_digest.eligible_count, 35);
+    }
+
+    #[test]
+    fn mission_wake_is_main_bot_only_and_tracks_focus_and_cycle_value() {
+        let f = Fixture::new(&["Jarvis", "Alpha", "Beta"]);
+        let (jarvis, alpha, _beta) = (f.bot("Jarvis"), f.bot("Alpha"), f.bot("Beta"));
+        person(&f, "Alpha", "Build feature", Options::default());
+        person(&f, "Beta", "Write docs", Options::default());
+
+        // Non-main bot is rejected.
+        let denied = f.at(NOON, |ctx| wake_by_chief(ctx, &alpha, "Beta", Some("Update API docs"), false));
+        assert!(denied.unwrap_err().starts_with("Only the chief of staff"));
+        assert!(!f.mission("Beta").running);
+
+        // Main bot waking itself is rejected.
+        let self_wake = f.at(NOON, |ctx| wake_by_chief(ctx, &jarvis, "Jarvis", None, false));
+        assert!(self_wake.is_err());
+
+        // Main bot wakes Alpha with targeted focus -> cycle++, prompt contains focus, signal logged.
+        let woke = f.at(NOON, |ctx| wake_by_chief(ctx, &jarvis, "alpha", Some("Ship PR #42 first"), false)).unwrap();
+        assert!(woke.contains("Woke Alpha for mission cycle 1") && woke.contains("Ship PR #42 first"), "{woke}");
+        let m = f.mission("Alpha");
+        assert_eq!((m.cycle, m.running, m.wake_mode), (1, true, WakeMode::MainDirected));
+
+        // Duplicate wake while cycle is running is rejected.
+        let dup = f.at(NOON + MINUTE, |ctx| wake_by_chief(ctx, &jarvis, "Alpha", None, false));
+        assert!(dup.unwrap_err().contains("already working on mission cycle 1"));
+
+        let (typed_prompt, token) = f.typed("Alpha", NOON);
+        assert!(typed_prompt.contains("Targeted focus from the chief of staff for this cycle: Ship PR #42 first"), "{typed_prompt}");
+        assert!(typed_prompt.contains(r#""value":"productive|blocked|no_op""#), "{typed_prompt}");
+
+        // Alpha reports no_op via mission_report -> backoff set to 12h and exposed in board + JSON.
+        let report_msg = f
+            .at(NOON + 2 * MINUTE, |ctx| {
+                report_direct(ctx, &alpha, &format!(r#"{{"cycle":"{token}","outcome":"no_progress","value":"no_op","did":"Checked PR #42; still awaiting CI"}}"#))
+            })
+            .unwrap();
+        assert!(report_msg.contains("Backoff until"), "{report_msg}");
+        let settled = f.mission("Alpha");
+        assert_eq!((settled.running, settled.last_cycle_value, settled.consecutive_low_value), (false, Some(CycleValue::NoOp), 1));
+        assert_eq!(settled.backoff_until_ms, Some(NOON + 2 * MINUTE + 12 * HOUR));
+
+        // mission_board and serialized JSON expose wake_mode, last_cycle_value, and backoff_until.
+        let board_text = board(&f.history.db().unwrap(), Some(&jarvis.id), NOON + HOUR, chrono_tz::UTC, 12_000).unwrap();
+        assert!(board_text.contains("main_directed") && board_text.contains("value: no_op (1x)") && board_text.contains("backoff until"), "{board_text}");
+        let serialized = serde_json::to_value(&settled).unwrap();
+        assert_eq!(serialized["wake_mode"], "main_directed");
+        assert_eq!(serialized["last_cycle_value"], "no_op");
+        assert_eq!(serialized["consecutive_low_value"], 1);
+        assert_eq!(serialized["backoff_until_ms"], NOON + 2 * MINUTE + 12 * HOUR);
+    }
+
+    #[test]
+    fn stale_todos_detection_respects_24h_6h_active_helpers_and_active_handoffs() {
+        let f = Fixture::new(&["Jarvis", "QueuedBot", "InProgBot", "HelperBot", "HandoffBot"]);
+        let jarvis = f.bot("Jarvis");
+        for name in ["QueuedBot", "InProgBot", "HelperBot", "HandoffBot"] {
+            person(&f, name, "Ship work", Options::default());
+        }
+        let now = NOON + 48 * HOUR;
+        {
+            let db = f.history.db().unwrap();
+            let mk_todo = |bot_name: &str, title: &str, status: &str, age_hours: i64| {
+                let updated = now - age_hours * HOUR;
+                db.execute(
+                    "INSERT INTO bot_todos (bot, title, status, source, created_ms, updated_ms)
+                     VALUES (?1, ?2, ?3, 'bot', ?4, ?4)",
+                    params![testing::id_of(bot_name), title, status, updated],
+                )
+                .unwrap();
+            };
+            // QueuedBot: one fresh queued (12h) and one stale queued (30h).
+            mk_todo("QueuedBot", "Fresh queued", "queued", 12);
+            mk_todo("QueuedBot", "Stale queued 30h", "queued", 30);
+
+            // InProgBot: one fresh in_progress (4h) and one stale in_progress (8h, no helper/handoff).
+            mk_todo("InProgBot", "Fresh in_progress", "in_progress", 4);
+            mk_todo("InProgBot", "Stuck in_progress 8h", "in_progress", 8);
+
+            // HelperBot: in_progress 8h WITH an active helper -> must NOT be flagged stale!
+            mk_todo("HelperBot", "Working via helper", "in_progress", 8);
+            let helper_parent_key = f.sessions[3].1.clone();
+            db.execute(
+                "INSERT INTO journal (core_id, address, created_ms, agent, kind, state, text, at_ms, launch_key, parent_bot_id)
+                 VALUES ('core', 'h1', 100, 'helper-1', 'task', 'sent', 'run helper', ?1, 'helper-key-1', ?2)",
+                params![now - HOUR, testing::id_of("HelperBot")],
+            )
+            .unwrap();
+            let helper_launch: i64 = db.last_insert_rowid();
+            db.execute(
+                "INSERT INTO helpers (launch, parent_key, name, difficulty, template, model)
+                 VALUES (?1, ?2, 'fix-it', 'medium', 'codex', 'm')",
+                params![helper_launch, helper_parent_key],
+            )
+            .unwrap();
+
+            // HandoffBot: in_progress 8h WITH an active handoff -> must NOT be flagged stale!
+            mk_todo("HandoffBot", "Waiting on handoff", "in_progress", 8);
+            db.execute(
+                "INSERT INTO bot_work (started_by, owner, origin, chain, state, started_ms)
+                 VALUES (?1, ?2, 'bot', ?1, 'open', ?3)",
+                params![testing::id_of("HandoffBot"), testing::id_of("QueuedBot"), now - HOUR],
+            )
+            .unwrap();
+            let work_id: i64 = db.last_insert_rowid();
+            db.execute(
+                "INSERT INTO bot_messages (work, kind, sender, receiver, text, sent_ms, state, deadline_ms)
+                 VALUES (?1, 'handoff', ?2, ?3, 'Please run deploy', ?4, 'accepted', ?5)",
+                params![work_id, testing::id_of("HandoffBot"), testing::id_of("QueuedBot"), now - HOUR, now + 4 * HOUR],
+            )
+            .unwrap();
+        }
+
+        let digest = fleet_digest(&f.history.db().unwrap(), &jarvis.id, now).unwrap();
+        assert!(digest.text.len() < 2048);
+        let entry = |name: &str| digest.entries.iter().find(|e| e.bot == name).unwrap();
+
+        let q = entry("QueuedBot");
+        assert_eq!(q.stale_todos, 1);
+        assert_eq!(q.stale_oldest_hours, Some(30.0));
+        assert_eq!(q.top_stale_todo.as_deref(), Some("Stale queued 30h"));
+        assert!(q.cleanup_due);
+
+        let ip = entry("InProgBot");
+        assert_eq!(ip.stale_todos, 1);
+        assert_eq!(ip.stale_oldest_hours, Some(8.0));
+        assert_eq!(ip.top_stale_todo.as_deref(), Some("Stuck in_progress 8h"));
+        assert!(ip.cleanup_due);
+
+        let hb = entry("HelperBot");
+        assert_eq!(hb.stale_todos, 0, "active helper exempts >6h in_progress from stale");
+        assert!(!hb.cleanup_due);
+
+        let ho = entry("HandoffBot");
+        assert_eq!(ho.stale_todos, 0, "active handoff exempts >6h in_progress from stale");
+        assert!(!ho.cleanup_due);
+
+        // Once the helper finishes and the handoff closes, both 8h in_progress todos become stale!
+        {
+            let db = f.history.db().unwrap();
+            db.execute(
+                "INSERT INTO bot_todos (bot, title, status, source, helper_launch, created_ms, updated_ms)
+                 SELECT ?1, 'helper', 'done', 'helper', launch, ?2, ?2 FROM helpers LIMIT 1",
+                params![testing::id_of("HelperBot"), now],
+            )
+            .unwrap();
+            db.execute("UPDATE bot_messages SET state='answered' WHERE kind='handoff'", []).unwrap();
+        }
+        let digest2 = fleet_digest(&f.history.db().unwrap(), &jarvis.id, now).unwrap();
+        assert_eq!(digest2.entries.iter().find(|e| e.bot == "HelperBot").unwrap().stale_todos, 1);
+        assert_eq!(digest2.entries.iter().find(|e| e.bot == "HandoffBot").unwrap().stale_todos, 1);
+
+        // Even with an active handoff, an untouched >24h in_progress todo is still flagged stale.
+        {
+            let db = f.history.db().unwrap();
+            db.execute("UPDATE bot_messages SET state='accepted' WHERE kind='handoff'", []).unwrap();
+            db.execute(
+                "UPDATE bot_todos SET updated_ms=?1 WHERE bot=?2 AND title='Waiting on handoff'",
+                params![now - 26 * HOUR, testing::id_of("HandoffBot")],
+            )
+            .unwrap();
+        }
+        let digest3 = fleet_digest(&f.history.db().unwrap(), &jarvis.id, now).unwrap();
+        let ho3 = digest3.entries.iter().find(|e| e.bot == "HandoffBot").unwrap();
+        assert_eq!(ho3.stale_todos, 1);
+        assert_eq!(ho3.stale_oldest_hours, Some(26.0));
+        assert!(ho3.cleanup_due);
+    }
+
+    #[test]
+    fn cleanup_due_bypasses_backoff_and_all_quiet_enforces_24h_cooldown_and_never_wakes_sleeping() {
+        let f = Fixture::new(&["Jarvis", "BackedOffStale", "SleepingStale"]);
+        let (jarvis, worker) = (f.bot("Jarvis"), f.bot("BackedOffStale"));
+        person(&f, "Jarvis", "Coordinate fleet", Options::default());
+        person(&f, "BackedOffStale", "Optimize ads", Options::default());
+        person(&f, "SleepingStale", "Paused ops", Options::default());
+
+        let t0 = NOON + 48 * HOUR; // 12:00 UTC (inside waking hours)
+        let sleeper = f.bot("SleepingStale");
+        {
+            let db = f.history.db().unwrap();
+            // Put BackedOffStale in 72h backoff + open person card (normally skip_recommended),
+            // AND give it a 30h stale todo.
+            db.execute(
+                "UPDATE bot_missions SET last_cycle_value='no_op', consecutive_low_value=3, backoff_until_ms=?1 WHERE bot=?2",
+                params![t0 + 72 * HOUR, testing::id_of("BackedOffStale")],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO bot_cards (bot,launch_key,reply,card,kind,question,posted_ms,state,created_ms)
+                 VALUES (?1,'k1',10,0,'choice','Pending?',?2,'open',?2)",
+                params![testing::id_of("BackedOffStale"), t0 - HOUR],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO bot_todos (bot, title, status, source, created_ms, updated_ms)
+                 VALUES (?1, 'Old campaign cleanup', 'queued', 'bot', ?2, ?2)",
+                params![testing::id_of("BackedOffStale"), t0 - 30 * HOUR],
+            )
+            .unwrap();
+
+            // Put SleepingStale to sleep AND give it a 40h stale todo.
+            testing::set_sleeping(&db, &sleeper, true, t0).unwrap();
+            db.execute(
+                "INSERT INTO bot_todos (bot, title, status, source, created_ms, updated_ms)
+                 VALUES (?1, 'Sleeper old todo', 'queued', 'bot', ?2, ?2)",
+                params![testing::id_of("SleepingStale"), t0 - 40 * HOUR],
+            )
+            .unwrap();
+            // Ensure Jarvis heartbeat is due at t0.
+            db.execute(
+                "UPDATE bot_missions SET next_ms=?1 WHERE bot=?2",
+                params![t0, jarvis.id],
+            )
+            .unwrap();
+        }
+
+        // Digest marks BackedOffStale eligible + cleanup_due despite 72h backoff,
+        // and keeps SleepingStale skip_recommended + cleanup_due=false.
+        let digest = fleet_digest(&f.history.db().unwrap(), &jarvis.id, t0).unwrap();
+        assert!(digest.text.len() < 2048);
+        assert_eq!(digest.cleanup_due_count, 1);
+        assert_eq!(digest.eligible_count, 1);
+        let bo = digest.entries.iter().find(|e| e.bot == "BackedOffStale").unwrap();
+        assert!(bo.cleanup_due && bo.eligible && !bo.skip_recommended);
+        assert_eq!(bo.stale_todos, 1);
+        assert!(digest.text.contains("cleanup_due") && digest.text.contains("stale:1(30.0h"), "{}", digest.text);
+        let sl = digest.entries.iter().find(|e| e.bot == "SleepingStale").unwrap();
+        assert!(!sl.cleanup_due && !sl.eligible && sl.skip_recommended);
+        assert_eq!(sl.stale_todos, 1);
+
+        // Jarvis heartbeat wakes because BackedOffStale is cleanup_due!
+        assert_eq!(f.at(t0, advance), 1);
+        let (jarvis_prompt, jarvis_tok) = f.typed("Jarvis", t0);
+        assert!(jarvis_prompt.contains("cleanup_due") && jarvis_prompt.contains("--cleanup"), "{jarvis_prompt}");
+        f.replies(
+            "Jarvis",
+            t0 + MINUTE,
+            &format!(r#"{{"cycle":"{jarvis_tok}","outcome":"progress","value":"productive","did":"Nudged BackedOffStale"}}"#),
+        );
+
+        // Jarvis calls mission_wake --cleanup on SleepingStale -> rejected (never wake sleeping bots).
+        let sleep_wake = f.at(t0 + MINUTE, |ctx| wake_by_chief(ctx, &jarvis, "SleepingStale", None, true));
+        assert!(sleep_wake.unwrap_err().contains("sleeping"));
+
+        // Jarvis calls mission_wake --cleanup on BackedOffStale -> stamps last_cleanup_nudge_ms and sends #45199/#45429 audit directive.
+        let woke = f
+            .at(t0 + MINUTE, |ctx| {
+                wake_by_chief(ctx, &jarvis, "BackedOffStale", Some("Close finished items"), true)
+            })
+            .unwrap();
+        assert!(woke.contains("Cleanup audit requested"), "{woke}");
+        assert_eq!(f.mission("BackedOffStale").last_cleanup_nudge_ms, Some(t0 + MINUTE));
+        let (worker_prompt, worker_tok) = f.typed("BackedOffStale", t0 + MINUTE);
+        assert!(
+            worker_prompt.contains("Close finished items")
+                && worker_prompt.contains("todo_done")
+                && worker_prompt.contains("todo_dismiss")
+                && worker_prompt.contains("#45199/#45429"),
+            "{worker_prompt}"
+        );
+        // Worker finishes cycle with no_op (stays in backoff, stale todo still untouched).
+        f.at(t0 + 2 * MINUTE, |ctx| {
+            report_direct(
+                ctx,
+                &worker,
+                &format!(r#"{{"cycle":"{worker_tok}","outcome":"no_progress","value":"no_op","did":"Deferred audit"}}"#),
+            )
+        })
+        .unwrap();
+
+        // Within 24h cooldown (e.g. +5h): cleanup_due is now false, BackedOffStale is back to skip_recommended,
+        // and repeat `mission_wake --cleanup` is blocked by the 24h anti-spam cooldown!
+        let t1 = t0 + 5 * HOUR;
+        let digest_cool = fleet_digest(&f.history.db().unwrap(), &jarvis.id, t1).unwrap();
+        assert_eq!(digest_cool.cleanup_due_count, 0);
+        assert_eq!(digest_cool.eligible_count, 0);
+        let bo_cool = digest_cool.entries.iter().find(|e| e.bot == "BackedOffStale").unwrap();
+        assert!(!bo_cool.cleanup_due && !bo_cool.eligible && bo_cool.skip_recommended);
+        assert_eq!(bo_cool.last_cleanup_nudge_ms, Some(t0 + MINUTE));
+        let spam = f.at(t1, |ctx| wake_by_chief(ctx, &jarvis, "BackedOffStale", None, true));
+        assert!(spam.unwrap_err().contains("already nudged for todo cleanup within the last 24 hours"));
+
+        // All-quiet gate skips Jarvis with 0 tokens (SleepingStale's stale todo does NOT wake Jarvis!).
+        f.history
+            .db()
+            .unwrap()
+            .execute("UPDATE bot_missions SET next_ms=?1 WHERE bot=?2", params![t1, jarvis.id])
+            .unwrap();
+        assert_eq!(f.at(t1, advance), 0, "0-token all-quiet must skip when only sleeping or cooled-down stale bots exist");
+        let jarvis_mission_id = f.mission("Jarvis").id;
+        let log_entries = journal(&f.history.db().unwrap(), jarvis_mission_id, 10).unwrap();
+        assert_eq!(log_entries.last().unwrap().kind, "skipped_all_quiet");
+
+        // After 24h cooldown expires (t0 + 25h, 13:00 UTC), cleanup_due flips back to true and cleanup wake succeeds again!
+        let t2 = t0 + 25 * HOUR;
+        let digest_after = fleet_digest(&f.history.db().unwrap(), &jarvis.id, t2).unwrap();
+        assert_eq!(digest_after.cleanup_due_count, 1);
+        assert_eq!(digest_after.eligible_count, 1);
+        assert!(f.at(t2, |ctx| wake_by_chief(ctx, &jarvis, "BackedOffStale", None, true)).is_ok());
+        assert_eq!(f.mission("BackedOffStale").last_cleanup_nudge_ms, Some(t2));
+    }
+
+    #[test]
+    fn has_urgent_work_requires_delimited_tokens_and_ignores_routine_substrings() {
+        let f = Fixture::new(&["Jarvis", "Worker"]);
+        person(&f, "Jarvis", "Lead fleet", Options::default());
+        person(&f, "Worker", "Ship tasks", Options::default());
+        let worker_id = testing::id_of("Worker");
+        let overnight = NOON + 14 * HOUR; // 02:00 UTC
+
+        // Routine words containing P0/P1/URGENT substrings must NOT count as urgent work.
+        let benign = [
+            ("Finish step1 migration", Some("Verify step1 output")),
+            ("Review top10 accounts", Some("top10 list")),
+            ("Fix http1 keepalive", None),
+            ("Deploy app1 container", Some("check app1 logs")),
+            ("Audit group1 permissions", None),
+            ("Reconnect mcp1 bridge", Some("mcp1 endpoint")),
+            ("Investigate p10 latency", Some("p00 baseline")),
+            ("Fix backup_p1 script", Some("helper_p0_test")),
+            ("Handle nonurgent backlog", Some("insurgent edge case")),
+        ];
+        {
+            let db = f.history.db().unwrap();
+            for (title, detail) in benign {
+                let item = super::super::todos::Placement {
+                    detail: detail.map(str::to_owned),
+                    ..Default::default()
+                }
+                .into_item(title.into(), None, None);
+                super::super::todos::create_one(&db, &worker_id, item, "user", overnight, None)
+                    .unwrap()
+                    .unwrap();
+            }
+            assert!(
+                !has_urgent_work(&db).unwrap(),
+                "substrings like step1/top10/http1/app1/group1/mcp1 must not trigger urgent override"
+            );
+            db.execute(
+                "UPDATE bot_missions SET next_ms=?1 WHERE bot=?2",
+                params![overnight, testing::id_of("Jarvis")],
+            )
+            .unwrap();
+        }
+        assert_eq!(f.at(overnight, advance), 0, "overnight quiet hours must hold for benign substrings");
+        assert_eq!(f.mission("Jarvis").next_ms, overnight + 5 * HOUR);
+
+        // Genuine word-boundary P0/P1/URGENT tokens DO trigger urgent work.
+        for (title, detail) in [
+            ("[P0] DB down", None),
+            ("Fix (P1): billing broken", None),
+            ("Check incident", Some("Escalated P1-blocker in checkout")),
+            ("URGENT: webhook failing", None),
+        ] {
+            let db = f.history.db().unwrap();
+            let item = super::super::todos::Placement {
+                detail: detail.map(str::to_owned),
+                ..Default::default()
+            }
+            .into_item(title.into(), None, None);
+            let created = super::super::todos::create_one(&db, &worker_id, item, "user", overnight, None)
+                .unwrap()
+                .unwrap();
+            assert!(has_urgent_work(&db).unwrap(), "expected urgent match for ({title:?}, {detail:?})");
+            db.execute("UPDATE bot_todos SET status='done' WHERE id=?1", [created.id]).unwrap();
+            assert!(!has_urgent_work(&db).unwrap());
+        }
+    }
+
+    #[test]
+    fn over_budget_main_directed_worker_is_excluded_from_digest_and_all_quiet_until_utc_rollover() {
+        let f = Fixture::new(&["Jarvis", "Worker"]);
+        let jarvis = f.bot("Jarvis");
+        person(&f, "Jarvis", "Coordinate fleet", Options::default());
+        person(
+            &f,
+            "Worker",
+            "Run ads",
+            Options { daily_budget_usd: Some(5.0), ..Options::default() },
+        );
+        let t0 = NOON + 48 * HOUR; // 12:00 UTC
+        let today = day(t0);
+        {
+            let db = f.history.db().unwrap();
+            db.execute(
+                "UPDATE bot_missions SET spend_day=?1, spent_today_usd=5.0 WHERE bot=?2",
+                params![today, testing::id_of("Worker")],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO bot_todos (bot, title, status, source, created_ms, updated_ms)
+                 VALUES (?1, 'Stale campaign audit', 'queued', 'bot', ?2, ?2)",
+                params![testing::id_of("Worker"), t0 - 30 * HOUR],
+            )
+            .unwrap();
+            db.execute(
+                "UPDATE bot_missions SET next_ms=?1 WHERE bot=?2",
+                params![t0, jarvis.id],
+            )
+            .unwrap();
+        }
+
+        // Same UTC day: wake_by_chief rejects and fleet_digest excludes the over-budget worker
+        // from both eligible and cleanup_due so the 0-token all-quiet gate skips Jarvis.
+        let err = f.at(t0, |ctx| wake_by_chief(ctx, &jarvis, "Worker", None, true)).unwrap_err();
+        assert!(err.contains("reached today's mission budget"), "{err}");
+        let digest = fleet_digest(&f.history.db().unwrap(), &jarvis.id, t0).unwrap();
+        assert_eq!(digest.eligible_count, 0);
+        assert_eq!(digest.cleanup_due_count, 0);
+        let entry = digest.entries.iter().find(|e| e.bot == "Worker").unwrap();
+        assert!(!entry.eligible && !entry.cleanup_due && entry.skip_recommended);
+        assert_eq!(f.at(t0, advance), 0, "over-budget worker must not defeat 0-token all-quiet gate");
+        let jarvis_mission_id = f.mission("Jarvis").id;
+        assert_eq!(
+            journal(&f.history.db().unwrap(), jarvis_mission_id, 10)
+                .unwrap()
+                .last()
+                .unwrap()
+                .kind,
+            "skipped_all_quiet"
+        );
+
+        // Next UTC day (even before advance resets spend_day in DB): rollover restores eligibility & cleanup_due.
+        let t_next = t0 + 24 * HOUR;
+        let digest_next = fleet_digest(&f.history.db().unwrap(), &jarvis.id, t_next).unwrap();
+        assert_eq!(digest_next.eligible_count, 1);
+        assert_eq!(digest_next.cleanup_due_count, 1);
+        let entry_next = digest_next.entries.iter().find(|e| e.bot == "Worker").unwrap();
+        assert!(entry_next.eligible && entry_next.cleanup_due && !entry_next.skip_recommended);
+        assert!(f.at(t_next, |ctx| wake_by_chief(ctx, &jarvis, "Worker", None, true)).is_ok());
+    }
+
+    #[test]
+    fn budget_paused_main_directed_auto_resumes_on_utc_rollover_without_self_waking() {
+        let f = Fixture::new(&["Jarvis", "WorkerA", "WorkerB"]);
+        let jarvis = f.bot("Jarvis");
+        person(&f, "Jarvis", "Lead fleet", Options::default());
+        f.at(NOON, |ctx| pause(ctx, &jarvis.id));
+        for name in ["WorkerA", "WorkerB"] {
+            person(
+                &f,
+                name,
+                "Execute tasks",
+                Options { daily_budget_usd: Some(5.0), ..Options::default() },
+            );
+            f.history
+                .db()
+                .unwrap()
+                .execute(
+                    "UPDATE bot_missions SET state='paused', pause='budget', spend_day=?1, spent_today_usd=5.0 WHERE bot=?2",
+                    params![day(NOON), testing::id_of(name)],
+                )
+                .unwrap();
+        }
+
+        // Same UTC day: stays paused for budget.
+        assert!(!f.at(NOON + HOUR, |ctx| needs_capacity(ctx.db, ctx.now)));
+        assert_eq!(f.at(NOON + HOUR, advance), 0);
+        assert_eq!(f.mission("WorkerA").state, "paused");
+        assert_eq!(f.mission("WorkerA").pause.as_deref(), Some("budget"));
+
+        // Next UTC day: WorkerA (wake_pending=0) auto-resumes to active/pause=NULL without starting a cycle,
+        // while WorkerB (wake_pending=1) auto-resumes AND starts its pending cycle.
+        let tomorrow = NOON + 24 * HOUR;
+        f.history
+            .db()
+            .unwrap()
+            .execute(
+                "UPDATE bot_missions SET wake_pending=1 WHERE bot=?1",
+                [testing::id_of("WorkerB")],
+            )
+            .unwrap();
+        assert!(f.at(tomorrow, |ctx| needs_capacity(ctx.db, ctx.now)));
+        assert_eq!(f.at(tomorrow, advance), 1);
+
+        let a = f.mission("WorkerA");
+        assert_eq!(a.state, "active");
+        assert_eq!(a.pause, None);
+        assert_eq!(a.spent_today_usd, 0.0);
+        assert!(!a.running && a.cycle == 0, "main_directed without wake_pending must not auto-start a cycle");
+
+        let b = f.mission("WorkerB");
+        assert_eq!(b.state, "active");
+        assert_eq!(b.pause, None);
+        assert!(b.running && b.cycle == 1, "main_directed with wake_pending=1 must start its pending cycle");
+
+        // WorkerA is now immediately wakeable by chief of staff and visible in fleet_digest.
+        let digest = fleet_digest(&f.history.db().unwrap(), &jarvis.id, tomorrow).unwrap();
+        assert!(digest.entries.iter().any(|e| e.bot == "WorkerA" && e.eligible));
+        assert!(f.at(tomorrow, |ctx| wake_by_chief(ctx, &jarvis, "WorkerA", Some("Resume work"), false)).is_ok());
+
+        // Verify a solo budget-paused main_directed worker (no wake_pending) needs_capacity=false yet still auto-resumes.
+        f.history
+            .db()
+            .unwrap()
+            .execute(
+                "UPDATE bot_missions SET state='paused', pause='budget', attempt=NULL, outbox=NULL, spend_day=?1, spent_today_usd=5.0, wake_pending=0 WHERE bot=?2",
+                params![day(tomorrow), testing::id_of("WorkerA")],
+            )
+            .unwrap();
+        let day_after = tomorrow + 24 * HOUR;
+        assert!(!f.at(day_after, |ctx| needs_capacity(ctx.db, ctx.now)));
+        assert_eq!(f.at(day_after, advance), 0);
+        let a2 = f.mission("WorkerA");
+        assert_eq!(a2.state, "active");
+        assert_eq!(a2.pause, None);
+        assert!(!a2.running);
+    }
+
+    #[test]
+    fn urgent_work_bypasses_all_quiet_skip_gate_day_and_night() {
+        let f = Fixture::new(&["Jarvis", "Worker"]);
+        let jarvis_id = testing::id_of("Jarvis");
+        let worker_id = testing::id_of("Worker");
+        person(&f, "Jarvis", "Coordinate fleet", Options::default());
+        person(&f, "Worker", "Ship tasks", Options::default());
+
+        let day_t = NOON + 2 * HOUR; // 14:00 UTC (waking hours)
+        let night_t = NOON + 14 * HOUR; // 02:00 UTC (overnight quiet hours)
+        {
+            let db = f.history.db().unwrap();
+            // Back off Worker for 48h so fleet_digest has 0 eligible, 0 cleanup_due, 0 main todos.
+            db.execute(
+                "UPDATE bot_missions SET last_cycle_value='no_op', consecutive_low_value=2, backoff_until_ms=?1 WHERE bot=?2",
+                params![NOON + 48 * HOUR, worker_id],
+            )
+            .unwrap();
+            db.execute(
+                "UPDATE bot_missions SET next_ms=?1 WHERE bot=?2",
+                params![day_t, jarvis_id],
+            )
+            .unwrap();
+        }
+        // Baseline: without urgent work, all-quiet skips Jarvis.
+        assert_eq!(f.at(day_t, advance), 0);
+        let jarvis_mission_id = f.mission("Jarvis").id;
+        assert_eq!(
+            journal(&f.history.db().unwrap(), jarvis_mission_id, 10)
+                .unwrap()
+                .last()
+                .unwrap()
+                .kind,
+            "skipped_all_quiet"
+        );
+
+        // Add urgent P0 todo on backed-off Worker: digest STILL has 0 eligible / 0 main todos,
+        // but has_urgent_work is true, so Jarvis MUST wake during waking hours!
+        {
+            let db = f.history.db().unwrap();
+            let item = super::super::todos::Placement::default().into_item("[P0] Production outage".into(), None, None);
+            super::super::todos::create_one(&db, &worker_id, item, "user", day_t, None)
+                .unwrap()
+                .unwrap();
+            // Re-apply backoff (creating a todo clears backoff on that bot) to test the exact case
+            // where all workers are ineligible in fleet_digest yet urgent work exists.
+            db.execute(
+                "UPDATE bot_missions SET backoff_until_ms=?1 WHERE bot=?2",
+                params![NOON + 48 * HOUR, worker_id],
+            )
+            .unwrap();
+            db.execute(
+                "UPDATE bot_missions SET next_ms=?1 WHERE bot=?2",
+                params![day_t, jarvis_id],
+            )
+            .unwrap();
+            let digest = fleet_digest(&db, &jarvis_id, day_t).unwrap();
+            assert_eq!((digest.eligible_count, digest.cleanup_due_count, digest.main_ready_todos), (0, 0, 0));
+            assert!(has_urgent_work(&db).unwrap());
+        }
+        assert_eq!(f.at(day_t, advance), 1, "urgent work must bypass all-quiet skip gate during waking hours");
+        let (_, tok) = f.typed("Jarvis", day_t);
+        f.replies(
+            "Jarvis",
+            day_t + MINUTE,
+            &format!(r#"{{"cycle":"{tok}","outcome":"progress","value":"productive","did":"Triaged P0"}}"#),
+        );
+
+        // Overnight (02:00 UTC) with 0 eligible workers + urgent work: must bypass BOTH quiet hours and all-quiet!
+        f.history
+            .db()
+            .unwrap()
+            .execute("UPDATE bot_missions SET next_ms=?1 WHERE bot=?2", params![night_t, jarvis_id])
+            .unwrap();
+        assert!(!in_waking_hours(night_t, chrono_tz::UTC));
+        assert_eq!(f.at(night_t, advance), 1, "urgent work must bypass both overnight quiet hours and all-quiet gate");
+        assert!(f.mission("Jarvis").running);
     }
 }

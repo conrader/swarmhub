@@ -138,13 +138,16 @@ extension AppStore {
                 return "The mission changed while you were editing. Review your edits before saving again."
             }
             var verified = form
+            verified.isMainBot = createsHerdrBots(bot)
             verified.baseline = latest
             let direction = verified.objective.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !direction.isEmpty, direction.count <= MissionCopy.objectiveLimit,
                   let amount = MissionCopy.budget(verified.budget) else { return "Check the mission direction and daily budget." }
+            let wakeMode = latest == nil ? verified.wakeMode : verified.editedWakeMode
             let set = try await client.setMission(direction, intervalSeconds: verified.editedRhythm,
                 dailyBudgetUSD: verified.editedBudget == nil ? nil : amount,
-                noBudget: verified.editedBudget != nil && amount == nil, for: bot.id)
+                noBudget: verified.editedBudget != nil && amount == nil,
+                wakeMode: wakeMode, for: bot.id)
             if let set { herdrMissions[bot.id] = set }
             return nil
         } catch { return Self.missionFailure(error) }
