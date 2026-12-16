@@ -143,7 +143,7 @@ pub(crate) enum Action {
         /// With `--after`: next step registered atomically on helper admission.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         after: Option<String>,
-        /// With `--chain-review [BASE]`: automatically chain a 1-pass Codex gpt-6.3-astra review in the
+        /// With `--chain-review [BASE]`: automatically chain a 1-pass review in the
         /// worktree when this helper finishes with commits, waking the parent bot once combined.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         chain_review: Option<String>,
@@ -181,7 +181,7 @@ pub(crate) enum Action {
 }
 
 /// The workspace's answer: text for the agent to read, or why nothing was done.
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Debug, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Reply {
     #[serde(skip)]
@@ -983,8 +983,27 @@ async fn manage(
             };
             let db = stored(w.history.db())?;
             let saved = saved_check_strict(&db, &helper.launch_key).map_err(|_| STORAGE)?;
-            if helper.is_review && saved.is_none() {
-                return Err("UNVERIFIED: missing review checkout evidence.".into());
+            if helper.is_review {
+                if saved.is_none() {
+                    return Err("UNVERIFIED: missing review checkout evidence.".into());
+                }
+                if review_model_problem(&helper.model).is_some() {
+                    return Err("UNVERIFIED: review helper used a disallowed model.".into());
+                }
+                let runtime_model_id: Option<String> = db
+                    .query_row(
+                        "SELECT json_extract(launch_runtime, '$.model_id') FROM journal WHERE launch_key=?1",
+                        [&helper.launch_key],
+                        |row| row.get(0),
+                    )
+                    .optional()
+                    .map_err(|_| STORAGE)?
+                    .flatten();
+                if let Some(recorded) = runtime_model_id
+                    && recorded != helper.model
+                {
+                    return Err("UNVERIFIED: review helper model record does not match launch runtime.".into());
+                }
             }
             if let Some((review, owner)) = db.query_row(
                 "SELECT j.id,c.bot FROM journal j JOIN helper_review_chains c ON c.review_launch=j.id
@@ -1178,8 +1197,10 @@ fn antigravity_default_model(
     }
 }
 
-/// Applies Hydrogen default routing for Antigravity `easy`/`medium` policy tiers when no explicit per-bot
-/// override is in effect, while preserving explicit overrides and rejecting banned models via `fit()`.
+/// Applies Hydrogen default routing for Antigravity `easy`/`medium` policy tiers only when the
+/// policy uses a placeholder default (`default` / `@provider-default`) and no explicit per-bot
+/// override is in effect, preserving explicit models (e.g. `gemini-4-neon-medium`) and rejecting
+/// banned models via `fit()`.
 fn apply_antigravity_difficulty_default(
     tier: &Tier,
     difficulty: Difficulty,
@@ -1195,13 +1216,9 @@ fn apply_antigravity_difficulty_default(
         return tier.clone();
     }
     let upgrade = match difficulty {
-        Difficulty::Easy => matches!(
+        Difficulty::Easy | Difficulty::Medium => matches!(
             tier.model.trim().to_ascii_lowercase().as_str(),
-            AG_NEON_LOW | "default" | "@provider-default"
-        ),
-        Difficulty::Medium => matches!(
-            tier.model.trim().to_ascii_lowercase().as_str(),
-            AG_NEON_MEDIUM | "default" | "@provider-default"
+            "default" | "@provider-default"
         ),
         Difficulty::Hard => false,
     };
@@ -1486,153 +1503,156 @@ pub(crate) fn review_model_problem(model: &str) -> Option<&'static str> {
     }
 }
 
-// Both review entry points require this exact built-in route, even without a
-// workspace routing setting. Saved pins and coding-helper fallbacks do not apply.
-use crate::codex_agent::ASTRA_MODEL as REVIEW_MODEL;
-pub(crate) const REVIEW_BLOCKED: &str = "Review requires available Codex gpt-6.3-astra. No fallback is allowed.";
+pub(crate) const REVIEW_UNVERIFIED: &str = "Review helper launch failed verification.";
 
-// Keep the service image open across upgrades. A later lookup of the same
-// pathname can refer to an entirely different file.
-static REVIEW_BRIDGE: std::sync::LazyLock<Option<(std::path::PathBuf, std::fs::File)>> =
-    std::sync::LazyLock::new(|| {
-        let path = std::env::current_exe().ok()?.canonicalize().ok()?;
-        let file = std::fs::File::open(&path).ok()?;
-        Some((path, file))
-    });
-
-pub(crate) fn remember_review_bridge() {
-    std::sync::LazyLock::force(&REVIEW_BRIDGE);
+pub(crate) struct VerifiedReview {
+    pub(crate) template: String,
+    pub(crate) model: String,
+    pub(crate) harness: Option<String>,
 }
 
-pub(crate) fn same_bridge(path: &std::path::Path, image: &std::fs::Metadata) -> bool {
-    use std::os::unix::fs::MetadataExt;
-    path.symlink_metadata().is_ok_and(|m| m.is_file() && (m.dev(), m.ino()) == (image.dev(), image.ino()))
-}
-
-// A protected installation may forbid hard links, or live on another
-// filesystem. Compare the private copy against the open service image without
-// moving the shared file offset during concurrent launches.
-pub(crate) fn matches_bridge(path: &std::path::Path, image: &std::fs::File) -> std::io::Result<bool> {
-    use std::os::unix::fs::FileExt;
-    let metadata = image.metadata()?;
-    if same_bridge(path, &metadata) {
-        return Ok(true);
-    }
-    if !path.symlink_metadata()?.is_file() {
-        return Ok(false);
-    }
-    let copy = std::fs::File::open(path)?;
-    if copy.metadata()?.len() != metadata.len() {
-        return Ok(false);
-    }
-    let mut original = vec![0; 65536];
-    let mut candidate = vec![0; 65536];
-    let mut offset = 0;
-    while offset < metadata.len() {
-        let n = (metadata.len() - offset).min(original.len() as u64) as usize;
-        image.read_exact_at(&mut original[..n], offset)?;
-        copy.read_exact_at(&mut candidate[..n], offset)?;
-        if original[..n] != candidate[..n] {
-            return Ok(false);
-        }
-        offset += n as u64;
-    }
-    Ok(true)
-}
-
-pub(crate) const REVIEW_PUBLISHER: &str = "--review-publisher";
-
-// Core receives a private executable, never a mutable template name. Keep
-// its directory through startup and first delivery.
-pub(crate) struct ReviewProgram {
-    _directory: tempfile::TempDir,
-    argv: Vec<String>,
-}
-
-impl ReviewProgram {
-    fn bind(command: &str) -> Option<Self> {
-        let (path, file) = REVIEW_BRIDGE.as_ref()?;
-        Self::pin(command, path, file)
-    }
-
-    pub(crate) fn checked_argv(&self) -> Result<(&[String], &str), core::Failure> {
-        let blocked = || core::Failure::Input(REVIEW_BLOCKED);
-        let (path, file) = REVIEW_BRIDGE.as_ref().ok_or_else(blocked)?;
-        if !file.metadata().is_ok_and(|image| same_bridge(path, &image))
-            || !matches_bridge(std::path::Path::new(&self.argv[0]), file).unwrap_or(false)
-        {
-            return Err(blocked());
-        }
-        Ok((&self.argv, path.to_str().ok_or_else(blocked)?))
-    }
-
-    fn pin(command: &str, path: &std::path::Path, file: &std::fs::File) -> Option<Self> {
-        let mut words = crate::runtimes::literal_words(command)?;
-        if words.next()? != path.to_str()? || path.canonicalize().ok()? != path {
-            return None;
-        }
-        let args = words.collect::<Vec<_>>();
-        if !matches!(args.as_slice(), ["run-codex"] | ["run-codex", "--workspace-approvals"]) {
-            return None;
-        }
-        use std::os::unix::fs::PermissionsExt;
-        let image = file.metadata().ok()?;
-        if !same_bridge(path, &image) {
-            return None;
-        }
-        let directory = tempfile::Builder::new().prefix(".review-")
-            .permissions(std::fs::Permissions::from_mode(0o700))
-            .tempdir().ok()?;
-        let pinned = directory.path().canonicalize().ok()?.join("swarmhub-herdr");
-        if std::fs::hard_link(path, &pinned).is_err() {
-            std::fs::copy(path, &pinned).ok()?;
-            std::fs::set_permissions(&pinned, std::fs::Permissions::from_mode(0o500)).ok()?;
-        }
-        if !matches_bridge(&pinned, file).ok()? || !same_bridge(path, &image) {
-            return None;
-        }
-        let mut argv = vec![pinned.to_str()?.to_owned(), "run-codex".into(),
-            REVIEW_PUBLISHER.into(), path.to_str()?.to_owned()];
-        argv.extend(args[1..].iter().map(|arg| arg.to_string()));
-        Some(Self { _directory: directory, argv })
-    }
-}
-
-fn astra_reviewer(
-    db: &rusqlite::Connection,
+/// Candidate review tiers built from installed templates when no `helper-policy.json` exists yet.
+fn on_demand_review_candidates(
     templates: &[core::Template],
     catalog: &crate::runtimes::Catalog,
-    tool_review: bool,
-) -> Result<(Tier, ReviewProgram), String> {
+    defaults: &std::collections::BTreeMap<String, String>,
+    discovered: Option<&[String]>,
+) -> Vec<Tier> {
     use crate::runtimes::{ModelAgent, ModelTarget};
-    let out = crate::bots::quota_fallback::out_of_quota(db, crate::history::now()).map_err(|_| STORAGE)?;
-    if crate::bots::quota_fallback::is_out(&out, "swarmhub-codex") {
-        return Err(REVIEW_BLOCKED.into());
-    }
-    for name in ["swarmhub-codex", "codex"] {
-        match templates.iter().filter(|t| t.name == name).count() {
-            0 => continue,
-            1 => {}
-            _ => return Err(REVIEW_BLOCKED.into()),
+    let mut candidates = Vec::new();
+    for template in templates {
+        if template.error.is_some() {
+            continue;
         }
-        let tier = Tier { template: name.into(), model: REVIEW_MODEL.into() };
-        if let Ok((template, ModelTarget::Builtin(ModelAgent::Codex))) = fit(templates, catalog, &tier)
-            && (!tool_review || crate::runtimes::supports_tool_review(&template.command))
-            && let Some(program) = ReviewProgram::bind(&template.command)
-        {
-            return Ok((tier, program));
+        let target = catalog.model_target(template);
+        let model = if matches!(target, Some(ModelTarget::Builtin(ModelAgent::Antigravity))) {
+            antigravity_default_model(Difficulty::Hard, &template.name, templates, catalog, discovered).to_owned()
+        } else {
+            crate::bots::desk::fleet_default(template, catalog, defaults)
+                .filter(|m| review_model_problem(m).is_none())
+                .or_else(|| {
+                    catalog.models(template).and_then(|(_, models)| {
+                        models
+                            .iter()
+                            .find(|m| review_model_problem(&m.id).is_none())
+                            .map(|m| m.id.clone())
+                    })
+                })
+                .unwrap_or_else(|| {
+                    if matches!(target, Some(ModelTarget::Builtin(ModelAgent::Claude))) {
+                        crate::runtimes::CLAUDE_DEFAULT_MODEL.to_owned()
+                    } else {
+                        "default".to_owned()
+                    }
+                })
+        };
+        let tier = Tier {
+            template: template.name.clone(),
+            model,
+        };
+        if review_model_problem(&tier.model).is_none() && fit(templates, catalog, &tier).is_ok() {
+            candidates.push(tier);
         }
-        // Only use the short alias when the primary template is absent.
-        break;
     }
-    Err(REVIEW_BLOCKED.into())
+    candidates
 }
 
-// A direct launch can wait for its spool receipt. Recheck the recorded route
-// and current quota before delivery, including the independent chain handoff.
+async fn discover_antigravity_models(
+    w: &Workspace,
+    templates: &[core::Template],
+    catalog: &crate::runtimes::Catalog,
+) -> Option<Vec<String>> {
+    match templates.iter().find(|t| {
+        t.error.is_none()
+            && matches!(
+                catalog.model_target(t),
+                Some(crate::runtimes::ModelTarget::Builtin(crate::runtimes::ModelAgent::Antigravity))
+            )
+    }) {
+        Some(ag_template) => crate::runtimes::model_discovery::discovered_model_ids(w, catalog, ag_template).await,
+        None => None,
+    }
+}
+
+/// Resolves the reviewer tier for both direct `--review` and automatic `--chain-review`:
+/// 1st: per-bot `bot_agent_settings` (`helper_review_template` / `helper_review_model`), if set.
+/// 2nd: `helper-policy.json`'s `"review"` tier, if set.
+/// 3rd: cross-provider fallback across allowed policy tiers / fleet fallbacks (or installed templates
+///      when no `helper-policy.json` exists yet).
+async fn resolve_review_tier(
+    w: &Workspace,
+    settings: &crate::bot_agent_settings::Settings,
+    loaded_policy: Option<&Policy>,
+    author: Option<&str>,
+    templates: &[core::Template],
+    catalog: &crate::runtimes::Catalog,
+    review_every_tool: bool,
+) -> Result<Tier, String> {
+    let (out, ag_claude_tight, bot_settings) = {
+        let db = stored(w.history.db())?;
+        let now_ms = crate::history::now();
+        let out = crate::bots::quota_fallback::out_of_quota(&db, now_ms).map_err(|_| STORAGE)?;
+        let ag_claude_tight = crate::ai_quota::antigravity_claude_tight(&db, now_ms).unwrap_or(false)
+            || is_antigravity_claude_out(&out);
+        let bot_settings = crate::bots::Settings::load(&db).unwrap_or_default();
+        (out, ag_claude_tight, bot_settings)
+    };
+    let mut allowed: Vec<Tier> = Vec::new();
+    if let Some(p) = loaded_policy {
+        if let Ok(easy) = p.tier(Difficulty::Easy) {
+            allowed.push(easy.clone());
+        }
+        allowed.extend(p.tiers().map(|(_, tier)| tier.clone()));
+    }
+    allowed.extend(bot_settings.fallback_models.iter().map(|m| Tier {
+        template: m.template.clone(),
+        model: m.model.clone(),
+    }));
+    let bot_pin = settings.review_choice.as_ref();
+    let policy_pin = loaded_policy.and_then(|p| p.review.as_ref());
+    let needs_on_demand_ag = loaded_policy.is_none()
+        && bot_pin.is_none()
+        && templates
+            .iter()
+            .any(|t| t.error.is_none() && is_antigravity_template(&t.name, templates, catalog));
+    let needs_ag_discovery = needs_on_demand_ag
+        || (ag_claude_tight
+            && !review_every_tool
+            && (allowed.iter().any(|t| is_antigravity_claude(t, templates, catalog))
+                || bot_pin.is_some_and(|t| is_antigravity_claude(t, templates, catalog))
+                || policy_pin.is_some_and(|t| is_antigravity_claude(t, templates, catalog))));
+    let ag_discovered = if needs_ag_discovery {
+        discover_antigravity_models(w, templates, catalog).await
+    } else {
+        None
+    };
+    if loaded_policy.is_none() {
+        allowed.extend(on_demand_review_candidates(
+            templates,
+            catalog,
+            &bot_settings.default_models,
+            ag_discovered.as_deref(),
+        ));
+    }
+    review_tier_with_pins(
+        bot_pin,
+        policy_pin,
+        author,
+        &allowed,
+        templates,
+        catalog,
+        &out,
+        review_every_tool,
+        ag_claude_tight,
+        ag_discovered.as_deref(),
+    )
+}
+
+// A direct launch can wait for its spool receipt. Recheck the recorded route,
+// review evidence, model policy, and current quota before delivery.
 fn check_review_launch(w: &Workspace, record: i64, template: &str) -> Result<(), String> {
     let db = stored(w.history.db())?;
-    verify_review(&db, ReviewLaunch::Pending(record, template))
+    verify_review(&db, ReviewLaunch::Pending(record, template)).map(|_| ())
 }
 
 pub(crate) enum ReviewLaunch<'a> {
@@ -1642,29 +1662,59 @@ pub(crate) enum ReviewLaunch<'a> {
 
 // Core can acknowledge delivery before the wrapper starts. At exec, bind
 // to the launch key and accept either side of that transition.
-pub(crate) fn verify_review(db: &rusqlite::Connection, launch: ReviewLaunch<'_>) -> Result<(), String> {
+pub(crate) fn verify_review(
+    db: &rusqlite::Connection,
+    launch: ReviewLaunch<'_>,
+) -> Result<VerifiedReview, String> {
     let (record, template, key) = match launch {
         ReviewLaunch::Pending(id, name) => (Some(id), Some(name), None),
         ReviewLaunch::Wrapper(key) => (None, None, Some(key)),
     };
-    let valid: bool = db.query_row(
-        "SELECT EXISTS(
-            SELECT 1 FROM helpers h JOIN journal j ON j.id=h.launch
-            WHERE ((h.launch=?1 AND h.template=?2 AND j.state='pending')
-                OR (j.launch_key=?3 AND j.state IN ('pending','sent')))
-              AND h.is_review=1 AND j.launch_template=h.template
-              AND h.template IN ('swarmhub-codex','codex') AND h.model=?4
-              AND json_extract(j.launch_runtime,'$.harness')='Codex'
-              AND json_extract(j.launch_runtime,'$.model')=?4
-              AND json_extract(j.launch_runtime,'$.model_id')=?4)",
-        params![record, template, key, REVIEW_MODEL],
-        |row| row.get(0),
-    ).map_err(|_| STORAGE)?;
-    let out = crate::bots::quota_fallback::out_of_quota(db, crate::history::now()).map_err(|_| STORAGE)?;
-    if !valid || crate::bots::quota_fallback::is_out(&out, "swarmhub-codex") {
-        return Err(REVIEW_BLOCKED.into());
+    let row: Option<(String, String, String, Option<String>, Option<String>)> = db
+        .query_row(
+            "SELECT h.template, h.model, j.launch_key,
+                    json_extract(j.launch_runtime, '$.harness'),
+                    json_extract(j.launch_runtime, '$.model_id')
+             FROM helpers h JOIN journal j ON j.id=h.launch
+             WHERE ((h.launch=?1 AND h.template=?2 AND j.state='pending')
+                 OR (j.launch_key=?3 AND j.state IN ('pending','sent')))
+               AND h.is_review=1 AND j.launch_template=h.template",
+            params![record, template, key],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
+        )
+        .optional()
+        .map_err(|_| STORAGE)?;
+    let Some((recorded_template, recorded_model, launch_key, harness, runtime_model_id)) = row else {
+        return Err(REVIEW_UNVERIFIED.into());
+    };
+    if runtime_model_id.as_deref() != Some(recorded_model.as_str()) {
+        return Err(REVIEW_UNVERIFIED.into());
     }
-    Ok(())
+    if let Some(problem) = review_model_problem(&recorded_model) {
+        return Err(problem.into());
+    }
+    if saved_check_strict(db, &launch_key).map_err(|_| STORAGE)?.is_none() {
+        return Err("UNVERIFIED: missing review checkout evidence.".into());
+    }
+    let out = crate::bots::quota_fallback::out_of_quota(db, crate::history::now()).map_err(|_| STORAGE)?;
+    let is_ag = harness
+        .as_deref()
+        .is_some_and(|h| h.eq_ignore_ascii_case("Antigravity CLI"));
+    let ag_provider = is_ag.then(|| antigravity_model_provider(&recorded_model)).flatten();
+    let quota_out = crate::bots::quota_fallback::is_out(&out, &recorded_template)
+        || (ag_provider.as_deref() == Some("google")
+            && out.iter().any(|(scope, _)| scope.eq_ignore_ascii_case("Antigravity Gemini")))
+        || (ag_provider.as_deref() == Some("anthropic") && is_antigravity_claude_out(&out));
+    if quota_out {
+        return Err(format!(
+            "No review helper was started: the provider for reviewer {recorded_template} / {recorded_model} is out of quota."
+        ));
+    }
+    Ok(VerifiedReview {
+        template: recorded_template,
+        model: recorded_model,
+        harness,
+    })
 }
 
 fn review_quota_out(
@@ -1803,13 +1853,40 @@ fn review_tier_with_guard(
     None
 }
 
-/// Resolves `--review` using an explicitly pinned `policy.review` tier first (allowing same-provider
-/// review while still enforcing banned-model, Opus, quota, tool-review, AG-Claude-tight, and fit checks),
-/// falling back to cross-provider selection when the pin is unset or fails a non-quota check.
+fn try_pinned_review(
+    pinned: &Tier,
+    templates: &[core::Template],
+    catalog: &crate::runtimes::Catalog,
+    out: &[(String, i64)],
+    tool_review: bool,
+    ag_claude_tight: bool,
+) -> Result<Option<Tier>, String> {
+    let Some(resolved) = safe_review_candidate(pinned, templates, catalog, &[], tool_review) else {
+        return Ok(None);
+    };
+    let ag_claude = is_antigravity_claude(&resolved, templates, catalog);
+    if review_quota_out(&resolved, templates, catalog, out)
+        || (ag_claude && is_antigravity_claude_out(out))
+    {
+        return Err(format!(
+            "No review helper was started: the provider for the pinned reviewer {} / {} is out of quota.",
+            resolved.template, resolved.model
+        ));
+    }
+    if ag_claude_tight && ag_claude {
+        return Ok(None);
+    }
+    Ok(Some(resolved))
+}
+
+/// Resolves `--review` using explicit settings pins first (`bot_pin`, then `policy_pin`), allowing
+/// same-provider review while still enforcing banned-model, Opus, quota, tool-review, AG-Claude-tight,
+/// and fit checks; falls back to cross-provider selection when pins are unset or fail a non-quota check.
 /// A known quota outage for a runnable pinned tier is reported instead of dispatching another model.
 #[allow(clippy::too_many_arguments)]
-fn review_tier_with_policy(
-    pinned: Option<&Tier>,
+fn review_tier_with_pins(
+    bot_pin: Option<&Tier>,
+    policy_pin: Option<&Tier>,
     author: Option<&str>,
     allowed: &[Tier],
     templates: &[core::Template],
@@ -1819,19 +1896,8 @@ fn review_tier_with_policy(
     ag_claude_tight: bool,
     ag_discovered: Option<&[String]>,
 ) -> Result<Tier, String> {
-    if let Some(pinned) = pinned
-        && let Some(resolved) = safe_review_candidate(pinned, templates, catalog, &[], tool_review)
-    {
-        let ag_claude = is_antigravity_claude(&resolved, templates, catalog);
-        if review_quota_out(&resolved, templates, catalog, out)
-            || (ag_claude && is_antigravity_claude_out(out))
-        {
-            return Err(format!(
-                "No review helper was started: the provider for the pinned reviewer {} / {} is out of quota.",
-                resolved.template, resolved.model
-            ));
-        }
-        if !(ag_claude_tight && ag_claude) {
+    for pinned in [bot_pin, policy_pin].into_iter().flatten() {
+        if let Some(resolved) = try_pinned_review(pinned, templates, catalog, out, tool_review, ag_claude_tight)? {
             return Ok(resolved);
         }
     }
@@ -1846,6 +1912,33 @@ fn review_tier_with_policy(
         ag_discovered,
     )
     .ok_or_else(|| no_reviewer(author, tool_review))
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+fn review_tier_with_policy(
+    pinned: Option<&Tier>,
+    author: Option<&str>,
+    allowed: &[Tier],
+    templates: &[core::Template],
+    catalog: &crate::runtimes::Catalog,
+    out: &[(String, i64)],
+    tool_review: bool,
+    ag_claude_tight: bool,
+    ag_discovered: Option<&[String]>,
+) -> Result<Tier, String> {
+    review_tier_with_pins(
+        pinned,
+        None,
+        author,
+        allowed,
+        templates,
+        catalog,
+        out,
+        tool_review,
+        ag_claude_tight,
+        ag_discovered,
+    )
 }
 
 /// True when `out` (from `quota_fallback::out_of_quota`) contains an Antigravity Claude quota-pool entry.
@@ -2142,26 +2235,35 @@ async fn start(
         Err(Unusable::Missing) => None,
         Err(Unusable::Invalid) => return Err(Unusable::Invalid.for_agent().to_owned()),
     };
-    let discover_ag = || async {
-        match templates.iter().find(|t| {
-            t.error.is_none()
-                && matches!(
-                    catalog.model_target(t),
-                    Some(crate::runtimes::ModelTarget::Builtin(crate::runtimes::ModelAgent::Antigravity))
-                )
-        }) {
-            Some(ag_template) => crate::runtimes::model_discovery::discovered_model_ids(w, &catalog, ag_template).await,
-            None => None,
-        }
-    };
     let reviewer;
-    let mut review_program = None;
     let policy;
     let tier_owned;
     let tier: &Tier = if review.is_some() {
-        let selected = astra_reviewer(&*stored(w.history.db())?, &templates, &catalog, review_every_tool)?;
-        reviewer = selected.0;
-        review_program = Some(selected.1);
+        let checkout = cwd
+            .as_deref()
+            .filter(|path| valid_folder(path))
+            .and_then(|path| coding_checkout(std::path::Path::new(path)));
+        let author = {
+            let db = stored(w.history.db())?;
+            let latest = match &checkout {
+                Some(checkout) => latest_coding_tier(&db, checkout)?,
+                None => None,
+            };
+            latest
+                .as_ref()
+                .and_then(|tier| effective_provider(&tier.template, Some(&tier.model), &templates, &catalog))
+                .or(author_provider(&db, &key, &templates, &catalog)?)
+        };
+        reviewer = resolve_review_tier(
+            w,
+            &settings,
+            loaded_policy.as_ref(),
+            author.as_deref(),
+            &templates,
+            &catalog,
+            review_every_tool,
+        )
+        .await?;
         policy = loaded_policy.unwrap_or_else(|| Policy::on_demand_default(reviewer.clone()));
         &reviewer
     } else {
@@ -2170,10 +2272,15 @@ async fn start(
                 let default = p.tier(difficulty)?;
                 let candidate = settings.choice.as_ref().unwrap_or(default);
                 if settings.choice.is_none()
+                    && matches!(difficulty, Difficulty::Easy | Difficulty::Medium)
+                    && matches!(
+                        candidate.model.trim().to_ascii_lowercase().as_str(),
+                        "default" | "@provider-default"
+                    )
                     && !crate::runtimes::is_banned_model(&candidate.model)
                     && is_antigravity_template(&candidate.template, &templates, &catalog)
                 {
-                    discover_ag().await
+                    discover_antigravity_models(w, &templates, &catalog).await
                 } else {
                     None
                 }
@@ -2214,7 +2321,11 @@ async fn start(
                         bot_is_ag || default_is_ag || fallback_is_ag
                     }
                 };
-                if needs_ag_discovery { discover_ag().await } else { None }
+                if needs_ag_discovery {
+                    discover_antigravity_models(w, &templates, &catalog).await
+                } else {
+                    None
+                }
             }
         };
         policy = match loaded_policy {
@@ -2400,10 +2511,10 @@ async fn start(
         .filter_map(Terminal::launch_key)
         .collect();
     // A compatible ordinary helper follows its parent's pinned protocol.
-    // Review helpers retain their separately verified launch contract.
+    // Review helpers retain their separately verified read-only launch contract.
     let parent_protocol = crate::dispatch::structured::pinned(&*stored(w.history.db())?, &key)
         .map_err(|_| STORAGE)?;
-    let direct = review_program.is_none() && matches!((parent_protocol, target),
+    let direct = !is_review && matches!((parent_protocol, target),
         (Some(crate::dispatch::structured::Protocol::Codex), crate::runtimes::ModelTarget::Builtin(crate::runtimes::ModelAgent::Codex)) |
         (Some(crate::dispatch::structured::Protocol::Acp), crate::runtimes::ModelTarget::Builtin(crate::runtimes::ModelAgent::Antigravity)));
     let admitted = stored(record::admit_with_options(
@@ -2532,12 +2643,12 @@ async fn start(
             .core
             .launch(
                 terminal_name,
-                match review_program {
-                    Some(program) => core::LaunchSource::Astra(template_name, program, message),
-                    None if direct => core::LaunchSource::Warm(template_name),
-                    None if codex_helper =>
-                        core::LaunchSource::CodexHelper(template_name, message),
-                    None => core::LaunchSource::Template(template_name, message),
+                if direct {
+                    core::LaunchSource::Warm(template_name)
+                } else if codex_helper {
+                    core::LaunchSource::CodexHelper(template_name, message)
+                } else {
+                    core::LaunchSource::Template(template_name, message)
                 },
                 core::LaunchEnv {
                     key: &helper_key,
@@ -2847,7 +2958,7 @@ pub(crate) fn checked_chain_review(
         .then_some(saved)
 }
 
-/// Spawns automatic 1-pass Codex gpt-6.3-astra review helpers for any finished `--worktree --chain-review`
+/// Spawns automatic 1-pass review helpers for any finished `--worktree --chain-review`
 /// helpers queued in `helper_review_chains`. On any spawn failure, falls back to delivering the
 /// coding helper's summary and saved next step to the parent bot so nothing is ever lost.
 pub(crate) async fn spawn_chained_reviews(w: &Workspace, core_id: &str, agents: &[Terminal]) {
@@ -2890,17 +3001,21 @@ async fn spawn_one_chained_review(
     ).map_err(|_| STORAGE)? {
         return Err(cli::UNREVIEWABLE.into());
     }
-    let (parent_key, source_key, plan) = {
+    let (parent_key, source_key, coding, plan) = {
         let db = stored(w.history.db())?;
-        let (parent_key, source_key) = db
+        let (parent_key, source_key, coding) = db
             .query_row(
-                "SELECT h.parent_key, j.launch_key
+                "SELECT h.parent_key, j.launch_key, h.template, h.model
                  FROM helpers h JOIN journal j ON j.id=h.launch WHERE h.launch=?1",
                 [chain.source_launch],
                 |row| {
                     Ok((
                         row.get::<_, String>(0)?,
                         row.get::<_, String>(1)?,
+                        Tier {
+                            template: row.get(2)?,
+                            model: row.get(3)?,
+                        },
                     ))
                 },
             )
@@ -2908,7 +3023,7 @@ async fn spawn_one_chained_review(
         let plan = worktree::remembered(&db, chain.source_launch)
             .map_err(|_| STORAGE.to_owned())?
             .ok_or_else(|| "no worktree record found for the coding helper".to_owned())?;
-        (parent_key, source_key, plan)
+        (parent_key, source_key, coding, plan)
     };
     let worktree_dir = plan.path();
     let worktree_cwd = worktree_dir
@@ -2936,7 +3051,26 @@ async fn spawn_one_chained_review(
         Err(Unusable::Missing) => None,
         Err(Unusable::Invalid) => return Err(Unusable::Invalid.for_agent().to_owned()),
     };
-    let (reviewer, program) = astra_reviewer(&*stored(w.history.db())?, &templates, &catalog, review_every_tool)?;
+    let author = match effective_provider(&coding.template, Some(&coding.model), &templates, &catalog) {
+        Some(provider) => Some(provider),
+        None => {
+            let db = stored(w.history.db())?;
+            match author_provider(&db, &source_key, &templates, &catalog)? {
+                Some(provider) => Some(provider),
+                None => author_provider(&db, &parent_key, &templates, &catalog)?,
+            }
+        }
+    };
+    let reviewer = resolve_review_tier(
+        w,
+        &settings,
+        loaded_policy.as_ref(),
+        author.as_deref(),
+        &templates,
+        &catalog,
+        review_every_tool,
+    )
+    .await?;
     let policy = loaded_policy.unwrap_or_else(|| Policy::on_demand_default(reviewer.clone()));
     let (template, target) = fit(&templates, &catalog, &reviewer)
         .map_err(|_| format!("reviewer template {} / model {} is unavailable", reviewer.template, reviewer.model))?;
@@ -3062,11 +3196,18 @@ async fn spawn_one_chained_review(
     }
 
     let approval_socket = crate::approvals::socket_path(&w.history);
+    let codex_helper = matches!(target, crate::runtimes::ModelTarget::Builtin(crate::runtimes::ModelAgent::Codex));
+    crate::gemini_agent::startup::watch(&w.core, w.history.file(), &helper_key, template);
+    let source = if codex_helper {
+        core::LaunchSource::CodexHelper(template.name.clone(), message)
+    } else {
+        core::LaunchSource::Template(template.name.clone(), message)
+    };
     let launched = w
         .core
         .launch(
             terminal_name,
-            core::LaunchSource::Astra(template.name.clone(), program, message),
+            source,
             core::LaunchEnv {
                 key: &helper_key,
                 auto_mode: false,
@@ -4239,7 +4380,8 @@ mod tests {
             .model,
             "gemini-4-neon-low"
         );
-        // Without explicit override, policy Neon easy/medium upgrades to Hydrogen when available.
+        // Explicit policy models (e.g. gemini-4-neon-low / gemini-4-neon-medium) are preserved,
+        // while placeholder defaults ("default" / "@provider-default") upgrade to Hydrogen when available.
         assert_eq!(
             apply_antigravity_difficulty_default(
                 &Tier { template: "swarmhub-antigravity".into(), model: "gemini-4-neon-low".into() },
@@ -4250,7 +4392,7 @@ mod tests {
                 Some(&with_hydrogen),
             )
             .model,
-            "gemini-4-hydrogen-low"
+            "gemini-4-neon-low"
         );
         assert_eq!(
             apply_antigravity_difficulty_default(
@@ -4262,8 +4404,46 @@ mod tests {
                 Some(&with_hydrogen),
             )
             .model,
-            "gemini-4-hydrogen-medium"
+            "gemini-4-neon-medium"
         );
+        for placeholder in ["default", "@provider-default"] {
+            assert_eq!(
+                apply_antigravity_difficulty_default(
+                    &Tier { template: "swarmhub-antigravity".into(), model: placeholder.into() },
+                    Difficulty::Easy,
+                    false,
+                    &templates,
+                    &catalog,
+                    Some(&with_hydrogen),
+                )
+                .model,
+                "gemini-4-hydrogen-low"
+            );
+            assert_eq!(
+                apply_antigravity_difficulty_default(
+                    &Tier { template: "swarmhub-antigravity".into(), model: placeholder.into() },
+                    Difficulty::Medium,
+                    false,
+                    &templates,
+                    &catalog,
+                    Some(&with_hydrogen),
+                )
+                .model,
+                "gemini-4-hydrogen-medium"
+            );
+            assert_eq!(
+                apply_antigravity_difficulty_default(
+                    &Tier { template: "swarmhub-antigravity".into(), model: placeholder.into() },
+                    Difficulty::Medium,
+                    false,
+                    &templates,
+                    &catalog,
+                    Some(&neon_only),
+                )
+                .model,
+                "gemini-4-neon-medium"
+            );
+        }
 
         // Banned Carbon models are refused by fit() and skipped in on-demand selection.
         let carbon = Tier {
@@ -4726,147 +4906,470 @@ mod tests {
         assert!(safe_review_candidate(&gemini, &templates, &catalog, &out, false).is_none());
     }
 
-    fn review_command() -> String {
-        let bridge = std::env::current_exe().unwrap().canonicalize().unwrap();
-        format!("{} run-codex --workspace-approvals", bridge.display())
+    #[test]
+    fn review_tier_with_pins_honors_bot_override_then_policy_review_then_cross_provider_fallback() {
+        let (_scratch, history) = crate::bots::testing::journal(&["Main"]);
+        let (codex, catalog) = crate::bots::testing::codex_catalog(&history);
+        let agy: core::Template = serde_json::from_value(serde_json::json!({
+            "name": "swarmhub-antigravity",
+            "description": "",
+            "error": null,
+            "command": "/usr/bin/swarmhub-herdr run-antigravity"
+        }))
+        .unwrap();
+        let claude: core::Template = serde_json::from_value(serde_json::json!({
+            "name": "swarmhub-claude",
+            "description": "",
+            "error": null,
+            "command": "/usr/bin/swarmhub-herdr run-claude"
+        }))
+        .unwrap();
+        let templates = [agy, codex, claude];
+
+        let ag_neon_high = Tier {
+            template: "swarmhub-antigravity".into(),
+            model: AG_NEON_HIGH.into(),
+        };
+        let claude_haiku = Tier {
+            template: "swarmhub-claude".into(),
+            model: "haiku".into(),
+        };
+        let codex_gpt5 = Tier {
+            template: "swarmhub-codex".into(),
+            model: "gpt-5.4".into(),
+        };
+        let missing_template = Tier {
+            template: "missing-template".into(),
+            model: "default".into(),
+        };
+        let banned = Tier {
+            template: "swarmhub-antigravity".into(),
+            model: "gemini-4-carbon-low".into(),
+        };
+        let allowed = [ag_neon_high.clone(), codex_gpt5.clone()];
+
+        // 1st priority: per-bot override wins over policy.review (even when same-provider).
+        assert_eq!(
+            review_tier_with_pins(
+                Some(&claude_haiku),
+                Some(&ag_neon_high),
+                Some("anthropic"),
+                &allowed,
+                &templates,
+                &catalog,
+                &[],
+                false,
+                false,
+                None,
+            ),
+            Ok(claude_haiku.clone())
+        );
+
+        // 2nd priority: policy.review wins when per-bot is unset (allowing same-provider review).
+        assert_eq!(
+            review_tier_with_pins(
+                None,
+                Some(&ag_neon_high),
+                Some("google"),
+                &allowed,
+                &templates,
+                &catalog,
+                &[],
+                false,
+                false,
+                None,
+            ),
+            Ok(ag_neon_high.clone())
+        );
+
+        // Unfit per-bot pin (non-quota) falls through to policy.review before generic fallback.
+        assert_eq!(
+            review_tier_with_pins(
+                Some(&missing_template),
+                Some(&ag_neon_high),
+                Some("google"),
+                &allowed,
+                &templates,
+                &catalog,
+                &[],
+                false,
+                false,
+                None,
+            ),
+            Ok(ag_neon_high.clone())
+        );
+
+        // Banned policy.review is rejected and falls back to eligible cross-provider tier.
+        assert_eq!(
+            review_tier_with_pins(
+                None,
+                Some(&banned),
+                Some("google"),
+                &allowed,
+                &templates,
+                &catalog,
+                &[],
+                false,
+                false,
+                None,
+            ),
+            Ok(codex_gpt5.clone())
+        );
+
+        // 3rd priority: neither pin set -> cross-provider fallback (never hardcoded gpt-6.3-astra).
+        assert_eq!(
+            review_tier_with_pins(
+                None,
+                None,
+                Some("google"),
+                &allowed,
+                &templates,
+                &catalog,
+                &[],
+                false,
+                false,
+                None,
+            ),
+            Ok(codex_gpt5.clone())
+        );
+        assert_eq!(
+            review_tier_with_pins(
+                None,
+                None,
+                Some("openai"),
+                &allowed,
+                &templates,
+                &catalog,
+                &[],
+                false,
+                false,
+                None,
+            ),
+            Ok(ag_neon_high.clone())
+        );
+
+        // Quota outage on a runnable per-bot pin fails closed rather than silently falling back.
+        let out = [("Antigravity Gemini".into(), 999)];
+        assert!(
+            review_tier_with_pins(
+                Some(&ag_neon_high),
+                Some(&codex_gpt5),
+                Some("openai"),
+                &allowed,
+                &templates,
+                &catalog,
+                &out,
+                false,
+                false,
+                None,
+            )
+            .unwrap_err()
+            .contains("out of quota")
+        );
     }
 
     #[test]
-    fn quoted_read_only_install_uses_private_verified_program() {
-        use std::os::unix::fs::PermissionsExt;
-        let scratch = tempfile::tempdir().unwrap();
-        let install = scratch.path().canonicalize().unwrap().join("Application Support");
-        std::fs::create_dir(&install).unwrap();
-        let path = install.join("swarmhub-herdr");
-        std::fs::write(&path, "original").unwrap();
-        let file = std::fs::File::open(&path).unwrap();
-        std::fs::set_permissions(&install, std::fs::Permissions::from_mode(0o555)).unwrap();
-        for quote in ['\'', '"'] {
-            let command = format!("{quote}{}{quote} run-codex --workspace-approvals", path.display());
-            let mut template = core::Template {
-                name: "codex".into(), command, description: String::new(), error: None,
-            };
-            let catalog = crate::runtimes::Catalog::default();
-            let tier = Tier { template: "codex".into(), model: REVIEW_MODEL.into() };
-            assert!(fit(std::slice::from_ref(&template), &catalog, &tier).is_ok());
-            let program = ReviewProgram::pin(&template.command, &path, &file).unwrap();
-            assert!(!std::path::Path::new(&program.argv[0]).starts_with(&install));
-            assert_eq!(program.argv[3], path.to_str().unwrap());
-            template.command = format!("PATH=/tmp {}", template.command);
-            assert!(ReviewProgram::pin(&template.command, &path, &file).is_none());
-        }
-        let copy = scratch.path().join("copy");
-        std::fs::copy(&path, &copy).unwrap();
-        assert!(matches_bridge(&copy, &file).unwrap());
-        std::fs::write(&copy, "tampered").unwrap();
-        assert!(!matches_bridge(&copy, &file).unwrap());
-        std::fs::set_permissions(&install, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
-
-    #[test]
-    fn replacing_the_selected_bridge_cannot_redirect_a_pending_review() {
-        let scratch = tempfile::tempdir().unwrap();
-        let path = scratch.path().canonicalize().unwrap().join("swarmhub-herdr");
-        std::fs::write(&path, "original").unwrap();
-        let file = std::fs::File::open(&path).unwrap();
-        let command = format!("{} run-codex", path.display());
-        let pinned = ReviewProgram::pin(&command, &path, &file).unwrap();
-        std::fs::remove_file(&path).unwrap();
-        std::fs::write(&path, "replacement").unwrap();
-        assert_eq!(std::fs::read_to_string(&pinned.argv[0]).unwrap(), "original");
-        assert!(ReviewProgram::pin(&command, &path, &file).is_none());
-    }
-
-    #[test]
-    fn astra_reviewer_blocks_unavailable_wrong_harness_and_quota_then_recovers() {
-        let (scratch, history) = crate::bots::testing::journal(&["Jarvis"]);
-        let (mut template, catalog) = crate::bots::testing::codex_catalog(&history);
-        template.command = review_command();
+    fn verify_review_accepts_configured_settings_models_and_rejects_tampering_banned_evidence_and_quota() {
+        let (_scratch, history) = crate::bots::testing::journal(&["Jarvis"]);
+        let parent_key = crate::bots::testing::session(&history, "Jarvis", "t1");
         let db = history.db().unwrap();
-        let select = |templates: &[core::Template]| astra_reviewer(&db, templates, &catalog, false);
-        assert!(select(&[]).is_err());
-        let templates = std::slice::from_ref(&template);
-        assert!(astra_reviewer(&db, templates, &catalog, true).is_err());
-        db.execute(
-            "INSERT INTO bot_state(key,value) VALUES('quota_out:Codex',?1)",
-            [(crate::history::now() + 60_000).to_string()],
-        ).unwrap();
-        assert!(select(templates).is_err());
-        db.execute("DELETE FROM bot_state WHERE key='quota_out:Codex'", []).unwrap();
-        let (recovered, _) = select(templates).unwrap();
-        assert_eq!(recovered.template, "swarmhub-codex");
-        assert_eq!(recovered.model, "gpt-6.3-astra");
-        let broken = rusqlite::Connection::open_in_memory().unwrap();
-        assert!(astra_reviewer(&broken, templates, &catalog, false).is_err());
-        let (mut alias, _) = crate::bots::testing::codex_catalog(&history);
-        alias.name = "codex".into();
-        alias.command = template.command.clone();
-        let mut both = [template, alias];
-        for prefix in [
-            "SWARMHUB_LAUNCH_MODEL=codex:gpt-6.2-sol",
-            "CODEX_HOME=/tmp/home SWARMHUB_LAUNCH_MODEL=",
-            "SWARMHUB_MODEL_ID=other",
-            "SWARMHUB_JOURNAL=/tmp/other",
-            "SWARMHUB_LAUNCH_KEY=other",
-            "SWARMHUB_CODEX_BIN=/tmp/fake",
-            "CODEX_HOME=/tmp/home SWARMHUB_CODEX_BIN=/tmp/fake",
-            "SWARMHUB_AGENT_PATH=/tmp",
-            "PATH=/tmp",
-            "HOME=/tmp",
+
+        let insert_review = |key: &str, template: &str, model: &str, harness: &str, save_evidence: bool| -> i64 {
+            let runtime = serde_json::json!({
+                "harness": harness,
+                "model": model,
+                "model_id": model,
+            })
+            .to_string();
+            let launch: i64 = db
+                .query_row(
+                    "INSERT INTO journal(launch_key,core_id,agent,kind,state,text,at_ms,launch_runtime,launch_template)
+                     VALUES(?1,'core',?1,'task','pending','review diff',1,?2,?3) RETURNING id",
+                    params![key, runtime, template],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            db.execute(
+                "INSERT INTO helpers(launch,parent_key,name,difficulty,template,model,is_review)
+                 VALUES(?1,?2,?3,'easy',?4,?5,1)",
+                params![launch, parent_key, key, template, model],
+            )
+            .unwrap();
+            if save_evidence {
+                save_check(&db, key, "head=abc123", "/tmp/repo").unwrap();
+            }
+            launch
+        };
+
+        // Accepts configured settings models across Antigravity, Codex, and Claude.
+        for (key, template, model, harness) in [
+            ("rev-ag", "swarmhub-antigravity", AG_NEON_HIGH, "Antigravity CLI"),
+            ("rev-codex", "swarmhub-codex", "gpt-5.4", "Codex"),
+            ("rev-astra", "swarmhub-codex", crate::codex_agent::ASTRA_MODEL, "Codex"),
+            ("rev-claude", "swarmhub-claude", "haiku", "Claude Code"),
         ] {
-            both[0].command = format!("{prefix} {}", both[1].command);
-            assert!(fit(&both, &catalog, &recovered).is_ok());
-            assert!(select(&both).is_err());
+            let id = insert_review(key, template, model, harness, true);
+            let pending = verify_review(&db, ReviewLaunch::Pending(id, template)).unwrap();
+            assert_eq!((pending.template.as_str(), pending.model.as_str()), (template, model));
+            assert_eq!(pending.harness.as_deref(), Some(harness));
+            let wrapper = verify_review(&db, ReviewLaunch::Wrapper(key)).unwrap();
+            assert_eq!(wrapper.model, model);
         }
-        let link = scratch.path().join("swarmhub-herdr");
-        std::os::unix::fs::symlink(std::env::current_exe().unwrap(), &link).unwrap();
-        both[0].command = format!("{} run-codex", link.display());
-        assert!(fit(&both, &catalog, &recovered).is_ok());
-        assert!(select(&both).is_err());
-        let [mut template, alias] = both;
-        assert!(select(&[alias]).is_ok());
-        template.command = "/tmp/swarmhub-herdr run-codex --workspace-approvals".into();
-        assert!(select(std::slice::from_ref(&template)).is_err());
-        template.command = "/usr/bin/swarmhub-herdr run-antigravity".into();
-        assert!(select(&[template]).is_err());
+
+        // Rejects tampered helpers.model != journal.launch_runtime.model_id.
+        let tampered_id = insert_review("rev-tampered", "swarmhub-antigravity", AG_NEON_HIGH, "Antigravity CLI", true);
+        db.execute("UPDATE helpers SET model='gpt-5.4' WHERE launch=?1", [tampered_id]).unwrap();
+        assert!(verify_review(&db, ReviewLaunch::Pending(tampered_id, "swarmhub-antigravity")).is_err());
+        assert!(verify_review(&db, ReviewLaunch::Wrapper("rev-tampered")).is_err());
+
+        // Rejects banned models and Claude Opus.
+        for (key, model) in [
+            ("rev-carbon", "gemini-4-carbon-low"),
+            ("rev-sonnet", "claude-sonnet-4"),
+            ("rev-opus", "claude-opus-5-5-high"),
+        ] {
+            let id = insert_review(key, "swarmhub-antigravity", model, "Antigravity CLI", true);
+            assert!(verify_review(&db, ReviewLaunch::Pending(id, "swarmhub-antigravity")).is_err());
+            assert!(verify_review(&db, ReviewLaunch::Wrapper(key)).is_err());
+        }
+
+        // Rejects missing checkout evidence.
+        let no_ev_id = insert_review("rev-no-ev", "swarmhub-antigravity", AG_NEON_HIGH, "Antigravity CLI", false);
+        assert!(verify_review(&db, ReviewLaunch::Pending(no_ev_id, "swarmhub-antigravity")).is_err());
+        assert!(verify_review(&db, ReviewLaunch::Wrapper("rev-no-ev")).is_err());
+
+        // Rejects non-review helpers (`is_review = 0`).
+        let non_rev_id = insert_review("rev-non", "swarmhub-antigravity", AG_NEON_HIGH, "Antigravity CLI", true);
+        db.execute("UPDATE helpers SET is_review=0 WHERE launch=?1", [non_rev_id]).unwrap();
+        assert!(verify_review(&db, ReviewLaunch::Pending(non_rev_id, "swarmhub-antigravity")).is_err());
+
+        // Rejects quota exhaustion for the configured reviewer's provider bucket.
+        let ag_quota_id = insert_review("rev-ag-quota", "swarmhub-antigravity", AG_NEON_HIGH, "Antigravity CLI", true);
+        db.execute(
+            "INSERT INTO bot_state(key,value) VALUES('quota_out:Antigravity Gemini',?1)",
+            [(crate::history::now() + 60_000).to_string()],
+        )
+        .unwrap();
+        assert!(verify_review(&db, ReviewLaunch::Pending(ag_quota_id, "swarmhub-antigravity")).is_err());
+        assert!(verify_review(&db, ReviewLaunch::Wrapper("rev-ag-quota")).is_err());
+        db.execute("DELETE FROM bot_state WHERE key='quota_out:Antigravity Gemini'", []).unwrap();
+        assert!(verify_review(&db, ReviewLaunch::Pending(ag_quota_id, "swarmhub-antigravity")).is_ok());
     }
 
     #[tokio::test]
-    async fn explicit_and_chained_reviews_require_astra_for_sol_helpers() {
+    async fn helper_read_accepts_antigravity_review_verdict_and_rejects_tampered_or_banned_models() {
+        use tokio::{
+            io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+            net::UnixListener,
+        };
+
+        let (scratch, history) = crate::bots::testing::journal(&["Jarvis"]);
+        let parent_key = crate::bots::testing::session(&history, "Jarvis", "t1");
+        let review_key = "ag-review-key";
+        let runtime = serde_json::json!({
+            "harness": "Antigravity CLI",
+            "model": AG_NEON_HIGH,
+            "model_id": AG_NEON_HIGH,
+        })
+        .to_string();
+        let review_id: i64 = {
+            let db = history.db().unwrap();
+            let id: i64 = db
+                .query_row(
+                    "INSERT INTO journal(launch_key,core_id,address,created_ms,agent,kind,state,text,at_ms,launch_runtime,launch_template)
+                     VALUES(?1,'core','t2',2,'review-1-t1','task','sent','review diff',2,?2,'swarmhub-antigravity') RETURNING id",
+                    params![review_key, runtime],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            db.execute(
+                "INSERT INTO helpers(launch,parent_key,name,difficulty,template,model,is_review)
+                 VALUES(?1,?2,'review-1','easy','swarmhub-antigravity',?3,1)",
+                params![id, parent_key, AG_NEON_HIGH],
+            )
+            .unwrap();
+            save_check(&db, review_key, "head=abc123", "/tmp/repo").unwrap();
+            id
+        };
+        assert!(crate::history::publish_reply(
+            history.file(),
+            review_key,
+            "Antigravity",
+            "PASS clean",
+            Some("final"),
+        )
+        .unwrap());
+
+        let socket = scratch.path().join("read-review-core.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let server = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let (reader, mut writer) = stream.into_split();
+                    let mut lines = BufReader::new(reader).lines();
+                    while let Ok(Some(line)) = lines.next_line().await {
+                        let req: serde_json::Value = serde_json::from_str(&line).unwrap();
+                        let id = req["id"].clone();
+                        let result = match req["method"].as_str().unwrap_or("") {
+                            "hello" => serde_json::json!({
+                                "generation": 1, "version": "test", "core": {"id": "core"},
+                                "methods": ["templates.list", "terminal.get", "terminal.list", "terminal.run",
+                                            "terminal.read", "terminal.send", "terminal.interrupt", "terminal.kill"]
+                            }),
+                            "terminal.list" => serde_json::json!({"terminals": []}),
+                            other => panic!("unexpected mock core method: {other}"),
+                        };
+                        let resp = serde_json::json!({"jsonrpc": "2.0", "id": id, "result": result}).to_string();
+                        let _ = writer.write_all(resp.as_bytes()).await;
+                        let _ = writer.write_all(b"\n").await;
+                    }
+                });
+            }
+        });
+        let w = Workspace {
+            core: crate::core::Core(socket),
+            worker_core: None,
+            history: history.clone(),
+            fleet_policy: Ok(None),
+            parks: crate::parks::Service::default(),
+            approvals: crate::approvals::Desk::default(),
+            drafts: crate::live_reply::Drafts::default(),
+            connected_files: None,
+            drive_access: crate::drive_access::Desk::default(),
+            drive_files: None,
+            github_project: None,
+            vault: None,
+            slack: None,
+            browser_boxes: Default::default(),
+            port: 0,
+            token: "test-token".into(),
+        };
+
+        let reply = manage(
+            &w,
+            parent_key.clone(),
+            Action::Read { name: "review-1".into(), lines: None },
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(reply.text.contains("PASS clean"), "{}", reply.text);
+        assert_eq!(reply.check.as_deref(), Some("head=abc123"));
+        assert_eq!(reply.check_dir.as_deref(), Some("/tmp/repo"));
+
+        // Tampering helpers.model relative to launch_runtime.model_id is rejected as UNVERIFIED.
+        history
+            .db()
+            .unwrap()
+            .execute("UPDATE helpers SET model='gpt-5.4' WHERE launch=?1", [review_id])
+            .unwrap();
+        let err = manage(
+            &w,
+            parent_key.clone(),
+            Action::Read { name: "review-1".into(), lines: None },
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.starts_with("UNVERIFIED:"), "{err}");
+
+        // Banned model is rejected as UNVERIFIED even if both tables match.
+        let banned_rt = serde_json::json!({"harness":"Antigravity CLI","model":"gemini-4-carbon-low","model_id":"gemini-4-carbon-low"}).to_string();
+        {
+            let db = history.db().unwrap();
+            db.execute("UPDATE helpers SET model='gemini-4-carbon-low' WHERE launch=?1", [review_id]).unwrap();
+            db.execute("UPDATE journal SET launch_runtime=?1 WHERE id=?2", params![banned_rt, review_id]).unwrap();
+        }
+        let err = manage(
+            &w,
+            parent_key.clone(),
+            Action::Read { name: "review-1".into(), lines: None },
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.starts_with("UNVERIFIED:"), "{err}");
+
+        // Missing checkout evidence is rejected as UNVERIFIED.
+        {
+            let db = history.db().unwrap();
+            db.execute("UPDATE helpers SET model=?1 WHERE launch=?2", params![AG_NEON_HIGH, review_id]).unwrap();
+            db.execute("UPDATE journal SET launch_runtime=?1 WHERE id=?2", params![runtime, review_id]).unwrap();
+            db.execute("DELETE FROM bot_state WHERE key=?1", [check_key(review_key)]).unwrap();
+        }
+        let err = manage(
+            &w,
+            parent_key,
+            Action::Read { name: "review-1".into(), lines: None },
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("UNVERIFIED") || err == STORAGE, "{err}");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn explicit_and_chained_reviews_honor_policy_review_even_for_same_provider_antigravity() {
         check_explicit_and_chained_review_selection(
-            "codex", "gpt-6.2-sol", None, Some("gpt-5.4"), "codex", "gpt-6.3-astra",
+            "swarmhub-antigravity",
+            AG_NEON_HIGH,
+            None,
+            Some(("swarmhub-antigravity", AG_NEON_HIGH)),
+            "swarmhub-antigravity",
+            AG_NEON_HIGH,
         )
         .await;
     }
 
     #[tokio::test]
-    async fn explicit_and_chained_reviews_require_astra_for_astra_helpers() {
+    async fn explicit_and_chained_reviews_prefer_bot_override_over_policy_review() {
         check_explicit_and_chained_review_selection(
-            "codex", "gpt-6.2-ASTRA", None, Some("gpt-5.4"), "codex", "gpt-6.3-astra",
+            "swarmhub-antigravity",
+            AG_NEON_HIGH,
+            Some(("claude", "haiku")),
+            Some(("swarmhub-antigravity", AG_NEON_HIGH)),
+            "claude",
+            "haiku",
         )
         .await;
     }
 
     #[tokio::test]
-    async fn explicit_and_chained_reviews_require_astra_for_neon_helpers() {
+    async fn explicit_and_chained_reviews_honor_policy_codex_model_without_forcing_astra() {
         check_explicit_and_chained_review_selection(
-            "swarmhub-antigravity", AG_NEON_HIGH, None, None, "codex", "gpt-6.3-astra",
+            "codex",
+            "gpt-6.2-sol",
+            None,
+            Some(("codex", "gpt-5.4")),
+            "codex",
+            "gpt-5.4",
         )
         .await;
     }
 
     #[tokio::test]
-    async fn explicit_and_chained_reviews_ignore_stale_server_pin() {
+    async fn explicit_and_chained_reviews_fallback_cross_provider_for_antigravity_without_pin() {
         check_explicit_and_chained_review_selection(
-            "claude", "haiku", None, Some("gpt-6.2-astra"), "codex", "gpt-6.3-astra",
+            "swarmhub-antigravity",
+            AG_NEON_HIGH,
+            None,
+            None,
+            "codex",
+            "gpt-5.4",
         )
         .await;
     }
 
     #[tokio::test]
-    async fn explicit_and_chained_reviews_ignore_conflicting_bot_override() {
+    async fn explicit_and_chained_reviews_fallback_cross_provider_for_codex_without_pin() {
         check_explicit_and_chained_review_selection(
-            "codex", "gpt-6.2-sol", Some("haiku"), Some("gpt-6.2-astra"), "codex", "gpt-6.3-astra",
+            "codex",
+            "gpt-6.2-ASTRA",
+            None,
+            None,
+            "swarmhub-antigravity",
+            AG_NEON_MEDIUM,
         )
         .await;
     }
@@ -4878,9 +5381,8 @@ mod tests {
                 "claude",
                 "haiku",
                 None,
-                None,
-                Some(("codex", REVIEW_MODEL)),
-                false,
+                Some(("swarmhub-antigravity", AG_NEON_HIGH)),
+                Some(("swarmhub-antigravity", AG_NEON_HIGH)),
                 false,
                 Some(bytes),
             )
@@ -4890,19 +5392,14 @@ mod tests {
 
     #[tokio::test]
     async fn disconnected_deferred_helper_keeps_saved_step_across_restart() {
-        check_review_fixture("claude", "haiku", None, None, None, false, false, None).await;
-    }
-
-    #[tokio::test]
-    async fn explicit_and_chained_reviews_reject_template_executable_before_launch() {
-        check_review_fixture("claude", "haiku", None, None, None, true, false, None).await;
+        check_review_fixture("claude", "haiku", None, None, None, false, None).await;
     }
 
     async fn check_explicit_and_chained_review_selection(
         author_template: &str,
         author_model: &str,
-        bot_pin: Option<&str>,
-        server_pin: Option<&str>,
+        bot_pin: Option<(&str, &str)>,
+        server_pin: Option<(&str, &str)>,
         expected_template: &str,
         expected_model: &str,
     ) {
@@ -4912,7 +5409,6 @@ mod tests {
             bot_pin,
             server_pin,
             Some((expected_template, expected_model)),
-            false,
             false,
             None,
         )
@@ -4925,9 +5421,8 @@ mod tests {
             "codex",
             "gpt-6.2-sol",
             None,
-            None,
-            Some(("codex", REVIEW_MODEL)),
-            false,
+            Some(("codex", "gpt-5.4")),
+            Some(("codex", "gpt-5.4")),
             true,
             None,
         )
@@ -4937,10 +5432,9 @@ mod tests {
     async fn check_review_fixture(
         author_template: &str,
         author_model: &str,
-        bot_pin: Option<&str>,
-        server_pin: Option<&str>,
+        bot_pin: Option<(&str, &str)>,
+        server_pin: Option<(&str, &str)>,
         expected: Option<(&str, &str)>,
-        override_executable: bool,
         lose_receipts: bool,
         invalid: Option<&[u8]>,
     ) {
@@ -4966,7 +5460,7 @@ mod tests {
         let ag_available = Arc::new(AtomicBool::new(!check_fallbacks));
         let parent_key = crate::bots::testing::session(&history, "Jarvis", "t1");
 
-        let author_runtime = serde_json::json!({"model": author_model}).to_string();
+        let author_runtime = serde_json::json!({"model": author_model, "model_id": author_model}).to_string();
         let mut policy: Policy = serde_json::from_value(serde_json::json!({
             "max_running": 1,
             "stop_after_seconds": 120,
@@ -4979,19 +5473,22 @@ mod tests {
             },
         }))
         .unwrap();
-        policy.review = server_pin.map(|model| Tier { template: "codex".into(), model: model.into() });
+        policy.review = server_pin.map(|(template, model)| Tier {
+            template: template.into(),
+            model: model.into(),
+        });
         policy.save(history.file()).unwrap();
         {
             let db = history.db().unwrap();
             db.execute(
-                "UPDATE journal SET parent_bot_id=?1, launch_template='codex' WHERE launch_key=?2",
-                params![bot.id, parent_key],
+                "UPDATE journal SET parent_bot_id=?1, launch_template=?2, launch_runtime=?3 WHERE launch_key=?4",
+                params![bot.id, author_template, author_runtime, parent_key],
             ).unwrap();
-            if let Some(model) = bot_pin {
+            if let Some((template, model)) = bot_pin {
                 db.execute(
                     "INSERT INTO bot_agent_settings(bot,helper_review_template,helper_review_model)
-                     VALUES(?1,'claude',?2)",
-                    params![bot.id, model],
+                     VALUES(?1,?2,?3)",
+                    params![bot.id, template, model],
                 ).unwrap();
             }
         }
@@ -5010,7 +5507,8 @@ mod tests {
                 .unwrap();
             assert!(out.status.success(), "{args:?} {out:?}");
         };
-        git(&repo, &["init", "-q", "-b", "main"]);
+        git(&repo, &["init", "-q"]);
+        git(&repo, &["checkout", "-q", "-b", "main"]);
         git(&repo, &["config", "user.email", "test@example.com"]);
         git(&repo, &["config", "user.name", "Test"]);
         git(&repo, &["commit", "-q", "--allow-empty", "-m", "base"]);
@@ -5117,15 +5615,12 @@ mod tests {
         let launches_srv = launches.clone();
         let parent = serde_json::json!({
             "address": "t1", "created_ms": 42, "name": bot.agent_name, "state": "live",
-            "template": "codex",
+            "template": author_template,
             "labels": {"swarmhub.workspace": "agent", "swarmhub.launch": parent_key}
         });
         let rpc_parent = parent.clone();
         let ag_probe_available = ag_available.clone();
-        let mut codex_command = review_command();
-        if override_executable {
-            codex_command = format!("SWARMHUB_CODEX_BIN=/tmp/fake {codex_command}");
-        }
+        let codex_command = "/usr/bin/swarmhub-herdr run-codex --workspace-approvals".to_owned();
         let sent = Arc::new(Mutex::new(Vec::new()));
         let sent_srv = sent.clone();
         let lost_get = Arc::new(AtomicBool::new(false));
@@ -5178,7 +5673,7 @@ mod tests {
                                 let screen = format!(">_ OpenAI Codex (v0.177.3)\n{cwd}\n\
                                     To get started, describe a task or try one of these commands:\n\
                                     /review - review any changes and find issues\n\
-                                    › Ask Codex to do anything\nGPT-6.3-Astra default · {cwd}\n\
+                                    › Ask Codex to do anything\nGPT-5.4 default · {cwd}\n\
                                     ← for agents · ? for shortcuts");
                                 serde_json::json!({"text":screen,"complete":true})
                             }
@@ -5186,9 +5681,12 @@ mod tests {
                                 if lose_receipts && !lost_get.swap(true, Ordering::Relaxed) {
                                     return;
                                 }
+                                let last = launches.lock().unwrap().last().unwrap().clone();
+                                let template = last["argv"][0].as_str().unwrap().to_owned();
                                 serde_json::json!({
                                     "address":req["params"]["terminal"], "created_ms":99, "state":"live", "status":{"state":"idle"},
-                                    "labels": launches.lock().unwrap().last().unwrap()["labels"].clone()
+                                    "template": template,
+                                    "labels": last["labels"].clone()
                                 })
                             }
                             "terminal.run" => {
@@ -5196,26 +5694,23 @@ mod tests {
                                 if disconnect {
                                     return; // Core took the request but disconnected before its receipt.
                                 }
-                                // The named template has been replaced since templates.list.
-                                // Model Core resolving it only for a name-based run.
-                                let argv = &req["params"]["argv"];
-                                let program = match argv[0].as_str().unwrap() {
-                                    "codex" => "/tmp/replaced/swarmhub-herdr",
-                                    absolute => absolute,
-                                };
-                                assert!(matches_bridge(std::path::Path::new(program),
-                                    &std::fs::File::open(std::env::current_exe().unwrap()).unwrap()).unwrap());
-                                assert_eq!(argv, &serde_json::json!([program, "run-codex", REVIEW_PUBLISHER, req["params"]["env"]["SWARMHUB_PUBLISHER"], "--workspace-approvals"]));
+                                let argv = req["params"]["argv"].as_array().unwrap();
+                                let template = argv[0].as_str().unwrap().to_owned();
                                 assert!(req["params"]["line"].is_null());
+                                let first_message = if argv.len() == 2 {
+                                    serde_json::json!({"sent": true})
+                                } else {
+                                    serde_json::Value::Null
+                                };
                                 serde_json::json!({
                                     "address": format!("t{}", launches.lock().unwrap().len()+2),
                                     "created_ms": 99,
                                     "name": req["params"]["name"].clone(),
                                     "state": "live",
-                                    "template": null,
+                                    "template": template,
                                     "status": {"state": if lose_receipts { "starting" } else { "idle" }},
                                     "labels": req["params"]["labels"].clone(),
-                                    "first_message": null
+                                    "first_message": first_message
                                 })
                             }
                             other => panic!("unexpected mock core method: {other}"),
@@ -5248,7 +5743,7 @@ mod tests {
         };
 
         use crate::bots::helper_followups::{check, pending};
-        if !disconnect || override_executable {
+        if !disconnect {
             {
                 let db = history.db().unwrap();
                 crate::bots::helper_followups::insert_for_launch(
@@ -5405,24 +5900,6 @@ mod tests {
             }
         }
 
-        if override_executable {
-            let result = start(
-                &w, parent_key.clone(),
-                ("easy", Some("explicit".into()), "main".into(), Some(alias_checkout.to_str().unwrap().into()), None, None, None),
-                Some(("fixture diff".into(), "fixture fingerprint".into())), true, None,
-            ).await;
-            assert_eq!(result.err().as_deref(), Some(REVIEW_BLOCKED));
-            spawn_chained_reviews(&w, "core", &[serde_json::from_value(parent).unwrap()]).await;
-            server.abort();
-            assert!(launches.lock().unwrap().is_empty());
-            let state: String = history.db().unwrap().query_row(
-                "SELECT state FROM helper_review_chains WHERE source_launch=?1 AND review_launch IS NULL",
-                [source_launch], |row| row.get(0),
-            ).unwrap();
-            assert_eq!(state, "skipped");
-            return;
-        }
-
         let Some((expected_template, expected_model)) = expected else {
             let (_, deferred) = start(
                 &w, parent_key, ("medium", Some("audit".into()), "check docs".into(), None,
@@ -5483,59 +5960,17 @@ mod tests {
                 None,
             ).await.unwrap();
             let review = review.unwrap();
-            let selection = w.history.db().unwrap().query_row(
+            let selection: (String, String) = w.history.db().unwrap().query_row(
                 "SELECT template,model FROM helpers WHERE launch=?1 AND is_review=1",
                 [review.record], |row| Ok((row.get(0)?, row.get(1)?)),
             ).unwrap();
-            check_review_launch(w, review.record, "codex").unwrap();
+            check_review_launch(w, review.record, &selection.0).unwrap();
             let db = w.history.db().unwrap();
-            db.execute("UPDATE helpers SET model=?1 WHERE launch=?2", params![AG_NEON_HIGH, review.record]).unwrap();
+            db.execute("UPDATE helpers SET model=?1 WHERE launch=?2", params!["tampered-model", review.record]).unwrap();
             drop(db);
-            assert!(check_review_launch(w, review.record, "codex").is_err());
+            assert!(check_review_launch(w, review.record, &selection.0).is_err());
             review.cancel(w);
             selection
-        }
-
-        if check_fallbacks {
-            let codex_pin = ("codex".to_owned(), "gpt-6.3-astra".to_owned());
-            assert_eq!(explicit_selection(&w, &parent_key, &alias_checkout, "easy").await, codex_pin);
-            ag_available.store(true, Ordering::Relaxed);
-
-            let mut codex_only = Policy::on_demand_default(policy.tier(Difficulty::Hard).unwrap().clone());
-            codex_only.review = policy.review.clone();
-            codex_only.save(history.file()).unwrap();
-            assert_eq!(explicit_selection(&w, &parent_key, &alias_checkout, "easy").await, codex_pin);
-            policy.save(history.file()).unwrap();
-
-            let empty_repo = scratch.path().join("empty-repo");
-            std::fs::create_dir_all(empty_repo.join(".git")).unwrap();
-            assert_eq!(
-                explicit_selection(&w, &parent_key, &empty_repo, "hard").await,
-                codex_pin,
-            );
-
-            let direct_edit_policy = Policy::parse(br#"{
-                "max_running": 1,
-                "difficulties": {
-                    "easy": {"template": "claude", "model": "haiku"},
-                    "medium": {"template": "codex", "model": "gpt-5.4"},
-                    "hard": {"template": "codex", "model": "gpt-6.2-astra"}
-                }
-            }"#).unwrap();
-            direct_edit_policy.save(history.file()).unwrap();
-            history.db().unwrap().execute(
-                "UPDATE journal SET launch_template='claude' WHERE launch_key=?1",
-                [&parent_key],
-            ).unwrap();
-            assert_eq!(
-                explicit_selection(&w, &parent_key, &empty_repo, "hard").await,
-                codex_pin,
-            );
-            policy.save(history.file()).unwrap();
-            history.db().unwrap().execute(
-                "UPDATE journal SET launch_template='codex' WHERE launch_key=?1",
-                [&parent_key],
-            ).unwrap();
         }
 
         assert_eq!(
@@ -5569,6 +6004,13 @@ mod tests {
         }
         server.abort();
 
+        let expected_tag = match expected_template {
+            "swarmhub-antigravity" => "antigravity",
+            "codex" => "codex",
+            "claude" => "claude",
+            other => other,
+        };
+        let expected_launch_model = format!("{expected_tag}:{expected_model}");
         let launched = launches.lock().unwrap();
         assert_eq!(launched.len(), 2);
         // The chained review uses the same selection with just a private patch, even without Git access.
@@ -5582,9 +6024,12 @@ mod tests {
         let patch = fs::read_to_string(files[0].path()).unwrap();
         assert!(patch.contains("src/change") && !patch.contains(&secret));
         for (index, request) in launched.iter().enumerate() {
-            assert_eq!(request["labels"]["swarmhub.astra-template"], expected_template);
-            assert_eq!(request["env"]["SWARMHUB_LAUNCH_MODEL"], "codex:gpt-6.3-astra");
-            assert!(!std::path::Path::new(request["argv"][0].as_str().unwrap()).exists());
+            assert_eq!(request["argv"][0], expected_template);
+            assert_eq!(request["env"]["SWARMHUB_LAUNCH_MODEL"], expected_launch_model);
+            assert_ne!(request["env"]["SWARMHUB_LAUNCH_MODEL"], "codex:gpt-6.3-astra");
+            if expected_template != "codex" {
+                assert!(request["argv"][1].as_str().unwrap().contains(BRIEF));
+            }
             if lose_receipts {
                 let key = request["labels"]["swarmhub.launch"].as_str().unwrap();
                 let state = || history.db().unwrap().query_row(
@@ -5597,8 +6042,12 @@ mod tests {
             }
         }
         let sent = sent.lock().unwrap();
-        assert_eq!(sent.len(), 2);
-        assert!(sent.iter().all(|p| p["if"] == "idle" && p["text"].as_str().unwrap().contains(BRIEF)));
+        if expected_template == "codex" {
+            assert_eq!(sent.len(), 2);
+            assert!(sent.iter().all(|p| p["if"] == "idle" && p["text"].as_str().unwrap().contains(BRIEF)));
+        } else {
+            assert!(sent.is_empty());
+        }
 
         // DB state: chain is `running`, review helper has `is_review=1`, followup is wired,
         // and parent `bot_outbox` is STILL empty (no intermediate wakeup!).

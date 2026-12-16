@@ -13,7 +13,6 @@ const LABEL: &str = "swarmhub.workspace";
 const LABEL_VALUE: &str = "agent";
 const VAULT_KID_LABEL: &str = "swarmhub.vault_kid";
 const LAUNCH_LABEL: &str = "swarmhub.launch";
-const ASTRA_TEMPLATE: &str = "swarmhub.astra-template";
 const TEMPLATE_LABEL: &str = "swarmhub.direct-template";
 /// A terminal that signs an AI program in again (`crate::ai_sign_in`): never a bot's agent, never in the roster.
 const SIGN_IN_VALUE: &str = "sign-in";
@@ -194,7 +193,6 @@ pub struct HelperOf<'a> {
 pub enum LaunchSource {
     Template(String, String),
     CodexHelper(String, String),
-    Astra(String, crate::helpers::ReviewProgram, String),
     /// The template's program alone: nothing is typed (`warm`).
     Warm(String),
     FixtureWarm { template: String, core: String },
@@ -727,16 +725,9 @@ impl Core {
         source: LaunchSource,
         env: LaunchEnv<'_>,
     ) -> Result<Terminal, Failure> {
-        let mut astra = None;
         let mut codex_task = None;
         let mut reviewed = None;
         let (template, task, line, fixture_core) = match source {
-            LaunchSource::Astra(template, program, task) => {
-                crate::person_profile::validate_prompt(&task)?;
-                astra = Some(program);
-                codex_task = Some(task);
-                (template, None, None, None)
-            }
             LaunchSource::CodexHelper(template, task) => {
                 crate::person_profile::validate_prompt(&task)?;
                 codex_task = Some(task);
@@ -761,14 +752,10 @@ impl Core {
             crate::person_profile::validate_prompt(task)?;
         }
         let mut labels = BTreeMap::from([(LABEL, LABEL_VALUE), (LAUNCH_LABEL, env.key)]);
-        let argv = match (task, &line, &astra) {
-            (Some(task), _, _) => vec![template.clone(), task],
-            (None, _, Some(_)) => {
-                labels.insert(ASTRA_TEMPLATE, &template);
-                Vec::new() // Set the verified argv after waiting for launch capacity.
-            }
-            (None, None, None) => vec![template.clone()],
-            (None, Some(_), None) => {
+        let argv = match (task, &line) {
+            (Some(task), _) => vec![template.clone(), task],
+            (None, None) => vec![template.clone()],
+            (None, Some(_)) => {
                 // Calling terminal.run with a template name would paste its Markdown body.
                 labels.insert(TEMPLATE_LABEL, &template);
                 Vec::new()
@@ -865,11 +852,6 @@ impl Core {
             } else {
                 None
             };
-            if let Some(program) = &astra {
-                let (argv, publisher) = program.checked_argv()?;
-                params["env"]["SWARMHUB_PUBLISHER"] = json!(publisher);
-                params["argv"] = json!(argv);
-            }
             self.rpc(method, params, 85, true).await?
         };
         terminal.hydrate_template();
@@ -1841,12 +1823,6 @@ impl Terminal {
     }
 
     fn hydrate_template(&mut self) {
-        if self.template.is_none() && self.launch_key().is_some()
-            && let Some(name) = self.labels.get(ASTRA_TEMPLATE)
-            && matches!(name.as_str(), "codex" | "swarmhub-codex")
-        {
-            self.template = Some(name.clone());
-        }
         if self.template.is_none() && self.uses_opencode_api() {
             self.template = self.labels.get(TEMPLATE_LABEL).cloned();
         }

@@ -63,32 +63,8 @@ fn bot_context_config(
 pub fn launch() -> Result<(), Box<dyn std::error::Error>> {
     let (journal, key) = session()?;
     let role = launch_role(&journal, &key);
-    let mut path = env::current_exe()?;
+    let path = env::current_exe()?;
     let mut args: Vec<_> = env::args_os().skip(2).collect();
-    if role == LaunchRole::ReviewHelper {
-        // Core can strip environment variables. The service passes the
-        // canonical publisher independently of the ephemeral executable.
-        let supplied = env::var_os("SWARMHUB_PUBLISHER");
-        let publisher = if args.first().is_some_and(|arg| arg == crate::helpers::REVIEW_PUBLISHER) {
-            let stable = args.get(1).ok_or(crate::helpers::REVIEW_BLOCKED)?.clone();
-            if supplied.is_some_and(|value| value != stable) {
-                return Err(crate::helpers::REVIEW_BLOCKED.into());
-            }
-            args.drain(..2);
-            Some(stable)
-        } else {
-            supplied
-        };
-        if let Some(publisher) = publisher {
-            let publisher = std::path::PathBuf::from(publisher);
-            if !publisher.is_absolute() || publisher.canonicalize().ok().as_ref() != Some(&publisher)
-                || !crate::helpers::matches_bridge(&publisher, &std::fs::File::open(&path)?)?
-            {
-                return Err(crate::helpers::REVIEW_BLOCKED.into());
-            }
-            path = publisher;
-        }
-    }
     let path = path
         .to_str()
         .filter(|path| !path.chars().any(char::is_control))
@@ -109,11 +85,16 @@ pub fn launch() -> Result<(), Box<dyn std::error::Error>> {
         return Err("Cannot verify the Codex launch identity.".into());
     }
     if role == LaunchRole::ReviewHelper {
-        if !plain || !matches!(args.as_slice(), [flag, model] if flag == "--model" && model == ASTRA_MODEL) {
-            return Err(crate::helpers::REVIEW_BLOCKED.into());
+        if !plain {
+            return Err(crate::helpers::REVIEW_UNVERIFIED.into());
         }
         let db = history::connection(&journal)?;
-        crate::helpers::verify_review(&db, crate::helpers::ReviewLaunch::Wrapper(&key))?;
+        let verified = crate::helpers::verify_review(&db, crate::helpers::ReviewLaunch::Wrapper(&key))?;
+        if verified.harness.as_deref() != Some(crate::runtimes::ModelAgent::Codex.name())
+            || !matches!(args.as_slice(), [flag, model] if flag == "--model" && model.to_str() == Some(verified.model.as_str()))
+        {
+            return Err(crate::helpers::REVIEW_UNVERIFIED.into());
+        }
     }
     let cwd = env::current_dir().ok();
     let reviews_dir =

@@ -133,7 +133,10 @@ pub fn launch() -> Result<(), Error> {
     }
     let mut args: Vec<_> = env::args_os().skip(2).collect();
     let plain = args.is_empty();
-    let review_helper = is_helper && plain && crate::codex_agent::is_review_launch(&journal, &key);
+    let review_helper = is_helper && crate::codex_agent::is_review_launch(&journal, &key);
+    if review_helper && !plain {
+        return Err(crate::helpers::REVIEW_UNVERIFIED.into());
+    }
     let mut cmd = agy_command(home.as_deref());
     cmd
         .env(WORKSPACE, &folder)
@@ -156,6 +159,15 @@ pub fn launch() -> Result<(), Error> {
         return acp::launch(cmd, &journal, &key, agent.env_model()?.as_deref());
     }
     agent.add_model_arg(&mut args)?;
+    if review_helper {
+        let db = history::connection(&journal)?;
+        let verified = crate::helpers::verify_review(&db, crate::helpers::ReviewLaunch::Wrapper(&key))?;
+        if verified.harness.as_deref() != Some(agent.name())
+            || !matches!(args.as_slice(), [flag, model] if flag == "--model" && model.to_str() == Some(verified.model.as_str()))
+        {
+            return Err(crate::helpers::REVIEW_UNVERIFIED.into());
+        }
+    }
     agent.add_effort_arg(&mut args, plain);
     apply_session_args(
         &mut args,
