@@ -8,12 +8,12 @@ struct MissionEditorRequest: Identifiable, Equatable {
 }
 
 /// Missions: a standing direction the workspace keeps a bot working on in cycles (`bots/missions.rs`). The
-/// server runs them; the app shows them, lets the person set, change, pause and stop them, and gives a new
+/// server runs them; the app shows them, lets the person set, change and clear them, and gives a new
 /// bot the mission it was created with.
 extension AppStore {
     static let pendingMissionsKey = "herdrPendingMissions"
 
-    /// The bot's mission that is active or paused.
+    /// The bot's live (active) mission.
     func liveMission(for bot: Bot) -> HerdrClient.ServerMission? {
         herdrMissions[bot.id].flatMap { $0.isLive ? $0 : nil }
     }
@@ -141,7 +141,18 @@ extension AppStore {
             verified.isMainBot = createsHerdrBots(bot)
             verified.baseline = latest
             let direction = verified.objective.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !direction.isEmpty, direction.count <= MissionCopy.objectiveLimit,
+            if direction.isEmpty {
+                guard latest != nil else { return "Check the mission direction and daily budget." }
+                let cleared: HerdrClient.ServerMission?
+                do {
+                    cleared = try await client.setMission("", intervalSeconds: nil, dailyBudgetUSD: nil, for: bot.id)
+                } catch HerdrClient.Failure.http(422, _) {
+                    cleared = try await client.changeMission(.stop, for: bot.id)
+                }
+                herdrMissions[bot.id] = cleared
+                return nil
+            }
+            guard direction.count <= MissionCopy.objectiveLimit,
                   let amount = MissionCopy.budget(verified.budget) else { return "Check the mission direction and daily budget." }
             let wakeMode = latest == nil ? verified.wakeMode : verified.editedWakeMode
             let set = try await client.setMission(direction, intervalSeconds: verified.editedRhythm,

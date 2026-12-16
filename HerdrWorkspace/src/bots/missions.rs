@@ -36,8 +36,8 @@ const MAX_INTERVAL: i64 = 7 * 86_400;
 const MAX_BUDGET_USD: f64 = 10_000.0;
 /// A cycle that was typed and has no reply after this long is missed; its late report still counts.
 const CYCLE_MS: i64 = 2 * 3_600_000;
-/// Missed cycles in a row after which the mission pauses: the agent does not work.
-const MISSED_PAUSE: i64 = 3;
+/// Missed cycles in a row after which the chief of staff (or person) is alerted; the mission stays active.
+const MISSED_TELL: i64 = 3;
 /// Cycles without a new result after which the next one starts with a review of the approach.
 const STALL_REVIEW: i64 = 2;
 /// Cycles without a new result after which the person and the chief of staff are told.
@@ -252,9 +252,9 @@ pub(crate) struct Mission {
     pub id: i64,
     pub bot: String,
     pub objective: String,
-    /// `active`, `paused` or `stopped`.
+    /// `active` or `stopped` (legacy rows before v158 could be `paused`).
     pub state: String,
-    /// Why it is paused: `person`, `budget` (until tomorrow) or `silent` (its agent gave no results).
+    /// Legacy pause reason; always `None` after v158 (missions cannot be paused).
     pub pause: Option<String>,
     pub interval_seconds: i64,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -530,6 +530,11 @@ fn day(at_ms: i64) -> String {
         .unwrap_or_default()
 }
 
+fn next_utc_midnight_ms(now_ms: i64) -> i64 {
+    const DAY_MS: i64 = 86_400_000;
+    (now_ms.div_euclid(DAY_MS) + 1) * DAY_MS
+}
+
 fn every(seconds: i64) -> String {
     let seconds = u64::try_from(seconds).unwrap_or(0);
     if seconds >= 86_400 && seconds.is_multiple_of(86_400) {
@@ -695,6 +700,8 @@ pub(crate) struct FleetDigestEntry {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_cycle_value: Option<CycleValue>,
     pub consecutive_low_value: i64,
+    pub missed: i64,
+    pub over_budget: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hours_since_last_wake: Option<f64>,
     pub eligible: bool,
@@ -862,6 +869,8 @@ fn format_digest_entry(
 ) -> String {
     let tag = if entry.cleanup_due {
         "eligible,cleanup_due"
+    } else if entry.over_budget {
+        "skip_recommended,over_budget"
     } else if entry.skip_recommended {
         "skip_recommended"
     } else {
@@ -881,6 +890,9 @@ fn format_digest_entry(
         "- {} | {} | todos:{} | cards:{} | val:{}({}) | ago:{}",
         entry.bot, tag, todos, entry.open_person_cards, val, entry.consecutive_low_value, wake
     );
+    if entry.missed > 0 {
+        line.push_str(&format!(" | missed:{}", entry.missed));
+    }
     if entry.stale_todos > 0 {
         let age = entry
             .stale_oldest_hours
@@ -954,8 +966,7 @@ pub(crate) fn fleet_digest(
         )? as usize;
         let hours_since_last_wake = last_wake_ms(db, &mission)?
             .map(|at| ((now - at).max(0) as f64 / 3_600_000.0 * 10.0).round() / 10.0);
-        let over_budget =
-            mission.wake_mode == WakeMode::MainDirected && mission.is_over_budget(&today);
+        let over_budget = mission.is_over_budget(&today);
         let cleanup_cooldown_active = mission
             .last_cleanup_nudge_ms
             .is_some_and(|at| now.saturating_sub(at) < CLEANUP_NUDGE_COOLDOWN_MS);
@@ -985,6 +996,8 @@ pub(crate) fn fleet_digest(
             open_person_cards,
             last_cycle_value: mission.last_cycle_value,
             consecutive_low_value: mission.consecutive_low_value,
+            missed: mission.missed,
+            over_budget,
             hours_since_last_wake,
             eligible,
             skip_recommended,
@@ -1098,7 +1111,7 @@ impl Mission {
                 "You are the person's chief of staff. Your cycle is about the whole team, not specialist work: do not do what a specialist bot owns.\n\
                  This cycle: 1) review the pre-computed 0-token Fleet Mission Digest below (no polling tool calls needed) and wake ONLY bots with genuine unblocked Todos, `cleanup_due` stalling Todos (pass `cleanup: true` / `--cleanup` to direct them to verify & `todo_done` completed items, `todo_dismiss` obsolete/superseded items, or escalate blockers per #45199/#45429), or high-leverage mission opportunities (typically 0–3 bots per heartbeat) using MCP `mission_wake` (with a targeted `focus`); NEVER wake `skip_recommended` bots unless a cross-bot priority explicitly overrides backoff; \
                  2) answer open mission questions that are yours to decide with a tell to that bot, and collect the ones only the person can decide into one batch for him; \
-                 3) for a mission that stalls, misses cycles or is paused, find out why and unblock or redirect its bot; \
+                 3) if a mission stalls, misses cycles, hits budget or backs off, find why and unblock or redirect it; \
                  4) settle overlap or conflict between missions, and set or change a bot's mission (MCP `mission_set` with `bot`) when the person's interest calls for it; \
                  5) pass on what arrived (mail, WhatsApp, events, numbers) to the bot whose mission it serves.\n",
             );
@@ -1215,7 +1228,8 @@ impl Mission {
         Ok(text)
     }
 
-    /// A cycle brought no report. After a few in a row the mission pauses: its agent does not work.
+    /// A cycle brought no report. Keep counting misses so the chief of staff can unblock the bot,
+    /// without ever pausing the mission.
     fn miss(&mut self, ctx: &Ctx<'_>, why: &str) -> rusqlite::Result<()> {
         self.missed += 1;
         self.attempt = None;
@@ -1224,21 +1238,25 @@ impl Mission {
         self.detail = why.chars().take(TEXT_CHARS).collect();
         self.next_ms = ctx.now + self.interval_seconds * 1_000;
         log(ctx, self, "missed", why)?;
-        if self.missed >= MISSED_PAUSE && self.state == "active" {
-            self.state = "paused".into();
-            self.pause = Some("silent".into());
+        if self.missed > 0 && self.missed % MISSED_TELL == 0 && self.state == "active" {
             let name = notes::line(&super::name_of(ctx.db, &self.bot));
+            let heard = tell_chief(
+                ctx,
+                &self.bot,
+                &format!("mission:{}:missed:{}", self.id, self.cycle),
+                &format!(
+                    "The mission of the bot {name} missed {} cycles in a row without a result. Read {name}'s terminal for what its agent is doing or waiting on.",
+                    self.missed
+                ),
+            )?;
             told(
                 ctx,
                 self,
-                &format!("Mission paused: {} cycles in a row brought no result. {why} Resume it when {name}'s agent works again.", self.missed),
-                true,
-            )?;
-            tell_chief(
-                ctx,
-                &self.bot,
-                &format!("mission:{}:silent:{}", self.id, self.cycle),
-                &format!("The mission of the bot {name} paused: {} cycles in a row brought no result. Read {name}'s terminal for what its agent is doing or waiting on.", self.missed),
+                &format!(
+                    "Mission: {} cycles in a row brought no result. {why} {name}'s mission stays active.",
+                    self.missed
+                ),
+                !heard,
             )?;
         }
         Ok(())
@@ -1433,6 +1451,8 @@ pub(crate) fn set(
                 }
             }
             if matches!(author, Author::Person) {
+                let today = day(ctx.now);
+                let was_over_budget = mission.is_over_budget(&today);
                 if let Some(interval) = options.interval_seconds {
                     // A shorter rhythm brings the next cycle forward.
                     mission.next_ms = mission.next_ms.min(ctx.now + interval * 1_000);
@@ -1446,11 +1466,12 @@ pub(crate) fn set(
                 } else if options.daily_budget_usd.is_some() {
                     mission.daily_budget_usd = options.daily_budget_usd;
                 }
-                if mission.pause.as_deref() == Some("budget")
-                    && mission.daily_budget_usd.is_none_or(|budget| mission.spent_today_usd < budget)
-                {
+                if mission.state == "paused" {
                     mission.state = "active".into();
                     mission.pause = None;
+                }
+                if was_over_budget && !mission.is_over_budget(&today) {
+                    mission.next_ms = mission.next_ms.min(ctx.now);
                 }
             }
             save(ctx, &mission)?;
@@ -1508,6 +1529,70 @@ pub(crate) fn set(
     Ok(Ok(one(ctx.db, id)?.expect("the mission exists")))
 }
 
+/// Sets or updates the bot's mission, or clears/stops the active mission when `objective` is empty.
+pub(crate) fn save_or_clear(
+    ctx: &Ctx<'_>,
+    bot: &Bot,
+    objective: &str,
+    options: &Options,
+    author: Author<'_>,
+) -> rusqlite::Result<Result<Option<Mission>, String>> {
+    if !objective.trim().is_empty() {
+        return Ok(set(ctx, bot, objective, options, author)?.map(Some));
+    }
+    let name = notes::line(&bot.name);
+    if bot.sleeping && !matches!(author, Author::Person) {
+        return Ok(Err("This bot is sleeping until woken.".into()));
+    }
+    if !matches!(author, Author::Person) && !bot.takes_initiative
+        || matches!(author, Author::Chief(chief, _) if !chief.takes_initiative)
+    {
+        return Ok(Err("Takes initiative is off. Only the person can set this mission.".into()));
+    }
+    let (by, reason) = match &author {
+        Author::Person => (None, ""),
+        Author::Bot(reason) => (Some(name.clone()), reason.trim()),
+        Author::Chief(chief, reason) => (
+            Some(format!("{} (chief of staff)", notes::line(&chief.name))),
+            reason.trim(),
+        ),
+    };
+    if by.is_some() && clean(reason, TEXT_CHARS).is_none() {
+        return Ok(Err("Say why in `reason`: the person reads it.".into()));
+    }
+    let reason = clean(reason, TEXT_CHARS).unwrap_or_default();
+    let Some(existing) = live(ctx.db, &bot.id)? else {
+        return Ok(Ok(None));
+    };
+    if matches!(author, Author::Bot(_))
+        && existing.changed_ms.is_some_and(|changed| changed > ctx.now - BOT_CHANGE_MS)
+    {
+        return Ok(Err("You changed your mission within the last day. Keep the idea with `mission_note` and decide again tomorrow.".into()));
+    }
+    if let Some(who) = &by {
+        let why = if reason.is_empty() { String::new() } else { format!(" Reason: {reason}") };
+        log(
+            ctx,
+            &existing,
+            "changed",
+            &format!("Mission cleared by {who}. It was: {}.{why}", plans::one_line(&existing.objective, 300)),
+        )?;
+    }
+    let stopped = stop(ctx, &bot.id)?;
+    if let (Some(who), Some(mission)) = (&by, &stopped) {
+        told(
+            ctx,
+            mission,
+            &format!(
+                "{who} cleared {name}'s mission. Reason: {reason} (It was: {}.) Set it again in the mission panel if you disagree.",
+                plans::one_line(&existing.objective, 200)
+            ),
+            true,
+        )?;
+    }
+    Ok(Ok(stopped))
+}
+
 /// The app registers the new bot before delivering its main bot's creation decision.
 pub(super) fn plant(ctx: &Ctx<'_>, bot: &Bot, chief_id: &str, objective: &str, reason: &str) -> rusqlite::Result<Result<Mission, String>> {
     let Some(chief) = super::main_bot(ctx.db)?.filter(|c| c.id == chief_id && c.id != bot.id) else {
@@ -1534,34 +1619,25 @@ pub(super) fn hold_untyped(db: &rusqlite::Connection, bot: &str) -> rusqlite::Re
     Ok(())
 }
 
-/// The person pauses the mission. A cycle its agent is already working on is not interrupted.
-pub(crate) fn pause(ctx: &Ctx<'_>, bot: &str) -> rusqlite::Result<Option<Mission>> {
-    let Some(mut mission) = live(ctx.db, bot)?.filter(|mission| mission.pause.as_deref() != Some("person")) else {
-        return Ok(None);
-    };
-    drop_pending(ctx, mission.id)?;
-    mission.state = "paused".into();
-    mission.pause = Some("person".into());
-    save(ctx, &mission)?;
-    one(ctx.db, mission.id)
+/// Mission pausing is disabled (#46185): a mission stays active as long as its direction is set.
+pub(crate) fn pause(_ctx: &Ctx<'_>, _bot: &str) -> Result<Mission, String> {
+    Err("Missions cannot be paused. Clear the mission direction or stop the mission instead.".into())
 }
 
-/// A paused mission goes on with its next cycle now.
+/// Harmlessly unpauses any legacy paused row if an older client calls `/resume`.
 pub(crate) fn resume(ctx: &Ctx<'_>, bot: &str) -> rusqlite::Result<Option<Mission>> {
-    let Some(mut mission) = live(ctx.db, bot)?.filter(|mission| mission.state == "paused") else {
+    let Some(mut mission) = live(ctx.db, bot)? else {
         return Ok(None);
     };
+    if mission.state != "paused" {
+        return Ok(Some(mission));
+    }
     mission.missed = 0;
     mission.consecutive_low_value = 0;
     mission.backoff_until_ms = None;
     if mission.spend_day.as_deref() != Some(&day(ctx.now)) {
         mission.spend_day = Some(day(ctx.now));
         mission.spent_today_usd = 0.0;
-    }
-    if mission.daily_budget_usd.is_some_and(|budget| mission.spent_today_usd >= budget) {
-        mission.pause = Some("budget".into());
-        save(ctx, &mission)?;
-        return one(ctx.db, mission.id);
     }
     mission.state = "active".into();
     mission.pause = None;
@@ -1798,10 +1874,11 @@ pub(super) fn needs_capacity(db: &rusqlite::Connection, now: i64) -> rusqlite::R
     let due = db.prepare_cached(
         "SELECT EXISTS(SELECT 1 FROM bot_missions m JOIN bots b ON b.id=m.bot
          WHERE m.attempt IS NULL AND b.removed_ms IS NULL AND NOT b.sleeping AND b.takes_initiative
+           AND m.state='active'
            AND (m.wake_mode='self_timer' OR m.wake_pending!=0)
            AND (m.wake_pending!=0 OR m.backoff_until_ms IS NULL OR m.backoff_until_ms<=?1)
-           AND ((m.state='active' AND (m.next_ms<=?1 OR m.wake_pending!=0)) OR (m.state='paused' AND m.pause='budget'
-                AND (m.spend_day IS NOT ?2 OR m.daily_budget_usd IS NULL OR m.spent_today_usd<m.daily_budget_usd)))
+           AND (m.next_ms<=?1 OR m.wake_pending!=0)
+           AND (m.daily_budget_usd IS NULL OR m.spend_day IS NOT ?2 OR m.spent_today_usd < m.daily_budget_usd)
            AND NOT EXISTS(SELECT 1 FROM bot_outbox WHERE bot=m.bot AND state IN ('pending','typing')))",
     )?.query_row(params![now, day(now)], |r| r.get::<_, bool>(0))?;
     Ok(due && admission_open(db, now)?)
@@ -1838,32 +1915,22 @@ pub(super) fn advance(ctx: &Ctx<'_>, agents: Option<&[crate::core::Terminal]>, o
          AND NOT EXISTS (SELECT 1 FROM bots WHERE id=bot_missions.bot AND sleeping)",
         [&today],
     )?;
-    // Auto-resume budget-paused main_directed missions on UTC day rollover (or budget lift)
-    // without auto-starting a cycle unless wake_pending is set.
-    ctx.db.execute(
-        "UPDATE bot_missions SET state='active',pause=NULL,next_ms=min(next_ms,?1),updated_ms=?1
-         WHERE wake_mode='main_directed' AND state='paused' AND pause='budget'
-           AND attempt IS NULL
-           AND (daily_budget_usd IS NULL OR spent_today_usd < daily_budget_usd)
-           AND EXISTS (SELECT 1 FROM bots WHERE id=bot_missions.bot AND removed_ms IS NULL AND NOT sleeping AND takes_initiative)",
-        [ctx.now],
-    )?;
     spread_four_hour_missions(ctx)?;
     let due: Vec<Mission> = ctx
         .db
         .prepare_cached(&format!(
             "SELECT {MISSION} FROM bot_missions
              WHERE attempt IS NULL
+               AND state='active'
                AND NOT EXISTS(SELECT 1 FROM bots WHERE id=bot_missions.bot AND (NOT takes_initiative OR sleeping) AND removed_ms IS NULL)
                AND (wake_mode='self_timer' OR wake_pending!=0)
                AND (wake_pending!=0 OR backoff_until_ms IS NULL OR backoff_until_ms<=?1)
-               AND ((state='active' AND (next_ms<=?1 OR wake_pending!=0))
-                    OR (state='paused' AND pause='budget' AND (daily_budget_usd IS NULL OR spent_today_usd < daily_budget_usd)))
+               AND (next_ms<=?1 OR wake_pending!=0)
              ORDER BY next_ms,id LIMIT 64"
         ))?
         .query_map([ctx.now], read_mission)?
         .collect::<Result<_, _>>()?;
-    // Consume this sample at most once, but still process removals and budget pauses for the rest.
+    // Consume this sample at most once, but still process removals and daily-budget skips for the rest.
     let mut sample = if !due.is_empty() && admission_open(ctx.db, ctx.now)? { agents } else { None };
     let mut admitted = 0;
     for mut mission in due {
@@ -1875,12 +1942,6 @@ pub(super) fn advance(ctx: &Ctx<'_>, agents: Option<&[crate::core::Terminal]>, o
             save(ctx, &mission)?;
             continue;
         };
-        if mission.state == "paused" {
-            // Paused for the day's budget: a new day starts with a new one.
-            mission.state = "active".into();
-            mission.pause = None;
-            mission.next_ms = mission.next_ms.min(ctx.now);
-        }
         let waiting: bool = ctx.db.query_row(
             "SELECT EXISTS(SELECT 1 FROM bot_outbox WHERE bot=?1 AND state IN ('pending','typing'))",
             [&mission.bot],
@@ -1892,16 +1953,23 @@ pub(super) fn advance(ctx: &Ctx<'_>, agents: Option<&[crate::core::Terminal]>, o
         if let Some(budget) = mission.daily_budget_usd
             && mission.spent_today_usd >= budget
         {
-            mission.state = "paused".into();
-            mission.pause = Some("budget".into());
+            // Keep state='active' (never pause for daily budget); defer until UTC midnight rollover.
+            let tomorrow_utc = next_utc_midnight_ms(ctx.now);
+            let notify_budget = mission.next_ms < tomorrow_utc;
             mission.wake_pending = false;
+            mission.next_ms = mission.next_ms.max(tomorrow_utc);
             save(ctx, &mission)?;
-            told(
-                ctx,
-                &mission,
-                &format!("Mission paused until tomorrow: today's budget is used (${:.2} of ${budget:.2}).", mission.spent_today_usd),
-                false,
-            )?;
+            if notify_budget {
+                told(
+                    ctx,
+                    &mission,
+                    &format!(
+                        "Daily mission budget reached (${:.2} of ${budget:.2}). Next cycle waits until tomorrow (UTC).",
+                        mission.spent_today_usd
+                    ),
+                    false,
+                )?;
+            }
             continue;
         }
         // Main bot heartbeat: quiet overnight (23:00–07:00 person local TZ unless urgent P0/P1)
@@ -2102,17 +2170,21 @@ pub(crate) fn set_by_bot(
             }
         }
     };
-    let set = match &other {
-        Some(other) => set(ctx, other, objective, &Options::default(), Author::Chief(bot, reason))?,
-        None => set(ctx, bot, objective, &Options::default(), Author::Bot(reason))?,
+    let target_name = notes::line(&other.as_ref().map_or(bot.name.clone(), |other| other.name.clone()));
+    let saved = match &other {
+        Some(other) => save_or_clear(ctx, other, objective, &Options::default(), Author::Chief(bot, reason))?,
+        None => save_or_clear(ctx, bot, objective, &Options::default(), Author::Bot(reason))?,
     };
-    Ok(set.map(|mission| {
-        format!(
-            "The mission of {} is now: {} The person was told. Cycles come every {}.",
-            notes::line(&other.as_ref().map_or(bot.name.clone(), |other| other.name.clone())),
+    Ok(saved.map(|mission| match mission {
+        Some(mission) if mission.state == "stopped" => {
+            format!("Cleared {target_name}'s mission. The person was told.")
+        }
+        Some(mission) => format!(
+            "The mission of {target_name} is now: {} The person was told. Cycles come every {}.",
             mission.objective,
             every(mission.interval_seconds)
-        )
+        ),
+        None => format!("{target_name} already has no active mission."),
     }))
 }
 
@@ -2196,18 +2268,18 @@ pub(crate) fn board(
     let mut lines: Vec<String> = Vec::new();
     let others: Vec<&Mission> = missions.iter().filter(|mission| Some(mission.bot.as_str()) != except).collect();
     let mut used = 0;
+    let today = day(now);
     for (at, mission) in others.iter().enumerate() {
         let name = notes::line(&super::name_of(db, &mission.bot));
-        let state = match (mission.state.as_str(), mission.pause.as_deref()) {
-            ("paused", Some(why)) => format!("paused ({why})"),
-            (state, _) => state.to_owned(),
-        };
         let mut meta = vec![
-            state,
+            mission.state.clone(),
             mission.wake_mode.as_str().to_owned(),
             format!("cycle {}", mission.cycle),
             format!("every {}", every(mission.interval_seconds)),
         ];
+        if mission.is_over_budget(&today) {
+            meta.push("daily budget reached".to_owned());
+        }
         if let Some(val) = mission.last_cycle_value {
             if mission.consecutive_low_value > 0 {
                 meta.push(format!("value: {} ({}x)", val.as_str(), mission.consecutive_low_value));
@@ -2303,8 +2375,19 @@ pub(crate) fn status_text(ctx: &Ctx<'_>, bot: &Bot) -> rusqlite::Result<String> 
     let mut lines = vec![header];
     if !stale.is_empty() { lines.push(stale); }
     lines.push(format!("Objective: {}", mission.objective));
+    let today = day(ctx.now);
     if let Some(budget) = mission.daily_budget_usd {
-        lines.push(format!("Daily budget: ${:.2} of ${budget:.2} spent today", mission.spent_today_usd));
+        let spent_today = if mission.spend_day.as_deref() == Some(today.as_str()) {
+            mission.spent_today_usd
+        } else {
+            0.0
+        };
+        let suffix = if spent_today >= budget {
+            " (daily cap reached; waits until tomorrow UTC)"
+        } else {
+            ""
+        };
+        lines.push(format!("Daily budget: ${spent_today:.2} of ${budget:.2} spent today{suffix}"));
     }
     if let Some(attempt) = mission.attempt.as_deref().or(mission.late_attempt.as_deref()) {
         lines.push(format!("Cycle token waiting for a report: {attempt}"));
@@ -2494,27 +2577,31 @@ mod tests {
     }
 
     #[test]
-    fn cutover_excludes_sleeping_disabled_paused_and_over_budget_missions() {
-        let f = Fixture::new(&["Owner", "Sleeping", "Disabled", "Paused", "Spent"]);
-        for name in ["Owner", "Sleeping", "Disabled", "Paused", "Spent"] {
+    fn cutover_excludes_sleeping_disabled_stopped_and_over_budget_missions() {
+        let f = Fixture::new(&["Chief", "Owner", "Sleeping", "Disabled", "Stopped", "Spent"]);
+        for name in ["Owner", "Sleeping", "Disabled", "Stopped", "Spent"] {
             person(&f, name, "Check sources", self_timer());
         }
         let sleeping = f.bot("Sleeping");
         f.at(NOON, |ctx| {
             testing::set_sleeping(ctx.db, &sleeping, true, ctx.now)?;
             ctx.db.execute("UPDATE bots SET takes_initiative=0 WHERE id=?1", [testing::id_of("Disabled")])?;
-            pause(ctx, &testing::id_of("Paused"))?;
+            stop(ctx, &testing::id_of("Stopped"))?;
             ctx.db.execute("UPDATE bot_missions SET spend_day=?1,daily_budget_usd=1,spent_today_usd=1 WHERE bot=?2",
                 params![day(ctx.now), testing::id_of("Spent")])?;
             Ok(())
         });
         assert_eq!(f.at(NOON, advance), 1);
         assert!(f.mission("Owner").running);
-        for name in ["Sleeping", "Disabled", "Paused", "Spent"] {
+        for name in ["Sleeping", "Disabled", "Stopped"] {
             let held = f.mission(name);
             assert_eq!((held.next_ms, held.cycle, held.running), (NOON, 0, false));
         }
-        assert_eq!(f.mission("Spent").pause.as_deref(), Some("budget"));
+        let spent = f.mission("Spent");
+        assert_eq!(spent.state, "active", "over-budget mission stays active (never paused)");
+        assert_eq!(spent.pause, None);
+        assert_eq!((spent.cycle, spent.running), (0, false));
+        assert_eq!(spent.next_ms, next_utc_midnight_ms(NOON));
         assert!(!f.at(NOON + MINUTE, |ctx| needs_capacity(ctx.db, ctx.now)));
     }
 
@@ -2794,7 +2881,7 @@ mod tests {
     }
 
     #[test]
-    fn missed_cycles_pause_the_mission_and_a_late_report_still_counts() {
+    fn missed_cycles_never_pause_mission_and_surface_to_chief_and_late_report_still_counts() {
         let f = Fixture::new(&["Chief", "Growth"]);
         person(&f, "Growth", "Make the app known", Options { interval_seconds: Some(3 * 3_600), wake_mode: Some(WakeMode::SelfTimer), ..Options::default() });
         assert_eq!(f.at(NOON, advance), 1);
@@ -2808,7 +2895,7 @@ mod tests {
         let caught = f.mission("Growth");
         assert_eq!((caught.missed, caught.detail.as_str()), (0, "Shipped the post"));
 
-        // Three cycles in a row without a result: the agent does not work, and the person is alerted.
+        // Three cycles in a row without a result: mission NEVER pauses; chief of staff sees it in flags, digest, and board.
         let mut now = NOON + 6 * HOUR;
         for _ in 0..3 {
             assert_eq!(f.at(now, advance), 1);
@@ -2816,41 +2903,72 @@ mod tests {
             assert_eq!(f.at(now + 2 * HOUR, overdue), 1);
             now += 6 * HOUR;
         }
-        let paused = f.mission("Growth");
-        assert_eq!((paused.state.as_str(), paused.pause.as_deref()), ("paused", Some("silent")));
+        let still_active = f.mission("Growth");
+        assert_eq!((still_active.state.as_str(), still_active.pause.as_deref(), still_active.missed), ("active", None, 3));
         let told = lines(&f.history, "Growth", "notice").last().unwrap().clone();
-        assert!(told.1.starts_with("Mission paused: 3 cycles in a row brought no result.") && told.2, "{}", told.1);
-        assert_eq!(f.at(now, advance), 0);
-        let bot = f.bot("Growth");
-        assert_eq!(f.at(now, |ctx| resume(ctx, &bot.id)).unwrap().state, "active");
+        assert!(told.1.contains("3 cycles in a row brought no result") && told.1.contains("stays active"), "{}", told.1);
+        assert!(!told.2, "chief of staff hears first when present");
+        let flagged: String = f.history.db().unwrap()
+            .query_row("SELECT text FROM bot_flags WHERE kind='mission' ORDER BY id DESC LIMIT 1", [], |row| row.get(0))
+            .unwrap();
+        assert!(flagged.contains("missed 3 cycles in a row"), "{flagged}");
+        let chief_id = testing::id_of("Chief");
+        let digest = fleet_digest(&f.history.db().unwrap(), &chief_id, now).unwrap();
+        let entry = digest.entries.iter().find(|e| e.bot == "Growth").unwrap();
+        assert_eq!(entry.missed, 3);
+        assert!(digest.text.contains("missed:3"), "{}", digest.text);
+        let board_text = board(&f.history.db().unwrap(), Some(&chief_id), now, chrono_tz::UTC, 12_000).unwrap();
+        assert!(board_text.contains("Missed 3 cycles."), "{board_text}");
+
+        // Next cycle still runs on schedule (never paused), and a 4th miss increments missed to 4.
         assert_eq!(f.at(now, advance), 1);
+        f.typed("Growth", now);
+        assert_eq!(f.at(now + 2 * HOUR, overdue), 1);
+        let fourth = f.mission("Growth");
+        assert_eq!((fourth.state.as_str(), fourth.pause.as_deref(), fourth.missed), ("active", None, 4));
     }
 
     #[test]
-    fn the_person_pauses_edits_and_stops_and_bad_input_is_refused() {
-        let f = Fixture::new(&["Growth"]);
+    fn the_person_edits_clears_and_stops_and_pause_is_disabled() {
+        let f = Fixture::new(&["Jarvis", "Growth"]);
         let bot = f.bot("Growth");
+        let jarvis = f.bot("Jarvis");
         let refuse = |objective: &str, options: Options| f.at(NOON, |ctx| set(ctx, &bot, objective, &options, Author::Person)).unwrap_err();
         assert!(refuse(" ", Options::default()).starts_with("Give the mission in plain text"));
         assert_eq!(refuse("x", Options { interval_seconds: Some(60), ..Options::default() }), "Set a rhythm between 15 minutes and 7 days.");
         assert!(refuse("x", Options { daily_budget_usd: Some(0.0), ..Options::default() }).starts_with("Set a daily budget above $0"));
 
-        let set = person(&f, "Growth", "Make the app known", Options { daily_budget_usd: Some(5.0), ..Options::default() });
+        let set = person(&f, "Growth", "Make the app known", Options { daily_budget_usd: Some(5.0), wake_mode: Some(WakeMode::SelfTimer), ..Options::default() });
         f.cycle("Growth", NOON, "progress", "Listed the repo", "");
         let edited = f.at(NOON + HOUR, |ctx| set_(ctx, &bot, "Make the app known in Poland", Options { interval_seconds: Some(1_800), no_budget: true, ..Options::default() }));
         assert_eq!((edited.id, edited.interval_seconds, edited.daily_budget_usd, edited.cycle), (set.id, 1_800, None, 1));
         assert_eq!(edited.next_ms, NOON + HOUR + 1_800_000, "a shorter rhythm brings the next cycle forward");
-        assert_eq!(f.at(NOON + HOUR, |ctx| pause(ctx, &bot.id)).unwrap().pause.as_deref(), Some("person"));
-        assert_eq!(f.at(NOON + 3 * HOUR, advance), 0);
-        assert!(f.at(NOON + 3 * HOUR, |ctx| run_now(ctx, &bot.id)).is_none(), "a paused mission is resumed, not run");
-        f.at(NOON + 3 * HOUR, |ctx| resume(ctx, &bot.id)).unwrap();
-        assert_eq!(f.at(NOON + 3 * HOUR, advance), 1);
-        let stopped = f.at(NOON + 3 * HOUR, |ctx| stop(ctx, &bot.id)).unwrap();
-        assert_eq!((stopped.state.as_str(), stopped.running), ("stopped", false));
-        assert!(pending(&f.history).is_empty(), "the waiting cycle is not typed");
+
+        // Pause is disabled and returns an explicit error; mission stays active.
+        let pause_err = f.at(NOON + HOUR, |ctx| Ok(pause(ctx, &bot.id))).unwrap_err();
+        assert!(pause_err.contains("cannot be paused"), "{pause_err}");
+        assert_eq!(f.mission("Growth").state, "active");
+
+        // Run now works on an active idle mission.
+        assert!(f.at(NOON + HOUR, |ctx| run_now(ctx, &bot.id)).is_some());
+        assert_eq!(f.at(NOON + HOUR, advance), 1);
+
+        // Saving an empty/whitespace objective clears/stops the active mission cleanly and drops pending outbox.
+        let cleared = f.at(NOON + HOUR, |ctx| save_or_clear(ctx, &bot, "   \n ", &Options::default(), Author::Person)).unwrap().unwrap();
+        assert_eq!((cleared.state.as_str(), cleared.running), ("stopped", false));
+        assert!(pending(&f.history).is_empty(), "the waiting cycle is dropped when cleared");
         assert_eq!(f.at(NOON + 9 * HOUR, advance), 0);
-        // A new mission after a stopped one starts its own journal.
-        assert_ne!(person(&f, "Growth", "Sell the app", Options::default()).id, set.id);
+        // Clearing when no mission is active returns Ok(None) cleanly.
+        assert!(f.at(NOON + 9 * HOUR, |ctx| save_or_clear(ctx, &bot, "", &Options::default(), Author::Person)).unwrap().is_none());
+
+        // A new mission after a cleared one starts its own journal, and chief of staff can clear via set_by_bot("").
+        let second = person(&f, "Growth", "Sell the app", self_timer());
+        assert_ne!(second.id, set.id);
+        let msg = f.at(NOON + 10 * HOUR, |ctx| set_by_bot(ctx, &jarvis, "   ", "Shifting focus", Some("Growth"))).unwrap();
+        assert!(msg.contains("Cleared Growth's mission"), "{msg}");
+        assert_eq!(f.mission("Growth").state, "stopped");
+        let notice = lines(&f.history, "Growth", "notice").last().unwrap().clone();
+        assert!(notice.1.contains("cleared Growth's mission") && notice.2, "{}", notice.1);
     }
 
     #[test]
@@ -2939,13 +3057,17 @@ mod tests {
     }
 
     #[test]
-    fn utc_rollover_counts_reports_while_paused_on_the_day_received() {
+    fn utc_rollover_skips_over_budget_while_staying_active_and_resumes_next_day() {
         let f = Fixture::new(&["Chief", "Growth"]);
         let launch = &f.sessions[1].1;
         person(&f, "Growth", "Check sources", Options { daily_budget_usd: Some(5.0), wake_mode: Some(WakeMode::SelfTimer), ..Options::default() });
         let midnight = (NOON / BOT_CHANGE_MS + 1) * BOT_CHANGE_MS;
         usage(&f, launch, "one", 5.0, midnight - 2 * MINUTE);
         assert_eq!(f.at(midnight - 2 * MINUTE, advance), 0);
+        let capped = f.mission("Growth");
+        assert_eq!((capped.state.as_str(), capped.pause.as_deref()), ("active", None));
+        assert_eq!(capped.next_ms, midnight);
+        assert!(!f.at(midnight - MINUTE, |ctx| needs_capacity(ctx.db, ctx.now)));
         usage(&f, launch, "one", 9.0, midnight - MINUTE);
         assert_eq!(f.mission("Growth").spent_today_usd, 9.0);
         usage(&f, launch, "one", 9.5, midnight);
@@ -2954,23 +3076,31 @@ mod tests {
     }
 
     #[test]
-    fn resume_preserves_the_daily_cap_until_raised_or_a_new_day() {
+    fn daily_budget_cap_stays_active_and_raising_budget_wakes_same_day() {
         let f = Fixture::new(&["Growth"]);
         let bot = f.bot("Growth");
         person(&f, "Growth", "Check sources", Options { daily_budget_usd: Some(2.0), ..Options::default() });
         usage(&f, &f.sessions[0].1, "one", 2.0, NOON);
         assert_eq!(f.at(NOON, advance), 0);
+        let capped = f.mission("Growth");
+        assert_eq!((capped.state.as_str(), capped.pause.as_deref(), capped.running), ("active", None, false));
         let notices = lines(&f.history, "Growth", "notice").len();
-        f.history.db().unwrap().execute("UPDATE bot_missions SET pause='silent',missed=?1 WHERE bot=?2",
-            params![MISSED_PAUSE, bot.id]).unwrap();
-        let held = f.at(NOON, |ctx| resume(ctx, &bot.id)).unwrap();
-        assert_eq!(held.missed, 0);
-        assert_eq!(held.pause.as_deref(), Some("budget"));
-        assert_eq!(f.at(NOON, advance), 0);
+        assert_eq!(notices, 1);
+        // Repeat ticks on the same day do not spam duplicate budget notices or wake.
+        assert_eq!(f.at(NOON + HOUR, advance), 0);
         assert_eq!(lines(&f.history, "Growth", "notice").len(), notices);
-        let active = person(&f, "Growth", "Check sources", Options { daily_budget_usd: Some(3.0), ..Options::default() });
-        assert_eq!(active.state, "active");
-        assert_eq!(f.at(NOON, advance), 1);
+        // Legacy resume on a manually-seeded paused row unpauses to active (never sets pause='budget'),
+        // while the daily cap still skips wakes until budget is raised or UTC rolls over.
+        f.history.db().unwrap().execute("UPDATE bot_missions SET state='paused',pause='silent',missed=3 WHERE bot=?1",
+            [&bot.id]).unwrap();
+        let unpaused = f.at(NOON + HOUR, |ctx| resume(ctx, &bot.id)).unwrap();
+        assert_eq!((unpaused.state.as_str(), unpaused.pause.as_deref(), unpaused.missed), ("active", None, 0));
+        assert_eq!(f.at(NOON + HOUR, advance), 0);
+        assert_eq!(f.mission("Growth").state, "active");
+        // Raising the budget lets the mission run immediately on the same UTC day.
+        let raised = person(&f, "Growth", "Check sources", Options { daily_budget_usd: Some(3.0), ..Options::default() });
+        assert_eq!((raised.state.as_str(), raised.pause.as_deref()), ("active", None));
+        assert_eq!(f.at(NOON + HOUR, advance), 1);
     }
 
     #[test]
@@ -3179,8 +3309,8 @@ mod tests {
         // Overnight at 02:00 UTC (NOON is 12:00 UTC -> +14h is 02:00 UTC next day).
         let overnight = NOON + 14 * HOUR;
         assert!(!in_waking_hours(overnight, chrono_tz::UTC));
-        // Pause Standalone so only Jarvis and Worker are active.
-        f.at(NOON, |ctx| pause(ctx, &testing::id_of("Standalone")));
+        // Stop Standalone so only Jarvis and Worker are active.
+        f.at(NOON, |ctx| stop(ctx, &testing::id_of("Standalone")));
         f.history
             .db()
             .unwrap()
@@ -3892,11 +4022,9 @@ mod tests {
     }
 
     #[test]
-    fn budget_paused_main_directed_auto_resumes_on_utc_rollover_without_self_waking() {
+    fn over_budget_main_directed_stays_active_and_resets_on_utc_rollover_without_self_waking() {
         let f = Fixture::new(&["Jarvis", "WorkerA", "WorkerB"]);
         let jarvis = f.bot("Jarvis");
-        person(&f, "Jarvis", "Lead fleet", Options::default());
-        f.at(NOON, |ctx| pause(ctx, &jarvis.id));
         for name in ["WorkerA", "WorkerB"] {
             person(
                 &f,
@@ -3908,20 +4036,22 @@ mod tests {
                 .db()
                 .unwrap()
                 .execute(
-                    "UPDATE bot_missions SET state='paused', pause='budget', spend_day=?1, spent_today_usd=5.0 WHERE bot=?2",
+                    "UPDATE bot_missions SET spend_day=?1, spent_today_usd=5.0 WHERE bot=?2",
                     params![day(NOON), testing::id_of(name)],
                 )
                 .unwrap();
         }
 
-        // Same UTC day: stays paused for budget.
+        // Same UTC day: both stay active (pause=None), over budget, and neither wakes.
         assert!(!f.at(NOON + HOUR, |ctx| needs_capacity(ctx.db, ctx.now)));
         assert_eq!(f.at(NOON + HOUR, advance), 0);
-        assert_eq!(f.mission("WorkerA").state, "paused");
-        assert_eq!(f.mission("WorkerA").pause.as_deref(), Some("budget"));
+        assert_eq!((f.mission("WorkerA").state.as_str(), f.mission("WorkerA").pause.as_deref()), ("active", None));
+        let same_day_digest = fleet_digest(&f.history.db().unwrap(), &jarvis.id, NOON + HOUR).unwrap();
+        assert!(same_day_digest.entries.iter().all(|e| e.over_budget && e.skip_recommended && !e.eligible));
+        assert!(same_day_digest.text.contains("over_budget"), "{}", same_day_digest.text);
 
-        // Next UTC day: WorkerA (wake_pending=0) auto-resumes to active/pause=NULL without starting a cycle,
-        // while WorkerB (wake_pending=1) auto-resumes AND starts its pending cycle.
+        // Next UTC day: WorkerA (wake_pending=0) resets spend without self-waking,
+        // while WorkerB (wake_pending=1) starts its pending cycle.
         let tomorrow = NOON + 24 * HOUR;
         f.history
             .db()
@@ -3935,37 +4065,71 @@ mod tests {
         assert_eq!(f.at(tomorrow, advance), 1);
 
         let a = f.mission("WorkerA");
-        assert_eq!(a.state, "active");
-        assert_eq!(a.pause, None);
+        assert_eq!((a.state.as_str(), a.pause.as_deref()), ("active", None));
         assert_eq!(a.spent_today_usd, 0.0);
         assert!(!a.running && a.cycle == 0, "main_directed without wake_pending must not auto-start a cycle");
 
         let b = f.mission("WorkerB");
-        assert_eq!(b.state, "active");
-        assert_eq!(b.pause, None);
+        assert_eq!((b.state.as_str(), b.pause.as_deref()), ("active", None));
         assert!(b.running && b.cycle == 1, "main_directed with wake_pending=1 must start its pending cycle");
 
-        // WorkerA is now immediately wakeable by chief of staff and visible in fleet_digest.
+        // WorkerA is immediately wakeable by chief of staff and visible in fleet_digest.
         let digest = fleet_digest(&f.history.db().unwrap(), &jarvis.id, tomorrow).unwrap();
-        assert!(digest.entries.iter().any(|e| e.bot == "WorkerA" && e.eligible));
-        assert!(f.at(tomorrow, |ctx| wake_by_chief(ctx, &jarvis, "WorkerA", Some("Resume work"), false)).is_ok());
+        assert!(digest.entries.iter().any(|e| e.bot == "WorkerA" && e.eligible && !e.over_budget));
+        assert!(f.at(tomorrow, |ctx| wake_by_chief(ctx, &jarvis, "WorkerA", Some("Continue work"), false)).is_ok());
+    }
 
-        // Verify a solo budget-paused main_directed worker (no wake_pending) needs_capacity=false yet still auto-resumes.
-        f.history
-            .db()
-            .unwrap()
-            .execute(
-                "UPDATE bot_missions SET state='paused', pause='budget', attempt=NULL, outbox=NULL, spend_day=?1, spent_today_usd=5.0, wake_pending=0 WHERE bot=?2",
-                params![day(tomorrow), testing::id_of("WorkerA")],
-            )
-            .unwrap();
-        let day_after = tomorrow + 24 * HOUR;
-        assert!(!f.at(day_after, |ctx| needs_capacity(ctx.db, ctx.now)));
-        assert_eq!(f.at(day_after, advance), 0);
-        let a2 = f.mission("WorkerA");
-        assert_eq!(a2.state, "active");
-        assert_eq!(a2.pause, None);
-        assert!(!a2.running);
+    #[test]
+    fn migration_v158_unpauses_missions_with_objective_and_stops_empty_paused_missions() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("workspace.sqlite3");
+        let db = rusqlite::Connection::open(&path).unwrap();
+        db.pragma_update(None, "foreign_keys", true).unwrap();
+        for script in crate::history::migrations() {
+            let ver = crate::history::declared_version(script).unwrap();
+            if ver <= 157 {
+                db.execute_batch(script).unwrap();
+            }
+        }
+        assert_eq!(
+            db.pragma_query_value(None, "user_version", |r| r.get::<_, usize>(0)).unwrap(),
+            157
+        );
+        db.execute_batch(
+            "INSERT INTO bots (id,name,agent_name,main,template,model,instructions,takes_initiative,sleeping,created_ms,updated_ms)
+             VALUES
+               ('a-id','Alpha','Alpha',0,'codex','m','',1,0,1000,1000),
+               ('b-id','Beta','Beta',0,'codex','m','',1,0,1000,1000),
+               ('c-id','Gamma','Gamma',0,'codex','m','',1,0,1000,1000),
+               ('d-id','Empty','Empty',0,'codex','m','',1,0,1000,1000),
+               ('e-id','Stopped','Stopped',0,'codex','m','',1,0,1000,1000);
+             INSERT INTO bot_missions (id,bot,objective,state,pause,interval_seconds,next_ms,missed,report_due_ms,created_ms,updated_ms)
+             VALUES
+               (1,'a-id','Ship Q4 growth','paused','person',14400,1000,2,900000,1000,1000),
+               (2,'b-id','Monitor uptime','paused','silent',14400,1000,4,900000,1000,1000),
+               (3,'c-id','Run campaigns','paused','budget',14400,1000,1,900000,1000,1000),
+               (4,'d-id','  \n\t  ','paused','person',14400,1000,0,900000,1000,1000),
+               (5,'e-id','Archived mission','stopped',NULL,14400,1000,0,900000,1000,1000);",
+        )
+        .unwrap();
+
+        crate::history::migrate(&db, None).unwrap();
+        assert_eq!(
+            db.pragma_query_value(None, "user_version", |r| r.get::<_, usize>(0)).unwrap(),
+            crate::history::latest_version()
+        );
+
+        for (id, expected_obj) in [("a-id", "Ship Q4 growth"), ("b-id", "Monitor uptime"), ("c-id", "Run campaigns")] {
+            let m = latest(&db, id, NOON).unwrap().unwrap();
+            assert_eq!(m.state, "active", "{id} must be unpaused to active");
+            assert_eq!(m.pause, None, "{id} pause must be cleared");
+            assert_eq!(m.missed, 0, "{id} missed must be reset");
+            assert_eq!(m.objective, expected_obj);
+        }
+        let empty = latest(&db, "d-id", NOON).unwrap().unwrap();
+        assert_eq!((empty.state.as_str(), empty.pause.as_deref()), ("stopped", None));
+        let stopped = latest(&db, "e-id", NOON).unwrap().unwrap();
+        assert_eq!((stopped.state.as_str(), stopped.pause.as_deref()), ("stopped", None));
     }
 
     #[test]

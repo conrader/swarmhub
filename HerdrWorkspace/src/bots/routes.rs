@@ -58,7 +58,7 @@ pub(crate) fn routes() -> Router<Workspace> {
         .route("/api/bots/{id}/goal/subtasks", get(goal_subtasks))
         .route("/api/bots/{id}/goal/stop", post(stop_goal))
         .route("/api/bots/{id}/goal/resume", post(resume_goal))
-        .route("/api/bots/{id}/mission", get(mission).post(set_mission))
+        .route("/api/bots/{id}/mission", get(mission).post(set_mission).put(set_mission))
         .route("/api/bots/{id}/mission/plant", post(plant_mission))
         .route("/api/bots/{id}/mission/pause", post(pause_mission))
         .route("/api/bots/{id}/mission/resume", post(resume_mission))
@@ -773,12 +773,12 @@ async fn mission(State(w): State<Workspace>, Path(id): Path<String>, Query(query
     })())
 }
 
-/// Sets the bot's mission, or changes the one it has. The workspace types its cycles from here on, around the clock.
+/// Sets the bot's mission, changes the one it has, or clears/stops it when `objective` is empty.
 async fn set_mission(State(w): State<Workspace>, Path(id): Path<String>, bytes: Bytes) -> Response {
     answered((|| {
-        let wanted: NewMission = body(&bytes, "Send the objective in words, and optionally interval_seconds, daily_budget_usd, no_budget or wake_mode.")?;
+        let wanted: NewMission = body(&bytes, "Send the objective in words (or empty to clear the mission), and optionally interval_seconds, daily_budget_usd, no_budget or wake_mode.")?;
         let set = for_bot(&w, &id, |ctx, bot| {
-            missions::set(
+            missions::save_or_clear(
                 ctx,
                 bot,
                 &wanted.objective,
@@ -831,11 +831,15 @@ fn changed_mission(
 }
 
 async fn pause_mission(State(w): State<Workspace>, Path(id): Path<String>) -> Response {
-    answered(changed_mission(&w, &id, missions::pause, "not_running", "This bot has no mission that runs."))
+    answered((|| {
+        for_bot(&w, &id, |ctx, bot| Ok(missions::pause(ctx, &bot.id)))?
+            .map_err(|why| refusal(StatusCode::CONFLICT, "mission_pause_disabled", &why))?;
+        Ok(Json(json!({"mission": null})).into_response())
+    })())
 }
 
 async fn resume_mission(State(w): State<Workspace>, Path(id): Path<String>) -> Response {
-    answered(changed_mission(&w, &id, missions::resume, "not_paused", "This bot has no paused mission."))
+    answered(changed_mission(&w, &id, missions::resume, "no_mission", "This bot has no live mission."))
 }
 
 async fn run_mission(State(w): State<Workspace>, Path(id): Path<String>) -> Response {
@@ -2503,5 +2507,104 @@ mod tests {
         let render = mcp_plan["keys"]["render"].as_i64().unwrap();
         assert!(listed.contains(&format!("#todo-{scene} [done] Scene 4 [2/3 done]")));
         assert!(listed.contains(&format!("  #todo-{render} [in_progress] Render")));
+    }
+
+    #[tokio::test]
+    async fn mission_http_endpoints_clear_on_empty_objective_and_refuse_pause() {
+        let scratch = tempfile::tempdir().unwrap();
+        let (_journal, history) = testing::journal(&["Jarvis"]);
+        let bot = testing::bot(&history, "Jarvis");
+        let bot_id = bot.id.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let token = "b".repeat(64);
+        let app = crate::workspace_router(crate::Workspace {
+            core: crate::Core(scratch.path().join("core.sock")),
+            history: history.clone(),
+            worker_core: None,
+            fleet_policy: Ok(None),
+            parks: crate::parks::Service::default(),
+            approvals: Default::default(),
+            drafts: Default::default(),
+            connected_files: None,
+            drive_access: Default::default(),
+            browser_boxes: Default::default(),
+            drive_files: None,
+            github_project: None,
+            vault: None,
+            slack: None,
+            port,
+            token: token.clone(),
+        });
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let base = format!("http://127.0.0.1:{port}");
+        let endpoint = format!("{base}/api/bots/{bot_id}/mission");
+        let send_json = |method: reqwest::Method, url: String, payload: Value| {
+            client
+                .request(method, url)
+                .bearer_auth(&token)
+                .header("Origin", &base)
+                .header("Content-Type", "application/json")
+                .body(payload.to_string())
+                .send()
+        };
+        async fn json_of(response: reqwest::Response) -> Value {
+            serde_json::from_slice(&response.bytes().await.unwrap()).unwrap()
+        }
+
+        // Set an active mission via POST.
+        let created = send_json(
+            reqwest::Method::POST,
+            endpoint.clone(),
+            json!({"objective": "Grow weekly signups"}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(created.status(), StatusCode::OK);
+        let created_json = json_of(created).await;
+        assert_eq!(created_json["mission"]["state"], "active");
+        assert_eq!(created_json["mission"]["objective"], "Grow weekly signups");
+
+        // POST /mission/pause returns 409 mission_pause_disabled and keeps the mission active.
+        let paused = send_json(
+            reqwest::Method::POST,
+            format!("{endpoint}/pause"),
+            json!({}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(paused.status(), StatusCode::CONFLICT);
+        let paused_json = json_of(paused).await;
+        assert_eq!(paused_json["kind"], "mission_pause_disabled");
+        assert!(paused_json["error"].as_str().unwrap().contains("cannot be paused"));
+        assert_eq!(missions::latest(&history.db().unwrap(), &bot_id, 0).unwrap().unwrap().state, "active");
+
+        // PUT /mission with whitespace objective clears/stops the active mission cleanly.
+        let cleared = send_json(
+            reqwest::Method::PUT,
+            endpoint.clone(),
+            json!({"objective": "   "}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(cleared.status(), StatusCode::OK);
+        let cleared_json = json_of(cleared).await;
+        assert_eq!(cleared_json["mission"]["state"], "stopped");
+        assert_eq!(missions::latest(&history.db().unwrap(), &bot_id, 0).unwrap().unwrap().state, "stopped");
+
+        // POST /mission with empty objective when already cleared returns 200 {"mission": null}.
+        let cleared_again = send_json(
+            reqwest::Method::POST,
+            endpoint.clone(),
+            json!({"objective": ""}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(cleared_again.status(), StatusCode::OK);
+        let again_json = json_of(cleared_again).await;
+        assert!(again_json["mission"].is_null());
+
+        server.abort();
     }
 }
