@@ -291,11 +291,11 @@ pub(crate) mod fixture {
 
     // Run credential discovery in a clean child process. Mutating the parent
     // environment would race parallel tests and could expose real credentials.
-    fn isolated() -> bool {
+    pub(crate) fn isolated() -> bool {
         isolated_with_env(&[])
     }
 
-    fn isolated_with_env(vars: &[(&str, &str)]) -> bool {
+    pub(crate) fn isolated_with_env(vars: &[(&str, &str)]) -> bool {
         const CHILD: &str = "SWARMHUB_BROKER_FIXTURE_CHILD";
         if std::env::var_os(CHILD).is_some() {
             return true;
@@ -308,10 +308,6 @@ pub(crate) mod fixture {
             .envs(vars.iter().copied())
             .env("HOME", home.path())
             .env(CHILD, "1")
-            .env(
-                "SWARMHUB_GCAL_REDIRECT_URI",
-                "https://custom.example/callback",
-            )
             .output()
             .unwrap();
         let stdout = String::from_utf8_lossy(&output.stdout);
@@ -325,7 +321,7 @@ pub(crate) mod fixture {
 
     #[tokio::test]
     async fn gcal_broker_listing_matches_authorization_despite_redirect_override() {
-        if !isolated() {
+        if !isolated_with_env(&[("SWARMHUB_GCAL_REDIRECT_URI", "https://custom.example/callback")]) {
             return;
         }
         let temp = tempfile::tempdir().unwrap();

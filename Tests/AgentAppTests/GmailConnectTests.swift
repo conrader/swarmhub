@@ -216,3 +216,54 @@ struct GmailMountedTests {
         }
     }
 }
+
+struct HerdrGmailOAuthTests {
+    @Test func rejectsCallbackAfterTunnelReplacement() async throws {
+        let fixture = MockHTTPProtocol.serve { _ in
+            (200, ["url": GmailConnectTests.address(send: false), "redirect_uri": GmailConnectTests.callback])
+        }
+        let log = MockHTTPProtocol.log(fixture.host)
+        let client = HerdrClient(baseURL: URL(string: "http://\(fixture.host):8787")!, token: "fixture",
+                                 session: fixture.session, prepare: { log.all.isEmpty ? 8787 : 54321 })
+        await #expect(throws: HerdrGmail.AuthorizationError.callbackPort) {
+            try await client.gmailOAuthStart(label: "")
+        }
+    }
+
+    @Test func googleStartsUseConnectedTunnelPortAndRejectMismatches() async throws {
+        for host in ["127.0.0.1", "localhost"] {
+            let fixture = MockHTTPProtocol.serve(host: host) { request in
+                let query = request.url.flatMap { URLComponents(url: $0, resolvingAgainstBaseURL: false) }?.queryItems
+                let label = query?.first { $0.name == "label" }?.value
+                let port = label == "legacy" ? "8787" : "54321"
+                return (200, [
+                    "url": GmailConnectTests.address(send: false).replacingOccurrences(of: "8787", with: port),
+                    "redirect_uri": GmailConnectTests.callback.replacingOccurrences(of: "8787", with: port),
+                    "scopes": "read",
+                ])
+            }
+            let client = HerdrClient(baseURL: URL(string: "http://\(host):8787")!, token: "fixture",
+                                     session: fixture.session, prepare: { 54321 })
+            _ = try await client.gmailOAuthStart(label: "")
+            _ = try await client.gdriveOAuthStart(label: "", write: true, rootFolderId: "folder")
+            _ = try await client.gcalStartOAuth(label: "", write: false)
+            await #expect(throws: HerdrGmail.AuthorizationError.callbackPort) {
+                try await client.gmailOAuthStart(label: "legacy")
+            }
+            await #expect(throws: HerdrGmail.AuthorizationError.callbackPort) {
+                try await client.gdriveOAuthStart(label: "legacy", write: false, rootFolderId: nil)
+            }
+            await #expect(throws: HerdrGmail.AuthorizationError.callbackPort) {
+                try await client.gcalStartOAuth(label: "legacy", write: false)
+            }
+            let requests = MockHTTPProtocol.recorded(host)
+            #expect(requests.count == 6)
+            for request in requests {
+                let url = try #require(request.url)
+                #expect(url.port == 54321)
+                let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems
+                #expect(items?.filter { $0.name == "callback_port" }.compactMap(\.value) == ["54321"])
+            }
+        }
+    }
+}

@@ -31,6 +31,9 @@ fn signed_state_rejects_tamper_and_expiry() {
 }
 #[test]
 fn strict_redirects() {
+    for port in ["1", "54321", "65535"] {
+        assert!(loopback(&REDIRECT.replace("8787", port)).is_ok());
+    }
     for host in [
         "localhost",
         "127.1",
@@ -46,6 +49,7 @@ fn strict_redirects() {
         REDIRECT.replace("http:", "https:"),
         REDIRECT.replace(":8787", ""),
         REDIRECT.replace("8787", "0"),
+        REDIRECT.replace("8787", "65536"),
         REDIRECT.replace("google", "x/../google"),
         format!("{REDIRECT}#"),
         format!("{REDIRECT}?url=x"),

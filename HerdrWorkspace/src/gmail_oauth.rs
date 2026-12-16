@@ -716,6 +716,7 @@ async fn fetch_account_identity(
 
 #[derive(Deserialize)]
 struct StartQuery {
+    callback_port: Option<std::num::NonZeroU16>,
     #[serde(default)]
     label: String,
     #[serde(default)]
@@ -757,7 +758,8 @@ async fn oauth_start(
         "Google OAuth client credentials are not configured. Save {\"client_id\":\"...\",\"client_secret\":\"...\"} in Vault under \"google oauth client\".",
     ))?;
     let send = parse_send_flag(query.send.as_deref())?;
-    let redirect_uri = format!("http://127.0.0.1:{}{CALLBACK_PATH}", w.port);
+    let port = query.callback_port.map_or(w.port, |port| port.get());
+    let redirect_uri = crate::gdrive_oauth::redirect_uri_for_port(port);
     let (url, _state) = global_pending().begin(
         w.history.file(),
         &config,

@@ -114,7 +114,7 @@ extension HerdrClient {
         return "/api/integrations/gcal/accounts/\(id)\(suffix)"
     }
 
-    nonisolated static func gcalOAuthStartPath(label: String, write: Bool) -> String {
+    nonisolated static func gcalOAuthStartPath(label: String, write: Bool, callback: [URLQueryItem] = []) -> String {
         var components = URLComponents()
         components.path = "/api/integrations/gcal/oauth/start"
         var items = [URLQueryItem(name: "write", value: write ? "1" : "0")]
@@ -122,7 +122,7 @@ extension HerdrClient {
         if !trimmed.isEmpty {
             items.insert(URLQueryItem(name: "label", value: trimmed), at: 0)
         }
-        components.queryItems = items
+        components.queryItems = items + callback
         return components.string ?? "/api/integrations/gcal/oauth/start?write=\(write ? "1" : "0")"
     }
 
@@ -147,7 +147,11 @@ extension HerdrClient {
     }
 
     func gcalStartOAuth(label: String, write: Bool) async throws -> GcalOAuthStartResponse {
-        try await get(Self.gcalOAuthStartPath(label: label, write: write), timeout: 15)
+        let callback = try await GoogleOAuthCallback(base: connectedBaseURL())
+        let path = Self.gcalOAuthStartPath(label: label, write: write, callback: callback.queryItems)
+        let reply: GcalOAuthStartResponse = try await get(path, timeout: 15)
+        try await callback.validate(url: reply.url, redirectUri: reply.redirectUri, on: self, allowCustomRedirect: true)
+        return reply
     }
 
     func gcalToggleAccount(id: String, enabled: Bool) async throws -> GcalAccount {

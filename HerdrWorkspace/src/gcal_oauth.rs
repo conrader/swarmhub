@@ -353,6 +353,7 @@ pub(crate) fn write_token_bundle(
 
 #[derive(Deserialize)]
 struct StartQuery {
+    callback_port: Option<std::num::NonZeroU16>,
     label: Option<String>,
     write: Option<String>,
 }
@@ -418,7 +419,12 @@ async fn start_oauth(
     ))?;
     let label = sanitize_label(query.label.as_deref())?;
     let write = parse_write_flag(query.write.as_deref())?;
-    let redirect = redirect_uri(w.port, Some(&creds));
+    // Only override redirect_uri when a tunnel forwards to a different port;
+    // direct loopback connections (callback_port == w.port) preserve SWARMHUB_GCAL_REDIRECT_URI.
+    let redirect = match query.callback_port {
+        Some(port) if port.get() != w.port => crate::gdrive_oauth::redirect_uri_for_port(port.get()),
+        _ => redirect_uri(w.port, Some(&creds)),
+    };
     let endpoints = OAuthEndpoints::default();
     let url = PENDING.begin(
         &creds,
@@ -773,6 +779,176 @@ fn escape_html(input: &str) -> String {
 mod tests {
     use super::*;
     use axum::{Json as AxumJson, Router as AxumRouter, routing::{get as axum_get, post as axum_post}};
+
+    #[tokio::test]
+    async fn google_oauth_starts_use_tunnel_port_through_token_exchange() {
+        use crate::{gdrive_oauth, gmail_oauth};
+        use axum::Form;
+        use std::collections::HashMap;
+
+        if !crate::google_oauth_broker::fixture::isolated() {
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let history = History::open_at(&temp.path().join("workspace")).unwrap();
+        let mut w = crate::steer_turn_tests::test_workspace(temp.path().join("core.sock"), history);
+        w.vault = Some(Vault::fixture());
+        let vault = w.vault.as_ref().unwrap();
+        vault.put_connector(
+            &w.history,
+            "google oauth client",
+            r#"{"installed":{"client_id":"test-id","client_secret":"test-secret"}}"#.into(),
+        ).unwrap();
+
+        // Capture the real form POST and stop before any profile requests.
+        let (tx, mut forms) = tokio::sync::mpsc::unbounded_channel();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        w.port = listener.local_addr().unwrap().port();
+        let base = format!("http://127.0.0.1:{}", w.port);
+        let token = Url::parse(&format!("{base}/token")).unwrap();
+        let capture = axum_post(move |Form(form): Form<HashMap<String, String>>| async move {
+            tx.send(form).unwrap();
+            StatusCode::BAD_REQUEST
+        });
+        let app = crate::workspace_router(w.clone()).route("/token", capture);
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let http = Client::builder().no_proxy().build().unwrap();
+        for service in ["gmail", "gdrive", "gcal"] {
+            let start = format!("{base}/api/integrations/{service}/oauth/start");
+            for bad in ["0", "abc", "65536", "-1", ""] {
+                let response = http.get(format!("{start}?callback_port={bad}"))
+                    .bearer_auth(&w.token).send().await.unwrap();
+                assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{service} {bad}");
+            }
+            for (query, port) in [("", w.port), ("?callback_port=54321", 54321)] {
+                let response = http.get(format!("{start}{query}")).bearer_auth(&w.token)
+                    .send().await.unwrap().error_for_status().unwrap();
+                let body: serde_json::Value = serde_json::from_slice(&response.bytes().await.unwrap()).unwrap();
+                let expected = format!("http://127.0.0.1:{port}/api/integrations/google/oauth/callback");
+                assert_eq!(body["redirect_uri"], expected);
+                let url = Url::parse(body["url"].as_str().unwrap()).unwrap();
+                let params: HashMap<_, _> = url.query_pairs().into_owned().collect();
+                assert_eq!(params["redirect_uri"], expected);
+                let state = &params["state"];
+                match service {
+                    "gmail" => {
+                        let pending = gmail_oauth::take_pending(w.history.file(), state).unwrap().unwrap();
+                        let endpoints = gmail_oauth::OAuthEndpoints {
+                            token_url: token.to_string(), https_only: false, ..Default::default()
+                        };
+                        assert!(gmail_oauth::complete_pending_with_endpoints(
+                            &w.history, vault, pending, &endpoints, "code"
+                        ).await.is_err());
+                    }
+                    "gdrive" => {
+                        let flow = gdrive_oauth::take_pending(state).unwrap().unwrap();
+                        let creds = gdrive_oauth::resolve_credentials(&w.history, Some(vault)).unwrap().unwrap();
+                        assert!(gdrive_oauth::complete_exchange(
+                            &w.history, vault, &creds, flow, "code", &http, &token, &token
+                        ).await.is_err());
+                    }
+                    "gcal" => {
+                        let creds = load_client_credentials(&w.history, Some(vault)).unwrap().unwrap();
+                        let endpoints = OAuthEndpoints { token_url: token.clone(), ..Default::default() };
+                        assert!(complete_oauth_flow(
+                            &w.history, vault, &PENDING, &http, &endpoints, &creds, state, "code"
+                        ).await.is_err());
+                    }
+                    _ => unreachable!(),
+                }
+                let form = forms.try_recv().expect("expected token exchange");
+                assert_eq!(form["redirect_uri"], expected);
+            }
+        }
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn gcal_custom_redirect_uri_preserved_on_server_port_and_overridden_on_tunnel_port() {
+        use axum::Form;
+        use std::collections::HashMap;
+
+        const CUSTOM_REDIRECT: &str = "https://custom.example/callback";
+        if !crate::google_oauth_broker::fixture::isolated_with_env(&[(
+            GCAL_REDIRECT_ENV,
+            CUSTOM_REDIRECT,
+        )]) {
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let history = History::open_at(&temp.path().join("workspace")).unwrap();
+        let mut w = crate::steer_turn_tests::test_workspace(temp.path().join("core.sock"), history);
+        w.vault = Some(Vault::fixture());
+        let vault = w.vault.as_ref().unwrap();
+        vault
+            .put_connector(
+                &w.history,
+                "google oauth client",
+                r#"{"installed":{"client_id":"test-id","client_secret":"test-secret"}}"#.into(),
+            )
+            .unwrap();
+
+        let (tx, mut forms) = tokio::sync::mpsc::unbounded_channel();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        w.port = listener.local_addr().unwrap().port();
+        let base = format!("http://127.0.0.1:{}", w.port);
+        let token = Url::parse(&format!("{base}/token")).unwrap();
+        let capture = axum_post(move |Form(form): Form<HashMap<String, String>>| async move {
+            tx.send(form).unwrap();
+            StatusCode::BAD_REQUEST
+        });
+        let app = crate::workspace_router(w.clone()).route("/token", capture);
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let http = Client::builder().no_proxy().build().unwrap();
+        let start = format!("{base}{START_PATH}");
+        let tunnel_port = if w.port == 54321 { 54322 } else { 54321 };
+        let tunnel_redirect = format!("http://127.0.0.1:{tunnel_port}{CALLBACK_PATH}");
+
+        for (query, expected) in [
+            (String::new(), CUSTOM_REDIRECT.to_owned()),
+            (format!("?callback_port={}", w.port), CUSTOM_REDIRECT.to_owned()),
+            (format!("?callback_port={tunnel_port}"), tunnel_redirect),
+        ] {
+            let response = http
+                .get(format!("{start}{query}"))
+                .bearer_auth(&w.token)
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap();
+            let body: serde_json::Value =
+                serde_json::from_slice(&response.bytes().await.unwrap()).unwrap();
+            assert_eq!(body["redirect_uri"], expected);
+            let url = Url::parse(body["url"].as_str().unwrap()).unwrap();
+            let params: HashMap<_, _> = url.query_pairs().into_owned().collect();
+            assert_eq!(params["redirect_uri"], expected);
+            let creds = load_client_credentials(&w.history, Some(vault))
+                .unwrap()
+                .unwrap();
+            let endpoints = OAuthEndpoints {
+                token_url: token.clone(),
+                ..Default::default()
+            };
+            assert!(
+                complete_oauth_flow(
+                    &w.history,
+                    vault,
+                    &PENDING,
+                    &http,
+                    &endpoints,
+                    &creds,
+                    &params["state"],
+                    "code",
+                )
+                .await
+                .is_err()
+            );
+            let form = forms.try_recv().expect("expected token exchange");
+            assert_eq!(form["redirect_uri"], expected);
+        }
+        server.abort();
+    }
 
     #[test]
     fn oauth_url_includes_pkce_state_and_exact_scopes() {
