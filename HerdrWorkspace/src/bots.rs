@@ -158,10 +158,7 @@ impl Default for Settings {
             stuck_waiting_goal_seconds: 7200,
             timezone: configured_server_timezone().unwrap_or_else(|| "UTC".to_owned()),
             default_models: std::collections::BTreeMap::new(),
-            fallback_models: vec![FallbackModel {
-                template: "swarmhub-codex".into(),
-                model: "gpt-6.2-sol".into(),
-            }],
+            fallback_models: Vec::new(),
         }
     }
 }
@@ -214,11 +211,9 @@ impl Settings {
     }
 
     pub(crate) fn load(db: &Connection) -> rusqlite::Result<Self> {
-        let mut settings = Self::saved(db)?
+        let settings = Self::saved(db)?
             .and_then(|text| serde_json::from_str(&text).and_then(Self::decode).ok())
             .unwrap_or_default();
-        settings.default_models.retain(|_, model| !crate::runtimes::is_banned_model(model));
-        settings.fallback_models.retain(|entry| !crate::runtimes::is_banned_model(&entry.model));
         Ok(settings)
     }
 
@@ -243,9 +238,6 @@ impl Settings {
                     "default_models {kind} must be a model of at most 64 characters without spaces."
                 ));
             }
-            if crate::runtimes::is_banned_model(model) {
-                return Some(format!("default_models {kind}: {}", crate::runtimes::BANNED_MODEL_REASON));
-            }
         }
         if self.fallback_models.len() > 8 {
             return Some("fallback_models may list at most 8 models.".into());
@@ -262,9 +254,6 @@ impl Settings {
                     "fallback_models {} must be a model of at most 64 characters without spaces.",
                     entry.template
                 ));
-            }
-            if crate::runtimes::is_banned_model(&entry.model) {
-                return Some(format!("fallback_models {}: {}", entry.template, crate::runtimes::BANNED_MODEL_REASON));
             }
         }
         None
@@ -666,11 +655,6 @@ pub(crate) fn register(
     // Gemini CLI is retired: no bot is created on it or moved to it (`runtimes::GEMINI`).
     if crate::runtimes::retired_name(&template) && before.as_ref().is_none_or(|b| b.template != template) {
         return Ok(Err(Refused::Invalid(crate::runtimes::GEMINI_RETIRED.into())));
-    }
-    if crate::runtimes::is_banned_model(&model)
-        && before.as_ref().is_none_or(|b| b.model != model || b.template != template)
-    {
-        return Ok(Err(Refused::Invalid(crate::runtimes::BANNED_MODEL_REASON.into())));
     }
     // A registration can restore a removed ID or come from an older app that
     // sends a new slug on rename. The runtime keeps its original journal identity.
@@ -1497,6 +1481,8 @@ mod tests {
             ),
             (100_000, 90_000)
         );
+        assert!(set.default_models.is_empty());
+        assert!(set.fallback_models.is_empty());
         assert!(set.problem().is_none());
         let short = Settings {
             checkin_gap_seconds: 59,
@@ -1520,10 +1506,13 @@ mod tests {
     }
 
     #[test]
-    fn settings_load_filters_legacy_banned_models_while_writes_reject_them() {
+    fn settings_default_has_no_hardcoded_models_and_preserves_any_configured_models() {
         let (_scratch, history) = testing::journal(&[]);
         let db = history.db().unwrap();
-        let legacy = Settings {
+        assert!(Settings::default().default_models.is_empty());
+        assert!(Settings::default().fallback_models.is_empty());
+
+        let configured = Settings {
             timezone: "Europe/Warsaw".into(),
             default_models: [
                 ("antigravity".into(), "gemini-4-carbon-medium".into()),
@@ -1547,16 +1536,11 @@ mod tests {
             ],
             ..Settings::default()
         };
-        assert!(legacy.problem().is_some());
-        legacy.save(&db).unwrap();
+        assert!(configured.problem().is_none());
+        configured.save(&db).unwrap();
 
         let loaded = Settings::load(&db).unwrap();
-        assert_eq!(loaded.timezone, "Europe/Warsaw");
-        assert!(!loaded.default_models.contains_key("antigravity"));
-        assert!(!loaded.default_models.contains_key("claude"));
-        assert_eq!(loaded.default_models.get("codex").map(String::as_str), Some("gpt-6.2-sol"));
-        assert_eq!(loaded.fallback_models.len(), 1);
-        assert_eq!(loaded.fallback_models[0].template, "swarmhub-codex");
+        assert_eq!(loaded, configured);
         assert!(loaded.problem().is_none());
     }
 }

@@ -371,9 +371,7 @@ private struct HelperModelPickerBody: View {
     @State private var listedModels: [HerdrClient.Template.Model] = []
     @State private var problem = ""
 
-    private var models: [HerdrClient.Template.Model] {
-        reviewer ? HerdrHelperPolicyDraft.reviewEligibleModels(listedModels) : listedModels
-    }
+    private var models: [HerdrClient.Template.Model] { listedModels }
 
     var body: some View {
         Picker("Model", selection: $model) {

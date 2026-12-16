@@ -10,7 +10,7 @@ use crate::{
     bots::{self, memory, rules},
     history::{History, StoreError, now},
     live_reply::Drafts,
-    runtimes::{ModelAgent, is_banned_model},
+    runtimes::{Catalog, ModelAgent},
     secret_mask,
 };
 #[cfg(test)]
@@ -325,15 +325,14 @@ pub(crate) fn harness_effort_args(agent: ModelAgent, effort: EffortHint) -> Vec<
 }
 
 /// Maps tiered Antigravity model IDs (ending in `-low` / `-medium` / `-high`) to match
-/// `effort`, while leaving non-tiered models and other harnesses untouched and never
-/// producing banned model IDs.
+/// `effort`, while leaving non-tiered models and other harnesses untouched.
 pub(crate) fn map_model_for_effort(
     agent: ModelAgent,
     model: Option<&str>,
     effort: EffortHint,
 ) -> Option<String> {
     let raw = model?.trim();
-    if raw.is_empty() || is_banned_model(raw) {
+    if raw.is_empty() {
         return None;
     }
     if !matches!(agent, ModelAgent::Antigravity) {
@@ -341,10 +340,7 @@ pub(crate) fn map_model_for_effort(
     }
     for suffix in ["-low", "-medium", "-high"] {
         if let Some(stem) = raw.strip_suffix(suffix) {
-            let candidate = format!("{stem}-{}", effort.as_str());
-            if !is_banned_model(&candidate) {
-                return Some(candidate);
-            }
+            return Some(format!("{stem}-{}", effort.as_str()));
         }
     }
     Some(raw.to_owned())
@@ -483,22 +479,41 @@ impl FastDeskConfig {
                 Provider::OpenAi => DEFAULT_OPENAI_BASE.to_owned(),
             });
 
-        let model = file_cfg
-            .as_ref()
-            .and_then(|c| c.model.as_deref())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned)
-            .or_else(|| env_nonempty("SWARMHUB_FAST_DESK_MODEL"))
-            .unwrap_or_else(|| match provider {
-                Provider::Antigravity => "gemini-4-hydrogen-low".to_owned(),
-                Provider::Gemini => DEFAULT_GEMINI_MODEL.to_owned(),
-                Provider::OpenAi => DEFAULT_OPENAI_MODEL.to_owned(),
-            });
-
-        if is_banned_model(&model) {
-            return None;
-        }
+        let model = match provider {
+            Provider::Antigravity => {
+                let explicit = file_cfg
+                    .as_ref()
+                    .and_then(|c| c.model.as_deref())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .or_else(|| env_nonempty("SWARMHUB_FAST_DESK_MODEL"));
+                if let Some(ref m) = explicit
+                    && !ModelAgent::Antigravity.accepts(m)
+                {
+                    return None;
+                }
+                explicit
+                    .or_else(|| settings_or_catalog_antigravity_model(journal_path))
+                    .unwrap_or_default()
+            }
+            Provider::Gemini => file_cfg
+                .as_ref()
+                .and_then(|c| c.model.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .or_else(|| env_nonempty("SWARMHUB_FAST_DESK_MODEL"))
+                .unwrap_or_else(|| DEFAULT_GEMINI_MODEL.to_owned()),
+            Provider::OpenAi => file_cfg
+                .as_ref()
+                .and_then(|c| c.model.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .or_else(|| env_nonempty("SWARMHUB_FAST_DESK_MODEL"))
+                .unwrap_or_else(|| DEFAULT_OPENAI_MODEL.to_owned()),
+        };
 
         let timeout_ms = file_cfg
             .as_ref()
@@ -1163,8 +1178,11 @@ fn subscription_home(home: &Path) -> Option<tempfile::TempDir> {
 async fn subscription_text(config: &FastDeskConfig, system: &str, user: &str) -> Option<String> {
     use tokio::io::AsyncReadExt;
 
-    if config.provider != Provider::Antigravity || config.model != ACK_MODEL
-        || !config.api_key.is_empty() || !config.base_url.is_empty() {
+    if config.provider != Provider::Antigravity
+        || !config.api_key.is_empty()
+        || !config.base_url.is_empty()
+        || (!config.model.is_empty() && !ModelAgent::Antigravity.accepts(&config.model))
+    {
         return None;
     }
     static IN_FLIGHT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
@@ -1202,10 +1220,18 @@ async fn subscription_text(config: &FastDeskConfig, system: &str, user: &str) ->
         }
     });
     let prompt = format!("{}\n\n{}", redact_output(system, ""), redact_output(user, ""));
+    let settings_json = settings.to_string();
+    let mut args: Vec<&str> = Vec::new();
+    if !config.model.is_empty() {
+        args.extend(["--model", config.model.as_str()]);
+    }
+    args.extend([
+        "--mode", "plan", "--sandbox", "--disable-slash-commands", "--print-timeout", "3s",
+        "--settings", &settings_json, "--print", &prompt,
+    ]);
     command
         .current_dir(&workspace)
-        .args(["--model", ACK_MODEL, "--mode", "plan", "--sandbox", "--disable-slash-commands", "--print-timeout", "3s",
-            "--settings", &settings.to_string(), "--print", &prompt])
+        .args(args)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
@@ -2760,7 +2786,7 @@ mod tests {
         let empty_env = BTreeMap::<&str, &str>::new();
         let config = FastDeskConfig::load_with_env(history.file(), |k| empty_env.get(k).map(|v| (*v).to_owned())).unwrap();
         assert_eq!(config.provider, Provider::Antigravity);
-        assert_eq!(config.model, "gemini-4-hydrogen-low");
+        assert_eq!(config.model, "");
         assert_eq!(config.timeout, Duration::from_secs(15));
 
         let outcome = handle_bot_message_with_config(
@@ -2977,7 +3003,6 @@ mod tests {
 
 // Task receipts are independent of delivery. The initial committed line is also
 // the fallback, so even a saturated executor or a restart needs no deadline write.
-const ACK_MODEL: &str = "gemini-4-hydrogen-low";
 const ACK_LIMIT: Duration = Duration::from_millis(3500);
 use tokio::time::Instant;
 
@@ -3285,6 +3310,37 @@ fn project(
     Ok(result)
 }
 
+fn settings_or_catalog_antigravity_model(path: &Path) -> Option<String> {
+    if path.is_file()
+        && let Ok(db) = Connection::open_with_flags(
+            path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        && let Ok(settings) = bots::Settings::load(&db)
+        && let Some(model) = settings
+            .default_models
+            .get("antigravity")
+            .map(|m| m.trim())
+            .filter(|m| !m.is_empty() && ModelAgent::Antigravity.accepts(m))
+    {
+        return Some(model.to_owned());
+    }
+    Catalog::load(path).first_model_for_agent(ModelAgent::Antigravity)
+}
+
+fn resolve_subscription_model(path: &Path, env: impl Fn(&str) -> Option<String>) -> Option<String> {
+    let file_model = read_file_config(&path.with_file_name(CONFIG_FILE))
+        .and_then(|c| c.model)
+        .map(|m| m.trim().to_owned())
+        .filter(|m| !m.is_empty() && ModelAgent::Antigravity.accepts(m));
+    let env_model = env("SWARMHUB_FAST_DESK_MODEL")
+        .map(|m| m.trim().to_owned())
+        .filter(|m| !m.is_empty() && ModelAgent::Antigravity.accepts(m));
+    file_model
+        .or(env_model)
+        .or_else(|| settings_or_catalog_antigravity_model(path))
+}
+
 fn subscription_enabled(path: &Path, env: impl Fn(&str) -> Option<String>) -> bool {
     let file = path.with_file_name(CONFIG_FILE);
     let valid_file = match file.symlink_metadata() {
@@ -3294,7 +3350,10 @@ fn subscription_enabled(path: &Path, env: impl Fn(&str) -> Option<String>) -> bo
                 && matches!(c.provider, None | Some(Provider::Antigravity))
                 && c.api_key.is_none()
                 && c.base_url.is_none()
-                && c.model.as_deref().is_none_or(|m| m == ACK_MODEL)
+                && c.model
+                    .as_deref()
+                    .map(str::trim)
+                    .is_none_or(|m| m.is_empty() || ModelAgent::Antigravity.accepts(m))
         }),
         _ => false,
     };
@@ -3311,7 +3370,10 @@ fn subscription_enabled(path: &Path, env: impl Fn(&str) -> Option<String>) -> bo
                 "agy" | "antigravity"
             )
         })
-        && env("SWARMHUB_FAST_DESK_MODEL").is_none_or(|v| v == ACK_MODEL)
+        && env("SWARMHUB_FAST_DESK_MODEL")
+            .as_deref()
+            .map(str::trim)
+            .is_none_or(|v| v.is_empty() || ModelAgent::Antigravity.accepts(v))
         // launchd can carry an explicit installer setting. Only accept the
         // native path subscription_text already pins, never another runner.
         && env("SWARMHUB_ANTIGRAVITY_BIN").is_none_or(|bin| {
@@ -3349,16 +3411,15 @@ fn receipt_line(token: &str) -> Option<&'static str> {
 }
 
 async fn subscription_ack(path: &Path, message: &str) -> Option<&'static str> {
-    if !subscription_enabled(path, |k| {
-        std::env::var_os(k).map(|s| s.to_string_lossy().into_owned())
-    }) {
+    let env = |k: &str| std::env::var_os(k).map(|s| s.to_string_lossy().into_owned());
+    if !subscription_enabled(path, env) {
         return None;
     }
     let config = FastDeskConfig {
         provider: Provider::Antigravity,
         api_key: String::new(),
         base_url: String::new(),
-        model: ACK_MODEL.into(),
+        model: resolve_subscription_model(path, env).unwrap_or_default(),
         timeout: ACK_LIMIT,
     };
     let input = redact_output(message, "")
@@ -3524,17 +3585,20 @@ mod status_tests {
     }
 
     #[tokio::test]
-    async fn subscription_runner_refuses_model_and_provider_substitution_before_spawn() {
+    async fn subscription_runner_refuses_invalid_model_and_provider_substitution_before_spawn() {
         let mut config = FastDeskConfig {
-            provider: Provider::Antigravity, model: "gemini-4-carbon".into(),
+            provider: Provider::Antigravity, model: "--inject-flag".into(),
             api_key: String::new(), base_url: String::new(), timeout: ACK_LIMIT,
         };
         assert!(subscription_text(&config, "", "yes").await.is_none());
-        config.model = ACK_MODEL.into();
+        config.model = "custom-model-1".into();
         config.provider = Provider::OpenAi;
         assert!(subscription_text(&config, "", "yes").await.is_none());
         config.provider = Provider::Antigravity;
         config.api_key = "forbidden".into();
+        assert!(subscription_text(&config, "", "yes").await.is_none());
+        config.api_key.clear();
+        config.base_url = "https://example.invalid".into();
         assert!(subscription_text(&config, "", "yes").await.is_none());
     }
 
@@ -3564,10 +3628,49 @@ mod status_tests {
     }
 
     #[test]
-    fn subscription_is_fail_closed() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("journal");
+    fn subscription_is_fail_closed_and_honors_configured_models() {
+        let (_dir, history) = crate::bots::testing::journal(&["Alpha"]);
+        let path = history.file().to_path_buf();
+        let dir = path.parent().unwrap();
         assert!(subscription_enabled(&path, |_| None));
+        assert_eq!(resolve_subscription_model(&path, |_| None), None);
+
+        // Runtime catalog provides a fallback model when Settings and fast-desk config omit one.
+        std::fs::write(
+            dir.join("runtime-catalog.json"),
+            r#"{"swarmhub-antigravity":{"harness":"Antigravity CLI","models":[{"id":"catalog-agy-model","provider":"Google","label":"Catalog AGY"}]}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            resolve_subscription_model(&path, |_| None).as_deref(),
+            Some("catalog-agy-model")
+        );
+
+        // Settings default_models["antigravity"] overrides catalog.
+        let mut settings = bots::Settings::load(&history.db().unwrap()).unwrap();
+        settings.default_models.insert("antigravity".into(), "settings-agy-model".into());
+        settings.save(&history.db().unwrap()).unwrap();
+        assert_eq!(
+            resolve_subscription_model(&path, |_| None).as_deref(),
+            Some("settings-agy-model")
+        );
+
+        // SWARMHUB_FAST_DESK_MODEL overrides Settings and is accepted for any valid model ID.
+        for model in ["gemini-4-carbon", "gemini-4-hydrogen-high", "custom-agy-model"] {
+            let env = |k: &str| (k == "SWARMHUB_FAST_DESK_MODEL").then(|| model.to_owned());
+            assert!(subscription_enabled(&path, env), "{model}");
+            assert_eq!(resolve_subscription_model(&path, env).as_deref(), Some(model));
+        }
+
+        // fast-desk.json model overrides env/Settings/catalog.
+        std::fs::write(dir.join(CONFIG_FILE), json!({"model": "file-agy-model"}).to_string()).unwrap();
+        assert!(subscription_enabled(&path, |k| (k == "SWARMHUB_FAST_DESK_MODEL").then(|| "env-model".into())));
+        assert_eq!(
+            resolve_subscription_model(&path, |k| (k == "SWARMHUB_FAST_DESK_MODEL").then(|| "env-model".into())).as_deref(),
+            Some("file-agy-model")
+        );
+        std::fs::remove_file(dir.join(CONFIG_FILE)).unwrap();
+
         for (name, value) in [
             ("SWARMHUB_FAST_DESK", "0"),
             ("SWARMHUB_FAST_DESK", "false"),
@@ -3577,8 +3680,8 @@ mod status_tests {
             ("SWARMHUB_FAST_DESK_PROVIDER", "openai"),
             ("SWARMHUB_FAST_DESK_PROVIDER", "anthropic"),
             ("SWARMHUB_FAST_DESK_PROVIDER", "carbon"),
-            ("SWARMHUB_FAST_DESK_MODEL", "gemini-4-carbon"),
-            ("SWARMHUB_FAST_DESK_MODEL", "gemini-4-hydrogen-high"),
+            ("SWARMHUB_FAST_DESK_MODEL", "--bad-flag"),
+            ("SWARMHUB_FAST_DESK_MODEL", "model with spaces"),
             ("SWARMHUB_FAST_DESK_GEMINI_API_KEY", "key"),
             ("SWARMHUB_FAST_DESK_OPENAI_API_KEY", "key"),
             ("GEMINI_API_KEY", "key"),
@@ -3589,19 +3692,20 @@ mod status_tests {
         ] {
             assert!(
                 !subscription_enabled(&path, |k| (k == name).then(|| value.to_owned())),
-                "{name}"
+                "{name}={value}"
             );
         }
         for config in [
             json!({"enabled":false}),
             json!({"api_key":"key","provider":"antigravity"}),
-            json!({"model":"carbon"}),
+            json!({"model":"--bad-flag"}),
+            json!({"model":"has spaces"}),
             json!({"provider":"openai"}),
             json!({"provider":"codex"}),
             json!({"base_url":"https://example.invalid"}),
         ] {
-            std::fs::write(dir.path().join(CONFIG_FILE), config.to_string()).unwrap();
-            assert!(!subscription_enabled(&path, |_| None));
+            std::fs::write(dir.join(CONFIG_FILE), config.to_string()).unwrap();
+            assert!(!subscription_enabled(&path, |_| None), "{config}");
         }
         assert!(receipt_line("DIRECT: Done").is_none());
         assert!(receipt_line("MESSAGE\nACTION").is_none());

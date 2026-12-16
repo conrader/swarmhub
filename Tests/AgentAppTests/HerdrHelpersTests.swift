@@ -591,19 +591,16 @@ private let listingJSON = """
     #expect(policy.body["review"] is NSNull)
 }
 
-@Test func helperPolicyReviewerChoicesExcludeOpusAndBannedModels() {
-    let excluded = ["opus", "opus-4", "provider/ CLAUDE-opus-4", " anthropic/Claude-Opus-4 ",
-                    "provider/model-opus", "gemini-4-carbon", " Google/GEMINI-4-CARBON-preview "]
-    let eligible = ["gpt-6.2-astra", "haiku", "neon", "sonnet", "provider/gemini-3-flash"]
-    let offered = (excluded + eligible).map { HerdrClient.Template.Model(id: $0, label: nil) }
-    #expect(HerdrHelperPolicyDraft.reviewEligibleModels(offered).map(\.id) == eligible)
+@Test func helperPolicyReviewerChoicesAcceptAnyCatalogModel() {
+    let offered = ["opus", "claude-opus-5-5", "gemini-4-carbon-low", "gpt-6.2-astra", "haiku", "sonnet"]
+        .map { HerdrClient.Template.Model(id: $0, label: nil) }
 
     var draft = HerdrHelperPolicyDraft()
     draft.setReviewTemplate("mixed", offered: offered)
-    #expect(draft.review?.model == "gpt-6.2-astra")
-    draft.setReviewModel("neon")
+    #expect(draft.review?.model == "opus")
+    draft.setReviewModel("gemini-4-carbon-low")
     draft.setReviewTemplate("mixed", offered: offered)
-    #expect(draft.review?.model == "neon")
-    draft.setReviewTemplate("ineligible", offered: Array(offered.prefix(excluded.count)))
+    #expect(draft.review?.model == "gemini-4-carbon-low")
+    draft.setReviewTemplate("empty", offered: [])
     #expect(draft.review?.model == "")
 }

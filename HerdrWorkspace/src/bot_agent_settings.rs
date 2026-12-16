@@ -644,9 +644,6 @@ async fn save(
     if let Edit::ReviewChoice(edit) = &body
         && let Some(tier) = &edit.review_choice
     {
-        if let Some(problem) = helpers::review_model_problem(&tier.model) {
-            return Err(Failure::Input(problem).into());
-        }
         let templates = w.core.templates().await?;
         helpers::fit(&templates, &Catalog::load(w.history.file()), tier).map_err(|_| {
             Failure::Input("This reviewer AI and model cannot be started on this server.")
@@ -1120,16 +1117,28 @@ mod tests {
         assert_eq!(saved_policy["supports_review"], true);
         assert_eq!(saved_policy["policy"]["review"], tier);
 
+        for valid in [
+            json!({"template": "claude", "model": "anthropic/claude-opus-5-5"}),
+            json!({"template": "claude", "model": "google/gemini-4-carbon-test"}),
+        ] {
+            let res = post_json(&client, &url, json!({"review_choice": valid})).await;
+            assert_eq!(res.status(), reqwest::StatusCode::OK);
+            assert_eq!(parse_json(res).await["review_choice"], valid);
+            let res = post_json(&client, policy_url,
+                json!({"max_running": 4, "difficulties": {}, "review": valid})).await;
+            assert_eq!(res.status(), reqwest::StatusCode::OK);
+            assert_eq!(parse_json(res).await["policy"]["review"], valid);
+        }
+        // Restore `tier` before subsequent assertions.
+        assert_eq!(post_json(&client, &url, json!({"review_choice": tier})).await.status(), reqwest::StatusCode::OK);
+        assert_eq!(post_json(&client, policy_url, json!({"max_running": 4, "difficulties": {}, "review": tier})).await.status(), reqwest::StatusCode::OK);
+
         for (invalid, message) in [
-            (json!({"template": "claude", "model": "anthropic/claude-opus-5-5"}), "Claude Opus"),
-            (json!({"template": "claude", "model": "google/gemini-4-carbon-test"}), "banned"),
+            (json!({"template": "claude", "model": "bad model"}), "model"),
             (json!({"template": "missing", "model": "haiku"}), "template"),
         ] {
             let res = post_json(&client, &url, json!({"review_choice": invalid})).await;
             assert_eq!(res.status(), reqwest::StatusCode::UNPROCESSABLE_ENTITY);
-            if message != "template" {
-                assert!(parse_json(res).await["error"].as_str().unwrap().contains(message));
-            }
             let res = post_json(&client, policy_url,
                 json!({"max_running": 4, "difficulties": {}, "review": invalid})).await;
             assert_eq!(res.status(), reqwest::StatusCode::UNPROCESSABLE_ENTITY);

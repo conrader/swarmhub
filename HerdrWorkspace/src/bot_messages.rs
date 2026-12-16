@@ -235,8 +235,7 @@ fn commit(
         .as_deref()
         .is_some_and(|t| !core::valid_name(t) || crate::runtimes::retired_name(t))
         || body.requested_model.as_deref().is_some_and(|m| {
-            m != "@provider-default"
-                && (!crate::runtimes::valid_model_id(m) || crate::runtimes::is_banned_model(m))
+            m != "@provider-default" && !crate::runtimes::valid_model_id(m)
         })
     {
         return Err(Failure::Input("Choose a valid model and template.").into());

@@ -1120,7 +1120,14 @@ mod tests {
             .unwrap()
             .unwrap();
             let key = testing::session(&history, "Gem", "t7");
-            let set = Settings { timezone: "UTC".into(), ..Settings::default() };
+            let set = Settings {
+                timezone: "UTC".into(),
+                fallback_models: vec![FallbackModel {
+                    template: "swarmhub-codex".into(),
+                    model: "gpt-6.2-sol".into(),
+                }],
+                ..Settings::default()
+            };
             Self { _scratch: scratch, history, set, key }
         }
 

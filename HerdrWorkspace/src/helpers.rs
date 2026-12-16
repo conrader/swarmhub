@@ -1105,13 +1105,6 @@ fn next_step(name: &str) -> String {
     format!("If you have a next step when this helper finishes, register it before replying via MCP `helper_after` or `{command} helper after {name} \"NEXT STEP\"`. Then finish your turn and leave the chat available. For foreground work, use: {command} helper wait {name}")
 }
 
-/// Default Antigravity helper models by difficulty tier (Hydrogen for easy/medium when available, Neon fallback).
-const AG_HYDROGEN_LOW: &str = "gemini-4-hydrogen-low";
-const AG_HYDROGEN_MEDIUM: &str = "gemini-4-hydrogen-medium";
-const AG_NEON_LOW: &str = "gemini-4-neon-low";
-const AG_NEON_MEDIUM: &str = "gemini-4-neon-medium";
-const AG_NEON_HIGH: &str = "gemini-4-neon-high";
-
 fn is_antigravity_template(
     template_name: &str,
     templates: &[core::Template],
@@ -1129,101 +1122,14 @@ fn is_antigravity_template(
         })
 }
 
-fn model_available(
-    template_name: &str,
-    model: &str,
-    templates: &[core::Template],
-    catalog: &crate::runtimes::Catalog,
-    discovered: Option<&[String]>,
-) -> bool {
-    if crate::runtimes::is_banned_model(model) {
-        return false;
-    }
-    if let Some(ids) = discovered {
-        return ids.iter().any(|id| id == model);
-    }
-    if let Some(template) = templates.iter().find(|t| t.name == template_name)
-        && let Some((_, models)) = catalog.models(template)
-        && !models.is_empty()
-    {
-        return models.iter().any(|choice| choice.id == model);
-    }
-    false
-}
-
-/// Default Antigravity helper model for `difficulty`:
-/// - `easy`   -> `gemini-4-hydrogen-low` (if available in discovered/catalog models, fallback `gemini-4-neon-low`)
-/// - `medium` -> `gemini-4-hydrogen-medium` (if available in discovered/catalog models, fallback `gemini-4-neon-medium`)
-/// - `hard`   -> `gemini-4-neon-high`
-fn antigravity_default_model(
-    difficulty: Difficulty,
-    template_name: &str,
-    templates: &[core::Template],
-    catalog: &crate::runtimes::Catalog,
-    discovered: Option<&[String]>,
-) -> &'static str {
-    match difficulty {
-        Difficulty::Easy => {
-            if model_available(template_name, AG_HYDROGEN_LOW, templates, catalog, discovered) {
-                AG_HYDROGEN_LOW
-            } else {
-                AG_NEON_LOW
-            }
-        }
-        Difficulty::Medium => {
-            if model_available(template_name, AG_HYDROGEN_MEDIUM, templates, catalog, discovered) {
-                AG_HYDROGEN_MEDIUM
-            } else {
-                AG_NEON_MEDIUM
-            }
-        }
-        Difficulty::Hard => AG_NEON_HIGH,
-    }
-}
-
-/// Applies Hydrogen default routing for Antigravity `easy`/`medium` policy tiers only when the
-/// policy uses a placeholder default (`default` / `@provider-default`) and no explicit per-bot
-/// override is in effect, preserving explicit models (e.g. `gemini-4-neon-medium`) and rejecting
-/// banned models via `fit()`.
-fn apply_antigravity_difficulty_default(
-    tier: &Tier,
-    difficulty: Difficulty,
-    explicit_override: bool,
-    templates: &[core::Template],
-    catalog: &crate::runtimes::Catalog,
-    discovered: Option<&[String]>,
-) -> Tier {
-    if explicit_override
-        || crate::runtimes::is_banned_model(&tier.model)
-        || !is_antigravity_template(&tier.template, templates, catalog)
-    {
-        return tier.clone();
-    }
-    let upgrade = match difficulty {
-        Difficulty::Easy | Difficulty::Medium => matches!(
-            tier.model.trim().to_ascii_lowercase().as_str(),
-            "default" | "@provider-default"
-        ),
-        Difficulty::Hard => false,
-    };
-    if upgrade {
-        Tier {
-            template: tier.template.clone(),
-            model: antigravity_default_model(difficulty, &tier.template, templates, catalog, discovered).into(),
-        }
-    } else {
-        tier.clone()
-    }
-}
-
 /// Picks a fallback helper template + model when no `helper-policy.json` exists yet:
-/// prefers the bot's saved helper choice, then the bot's own template/model (using difficulty-aware
-/// Hydrogen/Neon defaults for Antigravity), then the first usable installed template and its default model.
+/// prefers the bot's saved helper choice, then the bot's own template/model (or Settings/catalog default),
+/// then the first usable installed template and its Settings/catalog default model.
 fn resolve_on_demand_tier(
     db: &rusqlite::Connection,
     key: &str,
     preferred: Option<&Tier>,
-    difficulty: Difficulty,
+    _difficulty: Difficulty,
     templates: &[core::Template],
     catalog: &crate::runtimes::Catalog,
     discovered: Option<&[String]>,
@@ -1234,7 +1140,6 @@ fn resolve_on_demand_tier(
         db,
         key,
         preferred,
-        difficulty,
         templates,
         catalog,
         &settings.default_models,
@@ -1288,7 +1193,6 @@ fn on_demand_candidates(
     db: &rusqlite::Connection,
     key: &str,
     preferred: Option<&Tier>,
-    difficulty: Difficulty,
     templates: &[core::Template],
     catalog: &crate::runtimes::Catalog,
     defaults: &std::collections::BTreeMap<String, String>,
@@ -1301,28 +1205,21 @@ fn on_demand_candidates(
         candidates.push(choice.clone());
     }
     let pick_for_template = |template: &core::Template, wanted_model: Option<&str>| -> Option<Tier> {
-        use crate::runtimes::{ModelAgent, ModelTarget};
-        let target = catalog.model_target(template);
-        let model = if matches!(target, Some(ModelTarget::Builtin(ModelAgent::Antigravity))) {
-            antigravity_default_model(difficulty, &template.name, templates, catalog, discovered).to_owned()
-        } else {
-            wanted_model
-                .filter(|m| !m.is_empty() && *m != "@provider-default" && !crate::runtimes::is_banned_model(m))
-                .map(str::to_owned)
-                .or_else(|| crate::bots::desk::fleet_default(template, catalog, defaults))
-                .or_else(|| {
-                    catalog
-                        .models(template)
-                        .and_then(|(_, models)| models.first().map(|m| m.id.clone()))
-                })
-                .unwrap_or_else(|| {
-                    if matches!(target, Some(ModelTarget::Builtin(ModelAgent::Claude))) {
-                        crate::runtimes::CLAUDE_DEFAULT_MODEL.to_owned()
-                    } else {
-                        "default".to_owned()
-                    }
-                })
-        };
+        let model = wanted_model
+            .filter(|m| !m.is_empty() && *m != "@provider-default")
+            .map(str::to_owned)
+            .or_else(|| crate::bots::desk::fleet_default(template, catalog, defaults))
+            .or_else(|| {
+                catalog
+                    .models(template)
+                    .and_then(|(_, models)| models.first().map(|m| m.id.clone()))
+            })
+            .or_else(|| {
+                is_antigravity_template(&template.name, templates, catalog)
+                    .then(|| discovered.and_then(|ids| ids.first().cloned()))
+                    .flatten()
+            })
+            .unwrap_or_else(|| "default".to_owned());
         let candidate = Tier {
             template: template.name.clone(),
             model,
@@ -1468,23 +1365,6 @@ fn effective_provider(
         return normalize_provider(prefix);
     }
     crate::bots::quota_fallback::provider(template_name).and_then(normalize_provider)
-}
-
-/// Whether `model` names any Claude Opus variant (never permitted for `--review` helpers).
-fn is_opus_model(model: &str) -> bool {
-    let lower = model.trim().to_ascii_lowercase();
-    let bare = lower.rsplit('/').next().unwrap_or(&lower);
-    bare == "opus" || bare.starts_with("opus-") || bare.contains("claude-opus") || bare.contains("-opus")
-}
-
-pub(crate) fn review_model_problem(model: &str) -> Option<&'static str> {
-    if is_opus_model(model) {
-        Some("Choose a reviewer model other than Claude Opus.")
-    } else if crate::runtimes::is_banned_model(model) {
-        Some("This model is banned for review helpers. Choose a different reviewer model.")
-    } else {
-        None
-    }
 }
 
 pub(crate) const REVIEW_UNVERIFIED: &str = "Review helper launch failed verification.";
@@ -1756,32 +1636,23 @@ fn on_demand_review_candidates(
         if !is_verified_review_agent(agent) {
             continue;
         }
-        let model = if matches!(agent, ModelAgent::Antigravity) {
-            antigravity_default_model(Difficulty::Hard, &template.name, templates, catalog, discovered).to_owned()
-        } else {
-            crate::bots::desk::fleet_default(template, catalog, defaults)
-                .filter(|m| review_model_problem(m).is_none())
-                .or_else(|| {
-                    catalog.models(template).and_then(|(_, models)| {
-                        models
-                            .iter()
-                            .find(|m| review_model_problem(&m.id).is_none())
-                            .map(|m| m.id.clone())
-                    })
-                })
-                .unwrap_or_else(|| {
-                    if matches!(agent, ModelAgent::Claude) {
-                        crate::runtimes::CLAUDE_DEFAULT_MODEL.to_owned()
-                    } else {
-                        "default".to_owned()
-                    }
-                })
-        };
+        let model = crate::bots::desk::fleet_default(template, catalog, defaults)
+            .or_else(|| {
+                catalog
+                    .models(template)
+                    .and_then(|(_, models)| models.first().map(|m| m.id.clone()))
+            })
+            .or_else(|| {
+                matches!(agent, ModelAgent::Antigravity)
+                    .then(|| discovered.and_then(|ids| ids.first().cloned()))
+                    .flatten()
+            })
+            .unwrap_or_else(|| "default".to_owned());
         let tier = Tier {
             template: template.name.clone(),
             model,
         };
-        if review_model_problem(&tier.model).is_none() && fit(templates, catalog, &tier).is_ok() {
+        if fit(templates, catalog, &tier).is_ok() {
             candidates.push(tier);
         }
     }
@@ -1905,7 +1776,7 @@ fn verify_review_runtime_fields(
     let Some(agent) = harness.and_then(review_harness_agent) else {
         return Err("UNVERIFIED: review helper harness is missing or unverified.");
     };
-    if review_model_problem(expected_model).is_some() || !agent.accepts(expected_model) {
+    if !agent.accepts(expected_model) {
         return Err("UNVERIFIED: review helper used a disallowed model.");
     }
     if runtime_model_id != Some(expected_model) || runtime_model != Some(expected_model) {
@@ -1974,9 +1845,6 @@ pub(crate) fn verify_review(
     let Some((recorded_template, recorded_model, launch_key, harness, runtime_model, runtime_model_id)) = row else {
         return Err(REVIEW_UNVERIFIED.into());
     };
-    if let Some(problem) = review_model_problem(&recorded_model) {
-        return Err(problem.into());
-    }
     let agent = verify_review_runtime_fields(
         &recorded_template,
         &recorded_model,
@@ -2030,7 +1898,7 @@ fn is_antigravity_claude(
         && antigravity_model_provider(&tier.model).as_deref() == Some("anthropic")
 }
 
-/// Resolves a candidate `--review` tier, substituting Haiku for Claude Code Opus.
+/// Resolves a candidate `--review` tier after checking quota, tool-review compatibility, and template fit.
 fn safe_review_candidate(
     tier: &Tier,
     templates: &[core::Template],
@@ -2038,9 +1906,7 @@ fn safe_review_candidate(
     out: &[(String, i64)],
     tool_review: bool,
 ) -> Option<Tier> {
-    if crate::runtimes::is_banned_model(&tier.model)
-        || review_quota_out(tier, templates, catalog, out)
-    {
+    if review_quota_out(tier, templates, catalog, out) {
         return None;
     }
     if tool_review
@@ -2060,40 +1926,15 @@ fn safe_review_candidate(
     if !is_verified_review_agent(agent) {
         return None;
     }
-    let is_claude_default = matches!(agent, crate::runtimes::ModelAgent::Claude)
-        && tier
-            .model
-            .split('[')
-            .next()
-            .is_some_and(|alias| alias.eq_ignore_ascii_case("default"));
-    let resolved = if is_opus_model(&tier.model) {
-        match agent {
-            crate::runtimes::ModelAgent::Claude => Tier {
-                template: tier.template.clone(),
-                model: crate::runtimes::CLAUDE_DEFAULT_MODEL.into(),
-            },
-            _ => return None,
-        }
-    } else if is_claude_default {
-        Tier {
-            template: tier.template.clone(),
-            model: crate::runtimes::CLAUDE_DEFAULT_MODEL.into(),
-        }
-    } else {
-        tier.clone()
-    };
-    if is_opus_model(&resolved.model) || fit(templates, catalog, &resolved).is_err() {
-        return None;
-    }
-    Some(resolved)
+    fit(templates, catalog, tier).ok()?;
+    Some(tier.clone())
 }
 
 /// The tier for a review helper: the first of `allowed` (the policy's tiers, easy first, then the fleet's
 /// fallback models: what the person let helpers use) on another actual AI provider than the author's (`author`, when
-/// known) that has quota and that Herdr can start. Never selects any Opus model. When `ag_claude_tight` is true
-/// (AG Claude weekly >= 80% or 5h >= 90%), Antigravity Claude tiers are skipped; if another provider (e.g. Codex)
-/// is allowed it is selected, otherwise it falls back to Antigravity `gemini-4-hydrogen-medium` / `gemini-4-neon-medium`
-/// instead of burning the last of the AG Claude weekly quota.
+/// known) that has quota and that Herdr can start. When `ag_claude_tight` is true (AG Claude weekly >= 80% or
+/// 5h >= 90%), Antigravity Claude tiers are skipped; if another provider (e.g. Codex) is allowed it is selected,
+/// otherwise it falls back to the first eligible non-Claude model from discovered/catalog models on Antigravity.
 #[allow(clippy::too_many_arguments)]
 fn review_tier_with_guard(
     author: Option<&str>,
@@ -2121,7 +1962,8 @@ fn review_tier_with_guard(
         }
     }
     // AG Claude quota guard fallback: avoid burning the last of the weekly Claude quota when no
-    // other cross-provider tier (such as Codex) was available.
+    // other cross-provider tier (such as Codex) was available. Defer strictly to discovered or
+    // catalog models rather than hardcoding a vendor model ID.
     if ag_claude_tight && skipped_ag_claude && !tool_review {
         let ag_template = allowed
             .iter()
@@ -2138,23 +1980,25 @@ fn review_tier_with_guard(
                     .map(|t| t.name.as_str())
             });
         if let Some(template_name) = ag_template {
-            let model = antigravity_default_model(
-                Difficulty::Medium,
-                template_name,
-                templates,
-                catalog,
-                ag_discovered,
-            );
-            let fallback = Tier {
-                template: template_name.to_owned(),
-                model: model.to_owned(),
-            };
-            if effective_provider(&fallback.template, Some(&fallback.model), templates, catalog)
-                .as_deref()
-                .is_some_and(|p| p != author_provider)
-                && safe_review_candidate(&fallback, templates, catalog, out, tool_review).is_some()
-            {
-                return Some(fallback);
+            let catalog_models: Vec<String> = templates
+                .iter()
+                .find(|t| t.name == template_name)
+                .and_then(|t| catalog.models(t))
+                .map(|(_, models)| models.into_iter().map(|m| m.id.clone()).collect())
+                .unwrap_or_default();
+            for model in ag_discovered.into_iter().flatten().chain(catalog_models.iter()) {
+                let fallback = Tier {
+                    template: template_name.to_owned(),
+                    model: model.clone(),
+                };
+                if !is_antigravity_claude(&fallback, templates, catalog)
+                    && effective_provider(&fallback.template, Some(&fallback.model), templates, catalog)
+                        .as_deref()
+                        .is_some_and(|p| p != author_provider)
+                    && safe_review_candidate(&fallback, templates, catalog, out, tool_review).is_some()
+                {
+                    return Some(fallback);
+                }
             }
         }
     }
@@ -2188,7 +2032,7 @@ fn try_pinned_review(
 }
 
 /// Resolves `--review` using explicit settings pins first (`bot_pin`, then `policy_pin`), allowing
-/// same-provider review while still enforcing banned-model, Opus, quota, tool-review, AG-Claude-tight,
+/// same-provider review while still enforcing verified-harness, quota, tool-review, AG-Claude-tight,
 /// and fit checks; falls back to cross-provider selection when pins are unset or fail a non-quota check.
 /// A known quota outage for a runnable pinned tier is reported instead of dispatching another model.
 #[allow(clippy::too_many_arguments)]
@@ -2576,23 +2420,7 @@ async fn start(
         &reviewer
     } else {
         let ag_discovered = match &loaded_policy {
-            Some(p) => {
-                let default = p.tier(difficulty)?;
-                let candidate = settings.choice.as_ref().unwrap_or(default);
-                if settings.choice.is_none()
-                    && matches!(difficulty, Difficulty::Easy | Difficulty::Medium)
-                    && matches!(
-                        candidate.model.trim().to_ascii_lowercase().as_str(),
-                        "default" | "@provider-default"
-                    )
-                    && !crate::runtimes::is_banned_model(&candidate.model)
-                    && is_antigravity_template(&candidate.template, &templates, &catalog)
-                {
-                    discover_antigravity_models(w, &templates, &catalog).await
-                } else {
-                    None
-                }
-            }
+            Some(_) => None,
             None => {
                 let needs_ag_discovery = {
                     let db = stored(w.history.db())?;
@@ -2653,17 +2481,10 @@ async fn start(
             }
         };
         let default = policy.tier(difficulty)?;
-        let selected = apply_antigravity_difficulty_default(
-            settings.choice.as_ref().unwrap_or(default),
-            difficulty,
-            settings.choice.is_some(),
-            &templates,
-            &catalog,
-            ag_discovered.as_deref(),
-        );
+        let selected = settings.choice.as_ref().unwrap_or(default);
         tier_owned = with_quota(
             &*stored(w.history.db())?,
-            &selected,
+            selected,
             &policy,
             &templates,
             &catalog,
@@ -3860,7 +3681,8 @@ mod tests {
         let agy_opus = Tier { template: "swarmhub-antigravity".into(), model: "claude-opus-5-5-high".into() };
         let codex_sol = Tier { template: "swarmhub-codex".into(), model: "gpt-6.2-sol".into() };
 
-        // A Google author uses Codex when the Anthropic tier is banned.
+        // A Google author selects the first cross-provider tier (Anthropic on Antigravity)
+        // without hardcoded bans or Opus blocks.
         assert_eq!(
             review_tier(
                 Some("google"),
@@ -3870,10 +3692,8 @@ mod tests {
                 &[],
                 false
             ),
-            Some(codex_sol.clone())
+            Some(agy_sonnet.clone())
         );
-
-        // Antigravity Opus is also skipped during review selection.
         assert_eq!(
             review_tier(
                 Some("google"),
@@ -3883,7 +3703,7 @@ mod tests {
                 &[],
                 false
             ),
-            Some(codex_sol.clone())
+            Some(agy_opus.clone())
         );
 
         // Antigravity Claude (anthropic) author skips Sonnet/Opus and picks a non-anthropic reviewer.
@@ -4407,7 +4227,13 @@ mod tests {
         let bot = crate::bots::testing::bot(&history, "Main");
         let now = crate::history::now();
         let event = crate::bots::quota_fallback::QuotaEvent { provider: "Antigravity".into(), until_ms: now + 3_600_000, stated: false };
-        let set = crate::bots::Settings::default();
+        let set = crate::bots::Settings {
+            fallback_models: vec![crate::bots::FallbackModel {
+                template: "swarmhub-codex".into(),
+                model: "gpt-6.2-sol".into(),
+            }],
+            ..crate::bots::Settings::default()
+        };
         crate::bots::testing::at(&history, now, &set, |ctx| {
             crate::bots::quota_fallback::on_quota(ctx, &bot, Some(&key), &event, "RESOURCE_EXHAUSTED")
         });
@@ -4609,7 +4435,7 @@ mod tests {
     }
 
     #[test]
-    fn antigravity_defaults_easy_medium_to_hydrogen_and_blocks_carbon() {
+    fn antigravity_on_demand_defers_to_bot_settings_and_catalog_without_hardcoded_tiers() {
         let (_scratch, history) = crate::bots::testing::journal(&["Main"]);
         let key = crate::bots::testing::session(&history, "Main", "t1");
         let agy: core::Template = serde_json::from_value(serde_json::json!({
@@ -4628,156 +4454,64 @@ mod tests {
         )
         .unwrap();
 
-        let with_hydrogen = vec![
+        let discovered = vec![
             "gemini-4-hydrogen-low".to_owned(),
-            "gemini-4-hydrogen-medium".to_owned(),
-            "gemini-4-neon-low".to_owned(),
-            "gemini-4-neon-medium".to_owned(),
-            "gemini-4-neon-high".to_owned(),
-        ];
-        let neon_only = vec![
-            "gemini-4-neon-low".to_owned(),
-            "gemini-4-neon-medium".to_owned(),
             "gemini-4-neon-high".to_owned(),
         ];
 
-        // On-demand difficulty routing with Hydrogen discovered.
-        assert_eq!(
-            resolve_on_demand_tier(&db, &key, None, Difficulty::Easy, &templates, &catalog, Some(&with_hydrogen))
-                .unwrap()
-                .model,
-            "gemini-4-hydrogen-low"
-        );
-        assert_eq!(
-            resolve_on_demand_tier(&db, &key, None, Difficulty::Medium, &templates, &catalog, Some(&with_hydrogen))
-                .unwrap()
-                .model,
-            "gemini-4-hydrogen-medium"
-        );
-        assert_eq!(
-            resolve_on_demand_tier(&db, &key, None, Difficulty::Hard, &templates, &catalog, Some(&with_hydrogen))
-                .unwrap()
-                .model,
-            "gemini-4-neon-high"
-        );
-
-        // Fallback to Neon when Hydrogen is not in discovered models.
-        assert_eq!(
-            resolve_on_demand_tier(&db, &key, None, Difficulty::Easy, &templates, &catalog, Some(&neon_only))
-                .unwrap()
-                .model,
-            "gemini-4-neon-low"
-        );
-        assert_eq!(
-            resolve_on_demand_tier(&db, &key, None, Difficulty::Medium, &templates, &catalog, Some(&neon_only))
-                .unwrap()
-                .model,
-            "gemini-4-neon-medium"
-        );
-
-        // Explicit valid per-bot override is preserved.
-        let override_tier = Tier {
-            template: "swarmhub-antigravity".into(),
-            model: "gemini-4-neon-high".into(),
-        };
-        assert_eq!(
-            resolve_on_demand_tier(&db, &key, Some(&override_tier), Difficulty::Easy, &templates, &catalog, Some(&with_hydrogen))
-                .unwrap(),
-            override_tier
-        );
-        assert_eq!(
-            apply_antigravity_difficulty_default(
-                &Tier { template: "swarmhub-antigravity".into(), model: "gemini-4-neon-low".into() },
-                Difficulty::Easy,
-                true,
-                &templates,
-                &catalog,
-                Some(&with_hydrogen),
-            )
-            .model,
-            "gemini-4-neon-low"
-        );
-        // Explicit policy models (e.g. gemini-4-neon-low / gemini-4-neon-medium) are preserved,
-        // while placeholder defaults ("default" / "@provider-default") upgrade to Hydrogen when available.
-        assert_eq!(
-            apply_antigravity_difficulty_default(
-                &Tier { template: "swarmhub-antigravity".into(), model: "gemini-4-neon-low".into() },
-                Difficulty::Easy,
-                false,
-                &templates,
-                &catalog,
-                Some(&with_hydrogen),
-            )
-            .model,
-            "gemini-4-neon-low"
-        );
-        assert_eq!(
-            apply_antigravity_difficulty_default(
-                &Tier { template: "swarmhub-antigravity".into(), model: "gemini-4-neon-medium".into() },
-                Difficulty::Medium,
-                false,
-                &templates,
-                &catalog,
-                Some(&with_hydrogen),
-            )
-            .model,
-            "gemini-4-neon-medium"
-        );
-        for placeholder in ["default", "@provider-default"] {
+        // Bot's own configured model is honored across all difficulties (no silent Hydrogen/Neon rewrite).
+        for difficulty in [Difficulty::Easy, Difficulty::Medium, Difficulty::Hard] {
             assert_eq!(
-                apply_antigravity_difficulty_default(
-                    &Tier { template: "swarmhub-antigravity".into(), model: placeholder.into() },
-                    Difficulty::Easy,
-                    false,
-                    &templates,
-                    &catalog,
-                    Some(&with_hydrogen),
-                )
-                .model,
-                "gemini-4-hydrogen-low"
-            );
-            assert_eq!(
-                apply_antigravity_difficulty_default(
-                    &Tier { template: "swarmhub-antigravity".into(), model: placeholder.into() },
-                    Difficulty::Medium,
-                    false,
-                    &templates,
-                    &catalog,
-                    Some(&with_hydrogen),
-                )
-                .model,
-                "gemini-4-hydrogen-medium"
-            );
-            assert_eq!(
-                apply_antigravity_difficulty_default(
-                    &Tier { template: "swarmhub-antigravity".into(), model: placeholder.into() },
-                    Difficulty::Medium,
-                    false,
-                    &templates,
-                    &catalog,
-                    Some(&neon_only),
-                )
-                .model,
-                "gemini-4-neon-medium"
+                resolve_on_demand_tier(&db, &key, None, difficulty, &templates, &catalog, Some(&discovered))
+                    .unwrap()
+                    .model,
+                "gemini-4-neon-high"
             );
         }
 
-        // Banned Carbon models are refused by fit() and skipped in on-demand selection.
-        let carbon = Tier {
+        // Explicit per-bot override is preserved, including any valid model ID (no hardcoded bans).
+        let override_tier = Tier {
             template: "swarmhub-antigravity".into(),
             model: "gemini-4-carbon-low".into(),
         };
-        assert!(matches!(fit(&templates, &catalog, &carbon), Err(Unfit::Model)));
+        assert!(fit(&templates, &catalog, &override_tier).is_ok());
         assert_eq!(
-            resolve_on_demand_tier(&db, &key, Some(&carbon), Difficulty::Easy, &templates, &catalog, Some(&with_hydrogen))
+            resolve_on_demand_tier(&db, &key, Some(&override_tier), Difficulty::Easy, &templates, &catalog, Some(&discovered))
+                .unwrap(),
+            override_tier
+        );
+
+        // When the bot has no model set, Settings default_models takes priority over discovered catalog.
+        db.execute("UPDATE bots SET model='' WHERE id='main-id'", []).unwrap();
+        let mut set = crate::bots::Settings::load(&db).unwrap();
+        set.default_models.insert("antigravity".into(), "gemini-4-neon-medium".into());
+        set.save(&db).unwrap();
+        assert_eq!(
+            resolve_on_demand_tier(&db, &key, None, Difficulty::Easy, &templates, &catalog, Some(&discovered))
+                .unwrap()
+                .model,
+            "gemini-4-neon-medium"
+        );
+
+        // With neither bot model nor Settings default, defer to first discovered model, then "default".
+        set.default_models.clear();
+        set.save(&db).unwrap();
+        assert_eq!(
+            resolve_on_demand_tier(&db, &key, None, Difficulty::Easy, &templates, &catalog, Some(&discovered))
                 .unwrap()
                 .model,
             "gemini-4-hydrogen-low"
+        );
+        assert_eq!(
+            resolve_on_demand_tier(&db, &key, None, Difficulty::Easy, &templates, &catalog, None)
+                .unwrap()
+                .model,
+            "default"
         );
     }
 
     #[test]
-    fn review_never_picks_opus_guards_ag_claude_quota_and_tags_helpers() {
+    fn review_allows_any_catalog_model_guards_ag_claude_quota_and_tags_helpers() {
         let (_scratch, history) = crate::bots::testing::journal(&["Main"]);
         let (codex, catalog) = crate::bots::testing::codex_catalog(&history);
         let agy: core::Template = serde_json::from_value(serde_json::json!({
@@ -4817,18 +4551,18 @@ mod tests {
             "gemini-4-neon-medium".to_owned(),
         ];
 
-        // Claude Code Opus downgrades to Haiku. OpenCode and Antigravity Opus are skipped.
+        // Opus tiers across Claude Code, OpenCode, and Antigravity are honored directly without downgrade or rejection.
         assert_eq!(
-            review_tier_with_guard(Some("google"), &[claude_opus], &templates, &catalog, &[], false, false, None),
-            Some(Tier { template: "swarmhub-claude".into(), model: "haiku".into() })
+            review_tier_with_guard(Some("google"), &[claude_opus.clone()], &templates, &catalog, &[], false, false, None),
+            Some(claude_opus)
         );
         assert_eq!(
-            review_tier_with_guard(Some("google"), &[opencode_opus], &templates, &catalog, &[], false, false, None),
-            None
+            review_tier_with_guard(Some("google"), &[opencode_opus.clone()], &templates, &catalog, &[], false, false, None),
+            Some(opencode_opus)
         );
         assert_eq!(
-            review_tier_with_guard(Some("google"), &[agy_opus], &templates, &catalog, &[], false, false, None),
-            None
+            review_tier_with_guard(Some("google"), &[agy_opus.clone()], &templates, &catalog, &[], false, false, None),
+            Some(agy_opus)
         );
 
         // When AG Claude weekly >= 80% (ag_claude_tight = true):
@@ -4861,7 +4595,7 @@ mod tests {
             Some(codex_gpt5.clone())
         );
         // 2. When no other cross-provider tier qualifies (e.g. OpenAI author with AG Claude skipped and Codex same-vendor),
-        //    fall back to Hydrogen Medium (or Neon Medium if Hydrogen unavailable).
+        //    fall back to the first eligible non-Claude model from discovered/catalog models (never hardcoded).
         assert_eq!(
             review_tier_with_guard(
                 Some("openai"),
@@ -4886,7 +4620,7 @@ mod tests {
                 true,
                 None,
             ),
-            Some(Tier { template: "swarmhub-antigravity".into(), model: "gemini-4-neon-medium".into() })
+            None
         );
         // 3. Cross-vendor enforcement: when the author is Google, never fall back to Gemini.
         assert_eq!(
@@ -5021,43 +4755,33 @@ mod tests {
             template: "swarmhub-opencode".into(),
             model: "anthropic/claude-opus-5-5".into(),
         };
-        let banned = Tier {
+        let carbon = Tier {
             template: "swarmhub-antigravity".into(),
             model: "gemini-4-carbon-low".into(),
         };
+        let missing_template = Tier {
+            template: "no-such-template".into(),
+            model: "gpt-5.4".into(),
+        };
 
-        // (a) Explicit policy.review pins --review to swarmhub-antigravity / gemini-4-neon-medium
-        //     even when the author is Google/Gemini (same provider).
-        assert_eq!(
-            review_tier_with_policy(
-                Some(&pinned_neon),
-                Some("google"),
-                &[codex_gpt5.clone()],
-                &templates,
-                &catalog,
-                &[],
-                false,
-                false,
-                None,
-            ),
-            Ok(pinned_neon.clone())
-        );
-
-        // (b) An unavailable pinned review tier gives way to an eligible cross-provider tier.
-        assert_eq!(
-            review_tier_with_policy(
-                Some(&agy_opus),
-                Some("google"),
-                &[codex_gpt5.clone()],
-                &templates,
-                &catalog,
-                &[],
-                false,
-                false,
-                None,
-            ),
-            Ok(codex_gpt5.clone())
-        );
+        // (a) Explicit policy.review pins --review to any valid configured model on a verified review harness
+        // (including same-provider, Opus, and Carbon), while unverified harnesses (e.g. OpenCode) fail closed.
+        for pinned in [&pinned_neon, &agy_opus, &carbon] {
+            assert_eq!(
+                review_tier_with_policy(
+                    Some(pinned),
+                    Some("google"),
+                    &[codex_gpt5.clone()],
+                    &templates,
+                    &catalog,
+                    &[],
+                    false,
+                    false,
+                    None,
+                ),
+                Ok(pinned.clone())
+            );
+        }
         assert_eq!(
             review_tier_with_policy(
                 Some(&opencode_opus),
@@ -5072,23 +4796,11 @@ mod tests {
             ),
             Ok(codex_gpt5.clone())
         );
+
+        // (b) An unavailable pinned review tier (e.g. missing template) gives way to an eligible cross-provider tier.
         assert_eq!(
             review_tier_with_policy(
-                Some(&opencode_opus),
-                Some("google"),
-                &[],
-                &templates,
-                &catalog,
-                &[],
-                false,
-                false,
-                None,
-            ),
-            Err(no_reviewer(Some("google"), false))
-        );
-        assert_eq!(
-            review_tier_with_policy(
-                Some(&banned),
+                Some(&missing_template),
                 Some("google"),
                 &[codex_gpt5.clone()],
                 &templates,
@@ -5102,7 +4814,7 @@ mod tests {
         );
         assert_eq!(
             review_tier_with_policy(
-                Some(&banned),
+                Some(&missing_template),
                 Some("google"),
                 &[],
                 &templates,
@@ -5245,7 +4957,7 @@ mod tests {
 
         let ag_neon_high = Tier {
             template: "swarmhub-antigravity".into(),
-            model: AG_NEON_HIGH.into(),
+            model: "gemini-4-neon-high".into(),
         };
         let claude_haiku = Tier {
             template: "swarmhub-claude".into(),
@@ -5259,7 +4971,11 @@ mod tests {
             template: "missing-template".into(),
             model: "default".into(),
         };
-        let banned = Tier {
+        let invalid_model = Tier {
+            template: "swarmhub-antigravity".into(),
+            model: "bad model".into(),
+        };
+        let carbon = Tier {
             template: "swarmhub-antigravity".into(),
             model: "gemini-4-carbon-low".into(),
         };
@@ -5316,11 +5032,12 @@ mod tests {
             Ok(ag_neon_high.clone())
         );
 
-        // Banned policy.review is rejected and falls back to eligible cross-provider tier.
+        // Syntactically invalid policy.review is rejected and falls back to eligible cross-provider tier,
+        // while any syntactically valid configured model (including Carbon) is accepted.
         assert_eq!(
             review_tier_with_pins(
                 None,
-                Some(&banned),
+                Some(&invalid_model),
                 Some("google"),
                 &allowed,
                 &templates,
@@ -5331,6 +5048,21 @@ mod tests {
                 None,
             ),
             Ok(codex_gpt5.clone())
+        );
+        assert_eq!(
+            review_tier_with_pins(
+                None,
+                Some(&carbon),
+                Some("google"),
+                &allowed,
+                &templates,
+                &catalog,
+                &[],
+                false,
+                false,
+                None,
+            ),
+            Ok(carbon.clone())
         );
 
         // 3rd priority: neither pin set -> cross-provider fallback (never hardcoded gpt-6.3-astra).
@@ -5404,7 +5136,7 @@ mod tests {
         let catalog = crate::runtimes::Catalog::default();
         for (name, agent, subcommand, model) in [
             ("codex", ModelAgent::Codex, "run-codex --workspace-approvals", "gpt-5.4"),
-            ("swarmhub-antigravity", ModelAgent::Antigravity, "run-antigravity", AG_NEON_HIGH),
+            ("swarmhub-antigravity", ModelAgent::Antigravity, "run-antigravity", "gemini-4-neon-high"),
             ("claude", ModelAgent::Claude, "run-claude --workspace-approvals --workspace-preview", "haiku"),
         ] {
             for quote in ['\'', '"'] {
@@ -5607,7 +5339,7 @@ mod tests {
         let db = history.db().unwrap();
         for (key, template, model, agent) in [
             ("wrap-codex", "swarmhub-codex", "gpt-5.4", ModelAgent::Codex),
-            ("wrap-agy", "swarmhub-antigravity", AG_NEON_HIGH, ModelAgent::Antigravity),
+            ("wrap-agy", "swarmhub-antigravity", "gemini-4-neon-high", ModelAgent::Antigravity),
             ("wrap-claude", "swarmhub-claude", "haiku", ModelAgent::Claude),
         ] {
             let runtime = serde_json::json!({
@@ -5692,10 +5424,13 @@ mod tests {
 
         // Accepts configured settings models across Antigravity, Codex, and Claude.
         for (key, template, model, agent) in [
-            ("rev-ag", "swarmhub-antigravity", AG_NEON_HIGH, ModelAgent::Antigravity),
+            ("rev-ag", "swarmhub-antigravity", "gemini-4-neon-high", ModelAgent::Antigravity),
             ("rev-codex", "swarmhub-codex", "gpt-5.4", ModelAgent::Codex),
             ("rev-astra", "swarmhub-codex", crate::codex_agent::ASTRA_MODEL, ModelAgent::Codex),
             ("rev-claude", "swarmhub-claude", "haiku", ModelAgent::Claude),
+            ("rev-carbon", "swarmhub-antigravity", "gemini-4-carbon-low", ModelAgent::Antigravity),
+            ("rev-sonnet", "swarmhub-antigravity", "claude-sonnet-4", ModelAgent::Antigravity),
+            ("rev-opus", "swarmhub-antigravity", "claude-opus-5-5-high", ModelAgent::Antigravity),
         ] {
             let id = insert_review(key, template, model, agent.name(), true);
             let pending = verify_review(&db, ReviewLaunch::Pending(id, template)).unwrap();
@@ -5708,19 +5443,19 @@ mod tests {
 
         // Rejects missing/null/invalid launch_runtime, missing/unverified harness, and missing/mismatched model or model_id.
         for (key, template, model, runtime) in [
-            ("rev-rt-null", "swarmhub-antigravity", AG_NEON_HIGH, None),
-            ("rev-rt-bad-json", "swarmhub-antigravity", AG_NEON_HIGH, Some("not-json")),
-            ("rev-no-harness", "swarmhub-antigravity", AG_NEON_HIGH, Some(r#"{"model":"gemini-4-neon-high","model_id":"gemini-4-neon-high"}"#)),
-            ("rev-null-harness", "swarmhub-antigravity", AG_NEON_HIGH, Some(r#"{"harness":null,"model":"gemini-4-neon-high","model_id":"gemini-4-neon-high"}"#)),
+            ("rev-rt-null", "swarmhub-antigravity", "gemini-4-neon-high", None),
+            ("rev-rt-bad-json", "swarmhub-antigravity", "gemini-4-neon-high", Some("not-json")),
+            ("rev-no-harness", "swarmhub-antigravity", "gemini-4-neon-high", Some(r#"{"model":"gemini-4-neon-high","model_id":"gemini-4-neon-high"}"#)),
+            ("rev-null-harness", "swarmhub-antigravity", "gemini-4-neon-high", Some(r#"{"harness":null,"model":"gemini-4-neon-high","model_id":"gemini-4-neon-high"}"#)),
             ("rev-opencode-harness", "swarmhub-opencode", "openai/gpt-5", Some(r#"{"harness":"OpenCode","model":"openai/gpt-5","model_id":"openai/gpt-5"}"#)),
             ("rev-gemini-harness", "swarmhub-gemini", "gemini-2.5-pro", Some(r#"{"harness":"Gemini CLI","model":"gemini-2.5-pro","model_id":"gemini-2.5-pro"}"#)),
             ("rev-custom-harness", "custom", "gpt-5.4", Some(r#"{"harness":"Custom","model":"gpt-5.4","model_id":"gpt-5.4"}"#)),
-            ("rev-missing-model-id", "swarmhub-antigravity", AG_NEON_HIGH, Some(r#"{"harness":"Antigravity CLI","model":"gemini-4-neon-high"}"#)),
-            ("rev-null-model-id", "swarmhub-antigravity", AG_NEON_HIGH, Some(r#"{"harness":"Antigravity CLI","model":"gemini-4-neon-high","model_id":null}"#)),
-            ("rev-missing-model", "swarmhub-antigravity", AG_NEON_HIGH, Some(r#"{"harness":"Antigravity CLI","model_id":"gemini-4-neon-high"}"#)),
-            ("rev-null-model", "swarmhub-antigravity", AG_NEON_HIGH, Some(r#"{"harness":"Antigravity CLI","model":null,"model_id":"gemini-4-neon-high"}"#)),
-            ("rev-mismatched-model", "swarmhub-antigravity", AG_NEON_HIGH, Some(r#"{"harness":"Antigravity CLI","model":"gpt-5.4","model_id":"gemini-4-neon-high"}"#)),
-            ("rev-mismatched-model-id", "swarmhub-antigravity", AG_NEON_HIGH, Some(r#"{"harness":"Antigravity CLI","model":"gemini-4-neon-high","model_id":"gpt-5.4"}"#)),
+            ("rev-missing-model-id", "swarmhub-antigravity", "gemini-4-neon-high", Some(r#"{"harness":"Antigravity CLI","model":"gemini-4-neon-high"}"#)),
+            ("rev-null-model-id", "swarmhub-antigravity", "gemini-4-neon-high", Some(r#"{"harness":"Antigravity CLI","model":"gemini-4-neon-high","model_id":null}"#)),
+            ("rev-missing-model", "swarmhub-antigravity", "gemini-4-neon-high", Some(r#"{"harness":"Antigravity CLI","model_id":"gemini-4-neon-high"}"#)),
+            ("rev-null-model", "swarmhub-antigravity", "gemini-4-neon-high", Some(r#"{"harness":"Antigravity CLI","model":null,"model_id":"gemini-4-neon-high"}"#)),
+            ("rev-mismatched-model", "swarmhub-antigravity", "gemini-4-neon-high", Some(r#"{"harness":"Antigravity CLI","model":"gpt-5.4","model_id":"gemini-4-neon-high"}"#)),
+            ("rev-mismatched-model-id", "swarmhub-antigravity", "gemini-4-neon-high", Some(r#"{"harness":"Antigravity CLI","model":"gemini-4-neon-high","model_id":"gpt-5.4"}"#)),
         ] {
             let id = insert_review_raw(key, template, model, runtime, true);
             assert!(verify_review(&db, ReviewLaunch::Pending(id, template)).is_err(), "{key}");
@@ -5728,16 +5463,15 @@ mod tests {
         }
 
         // Rejects tampered helpers.model != journal.launch_runtime.model_id.
-        let tampered_id = insert_review("rev-tampered", "swarmhub-antigravity", AG_NEON_HIGH, "Antigravity CLI", true);
+        let tampered_id = insert_review("rev-tampered", "swarmhub-antigravity", "gemini-4-neon-high", "Antigravity CLI", true);
         db.execute("UPDATE helpers SET model='gpt-5.4' WHERE launch=?1", [tampered_id]).unwrap();
         assert!(verify_review(&db, ReviewLaunch::Pending(tampered_id, "swarmhub-antigravity")).is_err());
         assert!(verify_review(&db, ReviewLaunch::Wrapper("rev-tampered")).is_err());
 
-        // Rejects banned models and Claude Opus.
+        // Rejects syntactically invalid model IDs.
         for (key, model) in [
-            ("rev-carbon", "gemini-4-carbon-low"),
-            ("rev-sonnet", "claude-sonnet-4"),
-            ("rev-opus", "claude-opus-5-5-high"),
+            ("rev-space", "bad model"),
+            ("rev-flag", "--bad-flag"),
         ] {
             let id = insert_review(key, "swarmhub-antigravity", model, "Antigravity CLI", true);
             assert!(verify_review(&db, ReviewLaunch::Pending(id, "swarmhub-antigravity")).is_err());
@@ -5745,17 +5479,17 @@ mod tests {
         }
 
         // Rejects missing checkout evidence.
-        let no_ev_id = insert_review("rev-no-ev", "swarmhub-antigravity", AG_NEON_HIGH, "Antigravity CLI", false);
+        let no_ev_id = insert_review("rev-no-ev", "swarmhub-antigravity", "gemini-4-neon-high", "Antigravity CLI", false);
         assert!(verify_review(&db, ReviewLaunch::Pending(no_ev_id, "swarmhub-antigravity")).is_err());
         assert!(verify_review(&db, ReviewLaunch::Wrapper("rev-no-ev")).is_err());
 
         // Rejects non-review helpers (`is_review = 0`).
-        let non_rev_id = insert_review("rev-non", "swarmhub-antigravity", AG_NEON_HIGH, "Antigravity CLI", true);
+        let non_rev_id = insert_review("rev-non", "swarmhub-antigravity", "gemini-4-neon-high", "Antigravity CLI", true);
         db.execute("UPDATE helpers SET is_review=0 WHERE launch=?1", [non_rev_id]).unwrap();
         assert!(verify_review(&db, ReviewLaunch::Pending(non_rev_id, "swarmhub-antigravity")).is_err());
 
         // Rejects quota exhaustion for the configured reviewer's provider bucket.
-        let ag_quota_id = insert_review("rev-ag-quota", "swarmhub-antigravity", AG_NEON_HIGH, "Antigravity CLI", true);
+        let ag_quota_id = insert_review("rev-ag-quota", "swarmhub-antigravity", "gemini-4-neon-high", "Antigravity CLI", true);
         db.execute(
             "INSERT INTO bot_state(key,value) VALUES('quota_out:Antigravity Gemini',?1)",
             [(crate::history::now() + 60_000).to_string()],
@@ -5779,8 +5513,8 @@ mod tests {
         let review_key = "ag-review-key";
         let runtime = serde_json::json!({
             "harness": "Antigravity CLI",
-            "model": AG_NEON_HIGH,
-            "model_id": AG_NEON_HIGH,
+            "model": "gemini-4-neon-high",
+            "model_id": "gemini-4-neon-high",
         })
         .to_string();
         let review_id: i64 = {
@@ -5796,7 +5530,7 @@ mod tests {
             db.execute(
                 "INSERT INTO helpers(launch,parent_key,name,difficulty,template,model,is_review)
                  VALUES(?1,?2,'review-1','easy','swarmhub-antigravity',?3,1)",
-                params![id, parent_key, AG_NEON_HIGH],
+                params![id, parent_key, "gemini-4-neon-high"],
             )
             .unwrap();
             save_check(&db, review_key, "head=abc123", "/tmp/repo").unwrap();
@@ -5884,12 +5618,12 @@ mod tests {
         .unwrap_err();
         assert!(err.starts_with("UNVERIFIED:"), "{err}");
 
-        // Banned model is rejected as UNVERIFIED even if both tables match.
-        let banned_rt = serde_json::json!({"harness":"Antigravity CLI","model":"gemini-4-carbon-low","model_id":"gemini-4-carbon-low"}).to_string();
+        // Syntactically invalid model ID is rejected as UNVERIFIED even if both tables match.
+        let invalid_rt = serde_json::json!({"harness":"Antigravity CLI","model":"bad model","model_id":"bad model"}).to_string();
         {
             let db = history.db().unwrap();
-            db.execute("UPDATE helpers SET model='gemini-4-carbon-low' WHERE launch=?1", [review_id]).unwrap();
-            db.execute("UPDATE journal SET launch_runtime=?1 WHERE id=?2", params![banned_rt, review_id]).unwrap();
+            db.execute("UPDATE helpers SET model='bad model' WHERE launch=?1", [review_id]).unwrap();
+            db.execute("UPDATE journal SET launch_runtime=?1 WHERE id=?2", params![invalid_rt, review_id]).unwrap();
         }
         let err = manage(
             &w,
@@ -5915,7 +5649,7 @@ mod tests {
         ] {
             {
                 let db = history.db().unwrap();
-                db.execute("UPDATE helpers SET model=?1 WHERE launch=?2", params![AG_NEON_HIGH, review_id]).unwrap();
+                db.execute("UPDATE helpers SET model=?1 WHERE launch=?2", params!["gemini-4-neon-high", review_id]).unwrap();
                 db.execute("UPDATE journal SET launch_runtime=?1 WHERE id=?2", params![bad_runtime, review_id]).unwrap();
             }
             let err = manage(
@@ -5947,7 +5681,7 @@ mod tests {
         // Missing checkout evidence is rejected as UNVERIFIED.
         {
             let db = history.db().unwrap();
-            db.execute("UPDATE helpers SET model=?1 WHERE launch=?2", params![AG_NEON_HIGH, review_id]).unwrap();
+            db.execute("UPDATE helpers SET model=?1 WHERE launch=?2", params!["gemini-4-neon-high", review_id]).unwrap();
             db.execute("UPDATE journal SET launch_runtime=?1, launch_template='swarmhub-antigravity' WHERE id=?2", params![runtime, review_id]).unwrap();
             db.execute("DELETE FROM bot_state WHERE key=?1", [check_key(review_key)]).unwrap();
         }
@@ -5967,11 +5701,11 @@ mod tests {
     async fn explicit_and_chained_reviews_honor_policy_review_even_for_same_provider_antigravity() {
         check_explicit_and_chained_review_selection(
             "swarmhub-antigravity",
-            AG_NEON_HIGH,
+            "gemini-4-neon-high",
             None,
-            Some(("swarmhub-antigravity", AG_NEON_HIGH)),
+            Some(("swarmhub-antigravity", "gemini-4-neon-high")),
             "swarmhub-antigravity",
-            AG_NEON_HIGH,
+            "gemini-4-neon-high",
         )
         .await;
     }
@@ -5980,9 +5714,9 @@ mod tests {
     async fn explicit_and_chained_reviews_prefer_bot_override_over_policy_review() {
         check_explicit_and_chained_review_selection(
             "swarmhub-antigravity",
-            AG_NEON_HIGH,
+            "gemini-4-neon-high",
             Some(("claude", "haiku")),
-            Some(("swarmhub-antigravity", AG_NEON_HIGH)),
+            Some(("swarmhub-antigravity", "gemini-4-neon-high")),
             "claude",
             "haiku",
         )
@@ -6006,7 +5740,7 @@ mod tests {
     async fn explicit_and_chained_reviews_fallback_cross_provider_for_antigravity_without_pin() {
         check_explicit_and_chained_review_selection(
             "swarmhub-antigravity",
-            AG_NEON_HIGH,
+            "gemini-4-neon-high",
             None,
             None,
             "codex",
@@ -6023,7 +5757,7 @@ mod tests {
             None,
             None,
             "swarmhub-antigravity",
-            AG_NEON_MEDIUM,
+            "gemini-4-neon-medium",
         )
         .await;
     }
@@ -6035,8 +5769,8 @@ mod tests {
                 "claude",
                 "haiku",
                 None,
-                Some(("swarmhub-antigravity", AG_NEON_HIGH)),
-                Some(("swarmhub-antigravity", AG_NEON_HIGH)),
+                Some(("swarmhub-antigravity", "gemini-4-neon-high")),
+                Some(("swarmhub-antigravity", "gemini-4-neon-high")),
                 false,
                 false,
                 Some(bytes),
@@ -6069,7 +5803,7 @@ mod tests {
             "claude",
             "haiku",
             None,
-            Some(("swarmhub-antigravity", AG_NEON_HIGH)),
+            Some(("swarmhub-antigravity", "gemini-4-neon-high")),
             None,
             true,
             false,
@@ -6166,7 +5900,7 @@ mod tests {
             "stop_unanswered_after_seconds": 1800,
             "stop_unanswered_hard_after_seconds": 3600,
             "difficulties": {
-                "easy": {"template": "swarmhub-antigravity", "model": AG_NEON_MEDIUM},
+                "easy": {"template": "swarmhub-antigravity", "model": "gemini-4-neon-medium"},
                 "medium": {"template": "codex", "model": "gpt-5.4"},
                 "hard": {"template": author_template, "model": author_model},
             },
@@ -6361,7 +6095,7 @@ mod tests {
                             }),
                             "machine.exec" => serde_json::json!({
                                 "code": if ag_probe_available.load(Ordering::Relaxed) { 0 } else { 1 },
-                                "stdout": STANDARD.encode(format!("{AG_NEON_HIGH}\tGemini 4 Neon High\n")),
+                                "stdout": STANDARD.encode("gemini-4-neon-high\tGemini 4 Neon High\n"),
                                 "timed_out": false,
                                 "truncated": false,
                             }),
