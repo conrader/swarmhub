@@ -198,7 +198,6 @@ async fn run_probe(w: &Workspace, catalog: &Catalog, template: &Template, agent:
 }
 
 /// Returns cached discovered model IDs for `template`, or runs a short discovery probe when enabled.
-/// Never surfaces banned models (`is_banned_model`).
 pub(crate) async fn discovered_model_ids(
     w: &Workspace,
     catalog: &Catalog,
@@ -261,9 +260,6 @@ fn parse(agent: ModelAgent, output: &str, truncated: bool) -> Option<Models> {
         let mut seen = BTreeSet::new();
         let mut models = Vec::new();
         for id in catalog.ids {
-            if super::is_banned_model(&id) {
-                continue;
-            }
             if !launchable_model(agent, &id) || !seen.insert(id.clone()) {
                 return None;
             }
@@ -281,9 +277,6 @@ fn parse(agent: ModelAgent, output: &str, truncated: bool) -> Option<Models> {
         for line in stdout.lines().filter(|line| !line.is_empty()) {
             let (id,label) = line.split_once('\t')?;
             if label.is_empty() || label.len() > 160 || label.chars().any(char::is_control) { return None; }
-            if super::is_banned_model(id) {
-                continue;
-            }
             if !agent.accepts(id) { return None; }
             if seen.insert(id) && models.len() < MAX_MODELS {
                 models.push(Model { id: id.to_owned(), label: Some(label.to_owned()), provider: None });
@@ -293,9 +286,6 @@ fn parse(agent: ModelAgent, output: &str, truncated: bool) -> Option<Models> {
     }
     let mut ids = BTreeSet::new();
     for id in stdout.lines().filter(|line| !line.is_empty()) {
-        if super::is_banned_model(id) {
-            continue;
-        }
         if !launchable_model(ModelAgent::OpenCode, id) {
             return None;
         }
@@ -334,7 +324,7 @@ mod tests {
     }
 
     #[test]
-    fn discovery_strips_banned_carbon_models_without_breaking_valid_models() {
+    fn discovery_preserves_all_valid_catalog_models() {
         let stdout = STANDARD.encode(
             "gemini-4-hydrogen-low\tGemini 4 Hydrogen (Low)\n\
              gemini-4-carbon-low\tGemini 4 Carbon (Low)\n\
@@ -342,8 +332,8 @@ mod tests {
         );
         let found = parse(ModelAgent::Antigravity, &stdout, false).unwrap();
         let ids: Vec<&str> = found.models.iter().map(|m| m.id.as_str()).collect();
-        assert_eq!(ids, ["gemini-4-hydrogen-low", "gemini-4-neon-high"]);
-        assert!(!launchable_model(ModelAgent::Antigravity, "gemini-4-carbon-low"));
+        assert_eq!(ids, ["gemini-4-hydrogen-low", "gemini-4-carbon-low", "gemini-4-neon-high"]);
+        assert!(launchable_model(ModelAgent::Antigravity, "gemini-4-carbon-low"));
         assert!(launchable_model(ModelAgent::Antigravity, "gemini-4-hydrogen-low"));
     }
 

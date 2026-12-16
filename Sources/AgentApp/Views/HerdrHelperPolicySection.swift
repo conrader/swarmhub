@@ -99,8 +99,7 @@ struct HerdrHelperPolicySection: View {
                 NameTile(name: choice.name, symbol: choice.id.isEmpty ? defaultSymbol : nil)
             }
             if let tier, !tier.template.isEmpty {
-                let listed = models[tier.template] ?? []
-                let offered = difficulty == nil ? HerdrHelperPolicyDraft.reviewEligibleModels(listed) : listed
+                let offered = models[tier.template] ?? []
                 let extra = !tier.model.isEmpty && !offered.contains(where: { $0.id == tier.model }) ? [NamedChoice(id: tier.model, name: tier.model)] : []
                 let choices = offered.map { NamedChoice(id: $0.id, name: $0.label ?? $0.id) } + extra
                 if loadingModels.contains(tier.template) {

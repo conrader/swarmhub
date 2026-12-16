@@ -585,8 +585,6 @@ pub(crate) async fn answer(
         .await
 }
 
-const FAST_ANTIGRAVITY_MODEL: &str = "gemini-4-hydrogen-low";
-
 // Managed commands carry encoded markers, not literal CLI homes. Resolve the
 // account from the selected template, never from user-supplied path assignments.
 fn probe_env(template: &crate::core::Template, probe: &Probe<'_>) -> BTreeMap<String, String> {
@@ -612,14 +610,10 @@ fn is_heavy_antigravity_model(model: Option<&str>) -> bool {
     lower.ends_with("-high") || lower.ends_with("-medium") || lower.contains("opus")
 }
 
-fn fast_antigravity_model() -> String {
-    FAST_ANTIGRAVITY_MODEL.to_owned()
-}
-
 /// For the display-only 25-word quick-ack, if the bot runs a heavy Antigravity model (high/medium/opus/default),
 /// prefer the workspace's lightweight `easy` helper tier (Antigravity low or Codex, never standalone Claude CLI)
-/// when configured and not out of quota; otherwise downgrade to a lightweight Antigravity model on the bot's own
-/// template, falling back cleanly to the bot's runner/model.
+/// when configured and not out of quota; otherwise prefer a lightweight Antigravity model from the runtime catalog,
+/// falling back cleanly to the bot's own runner/model without hardcoding any vendor model ID.
 fn prefer_fast_target(
     bot_runner: Runner,
     bot_model: Option<String>,
@@ -650,7 +644,20 @@ fn prefer_fast_target(
             return (runner, model, env);
         }
     }
-    (bot_runner, Some(fast_antigravity_model()), bot_env)
+    let catalog_light = templates
+        .iter()
+        .filter(|t| matches!(Runner::for_target(catalog.model_target(t)), Some(Runner::Antigravity)))
+        .find_map(|t| {
+            catalog
+                .models(t)
+                .and_then(|(_, models)| {
+                    models
+                        .into_iter()
+                        .find(|m| !is_heavy_antigravity_model(Some(&m.id)))
+                        .map(|m| m.id.clone())
+                })
+        });
+    (bot_runner, catalog_light.or(bot_model), bot_env)
 }
 
 fn resolve(
@@ -1261,7 +1268,7 @@ mod tests {
         assert_eq!(runner, Runner::Antigravity);
         assert_eq!(env["SWARMHUB_AI_ACCOUNT_TEMPLATE"], managed.name);
 
-        // Same, but Codex is out of quota -> downgrades on Antigravity to gemini-4-hydrogen-low.
+        // Same, but Codex is out of quota -> falls back cleanly to the bot's own model when catalog has no light model.
         let codex_out = vec![("Codex".to_owned(), i64::MAX)];
         let (runner, model, _) = prefer_fast_target(
             Runner::Antigravity,
@@ -1273,9 +1280,9 @@ mod tests {
             &codex_out,
         );
         assert_eq!(runner, Runner::Antigravity);
-        assert_eq!(model.as_deref(), Some("gemini-4-hydrogen-low"));
+        assert_eq!(model.as_deref(), Some("gemini-4-neon-high"));
 
-        // Standalone Claude easy tier is NEVER chosen (retired) -> downgrades on Antigravity.
+        // Standalone Claude easy tier is NEVER chosen (retired) -> keeps the bot's own model without hardcoding.
         let claude_easy = crate::helpers::policy::Tier {
             template: "swarmhub-claude".into(),
             model: "claude-haiku-4".into(),
@@ -1290,7 +1297,28 @@ mod tests {
             &[],
         );
         assert_eq!(runner, Runner::Antigravity);
-        assert_eq!(model.as_deref(), Some("gemini-4-hydrogen-low"));
+        assert_eq!(model.as_deref(), Some("claude-opus-5-5-high"));
+
+        // When the runtime catalog lists a lightweight Antigravity model, prefer it over a heavy bot model.
+        let dir = tempfile::tempdir().unwrap();
+        let journal = dir.path().join("journal");
+        std::fs::write(
+            dir.path().join("runtime-catalog.json"),
+            r#"{"swarmhub-antigravity":{"harness":"Antigravity CLI","models":[{"id":"custom-fast-low","provider":"Google","label":"Fast Low"}]}}"#,
+        )
+        .unwrap();
+        let catalog_with_light = Catalog::load(&journal);
+        let (runner, model, _) = prefer_fast_target(
+            Runner::Antigravity,
+            Some("gemini-4-neon-high".into()),
+            BTreeMap::new(),
+            Some(&codex_easy),
+            &templates,
+            &catalog_with_light,
+            &codex_out,
+        );
+        assert_eq!(runner, Runner::Antigravity);
+        assert_eq!(model.as_deref(), Some("custom-fast-low"));
 
         // Antigravity low easy tier is preferred when configured and in quota.
         let agy_easy = crate::helpers::policy::Tier {

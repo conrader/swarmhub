@@ -38,13 +38,6 @@ pub(super) fn routes() -> Router<Workspace> {
 
 /// The first choice in `policy` that could not be started now, in words for the workspace's owner.
 async fn unfit(w: &Workspace, policy: &Policy) -> Result<Option<String>, Failure> {
-    if let Some(problem) = policy
-        .review
-        .as_ref()
-        .and_then(|tier| super::review_model_problem(&tier.model))
-    {
-        return Ok(Some(problem.into()));
-    }
     let templates = w.core.templates().await?;
     let catalog = crate::runtimes::Catalog::load(w.history.file());
     Ok(policy
