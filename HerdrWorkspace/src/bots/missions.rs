@@ -55,7 +55,7 @@ const BOARD_CHARS: usize = 4_000;
 pub(crate) const BACKOFF_1_MS: i64 = 12 * 3_600_000;
 pub(crate) const BACKOFF_2_MS: i64 = 24 * 3_600_000;
 pub(crate) const BACKOFF_3_MS: i64 = 72 * 3_600_000;
-/// Stalling-Todo cleanup thresholds (Konrad #45429):
+/// Stalling-Todo cleanup thresholds (#45429):
 /// queued/in_progress untouched >24h, or in_progress untouched >6h with no active helper/handoff.
 pub(crate) const STALE_TODO_MS: i64 = 24 * 3_600_000;
 pub(crate) const STALE_IN_PROGRESS_MS: i64 = 6 * 3_600_000;

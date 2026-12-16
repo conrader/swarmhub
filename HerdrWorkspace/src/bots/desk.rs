@@ -6817,7 +6817,7 @@ Done — finished background check-in.\n\
         let task = crate::bot_messages::admit(
             &history,
             &bot.id,
-            serde_json::from_value(json!({"text":"Konrad follow-up","client_message_id":"k-45141"}))
+            serde_json::from_value(json!({"text":"Human follow-up","client_message_id":"k-45141"}))
                 .unwrap(),
             &[],
         )
@@ -6829,7 +6829,7 @@ Done — finished background check-in.\n\
         assert!(deliver_person(&w, &head).await);
         let calls = sends.lock().unwrap();
         assert_eq!(calls.len(), 1, "only the human message should be sent, never AGY_PREEMPT_STEER");
-        assert!(calls[0]["text"].as_str().unwrap().contains("Konrad follow-up"));
+        assert!(calls[0]["text"].as_str().unwrap().contains("Human follow-up"));
         assert!(calls[0].get("if").is_none());
         server.abort();
     }
