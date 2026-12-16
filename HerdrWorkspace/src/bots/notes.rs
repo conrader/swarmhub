@@ -159,12 +159,24 @@ pub(crate) const SLEEP_NOTE: &str = "You are sleeping. Autonomous schedules and 
 /// Kept free of volatile per-launch state (active/sleeping peers, Browser Box holder, standing mission)
 /// so Standing instructions + `notes::standing` stay byte-identical across rotated sessions for prompt caching.
 /// Volatile state is rendered separately by [`dynamic_context`] and appended at the tail of Turn 1.
+#[cfg(test)]
 pub(crate) fn standing(
     bot: &Bot,
     cmd: &str,
     fleet_configured: bool,
     policy: impl Into<EffectivePolicy>,
     connected_ais: &[String],
+) -> String {
+    standing_with_playbooks(bot, cmd, fleet_configured, policy, connected_ais, &[])
+}
+
+pub(crate) fn standing_with_playbooks(
+    bot: &Bot,
+    cmd: &str,
+    fleet_configured: bool,
+    policy: impl Into<EffectivePolicy>,
+    connected_ais: &[String],
+    playbooks: &[super::playbooks::PlaybookSummary],
 ) -> String {
     let policy = policy.into();
     let level = policy.autonomy;
@@ -209,6 +221,11 @@ pub(crate) fn standing(
         "- Track every task as a Todo. Check `todo_list`. New: `todo_add` with `active: true` or `{cmd} bot todo add --active \"TITLE\"`. Plan with `todo_add_plan` (`parent`, `depends_on`). Priority: leaves before parents, in_progress first, then unblocked queued by sort_order and id. Use `todo_done` only after verifying the requested outcome end to end, `todo_dismiss` for obsolete work, `todo_review` for person approval, or `todo_fail` with a reason if blocked. After each closure or pause immediately take the next ready Todo with `todo_start`. Continue until no actionable Todos remain."
     ));
     note.push_str("\n- Save multi-step workflows and login-routing checklists with `playbook_upsert` (usernames and Chrome/Vault key names only, never plaintext passwords). Run `playbook_verify` after success.");
+    let index = playbook_index(playbooks);
+    if !index.is_empty() {
+        note.push('\n');
+        note.push_str(&index);
+    }
     if fleet_configured {
         note.push_str(&format!("\n- Fixture jobs: `{cmd} bot job submit KEY -`. Review/reserve fixes: `bot job review -`. Escalate at the limit.\n- Recover: `bot completion inbox [JOB:ATTEMPT]`. Ack: `bot completion ack JOB:ATTEMPT` and reuse its key.\n- Park: `{cmd} bot park file ID -`."));
     }
@@ -292,6 +309,61 @@ pub(crate) fn dynamic_context(
     } else {
         format!("{DYNAMIC_LEAD}\n{}", lines.join("\n"))
     }
+}
+
+pub(crate) const PLAYBOOK_INDEX_MAX_ITEMS: usize = 12;
+pub(crate) const PLAYBOOK_INDEX_MAX_BYTES: usize = 600;
+
+/// Compact bounded index of enabled playbooks for standing notes so bots always see standing
+/// workflows across context rotations.
+pub(crate) fn playbook_index(playbooks: &[super::playbooks::PlaybookSummary]) -> String {
+    const MAX_TITLE_BYTES: usize = 56;
+    if playbooks.is_empty() {
+        return String::new();
+    }
+    let mut out = String::from(
+        "- Saved Playbooks (Call playbook_show(slug) before executing matching workflows.):",
+    );
+    let mut shown = 0usize;
+    for pb in playbooks.iter().take(PLAYBOOK_INDEX_MAX_ITEMS) {
+        let title_clean = pb.title.split_whitespace().collect::<Vec<_>>().join(" ");
+        let title = super::rotation::clip_bytes(&title_clean, MAX_TITLE_BYTES);
+        let tag = if pb.always { " [always]" } else { "" };
+        let line = format!("\n  - `{}`: {title}{tag}", pb.slug);
+        let remaining = playbooks.len() - (shown + 1);
+        let reserve = if remaining > 0 {
+            format!("\n  - (+{remaining} more; call playbook_list)").len()
+        } else {
+            0
+        };
+        if out.len() + line.len() + reserve > PLAYBOOK_INDEX_MAX_BYTES {
+            break;
+        }
+        out.push_str(&line);
+        shown += 1;
+    }
+    let omitted = playbooks.len().saturating_sub(shown);
+    if omitted > 0 {
+        let more = format!("\n  - (+{omitted} more; call playbook_list)");
+        if out.len() + more.len() <= PLAYBOOK_INDEX_MAX_BYTES {
+            out.push_str(&more);
+        }
+    }
+    let masked = crate::secret_mask::mask(&out);
+    if masked.len() <= PLAYBOOK_INDEX_MAX_BYTES {
+        masked
+    } else {
+        super::rotation::clip_bytes(&masked, PLAYBOOK_INDEX_MAX_BYTES)
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn playbook_context(
+    db: &rusqlite::Connection,
+    bot: &str,
+) -> rusqlite::Result<String> {
+    let summaries = super::playbooks::enabled_summaries(db, bot)?;
+    Ok(playbook_index(&summaries))
 }
 
 pub(crate) const TODO_LEAD: &str = "Open persistent Todos";
@@ -1324,5 +1396,116 @@ mod tests {
         assert!(dyn_pos < closing_pos, "dynamic context must precede closing command");
         assert!(combined.starts_with("FIRST run: swarmhub-herdr bot accept 101\n"));
         assert_eq!(append_dynamic(&handed, ""), handed);
+    }
+
+    #[test]
+    fn standing_notes_include_compact_saved_playbooks_index_and_skip_disabled() {
+        use super::super::playbooks::{Command, Draft, enabled_summaries, command as pb_cmd};
+        let (_scratch, history) = testing::journal(&["Jarvis", "Operator", "Other"]);
+        let main = testing::bot(&history, "Jarvis");
+        let operator = testing::bot(&history, "Operator");
+        let other = testing::bot(&history, "Other");
+        let body = "## Canonical State\nVault\n## Preflight (run before delegating or reporting a block)\n1. Check vault\n## Steps\n1. Run flow\n## Known Error Recovery\nRetry";
+        let make_draft = |slug: &str, title: &str, priority: i64, always: bool| -> Draft {
+            serde_json::from_value(serde_json::json!({
+                "slug": slug,
+                "title": title,
+                "priority": priority,
+                "triggers": { "always": always },
+                "body_md": body,
+            }))
+            .unwrap()
+        };
+
+        // No playbooks yet -> empty index and standing_with_playbooks matches standing.
+        let db = history.db().unwrap();
+        assert!(playbook_context(&db, &operator.id).unwrap().is_empty());
+        let baseline = standing(&operator, "swarmhub-herdr", true, Autonomy::Balanced, &[]);
+        assert_eq!(
+            standing_with_playbooks(&operator, "swarmhub-herdr", true, Autonomy::Balanced, &[], &[]),
+            baseline
+        );
+        drop(db);
+
+        super::super::write(&history, |ctx| {
+            // Fleet always playbook + fleet playbook shadowed by disabled bot copy + bot-only enabled + bot-only disabled + another bot's playbook.
+            pb_cmd(ctx, Some(&main), "*", Command::Upsert(make_draft("bank-login", "Bank login routing", 60, true)))?.unwrap();
+            pb_cmd(ctx, Some(&main), "*", Command::Upsert(make_draft("fleet-shadowed", "Shadowed fleet flow", 90, false)))?.unwrap();
+            pb_cmd(ctx, Some(&operator), &operator.id, Command::Upsert(make_draft("fleet-shadowed", "Shadowed fleet flow", 90, false)))?.unwrap();
+            pb_cmd(ctx, Some(&operator), &operator.id, Command::Disable("fleet-shadowed".into()))?.unwrap();
+            pb_cmd(ctx, Some(&operator), &operator.id, Command::Upsert(make_draft("profil-zaufany", "Profil Zaufany signing", 80, false)))?.unwrap();
+            pb_cmd(ctx, Some(&operator), &operator.id, Command::Upsert(make_draft("disabled-own", "Disabled local flow", 95, true)))?.unwrap();
+            pb_cmd(ctx, Some(&operator), &operator.id, Command::Disable("disabled-own".into()))?.unwrap();
+            pb_cmd(ctx, Some(&other), &other.id, Command::Upsert(make_draft("other-only", "Other bot secret flow", 99, true)))?.unwrap();
+            Ok(())
+        })
+        .unwrap();
+
+        let db = history.db().unwrap();
+        let summaries = enabled_summaries(&db, &operator.id).unwrap();
+        let index = playbook_context(&db, &operator.id).unwrap();
+        assert_eq!(index, playbook_index(&summaries));
+        assert!(index.len() <= PLAYBOOK_INDEX_MAX_BYTES, "{} bytes", index.len());
+        assert!(index.contains("Saved Playbooks"));
+        assert!(index.contains("Call playbook_show(slug) before executing matching workflows."));
+        assert!(index.contains("- `bank-login`: Bank login routing [always]"), "{index}");
+        assert!(index.contains("- `profil-zaufany`: Profil Zaufany signing"), "{index}");
+        assert!(!index.contains("fleet-shadowed"), "{index}");
+        assert!(!index.contains("disabled-own"), "{index}");
+        assert!(!index.contains("other-only"), "{index}");
+        // Always-loaded playbook appears ahead of non-always playbook.
+        assert!(index.find("bank-login").unwrap() < index.find("profil-zaufany").unwrap());
+
+        let note = standing_with_playbooks(
+            &operator,
+            "swarmhub-herdr",
+            true,
+            Autonomy::Balanced,
+            &[],
+            &summaries,
+        );
+        assert!(note.contains(&index));
+        assert!(note.len() <= 6_000 + PLAYBOOK_INDEX_MAX_BYTES, "{} bytes", note.len());
+        assert!(crate::core::validate_task(&note).is_ok());
+
+        // Stress cap: 20 playbooks with long multi-byte titles stay within <=12 items, <=600 bytes, and standing cap <= 6_600.
+        let many: Vec<super::super::playbooks::PlaybookSummary> = (0..20)
+            .map(|i| super::super::playbooks::PlaybookSummary {
+                slug: format!("workflow-{i:02}"),
+                title: format!("Standing 🚀 workflow number {i} with extra long description text"),
+                always: i == 0,
+            })
+            .collect();
+        let bounded = playbook_index(&many);
+        assert!(bounded.len() <= PLAYBOOK_INDEX_MAX_BYTES, "{} bytes: {bounded}", bounded.len());
+        let listed_items = bounded.lines().filter(|l| l.starts_with("  - `")).count();
+        assert!(listed_items > 0 && listed_items <= PLAYBOOK_INDEX_MAX_ITEMS, "{listed_items}: {bounded}");
+        assert!(bounded.contains("more; call playbook_list)"), "{bounded}");
+        assert!(bounded.contains("- `workflow-00`:"), "{bounded}");
+        assert!(bounded.contains("[always]"), "{bounded}");
+
+        let capped_note = standing_with_playbooks(
+            &operator,
+            "swarmhub-herdr",
+            true,
+            Autonomy::Balanced,
+            &[],
+            &many,
+        );
+        assert!(capped_note.len() <= 6_000 + PLAYBOOK_INDEX_MAX_BYTES, "{} bytes", capped_note.len());
+        assert!(crate::core::validate_task(&capped_note).is_ok());
+
+        // Short titles still cap strictly at PLAYBOOK_INDEX_MAX_ITEMS (12).
+        let many_short: Vec<super::super::playbooks::PlaybookSummary> = (0..16)
+            .map(|i| super::super::playbooks::PlaybookSummary {
+                slug: format!("p{i}"),
+                title: format!("T{i}"),
+                always: false,
+            })
+            .collect();
+        let short_bounded = playbook_index(&many_short);
+        assert_eq!(short_bounded.lines().filter(|l| l.starts_with("  - `")).count(), PLAYBOOK_INDEX_MAX_ITEMS);
+        assert!(short_bounded.contains("(+4 more; call playbook_list)"), "{short_bounded}");
+        assert!(short_bounded.len() <= PLAYBOOK_INDEX_MAX_BYTES);
     }
 }

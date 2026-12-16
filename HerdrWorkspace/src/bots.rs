@@ -852,12 +852,14 @@ pub(crate) fn launch_note_for(
         return Ok(None);
     };
     let policy = crate::bot_agent_settings::EffectivePolicy::load(&db, &bot.id)?;
-    let note = notes::standing(
+    let playbooks = playbooks::enabled_summaries(&db, &bot.id)?;
+    let note = notes::standing_with_playbooks(
         &bot,
         &command(),
         w.fleet_authority().configured().is_ok(),
         policy,
         connected_ais,
+        &playbooks,
     );
     Ok(Some((bot.id.clone(), note)))
 }

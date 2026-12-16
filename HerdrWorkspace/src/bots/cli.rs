@@ -12,7 +12,7 @@ pub(crate) const USAGE: &str = "Bots (messages to the other bots of this server;
   swarmhub-herdr bot policy show [BOT]
   swarmhub-herdr bot policy set BOT [--internal-spend-cap USD] [--internal-spend-scope ITEM,...] [--ephemeral-tokens BOOL] [--deploy TARGET,...]
   swarmhub-herdr bot playbook [--bot BOT|*] list|show SLUG|upsert JSON_OR_-|verify SLUG|disable SLUG|enable SLUG|seed
-      Upsert JSON: slug, title, triggers (keywords, regex, error_codes), body_md, optional priority and stale_after_d.
+      Upsert JSON: slug, title, triggers (keywords, regex, error_codes, always), body_md, optional priority and stale_after_d.
       Playbooks default to your bot. Use --bot '*' for fleet-wide playbooks.
       Outside a bot launch, these commands use the workspace access token and port from the environment.
   swarmhub-herdr bot ask NAME TEXT            you need an answer; it comes later as a message to you
@@ -988,7 +988,17 @@ mod tests {
         let policy = ask("bot", "policy set RunStage --internal-spend-cap 1.00 --ephemeral-tokens true --deploy ovh,mini-m4");
         let playbook = ask("bot", "playbook --bot * verify runstage-render-clip");
         assert!(matches!(playbook, Ask::Playbook { scope: Some(ref scope), .. } if scope == "*"));
-        for command in [policy, playbook] {
+        let upsert_always = parse(
+            "bot",
+            &[
+                "playbook".into(),
+                "upsert".into(),
+                r#"{"slug":"standing","title":"Standing","triggers":{"always":true},"body_md":"Steps"}"#.into(),
+            ],
+            || unreachable!(),
+        ).unwrap();
+        let Command::Ask(upsert_always) = upsert_always else { panic!("expected ask") };
+        for command in [policy, playbook, upsert_always] {
             assert_eq!(serde_json::from_str::<Ask>(&serde_json::to_string(&command).unwrap()).unwrap(), command);
         }
         assert!(parsed("bot", "policy set RunStage --hard-brakes none").is_err());

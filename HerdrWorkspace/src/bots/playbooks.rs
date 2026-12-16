@@ -15,19 +15,22 @@ const HEADINGS: [&str; 4] = [
     "## Known Error Recovery",
 ];
 
-#[derive(Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 struct Triggers {
     keywords: Vec<String>,
     regex: Vec<String>,
     error_codes: Vec<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    always: bool,
 }
 
-#[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Draft {
     pub(super) slug: String,
     title: String,
+    #[serde(default)]
     triggers: Triggers,
     #[serde(default = "priority")]
     priority: i64,
@@ -116,6 +119,10 @@ pub(super) fn view(ctx: &Ctx<'_>, bot: &str, slug: &str) -> rusqlite::Result<Opt
 }
 
 impl Playbook {
+    fn is_always(&self) -> bool {
+        compiled(&self.triggers_json).is_some_and(|value| value.triggers.always)
+    }
+
     fn stale(&self, now: i64) -> bool {
         self.verified_at_ms == 0 || now.saturating_sub(self.verified_at_ms) > self.stale_after_d.saturating_mul(DAY)
     }
@@ -152,6 +159,34 @@ fn rows(db: &Connection, bot: &str, include_fleet: bool) -> rusqlite::Result<Vec
         body_md: row.get(4)?, verified_at_ms: row.get(5)?, stale_after_d: row.get(6)?,
         enabled: row.get(7)?, version: row.get(8)?, bot_id: row.get(9)?,
     }))?.collect()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PlaybookSummary {
+    pub(crate) slug: String,
+    pub(crate) title: String,
+    pub(crate) always: bool,
+}
+
+pub(crate) fn enabled_summaries(db: &Connection, bot: &str) -> rusqlite::Result<Vec<PlaybookSummary>> {
+    let mut rows = enabled_for_bot(db, bot)?;
+    rows.sort_by(|a, b| {
+        b.is_always()
+            .cmp(&a.is_always())
+            .then_with(|| b.priority.cmp(&a.priority))
+            .then_with(|| a.slug.cmp(&b.slug))
+    });
+    Ok(rows
+        .into_iter()
+        .map(|row| {
+            let always = row.is_always();
+            PlaybookSummary {
+                slug: row.slug,
+                title: row.title,
+                always,
+            }
+        })
+        .collect())
 }
 
 fn enabled_for_bot(db: &Connection, bot: &str) -> rusqlite::Result<Vec<Playbook>> {
@@ -244,8 +279,8 @@ fn compiled(json: &str) -> Option<Arc<Compiled>> {
     Some(value)
 }
 
-fn score(row: &Playbook, text: &str, lower: &str, error_tags: &[String]) -> usize {
-    let Some(value) = compiled(&row.triggers_json) else { return 0 };
+fn match_info(row: &Playbook, text: &str, lower: &str, error_tags: &[String]) -> (bool, usize) {
+    let Some(value) = compiled(&row.triggers_json) else { return (false, 0) };
     let keywords = value.triggers.keywords.iter().filter(|s| lower.contains(&s.to_lowercase())).count();
     let regex = value.patterns.iter().filter(|pattern| pattern.is_match(text)).count();
     let errors = value.triggers.error_codes.iter().filter(|code| {
@@ -254,7 +289,7 @@ fn score(row: &Playbook, text: &str, lower: &str, error_tags: &[String]) -> usiz
             || code.split_once("http:").and_then(|(_, rest)| rest.split_once(':'))
                 .is_some_and(|(status, domain)| lower.contains(domain) && lower.split(|c: char| !c.is_ascii_alphanumeric()).any(|part| part == status))
     }).count();
-    keywords + 2 * regex + 4 * errors
+    (value.triggers.always, keywords + 2 * regex + 4 * errors)
 }
 
 pub(crate) fn match_turn(db: &Connection, bot: &str, task: &str, error_tags: &[String]) -> rusqlite::Result<String> {
@@ -264,13 +299,18 @@ pub(crate) fn match_turn(db: &Connection, bot: &str, task: &str, error_tags: &[S
 fn match_at(db: &Connection, bot: &str, task: &str, error_tags: &[String], now: i64) -> rusqlite::Result<String> {
     let lower = task.to_lowercase();
     let mut ranked: Vec<_> = enabled_for_bot(db, bot)?.into_iter().filter_map(|row| {
-        let hits = score(&row, task, &lower, error_tags);
-        (hits > 0).then_some((hits, row))
+        let (always, hits) = match_info(&row, task, &lower, error_tags);
+        (always || hits > 0).then_some((always, hits, row))
     }).collect();
-    ranked.sort_by(|(a, x), (b, y)| b.cmp(a).then_with(|| y.priority.cmp(&x.priority)).then_with(|| x.slug.cmp(&y.slug)));
+    ranked.sort_by(|(a_always, a_hits, x), (b_always, b_hits, y)| {
+        b_always.cmp(a_always)
+            .then_with(|| b_hits.cmp(a_hits))
+            .then_with(|| y.priority.cmp(&x.priority))
+            .then_with(|| x.slug.cmp(&y.slug))
+    });
     let mut prefix = String::new();
     let mut selected = 0;
-    for (_, row) in ranked {
+    for (_, _, row) in ranked {
         let block = row.render(now);
         if prefix.len() + block.len() <= MAX_INJECTION {
             prefix.push_str(&block);
@@ -337,9 +377,11 @@ pub(super) fn command(ctx: &Ctx<'_>, actor: Option<&Bot>, scope: &str, command: 
     Ok(match command {
         Command::List => {
             let rows = rows(ctx.db, scope, true)?;
-            Ok(rows.iter().map(|row| format!("{} · {} · {} · v{} · {}", row.bot_id, row.slug, row.title, row.version,
-                if !row.enabled { "disabled" } else if row.stale(ctx.now) { "stale" } else { "verified" }))
-                .collect::<Vec<_>>().join("\n"))
+            Ok(rows.iter().map(|row| {
+                let always = if row.is_always() { " · always" } else { "" };
+                format!("{} · {} · {} · v{} · {}{always}", row.bot_id, row.slug, row.title, row.version,
+                    if !row.enabled { "disabled" } else if row.stale(ctx.now) { "stale" } else { "verified" })
+            }).collect::<Vec<_>>().join("\n"))
         }
         Command::Show(slug) => {
             let result = rows(ctx.db, scope, true)?.into_iter().find(|row| row.slug == slug);
@@ -543,6 +585,102 @@ mod tests {
             let mut bad = seeds().into_iter().next().unwrap();
             bad.body_md.push_str(&"x".repeat(3072));
             assert!(command(ctx, Some(&bot), &bot.id, Command::Upsert(bad))?.is_err());
+            Ok(())
+        }).unwrap();
+    }
+
+    #[test]
+    fn always_triggers_serialize_backwards_compatibly_and_match_any_turn() {
+        let legacy: Triggers = serde_json::from_str(r#"{"keywords":["bank"],"regex":[],"error_codes":[]}"#).unwrap();
+        assert!(!legacy.always);
+        let legacy_json = serde_json::to_string(&legacy).unwrap();
+        assert!(!legacy_json.contains("always"), "{legacy_json}");
+
+        let always_only: Triggers = serde_json::from_str(r#"{"always":true}"#).unwrap();
+        assert!(always_only.always);
+        assert!(always_only.keywords.is_empty() && always_only.regex.is_empty() && always_only.error_codes.is_empty());
+        let always_json = serde_json::to_string(&always_only).unwrap();
+        assert!(always_json.contains(r#""always":true"#), "{always_json}");
+        assert_eq!(serde_json::from_str::<Triggers>(&always_json).unwrap(), always_only);
+
+        let explicit_false: Triggers = serde_json::from_str(r#"{"keywords":["bank"],"always":false}"#).unwrap();
+        assert!(!explicit_false.always);
+
+        let (_scratch, history) = testing::journal(&["Jarvis", "Operator"]);
+        let main = testing::bot(&history, "Jarvis");
+        let operator = testing::bot(&history, "Operator");
+        write(&history, |ctx| {
+            let body = format!(
+                "{}\n- Bank vault keys\n{}\n1. Check browser profile\n{}\n1. Sign in via vault\n{}\n- Retry with clean tab",
+                HEADINGS[0], HEADINGS[1], HEADINGS[2], HEADINGS[3]
+            );
+            let fleet_always = Draft {
+                slug: "standing-auth".into(),
+                title: "Standing auth rules".into(),
+                triggers: Triggers { always: true, ..Triggers::default() },
+                priority: 70,
+                stale_after_d: 14,
+                body_md: body.clone(),
+            };
+            command(ctx, Some(&main), "*", Command::Upsert(fleet_always.clone()))?.unwrap();
+
+            // Matches arbitrary turn text with zero keyword triggers.
+            let matched = match_at(ctx.db, &operator.id, "Sort this grocery list", &[], ctx.now)?;
+            assert!(matched.starts_with("[Matched Playbook: standing-auth |"), "{matched}");
+            assert_eq!(matched.matches("[Matched Playbook: standing-auth").count(), 1);
+            assert!(!match_at(ctx.db, &operator.id, "", &[], ctx.now)?.is_empty());
+
+            // Command::List annotates always playbooks.
+            let listed = command(ctx, Some(&operator), &operator.id, Command::List)?.unwrap();
+            assert!(listed.contains("* · standing-auth · Standing auth rules · v1 · stale · always"), "{listed}");
+
+            // Disabled bot-scoped playbook shadows the fleet always playbook for that bot only.
+            command(ctx, Some(&operator), &operator.id, Command::Upsert(fleet_always.clone()))?.unwrap();
+            command(ctx, Some(&operator), &operator.id, Command::Disable("standing-auth".into()))?.unwrap();
+            assert!(match_at(ctx.db, &operator.id, "Sort this grocery list", &[], ctx.now)?.is_empty());
+            assert!(!match_at(ctx.db, &main.id, "Sort this grocery list", &[], ctx.now)?.is_empty());
+
+            // Enabled bot-scoped override with always=false stops unconditional matching for that bot.
+            let mut keyword_only = fleet_always.clone();
+            keyword_only.triggers = Triggers { keywords: vec!["bank".into()], ..Triggers::default() };
+            command(ctx, Some(&operator), &operator.id, Command::Upsert(keyword_only))?.unwrap();
+            assert!(match_at(ctx.db, &operator.id, "Sort this grocery list", &[], ctx.now)?.is_empty());
+            assert!(match_at(ctx.db, &operator.id, "Check bank balance", &[], ctx.now)?.contains("standing-auth"));
+
+            // Playbook with both always=true and matching keyword is injected once, prioritized over keyword-only, and bounded.
+            let both = Draft {
+                slug: "profil-zaufany".into(),
+                title: "Profil Zaufany signing".into(),
+                triggers: Triggers { keywords: vec!["signing".into()], always: true, ..Triggers::default() },
+                priority: 80,
+                stale_after_d: 14,
+                body_md: body.clone(),
+            };
+            command(ctx, Some(&operator), &operator.id, Command::Upsert(both))?.unwrap();
+            for i in 0..3 {
+                let extra = Draft {
+                    slug: format!("kw-{i}"),
+                    title: format!("Keyword {i}"),
+                    triggers: Triggers { keywords: vec!["signing".into()], ..Triggers::default() },
+                    priority: 90 - i,
+                    stale_after_d: 14,
+                    body_md: body.clone(),
+                };
+                command(ctx, Some(&operator), &operator.id, Command::Upsert(extra))?.unwrap();
+            }
+            let combined = match_at(ctx.db, &operator.id, "Handle signing request", &[], ctx.now)?;
+            assert!(combined.len() <= MAX_INJECTION);
+            assert_eq!(combined.matches("[Matched Playbook:").count(), 2);
+            assert_eq!(combined.matches("[Matched Playbook: profil-zaufany").count(), 1);
+            assert!(combined.starts_with("[Matched Playbook: profil-zaufany"));
+            assert!(combined.contains("[Matched Playbook: kw-0"));
+
+            // enabled_summaries orders always first, then priority DESC, then slug ASC, and skips disabled/shadowed.
+            let summaries = enabled_summaries(ctx.db, &operator.id)?;
+            assert_eq!(summaries[0].slug, "profil-zaufany");
+            assert!(summaries[0].always);
+            assert_eq!(summaries[1].slug, "kw-0");
+            assert!(!summaries[1].always);
             Ok(())
         }).unwrap();
     }
