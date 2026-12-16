@@ -150,7 +150,7 @@ extension HerdrClient {
         let callback = try await GoogleOAuthCallback(base: connectedBaseURL())
         let path = Self.gcalOAuthStartPath(label: label, write: write, callback: callback.queryItems)
         let reply: GcalOAuthStartResponse = try await get(path, timeout: 15)
-        try await callback.validate(url: reply.url, redirectUri: reply.redirectUri, on: self)
+        try await callback.validate(url: reply.url, redirectUri: reply.redirectUri, on: self, allowCustomRedirect: true)
         return reply
     }
 

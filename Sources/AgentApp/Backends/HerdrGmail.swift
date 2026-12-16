@@ -175,13 +175,30 @@ struct GoogleOAuthCallback {
         return localPort
     }
 
-    func validate(url: String, redirectUri: String, on client: HerdrClient) async throws {
+    func validate(url: String, redirectUri: String, on client: HerdrClient, allowCustomRedirect: Bool = false) async throws {
         guard !queryItems.isEmpty else { return }
         let redirects = URLComponents(string: url)?.queryItems?.filter { $0.name == "redirect_uri" }
         guard redirects?.count == 1, redirects?.first?.value == redirectUri else {
             throw HerdrGmail.AuthorizationError.invalidLink
         }
-        try await HerdrGmail.validateCallback(redirectUri, localPort: confirmedPort(on: client))
+        let port = try await confirmedPort(on: client)
+        if allowCustomRedirect {
+            // Validate the shared loopback port when used, while still allowing an
+            // explicitly configured SWARMHUB_GCAL_REDIRECT_URI (http/https).
+            if let callbackPort = URLComponents(string: redirectUri)?.port,
+               redirectUri == "http://127.0.0.1:\(callbackPort)/api/integrations/google/oauth/callback" {
+                if port != callbackPort { throw HerdrGmail.AuthorizationError.callbackPort }
+                return
+            }
+            guard let parsed = URLComponents(string: redirectUri),
+                  let scheme = parsed.scheme?.lowercased(),
+                  scheme == "http" || scheme == "https",
+                  let host = parsed.host, !host.isEmpty else {
+                throw HerdrGmail.AuthorizationError.invalidLink
+            }
+            return
+        }
+        try await HerdrGmail.validateCallback(redirectUri, localPort: port)
     }
 }
 

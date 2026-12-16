@@ -295,7 +295,7 @@ pub(crate) mod fixture {
         isolated_with_env(&[])
     }
 
-    fn isolated_with_env(vars: &[(&str, &str)]) -> bool {
+    pub(crate) fn isolated_with_env(vars: &[(&str, &str)]) -> bool {
         const CHILD: &str = "SWARMHUB_BROKER_FIXTURE_CHILD";
         if std::env::var_os(CHILD).is_some() {
             return true;
