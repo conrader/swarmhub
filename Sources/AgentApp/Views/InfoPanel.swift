@@ -63,7 +63,7 @@ struct PooledInfoPanel: View {
                     }
                 }.padding(14).frame(maxWidth: .infinity, alignment: .leading)
             }
-        }.frame(minWidth: ChromeMetrics.infoWidth.min, idealWidth: ChromeMetrics.infoWidth.ideal, maxWidth: .infinity)
+        }.frame(minWidth: ChromeMetrics.infoWidth.min, maxWidth: .infinity)
         .background(AppColor.panel)
         .task(id: bot.id) { await store.refreshBrowserBoxBot(for: bot) }
     }
