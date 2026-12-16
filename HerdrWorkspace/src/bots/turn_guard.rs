@@ -1174,21 +1174,21 @@ async fn finish_agy_preemption(
     if current.launch_key() != original.launch_key() || current.turn() != original.turn() || !approval_clear(w, &current) {
         return;
     }
-    let still_waiting = w.history.db().is_ok_and(|db| {
-        matches!(interruptible_agy_turn(&db, core_id, bot_id, &current), Ok(Some((id, _))) if id == turn_id)
-    });
-    if !still_waiting {
-        return;
-    }
-    if !super::desk::effectively_working(w, &current).await {
+    let still_waiting = || {
+        w.history.db().is_ok_and(|db| {
+            matches!(interruptible_agy_turn(&db, core_id, bot_id, &current), Ok(Some((id, _))) if id == turn_id)
+        })
+    };
+    let should_escape = if !still_waiting() {
+        false
+    } else if !super::desk::effectively_working(w, &current).await {
         super::desk::kick();
-        return;
-    }
-    // Recheck DB after reading the terminal screen in case the reply landed meanwhile.
-    let still_waiting = w.history.db().is_ok_and(|db| {
-        matches!(interruptible_agy_turn(&db, core_id, bot_id, &current), Ok(Some((id, _))) if id == turn_id)
-    });
-    if still_waiting {
+        false
+    } else {
+        // Recheck DB after reading the terminal screen in case the reply landed meanwhile.
+        still_waiting()
+    };
+    if should_escape {
         let escaped = w.core.escape_antigravity(&current).await;
         if matches!(escaped, Ok(()) | Err(crate::core::Failure::Uncertain))
             && let Some(message) = message
@@ -1259,9 +1259,9 @@ async fn preempt_background_turn(
         let Ok((turn_id, started_ms, kind)) = active_turn_kind(
             &db, core_id, &current.address, current.created_ms, Some(key),
         ) else { return false };
-        if active_turn_replied(&db, key, turn_id, started_ms).unwrap_or(false) {
+        let Ok(false) = active_turn_replied(&db, key, turn_id, started_ms) else {
             return false;
-        }
+        };
         let Some(message) = preemption_steer_message(kind) else { return false };
         if expected_turn.is_some_and(|expected| expected != turn_id) {
             return false;
@@ -2510,8 +2510,9 @@ Done — finished background report.\n\
                         let id = req["id"].clone();
                         let result = match req["method"].as_str().unwrap_or("") {
                             "hello" => json!({"generation":1, "version":"test", "core":{"id":"core"},
-                                "methods":["terminal.get","terminal.list","terminal.read",
-                                    "terminal.send","terminal.keys"]}),
+                                "methods":["templates.list","terminal.get","terminal.list",
+                                    "terminal.run","terminal.read","terminal.send",
+                                    "terminal.interrupt","terminal.kill","terminal.keys"]}),
                             "terminal.get" => terminal.clone(),
                             "terminal.list" => json!({"terminals":[terminal]}),
                             "terminal.read" => {
@@ -2618,8 +2619,10 @@ Done — finished background report.\n\
             Some((20, ActiveTurnKind::Checkin)),
         );
         *screen.lock().unwrap() = idle_bg_screen.to_owned();
+        let kicks_before = crate::bots::desk::kick_count();
         finish_agy_preemption(&w, "core", &bot.id, &agy, 20, Some(AGY_PREEMPT_STEER)).await;
         assert!(key_calls.lock().unwrap().is_empty(), "finish_agy_preemption must not send Escape when idle with hanging bg task");
+        assert!(crate::bots::desk::kick_count() > kicks_before, "finish_agy_preemption must kick desk when no longer effectively working");
 
         // 4. Even if screen still appears working, if turn 20 published its reply during grace ->
         //    finish_agy_preemption must NOT send Escape!

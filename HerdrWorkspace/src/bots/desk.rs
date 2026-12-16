@@ -1958,7 +1958,7 @@ async fn deliver_person(w: &Workspace, item: &crate::history::PersonPending) -> 
                     && current.require_live().is_err()
                     && current.turn() == agent.turn()
             }
-            Err(Failure::Missing) => true,
+            // Fail closed on Missing/other errors: a reaped/removed terminal cannot prove `turn` did not advance.
             Err(_) => false,
         };
         dead_without_turn
@@ -1967,14 +1967,9 @@ async fn deliver_person(w: &Workspace, item: &crate::history::PersonPending) -> 
         false
     };
     let Ok(mut db) = w.history.db() else { return false };
-    if proven_dead_unstarted {
-        if let Some(key) = agent.launch_key() {
-            let _ = db.execute(
-                "DELETE FROM antigravity_dispatches WHERE task=?1 AND launch=?2",
-                params![item.task, key],
-            );
-        }
-        let _ = History::release_person_burst(&mut db, &batch, agent.launch_key(), active);
+    if proven_dead_unstarted
+        && History::release_person_burst(&mut db, &batch, agent.launch_key(), active).is_ok()
+    {
         kick();
         return false;
     }
@@ -6863,6 +6858,7 @@ Done — finished background check-in.\n\
         #[derive(Clone)]
         enum SendEffect {
             KillUnchanged,
+            RemoveTerminal,
             StayLiveNoStart,
             KillWithTurnAdvance,
             KillAfterTranscriptAppend(std::path::PathBuf),
@@ -6915,7 +6911,7 @@ Done — finished background check-in.\n\
                                     .iter()
                                     .find(|t| t["address"].as_str() == Some(addr))
                                     .cloned()
-                                    .unwrap_or_else(|| json!({"address": addr, "state": "exited"}))
+                                    .unwrap_or_else(|| json!({"address": addr, "created_ms": 0, "state": "exited"}))
                             }
                             "terminal.read" => json!({"text": ">\n", "complete": true}),
                             "terminal.send" => {
@@ -6928,6 +6924,10 @@ Done — finished background check-in.\n\
                                         if let Some(t) = list.iter_mut().find(|t| t["address"] == addr) {
                                             t["state"] = json!("exited");
                                         }
+                                        json!({"status": "idle", "started": false, "turn": 3})
+                                    }
+                                    SendEffect::RemoveTerminal => {
+                                        list.retain(|t| t["address"] != addr);
                                         json!({"status": "idle", "started": false, "turn": 3})
                                     }
                                     SendEffect::StayLiveNoStart => {
@@ -6989,6 +6989,15 @@ Done — finished background check-in.\n\
                 |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
             ).unwrap(),
             ("pending".into(), None),
+        );
+        assert_eq!(
+            history.db().unwrap().query_row(
+                "SELECT count(*) FROM antigravity_dispatches WHERE task=?1 AND launch=?2",
+                params![task1, key1],
+                |r| r.get::<_, i64>(0),
+            ).unwrap(),
+            0,
+            "atomic release must remove the unstarted antigravity_dispatches row",
         );
 
         // Replacement session t60t comes online -> #45108 delivers cleanly to t60t.
@@ -7070,6 +7079,70 @@ Done — finished background check-in.\n\
         assert_eq!(
             history.db().unwrap().query_row("SELECT state FROM journal WHERE id=?1", [task_step], |r| r.get::<_, String>(0)).unwrap(),
             "start_not_observed",
+        );
+
+        // 5. Fail-closed case D: reaped/removed terminal (`Failure::Missing`) cannot prove
+        //    `turn` did not advance -> MUST fail closed and preserve `antigravity_dispatches`.
+        std::fs::write(&transcript_file, &base_transcript).unwrap();
+        let key_missing = bind_launch("t704", SendEffect::RemoveTerminal);
+        let task_missing = crate::bot_messages::admit(
+            &history,
+            &bot.id,
+            serde_json::from_value(json!({"text":"Reaped terminal","client_message_id":"k-missing"}))
+                .unwrap(),
+            &[],
+        )
+        .unwrap();
+        assert!(deliver_person(&w, &head()[0]).await);
+        assert!(head().is_empty(), "reaped/missing terminal must fail closed");
+        assert_eq!(
+            history.db().unwrap().query_row("SELECT state FROM journal WHERE id=?1", [task_missing], |r| r.get::<_, String>(0)).unwrap(),
+            "start_not_observed",
+        );
+        assert_eq!(
+            history.db().unwrap().query_row(
+                "SELECT count(*) FROM antigravity_dispatches WHERE task=?1 AND launch=?2",
+                params![task_missing, key_missing],
+                |r| r.get::<_, i64>(0),
+            ).unwrap(),
+            1,
+            "fail-closed dispatch must keep its antigravity_dispatches row",
+        );
+
+        // 6. Fail-closed case E: if `release_person_burst` fails on an otherwise proven-dead
+        //    unstarted dispatch, roll back the `antigravity_dispatches` delete and fall through
+        //    to recording `start_not_observed`.
+        let key_release_err = bind_launch("t705", SendEffect::KillUnchanged);
+        let task_release_err = crate::bot_messages::admit(
+            &history,
+            &bot.id,
+            serde_json::from_value(json!({"text":"Release error","client_message_id":"k-release-err"}))
+                .unwrap(),
+            &[],
+        )
+        .unwrap();
+        history.db().unwrap().execute_batch(
+            "CREATE TRIGGER fail_person_release BEFORE UPDATE ON person_pending
+             WHEN NEW.state='pending'
+             BEGIN
+                 SELECT RAISE(ABORT, 'simulated release failure');
+             END;",
+        ).unwrap();
+        assert!(deliver_person(&w, &head()[0]).await);
+        history.db().unwrap().execute_batch("DROP TRIGGER fail_person_release;").unwrap();
+        assert!(head().is_empty(), "failed release must fall through to delivered/start_not_observed");
+        assert_eq!(
+            history.db().unwrap().query_row("SELECT state FROM journal WHERE id=?1", [task_release_err], |r| r.get::<_, String>(0)).unwrap(),
+            "start_not_observed",
+        );
+        assert_eq!(
+            history.db().unwrap().query_row(
+                "SELECT count(*) FROM antigravity_dispatches WHERE task=?1 AND launch=?2",
+                params![task_release_err, key_release_err],
+                |r| r.get::<_, i64>(0),
+            ).unwrap(),
+            1,
+            "failed release must roll back the antigravity_dispatches deletion",
         );
 
         server.abort();

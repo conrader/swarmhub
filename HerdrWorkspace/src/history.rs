@@ -1413,6 +1413,12 @@ impl History {
                 [item.task],
             )?;
             tx.execute("DELETE FROM person_turn_members WHERE task=?1", [item.task])?;
+            if let Some(key) = launch {
+                tx.execute(
+                    "DELETE FROM antigravity_dispatches WHERE task=?1 AND launch=?2",
+                    params![item.task, key],
+                )?;
+            }
         }
         tx.commit()
     }
