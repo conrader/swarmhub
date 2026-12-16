@@ -142,9 +142,26 @@ pub(super) struct Envelope {
     pub payload: Value,
 }
 
+fn owner_key(workspace: &str, principal: &str, project: &str) -> String {
+    json!([workspace, principal, project]).to_string()
+}
+
+fn read_owner(req: &Request) -> Option<String> {
+    let header = |name: &str| {
+        let mut values = req.headers().get_all(name).iter();
+        let value = std::str::from_utf8(values.next()?.as_bytes()).ok()?;
+        (values.next().is_none() && auth::valid_id(value) && value.len() <= 256).then_some(value)
+    };
+    Some(owner_key(
+        header("x-workspace")?,
+        header("x-principal")?,
+        header("x-project-id")?,
+    ))
+}
+
 impl Envelope {
     pub fn owner(&self) -> String {
-        json!([self.workspace, self.principal, self.project_id]).to_string()
+        owner_key(&self.workspace, &self.principal, &self.project_id)
     }
 }
 
@@ -178,6 +195,7 @@ async fn endpoint(State(node): State<Arc<Node>>, req: Request) -> Response {
     if cursor.is_some() && !path.ends_with("/events") {
         return error(StatusCode::BAD_REQUEST, "unexpected_cursor");
     }
+    let owner = read_owner(&req);
     let Ok(bytes) = axum::body::to_bytes(req.into_body(), 1024 * 1024).await else {
         return error(StatusCode::PAYLOAD_TOO_LARGE, "body_limit");
     };
@@ -189,9 +207,11 @@ async fn endpoint(State(node): State<Arc<Node>>, req: Request) -> Response {
                 return Err("unexpected body".into());
             }
             let id = *parts.get(1).ok_or("missing job")?;
+            let owner = owner.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
             return jobs::lookup(
                 &jobs::db(&node.dir)?,
                 id,
+                &owner,
                 parts.get(2).copied(),
                 cursor.unwrap_or_else(|| "0".into()).parse()?,
             );
@@ -205,6 +225,11 @@ async fn endpoint(State(node): State<Arc<Node>>, req: Request) -> Response {
         Ok(Err(e)) => {
             if let Some(c) = e.downcast_ref::<Conflict>() {
                 error(StatusCode::CONFLICT, c.0)
+            } else if matches!(
+                e.downcast_ref::<rusqlite::Error>(),
+                Some(rusqlite::Error::QueryReturnedNoRows)
+            ) {
+                error(StatusCode::NOT_FOUND, "not_found")
             } else if e.is::<rusqlite::Error>() {
                 error(StatusCode::SERVICE_UNAVAILABLE, "ledger_unavailable")
             } else {
@@ -232,11 +257,11 @@ pub(super) fn mutate(node: &Node, route: &[&str], env: Envelope) -> Result<Value
     {
         return Err("invalid envelope".into());
     }
-    let project = node
-        .policy
-        .projects
-        .get(&env.project_id)
-        .ok_or("unknown project")?;
+    let configured = node.policy.projects.get(&env.project_id);
+    let project = || configured.ok_or(rusqlite::Error::QueryReturnedNoRows);
+    if !matches!(route, ["jobs", _, "cancel"] | ["leases", "release"]) {
+        project()?;
+    }
     let owner = env.owner();
     let binding = digest(&serde_json::to_vec(&(
         route,
@@ -253,11 +278,16 @@ pub(super) fn mutate(node: &Node, route: &[&str], env: Envelope) -> Result<Value
             return Err("project mismatch".into());
         }
         if matches!(*op, "check" | "read") {
-            return projects::file(project.root()?, op, env.payload, |_, _, _| unreachable!());
+            return projects::file(
+                project()?.root()?,
+                op,
+                env.payload,
+                |_, _, _| unreachable!(),
+            );
         }
     }
     let lock = if matches!(route, ["projects", _, "write" | "edit" | "run"] | ["jobs"]) {
-        Some(project.lock.lock().map_err(|_| "project unavailable")?)
+        Some(project()?.lock.lock().map_err(|_| "project unavailable")?)
     } else {
         None
     };
@@ -287,18 +317,8 @@ pub(super) fn mutate(node: &Node, route: &[&str], env: Envelope) -> Result<Value
         }
     }
     if let ["projects", _, op @ ("write" | "edit")] = route {
-        // Owner is [workspace, principal, project_id]. Include uncertain jobs
-        // while their leases remain occupied, even after expiry.
-        let busy: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM jobs j LEFT JOIN leases l ON l.job=j.id
-            WHERE json_extract(j.owner,'$[2]')=? AND
-            (j.state IN ('accepted','starting','running') OR l.job IS NOT NULL))",
-            [&env.project_id],
-            |r| r.get(0),
-        )?;
-        if busy {
-            return Err(conflict("project_busy"));
-        }
+        jobs::require_idle(&tx, &env.project_id)?;
+        let project = project()?;
         let result = if receipt.is_some() {
             let (path, sha, planned): (String, String, String) = tx.query_row(
                 "SELECT rel_path,target_sha256,planned_response FROM mutations
@@ -355,7 +375,7 @@ pub(super) fn mutate(node: &Node, route: &[&str], env: Envelope) -> Result<Value
     let mut cancel = None;
     let result = match route {
         ["projects", _, "run"] | ["jobs"] => {
-            let job = jobs::reserve(&tx, node, &env, project)?;
+            let job = jobs::reserve(&tx, node, &env, project()?)?;
             let handle = json!({"job_id":job.id});
             launch = Some(job);
             handle
@@ -366,7 +386,7 @@ pub(super) fn mutate(node: &Node, route: &[&str], env: Envelope) -> Result<Value
                 params![id, owner],
             )? != 1
             {
-                return Err("not owner".into());
+                return Err(rusqlite::Error::QueryReturnedNoRows.into());
             }
             cancel = Some(*id);
             json!({"job_id":id,"cancel_requested":true})

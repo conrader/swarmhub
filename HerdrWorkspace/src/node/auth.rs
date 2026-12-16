@@ -158,11 +158,19 @@ impl Node {
         let bytes = read(&dir.join("policy.json"))?;
         let mut policy: Policy = serde_json::from_slice(&bytes)?;
         policy.validate()?;
+        let mut paths: Vec<&Path> = Vec::new();
         for (id, project) in &mut policy.projects {
             if !valid_id(id) || id.contains('/') {
                 return Err("invalid project id".into());
             }
-            project.pin(dir)?;
+            let path = project.pin(dir)?;
+            if paths
+                .iter()
+                .any(|other| path.starts_with(other) || other.starts_with(path))
+            {
+                return Err("overlapping project roots".into());
+            }
+            paths.push(path);
         }
         let mut roots = RootCertStore::empty();
         for cert in CertificateDer::pem_slice_iter(&read(&dir.join("ca.pem"))?) {

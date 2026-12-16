@@ -507,8 +507,15 @@ impl Server {
             .await;
         json!({"lease_id":lease["lease_id"],"fencing_epoch":lease["fencing_epoch"]})
     }
+    fn get_as(&self, path: &str, principal: &str) -> reqwest::RequestBuilder {
+        self.client
+            .get(format!("{}/{path}", self.base))
+            .header("X-Workspace", "workspace")
+            .header("X-Principal", principal)
+            .header("X-Project-Id", "p")
+    }
     async fn get(&self, path: &str, after: Option<u64>) -> Value {
-        let mut req = self.client.get(format!("{}/{path}", self.base));
+        let mut req = self.get_as(path, "owner");
         if let Some(n) = after {
             req = req.header("Last-Event-ID", n)
         }
@@ -666,8 +673,8 @@ async fn lease_contention_and_reconciliation() {
         .await;
     let db = jobs::db(s._state.path()).unwrap();
     db.execute(
-        "INSERT INTO jobs(id,boot,state) VALUES('prior','prior-boot','running')",
-        [],
+        "INSERT INTO jobs(id,boot,state,owner) VALUES('prior','prior-boot','running',?)",
+        [json!(["workspace", "owner", "p"]).to_string()],
     )
     .unwrap();
     let node = Node::load(s._state.path()).await.unwrap();
@@ -931,8 +938,11 @@ async fn spawn_failure_releases_capacity_immediately() {
     let lease = s.acquire().await;
     let node = Node::load(s._state.path()).await.unwrap();
     let db = jobs::db(s._state.path()).unwrap();
-    db.execute("INSERT INTO jobs(id,state) VALUES('job','accepted')", [])
-        .unwrap();
+    db.execute(
+        "INSERT INTO jobs(id,state,owner) VALUES('job','accepted',?)",
+        [json!(["workspace", "owner", "p"]).to_string()],
+    )
+    .unwrap();
     db.execute(
         "UPDATE leases SET job='job' WHERE id=?",
         [lease["lease_id"].as_str().unwrap()],
@@ -1000,4 +1010,188 @@ fn same_inode_content_change_before_rename_is_rejected() {
     );
     assert_eq!(result.unwrap_err().to_string(), "target_changed");
     assert_eq!(fs::read(path).unwrap(), b"b");
+}
+
+#[tokio::test]
+async fn policy_rejects_duplicate_and_nested_roots() {
+    let state = fixture();
+    let file = state.path().join("policy.json");
+    let mut policy: Value = serde_json::from_slice(&read(&file).unwrap()).unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let root = project.path().canonicalize().unwrap();
+    let child = root.join("child");
+    fs::create_dir(&child).unwrap();
+    for (a, b) in [(&root, &root), (&root, &child), (&child, &root)] {
+        policy["projects"] = json!({"a":{"root":a},"b":{"root":b}});
+        fs::write(&file, policy.to_string()).unwrap();
+        assert_eq!(
+            Node::load(state.path()).await.err().unwrap().to_string(),
+            "overlapping project roots"
+        );
+    }
+}
+
+#[tokio::test]
+async fn missing_job_routes_return_not_found() {
+    let s = Server::new("").await;
+    for suffix in ["", "/events", "/result"] {
+        let response = s
+            .get_as(&format!("jobs/nonexistent{suffix}"), "owner")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 404);
+        let body: Value = serde_json::from_slice(&response.bytes().await.unwrap()).unwrap();
+        assert_eq!(body["error"], "not_found");
+    }
+    assert_eq!(
+        s.call("jobs/nonexistent/cancel", "cancel", json!({}), 404)
+            .await["error"],
+        "not_found"
+    );
+}
+
+#[tokio::test]
+async fn separate_leases_cannot_share_an_occupied_project() {
+    if !bwrap_available() {
+        return;
+    }
+    let mut s = Server::new("").await;
+    s.set_limit(2).await;
+    let first = s.acquire().await;
+    let second = s
+        .call(
+            "leases/acquire",
+            "second",
+            json!({"class":"heavy_build"}),
+            200,
+        )
+        .await;
+    let job = s
+        .call(
+            "jobs",
+            "start",
+            json!({"argv":["sleep","30"],"lease":first}),
+            200,
+        )
+        .await;
+    let id = job["job_id"].as_str().unwrap();
+    let path = format!("jobs/{id}");
+    s.wait(&path, "running").await;
+    let next = json!({"argv":["false"],"lease":{"lease_id":second["lease_id"],"fencing_epoch":second["fencing_epoch"]}});
+    assert_eq!(
+        s.call("jobs", "next", next.clone(), 409).await["error"],
+        "project_busy"
+    );
+    let db = jobs::db(s._state.path()).unwrap();
+    db.execute("UPDATE jobs SET state='unknown' WHERE id=?", [id])
+        .unwrap();
+    db.execute("UPDATE leases SET expires=0 WHERE job=?", [id])
+        .unwrap();
+    assert_eq!(
+        s.call("projects/p/run", "retry", next.clone(), 409).await["error"],
+        "project_busy"
+    );
+    db.execute("UPDATE jobs SET state='running' WHERE id=?", [id])
+        .unwrap();
+    s.call(&format!("{path}/cancel"), "cancel", json!({}), 200)
+        .await;
+    let second_job = s.call("jobs", "next", next, 200).await;
+    let result = s
+        .wait(
+            &format!("jobs/{}", second_job["job_id"].as_str().unwrap()),
+            "exited",
+        )
+        .await;
+    assert_eq!(result["exit_code"], 1);
+    s.call(
+        "leases/release",
+        "release",
+        json!({"lease_id":second["lease_id"],"fencing_epoch":second["fencing_epoch"]}),
+        200,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn removed_project_allows_only_owned_job_reads_and_cleanup() {
+    if !bwrap_available() {
+        return;
+    }
+    let mut s = Server::new("").await;
+    let lease = s.acquire().await;
+    let run = json!({"argv":["sleep","30"],"lease":lease});
+    let job = s.call("jobs", "start", run.clone(), 200).await;
+    let path = format!("jobs/{}", job["job_id"].as_str().unwrap());
+    s.wait(&path, "running").await;
+    let file = s._state.path().join("policy.json");
+    let mut policy: Value = serde_json::from_slice(&read(&file).unwrap()).unwrap();
+    policy["projects"] = json!({});
+    fs::write(file, policy.to_string()).unwrap();
+    s.restart().await;
+    s.call("jobs", "new", run, 404).await;
+    s.call(
+        "projects/p/write",
+        "write",
+        json!({"path":"x","text":"x"}),
+        404,
+    )
+    .await;
+    assert_eq!(s.get(&path, None).await["state"], "running");
+    s.get(&format!("{path}/events"), None).await;
+    let cancel = format!("{path}/cancel");
+    let mut wrong = s.envelope("wrong", json!({}));
+    wrong["principal"] = json!("other");
+    assert_eq!(s.post(&cancel, wrong).await.status(), 404);
+    s.call(&cancel, "cancel", json!({}), 200).await;
+    assert_eq!(
+        s.get(&format!("{path}/result"), None).await["state"],
+        "cancelled"
+    );
+    for suffix in ["", "/events", "/result"] {
+        let response = s
+            .get_as(&format!("{path}{suffix}"), "other")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 404);
+    }
+    let mut wrong = s.envelope("wrong-release", lease.clone());
+    wrong["workspace"] = json!("other");
+    assert_eq!(s.post("leases/release", wrong).await.status(), 409);
+    s.call("leases/release", "release", lease, 200).await;
+}
+
+#[tokio::test]
+async fn sandbox_setup_failure_invalidates_lease() {
+    if !bwrap_available() {
+        return;
+    }
+    let s = Server::new("").await;
+    let lease = s.acquire().await;
+    let node = Node::load(s._state.path()).await.unwrap();
+    let env = serde_json::from_value(
+        s.envelope("start", json!({"lease":lease,"argv":["touch","started"]})),
+    )
+    .unwrap();
+    let mut db = jobs::db(s._state.path()).unwrap();
+    let tx = db
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .unwrap();
+    let mut launch = jobs::reserve(&tx, &node, &env, &node.policy.projects["p"]).unwrap();
+    tx.commit().unwrap();
+    launch.fail_setup = true;
+    let path = format!("jobs/{}", launch.id);
+    jobs::start(&db, launch).unwrap();
+    let result = s.wait(&path, "failed").await;
+    assert_eq!(result["error"], "launch_failed_before_execution");
+    assert!(!s.project.path().join("started").exists());
+    s.call("leases/renew", "renew", lease, 409).await;
+    s.call(
+        "leases/acquire",
+        "again",
+        json!({"class":"heavy_build"}),
+        200,
+    )
+    .await;
 }

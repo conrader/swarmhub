@@ -141,16 +141,35 @@ pub(super) struct Launch {
     seconds: u64,
     #[serde(skip)]
     root: Option<fs::File>,
+    #[cfg(test)]
+    pub fail_setup: bool,
+}
+
+pub(super) fn require_idle(tx: &rusqlite::Transaction<'_>, project_id: &str) -> Result<()> {
+    // Owner is [workspace, principal, project_id]. Include uncertain jobs
+    // while their leases remain occupied, even after expiry.
+    let busy: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM jobs j LEFT JOIN leases l ON l.job=j.id
+            WHERE json_extract(j.owner,'$[2]')=? AND
+            (j.state IN ('accepted','starting','running') OR l.job IS NOT NULL))",
+        [project_id],
+        |r| r.get(0),
+    )?;
+    if busy {
+        return Err(conflict("project_busy"));
+    }
+    Ok(())
 }
 
 pub(super) fn reserve(
-    tx: &Connection,
+    tx: &rusqlite::Transaction<'_>,
     node: &Node,
     env: &Envelope,
     project: &Project,
 ) -> Result<Launch> {
     let run: Run = serde_json::from_value(env.payload.clone())?;
     let argv = project.command(run.argv, run.shell)?;
+    require_idle(tx, &env.project_id)?;
     leases::check_capacity(tx, node, project.class(), 0, now())?;
     if !cfg!(target_os = "linux")
         || !Path::new("/usr/bin/bwrap").is_file()
@@ -176,6 +195,8 @@ pub(super) fn reserve(
         deadline: env.deadline,
         seconds: run.seconds.unwrap_or(120).clamp(1, 600),
         root: Some(project.root()?),
+        #[cfg(test)]
+        fail_setup: false,
     })
 }
 
@@ -394,6 +415,16 @@ fn run(db: &mut Connection, job: &Launch, started: &mut bool) -> Result<()> {
     }
     let (mut out, stdout) = Stream::new("stdout")?;
     let (mut err, stderr) = Stream::new("stderr")?;
+    // Use stdin as a duplex gate until the in-sandbox shell replaces it
+    // with /dev/null. Only that shell can acknowledge completed setup.
+    let (gate, sandbox) = UnixStream::pair()?;
+    let workdir = "/project";
+    #[cfg(test)]
+    let workdir = if job.fail_setup {
+        "/missing-workdir"
+    } else {
+        workdir
+    };
     // The fixed gate has no user interpolation. EOF before durable registration
     // must not run even a single instruction of the submitted command.
     let mut child = Command::new("/bin/sh")
@@ -401,7 +432,7 @@ fn run(db: &mut Connection, job: &Launch, started: &mut bool) -> Result<()> {
         .env("PATH", "/usr/bin:/bin")
         .args([
             "-c",
-            r#"read -r go && [ "$go" = go ] || exit 125; exec "$@" 3<. </dev/null"#,
+            r#"read -r go && [ "$go" = go ] || exit 125; exec "$@" 3<."#,
             "gate",
             "/usr/bin/bwrap",
             "--unshare-all",
@@ -430,13 +461,17 @@ fn run(db: &mut Connection, job: &Launch, started: &mut bool) -> Result<()> {
             "3",
             "/project",
             "--chdir",
-            "/project",
+            workdir,
             "--unsetenv",
             "PWD",
             "--",
+            "/bin/sh",
+            "-c",
+            r#"printf R >&0 || exit 125; exec "$@" </dev/null"#,
+            "ready",
         ])
         .args(&job.argv)
-        .stdin(Stdio::piped())
+        .stdin(OwnedFd::from(sandbox))
         .stdout(stdout)
         .stderr(stderr)
         .process_group(0)
@@ -445,16 +480,15 @@ fn run(db: &mut Connection, job: &Launch, started: &mut bool) -> Result<()> {
     let start = match identity(pid) {
         Ok((birth, _)) => birth,
         Err(e) => {
-            drop(child.stdin.take());
+            drop(gate);
             child.wait()?;
             return Err(e);
         }
     };
-    let result = monitor(db, job, &mut child, &start, &mut out, &mut err, started);
+    let result = monitor(db, job, &child, gate, &start, &mut out, &mut err, started);
     if result.is_err() {
         let _ = signal(&child, &start, &job.boot, libc::SIGKILL);
     }
-    drop(child.stdin.take());
     let exit = child.wait()?;
     let until = Instant::now() + Duration::from_secs(2);
     loop {
@@ -477,6 +511,9 @@ fn run(db: &mut Connection, job: &Launch, started: &mut bool) -> Result<()> {
     }
     let (state, mut left) = result?;
     while !out.drain(db, &job.id, &mut left)? || !err.drain(db, &job.id, &mut left)? {}
+    if state == "failed" {
+        return failed_before_start(db, &job.id);
+    }
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     tx.execute("UPDATE jobs SET state=?,exit_code=?,signal=?,stdout=?,stderr=?,truncated=? WHERE id=? AND state IN ('starting','running')",
         params![state,exit.code(),exit.signal(),format!("{:x}",out.hash.finalize()),format!("{:x}",err.hash.finalize()),out.offset+err.offset>CAP,job.id])?;
@@ -488,32 +525,54 @@ fn run(db: &mut Connection, job: &Launch, started: &mut bool) -> Result<()> {
 fn monitor(
     db: &Connection,
     job: &Launch,
-    child: &mut Child,
+    child: &Child,
+    mut gate: UnixStream,
     start: &str,
     out: &mut Stream,
     err: &mut Stream,
     started: &mut bool,
 ) -> Result<(&'static str, usize)> {
     let pid = child.id() as i32;
-    let mut gate = child.stdin.take().ok_or("missing gate")?;
     let mut left = CAP;
-    if db.execute("UPDATE jobs SET state='running',pid=?1,pgid=?1,start_time=?2 WHERE id=?3 AND state='starting' AND cancel=0
-        AND EXISTS(SELECT 1 FROM leases WHERE job=?3 AND expires>?4)",params![pid,start,job.id,now()])?!=1{
+    if db.execute(
+        "UPDATE jobs SET pid=?1,pgid=?1,start_time=?2 WHERE id=?3 AND state='starting' AND cancel=0
+        AND EXISTS(SELECT 1 FROM leases WHERE job=?3 AND expires>?4)",
+        params![pid, start, job.id, now()],
+    )? != 1
+    {
         drop(gate);
-        return Ok(("cancelled",left))
+        return Ok(("cancelled", left));
     }
     if job.deadline <= now() {
         return Ok(("timed_out", left));
     }
     gate.write_all(b"go\n")?;
     *started = true;
-    drop(gate);
+    gate.set_nonblocking(true)?;
+    let mut ready = false;
     let began = Instant::now();
     loop {
         out.drain(db, &job.id, &mut left)?;
         err.drain(db, &job.id, &mut left)?;
-        if identity(pid)?.1 {
-            return Ok(("exited", left));
+        let exited = identity(pid)?.1;
+        if !ready {
+            let mut byte = [0];
+            match gate.read(&mut byte) {
+                Ok(1) if byte == *b"R" => {
+                    ready = true;
+                    db.execute(
+                        "UPDATE jobs SET state='running' WHERE id=? AND state='starting'",
+                        [&job.id],
+                    )?;
+                }
+                Ok(0) => (),
+                Err(e) if !exited && e.kind() == io::ErrorKind::WouldBlock => (),
+                Err(e) => return Err(e.into()),
+                _ => return Err("invalid sandbox handshake".into()),
+            }
+        }
+        if exited {
+            return Ok((if ready { "exited" } else { "failed" }, left));
         }
         let cancel: bool = db.query_row("SELECT cancel FROM jobs WHERE id=?", [&job.id], |r| {
             r.get(0)
@@ -550,10 +609,16 @@ pub(super) fn wait_for_stop(db: &Connection, id: &str) -> Result<()> {
     Err(conflict("cleanup_pending"))
 }
 
-pub(super) fn lookup(db: &Connection, id: &str, op: Option<&str>, after: u64) -> Result<Value> {
+pub(super) fn lookup(
+    db: &Connection,
+    id: &str,
+    owner: &str,
+    op: Option<&str>,
+    after: u64,
+) -> Result<Value> {
     let tx = db.unchecked_transaction()?;
     let mut value=tx.query_row("SELECT state,boot,pid,pgid,start_time,exit_code,signal,stdout,stderr,truncated,
-        (SELECT min(seq) FROM events WHERE job=?1),(SELECT max(seq) FROM events WHERE job=?1) FROM jobs WHERE id=?1",[id],|r|{
+        (SELECT min(seq) FROM events WHERE job=?1),(SELECT max(seq) FROM events WHERE job=?1) FROM jobs WHERE id=?1 AND owner=?2",[id,owner],|r|{
         let num=|n:usize|r.get::<_,Option<i64>>(n);
         let text=|n:usize|r.get::<_,Option<String>>(n);
         Ok(json!({"job_id":id,"state":text(0)?,"boot_id":text(1)?,"pid":num(2)?,"pgid":num(3)?,"start_time":text(4)?,
@@ -584,6 +649,7 @@ pub(super) fn lookup(db: &Connection, id: &str, op: Option<&str>, after: u64) ->
 #[cfg(test)]
 pub(super) fn simulate_spawn_failure(db: &Connection, node: &Node, id: String) -> Result<()> {
     let launch = Launch {
+        fail_setup: false,
         id,
         dir: node.dir.clone(),
         boot: node.boot.clone(),

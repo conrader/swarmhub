@@ -123,12 +123,16 @@ the stored receipt. Changed bindings return 409. Use fresh IDs for renewals.
 - POST `/v1/jobs` or `/v1/projects/{id}/run` with
   `{"argv":["make","test"],"lease":{"lease_id":"…","fencing_epoch":1}}`.
   Each job requires a matching lease (default class heavy_build).
+  A second job on the same project returns 409 `project_busy` even with a
+  separate lease. An unknown job blocks admission while it holds a lease.
   Optional `seconds` defaults to 120, capped at 600 and the deadline.
   To enable a specific `shell` string in place of argv, pin its exact
   UTF-8 SHA-256 as `reviewed_shell_sha256` on the project. Arbitrary argv
   still allows arbitrary code inside the sandbox.
 - Use the returned job_id for GET `/v1/jobs/{id}`, `/result` (terminal
-  only) and `/events`. Events return up to 128 records after the exclusive
+  only) and `/events`. Include the submitting owner's `X-Workspace`,
+  `X-Principal` and `X-Project-Id` headers on every job GET. Missing jobs
+  and owner mismatches return 404. Events return up to 128 records after the exclusive
   global seq in Last-Event-ID or `?after_seq=N`. Each includes stream,
   byte offset, Unix timestamp, base64 data and chunk sha256. The first
   256 KiB combined are retained with first_seq, last_seq and truncated.
@@ -136,6 +140,11 @@ the stored receipt. Changed bindings return 409. Use fresh IDs for renewals.
   payload and the same owner. The supervisor checks process identity,
   sends TERM, allows up to five seconds, kills survivors and verifies exit.
 
+After removing a project, its owner can still read and cancel existing jobs
+and release leases through the coordinator. Use the current policy digest
+on cleanup POSTs. New jobs and project operations return 404.
+
+Canonical project roots must be distinct and cannot contain one another.
 Use dedicated, single-writer roots with no nested mounts, external hard
 links, credentials or service sockets. The daemon walks descriptors without
 following symlinks, rejects special files and cross-device paths, and

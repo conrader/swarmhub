@@ -43,7 +43,7 @@ impl Project {
         Ok(dir)
     }
 
-    pub fn pin(&mut self, state: &Path) -> Result<()> {
+    pub fn pin(&mut self, state: &Path) -> Result<&Path> {
         let state = state.canonicalize()?;
         if !self.root.is_absolute()
             || self.root == Path::new("/")
@@ -54,7 +54,7 @@ impl Project {
             return Err("expected canonical project separate from state".into());
         }
         self.pinned = Some(self.open()?);
-        Ok(())
+        Ok(&self.root)
     }
 
     pub fn root(&self) -> Result<File> {
