@@ -404,6 +404,42 @@ fn signal(child: &Child, start: &str, boot: &str, sig: i32) -> Result<()> {
     Ok(())
 }
 
+pub(super) fn sandbox_args(workdir: &str) -> Vec<&str> {
+    vec![
+        "/usr/bin/bwrap",
+        "--unshare-all",
+        "--die-with-parent",
+        "--cap-drop",
+        "ALL",
+        "--ro-bind",
+        "/usr",
+        "/usr",
+        "--ro-bind",
+        "/bin",
+        "/bin",
+        "--ro-bind",
+        "/lib",
+        "/lib",
+        "--ro-bind-try",
+        "/lib64",
+        "/lib64",
+        "--dev",
+        "/dev",
+        "--proc",
+        "/proc",
+        "--tmpfs",
+        "/tmp",
+        "--bind-fd",
+        "3",
+        "/project",
+        "--chdir",
+        workdir,
+        "--unsetenv",
+        "PWD",
+        "--",
+    ]
+}
+
 fn run(db: &mut Connection, job: &Launch, started: &mut bool) -> Result<()> {
     #[cfg(target_os = "linux")]
     unsafe {
@@ -434,37 +470,9 @@ fn run(db: &mut Connection, job: &Launch, started: &mut bool) -> Result<()> {
             "-c",
             r#"read -r go && [ "$go" = go ] || exit 125; exec "$@" 3<."#,
             "gate",
-            "/usr/bin/bwrap",
-            "--unshare-all",
-            "--die-with-parent",
-            "--cap-drop",
-            "ALL",
-            "--ro-bind",
-            "/usr",
-            "/usr",
-            "--ro-bind",
-            "/bin",
-            "/bin",
-            "--ro-bind",
-            "/lib",
-            "/lib",
-            "--ro-bind-try",
-            "/lib64",
-            "/lib64",
-            "--dev",
-            "/dev",
-            "--proc",
-            "/proc",
-            "--tmpfs",
-            "/tmp",
-            "--bind-fd",
-            "3",
-            "/project",
-            "--chdir",
-            workdir,
-            "--unsetenv",
-            "PWD",
-            "--",
+        ])
+        .args(sandbox_args(workdir))
+        .args([
             "/bin/sh",
             "-c",
             r#"printf R >&0 || exit 125; exec "$@" </dev/null"#,

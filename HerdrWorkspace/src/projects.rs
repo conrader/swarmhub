@@ -1,4 +1,4 @@
-//! Projects: named folders on the other machines Herdr Core reaches (`machines`), and which agents may use them.
+//! Projects bind agent grants to a Core folder, local root or enrolled node project.
 //!
 //! An app keeps the registry through `/api/projects` and says per agent which
 //! projects that agent may use: at launch (`projects` in `POST /api/agents`) and afterwards
@@ -6,7 +6,7 @@
 //!
 //! An agent works on a project with `swarmhub-herdr project …` (`cli`). That command only asks, over the same
 //! socket and request files as `helper` (`helpers`), so it also works from Codex's sandbox. The workspace finds
-//! the project among the asking agent's, and has Core run the command or touch the file in the project's folder
+//! the project among the asking agent's, and dispatches the command or file operation through its configured transport
 //! on its machine. The agent never names a host or a full path.
 //!
 //! This is bookkeeping, not isolation. Every agent runs as the workspace's account, and that account can reach
@@ -14,7 +14,8 @@
 //! else.
 
 use crate::{
-    machines::transport::ProjectTransport,
+    machines::transport::{Binding, ProjectTransport, Route},
+    node::client::{Local, NodeClient},
     Workspace,
     core::{self, Failure, Program},
     history::{History, StoreError, now},
@@ -77,6 +78,8 @@ const NO_PROJECTS: &str = "You have no assigned projects. The person who runs th
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub(crate) struct Project {
+    #[serde(flatten)]
+    binding: Binding,
     id: i64,
     name: String,
     /// Herdr Core's name for the machine the folder is on.
@@ -88,6 +91,26 @@ pub(crate) struct Project {
 }
 
 impl Project {
+    fn host(&self) -> &str {
+        match &self.binding {
+            Binding::Node { node_host, .. } => node_host,
+            _ => &self.machine,
+        }
+    }
+
+    async fn route<'a>(&self, w: &'a Workspace, workspace: &str, key: &str) -> Result<Route<'a>, String> {
+        let state = w.history.file().parent().ok_or("Missing workspace state.")?;
+        match &self.binding {
+            Binding::Core => Ok(Route::Core(&w.core)),
+            Binding::Local if self.machine == WORKSPACE_HOST => Local::pin(&self.folder, state)
+                .map(Route::Local).map_err(|e| format!("Local project unavailable ({e})")),
+            Binding::Local => Err("Local transport requires a workspace host project.".into()),
+            Binding::Node { node_host, node_project_id, lease_class } =>
+                NodeClient::open(state, node_host, node_project_id, lease_class.as_deref().unwrap_or("heavy_build"), workspace, key)
+                    .await.map(Route::Node).map_err(|e| format!("Node project unavailable ({e})")),
+        }
+    }
+
     pub(crate) fn id(&self) -> i64 {
         self.id
     }
@@ -156,6 +179,7 @@ fn has_auto_approve_column(db: &Connection) -> rusqlite::Result<bool> {
 
 fn read(row: &rusqlite::Row<'_>) -> rusqlite::Result<Project> {
     Ok(Project {
+        binding: Binding::read(row)?,
         id: row.get(0)?,
         name: row.get(1)?,
         machine: row.get(2)?,
@@ -166,17 +190,16 @@ fn read(row: &rusqlite::Row<'_>) -> rusqlite::Result<Project> {
     })
 }
 
-fn columns(db: &Connection) -> rusqlite::Result<&'static str> {
-    if has_auto_approve_column(db)? {
-        Ok("p.id,p.name,p.machine,p.folder,p.note,p.created_ms,p.auto_approve_trusted_bots")
-    } else {
-        Ok("p.id,p.name,p.machine,p.folder,p.note,p.created_ms,0")
-    }
+fn columns(db: &Connection) -> rusqlite::Result<String> {
+    let auto = if has_auto_approve_column(db)? { "p.auto_approve_trusted_bots" } else { "0" };
+    Ok(format!("p.id,p.name,p.machine,p.folder,p.note,p.created_ms,{auto},
+        COALESCE(t.project_transport,'core'),t.node_host,t.node_project_id,t.lease_class
+        FROM projects p LEFT JOIN project_transports t ON t.project=CAST(p.id AS TEXT)"))
 }
 
 fn all(db: &Connection) -> rusqlite::Result<Vec<Project>> {
     let cols = columns(db)?;
-    db.prepare(&format!("SELECT {cols} FROM projects p ORDER BY p.name"))?
+    db.prepare(&format!("SELECT {cols} ORDER BY p.name"))?
         .query_map([], read)?
         .collect()
 }
@@ -184,7 +207,7 @@ fn all(db: &Connection) -> rusqlite::Result<Vec<Project>> {
 pub(crate) fn one(db: &Connection, id: i64) -> rusqlite::Result<Option<Project>> {
     let cols = columns(db)?;
     db.query_row(
-        &format!("SELECT {cols} FROM projects p WHERE p.id=?1"),
+        &format!("SELECT {cols} WHERE p.id=?1"),
         [id],
         read,
     )
@@ -195,7 +218,7 @@ pub(crate) fn one(db: &Connection, id: i64) -> rusqlite::Result<Option<Project>>
 fn granted(db: &Connection, key: &str) -> rusqlite::Result<Vec<Project>> {
     let cols = columns(db)?;
     db.prepare(&format!(
-        "SELECT {cols} FROM projects p JOIN agent_projects a ON a.project=p.id
+        "SELECT {cols} JOIN agent_projects a ON a.project=p.id
          WHERE a.launch_key=COALESCE(
             (SELECT h.parent_key FROM helpers h JOIN journal j ON j.id=h.launch WHERE j.launch_key=?1), ?1)
          ORDER BY p.name"
@@ -280,7 +303,7 @@ pub(crate) fn names_by_machine(
 pub(crate) fn by_machine(db: &Connection, ignore_case: bool) -> Result<HashMap<String, Vec<Project>>, StoreError> {
     let mut found = HashMap::<_, Vec<_>>::new();
     for project in all(db)? {
-        let name = if ignore_case { project.machine.to_ascii_lowercase() } else { project.machine.clone() };
+        let name = if ignore_case { project.host().to_ascii_lowercase() } else { project.host().to_owned() };
         found.entry(name).or_default().push(project);
     }
     Ok(found)
@@ -336,7 +359,7 @@ pub(crate) fn launch_hint(projects: &[Project]) -> Option<String> {
     }
     let names: Vec<String> = projects
         .iter()
-        .map(|project| format!("{} (on {})", project.name, project.machine))
+        .map(|project| format!("{} (on {})", project.name, project.host()))
         .collect();
     Some(format!(
         "You may work on these projects: {}. Run `swarmhub-herdr project list` to see them and how to run commands and edit files there.",
@@ -415,9 +438,11 @@ fn views(projects: Vec<Project>, states: Option<&HashMap<String, String>>) -> Ve
     projects
         .into_iter()
         .map(|project| {
-            let machine_state = match states {
-                None => "unknown".to_owned(),
-                Some(states) => states
+            let machine_state = match (&project.binding, states) {
+                (Binding::Node { .. }, _) => "unknown".to_owned(),
+                (Binding::Local, _) => "connected".to_owned(),
+                (_, None) => "unknown".to_owned(),
+                (_, Some(states)) => states
                     .get(&project.machine)
                     .cloned()
                     .unwrap_or_else(|| "missing".to_owned()),
@@ -433,7 +458,7 @@ fn views(projects: Vec<Project>, states: Option<&HashMap<String, String>>) -> Ve
 
 /// `projects` with their machines' states. Core is asked only when there is a project to say it for.
 async fn shown(w: &Workspace, projects: Vec<Project>) -> Vec<View> {
-    let states = if projects.is_empty() {
+    let states = if !projects.iter().any(|p| p.binding == Binding::Core) {
         Some(HashMap::new())
     } else {
         machine_states(w).await
@@ -537,6 +562,7 @@ async fn add(State(w): State<Workspace>, body: Bytes) -> Response {
     let added = async {
         let wanted: Wanted = serde_json::from_slice(&body).map_err(|_| invalid(ADD_SHAPE))?;
         let project = Project {
+            binding: Binding::Core,
             id: 0,
             name: wanted.name,
             machine: wanted.machine,
@@ -568,7 +594,7 @@ fn insert_project(db: &Connection, project: &Project) -> rusqlite::Result<Option
          SELECT id, ?1, ?2, ?3, ?4, ?5, ?7 FROM candidate
          WHERE NOT EXISTS (SELECT 1 FROM projects WHERE name=?1)
            AND NOT EXISTS (SELECT 1 FROM retired_project_ids reserved WHERE reserved.id=candidate.id)
-         RETURNING id,name,machine,folder,note,created_ms,auto_approve_trusted_bots",
+         RETURNING id,name,machine,folder,note,created_ms,auto_approve_trusted_bots,'core',NULL,NULL,NULL",
         params![project.name, project.machine, project.folder, project.note, project.created_ms, LAST_LEGACY_PROJECT_ID, i64::from(project.auto_approve_trusted_bots)],
         read,
     )
@@ -605,6 +631,9 @@ async fn change(State(w): State<Workspace>, Path(id): Path<i64>, body: Bytes) ->
         checked(&after, CHANGE_SHAPE)?;
         // A new name or note needs no machine; a new place is checked like a new project's.
         if after.machine != before.machine || after.folder != before.folder {
+            if before.binding != Binding::Core {
+                return Err(invalid("Rebind opted-in projects through the operator configuration."));
+            }
             check_folder(&w, &after.machine, &after.folder).await?;
         }
         {
@@ -726,6 +755,7 @@ async fn set_agent_projects(
 #[serde(deny_unknown_fields, tag = "op", rename_all = "lowercase")]
 pub(crate) enum Ask {
     List,
+    Check { project: String },
     Run {
         project: String,
         /// One word is a line for the machine's shell; several are a program and its arguments.
@@ -843,7 +873,10 @@ fn list_text(projects: &[Project], states: Option<&HashMap<String, String>>) -> 
         "Your projects. Commands and file changes run in the folder on the host shown:\n",
     );
     for project in projects {
-        let state = match states.map(|states| states.get(&project.machine)) {
+        let state = match &project.binding {
+            Binding::Local => "local".to_owned(),
+            Binding::Node { .. } => "node, use project check to verify".to_owned(),
+            Binding::Core => match states.map(|states| states.get(&project.machine)) {
             None => "state unknown".to_owned(),
             Some(None) => "this machine is no longer added to Herdr; tell the user".to_owned(),
             Some(Some(state)) => match state.as_str() {
@@ -856,10 +889,11 @@ fn list_text(projects: &[Project], states: Option<&HashMap<String, String>>) -> 
                 _ => "not reachable now",
             }
             .to_owned(),
+            },
         };
         text.push_str(&format!(
             "  {}  on {}, folder {}  ({state})\n",
-            project.name, project.machine, project.folder
+            project.name, project.host(), project.folder
         ));
         if !project.note.is_empty() {
             text.push_str(&format!("      {}\n", project.note.replace('\n', " ")));
@@ -876,8 +910,9 @@ pub(crate) async fn answer(
     core_id: Result<String, String>,
     key: &str,
     ask: Ask,
+    caller: Option<&tokio::net::UnixStream>,
 ) -> Result<Said, String> {
-    answer_whole(w, core_id, key, ask).await.map(fitted)
+    answer_whole(w, core_id, key, ask, caller).await.map(fitted)
 }
 
 async fn ordinary_project_account(w: &Workspace, machine: &str) -> Result<(), String> {
@@ -901,8 +936,9 @@ async fn answer_whole(
     core_id: Result<String, String>,
     key: &str,
     ask: Ask,
+    caller: Option<&tokio::net::UnixStream>,
 ) -> Result<Said, String> {
-    core_id.map_err(|why| {
+    let workspace = core_id.map_err(|why| {
         if why == crate::helpers::UNREGISTERED {
             NOT_AN_AGENT.to_owned()
         } else {
@@ -936,21 +972,31 @@ async fn answer_whole(
     if w.worker_core.is_some() {
         let project = match &ask {
             Ask::List => None,
-            Ask::Run { project, .. } | Ask::Read { project, .. } | Ask::Write { project, .. }
+            Ask::Check { project } | Ask::Run { project, .. } | Ask::Read { project, .. } | Ask::Write { project, .. }
             | Ask::Edit { project, .. } => Some(find(project)?),
         };
-        if let Some(machine) = project.and_then(|p| core_target(&p.machine)) {
+        if let Some(machine) = project.filter(|p| p.binding == Binding::Core).and_then(|p| core_target(&p.machine)) {
             ordinary_project_account(w, machine).await?;
         }
     }
     match ask {
         Ask::List => {
-            let states = if projects.is_empty() {
+            let states = if !projects.iter().any(|p| p.binding == Binding::Core) {
                 None
             } else {
                 machine_states(w).await
             };
             Ok(Said::plain(list_text(&projects, states.as_ref())))
+        }
+        Ask::Check { project } => {
+            let p = find(&project)?;
+            let route = p.route(w, &workspace, key).await?;
+            match route {
+                Route::Core(_) => check_folder(w, &p.machine, &p.folder).await
+                    .map_err(|_| "Core project folder check failed.")?,
+                _ => route.check().await.map_err(|e| explain(e, p.host()))?,
+            }
+            Ok(Said::plain(format!("Checked {} on {}.", p.name, p.host())))
         }
         Ask::Run {
             project,
@@ -968,14 +1014,29 @@ async fn answer_whole(
             }
             let seconds = seconds.unwrap_or(RUN_SECONDS).clamp(1, MAX_RUN_SECONDS);
             let program = match command.as_slice() {
-                [line] => Program::Line(line),
+                [line] if project.binding != Binding::Local => Program::Line(line),
                 argv => Program::Argv(argv),
             };
-            let ran = w
-                .core
-                .project_run(core_target(&project.machine), &project.folder, program, seconds)
-                .await
-                .map_err(|failure| match failure {
+            let route = project.route(w, &workspace, key).await?;
+            let run = route.project_run(core_target(&project.machine), &project.folder, program, seconds);
+            let result = if let (Route::Node(_), Some(socket)) = (&route, caller) {
+                // One request per socket. Stop following a job if its CLI goes away.
+                tokio::select! {
+                    result = run => result,
+                    _ = async {
+                        loop {
+                            if socket.readable().await.is_err() { break; }
+                            match socket.try_read(&mut [0]) {
+                                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
+                                _ => break,
+                            }
+                        }
+                    } => return Err("Project caller disconnected.".into()),
+                }
+            } else {
+                run.await
+            };
+            let ran = result.map_err(|failure| match failure {
                     Failure::Rejected(kind, message) if kind == "spawn_failed" => format!(
                         "The command could not be started in {} on {}: {message}",
                         project.folder, project.machine
@@ -995,7 +1056,7 @@ async fn answer_whole(
             err.push_str(&format!(
                 "[project {} on {}: exit {exit} after {:.1} s",
                 project.name,
-                project.machine,
+                project.host(),
                 ran.ms as f64 / 1000.0
             ));
             if ran.timed_out {
@@ -1024,8 +1085,7 @@ async fn answer_whole(
                 return Err(cli::PATH_SHAPE.into());
             }
             let lines = limit.unwrap_or(READ_LINES).clamp(1, READ_LINES);
-            let file = w
-                .core
+            let file = project.route(w, &workspace, key).await?
                 .project_read(
                     core_target(&project.machine),
                     &project.folder,
@@ -1090,14 +1150,13 @@ async fn answer_whole(
             if text.len() > WRITE_BYTES {
                 return Err(cli::WRITE_SHAPE.into());
             }
-            let written = w
-                .core
+            let written = project.route(w, &workspace, key).await?
                 .project_write(core_target(&project.machine), &project.folder, &path, &text)
                 .await
                 .map_err(|failure| explain(failure, &project.machine))?;
             Ok(Said::plain(format!(
                 "Wrote {} bytes to {} on {}.",
-                written.bytes, written.path, project.machine
+                written.bytes, written.path, project.host()
             )))
         }
         Ask::Edit {
@@ -1117,15 +1176,14 @@ async fn answer_whole(
                     "Give 1 to {MAX_EDITS} pairs of --old TEXT and --new TEXT; an old text cannot be empty."
                 ));
             }
-            let written = w
-                .core
+            let written = project.route(w, &workspace, key).await?
                 .project_edit(core_target(&project.machine), &project.folder, &path, &edits)
                 .await
                 .map_err(|failure| explain(failure, &project.machine))?;
             Ok(Said::plain(format!(
                 "Edited {} on {}: {} replaced, {} bytes now.",
                 written.path,
-                project.machine,
+                project.host(),
                 if edits.len() == 1 {
                     "1 text".to_owned()
                 } else {
@@ -1315,7 +1373,7 @@ mod tests {
                 [id],
             ).is_err());
         }
-        let next = Project { id: 0, name: "New".into(), machine: "local".into(),
+        let next = Project { binding: Binding::Core, id: 0, name: "New".into(), machine: "local".into(),
             folder: "/new".into(), note: String::new(), created_ms: 110, auto_approve_trusted_bots: false };
         assert_eq!(insert_project(&db, &next).unwrap().unwrap().id, 4294967297);
         assert!(db.prepare("PRAGMA foreign_key_check").unwrap().exists([]).is_ok_and(|found| !found));
@@ -1354,6 +1412,65 @@ mod tests {
             ..Default::default()
         };
         assert!(crate::bots::register(&db, &stale, 2).unwrap().is_err());
+    }
+
+    #[tokio::test]
+    async fn granted_projects_use_only_the_configured_transport() {
+        let (scratch, history) = journal();
+        let (_, key) = launch(&history, "agent");
+        let socket = scratch.path().join("core");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let root = scratch.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        let id = {
+            let mut db = history.db().unwrap();
+            let id = project(&db, "shop", WORKSPACE_HOST);
+            db.execute("UPDATE projects SET folder=?1 WHERE id=?2",
+                params![root.canonicalize().unwrap().to_str().unwrap(), id]).unwrap();
+            assert!(grant(&mut db, &key, &[id]).unwrap());
+            Binding::Local.save(&db, id, 1).unwrap();
+            id
+        };
+        let w = crate::steer_turn_tests::test_workspace(socket, history);
+        let write = |text: &str| Ask::Write {
+            project: "shop".into(), path: "file".into(), text: text.into(),
+        };
+        answer(&w, Ok("core".into()), &key, write("local"), None).await.unwrap();
+        Binding::Node {
+            node_host: "missing".into(), node_project_id: "p".into(), lease_class: None,
+        }.save(&*w.history.db().unwrap(), id, 1).unwrap();
+        let result = answer(&w, Ok("core".into()), &key, write("denied"), None).await;
+        assert!(matches!(result, Err(e) if e.contains("not enrolled")));
+        assert_eq!(std::fs::read(root.join("file")).unwrap(), b"local");
+        assert!(tokio::time::timeout(std::time::Duration::from_millis(50), listener.accept()).await.is_err());
+    }
+
+    #[test]
+    fn projects_default_to_core_and_bind_only_to_the_saved_identity() {
+        let (_scratch, history) = journal();
+        let db = history.db().unwrap();
+        let id = project(&db, "shop", "box");
+        let load = || one(&db, id).unwrap().unwrap();
+        assert_eq!(load().binding, Binding::Core);
+        assert!(Binding::Local.save(&db, id, 1).is_err());
+        let node = Binding::Node {
+            node_host: "builder".into(),
+            node_project_id: "p".into(),
+            lease_class: Some("heavy_build".into()),
+        };
+        assert!(node.save(&db, id, 2).is_err());
+        node.save(&db, id, 1).unwrap();
+        assert_eq!(load().binding, node);
+        let view = json!(views(vec![load()], None));
+        assert_eq!(view[0]["project_transport"], "node");
+        assert_eq!(view[0]["node_host"], "builder");
+        assert_eq!(view[0]["node_project_id"], "p");
+        assert!(view[0].get("lease_class").is_none());
+        let local = project(&db, "new", WORKSPACE_HOST);
+        db.execute("DELETE FROM projects WHERE id=?1", [id]).unwrap();
+        assert_eq!(db.query_row("SELECT count(*) FROM project_transports", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+        Binding::Local.save(&db, local, 1).unwrap();
+        assert_eq!(one(&db, local).unwrap().unwrap().binding, Binding::Local);
     }
 
     #[test]

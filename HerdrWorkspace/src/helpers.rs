@@ -716,7 +716,7 @@ async fn serve(w: Workspace, stream: UnixStream) {
         return;
     }
     let reply = match serde_json::from_slice::<Request>(&line) {
-        Ok(request) => match perform(&w, request, false).await {
+        Ok(request) => match perform(&w, request, false, Some(stream.get_ref())).await {
             Ok((reply, _)) => reply,
             Err(error) => Reply {
                 error: Some(error),
@@ -741,6 +741,7 @@ async fn perform(
     w: &Workspace,
     request: Request,
     defer: bool,
+    caller: Option<&UnixStream>,
 ) -> Result<(Reply, Option<Deferred>), String> {
     let action = match request.action {
         Action::Start {
@@ -832,7 +833,7 @@ async fn perform(
         }
         Action::Project(ask) => {
             let core_id = registered(w, &request.launch).await;
-            let said = crate::projects::answer(w, core_id, &request.launch, ask).await?;
+            let said = crate::projects::answer(w, core_id, &request.launch, ask, caller).await?;
             let reply = Reply {
                 text: said.text,
                 stderr: said.stderr,

@@ -1,6 +1,7 @@
 //! Independent node entry point. Never initialize workspace state, Core or provider credentials.
 mod api;
 mod auth;
+pub(crate) mod client;
 mod jobs;
 mod leases;
 mod projects;

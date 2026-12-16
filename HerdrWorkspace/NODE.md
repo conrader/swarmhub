@@ -170,3 +170,53 @@ atomically and rolls back a failed second probe. Probes do not bind or edit
 live state. This is staging support only. Infra must supervise the restart,
 verify authenticated health and restore the previous executable on failed
 startup. Do not roll back the live sequence. There is no remote update route.
+
+## Coordinator project routing
+
+The workspace reads an optional `enrolled-nodes.json` array beside
+`workspace.sqlite3`. Install it with `ca.pem`, `client.pem` (leaf first)
+and `client.key` (unencrypted PEM) in that private directory. Use mode 0600,
+owned by the workspace account, with no links. Keep the CA signing key
+offline. Use the same dedicated CA for these enrollments.
+
+```json
+[
+  {
+    "host": "builder",
+    "ip": "100.64.0.10",
+    "node_id": "replace-with-stable-id",
+    "server_sha256": "replace-with-lowercase-leaf-der-sha256",
+    "capabilities": ["projects_v1", "jobs_v1", "leases_v1"]
+  }
+]
+```
+
+Use a unique lowercase machine alias, stable ID and Tailscale IP for each
+node. The workspace connects directly to that IP on port 9443. Listing
+machines shows declared capabilities and unknown reachability. Each project
+operation verifies the live hello, identity, protocol, readiness and required
+capabilities. Workspace and principal identifiers are SHA-256 digests of
+the registered Core identity and agent launch key. The launch key stays on
+the coordinator.
+
+Migration 155 adds `project_transports`. Operator tooling should use
+`Binding::save` with the immutable project ID and original creation time.
+The `project` column stores the decimal registry ID. Missing rows use Core.
+For `node`, set `node_host` to the alias and `node_project_id` to the
+daemon's policy key. Use letters, digits, dot, underscore and dash for the
+key. The default `lease_class` is `heavy_build`. For `local`, use a
+Workspace host project with a canonical directory separate from workspace
+state. Leave node fields and lease class NULL for local and Core.
+Keep roots dedicated and disjoint. Quiesce work and reconcile outstanding
+jobs and writes before changing bindings or removing enrollment.
+
+Use `swarmhub-herdr project check NAME` from a granted agent session to
+check the selected root. Local runs use direct argv under the same Linux
+bubblewrap mounts as daemon runs. Other platforms refuse local runs.
+A single word on local is an executable name. A single argument on node
+is a shell line and needs the exact reviewed digest in the node policy.
+Socket disconnects cancel active node runs. File-spooled requests have no
+persistent caller socket and remain subject to the run deadline.
+After an ambiguous error, inspect the node and request receipt before
+issuing another mutation. The coordinator never retries a submission or
+switches transports on failure.

@@ -98,6 +98,7 @@ impl Case {
         let worker = enrolled(machine, 1, &key());
         let db = rusqlite::Connection::open_in_memory().unwrap();
         db.execute_batch(include_str!("../../migrate-projects.sql")).unwrap();
+        db.execute_batch(include_str!("../../migrate-project-transports.sql")).unwrap();
         let project = project(&db, &worker);
         let policy = PolicyRef { generation: 1, digest: "a".repeat(64) };
         let report = report(&worker, &policy, OBSERVED);

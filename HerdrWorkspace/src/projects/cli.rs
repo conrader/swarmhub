@@ -8,8 +8,9 @@ use std::{
     time::Duration,
 };
 
-pub(crate) const USAGE: &str = "Projects (folders assigned to this agent on the workspace host or an SSH server):
+pub(crate) const USAGE: &str = "Projects (folders assigned to this agent):
   swarmhub-herdr project list
+  swarmhub-herdr project check NAME
   swarmhub-herdr project job KEY -           queue an enrolled fixture job from JSON on stdin
   swarmhub-herdr project run NAME [--timeout SECONDS] -- COMMAND [ARG...]
       Runs in the project's folder and exits with the command's exit code. One word after `--` is a line for
@@ -91,6 +92,9 @@ fn parse(
             }
             Ok(Command::Job(crate::bots::cli::job_submit(key, &stdin()?)?))
         }
+        "check" if rest.len() == 1 => Ok(Command::Ask(
+            Ask::Check { project: rest[0].clone() }, PATIENCE,
+        )),
         "list" if rest.is_empty() => Ok(Command::Ask(Ask::List, PATIENCE)),
         "list" => Err(format!("`project list` takes nothing more.\n{USAGE}")),
         "run" => {

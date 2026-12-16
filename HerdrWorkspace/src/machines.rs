@@ -494,22 +494,71 @@ fn view(
     }
 }
 
+fn enrollments(w: &Workspace) -> Result<Vec<crate::node::client::Enrollment>, Refusal> {
+    let unavailable = || boxed(StatusCode::SERVICE_UNAVAILABLE, "enrollment", "Cannot verify node enrollment.");
+    let dir = w.history.file().parent().ok_or_else(unavailable)?;
+    crate::node::client::enrolled(dir).map_err(|_| unavailable())
+}
+
+fn node_target(nodes: &[crate::node::client::Enrollment], target: &str) -> bool {
+    let target = target.strip_prefix("ssh://").unwrap_or(target).trim_end_matches('/');
+    let host = target.rsplit('@').next().unwrap_or_default();
+    let host = if let Some(ip) = host.strip_prefix('[') {
+        ip.split(']').next().unwrap_or_default()
+    } else if host.matches(':').count() == 1 {
+        host.split(':').next().unwrap_or_default()
+    } else {
+        host
+    }.trim_end_matches('.');
+    nodes.iter().any(|n| n.host.eq_ignore_ascii_case(host)
+        || host.parse::<std::net::IpAddr>() == Ok(n.ip))
+}
+
+fn node_only() -> Response {
+    refused(StatusCode::CONFLICT, "node_transport", "An enrolled node is managed through its enrollment. SSH setup is disabled.")
+}
+
+async fn ssh_guard(w: &Workspace, target: &str, name: Option<&str>, resolve_alias: bool) -> Result<(), Refusal> {
+    let nodes = enrollments(w)?;
+    if nodes.is_empty() { return Ok(()); }
+    if node_target(&nodes, target) || name.is_some_and(|n| node_target(&nodes, n)) {
+        return Err(Box::new(node_only()));
+    }
+    if resolve_alias {
+        let resolved = resolve(target).await.map_err(|_| boxed(StatusCode::CONFLICT, "target", "Cannot verify SSH destination."))?;
+        if node_target(&nodes, &resolved.hostname) { return Err(Box::new(node_only())); }
+    }
+    Ok(())
+}
+
 async fn views(w: &Workspace) -> Result<Value, Refusal> {
-    let machines = w
-        .core
-        .machines()
-        .await
-        .map_err(|failure| Box::new(failure.into_response()))?;
+    let nodes = enrollments(w)?;
+    let machines = match w.core.machines().await {
+        Ok(machines) => machines,
+        Err(_) if !nodes.is_empty() => Vec::new(),
+        Err(failure) => return Err(Box::new(failure.into_response())),
+    };
     let policy = w.fleet_authority();
     let views = {
         let db = w.history.db().map_err(|error| Box::new(error.into_response()))?;
         let mut projects = crate::projects::by_machine(&db, true)
             .map_err(|error| Box::new(error.into_response()))?;
         let now = crate::history::now();
-        machines.into_iter().map(|machine| {
+        let mut views = machines.into_iter().filter(|m| {
+            !node_target(&nodes, &m.name) && !node_target(&nodes, &m.target)
+        }).map(|machine| {
             let local_projects = projects.remove(&machine.name.to_ascii_lowercase()).unwrap_or_default();
-            view(&db, &policy, machine, local_projects, now)
-        }).collect::<Vec<_>>()
+            json!(view(&db, &policy, machine, local_projects, now))
+        }).collect::<Vec<_>>();
+        views.extend(nodes.iter().map(|n| {
+            let names: Vec<_> = projects.get(&n.host).into_iter().flatten().map(|p| p.name()).collect();
+            json!({"name":n.host, "host":n.host, "target":n.ip, "version":"",
+                "session":null, "via":false, "temporary":false, "state":"unknown",
+                "reachable":false, "since_ms":null, "why":null, "keeps_running_after_logout":null,
+                "warnings":[], "projects":names, "transport":"node", "node_id":n.node_id,
+                "capabilities":n.capabilities})
+        }));
+        views
     };
     // Why a server cannot be added from here as things are; `null` when it can.
     let problem = hc().and(tool("ssh")).err();
@@ -657,6 +706,9 @@ async fn add(State(w): State<Workspace>, body: Bytes) -> Response {
         return invalid(PRINT_SHAPE);
     }
     alone(async move {
+        if let Err(response) = ssh_guard(&w, &wanted.target, wanted.name.as_deref(), true).await {
+            return *response;
+        }
         let unavailable = |problem: String| refused(StatusCode::SERVICE_UNAVAILABLE, "unavailable", &problem);
         let hc = match hc() {
             Ok(hc) => hc,
@@ -775,6 +827,7 @@ async fn remove(State(w): State<Workspace>, body: Bytes) -> Response {
         Ok(name) => name,
         Err(response) => return *response,
     };
+    if let Err(response) = ssh_guard(&w, &name, None, false).await { return *response; }
     alone(async move {
         let projects = match crate::projects::names_by_machine(&w.history) {
             Ok(mut projects) => projects.remove(&name).unwrap_or_default(),
@@ -811,6 +864,7 @@ async fn connect(State(w): State<Workspace>, body: Bytes) -> Response {
         Ok(name) => name,
         Err(response) => return *response,
     };
+    if let Err(response) = ssh_guard(&w, &name, None, false).await { return *response; }
     let machine = match w.core.dial_machine(&name).await {
         Ok(machine) => machine,
         Err(failure) => return no_such_machine(failure, &name),
@@ -870,12 +924,16 @@ async fn shown_keys(target: Option<String>) -> Response {
 
 /// The public keys the Herdr server offers when it logs in elsewhere. Never a private key: those files are only
 /// looked for, not opened.
-async fn keys(Query(query): Query<KeyQuery>) -> Response {
+async fn keys(State(w): State<Workspace>, Query(query): Query<KeyQuery>) -> Response {
     match query.target {
         Some(target) if !ssh::valid_target(&target) => {
             refused(StatusCode::UNPROCESSABLE_ENTITY, "invalid", TARGET_SHAPE)
         }
-        target => shown_keys(target).await,
+        Some(target) => match ssh_guard(&w, &target, None, true).await {
+            Ok(()) => shown_keys(Some(target)).await,
+            Err(response) => *response,
+        },
+        None => shown_keys(None).await,
     }
 }
 
@@ -936,7 +994,11 @@ fn create_pair(keygen: &Path, folder: &Path, comment: &str) -> Result<(), String
 }
 
 /// Makes this server's key pair when it has none, and answers like `GET`.
-async fn create_key() -> Response {
+async fn create_key(State(w): State<Workspace>, Query(query): Query<KeyQuery>) -> Response {
+    if let Some(target) = query.target {
+        if !ssh::valid_target(&target) { return refused(StatusCode::UNPROCESSABLE_ENTITY, "invalid", TARGET_SHAPE); }
+        if let Err(response) = ssh_guard(&w, &target, None, true).await { return *response; }
+    }
     alone(async {
         let Some(folder) = home().map(|home| home.join(".ssh")) else {
             return refused(
@@ -977,6 +1039,43 @@ async fn create_key() -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn enrolled_machines_are_listed_without_core_and_refuse_setup() {
+        use std::os::unix::fs::PermissionsExt;
+        let scratch = tempfile::tempdir().unwrap();
+        let dir = scratch.path().join("workspace");
+        let history = crate::history::History::open_at(&dir).unwrap();
+        let w = crate::steer_turn_tests::test_workspace(scratch.path().join("absent"), history);
+        let file = dir.join("enrolled-nodes.json");
+        std::fs::write(&file, json!([{
+            "host":"builder","ip":"100.64.0.10","node_id":"id",
+            "server_sha256":"a".repeat(64),"capabilities":["projects_v1"]
+        }]).to_string()).unwrap();
+        std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let listing = views(&w).await.unwrap();
+        let machine = &listing["machines"][0];
+        assert_eq!(machine["transport"], "node");
+        assert_eq!(machine["node_id"], "id");
+        assert_eq!(machine["capabilities"], json!(["projects_v1"]));
+        let body = Bytes::from_static(br#"{"target":"me@builder:22"}"#);
+        assert_eq!(add(State(w.clone()), body).await.status(), StatusCode::CONFLICT);
+        let query = || Query(KeyQuery { target: Some("100.64.0.10".into()) });
+        assert_eq!(keys(State(w.clone()), query()).await.status(), StatusCode::CONFLICT);
+        assert_eq!(create_key(State(w), query()).await.status(), StatusCode::CONFLICT);
+    }
+
+    #[test]
+    fn enrolled_node_targets_block_ssh_forms() {
+        let nodes = [crate::node::client::Enrollment {
+            host: "builder".into(), ip: "100.64.0.10".parse().unwrap(),
+            node_id: "id".into(), server_sha256: "0".repeat(64), capabilities: vec![],
+        }];
+        for target in ["builder", "me@BUILDER.", "ssh://me@builder:22", "100.64.0.10:2222"] {
+            assert!(node_target(&nodes, target));
+        }
+        assert!(!node_target(&nodes, "other"));
+    }
 
     #[test]
     fn a_port_is_given_to_ssh_the_way_core_gives_it() {

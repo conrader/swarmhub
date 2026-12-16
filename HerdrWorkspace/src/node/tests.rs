@@ -1195,3 +1195,253 @@ async fn sandbox_setup_failure_invalidates_lease() {
     )
     .await;
 }
+
+mod coordinator {
+    use super::*;
+    use crate::{
+        core::Program,
+        machines::transport::{Change, ProjectTransport, Route},
+    };
+    use client::{Enrollment, Local, NodeClient};
+
+    impl Server {
+        fn enrollment(&self) -> Enrollment {
+            Enrollment {
+                host: "fixture".into(),
+                ip: "127.0.0.1".parse().unwrap(),
+                node_id: "test".into(),
+                server_sha256: digest(
+                    CertificateDer::from_pem_file(self._state.path().join("server.pem"))
+                        .unwrap()
+                        .as_ref(),
+                ),
+                capabilities: vec![],
+            }
+        }
+        fn port(&self) -> u16 {
+            reqwest::Url::parse(&self.base).unwrap().port().unwrap()
+        }
+        async fn coordinator(&self, node: &Enrollment, port: u16) -> Result<NodeClient> {
+            NodeClient::connect(
+                self._state.path(),
+                node,
+                port,
+                "p",
+                "heavy_build",
+                "workspace",
+                "launch",
+            )
+            .await
+        }
+        async fn route(&self) -> Route<'static> {
+            Route::Node(
+                self.coordinator(&self.enrollment(), self.port())
+                    .await
+                    .unwrap(),
+            )
+        }
+    }
+
+    #[tokio::test]
+    async fn node_matches_local_and_guards_changes() {
+        let s = Server::new("").await;
+        let root = s.project.path().canonicalize().unwrap();
+        let fixture = root.join("fixed");
+        fs::write(&fixture, "alpha\nbeta\ngamma\n").unwrap();
+        fs::set_permissions(&fixture, fs::Permissions::from_mode(0o444)).unwrap();
+        let local = Route::Local(Local::pin(root.to_str().unwrap(), s._state.path()).unwrap());
+        let node = s.route().await;
+        for r in [&node, &local] {
+            r.check().await.unwrap();
+        }
+        for offset in [None, Some(2), Some(8)] {
+            let a = local
+                .project_read(None, "", "fixed", offset, Some(2))
+                .await
+                .unwrap();
+            let b = node
+                .project_read(None, "", "fixed", offset, Some(2))
+                .await
+                .unwrap();
+            assert_eq!(
+                (a.first, a.last, a.lines, a.text),
+                (b.first, b.last, b.lines, b.text)
+            );
+        }
+        for (r, file) in [(&node, "remote"), (&local, "local")] {
+            let m = r.change(file, Change::Write("abc"), None).await.unwrap();
+            assert_eq!(m.sha256, digest(b"abc"));
+            let edit = [("b".into(), "B".into())];
+            r.change(file, Change::Edit(&edit), Some(&m.sha256))
+                .await
+                .unwrap();
+            assert!(
+                r.change(
+                    file,
+                    Change::Edit(&[("a".into(), "A".into())]),
+                    Some(&m.sha256)
+                )
+                .await
+                .is_err()
+            );
+            assert_eq!(fs::read(root.join(file)).unwrap(), b"aBc");
+        }
+    }
+
+    #[tokio::test]
+    async fn identity_and_lease_denials_stop_execution() {
+        let s = Server::new("").await;
+        let mut n = s.enrollment();
+        n.server_sha256 = "0".repeat(64);
+        assert!(s.coordinator(&n, s.port()).await.is_err());
+        let mut n = s.enrollment();
+        n.node_id = "other".into();
+        assert!(s.coordinator(&n, s.port()).await.is_err());
+        let r = s.route().await;
+        let Route::Node(c) = &r else { unreachable!() };
+        c.health().await.unwrap();
+        let lease = c.acquire().await.unwrap();
+        c.renew(&lease).await.unwrap();
+        let argv = ["touch".into(), "denied".into()];
+        assert!(
+            r.project_run(Some("legacy"), "/", Program::Argv(&argv), 10)
+                .await
+                .is_err()
+        );
+        jobs::db(s._state.path())
+            .unwrap()
+            .execute("UPDATE leases SET expires=0", [])
+            .unwrap();
+        assert!(c.renew(&lease).await.is_err());
+        assert!(c.submit(&lease, Program::Argv(&argv), 10).await.is_err());
+        assert!(!s.project.path().join("denied").exists());
+    }
+
+    #[tokio::test]
+    async fn isolated_run_and_caller_cancellation() {
+        if !bwrap_available() {
+            return;
+        }
+        let line = "printf out; printf err >&2; exit 7";
+        let s = Server::new(line).await;
+        let r = s.route().await;
+        assert!(
+            r.project_run(None, "", Program::Line("echo unreviewed"), 5)
+                .await
+                .is_err()
+        );
+        let result = r
+            .project_run(None, "", Program::Line(line), 10)
+            .await
+            .unwrap();
+        assert_eq!(result.code, Some(7));
+        assert_eq!(STANDARD.decode(result.stdout).unwrap(), b"out");
+        assert_eq!(STANDARD.decode(result.stderr).unwrap(), b"err");
+        let local = Route::Local(
+            Local::pin(
+                s.project.path().canonicalize().unwrap().to_str().unwrap(),
+                s._state.path(),
+            )
+            .unwrap(),
+        );
+        let argv = ["/usr/bin/printf".into(), "isolated".into()];
+        for route in [&local, &r] {
+            let result = route
+                .project_run(None, "", Program::Argv(&argv), 10)
+                .await
+                .unwrap();
+            assert_eq!(
+                result.code,
+                Some(0),
+                "{}",
+                String::from_utf8_lossy(&STANDARD.decode(result.stderr).unwrap())
+            );
+            assert_eq!(STANDARD.decode(result.stdout).unwrap(), b"isolated");
+        }
+        let Route::Node(c) = &r else { unreachable!() };
+        let timeout = r.project_run(None, "", Program::Argv(&["sleep".into(), "30".into()]), 1).await.unwrap();
+        assert!(timeout.timed_out);
+        let watcher = c.clone();
+        let call = tokio::spawn(async move {
+            r.project_run(None, "", Program::Argv(&["sleep".into(), "30".into()]), 40)
+                .await
+        });
+        let db = jobs::db(s._state.path()).unwrap();
+        tokio::time::timeout(Duration::from_secs(15), async {
+            let id = loop {
+                if let Ok(id) = db.query_row("SELECT id FROM jobs WHERE state='running'", [], |r| {
+                    r.get::<_, String>(0)
+                }) {
+                    break id;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            };
+            call.abort();
+            loop {
+                if watcher.status(&id).await.unwrap().state == "cancelled"
+                    && db
+                        .query_row("SELECT count(*) FROM leases", [], |r| r.get::<_, i64>(0))
+                        .unwrap()
+                        == 0
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn lost_mutation_response_is_never_replayed() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering::SeqCst},
+        };
+        use tokio::{
+            io::{AsyncReadExt, AsyncWriteExt},
+            net::{TcpListener, TcpStream},
+        };
+        let s = Server::new("").await;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let upstream = s.port();
+        let lose = Arc::new(AtomicBool::new(false));
+        let drop_response = lose.clone();
+        let proxy = tokio::spawn(async move {
+            let (mut client, _) = listener.accept().await.unwrap();
+            let mut server = TcpStream::connect(("127.0.0.1", upstream)).await.unwrap();
+            let (mut cr, mut cw) = client.split();
+            let (mut sr, mut sw) = server.split();
+            let forward = async {
+                let mut buf = [0; 8192];
+                loop {
+                    let n = sr.read(&mut buf).await.unwrap();
+                    if n == 0 || drop_response.load(SeqCst) {
+                        break;
+                    }
+                    cw.write_all(&buf[..n]).await.unwrap();
+                }
+            };
+            tokio::select! {_=tokio::io::copy(&mut cr,&mut sw)=>panic!("premature close"),_=forward=>{}}
+            drop(client);
+            assert!(
+                tokio::time::timeout(Duration::from_millis(500), listener.accept())
+                    .await
+                    .is_err()
+            );
+        });
+        let route = Route::Node(s.coordinator(&s.enrollment(), port).await.unwrap());
+        fs::write(s.project.path().join("once"), "x").unwrap();
+        lose.store(true, SeqCst);
+        assert!(
+            route
+                .project_edit(Some("legacy"), "/", "once", &[("x".into(), "xx".into())])
+                .await
+                .is_err()
+        );
+        proxy.await.unwrap();
+        assert_eq!(fs::read(s.project.path().join("once")).unwrap(), b"xx");
+    }
+}
