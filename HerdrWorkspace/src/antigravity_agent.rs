@@ -1207,7 +1207,15 @@ fn compact_path(home: &Path, id: &str) -> Option<PathBuf> {
 }
 
 fn snapshot(home: &Path, id: &str) -> Option<(i64, Option<Input>)> {
-    let path = transcript_path(home, id)?;
+    if !valid_id(id) {
+        return None;
+    }
+    let brain = match home.join(".gemini/antigravity-cli/brain").canonicalize() {
+        Ok(real) => real,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Some((-1, None)),
+        Err(_) => return None,
+    };
+    let path = brain.join(id).join(LOGS).join("transcript.jsonl");
     match path.canonicalize() {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Some((-1, None)),
         Ok(real) if real == path => (),
@@ -5174,6 +5182,7 @@ I started the dev server in the background.\n\
                 .query_row("SELECT conversation, after_step FROM antigravity_dispatches WHERE task=?1", [task], |r| Ok((r.get(0)?, r.get(1)?)))
                 .unwrap();
             assert_eq!(dispatch_row, (Some(CONVERSATION.into()), Some(-1)));
+            drop(conn);
 
             // Step 0 written in the same whole second as dispatch is observed immediately.
             let dir = tmp.path().join(".gemini/antigravity-cli/brain").join(CONVERSATION).join(LOGS);
