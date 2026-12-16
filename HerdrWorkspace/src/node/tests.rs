@@ -933,6 +933,48 @@ async fn active_job_blocks_write_and_edit_until_cleanup() {
 }
 
 #[tokio::test]
+async fn cached_writer_rechecks_ledger_permissions() {
+    let s = Server::new("").await;
+    let lease = s.acquire().await;
+    let ledger = s._state.path().join("jobs/ledger.sqlite3");
+    let link = s._state.path().join("alias");
+    fs::hard_link(&ledger, &link).unwrap();
+    s.call("leases/release", "release", lease.clone(), 400).await;
+    fs::remove_file(link).unwrap();
+    s.call("leases/release", "release", lease, 200).await;
+}
+
+#[tokio::test]
+async fn supervisor_registration_and_receipt_roll_back_together() {
+    if !bwrap_available() {
+        return;
+    }
+    let s = Server::new("").await;
+    let lease = s.acquire().await;
+    let db = jobs::db(s._state.path()).unwrap();
+    // Fail COMMIT after the supervisor is spawned and its identity recorded.
+    db.execute_batch(
+        "CREATE TABLE reject_start(id TEXT REFERENCES requests(id) DEFERRABLE INITIALLY DEFERRED);
+         CREATE TRIGGER reject_start AFTER UPDATE OF state ON jobs WHEN NEW.state='starting'
+         BEGIN INSERT INTO reject_start VALUES('missing'); END;",
+    )
+    .unwrap();
+    let body = json!({"lease":lease,"argv":["touch","started"]});
+    s.call("jobs", "submit", body, 503).await;
+    let counts: (i64, i64, i64) = db
+        .query_row(
+            "SELECT (SELECT count(*) FROM requests WHERE id='submit'),
+                    (SELECT count(*) FROM jobs), (SELECT count(*) FROM leases WHERE job IS NULL)",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(counts, (0, 0, 1));
+    s.call("leases/release", "release", lease, 200).await;
+    assert!(!s.project.path().join("started").exists());
+}
+
+#[tokio::test]
 async fn spawn_failure_releases_capacity_immediately() {
     let s = Server::new("").await;
     let lease = s.acquire().await;
@@ -1179,10 +1221,9 @@ async fn sandbox_setup_failure_invalidates_lease() {
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .unwrap();
     let mut launch = jobs::reserve(&tx, &node, &env, &node.policy.projects["p"]).unwrap();
-    tx.commit().unwrap();
     launch.fail_setup = true;
     let path = format!("jobs/{}", launch.id);
-    jobs::start(&db, launch).unwrap();
+    jobs::start(tx, launch).unwrap().release(&db).unwrap();
     let result = s.wait(&path, "failed").await;
     assert_eq!(result["error"], "launch_failed_before_execution");
     assert!(!s.project.path().join("started").exists());

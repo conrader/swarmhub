@@ -41,9 +41,7 @@ fn path(dir: &Path) -> PathBuf {
     dir.join("jobs/ledger.sqlite3")
 }
 
-pub(super) fn db(dir: &Path) -> Result<Connection> {
-    private(&dir.join("jobs"))?;
-    let path = path(dir);
+fn file_id(path: &Path) -> Result<(u64, u64)> {
     let m = path.symlink_metadata()?;
     if !m.is_file()
         || m.uid() != unsafe { libc::geteuid() }
@@ -52,8 +50,14 @@ pub(super) fn db(dir: &Path) -> Result<Connection> {
     {
         return Err("unsafe ledger".into());
     }
+    Ok((m.dev(), m.ino()))
+}
+
+pub(super) fn db(dir: &Path) -> Result<Connection> {
+    private(&dir.join("jobs"))?;
+    file_id(&path(dir))?;
     let db = Connection::open_with_flags(
-        path,
+        path(dir),
         OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
     )?;
     db.busy_timeout(Duration::from_secs(5))?;
@@ -61,7 +65,37 @@ pub(super) fn db(dir: &Path) -> Result<Connection> {
     Ok(db)
 }
 
-pub(super) fn initialize(node: &Node) -> Result<()> {
+// Reuse the writer to avoid first-write directory syncs and last-close WAL
+// checkpoints. Never queue behind a long cancellation wait or file operation.
+pub(super) struct Ledger {
+    writer: std::sync::Mutex<Connection>,
+    files: [(u64, u64); 3],
+}
+
+fn ledger_files(dir: &Path) -> Result<[(u64, u64); 3]> {
+    let jobs = dir.join("jobs");
+    private(&jobs)?;
+    Ok([
+        file_id(&path(dir))?,
+        file_id(&jobs.join("ledger.sqlite3-wal"))?,
+        file_id(&jobs.join("ledger.sqlite3-shm"))?,
+    ])
+}
+
+impl Ledger {
+    pub fn writer(&self, dir: &Path) -> Result<Option<std::sync::MutexGuard<'_, Connection>>> {
+        if ledger_files(dir)? != self.files {
+            return Err("ledger replaced".into());
+        }
+        match self.writer.try_lock() {
+            Ok(db) if db.is_autocommit() => Ok(Some(db)),
+            Err(std::sync::TryLockError::WouldBlock) => Ok(None),
+            _ => Err("ledger unavailable".into()),
+        }
+    }
+}
+
+pub(super) fn initialize(node: &Node) -> Result<Ledger> {
     let dir = &node.dir;
     fs::DirBuilder::new()
         .recursive(true)
@@ -120,7 +154,10 @@ pub(super) fn initialize(node: &Node) -> Result<()> {
         }
     }
     tx.commit()?;
-    Ok(())
+    Ok(Ledger {
+        files: ledger_files(dir)?,
+        writer: std::sync::Mutex::new(db),
+    })
 }
 
 #[derive(Deserialize)]
@@ -220,13 +257,34 @@ fn identity(pid: i32) -> Result<(String, bool)> {
     Ok((fields[19].to_owned(), matches!(fields[0], "Z" | "X" | "x")))
 }
 
-pub(super) fn start(db: &Connection, launch: Launch) -> Result<()> {
-    start_with(db, launch, env::current_exe())
+pub(super) struct PendingStart {
+    id: String,
+    gate: std::process::ChildStdin,
+    message: Vec<u8>,
 }
 
-fn start_with(db: &Connection, mut launch: Launch, executable: io::Result<PathBuf>) -> Result<()> {
+impl PendingStart {
+    pub fn release(mut self, db: &Connection) -> Result<()> {
+        // Only a complete JSON object followed by EOF can open this gate.
+        if let Err(e) = self.gate.write_all(&self.message) {
+            failed_before_start(db, &self.id)?;
+            return Err(e.into());
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn start(tx: rusqlite::Transaction<'_>, launch: Launch) -> Result<PendingStart> {
+    start_with(tx, launch, env::current_exe())
+}
+
+fn start_with(
+    tx: rusqlite::Transaction<'_>,
+    mut launch: Launch,
+    executable: io::Result<PathBuf>,
+) -> Result<PendingStart> {
     let id = launch.id.clone();
-    let result = (|| -> Result<()> {
+    let pending = (|| -> Result<PendingStart> {
         let mut command = Command::new(executable?);
         command
             .env_clear()
@@ -253,7 +311,7 @@ fn start_with(db: &Connection, mut launch: Launch, executable: io::Result<PathBu
         let message = serde_json::to_vec(&launch)?;
         let mut child = command.spawn()?;
         let pid = child.id() as i32;
-        let mut gate = child.stdin.take().ok_or("missing gate")?;
+        let gate = child.stdin.take().ok_or("missing gate")?;
         let id_for_reaper = id.clone();
         thread::spawn(move || {
             let _ = child.wait();
@@ -264,25 +322,36 @@ fn start_with(db: &Connection, mut launch: Launch, executable: io::Result<PathBu
             }
         });
         let birth = identity(pid)?.0;
-        if db.execute(
+        if tx.execute(
             "UPDATE jobs SET state='starting',supervisor=?,birth=? WHERE id=? AND state='accepted'",
             params![pid, birth, id],
         )? != 1
         {
             return Err("lost reservation".into());
         }
-        // Only a complete JSON object followed by EOF can open this gate.
-        gate.write_all(&message)?;
-        Ok(())
+        Ok(PendingStart {
+            id: launch.id,
+            gate,
+            message,
+        })
     })();
-    if result.is_err() {
-        failed_before_start(db, &id)?;
+    if pending.is_err() {
+        record_failure(&tx, &id)?;
     }
-    result
+    // One durable commit for the receipt, lease and supervisor identity.
+    // On rollback the pipe closes empty, so the child cannot execute the job.
+    tx.commit()?;
+    pending
 }
 
 fn failed_before_start(db: &Connection, id: &str) -> Result<()> {
     let tx = db.unchecked_transaction()?;
+    record_failure(&tx, id)?;
+    tx.commit()?;
+    Ok(())
+}
+
+fn record_failure(tx: &rusqlite::Transaction<'_>, id: &str) -> Result<()> {
     // The reaper may already have observed EOF and marked the supervisor unknown.
     if tx.execute(
         "UPDATE jobs SET state='failed' WHERE id=?
@@ -292,7 +361,6 @@ fn failed_before_start(db: &Connection, id: &str) -> Result<()> {
     {
         tx.execute("DELETE FROM leases WHERE job=?", [id])?;
     }
-    tx.commit()?;
     Ok(())
 }
 
@@ -666,5 +734,10 @@ pub(super) fn simulate_spawn_failure(db: &Connection, node: &Node, id: String) -
         seconds: 1,
         root: Some(node.policy.projects["p"].root()?),
     };
-    start_with(db, launch, Ok(node.dir.join("missing-supervisor")))
+    start_with(
+        db.unchecked_transaction()?,
+        launch,
+        Ok(node.dir.join("missing-supervisor")),
+    )?
+    .release(db)
 }

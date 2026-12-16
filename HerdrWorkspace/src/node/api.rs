@@ -92,6 +92,8 @@ fn routes(conn: Connection) -> Router {
 }
 
 async fn connection(node: Arc<Node>, tcp: tokio::net::TcpStream, addr: SocketAddr) -> Result<()> {
+    // Small TLS records (including job IDs) should not wait for a delayed ACK.
+    tcp.set_nodelay(true)?;
     let tls = timeout(Duration::from_secs(5), node.tls.accept(tcp)).await??;
     let leaf = tls
         .get_ref()
@@ -109,8 +111,8 @@ async fn connection(node: Arc<Node>, tcp: tokio::net::TcpStream, addr: SocketAdd
     Ok(())
 }
 
-pub(super) async fn serve(listener: TcpListener, node: Node) -> Result<()> {
-    jobs::initialize(&node)?;
+pub(super) async fn serve(listener: TcpListener, mut node: Node) -> Result<()> {
+    node.ledger = Some(jobs::initialize(&node)?);
     let node = Arc::new(node);
     let slots = Arc::new(tokio::sync::Semaphore::new(32));
     loop {
@@ -291,7 +293,16 @@ pub(super) fn mutate(node: &Node, route: &[&str], env: Envelope) -> Result<Value
     } else {
         None
     };
-    let mut db = jobs::db(&node.dir)?;
+    let ledger = node.ledger.as_ref().ok_or("ledger unavailable")?;
+    let mut writer = ledger.writer(&node.dir)?;
+    let mut fallback;
+    let db = match writer.as_deref_mut() {
+        Some(db) => db,
+        None => {
+            fallback = jobs::db(&node.dir)?;
+            &mut fallback
+        }
+    };
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     node.current()?;
     if env.deadline <= now() {
@@ -311,7 +322,7 @@ pub(super) fn mutate(node: &Node, route: &[&str], env: Envelope) -> Result<Value
         if let Some(value) = value {
             drop(tx);
             if let ["jobs", id, "cancel"] = route {
-                jobs::wait_for_stop(&db, id)?;
+                jobs::wait_for_stop(db, id)?;
             }
             return Ok(serde_json::from_str(value)?);
         }
@@ -398,13 +409,16 @@ pub(super) fn mutate(node: &Node, route: &[&str], env: Envelope) -> Result<Value
         "INSERT INTO requests VALUES(?,?,?)",
         params![env.request_id, binding, result.to_string()],
     )?;
+    if let Some(job) = launch {
+        let pending = jobs::start(tx, job)?;
+        drop(lock);
+        pending.release(db)?;
+        return Ok(result);
+    }
     tx.commit()?;
     drop(lock);
-    if let Some(job) = launch {
-        jobs::start(&db, job)?;
-    }
     if let Some(id) = cancel {
-        jobs::wait_for_stop(&db, id)?;
+        jobs::wait_for_stop(db, id)?;
     }
     Ok(result)
 }
