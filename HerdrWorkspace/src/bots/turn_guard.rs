@@ -739,7 +739,8 @@ fn observe_bots(
         ).optional()?.unwrap_or((started_ms, None));
         let working = working && turn_id > 0 && started_ms > 0 && !db.query_row(
             "SELECT EXISTS(SELECT 1 FROM journal WHERE reply_for=?1 AND kind='reply'
-                 AND detail IS NOT 'fast_desk' AND id>?2 AND (at_ms>?3 OR reply_to_id=?2))",
+                 AND detail IS NOT 'fast_desk' AND detail IS NOT 'quota_choice'
+                 AND id>?2 AND (at_ms>?3 OR reply_to_id=?2))",
             params![launch_key, turn_id, started_ms],
             |r| r.get::<_, bool>(0),
         )?;
@@ -1017,21 +1018,70 @@ fn approval_clear(w: &Workspace, agent: &Terminal) -> bool {
     agent.launch_key().is_some_and(|key| matches!(w.approvals.waits_on(key), Ok(false)))
 }
 
+fn turn_dispatched_ms(
+    db: &Connection,
+    launch_key: &str,
+    turn_id: i64,
+    fallback_started_ms: i64,
+) -> rusqlite::Result<i64> {
+    Ok(db
+        .query_row(
+            "SELECT coalesce(d.dispatched_ms, a.dispatched_ms, w.first_task_ms, t.at_ms)
+             FROM journal t
+             LEFT JOIN session_active_task a ON a.launch_key=?1 AND a.task_id=t.id
+             LEFT JOIN warm_launches w ON w.launch=t.id
+             LEFT JOIN antigravity_dispatches d ON d.task=t.id AND d.launch=?1
+             WHERE t.id=?2",
+            params![launch_key, turn_id],
+            |r| r.get(0),
+        )
+        .optional()?
+        .unwrap_or(fallback_started_ms))
+}
+
+fn active_turn_replied(
+    db: &Connection,
+    launch_key: &str,
+    turn_id: i64,
+    started_ms: i64,
+) -> rusqlite::Result<bool> {
+    if turn_id <= 0 {
+        return Ok(false);
+    }
+    if super::desk::latest_turn_replied(db, launch_key) {
+        return Ok(true);
+    }
+    let dispatched_ms = turn_dispatched_ms(db, launch_key, turn_id, started_ms)?;
+    db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM journal WHERE reply_for=?1 AND kind='reply'
+             AND detail IS NOT 'fast_desk' AND detail IS NOT 'quota_choice'
+             AND id>?2 AND (at_ms>=?3 OR reply_to_id=?2))",
+        params![launch_key, turn_id, dispatched_ms],
+        |r| r.get::<_, bool>(0),
+    )
+}
+
 fn interruptible_agy_turn(
     db: &Connection,
     core_id: &str,
     bot_id: &str,
     agent: &Terminal,
 ) -> rusqlite::Result<Option<(i64, ActiveTurnKind)>> {
-    if !crate::antigravity_agent::working(agent) || agent.launch_key().is_none() {
+    let Some(key) = agent.launch_key() else {
+        return Ok(None);
+    };
+    if !crate::antigravity_agent::working(agent) {
         return Ok(None);
     }
     if due_waiter(db, core_id, bot_id, agent)?.is_none() {
         return Ok(None);
     }
-    let (id, _, kind) =
-        active_turn_kind(db, core_id, &agent.address, agent.created_ms, agent.launch_key())?;
+    let (id, started_ms, kind) =
+        active_turn_kind(db, core_id, &agent.address, agent.created_ms, Some(key))?;
     if id <= 0 || !kind.is_background_outbox() {
+        return Ok(None);
+    }
+    if active_turn_replied(db, key, id, started_ms)? {
         return Ok(None);
     }
     let person_steered = db.query_row(
@@ -1062,6 +1112,12 @@ pub(crate) async fn preempt_antigravity_background_turn(
         return;
     };
     if current.launch_key() != agent.launch_key() || current.turn() != agent.turn() || !approval_clear(w, &current) {
+        return;
+    }
+    let precheck_ok = w.history.reader().is_ok_and(|db| {
+        matches!(interruptible_agy_turn(&db, core_id, bot_id, &current), Ok(Some(_)))
+    });
+    if !precheck_ok || !super::desk::effectively_working(w, &current).await {
         return;
     }
     let (turn_id, message, waiting_since) = {
@@ -1118,10 +1174,21 @@ async fn finish_agy_preemption(
     if current.launch_key() != original.launch_key() || current.turn() != original.turn() || !approval_clear(w, &current) {
         return;
     }
-    let still_waiting = w.history.db().is_ok_and(|db| {
-        matches!(interruptible_agy_turn(&db, core_id, bot_id, &current), Ok(Some((id, _))) if id == turn_id)
-    });
-    if still_waiting {
+    let still_waiting = || {
+        w.history.db().is_ok_and(|db| {
+            matches!(interruptible_agy_turn(&db, core_id, bot_id, &current), Ok(Some((id, _))) if id == turn_id)
+        })
+    };
+    let should_escape = if !still_waiting() {
+        false
+    } else if !super::desk::effectively_working(w, &current).await {
+        super::desk::kick();
+        false
+    } else {
+        // Recheck DB after reading the terminal screen in case the reply landed meanwhile.
+        still_waiting()
+    };
+    if should_escape {
         let escaped = w.core.escape_antigravity(&current).await;
         if matches!(escaped, Ok(()) | Err(crate::core::Failure::Uncertain))
             && let Some(message) = message
@@ -1164,6 +1231,7 @@ async fn preempt_background_turn(
     let Ok(current) = w.core.agent(&agent.address, agent.created_ms).await else { return false };
     if current.launch_key() != agent.launch_key() || current.turn() != agent.turn()
         || !current.status.as_ref().is_some_and(|s| matches!(s.state.as_str(), "working" | "running"))
+        || !super::desk::effectively_working(w, &current).await
     {
         return false;
     }
@@ -1188,9 +1256,12 @@ async fn preempt_background_turn(
         if !matches!(due_waiter_for_launch(&db, core_id, &bot.id, &current, key), Ok(Some(_))) {
             return false;
         }
-        let Ok((turn_id, _, kind)) = active_turn_kind(
+        let Ok((turn_id, started_ms, kind)) = active_turn_kind(
             &db, core_id, &current.address, current.created_ms, Some(key),
         ) else { return false };
+        let Ok(false) = active_turn_replied(&db, key, turn_id, started_ms) else {
+            return false;
+        };
         let Some(message) = preemption_steer_message(kind) else { return false };
         if expected_turn.is_some_and(|expected| expected != turn_id) {
             return false;
@@ -2387,6 +2458,179 @@ mod tests {
         let keys = tokio::time::timeout(std::time::Duration::from_secs(2), escape_rx.recv())
             .await.unwrap().unwrap();
         assert_eq!(keys["keys"], json!(["esc"]));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn agy_preemption_skips_steer_and_escape_when_replied_or_not_effectively_working() {
+        use std::sync::{Arc, Mutex};
+        use tokio::{
+            io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+            net::UnixListener,
+        };
+
+        let (scratch, history) = crate::bots::testing::journal(&["Jarvis"]);
+        let bot = crate::bots::testing::bot(&history, "Jarvis");
+        let agy_val = json!({
+            "address": "t1", "state": "live", "created_ms": 100, "turn": 1,
+            "name": bot.agent_name, "template": "antigravity",
+            "status": {"state": "working", "app": "antigravity"},
+            "labels": {"swarmhub.workspace": "agent", "swarmhub.launch": MAIN_KEY}
+        });
+        let agy: Terminal = serde_json::from_value(agy_val.clone()).unwrap();
+
+        let idle_bg_screen = "\
+Done — finished background report.\n\
+────────────────────────────────────────────────────────────────────────────────\n\
+>\n\
+────────────────────────────────────────────────────────────────────────────────\n\
+● [06:01:12] npm run dev ... running\n\
+  press esc again to rewind\n\
+  ? for shortcuts                                 auto · Gemini 4 Neon · high · 1 task(s) · /tasks\n";
+        let screen = Arc::new(Mutex::new(idle_bg_screen.to_owned()));
+        let send_calls: Arc<Mutex<Vec<serde_json::Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let key_calls: Arc<Mutex<Vec<serde_json::Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let socket = scratch.path().join("agy-no-wedge.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let screen_srv = screen.clone();
+        let sends_srv = send_calls.clone();
+        let keys_srv = key_calls.clone();
+        let term_srv = agy_val.clone();
+        let server = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let screen = screen_srv.clone();
+                let sends = sends_srv.clone();
+                let keys = keys_srv.clone();
+                let terminal = term_srv.clone();
+                tokio::spawn(async move {
+                    let (reader, mut writer) = stream.into_split();
+                    let mut lines = BufReader::new(reader).lines();
+                    while let Ok(Some(line)) = lines.next_line().await {
+                        let req: serde_json::Value = serde_json::from_str(&line).unwrap();
+                        let id = req["id"].clone();
+                        let result = match req["method"].as_str().unwrap_or("") {
+                            "hello" => json!({"generation":1, "version":"test", "core":{"id":"core"},
+                                "methods":["templates.list","terminal.get","terminal.list",
+                                    "terminal.run","terminal.read","terminal.send",
+                                    "terminal.interrupt","terminal.kill","terminal.keys"]}),
+                            "terminal.get" => terminal.clone(),
+                            "terminal.list" => json!({"terminals":[terminal]}),
+                            "terminal.read" => {
+                                json!({"text": screen.lock().unwrap().clone(), "complete": true})
+                            }
+                            "terminal.keys" => {
+                                keys.lock().unwrap().push(req["params"].clone());
+                                json!({})
+                            }
+                            "terminal.wait" => json!({}),
+                            "terminal.send" => {
+                                sends.lock().unwrap().push(req["params"].clone());
+                                json!({"status": "working", "started": true, "turn": 1})
+                            }
+                            other => panic!("unexpected mock core method: {other}"),
+                        };
+                        let resp =
+                            json!({"jsonrpc": "2.0", "id": id, "result": result}).to_string();
+                        let _ = writer.write_all(resp.as_bytes()).await;
+                        let _ = writer.write_all(b"\n").await;
+                    }
+                });
+            }
+        });
+
+        let w = Workspace {
+            core: crate::core::Core(socket),
+            worker_core: None,
+            history: history.clone(),
+            fleet_policy: Ok(None),
+            parks: crate::parks::Service::default(),
+            approvals: crate::approvals::Desk::default(),
+            drafts: Drafts::default(),
+            connected_files: None,
+            drive_access: crate::drive_access::Desk::default(),
+            drive_files: None,
+            github_project: None,
+            vault: None,
+            slack: None,
+            browser_boxes: Default::default(),
+            port: 0,
+            token: "test-token".into(),
+        };
+
+        // Launch row + background outbox turn 10 + pending durable human waiter.
+        {
+            let db = history.db().unwrap();
+            db.execute_batch(&format!(
+                "INSERT INTO journal(id,launch_key,core_id,address,created_ms,agent,kind,state,text,at_ms,task_origin)
+                 VALUES (1,'{MAIN_KEY}','core','t1',100,'{}','task','sent','launch',1000,'user'),
+                        (10,NULL,'core','t1',100,'{}','task','sent','Check-in',2000,NULL);
+                 INSERT INTO bot_outbox(bot,cause,text,state,task,created_ms,give_up_ms)
+                 VALUES ('{}','checkin','Check-in','typed',10,2000,9999999);",
+                bot.agent_name, bot.agent_name, bot.id
+            ))
+            .unwrap();
+        }
+        let _human = crate::bot_messages::admit(
+            &history,
+            &bot.id,
+            serde_json::from_value(json!({"text":"Hi Jarvis","client_message_id":"msg-1"}))
+                .unwrap(),
+            &[],
+        )
+        .unwrap();
+
+        // 1. Not effectively working (idle composer with hanging background task + rewind hint):
+        //    must NOT send AGY_PREEMPT_STEER or claim preemption or send Escape.
+        assert_eq!(
+            interruptible_agy_turn(&history.db().unwrap(), "core", &bot.id, &agy).unwrap(),
+            Some((10, ActiveTurnKind::Checkin)),
+        );
+        preempt_antigravity_background_turn(&w, "core", &bot.id, &agy).await;
+        assert!(send_calls.lock().unwrap().is_empty());
+        assert!(key_calls.lock().unwrap().is_empty());
+
+        // 2. Switch screen to actively working, publish reply for turn 10 ->
+        //    interruptible_agy_turn returns None and preemption does NOT fire steer or Escape.
+        *screen.lock().unwrap() = "⠋ Thinking...\n────────────────\n>\n────────────────\n● [06:01:12] npm run dev ... running\n  esc to cancel · 1 task(s) · /tasks\n".into();
+        crate::history::publish_reply_on(&history.db().unwrap(), MAIN_KEY, "antigravity", "Done.", None).unwrap();
+        assert_eq!(
+            interruptible_agy_turn(&history.db().unwrap(), "core", &bot.id, &agy).unwrap(),
+            None,
+        );
+        preempt_antigravity_background_turn(&w, "core", &bot.id, &agy).await;
+        assert!(send_calls.lock().unwrap().is_empty());
+        assert!(key_calls.lock().unwrap().is_empty());
+
+        // 3. New active background turn 20: genuinely working when initial steer fires, then
+        //    finishes to idle-with-bg-task before finish_agy_preemption runs -> NO Escape!
+        {
+            let db = history.db().unwrap();
+            db.execute_batch(&format!(
+                "INSERT INTO journal(id,core_id,address,created_ms,agent,kind,state,text,at_ms,task_origin)
+                 VALUES (20,'core','t1',100,'{}','task','sent','Check-in 2',3000,NULL);
+                 INSERT INTO bot_outbox(bot,cause,text,state,task,created_ms,give_up_ms)
+                 VALUES ('{}','checkin','Check-in 2','typed',20,3000,9999999);",
+                bot.agent_name, bot.id
+            ))
+            .unwrap();
+        }
+        assert_eq!(
+            interruptible_agy_turn(&history.db().unwrap(), "core", &bot.id, &agy).unwrap(),
+            Some((20, ActiveTurnKind::Checkin)),
+        );
+        *screen.lock().unwrap() = idle_bg_screen.to_owned();
+        let kicks_before = crate::bots::desk::kick_count();
+        finish_agy_preemption(&w, "core", &bot.id, &agy, 20, Some(AGY_PREEMPT_STEER)).await;
+        assert!(key_calls.lock().unwrap().is_empty(), "finish_agy_preemption must not send Escape when idle with hanging bg task");
+        assert!(crate::bots::desk::kick_count() > kicks_before, "finish_agy_preemption must kick desk when no longer effectively working");
+
+        // 4. Even if screen still appears working, if turn 20 published its reply during grace ->
+        //    finish_agy_preemption must NOT send Escape!
+        *screen.lock().unwrap() = "⠋ Thinking...\n────────────────\n>\n────────────────\n".into();
+        crate::history::publish_reply_on(&history.db().unwrap(), MAIN_KEY, "antigravity", "All done.", None).unwrap();
+        finish_agy_preemption(&w, "core", &bot.id, &agy, 20, Some(AGY_PREEMPT_STEER)).await;
+        assert!(key_calls.lock().unwrap().is_empty(), "finish_agy_preemption must not send Escape after reply published");
+
         server.abort();
     }
 }

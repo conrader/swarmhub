@@ -1372,6 +1372,92 @@ impl Dispatch {
     }
 }
 
+/// Proves that an Antigravity CLI dispatch never started on a terminal that has since exited.
+///
+/// Safety invariant (fail-closed — returns `false` on any ambiguity so a started turn is never
+/// double-delivered):
+/// 1. Caller MUST have already verified `delivery.started == Some(false)` AND that the target
+///    terminal incarnation `(address, created_ms, launch_key)` is provably dead/exited with an
+///    unchanged `turn` counter (never `live`, never unreachable/uncertain).
+/// 2. `antigravity_dispatches` has a row for `(task, launch_key)` with a concrete bound
+///    `conversation` AND a non-negative pre-send `after_step >= 0` (excluding Turn 1 before a
+///    transcript exists).
+/// 3. The launch's currently bound conversation in SQLite is still that exact `conversation`.
+/// 4. The compact transcript file is currently readable on disk, ends on a complete newline
+///    boundary, parses its last step cleanly, and its latest `step_index` is still strictly
+///    equal to the pre-send `after_step` (no `USER_INPUT` or later step was appended).
+/// 5. No reply receipt (`task_reply_receipts`), reply link (`journal_reply_links`), or reply
+///    for `launch_key` answering `task` or arriving at/after `dispatched_ms` exists in SQLite.
+pub(crate) fn dispatch_unstarted_after_exit(
+    history: &history::History,
+    agent: &crate::core::Terminal,
+    task: i64,
+) -> bool {
+    let Some(key) = agent.launch_key() else {
+        return false;
+    };
+    let Some(home) = env::var_os("HOME").map(PathBuf::from) else {
+        return false;
+    };
+    dispatch_unstarted_after_exit_in(history, key, agent.template.as_deref(), task, &home)
+}
+
+fn dispatch_unstarted_after_exit_in(
+    history: &history::History,
+    launch_key: &str,
+    template: Option<&str>,
+    task: i64,
+    home: &Path,
+) -> bool {
+    let Ok(db) = history.reader() else {
+        return false;
+    };
+    let Ok(Some((conversation, dispatched_ms, after_step, bound_conversation))) = db
+        .query_row(
+            "SELECT d.conversation, d.dispatched_ms, d.after_step, coalesce(s.conversation, l.usage_thread)
+             FROM antigravity_dispatches d
+             JOIN journal l ON l.launch_key = d.launch
+             LEFT JOIN antigravity_sessions s ON s.launch = l.id
+             WHERE d.task = ?1 AND d.launch = ?2",
+            params![task, launch_key],
+            |r| {
+                Ok((
+                    r.get::<_, Option<String>>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, Option<i64>>(2)?,
+                    r.get::<_, Option<String>>(3)?,
+                ))
+            },
+        )
+        .optional()
+    else {
+        return false;
+    };
+    let (Some(conv_id), Some(before_step)) = (conversation, after_step) else {
+        return false;
+    };
+    if before_step < 0 || bound_conversation.as_deref() != Some(conv_id.as_str()) {
+        return false;
+    }
+    let answered = db
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM task_reply_receipts WHERE task=?1)
+                 OR EXISTS(SELECT 1 FROM journal_reply_links WHERE task_id=?1)
+                 OR EXISTS(SELECT 1 FROM journal WHERE reply_for=?2 AND kind='reply'
+                     AND detail IS NOT 'fast_desk' AND detail IS NOT 'quota_choice'
+                     AND (reply_to_id=?1 OR (id>?1 AND at_ms>=?3)))",
+            params![task, launch_key, dispatched_ms],
+            |r| r.get::<_, bool>(0),
+        )
+        .unwrap_or(true);
+    if answered {
+        return false;
+    }
+    drop(db);
+    let root = account_home(history.file(), template, home);
+    snapshot(&root, &conv_id).is_some_and(|(current_step, _)| current_step == before_step)
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Stop {
@@ -2897,6 +2983,84 @@ mod tests {
     }
 
     #[test]
+    fn dispatch_unstarted_after_exit_enforces_strict_transcript_invariant() {
+        let (tmp, db, task, probe, file) = dispatch_fixture();
+        // `dispatch_fixture` starts with step_index 4 on disk and records `after_step = Some(4)`.
+        assert_eq!(probe.after_step, Some(4));
+        assert!(dispatch_unstarted_after_exit_in(&db, &probe.launch, None, task, tmp.path()));
+
+        // An earlier turn's reply whose journal id > task (queued before the earlier reply finished)
+        // but at_ms < dispatched_ms must NOT block proven non-start recovery.
+        db.db()
+            .unwrap()
+            .execute(
+                "INSERT INTO journal(reply_for,core_id,address,created_ms,agent,kind,state,text,at_ms)
+                 VALUES(?1,'core','t1',100,'Alpha','reply','received','earlier reply',?2)",
+                params![probe.launch, probe.at_ms - 10],
+            )
+            .unwrap();
+        assert!(dispatch_unstarted_after_exit_in(&db, &probe.launch, None, task, tmp.path()));
+
+        // Any appended step (even non-matching or later step_index) fails closed.
+        let original = fs::read_to_string(&file).unwrap();
+        fs::write(&file, format!("{original}{}", input_line("Audit", 5, probe.at_ms))).unwrap();
+        assert!(!dispatch_unstarted_after_exit_in(&db, &probe.launch, None, task, tmp.path()));
+
+        // Incomplete trailing line (no newline) fails closed.
+        fs::write(&file, format!("{original}{{\"step_index\":5")).unwrap();
+        assert!(!dispatch_unstarted_after_exit_in(&db, &probe.launch, None, task, tmp.path()));
+
+        // Missing transcript fails closed.
+        fs::remove_file(&file).unwrap();
+        assert!(!dispatch_unstarted_after_exit_in(&db, &probe.launch, None, task, tmp.path()));
+
+        // Restored transcript succeeds again.
+        fs::write(&file, &original).unwrap();
+        assert!(dispatch_unstarted_after_exit_in(&db, &probe.launch, None, task, tmp.path()));
+
+        // A reply arriving at/after dispatched_ms fails closed.
+        db.db()
+            .unwrap()
+            .execute(
+                "INSERT INTO journal(reply_for,core_id,address,created_ms,agent,kind,state,text,at_ms)
+                 VALUES(?1,'core','t1',100,'Alpha','reply','received','post-dispatch reply',?2)",
+                params![probe.launch, probe.at_ms],
+            )
+            .unwrap();
+        assert!(!dispatch_unstarted_after_exit_in(&db, &probe.launch, None, task, tmp.path()));
+        db.db()
+            .unwrap()
+            .execute("DELETE FROM journal WHERE text='post-dispatch reply'", [])
+            .unwrap();
+
+        // Missing or negative pre-send `after_step` (e.g. Turn 1 before transcript exists) fails closed.
+        for bad_step in [None, Some(-1i64)] {
+            db.db()
+                .unwrap()
+                .execute(
+                    "UPDATE antigravity_dispatches SET after_step=?1 WHERE task=?2",
+                    params![bad_step, task],
+                )
+                .unwrap();
+            assert!(!dispatch_unstarted_after_exit_in(&db, &probe.launch, None, task, tmp.path()));
+        }
+        db.db()
+            .unwrap()
+            .execute("UPDATE antigravity_dispatches SET after_step=4 WHERE task=?1", [task])
+            .unwrap();
+
+        // Changed conversation binding fails closed.
+        db.db()
+            .unwrap()
+            .execute(
+                "UPDATE journal SET usage_thread=?1 WHERE launch_key=?2",
+                params![OTHER, probe.launch],
+            )
+            .unwrap();
+        assert!(!dispatch_unstarted_after_exit_in(&db, &probe.launch, None, task, tmp.path()));
+    }
+
+    #[test]
     fn early_stop_after_generic_error_recovers_step_57_once_before_next_dispatch() {
         let (tmp, db, task, probe, file) = dispatch_fixture();
         let workspace = tmp.path().join("bot");
@@ -4177,6 +4341,37 @@ I started the dev server in the background.\n\
 ● [18:29:09] npm run dev ... running\n\
   esc to cancel · 1 task(s) · /tasks              auto · Gemini 4 Neon · high\n";
         assert!(!idle_with_background_tasks(active_checklist));
+
+        // 12. Exact t5xc screen shape: Escape landed on an idle Antigravity composer,
+        // displaying `press esc again to rewind` between the background task banner and
+        // `? for shortcuts ... 1 task(s) · /tasks` => TRUE (case-insensitive).
+        for hint in ["press esc again to rewind", "Press Esc again to rewind"] {
+            let t5xc_rewind = format!(
+                "\
+Done — posted the summary.\n\
+────────────────────────────────────────────────────────────────────────────────\n\
+>\n\
+────────────────────────────────────────────────────────────────────────────────\n\
+● [06:01:12] npm run dev ... running\n\
+  {hint}\n\
+  ? for shortcuts                                 auto · Gemini 4 Neon · high · 1 task(s) · /tasks\n"
+            );
+            assert!(
+                idle_with_background_tasks(&t5xc_rewind),
+                "expected idle_with_background_tasks=true with footer hint {hint:?}"
+            );
+        }
+
+        // 13. Active spinner above composer + `press esc again to rewind` => STILL FALSE.
+        let active_with_rewind = "\
+⠋ Thinking...\n\
+────────────────────────────────────────────────────────────────────────────────\n\
+>\n\
+────────────────────────────────────────────────────────────────────────────────\n\
+● [06:01:12] npm run dev ... running\n\
+  press esc again to rewind\n\
+  ? for shortcuts                                 auto · Gemini 4 Neon · high · 1 task(s) · /tasks\n";
+        assert!(!idle_with_background_tasks(active_with_rewind));
     }
 
     #[test]
@@ -4186,6 +4381,19 @@ I started the dev server in the background.\n\
         assert!(super::composer_contains_only(&screen(steer), steer));
         assert!(super::composer_contains_only(
             &screen("[From SwarmHub] Human wai\n  ting. Wrap up this turn now."),
+            steer,
+        ));
+        let screen_with_esc_hint = |hint| {
+            format!(
+                "{steer}\n────────\n> {steer}\n────────\n  {hint}\n  ? for shortcuts"
+            )
+        };
+        assert!(super::composer_contains_only(
+            &screen_with_esc_hint("press esc again to rewind"),
+            steer,
+        ));
+        assert!(super::composer_contains_only(
+            &screen_with_esc_hint("Press Esc again to clear"),
             steer,
         ));
         assert!(!super::composer_contains_only(&screen(""), steer));

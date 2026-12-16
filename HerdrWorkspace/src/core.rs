@@ -1863,6 +1863,8 @@ pub(crate) fn is_composer_footer(line: &str) -> bool {
         || lower.contains("ctrl+")
         || lower.contains("esc to cancel")
         || lower.contains("esc to interrupt")
+        || lower.contains("esc again to rewind")
+        || lower.contains("esc again to clear")
         || lower.contains("press up to edit queued messages")
         || lower.contains("/tasks")
         || (line.contains(" · ")
@@ -3104,6 +3106,26 @@ Earlier reply\n\
 ────────────────────────────────────────────────────────────────────────────────\n\
   ? for shortcuts                                 auto · Gemini 4 Neon · high\n";
         assert_eq!(composer_input(ask_stuck, ask_prompt), Some(true));
+
+        // Transient Esc hints (`press esc again to rewind` / `Press Esc again to clear`)
+        // below the composer box must be treated as footer chrome, never blinding input checks.
+        let agy_rewind_bare = "\
+Finished the turn.\n\
+────────────────────────────────────────────────────────────────────────────────\n\
+>\n\
+────────────────────────────────────────────────────────────────────────────────\n\
+● [06:01:12] npm run dev ... running\n\
+  press esc again to rewind\n\
+  ? for shortcuts                                 auto · Gemini 4 Neon · high · 1 task(s) · /tasks\n";
+        assert_eq!(composer_input(agy_rewind_bare, PROMPT), Some(false));
+
+        let agy_clear_typed = "\
+────────────────────────────────────────────────────────────────────────────────\n\
+> hello\n\
+────────────────────────────────────────────────────────────────────────────────\n\
+  Press Esc again to clear\n\
+  ? for shortcuts                                 auto · Gemini 4 Neon · high\n";
+        assert_eq!(composer_input(agy_clear_typed, PROMPT), Some(true));
     }
 
     #[tokio::test]
