@@ -82,8 +82,17 @@ pub fn models() -> Result<(), Error> {
     )
 }
 
+fn open_readonly(db: &Path) -> rusqlite::Result<rusqlite::Connection> {
+    let conn = rusqlite::Connection::open_with_flags(
+        db,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )?;
+    conn.busy_timeout(std::time::Duration::from_secs(3))?;
+    Ok(conn)
+}
+
 fn is_helper_launch(db: &Path, launch: &str) -> rusqlite::Result<bool> {
-    let conn = history::connection(db)?;
+    let conn = open_readonly(db)?;
     conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM helpers h JOIN journal j ON j.id=h.launch WHERE j.launch_key=?1)",
         [launch],
@@ -711,7 +720,18 @@ fn install_hook_in(
 
 fn install_hook(folder: &Path, exe: &str) -> Result<(), Error> {
     let dir = folder.join(".agents");
-    let definition = json!({"UserPromptSubmit":[{"type":"command","command":format!("{} antigravity-session", agent::shell_quote(exe)), "timeout":5}], "Stop":[{"type":"command","command":format!("{} antigravity-reply", agent::shell_quote(exe)), "timeout":agent::REPLY_HOOK_SECONDS}]});
+    let definition = json!({
+        "SessionStart": [{
+            "type": "command",
+            "command": format!("{} antigravity-session", agent::shell_quote(exe)),
+            "timeout": 10
+        }],
+        "Stop": [{
+            "type": "command",
+            "command": format!("{} antigravity-reply", agent::shell_quote(exe)),
+            "timeout": agent::REPLY_HOOK_SECONDS
+        }]
+    });
     install_hook_in(
         &dir,
         HOOK,
@@ -739,10 +759,10 @@ fn install_helper_hook(home: &Path) -> Result<(), Error> {
     ensure_private_dir(&gemini, "Expected a ~/.gemini directory.")?;
     let config = gemini.join("config");
     let definition = json!({
-        "UserPromptSubmit": [{
+        "SessionStart": [{
             "type": "command",
             "command": helper_hook_command("antigravity-session"),
-            "timeout": 5
+            "timeout": 10
         }],
         "Stop": [{
             "type": "command",
@@ -1017,25 +1037,35 @@ fn valid_id(id: &str) -> bool {
 #[serde(rename_all = "camelCase")]
 struct Session {
     conversation_id: String,
+    #[serde(default)]
     workspace_paths: Vec<PathBuf>,
-    #[serde(default, alias = "userPrompt")]
+    #[serde(default)]
+    cwd: Option<PathBuf>,
+    #[serde(default, alias = "userPrompt", alias = "lastUserInput")]
     prompt: Option<String>,
 }
 
 impl Session {
     fn belongs_to(&self, db: &Path, launch: &str, folder: &Path) -> bool {
-        valid_id(&self.conversation_id)
-            && folder.canonicalize().is_ok_and(|real| {
+        let in_workspace = folder.canonicalize().is_ok_and(|real| {
+            if !self.workspace_paths.is_empty() {
                 self.workspace_paths
                     .iter()
                     .any(|p| p.canonicalize().is_ok_and(|path| path == real))
-            })
+            } else {
+                self.cwd
+                    .as_ref()
+                    .is_some_and(|p| p.canonicalize().is_ok_and(|path| path == real))
+            }
+        });
+        valid_id(&self.conversation_id)
+            && in_workspace
             && workspace_allowed(db, launch, folder).unwrap_or(false)
     }
 }
 
 fn recorded_terminal_tty(db: &Path, launch: &str) -> Option<String> {
-    let conn = history::connection(db).ok()?;
+    let conn = open_readonly(db).ok()?;
     conn.query_row(
         "SELECT tty FROM antigravity_terminals t JOIN journal j ON j.id=t.launch WHERE j.launch_key=?1",
         [launch],
@@ -1113,37 +1143,82 @@ fn record_session_input(
     Ok(())
 }
 
-fn bind_session(db: &Path, launch: &str, session: &Session, home: &Path) -> Result<(), Error> {
-    if !acp::matches_session(&history::connection(db)?, launch, &session.conversation_id)? {
-        return Err("Wrong ACP conversation".into());
-    }
-    let snapshot = snapshot(home, &session.conversation_id);
-    let mut connection = history::connection(db)?;
-    let tx = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+fn upsert_antigravity_session(
+    tx: &rusqlite::Transaction<'_>,
+    launch: &str,
+    conversation_id: &str,
+) -> rusqlite::Result<()> {
     tx.execute(
         "INSERT INTO antigravity_sessions(launch,conversation) SELECT id,?2 FROM journal WHERE launch_key=?1
          ON CONFLICT(launch) DO UPDATE SET conversation=excluded.conversation",
-        params![launch,session.conversation_id],
+        params![launch, conversation_id],
     )?;
-    if let (Some(prompt), Some((cursor, last_input))) = (&session.prompt, snapshot) {
-        let hash = format!("{:x}", Sha256::digest(prompt));
-        let existing = last_input.filter(|input| input.hash == hash);
-        // Providers may run the submit hook before or after appending USER_INPUT.
-        // If that input demonstrably postdates dispatch, include it in the scan.
-        // A same-second pre-existing input has ambiguous ordering; keep the cursor.
-        tx.execute(
-            "UPDATE antigravity_dispatches SET conversation=?2,
-                 after_step=CASE WHEN ?6>=dispatched_ms THEN ?7-1 ELSE ?5 END
-             WHERE task=(SELECT min(d.task) FROM antigravity_dispatches d JOIN journal t ON t.id=d.task
-                 WHERE d.launch=?1 AND d.conversation IS NULL AND d.prompt_hash=?3
-                   AND d.dispatched_ms BETWEEN ?4-135000 AND ?4 AND t.state IN ('pending','start_not_observed')
-                 HAVING count(*)=1)",
-            params![launch,session.conversation_id,hash,history::now(),cursor,
-                existing.as_ref().map(|i| i.at_ms),existing.as_ref().map(|i| i.index)],
-        )?;
-    }
-    tx.commit()?;
     Ok(())
+}
+
+fn bind_session(db: &Path, launch: &str, session: &Session, home: &Path) -> Result<(), Error> {
+    run_hook_write(db, true, |connection| {
+        if !acp::matches_session(connection, launch, &session.conversation_id)? {
+            return Err("Wrong ACP conversation".into());
+        }
+        let snapshot = snapshot(home, &session.conversation_id);
+        let tx = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        upsert_antigravity_session(&tx, launch, &session.conversation_id)?;
+        if let Some((cursor, last_input)) = snapshot {
+            let now_ms = history::now();
+            if let Some(prompt) = session.prompt.as_deref().filter(|p| !p.is_empty()) {
+                let hash = format!("{:x}", Sha256::digest(prompt));
+                let existing = last_input.filter(|input| input.hash == hash);
+                // Providers may run the session/submit hook before or after appending USER_INPUT.
+                // If that input demonstrably postdates dispatch (or is step 0 of a brand-new
+                // conversation within the same whole second), include it in the scan.
+                // A same-second pre-existing later input has ambiguous ordering; keep the cursor.
+                tx.execute(
+                    "UPDATE antigravity_dispatches SET conversation=?2,
+                         after_step=CASE WHEN ?6>=dispatched_ms OR (?7=0 AND ?6>=dispatched_ms-999) THEN ?7-1 ELSE ?5 END
+                     WHERE task=(SELECT min(d.task) FROM antigravity_dispatches d JOIN journal t ON t.id=d.task
+                         WHERE d.launch=?1 AND d.conversation IS NULL AND d.prompt_hash=?3
+                           AND d.dispatched_ms BETWEEN ?4-135000 AND ?4 AND t.state IN ('pending','start_not_observed','sent')
+                           AND NOT EXISTS (SELECT 1 FROM task_reply_receipts WHERE task=d.task)
+                           AND NOT EXISTS (SELECT 1 FROM journal_reply_links WHERE task_id=d.task)
+                           AND NOT EXISTS (SELECT 1 FROM journal WHERE answers_task=d.task)
+                         HAVING count(*)=1)",
+                    params![launch, session.conversation_id, hash, now_ms, cursor,
+                        existing.as_ref().map(|i| i.at_ms), existing.as_ref().map(|i| i.index)],
+                )?;
+            } else if let Some(input) = last_input {
+                // SessionStart in agy 1.5.31 may fire after step 0 USER_INPUT without repeating the prompt.
+                tx.execute(
+                    "UPDATE antigravity_dispatches SET conversation=?2,
+                         after_step=CASE WHEN ?5>=dispatched_ms OR (?6=0 AND ?5>=dispatched_ms-999) THEN ?6-1 ELSE ?7 END
+                     WHERE task=(SELECT min(d.task) FROM antigravity_dispatches d JOIN journal t ON t.id=d.task
+                         WHERE d.launch=?1 AND d.conversation IS NULL AND d.prompt_hash=?3
+                           AND d.dispatched_ms BETWEEN ?4-135000 AND ?4 AND t.state IN ('pending','start_not_observed','sent')
+                           AND NOT EXISTS (SELECT 1 FROM task_reply_receipts WHERE task=d.task)
+                           AND NOT EXISTS (SELECT 1 FROM journal_reply_links WHERE task_id=d.task)
+                           AND NOT EXISTS (SELECT 1 FROM journal WHERE answers_task=d.task)
+                         HAVING count(*)=1)",
+                    params![launch, session.conversation_id, input.hash, now_ms, input.at_ms, input.index, cursor],
+                )?;
+            } else if cursor == -1 {
+                // Brand-new conversation before transcript creation: bind the sole recent unbound dispatch
+                // with after_step = -1 so step 0 is unambiguously recognized as post-dispatch.
+                tx.execute(
+                    "UPDATE antigravity_dispatches SET conversation=?2, after_step=-1
+                     WHERE task=(SELECT min(d.task) FROM antigravity_dispatches d JOIN journal t ON t.id=d.task
+                         WHERE d.launch=?1 AND d.conversation IS NULL
+                           AND d.dispatched_ms BETWEEN ?3-135000 AND ?3 AND t.state IN ('pending','start_not_observed','sent')
+                           AND NOT EXISTS (SELECT 1 FROM task_reply_receipts WHERE task=d.task)
+                           AND NOT EXISTS (SELECT 1 FROM journal_reply_links WHERE task_id=d.task)
+                           AND NOT EXISTS (SELECT 1 FROM journal WHERE answers_task=d.task)
+                         HAVING count(*)=1)",
+                    params![launch, session.conversation_id, now_ms],
+                )?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    })
 }
 
 const START_LIMIT: u64 = 128 * 1024;
@@ -1168,7 +1243,23 @@ fn compact_path(home: &Path, id: &str) -> Option<PathBuf> {
 }
 
 fn snapshot(home: &Path, id: &str) -> Option<(i64, Option<Input>)> {
-    let path = transcript_path(home, id)?;
+    snapshot_with_input(home, id, true)
+}
+
+fn snapshot_cursor(home: &Path, id: &str) -> Option<i64> {
+    snapshot_with_input(home, id, false).map(|(index, _)| index)
+}
+
+fn snapshot_with_input(home: &Path, id: &str, include_input: bool) -> Option<(i64, Option<Input>)> {
+    if !valid_id(id) {
+        return None;
+    }
+    let brain = match home.join(".gemini/antigravity-cli/brain").canonicalize() {
+        Ok(real) => real,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Some((-1, None)),
+        Err(_) => return None,
+    };
+    let path = brain.join(id).join(LOGS).join("transcript.jsonl");
     match path.canonicalize() {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Some((-1, None)),
         Ok(real) if real == path => (),
@@ -1183,7 +1274,15 @@ fn snapshot(home: &Path, id: &str) -> Option<(i64, Option<Input>)> {
     }
     let last = log.lines().rev().find(|line| !line.is_empty())?;
     let step = serde_json::from_slice::<Value>(last).ok()?;
-    Some((step["step_index"].as_i64()?, user_input(&step)))
+    let index = step["step_index"].as_i64()?;
+    // SessionStart can fire after step 1+ has already been appended; inspect earlier
+    // lines via turn_input so a matching step 0 USER_INPUT is not masked by cursor >= 1.
+    let last_input = if include_input {
+        turn_input(&log, index, &path)
+    } else {
+        None
+    };
+    Some((index, last_input))
 }
 
 struct Input {
@@ -1306,7 +1405,7 @@ impl Dispatch {
             .optional()
             .ok()??;
         drop(db);
-        let after_step = conversation.as_deref().and_then(|id| snapshot(&home,id)).map(|(index,_)| index);
+        let after_step = conversation.as_deref().and_then(|id| snapshot_cursor(&home, id));
         // after_step proves input ordering only. Drain completed turns before
         // another USER_INPUT can hide the last reply from a late Stop.
         if let Some(id) = conversation.as_deref()
@@ -1367,7 +1466,7 @@ impl Dispatch {
             input.hash == self.hash
                 && input.at_ms <= history::now()
                 && input.at_ms >= self.at_ms - 999
-                && after_step.map_or(input.at_ms >= self.at_ms, |n| input.index > n)
+                && after_step.map_or(input.at_ms >= self.at_ms || input.index == 0, |n| input.index > n)
         })
     }
 }
@@ -1465,6 +1564,8 @@ struct Stop {
     transcript_path: PathBuf,
     workspace_paths: Vec<PathBuf>,
     termination_reason: String,
+    #[serde(default)]
+    fully_idle: Option<bool>,
 }
 
 pub fn capture() -> Result<(), Error> {
@@ -1691,7 +1792,7 @@ fn capture_stop(
     let Some(found) = final_step(transcript.lines().rev()) else {
         return Ok(());
     };
-    save_final(db, launch, id, &expected_real, &transcript, found, None)
+    save_final(db, launch, id, &expected_real, &transcript, found, None, stop.fully_idle)
 }
 
 // Stop can run while the last visible planner step still has tool calls.
@@ -1729,7 +1830,7 @@ fn recover_replies(
         if matching_dispatch(&conn, launch, id, &input)?.is_none() {
             continue;
         }
-        if let Err(err) = save_final(db, launch, id.to_owned(), path, transcript, found, Some(input)) {
+        if let Err(err) = save_final(db, launch, id.to_owned(), path, transcript, found, Some(input), None) {
             failure.get_or_insert(err);
         }
     }
@@ -1748,7 +1849,26 @@ fn matching_dispatch(
         "SELECT min(d.task) FROM antigravity_dispatches d
          WHERE launch=?1 AND prompt_hash=?2 AND (conversation IS NULL OR conversation=?3)
            AND dispatched_ms BETWEEN ?4-135000 AND ?4+999
-           AND ((after_step IS NULL AND dispatched_ms<=?4) OR after_step<?5)
+           AND (
+               after_step<?5
+               OR (
+                   after_step IS NULL
+                   AND (
+                       dispatched_ms<=?4
+                       OR ?5=0
+                       OR (
+                           d.conversation IS NULL
+                           AND NOT EXISTS (
+                               SELECT 1 FROM antigravity_dispatches d2
+                               WHERE d2.launch=d.launch
+                                 AND d2.prompt_hash=d.prompt_hash
+                                 AND d2.task<d.task
+                                 AND d2.dispatched_ms>=?4-1000
+                           )
+                       )
+                   )
+               )
+           )
            AND NOT EXISTS (SELECT 1 FROM task_reply_receipts WHERE task=d.task)
            AND NOT EXISTS (SELECT 1 FROM journal_reply_links WHERE task_id=d.task)
            AND NOT EXISTS (SELECT 1 FROM journal WHERE answers_task=d.task)
@@ -1756,6 +1876,53 @@ fn matching_dispatch(
         params![launch, input.hash, id, input.at_ms, input.index],
         |r| r.get(0),
     ).optional()
+}
+
+const HOOK_WRITE_RETRY_BUDGET: std::time::Duration = std::time::Duration::from_secs(12);
+
+fn is_sqlite_busy(err: &rusqlite::Error) -> bool {
+    matches!(
+        err.sqlite_error_code(),
+        Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)
+    )
+}
+
+fn run_hook_write<T>(
+    db: &Path,
+    retry_busy: bool,
+    mut op: impl FnMut(&mut rusqlite::Connection) -> Result<T, Error>,
+) -> Result<T, Error> {
+    let deadline = std::time::Instant::now() + HOOK_WRITE_RETRY_BUDGET;
+    let mut attempt: u32 = 0;
+    loop {
+        let mut conn = match if retry_busy {
+            history::queued_writer(db)
+        } else {
+            history::connection(db)
+        } {
+            Ok(conn) => conn,
+            Err(err) if retry_busy && is_sqlite_busy(&err) && std::time::Instant::now() < deadline => {
+                attempt = attempt.saturating_add(1);
+                std::thread::sleep(std::time::Duration::from_millis((50 * u64::from(attempt)).min(250)));
+                continue;
+            }
+            Err(err) => return Err(err.into()),
+        };
+        match op(&mut conn) {
+            Ok(val) => return Ok(val),
+            Err(err) => {
+                let busy = err
+                    .downcast_ref::<rusqlite::Error>()
+                    .is_some_and(is_sqlite_busy);
+                if retry_busy && busy && std::time::Instant::now() < deadline {
+                    attempt = attempt.saturating_add(1);
+                    std::thread::sleep(std::time::Duration::from_millis((50 * u64::from(attempt)).min(250)));
+                    continue;
+                }
+                return Err(err);
+            }
+        }
+    }
 }
 
 fn save_final(
@@ -1766,6 +1933,7 @@ fn save_final(
     transcript: &Transcript,
     mut found: FinalStep,
     recovered_input: Option<Input>,
+    fully_idle: Option<bool>,
 ) -> Result<(), Error> {
     let recovery = recovered_input.is_some();
     let compact_log = expected_real.file_name().is_some_and(|n| n == "transcript.jsonl");
@@ -1798,94 +1966,111 @@ fn save_final(
     }
     let (session, turn) = usage_log.map(|log| log.usage(found.index)).unwrap_or_default();
     let is_helper = is_helper_launch(db, launch)?;
-    if is_helper
-        && has_active_background_tasks(usage_log.unwrap_or(transcript), found.index)
-    {
-        let mut conn = history::connection(db)?;
-        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let prefix = format!("agy:{id}:");
-        let newer_reply: bool = tx.query_row(
-            "SELECT EXISTS (
-                 SELECT 1 FROM journal WHERE reply_for=?1
-                   AND substr(event_key, 1, length(?2)) = ?2
-                   AND CAST(substr(event_key, length(?2)+1) AS INTEGER) > ?3
-             )",
-            rusqlite::params![launch, prefix, found.index],
-            |r| r.get(0),
-        )?;
-        if !newer_reply {
-            Change::Start(id.clone(), None).save_to(&tx, launch)?;
-            if let Some(report) = session {
-                Change::Report(id, report).save_to(&tx, launch)?;
+    let background_active = is_helper
+        && match fully_idle {
+            Some(true) => false,
+            Some(false) => true,
+            None => has_active_background_tasks(usage_log.unwrap_or(transcript), found.index),
+        };
+    if background_active {
+        run_hook_write(db, !recovery, |conn| {
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            if !acp::matches_session(&tx, launch, &id)? {
+                return Ok(());
             }
-        }
-        tx.commit()?;
+            let prefix = format!("agy:{id}:");
+            let newer_reply: bool = tx.query_row(
+                "SELECT EXISTS (
+                     SELECT 1 FROM journal WHERE reply_for=?1
+                       AND substr(event_key, 1, length(?2)) = ?2
+                       AND CAST(substr(event_key, length(?2)+1) AS INTEGER) > ?3
+                 )",
+                rusqlite::params![launch, prefix, found.index],
+                |r| r.get(0),
+            )?;
+            if !newer_reply {
+                upsert_antigravity_session(&tx, launch, &id)?;
+                Change::Start(id.clone(), None).save_to(&tx, launch)?;
+                if let Some(report) = session.clone() {
+                    Change::Report(id.clone(), report).save_to(&tx, launch)?;
+                }
+            }
+            tx.commit()?;
+            Ok(())
+        })?;
         return Ok(());
     }
     let input = recovered_input.or_else(|| {
         usage_log.and_then(|log| turn_input(log, i64::try_from(found.index).ok()?, expected_real))
     });
-    let mut conn = history::connection(db)?;
-    let snapshot = if is_helper && !recovery {
-        history::capture_hook_snapshot(&conn, launch, "Antigravity CLI", &found.text, Some(&key))
-    } else {
-        None
-    };
-    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    if !is_helper && !conversation_allowed_for_stop(&tx, launch, &id, input.as_ref())? {
-        return Ok(());
-    }
-    let existing: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM journal WHERE reply_for=? AND event_key=?)",
-        params![launch,key], |r| r.get(0))?;
-    if recovery && existing {
-        return Ok(());
-    }
-    let task = input.as_ref().map(|input| matching_dispatch(&tx, launch, &id, input))
-        .transpose()?.flatten();
-    let published = if recovery {
-        let Some(task) = task else { return Ok(()) };
-        history::publish_recovered_reply_on(&tx, launch, "Antigravity CLI", &found.text, &key, task)
-            .map(|saved| (saved, None))
-    } else {
-        history::publish_hook_reply_on(
-            &tx, launch, "Antigravity CLI", &found.text, Some(&key), snapshot,
-        )
-    };
-    let (saved, evidence) = published.map_err(|_| "Could not save the reply.")?;
-    if !saved {
-        return Err("Unknown bot launch.".into());
-    }
-    if !existing && let Some(task) = task {
-        tx.execute(
-            "INSERT OR IGNORE INTO task_reply_receipts(task,reply)
-             SELECT ?1,id FROM journal WHERE reply_for=?2 AND event_key=?3",
-            params![task, launch, key],
-        )?;
-    }
-    if let Some(report) = turn {
-        tx.execute("UPDATE journal SET usage_thread=?3, session_usage=?4 WHERE reply_for=?1 AND event_key=?2",
-            rusqlite::params![launch, key, id, json!(report).to_string()])?;
-    }
-    // A repeated Stop can revisit an older event. Only the current reply owns the launch snapshot.
-    let prefix = format!("agy:{id}:");
-    let latest: bool = tx.query_row(
-        "SELECT event_key=?2 AND NOT EXISTS (
-             SELECT 1 FROM journal WHERE reply_for=?1 AND event_key GLOB ?3||'*'
-               AND CAST(substr(event_key,length(?3)+1) AS INTEGER)>?4
-         ) FROM journal WHERE reply_for=?1 AND event_key LIKE 'agy:%' ORDER BY id DESC LIMIT 1",
-        rusqlite::params![launch, key, prefix, found.index], |r| r.get(0),
-    )?;
-    if latest {
-        Change::Start(id.clone(), None).save_to(&tx, launch)?;
-        if let Some(report) = session {
-            Change::Report(id, report).save_to(&tx, launch)?;
+    let notified = run_hook_write(db, !recovery, |conn| {
+        let snapshot = if is_helper && !recovery {
+            history::capture_hook_snapshot(conn, launch, "Antigravity CLI", &found.text, Some(&key))
         } else {
-            // A bounded tail may cover the whole turn but only part of the session.
-            tx.execute("UPDATE journal SET session_usage=NULL WHERE launch_key=?", [launch])?;
+            None
+        };
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        if !is_helper && !conversation_allowed_for_stop(&tx, launch, &id, input.as_ref())? {
+            return Ok(false);
         }
+        if is_helper && !acp::matches_session(&tx, launch, &id)? {
+            return Ok(false);
+        }
+        let existing: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM journal WHERE reply_for=? AND event_key=?)",
+            params![launch, key], |r| r.get(0))?;
+        if recovery && existing {
+            return Ok(false);
+        }
+        let task = input.as_ref().map(|input| matching_dispatch(&tx, launch, &id, input))
+            .transpose()?.flatten();
+        let (saved, evidence) = if recovery {
+            let Some(task) = task else { return Ok(false) };
+            history::publish_recovered_reply_on(&tx, launch, "Antigravity CLI", &found.text, &key, task)
+                .map(|saved| (saved, None))?
+        } else {
+            history::publish_hook_reply_on(
+                &tx, launch, "Antigravity CLI", &found.text, Some(&key), snapshot,
+            )?
+        };
+        if !saved {
+            return Err("Unknown bot launch.".into());
+        }
+        if !existing && let Some(task) = task {
+            tx.execute(
+                "INSERT OR IGNORE INTO task_reply_receipts(task,reply)
+                 SELECT ?1,id FROM journal WHERE reply_for=?2 AND event_key=?3",
+                params![task, launch, key],
+            )?;
+        }
+        if let Some(report) = turn.as_ref() {
+            tx.execute("UPDATE journal SET usage_thread=?3, session_usage=?4 WHERE reply_for=?1 AND event_key=?2",
+                rusqlite::params![launch, key, id, json!(report).to_string()])?;
+        }
+        // A repeated Stop can revisit an older event. Only the current reply owns the launch snapshot.
+        let prefix = format!("agy:{id}:");
+        let latest: bool = tx.query_row(
+            "SELECT event_key=?2 AND NOT EXISTS (
+                 SELECT 1 FROM journal WHERE reply_for=?1 AND event_key GLOB ?3||'*'
+                   AND CAST(substr(event_key,length(?3)+1) AS INTEGER)>?4
+             ) FROM journal WHERE reply_for=?1 AND event_key LIKE 'agy:%' ORDER BY id DESC LIMIT 1",
+            rusqlite::params![launch, key, prefix, found.index], |r| r.get(0),
+        )?;
+        if latest {
+            upsert_antigravity_session(&tx, launch, &id)?;
+            Change::Start(id.clone(), None).save_to(&tx, launch)?;
+            if let Some(report) = session.clone() {
+                Change::Report(id.clone(), report).save_to(&tx, launch)?;
+            } else {
+                // A bounded tail may cover the whole turn but only part of the session.
+                tx.execute("UPDATE journal SET session_usage=NULL WHERE launch_key=?", [launch])?;
+            }
+        }
+        history::commit_hook_reply(tx, db, launch, evidence)?;
+        Ok(true)
+    })?;
+    if notified {
+        crate::live_reply::notify_reply(db, launch);
     }
-    history::commit_hook_reply(tx, db, launch, evidence)?;
-    crate::live_reply::notify_reply(db, launch);
     Ok(())
 }
 
@@ -2060,12 +2245,103 @@ fn task_step_index_suffix(task_id: &str) -> Option<u64> {
     task_id.rsplit_once("/task-")?.1.parse::<u64>().ok()
 }
 
+fn extract_system_message_senders(content: &str) -> Vec<&str> {
+    let mut senders = Vec::new();
+    for line in content.lines() {
+        let Some(rest) = line.trim_start().strip_prefix("[Message]") else {
+            continue;
+        };
+        if !rest.starts_with(char::is_whitespace) {
+            continue;
+        }
+        let mut sender = None;
+        let mut saw_content = false;
+        for token in rest.split_whitespace() {
+            if token.starts_with("content=") {
+                saw_content = true;
+                break;
+            }
+            if sender.is_none()
+                && let Some(id) = token.strip_prefix("sender=")
+                && !id.is_empty()
+            {
+                sender = Some(id);
+            }
+        }
+        if saw_content && let Some(id) = sender {
+            senders.push(id);
+        }
+    }
+    senders
+}
+
+fn is_oneshot_timer_launch(content: &str) -> bool {
+    content.lines().any(|line| line.trim_start().starts_with("Task Description: Timer:"))
+}
+
+fn has_positive_duration_seconds(args: &Value) -> bool {
+    let Some(val) = args
+        .get("DurationSeconds")
+        .or_else(|| args.get("duration_seconds"))
+    else {
+        return false;
+    };
+    if let Some(n) = val.as_u64() {
+        return n > 0;
+    }
+    if let Some(n) = val.as_i64() {
+        return n > 0;
+    }
+    if let Some(n) = val.as_f64() {
+        return n.is_finite() && n > 0.0;
+    }
+    if let Some(s) = val.as_str() {
+        let trimmed = s.trim().trim_matches('"').trim();
+        if let Ok(n) = trimmed.parse::<i64>() {
+            return n > 0;
+        }
+        if let Ok(n) = trimmed.parse::<f64>() {
+            return n.is_finite() && n > 0.0;
+        }
+    }
+    false
+}
+
+fn is_oneshot_schedule_args(args: &Value) -> bool {
+    let has_cron = args
+        .get("CronExpression")
+        .or_else(|| args.get("cron_expression"))
+        .and_then(Value::as_str)
+        .map(|s| s.trim().trim_matches('"').trim())
+        .is_some_and(|s| !s.is_empty());
+    !has_cron && has_positive_duration_seconds(args)
+}
+
+fn parse_timer_condition(args: &Value) -> Option<String> {
+    let raw = args
+        .get("TimerCondition")
+        .or_else(|| args.get("timer_condition"))
+        .and_then(Value::as_str)?;
+    let trimmed = raw.trim().trim_matches('"').trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("never") {
+        None
+    } else {
+        Some(trimmed.to_owned())
+    }
+}
+
 /// Inspects transcript steps since the last `USER_INPUT` (up to `end`) for backgrounded
 /// `RUN_COMMAND` / async task tool calls or non-`DONE` command steps without a subsequent
 /// completion notification.
 fn has_active_background_tasks(log: &Transcript, end: u64) -> bool {
     let mut active_tasks: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut completed_tasks: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut active_timers: std::collections::HashMap<String, Option<String>> =
+        std::collections::HashMap::new();
+    let mut seen_timer_launches: std::collections::HashSet<String> =
+        std::collections::HashSet::new();
+    let mut pending_timer_conditions: std::collections::VecDeque<Option<String>> =
+        std::collections::VecDeque::new();
     let mut active_unnamed: std::collections::HashSet<u64> = std::collections::HashSet::new();
     let mut completed_unnamed: std::collections::HashSet<u64> = std::collections::HashSet::new();
     for line in log.lines() {
@@ -2083,8 +2359,26 @@ fn has_active_background_tasks(log: &Transcript, end: u64) -> bool {
         if step_type == "USER_INPUT" {
             active_tasks.clear();
             completed_tasks.clear();
+            active_timers.clear();
+            seen_timer_launches.clear();
+            pending_timer_conditions.clear();
             active_unnamed.clear();
             completed_unnamed.clear();
+            continue;
+        }
+        if step_type == "PLANNER_RESPONSE" {
+            // Any unlaunched/failed schedule calls from an earlier planner turn are finished
+            // before the next planner response; clearing prevents stale conditions leaking.
+            pending_timer_conditions.clear();
+            if let Some(calls) = step["tool_calls"].as_array() {
+                for call in calls {
+                    if call["name"].as_str() == Some("schedule")
+                        && is_oneshot_schedule_args(&call["args"])
+                    {
+                        pending_timer_conditions.push_back(parse_timer_condition(&call["args"]));
+                    }
+                }
+            }
             continue;
         }
         let status = step["status"].as_str().unwrap_or("");
@@ -2093,10 +2387,41 @@ fn has_active_background_tasks(log: &Transcript, end: u64) -> bool {
             let done_ids = extract_completed_system_task_ids(content);
             for id in &done_ids {
                 active_tasks.remove(*id);
+                active_timers.remove(*id);
                 completed_tasks.insert((*id).to_owned());
                 if let Some(idx) = task_step_index_suffix(id) {
                     active_unnamed.remove(&idx);
                     completed_unnamed.insert(idx);
+                }
+            }
+            // One-shot schedule timers emit their prompt as `content=` without a "finished" phrase,
+            // and any matching wakeup message cancels timers carrying a matching TimerCondition.
+            let senders = extract_system_message_senders(content);
+            for sender in &senders {
+                if active_timers.remove(*sender).is_some() {
+                    active_tasks.remove(*sender);
+                    completed_tasks.insert((*sender).to_owned());
+                    if let Some(idx) = task_step_index_suffix(sender) {
+                        active_unnamed.remove(&idx);
+                        completed_unnamed.insert(idx);
+                    }
+                }
+                let cancelled: Vec<String> = active_timers
+                    .iter()
+                    .filter(|(_, cond)| {
+                        cond.as_deref()
+                            .is_some_and(|c| c.eq_ignore_ascii_case("any") || c == *sender)
+                    })
+                    .map(|(id, _)| id.clone())
+                    .collect();
+                for timer_id in cancelled {
+                    active_timers.remove(&timer_id);
+                    active_tasks.remove(&timer_id);
+                    if let Some(idx) = task_step_index_suffix(&timer_id) {
+                        active_unnamed.remove(&idx);
+                        completed_unnamed.insert(idx);
+                    }
+                    completed_tasks.insert(timer_id);
                 }
             }
             if !done_ids.is_empty()
@@ -2109,14 +2434,35 @@ fn has_active_background_tasks(log: &Transcript, end: u64) -> bool {
         }
         if matches!(step_type, "GENERIC" | "RUN_COMMAND" | "TOOL_CALL") {
             if let Some(id) = extract_started_background_task_id(content) {
+                let is_timer = is_oneshot_timer_launch(content);
+                // Always consume the queued condition once per unique timer launch ID, even if
+                // already completed out of order, so stale conditions never shift onto later timers.
+                let cond = if is_timer && seen_timer_launches.insert(id.to_owned()) {
+                    pending_timer_conditions.pop_front().flatten()
+                } else {
+                    None
+                };
                 if !completed_tasks.contains(id) {
                     active_tasks.insert(id.to_owned());
+                    if is_timer {
+                        active_timers.entry(id.to_owned()).or_insert(cond);
+                    }
                 }
                 continue;
+            }
+            if (step["name"].as_str() == Some("schedule")
+                || step["tool_name"].as_str() == Some("schedule"))
+                && is_terminal_step_status(status)
+                && step
+                    .get("args")
+                    .is_none_or(|args| args.is_null() || is_oneshot_schedule_args(args))
+            {
+                pending_timer_conditions.pop_front();
             }
             if let Some((id, task_status)) = extract_manage_task_status(content) {
                 if is_terminal_step_status(task_status) {
                     active_tasks.remove(id);
+                    active_timers.remove(id);
                     completed_tasks.insert(id.to_owned());
                     if let Some(idx) = task_step_index_suffix(id) {
                         active_unnamed.remove(&idx);
@@ -2133,6 +2479,7 @@ fn has_active_background_tasks(log: &Transcript, end: u64) -> bool {
                 }
                 if let Some(id) = step["task_id"].as_str().filter(|s| !s.is_empty()) {
                     active_tasks.remove(id);
+                    active_timers.remove(id);
                     completed_tasks.insert(id.to_owned());
                 }
                 let lower = content.to_ascii_lowercase();
@@ -2144,6 +2491,7 @@ fn has_active_background_tasks(log: &Transcript, end: u64) -> bool {
                         .collect();
                     for id in matched {
                         active_tasks.remove(&id);
+                        active_timers.remove(&id);
                         completed_tasks.insert(id);
                     }
                 }
@@ -2652,7 +3000,7 @@ fn reconcile_dispatches_in(history: &crate::History, home: &Path) {
         return;
     };
     let Ok(mut stmt) = db.prepare_cached(
-        "SELECT d.task, coalesce(d.conversation, s.conversation), d.dispatched_ms, d.after_step, d.prompt_hash, l.launch_template
+        "SELECT d.task, coalesce(d.conversation, s.conversation, l.usage_thread), d.dispatched_ms, d.after_step, d.prompt_hash, l.launch_template
          FROM bot_outbox o
          JOIN journal j ON j.id=o.task
          JOIN antigravity_dispatches d ON d.task=o.task
@@ -2696,7 +3044,7 @@ fn reconcile_dispatches_in(history: &crate::History, home: &Path) {
             input.hash == hash
                 && input.at_ms <= now_ms
                 && input.at_ms >= dispatched_ms - 999
-                && after_step.map_or(input.at_ms >= dispatched_ms, |n| input.index > n)
+                && after_step.map_or(input.at_ms >= dispatched_ms || input.index == 0, |n| input.index > n)
         }) {
             confirmed.push(task);
         }
@@ -2945,6 +3293,7 @@ mod tests {
             let session = Session {
                 conversation_id: CONVERSATION.into(),
                 workspace_paths: vec![],
+                cwd: None,
                 prompt: Some(prompt.into()),
             };
             bind_session(db.file(), &probe.launch, &session, tmp.path()).unwrap();
@@ -3745,9 +4094,10 @@ mod tests {
             super::helper_hook_command("antigravity-reply")
         );
         assert_eq!(
-            parsed[super::HELPER_HOOK]["UserPromptSubmit"][0]["command"],
+            parsed[super::HELPER_HOOK]["SessionStart"][0]["command"],
             super::helper_hook_command("antigravity-session")
         );
+        assert!(parsed[super::HELPER_HOOK].get("UserPromptSubmit").is_none());
 
         // Preserves existing user hooks and stays idempotent.
         let mut with_user = parsed.as_object().unwrap().clone();
@@ -3848,6 +4198,7 @@ mod tests {
         let session = Session {
             conversation_id: CONVERSATION.into(),
             workspace_paths: vec![plain_dir.clone()],
+            cwd: None,
             prompt: Some("Audit".into()),
         };
         assert!(!session.belongs_to(db.file(), &probe.launch, &plain_dir));
@@ -4855,10 +5206,11 @@ Done — posted the summary.\n\
         fs::create_dir_all(&workspace).unwrap();
         fs::write(workspace.join(".swarmhub-workspace"), b"").unwrap();
 
-        // Bind Jarvis's launch to CONVERSATION via UserPromptSubmit.
+        // Bind Jarvis's launch to CONVERSATION via SessionStart/session hook.
         let initial_session = Session {
             conversation_id: CONVERSATION.into(),
             workspace_paths: vec![workspace.clone()],
+            cwd: None,
             prompt: Some("Audit".into()),
         };
         bind_session(db.file(), &probe.launch, &initial_session, tmp.path()).unwrap();
@@ -4915,10 +5267,11 @@ Done — posted the summary.\n\
         .to_string();
         capture_stop(db.file(), &probe.launch, &workspace, tmp.path(), &matched_payload).unwrap();
 
-        // 3. Legitimate `/new` updated via UserPromptSubmit (`bind_session`) -> ALLOWED even without dispatch.
+        // 3. Legitimate `/new` updated via SessionStart (`bind_session`) -> ALLOWED even without dispatch.
         let new_session = Session {
             conversation_id: OTHER.into(),
             workspace_paths: vec![workspace.clone()],
+            cwd: None,
             prompt: Some("Manual prompt after /new".into()),
         };
         bind_session(db.file(), &probe.launch, &new_session, tmp.path()).unwrap();
@@ -5085,5 +5438,852 @@ Done — posted the summary.\n\
         // session_usage_ctx wins when higher than current-turn transcript tokens.
         let metrics_with_higher_usage = main_turn_metrics(tmp.path(), conv, Some(185_000)).unwrap();
         assert_eq!(metrics_with_higher_usage.context_tokens, 185_000);
+    }
+
+    #[test]
+    fn bot_hook_installs_session_start_and_stop_without_unsupported_user_prompt_submit() {
+        let scratch = tempfile::tempdir().unwrap();
+        let folder = scratch.path().join("bot");
+        fs::create_dir_all(&folder).unwrap();
+        super::install_hook(&folder, "/usr/local/bin/swarmhub-herdr").unwrap();
+        let parsed: Value = serde_json::from_str(
+            &fs::read_to_string(folder.join(".agents/hooks.json")).unwrap(),
+        )
+        .unwrap();
+        let hook = &parsed[super::HOOK];
+        assert!(hook.get("UserPromptSubmit").is_none());
+        assert_eq!(
+            hook["SessionStart"][0]["command"],
+            "'/usr/local/bin/swarmhub-herdr' antigravity-session"
+        );
+        assert_eq!(
+            hook["Stop"][0]["command"],
+            "'/usr/local/bin/swarmhub-herdr' antigravity-reply"
+        );
+    }
+
+    #[test]
+    fn session_start_binds_antigravity_sessions_and_warm_launch_dispatch_with_or_without_prompt() {
+        // Case 1: SessionStart before transcript creation, without prompt/lastUserInput, with cwd fallback.
+        {
+            let tmp = tempfile::tempdir().unwrap();
+            let db = history::History::open_at(&tmp.path().join("db")).unwrap();
+            let workspace = tmp.path().join("bot");
+            fs::create_dir_all(&workspace).unwrap();
+            fs::write(workspace.join(".swarmhub-workspace"), b"").unwrap();
+            let (launch_id, key) = db
+                .start_launch("core", "bot", "", None, r#"{"harness":"Antigravity CLI"}"#, "")
+                .unwrap()
+                .unwrap();
+            let terminal = serde_json::from_value(json!({"address":"t1","state":"live","created_ms":1})).unwrap();
+            db.finish(launch_id, history::State::Sent, None, Some(&terminal)).unwrap();
+            let (task, _) = db.start_task("core", &terminal, "Warm first prompt", None, false, &[]).unwrap();
+            let probe = Dispatch::begin_at(&db, &key, Some(task), "Warm first prompt", tmp.path().to_owned()).unwrap();
+            db.finish(task, history::State::Sent, None, None).unwrap();
+
+            // Foreign workspacePaths must be rejected even if cwd matches.
+            let foreign_ws = tmp.path().join("other-bot");
+            fs::create_dir_all(&foreign_ws).unwrap();
+            let foreign_payload = json!({
+                "conversationId": OTHER,
+                "workspacePaths": [&foreign_ws],
+                "cwd": &workspace,
+                "hookEventName": "SessionStart"
+            })
+            .to_string();
+            record_session_input(db.file(), &key, &workspace, tmp.path(), &foreign_payload).unwrap();
+            let count: i64 = db.db().unwrap().query_row("SELECT count(*) FROM antigravity_sessions", [], |r| r.get(0)).unwrap();
+            assert_eq!(count, 0);
+
+            // Legitimate SessionStart with empty workspacePaths + matching cwd binds session & dispatch.
+            let payload = json!({
+                "conversationId": CONVERSATION,
+                "cwd": &workspace,
+                "hookEventName": "SessionStart"
+            })
+            .to_string();
+            record_session_input(db.file(), &key, &workspace, tmp.path(), &payload).unwrap();
+
+            let conn = db.db().unwrap();
+            let bound: String = conn
+                .query_row("SELECT conversation FROM antigravity_sessions WHERE launch=?1", [launch_id], |r| r.get(0))
+                .unwrap();
+            assert_eq!(bound, CONVERSATION);
+            let dispatch_row: (Option<String>, Option<i64>) = conn
+                .query_row("SELECT conversation, after_step FROM antigravity_dispatches WHERE task=?1", [task], |r| Ok((r.get(0)?, r.get(1)?)))
+                .unwrap();
+            assert_eq!(dispatch_row, (Some(CONVERSATION.into()), Some(-1)));
+            drop(conn);
+
+            // Step 0 written in the same whole second as dispatch is observed immediately.
+            let dir = tmp.path().join(".gemini/antigravity-cli/brain").join(CONVERSATION).join(LOGS);
+            fs::create_dir_all(&dir).unwrap();
+            let same_sec_ms = (probe.at_ms / 1000) * 1000;
+            fs::write(dir.join("transcript.jsonl"), input_line("Warm first prompt", 0, same_sec_ms)).unwrap();
+            assert!(probe.observed(&db));
+        }
+
+        // Case 2: SessionStart with lastUserInput after truncated step-0 USER_INPUT (with transcript_full.jsonl).
+        {
+            let tmp = tempfile::tempdir().unwrap();
+            let db = history::History::open_at(&tmp.path().join("db")).unwrap();
+            let workspace = tmp.path().join("bot");
+            fs::create_dir_all(&workspace).unwrap();
+            fs::write(workspace.join(".swarmhub-workspace"), b"").unwrap();
+            let (launch_id, key) = db
+                .start_launch("core", "bot", "", None, r#"{"harness":"Antigravity CLI"}"#, "")
+                .unwrap()
+                .unwrap();
+            let terminal = serde_json::from_value(json!({"address":"t1","state":"live","created_ms":1})).unwrap();
+            db.finish(launch_id, history::State::Sent, None, Some(&terminal)).unwrap();
+            let (task, _) = db.start_task("core", &terminal, "Long prompt with notes", None, false, &[]).unwrap();
+            let probe = Dispatch::begin_at(&db, &key, Some(task), "Long prompt with notes", tmp.path().to_owned()).unwrap();
+            db.finish(task, history::State::Sent, None, None).unwrap();
+
+            let dir = tmp.path().join(".gemini/antigravity-cli/brain").join(CONVERSATION).join(LOGS);
+            fs::create_dir_all(&dir).unwrap();
+            let same_sec_ms = (probe.at_ms / 1000) * 1000;
+            let full_line = input_line("Long prompt with notes", 0, same_sec_ms);
+            let mut clipped: Value = serde_json::from_str(full_line.trim()).unwrap();
+            clipped["truncated_fields"] = json!(["content"]);
+            clipped["content"] = json!("<USER_REQUEST>\nLong prompt <truncated>");
+            fs::write(dir.join("transcript.jsonl"), format!("{clipped}\n")).unwrap();
+            fs::write(dir.join("transcript_full.jsonl"), &full_line).unwrap();
+
+            let payload = json!({
+                "conversationId": CONVERSATION,
+                "workspacePaths": [&workspace],
+                "lastUserInput": "Long prompt with notes",
+                "hookEventName": "SessionStart"
+            })
+            .to_string();
+            record_session_input(db.file(), &key, &workspace, tmp.path(), &payload).unwrap();
+
+            let dispatch_row: (Option<String>, Option<i64>) = db
+                .db()
+                .unwrap()
+                .query_row("SELECT conversation, after_step FROM antigravity_dispatches WHERE task=?1", [task], |r| Ok((r.get(0)?, r.get(1)?)))
+                .unwrap();
+            assert_eq!(dispatch_row, (Some(CONVERSATION.into()), Some(-1)));
+            assert!(probe.observed(&db));
+        }
+    }
+
+    #[test]
+    fn warm_launch_stop_populates_antigravity_sessions_and_recovers_same_second_first_reply() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = history::History::open_at(&tmp.path().join("db")).unwrap();
+        let workspace = tmp.path().join("swarm-efficiency");
+        fs::create_dir_all(&workspace).unwrap();
+        fs::write(workspace.join(".swarmhub-workspace"), b"").unwrap();
+
+        // Warm launch with usage_thread=NULL and no antigravity_sessions row.
+        let (launch_id, key) = db
+            .start_launch("core", "swarm-efficiency", "", None, r#"{"harness":"Antigravity CLI"}"#, "")
+            .unwrap()
+            .unwrap();
+        let terminal = serde_json::from_value(json!({"address":"t1","state":"live","created_ms":1})).unwrap();
+        db.finish(launch_id, history::State::Sent, None, Some(&terminal)).unwrap();
+
+        // Dispatch #1 (like j#44940) and Dispatch #2 (like j#44970) both sent while conversation=NULL,
+        // and accepted by agy in the same calendar second (dispatched_ms = created_at + 343ms / + 495ms).
+        let (task1, _) = db.start_task("core", &terminal, "Check message routing", None, false, &[]).unwrap();
+        let d1 = Dispatch::begin_at(&db, &key, Some(task1), "Check message routing", tmp.path().to_owned()).unwrap();
+        let base_sec_ms = (d1.at_ms / 1000) * 1000;
+        db.db().unwrap().execute(
+            "UPDATE antigravity_dispatches SET dispatched_ms=?1 WHERE task=?2",
+            params![base_sec_ms + 343, task1],
+        ).unwrap();
+        db.finish(task1, history::State::Sent, None, None).unwrap();
+
+        let (task2, _) = db.start_task("core", &terminal, "Second unbound prompt", None, false, &[]).unwrap();
+        let _d2 = Dispatch::begin_at(&db, &key, Some(task2), "Second unbound prompt", tmp.path().to_owned()).unwrap();
+        let sec2_ms = base_sec_ms + 60_000;
+        db.db().unwrap().execute(
+            "UPDATE antigravity_dispatches SET dispatched_ms=?1 WHERE task=?2",
+            params![sec2_ms + 495, task2],
+        ).unwrap();
+        db.finish(task2, history::State::Sent, None, None).unwrap();
+
+        // Also test reconcile_dispatches_in for an unconfirmed step-0 send.
+        let (task3, _) = db.start_task("core", &terminal, "Trigger status", None, false, &[]).unwrap();
+        let _d3 = Dispatch::begin_at(&db, &key, Some(task3), "Trigger status", tmp.path().to_owned()).unwrap();
+        let sec3_ms = base_sec_ms + 120_000;
+        db.db().unwrap().execute(
+            "UPDATE antigravity_dispatches SET dispatched_ms=?1 WHERE task=?2",
+            params![sec3_ms - 106, task3],
+        ).unwrap();
+        db.finish(task3, history::State::Sent, None, None).unwrap();
+
+        let dir = tmp.path().join(".gemini/antigravity-cli/brain").join(CONVERSATION).join(LOGS);
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("transcript.jsonl");
+        let transcript = format!(
+            "{}{}\n{}{}\n{}{}\n",
+            input_line("Check message routing", 0, base_sec_ms),
+            json!({"type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE","step_index":40,"content":"Short answer: no extra hops."}),
+            input_line("Second unbound prompt", 43, sec2_ms),
+            json!({"type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE","step_index":57,"content":"Second reply."}),
+            input_line("Trigger status", 58, sec3_ms),
+            json!({"type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE","step_index":83,"content":"Status update on open todos."}),
+        );
+        fs::write(&file, &transcript).unwrap();
+
+        // Suppose Stop #1 and #2 were lost, and Stop #3 finally succeeds (like j#45053).
+        let stop_payload = json!({
+            "conversationId": CONVERSATION,
+            "transcriptPath": &file,
+            "workspacePaths": [&workspace],
+            "terminationReason": "NO_TOOL_CALL",
+            "fullyIdle": true
+        })
+        .to_string();
+        capture_stop(db.file(), &key, &workspace, tmp.path(), &stop_payload).unwrap();
+
+        // Stop MUST populate antigravity_sessions even though SessionStart never fired.
+        let bound: String = db
+            .db()
+            .unwrap()
+            .query_row("SELECT conversation FROM antigravity_sessions WHERE launch=?1", [launch_id], |r| r.get(0))
+            .unwrap();
+        assert_eq!(bound, CONVERSATION);
+
+        // Now recovery runs (e.g. on next poll or before next dispatch) and MUST recover BOTH earlier
+        // unbound same-second turns (step 40 for task1 and step 57 for task2).
+        let log = Transcript::read(&file, STEPS_READ_LIMIT).unwrap().unwrap();
+        recover_replies(db.file(), &key, CONVERSATION, &file, &log).unwrap();
+
+        let conn = db.db().unwrap();
+        let mut replies: Vec<(String, String)> = conn
+            .prepare("SELECT event_key, text FROM journal WHERE reply_for=?1 AND kind='reply' ORDER BY event_key")
+            .unwrap()
+            .query_map([&key], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        replies.sort();
+        assert_eq!(
+            replies,
+            vec![
+                (format!("agy:{CONVERSATION}:40"), "Short answer: no extra hops.".into()),
+                (format!("agy:{CONVERSATION}:57"), "Second reply.".into()),
+                (format!("agy:{CONVERSATION}:83"), "Status update on open todos.".into()),
+            ]
+        );
+
+        // Cross-conversation guard still blocks foreign Stops now that Stop populated antigravity_sessions.
+        let foreign_file = write_conversation_transcript(
+            tmp.path(),
+            OTHER,
+            "Foreign prompt",
+            "Foreign leaked answer",
+            sec3_ms + 5000,
+            1,
+        );
+        let foreign_stop = json!({
+            "conversationId": OTHER,
+            "transcriptPath": &foreign_file,
+            "workspacePaths": [&workspace],
+            "terminationReason": "NO_TOOL_CALL",
+            "fullyIdle": true
+        })
+        .to_string();
+        capture_stop(db.file(), &key, &workspace, tmp.path(), &foreign_stop).unwrap();
+        let reply_count: i64 = conn
+            .query_row("SELECT count(*) FROM journal WHERE reply_for=?1 AND kind='reply'", [&key], |r| r.get(0))
+            .unwrap();
+        assert_eq!(reply_count, 3, "foreign conversation must remain blocked after Stop binds session");
+    }
+
+    #[test]
+    fn helper_final_answer_publishes_after_schedule_timers_and_honors_stop_fully_idle() {
+        let (tmp, db, _task, probe, file) = dispatch_fixture();
+        let helper_dir = tmp.path().join("fix-codex-v177-worktree");
+        fs::create_dir_all(&helper_dir).unwrap();
+        let (_, parent_key) = db
+            .start_launch("core", "parent-bot", "Parent", None, "{}", "")
+            .unwrap()
+            .unwrap();
+        db.db()
+            .unwrap()
+            .execute(
+                "INSERT INTO helpers (launch,parent_key,name,difficulty,template,model)
+                 SELECT id,?2,'fix-codex-v177','medium','swarmhub-antigravity','gemini-4-hydrogen-medium'
+                 FROM journal WHERE launch_key=?1",
+                params![&probe.launch, &parent_key],
+            )
+            .unwrap();
+
+        // Reproduce the exact 1c8ab1ee (fix-codex-v177) background-task + schedule-timer sequence:
+        // 1) task-70 starts running tests in background.
+        // 2) task-74 (one-shot Timer with TimerCondition="any") fires via SYSTEM_MESSAGE whose content
+        //    is only the timer prompt (no "finished" keyword).
+        // 3) task-94 (one-shot Timer with TimerCondition="any") is auto-cancelled when task-70 finishes
+        //    at step 96, emitting NO separate SYSTEM_MESSAGE for task-94.
+        // 4) Step 101 writes the helper's complete final answer.
+        let steps_before_done = [
+            input_line("Fix codex startup", 0, probe.at_ms).trim_end().to_owned(),
+            json!({
+                "step_index": 70,
+                "type": "GENERIC",
+                "source": "MODEL",
+                "status": "RUNNING",
+                "content": format!("Created At: 2026-12-16T05:17:17+01:00\nTool is running as a background task with task id: {CONVERSATION}/task-70\nTask Description: cargo test")
+            }).to_string(),
+            json!({
+                "step_index": 73,
+                "type": "PLANNER_RESPONSE",
+                "source": "MODEL",
+                "status": "DONE",
+                "tool_calls": [{"name": "schedule", "args": {"DurationSeconds": "120", "Prompt": "\"Check if task-70 finished\"", "TimerCondition": "\"any\""}}]
+            }).to_string(),
+            json!({
+                "step_index": 74,
+                "type": "GENERIC",
+                "source": "MODEL",
+                "status": "RUNNING",
+                "content": format!("Created At: 2026-12-16T05:21:33+01:00\nTool is running as a background task with task id: {CONVERSATION}/task-74\nTask Description: Timer: 2m, Prompt: Check if task-70 finished")
+            }).to_string(),
+            json!({
+                "step_index": 75,
+                "type": "PLANNER_RESPONSE",
+                "source": "MODEL",
+                "status": "DONE",
+                "content": "task-70 is still compiling; continuing to wait.",
+                "input_tokens": 200,
+                "output_tokens": 20,
+                "model": "gemini-4-hydrogen-medium"
+            }).to_string(),
+            json!({
+                "step_index": 76,
+                "type": "SYSTEM_MESSAGE",
+                "source": "SYSTEM",
+                "status": "DONE",
+                "content": format!("<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-16T04:23:33Z sender={CONVERSATION}/task-74 priority=MESSAGE_PRIORITY_HIGH content=Check if task-70 finished\n</SYSTEM_MESSAGE>")
+            }).to_string(),
+            json!({
+                "step_index": 93,
+                "type": "PLANNER_RESPONSE",
+                "source": "MODEL",
+                "status": "DONE",
+                "tool_calls": [{"name": "schedule", "args": {"DurationSeconds": "90", "Prompt": "\"Check task-70\"", "TimerCondition": "\"any\""}}]
+            }).to_string(),
+            json!({
+                "step_index": 94,
+                "type": "GENERIC",
+                "source": "MODEL",
+                "status": "RUNNING",
+                "content": format!("Created At: 2026-12-16T05:27:52+01:00\nTool is running as a background task with task id: {CONVERSATION}/task-94\nTask Description: Timer: 1m 30s, Prompt: Check task-70")
+            }).to_string(),
+            json!({
+                "step_index": 95,
+                "type": "PLANNER_RESPONSE",
+                "source": "MODEL",
+                "status": "DONE",
+                "content": "core::tests:: passed; waiting for helpers:: to finish.",
+                "input_tokens": 300,
+                "output_tokens": 25,
+                "model": "gemini-4-hydrogen-medium"
+            }).to_string(),
+        ].join("\n") + "\n";
+
+        fs::write(&file, &steps_before_done).unwrap();
+        let stop_without_idle = json!({
+            "workspacePaths": [&helper_dir],
+            "conversationId": CONVERSATION,
+            "transcriptPath": &file,
+            "terminationReason": "NO_TOOL_CALL"
+        }).to_string();
+
+        // While task-70 and task-94 are running, step 95 interim reply is suppressed,
+        // yet antigravity_sessions IS populated.
+        capture_stop(db.file(), &probe.launch, &helper_dir, tmp.path(), &stop_without_idle).unwrap();
+        {
+            let conn = db.db().unwrap();
+            let count: i64 = conn
+                .query_row("SELECT count(*) FROM journal WHERE reply_for=?1 AND kind='reply'", [&probe.launch], |r| r.get(0))
+                .unwrap();
+            assert_eq!(count, 0);
+            let bound: String = conn
+                .query_row("SELECT s.conversation FROM antigravity_sessions s JOIN journal j ON j.id=s.launch WHERE j.launch_key=?1", [&probe.launch], |r| r.get(0))
+                .unwrap();
+            assert_eq!(bound, CONVERSATION);
+        }
+
+        // Now task-70 finishes at step 96 (which auto-cancels task-94) and helper emits step 101 final answer.
+        let completed = format!(
+            "{steps_before_done}{}\n{}\n",
+            json!({
+                "step_index": 96,
+                "type": "SYSTEM_MESSAGE",
+                "source": "SYSTEM",
+                "status": "DONE",
+                "content": format!("<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-16T04:28:47Z sender={CONVERSATION}/task-70 priority=MESSAGE_PRIORITY_HIGH content=Task id \"{CONVERSATION}/task-70\" finished with result:\nok\n</SYSTEM_MESSAGE>")
+            }),
+            json!({
+                "step_index": 101,
+                "type": "PLANNER_RESPONSE",
+                "source": "MODEL",
+                "status": "DONE",
+                "content": "### Root-Cause Trace\nFixed and tested.",
+                "input_tokens": 400,
+                "output_tokens": 100,
+                "model": "gemini-4-hydrogen-medium"
+            }),
+        );
+        fs::write(&file, &completed).unwrap();
+
+        // Even WITHOUT fullyIdle in the Stop payload, timer tracking sees task-74 fired and task-94 cancelled.
+        let log = Transcript::read(&file, USAGE_LIMIT).unwrap().unwrap();
+        assert!(has_active_background_tasks(&log, 95));
+        assert!(!has_active_background_tasks(&log, 101));
+
+        // Explicit fullyIdle: false still suppresses the reply.
+        let stop_not_idle = json!({
+            "workspacePaths": [&helper_dir],
+            "conversationId": CONVERSATION,
+            "transcriptPath": &file,
+            "terminationReason": "NO_TOOL_CALL",
+            "fullyIdle": false
+        }).to_string();
+        capture_stop(db.file(), &probe.launch, &helper_dir, tmp.path(), &stop_not_idle).unwrap();
+        assert_eq!(
+            db.db().unwrap().query_row("SELECT count(*) FROM journal WHERE reply_for=?1 AND kind='reply'", [&probe.launch], |r| r.get::<_, i64>(0)).unwrap(),
+            0
+        );
+
+        // Authoritative fullyIdle: true publishes the final answer even if an unrecognised background task existed.
+        let stop_idle = json!({
+            "workspacePaths": [&helper_dir],
+            "conversationId": CONVERSATION,
+            "transcriptPath": &file,
+            "terminationReason": "NO_TOOL_CALL",
+            "fullyIdle": true
+        }).to_string();
+        capture_stop(db.file(), &probe.launch, &helper_dir, tmp.path(), &stop_idle).unwrap();
+        let saved: String = db
+            .db()
+            .unwrap()
+            .query_row("SELECT text FROM journal WHERE reply_for=?1 AND kind='reply'", [&probe.launch], |r| r.get(0))
+            .unwrap();
+        assert_eq!(saved, "### Root-Cause Trace\nFixed and tested.");
+    }
+
+    #[test]
+    fn capture_stop_retries_transient_sqlite_busy_lock_and_saves_reply_and_session() {
+        let (tmp, db, _task, probe, file) = dispatch_fixture();
+        let workspace = tmp.path().join("bot-busy");
+        fs::create_dir_all(&workspace).unwrap();
+        fs::write(workspace.join(".swarmhub-workspace"), b"").unwrap();
+        let model = json!({"type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE","step_index":6,"content":"Saved after transient busy lock."});
+        fs::write(&file, format!("{}{model}\n", input_line("Audit", 5, probe.at_ms))).unwrap();
+
+        let db_path = db.file().to_path_buf();
+        let (tx_locked, rx_locked) = std::sync::mpsc::channel();
+        let locker = std::thread::spawn(move || {
+            let mut conn = history::connection(&db_path).unwrap();
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).unwrap();
+            tx_locked.send(()).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(250));
+            tx.commit().unwrap();
+        });
+        rx_locked.recv().unwrap();
+
+        let payload = json!({
+            "conversationId": CONVERSATION,
+            "transcriptPath": &file,
+            "workspacePaths": [&workspace],
+            "terminationReason": "NO_TOOL_CALL",
+            "fullyIdle": true
+        })
+        .to_string();
+        capture_stop(db.file(), &probe.launch, &workspace, tmp.path(), &payload).unwrap();
+        locker.join().unwrap();
+
+        let conn = db.db().unwrap();
+        let saved: String = conn
+            .query_row("SELECT text FROM journal WHERE reply_for=?1 AND kind='reply'", [&probe.launch], |r| r.get(0))
+            .unwrap();
+        assert_eq!(saved, "Saved after transient busy lock.");
+        let bound: String = conn
+            .query_row("SELECT s.conversation FROM antigravity_sessions s JOIN journal j ON j.id=s.launch WHERE j.launch_key=?1", [&probe.launch], |r| r.get(0))
+            .unwrap();
+        assert_eq!(bound, CONVERSATION);
+    }
+
+    #[test]
+    fn bind_session_excludes_already_replied_dispatches_across_receipt_links_and_answers() {
+        for mode in ["receipt", "reply_link", "answers_task"] {
+            let tmp = tempfile::tempdir().unwrap();
+            let db = history::History::open_at(&tmp.path().join("db")).unwrap();
+            let workspace = tmp.path().join("bot");
+            fs::create_dir_all(&workspace).unwrap();
+            fs::write(workspace.join(".swarmhub-workspace"), b"").unwrap();
+            let (launch_id, key) = db
+                .start_launch("core", "bot", "", None, r#"{"harness":"Antigravity CLI"}"#, "")
+                .unwrap()
+                .unwrap();
+            let terminal = serde_json::from_value(json!({"address":"t1","state":"live","created_ms":1})).unwrap();
+            db.finish(launch_id, history::State::Sent, None, Some(&terminal)).unwrap();
+
+            // Prior unbound dispatch (state='sent', conversation=NULL) that was ALREADY replied.
+            let (task1, _) = db.start_task("core", &terminal, "Repeat prompt", None, false, &[]).unwrap();
+            let _d1 = Dispatch::begin_at(&db, &key, Some(task1), "Repeat prompt", tmp.path().to_owned()).unwrap();
+            db.finish(task1, history::State::Sent, None, None).unwrap();
+            {
+                let conn = db.db().unwrap();
+                let reply_id: i64 = conn
+                    .query_row(
+                        "INSERT INTO journal (reply_for, core_id, address, created_ms, agent, kind, state, text, detail, at_ms, answers_task)
+                         VALUES (?1, 'core', 't1', 1, 'bot', 'reply', 'received', 'Done', 'Antigravity CLI', ?2, ?3)
+                         RETURNING id",
+                        params![
+                            &key,
+                            history::now(),
+                            (mode == "answers_task").then_some(task1)
+                        ],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                if mode == "receipt" {
+                    conn.execute(
+                        "INSERT INTO task_reply_receipts(task, reply) VALUES (?1, ?2)",
+                        params![task1, reply_id],
+                    )
+                    .unwrap();
+                } else if mode == "reply_link" {
+                    conn.execute(
+                        "INSERT INTO journal_reply_links(reply_id, task_id) VALUES (?1, ?2)",
+                        params![reply_id, task1],
+                    )
+                    .unwrap();
+                }
+            }
+
+            // 1. A `/new` session with cursor == -1 and NO new dispatch must NOT bind to already-replied task1.
+            let new_session = Session {
+                conversation_id: OTHER.into(),
+                workspace_paths: vec![workspace.clone()],
+                cwd: None,
+                prompt: None,
+            };
+            bind_session(db.file(), &key, &new_session, tmp.path()).unwrap();
+            let task1_conv: Option<String> = db
+                .db()
+                .unwrap()
+                .query_row("SELECT conversation FROM antigravity_dispatches WHERE task=?1", [task1], |r| r.get(0))
+                .unwrap();
+            assert_eq!(task1_conv, None, "mode={mode}: /new must not bind already-replied task1");
+
+            // 2. A fresh unbound dispatch with the SAME prompt within 135s MUST still match uniquely
+            //    (HAVING count(*)=1 must not be broken by already-replied task1).
+            db.db().unwrap().execute("DELETE FROM antigravity_sessions", []).unwrap();
+            let (task2, _) = db.start_task("core", &terminal, "Repeat prompt", None, false, &[]).unwrap();
+            let _d2 = Dispatch::begin_at(&db, &key, Some(task2), "Repeat prompt", tmp.path().to_owned()).unwrap();
+            db.finish(task2, history::State::Sent, None, None).unwrap();
+
+            let next_session = Session {
+                conversation_id: CONVERSATION.into(),
+                workspace_paths: vec![workspace.clone()],
+                cwd: None,
+                prompt: Some("Repeat prompt".into()),
+            };
+            bind_session(db.file(), &key, &next_session, tmp.path()).unwrap();
+            let conn = db.db().unwrap();
+            let t1_conv: Option<String> = conn
+                .query_row("SELECT conversation FROM antigravity_dispatches WHERE task=?1", [task1], |r| r.get(0))
+                .unwrap();
+            let t2_row: (Option<String>, Option<i64>) = conn
+                .query_row("SELECT conversation, after_step FROM antigravity_dispatches WHERE task=?1", [task2], |r| Ok((r.get(0)?, r.get(1)?)))
+                .unwrap();
+            assert_eq!(t1_conv, None, "mode={mode}: task1 must remain untouched");
+            assert_eq!(t2_row, (Some(CONVERSATION.into()), Some(-1)), "mode={mode}: task2 must bind uniquely");
+        }
+    }
+
+    #[test]
+    fn session_start_after_step_one_does_not_mask_matching_step_zero() {
+        for with_prompt in [true, false] {
+            let tmp = tempfile::tempdir().unwrap();
+            let db = history::History::open_at(&tmp.path().join("db")).unwrap();
+            let workspace = tmp.path().join("bot");
+            fs::create_dir_all(&workspace).unwrap();
+            fs::write(workspace.join(".swarmhub-workspace"), b"").unwrap();
+            let (launch_id, key) = db
+                .start_launch("core", "bot", "", None, r#"{"harness":"Antigravity CLI"}"#, "")
+                .unwrap()
+                .unwrap();
+            let terminal = serde_json::from_value(json!({"address":"t1","state":"live","created_ms":1})).unwrap();
+            db.finish(launch_id, history::State::Sent, None, Some(&terminal)).unwrap();
+
+            let prompt = "Audit after step 1";
+            let (task, _) = db.start_task("core", &terminal, prompt, None, false, &[]).unwrap();
+            let probe = Dispatch::begin_at(&db, &key, Some(task), prompt, tmp.path().to_owned()).unwrap();
+            db.finish(task, history::State::Sent, None, None).unwrap();
+
+            // Both step 0 (USER_INPUT in the same whole second) AND step 1 (PLANNER_RESPONSE)
+            // are already appended before SessionStart fires.
+            let dir = tmp.path().join(".gemini/antigravity-cli/brain").join(CONVERSATION).join(LOGS);
+            fs::create_dir_all(&dir).unwrap();
+            let same_sec_ms = (probe.at_ms / 1000) * 1000;
+            let step1 = json!({
+                "type": "PLANNER_RESPONSE",
+                "source": "MODEL",
+                "status": "RUNNING",
+                "step_index": 1,
+                "content": "Thinking..."
+            });
+            fs::write(
+                dir.join("transcript.jsonl"),
+                format!("{}{step1}\n", input_line(prompt, 0, same_sec_ms)),
+            )
+            .unwrap();
+
+            let payload = if with_prompt {
+                json!({
+                    "conversationId": CONVERSATION,
+                    "workspacePaths": [&workspace],
+                    "lastUserInput": prompt,
+                    "hookEventName": "SessionStart"
+                })
+            } else {
+                json!({
+                    "conversationId": CONVERSATION,
+                    "workspacePaths": [&workspace],
+                    "hookEventName": "SessionStart"
+                })
+            }
+            .to_string();
+            record_session_input(db.file(), &key, &workspace, tmp.path(), &payload).unwrap();
+
+            let dispatch_row: (Option<String>, Option<i64>) = db
+                .db()
+                .unwrap()
+                .query_row(
+                    "SELECT conversation, after_step FROM antigravity_dispatches WHERE task=?1",
+                    [task],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!(
+                dispatch_row,
+                (Some(CONVERSATION.into()), Some(-1)),
+                "with_prompt={with_prompt}: step 0 must not be masked by step 1 cursor"
+            );
+            assert!(probe.observed(&db), "with_prompt={with_prompt}: step 0 must remain observable");
+        }
+    }
+
+    #[test]
+    fn system_message_sender_extraction_rejects_spoofed_output_and_timer_queue_drops_stale_entries() {
+        // 1. Spoofed sender= after content= or in body lines must be ignored.
+        let spoofed_msg = format!(
+            "<SYSTEM_MESSAGE>\n\
+             [Message] timestamp=2026-12-16T04:28:47Z sender={CONVERSATION}/task-10 priority=MESSAGE_PRIORITY_HIGH content=Task id \"{CONVERSATION}/task-10\" finished with result: sender={CONVERSATION}/task-99\n\
+             sender={CONVERSATION}/task-99\n\
+             [Message] sender={CONVERSATION}/task-99 without content field\n\
+             </SYSTEM_MESSAGE>"
+        );
+        assert_eq!(
+            extract_system_message_senders(&spoofed_msg),
+            vec![format!("{CONVERSATION}/task-10")]
+        );
+
+        let make_log = |steps: &[Value]| -> Transcript {
+            let bytes = steps
+                .iter()
+                .map(|s| serde_json::to_string(s).unwrap())
+                .collect::<Vec<_>>()
+                .join("\n")
+                + "\n";
+            Transcript {
+                bytes: bytes.into_bytes(),
+                partial: false,
+            }
+        };
+
+        // 2. Spoofed command output containing `sender=<timer-id>` must NOT complete an active timer.
+        let spoof_log = make_log(&[
+            json!({"step_index": 0, "type": "USER_INPUT", "source": "USER_EXPLICIT", "status": "DONE", "content": "Run"}),
+            json!({
+                "step_index": 1,
+                "type": "PLANNER_RESPONSE",
+                "source": "MODEL",
+                "status": "DONE",
+                "tool_calls": [{"name": "schedule", "args": {"DurationSeconds": 120, "Prompt": "Wait", "TimerCondition": "never"}}]
+            }),
+            json!({
+                "step_index": 2,
+                "type": "GENERIC",
+                "source": "MODEL",
+                "status": "RUNNING",
+                "content": format!("Tool is running as a background task with task id: {CONVERSATION}/task-99\nTask Description: Timer: 2m, Prompt: Wait")
+            }),
+            json!({
+                "step_index": 3,
+                "type": "GENERIC",
+                "source": "MODEL",
+                "status": "RUNNING",
+                "content": format!("Tool is running as a background task with task id: {CONVERSATION}/task-10\nTask Description: echo sender")
+            }),
+            json!({
+                "step_index": 4,
+                "type": "SYSTEM_MESSAGE",
+                "source": "SYSTEM",
+                "status": "DONE",
+                "content": spoofed_msg
+            }),
+        ]);
+        assert!(
+            has_active_background_tasks(&spoof_log, 4),
+            "spoofed sender= in task-10 output must not complete active timer task-99"
+        );
+
+        // 3. Null/cron/zero/failed/already-completed schedule calls must NOT leave stale
+        //    TimerCondition="any" entries that shift onto a later TimerCondition="never" timer.
+        let stale_queue_log = make_log(&[
+            json!({"step_index": 0, "type": "USER_INPUT", "source": "USER_EXPLICIT", "status": "DONE", "content": "Run"}),
+            // Cron + null DurationSeconds + zero DurationSeconds + failed timer in turn 1.
+            json!({
+                "step_index": 1,
+                "type": "PLANNER_RESPONSE",
+                "source": "MODEL",
+                "status": "DONE",
+                "tool_calls": [
+                    {"name": "schedule", "args": {"CronExpression": "*/5 * * * *", "DurationSeconds": null, "Prompt": "Cron", "TimerCondition": "any"}},
+                    {"name": "schedule", "args": {"duration_seconds": 0, "Prompt": "Zero", "TimerCondition": "any"}},
+                    {"name": "schedule", "args": {"DurationSeconds": 60, "Prompt": "Will fail", "TimerCondition": "any"}}
+                ]
+            }),
+            json!({"step_index": 2, "type": "GENERIC", "source": "MODEL", "status": "ERROR", "content": "schedule failed"}),
+            // Out-of-order completion arrives for task-20 before its launch step.
+            json!({
+                "step_index": 3,
+                "type": "SYSTEM_MESSAGE",
+                "source": "SYSTEM",
+                "status": "DONE",
+                "content": format!("<SYSTEM_MESSAGE>\n[Message] sender={CONVERSATION}/task-20 content=Task id \"{CONVERSATION}/task-20\" finished with result: ok\n</SYSTEM_MESSAGE>")
+            }),
+            // Turn 2: parallel failed schedule + already-completed task-20 (any) + real task-21 (never, snake_case).
+            json!({
+                "step_index": 4,
+                "type": "PLANNER_RESPONSE",
+                "source": "MODEL",
+                "status": "DONE",
+                "tool_calls": [
+                    {"name": "schedule", "args": {"DurationSeconds": 30, "Prompt": "Parallel fail", "TimerCondition": "any"}},
+                    {"name": "schedule", "args": {"DurationSeconds": 45, "Prompt": "Already done", "TimerCondition": "any"}},
+                    {"name": "schedule", "args": {"duration_seconds": 90, "Prompt": "Keep waiting", "timer_condition": "never"}}
+                ]
+            }),
+            json!({"step_index": 5, "type": "TOOL_CALL", "source": "MODEL", "name": "schedule", "status": "ERROR", "args": {"DurationSeconds": 30, "TimerCondition": "any"}, "content": "invalid"}),
+            json!({
+                "step_index": 6,
+                "type": "GENERIC",
+                "source": "MODEL",
+                "status": "RUNNING",
+                "content": format!("Tool is running as a background task with task id: {CONVERSATION}/task-20\nTask Description: Timer: 45s, Prompt: Already done")
+            }),
+            json!({
+                "step_index": 7,
+                "type": "GENERIC",
+                "source": "MODEL",
+                "status": "RUNNING",
+                "content": format!("Tool is running as a background task with task id: {CONVERSATION}/task-21\nTask Description: Timer: 1m 30s, Prompt: Keep waiting")
+            }),
+            // An unrelated system message arrives: must NOT cancel task-21 because its condition is "never".
+            json!({
+                "step_index": 8,
+                "type": "SYSTEM_MESSAGE",
+                "source": "SYSTEM",
+                "status": "DONE",
+                "content": format!("<SYSTEM_MESSAGE>\n[Message] sender={CONVERSATION}/task-50 content=Task id \"{CONVERSATION}/task-50\" finished with result: ok\n</SYSTEM_MESSAGE>")
+            }),
+        ]);
+        assert!(
+            has_active_background_tasks(&stale_queue_log, 8),
+            "stale schedule conditions must not leak onto task-21 (TimerCondition=never)"
+        );
+    }
+
+    #[test]
+    fn bind_session_retries_transient_sqlite_busy_lock_and_save_final_preserves_rusqlite_error() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = history::History::open_at(&tmp.path().join("db")).unwrap();
+        let workspace = tmp.path().join("bot-busy-bind");
+        fs::create_dir_all(&workspace).unwrap();
+        fs::write(workspace.join(".swarmhub-workspace"), b"").unwrap();
+        let (launch_id, key) = db
+            .start_launch("core", "bot", "", None, r#"{"harness":"Antigravity CLI"}"#, "")
+            .unwrap()
+            .unwrap();
+        let terminal = serde_json::from_value(json!({"address":"t1","state":"live","created_ms":1})).unwrap();
+        db.finish(launch_id, history::State::Sent, None, Some(&terminal)).unwrap();
+        let (task, _) = db.start_task("core", &terminal, "Busy bind prompt", None, false, &[]).unwrap();
+        let _probe = Dispatch::begin_at(&db, &key, Some(task), "Busy bind prompt", tmp.path().to_owned()).unwrap();
+        db.finish(task, history::State::Sent, None, None).unwrap();
+
+        let db_path = db.file().to_path_buf();
+        let (tx_locked, rx_locked) = std::sync::mpsc::channel();
+        let locker = std::thread::spawn(move || {
+            let mut conn = history::connection(&db_path).unwrap();
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).unwrap();
+            tx_locked.send(()).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(250));
+            tx.commit().unwrap();
+        });
+        rx_locked.recv().unwrap();
+
+        let session = Session {
+            conversation_id: CONVERSATION.into(),
+            workspace_paths: vec![workspace.clone()],
+            cwd: None,
+            prompt: Some("Busy bind prompt".into()),
+        };
+        bind_session(db.file(), &key, &session, tmp.path()).unwrap();
+        locker.join().unwrap();
+
+        {
+            let conn = db.db().unwrap();
+            let bound: String = conn
+                .query_row("SELECT conversation FROM antigravity_sessions WHERE launch=?1", [launch_id], |r| r.get(0))
+                .unwrap();
+            assert_eq!(bound, CONVERSATION);
+            let dispatch_conv: Option<String> = conn
+                .query_row("SELECT conversation FROM antigravity_dispatches WHERE task=?1", [task], |r| r.get(0))
+                .unwrap();
+            assert_eq!(dispatch_conv.as_deref(), Some(CONVERSATION));
+        }
+
+        // Verify save_final preserves rusqlite::Error from publish_hook_reply_on instead of
+        // erasing it to a string error (so run_hook_write's downcast_ref::<rusqlite::Error>() works).
+        let file = write_conversation_transcript(
+            tmp.path(),
+            CONVERSATION,
+            "Busy bind prompt",
+            "Answer triggering db error",
+            history::now(),
+            1,
+        );
+        db.db()
+            .unwrap()
+            .execute_batch(
+                "CREATE TRIGGER reject_reply BEFORE INSERT ON journal WHEN NEW.kind='reply'
+                 BEGIN SELECT RAISE(ABORT, 'forced_sqlite_error'); END;",
+            )
+            .unwrap();
+        let payload = json!({
+            "conversationId": CONVERSATION,
+            "transcriptPath": &file,
+            "workspacePaths": [&workspace],
+            "terminationReason": "NO_TOOL_CALL",
+            "fullyIdle": true
+        })
+        .to_string();
+        let err = capture_stop(db.file(), &key, &workspace, tmp.path(), &payload).unwrap_err();
+        assert!(
+            err.downcast_ref::<rusqlite::Error>().is_some(),
+            "save_final must preserve rusqlite::Error for busy-retry downcasting, got: {err}"
+        );
     }
 }
