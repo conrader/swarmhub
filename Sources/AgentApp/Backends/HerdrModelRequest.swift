@@ -248,6 +248,12 @@ struct HerdrModelPlan: Equatable, Sendable {
     }
 }
 
+/// What to do with a model change that did not apply.
+enum HerdrModelMiss: Equatable, Sendable {
+    case tellAndKeep(String)
+    case tellAndFinish(String)
+}
+
 /// Why a model request changed nothing. `text` says it to the person, and to the main bot so it can correct itself.
 enum HerdrModelRefusal: Error, Equatable, Sendable {
     case noBots
@@ -263,6 +269,12 @@ enum HerdrModelRefusal: Error, Equatable, Sendable {
 
     /// A server that could not be read is not the request's fault: the request stays, to be applied later.
     var isTemporary: Bool { if case .unreadable = self { return true } else { return false } }
+
+    /// How a finished reply reports a change that did not apply. An unread server is still said in the chat, and the
+    /// request stays so it can be applied once the server answers. Every other miss is finished.
+    var miss: HerdrModelMiss {
+        isTemporary ? .tellAndKeep(text) : .tellAndFinish(text)
+    }
 
     var text: String {
         func list(_ items: [String], limit: Int = 30) -> String {
