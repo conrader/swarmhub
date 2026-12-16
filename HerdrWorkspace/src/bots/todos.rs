@@ -1463,9 +1463,28 @@ fn contains_todo_ref(text: &str, todo_id: i64) -> bool {
     false
 }
 
-/// Matches a delimited `#<id>` token (e.g. `check-in #627`, `handoff #9499`, `(#9499)`),
-/// excluding todo references (`#todo-<id>` and `todo #<id>`).
-fn contains_hash_id(text: &str, id_num: i64) -> bool {
+const CHECKIN_HASH_QUALIFIERS: &[&str] = &["check-in", "checkin", "check in"];
+const MESSAGE_HASH_QUALIFIERS: &[&str] = &["handoff", "hand-off", "ask", "message", "msg"];
+
+fn ends_with_delimited_qualifier(before_lower: &str, qualifier: &str) -> bool {
+    let q = qualifier.trim();
+    if q.is_empty() {
+        return false;
+    }
+    let q_lower = q.to_lowercase();
+    before_lower.ends_with(&q_lower)
+        && has_word_boundary_before(before_lower, before_lower.len() - q_lower.len())
+}
+
+/// Matches a namespace-qualified `#<id>` token where one of `qualifiers` (or `extra_qualifier`)
+/// appears immediately before `#<id>` with optional whitespace, `:`, or `-` between them
+/// (case-insensitive, word-bounded before the qualifier and after `<id>`).
+fn contains_qualified_hash_id(
+    text: &str,
+    id_num: i64,
+    qualifiers: &[&str],
+    extra_qualifier: Option<&str>,
+) -> bool {
     if id_num <= 0 {
         return false;
     }
@@ -1476,11 +1495,22 @@ fn contains_hash_id(text: &str, id_num: i64) -> bool {
         let after_hash = hash_idx + 1;
         offset = after_hash;
 
-        if !has_word_boundary_before(text, hash_idx) || preceded_by_todo_word(&text[..hash_idx]) {
+        if !text[after_hash..].starts_with(&id)
+            || !has_word_boundary_after(text, after_hash + id.len())
+        {
             continue;
         }
-        if text[after_hash..].starts_with(&id)
-            && has_word_boundary_after(text, after_hash + id.len())
+        let prefix = &text[..hash_idx];
+        if preceded_by_todo_word(prefix) {
+            continue;
+        }
+        let before = prefix.trim_end_matches(|c: char| c.is_whitespace() || matches!(c, ':' | '-'));
+        let before_lower = before.to_lowercase();
+        if qualifiers
+            .iter()
+            .copied()
+            .chain(extra_qualifier)
+            .any(|q| ends_with_delimited_qualifier(&before_lower, q))
         {
             return true;
         }
@@ -1548,12 +1578,17 @@ fn has_future_eta(eta: Option<&str>, now: i64) -> bool {
     eta.and_then(parse_eta_ms).is_some_and(|ms| ms > now)
 }
 
-fn todo_mentions_hash_id(todo: &BotTodo, id: i64) -> bool {
-    contains_hash_id(&todo.title, id)
+fn todo_mentions_qualified_hash_id(
+    todo: &BotTodo,
+    id: i64,
+    qualifiers: &[&str],
+    extra_qualifier: Option<&str>,
+) -> bool {
+    contains_qualified_hash_id(&todo.title, id, qualifiers, extra_qualifier)
         || todo
             .detail
             .as_deref()
-            .is_some_and(|d| contains_hash_id(d, id))
+            .is_some_and(|d| contains_qualified_hash_id(d, id, qualifiers, extra_qualifier))
 }
 
 fn todo_mentions_bot_name(todo: &BotTodo, name: &str) -> bool {
@@ -1574,7 +1609,9 @@ fn has_linked_future_checkin(db: &Connection, todo: &BotTodo, now: i64) -> rusql
     })?;
     for row in rows {
         let (checkin_id, what) = row?;
-        if contains_todo_ref(&what, todo.id) || todo_mentions_hash_id(todo, checkin_id) {
+        if contains_todo_ref(&what, todo.id)
+            || todo_mentions_qualified_hash_id(todo, checkin_id, CHECKIN_HASH_QUALIFIERS, None)
+        {
             return Ok(true);
         }
     }
@@ -1587,31 +1624,27 @@ fn has_linked_open_handoff_or_ask(
     now: i64,
 ) -> rusqlite::Result<bool> {
     let mut stmt = db.prepare_cached(
-        "SELECT m.id, m.state, m.text, m.deadline_ms, r.name
+        "SELECT m.id, m.text, r.name
          FROM bot_messages m
          LEFT JOIN bots r ON r.id = m.receiver
-         WHERE m.sender=?1 AND m.kind IN ('handoff','ask') AND m.state IN ('open','accepted')",
+         WHERE m.sender=?1
+           AND m.kind IN ('handoff','ask')
+           AND m.state IN ('open','accepted')
+           AND (m.state = 'accepted' OR m.deadline_ms IS NULL OR m.deadline_ms > ?2)",
     )?;
-    let rows = stmt.query_map([&todo.bot_id], |r| {
+    let rows = stmt.query_map(params![todo.bot_id, now], |r| {
         Ok((
             r.get::<_, i64>(0)?,
             r.get::<_, String>(1)?,
-            r.get::<_, String>(2)?,
-            r.get::<_, Option<i64>>(3)?,
-            r.get::<_, Option<String>>(4)?,
+            r.get::<_, Option<String>>(2)?,
         ))
     })?;
     for row in rows {
-        let (msg_id, state, text, deadline_ms, receiver_name) = row?;
-        if contains_todo_ref(&text, todo.id) || todo_mentions_hash_id(todo, msg_id) {
-            return Ok(true);
-        }
-        let receiver_active =
-            state == "accepted" || (state == "open" && deadline_ms.is_none_or(|d| d > now));
-        if receiver_active
-            && receiver_name
-                .as_deref()
-                .is_some_and(|name| todo_mentions_bot_name(todo, name))
+        let (msg_id, text, receiver_name) = row?;
+        let receiver = receiver_name.as_deref();
+        if contains_todo_ref(&text, todo.id)
+            || todo_mentions_qualified_hash_id(todo, msg_id, MESSAGE_HASH_QUALIFIERS, receiver)
+            || receiver.is_some_and(|name| todo_mentions_bot_name(todo, name))
         {
             return Ok(true);
         }
@@ -2938,6 +2971,287 @@ mod tests {
         }
         // First todo is now eligible and gets nudged immediately.
         assert_eq!(tick(&history, now + 1), 1);
+    }
+
+    #[test]
+    fn follower_qualified_hash_id_prevents_bare_and_cross_namespace_collisions() {
+        // Direct parser assertions for check-in qualifiers.
+        for matching in [
+            "Waiting on check-in #7",
+            "Check-In: #7",
+            "checkin #7",
+            "checkin-#7",
+            "check in #7",
+            "check in - #7",
+            "check-in#7",
+        ] {
+            assert!(
+                contains_qualified_hash_id(matching, 7, CHECKIN_HASH_QUALIFIERS, None),
+                "expected check-in match for {matching:?}"
+            );
+        }
+        for non_matching in [
+            "PR #7",
+            "Step #7",
+            "Issue #7",
+            "Waiting (#7)",
+            "#7",
+            "handoff #7",
+            "ask #7",
+            "todo #7",
+            "mycheckin #7",
+            "check-in #70",
+        ] {
+            assert!(
+                !contains_qualified_hash_id(non_matching, 7, CHECKIN_HASH_QUALIFIERS, None),
+                "expected no check-in match for {non_matching:?}"
+            );
+        }
+
+        // Direct parser assertions for message/bot qualifiers.
+        for (text, id, receiver) in [
+            ("Waiting on handoff #9499", 9499, Some("Beta")),
+            ("Hand-Off: #9499", 9499, Some("Beta")),
+            ("ask-#9499", 9499, Some("Beta")),
+            ("message #9499", 9499, Some("Beta")),
+            ("msg - #9499", 9499, Some("Beta")),
+            ("Operator #9323", 9323, Some("Operator")),
+            ("Operator: #9323", 9323, Some("Operator")),
+            ("Op #9324", 9324, Some("Op")),
+        ] {
+            assert!(
+                contains_qualified_hash_id(text, id, MESSAGE_HASH_QUALIFIERS, receiver),
+                "expected message match for {text:?}"
+            );
+        }
+        for (text, id, receiver) in [
+            ("PR #1", 1, Some("Beta")),
+            ("Step #1", 1, Some("Beta")),
+            ("Issue #12", 12, Some("Beta")),
+            ("task #1", 1, Some("Beta")),
+            ("check-in #7", 7, Some("Beta")),
+            ("checkin #7", 7, Some("Beta")),
+            ("Waiting (#9499)", 9499, Some("Beta")),
+            ("Cooperator #9323", 9323, Some("Operator")),
+            ("Operator #9323", 9323, Some("Beta")),
+            ("handoff #94990", 9499, Some("Beta")),
+        ] {
+            assert!(
+                !contains_qualified_hash_id(text, id, MESSAGE_HASH_QUALIFIERS, receiver),
+                "expected no message match for {text:?}"
+            );
+        }
+
+        // End-to-end DB suppression checks for cross-namespace & bare #<id> non-collisions.
+        let (_dir, history) = setup();
+        let now = 250_000_i64;
+        {
+            let db = history.db().unwrap();
+            db.execute_batch(
+                "INSERT INTO bots (id, name, agent_name, main, created_ms, updated_ms)
+                 VALUES ('operator', 'Operator', 'operator-4', 0, 1000, 1000),
+                        ('tiny', 'Op', 'op-5', 0, 1000, 1000);
+                 INSERT INTO bot_work(id, started_by, owner, origin, chain, state, started_ms)
+                 VALUES(1, 'alpha', 'alpha', 'test', '[\"alpha\"]', 'open', 1000);",
+            )
+            .unwrap();
+
+            // Active future check-in #7, plus open handoffs #1, #12, #9499, #9323 (Operator), #9324 (Op).
+            db.execute(
+                "INSERT INTO bot_checkins(id, bot, what, schedule, next_ms, state, enabled, created_ms)
+                 VALUES(7, 'alpha', 'Unrelated scheduled check', '{\"kind\":\"once\"}', ?1, 'planned', 1, 1000)",
+                [now + 3_600_000],
+            )
+            .unwrap();
+            db.execute_batch(
+                "INSERT INTO bot_messages(id, work, kind, sender, receiver, text, state, sent_ms) VALUES
+                    (1, 1, 'handoff', 'alpha', 'beta', 'Unrelated #1', 'open', 1000),
+                    (12, 1, 'ask', 'alpha', 'beta', 'Unrelated #12', 'open', 1000),
+                    (9499, 1, 'handoff', 'alpha', 'beta', 'Ship patch', 'open', 1000),
+                    (9323, 1, 'handoff', 'alpha', 'operator', 'Verify DNS', 'open', 1000),
+                    (9324, 1, 'handoff', 'alpha', 'tiny', 'Quick op check', 'open', 1000);",
+            )
+            .unwrap();
+
+            let make_todo = |title: &str, detail: &str| {
+                create_one(
+                    &db,
+                    "alpha",
+                    Placement {
+                        detail: Some(detail.into()),
+                        ..Default::default()
+                    }
+                    .into_item(title.into(), Some("in_progress".into()), None),
+                    "bot",
+                    1000,
+                    None,
+                )
+                .unwrap()
+                .unwrap()
+            };
+
+            // Bare PR #1, Step #1, Issue #12, and cross-namespace `handoff #7` (when only check-in #7 exists)
+            // must NOT falsely suppress.
+            for (title, detail) in [
+                ("Merge PR #1", "Review PR #1 comments"),
+                ("Run Step #1", "Finish Step #1 verification"),
+                ("Triage Issue #12", "Reproduce Issue #12 locally"),
+                ("Cross-namespace handoff", "Waiting on handoff #7"),
+                ("Bare hash only", "Tracking (#9499) and (#7)"),
+            ] {
+                let t = make_todo(title, detail);
+                assert!(
+                    !is_waiting_in_progress(&db, &t, now).unwrap(),
+                    "must NOT suppress {title:?} / {detail:?}"
+                );
+                transition(&db, "alpha", t.id, "dismissed", None, None, 1001)
+                    .unwrap()
+                    .unwrap();
+            }
+
+            // Qualified references DO suppress.
+            for (title, detail) in [
+                ("Wait check-in", "Waiting on check-in #7"),
+                ("Wait handoff", "Waiting on handoff #9499"),
+                ("Wait operator", "Waiting on Operator #9323"),
+                ("Wait short bot with id", "Waiting on Op #9324"),
+            ] {
+                let t = make_todo(title, detail);
+                assert!(
+                    is_waiting_in_progress(&db, &t, now).unwrap(),
+                    "MUST suppress {title:?} / {detail:?}"
+                );
+                transition(&db, "alpha", t.id, "dismissed", None, None, 1001)
+                    .unwrap()
+                    .unwrap();
+            }
+
+            // Reverse cross-namespace check: disable check-in #7 and create open handoff #7 ->
+            // `check-in #7` must NOT falsely match handoff #7, while `handoff #7` DOES.
+            db.execute("UPDATE bot_checkins SET enabled=0 WHERE id=7", [])
+                .unwrap();
+            db.execute(
+                "INSERT INTO bot_messages(id, work, kind, sender, receiver, text, state, sent_ms)
+                 VALUES(7, 1, 'handoff', 'alpha', 'beta', 'Do task 7', 'open', 1000)",
+                [],
+            )
+            .unwrap();
+            let cross_checkin = make_todo("Cross-namespace check-in", "Waiting on check-in #7");
+            assert!(!is_waiting_in_progress(&db, &cross_checkin, now).unwrap());
+            let matched_handoff = make_todo("Matched handoff", "Waiting on handoff #7");
+            assert!(is_waiting_in_progress(&db, &matched_handoff, now).unwrap());
+        }
+    }
+
+    #[test]
+    fn follower_expired_open_handoff_or_ask_never_suppresses_any_match_branch() {
+        let (_dir, history) = setup();
+        let now = 260_000_i64;
+        let (todo_by_ref, todo_by_handoff_id, todo_by_operator_id) = {
+            let db = history.db().unwrap();
+            db.execute_batch(
+                "INSERT INTO bots (id, name, agent_name, main, created_ms, updated_ms)
+                 VALUES ('operator', 'Operator', 'operator-4', 0, 1000, 1000);
+                 INSERT INTO bot_work(id, started_by, owner, origin, chain, state, started_ms)
+                 VALUES(1, 'alpha', 'alpha', 'test', '[\"alpha\"]', 'open', 1000);",
+            )
+            .unwrap();
+
+            let t_ref = create(&db, "alpha", "By todo ref", "in_progress", "bot", None, 1000)
+                .unwrap()
+                .unwrap();
+            let t_handoff = create_one(
+                &db,
+                "alpha",
+                Placement {
+                    detail: Some("Waiting on handoff #9502".into()),
+                    ..Default::default()
+                }
+                .into_item("By handoff id".into(), Some("in_progress".into()), None),
+                "bot",
+                1000,
+                None,
+            )
+            .unwrap()
+            .unwrap();
+            let t_op = create_one(
+                &db,
+                "alpha",
+                Placement {
+                    detail: Some("Waiting on Operator #9503".into()),
+                    ..Default::default()
+                }
+                .into_item("By operator id".into(), Some("in_progress".into()), None),
+                "bot",
+                1000,
+                None,
+            )
+            .unwrap()
+            .unwrap();
+
+            // Unaccepted open ask/handoffs with future deadlines -> all 3 suppress.
+            db.execute(
+                "INSERT INTO bot_messages(id, work, kind, sender, receiver, text, state, sent_ms, deadline_ms)
+                 VALUES(9501, 1, 'ask', 'alpha', 'beta', ?1, 'open', 1000, ?2)",
+                params![format!("Need answer for #todo-{}", t_ref.id), now + 1],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO bot_messages(id, work, kind, sender, receiver, text, state, sent_ms, deadline_ms)
+                 VALUES(9502, 1, 'handoff', 'alpha', 'beta', 'Run script', 'open', 1000, ?1)",
+                [now + 1],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO bot_messages(id, work, kind, sender, receiver, text, state, sent_ms, deadline_ms)
+                 VALUES(9503, 1, 'handoff', 'alpha', 'operator', 'Verify DNS', 'open', 1000, ?1)",
+                [now + 1],
+            )
+            .unwrap();
+
+            assert!(is_waiting_in_progress(&db, &t_ref, now).unwrap());
+            assert!(is_waiting_in_progress(&db, &t_handoff, now).unwrap());
+            assert!(is_waiting_in_progress(&db, &t_op, now).unwrap());
+
+            (t_ref.id, t_handoff.id, t_op.id)
+        };
+
+        assert_eq!(tick(&history, now), 0);
+
+        // Once deadline_ms <= now on unaccepted 'open' messages, NONE of the matching branches suppress.
+        {
+            let db = history.db().unwrap();
+            db.execute(
+                "UPDATE bot_messages SET deadline_ms=?1 WHERE id IN (9501, 9502, 9503)",
+                [now],
+            )
+            .unwrap();
+            for todo_id in [todo_by_ref, todo_by_handoff_id, todo_by_operator_id] {
+                let todo = one(&db, "alpha", todo_id).unwrap().unwrap();
+                assert!(
+                    !is_waiting_in_progress(&db, &todo, now).unwrap(),
+                    "expired open handoff/ask must not suppress todo {todo_id}"
+                );
+            }
+
+            // Accepted handoff with deadline_ms <= now still suppresses.
+            db.execute(
+                "UPDATE bot_messages SET state='accepted', deadline_ms=?1 WHERE id=9502",
+                [now - 5_000],
+            )
+            .unwrap();
+            let todo_accepted = one(&db, "alpha", todo_by_handoff_id).unwrap().unwrap();
+            assert!(is_waiting_in_progress(&db, &todo_accepted, now).unwrap());
+        }
+
+        // First expired todo (todo_by_ref) is now actionable and nudged immediately.
+        assert_eq!(tick(&history, now), 1);
+        let nudged: i64 = history
+            .db()
+            .unwrap()
+            .query_row("SELECT todo_id FROM bot_todo_nudges ORDER BY outbox DESC LIMIT 1", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(nudged, todo_by_ref);
     }
 
     #[test]
