@@ -13,7 +13,8 @@ const LABEL: &str = "swarmhub.workspace";
 const LABEL_VALUE: &str = "agent";
 const VAULT_KID_LABEL: &str = "swarmhub.vault_kid";
 const LAUNCH_LABEL: &str = "swarmhub.launch";
-const ASTRA_TEMPLATE: &str = "swarmhub.astra-template";
+const REVIEW_TEMPLATE: &str = "swarmhub.review-template";
+const LEGACY_REVIEW_TEMPLATE: &str = "swarmhub.astra-template";
 const TEMPLATE_LABEL: &str = "swarmhub.direct-template";
 /// A terminal that signs an AI program in again (`crate::ai_sign_in`): never a bot's agent, never in the roster.
 const SIGN_IN_VALUE: &str = "sign-in";
@@ -161,7 +162,7 @@ pub struct Terminal {
     keep: bool,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 pub struct Template {
     pub name: String,
     pub description: String,
@@ -194,7 +195,8 @@ pub struct HelperOf<'a> {
 pub enum LaunchSource {
     Template(String, String),
     CodexHelper(String, String),
-    Astra(String, crate::helpers::ReviewProgram, String),
+    /// A pinned private review wrapper executable for any verified review provider (Codex, Antigravity, Claude).
+    Review(String, crate::helpers::ReviewProgram, String),
     /// The template's program alone: nothing is typed (`warm`).
     Warm(String),
     FixtureWarm { template: String, core: String },
@@ -727,14 +729,19 @@ impl Core {
         source: LaunchSource,
         env: LaunchEnv<'_>,
     ) -> Result<Terminal, Failure> {
-        let mut astra = None;
+        let mut review_program = None;
         let mut codex_task = None;
+        let mut review_task = None;
         let mut reviewed = None;
         let (template, task, line, fixture_core) = match source {
-            LaunchSource::Astra(template, program, task) => {
+            LaunchSource::Review(template, program, task) => {
                 crate::person_profile::validate_prompt(&task)?;
-                astra = Some(program);
-                codex_task = Some(task);
+                if program.is_codex() {
+                    codex_task = Some(task);
+                } else {
+                    review_task = Some(task);
+                }
+                review_program = Some(program);
                 (template, None, None, None)
             }
             LaunchSource::CodexHelper(template, task) => {
@@ -761,10 +768,10 @@ impl Core {
             crate::person_profile::validate_prompt(task)?;
         }
         let mut labels = BTreeMap::from([(LABEL, LABEL_VALUE), (LAUNCH_LABEL, env.key)]);
-        let argv = match (task, &line, &astra) {
+        let argv = match (task, &line, &review_program) {
             (Some(task), _, _) => vec![template.clone(), task],
             (None, _, Some(_)) => {
-                labels.insert(ASTRA_TEMPLATE, &template);
+                labels.insert(REVIEW_TEMPLATE, &template);
                 Vec::new() // Set the verified argv after waiting for launch capacity.
             }
             (None, None, None) => vec![template.clone()],
@@ -865,7 +872,7 @@ impl Core {
             } else {
                 None
             };
-            if let Some(program) = &astra {
+            if let Some(program) = &review_program {
                 let (argv, publisher) = program.checked_argv()?;
                 params["env"]["SWARMHUB_PUBLISHER"] = json!(publisher);
                 params["argv"] = json!(argv);
@@ -889,6 +896,18 @@ impl Core {
                 return Err(Failure::Uncertain);
             }
             self.deliver_codex_helper(&mut terminal, &task, env.helper.as_ref().and_then(|h| h.cwd)).await;
+            return Ok(terminal);
+        }
+        // Pinned non-Codex review helpers (Antigravity, Claude) launch with a verified
+        // private executable rather than a mutable template name, so deliver the first
+        // review prompt once the terminal reports idle while keeping `review_program` alive.
+        if let Some(task) = review_task {
+            if !terminal.managed() || terminal.launch_key() != Some(env.key)
+                || terminal.template.as_deref() != Some(template.as_str())
+            {
+                return Err(Failure::Uncertain);
+            }
+            self.deliver_review_helper(&mut terminal, &task).await;
             return Ok(terminal);
         }
         // Core returns the initial terminal snapshot with its first-message receipt. If it
@@ -1029,6 +1048,92 @@ impl Core {
                 Ok(_) | Err(Failure::Missing) => break "The helper terminal changed.",
                 Err(_) => {
                     settled = None;
+                    failures += 1;
+                    if failures >= 3 {
+                        break "Core could not confirm the helper terminal was ready.";
+                    }
+                }
+            }
+        };
+        terminal.first_message = Some(FirstMessage { sent: false, reason: Some(reason.into()) });
+    }
+
+    async fn deliver_review_helper(&self, terminal: &mut Terminal, task: &str) {
+        let until = Instant::now() + Duration::from_secs(75);
+        let mut failures = 0;
+        let reason = loop {
+            if terminal.first_message.is_some() {
+                return;
+            }
+            if terminal.require_live().is_err() {
+                break "The helper process exited before delivery.";
+            }
+            if terminal.turn() != 0 {
+                return; // A turn has already run. Its provenance is unknown.
+            }
+            if Instant::now() >= until {
+                break "The helper terminal did not become ready.";
+            }
+            if let Some(status) = terminal.status.as_ref().filter(|s| s.state == "blocked") {
+                break if status.kind.as_deref() == Some("auth") {
+                    "Sign in to the agent, then retry this message."
+                } else {
+                    "The helper terminal is blocked."
+                };
+            }
+            if terminal.status.as_ref().is_some_and(|s| s.state == "idle") {
+                let result = self.send_terminal(terminal, task, Some("idle")).await;
+                let settling = matches!(
+                    &result,
+                    Err(Failure::Rejected(kind, message))
+                        if matches!(kind.as_str(), "not_ready" | "starting" | "status_mismatch")
+                            || message.contains("is still starting")
+                );
+                if settling && Instant::now() < until {
+                    sleep(Duration::from_millis(250)).await;
+                    match self.agent(&terminal.address, terminal.created_ms).await {
+                        Ok(current)
+                            if current.launch_key() == terminal.launch_key()
+                                && current.template == terminal.template =>
+                        {
+                            *terminal = current;
+                            failures = 0;
+                            continue;
+                        }
+                        Ok(_) | Err(Failure::Missing) => break "The helper terminal changed.",
+                        Err(_) => {
+                            failures += 1;
+                            if failures >= 3 {
+                                break "Core could not confirm the helper terminal was ready.";
+                            }
+                            continue;
+                        }
+                    }
+                }
+                terminal.first_message = match result {
+                    Ok(sent) if sent.delivery.started == Some(false) => None,
+                    Ok(_) => Some(FirstMessage { sent: true, reason: None }),
+                    Err(error) => match crate::delivery_failure(&error) {
+                        (crate::history::State::NotSent, detail) => Some(FirstMessage {
+                            sent: false,
+                            reason: Some(detail.unwrap_or("Core could not accept the helper task.").into()),
+                        }),
+                        _ => None,
+                    },
+                };
+                return;
+            }
+            sleep(Duration::from_millis(250)).await;
+            match self.agent(&terminal.address, terminal.created_ms).await {
+                Ok(current)
+                    if current.launch_key() == terminal.launch_key()
+                        && current.template == terminal.template =>
+                {
+                    *terminal = current;
+                    failures = 0;
+                }
+                Ok(_) | Err(Failure::Missing) => break "The helper terminal changed.",
+                Err(_) => {
                     failures += 1;
                     if failures >= 3 {
                         break "Core could not confirm the helper terminal was ready.";
@@ -1841,11 +1946,19 @@ impl Terminal {
     }
 
     fn hydrate_template(&mut self) {
-        if self.template.is_none() && self.launch_key().is_some()
-            && let Some(name) = self.labels.get(ASTRA_TEMPLATE)
-            && matches!(name.as_str(), "codex" | "swarmhub-codex")
+        if self.template.is_none()
+            && self.launch_key().is_some()
+            && self.labels.get(LABEL).is_some_and(|label| label == LABEL_VALUE)
         {
-            self.template = Some(name.clone());
+            if let Some(name) = self.labels.get(REVIEW_TEMPLATE) {
+                if valid_name(name) {
+                    self.template = Some(name.clone());
+                }
+            } else if let Some(name) = self.labels.get(LEGACY_REVIEW_TEMPLATE)
+                && matches!(name.as_str(), "codex" | "swarmhub-codex")
+            {
+                self.template = Some(name.clone());
+            }
         }
         if self.template.is_none() && self.uses_opencode_api() {
             self.template = self.labels.get(TEMPLATE_LABEL).cloned();
@@ -3164,6 +3277,173 @@ Started background server.\n\
         ] {
             assert!(!local_address(address), "{address}");
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn pinned_non_codex_review_launch_hydrates_template_and_delivers_on_idle() {
+        let exe = std::env::current_exe().unwrap().canonicalize().unwrap();
+        let command = format!("{} run-antigravity", exe.display());
+        let program = crate::helpers::ReviewProgram::bind(
+            &command,
+            crate::runtimes::ModelAgent::Antigravity,
+        )
+        .unwrap();
+        let launched_params = std::sync::Arc::new(std::sync::Mutex::new(None::<Value>));
+        let launched_params_srv = launched_params.clone();
+        let sent = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+        let sent_srv = sent.clone();
+        let (connect, mut connections) = mpsc::unbounded_channel::<UnixStream>();
+        let server = tokio::spawn(async move {
+            while let Some(stream) = connections.recv().await {
+                let mut stream = BufReader::new(stream);
+                let mut line = String::new();
+                stream.read_line(&mut line).await.unwrap();
+                let req: Value = serde_json::from_str(&line).unwrap();
+                let result = match req["method"].as_str().unwrap() {
+                    "terminal.list" => json!({"terminals": []}),
+                    "terminal.run" => {
+                        *launched_params_srv.lock().unwrap() = Some(req["params"].clone());
+                        let argv = req["params"]["argv"].as_array().unwrap();
+                        let pinned = Path::new(argv[0].as_str().unwrap());
+                        assert!(pinned.is_file());
+                        assert_eq!(argv[1], "run-antigravity");
+                        assert_eq!(argv[2], crate::helpers::REVIEW_PUBLISHER);
+                        assert_eq!(argv[3], req["params"]["env"]["SWARMHUB_PUBLISHER"]);
+                        assert_eq!(req["params"]["labels"][REVIEW_TEMPLATE], "swarmhub-antigravity");
+                        json!({
+                            "address": "t9",
+                            "created_ms": 55,
+                            "name": "review-1-t1",
+                            "state": "live",
+                            "template": null,
+                            "status": {"state": "starting", "app": "antigravity"},
+                            "labels": req["params"]["labels"].clone(),
+                            "first_message": null
+                        })
+                    }
+                    "terminal.get" => {
+                        let labels =
+                            launched_params_srv.lock().unwrap().as_ref().unwrap()["labels"].clone();
+                        json!({
+                            "address": "t9",
+                            "created_ms": 55,
+                            "name": "review-1-t1",
+                            "state": "live",
+                            "template": null,
+                            "status": {"state": "idle", "app": "antigravity"},
+                            "labels": labels
+                        })
+                    }
+                    "terminal.send" => {
+                        sent_srv.lock().unwrap().push(req["params"].clone());
+                        json!({"status": "working", "started": true, "turn": 1})
+                    }
+                    other => panic!("unexpected mock core method: {other}"),
+                };
+                let reply = json!({"jsonrpc": "2.0", "id": req["id"], "result": result});
+                stream
+                    .get_mut()
+                    .write_all(format!("{reply}\n").as_bytes())
+                    .await
+                    .unwrap();
+            }
+        });
+        let terminal = CONNECTIONS
+            .scope(
+                connect,
+                Core(PathBuf::new()).launch(
+                    "review-1-t1".into(),
+                    LaunchSource::Review(
+                        "swarmhub-antigravity".into(),
+                        program,
+                        "Review the sanitized diff.".into(),
+                    ),
+                    LaunchEnv {
+                        key: "review-key-1",
+                        auto_mode: false,
+                        review_every_tool: false,
+                        journal: "/tmp/journal.db",
+                        approval_socket: "",
+                        vault_session: None,
+                        model: None,
+                        effort: None,
+                        results: None,
+                        opencode_first_task: None,
+                        workspace: None,
+                        helper: None,
+                    },
+                ),
+            )
+            .await
+            .unwrap();
+        server.abort();
+        assert_eq!(terminal.template.as_deref(), Some("swarmhub-antigravity"));
+        assert!(terminal.first_message.as_ref().is_some_and(|m| m.sent));
+        let sent = sent.lock().unwrap();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0]["if"], "idle");
+        assert_eq!(sent[0]["text"], "Review the sanitized diff.");
+        let pinned_path = launched_params.lock().unwrap().as_ref().unwrap()["argv"][0]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(!Path::new(&pinned_path).exists());
+    }
+
+    #[test]
+    fn hydrate_template_supports_legacy_astra_label_for_pinned_codex_reviews() {
+        let make = |labels: Value| {
+            let mut t: Terminal = serde_json::from_value(json!({
+                "address": "t9",
+                "created_ms": 55,
+                "name": "review-1-t1",
+                "state": "live",
+                "template": null,
+                "labels": labels
+            }))
+            .unwrap();
+            t.hydrate_template();
+            t
+        };
+
+        for legacy in ["codex", "swarmhub-codex"] {
+            let t = make(json!({
+                LABEL: LABEL_VALUE,
+                LAUNCH_LABEL: "legacy-key",
+                LEGACY_REVIEW_TEMPLATE: legacy
+            }));
+            assert_eq!(t.template.as_deref(), Some(legacy));
+            assert!(t.managed());
+        }
+
+        // New review label takes precedence over the legacy fallback.
+        let both = make(json!({
+            LABEL: LABEL_VALUE,
+            LAUNCH_LABEL: "both-key",
+            REVIEW_TEMPLATE: "swarmhub-claude",
+            LEGACY_REVIEW_TEMPLATE: "swarmhub-codex"
+        }));
+        assert_eq!(both.template.as_deref(), Some("swarmhub-claude"));
+
+        // Non-Codex legacy values or missing workspace/launch labels must not hydrate.
+        let non_codex = make(json!({
+            LABEL: LABEL_VALUE,
+            LAUNCH_LABEL: "bad-key",
+            LEGACY_REVIEW_TEMPLATE: "swarmhub-claude"
+        }));
+        assert_eq!(non_codex.template, None);
+
+        let unowned = make(json!({
+            LAUNCH_LABEL: "unowned-key",
+            LEGACY_REVIEW_TEMPLATE: "swarmhub-codex"
+        }));
+        assert_eq!(unowned.template, None);
+
+        let no_launch = make(json!({
+            LABEL: LABEL_VALUE,
+            LEGACY_REVIEW_TEMPLATE: "swarmhub-codex"
+        }));
+        assert_eq!(no_launch.template, None);
     }
 }
 

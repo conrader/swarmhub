@@ -50,8 +50,21 @@ pub fn models() -> Result<(), Box<dyn std::error::Error>> {
         .into())
 }
 
+fn ensure_launch_role(role: crate::codex_agent::LaunchRole) -> Result<(), &'static str> {
+    match role {
+        crate::codex_agent::LaunchRole::Unresolved => {
+            Err("Cannot verify the OpenCode launch identity.")
+        }
+        crate::codex_agent::LaunchRole::ReviewHelper => Err(crate::helpers::REVIEW_UNVERIFIED),
+        crate::codex_agent::LaunchRole::NotHelper | crate::codex_agent::LaunchRole::CodingHelper => {
+            Ok(())
+        }
+    }
+}
+
 pub fn launch() -> Result<(), Box<dyn std::error::Error>> {
     let (journal, key) = session()?;
+    ensure_launch_role(crate::codex_agent::launch_role(&journal, &key))?;
     let (cap, read_only): (Option<i64>, bool) = rusqlite::Connection::open_with_flags(&journal, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?
         .query_row("SELECT session_cap_cents,document_read_only FROM journal WHERE launch_key=?1", [&key], |row| Ok((row.get(0)?, row.get(1)?)))?;
     let mut args = env::args_os().skip(2).collect::<Vec<_>>();
@@ -334,5 +347,17 @@ mod tests {
             })
         );
         assert!(config["mcp"]["swarmhub"].is_object());
+    }
+
+    #[test]
+    fn launch_role_guard_fails_closed_for_unresolved_and_review_launches() {
+        use crate::codex_agent::LaunchRole;
+        assert!(ensure_launch_role(LaunchRole::NotHelper).is_ok());
+        assert!(ensure_launch_role(LaunchRole::CodingHelper).is_ok());
+        assert_eq!(
+            ensure_launch_role(LaunchRole::ReviewHelper),
+            Err(crate::helpers::REVIEW_UNVERIFIED)
+        );
+        assert!(ensure_launch_role(LaunchRole::Unresolved).is_err());
     }
 }

@@ -566,6 +566,14 @@ impl Runtime {
         };
         self
     }
+
+    /// Pins both `model` and `model_id` to the exact canonical model ID for review helpers so
+    /// launch and verdict verification can fail closed on exact equality even for catalog presets
+    /// whose display label differs from their model ID.
+    pub(crate) fn pin_review_model_id(&mut self, id: &str) {
+        self.model = Some(id.to_owned());
+        self.model_id = Some(id.to_owned());
+    }
 }
 
 fn label(value: &str) -> bool {

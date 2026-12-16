@@ -61,9 +61,22 @@ fn gemini() -> Command {
     crate::service::agent_command("gemini", "SWARMHUB_GEMINI_BIN")
 }
 
+fn ensure_launch_role(role: crate::codex_agent::LaunchRole) -> Result<(), &'static str> {
+    match role {
+        crate::codex_agent::LaunchRole::Unresolved => {
+            Err("Cannot verify the Gemini launch identity.")
+        }
+        crate::codex_agent::LaunchRole::ReviewHelper => Err(crate::helpers::REVIEW_UNVERIFIED),
+        crate::codex_agent::LaunchRole::NotHelper | crate::codex_agent::LaunchRole::CodingHelper => {
+            Ok(())
+        }
+    }
+}
+
 /// `swarmhub-herdr run-gemini`: starts Gemini CLI in this terminal with the hooks that report to SwarmHub.
 pub fn launch() -> Result<(), Box<dyn std::error::Error>> {
     let (journal, key) = session()?;
+    ensure_launch_role(crate::codex_agent::launch_role(&journal, &key))?;
     let mut args: Vec<OsString> = env::args_os().skip(2).collect();
     if args
         .first()
@@ -493,5 +506,17 @@ mod tests {
         std::os::unix::fs::symlink(own.join("settings.json"), &file).unwrap();
         assert!(install_hooks(&folder, "/usr/bin/swarmhub-herdr", true, false).is_err());
         assert!(fs::read_dir(&own).unwrap().next().is_none());
+    }
+
+    #[test]
+    fn launch_role_guard_fails_closed_for_unresolved_and_review_launches() {
+        use crate::codex_agent::LaunchRole;
+        assert!(ensure_launch_role(LaunchRole::NotHelper).is_ok());
+        assert!(ensure_launch_role(LaunchRole::CodingHelper).is_ok());
+        assert_eq!(
+            ensure_launch_role(LaunchRole::ReviewHelper),
+            Err(crate::helpers::REVIEW_UNVERIFIED)
+        );
+        assert!(ensure_launch_role(LaunchRole::Unresolved).is_err());
     }
 }

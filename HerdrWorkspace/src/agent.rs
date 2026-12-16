@@ -378,10 +378,52 @@ fn read_artifact(path: &Path, limit: usize) -> Result<Upload, Box<dyn std::error
 
 fn launch_claude() -> Result<(), Box<dyn std::error::Error>> {
     let (journal, launch_key) = session()?;
-    let path = env::current_exe()?;
+    let role = crate::codex_agent::launch_role(&journal, &launch_key);
+    if role == crate::codex_agent::LaunchRole::Unresolved {
+        return Err("Cannot verify the Claude launch identity.".into());
+    }
+    let review_launch = role == crate::codex_agent::LaunchRole::ReviewHelper;
+    let mut path = env::current_exe()?;
+    let mut args: Vec<_> = env::args_os().skip(2).collect();
+    if review_launch {
+        path = crate::helpers::resolve_review_publisher(&mut args, path)?;
+    }
     let executable = path
         .to_str()
+        .filter(|path| !path.chars().any(char::is_control))
         .ok_or("The workspace binary path must be UTF-8.")?;
+    let approvals = args
+        .first()
+        .is_some_and(|arg| arg == "--workspace-approvals");
+    if approvals {
+        args.remove(0);
+    }
+    let every_tool = env::var(TOOL_REVIEW_ENV).as_deref() == Ok("1");
+    let preview = args.first().is_some_and(|arg| arg == claude_preview::FLAG);
+    if preview {
+        args.remove(0);
+    }
+    if every_tool && !args.is_empty() {
+        return Err("Use the standard Claude launch arguments when every tool call requires approval.".into());
+    }
+    if args.iter().any(|arg| {
+        arg == "--settings"
+            || arg
+                .to_str()
+                .is_some_and(|arg| arg.starts_with("--settings="))
+    }) {
+        return Err("run-claude reserves --settings for its reply hook. Use Claude's normal config files for other settings.".into());
+    }
+    let plain = args.is_empty();
+    let claude_agent = crate::runtimes::ModelAgent::Claude;
+    let has_env_model = claude_agent.env_model()?.is_some();
+    claude_agent.add_model_arg(&mut args)?;
+    if review_launch {
+        if !has_env_model {
+            return Err(crate::helpers::REVIEW_UNVERIFIED.into());
+        }
+        crate::helpers::verify_wrapper_review(&journal, &launch_key, claude_agent, plain, &args)?;
+    }
     let hook = format!("{} capture-claude-reply", shell_quote(executable));
     let mut settings = json!({
         "hooks": {
@@ -407,50 +449,18 @@ fn launch_claude() -> Result<(), Box<dyn std::error::Error>> {
     for event in ["PostToolUse", "PostToolUseFailure"] {
         settings["hooks"][event].as_array_mut().unwrap().push(json!({"matcher":"^Bash$","hooks":[shell_hook]}));
     }
-    let mut args: Vec<_> = env::args_os().skip(2).collect();
-    let approvals = args
-        .first()
-        .is_some_and(|arg| arg == "--workspace-approvals");
-    if approvals {
-        args.remove(0);
-    }
-    let every_tool = env::var(TOOL_REVIEW_ENV).as_deref() == Ok("1");
-    let preview = args.first().is_some_and(|arg| arg == claude_preview::FLAG);
-    if preview {
-        args.remove(0);
-    }
     if every_tool {
-        if !args.is_empty() {
-            return Err("Use the standard Claude launch arguments when every tool call requires approval.".into());
-        }
         let command = format!("{} review-claude-tool || exit 2", shell_quote(executable));
         settings["hooks"]["PreToolUse"][0]["hooks"].as_array_mut().unwrap().push(
             json!({"type":"command","command":command,"timeout":55,"onFailure":"block"})
         );
     }
-    if args.iter().any(|arg| {
-        arg == "--settings"
-            || arg
-                .to_str()
-                .is_some_and(|arg| arg.starts_with("--settings="))
-    }) {
-        return Err("run-claude reserves --settings for its reply hook. Use Claude's normal config files for other settings.".into());
-    }
-    let plain = args.is_empty();
-    let is_helper = history::connection(&journal).is_ok_and(|db| {
-        db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM helpers h JOIN journal j ON j.id=h.launch WHERE j.launch_key=?1)",
-            [&launch_key],
-            |row| row.get::<_, bool>(0),
-        )
-        .unwrap_or(false)
-    });
-    let review_helper =
-        !every_tool && is_helper && plain && crate::codex_agent::is_review_launch(&journal, &launch_key);
+    // Keep review launches read-only even when per-tool approval is enabled.
+    let review_helper = review_launch;
     // Custom templates can supply their own launch and permission arguments.
     let auto_mode = configure_claude_auto(
         &mut settings,
-        !every_tool && !review_helper && crate::bot_agent_settings::project_auto(),
+        !every_tool && !review_launch && crate::bot_agent_settings::project_auto(),
         plain,
         &crate::bot_agent_settings::auto_writable_dirs(),
     );
@@ -467,7 +477,7 @@ fn launch_claude() -> Result<(), Box<dyn std::error::Error>> {
         settings["permissions"]["deny"] = json!([format!("Edit(/{path}/**)")]);
         settings["sandbox"]["filesystem"]["denyWrite"] = json!([path]);
     }
-    if approvals && !auto_mode && !every_tool && !review_helper {
+    if approvals && !auto_mode && !every_tool && !review_launch {
         let command = format!("{} review-claude-permission", shell_quote(executable));
         settings["hooks"]["PermissionRequest"] =
             json!([{"hooks":[{"type":"command","command":command,"timeout":55}]}]);
@@ -477,8 +487,7 @@ fn launch_claude() -> Result<(), Box<dyn std::error::Error>> {
         own_status_line(&claude_config_dir()),
     );
     settings["statusLine"] = status_line;
-    crate::runtimes::ModelAgent::Claude.add_model_arg(&mut args)?;
-    crate::runtimes::ModelAgent::Claude.add_effort_arg(&mut args, plain);
+    claude_agent.add_effort_arg(&mut args, plain);
     // A one-time settings notice would hold the task at a dialog nobody sees (`first_time::NOTICES`).
     crate::first_time::answer_claude_notices(&journal);
     let mut command =
@@ -497,7 +506,7 @@ fn launch_claude() -> Result<(), Box<dyn std::error::Error>> {
         "type":"command","command":format!("{} scope-claude-stop", shell_quote(executable)), "timeout":TOOL_HOOK_SECONDS
     }]}));
     command.args(claude_permission_args(every_tool, review_helper, auto_mode));
-    if !review_helper && env::var("SWARMHUB_DISABLE_MCP").as_deref() != Ok("1") {
+    if !review_launch && env::var("SWARMHUB_DISABLE_MCP").as_deref() != Ok("1") {
         let browser = crate::browser_box::browser_for(&journal, &launch_key);
         allow_claude_mcp(&mut settings, every_tool, browser);
         command.args(["--mcp-config", &claude_mcp_config(executable, browser)]);
@@ -679,9 +688,7 @@ fn claude_permission_args(
     review_helper: bool,
     auto_mode: bool,
 ) -> Vec<&'static str> {
-    if every_tool {
-        vec!["--permission-mode", "default"]
-    } else if review_helper {
+    if review_helper {
         vec![
             "--tools",
             "Read,Glob,Grep",
@@ -689,6 +696,8 @@ fn claude_permission_args(
             "dontAsk",
             "--strict-mcp-config",
         ]
+    } else if every_tool {
+        vec!["--permission-mode", "default"]
     } else if auto_mode {
         vec!["--permission-mode", "auto"]
     } else {
@@ -922,16 +931,24 @@ mod auto_tests {
             json!(["Read", "Glob", "Grep"])
         );
 
+        let read_only = vec![
+            "--tools",
+            "Read,Glob,Grep",
+            "--permission-mode",
+            "dontAsk",
+            "--strict-mcp-config",
+        ];
+        assert_eq!(super::claude_permission_args(false, true, false), read_only);
+        assert_eq!(super::claude_permission_args(false, true, true), read_only);
+        // Per-tool approval must never override the read-only review contract.
+        assert_eq!(super::claude_permission_args(true, true, false), read_only);
+        assert_eq!(super::claude_permission_args(true, true, true), read_only);
         assert_eq!(
-            super::claude_permission_args(false, true, false),
-            vec!["--tools", "Read,Glob,Grep", "--permission-mode", "dontAsk", "--strict-mcp-config"]
+            super::claude_permission_args(true, false, false),
+            vec!["--permission-mode", "default"]
         );
         assert_eq!(
-            super::claude_permission_args(false, true, true),
-            vec!["--tools", "Read,Glob,Grep", "--permission-mode", "dontAsk", "--strict-mcp-config"]
-        );
-        assert_eq!(
-            super::claude_permission_args(true, true, true),
+            super::claude_permission_args(true, false, true),
             vec!["--permission-mode", "default"]
         );
         assert_eq!(
