@@ -459,7 +459,7 @@ private func gapplanWorkerMachineResponse(_ name: String, fallback: String) thro
     #expect(current.draft?.machine == "local")
 }
 
-@Suite struct HerdrProjectTransportTests {
+@Suite struct HerdrProjectsTests {
     private func decode<T: Decodable>(_ type: T.Type, _ json: String) throws -> T {
         let decoder = JSONDecoder()
         decoder.keyDecodingStrategy = .convertFromSnakeCase
@@ -491,6 +491,30 @@ private func gapplanWorkerMachineResponse(_ name: String, fallback: String) thro
         #expect(projects[0].nodeHost == "box.ts.net" && projects[0].nodeProjectId == "p1")
     }
 
+    @MainActor @Test func nodeAliasDoesNotReserveAnSSHHostname() async throws {
+        let listing = try decode(HerdrMachines.self, """
+        {"machines":[{"name":"box","transport":"node","host":"box.ts.net"}]}
+        """)
+        let keys = HerdrSSHKeys(keys: [.init(publicKey: "fixture")])
+        for target in ["box", "box.other.example"] {
+            let model = HerdrProjectsModel(showing: listing, keys: keys, target: target, name: "other-host")
+            #expect(model.enrolledNode == nil && model.publicKey == "fixture")
+            await model.add()
+            // The offline client fails only if the add request passed the enrollment guard.
+            #expect(model.adding == .failed(HerdrBackend.missingToken))
+        }
+    }
+
+    @MainActor @Test func enrolledAddressesIgnoreTrailingDots() throws {
+        let listing = try decode(HerdrMachines.self, """
+        {"machines":[{"name":"box","transport":"node","host":"box.ts.net.","target":"user@alt.ts.net.:22"}]}
+        """)
+        for target in ["box.ts.net", "alt.ts.net"] {
+            let model = HerdrProjectsModel(showing: listing, target: target)
+            #expect(model.enrolledNode == listing.machines[0])
+        }
+    }
+
     @MainActor @Test func sshActionsRespectEnrollmentInMixedFleets() async throws {
         let listing = try decode(HerdrMachines.self, """
         {"machines":[
@@ -503,7 +527,9 @@ private func gapplanWorkerMachineResponse(_ name: String, fallback: String) thro
         let node = listing.machines[0]
         #expect(!model.allowsSSH(for: node))
         #expect(!model.allowsSSH(for: HerdrMachine(name: "box")))
-        for target in ["box", "n1", " deploy@BOX.ts.net:22 "] {
+        for (name, target) in [("box", "box.other.example"), ("", "n1"), ("other-host", "box.ts.net"),
+                               ("", " deploy@BOX.ts.net:22 "), ("other-host", "deploy@box.ts.net.:22")] {
+            model.name = name
             model.target = target
             #expect(model.enrolledNode == node && model.publicKey == nil)
             await model.makeKey()

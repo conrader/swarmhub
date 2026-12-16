@@ -66,9 +66,13 @@ import Foundation
     /// Match the add form against enrolled nodes without treating every server in a mixed fleet as a node.
     var enrolledNode: HerdrMachine? {
         func host(_ address: String) -> String {
-            let value = address.split(separator: "@").last.map(String.init)?.lowercased() ?? ""
-            if value.hasPrefix("["), let end = value.firstIndex(of: "]") { return String(value.dropFirst().prefix(upTo: end)) }
-            if value.filter({ $0 == ":" }).count == 1 { return String(value.prefix { $0 != ":" }) }
+            var value = address.split(separator: "@").last.map(String.init)?.lowercased() ?? ""
+            if value.hasPrefix("["), let end = value.firstIndex(of: "]") {
+                value = String(value.dropFirst().prefix(upTo: end))
+            } else if value.filter({ $0 == ":" }).count == 1 {
+                value = String(value.prefix { $0 != ":" })
+            }
+            while value.last == "." { value.removeLast() }
             return value
         }
         let address = host(trimmedTarget)
@@ -77,8 +81,7 @@ import Foundation
             guard machine.isNodeTransport else { return false }
             if !alias.isEmpty && alias == machine.name { return true }
             guard !address.isEmpty else { return false }
-            return machine.name.lowercased() == address || machine.host?.lowercased() == address
-                || machine.nodeId == trimmedTarget || host(machine.target) == address
+            return machine.nodeId == trimmedTarget || host(machine.host ?? "") == address || host(machine.target) == address
         }
     }
 
