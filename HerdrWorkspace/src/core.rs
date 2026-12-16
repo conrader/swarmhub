@@ -1748,35 +1748,84 @@ fn codex_composer_ready(screen: &str, cwd: Option<&str>) -> bool {
         || codex_welcome(screen, cwd)
 }
 
+fn codex_footer_path(model: &str, wrap: &[&str], cwd: Option<&str>) -> Option<String> {
+    if wrap.iter().any(|line| line.contains(['›', '?', '⚠'])) {
+        return None;
+    }
+    let (model_name, path_prefix) = model.split_once(" · ")?;
+    if !model_name.starts_with("GPT-") || model_name.contains('›') {
+        return None;
+    }
+    if cwd.is_none() && !wrap.is_empty() {
+        let [continuation] = wrap else {
+            return None;
+        };
+        if !(path_prefix.starts_with('/') || path_prefix.starts_with("~/"))
+            || continuation.is_empty()
+            || continuation.chars().any(char::is_whitespace)
+        {
+            return None;
+        }
+    }
+    let path = format!("{path_prefix}{}", wrap.concat());
+    if !path.starts_with('/') || path.contains('›')
+        || cwd.is_some_and(|cwd| Path::new(cwd) != Path::new(&path))
+    {
+        return None;
+    }
+    Some(path)
+}
+
 // Codex 0.177.3 can omit the entire onboarding block. Accept this layout
 // for initial delivery only. A retry still requires the untouched welcome.
 fn codex_compact_composer(screen: &str, cwd: Option<&str>) -> bool {
-    let mut lines = screen.lines().map(str::trim).filter(|line| !line.is_empty());
-    let (Some(CODEX_EMPTY_PROMPT), Some(model), Some(footer), None) =
-        (lines.next(), lines.next(), lines.next(), lines.next()) else {
-        return false;
-    };
-    let Some((model, path)) = model.split_once(" · ") else {
+    let lines: Vec<_> = screen.lines().map(str::trim).filter(|line| !line.is_empty()).collect();
+    let [CODEX_EMPTY_PROMPT, model, wrap @ .., footer] = lines.as_slice() else {
         return false;
     };
     let Some(suffix) = footer.strip_prefix("← for agents · ? for shortcuts") else {
         return false;
     };
-    model.starts_with("GPT-") && !model.contains('›')
-        && path.starts_with('/') && !path.contains('›')
-        && cwd.is_none_or(|cwd| Path::new(cwd) == Path::new(path))
+    codex_footer_path(model, wrap, cwd).is_some()
         && matches!(suffix.trim(), "" | "⚠ 1 warning · f2 to view")
+}
+
+fn is_codex_permissions_status(line: &str) -> bool {
+    let Some(mode) = line.strip_prefix("permissions:") else {
+        return false;
+    };
+    matches!(
+        mode.trim().to_ascii_lowercase().as_str(),
+        "yolo mode"
+            | "full access"
+            | "workspace-write"
+            | "read-only"
+            | "default"
+            | "auto"
+            | "on-request"
+            | "never"
+            | "untrusted"
+            | "danger-full-access"
+    )
 }
 
 fn codex_welcome(screen: &str, cwd: Option<&str>) -> bool {
     let lines: Vec<_> = screen.lines().map(str::trim).filter(|line| !line.is_empty()).collect();
-    let [title, directory, "To get started, describe a task or try one of these commands:", rest @ ..] =
-        lines.as_slice() else {
+    let [title, directory, after_dir @ ..] = lines.as_slice() else {
         return false;
     };
     if !title.starts_with(">_ OpenAI Codex (v") || !title.ends_with(')') {
         return false;
     }
+    let after_perm = if after_dir.first().is_some_and(|line| is_codex_permissions_status(line)) {
+        &after_dir[1..]
+    } else {
+        after_dir
+    };
+    let ["To get started, describe a task or try one of these commands:", rest @ ..] = after_perm
+    else {
+        return false;
+    };
     // Only onboarding commands may precede /review. Never skip a dialog.
     let commands = rest.iter().take_while(|line| matches!(line.split_once(" - "),
         Some(("/init" | "/status" | "/permissions" | "/approvals" | "/model", _))
@@ -1785,19 +1834,12 @@ fn codex_welcome(screen: &str, cwd: Option<&str>) -> bool {
         model, wrap @ .., shortcuts] = &rest[commands..] else {
         return false;
     };
-    if !model.starts_with("GPT-") || !shortcuts.contains("? for shortcuts")
-        || shortcuts.contains('›') || model.contains('›') || (cwd.is_none() && wrap.len() > 1) {
+    if !shortcuts.contains("? for shortcuts") || shortcuts.contains('›') {
         return false;
     }
-    // Codex shortens the header with ~ and /…/, but the wrapped footer
-    // retains the absolute cwd. Chained reviews run in the author's worktree.
-    let Some((_, path)) = model.split_once(" · ") else {
+    let Some(path) = codex_footer_path(model, wrap, cwd) else {
         return false;
     };
-    let path = format!("{path}{}", wrap.concat());
-    if !path.starts_with('/') || cwd.is_some_and(|cwd| Path::new(cwd) != Path::new(&path)) {
-        return false;
-    }
     let directory = directory.strip_prefix('~').unwrap_or(directory);
     if let Some((prefix, suffix)) = directory.split_once("/…/") {
         !suffix.is_empty() && path.strip_suffix(suffix).is_some_and(|head| {
@@ -2357,6 +2399,123 @@ mod tests {
         assert!(!codex_welcome(&screen, Some("/other")));
         assert!(!codex_welcome(&screen.replacen("studio", "other", 1), Some(cwd)));
         assert!(!codex_welcome(&screen.replace("  e4b2", "  Confirm access?"), Some(cwd)));
+    }
+
+    #[test]
+    fn codex_v0_177_3_welcome_with_permissions_and_wrapped_footer_checks_cwd() {
+        let cwd = "/Users/konradsierzputowski/swarmhub-agents/a655821c-871e-49ea-b5d4-436118da864f/swarmhub";
+        let screen = "
+  >_ OpenAI Codex (v0.177.3)
+     ~/swarmhub-agents/a655821c-871e-49ea-b5d4-436118da864f/swarmhub
+  permissions: YOLO mode
+
+  To get started, describe a task or try one of these commands:
+
+  /init - create an AGENTS.md file with instructions for Codex
+  /status - show current session configuration
+  /permissions - choose what Codex is allowed to do
+  /model - choose what model and reasoning effort to use
+  /review - review any changes and find issues
+
+› Ask Codex to do anything
+
+  GPT-6.3-Astra default · /Users/konradsierzputowski/swarmhub-agents/a655821c-871e-49ea-b5d4-
+  436118da864f/swarmhub
+  ← for agents · ? for shortcuts";
+        assert!(codex_welcome(screen, Some(cwd)));
+        assert!(codex_composer_ready(screen, Some(cwd)));
+        assert!(codex_welcome(screen, None));
+        assert!(!codex_welcome(screen, Some("/Users/konradsierzputowski/other")));
+        assert!(!codex_welcome(&screen.replace("permissions: YOLO mode", "Do you trust this folder?"), Some(cwd)));
+        assert!(!codex_welcome(&screen.replace("permissions: YOLO mode", "permissions: ⚠ Approval required"), Some(cwd)));
+        assert!(!codex_welcome(&screen.replace("permissions: YOLO mode", "permissions: › Allow access"), Some(cwd)));
+        assert!(!codex_welcome(&screen.replace("permissions: YOLO mode", "permissions: ⚠ Approval required"), None));
+        assert!(!codex_welcome(&screen.replace("permissions: YOLO mode", "permissions: › Allow access"), None));
+        assert!(!codex_welcome(&format!("{screen}\nDo you trust this folder?"), Some(cwd)));
+    }
+
+    #[test]
+    fn codex_compact_composer_accepts_wrapped_review_path_and_validates_cwd() {
+        let cwd = "/Users/konradsierzputowski/.local/state/swarmhub-herdr/reviews/review-4a95c612cda977e54c8912c";
+        let screen = "› Ask Codex to do anything
+
+  GPT-6.3-Astra default · /Users/konradsierzputowski/.local/state/swarmhub-herdr/reviews/review-
+  4a95c612cda977e54c8912c
+  ← for agents · ? for shortcuts                                           ⚠ 1 warning · f2 to view";
+        assert!(codex_composer_ready(screen, Some(cwd)));
+        assert!(codex_composer_ready(&screen.replace("                                           ⚠ 1 warning · f2 to view", ""), Some(cwd)));
+        assert!(codex_composer_ready(screen, None));
+        assert!(!codex_composer_ready(screen, Some("/Users/konradsierzputowski/.local/state/swarmhub-herdr/reviews/review-other")));
+        assert!(!codex_composer_ready(&screen.replace("4a95c612cda977e54c8912c", "Confirm access?"), Some(cwd)));
+        assert!(!codex_composer_ready(&screen.replace("4a95c612cda977e54c8912c", "Confirm access?"), None));
+        assert!(!codex_composer_ready(&screen.replace("4a95c612cda977e54c8912c", "⚠ Sign in to continue"), None));
+        assert!(!codex_composer_ready(&screen.replace("4a95c612cda977e54c8912c", "Sign in to continue"), None));
+        assert!(!codex_composer_ready(&CODEX_COMPACT.replace("← for agents", "Sign in to continue\n  ← for agents"), None));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn unavailable_initial_send_retries_untouched_yolo_welcome_and_leaves_changed_unconfirmed() {
+        let cwd = "/Users/konradsierzputowski/swarmhub-agents/a655821c-871e-49ea-b5d4-436118da864f/swarmhub";
+        let yolo_welcome = "
+  >_ OpenAI Codex (v0.177.3)
+     ~/swarmhub-agents/a655821c-871e-49ea-b5d4-436118da864f/swarmhub
+  permissions: YOLO mode
+
+  To get started, describe a task or try one of these commands:
+
+  /review - review any changes and find issues
+
+› Ask Codex to do anything
+
+  GPT-6.3-Astra default · /Users/konradsierzputowski/swarmhub-agents/a655821c-871e-49ea-b5d4-
+  436118da864f/swarmhub
+  ← for agents · ? for shortcuts";
+        for (unchanged, expected_sends, expected_sent) in [(true, 2, Some(true)), (false, 1, None)] {
+            let mut initial = terminal("idle", 0);
+            initial["template"] = json!("swarmhub-codex");
+            initial["labels"][LAUNCH_LABEL] = json!("helper-key");
+            initial["status"]["app"] = json!("codex");
+            let mut agent: Terminal = serde_json::from_value(initial.clone()).unwrap();
+            let (connect, mut connections) = mpsc::unbounded_channel::<UnixStream>();
+            let server = tokio::spawn(async move {
+                let mut sends = 0;
+                while let Some(stream) = connections.recv().await {
+                    let mut stream = BufReader::new(stream);
+                    let mut line = String::new();
+                    stream.read_line(&mut line).await.unwrap();
+                    let call: Value = serde_json::from_str(&line).unwrap();
+                    let mut reply = json!({"jsonrpc":"2.0","id":1});
+                    match call["method"].as_str().unwrap() {
+                        "terminal.send" => {
+                            sends += 1;
+                            if sends == 1 {
+                                reply["error"] = json!({"message":"terminal unavailable","data":{"kind":"unavailable"}});
+                            } else {
+                                reply["result"] = json!({"turn":0,"started":true});
+                            }
+                        }
+                        "terminal.read" if sends == 0 => {
+                            reply["result"] = json!({"text":yolo_welcome,"complete":true});
+                        }
+                        "terminal.read" => {
+                            let text = if unchanged {
+                                yolo_welcome.to_owned()
+                            } else {
+                                format!("{yolo_welcome}  ⚠ 1 warning · f2 to view")
+                            };
+                            reply["result"] = json!({"text":text,"complete":true});
+                        }
+                        "terminal.get" => reply["result"] = initial.clone(),
+                        other => panic!("unexpected RPC {other}"),
+                    }
+                    stream.get_mut().write_all(format!("{reply}\n").as_bytes()).await.unwrap();
+                }
+                sends
+            });
+            CONNECTIONS.scope(connect, Core(PathBuf::new()).deliver_codex_helper(&mut agent, PROMPT, Some(cwd))).await;
+            assert_eq!(server.await.unwrap(), expected_sends);
+            assert_eq!(agent.first_message.map(|m| m.sent), expected_sent);
+        }
     }
 
     #[tokio::test(start_paused = true)]
