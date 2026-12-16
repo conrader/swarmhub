@@ -190,6 +190,7 @@ struct ComposerModelQuotaProjection: Equatable, Sendable {
     /// Pure projection from explicit inputs (directly unit-testable without SwiftUI).
     static func project(
         sampleModelLabel: String? = nil,
+        hasSampleProfile: Bool = false,
         isHerdr: Bool = true,
         isDemo: Bool = false,
         isReadOnlyArchive: Bool = false,
@@ -206,6 +207,7 @@ struct ComposerModelQuotaProjection: Equatable, Sendable {
     ) -> ComposerModelQuotaProjection {
         let modelDisplay = projectModel(
             sampleModelLabel: sampleModelLabel,
+            hasSampleProfile: hasSampleProfile,
             isHerdr: isHerdr,
             isReadOnlyArchive: isReadOnlyArchive,
             reading: reading,
@@ -264,6 +266,7 @@ struct ComposerModelQuotaProjection: Equatable, Sendable {
 
     private static func projectModel(
         sampleModelLabel: String?,
+        hasSampleProfile: Bool,
         isHerdr: Bool,
         isReadOnlyArchive: Bool,
         reading: HerdrAgentReading?,
@@ -274,13 +277,14 @@ struct ComposerModelQuotaProjection: Equatable, Sendable {
         isCheckingSwitch: Bool
     ) -> ModelDisplay {
         if let sampleModelLabel, !sampleModelLabel.isEmpty {
+            let canSwitch = !isReadOnlyArchive && hasSampleProfile
             return ModelDisplay(
                 label: sampleModelLabel,
                 pendingLabel: nil,
-                helpText: "\(sampleModelLabel) — Click to switch model",
+                helpText: canSwitch ? "\(sampleModelLabel) — Click to switch model" : sampleModelLabel,
                 accessibilityValue: sampleModelLabel,
                 isCheckingSwitch: false,
-                canSwitch: true
+                canSwitch: canSwitch
             )
         }
 
@@ -291,7 +295,11 @@ struct ComposerModelQuotaProjection: Equatable, Sendable {
         var label: String?
         if let activeReading {
             if let codex = activeReading.codexSessionModel, !codex.isEmpty {
-                label = HerdrModelNames.label(codex) ?? codex
+                let offeredLabel = activeReading.offeredModels.first { $0.id == codex }?.label
+                let modelLabel = (activeReading.model?.id == codex) ? activeReading.model?.label : nil
+                label = [offeredLabel, modelLabel, HerdrModelNames.label(codex)]
+                    .compactMap { $0 }
+                    .first { !$0.isEmpty } ?? codex
             } else {
                 switch activeReading.running {
                 case .model(let id, let runningLabel):
@@ -332,15 +340,18 @@ struct ComposerModelQuotaProjection: Equatable, Sendable {
             pending = nil
         }
 
+        let canSwitch = isHerdr && !isReadOnlyArchive
+        let switchSuffix = canSwitch ? " — Click to switch model" : ""
+
         let helpText: String
         if let activeReading {
             if let pending {
-                helpText = "\(activeReading.headerModel) → Next turn: \(pending) — Click to switch model"
+                helpText = "\(activeReading.headerModel) → Next turn: \(pending)\(switchSuffix)"
             } else {
-                helpText = "\(activeReading.headerModel) — Click to switch model"
+                helpText = "\(activeReading.headerModel)\(switchSuffix)"
             }
         } else {
-            helpText = "\(resolvedLabel) — Click to switch model"
+            helpText = "\(resolvedLabel)\(switchSuffix)"
         }
 
         let accessibilityValue = pending.map { "\(resolvedLabel), next turn \($0)" } ?? resolvedLabel
@@ -351,7 +362,7 @@ struct ComposerModelQuotaProjection: Equatable, Sendable {
             helpText: helpText,
             accessibilityValue: accessibilityValue,
             isCheckingSwitch: isCheckingSwitch,
-            canSwitch: isHerdr && !isReadOnlyArchive
+            canSwitch: canSwitch
         )
     }
 
@@ -364,6 +375,7 @@ struct ComposerModelQuotaProjection: Equatable, Sendable {
         let matched = serverQuotas.flatMap { store.botQuota(for: bot, in: $0)?.row }
         return project(
             sampleModelLabel: bot.sampleModelLabel,
+            hasSampleProfile: bot.sampleProfile != nil,
             isHerdr: bot.backend == .herdr,
             isDemo: bot.isDemo,
             isReadOnlyArchive: bot.isReadOnlyArchive,
@@ -411,17 +423,29 @@ struct ComposerModelQuotaBar: View {
             bot: bot,
             serverQuotas: serverQuotas
         )
+        let popoverQuotas = ComposerModelQuotaProjection.orderedPopoverQuotas(
+            selected: projection.matchedRow,
+            all: allQuotas
+        )
 
         HStack(spacing: 8) {
             modelControl(projection.model)
-                .layoutPriority(0)
+                .chromeProbe("composer_model")
+                .layoutPriority(2)
             Spacer(minLength: 6)
-            quotaControl(projection.quota, matchedRow: projection.matchedRow, allQuotas: allQuotas)
+            quotaControl(projection.quota, popoverQuotas: popoverQuotas)
+                .chromeProbe("composer_quota")
                 .layoutPriority(1)
         }
         .font(.caption)
         .padding(.horizontal, 10)
         .frame(height: ComposerMetrics.statusBarHeight)
+        .onChange(of: isHostActive) { _, active in
+            if !active { showingQuotaDetails = false }
+        }
+        .onChange(of: popoverQuotas.isEmpty) { _, isEmpty in
+            if isEmpty { showingQuotaDetails = false }
+        }
         .alert("Couldn’t switch model", isPresented: Binding(get: { modelFailure != nil }, set: { if !$0 { modelFailure = nil } })) {
             Button("OK") { modelFailure = nil }
         } message: {
@@ -432,7 +456,7 @@ struct ComposerModelQuotaBar: View {
     @ViewBuilder
     private func modelControl(_ model: ComposerModelQuotaProjection.ModelDisplay) -> some View {
         let shape = RoundedRectangle(cornerRadius: 5, style: .continuous)
-        if let profile = bot.sampleProfile {
+        if let profile = bot.sampleProfile, model.canSwitch {
             HoverButtonSurface { hovered in
                 Menu {
                     ForEach(profile.models, id: \.self) { option in
@@ -461,7 +485,7 @@ struct ComposerModelQuotaBar: View {
                 .accessibilityValue(model.accessibilityValue)
                 .accessibilityIdentifier("composer.modelPicker")
             }
-        } else if model.canSwitch {
+        } else if model.canSwitch, bot.backend == .herdr {
             HoverButtonSurface { hovered in
                 Menu {
                     ChatModelChoicesContent(
@@ -493,6 +517,8 @@ struct ComposerModelQuotaBar: View {
                 .padding(.horizontal, 5)
                 .frame(height: 20)
                 .help(model.helpText)
+                .accessibilityElement(children: .ignore)
+                .accessibilityAddTraits(.isStaticText)
                 .accessibilityLabel("Model")
                 .accessibilityValue(model.accessibilityValue)
                 .accessibilityIdentifier("composer.modelPicker")
@@ -537,11 +563,9 @@ struct ComposerModelQuotaBar: View {
     @ViewBuilder
     private func quotaControl(
         _ state: ComposerModelQuotaProjection.QuotaState,
-        matchedRow: AIQuota.Row?,
-        allQuotas: [AIQuota.Row]
+        popoverQuotas: [AIQuota.Row]
     ) -> some View {
         let shape = RoundedRectangle(cornerRadius: 5, style: .continuous)
-        let popoverQuotas = ComposerModelQuotaProjection.orderedPopoverQuotas(selected: matchedRow, all: allQuotas)
         let helpText = state.tooltip(hasOtherQuotas: !popoverQuotas.isEmpty)
 
         if !popoverQuotas.isEmpty {
@@ -570,6 +594,7 @@ struct ComposerModelQuotaBar: View {
                 .frame(height: 20)
                 .help(helpText)
                 .accessibilityElement(children: .ignore)
+                .accessibilityAddTraits(.isStaticText)
                 .accessibilityLabel("AI usage limit")
                 .accessibilityValue(state.accessibilityValue)
                 .accessibilityIdentifier("composer.quota")

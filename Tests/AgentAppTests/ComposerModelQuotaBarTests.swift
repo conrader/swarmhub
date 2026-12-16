@@ -34,6 +34,25 @@ import Testing
         )
     }
 
+    private func accessibilityElement(_ id: String, in root: AnyObject) -> AnyObject? {
+        var visited = Set<ObjectIdentifier>()
+        func visit(_ node: AnyObject) -> AnyObject? {
+            guard visited.insert(ObjectIdentifier(node)).inserted else { return nil }
+            if (node as? ChromeProbeView) != nil { return nil }
+            if node.accessibilityIdentifier?() == id { return node }
+            for child in node.accessibilityChildren?() ?? [] {
+                if let match = visit(child as AnyObject) { return match }
+            }
+            if let view = node as? NSView {
+                for sub in view.subviews {
+                    if let match = visit(sub) { return match }
+                }
+            }
+            return nil
+        }
+        return visit(root)
+    }
+
     private func probeFrames(in host: NSView) -> [String: CGRect] {
         var frames: [String: CGRect] = [:]
         func visit(_ view: NSView) {
@@ -232,7 +251,63 @@ import Testing
         ], server: server, core: "core")
 
         let codexProjection = ComposerModelQuotaProjection.resolve(store: store, bot: codexBot, serverQuotas: rows)
-        #expect(codexProjection.model.label == "gpt-6.2-sol")
+        #expect(codexProjection.model.label == "GPT-6.2 Sol")
+        #expect(codexProjection.model.pendingLabel == nil)
+
+        // Codex live session model falls back to activeReading.model when offered list omits it,
+        // and to raw ID only when no label exists anywhere.
+        var modelOnlyReading = HerdrAgentReading(
+            templates: [codexTemplate],
+            ownTemplate: "swarmhub-codex",
+            sharedTemplate: nil,
+            ownModel: "gpt-6.2-sol",
+            offered: [],
+            agent: codexAgent
+        )
+        modelOnlyReading.model = .init(id: "gpt-6.2-sol", label: "GPT-6.2 Sol")
+        let modelFallbackProjection = ComposerModelQuotaProjection.project(
+            reading: modelOnlyReading,
+            presence: store.herdrAgentPresence[codexBot.id],
+            ownModel: "gpt-6.2-sol",
+            ownTemplate: "swarmhub-codex",
+            sidebarProgram: "Codex",
+            quotaContext: nil,
+            serverName: server.name,
+            serverQuotas: rows,
+            matchedRow: nil
+        )
+        #expect(modelFallbackProjection.model.label == "GPT-6.2 Sol")
+
+        let unknownCodexAgent = HerdrClient.Agent(
+            address: "t-codex-unknown",
+            name: codexBot.herdrAgentName,
+            state: "live",
+            createdMs: 1500,
+            template: "swarmhub-codex",
+            status: nil,
+            codexSessionModel: "gpt-9.9-experimental"
+        )
+        let unknownCodexReading = HerdrAgentReading(
+            templates: [codexTemplate],
+            ownTemplate: "swarmhub-codex",
+            sharedTemplate: nil,
+            ownModel: "gpt-6.2-sol",
+            offered: codexTemplate.models ?? [],
+            agent: unknownCodexAgent
+        )
+        let unknownCodexProjection = ComposerModelQuotaProjection.project(
+            reading: unknownCodexReading,
+            presence: HerdrAgentPresence(server: server, agent: unknownCodexAgent, program: "Codex"),
+            ownModel: "gpt-6.2-sol",
+            ownTemplate: "swarmhub-codex",
+            sidebarProgram: "Codex",
+            quotaContext: nil,
+            serverName: server.name,
+            serverQuotas: rows,
+            matchedRow: nil
+        )
+        #expect(unknownCodexProjection.model.label == "gpt-9.9-experimental")
+        #expect(unknownCodexProjection.model.pendingLabel == "GPT-6.2 Sol")
         guard case .available(let codexQuota) = codexProjection.quota else {
             Issue.record("Expected Codex quota, got \(codexProjection.quota)")
             return
@@ -503,9 +578,10 @@ import Testing
         #expect(switchProjection.model.helpText.contains("Next turn: Claude Opus 5.5"))
         #expect(switchProjection.model.accessibilityValue == "Claude Sonnet 5.5, next turn Claude Opus 5.5")
 
-        // 7. Sample bot projects its sample model label and clean unavailable quota
+        // 7. Sample bot projects its sample model label, gated canSwitch/tooltip, and clean unavailable quota
         let sampleProjection = ComposerModelQuotaProjection.project(
             sampleModelLabel: "Sample Model A",
+            hasSampleProfile: true,
             isHerdr: false,
             isDemo: true,
             reading: nil,
@@ -520,7 +596,76 @@ import Testing
         )
         #expect(sampleProjection.model.label == "Sample Model A")
         #expect(sampleProjection.model.canSwitch)
+        #expect(sampleProjection.model.helpText == "Sample Model A — Click to switch model")
         #expect(sampleProjection.quota == .unavailable(reason: "Usage limits are not reported for this bot."))
+
+        let sampleWithoutProfile = ComposerModelQuotaProjection.project(
+            sampleModelLabel: "Sample Model A",
+            hasSampleProfile: false,
+            isHerdr: false,
+            isDemo: true,
+            reading: nil,
+            presence: nil,
+            ownModel: "",
+            ownTemplate: nil,
+            sidebarProgram: nil,
+            quotaContext: nil,
+            serverName: server.name,
+            serverQuotas: nil,
+            matchedRow: nil
+        )
+        #expect(!sampleWithoutProfile.model.canSwitch)
+        #expect(sampleWithoutProfile.model.helpText == "Sample Model A")
+
+        let archivedSample = ComposerModelQuotaProjection.project(
+            sampleModelLabel: "Sample Model A",
+            hasSampleProfile: true,
+            isHerdr: false,
+            isDemo: true,
+            isReadOnlyArchive: true,
+            reading: nil,
+            presence: nil,
+            ownModel: "",
+            ownTemplate: nil,
+            sidebarProgram: nil,
+            quotaContext: nil,
+            serverName: server.name,
+            serverQuotas: nil,
+            matchedRow: nil
+        )
+        #expect(!archivedSample.model.canSwitch)
+        #expect(archivedSample.model.helpText == "Sample Model A")
+
+        let archivedHerdr = ComposerModelQuotaProjection.project(
+            isHerdr: true,
+            isReadOnlyArchive: true,
+            reading: switchReading,
+            presence: HerdrAgentPresence(server: server, agent: agent, program: "Claude"),
+            ownModel: "claude-opus-5-5",
+            ownTemplate: "swarmhub-claude",
+            sidebarProgram: "Sonnet",
+            quotaContext: nil,
+            serverName: server.name,
+            serverQuotas: nil,
+            matchedRow: nil
+        )
+        #expect(!archivedHerdr.model.canSwitch)
+        #expect(!archivedHerdr.model.helpText.contains("Click to switch model"))
+
+        let nonHerdrStatic = ComposerModelQuotaProjection.project(
+            isHerdr: false,
+            reading: nil,
+            presence: nil,
+            ownModel: "custom-model",
+            ownTemplate: nil,
+            sidebarProgram: nil,
+            quotaContext: nil,
+            serverName: server.name,
+            serverQuotas: nil,
+            matchedRow: nil
+        )
+        #expect(!nonHerdrStatic.model.canSwitch)
+        #expect(nonHerdrStatic.model.helpText == "custom-model")
     }
 
     @Test func permanentStatusBarFitsNarrowWidthWithoutOverlapOrHeightJump() async throws {
@@ -560,20 +705,36 @@ import Testing
             statusBar: AnyView(ComposerModelQuotaBar(store: store, bot: bot))
         )
 
-        // Narrow window (320pt): status bar must sit cleanly below input/attach/send without overlap or jump.
+        let app = NSApplication.shared
+        let enhanced = NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface")
+        let originalEnhanced = app.accessibilityAttributeValue(enhanced)
+        app.accessibilitySetValue(true, forAttribute: enhanced)
+        defer { app.accessibilitySetValue(originalEnhanced ?? false, forAttribute: enhanced) }
+
+        // Narrow window (320pt): status bar must sit cleanly below input/attach/send without overlap or jump,
+        // and quotaControl must compact via ViewThatFits before truncating modelControl.
         try await withMountedBlock(view, fixture: fixture, size: .init(width: 320, height: 220)) { host in
-            _ = try await mountedText(host)
+            let loadingText = try await mountedText(host)
             let loadingFrames = probeFrames(in: host)
+            #expect(loadingText.contains("Gemini 4 Neon (High)"), "Expected full model label in loading state, got: \(loadingText)")
+            #expect(!loadingText.contains("36%") && !loadingText.contains("100%"))
+            let loadingQuota = try #require(accessibilityElement("composer.quota", in: host))
+            #expect((loadingQuota.accessibilityValue?() as String?) == "Loading")
+
             let input = try #require(loadingFrames["composer_input"])
             let attach = try #require(loadingFrames["composer_attach"])
             let send = try #require(loadingFrames["composer_send"])
             let barLoading = try #require(loadingFrames["composer_status_bar"])
+            let modelLoading = try #require(loadingFrames["composer_model"])
+            let quotaLoading = try #require(loadingFrames["composer_quota"])
 
             #expect(attach.maxX < input.minX && input.maxX < send.minX)
             #expect(barLoading.minY >= input.maxY)
             #expect(barLoading.minY >= send.maxY)
             #expect(barLoading.minX >= 10 && barLoading.maxX <= 310)
             #expect(abs(barLoading.height - ComposerMetrics.statusBarHeight) < 1.0)
+            #expect(modelLoading.maxX < quotaLoading.minX)
+            #expect(quotaLoading.width >= 40)
 
             // Transition from loading ("Quota —") to live quota (36%) and exhausted (100%): zero height jump!
             store.herdrAIQuotas[server.id] = AIQuota.rows([
@@ -583,12 +744,21 @@ import Testing
                     updatedMs: 100
                 )
             ], server: server, core: "core")
-            try await Task.sleep(for: .milliseconds(80))
-            host.layoutSubtreeIfNeeded()
+            let liveText = try await mountedText(host)
             let liveFrames = probeFrames(in: host)
+            #expect(!liveText.contains("Quota"), "Expected Quota placeholder to clear after 36% snapshot, got: \(liveText)")
+            #expect(liveText.contains("36%"), "Expected 36% quota text after snapshot, got: \(liveText)")
+            #expect(liveText.contains("Gemini 4 Neon (High)"), "Expected model label not truncated while quota compacts, got: \(liveText)")
+            let liveQuota = try #require(accessibilityElement("composer.quota", in: host))
+            #expect((liveQuota.accessibilityValue?() as String?) == "Antigravity Gemini, Weekly, 36% used, 64% left")
+
             let barLive = try #require(liveFrames["composer_status_bar"])
+            let modelLive = try #require(liveFrames["composer_model"])
+            let quotaLive = try #require(liveFrames["composer_quota"])
             #expect(abs(barLive.height - barLoading.height) < 0.5)
             #expect(abs(barLive.minY - barLoading.minY) < 0.5)
+            #expect(modelLive.maxX < quotaLive.minX)
+            #expect(abs(modelLive.width - modelLoading.width) < 1.0)
 
             store.herdrAIQuotas[server.id] = AIQuota.rows([
                 AIQuota(
@@ -597,12 +767,35 @@ import Testing
                     updatedMs: 200
                 )
             ], server: server, core: "core")
-            try await Task.sleep(for: .milliseconds(80))
-            host.layoutSubtreeIfNeeded()
+            let exhaustedText = try await mountedText(host)
             let exhaustedFrames = probeFrames(in: host)
+            #expect(!exhaustedText.contains("Quota"), "Expected Quota placeholder to stay cleared after 100% snapshot, got: \(exhaustedText)")
+            #expect(exhaustedText.contains("100%"), "Expected 100% quota text after snapshot, got: \(exhaustedText)")
+            #expect(exhaustedText.contains("Gemini 4 Neon (High)"), "Expected model label not truncated while exhausted quota compacts, got: \(exhaustedText)")
+            let exhaustedQuota = try #require(accessibilityElement("composer.quota", in: host))
+            #expect((exhaustedQuota.accessibilityValue?() as String?) == "Antigravity Gemini, Weekly, 100% used, 0% left, limit reached")
+
             let barExhausted = try #require(exhaustedFrames["composer_status_bar"])
+            let modelExhausted = try #require(exhaustedFrames["composer_model"])
+            let quotaExhausted = try #require(exhaustedFrames["composer_quota"])
             #expect(abs(barExhausted.height - barLoading.height) < 0.5)
             #expect(abs(barExhausted.minY - barLoading.minY) < 0.5)
+            #expect(modelExhausted.maxX < quotaExhausted.minX)
+            #expect(abs(modelExhausted.width - modelLoading.width) < 1.0)
+        }
+
+        // Wide window (520pt): quotaControl expands back to wide variant ("36% used") with full remaining width.
+        store.herdrAIQuotas[server.id] = AIQuota.rows([
+            AIQuota(
+                provider: "Antigravity Gemini",
+                secondary: .init(usedPercent: 36, windowMins: 10_080),
+                updatedMs: 300
+            )
+        ], server: server, core: "core")
+        try await withMountedBlock(view, fixture: fixture, size: .init(width: 520, height: 220)) { host in
+            let wideText = try await mountedText(host)
+            #expect(wideText.contains("Gemini 4 Neon (High)"), "Expected full model label in wide bar, got: \(wideText)")
+            #expect(wideText.contains("36% used"), "Expected wide quota label in wide bar, got: \(wideText)")
         }
     }
 }
