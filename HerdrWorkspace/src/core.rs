@@ -1638,7 +1638,29 @@ const CODEX_EMPTY_PROMPT: &str = "› Ask Codex to do anything";
 
 fn codex_composer_ready(screen: &str, cwd: Option<&str>) -> bool {
     // A bare startup composer cannot confirm the expected working directory.
-    (cwd.is_none() && screen.trim() == CODEX_EMPTY_PROMPT) || codex_welcome(screen, cwd)
+    (cwd.is_none() && screen.trim() == CODEX_EMPTY_PROMPT)
+        || codex_compact_composer(screen, cwd)
+        || codex_welcome(screen, cwd)
+}
+
+// Codex 0.177.3 can omit the entire onboarding block. Accept this layout
+// for initial delivery only. A retry still requires the untouched welcome.
+fn codex_compact_composer(screen: &str, cwd: Option<&str>) -> bool {
+    let mut lines = screen.lines().map(str::trim).filter(|line| !line.is_empty());
+    let (Some(CODEX_EMPTY_PROMPT), Some(model), Some(footer), None) =
+        (lines.next(), lines.next(), lines.next(), lines.next()) else {
+        return false;
+    };
+    let Some((model, path)) = model.split_once(" · ") else {
+        return false;
+    };
+    let Some(suffix) = footer.strip_prefix("← for agents · ? for shortcuts") else {
+        return false;
+    };
+    model.starts_with("GPT-") && !model.contains('›')
+        && path.starts_with('/') && !path.contains('›')
+        && cwd.is_none_or(|cwd| Path::new(cwd) == Path::new(path))
+        && matches!(suffix.trim(), "" | "⚠ 1 warning · f2 to view")
 }
 
 fn codex_welcome(screen: &str, cwd: Option<&str>) -> bool {
@@ -2142,6 +2164,36 @@ mod tests {
   GPT-6.3-Astra default · /Users/example/.local/state/swarmhub-herdr/reviews/review-
   1234
   ← for agents · ? for shortcuts                 ⚠ 1 warning · f2 to view";
+
+    const CODEX_COMPACT: &str = "› Ask Codex to do anything
+
+  GPT-6.3-Astra default · /path/to/repo
+  ← for agents · ? for shortcuts";
+
+    #[test]
+    fn codex_compact_composer_accepts_v0_177_3_with_or_without_warning() {
+        for suffix in ["", "                                           ⚠ 1 warning · f2 to view"] {
+            let screen = format!("{CODEX_COMPACT}{suffix}");
+            assert!(codex_composer_ready(&screen, None));
+            assert!(codex_composer_ready(&screen, Some("/path/to/repo")));
+            assert!(!codex_composer_ready(&screen, Some("/other")));
+            assert!(!codex_welcome(&screen, None));
+        }
+    }
+
+    #[test]
+    fn codex_compact_composer_rejects_loading_dialogs_and_drafts() {
+        for screen in [
+            format!("Loading…\n{CODEX_COMPACT}"),
+            format!("Do you trust this folder?\n{CODEX_COMPACT}"),
+            format!("{CODEX_COMPACT}\nConfirm access?"),
+            format!("{CODEX_COMPACT}   Approve this action?"),
+            CODEX_COMPACT.replace("Ask Codex to do anything", "pending task"),
+            CODEX_COMPACT.replace("GPT-6.3-Astra default", "Loading…"),
+        ] {
+            assert!(!codex_composer_ready(&screen, None), "{screen}");
+        }
+    }
 
     #[test]
     fn initial_review_accepts_a_bare_composer_or_untouched_welcome() {
