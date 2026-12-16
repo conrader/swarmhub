@@ -33,7 +33,7 @@ extension AppStore {
     /// when the server has no such route or fails: an acknowledgement is never worth an alert.
     func requestAcknowledgement(for row: ChatMessage, bot: Bot, status: QuickAck.Status, replacing: Bool = false, contextAnchor: ChatMessage? = nil) -> Task<String?, Never>? {
         let text = row.content
-        guard !usesWorkspaceQueue(bot), bot.backend == .herdr, bot.sampleProfile == nil, replacing || row.metadata[QuickAckKey.sentence] == nil,
+        guard !usesWorkspaceQueue(bot), row.metadata[Submission.server] == nil, bot.backend == .herdr, bot.sampleProfile == nil, replacing || row.metadata[QuickAckKey.sentence] == nil,
               !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, text.count <= QuickAck.textLimit,
               !QuickAck.isTrivial(text, attachmentCount: row.attachments.count),
               let client = try? herdrClient(for: herdrServer(for: bot)) else { return nil }

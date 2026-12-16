@@ -140,7 +140,9 @@ func p10SuppressesLateStatusAfterInvalidation(reason: String) {
     store.botQueueCores[server] = "core"
     store.defaults.set([owner.lowercased()], forKey: "herdrTeamMembers.\(server.id)")
     store.burstQuiet = .seconds(30)
-    #expect(!store.burstEligible(bot, replyToID: nil))
+    // Plain composer sends remain burst-eligible on workspace-queued bots, while explicit
+    // queue-only dispatch (`queueFollowUp: true` / `explicitQueue`) bypasses the hold and skips quick-ack.
+    #expect(store.burstEligible(bot, replyToID: nil))
     try #require(store.dispatch(user, bot: bot, conversation: bot, waitWhenFull: true))
     try await waitUntil(timeout: .seconds(10)) { user.workspaceLine == "Waiting for approval." }
     let requests = MockHTTPProtocol.recorded(http.host)

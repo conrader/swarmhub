@@ -77,12 +77,15 @@ func workspaceSubmissionMigratesWhileBusyAndReconcilesOnReconnect(pathChanged: B
     store.burstQuiet = .seconds(5)
     store.setHerdrTemplate("codex", for: bot)
     store.setHerdrModel("selected", for: bot)
-    #expect(!store.burstEligible(bot, replyToID: nil))
+    // Workspace-queued bots hold rapid composer bursts before admission so multiple lines
+    // merge into one durable submission; once submitted, `foldableWaitingClaim` stays nil.
+    #expect(store.burstEligible(bot, replyToID: nil))
     let user = ChatMessage(role: .user, content: "fixture", metadata: [
         TurnWaitCopy.promptServer: server.id, TurnWaitCopy.modelSwitch: "1", TurnWaitCopy.busyCore: "old"
     ])
     bot.messages.append(user)
     #expect(store.waitForTurn(user, in: bot, reason: TurnWaitCopy.busy, predecessor: .independent))
+    #expect(store.foldableWaitingClaim(for: bot) == nil)
     store.sendQueuedNextMessage()
     try await waitUntil { user.metadata[AppStore.Submission.problem] != nil }
     #expect(HerdrMessageDelivery(user) == nil)
@@ -206,6 +209,7 @@ func workspaceSubmissionMigratesWhileBusyAndReconcilesOnReconnect(pathChanged: B
     _ = supported.swap(true)
     await store.refreshHerdrHelpers(on: server.id)
     try #require(store.usesWorkspaceQueue(bot))
+    #expect(store.burstEligible(bot, replyToID: nil))
 
     let user = ChatMessage(role: .user, content: "hello", metadata: [AppStore.herdrTaskIDKey: "\(server.id):41"])
     let row = ChatMessage(role: .assistant, content: "", metadata: [TurnKey.forUser: user.id.uuidString], turnState: .incomplete)
