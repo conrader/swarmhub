@@ -108,11 +108,18 @@ the stored receipt. Changed bindings return 409. Use fresh IDs for renewals.
   takes path and 1–32 ordered `edits` pairs of old and new strings, each
   matching exactly once. Both accept `expected_sha256` and atomically
   replace up to 128 KiB of UTF-8 text, returning bytes and sha256.
+  Both return 409 while a job occupies the project. If receipt storage
+  fails after replacement, retry with the same binding. A pending request
+  succeeds only if the file matches the planned digest. On
+  `mutation_uncertain`, inspect the file before submitting a new request.
 - POST `/v1/leases/acquire` with `{"class":"heavy_build","slots":1}`.
   Keep the returned lease_id and fencing_epoch. Send both fields to
   `/v1/leases/renew` every 20 seconds and `/v1/leases/release` after use.
   TTL is 60 seconds. Full, stale or occupied requests return 409. An
-  expired lease stays charged while a supervisor holds it.
+  expired lease stays charged while a supervisor holds it. Renewal and
+  job admission return 409 while the class exceeds its current slot limit.
+  A confirmed launch failure before execution marks the job `failed` and
+  invalidates its lease. Acquire a new lease for the next job.
 - POST `/v1/jobs` or `/v1/projects/{id}/run` with
   `{"argv":["make","test"],"lease":{"lease_id":"…","fencing_epoch":1}}`.
   Each job requires a matching lease (default class heavy_build).

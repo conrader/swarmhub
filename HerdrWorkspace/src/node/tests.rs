@@ -461,6 +461,23 @@ impl Server {
         }
     }
 
+    async fn restart(&mut self) {
+        self.task.abort();
+        let _ = (&mut self.task).await;
+        let node = Node::load(self._state.path()).await.unwrap();
+        self.revision = node.revision.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        self.base = format!("https://{}/v1", listener.local_addr().unwrap());
+        self.task = tokio::spawn(api::serve(listener, node));
+    }
+    async fn set_limit(&mut self, limit: u32) {
+        let file = self._state.path().join("policy.json");
+        let mut policy: Value = serde_json::from_slice(&read(&file).unwrap()).unwrap();
+        policy["lease_limits"]["heavy_build"] = json!(limit);
+        fs::write(file, policy.to_string()).unwrap();
+        self.restart().await;
+    }
+
     fn envelope(&self, id: &str, payload: Value) -> Value {
         json!({"request_id":id,"workspace":"workspace","principal":"owner","project_id":"p",
             "deadline":now()+60,"policy_sha256":self.revision,"body_sha256":digest(&serde_json::to_vec(&payload).unwrap()),"payload":payload})
@@ -663,9 +680,52 @@ async fn lease_contention_and_reconciliation() {
     s.call("leases/renew", "expired", next, 409).await;
 }
 
-#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn command_policy_and_unsupported_host_rejection() {
+    let s = Server::new("true").await;
+    let lease = s.acquire().await;
+    s.call(
+        "projects/p/run",
+        "bad",
+        json!({"lease":lease,"shell":"echo changed"}),
+        400,
+    )
+    .await;
+    if !cfg!(target_os = "linux") || !Path::new("/usr/bin/bwrap").is_file() {
+        s.call(
+            "jobs",
+            "unsupported",
+            json!({"argv":["true"],"lease":lease}),
+            400,
+        )
+        .await;
+    }
+}
+
+fn bwrap_available() -> bool {
+    static AVAILABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let available = *AVAILABLE.get_or_init(|| {
+        cfg!(target_os = "linux")
+            && std::process::Command::new("/usr/bin/bwrap")
+                .args(["--unshare-all", "--ro-bind", "/", "/", "/usr/bin/true"])
+                .status()
+                .is_ok_and(|s| s.success())
+    });
+    if !available {
+        assert!(
+            env::var_os("NODE_REQUIRE_BWRAP").is_none(),
+            "required bwrap probe failed"
+        );
+        eprintln!("skipping execution test: bwrap namespaces unavailable");
+    }
+    available
+}
+
 #[tokio::test]
 async fn durable_job_replay_output_and_resume() {
+    if !bwrap_available() {
+        return;
+    }
     let s = Server::new("").await;
     let lease = s.acquire().await;
     let body = json!({"argv":["/usr/bin/head","-c","400000","/dev/zero"],"lease":lease});
@@ -698,19 +758,14 @@ async fn durable_job_replay_output_and_resume() {
     );
 }
 
-#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn cancel_group_and_hold_expired_capacity() {
+    if !bwrap_available() {
+        return;
+    }
     let line = "trap '' TERM; (trap '' TERM; exec sleep 60) & echo ready >&2; wait";
     let s = Server::new(line).await;
     let lease = s.acquire().await;
-    s.call(
-        "projects/p/run",
-        "bad",
-        json!({"lease":lease,"shell":"echo changed"}),
-        400,
-    )
-    .await;
     let job = s
         .call(
             "projects/p/run",
@@ -767,9 +822,11 @@ async fn cancel_group_and_hold_expired_capacity() {
     .await;
 }
 
-#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn detached_supervisor_survives_daemon_restart_and_times_out() {
+    if !bwrap_available() {
+        return;
+    }
     let line = "test -z \"$HOME$SSH_AUTH_SOCK$NODE_TEST_CHILD\" && test ! -e /root && touch started && exec sleep 30";
     let mut s = Server::new(line).await;
     let lease = s.acquire().await;
@@ -777,14 +834,170 @@ async fn detached_supervisor_survives_daemon_restart_and_times_out() {
     let handle = s.call("jobs", "submit", body.clone(), 200).await;
     let path = format!("jobs/{}", handle["job_id"].as_str().unwrap());
     s.wait(&path, "running").await;
-    s.task.abort();
-    let _ = (&mut s.task).await;
-    let node = Node::load(s._state.path()).await.unwrap();
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    s.base = format!("https://{}/v1", listener.local_addr().unwrap());
-    s.task = tokio::spawn(api::serve(listener, node));
+    s.restart().await;
     assert_eq!(s.call("jobs", "submit", body, 200).await, handle);
     s.wait(&path, "timed_out").await;
     assert!(s.project.path().join("started").exists());
     s.call("leases/release", "release", lease, 200).await;
+}
+
+async fn inject_receipt_failure(s: &Server) -> (PathBuf, rusqlite::Connection) {
+    // Wait for the server to initialize the ledger before installing the trigger.
+    s.get("hello", None).await;
+    let file = s.project.path().join("file");
+    fs::write(&file, "a").unwrap();
+    let db = jobs::db(s._state.path()).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER fail_receipt BEFORE UPDATE OF response ON requests
+        BEGIN SELECT RAISE(ABORT,'injected receipt failure'); END;",
+    )
+    .unwrap();
+    (file, db)
+}
+
+#[tokio::test]
+async fn pending_edit_recovers_without_reapplying() {
+    let s = Server::new("").await;
+    let (file, db) = inject_receipt_failure(&s).await;
+    let edit = json!({"path":"file","edits":[["a","ab"]]});
+    let state = || {
+        db.query_row(
+            "SELECT state FROM mutations WHERE request_id='edit'",
+            [],
+            |r| r.get::<_, String>(0),
+        )
+        .unwrap()
+    };
+    s.call("projects/p/edit", "edit", edit.clone(), 503).await;
+    assert_eq!(fs::read(&file).unwrap(), b"ab");
+    assert_eq!(state(), "pending");
+    db.execute_batch("DROP TRIGGER fail_receipt").unwrap();
+    let inode = fs::metadata(&file).unwrap().ino();
+    let result = s.call("projects/p/edit", "edit", edit.clone(), 200).await;
+    assert_eq!(state(), "committed");
+    assert_eq!(result, json!({"bytes":2,"sha256":digest(b"ab")}));
+    assert_eq!(s.call("projects/p/edit", "edit", edit, 200).await, result);
+    assert_eq!(fs::metadata(&file).unwrap().ino(), inode);
+    assert_eq!(fs::read(&file).unwrap(), b"ab");
+}
+
+#[tokio::test]
+async fn pending_edit_with_changed_target_fails_closed() {
+    let s = Server::new("").await;
+    let (file, db) = inject_receipt_failure(&s).await;
+    let edit = json!({"path":"file","edits":[["a","ab"]]});
+    s.call("projects/p/edit", "edit", edit.clone(), 503).await;
+    db.execute_batch("DROP TRIGGER fail_receipt").unwrap();
+    fs::write(&file, "a").unwrap();
+    s.call("projects/p/edit", "edit", edit, 409).await;
+    assert_eq!(fs::read(&file).unwrap(), b"a");
+}
+
+#[tokio::test]
+async fn active_job_blocks_write_and_edit_until_cleanup() {
+    if !bwrap_available() {
+        return;
+    }
+    let s = Server::new("").await;
+    let lease = s.acquire().await;
+    let job = s
+        .call(
+            "jobs",
+            "start",
+            json!({"argv":["/bin/sleep","30"],"lease":lease}),
+            200,
+        )
+        .await;
+    let path = format!("jobs/{}", job["job_id"].as_str().unwrap());
+    s.wait(&path, "running").await;
+    let file = s.project.path().join("file");
+    fs::write(&file, "a").unwrap();
+    let write = json!({"path":"file","text":"a"});
+    let edit = json!({"path":"file","edits":[["a","ab"]]});
+    s.call("projects/p/write", "write", write.clone(), 409)
+        .await;
+    s.call("projects/p/edit", "edit", edit.clone(), 409).await;
+    s.call(&format!("{path}/cancel"), "cancel", json!({}), 200)
+        .await;
+    s.wait(&path, "cancelled").await;
+    s.call("projects/p/write", "write", write, 200).await;
+    s.call("projects/p/edit", "edit", edit, 200).await;
+    assert_eq!(fs::read(&file).unwrap(), b"ab");
+}
+
+#[tokio::test]
+async fn spawn_failure_releases_capacity_immediately() {
+    let s = Server::new("").await;
+    let lease = s.acquire().await;
+    let node = Node::load(s._state.path()).await.unwrap();
+    let db = jobs::db(s._state.path()).unwrap();
+    db.execute("INSERT INTO jobs(id,state) VALUES('job','accepted')", [])
+        .unwrap();
+    db.execute(
+        "UPDATE leases SET job='job' WHERE id=?",
+        [lease["lease_id"].as_str().unwrap()],
+    )
+    .unwrap();
+    let err = jobs::simulate_spawn_failure(&db, &node, "job".into()).unwrap_err();
+    assert_eq!(
+        err.downcast_ref::<std::io::Error>().unwrap().kind(),
+        std::io::ErrorKind::NotFound
+    );
+    assert_eq!(s.get("jobs/job", None).await["state"], "failed");
+    s.call(
+        "leases/acquire",
+        "again",
+        json!({"class":"heavy_build"}),
+        200,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn revised_limits_reject_renewal_and_admission() {
+    let mut s = Server::new("").await;
+    s.set_limit(2).await;
+    let lease = s.acquire().await;
+    let other = s
+        .call(
+            "leases/acquire",
+            "other",
+            json!({"class":"heavy_build"}),
+            200,
+        )
+        .await;
+    let run = json!({"argv":["true"],"lease":lease});
+    s.set_limit(1).await;
+    s.call("leases/renew", "renew", lease.clone(), 409).await;
+    s.call("jobs", "run", run.clone(), 409).await;
+    s.call(
+        "leases/release",
+        "release",
+        json!({"lease_id":other["lease_id"],"fencing_epoch":other["fencing_epoch"]}),
+        200,
+    )
+    .await;
+    s.call("leases/renew", "within", lease.clone(), 200).await;
+    s.set_limit(0).await;
+    s.call("leases/renew", "disabled", lease, 409).await;
+    s.call("projects/p/run", "disabled-run", run, 409).await;
+}
+
+#[test]
+fn same_inode_content_change_before_rename_is_rejected() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("file");
+    fs::write(&path, "a").unwrap();
+    let result = projects::file(
+        fs::File::open(dir.path()).unwrap(),
+        "edit",
+        json!({"path":"file","edits":[["a","ab"]]}),
+        |_, before, _| {
+            assert_eq!(before, Some(digest(b"a").as_str()));
+            fs::write(&path, "b")?;
+            Ok(())
+        },
+    );
+    assert_eq!(result.unwrap_err().to_string(), "target_changed");
+    assert_eq!(fs::read(path).unwrap(), b"b");
 }

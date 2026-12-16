@@ -79,6 +79,12 @@ pub(super) fn initialize(node: &Node) -> Result<()> {
     db.execute_batch(
         "PRAGMA journal_mode=WAL;
         CREATE TABLE IF NOT EXISTS requests(id TEXT PRIMARY KEY,binding TEXT,response TEXT);
+        CREATE TABLE IF NOT EXISTS mutations(
+            request_id TEXT PRIMARY KEY REFERENCES requests(id), body_sha256 TEXT NOT NULL,
+            project_id TEXT NOT NULL, rel_path TEXT NOT NULL, before_sha256 TEXT,
+            target_sha256 TEXT NOT NULL, planned_response TEXT NOT NULL,
+            state TEXT NOT NULL CHECK(state IN ('pending','committed'))
+        );
         CREATE TABLE IF NOT EXISTS jobs(
             id TEXT PRIMARY KEY,owner TEXT,boot TEXT,state TEXT,cancel INTEGER DEFAULT 0,
             supervisor INTEGER, birth TEXT,pid INTEGER,pgid INTEGER,start_time TEXT,
@@ -143,24 +149,15 @@ pub(super) fn reserve(
     env: &Envelope,
     project: &Project,
 ) -> Result<Launch> {
+    let run: Run = serde_json::from_value(env.payload.clone())?;
+    let argv = project.command(run.argv, run.shell)?;
+    leases::check_capacity(tx, node, project.class(), 0, now())?;
     if !cfg!(target_os = "linux")
         || !Path::new("/usr/bin/bwrap").is_file()
         || (!cfg!(test) && unsafe { libc::geteuid() } == 0)
     {
         return Err("isolation unavailable".into());
     }
-    if node
-        .policy
-        .lease_limits
-        .get(project.class())
-        .copied()
-        .unwrap_or(0)
-        == 0
-    {
-        return Err(conflict("capacity_disabled"));
-    }
-    let run: Run = serde_json::from_value(env.payload.clone())?;
-    let argv = project.command(run.argv, run.shell)?;
     let id = token()?;
     let owner = env.owner();
     if tx.execute("UPDATE leases SET job=? WHERE id=? AND epoch=? AND owner=? AND expires>? AND job IS NULL AND class=?",
@@ -202,32 +199,37 @@ fn identity(pid: i32) -> Result<(String, bool)> {
     Ok((fields[19].to_owned(), matches!(fields[0], "Z" | "X" | "x")))
 }
 
-pub(super) fn start(db: &Connection, mut launch: Launch) -> Result<()> {
-    let mut command = Command::new(env::current_exe()?);
-    command
-        .env_clear()
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    #[cfg(not(test))]
-    command.args(["node", "_supervise"]);
-    #[cfg(test)]
-    command
-        .args(["--exact", "node::jobs::supervisor_entry", "--nocapture"])
-        .env("NODE_TEST_CHILD", "1");
-    let root = launch.root.take().ok_or("missing root")?;
-    // SAFETY: only async-signal-safe operations in the forked child.
-    unsafe {
-        command.pre_exec(move || {
-            if libc::setsid() == -1 || libc::fchdir(root.as_raw_fd()) == -1 {
-                return Err(io::Error::last_os_error());
-            }
-            Ok(())
-        });
-    }
+pub(super) fn start(db: &Connection, launch: Launch) -> Result<()> {
+    start_with(db, launch, env::current_exe())
+}
+
+fn start_with(db: &Connection, mut launch: Launch, executable: io::Result<PathBuf>) -> Result<()> {
     let id = launch.id.clone();
-    let state = launch.dir.clone();
     let result = (|| -> Result<()> {
+        let mut command = Command::new(executable?);
+        command
+            .env_clear()
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        #[cfg(not(test))]
+        command.args(["node", "_supervise"]);
+        #[cfg(test)]
+        command
+            .args(["--exact", "node::jobs::supervisor_entry", "--nocapture"])
+            .env("NODE_TEST_CHILD", "1");
+        let root = launch.root.take().ok_or("missing root")?;
+        // SAFETY: only async-signal-safe operations in the forked child.
+        unsafe {
+            command.pre_exec(move || {
+                if libc::setsid() == -1 || libc::fchdir(root.as_raw_fd()) == -1 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let state = launch.dir.clone();
+        let message = serde_json::to_vec(&launch)?;
         let mut child = command.spawn()?;
         let pid = child.id() as i32;
         let mut gate = child.stdin.take().ok_or("missing gate")?;
@@ -248,13 +250,29 @@ pub(super) fn start(db: &Connection, mut launch: Launch) -> Result<()> {
         {
             return Err("lost reservation".into());
         }
-        serde_json::to_writer(&mut gate, &launch)?;
+        // Only a complete JSON object followed by EOF can open this gate.
+        gate.write_all(&message)?;
         Ok(())
     })();
     if result.is_err() {
-        unknown(db, &id)?;
+        failed_before_start(db, &id)?;
     }
     result
+}
+
+fn failed_before_start(db: &Connection, id: &str) -> Result<()> {
+    let tx = db.unchecked_transaction()?;
+    // The reaper may already have observed EOF and marked the supervisor unknown.
+    if tx.execute(
+        "UPDATE jobs SET state='failed' WHERE id=?
+         AND state IN ('accepted','starting','running','unknown')",
+        [id],
+    )? == 1
+    {
+        tx.execute("DELETE FROM leases WHERE job=?", [id])?;
+    }
+    tx.commit()?;
+    Ok(())
 }
 
 fn unknown(db: &Connection, id: &str) -> Result<()> {
@@ -278,9 +296,14 @@ pub(super) fn supervise() -> Result<()> {
     let pid = std::process::id() as i32;
     if db.query_row("SELECT count(*) FROM jobs WHERE id=? AND state='starting' AND supervisor=? AND birth=? AND boot=?",
         params![launch.id,pid,identity(pid)?.0,launch.boot],|r|r.get::<_,i64>(0))?!=1{return Err("unregistered supervisor".into())}
-    let result = run(&mut db, &launch);
+    let mut started = false;
+    let result = run(&mut db, &launch, &mut started);
     if result.is_err() {
-        unknown(&db, &launch.id)?;
+        if started {
+            unknown(&db, &launch.id)?;
+        } else {
+            failed_before_start(&db, &launch.id)?;
+        }
     }
     result
 }
@@ -360,7 +383,7 @@ fn signal(child: &Child, start: &str, boot: &str, sig: i32) -> Result<()> {
     Ok(())
 }
 
-fn run(db: &mut Connection, job: &Launch) -> Result<()> {
+fn run(db: &mut Connection, job: &Launch, started: &mut bool) -> Result<()> {
     #[cfg(target_os = "linux")]
     unsafe {
         if libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) != 0
@@ -427,7 +450,7 @@ fn run(db: &mut Connection, job: &Launch) -> Result<()> {
             return Err(e);
         }
     };
-    let result = monitor(db, job, &mut child, &start, &mut out, &mut err);
+    let result = monitor(db, job, &mut child, &start, &mut out, &mut err, started);
     if result.is_err() {
         let _ = signal(&child, &start, &job.boot, libc::SIGKILL);
     }
@@ -469,6 +492,7 @@ fn monitor(
     start: &str,
     out: &mut Stream,
     err: &mut Stream,
+    started: &mut bool,
 ) -> Result<(&'static str, usize)> {
     let pid = child.id() as i32;
     let mut gate = child.stdin.take().ok_or("missing gate")?;
@@ -482,6 +506,7 @@ fn monitor(
         return Ok(("timed_out", left));
     }
     gate.write_all(b"go\n")?;
+    *started = true;
     drop(gate);
     let began = Instant::now();
     loop {
@@ -535,6 +560,9 @@ pub(super) fn lookup(db: &Connection, id: &str, op: Option<&str>, after: u64) ->
             "exit_code":num(5)?,"signal":num(6)?,"stdout_sha256":text(7)?,"stderr_sha256":text(8)?,"truncated":r.get::<_,bool>(9)?,
             "first_seq":num(10)?,"last_seq":num(11)?,"max_bytes":CAP}))
     })?;
+    if value["state"] == "failed" {
+        value["error"] = json!("launch_failed_before_execution");
+    }
     if op == Some("result")
         && matches!(
             value["state"].as_str(),
@@ -551,4 +579,18 @@ pub(super) fn lookup(db: &Connection, id: &str, op: Option<&str>, after: u64) ->
         value["events"] = Value::Array(events);
     }
     Ok(value)
+}
+
+#[cfg(test)]
+pub(super) fn simulate_spawn_failure(db: &Connection, node: &Node, id: String) -> Result<()> {
+    let launch = Launch {
+        id,
+        dir: node.dir.clone(),
+        boot: node.boot.clone(),
+        argv: vec!["true".into()],
+        deadline: now() + 60,
+        seconds: 1,
+        root: Some(node.policy.projects["p"].root()?),
+    };
+    start_with(db, launch, Ok(node.dir.join("missing-supervisor")))
 }

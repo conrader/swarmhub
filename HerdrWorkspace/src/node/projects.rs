@@ -131,7 +131,13 @@ fn target(dir: &File, name: &str, mutation: bool) -> Result<Option<File>> {
     Ok(Some(file))
 }
 
-fn replace(dir: &File, name: &str, text: &str, old: Option<&File>) -> Result<()> {
+fn replace(
+    dir: &File,
+    name: &str,
+    text: &str,
+    old: Option<&File>,
+    before: Option<&str>,
+) -> Result<()> {
     let tmp = format!(".node-{}", jobs::token()?);
     let mut f: File = openat(
         dir,
@@ -150,10 +156,11 @@ fn replace(dir: &File, name: &str, text: &str, old: Option<&File>) -> Result<()>
         }
         f.sync_all()?;
         let inode = |f: &File| f.metadata().map(|m| m.ino());
-        if target(dir, name, true)?.as_ref().map(inode).transpose()?
-            != old.map(inode).transpose()?
+        let current = target(dir, name, true)?;
+        if current.as_ref().map(inode).transpose()? != old.map(inode).transpose()?
+            || current.as_ref().map(file_digest).transpose()?.as_deref() != before
         {
-            return Err("target changed".into());
+            return Err(api::conflict("target_changed"));
         }
         renameat(dir, tmp.as_str(), dir, name)?;
         dir.sync_all()?;
@@ -165,14 +172,16 @@ fn replace(dir: &File, name: &str, text: &str, old: Option<&File>) -> Result<()>
     result
 }
 
-pub(super) fn file(root: File, op: &str, body: Value) -> Result<Value> {
-    if op == "check" && body == json!({}) {
-        return Ok(json!({"ok":true}));
-    }
-    let req: FileRequest = serde_json::from_value(body)?;
+fn file_digest(f: &File) -> Result<String> {
+    let mut hash = Sha256::new();
+    std::io::copy(&mut f.take(8 * 1024 * 1024 + 1), &mut hash)?;
+    Ok(format!("{:x}", hash.finalize()))
+}
+
+fn resolve(root: File, path: &str) -> Result<(File, &str)> {
     let dev = root.metadata()?.dev();
     let mut dir = root;
-    let mut parts = req.path.split('/').peekable();
+    let mut parts = path.split('/').peekable();
     let name = loop {
         let part = parts.next().ok_or("invalid path")?;
         if matches!(part, "" | "." | "..") {
@@ -186,6 +195,30 @@ pub(super) fn file(root: File, op: &str, body: Value) -> Result<Value> {
             return Err("cross-device".into());
         }
     };
+    Ok((dir, name))
+}
+
+pub(super) fn verify_target(root: File, path: &str, sha: &str) -> Result<()> {
+    let (dir, name) = resolve(root, path)?;
+    let f = target(&dir, name, true)?.ok_or("missing target")?;
+    if file_digest(&f)? != sha {
+        return Err("target changed".into());
+    }
+    dir.sync_all()?;
+    Ok(())
+}
+
+pub(super) fn file(
+    root: File,
+    op: &str,
+    body: Value,
+    persist: impl FnOnce(&str, Option<&str>, &Value) -> Result<()>,
+) -> Result<Value> {
+    if op == "check" && body == json!({}) {
+        return Ok(json!({"ok":true}));
+    }
+    let req: FileRequest = serde_json::from_value(body)?;
+    let (dir, name) = resolve(root, &req.path)?;
     let old = target(&dir, name, op != "read")?;
     let mut text = String::new();
     if let Some(f) = &old {
@@ -243,6 +276,9 @@ pub(super) fn file(root: File, op: &str, body: Value) -> Result<Value> {
     if text.len() > WRITE || text.contains('\0') {
         return Err("invalid text".into());
     }
-    replace(&dir, name, &text, old.as_ref())?;
-    Ok(json!({"bytes":text.len(),"sha256":digest(text.as_bytes())}))
+    let response = json!({"bytes":text.len(),"sha256":digest(text.as_bytes())});
+    let before = old.as_ref().map(|_| sha.as_str());
+    persist(&req.path, before, &response)?;
+    replace(&dir, name, &text, old.as_ref(), before)?;
+    Ok(response)
 }

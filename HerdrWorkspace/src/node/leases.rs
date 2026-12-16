@@ -35,21 +35,11 @@ pub(super) fn apply(db: &Connection, node: &Node, env: &Envelope, op: &str) -> R
     db.execute("DELETE FROM leases WHERE expires<=? AND job IS NULL", [now])?;
     let (id, epoch) = if op == "acquire" {
         let req: Acquire = serde_json::from_value(env.payload.clone())?;
-        let limit = node
-            .policy
-            .lease_limits
-            .get(&req.class)
-            .copied()
-            .unwrap_or(0);
         let slots = req.slots.unwrap_or(1);
-        let used: u64 = db.query_row(
-            "SELECT coalesce(sum(slots),0) FROM leases WHERE class=?",
-            [&req.class],
-            |r| r.get(0),
-        )?;
-        if slots == 0 || used + u64::from(slots) > u64::from(limit) {
+        if slots == 0 {
             return Err(conflict("capacity_exhausted"));
         }
+        check_capacity(db, node, &req.class, slots, now)?;
         let id = jobs::token()?;
         db.execute(
             "INSERT INTO leases(id,owner,class,slots,expires) VALUES(?,?,?,?,?)",
@@ -85,7 +75,32 @@ pub(super) fn apply(db: &Connection, node: &Node, env: &Envelope, op: &str) -> R
         [epoch],
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
+    if op == "renew" {
+        check_capacity(db, node, &class, 0, now)?;
+    }
     Ok(
         json!({"lease_id":id,"fencing_epoch":epoch,"host":node.policy.node_id,"class":class,"slots":slots,"expires_at":expires}),
     )
+}
+
+// Renewal and admission already own their slots. Count occupied leases
+// even after expiration until the supervisor confirms cleanup.
+pub(super) fn check_capacity(
+    db: &Connection,
+    node: &Node,
+    class: &str,
+    additional: u32,
+    at: u64,
+) -> Result<()> {
+    let limit = node.policy.lease_limits.get(class).copied().unwrap_or(0);
+    let used: u64 = db.query_row(
+        "SELECT coalesce(sum(slots),0) FROM leases
+         WHERE class=? AND (expires>? OR job IS NOT NULL)",
+        params![class, at],
+        |r| r.get(0),
+    )?;
+    if used + u64::from(additional) > u64::from(limit) {
+        return Err(conflict("capacity_exhausted"));
+    }
+    Ok(())
 }

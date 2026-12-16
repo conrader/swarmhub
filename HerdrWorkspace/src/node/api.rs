@@ -253,10 +253,10 @@ pub(super) fn mutate(node: &Node, route: &[&str], env: Envelope) -> Result<Value
             return Err("project mismatch".into());
         }
         if matches!(*op, "check" | "read") {
-            return projects::file(project.root()?, op, env.payload);
+            return projects::file(project.root()?, op, env.payload, |_, _, _| unreachable!());
         }
     }
-    let lock = if matches!(route, ["projects", _, "write" | "edit"]) {
+    let lock = if matches!(route, ["projects", _, "write" | "edit" | "run"] | ["jobs"]) {
         Some(project.lock.lock().map_err(|_| "project unavailable")?)
     } else {
         None
@@ -267,22 +267,89 @@ pub(super) fn mutate(node: &Node, route: &[&str], env: Envelope) -> Result<Value
     if env.deadline <= now() {
         return Err("expired".into());
     }
-    if let Some((key, value)) = tx
+    let receipt = tx
         .query_row(
             "SELECT binding,response FROM requests WHERE id=?",
             [&env.request_id],
-            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)),
         )
-        .optional()?
-    {
-        if key != binding {
+        .optional()?;
+    if let Some((key, value)) = &receipt {
+        if key != &binding {
             return Err(conflict("request_id_reused"));
         }
-        drop(tx);
-        if let ["jobs", id, "cancel"] = route {
-            jobs::wait_for_stop(&db, id)?;
+        if let Some(value) = value {
+            drop(tx);
+            if let ["jobs", id, "cancel"] = route {
+                jobs::wait_for_stop(&db, id)?;
+            }
+            return Ok(serde_json::from_str(value)?);
         }
-        return Ok(serde_json::from_str(&value)?);
+    }
+    if let ["projects", _, op @ ("write" | "edit")] = route {
+        // Owner is [workspace, principal, project_id]. Include uncertain jobs
+        // while their leases remain occupied, even after expiry.
+        let busy: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM jobs j LEFT JOIN leases l ON l.job=j.id
+            WHERE json_extract(j.owner,'$[2]')=? AND
+            (j.state IN ('accepted','starting','running') OR l.job IS NOT NULL))",
+            [&env.project_id],
+            |r| r.get(0),
+        )?;
+        if busy {
+            return Err(conflict("project_busy"));
+        }
+        let result = if receipt.is_some() {
+            let (path, sha, planned): (String, String, String) = tx.query_row(
+                "SELECT rel_path,target_sha256,planned_response FROM mutations
+                WHERE request_id=? AND body_sha256=? AND project_id=? AND state='pending'",
+                params![env.request_id, env.body_sha256, env.project_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )?;
+            project
+                .root()
+                .and_then(|root| projects::verify_target(root, &path, &sha))
+                .map_err(|_| conflict("mutation_uncertain"))?;
+            tx.commit()?;
+            serde_json::from_str(&planned)?
+        } else {
+            projects::file(project.root()?, op, env.payload, |path, before, planned| {
+                tx.execute(
+                    "INSERT INTO requests(id,binding) VALUES(?,?)",
+                    params![env.request_id, binding],
+                )?;
+                tx.execute(
+                    "INSERT INTO mutations(request_id,body_sha256,project_id,rel_path,
+                        before_sha256,target_sha256,planned_response,state)
+                     VALUES(?,?,?,?,?,?,?,'pending')",
+                    params![
+                        env.request_id,
+                        env.body_sha256,
+                        env.project_id,
+                        path,
+                        before,
+                        planned["sha256"].as_str(),
+                        planned.to_string()
+                    ],
+                )?;
+                tx.commit()?;
+                Ok(())
+            })?
+        };
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if tx.execute(
+            "UPDATE mutations SET state='committed' WHERE request_id=? AND state='pending'",
+            [&env.request_id],
+        )? != 1
+            || tx.execute(
+                "UPDATE requests SET response=? WHERE id=? AND response IS NULL",
+                params![result.to_string(), env.request_id],
+            )? != 1
+        {
+            return Err(conflict("mutation_uncertain"));
+        }
+        tx.commit()?;
+        return Ok(result);
     }
     let mut launch = None;
     let mut cancel = None;
@@ -292,9 +359,6 @@ pub(super) fn mutate(node: &Node, route: &[&str], env: Envelope) -> Result<Value
             let handle = json!({"job_id":job.id});
             launch = Some(job);
             handle
-        }
-        ["projects", _, op @ ("write" | "edit")] => {
-            projects::file(project.root()?, op, env.payload)?
         }
         ["jobs", id, "cancel"] if env.payload == json!({}) => {
             if tx.execute(
