@@ -635,6 +635,13 @@ struct GoogleOAuthCallbackQuery {
     error: Option<String>,
 }
 
+#[derive(Debug)]
+pub(crate) enum PendingTake<T> {
+    Taken(T),
+    Rejected,
+    NotFound,
+}
+
 /// Shared Google Cloud Console OAuth callback (`/api/integrations/google/oauth/callback`).
 /// Dispatches to Gmail, Google Drive, or Google Calendar based on which integration owns the PKCE
 /// `state` token, so the operator only registers a single Redirect URI in their Google Cloud Console app.
@@ -644,41 +651,50 @@ async fn google_oauth_callback(
     Query(query): Query<GoogleOAuthCallbackQuery>,
 ) -> Response {
     if let Some(state) = query.state.as_deref().filter(|s| !s.is_empty()) {
-        if let Ok(Some(pending)) = gmail_oauth::take_pending(w.history.file(), state) {
-            if !callback_host_matches_redirect(&headers, w.port, &pending.redirect_uri) {
-                return StatusCode::FORBIDDEN.into_response();
+        match gmail_oauth::take_pending_if(w.history.file(), state, |pending| {
+            callback_host_matches_redirect(&headers, w.port, &pending.redirect_uri)
+        }) {
+            Ok(PendingTake::Taken(pending)) => {
+                return gmail_oauth::finish_oauth_callback(
+                    w,
+                    pending,
+                    query.code.as_deref(),
+                    query.error.as_deref(),
+                )
+                .await;
             }
-            return gmail_oauth::finish_oauth_callback(
-                w,
-                pending,
-                query.code.as_deref(),
-                query.error.as_deref(),
-            )
-            .await;
+            Ok(PendingTake::Rejected) => return StatusCode::FORBIDDEN.into_response(),
+            Ok(PendingTake::NotFound) | Err(_) => {}
         }
-        if let Ok(Some(flow)) = gdrive_oauth::take_pending(state) {
-            if !callback_host_matches_redirect(&headers, w.port, &flow.redirect_uri) {
-                return StatusCode::FORBIDDEN.into_response();
+        match gdrive_oauth::take_pending_if(state, |flow| {
+            callback_host_matches_redirect(&headers, w.port, &flow.redirect_uri)
+        }) {
+            Ok(PendingTake::Taken(flow)) => {
+                return gdrive_oauth::finish_oauth_callback(
+                    w,
+                    flow,
+                    query.code.as_deref(),
+                    query.error.as_deref(),
+                )
+                .await;
             }
-            return gdrive_oauth::finish_oauth_callback(
-                w,
-                flow,
-                query.code.as_deref(),
-                query.error.as_deref(),
-            )
-            .await;
+            Ok(PendingTake::Rejected) => return StatusCode::FORBIDDEN.into_response(),
+            Ok(PendingTake::NotFound) | Err(_) => {}
         }
-        if let Ok(Some(attempt)) = gcal_oauth::take_pending(state) {
-            if !callback_host_matches_redirect(&headers, w.port, &attempt.redirect_uri) {
-                return StatusCode::FORBIDDEN.into_response();
+        match gcal_oauth::take_pending_if(state, |attempt| {
+            callback_host_matches_redirect(&headers, w.port, &attempt.redirect_uri)
+        }) {
+            Ok(PendingTake::Taken(attempt)) => {
+                return gcal_oauth::finish_oauth_callback(
+                    w,
+                    attempt,
+                    query.code.as_deref(),
+                    query.error.as_deref(),
+                )
+                .await;
             }
-            return gcal_oauth::finish_oauth_callback(
-                w,
-                attempt,
-                query.code.as_deref(),
-                query.error.as_deref(),
-            )
-            .await;
+            Ok(PendingTake::Rejected) => return StatusCode::FORBIDDEN.into_response(),
+            Ok(PendingTake::NotFound) | Err(_) => {}
         }
     }
     let mut response = (
@@ -737,11 +753,13 @@ async fn local_browser(State(state): State<Workspace>, request: Request, next: N
             && remote_client(request.headers(), &effective_remote_hosts(&state.history)))
         || (request.method() == axum::http::Method::GET
             && terminal::forwarded_resource(request.uri().path(), request.headers()))
-        || forwarded_oauth_callback(
-            request.method(),
-            request.uri().path(),
-            request.headers(),
-        );
+        || (oauth_browser_page
+            && forwarded_oauth_callback(
+                request.method(),
+                request.uri().path(),
+                request.headers(),
+                &effective_remote_hosts(&state.history),
+            ));
     if !extension
         && !forwarded
         && (!local_host(request.headers(), state.port)
@@ -1198,12 +1216,16 @@ fn is_oauth_result_path(path: &str) -> bool {
     matches!(path, gmail_oauth::CONNECTED_PATH | gmail_oauth::INCOMPLETE_PATH)
 }
 
-fn parse_loopback_host_port(host: &str) -> Option<u16> {
-    let (name, port) = host.rsplit_once(':')?;
-    let loopback = matches!(name, "127.0.0.1" | "[::1]") || name.eq_ignore_ascii_case("localhost");
-    if !loopback {
+fn single_host_header(headers: &HeaderMap) -> Option<&str> {
+    let mut values = headers.get_all(header::HOST).iter();
+    let host = values.next()?.to_str().ok()?;
+    if values.next().is_some() {
         return None;
     }
+    Some(host)
+}
+
+fn parse_canonical_port(port: &str) -> Option<u16> {
     let parsed = port.parse::<u16>().ok()?;
     if parsed == 0 || parsed.to_string() != port {
         return None;
@@ -1211,52 +1233,140 @@ fn parse_loopback_host_port(host: &str) -> Option<u16> {
     Some(parsed)
 }
 
-fn loopback_host_port(headers: &HeaderMap) -> Option<u16> {
-    let mut values = headers.get_all(header::HOST).iter();
-    let host = values.next()?.to_str().ok()?;
-    if values.next().is_some() {
+fn parse_loopback_host_port(host: &str) -> Option<u16> {
+    let (name, port) = host.rsplit_once(':')?;
+    let loopback = matches!(name, "127.0.0.1" | "[::1]") || name.eq_ignore_ascii_case("localhost");
+    if !loopback {
         return None;
     }
-    parse_loopback_host_port(host)
+    parse_canonical_port(port)
+}
+
+fn parse_host_header(host: &str) -> Option<(&str, Option<u16>)> {
+    if host.is_empty() || host.len() > 259 {
+        return None;
+    }
+    if let Some(rest) = host.strip_prefix('[') {
+        let close = rest.find(']')?;
+        let inner = &rest[..close];
+        if inner.is_empty() || inner.parse::<std::net::Ipv6Addr>().is_err() {
+            return None;
+        }
+        let name = &host[..=close + 1];
+        let after = &rest[close + 1..];
+        let port = if after.is_empty() {
+            None
+        } else {
+            let port_str = after.strip_prefix(':')?;
+            Some(parse_canonical_port(port_str)?)
+        };
+        return Some((name, port));
+    }
+    let (name, port) = match host.split_once(':') {
+        Some((name, port_str)) => (name, Some(parse_canonical_port(port_str)?)),
+        None => (host, None),
+    };
+    if name.is_empty()
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
+    {
+        return None;
+    }
+    Some((name, port))
+}
+
+fn default_scheme_port(scheme: &str) -> Option<u16> {
+    match scheme {
+        "http" => Some(80),
+        "https" => Some(443),
+        _ => None,
+    }
+}
+
+fn host_names_match(req_host: &str, redirect_host: &str) -> bool {
+    if let (Some(req_ip), Some(redir_ip)) = (
+        req_host
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .and_then(|s| s.parse::<std::net::Ipv6Addr>().ok()),
+        redirect_host
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .and_then(|s| s.parse::<std::net::Ipv6Addr>().ok()),
+    ) {
+        return req_ip == redir_ip;
+    }
+    req_host.eq_ignore_ascii_case(redirect_host)
 }
 
 /// A browser completing Google OAuth through an SSH loopback tunnel (e.g. `127.0.0.1:49152 -> :8787`)
-/// sends a top-level GET with the tunnel's loopback `Host` and no `Origin`, `Authorization`, or
-/// `X-SwarmHub-SSH-Forward` header. Only the exact OAuth callback and Gmail result paths pass,
-/// with a single canonical loopback `Host` (`127.0.0.1:<port>`, `localhost:<port>`, `[::1]:<port>`,
-/// `port > 0`) and no `Origin` header (blocking cross-origin XHR/fetch and DNS rebinding).
+/// or a configured remote host (e.g. `tailscale serve` or reverse proxy) sends a top-level GET with
+/// that authority in `Host` and no `Origin`, `Authorization`, or `X-SwarmHub-SSH-Forward` header.
+/// Only the exact OAuth callback and Gmail result paths pass, with a single canonical loopback
+/// `Host` (`127.0.0.1:<port>`, `localhost:<port>`, `[::1]:<port>`, `port > 0`) or a configured
+/// remote host, and no `Origin` header (blocking cross-origin XHR/fetch and DNS rebinding).
 fn forwarded_oauth_callback(
     method: &axum::http::Method,
     path: &str,
     headers: &HeaderMap,
+    remote_hosts: &[String],
 ) -> bool {
     *method == axum::http::Method::GET
         && (is_oauth_callback_path(path) || is_oauth_result_path(path))
         && !headers.contains_key(header::ORIGIN)
-        && loopback_host_port(headers).is_some()
+        && single_host_header(headers).is_some_and(|host| {
+            parse_loopback_host_port(host).is_some()
+                || remote_hosts
+                    .iter()
+                    .any(|allowed| allowed.eq_ignore_ascii_case(host))
+        })
 }
 
-/// When an OAuth callback arrives on a forwarded loopback port (`Host` port != `server_port`),
-/// verify that the pending flow's bound `redirect_uri` is also a loopback URL on that same port.
+/// Verify that an OAuth callback's `Host` header is authorized for the pending flow's bound
+/// `redirect_uri`:
+/// - Direct loopback requests to this listener (`local_host`) always pass.
+/// - Forwarded loopback requests (`127.0.0.1:<port>`, `localhost:<port>`, `[::1]:<port>`) must
+///   match a loopback `redirect_uri` on that exact port.
+/// - Non-loopback requests (e.g. a configured `remote_client` / Tailscale / reverse-proxy `Host`)
+///   must match the parsed `redirect_uri` hostname (case-insensitively) and port (explicit or
+///   scheme default).
 pub(crate) fn callback_host_matches_redirect(
     headers: &HeaderMap,
     server_port: u16,
     redirect_uri: &str,
 ) -> bool {
-    if server_port == 0 || local_host(headers, server_port) {
+    if server_port == 0 {
         return true;
     }
-    let Some(host_port) = loopback_host_port(headers) else {
+    let Some(raw_host) = single_host_header(headers) else {
         return false;
     };
+    if local_host(headers, server_port) {
+        return true;
+    }
     let Ok(parsed) = reqwest::Url::parse(redirect_uri) else {
         return false;
     };
-    let loopback_redirect = matches!(parsed.scheme(), "http" | "https")
-        && parsed.host_str().is_some_and(|host| {
-            matches!(host, "127.0.0.1" | "[::1]") || host.eq_ignore_ascii_case("localhost")
-        });
-    loopback_redirect && parsed.port_or_known_default() == Some(host_port)
+    let Some(scheme_default_port) = default_scheme_port(parsed.scheme()) else {
+        return false;
+    };
+    let Some(redirect_host) = parsed.host_str() else {
+        return false;
+    };
+    let Some(redirect_port) = parsed.port_or_known_default() else {
+        return false;
+    };
+    if let Some(host_port) = parse_loopback_host_port(raw_host) {
+        let loopback_redirect = matches!(redirect_host, "127.0.0.1" | "[::1]")
+            || redirect_host.eq_ignore_ascii_case("localhost");
+        return loopback_redirect && redirect_port == host_port;
+    }
+    let Some((req_host, req_port)) = parse_host_header(raw_host) else {
+        return false;
+    };
+    let effective_port = req_port.unwrap_or(scheme_default_port);
+    host_names_match(req_host, redirect_host) && effective_port == redirect_port
 }
 
 #[cfg(test)]
@@ -1285,7 +1395,7 @@ fn forwarded_oauth_callback_accepts_only_loopback_get_without_origin() {
     ] {
         for host in ["127.0.0.1:49152", "localhost:49152", "LOCALHOST:49152", "[::1]:49152"] {
             assert!(
-                forwarded_oauth_callback(&Method::GET, path, &make_headers(Some(host), None)),
+                forwarded_oauth_callback(&Method::GET, path, &make_headers(Some(host), None), &[]),
                 "expected pass for {path} with Host: {host}"
             );
         }
@@ -1293,7 +1403,8 @@ fn forwarded_oauth_callback_accepts_only_loopback_get_without_origin() {
             !forwarded_oauth_callback(
                 &Method::GET,
                 path,
-                &make_headers(Some("127.0.0.1:49152"), Some("https://evil.test"))
+                &make_headers(Some("127.0.0.1:49152"), Some("https://evil.test")),
+                &[]
             ),
             "Origin must be rejected for {path}"
         );
@@ -1301,9 +1412,51 @@ fn forwarded_oauth_callback_accepts_only_loopback_get_without_origin() {
             !forwarded_oauth_callback(
                 &Method::POST,
                 path,
-                &make_headers(Some("127.0.0.1:49152"), None)
+                &make_headers(Some("127.0.0.1:49152"), None),
+                &[]
             ),
             "POST must be rejected for {path}"
+        );
+    }
+
+    // Configured remote hosts (Tailscale / reverse proxy) pass on OAuth GET routes without Origin.
+    let remote_hosts = parse_remote_hosts("mybox.tail123.ts.net:8444,proxy.example.com");
+    for path in [
+        gmail_oauth::CALLBACK_PATH,
+        gmail_oauth::LEGACY_CALLBACK_PATH,
+        gdrive_oauth::LEGACY_CALLBACK_PATH,
+        gcal_oauth::LEGACY_CALLBACK_PATH,
+        gmail_oauth::CONNECTED_PATH,
+        gmail_oauth::INCOMPLETE_PATH,
+    ] {
+        for host in ["MYBOX.tail123.ts.net:8444", "proxy.example.com"] {
+            assert!(
+                forwarded_oauth_callback(
+                    &Method::GET,
+                    path,
+                    &make_headers(Some(host), None),
+                    &remote_hosts
+                ),
+                "expected configured remote host pass for {path} with Host: {host}"
+            );
+        }
+        assert!(
+            !forwarded_oauth_callback(
+                &Method::GET,
+                path,
+                &make_headers(Some("mybox.tail123.ts.net:8444"), Some("https://evil.test")),
+                &remote_hosts
+            ),
+            "Origin must be rejected on configured remote host for {path}"
+        );
+        assert!(
+            !forwarded_oauth_callback(
+                &Method::POST,
+                path,
+                &make_headers(Some("mybox.tail123.ts.net:8444"), None),
+                &remote_hosts
+            ),
+            "POST must be rejected on configured remote host for {path}"
         );
     }
 
@@ -1327,7 +1480,8 @@ fn forwarded_oauth_callback_accepts_only_loopback_get_without_origin() {
             !forwarded_oauth_callback(
                 &Method::GET,
                 gmail_oauth::CALLBACK_PATH,
-                &make_headers(Some(bad_host), None)
+                &make_headers(Some(bad_host), None),
+                &remote_hosts
             ),
             "Host {bad_host} must be rejected"
         );
@@ -1337,11 +1491,25 @@ fn forwarded_oauth_callback_accepts_only_loopback_get_without_origin() {
     assert!(!forwarded_oauth_callback(
         &Method::GET,
         gmail_oauth::CALLBACK_PATH,
-        &make_headers(None, None)
+        &make_headers(None, None),
+        &remote_hosts
     ));
     let mut dup_host = make_headers(Some("127.0.0.1:49152"), None);
     dup_host.append(header::HOST, "evil.test:49152".parse().unwrap());
-    assert!(!forwarded_oauth_callback(&Method::GET, gmail_oauth::CALLBACK_PATH, &dup_host));
+    assert!(!forwarded_oauth_callback(
+        &Method::GET,
+        gmail_oauth::CALLBACK_PATH,
+        &dup_host,
+        &remote_hosts
+    ));
+    let mut dup_remote = make_headers(Some("mybox.tail123.ts.net:8444"), None);
+    dup_remote.append(header::HOST, "evil.test:8444".parse().unwrap());
+    assert!(!forwarded_oauth_callback(
+        &Method::GET,
+        gmail_oauth::CALLBACK_PATH,
+        &dup_remote,
+        &remote_hosts
+    ));
 
     // Non-callback routes must never pass via forwarded_oauth_callback.
     for other_path in [
@@ -1355,13 +1523,23 @@ fn forwarded_oauth_callback_accepts_only_loopback_get_without_origin() {
             !forwarded_oauth_callback(
                 &Method::GET,
                 other_path,
-                &make_headers(Some("127.0.0.1:49152"), None)
+                &make_headers(Some("127.0.0.1:49152"), None),
+                &remote_hosts
             ),
             "non-callback path {other_path} must be rejected"
         );
+        assert!(
+            !forwarded_oauth_callback(
+                &Method::GET,
+                other_path,
+                &make_headers(Some("mybox.tail123.ts.net:8444"), None),
+                &remote_hosts
+            ),
+            "non-callback path {other_path} must be rejected on remote host"
+        );
     }
 
-    // Redirect URI port binding check for forwarded callbacks.
+    // Redirect URI port binding check for forwarded loopback callbacks.
     assert!(callback_host_matches_redirect(
         &make_headers(Some("127.0.0.1:49152"), None),
         8787,
@@ -1391,6 +1569,78 @@ fn forwarded_oauth_callback_accepts_only_loopback_get_without_origin() {
         &make_headers(Some("127.0.0.1:8787"), None),
         8787,
         "https://proxy.example.com/api/integrations/google/oauth/callback"
+    ));
+
+    // Redirect URI host + port binding check for non-loopback (remote_client / Tailscale / proxy) Hosts.
+    assert!(callback_host_matches_redirect(
+        &make_headers(Some("mybox.tail123.ts.net"), None),
+        8787,
+        "https://mybox.tail123.ts.net/api/integrations/google/oauth/callback"
+    ));
+    assert!(callback_host_matches_redirect(
+        &make_headers(Some("MYBOX.TAIL123.TS.NET"), None),
+        8787,
+        "https://mybox.tail123.ts.net/api/integrations/google/oauth/callback"
+    ));
+    assert!(callback_host_matches_redirect(
+        &make_headers(Some("mybox.tail123.ts.net:443"), None),
+        8787,
+        "https://mybox.tail123.ts.net/api/integrations/google/oauth/callback"
+    ));
+    assert!(callback_host_matches_redirect(
+        &make_headers(Some("MYBOX.tail123.ts.net:8444"), None),
+        8787,
+        "https://mybox.tail123.ts.net:8444/api/integrations/google/oauth/callback"
+    ));
+    assert!(callback_host_matches_redirect(
+        &make_headers(Some("proxy.example.com"), None),
+        8787,
+        "http://proxy.example.com/api/integrations/google/oauth/callback"
+    ));
+    assert!(callback_host_matches_redirect(
+        &make_headers(Some("proxy.example.com:80"), None),
+        8787,
+        "http://proxy.example.com/api/integrations/google/oauth/callback"
+    ));
+    assert!(!callback_host_matches_redirect(
+        &make_headers(Some("mybox.tail123.ts.net"), None),
+        8787,
+        "https://mybox.tail123.ts.net:8444/api/integrations/google/oauth/callback"
+    ));
+    assert!(!callback_host_matches_redirect(
+        &make_headers(Some("mybox.tail123.ts.net:80"), None),
+        8787,
+        "https://mybox.tail123.ts.net/api/integrations/google/oauth/callback"
+    ));
+    assert!(!callback_host_matches_redirect(
+        &make_headers(Some("mybox.tail123.ts.net:9999"), None),
+        8787,
+        "https://mybox.tail123.ts.net:8444/api/integrations/google/oauth/callback"
+    ));
+    assert!(!callback_host_matches_redirect(
+        &make_headers(Some("other.tail123.ts.net:8444"), None),
+        8787,
+        "https://mybox.tail123.ts.net:8444/api/integrations/google/oauth/callback"
+    ));
+    assert!(!callback_host_matches_redirect(
+        &make_headers(Some("mybox.tail123.ts.net:8444"), None),
+        8787,
+        "http://127.0.0.1:8444/api/integrations/google/oauth/callback"
+    ));
+    assert!(!callback_host_matches_redirect(
+        &make_headers(Some("mybox.tail123.ts.net:0"), None),
+        8787,
+        "https://mybox.tail123.ts.net/api/integrations/google/oauth/callback"
+    ));
+    assert!(!callback_host_matches_redirect(
+        &make_headers(Some("mybox.tail123.ts.net:08444"), None),
+        8787,
+        "https://mybox.tail123.ts.net:8444/api/integrations/google/oauth/callback"
+    ));
+    assert!(!callback_host_matches_redirect(
+        &dup_remote,
+        8787,
+        "https://mybox.tail123.ts.net:8444/api/integrations/google/oauth/callback"
     ));
 }
 
@@ -5159,6 +5409,26 @@ Started background server.\n\
             StatusCode::FORBIDDEN,
             "forwarded host port mismatching pending redirect_uri must return 403"
         );
+        // The 403 must NOT have consumed the pending state: retrying on the legitimate host succeeds.
+        let res = client
+            .get(format!(
+                "{base}{}?state={mismatched_state}&error=access_denied",
+                gmail_oauth::CALLBACK_PATH
+            ))
+            .header(header::HOST, format!("127.0.0.1:{}", address.port()))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            res.status(),
+            StatusCode::OK,
+            "pending OAuth state must remain intact after a 403 host mismatch"
+        );
+        let body = res.text().await.unwrap();
+        assert!(
+            body.contains("Google Drive") && body.contains("access_denied"),
+            "expected gdrive callback response after legitimate retry, got: {body}"
+        );
 
         // 3. Rejects non-loopback Host headers with 403 (DNS rebinding / Host spoofing).
         for bad_host in [
@@ -5232,6 +5502,347 @@ Started background server.\n\
                 "expected 403 for non-callback route {route} on forwarded Host"
             );
         }
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn oauth_callback_remote_host_and_non_destructive_403() {
+        let (root, history) = crate::bots::testing::journal(&[]);
+        {
+            let db = history.db().unwrap();
+            save_remote_host(&db, "mybox.tail123.ts.net:8444").unwrap();
+            save_remote_host(&db, "other.tail123.ts.net:8444").unwrap();
+            save_remote_host(&db, "proxy.tail123.ts.net").unwrap();
+        }
+        let history_path = history.file().to_path_buf();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let wrong_port: u16 = if address.port() == 49154 { 49155 } else { 49154 };
+        let mut workspace = test_workspace(root.path().join("core.sock"), history);
+        workspace.port = address.port();
+        workspace.token = "test-token".into();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, workspace_router(workspace))
+                .await
+                .unwrap();
+        });
+
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+        let base = format!("http://{address}");
+        let creds = google_oauth_broker::Credentials::Custom {
+            client_id: "test-client-id".into(),
+            client_secret: "test-client-secret".into(),
+            source: "test",
+        };
+        let extract_state = |url: &reqwest::Url| -> String {
+            url.query_pairs()
+                .find(|(k, _)| k == "state")
+                .unwrap()
+                .1
+                .into_owned()
+        };
+
+        // 1. Configured remote Host matching explicit-port redirect_uri succeeds, while a
+        //    different configured remote Host returns 403 WITHOUT consuming the pending state.
+        let remote_redirect = format!(
+            "https://mybox.tail123.ts.net:8444{}",
+            gmail_oauth::CALLBACK_PATH
+        );
+        let remote_url = gdrive_oauth::global_flows()
+            .begin(&creds, remote_redirect, "Remote".into(), false, None)
+            .unwrap();
+        let remote_state = extract_state(&remote_url);
+
+        // Mismatched configured remote host -> 403, state preserved.
+        let res = client
+            .get(format!(
+                "{base}{}?state={remote_state}&error=access_denied",
+                gmail_oauth::CALLBACK_PATH
+            ))
+            .header(header::HOST, "other.tail123.ts.net:8444")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::FORBIDDEN);
+
+        // Unconfigured host -> 403, state preserved.
+        let res = client
+            .get(format!(
+                "{base}{}?state={remote_state}&error=access_denied",
+                gmail_oauth::CALLBACK_PATH
+            ))
+            .header(header::HOST, "evil.test:8444")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::FORBIDDEN);
+
+        // Legitimate configured remote host (case-insensitive) -> 200 OK, state completes.
+        let res = client
+            .get(format!(
+                "{base}{}?state={remote_state}&error=access_denied",
+                gmail_oauth::CALLBACK_PATH
+            ))
+            .header(header::HOST, "MYBOX.tail123.ts.net:8444")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = res.text().await.unwrap();
+        assert!(
+            body.contains("Google Drive") && body.contains("access_denied"),
+            "expected remote gdrive callback response, got: {body}"
+        );
+        assert!(
+            gdrive_oauth::take_pending(&remote_state).unwrap().is_none(),
+            "legitimate remote callback must consume pending state"
+        );
+
+        // 2. Configured remote Host with default HTTPS port (no `:443` in Host or redirect_uri).
+        let default_port_url = gdrive_oauth::global_flows()
+            .begin(
+                &creds,
+                format!("https://proxy.tail123.ts.net{}", gmail_oauth::CALLBACK_PATH),
+                "Proxy".into(),
+                false,
+                None,
+            )
+            .unwrap();
+        let default_port_state = extract_state(&default_port_url);
+        let res = client
+            .get(format!(
+                "{base}{}?state={default_port_state}&error=access_denied",
+                gmail_oauth::CALLBACK_PATH
+            ))
+            .header(header::HOST, "proxy.tail123.ts.net")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = res.text().await.unwrap();
+        assert!(
+            body.contains("Google Drive") && body.contains("access_denied"),
+            "expected default-port remote gdrive callback response, got: {body}"
+        );
+
+        // Remote Host also allows Gmail result page, while still blocking unauthenticated /api/health.
+        let res = client
+            .get(format!("{base}{}", gmail_oauth::CONNECTED_PATH))
+            .header(header::HOST, "mybox.tail123.ts.net:8444")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let res = client
+            .get(format!("{base}/api/health"))
+            .header(header::HOST, "mybox.tail123.ts.net:8444")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::FORBIDDEN);
+
+        // 3. Non-destructive 403 across unified callback (Gmail + Calendar) and all 3 legacy callbacks.
+        // 3a. Unified callback: Gmail pending state.
+        let (_, gmail_unified_state) = gmail_oauth::global_pending()
+            .begin(
+                &history_path,
+                &creds,
+                &format!("http://127.0.0.1:{}{}", address.port(), gmail_oauth::CALLBACK_PATH),
+                "Work",
+                false,
+                "https://accounts.google.com/o/oauth2/v2/auth",
+            )
+            .unwrap();
+        let res = client
+            .get(format!(
+                "{base}{}?state={gmail_unified_state}&error=access_denied",
+                gmail_oauth::CALLBACK_PATH
+            ))
+            .header(header::HOST, format!("127.0.0.1:{wrong_port}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::FORBIDDEN);
+        let res = client
+            .get(format!(
+                "{base}{}?state={gmail_unified_state}&error=access_denied",
+                gmail_oauth::CALLBACK_PATH
+            ))
+            .header(header::HOST, format!("127.0.0.1:{}", address.port()))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = res.text().await.unwrap();
+        assert!(
+            body.contains("Google authorization was not completed (access_denied)."),
+            "expected Gmail access_denied after legitimate retry, got: {body}"
+        );
+
+        // 3b. Unified callback: Google Calendar pending state.
+        let gcal_auth_url = reqwest::Url::parse("https://accounts.google.com/o/oauth2/v2/auth").unwrap();
+        let gcal_unified_url = gcal_oauth::global_pending()
+            .begin(
+                &creds,
+                &format!("http://127.0.0.1:{}{}", address.port(), gcal_oauth::CALLBACK_PATH),
+                "Cal".into(),
+                false,
+                &gcal_auth_url,
+            )
+            .unwrap();
+        let gcal_unified_state = extract_state(&gcal_unified_url);
+        let res = client
+            .get(format!(
+                "{base}{}?state={gcal_unified_state}&error=access_denied",
+                gmail_oauth::CALLBACK_PATH
+            ))
+            .header(header::HOST, format!("127.0.0.1:{wrong_port}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::FORBIDDEN);
+        let res = client
+            .get(format!(
+                "{base}{}?state={gcal_unified_state}&error=access_denied",
+                gmail_oauth::CALLBACK_PATH
+            ))
+            .header(header::HOST, format!("127.0.0.1:{}", address.port()))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = res.text().await.unwrap();
+        assert!(
+            body.contains("Google Calendar") && body.contains("access_denied"),
+            "expected gcal callback response after legitimate retry, got: {body}"
+        );
+
+        // 3c. Legacy Gmail callback.
+        let (_, gmail_legacy_state) = gmail_oauth::global_pending()
+            .begin(
+                &history_path,
+                &creds,
+                &format!(
+                    "http://127.0.0.1:{}{}",
+                    address.port(),
+                    gmail_oauth::LEGACY_CALLBACK_PATH
+                ),
+                "Work",
+                false,
+                "https://accounts.google.com/o/oauth2/v2/auth",
+            )
+            .unwrap();
+        let res = client
+            .get(format!(
+                "{base}{}?state={gmail_legacy_state}&error=access_denied",
+                gmail_oauth::LEGACY_CALLBACK_PATH
+            ))
+            .header(header::HOST, format!("127.0.0.1:{wrong_port}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::FORBIDDEN);
+        let res = client
+            .get(format!(
+                "{base}{}?state={gmail_legacy_state}&error=access_denied",
+                gmail_oauth::LEGACY_CALLBACK_PATH
+            ))
+            .header(header::HOST, format!("127.0.0.1:{}", address.port()))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = res.text().await.unwrap();
+        assert!(
+            body.contains("Google authorization was not completed (access_denied)."),
+            "expected legacy Gmail callback to succeed after 403, got: {body}"
+        );
+
+        // 3d. Legacy Google Drive callback (no `error` query param so state check runs first).
+        let gdrive_legacy_url = gdrive_oauth::global_flows()
+            .begin(
+                &creds,
+                format!(
+                    "http://127.0.0.1:{}{}",
+                    address.port(),
+                    gdrive_oauth::LEGACY_CALLBACK_PATH
+                ),
+                "DriveLegacy".into(),
+                false,
+                None,
+            )
+            .unwrap();
+        let gdrive_legacy_state = extract_state(&gdrive_legacy_url);
+        let res = client
+            .get(format!(
+                "{base}{}?state={gdrive_legacy_state}",
+                gdrive_oauth::LEGACY_CALLBACK_PATH
+            ))
+            .header(header::HOST, format!("127.0.0.1:{wrong_port}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::FORBIDDEN);
+        let res = client
+            .get(format!(
+                "{base}{}?state={gdrive_legacy_state}",
+                gdrive_oauth::LEGACY_CALLBACK_PATH
+            ))
+            .header(header::HOST, format!("127.0.0.1:{}", address.port()))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = res.text().await.unwrap();
+        assert!(
+            body.contains("Missing OAuth authorization code."),
+            "expected legacy Drive callback to retain state after 403, got: {body}"
+        );
+
+        // 3e. Legacy Google Calendar callback (no `error` query param so state check runs first).
+        let gcal_legacy_url = gcal_oauth::global_pending()
+            .begin(
+                &creds,
+                &format!(
+                    "http://127.0.0.1:{}{}",
+                    address.port(),
+                    gcal_oauth::LEGACY_CALLBACK_PATH
+                ),
+                "CalLegacy".into(),
+                false,
+                &gcal_auth_url,
+            )
+            .unwrap();
+        let gcal_legacy_state = extract_state(&gcal_legacy_url);
+        let res = client
+            .get(format!(
+                "{base}{}?state={gcal_legacy_state}",
+                gcal_oauth::LEGACY_CALLBACK_PATH
+            ))
+            .header(header::HOST, format!("127.0.0.1:{wrong_port}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::FORBIDDEN);
+        let res = client
+            .get(format!(
+                "{base}{}?state={gcal_legacy_state}",
+                gcal_oauth::LEGACY_CALLBACK_PATH
+            ))
+            .header(header::HOST, format!("127.0.0.1:{}", address.port()))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = res.text().await.unwrap();
+        assert!(
+            !body.contains("session expired or is invalid"),
+            "expected legacy Calendar callback to retain state after 403, got: {body}"
+        );
 
         server.abort();
     }

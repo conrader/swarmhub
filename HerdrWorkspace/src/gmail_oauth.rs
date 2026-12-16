@@ -161,25 +161,46 @@ impl PendingStore {
         Ok((url, state))
     }
 
-    pub(crate) fn take(&self, workspace_path: &Path, candidate_state: &str) -> Result<Option<PendingAuth>, ApiError> {
+    pub(crate) fn take_if(
+        &self,
+        workspace_path: &Path,
+        candidate_state: &str,
+        allow: impl FnOnce(&PendingAuth) -> bool,
+    ) -> Result<crate::PendingTake<PendingAuth>, ApiError> {
         if candidate_state.is_empty() || candidate_state.len() > 256 {
-            return Ok(None);
+            return Ok(crate::PendingTake::NotFound);
         }
         let mut map = self.entries.lock().map_err(|_| StoreError)?;
         let now_instant = Instant::now();
         map.retain(|_, item| item.until > now_instant);
-        let matched_key = map
+        let Some(matched_key) = map
             .iter()
             .find(|(_, item)| {
                 item.workspace_path == workspace_path
                     && crate::token_matches(candidate_state, &item.state)
             })
-            .map(|(k, _)| k.clone());
-        Ok(matched_key.and_then(|key| map.remove(&key)))
+            .map(|(k, _)| k.clone())
+        else {
+            return Ok(crate::PendingTake::NotFound);
+        };
+        if !allow(&map[&matched_key]) {
+            return Ok(crate::PendingTake::Rejected);
+        }
+        Ok(match map.remove(&matched_key) {
+            Some(item) => crate::PendingTake::Taken(item),
+            None => crate::PendingTake::NotFound,
+        })
+    }
+
+    pub(crate) fn take(&self, workspace_path: &Path, candidate_state: &str) -> Result<Option<PendingAuth>, ApiError> {
+        match self.take_if(workspace_path, candidate_state, |_| true)? {
+            crate::PendingTake::Taken(item) => Ok(Some(item)),
+            crate::PendingTake::Rejected | crate::PendingTake::NotFound => Ok(None),
+        }
     }
 }
 
-fn global_pending() -> &'static PendingStore {
+pub(crate) fn global_pending() -> &'static PendingStore {
     static PENDING: OnceLock<PendingStore> = OnceLock::new();
     PENDING.get_or_init(PendingStore::new)
 }
@@ -488,8 +509,17 @@ pub(crate) struct ConnectedAccount {
     pub scopes: String,
 }
 
+#[cfg(test)]
 pub(crate) fn take_pending(workspace_path: &Path, state: &str) -> Result<Option<PendingAuth>, ApiError> {
     global_pending().take(workspace_path, state)
+}
+
+pub(crate) fn take_pending_if(
+    workspace_path: &Path,
+    state: &str,
+    allow: impl FnOnce(&PendingAuth) -> bool,
+) -> Result<crate::PendingTake<PendingAuth>, ApiError> {
+    global_pending().take_if(workspace_path, state, allow)
 }
 
 pub(crate) async fn complete_callback_with_endpoints(
@@ -910,9 +940,12 @@ async fn oauth_callback(
         eprintln!("gmail oauth callback failed: {reason}");
         return render_callback_error(reason);
     };
-    let pending = match take_pending(w.history.file(), state) {
-        Ok(Some(pending)) => pending,
-        Ok(None) => {
+    let pending = match take_pending_if(w.history.file(), state, |pending| {
+        crate::callback_host_matches_redirect(&headers, w.port, &pending.redirect_uri)
+    }) {
+        Ok(crate::PendingTake::Taken(pending)) => pending,
+        Ok(crate::PendingTake::Rejected) => return StatusCode::FORBIDDEN.into_response(),
+        Ok(crate::PendingTake::NotFound) => {
             let reason = "This Gmail sign-in link has expired or was already used. Start again from SwarmHub.";
             eprintln!("gmail oauth callback failed: {reason}");
             return render_callback_error(reason);
@@ -923,9 +956,6 @@ async fn oauth_callback(
             return render_callback_error(reason);
         }
     };
-    if !crate::callback_host_matches_redirect(&headers, w.port, &pending.redirect_uri) {
-        return StatusCode::FORBIDDEN.into_response();
-    }
     finish_oauth_callback(w, pending, query.code.as_deref(), query.error.as_deref()).await
 }
 

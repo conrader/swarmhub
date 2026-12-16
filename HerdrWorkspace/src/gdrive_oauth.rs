@@ -234,14 +234,32 @@ impl FlowStore {
         Ok(url)
     }
 
-    pub(crate) fn take(&self, candidate_state: &str) -> Result<Option<PendingFlow>, ApiError> {
+    pub(crate) fn take_if(
+        &self,
+        candidate_state: &str,
+        allow: impl FnOnce(&PendingFlow) -> bool,
+    ) -> Result<crate::PendingTake<PendingFlow>, ApiError> {
         let mut pending = self.pending.lock().map_err(|_| StoreError)?;
         let now_instant = Instant::now();
         pending.retain(|flow| flow.until > now_instant);
-        let found = pending
+        let Some(index) = pending
             .iter()
-            .position(|flow| crate::token_matches(candidate_state, &flow.state));
-        Ok(found.map(|index| pending.remove(index)))
+            .position(|flow| crate::token_matches(candidate_state, &flow.state))
+        else {
+            return Ok(crate::PendingTake::NotFound);
+        };
+        if !allow(&pending[index]) {
+            return Ok(crate::PendingTake::Rejected);
+        }
+        Ok(crate::PendingTake::Taken(pending.remove(index)))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn take(&self, candidate_state: &str) -> Result<Option<PendingFlow>, ApiError> {
+        match self.take_if(candidate_state, |_| true)? {
+            crate::PendingTake::Taken(flow) => Ok(Some(flow)),
+            crate::PendingTake::Rejected | crate::PendingTake::NotFound => Ok(None),
+        }
     }
 }
 
@@ -604,8 +622,16 @@ async fn oauth_start(
     })))
 }
 
+#[cfg(test)]
 pub(crate) fn take_pending(state: &str) -> Result<Option<PendingFlow>, ApiError> {
     global_flows().take(state)
+}
+
+pub(crate) fn take_pending_if(
+    state: &str,
+    allow: impl FnOnce(&PendingFlow) -> bool,
+) -> Result<crate::PendingTake<PendingFlow>, ApiError> {
+    global_flows().take_if(state, allow)
 }
 
 pub(crate) async fn finish_oauth_callback(
@@ -663,9 +689,12 @@ async fn oauth_callback(
     let Some(state) = query.state.as_deref().filter(|s| !s.is_empty()) else {
         return render_callback_response(Err("Missing OAuth state parameter.".to_owned()));
     };
-    let flow = match take_pending(state) {
-        Ok(Some(flow)) => flow,
-        Ok(None) => {
+    let flow = match take_pending_if(state, |flow| {
+        crate::callback_host_matches_redirect(&headers, w.port, &flow.redirect_uri)
+    }) {
+        Ok(crate::PendingTake::Taken(flow)) => flow,
+        Ok(crate::PendingTake::Rejected) => return StatusCode::FORBIDDEN.into_response(),
+        Ok(crate::PendingTake::NotFound) => {
             return render_callback_response(Err(
                 "This Google Drive sign-in link has expired or was already used. Start again from SwarmHub."
                     .to_owned(),
@@ -675,9 +704,6 @@ async fn oauth_callback(
             return render_callback_response(Err("Could not validate OAuth state.".to_owned()));
         }
     };
-    if !crate::callback_host_matches_redirect(&headers, w.port, &flow.redirect_uri) {
-        return StatusCode::FORBIDDEN.into_response();
-    }
     finish_oauth_callback(w, flow, query.code.as_deref(), query.error.as_deref()).await
 }
 

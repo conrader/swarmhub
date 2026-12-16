@@ -166,17 +166,34 @@ impl PendingStore {
         creds.authorize(auth_url.as_str(), redirect_uri, &state, &challenge, oauth_scope_string(write))
     }
 
-    pub(crate) fn take(&self, candidate_state: &str) -> Result<Option<PendingAttempt>, ApiError> {
+    pub(crate) fn take_if(
+        &self,
+        candidate_state: &str,
+        allow: impl FnOnce(&PendingAttempt) -> bool,
+    ) -> Result<crate::PendingTake<PendingAttempt>, ApiError> {
         if candidate_state.is_empty() {
-            return Ok(None);
+            return Ok(crate::PendingTake::NotFound);
         }
         let now_instant = Instant::now();
         let mut guard = self.attempts.lock().map_err(|_| StoreError)?;
         guard.retain(|entry| entry.until > now_instant);
-        let pos = guard
+        let Some(idx) = guard
             .iter()
-            .position(|entry| crate::token_matches(candidate_state, &entry.state));
-        Ok(pos.map(|idx| guard.remove(idx)))
+            .position(|entry| crate::token_matches(candidate_state, &entry.state))
+        else {
+            return Ok(crate::PendingTake::NotFound);
+        };
+        if !allow(&guard[idx]) {
+            return Ok(crate::PendingTake::Rejected);
+        }
+        Ok(crate::PendingTake::Taken(guard.remove(idx)))
+    }
+
+    pub(crate) fn take(&self, candidate_state: &str) -> Result<Option<PendingAttempt>, ApiError> {
+        match self.take_if(candidate_state, |_| true)? {
+            crate::PendingTake::Taken(attempt) => Ok(Some(attempt)),
+            crate::PendingTake::Rejected | crate::PendingTake::NotFound => Ok(None),
+        }
     }
 }
 
@@ -393,8 +410,16 @@ pub(crate) fn routes() -> Router<Workspace> {
         .route(LEGACY_CALLBACK_PATH, get(callback_oauth))
 }
 
-pub(crate) fn take_pending(state: &str) -> Result<Option<PendingAttempt>, ApiError> {
-    PENDING.take(state)
+#[cfg(test)]
+pub(crate) fn global_pending() -> &'static PendingStore {
+    &PENDING
+}
+
+pub(crate) fn take_pending_if(
+    state: &str,
+    allow: impl FnOnce(&PendingAttempt) -> bool,
+) -> Result<crate::PendingTake<PendingAttempt>, ApiError> {
+    PENDING.take_if(state, allow)
 }
 
 fn parse_write_flag(raw: Option<&str>) -> Result<bool, Failure> {
@@ -495,9 +520,12 @@ async fn callback_oauth(
     let Some(state) = query.state.as_deref().filter(|s| !s.is_empty()) else {
         return render_callback_response(Err("Missing OAuth state parameter.".to_owned()));
     };
-    let attempt = match take_pending(state) {
-        Ok(Some(attempt)) => attempt,
-        Ok(None) => {
+    let attempt = match take_pending_if(state, |attempt| {
+        crate::callback_host_matches_redirect(&headers, w.port, &attempt.redirect_uri)
+    }) {
+        Ok(crate::PendingTake::Taken(attempt)) => attempt,
+        Ok(crate::PendingTake::Rejected) => return StatusCode::FORBIDDEN.into_response(),
+        Ok(crate::PendingTake::NotFound) => {
             return render_callback_response(Err(
                 "The OAuth session expired or is invalid. Start connecting again.".to_owned(),
             ));
@@ -506,9 +534,6 @@ async fn callback_oauth(
             return render_callback_response(Err("OAuth state storage unavailable.".to_owned()));
         }
     };
-    if !crate::callback_host_matches_redirect(&headers, w.port, &attempt.redirect_uri) {
-        return StatusCode::FORBIDDEN.into_response();
-    }
     finish_oauth_callback(w, attempt, query.code.as_deref(), query.error.as_deref()).await
 }
 
