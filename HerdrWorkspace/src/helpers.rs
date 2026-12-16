@@ -4551,14 +4551,15 @@ mod tests {
             "gemini-4-neon-medium".to_owned(),
         ];
 
-        // Opus tiers across Claude Code, OpenCode, and Antigravity are honored directly without downgrade or rejection.
+        // Opus tiers across verified review harnesses (Claude Code and Antigravity) are honored directly
+        // without downgrade or rejection, while unverified harnesses (OpenCode) fail closed.
         assert_eq!(
             review_tier_with_guard(Some("google"), &[claude_opus.clone()], &templates, &catalog, &[], false, false, None),
             Some(claude_opus)
         );
         assert_eq!(
-            review_tier_with_guard(Some("google"), &[opencode_opus.clone()], &templates, &catalog, &[], false, false, None),
-            Some(opencode_opus)
+            review_tier_with_guard(Some("google"), &[opencode_opus], &templates, &catalog, &[], false, false, None),
+            None
         );
         assert_eq!(
             review_tier_with_guard(Some("google"), &[agy_opus.clone()], &templates, &catalog, &[], false, false, None),
