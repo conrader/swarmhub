@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.8.212 (build 246)
+
+- Fixes HTTP 403 errors on Google OAuth callbacks and Gmail OAuth result pages when connecting over forwarded SSH loopback ports or configured remote hosts.
+- Validates callback `Host` headers against the pending OAuth redirect URI before consuming single-use OAuth state so rejected requests do not invalidate an in-flight sign-in.
+- Pairs with workspace server 0.2.119.
+
 ## 0.8.211 (build 245)
 
 - Fixes the hosted Google OAuth broker’s scope validation when Google returns equivalent `openid` and `email` scopes during Gmail sign-in.
