@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.8.216 (build 250)
+
+- Fixes a Browser Box tab-focus regression where CDP `Runtime` probes and `Target.setAutoAttach` bursts snapped Chrome back to Tab 0 while working on Tab 2+, and pins the updated multi-arch `swarmhub-browser` container image.
+- Pairs with workspace server 0.2.123.
+
 ## 0.8.215 (build 249)
 
 - Adds passive, read-only external mirrored Todos with an idempotent batch upsert endpoint (`PUT /api/bots/{id}/todos/external`), prefix-scoped pruning, and zero-wake / zero-auto-dispatch guarantees.
