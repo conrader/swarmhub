@@ -108,7 +108,15 @@ private struct IntegrationsHubContent: View {
         }
         .frame(width: 700, height: 560)
         .task { await refresh() }
-        .onDisappear { connectTask?.cancel() }
+        .onDisappear {
+            connectTask?.cancel()
+            if case .pairing(let accountID) = flow,
+               let account = listings[.whatsapp]?.accounts.first(where: { $0.id == accountID })?.whatsapp,
+               account.jid == nil,
+               let client = try? client() {
+                Task { _ = try? await client.whatsappLogout(accountId: accountID) }
+            }
+        }
         .task(id: flow) {
             if let flow { await watch(flow) }
         }
@@ -129,27 +137,55 @@ private struct IntegrationsHubContent: View {
                 }
             }
         }
-        .confirmationDialog("Disconnect account?", isPresented: Binding(
-            get: { disconnectCandidate != nil },
-            set: { if !$0 { disconnectCandidate = nil } }
-        ), titleVisibility: .visible, presenting: disconnectCandidate) { account in
-            Button("Disconnect", role: .destructive) {
-                guard let provider = selected else { return }
-                perform(provider) { client in
-                    try await client.disconnectIntegration(provider, id: account.id)
-                    accountFeedback[account.id] = nil
+        .confirmationDialog(
+            disconnectCandidate?.whatsapp?.jid == nil && disconnectCandidate?.whatsapp != nil
+                ? "Remove WhatsApp pairing?"
+                : disconnectCandidate?.whatsapp?.isConnected == false && disconnectCandidate?.whatsapp != nil
+                    ? "Log out WhatsApp account?"
+                    : "Disconnect account?",
+            isPresented: Binding(
+                get: { disconnectCandidate != nil },
+                set: { if !$0 { disconnectCandidate = nil } }
+            ),
+            titleVisibility: .visible,
+            presenting: disconnectCandidate
+        ) { account in
+            if let whatsapp = account.whatsapp {
+                if whatsapp.jid == nil {
+                    Button("Remove", role: .destructive) {
+                        logoutWhatsApp(account.id)
+                    }
+                } else {
+                    if whatsapp.isConnected || whatsapp.isReconnecting || whatsapp.isPairing {
+                        Button("Pause") {
+                            perform(.whatsapp) { client in
+                                try await client.disconnectIntegration(.whatsapp, id: account.id)
+                                accountFeedback[account.id] = nil
+                            }
+                        }
+                    }
+                    Button("Log Out & Remove", role: .destructive) {
+                        logoutWhatsApp(account.id)
+                    }
                 }
-            }
-            if account.whatsapp != nil {
-                Button("Log Out", role: .destructive) {
-                    perform(.whatsapp) { client in
-                        _ = try await client.whatsappLogout(accountId: account.id)
+            } else {
+                Button("Disconnect", role: .destructive) {
+                    guard let provider = selected else { return }
+                    perform(provider) { client in
+                        try await client.disconnectIntegration(provider, id: account.id)
+                        accountFeedback[account.id] = nil
                     }
                 }
             }
         } message: { account in
-            if account.whatsapp != nil {
-                Text("Disconnect pauses access and keeps the linked session and drafts. Log Out permanently retires this account ID, revokes grants and closes drafts. Local history stays on the server. To link again, connect a new account.")
+            if let whatsapp = account.whatsapp {
+                if whatsapp.jid == nil {
+                    Text("Remove this unlinked WhatsApp pairing session?")
+                } else if whatsapp.isConnected || whatsapp.isReconnecting || whatsapp.isPairing {
+                    Text("Pause disconnects temporarily while keeping the linked session so you can reconnect without scanning a QR code. Log Out & Remove unlinks this device, deletes local credentials, and removes the session from SwarmHub.")
+                } else {
+                    Text("Unlink this device, delete local credentials, and remove this WhatsApp session from SwarmHub.")
+                }
             } else {
                 Text("Bots will lose access to \(account.name) until you connect it again.")
             }
@@ -415,12 +451,10 @@ private struct IntegrationsHubContent: View {
             }
             HStack {
                 if let whatsapp = account.whatsapp, whatsapp.isLoggedOut {
-                    Text("This account ID is retired. Local history stays on the server. Choose Connect another account to link again.").font(.caption)
+                    Text("Local session cleanup failed. Retry logout to remove this session.").font(.caption)
                     if whatsapp.cleanupFailed ?? (whatsapp.lastError != nil) {
                         Button("Retry logout") {
-                            perform(.whatsapp) { client in
-                                _ = try await client.whatsappLogout(accountId: whatsapp.id)
-                            }
+                            logoutWhatsApp(whatsapp.id)
                         }
                     }
                 } else if let whatsapp = account.whatsapp, !whatsapp.isConnected {
@@ -442,7 +476,19 @@ private struct IntegrationsHubContent: View {
                     .help("Choose \(account.name) when Google asks which account to authorize.")
                 }
                 Spacer()
-                if account.whatsapp?.isLoggedOut != true {
+                if let whatsapp = account.whatsapp {
+                    if !whatsapp.isLoggedOut {
+                        if whatsapp.jid == nil {
+                            Button("Remove", role: .destructive) {
+                                logoutWhatsApp(whatsapp.id)
+                            }
+                        } else if !whatsapp.isConnected && !whatsapp.isReconnecting && !whatsapp.isPairing {
+                            Button("Log Out", role: .destructive) { disconnectCandidate = account }
+                        } else {
+                            Button("Disconnect", role: .destructive) { disconnectCandidate = account }
+                        }
+                    }
+                } else {
                     Button("Disconnect", role: .destructive) { disconnectCandidate = account }
                 }
             }
@@ -541,7 +587,9 @@ private struct IntegrationsHubContent: View {
             } else {
                 ProgressView(listings[.whatsapp]?.bridgeHint ?? "Preparing QR code…").controlSize(.small)
             }
-            Button("Stop waiting") { flow = nil }
+            Button(account.jid == nil ? "Cancel pairing" : "Stop waiting") {
+                cancelPairing(account)
+            }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(14)
@@ -714,20 +762,55 @@ private struct IntegrationsHubContent: View {
                         if let error = account.lastError, !account.isPairing, !account.isReconnecting {
                             // Only setup errors are written for display. Worker stderr may contain private data.
                             notices[provider] = error.hasPrefix("WhatsApp setup failed.")
-                                ? error : "Pairing stopped. Choose Pair device to retry."
+                                ? error : "Pairing stopped. Choose Connect to retry."
                             flow = nil
+                            if account.jid == nil {
+                                _ = try? await client.whatsappLogout(accountId: id)
+                                if let refreshed = try? await client.integrationAccounts(.whatsapp), isCurrentServer {
+                                    record(refreshed, for: .whatsapp)
+                                }
+                            }
                             return
                         }
+                    } else {
+                        flow = nil
+                        return
                     }
                 }
             }
             do { try await Task.sleep(for: .seconds(2)) } catch { return }
         }
         guard !Task.isCancelled, isCurrentServer, attempt == flow else { return }
+        if case .pairing(let id) = attempt,
+           listings[.whatsapp]?.accounts.first(where: { $0.id == id })?.whatsapp?.jid == nil {
+            _ = try? await client.whatsappLogout(accountId: id)
+            if let refreshed = try? await client.integrationAccounts(.whatsapp), isCurrentServer {
+                record(refreshed, for: .whatsapp)
+            }
+        }
         notices[provider] = provider == .whatsapp
-            ? "Pairing expired. Choose Pair device to try again."
+            ? "Pairing expired. Choose Connect to try again."
             : "Authorization timed out. Refresh if you finished in your browser, or start again."
         flow = nil
+    }
+
+    private func cancelPairing(_ account: HerdrWhatsApp.Account) {
+        flow = nil
+        guard account.jid == nil else { return }
+        logoutWhatsApp(account.id)
+    }
+
+    private func logoutWhatsApp(_ accountID: String) {
+        if flow == .pairing(accountID: accountID) {
+            flow = nil
+        }
+        perform(.whatsapp) { client in
+            let result = try await client.whatsappLogout(accountId: accountID)
+            accountFeedback[accountID] = nil
+            if result.remoteUnlinked == false, let warning = result.lastError, !warning.isEmpty {
+                notices[.whatsapp] = warning
+            }
+        }
     }
 
     private func decideDraft(_ draftID: String, action: HerdrWhatsApp.DraftAction) {

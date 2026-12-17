@@ -91,4 +91,49 @@ struct WhatsAppIntegrationTests {
         #expect(HerdrWhatsApp.qrImage(from: "   ") == nil)
         #endif
     }
+
+    @Test("Decodes logout and delete responses including remoteUnlinked and deleted flags")
+    func decodesLogoutAndDeleteResponses() throws {
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+
+        let logoutJSON = """
+        {
+          "id": "acct_gone",
+          "label": "Personal",
+          "phone_number": null,
+          "jid": null,
+          "status": "logged_out",
+          "enabled": false,
+          "ingest_groups": true,
+          "self_chat_drafts": true,
+          "last_connected_ms": null,
+          "last_error": "Local access retired.",
+          "created_ms": 1,
+          "updated_ms": 2,
+          "chat_count": 0,
+          "message_count": 0,
+          "grants": [],
+          "pending_drafts": [],
+          "remote_unlinked": false,
+          "deleted": true
+        }
+        """
+        let acct = try decoder.decode(HerdrWhatsApp.Account.self, from: Data(logoutJSON.utf8))
+        #expect(acct.isLoggedOut)
+        #expect(acct.deleted == true)
+        #expect(acct.remoteUnlinked == false)
+        #expect(acct.lastError == "Local access retired.")
+
+        let deleteJSON = """
+        {
+          "id": "acct_gone",
+          "deleted": true,
+          "remote_unlinked": true,
+          "last_error": null
+        }
+        """
+        let del = try decoder.decode(HerdrWhatsApp.DeleteResult.self, from: Data(deleteJSON.utf8))
+        #expect(del == HerdrWhatsApp.DeleteResult(id: "acct_gone", deleted: true, remoteUnlinked: true, lastError: nil))
+    }
 }

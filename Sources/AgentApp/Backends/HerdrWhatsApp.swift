@@ -79,6 +79,8 @@ enum HerdrWhatsApp {
         let qrExpiresMs: Int64?
         let grants: [BotGrant]
         var cleanupFailed: Bool?
+        var remoteUnlinked: Bool?
+        var deleted: Bool?
         let pendingDrafts: [OutboundDraft]
 
         var isLoggedOut: Bool { status == "logged_out" }
@@ -117,6 +119,13 @@ enum HerdrWhatsApp {
         let status: String
         let qr: String?
         let expiresMs: Int64?
+        let lastError: String?
+    }
+
+    struct DeleteResult: Codable, Equatable, Sendable {
+        let id: String
+        let deleted: Bool
+        let remoteUnlinked: Bool?
         let lastError: String?
     }
 
@@ -175,6 +184,13 @@ extension HerdrClient {
 
     func whatsappLogout(accountId: String) async throws -> HerdrWhatsApp.Account {
         try await post("/api/integrations/whatsapp/accounts/\(accountId)/logout", [:], timeout: 15)
+    }
+
+    @discardableResult
+    func whatsappDeleteAccount(accountId: String) async throws -> HerdrWhatsApp.DeleteResult {
+        try await send(
+            request("/api/integrations/whatsapp/accounts/\(accountId)", method: "DELETE", body: nil, timeout: 15)
+        )
     }
 
     func whatsappUpdateAccount(
