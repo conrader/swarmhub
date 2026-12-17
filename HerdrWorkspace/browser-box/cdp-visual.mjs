@@ -683,6 +683,11 @@ class SimpleCdpClient {
   }
 }
 
+// Only real foreground user-facing actions should switch Chrome's active tab.
+// Read-only/background JS evaluations (`Runtime.evaluate`, `Runtime.callFunctionOn`) are
+// intentionally excluded: Playwright MCP's `headerSnapshot()` evaluates `document.title`
+// across EVERY open tab after every tool call, which would otherwise yank Chrome back to
+// Tab 0 immediately after every Operator action on Tab 2+.
 export const FOREGROUND_ACTION_METHODS = new Set([
   "Page.navigate",
   "Page.reload",
@@ -696,8 +701,6 @@ export const FOREGROUND_ACTION_METHODS = new Set([
   "DOM.focus",
   "DOM.scrollIntoViewIfNeeded",
   "DOM.setFileInputFiles",
-  "Runtime.evaluate",
-  "Runtime.callFunctionOn",
 ]);
 
 function isInternalPageUrl(url) {
@@ -1220,6 +1223,7 @@ export function startVisualProxy(options = {}) {
     const isDirectPage = (req.url || "").startsWith("/devtools/page/");
     const pageSessions = new Set(isDirectPage ? [""] : []);
     const sessionTargetIds = new Map();
+    const pendingSetAutoAttachIds = new Set();
     const internalIds = new Set();
     let internalSeq = 900_000_000;
 
@@ -1290,6 +1294,9 @@ export function startVisualProxy(options = {}) {
       }
 
       const sid = typeof msg.sessionId === "string" ? msg.sessionId : "";
+      if (!sid && msg.method === "Target.setAutoAttach" && msg.id !== undefined && msg.id !== null) {
+        pendingSetAutoAttachIds.add(msg.id);
+      }
       if (sid && pageSessions.has(sid) && sessionTargetIds.has(sid) && FOREGROUND_ACTION_METHODS.has(msg.method)) {
         ensureTabForeground(sid, sessionTargetIds.get(sid), {
           skipBringToFront: msg.method === "Page.bringToFront",
@@ -1382,6 +1389,9 @@ export function startVisualProxy(options = {}) {
           internalIds.delete(msg.id);
           return; // Swallow responses to our injected overlay commands.
         }
+        if (msg && !msg.sessionId && msg.id !== undefined && msg.id !== null && pendingSetAutoAttachIds.has(msg.id)) {
+          pendingSetAutoAttachIds.delete(msg.id);
+        }
         if (msg && msg.method === "Target.attachedToTarget") {
           const info = msg.params?.targetInfo;
           const sid = msg.params?.sessionId;
@@ -1391,7 +1401,10 @@ export function startVisualProxy(options = {}) {
               sessionTargetIds.set(sid, info.targetId);
             }
             installOverlay(sid);
-            if (info.targetId && !isInternalPageUrl(info.url)) {
+            // Only auto-activate genuinely new tabs, not pre-existing tabs enumerated during
+            // Playwright's initial `Target.setAutoAttach` handshake (which Chrome often emits
+            // in reverse order, ending on Tab 0).
+            if (info.targetId && !isInternalPageUrl(info.url) && pendingSetAutoAttachIds.size === 0) {
               ensureTabForeground(sid, info.targetId, { skipBringToFront: true, force: true });
             }
           }

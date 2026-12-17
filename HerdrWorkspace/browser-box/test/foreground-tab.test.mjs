@@ -156,7 +156,7 @@ function connectClientWs(port, urlPath) {
   });
 }
 
-async function createMockChromeServer({ pages = [], onEval = null } = {}) {
+async function createMockChromeServer({ pages = [], onEval = null, onCommand = null } = {}) {
   const chromeReceived = [];
   const chromeWaiters = [];
   const socketsByUrl = new Map();
@@ -203,6 +203,9 @@ async function createMockChromeServer({ pages = [], onEval = null } = {}) {
           res(entry);
         }
       }
+      if (typeof onCommand === "function") {
+        onCommand(msg, urlPath, socket);
+      }
       let result = {};
       if (msg.method === "Runtime.evaluate" && typeof onEval === "function") {
         result = onEval(msg, urlPath) ?? {};
@@ -248,7 +251,7 @@ async function createMockChromeServer({ pages = [], onEval = null } = {}) {
   return { server, port, chromeReceived, emitFromChrome, waitForChromeMessage, close };
 }
 
-test("FOREGROUND_ACTION_METHODS includes all bot page operations", () => {
+test("FOREGROUND_ACTION_METHODS includes user-facing bot operations and excludes Runtime probes", () => {
   for (const method of [
     "Page.navigate",
     "Page.reload",
@@ -262,11 +265,19 @@ test("FOREGROUND_ACTION_METHODS includes all bot page operations", () => {
     "DOM.focus",
     "DOM.scrollIntoViewIfNeeded",
     "DOM.setFileInputFiles",
-    "Runtime.evaluate",
-    "Runtime.callFunctionOn",
   ]) {
     assert.ok(FOREGROUND_ACTION_METHODS.has(method), `Missing ${method}`);
   }
+  assert.equal(
+    FOREGROUND_ACTION_METHODS.has("Runtime.evaluate"),
+    false,
+    "Runtime.evaluate must NOT trigger tab activation (Playwright runs document.title on every tab)",
+  );
+  assert.equal(
+    FOREGROUND_ACTION_METHODS.has("Runtime.callFunctionOn"),
+    false,
+    "Runtime.callFunctionOn must NOT trigger tab activation",
+  );
 });
 
 test("bot operations on background tab inject Target.activateTarget + Page.bringToFront BEFORE forwarding, and swallow internal responses", async () => {
@@ -337,18 +348,18 @@ test("bot operations on background tab inject Target.activateTarget + Page.bring
     assert.ok(mActivate < mMouse, "Target.activateTarget must precede Input.dispatchMouseEvent");
     assert.ok(mBring < mMouse, "Page.bringToFront must precede Input.dispatchMouseEvent");
 
-    // 3. Switch back to Tab 0 via Runtime.evaluate -> must activate T0 BEFORE Runtime.evaluate!
+    // 3. Switch back to Tab 0 via DOM.focus -> must activate T0 BEFORE DOM.focus!
     mockChrome.chromeReceived.length = 0;
-    const evalRes = await client.send(103, "Runtime.evaluate", { expression: "1 + 1" }, "S0");
-    assert.equal(evalRes.id, 103);
+    const focusRes = await client.send(103, "DOM.focus", { backendNodeId: 42 }, "S0");
+    assert.equal(focusRes.id, 103);
 
-    const evalOrder = mockChrome.chromeReceived.map((e) => e.msg);
-    const eActivate = evalOrder.findIndex((m) => m.method === "Target.activateTarget" && m.params?.targetId === "T0");
-    const eBring = evalOrder.findIndex((m) => m.method === "Page.bringToFront" && m.sessionId === "S0");
-    const eEval = evalOrder.findIndex((m) => m.method === "Runtime.evaluate" && m.id === 103);
-    assert.ok(eActivate !== -1 && eBring !== -1 && eEval !== -1);
-    assert.ok(eActivate < eEval, "Target.activateTarget must precede Runtime.evaluate");
-    assert.ok(eBring < eEval, "Page.bringToFront must precede Runtime.evaluate");
+    const focusOrder = mockChrome.chromeReceived.map((e) => e.msg);
+    const fActivate = focusOrder.findIndex((m) => m.method === "Target.activateTarget" && m.params?.targetId === "T0");
+    const fBring = focusOrder.findIndex((m) => m.method === "Page.bringToFront" && m.sessionId === "S0");
+    const fFocus = focusOrder.findIndex((m) => m.method === "DOM.focus" && m.id === 103);
+    assert.ok(fActivate !== -1 && fBring !== -1 && fFocus !== -1);
+    assert.ok(fActivate < fFocus, "Target.activateTarget must precede DOM.focus");
+    assert.ok(fBring < fFocus, "Page.bringToFront must precede DOM.focus");
 
     // 4. Page.bringToFront from client on Tab 1 injects Target.activateTarget(T1) without duplicating Page.bringToFront!
     mockChrome.chromeReceived.length = 0;
@@ -432,16 +443,24 @@ test("tab switch activates immediately, rapid same-tab moves are throttled, and 
     );
 
     // Wait past throttle window (simulating user manually clicking another tab in VNC),
-    // then next action on T1 must re-activate T1!
+    // then next real action on T1 must re-activate T1, while Runtime.evaluate must NOT!
     await new Promise((r) => setTimeout(r, 150));
     mockChrome.chromeReceived.length = 0;
     await client.send(221, "Runtime.evaluate", { expression: "document.title" }, "S1");
+    assert.equal(
+      mockChrome.chromeReceived.filter((e) => e.msg.method === "Target.activateTarget").length,
+      0,
+      "Runtime.evaluate must not activate tabs even after throttle window",
+    );
+
+    mockChrome.chromeReceived.length = 0;
+    await client.send(222, "Input.dispatchKeyEvent", { type: "keyDown", key: "Enter" }, "S1");
     assert.equal(
       mockChrome.chromeReceived.filter(
         (e) => e.msg.method === "Target.activateTarget" && e.msg.params?.targetId === "T1",
       ).length,
       1,
-      "Action after throttle window must re-activate tab",
+      "Real action after throttle window must re-activate tab",
     );
   } finally {
     client.close();
@@ -623,5 +642,197 @@ test("handleFillSavedLogin activates the target tab via Target.activateTarget an
     await visual.close();
     await mockChrome.close();
     fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("Operator working on Tab 2 is NOT yanked back to Tab 0 by Playwright headerSnapshot Runtime.evaluate/callFunctionOn probes", async () => {
+  const mockChrome = await createMockChromeServer();
+  const visual = await startVisualProxy({
+    upstreamPort: mockChrome.port,
+    listenPort: 0,
+    controlPort: 0,
+    glideDelayMs: 0,
+    foregroundThrottleMs: 1000,
+  });
+
+  const client = await connectClientWs(visual.cdpPort, "/devtools/browser/B1");
+  try {
+    // Attach Tab 0 (first tab) and Tab 1 (second tab).
+    mockChrome.emitFromChrome({
+      method: "Target.attachedToTarget",
+      params: { sessionId: "S0", targetInfo: { targetId: "T0", type: "page", url: "https://first-tab.example" } },
+    });
+    await client.waitForEvent((m) => m.method === "Target.attachedToTarget" && m.params?.sessionId === "S0");
+
+    mockChrome.emitFromChrome({
+      method: "Target.attachedToTarget",
+      params: { sessionId: "S1", targetInfo: { targetId: "T1", type: "page", url: "https://second-tab.example" } },
+    });
+    await client.waitForEvent((m) => m.method === "Target.attachedToTarget" && m.params?.sessionId === "S1");
+
+    // 1. Operator selects Tab 2 (S1) via browser_tabs(select, 1) -> Page.bringToFront on S1.
+    mockChrome.chromeReceived.length = 0;
+    await client.send(401, "Page.bringToFront", {}, "S1");
+
+    // Playwright MCP immediately calls Tab.headerSnapshot() -> page.title() -> Runtime.evaluate
+    // across ALL tabs (including S1 then S0, or S0 then S1) and Runtime.callFunctionOn.
+    await client.send(402, "Runtime.evaluate", { expression: "(() => document.title)()", returnByValue: true }, "S1");
+    await client.send(403, "Runtime.evaluate", { expression: "(() => document.title)()", returnByValue: true }, "S0");
+    await client.send(
+      404,
+      "Runtime.callFunctionOn",
+      { functionDeclaration: "() => document.title", objectId: "obj-0", returnByValue: true },
+      "S0",
+    );
+
+    const switchedToT0 = mockChrome.chromeReceived.filter(
+      (e) =>
+        (e.msg.method === "Target.activateTarget" && e.msg.params?.targetId === "T0") ||
+        (e.msg.method === "Page.bringToFront" && e.msg.sessionId === "S0"),
+    );
+    assert.deepEqual(switchedToT0, [], "headerSnapshot Runtime probes on Tab 0 must NEVER switch Chrome back to Tab 0");
+
+    // 2. Operator clicks and types on Tab 2 (S1), followed again by headerSnapshot probes on Tab 0.
+    mockChrome.chromeReceived.length = 0;
+    await client.send(405, "DOM.scrollIntoViewIfNeeded", { backendNodeId: 10 }, "S1");
+    await client.send(406, "Input.dispatchMouseEvent", { type: "mousePressed", x: 100, y: 120, button: "left" }, "S1");
+    await client.send(407, "Input.insertText", { text: "hello" }, "S1");
+    // Simulate S0 title evaluation arriving last after the action completes.
+    await client.send(408, "Runtime.evaluate", { expression: "(() => document.title)()", returnByValue: true }, "S1");
+    await client.send(409, "Runtime.evaluate", { expression: "(() => document.title)()", returnByValue: true }, "S0");
+
+    assert.equal(
+      mockChrome.chromeReceived.filter(
+        (e) => e.msg.method === "Target.activateTarget" && e.msg.params?.targetId === "T0",
+      ).length,
+      0,
+      "Chrome must stay on Tab 2 after click/type + headerSnapshot probes on Tab 0",
+    );
+    assert.equal(
+      mockChrome.chromeReceived.filter((e) => e.msg.method === "Page.bringToFront" && e.msg.sessionId === "S0").length,
+      0,
+      "Must not send Page.bringToFront on Tab 0 for Runtime.evaluate",
+    );
+
+    // 3. A subsequent action on Tab 2 within the throttle window confirms lastActivatedTargetId
+    //    was NOT corrupted to T0 (so it remains throttled instead of treating S1 as a tab switch).
+    mockChrome.chromeReceived.length = 0;
+    await client.send(410, "Input.dispatchMouseEvent", { type: "mouseMoved", x: 105, y: 125 }, "S1");
+    assert.equal(
+      mockChrome.chromeReceived.filter((e) => e.msg.method === "Target.activateTarget").length,
+      0,
+      "lastActivatedTargetId must stay T1 so same-tab follow-ups remain throttled",
+    );
+  } finally {
+    client.close();
+    await mockChrome.close();
+    await visual.close();
+  }
+});
+
+test("Target.setAutoAttach initial attach burst does NOT yank active tab to Tab 0, while newly opened tabs still activate", async () => {
+  const mockChrome = await createMockChromeServer({
+    onCommand: (msg, _urlPath, socket) => {
+      if (!msg.sessionId && msg.method === "Target.setAutoAttach") {
+        // Simulate Chrome emitting pre-existing targets in reverse order (Tab 1 then Tab 0)
+        // BEFORE sending the Target.setAutoAttach response.
+        socket.write(
+          encodeWsFrame(
+            JSON.stringify({
+              method: "Target.attachedToTarget",
+              params: {
+                sessionId: "S1",
+                targetInfo: { targetId: "T1", type: "page", url: "https://second-tab.example" },
+              },
+            }),
+            0x1,
+            false,
+          ),
+        );
+        socket.write(
+          encodeWsFrame(
+            JSON.stringify({
+              method: "Target.attachedToTarget",
+              params: {
+                sessionId: "S0",
+                targetInfo: { targetId: "T0", type: "page", url: "https://first-tab.example" },
+              },
+            }),
+            0x1,
+            false,
+          ),
+        );
+      }
+    },
+  });
+
+  const visual = await startVisualProxy({
+    upstreamPort: mockChrome.port,
+    listenPort: 0,
+    controlPort: 0,
+    glideDelayMs: 0,
+    foregroundThrottleMs: 1000,
+  });
+
+  const client = await connectClientWs(visual.cdpPort, "/devtools/browser/B1");
+  try {
+    // 1. Initial Target.setAutoAttach attaches pre-existing T1 and T0.
+    const autoAttachRes = await client.send(501, "Target.setAutoAttach", {
+      autoAttach: true,
+      waitForDebuggerOnStart: true,
+      flatten: true,
+    });
+    assert.equal(autoAttachRes.id, 501);
+    await client.waitForEvent((m) => m.method === "Target.attachedToTarget" && m.params?.sessionId === "S0");
+    // Flush round-trip to make sure any async internal messages would have reached Chrome.
+    await client.send(502, "Browser.getVersion", {});
+
+    // Overlays MUST still be installed on both pre-existing tabs.
+    const overlayInstalls = mockChrome.chromeReceived.filter(
+      (e) => e.msg.method === "Page.addScriptToEvaluateOnNewDocument",
+    );
+    assert.ok(overlayInstalls.some((e) => e.msg.sessionId === "S1"), "Overlay must be installed on S1");
+    assert.ok(overlayInstalls.some((e) => e.msg.sessionId === "S0"), "Overlay must be installed on S0");
+
+    // ZERO Target.activateTarget calls during Target.setAutoAttach!
+    assert.equal(
+      mockChrome.chromeReceived.filter((e) => e.msg.method === "Target.activateTarget").length,
+      0,
+      "Pre-existing tabs attached during Target.setAutoAttach must NOT trigger Target.activateTarget",
+    );
+
+    // 2. After Target.setAutoAttach completes, a genuinely NEW tab (e.g. browser_tabs(new) or target=_blank)
+    //    MUST still be activated on attach!
+    mockChrome.chromeReceived.length = 0;
+    mockChrome.emitFromChrome({
+      method: "Target.attachedToTarget",
+      params: { sessionId: "S2", targetInfo: { targetId: "T2", type: "page", url: "https://new-tab.example" } },
+    });
+    await client.waitForEvent((m) => m.method === "Target.attachedToTarget" && m.params?.sessionId === "S2");
+    await mockChrome.waitForChromeMessage(
+      (e) => e.msg.method === "Target.activateTarget" && e.msg.params?.targetId === "T2",
+    );
+    assert.equal(
+      mockChrome.chromeReceived.filter(
+        (e) => e.msg.method === "Target.activateTarget" && e.msg.params?.targetId === "T2",
+      ).length,
+      1,
+      "Newly created tab after Target.setAutoAttach must still activate immediately",
+    );
+
+    // 3. And subsequent UI actions on pre-existing S1 DO activate T1!
+    mockChrome.chromeReceived.length = 0;
+    await client.send(503, "Input.dispatchMouseEvent", { type: "mouseMoved", x: 50, y: 60 }, "S1");
+    assert.equal(
+      mockChrome.chromeReceived.filter(
+        (e) => e.msg.method === "Target.activateTarget" && e.msg.params?.targetId === "T1",
+      ).length,
+      1,
+      "Foreground action on pre-existing tab S1 must activate T1",
+    );
+  } finally {
+    client.close();
+    await mockChrome.close();
+    await visual.close();
   }
 });
