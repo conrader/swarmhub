@@ -452,21 +452,34 @@ fn validate_chat_allowlist(raw: Option<Vec<String>>) -> Result<Vec<String>, Stri
 }
 
 fn validate_bridge_url(raw: &str) -> Result<String, String> {
-    let trimmed = raw.trim().trim_end_matches('/');
-    if trimmed.is_empty() || trimmed.len() > 256 || trimmed.chars().any(char::is_control) {
+    if raw.chars().any(char::is_control) {
         return Err("MTProto bridge_url must be a clean URL.".into());
     }
-    let allowed = trimmed.starts_with("https://")
-        || trimmed.starts_with("http://127.0.0.1")
-        || trimmed.starts_with("http://localhost")
-        || trimmed.starts_with("http://[::1]");
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 256 || trimmed.chars().any(char::is_whitespace) {
+        return Err("MTProto bridge_url must be a clean URL.".into());
+    }
+    let parsed = reqwest::Url::parse(trimmed)
+        .map_err(|_| "MTProto bridge_url must be a valid https:// or loopback http:// URL.".to_owned())?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("MTProto bridge_url must not contain credentials (userinfo).".into());
+    }
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return Err("MTProto bridge_url must not contain query parameters or fragments.".into());
+    }
+    let host = parsed.host_str().unwrap_or("");
+    let allowed = match parsed.scheme() {
+        "https" => !host.is_empty(),
+        "http" => matches!(host, "localhost" | "127.0.0.1" | "[::1]"),
+        _ => false,
+    };
     if !allowed {
         return Err(
-            "MTProto bridge_url must use https:// or loopback http://127.0.0.1 / http://localhost."
+            "MTProto bridge_url must use https:// or loopback http://127.0.0.1 / http://localhost / http://[::1]."
                 .into(),
         );
     }
-    Ok(trimmed.to_owned())
+    Ok(parsed.as_str().trim_end_matches('/').to_owned())
 }
 
 fn validate_phone(raw: &str) -> Result<String, String> {
@@ -938,6 +951,7 @@ pub(crate) async fn connect_mtproto_account(
         .map_err(Into::into)
     });
     if insert_res.is_err() {
+        mgr.clear_live_state(&id);
         let _ = delete_account_secret(history, vault, &vault_key);
         return Err((
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -1177,31 +1191,7 @@ async fn patch_account_http(
         return json_error(StatusCode::NOT_FOUND, "Telegram account not found.");
     };
 
-    let mut rotated_identity: Option<(i64, Option<String>)> = None;
-    if let Some(ref raw_token) = body.bot_token {
-        if mode != "bot_api" {
-            return json_error(
-                StatusCode::BAD_REQUEST,
-                "bot_token can only be rotated for bot_api accounts.",
-            );
-        }
-        let token = match validate_bot_token(raw_token) {
-            Ok(v) => v,
-            Err(err) => return json_error(StatusCode::BAD_REQUEST, err),
-        };
-        let identity = match mgr.bot_api_get_me(&token).await {
-            Ok(ident) => ident,
-            Err(err) => return json_error(StatusCode::BAD_GATEWAY, err),
-        };
-        let key = vault_key.unwrap_or_else(|| vault_key_for_account(&id));
-        if let Err(err) =
-            save_account_secret(&w.history, w.vault.as_ref(), &key, &AccountSecret::BotApi { token })
-        {
-            return json_error(StatusCode::INTERNAL_SERVER_ERROR, err);
-        }
-        rotated_identity = Some((identity.user_id, identity.username));
-    }
-
+    // Validate all mode-dependent fields before performing any network call or writing secrets.
     let updated_mtproto_json = if let Some(ref new_bridge) = validated_bridge {
         if mode != "mtproto" {
             return json_error(
@@ -1214,10 +1204,50 @@ async fn patch_account_http(
             .and_then(|s| serde_json::from_str(s).ok())
             .unwrap_or_default();
         cfg.bridge_url = Some(new_bridge.clone());
-        serde_json::to_string(&cfg).ok()
+        match serde_json::to_string(&cfg) {
+            Ok(serialized) => Some(serialized),
+            Err(_) => {
+                return json_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Could not serialize MTProto config.",
+                );
+            }
+        }
     } else {
         None
     };
+
+    let validated_token = if let Some(ref raw_token) = body.bot_token {
+        if mode != "bot_api" {
+            return json_error(
+                StatusCode::BAD_REQUEST,
+                "bot_token can only be rotated for bot_api accounts.",
+            );
+        }
+        match validate_bot_token(raw_token) {
+            Ok(v) => Some(v),
+            Err(err) => return json_error(StatusCode::BAD_REQUEST, err),
+        }
+    } else {
+        None
+    };
+
+    let mut rotated_identity: Option<(i64, Option<String>)> = None;
+    let mut rotated_vault_key: Option<String> = None;
+    if let Some(token) = validated_token {
+        let identity = match mgr.bot_api_get_me(&token).await {
+            Ok(ident) => ident,
+            Err(err) => return json_error(StatusCode::BAD_GATEWAY, err),
+        };
+        let key = vault_key.unwrap_or_else(|| vault_key_for_account(&id));
+        if let Err(err) =
+            save_account_secret(&w.history, w.vault.as_ref(), &key, &AccountSecret::BotApi { token })
+        {
+            return json_error(StatusCode::INTERNAL_SERVER_ERROR, err);
+        }
+        rotated_vault_key = Some(key);
+        rotated_identity = Some((identity.user_id, identity.username));
+    }
 
     let ts = now();
     let next_enabled = body.enabled.unwrap_or(prev_enabled);
@@ -1249,7 +1279,8 @@ async fn patch_account_http(
                      bot_user_id = COALESCE(?6, bot_user_id),
                      username = COALESCE(?7, username),
                      mtproto_config_json = COALESCE(?8, mtproto_config_json),
-                     updated_ms = ?9
+                     vault_token_key = COALESCE(?9, vault_token_key),
+                     updated_ms = ?10
                  WHERE id = ?1",
                 params![
                     id,
@@ -1260,6 +1291,7 @@ async fn patch_account_http(
                     rot_uid,
                     rot_user,
                     updated_mtproto_json,
+                    rotated_vault_key,
                     ts
                 ],
             )
@@ -1388,11 +1420,22 @@ async fn test_account_http(State(w): State<Workspace>, Path(id): Path<String>) -
             if let Ok(db) = w.history.db() {
                 let _ = db.execute(
                     "UPDATE telegram_accounts
-                     SET status = ?2, last_error = ?3,
-                         last_connected_ms = CASE WHEN ?4 = 1 THEN ?5 ELSE last_connected_ms END,
-                         updated_ms = ?5
+                     SET status = ?2,
+                         last_error = ?3,
+                         bot_user_id = COALESCE(?4, bot_user_id),
+                         username = COALESCE(?5, username),
+                         last_connected_ms = CASE WHEN ?6 = 1 THEN ?7 ELSE last_connected_ms END,
+                         updated_ms = ?7
                      WHERE id = ?1",
-                    params![id, outcome.status, outcome.last_error, if ok { 1 } else { 0 }, ts],
+                    params![
+                        id,
+                        outcome.status,
+                        outcome.last_error,
+                        outcome.user_id,
+                        outcome.username,
+                        if ok { 1 } else { 0 },
+                        ts
+                    ],
                 );
             }
             w.history.notify_changed();
@@ -1400,6 +1443,7 @@ async fn test_account_http(State(w): State<Workspace>, Path(id): Path<String>) -
                 "ok": ok,
                 "mode": "mtproto",
                 "status": outcome.status,
+                "user_id": outcome.user_id,
                 "username": outcome.username,
                 "error": outcome.last_error,
             }))
@@ -1433,37 +1477,91 @@ async fn sync_account_http(State(w): State<Workspace>, Path(id): Path<String>) -
 
 async fn connect_account_http(State(w): State<Workspace>, Path(id): Path<String>) -> Response {
     let mgr = manager_for(&w.history);
-    let mode: Option<String> = w
+    let row: Option<(String, Option<String>, Option<String>, Option<String>)> = w
         .history
         .db()
         .ok()
         .and_then(|db| {
             db.query_row(
-                "SELECT mode FROM telegram_accounts WHERE id = ?1",
+                "SELECT mode, vault_token_key, mtproto_config_json, phone_number
+                 FROM telegram_accounts WHERE id = ?1",
                 [&id],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )
             .optional()
             .ok()
             .flatten()
         });
-    let Some(mode) = mode else {
+    let Some((mode, vault_key, mtproto_json, phone)) = row else {
         return json_error(StatusCode::NOT_FOUND, "Telegram account not found.");
     };
-    if let Ok(db) = w.history.db() {
-        let ts = now();
-        let next_status = if mode == "bot_api" {
-            "connected"
-        } else {
-            "pairing"
-        };
-        let _ = db.execute(
-            "UPDATE telegram_accounts SET enabled = 1, status = ?2, last_error = NULL, updated_ms = ?3 WHERE id = ?1",
-            params![id, next_status, ts],
-        );
-    }
+    let ts = now();
     if mode == "bot_api" {
+        if let Ok(db) = w.history.db() {
+            let _ = db.execute(
+                "UPDATE telegram_accounts SET enabled = 1, status = 'connected', last_error = NULL, updated_ms = ?2 WHERE id = ?1",
+                params![id, ts],
+            );
+        }
         mgr.start_poller(&id, w.vault.clone());
+    } else if mode == "mtproto" {
+        let Some(key) = vault_key else {
+            return json_error(
+                StatusCode::CONFLICT,
+                "Telegram MTProto account has no stored credentials.",
+            );
+        };
+        let secret = match load_account_secret(&w.history, w.vault.as_ref(), &key) {
+            Ok(Some(sec @ AccountSecret::Mtproto { .. })) => sec,
+            Ok(Some(AccountSecret::BotApi { .. })) => {
+                return json_error(
+                    StatusCode::CONFLICT,
+                    "Stored credentials do not match MTProto account mode.",
+                );
+            }
+            Ok(None) => {
+                return json_error(
+                    StatusCode::CONFLICT,
+                    "Telegram MTProto credentials are missing from secure storage.",
+                );
+            }
+            Err(err) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, err),
+        };
+        let cfg: MtprotoConfig = mtproto_json
+            .as_deref()
+            .and_then(|s| serde_json::from_str(s).ok())
+            .unwrap_or_default();
+        let outcome = mgr
+            .mtproto_start_session(&id, &cfg, phone.as_deref(), &secret)
+            .await;
+        let connected = outcome.status == "connected";
+        if let Ok(db) = w.history.db() {
+            let _ = db.execute(
+                "UPDATE telegram_accounts
+                 SET enabled = 1,
+                     status = ?2,
+                     last_error = ?3,
+                     bot_user_id = COALESCE(?4, bot_user_id),
+                     username = COALESCE(?5, username),
+                     last_connected_ms = CASE WHEN ?6 = 1 THEN ?7 ELSE last_connected_ms END,
+                     updated_ms = ?7
+                 WHERE id = ?1",
+                params![
+                    id,
+                    outcome.status,
+                    outcome.last_error,
+                    outcome.user_id,
+                    outcome.username,
+                    if connected { 1 } else { 0 },
+                    ts
+                ],
+            );
+        }
+    } else if let Ok(db) = w.history.db() {
+        let _ = db.execute(
+            "UPDATE telegram_accounts SET enabled = 1, status = 'pairing', last_error = NULL, updated_ms = ?2 WHERE id = ?1",
+            params![id, ts],
+        );
     }
     w.history.notify_changed();
     let Ok(db) = w.history.db() else {
@@ -2132,7 +2230,8 @@ async fn execute_claimed_draft(
             &final_body,
             ts,
         )?;
-        let is_group = chat_is_group(&tx, &existing.account_id, &existing.chat_id);
+        let is_group = lookup_chat_is_group(&tx, &existing.account_id, &existing.chat_id)
+            .unwrap_or(false);
         let claimed = match claim_mode {
             DraftClaimMode::Pending => tx.execute(
                 "UPDATE telegram_drafts
@@ -2501,13 +2600,37 @@ struct ResolvedGrant {
 }
 
 impl ResolvedGrant {
-    fn permits_chat(&self, chat_id: &str) -> bool {
+    fn permits_chat(&self, chat_id: &str, username: Option<&str>) -> bool {
         if self.chat_allowlist.is_empty() {
             return true;
         }
-        self.chat_allowlist
-            .iter()
-            .any(|allowed| allowed.eq_ignore_ascii_case(chat_id))
+        let norm_uname = username
+            .map(str::trim)
+            .map(|u| u.trim_start_matches('@'))
+            .filter(|u| !u.is_empty());
+        self.chat_allowlist.iter().any(|allowed| {
+            allowed.eq_ignore_ascii_case(chat_id)
+                || norm_uname.is_some_and(|u| {
+                    allowed
+                        .strip_prefix('@')
+                        .is_some_and(|a| a.eq_ignore_ascii_case(u))
+                })
+        })
+    }
+
+    fn permits_chat_target(&self, db: &Connection, target: &str) -> bool {
+        if self.chat_allowlist.is_empty() {
+            return true;
+        }
+        if self.permits_chat(target, None) {
+            return true;
+        }
+        if let Some((synced_id, synced_username)) =
+            resolve_synced_chat(db, &self.account_id, target)
+        {
+            return self.permits_chat(&synced_id, synced_username.as_deref());
+        }
+        false
     }
 }
 
@@ -2614,9 +2737,57 @@ fn resolve_bot_grant(
     Ok(selected)
 }
 
-fn chat_is_group(db: &Connection, account_id: &str, chat_id: &str) -> bool {
+fn resolve_synced_chat(
+    db: &Connection,
+    account_id: &str,
+    target: &str,
+) -> Option<(String, Option<String>)> {
+    if let Some(uname) = target.strip_prefix('@') {
+        db.query_row(
+            "SELECT chat_id, username FROM telegram_chats
+             WHERE account_id = ?1
+               AND (chat_id = ?2 OR ltrim(lower(COALESCE(username, '')), '@') = lower(?3))
+             ORDER BY is_group DESC
+             LIMIT 1",
+            params![account_id, target, uname],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?)),
+        )
+        .optional()
+        .ok()
+        .flatten()
+    } else {
+        db.query_row(
+            "SELECT chat_id, username FROM telegram_chats
+             WHERE account_id = ?1 AND chat_id = ?2
+             LIMIT 1",
+            params![account_id, target],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?)),
+        )
+        .optional()
+        .ok()
+        .flatten()
+    }
+}
+
+fn lookup_chat_is_group(db: &Connection, account_id: &str, chat_id: &str) -> Option<bool> {
     if chat_id.starts_with('-') {
-        return true;
+        return Some(true);
+    }
+    if let Some(uname) = chat_id.strip_prefix('@') {
+        return db
+            .query_row(
+                "SELECT is_group FROM telegram_chats
+                 WHERE account_id = ?1
+                   AND (chat_id = ?2 OR ltrim(lower(COALESCE(username, '')), '@') = lower(?3))
+                 ORDER BY is_group DESC
+                 LIMIT 1",
+                params![account_id, chat_id, uname],
+                |row| row.get::<_, i64>(0),
+            )
+            .optional()
+            .ok()
+            .flatten()
+            .map(|v| v != 0);
     }
     db.query_row(
         "SELECT is_group FROM telegram_chats WHERE account_id = ?1 AND chat_id = ?2",
@@ -2626,7 +2797,52 @@ fn chat_is_group(db: &Connection, account_id: &str, chat_id: &str) -> bool {
     .optional()
     .ok()
     .flatten()
-    .is_some_and(|v| v != 0)
+    .map(|v| v != 0)
+}
+
+/// Returns true if `chat_id` is a known group/channel OR an unresolved `@username`
+/// (since Telegram accepts `@username` for public groups/channels, unresolved handles
+/// must fail closed when `allow_groups == false`).
+fn chat_is_group(db: &Connection, account_id: &str, chat_id: &str) -> bool {
+    match lookup_chat_is_group(db, account_id, chat_id) {
+        Some(is_group) => is_group,
+        None => chat_id.starts_with('@'),
+    }
+}
+
+fn append_allowlist_sql(
+    grant: &ResolvedGrant,
+    chat_id_col: &str,
+    username_col: &str,
+    sql_params: &mut Vec<rusqlite::types::Value>,
+) -> String {
+    if grant.chat_allowlist.is_empty() {
+        return String::new();
+    }
+    let mut id_placeholders = Vec::with_capacity(grant.chat_allowlist.len());
+    let mut uname_placeholders = Vec::new();
+    for allowed in &grant.chat_allowlist {
+        let idx = sql_params.len() + 1;
+        sql_params.push(rusqlite::types::Value::Text(allowed.to_ascii_lowercase()));
+        id_placeholders.push(format!("?{idx}"));
+        if let Some(uname) = allowed.strip_prefix('@') {
+            let uidx = sql_params.len() + 1;
+            sql_params.push(rusqlite::types::Value::Text(uname.to_ascii_lowercase()));
+            uname_placeholders.push(format!("?{uidx}"));
+        }
+    }
+    if uname_placeholders.is_empty() {
+        format!(
+            " AND lower({chat_id_col}) IN ({})",
+            id_placeholders.join(", ")
+        )
+    } else {
+        format!(
+            " AND (lower({chat_id_col}) IN ({}) OR ltrim(lower(COALESCE({username_col}, '')), '@') IN ({}))",
+            id_placeholders.join(", "),
+            uname_placeholders.join(", ")
+        )
+    }
 }
 
 fn build_fts_query(raw: &str) -> Result<String, String> {
@@ -2648,6 +2864,7 @@ fn build_fts_query(raw: &str) -> Result<String, String> {
 struct SearchHit {
     id: String,
     chat_id: String,
+    chat_username: Option<String>,
     chat_title: String,
     is_group: bool,
     sender_id: String,
@@ -2671,6 +2888,7 @@ impl SearchHit {
             body: row.get(7)?,
             media_type: row.get(8)?,
             timestamp_ms: row.get(9)?,
+            chat_username: row.get(10)?,
         })
     }
 
@@ -2699,39 +2917,52 @@ fn search_telegram_messages(
     limit: usize,
 ) -> Result<Vec<Value>, String> {
     let allow_groups_i: i64 = if grant.allow_groups { 1 } else { 0 };
+    let resolved_chat_filter = chat_filter.map(|cf| {
+        resolve_synced_chat(db, &grant.account_id, cf)
+            .map(|(cid, _)| cid)
+            .unwrap_or_else(|| cf.to_owned())
+    });
     let mut hits_by_key: HashMap<(String, String), SearchHit> = HashMap::new();
-    let fetch_limit = if grant.chat_allowlist.is_empty() {
-        limit as i64
-    } else {
-        (limit * 4).min(200) as i64
-    };
 
-    // 1. FTS5 search over message body and sender_name
+    // 1. FTS5 search over message body and sender_name (push chat_allowlist into SQL)
     {
+        let mut sql_params: Vec<rusqlite::types::Value> = vec![
+            rusqlite::types::Value::Text(fts_query.to_owned()),
+            rusqlite::types::Value::Text(grant.account_id.clone()),
+            match resolved_chat_filter.as_ref() {
+                Some(cf) => rusqlite::types::Value::Text(cf.clone()),
+                None => rusqlite::types::Value::Null,
+            },
+            rusqlite::types::Value::Integer(allow_groups_i),
+        ];
+        let allowlist_clause =
+            append_allowlist_sql(grant, "m.chat_id", "c.username", &mut sql_params);
+        let limit_idx = sql_params.len() + 1;
+        sql_params.push(rusqlite::types::Value::Integer(limit as i64));
+        let sql = format!(
+            "SELECT m.id, m.chat_id, COALESCE(c.title, m.chat_id), COALESCE(c.is_group, 0),
+                    m.sender_id, m.sender_name, m.from_me, m.body, m.media_type, m.timestamp_ms,
+                    c.username
+             FROM telegram_messages_fts f
+             JOIN telegram_messages m ON m.rowid = f.rowid
+             LEFT JOIN telegram_chats c ON c.account_id = m.account_id AND c.chat_id = m.chat_id
+             WHERE telegram_messages_fts MATCH ?1
+               AND m.account_id = ?2
+               AND (?3 IS NULL OR m.chat_id = ?3)
+               AND (?4 = 1 OR (COALESCE(c.is_group, 0) = 0 AND m.chat_id NOT LIKE '-%'))
+               {allowlist_clause}
+             ORDER BY m.timestamp_ms DESC
+             LIMIT ?{limit_idx}"
+        );
         let mut stmt = db
-            .prepare(
-                "SELECT m.id, m.chat_id, COALESCE(c.title, m.chat_id), COALESCE(c.is_group, 0),
-                        m.sender_id, m.sender_name, m.from_me, m.body, m.media_type, m.timestamp_ms
-                 FROM telegram_messages_fts f
-                 JOIN telegram_messages m ON m.rowid = f.rowid
-                 LEFT JOIN telegram_chats c ON c.account_id = m.account_id AND c.chat_id = m.chat_id
-                 WHERE telegram_messages_fts MATCH ?1
-                   AND m.account_id = ?2
-                   AND (?3 IS NULL OR m.chat_id = ?3)
-                   AND (?4 = 1 OR (COALESCE(c.is_group, 0) = 0 AND m.chat_id NOT LIKE '-%'))
-                 ORDER BY m.timestamp_ms DESC
-                 LIMIT ?5",
-            )
+            .prepare(&sql)
             .map_err(|e| format!("Could not prepare Telegram search: {e}"))?;
         let rows = stmt
-            .query_map(
-                params![fts_query, grant.account_id, chat_filter, allow_groups_i, fetch_limit],
-                SearchHit::from_row,
-            )
+            .query_map(params_from_iter(sql_params), SearchHit::from_row)
             .map_err(|e| format!("Telegram search failed: {e}"))?;
         for row in rows {
             let hit = row.map_err(|e| format!("Could not decode Telegram search results: {e}"))?;
-            if grant.permits_chat(&hit.chat_id) {
+            if grant.permits_chat(&hit.chat_id, hit.chat_username.as_deref()) {
                 hits_by_key
                     .entry((hit.chat_id.clone(), hit.id.clone()))
                     .or_insert(hit);
@@ -2757,17 +2988,24 @@ fn search_telegram_messages(
             )
             .map_err(|e| format!("Could not prepare Telegram chat search: {e}"))?;
         let matched_chat_ids: Vec<String> = chat_stmt
-            .query_map(params![grant.account_id, chat_filter, allow_groups_i], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                ))
-            })
+            .query_map(
+                params![
+                    grant.account_id,
+                    resolved_chat_filter.as_deref(),
+                    allow_groups_i
+                ],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                    ))
+                },
+            )
             .map_err(|e| format!("Telegram chat search failed: {e}"))?
             .flatten()
             .filter(|(cid, title, uname)| {
-                grant.permits_chat(cid) && {
+                grant.permits_chat(cid, (!uname.is_empty()).then_some(uname.as_str())) && {
                     let hay = format!("{} @{}", title.to_lowercase(), uname.to_lowercase());
                     query_tokens.iter().all(|tok| hay.contains(tok.as_str()))
                 }
@@ -2784,7 +3022,8 @@ fn search_telegram_messages(
             let limit_param = matched_chat_ids.len() + 3;
             let sql = format!(
                 "SELECT m.id, m.chat_id, COALESCE(c.title, m.chat_id), COALESCE(c.is_group, 0),
-                        m.sender_id, m.sender_name, m.from_me, m.body, m.media_type, m.timestamp_ms
+                        m.sender_id, m.sender_name, m.from_me, m.body, m.media_type, m.timestamp_ms,
+                        c.username
                  FROM telegram_messages m
                  LEFT JOIN telegram_chats c ON c.account_id = m.account_id AND c.chat_id = m.chat_id
                  WHERE m.account_id = ?1
@@ -2992,45 +3231,51 @@ pub(crate) async fn execute_bot_command_for_launch(
                 .db()
                 .map_err(|_| "Could not open workspace history.".to_owned())?;
             let grant = resolve_bot_grant(&db, bot, account_id.as_deref(), RequiredCapability::Read)?;
-            let fetch_limit = if grant.chat_allowlist.is_empty() {
-                limit as i64
-            } else {
-                200
-            };
+            let mut sql_params: Vec<rusqlite::types::Value> = vec![
+                rusqlite::types::Value::Text(grant.account_id.clone()),
+                rusqlite::types::Value::Integer(if grant.allow_groups { 1 } else { 0 }),
+            ];
+            let allowlist_clause =
+                append_allowlist_sql(&grant, "chat_id", "username", &mut sql_params);
+            let limit_idx = sql_params.len() + 1;
+            sql_params.push(rusqlite::types::Value::Integer(limit as i64));
+            let sql = format!(
+                "SELECT chat_id, chat_type, title, username, is_group, last_message_ms, unread_count
+                 FROM telegram_chats
+                 WHERE account_id = ?1
+                   AND (?2 = 1 OR (is_group = 0 AND chat_id NOT LIKE '-%'))
+                   {allowlist_clause}
+                 ORDER BY COALESCE(last_message_ms, 0) DESC
+                 LIMIT ?{limit_idx}"
+            );
             let mut stmt = db
-                .prepare(
-                    "SELECT chat_id, chat_type, title, username, is_group, last_message_ms, unread_count
-                     FROM telegram_chats
-                     WHERE account_id = ?1 AND (?2 = 1 OR is_group = 0)
-                     ORDER BY COALESCE(last_message_ms, 0) DESC
-                     LIMIT ?3",
-                )
+                .prepare(&sql)
                 .map_err(|_| "Could not query Telegram chats.".to_owned())?;
             let rows: Vec<Value> = stmt
-                .query_map(
-                    params![grant.account_id, if grant.allow_groups { 1 } else { 0 }, fetch_limit],
-                    |row| {
-                        Ok((
-                            row.get::<_, String>(0)?,
-                            json!({
-                                "chat_id": row.get::<_, String>(0)?,
-                                "chat_type": row.get::<_, String>(1)?,
-                                "title": row.get::<_, String>(2)?,
-                                "username": row.get::<_, Option<String>>(3)?,
-                                "is_group": row.get::<_, i64>(4)? != 0,
-                                "last_message_ms": row.get::<_, Option<i64>>(5)?,
-                                "unread_count": row.get::<_, i64>(6)?,
-                            }),
-                        ))
-                    },
-                )
+                .query_map(params_from_iter(sql_params), |row| {
+                    let cid: String = row.get(0)?;
+                    let username: Option<String> = row.get(3)?;
+                    Ok((
+                        cid.clone(),
+                        username.clone(),
+                        json!({
+                            "chat_id": cid,
+                            "chat_type": row.get::<_, String>(1)?,
+                            "title": row.get::<_, String>(2)?,
+                            "username": username,
+                            "is_group": row.get::<_, i64>(4)? != 0,
+                            "last_message_ms": row.get::<_, Option<i64>>(5)?,
+                            "unread_count": row.get::<_, i64>(6)?,
+                        }),
+                    ))
+                })
                 .map_err(|_| "Could not list Telegram chats.".to_owned())?
                 .collect::<rusqlite::Result<Vec<_>>>()
                 .map_err(|_| "Could not decode Telegram chats.".to_owned())?
                 .into_iter()
-                .filter(|(cid, _)| grant.permits_chat(cid))
+                .filter(|(cid, uname, _)| grant.permits_chat(cid, uname.as_deref()))
                 .take(limit)
-                .map(|(_, val)| val)
+                .map(|(_, _, val)| val)
                 .collect();
 
             Ok(json!({
@@ -3059,7 +3304,7 @@ pub(crate) async fn execute_bot_command_for_launch(
                 .map_err(|_| "Could not open workspace history.".to_owned())?;
             let grant = resolve_bot_grant(&db, bot, account_id.as_deref(), RequiredCapability::Read)?;
             if let Some(ref cid) = chat_filter {
-                if !grant.permits_chat(cid) {
+                if !grant.permits_chat_target(&db, cid) {
                     return Err(format!(
                         "Permission denied: chat '{cid}' is not in this bot's Telegram chat allowlist."
                     ));
@@ -3096,7 +3341,7 @@ pub(crate) async fn execute_bot_command_for_launch(
                 .db()
                 .map_err(|_| "Could not open workspace history.".to_owned())?;
             let grant = resolve_bot_grant(&db, bot, account_id.as_deref(), RequiredCapability::Read)?;
-            if !grant.permits_chat(&chat_id) {
+            if !grant.permits_chat_target(&db, &chat_id) {
                 return Err(format!(
                     "Permission denied: chat '{chat_id}' is not in this bot's Telegram chat allowlist."
                 ));
@@ -3104,10 +3349,13 @@ pub(crate) async fn execute_bot_command_for_launch(
             if !grant.allow_groups && chat_is_group(&db, &grant.account_id, &chat_id) {
                 return Err("Permission denied: group chat access is disabled for this bot.".into());
             }
+            let query_chat_id = resolve_synced_chat(&db, &grant.account_id, &chat_id)
+                .map(|(cid, _)| cid)
+                .unwrap_or_else(|| chat_id.clone());
             let chat_title: String = db
                 .query_row(
                     "SELECT title FROM telegram_chats WHERE account_id = ?1 AND chat_id = ?2",
-                    params![grant.account_id, chat_id],
+                    params![grant.account_id, query_chat_id],
                     |row| row.get(0),
                 )
                 .optional()
@@ -3124,7 +3372,7 @@ pub(crate) async fn execute_bot_command_for_launch(
                 )
                 .map_err(|_| "Could not read Telegram messages.".to_owned())?;
             let mut messages: Vec<Value> = stmt
-                .query_map(params![grant.account_id, chat_id, limit as i64], |row| {
+                .query_map(params![grant.account_id, query_chat_id, limit as i64], |row| {
                     Ok(json!({
                         "id": row.get::<_, String>(0)?,
                         "sender_id": row.get::<_, String>(1)?,
@@ -3175,7 +3423,7 @@ pub(crate) async fn execute_bot_command_for_launch(
                     .map_err(|_| "Could not start Telegram draft transaction.".to_owned())?;
                 let grant =
                     resolve_bot_grant(&tx, bot, account_id.as_deref(), RequiredCapability::Draft)?;
-                if !grant.permits_chat(&chat_id) {
+                if !grant.permits_chat_target(&tx, &chat_id) {
                     return Err(format!(
                         "Permission denied: chat '{chat_id}' is not in this bot's Telegram chat allowlist."
                     ));
@@ -3185,10 +3433,13 @@ pub(crate) async fn execute_bot_command_for_launch(
                         "Permission denied: group chat drafting is disabled for this bot.".into(),
                     );
                 }
+                let lookup_cid = resolve_synced_chat(&tx, &grant.account_id, &chat_id)
+                    .map(|(cid, _)| cid)
+                    .unwrap_or_else(|| chat_id.clone());
                 let recipient = tx
                     .query_row(
                         "SELECT title FROM telegram_chats WHERE account_id = ?1 AND chat_id = ?2",
-                        params![grant.account_id, chat_id],
+                        params![grant.account_id, lookup_cid],
                         |row| row.get::<_, String>(0),
                     )
                     .optional()
@@ -3283,7 +3534,7 @@ pub(crate) async fn execute_bot_command_for_launch(
                     account_id.as_deref(),
                     RequiredCapability::DirectSend,
                 )?;
-                if !grant.permits_chat(&chat_id) {
+                if !grant.permits_chat_target(&tx, &chat_id) {
                     return Err(format!(
                         "Permission denied: chat '{chat_id}' is not in this bot's Telegram chat allowlist."
                     ));
@@ -3293,10 +3544,13 @@ pub(crate) async fn execute_bot_command_for_launch(
                         "Permission denied: group chat sending is disabled for this bot.".into(),
                     );
                 }
+                let lookup_cid = resolve_synced_chat(&tx, &grant.account_id, &chat_id)
+                    .map(|(cid, _)| cid)
+                    .unwrap_or_else(|| chat_id.clone());
                 let recipient = tx
                     .query_row(
                         "SELECT title FROM telegram_chats WHERE account_id = ?1 AND chat_id = ?2",
-                        params![grant.account_id, chat_id],
+                        params![grant.account_id, lookup_cid],
                         |row| row.get::<_, String>(0),
                     )
                     .optional()
@@ -4548,5 +4802,786 @@ mod tests {
         assert!(resolve_bot_grant(&db, &notifier, None, RequiredCapability::Read).is_err());
         assert!(resolve_bot_grant(&db, &notifier, None, RequiredCapability::Draft).is_ok());
         assert!(resolve_bot_grant(&db, &notifier, None, RequiredCapability::DirectSend).is_ok());
+    }
+
+    fn test_workspace(history: &History) -> Workspace {
+        Workspace {
+            core: crate::core::Core(history.file().with_extension("sock")),
+            worker_core: None,
+            history: history.clone(),
+            fleet_policy: Ok(None),
+            parks: crate::parks::Service::default(),
+            approvals: crate::approvals::Desk::default(),
+            drafts: crate::live_reply::Drafts::default(),
+            connected_files: None,
+            drive_access: crate::drive_access::Desk::default(),
+            drive_files: None,
+            github_project: None,
+            vault: None,
+            slack: None,
+            browser_boxes: Default::default(),
+            port: 0,
+            token: "test-token".into(),
+        }
+    }
+
+    #[test]
+    fn validate_bridge_url_blocks_ssrf_and_plaintext_bypass() {
+        // SSRF / prefix-spoofing / userinfo / query / fragment / plaintext non-loopback must fail
+        for bad in [
+            "http://localhost.evil.com",
+            "http://localhost.evil.com:8080",
+            "http://127.0.0.1.evil.com",
+            "http://127.0.0.1@evil.com",
+            "http://localhost@evil.com",
+            "https://user:pass@bridge.example.com",
+            "https://bridge.example.com?token=abc",
+            "https://bridge.example.com#frag",
+            "http://example.com",
+            "http://127.0.0.2:8787",
+            "https://bridge.example.com/has space",
+            "http://127.0.0.1:8787\n",
+            "ftp://127.0.0.1:8787",
+            "",
+        ] {
+            assert!(
+                validate_bridge_url(bad).is_err(),
+                "expected validate_bridge_url to reject {bad:?}"
+            );
+        }
+
+        // Valid loopback HTTP and HTTPS URLs must pass
+        assert_eq!(
+            validate_bridge_url("http://127.0.0.1:8787/").unwrap(),
+            "http://127.0.0.1:8787"
+        );
+        assert_eq!(
+            validate_bridge_url("http://localhost:8787").unwrap(),
+            "http://localhost:8787"
+        );
+        assert_eq!(
+            validate_bridge_url("http://[::1]:8787/").unwrap(),
+            "http://[::1]:8787"
+        );
+        assert_eq!(
+            validate_bridge_url("https://bridge.example.com/v1/").unwrap(),
+            "https://bridge.example.com/v1"
+        );
+    }
+
+    #[tokio::test]
+    async fn allow_groups_false_and_username_allowlist_and_over_200_chats() {
+        let (_scratch, history) = testing::journal(&["Jarvis", "Scoped"]);
+        let mgr = TelegramManager::new(history.clone(), "http://127.0.0.1:9");
+        let ts = now();
+        {
+            let db = history.db().unwrap();
+            db.execute(
+                "INSERT INTO telegram_accounts (id, mode, label, status, enabled, created_ms, updated_ms)
+                 VALUES ('tg1', 'bot_api', 'Main', 'connected', 1, ?1, ?1)",
+                [ts],
+            )
+            .unwrap();
+            // Seed a synced private chat (@alice) and a synced public group (@teamchat)
+            upsert_message_row(
+                &db,
+                "tg1",
+                &IngestMessage {
+                    id: "m_alice".into(),
+                    chat_id: "12345".into(),
+                    chat_type: "private".into(),
+                    chat_title: "Alice".into(),
+                    chat_username: Some("alice".into()),
+                    is_group: false,
+                    sender_id: "12345".into(),
+                    sender_name: "Alice".into(),
+                    sender_username: Some("alice".into()),
+                    from_me: false,
+                    body: "secret needle for alice".into(),
+                    media_type: None,
+                    reply_to_message_id: None,
+                    timestamp_ms: ts - 1_000_000,
+                    raw_json: None,
+                },
+                true,
+            )
+            .unwrap();
+            upsert_message_row(
+                &db,
+                "tg1",
+                &IngestMessage {
+                    id: "m_group".into(),
+                    chat_id: "-100999".into(),
+                    chat_type: "supergroup".into(),
+                    chat_title: "Team Chat".into(),
+                    chat_username: Some("TeamChat".into()),
+                    is_group: true,
+                    sender_id: "555".into(),
+                    sender_name: "Bob".into(),
+                    sender_username: Some("bob".into()),
+                    from_me: false,
+                    body: "group needle".into(),
+                    media_type: None,
+                    reply_to_message_id: None,
+                    timestamp_ms: ts - 500,
+                    raw_json: None,
+                },
+                true,
+            )
+            .unwrap();
+            // Insert 215 newer non-allowlisted chats/messages so any premature LIMIT 200 would drop @alice
+            for i in 0..215i64 {
+                let cid = (50000 + i).to_string();
+                upsert_message_row(
+                    &db,
+                    "tg1",
+                    &IngestMessage {
+                        id: format!("m_other_{i}"),
+                        chat_id: cid.clone(),
+                        chat_type: "private".into(),
+                        chat_title: format!("Noise {i}"),
+                        chat_username: Some(format!("noise_{i}")),
+                        is_group: false,
+                        sender_id: cid,
+                        sender_name: format!("Noise {i}"),
+                        sender_username: None,
+                        from_me: false,
+                        body: "secret needle noise".into(),
+                        media_type: None,
+                        reply_to_message_id: None,
+                        timestamp_ms: ts + i,
+                        raw_json: None,
+                    },
+                    true,
+                )
+                .unwrap();
+            }
+
+            // Verify chat_is_group resolves @username and fails closed on unresolved @username
+            assert!(chat_is_group(&db, "tg1", "@teamchat"));
+            assert!(chat_is_group(&db, "tg1", "@TeamChat"));
+            assert!(chat_is_group(&db, "tg1", "@unresolved_public_channel"));
+            assert!(!chat_is_group(&db, "tg1", "@alice"));
+            assert!(!chat_is_group(&db, "tg1", "@Alice"));
+            assert!(!chat_is_group(&db, "tg1", "12345"));
+
+            // Grant Scoped bot allow_groups = false and allowlist = ["@Alice", "@TeamChat", "@unresolved_public_channel"]
+            db.execute(
+                "INSERT INTO telegram_grants (account_id, bot_name, access, allow_groups, chat_allowlist, updated_ms)
+                 VALUES ('tg1', 'Scoped', 'read_draft', 0, '[\"@Alice\",\"@TeamChat\",\"@unresolved_public_channel\"]', ?1)",
+                [ts],
+            )
+            .unwrap();
+        }
+
+        let db = history.db().unwrap();
+        let scoped = bots::one(&db, &testing::id_of("Scoped")).unwrap().unwrap();
+        drop(db);
+
+        // 1. allow_groups = false rejects synced group by @username AND unresolved @username
+        let err_group = execute_bot_command_for_launch(
+            &history,
+            None,
+            &mgr,
+            &scoped,
+            None,
+            Command::Draft {
+                account_id: Some("tg1".into()),
+                chat_id: "@teamchat".into(),
+                recipient_name: None,
+                body: "hello".into(),
+                reply_to: None,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(err_group.contains("group chat"));
+
+        let err_unresolved = execute_bot_command_for_launch(
+            &history,
+            None,
+            &mgr,
+            &scoped,
+            None,
+            Command::Draft {
+                account_id: Some("tg1".into()),
+                chat_id: "@unresolved_public_channel".into(),
+                recipient_name: None,
+                body: "hello".into(),
+                reply_to: None,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(err_unresolved.contains("group chat"));
+
+        // 2. Confirmed private @alice is allowed for Draft, Read (by numeric ID or @username), Chats, and Search
+        let chats_json: Value = serde_json::from_str(
+            &execute_bot_command_for_launch(
+                &history,
+                None,
+                &mgr,
+                &scoped,
+                None,
+                Command::Chats {
+                    account_id: Some("tg1".into()),
+                    limit: Some(10),
+                },
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        let chats = chats_json["chats"].as_array().unwrap();
+        assert_eq!(chats.len(), 1);
+        assert_eq!(chats[0]["chat_id"], "12345");
+        assert_eq!(chats[0]["username"], "alice");
+
+        let search_json: Value = serde_json::from_str(
+            &execute_bot_command_for_launch(
+                &history,
+                None,
+                &mgr,
+                &scoped,
+                None,
+                Command::Search {
+                    account_id: Some("tg1".into()),
+                    query: "needle".into(),
+                    chat_id: None,
+                    limit: Some(10),
+                },
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        let matches = search_json["matches"].as_array().unwrap();
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0]["chat_id"], "12345");
+        assert_eq!(matches[0]["id"], "m_alice");
+
+        // Reading by numeric chat_id succeeds when allowlist contains "@Alice"
+        let read_by_id: Value = serde_json::from_str(
+            &execute_bot_command_for_launch(
+                &history,
+                None,
+                &mgr,
+                &scoped,
+                None,
+                Command::Read {
+                    account_id: Some("tg1".into()),
+                    chat_id: "12345".into(),
+                    limit: Some(10),
+                },
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(read_by_id["messages"].as_array().unwrap().len(), 1);
+
+        // Reading by @alice resolves the synced numeric chat_id and returns messages
+        let read_by_handle: Value = serde_json::from_str(
+            &execute_bot_command_for_launch(
+                &history,
+                None,
+                &mgr,
+                &scoped,
+                None,
+                Command::Read {
+                    account_id: Some("tg1".into()),
+                    chat_id: "@alice".into(),
+                    limit: Some(10),
+                },
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(read_by_handle["messages"].as_array().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn upsert_edit_preserves_unread_and_sync_serializes_without_resurrection() {
+        let (_scratch, history) = testing::journal(&["Jarvis"]);
+        let token = "555555555:AAHserialTESTtoken1234567890";
+        let in_flight = Arc::new(AtomicI64::new(0));
+        let max_in_flight = Arc::new(AtomicI64::new(0));
+        let call_count = Arc::new(AtomicI64::new(0));
+        let in_flight_c = Arc::clone(&in_flight);
+        let max_in_flight_c = Arc::clone(&max_in_flight);
+        let call_count_c = Arc::clone(&call_count);
+
+        let app = AxumRouter::new()
+            .route(
+                "/{bot_path}/getMe",
+                axum_get(move || async move {
+                    Json(json!({
+                        "ok": true,
+                        "result": { "id": 555555555, "is_bot": true, "first_name": "SerialBot", "username": "serial_bot" }
+                    }))
+                }),
+            )
+            .route(
+                "/{bot_path}/getUpdates",
+                axum_get(move || {
+                    let inf = Arc::clone(&in_flight_c);
+                    let max_inf = Arc::clone(&max_in_flight_c);
+                    let calls = Arc::clone(&call_count_c);
+                    async move {
+                        let cur = inf.fetch_add(1, Ordering::SeqCst) + 1;
+                        max_inf.fetch_max(cur, Ordering::SeqCst);
+                        let n = calls.fetch_add(1, Ordering::SeqCst);
+                        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+                        inf.fetch_sub(1, Ordering::SeqCst);
+                        if n == 0 {
+                            Json(json!({
+                                "ok": true,
+                                "result": [
+                                    {
+                                        "update_id": 10,
+                                        "message": {
+                                            "message_id": 42,
+                                            "date": 1730000100,
+                                            "chat": { "id": 700, "type": "private", "first_name": "Eva", "username": "eva" },
+                                            "from": { "id": 700, "is_bot": false, "first_name": "Eva", "username": "eva" },
+                                            "text": "initial text"
+                                        }
+                                    },
+                                    {
+                                        "update_id": 11,
+                                        "edited_message": {
+                                            "message_id": 42,
+                                            "date": 1730000105,
+                                            "chat": { "id": 700, "type": "private", "first_name": "Eva", "username": "eva" },
+                                            "from": { "id": 700, "is_bot": false, "first_name": "Eva", "username": "eva" },
+                                            "text": "edited text"
+                                        }
+                                    }
+                                ]
+                            }))
+                        } else {
+                            Json(json!({ "ok": true, "result": [] }))
+                        }
+                    }
+                }),
+            );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let mgr = TelegramManager::new(history.clone(), format!("http://{addr}"));
+        let acct =
+            connect_bot_api_account(&history, None, &mgr, Some("Serial"), token, false, false)
+                .await
+                .unwrap();
+
+        // Launch two concurrent syncs on the same account; per-account mutex must serialize them
+        let m1 = Arc::clone(&mgr);
+        let m2 = Arc::clone(&mgr);
+        let id1 = acct.id.clone();
+        let id2 = acct.id.clone();
+        let (r1, r2) = tokio::join!(
+            async move { m1.sync_bot_api_once(&id1, None, 0).await },
+            async move { m2.sync_bot_api_once(&id2, None, 0).await },
+        );
+        r1.unwrap();
+        r2.unwrap();
+        assert_eq!(max_in_flight.load(Ordering::SeqCst), 1);
+
+        // Edited message must NOT double-increment unread_count
+        let (unread, body): (i64, String) = {
+            let db = history.db().unwrap();
+            let u: i64 = db
+                .query_row(
+                    "SELECT unread_count FROM telegram_chats WHERE account_id = ?1 AND chat_id = '700'",
+                    [&acct.id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            let b: String = db
+                .query_row(
+                    "SELECT body FROM telegram_messages WHERE account_id = ?1 AND chat_id = '700' AND id = '42'",
+                    [&acct.id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            (u, b)
+        };
+        assert_eq!(unread, 1);
+        assert_eq!(body, "edited text");
+
+        // Disconnecting mid-sync must NOT resurrect status = 'connected' or live_state
+        let mgr_sync = Arc::clone(&mgr);
+        let id_sync = acct.id.clone();
+        let sync_task = tokio::spawn(async move { mgr_sync.sync_bot_api_once(&id_sync, None, 0).await });
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        mgr.clear_live_state(&acct.id);
+        {
+            let db = history.db().unwrap();
+            db.execute(
+                "UPDATE telegram_accounts SET enabled = 0, status = 'disconnected' WHERE id = ?1",
+                [&acct.id],
+            )
+            .unwrap();
+        }
+        let _ = sync_task.await.unwrap();
+        let status: String = history
+            .db()
+            .unwrap()
+            .query_row(
+                "SELECT status FROM telegram_accounts WHERE id = ?1",
+                [&acct.id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(status, "disconnected");
+        assert!(mgr.live_state(&acct.id).is_none());
+    }
+
+    #[tokio::test]
+    async fn mtproto_qr_connect_test_identity_and_5xx_unconfirmed() {
+        let (_scratch, history) = testing::journal(&["Jarvis"]);
+        let start_mode = Arc::new(Mutex::new("pairing".to_owned()));
+        let send_status = Arc::new(Mutex::new(StatusCode::BAD_GATEWAY));
+
+        let sm = Arc::clone(&start_mode);
+        let ss = Arc::clone(&send_status);
+        let bridge_app = AxumRouter::new()
+            .route(
+                "/sessions/{id}/start",
+                axum_post(move || {
+                    let sm = Arc::clone(&sm);
+                    async move {
+                        let mode = sm.lock().unwrap().clone();
+                        if mode == "pairing" {
+                            (
+                                StatusCode::OK,
+                                Json(json!({
+                                    "status": "pairing",
+                                    "qr": "tg://login?token=qr_test_123",
+                                    "qr_expires_ms": 1893456000000i64
+                                })),
+                            )
+                        } else {
+                            (
+                                StatusCode::OK,
+                                Json(json!({
+                                    "status": "connected",
+                                    "username": "konrad_personal",
+                                    "user_id": 424242i64
+                                })),
+                            )
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/sessions/{id}/send",
+                axum_post(move || {
+                    let ss = Arc::clone(&ss);
+                    async move {
+                        let code = *ss.lock().unwrap();
+                        if code == StatusCode::OK {
+                            (code, Json(json!({ "message_id": "9001" })))
+                        } else {
+                            (code, Json(json!({ "error": "bridge error" })))
+                        }
+                    }
+                }),
+            );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let bridge_url = format!("http://{addr}");
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, bridge_app).await;
+        });
+
+        let mgr = TelegramManager::new(history.clone(), "http://127.0.0.1:9");
+        crate::telegram_runtime::register_manager_for_test(&history, Arc::clone(&mgr));
+        let w = test_workspace(&history);
+
+        // 1. Initial MTProto start populates live_state QR & qr_expires_ms
+        let summary = connect_mtproto_account(
+            &history,
+            None,
+            &mgr,
+            Some("Personal"),
+            Some("+48123456789"),
+            Some(123456),
+            Some("0123456789abcdef0123456789abcdef"),
+            None,
+            Some("qr"),
+            Some(&bridge_url),
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(summary.status, "pairing");
+        assert_eq!(summary.qr.as_deref(), Some("tg://login?token=qr_test_123"));
+        assert_eq!(summary.qr_expires_ms, Some(1893456000000));
+
+        // 2. connect_account_http invokes mtproto_start_session and transitions to connected
+        *start_mode.lock().unwrap() = "connected".into();
+        let resp = connect_account_http(State(w.clone()), Path(summary.id.clone())).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body_bytes = axum::body::to_bytes(resp.into_body(), 1024 * 64).await.unwrap();
+        let connected: Value = serde_json::from_slice(&body_bytes).unwrap();
+        assert_eq!(connected["status"], "connected");
+        assert_eq!(connected["username"], "konrad_personal");
+        assert_eq!(connected["bot_user_id"], 424242);
+
+        // 3. test_account_http persists username and user_id into telegram_accounts
+        {
+            let db = history.db().unwrap();
+            db.execute(
+                "UPDATE telegram_accounts SET username = NULL, bot_user_id = NULL WHERE id = ?1",
+                [&summary.id],
+            )
+            .unwrap();
+        }
+        let test_resp = test_account_http(State(w.clone()), Path(summary.id.clone())).await;
+        assert_eq!(test_resp.status(), StatusCode::OK);
+        let (persisted_uid, persisted_uname): (Option<i64>, Option<String>) = history
+            .db()
+            .unwrap()
+            .query_row(
+                "SELECT bot_user_id, username FROM telegram_accounts WHERE id = ?1",
+                [&summary.id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(persisted_uid, Some(424242));
+        assert_eq!(persisted_uname.as_deref(), Some("konrad_personal"));
+
+        // 4. mtproto_send_message returns Unconfirmed on 5xx / 408 / 429 and NotSent on 4xx
+        let cfg = MtprotoConfig {
+            bridge_url: Some(bridge_url),
+            ..Default::default()
+        };
+        for ambiguous in [
+            StatusCode::INTERNAL_SERVER_ERROR,
+            StatusCode::BAD_GATEWAY,
+            StatusCode::REQUEST_TIMEOUT,
+            StatusCode::TOO_MANY_REQUESTS,
+        ] {
+            *send_status.lock().unwrap() = ambiguous;
+            let err = mgr
+                .mtproto_send_message(&summary.id, &cfg, None, "12345", "hi", None)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, SendError::Unconfirmed(_)),
+                "expected SendError::Unconfirmed for HTTP {ambiguous}, got {err:?}"
+            );
+        }
+        for client_err in [StatusCode::BAD_REQUEST, StatusCode::FORBIDDEN] {
+            *send_status.lock().unwrap() = client_err;
+            let err = mgr
+                .mtproto_send_message(&summary.id, &cfg, None, "12345", "hi", None)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, SendError::NotSent(_)),
+                "expected SendError::NotSent for HTTP {client_err}, got {err:?}"
+            );
+        }
+        *send_status.lock().unwrap() = StatusCode::OK;
+        let msg_id = mgr
+            .mtproto_send_message(&summary.id, &cfg, None, "12345", "hi", None)
+            .await
+            .unwrap();
+        assert_eq!(msg_id, "9001");
+    }
+
+    #[tokio::test]
+    async fn patch_account_validates_before_writing_secret_and_persists_vault_key() {
+        let (_scratch, history) = testing::journal(&["Jarvis"]);
+        let old_token = "111111111:AAHoldTOKENsecret1234567890";
+        let new_token = "222222222:AAHnewTOKENsecret0987654321";
+
+        let app = AxumRouter::new().route(
+            "/{bot_path}/getMe",
+            axum_get(move |Path(bot_path): Path<String>| async move {
+                if bot_path == format!("bot{old_token}") {
+                    (
+                        StatusCode::OK,
+                        Json(json!({
+                            "ok": true,
+                            "result": { "id": 111111111, "is_bot": true, "first_name": "OldBot", "username": "old_bot" }
+                        })),
+                    )
+                } else if bot_path == format!("bot{new_token}") {
+                    (
+                        StatusCode::OK,
+                        Json(json!({
+                            "ok": true,
+                            "result": { "id": 222222222, "is_bot": true, "first_name": "NewBot", "username": "new_bot" }
+                        })),
+                    )
+                } else {
+                    (
+                        StatusCode::UNAUTHORIZED,
+                        Json(json!({ "ok": false, "error_code": 401, "description": "Unauthorized" })),
+                    )
+                }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let mgr = TelegramManager::new(history.clone(), format!("http://{addr}"));
+        crate::telegram_runtime::register_manager_for_test(&history, Arc::clone(&mgr));
+        let w = test_workspace(&history);
+
+        let acct =
+            connect_bot_api_account(&history, None, &mgr, Some("Bot"), old_token, false, false)
+                .await
+                .unwrap();
+        let key = vault_key_for_account(&acct.id);
+
+        // PATCH with both bot_token and invalid-for-mode bridge_url must fail 400 WITHOUT overwriting secret
+        let bad_resp = patch_account_http(
+            State(w.clone()),
+            Path(acct.id.clone()),
+            Json(PatchAccountBody {
+                label: None,
+                enabled: None,
+                ingest_groups: None,
+                bot_token: Some(new_token.into()),
+                bridge_url: Some("http://127.0.0.1:8787".into()),
+            }),
+        )
+        .await;
+        assert_eq!(bad_resp.status(), StatusCode::BAD_REQUEST);
+        match load_account_secret(&history, None, &key).unwrap().unwrap() {
+            AccountSecret::BotApi { token } => assert_eq!(token, old_token),
+            _ => panic!("expected BotApi secret"),
+        }
+
+        // Clearing vault_token_key in DB and rotating bot_token must persist vault_token_key
+        {
+            let db = history.db().unwrap();
+            db.execute(
+                "UPDATE telegram_accounts SET vault_token_key = NULL WHERE id = ?1",
+                [&acct.id],
+            )
+            .unwrap();
+        }
+        let ok_resp = patch_account_http(
+            State(w.clone()),
+            Path(acct.id.clone()),
+            Json(PatchAccountBody {
+                label: None,
+                enabled: None,
+                ingest_groups: None,
+                bot_token: Some(new_token.into()),
+                bridge_url: None,
+            }),
+        )
+        .await;
+        assert_eq!(ok_resp.status(), StatusCode::OK);
+        let persisted_key: Option<String> = history
+            .db()
+            .unwrap()
+            .query_row(
+                "SELECT vault_token_key FROM telegram_accounts WHERE id = ?1",
+                [&acct.id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(persisted_key.as_deref(), Some(key.as_str()));
+        match load_account_secret(&history, None, &key).unwrap().unwrap() {
+            AccountSecret::BotApi { token } => assert_eq!(token, new_token),
+            _ => panic!("expected BotApi secret"),
+        }
+        mgr.stop_poller(&acct.id);
+    }
+
+    #[tokio::test]
+    async fn concurrent_local_key_init_and_start_enabled_accounts_includes_error_status() {
+        // 1. Concurrent first-time local key creation across threads succeeds cleanly
+        let (_scratch, history) = testing::journal(&["Jarvis"]);
+        let mut handles = Vec::new();
+        for i in 0..8 {
+            let h = history.clone();
+            handles.push(std::thread::spawn(move || {
+                let k = format!("telegram_account_race_{i}");
+                let secret = AccountSecret::BotApi {
+                    token: format!("{}:AAHraceTESTtoken1234567890", 100000 + i),
+                };
+                save_account_secret(&h, None, &k, &secret).unwrap();
+                load_account_secret(&h, None, &k).unwrap().unwrap()
+            }));
+        }
+        for (i, handle) in handles.into_iter().enumerate() {
+            match handle.join().unwrap() {
+                AccountSecret::BotApi { token } => {
+                    assert_eq!(token, format!("{}:AAHraceTESTtoken1234567890", 100000 + i));
+                }
+                _ => panic!("expected BotApi secret"),
+            }
+        }
+
+        // 2. start_enabled_accounts starts enabled bot_api accounts in status = 'error'
+        let polled = Arc::new(AtomicI64::new(0));
+        let polled_c = Arc::clone(&polled);
+        let token = "333333333:AAHresumeERRORtoken1234567890";
+        let app = AxumRouter::new().route(
+            "/{bot_path}/getUpdates",
+            axum_get(move || {
+                let polled = Arc::clone(&polled_c);
+                async move {
+                    polled.fetch_add(1, Ordering::SeqCst);
+                    Json(json!({ "ok": true, "result": [] }))
+                }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let ts = now();
+        let err_key = vault_key_for_account("tg_err");
+        save_account_secret(
+            &history,
+            None,
+            &err_key,
+            &AccountSecret::BotApi {
+                token: token.into(),
+            },
+        )
+        .unwrap();
+        {
+            let db = history.db().unwrap();
+            db.execute(
+                "INSERT INTO telegram_accounts
+                    (id, mode, label, vault_token_key, status, enabled, created_ms, updated_ms)
+                 VALUES ('tg_err', 'bot_api', 'TransientErr', ?1, 'error', 1, ?2, ?2)",
+                params![err_key, ts],
+            )
+            .unwrap();
+        }
+        let mgr = TelegramManager::new(history.clone(), format!("http://{addr}"));
+        mgr.start_enabled_accounts(None);
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+        while polled.load(Ordering::SeqCst) == 0 && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        mgr.stop_poller("tg_err");
+        assert!(
+            polled.load(Ordering::SeqCst) >= 1,
+            "expected start_enabled_accounts to start poller for status='error' account"
+        );
     }
 }

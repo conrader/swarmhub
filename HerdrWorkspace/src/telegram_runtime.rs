@@ -58,6 +58,13 @@ pub(crate) fn manager_for(history: &History) -> Arc<TelegramManager> {
         .clone()
 }
 
+#[cfg(test)]
+pub(crate) fn register_manager_for_test(history: &History, mgr: Arc<TelegramManager>) {
+    let registry = MANAGERS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = registry.lock().unwrap_or_else(|e| e.into_inner());
+    guard.insert(history.file().to_path_buf(), mgr);
+}
+
 pub(crate) fn random_hex_id() -> String {
     let mut bytes = [0u8; 12];
     if SystemRandom::new().fill(&mut bytes).is_err() {
@@ -201,42 +208,57 @@ fn ensure_secrets_dir(dir: &Path) -> Result<(), String> {
 fn load_or_create_local_key(dir: &Path) -> Result<LessSafeKey, String> {
     ensure_secrets_dir(dir)?;
     let key_path = dir.join(MASTER_KEY_FILE);
-    let raw: [u8; 32] = if key_path.exists() {
-        let bytes = fs::read(&key_path)
-            .map_err(|_| "Could not read Telegram local encryption key.".to_owned())?;
-        if bytes.len() != 32 {
-            return Err("Telegram local encryption key is corrupted.".to_owned());
-        }
-        let mut out = [0u8; 32];
-        out.copy_from_slice(&bytes);
-        out
-    } else {
-        let mut raw = [0u8; 32];
-        SystemRandom::new()
-            .fill(&mut raw)
-            .map_err(|_| "Could not generate Telegram encryption key.".to_owned())?;
-        let mut file = OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .mode(0o600)
-            .open(&key_path)
-            .or_else(|_| {
-                // Race with another caller creating the key simultaneously: fall back to read.
-                OpenOptions::new().read(true).open(&key_path)
-            })
-            .map_err(|_| "Could not create Telegram local encryption key.".to_owned())?;
-        if fs::metadata(&key_path).map(|m| m.len()).unwrap_or(0) == 0 {
-            file.write_all(&raw)
-                .map_err(|_| "Could not write Telegram local encryption key.".to_owned())?;
-        } else {
-            let bytes = fs::read(&key_path)
-                .map_err(|_| "Could not read Telegram local encryption key.".to_owned())?;
+    let raw: [u8; 32] = match fs::read(&key_path) {
+        Ok(bytes) => {
             if bytes.len() != 32 {
                 return Err("Telegram local encryption key is corrupted.".to_owned());
             }
-            raw.copy_from_slice(&bytes);
+            let mut out = [0u8; 32];
+            out.copy_from_slice(&bytes);
+            out
         }
-        raw
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            let mut raw = [0u8; 32];
+            SystemRandom::new()
+                .fill(&mut raw)
+                .map_err(|_| "Could not generate Telegram encryption key.".to_owned())?;
+            let tmp = dir.join(format!("{MASTER_KEY_FILE}.{}.tmp", random_hex_id()));
+            let write_res = (|| -> std::io::Result<()> {
+                let mut file = OpenOptions::new()
+                    .create_new(true)
+                    .write(true)
+                    .mode(0o600)
+                    .open(&tmp)?;
+                file.write_all(&raw)?;
+                file.sync_all()?;
+                Ok(())
+            })();
+            if write_res.is_err() {
+                let _ = fs::remove_file(&tmp);
+                return Err("Could not create Telegram local encryption key.".to_owned());
+            }
+            let link_res = fs::hard_link(&tmp, &key_path);
+            let _ = fs::remove_file(&tmp);
+            match link_res {
+                Ok(()) => raw,
+                Err(link_err) if link_err.kind() == std::io::ErrorKind::AlreadyExists => {
+                    let bytes = fs::read(&key_path)
+                        .map_err(|_| "Could not read Telegram local encryption key.".to_owned())?;
+                    if bytes.len() != 32 {
+                        return Err("Telegram local encryption key is corrupted.".to_owned());
+                    }
+                    let mut out = [0u8; 32];
+                    out.copy_from_slice(&bytes);
+                    out
+                }
+                Err(_) => {
+                    return Err("Could not publish Telegram local encryption key.".to_owned());
+                }
+            }
+        }
+        Err(_) => {
+            return Err("Could not read Telegram local encryption key.".to_owned());
+        }
     };
     let unbound = UnboundKey::new(&AES_256_GCM, &raw)
         .map_err(|_| "Could not initialize Telegram AES-256-GCM key.".to_owned())?;
@@ -350,7 +372,9 @@ pub(crate) fn delete_account_secret(
     vault_key: &str,
 ) -> Result<(), String> {
     if let Some(vault) = vault {
-        let _ = vault.remove_connector(history, vault_key);
+        vault
+            .remove_connector(history, vault_key)
+            .map_err(|_| "Could not delete Telegram credentials from Vault.".to_owned())?;
     }
     if let Ok(path) = secret_file_path(history, vault_key)
         && path.exists()
@@ -590,17 +614,26 @@ pub(crate) fn upsert_message_row(
     if msg.is_group && !ingest_groups {
         return Ok(false);
     }
+    let already_exists: bool = db
+        .query_row(
+            "SELECT 1 FROM telegram_messages WHERE account_id = ?1 AND chat_id = ?2 AND id = ?3",
+            params![account_id, msg.chat_id, msg.id],
+            |_| Ok(()),
+        )
+        .optional()?
+        .is_some();
+    let unread_delta: i64 = if !msg.from_me && !already_exists { 1 } else { 0 };
     db.execute(
         "INSERT INTO telegram_chats
             (account_id, chat_id, chat_type, title, username, is_group, last_message_ms, unread_count)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, CASE WHEN ?8 = 0 THEN 1 ELSE 0 END)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
          ON CONFLICT(account_id, chat_id) DO UPDATE SET
             chat_type = CASE WHEN excluded.chat_type != '' THEN excluded.chat_type ELSE telegram_chats.chat_type END,
             title = CASE WHEN excluded.title != '' THEN excluded.title ELSE telegram_chats.title END,
             username = COALESCE(excluded.username, telegram_chats.username),
             is_group = excluded.is_group,
             last_message_ms = MAX(COALESCE(telegram_chats.last_message_ms, 0), excluded.last_message_ms),
-            unread_count = CASE WHEN ?8 = 0 THEN telegram_chats.unread_count + 1 ELSE telegram_chats.unread_count END",
+            unread_count = telegram_chats.unread_count + ?8",
         params![
             account_id,
             msg.chat_id,
@@ -609,7 +642,7 @@ pub(crate) fn upsert_message_row(
             msg.chat_username,
             if msg.is_group { 1 } else { 0 },
             msg.timestamp_ms,
-            if msg.from_me { 1 } else { 0 },
+            unread_delta,
         ],
     )?;
     db.execute(
@@ -650,6 +683,7 @@ pub(crate) struct TelegramManager {
     http: reqwest::Client,
     poll_http: reqwest::Client,
     pollers: Mutex<HashMap<String, watch::Sender<bool>>>,
+    sync_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     live: Mutex<HashMap<String, LiveState>>,
 }
 
@@ -675,8 +709,18 @@ impl TelegramManager {
             http,
             poll_http,
             pollers: Mutex::new(HashMap::new()),
+            sync_locks: Mutex::new(HashMap::new()),
             live: Mutex::new(HashMap::new()),
         })
+    }
+
+    fn sync_lock_for(&self, account_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut guard = self.sync_locks.lock().unwrap_or_else(|e| e.into_inner());
+        Arc::clone(
+            guard
+                .entry(account_id.to_owned())
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+        )
     }
 
     pub(crate) fn default_mtproto_bridge_url() -> Option<String> {
@@ -881,14 +925,17 @@ impl TelegramManager {
         vault: Option<&Vault>,
         timeout_secs: u64,
     ) -> Result<SyncOutcome, String> {
+        let sync_lock = self.sync_lock_for(account_id);
+        let _sync_guard = sync_lock.lock().await;
+
         let (vault_key, offset, bot_user_id, ingest_groups) = {
             let db = self
                 .history
                 .db()
                 .map_err(|_| "Could not open workspace history.".to_owned())?;
-            let row: Option<(String, Option<String>, i64, Option<i64>, bool)> = db
+            let row: Option<(String, Option<String>, i64, Option<i64>, bool, bool)> = db
                 .query_row(
-                    "SELECT mode, vault_token_key, update_offset, bot_user_id, ingest_groups
+                    "SELECT mode, vault_token_key, update_offset, bot_user_id, ingest_groups, enabled
                      FROM telegram_accounts WHERE id = ?1",
                     [account_id],
                     |r| {
@@ -898,16 +945,20 @@ impl TelegramManager {
                             r.get(2)?,
                             r.get(3)?,
                             r.get::<_, i64>(4)? != 0,
+                            r.get::<_, i64>(5)? != 0,
                         ))
                     },
                 )
                 .optional()
                 .map_err(|_| "Could not load Telegram account.".to_owned())?;
-            let Some((mode, key, offset, bot_user_id, ingest_groups)) = row else {
+            let Some((mode, key, offset, bot_user_id, ingest_groups, enabled)) = row else {
                 return Err("Telegram account not found.".to_owned());
             };
             if mode != "bot_api" {
                 return Err("Direct Bot API sync is only available for Bot API accounts.".to_owned());
+            }
+            if !enabled {
+                return Err("Telegram account is disconnected. Connect it before syncing.".to_owned());
             }
             let key = key.ok_or_else(|| "Telegram account has no stored credentials.".to_owned())?;
             (key, offset, bot_user_id, ingest_groups)
@@ -927,7 +978,7 @@ impl TelegramManager {
         let mut next_offset = offset;
         let mut synced_messages = 0usize;
 
-        {
+        let changed = {
             let mut db = self
                 .history
                 .db()
@@ -935,6 +986,21 @@ impl TelegramManager {
             let tx = db
                 .transaction()
                 .map_err(|_| "Could not start Telegram sync transaction.".to_owned())?;
+            let still_enabled: bool = tx
+                .query_row(
+                    "SELECT enabled FROM telegram_accounts WHERE id = ?1",
+                    [account_id],
+                    |r| Ok(r.get::<_, i64>(0)? != 0),
+                )
+                .optional()
+                .map_err(|_| "Could not verify Telegram account state.".to_owned())?
+                .unwrap_or(false);
+            if !still_enabled {
+                return Ok(SyncOutcome {
+                    synced_messages: 0,
+                    update_offset: offset,
+                });
+            }
             for upd in updates {
                 next_offset = next_offset.max(upd.update_id.saturating_add(1));
                 let msg_opt = upd
@@ -951,32 +1017,38 @@ impl TelegramManager {
                     }
                 }
             }
-            tx.execute(
-                "UPDATE telegram_accounts
-                 SET update_offset = ?2, last_poll_ms = ?3, last_connected_ms = ?3,
-                     status = 'connected', last_error = NULL, updated_ms = ?3
-                 WHERE id = ?1",
-                params![account_id, next_offset, ts],
-            )
-            .map_err(|_| "Could not update Telegram sync offset.".to_owned())?;
-            tx.commit()
-                .map_err(|_| "Could not commit Telegram sync transaction.".to_owned())?;
-        }
-        self.set_live_state(
-            account_id,
-            LiveState {
-                status: "connected".into(),
-                last_error: None,
-                qr: None,
-                qr_expires_ms: None,
-            },
-        );
-        if synced_messages > 0 {
-            self.history.notify_changed();
+            let changed = tx
+                .execute(
+                    "UPDATE telegram_accounts
+                     SET update_offset = ?2, last_poll_ms = ?3, last_connected_ms = ?3,
+                         status = 'connected', last_error = NULL, updated_ms = ?3
+                     WHERE id = ?1 AND enabled = 1",
+                    params![account_id, next_offset, ts],
+                )
+                .map_err(|_| "Could not update Telegram sync offset.".to_owned())?;
+            if changed == 1 {
+                tx.commit()
+                    .map_err(|_| "Could not commit Telegram sync transaction.".to_owned())?;
+            }
+            changed
+        };
+        if changed == 1 {
+            self.set_live_state(
+                account_id,
+                LiveState {
+                    status: "connected".into(),
+                    last_error: None,
+                    qr: None,
+                    qr_expires_ms: None,
+                },
+            );
+            if synced_messages > 0 {
+                self.history.notify_changed();
+            }
         }
         Ok(SyncOutcome {
-            synced_messages,
-            update_offset: next_offset,
+            synced_messages: if changed == 1 { synced_messages } else { 0 },
+            update_offset: if changed == 1 { next_offset } else { offset },
         })
     }
 
@@ -991,101 +1063,112 @@ impl TelegramManager {
             .bridge_url
             .clone()
             .or_else(Self::default_mtproto_bridge_url);
-        let Some(bridge_url) = bridge_url else {
+        let outcome = if let Some(bridge_url) = bridge_url {
+            let (api_hash, session_string, bridge_token) = match secret {
+                AccountSecret::Mtproto {
+                    api_hash,
+                    session_string,
+                    bridge_token,
+                } => (
+                    api_hash.clone(),
+                    session_string.clone(),
+                    bridge_token.clone(),
+                ),
+                AccountSecret::BotApi { .. } => (None, None, None),
+            };
+
+            let url = format!("{}/sessions/{account_id}/start", bridge_url.trim_end_matches('/'));
+            let payload_str = serde_json::to_string(&json!({
+                "api_id": config.api_id,
+                "api_hash": api_hash,
+                "phone_number": phone_number,
+                "auth_method": config.auth_method,
+                "session_string": session_string,
+            }))
+            .unwrap_or_else(|_| "{}".to_owned());
+            let mut req = self
+                .http
+                .post(&url)
+                .header(reqwest::header::CONTENT_TYPE, "application/json")
+                .body(payload_str);
+            if let Some(tok) = bridge_token.as_deref().filter(|s| !s.is_empty()) {
+                req = req.bearer_auth(tok);
+            }
+            match req.send().await {
+                Ok(resp) if resp.status().is_success() => {
+                    if let Ok(body_text) = resp.text().await
+                        && let Ok(val) = serde_json::from_str::<Value>(&body_text)
+                    {
+                        let status = val["status"]
+                            .as_str()
+                            .unwrap_or("pairing")
+                            .to_owned();
+                        let qr = val["qr"].as_str().map(str::to_owned);
+                        let qr_expires_ms = val["qr_expires_ms"].as_i64();
+                        let username = val["username"].as_str().map(str::to_owned);
+                        let user_id = val["user_id"].as_i64();
+                        let last_error = val["error"].as_str().map(str::to_owned);
+                        MtprotoStartOutcome {
+                            status,
+                            qr,
+                            qr_expires_ms,
+                            username,
+                            user_id,
+                            last_error,
+                        }
+                    } else {
+                        MtprotoStartOutcome {
+                            status: "error".into(),
+                            qr: None,
+                            qr_expires_ms: None,
+                            username: None,
+                            user_id: None,
+                            last_error: Some("MTProto bridge returned unreadable JSON.".into()),
+                        }
+                    }
+                }
+                Ok(resp) => MtprotoStartOutcome {
+                    status: "error".into(),
+                    qr: None,
+                    qr_expires_ms: None,
+                    username: None,
+                    user_id: None,
+                    last_error: Some(format!("MTProto bridge returned HTTP {}.", resp.status())),
+                },
+                Err(err) => MtprotoStartOutcome {
+                    status: "disconnected".into(),
+                    qr: None,
+                    qr_expires_ms: None,
+                    username: None,
+                    user_id: None,
+                    last_error: Some(format!("Could not reach MTProto bridge: {err}")),
+                },
+            }
+        } else {
             let status = if config.has_session {
                 "disconnected"
             } else {
                 "pairing"
             };
-            return MtprotoStartOutcome {
+            MtprotoStartOutcome {
                 status: status.into(),
                 qr: None,
                 qr_expires_ms: None,
                 username: None,
                 user_id: None,
                 last_error: Some(MTPROTO_BRIDGE_HINT.to_owned()),
-            };
-        };
-
-        let (api_hash, session_string, bridge_token) = match secret {
-            AccountSecret::Mtproto {
-                api_hash,
-                session_string,
-                bridge_token,
-            } => (
-                api_hash.clone(),
-                session_string.clone(),
-                bridge_token.clone(),
-            ),
-            AccountSecret::BotApi { .. } => (None, None, None),
-        };
-
-        let url = format!("{}/sessions/{account_id}/start", bridge_url.trim_end_matches('/'));
-        let payload_str = serde_json::to_string(&json!({
-            "api_id": config.api_id,
-            "api_hash": api_hash,
-            "phone_number": phone_number,
-            "auth_method": config.auth_method,
-            "session_string": session_string,
-        }))
-        .unwrap_or_else(|_| "{}".to_owned());
-        let mut req = self
-            .http
-            .post(&url)
-            .header(reqwest::header::CONTENT_TYPE, "application/json")
-            .body(payload_str);
-        if let Some(tok) = bridge_token.as_deref().filter(|s| !s.is_empty()) {
-            req = req.bearer_auth(tok);
-        }
-        match req.send().await {
-            Ok(resp) if resp.status().is_success() => {
-                if let Ok(body_text) = resp.text().await
-                    && let Ok(val) = serde_json::from_str::<Value>(&body_text)
-                {
-                    let status = val["status"]
-                        .as_str()
-                        .unwrap_or("pairing")
-                        .to_owned();
-                    let qr = val["qr"].as_str().map(str::to_owned);
-                    let qr_expires_ms = val["qr_expires_ms"].as_i64();
-                    let username = val["username"].as_str().map(str::to_owned);
-                    let user_id = val["user_id"].as_i64();
-                    let last_error = val["error"].as_str().map(str::to_owned);
-                    return MtprotoStartOutcome {
-                        status,
-                        qr,
-                        qr_expires_ms,
-                        username,
-                        user_id,
-                        last_error,
-                    };
-                }
-                MtprotoStartOutcome {
-                    status: "error".into(),
-                    qr: None,
-                    qr_expires_ms: None,
-                    username: None,
-                    user_id: None,
-                    last_error: Some("MTProto bridge returned unreadable JSON.".into()),
-                }
             }
-            Ok(resp) => MtprotoStartOutcome {
-                status: "error".into(),
-                qr: None,
-                qr_expires_ms: None,
-                username: None,
-                user_id: None,
-                last_error: Some(format!("MTProto bridge returned HTTP {}.", resp.status())),
+        };
+        self.set_live_state(
+            account_id,
+            LiveState {
+                status: outcome.status.clone(),
+                last_error: outcome.last_error.clone(),
+                qr: outcome.qr.clone(),
+                qr_expires_ms: outcome.qr_expires_ms,
             },
-            Err(err) => MtprotoStartOutcome {
-                status: "disconnected".into(),
-                qr: None,
-                qr_expires_ms: None,
-                username: None,
-                user_id: None,
-                last_error: Some(format!("Could not reach MTProto bridge: {err}")),
-            },
-        }
+        );
+        outcome
     }
 
     pub(crate) async fn mtproto_send_message(
@@ -1135,8 +1218,16 @@ impl TelegramManager {
         if !resp.status().is_success() {
             let status = resp.status();
             let text = resp.text().await.unwrap_or_default();
-            return Err(SendError::NotSent(format!(
-                "MTProto bridge rejected send (HTTP {status}): {text}"
+            if status.is_client_error()
+                && status != reqwest::StatusCode::REQUEST_TIMEOUT
+                && status != reqwest::StatusCode::TOO_MANY_REQUESTS
+            {
+                return Err(SendError::NotSent(format!(
+                    "MTProto bridge rejected send (HTTP {status}): {text}"
+                )));
+            }
+            return Err(SendError::Unconfirmed(format!(
+                "MTProto bridge returned ambiguous status (HTTP {status}): {text}"
             )));
         }
         let body_text = resp.text().await.map_err(|_| {
@@ -1281,21 +1372,26 @@ impl TelegramManager {
                             backoff_secs = 2;
                         }
                         Err(err) => {
-                            if let Ok(db) = mgr.history.db() {
-                                let _ = db.execute(
-                                    "UPDATE telegram_accounts SET last_error = ?2, updated_ms = ?3 WHERE id = ?1",
+                            let changed = if let Ok(db) = mgr.history.db() {
+                                db.execute(
+                                    "UPDATE telegram_accounts SET last_error = ?2, updated_ms = ?3 WHERE id = ?1 AND enabled = 1",
                                     params![id, err, now()],
+                                )
+                                .unwrap_or(0)
+                            } else {
+                                0
+                            };
+                            if changed == 1 {
+                                mgr.set_live_state(
+                                    &id,
+                                    LiveState {
+                                        status: "error".into(),
+                                        last_error: Some(err),
+                                        qr: None,
+                                        qr_expires_ms: None,
+                                    },
                                 );
                             }
-                            mgr.set_live_state(
-                                &id,
-                                LiveState {
-                                    status: "error".into(),
-                                    last_error: Some(err),
-                                    qr: None,
-                                    qr_expires_ms: None,
-                                },
-                            );
                             let sleep = tokio::time::sleep(Duration::from_secs(backoff_secs));
                             tokio::select! {
                                 _ = rx.changed() => {
@@ -1328,7 +1424,7 @@ impl TelegramManager {
         };
         let Ok(mut stmt) = db.prepare(
             "SELECT id FROM telegram_accounts
-             WHERE mode = 'bot_api' AND enabled = 1 AND status = 'connected'",
+             WHERE mode = 'bot_api' AND enabled = 1 AND status != 'disconnected'",
         ) else {
             return;
         };

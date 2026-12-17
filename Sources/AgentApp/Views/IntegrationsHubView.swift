@@ -538,10 +538,12 @@ private struct IntegrationsHubContent: View {
                             accountFeedback[account.id] = try await client.testIntegration(.telegram, id: account.id)
                         }
                     }
-                    Button("Sync") {
-                        perform(.telegram) { client in
-                            let result = try await client.telegramSyncAccount(accountId: telegram.id)
-                            accountFeedback[account.id] = result.summaryMessage
+                    if telegram.isBotApi {
+                        Button("Sync") {
+                            perform(.telegram) { client in
+                                let result = try await client.telegramSyncAccount(accountId: telegram.id)
+                                accountFeedback[account.id] = result.summaryMessage
+                            }
                         }
                     }
                     if telegram.isConnected {
