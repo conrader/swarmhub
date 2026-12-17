@@ -300,7 +300,8 @@ extension AppStore {
     /// The main bot's finished reply: a change it marked decided, in answer to what the person wrote, is applied now
     /// while every other waits for Apply. A request that cannot be applied goes
     /// back to the main bot once, with what the server has, so it can correct itself; its second miss is only said
-    /// in the chat.
+    /// in the chat. A server that could not be read is said in the chat and left in place, so it is not dropped
+    /// silently and can be applied once the server answers.
     func settleHerdrModels(_ waiting: [PendingHerdrModel], main: Bot, triggers: [ChatMessage]) async {
         defer { herdrSettling.subtract(waiting.map(\.id)); objectWillChange.send() }
         // Only the person's own message makes a change theirs: not one another bot's request led to, and not the app's.
@@ -309,7 +310,11 @@ extension AppStore {
         let retried = triggers.contains { $0.metadata[HerdrModelRequest.outcomeKey] != nil }
         for pending in waiting {
             guard pending.request.decided, asked || retried else { continue }
-            guard let refusal = await acceptHerdrModel(pending, manager: main), !refusal.isTemporary else { continue }
+            guard let refusal = await acceptHerdrModel(pending, manager: main) else { continue }
+            if case .tellAndKeep(let text) = refusal.miss {
+                notice(AppOnlyLine.modelsNotChanged.render(main.name, text), in: main)
+                continue
+            }
             dismissHerdrModel(pending)
             if retried {
                 notice(AppOnlyLine.modelsNotChanged.render(main.name, refusal.text), in: main)
