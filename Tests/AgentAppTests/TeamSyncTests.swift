@@ -632,4 +632,89 @@ struct TeamSyncTests {
         #expect(store.herdrModel(for: imported) == "custom-model-2")
         #expect(TeamSync.copies(in: store.defaults, server: server.id)[jetKey]?.member.revision == 2)
     }
+
+    @MainActor @Test func localDocumentReadOnlyToggleFalseIsPreservedOnSync() async throws {
+        let bot = Bot(name: "Reader", persona: "Read docs.", backend: .herdr)
+        bot.documentReadOnly = true
+        let id = bot.id.uuidString.lowercased()
+        let serverRow: @Sendable () -> [String: Any] = {
+            [
+                "id": id,
+                "name": "Reader",
+                "agent_name": "reader-123456",
+                "template": "t",
+                "model": "m",
+                "instructions": "Read docs.",
+                "projects": [],
+                "main": false,
+                "takes_messages": true,
+                "takes_initiative": true,
+                "notifications": true,
+                "document_read_only": true,
+                "revision": 2
+            ]
+        }
+        let (store, server, _) = store { request in
+            switch (request.httpMethod, request.url?.path) {
+            case (_, "/api/workspace"): return (200, ["core": "c", "agents": [], "templates": []])
+            case ("GET", "/api/bots"): return (200, ["bots": [serverRow()]])
+            case ("POST", "/api/bots"): return (200, ["bots": [serverRow()]])
+            default: return (404, [:])
+            }
+        }
+        store.bots = [bot]
+        #expect(try await store.ensureTeam(server))
+        #expect(bot.documentReadOnly)
+
+        // Person toggles documentReadOnly locally from true to false; next sync must not clobber it back to true.
+        bot.documentReadOnly = false
+        store.teamSynced[server.id] = nil
+        store.teamFeedRevisions[server.id] = [id: 2]
+        #expect(try await store.ensureTeam(server))
+        #expect(!bot.documentReadOnly)
+    }
+
+    @MainActor @Test func uppercaseRevisionKeyNormalizesKnownAndRemovedBots() async throws {
+        let jarvis = Bot(name: "Jarvis", persona: "Coordinate.", backend: .herdr)
+        let jarvisKey = jarvis.id.uuidString.lowercased()
+        let removedKey = UUID().uuidString.lowercased()
+        let reads = LockedTrace()
+        let jarvisRow: @Sendable () -> [String: Any] = {
+            [
+                "id": jarvisKey,
+                "name": "Jarvis",
+                "agent_name": "jarvis-123456",
+                "template": "t",
+                "model": "m",
+                "instructions": "Coordinate.",
+                "projects": [],
+                "main": true,
+                "takes_messages": true,
+                "takes_initiative": true,
+                "notifications": true,
+                "revision": 1
+            ]
+        }
+        let (store, server, _) = store { request in
+            switch (request.httpMethod, request.url?.path) {
+            case (_, "/api/workspace"): return (200, ["core": "c", "agents": [], "templates": []])
+            case ("GET", "/api/bots"):
+                reads.add("GET")
+                return (200, ["bots": [jarvisRow()]])
+            case ("POST", "/api/bots"):
+                return (200, ["bots": [jarvisRow()]])
+            default: return (404, [:])
+            }
+        }
+        store.bots = [jarvis]
+        store.removedBots[server.id] = [removedKey]
+        #expect(try await store.ensureTeam(server))
+        let readsAfterInitial = reads.read().count
+
+        // Uppercase UUID revision key for an already-removed bot must normalize and NOT trigger a full GET /api/bots read.
+        store.teamSynced[server.id] = nil
+        store.teamFeedRevisions[server.id] = [jarvisKey: 1, removedKey.uppercased(): 1]
+        #expect(try await store.ensureTeam(server))
+        #expect(reads.read().count == readsAfterInitial)
+    }
 }

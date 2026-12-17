@@ -484,6 +484,11 @@ extension AppStore {
     /// response to a person's own message (not a bot relay, goal/intro prompt, or unprompted follow-up reply).
     private func isDirectPersonDecidedCreation(_ pending: PendingHerdrBot, manager: Bot) -> Bool {
         guard pending.askerID == nil, pending.request.decided, pending.request.reviewReason == nil else { return false }
+        guard !manager.pendingRoleReviews.contains(where: {
+            $0.request.name.caseInsensitiveCompare(pending.request.name) == .orderedSame
+        }) else {
+            return false
+        }
         guard let messageID = pending.messageID,
               let source = manager.messages.last(where: { $0.id == messageID }) else { return false }
         if herdrRequests(in: source, of: manager).contains(where: { $0.id == pending.id && $0.request.reviewReason != nil }) {
@@ -504,7 +509,6 @@ extension AppStore {
            herdrRequests(in: source, of: manager).contains(where: { $0.id == pending.id && $0.request.reviewReason != nil }) {
             return true
         }
-        // An older stale review card for the same name must not deadlock a fresh direct person-requested creation.
         if isDirectPersonDecidedCreation(pending, manager: manager) {
             return false
         }

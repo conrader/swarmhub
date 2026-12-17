@@ -324,7 +324,10 @@ extension AppStore {
     private func hasUnknownServerBots(on server: HerdrServer, revisions: [String: Int64]) -> Bool {
         let removed = removedBots[server.id] ?? []
         let localIDs = Set(bots.map { $0.id.uuidString.lowercased() })
-        return revisions.keys.contains { !localIDs.contains($0) && !removed.contains($0) && UUID(uuidString: $0) != nil }
+        return revisions.keys.contains { key in
+            guard let normalized = UUID(uuidString: key)?.uuidString.lowercased() else { return false }
+            return !localIDs.contains(normalized) && !removed.contains(normalized)
+        }
     }
 
     /// The server changed a bot since the app last read it, has a new bot this Mac does not have yet,
@@ -388,7 +391,7 @@ extension AppStore {
             if let their {
                 let serverRO = their.documentReadOnly == true
                 if serverRO != bot.documentReadOnly,
-                   serverRO || (copy != nil && (copy?.member.documentReadOnly == true) == bot.documentReadOnly) {
+                   (copy == nil && serverRO) || (copy != nil && (copy?.member.documentReadOnly == true) == bot.documentReadOnly) {
                     bot.documentReadOnly = serverRO
                     changed = true
                 }

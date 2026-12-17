@@ -183,6 +183,18 @@ fn plain(text: &str, limit: usize) -> bool {
             .any(|c| c.is_control() && !matches!(c, '\n' | '\t'))
 }
 
+fn single_line(text: &str, limit: usize) -> bool {
+    text.len() <= limit && !text.chars().any(char::is_control)
+}
+
+fn autonomy_rank(autonomy: Autonomy) -> u8 {
+    match autonomy {
+        Autonomy::Careful => 0,
+        Autonomy::Balanced => 1,
+        Autonomy::Full => 2,
+    }
+}
+
 /// Creates a new bot on the server on behalf of `actor` (strictly main-bot-only).
 pub(crate) fn create(
     ctx: &Ctx<'_>,
@@ -229,7 +241,7 @@ pub(crate) fn create(
     };
     let model = match request.model.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         Some(explicit) => {
-            if !plain(explicit, 160) {
+            if !single_line(explicit, 160) {
                 return Ok(Err(TEXT_SHAPE.to_owned()));
             }
             explicit.to_owned()
@@ -237,6 +249,24 @@ pub(crate) fn create(
         None if template == actor.template => actor.model.clone(),
         None => String::new(),
     };
+    let actor_settings = crate::bot_agent_settings::for_bot(ctx.db, &actor.id)?;
+    let max_autonomy = actor_settings
+        .autonomy
+        .or((!actor_settings.auto_mode).then_some(Autonomy::Careful));
+    if let (Some(requested), Some(limit)) = (request.autonomy, max_autonomy)
+        && autonomy_rank(requested) > autonomy_rank(limit)
+    {
+        return Ok(Err(format!(
+            "Cannot create a bot with `{}` autonomy when {} is limited to `{}`.",
+            requested.name(),
+            notes::line(&actor.name),
+            limit.name()
+        )));
+    }
+    let effective_autonomy = request
+        .autonomy
+        .or_else(|| (max_autonomy == Some(Autonomy::Careful)).then_some(Autonomy::Careful));
+    let document_read_only = request.document_read_only || actor_settings.document_read_only;
     let mut projects = Vec::new();
     for project_id in &actor.projects {
         if crate::projects::one(ctx.db, *project_id)?.is_some() {
@@ -265,13 +295,13 @@ pub(crate) fn create(
         Ok((bot, _)) => bot,
         Err(refused) => return Ok(Err(refused.to_string())),
     };
-    if request.autonomy.is_some() || request.document_read_only {
-        let autonomy_name = request.autonomy.map(Autonomy::name);
+    if effective_autonomy.is_some() || document_read_only {
+        let autonomy_name = effective_autonomy.map(Autonomy::name);
         ctx.db.execute(
             "INSERT INTO bot_agent_settings(bot,autonomy,document_read_only,auto_mode) VALUES(?1,?2,?3,1)
              ON CONFLICT(bot) DO UPDATE SET autonomy=coalesce(excluded.autonomy, autonomy),
                document_read_only=max(document_read_only, excluded.document_read_only)",
-            params![bot.id, autonomy_name, request.document_read_only],
+            params![bot.id, autonomy_name, document_read_only],
         )?;
     }
     let planted_mission = match request.mission.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
@@ -312,8 +342,8 @@ pub(crate) fn create(
         agent_name: bot.agent_name,
         template: bot.template,
         model: bot.model,
-        autonomy: request.autonomy,
-        document_read_only: request.document_read_only,
+        autonomy: effective_autonomy,
+        document_read_only,
         mission: planted_mission,
     };
     Ok(Ok(
@@ -496,5 +526,80 @@ mod tests {
         assert!(parse_cli(&["Scout", "--instructions", "-", "--mission", "-"], || Ok("x".into())).is_err());
         assert!(parse_cli(&["Scout"], || unreachable!()).is_err());
         assert!(parse_cli(&["Scout", "--instructions", "x", "--autonomy", "wild"], || unreachable!()).is_err());
+    }
+
+    #[test]
+    fn model_rejects_control_characters_including_newline_and_tab() {
+        let (_scratch, history) = testing::journal(&["Jarvis"]);
+        let jarvis = testing::bot(&history, "Jarvis");
+        for bad in ["gpt-6\nrm -rf", "gpt-6\tbad", "gpt-6\x00"] {
+            let err = testing::at(&history, 1_794_830_400_000, &Settings::default(), |ctx| {
+                create(
+                    ctx,
+                    &jarvis,
+                    CreateRequest {
+                        name: "ModelCheck".into(),
+                        instructions: "Check model validation.".into(),
+                        model: Some(bad.into()),
+                        ..Default::default()
+                    },
+                )
+            })
+            .unwrap_err();
+            assert_eq!(err, TEXT_SHAPE);
+        }
+    }
+
+    #[test]
+    fn constrained_main_bot_cannot_escalate_autonomy_and_inherits_document_read_only() {
+        let (_scratch, history) = testing::journal(&["Jarvis"]);
+        let jarvis = testing::bot(&history, "Jarvis");
+        {
+            let db = history.db().unwrap();
+            db.execute(
+                "INSERT INTO bot_agent_settings(bot,autonomy,document_read_only,auto_mode) VALUES(?1,'careful',1,1)",
+                [&jarvis.id],
+            )
+            .unwrap();
+        }
+
+        // Escalating above actor's configured Careful autonomy is rejected.
+        for escalated in [Autonomy::Balanced, Autonomy::Full] {
+            let err = testing::at(&history, 1_794_830_400_000, &Settings::default(), |ctx| {
+                create(
+                    ctx,
+                    &jarvis,
+                    CreateRequest {
+                        name: "Escalator".into(),
+                        instructions: "Should fail.".into(),
+                        autonomy: Some(escalated),
+                        ..Default::default()
+                    },
+                )
+            })
+            .unwrap_err();
+            assert!(err.contains("limited to `careful`"));
+        }
+
+        // Omitting autonomy/document_read_only inherits Careful + document_read_only=true.
+        let raw = testing::at(&history, 1_794_830_400_000, &Settings::default(), |ctx| {
+            create(
+                ctx,
+                &jarvis,
+                CreateRequest {
+                    name: "SafeBot".into(),
+                    instructions: "Read only careful bot.".into(),
+                    ..Default::default()
+                },
+            )
+        })
+        .unwrap();
+        let created: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(created["autonomy"], "careful");
+        assert_eq!(created["document_read_only"], true);
+        let db = history.db().unwrap();
+        let saved = crate::bot_agent_settings::for_bot(&db, created["id"].as_str().unwrap()).unwrap();
+        assert_eq!(saved.autonomy, Some(Autonomy::Careful));
+        assert!(saved.document_read_only);
     }
 }

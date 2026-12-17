@@ -584,8 +584,8 @@ private enum ReviewFixture: CaseIterable, Equatable, Sendable {
     #expect(MockHTTPProtocol.recorded(mock.host).compactMap(\.httpMethod) == ["POST"])
 }
 
-@MainActor @Test func personRequestedDecidedCreationClearsStaleRoleReviewWhileBotAskedStaysBlocked() async throws {
-    // 1. Direct person request with decision="decided" and no review_reason clears an older stale pendingRoleReviews card.
+@MainActor @Test func personRequestedDecidedCreationRespectsPendingRoleReviewWhileBotAskedStaysBlocked() async throws {
+    // 1. Direct person request with decision="decided" and no review_reason must NOT bypass an existing pendingRoleReviews card.
     let (store, jarvis, _) = relayStore()
     let staleFlagged = ChatMessage(
         role: .assistant,
@@ -600,17 +600,15 @@ private enum ReviewFixture: CaseIterable, Equatable, Sendable {
     let personAsk = ChatMessage(role: .user, content: "Create JetClerk now to manage my flight itineraries.")
     let personReply = ChatMessage(
         role: .assistant,
-        content: block(#"{"op":"create_bot","decision":"decided","name":"JetClerk","instructions":"Manage flight itineraries."}"#),
+        content: block(#"{"op":"create_bot","decision":"decided","name":"jetclerk","instructions":"Manage flight itineraries."}"#),
         metadata: [TurnKey.forUser: personAsk.id.uuidString]
     )
     jarvis.messages.append(contentsOf: [personAsk, personReply])
     store.herdrReplyEnded(personReply, from: jarvis, finished: true)
     try await waitUntil { store.herdrSettling.isEmpty }
 
-    let created = try #require(store.bots.first { $0.name == "JetClerk" })
-    #expect(created.persona == "Manage flight itineraries.")
-    #expect(jarvis.pendingRoleReviews.isEmpty)
-    #expect(store.pendingHerdrBots(for: jarvis).isEmpty)
+    #expect(!store.bots.contains { $0.name.caseInsensitiveCompare("JetClerk") == .orderedSame })
+    #expect(jarvis.pendingRoleReviews.map(\.request.name) == ["JetClerk"])
 
     // 2. A bot-asked relay (askerID != nil) without review_reason MUST remain blocked by an existing role review.
     let (relayStore2, jarvis2, boppy2) = relayStore()
