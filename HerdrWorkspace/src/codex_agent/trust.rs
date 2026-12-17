@@ -22,13 +22,23 @@ use std::{
 
 const CACHE: &str = "codex-hook-trust.json";
 const REVIEW_CACHE: &str = "codex-hook-review-trust.json";
+const TOOL_REVIEW_CACHE: &str = "codex-hook-tool-review-trust.json";
 
 fn cache_file(hooks: &[String]) -> &'static str {
     if hooks.iter().any(|hook| hook.starts_with("hooks.PermissionRequest=")) {
         REVIEW_CACHE
+    } else if hooks.iter().any(|hook| hook.contains("review-codex-tool")) {
+        TOOL_REVIEW_CACHE
     } else {
         CACHE
     }
+}
+
+fn expected_hook_count(hooks: &[String]) -> usize {
+    hooks
+        .iter()
+        .map(|hook| hook.matches("type=\"command\"").count().max(1))
+        .sum()
 }
 
 #[derive(Deserialize)]
@@ -110,7 +120,7 @@ pub(crate) fn ask(mut codex: Command, hooks: &[String], commands: &[String]) -> 
         .send(json!({"id":2,"method":"hooks/list","params":{"cwds":[here]}}))
         .ok()?;
     let listed: Listed = server.result(2).ok()?;
-    flag_from(&listed, commands, hooks.len())
+    flag_from(&listed, commands, expected_hook_count(hooks))
 }
 
 /// What the cached flag was made for: these hooks, and this Codex (its program file as it is now).
@@ -192,6 +202,7 @@ pub(crate) fn probe_and_cache(
 pub(crate) fn forget(data: &Path) {
     let _ = fs::remove_file(data.join(CACHE));
     let _ = fs::remove_file(data.join(REVIEW_CACHE));
+    let _ = fs::remove_file(data.join(TOOL_REVIEW_CACHE));
 }
 
 #[cfg(test)]
@@ -331,5 +342,23 @@ printf '%s\n' "$TEST_HOOKS_REPLY"
         assert!(cached_flag(scratch.path(), &Command::new(&binary), &hooks).is_none());
         forget(scratch.path());
         assert!(!scratch.path().join(CACHE).exists());
+    }
+
+    #[test]
+    fn tool_review_hooks_count_dual_pre_tool_use_handlers_and_use_own_cache() {
+        let (hooks, commands) = crate::codex_agent::hook_values_for("/x/swarmhub-herdr", true, true);
+        assert_eq!(cache_file(&hooks), TOOL_REVIEW_CACHE);
+        assert_eq!(expected_hook_count(&hooks), 4);
+        let answer = format!(
+            r#"{{"data":[{{"cwd":"/bots","hooks":[
+              {{"key":"/<session-flags>/config.toml:pre_tool_use:0:0","source":"sessionFlags","command":"'/x/swarmhub-herdr' tool-activity","currentHash":"{HASH_A}"}},
+              {{"key":"/<session-flags>/config.toml:pre_tool_use:0:1","source":"sessionFlags","command":"'/x/swarmhub-herdr' review-codex-tool || exit 2","currentHash":"{HASH_B}"}},
+              {{"key":"/<session-flags>/config.toml:post_tool_use:0:0","source":"sessionFlags","command":"'/x/swarmhub-herdr' tool-activity","currentHash":"{HASH_A}"}},
+              {{"key":"/<session-flags>/config.toml:stop:0:0","source":"sessionFlags","command":"'/x/swarmhub-herdr' capture-codex-reply","currentHash":"{HASH_B}"}}
+            ]}}]}}"#
+        );
+        let flag = flag_from(&listed(&answer), &commands, expected_hook_count(&hooks)).unwrap();
+        assert!(flag.contains("pre_tool_use:0:1"), "{flag}");
+        assert!(flag.contains("stop:0:0"), "{flag}");
     }
 }

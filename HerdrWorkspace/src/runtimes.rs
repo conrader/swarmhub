@@ -649,7 +649,7 @@ fn assignment(word: &str) -> Option<(&str, &str)> {
     })
 }
 
-/// Only the standard Claude wrapper can enforce per-call review. Catalog labels and shell wrappers are insufficient.
+/// Only the standard Claude and Codex wrappers can enforce per-call review. Catalog labels and shell wrappers are insufficient.
 pub(crate) fn supports_tool_review(command: &str) -> bool {
     tool_review_program(command).is_some()
 }
@@ -658,7 +658,9 @@ pub(crate) fn tool_review_program(command: &str) -> Option<&'static str> {
     if command.split_ascii_whitespace().next()?.rsplit('/').next()? != "swarmhub-herdr" {
         return None;
     }
-    model_agent(command).filter(|agent| matches!(agent, ModelAgent::Claude)).map(ModelAgent::tag)
+    model_agent(command)
+        .filter(|agent| matches!(agent, ModelAgent::Claude | ModelAgent::Codex))
+        .map(ModelAgent::tag)
 }
 
 /// A reviewed role needs the running bridge's wrapper. A same-named executable is insufficient.
@@ -734,11 +736,24 @@ mod tests {
     fn guarded_role_requires_the_actual_review_wrapper() {
         let standard = "/opt/bin/swarmhub-herdr run-claude --workspace-approvals --workspace-preview";
         assert_eq!(super::tool_review_program(standard), Some("claude"));
-        for command in [
+        assert!(super::supports_tool_review(standard));
+        for codex in [
+            "/opt/bin/swarmhub-herdr run-codex",
             "/opt/bin/swarmhub-herdr run-codex --workspace-approvals",
+        ] {
+            assert_eq!(super::tool_review_program(codex), Some("codex"), "{codex}");
+            assert!(super::supports_tool_review(codex), "{codex}");
+        }
+        for command in [
+            "/opt/bin/swarmhub-herdr run-antigravity",
+            "/opt/bin/swarmhub-herdr run-gemini",
+            "/opt/bin/swarmhub-herdr run-opencode mini",
             "claude",
+            "codex",
             "SWARMHUB_REVIEW_EVERY_TOOL=0 /opt/bin/swarmhub-herdr run-claude",
+            "SWARMHUB_REVIEW_EVERY_TOOL=0 /opt/bin/swarmhub-herdr run-codex",
             "/opt/bin/swarmhub-herdr run-claude --settings other",
+            "/opt/bin/swarmhub-herdr run-codex -c approval_policy=never",
         ] {
             assert_eq!(super::tool_review_program(command), None, "{command}");
             assert!(!super::supports_tool_review(command));

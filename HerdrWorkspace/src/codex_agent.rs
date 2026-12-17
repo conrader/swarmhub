@@ -78,10 +78,12 @@ pub fn launch() -> Result<(), Box<dyn std::error::Error>> {
     if approvals {
         args.remove(0);
     }
+    let every_tool = env::var(crate::agent::TOOL_REVIEW_ENV).as_deref() == Ok("1");
+    check_tool_review_args(every_tool, &args)?;
     // Only a launch without arguments of its own gets the reply as it is written (`stream`): anything else
     // (a resumed session, a fixed sandbox) starts directly, with review policy still applied.
     let plain = args.is_empty();
-    let auto_enabled = plain && crate::bot_agent_settings::project_auto();
+    let auto_enabled = !every_tool && plain && crate::bot_agent_settings::project_auto();
     let agent = crate::runtimes::ModelAgent::Codex;
     let has_env_model = agent.env_model()?.is_some();
     agent.add_model_arg(&mut args)?;
@@ -107,6 +109,7 @@ pub fn launch() -> Result<(), Box<dyn std::error::Error>> {
         path,
         approvals,
         auto_enabled,
+        every_tool,
         role,
         &writable,
         cwd.as_deref(),
@@ -281,10 +284,24 @@ pub(crate) fn review_configs() -> Vec<String> {
     ]
 }
 
+fn check_tool_review_args(
+    every_tool: bool,
+    args: &[std::ffi::OsString],
+) -> Result<(), Box<dyn std::error::Error>> {
+    if every_tool && !args.is_empty() {
+        return Err(
+            "Use the standard Codex launch arguments when every tool call requires approval."
+                .into(),
+        );
+    }
+    Ok(())
+}
+
 fn session_configs(
     path: &str,
     approvals: bool,
     auto_enabled: bool,
+    every_tool: bool,
     role: LaunchRole,
     writable: &[std::path::PathBuf],
     cwd: Option<&Path>,
@@ -292,8 +309,14 @@ fn session_configs(
 ) -> (Vec<String>, Vec<String>, Vec<String>, Vec<String>, Option<String>) {
     // Auto bots use Codex's own reviewer and must not intercept approvals in SwarmHub.
     // Auto coding helpers and review helpers use approval_policy="never".
+    // Per-tool guarded review disables auto mode and PermissionRequest, enforcing a fail-closed PreToolUse hook.
+    let auto_enabled = auto_enabled && !every_tool;
     let read_only = matches!(role, LaunchRole::ReviewHelper | LaunchRole::Unresolved);
-    let (hooks, commands) = hook_values(path, approvals && !auto_enabled && !read_only);
+    let (hooks, commands) = hook_values_for(
+        path,
+        approvals && !auto_enabled && !read_only && !every_tool,
+        every_tool,
+    );
     let (remote, server_only) = if read_only {
         (review_configs(), Vec::new())
     } else if auto_enabled && role == LaunchRole::CodingHelper {
@@ -347,42 +370,63 @@ pub(crate) fn auto_configs(
 /// The hooks `run-codex` gives Codex, as `-c` values, and the command of each.
 /// Codex remembers each of these definitions by its text and asks again when one changes. Keep them as they are.
 pub(crate) fn hook_values(path: &str, approvals: bool) -> (Vec<String>, Vec<String>) {
-    let mut wanted = vec![
-        (
-            "Stop",
-            "capture-codex-reply",
-            crate::agent::REPLY_HOOK_SECONDS,
-        ),
-        (
+    hook_values_for(path, approvals, false)
+}
+
+pub(crate) fn hook_values_for(
+    path: &str,
+    approvals: bool,
+    every_tool: bool,
+) -> (Vec<String>, Vec<String>) {
+    let mut hooks = vec![handler(
+        path,
+        "Stop",
+        "capture-codex-reply",
+        crate::agent::REPLY_HOOK_SECONDS,
+    )];
+    let mut commands = vec![hook_command(path, "capture-codex-reply")];
+
+    let activity_command = hook_command(path, "tool-activity");
+    let pre_tool_use = if every_tool {
+        let review_command = tool_review_hook_command(path);
+        let pre = format!(
+            "hooks.PreToolUse=[{{hooks=[{{type=\"command\",command={},timeout={}}},{{type=\"command\",command={},timeout=55,onFailure=\"block\"}}]}}]",
+            json!(activity_command),
+            crate::agent::TOOL_HOOK_SECONDS,
+            json!(review_command),
+        );
+        commands.push(activity_command.clone());
+        commands.push(review_command);
+        pre
+    } else {
+        commands.push(activity_command.clone());
+        handler(
+            path,
             "PreToolUse",
             "tool-activity",
             crate::agent::TOOL_HOOK_SECONDS,
-        ),
-        (
-            "PostToolUse",
-            "tool-activity",
-            crate::agent::TOOL_HOOK_SECONDS,
-        ),
-    ];
-    if approvals {
-        wanted.push(("PermissionRequest", "review-codex-permission", 55));
-    }
-    let hooks = wanted
-        .iter()
-        .map(|(event, helper, timeout)| handler(path, event, helper, *timeout))
-        .collect();
-    let mut commands: Vec<String> = Vec::new();
-    for (_, helper, _) in wanted {
-        let command = hook_command(path, helper);
-        if !commands.contains(&command) {
-            commands.push(command);
-        }
+        )
+    };
+    hooks.push(pre_tool_use);
+    hooks.push(handler(
+        path,
+        "PostToolUse",
+        "tool-activity",
+        crate::agent::TOOL_HOOK_SECONDS,
+    ));
+    if approvals && !every_tool {
+        hooks.push(handler(path, "PermissionRequest", "review-codex-permission", 55));
+        commands.push(hook_command(path, "review-codex-permission"));
     }
     (hooks, commands)
 }
 
 fn hook_command(path: &str, helper: &str) -> String {
     format!("{} {helper}", shell_quote(path))
+}
+
+fn tool_review_hook_command(path: &str) -> String {
+    format!("{} review-codex-tool || exit 2", shell_quote(path))
 }
 
 fn handler(path: &str, event: &str, helper: &str, timeout: u32) -> String {
@@ -528,6 +572,7 @@ mod tests {
                 "/opt/bin/swarmhub-herdr",
                 true,
                 true,
+                false,
                 role,
                 &writable,
                 None,
@@ -551,6 +596,7 @@ mod tests {
             "/opt/bin/swarmhub-herdr",
             true,
             false,
+            false,
             launch_role(history.file(), &helper),
             &writable,
             None,
@@ -570,6 +616,7 @@ mod tests {
             "/opt/bin/swarmhub-herdr",
             true,
             true,
+            false,
             role,
             &writable,
             None,
@@ -644,6 +691,7 @@ mod tests {
             "/opt/bin/swarmhub-herdr",
             true,
             false,
+            false,
             role,
             &[],
             Some(&review_cwd),
@@ -673,6 +721,7 @@ mod tests {
             "/opt/bin/swarmhub-herdr",
             true,
             false,
+            false,
             LaunchRole::NotHelper,
             &[],
             Some(&review_cwd),
@@ -690,6 +739,7 @@ mod tests {
             "/opt/bin/swarmhub-herdr",
             true,
             true,
+            false,
             role,
             &writable,
             Some(&review_cwd),
@@ -705,5 +755,67 @@ mod tests {
         );
         assert!(server_only.is_empty());
         assert!(trusted_dir.is_some());
+    }
+
+    #[test]
+    fn every_tool_review_rejects_extra_args_disables_auto_and_attaches_fail_closed_pre_tool_use() {
+        assert!(super::check_tool_review_args(true, &[]).is_ok());
+        assert!(super::check_tool_review_args(false, &[std::ffi::OsString::from("-c")]).is_ok());
+        assert!(super::check_tool_review_args(true, &[std::ffi::OsString::from("-c")]).is_err());
+
+        let writable = [std::path::PathBuf::from("/tmp/writable")];
+        let expected_review_cmd = "'/opt/bin/swarmhub-herdr' review-codex-tool || exit 2";
+
+        for role in [LaunchRole::NotHelper, LaunchRole::CodingHelper] {
+            let (hooks, commands, remote, server_only, _) = super::session_configs(
+                "/opt/bin/swarmhub-herdr",
+                true,
+                true,
+                true,
+                role,
+                &writable,
+                None,
+                None,
+            );
+            // Auto mode and PermissionRequest must both be disabled.
+            assert!(remote.is_empty(), "{role:?}: {remote:?}");
+            assert!(server_only.is_empty(), "{role:?}: {server_only:?}");
+            assert!(
+                hooks.iter().all(|h| !h.starts_with("hooks.PermissionRequest=")),
+                "{hooks:?}"
+            );
+            assert!(
+                commands.iter().all(|c| !c.contains("review-codex-permission")),
+                "{commands:?}"
+            );
+            // Fail-closed PreToolUse hook must be attached alongside tool-activity and registered for trust::flag.
+            let pre = hooks
+                .iter()
+                .find(|h| h.starts_with("hooks.PreToolUse="))
+                .expect("PreToolUse hook missing");
+            assert!(pre.contains("tool-activity"), "{pre}");
+            assert!(pre.contains("review-codex-tool || exit 2"), "{pre}");
+            assert!(pre.contains(r#"onFailure="block""#), "{pre}");
+            assert!(
+                commands.iter().any(|c| c == expected_review_cmd),
+                "trust commands missing review hook: {commands:?}"
+            );
+        }
+
+        // Review helper under every_tool stays read-only AND still attaches fail-closed PreToolUse.
+        let (hooks, commands, remote, server_only, _) = super::session_configs(
+            "/opt/bin/swarmhub-herdr",
+            true,
+            true,
+            true,
+            LaunchRole::ReviewHelper,
+            &writable,
+            None,
+            None,
+        );
+        assert_eq!(remote, super::review_configs());
+        assert!(server_only.is_empty());
+        assert!(hooks.iter().all(|h| !h.starts_with("hooks.PermissionRequest=")));
+        assert!(commands.iter().any(|c| c == expected_review_cmd));
     }
 }

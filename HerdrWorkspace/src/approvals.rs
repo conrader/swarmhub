@@ -324,6 +324,7 @@ pub enum Provider {
     Claude,
     ClaudeTool,
     Codex,
+    CodexTool,
     OpenCode,
 }
 
@@ -331,9 +332,13 @@ impl Provider {
     fn name(self) -> &'static str {
         match self {
             Self::Claude | Self::ClaudeTool => "Claude Code",
-            Self::Codex => "Codex",
+            Self::Codex | Self::CodexTool => "Codex",
             Self::OpenCode => "OpenCode",
         }
+    }
+
+    fn is_every_tool(self) -> bool {
+        matches!(self, Self::ClaudeTool | Self::CodexTool)
     }
 }
 
@@ -553,7 +558,7 @@ async fn serve_hook(w: Workspace, mut stream: UnixStream) {
         Ok(Ok(request)) if supported(&request) => request,
         _ => return,
     };
-    let every_tool = matches!(request.provider, Provider::ClaudeTool);
+    let every_tool = request.provider.is_every_tool();
     let confirmed = matches!(request.provider, Provider::OpenCode);
     let session = request
         .native_session
@@ -880,10 +885,17 @@ async fn receive(stream: &mut UnixStream) -> io::Result<HookRequest> {
     serde_json::from_slice(&body).map_err(io::Error::other)
 }
 
+fn valid_tool_name(tool: &str) -> bool {
+    !tool.is_empty()
+        && tool.len() <= 256
+        && tool
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_.:-".contains(&b))
+}
+
 fn supported(request: &HookRequest) -> bool {
     let permitted = match request.provider {
-        Provider::ClaudeTool => !request.tool.is_empty() && request.tool.len() <= 256
-            && request.tool.bytes().all(|b| b.is_ascii_alphanumeric() || b"_.:-".contains(&b)),
+        Provider::ClaudeTool | Provider::CodexTool => valid_tool_name(&request.tool),
         Provider::Claude => matches!(
             request.tool.as_str(),
             "Bash"
@@ -901,9 +913,12 @@ fn supported(request: &HookRequest) -> bool {
             struct Command {
                 command: String,
             }
-            matches!(request.tool.as_str(), "Bash" | "apply_patch")
-                && serde_json::from_str::<Command>(request.input.get())
+            if request.tool == "Bash" {
+                serde_json::from_str::<Command>(request.input.get())
                     .is_ok_and(|input| !input.command.trim().is_empty())
+            } else {
+                valid_tool_name(&request.tool)
+            }
         }
         Provider::OpenCode => {
             #[derive(Deserialize)]
@@ -950,6 +965,37 @@ pub fn claude_tool_hook() {
     };
     println!("{}", json!({"hookSpecificOutput":{"hookEventName":"PreToolUse",
         "permissionDecision":decision,"permissionDecisionReason":reason}}));
+}
+
+fn codex_tool_outcome(answer: Option<u8>) -> (serde_json::Value, Option<&'static str>, i32) {
+    match answer {
+        Some(b'A') => (json!({"decision":"approve"}), None, 0),
+        Some(b'D') => {
+            let reason = "SwarmHub did not approve this tool call.";
+            (json!({"decision":"block","reason":reason}), Some(reason), 2)
+        }
+        Some(b'T') => {
+            let reason = "SwarmHub did not approve this tool call; Codex requires approval in SwarmHub.";
+            (json!({"decision":"block","reason":reason}), Some(reason), 2)
+        }
+        _ => {
+            let reason = "SwarmHub could not obtain approval for this tool call.";
+            (json!({"decision":"block","reason":reason}), Some(reason), 2)
+        }
+    }
+}
+
+/// A single PreToolUse call waits for its own decision even for tools Codex normally runs without asking.
+pub fn codex_tool_hook() {
+    let answer = hook_answer(Provider::CodexTool, "PreToolUse").ok().flatten();
+    let (output, stderr, code) = codex_tool_outcome(answer);
+    println!("{output}");
+    if let Some(reason) = stderr {
+        eprintln!("{reason}");
+    }
+    if code != 0 {
+        std::process::exit(code);
+    }
 }
 
 fn read_hook() -> Result<Permission, Box<dyn std::error::Error>> {
@@ -1632,5 +1678,86 @@ mod helper_auto_tests {
             .unwrap();
         assert!(desk.decide_child_helper(&history, &boppy_key, 105, true, None).is_err());
         assert!(matches!(rx_stale.try_recv(), Err(oneshot::error::TryRecvError::Closed)));
+    }
+
+    fn hook_request(provider: Provider, tool: &str, cwd: &str, input: &str) -> HookRequest {
+        HookRequest {
+            key: "launch-key".into(),
+            tool: tool.into(),
+            provider,
+            cwd: cwd.into(),
+            input: serde_json::value::RawValue::from_string(input.into()).unwrap(),
+            native_session: None,
+        }
+    }
+
+    #[test]
+    fn codex_permission_and_tool_review_support_expanded_tools_and_fail_closed() {
+        // Provider::Codex PermissionRequest keeps strict non-empty command check for Bash
+        // while allowing non-shell tools (apply_patch, write_stdin, file tools, MCP tools).
+        assert!(supported(&hook_request(
+            Provider::Codex,
+            "Bash",
+            "/work/repo",
+            r#"{"command":"git status"}"#
+        )));
+        assert!(!supported(&hook_request(
+            Provider::Codex,
+            "Bash",
+            "/work/repo",
+            r#"{"command":"   "}"#
+        )));
+        assert!(!supported(&hook_request(
+            Provider::Codex,
+            "Bash",
+            "/work/repo",
+            r#"{}"#
+        )));
+        for (tool, input) in [
+            ("apply_patch", r#"{"command":"apply_patch <<'EOF'"}"#),
+            ("apply_patch", r#"{"patch":"*** Begin Patch\n*** End Patch"}"#),
+            ("write_stdin", r#"{"session_id":7,"chars":"y\n"}"#),
+            ("read_file", r#"{"path":"src/main.rs"}"#),
+            ("mcp__swarmhub__note_search", r#"{"query":"release"}"#),
+        ] {
+            assert!(
+                supported(&hook_request(Provider::Codex, tool, "/work/repo", input)),
+                "expected Provider::Codex to support {tool}"
+            );
+            assert!(
+                supported(&hook_request(Provider::CodexTool, tool, "/work/repo", input)),
+                "expected Provider::CodexTool to support {tool}"
+            );
+        }
+
+        // Invalid tool names, control chars in cwd, and non-object inputs stay rejected.
+        assert!(!supported(&hook_request(Provider::Codex, "", "/work/repo", "{}")));
+        assert!(!supported(&hook_request(Provider::Codex, "bad tool", "/work/repo", "{}")));
+        assert!(!supported(&hook_request(Provider::CodexTool, "bad/tool", "/work/repo", "{}")));
+        assert!(!supported(&hook_request(Provider::CodexTool, "write_stdin", "/work\nrepo", "{}")));
+        assert!(!supported(&hook_request(Provider::Codex, "write_stdin", "/work/repo", "[]")));
+
+        // Provider::CodexTool matches Provider::ClaudeTool's strict every_tool semantics.
+        assert!(Provider::ClaudeTool.is_every_tool());
+        assert!(Provider::CodexTool.is_every_tool());
+        assert!(!Provider::Codex.is_every_tool());
+        assert_eq!(Provider::CodexTool.name(), "Codex");
+
+        // Codex PreToolUse hook decision encoding: approve -> exit 0, deny/terminal/error -> block JSON + exit 2.
+        let (approve, err, code) = codex_tool_outcome(Some(b'A'));
+        assert_eq!(approve, json!({"decision":"approve"}));
+        assert_eq!(err, None);
+        assert_eq!(code, 0);
+
+        for answer in [Some(b'D'), Some(b'T'), None, Some(b'?')] {
+            let (body, err, code) = codex_tool_outcome(answer);
+            assert_eq!(body["decision"], "block", "{answer:?}");
+            assert!(
+                body["reason"].as_str().is_some_and(|r| !r.is_empty()),
+                "{answer:?}"
+            );
+            assert_eq!(err, body["reason"].as_str(), "{answer:?}");
+            assert_eq!(code, 2, "{answer:?}");
+        }
     }
 }

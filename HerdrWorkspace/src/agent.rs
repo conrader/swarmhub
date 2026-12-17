@@ -83,6 +83,10 @@ pub fn run(command: &OsStr) -> Result<(), Box<dyn std::error::Error>> {
             crate::approvals::permission_hook(crate::approvals::Provider::Claude);
             Ok(())
         }
+        Some("review-codex-tool") => {
+            crate::approvals::codex_tool_hook();
+            Ok(())
+        }
         Some("review-codex-permission") => {
             crate::approvals::permission_hook(crate::approvals::Provider::Codex);
             Ok(())
