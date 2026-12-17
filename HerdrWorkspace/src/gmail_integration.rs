@@ -1083,7 +1083,10 @@ pub(crate) fn decode_html_entities(input: &str) -> String {
     while let Some(amp) = rest.find('&') {
         out.push_str(&rest[..amp]);
         rest = &rest[amp..];
-        if let Some(semi) = rest[..rest.len().min(12)].find(';') {
+        if let Some(semi) = rest.as_bytes()[..rest.len().min(12)]
+            .iter()
+            .position(|&b| b == b';')
+        {
             let entity = &rest[1..semi];
             let replacement = match entity {
                 "amp" => Some("&".to_owned()),
@@ -3320,6 +3323,30 @@ mod tests {
         assert_eq!(account["grants"][0]["access"], "read_draft");
 
         server.abort();
+    }
+
+    #[test]
+    fn decode_html_entities_handles_multibyte_utf8_straddling_byte_12() {
+        // Polish 'ś' (2 bytes) at bytes 11..13 after '&' (straddles byte index 12)
+        let polish_straddle = "&1234567890ś";
+        assert_eq!(decode_html_entities(polish_straddle), polish_straddle);
+        let polish_with_semi = "&1234567890ś;";
+        assert_eq!(decode_html_entities(polish_with_semi), polish_with_semi);
+
+        // Object replacement character '\u{fffc}' (3 bytes) at bytes 10..13 after '&'
+        let fffc_straddle = "&123456789\u{fffc}";
+        assert_eq!(decode_html_entities(fffc_straddle), fffc_straddle);
+        let fffc_with_semi = "&123456789\u{fffc};";
+        assert_eq!(decode_html_entities(fffc_with_semi), fffc_with_semi);
+        let fffc_straddle_11 = "&1234567890\u{fffc}";
+        assert_eq!(decode_html_entities(fffc_straddle_11), fffc_straddle_11);
+
+        // Valid entities before and after multibyte UTF-8 text and straddling '&' sequences
+        let mixed = "Zażółć &amp; gęślą &lt;jaźń&gt; &#39;test&#x27; \u{fffc} &1234567890ś &amp; &123456789\u{fffc} &#X27;ok&#39;";
+        assert_eq!(
+            decode_html_entities(mixed),
+            "Zażółć & gęślą <jaźń> 'test' \u{fffc} &1234567890ś & &123456789\u{fffc} 'ok'"
+        );
     }
 
     #[allow(dead_code)]
