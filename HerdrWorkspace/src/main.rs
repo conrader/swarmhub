@@ -2494,26 +2494,10 @@ async fn launch_agent(
         // The agent will read these paths after launch, including when a reply is disconnected.
         let _ = directory.keep();
     }
-    if person_launch
-        && bots::rotation::background_marker(&body.task).is_none()
-        && let Some(id) = owner.as_deref()
-        && let Ok(db) = w.history.db()
-    {
-        let skip: bool = db
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM group_members WHERE launch_key=?1)
-                     OR EXISTS(SELECT 1 FROM helpers WHERE launch=?2)",
-                rusqlite::params![key, record],
-                |row| row.get(0),
-            )
-            .unwrap_or(false);
-        if !skip {
-            let at_ms: i64 = db
-                .query_row("SELECT at_ms FROM journal WHERE id=?1", [record], |r| r.get(0))
-                .unwrap_or_else(|_| history::now());
-            let _ = bots::rules::record_person_message(&db, id, record, &body.task, at_ms, !files.is_empty());
-        }
-    }
+    let person_owner = (!body.warm && person_launch && bots::rotation::background_marker(&body.task).is_none())
+        .then_some(owner)
+        .flatten();
+    let has_files = !files.is_empty();
     let action = tokio::spawn(async move {
         use opencode_agent::first_task::{Outcome, Prepared};
         let journal = w.history.file().to_str().ok_or(Failure::Input(
@@ -2625,9 +2609,29 @@ async fn launch_agent(
                 if matches!(state, DeliveryState::Sent) {
                     shown.delivered(&w.history);
                 }
+                let launch_delivered = !matches!(state, DeliveryState::NotSent);
                 w.history
                     .finish(record, state, detail, Some(&terminal))
                     .map_err(|_| Failure::Uncertain)?;
+                if launch_delivered
+                    && let Some(ref id) = person_owner
+                    && let Ok(db) = w.history.db()
+                {
+                    let skip: bool = db
+                        .query_row(
+                            "SELECT EXISTS(SELECT 1 FROM group_members WHERE launch_key=?1)
+                                 OR EXISTS(SELECT 1 FROM helpers WHERE launch=?2)",
+                            rusqlite::params![&key, record],
+                            |row| row.get(0),
+                        )
+                        .unwrap_or(false);
+                    if !skip {
+                        let at_ms: i64 = db
+                            .query_row("SELECT at_ms FROM journal WHERE id=?1", [record], |r| r.get(0))
+                            .unwrap_or_else(|_| history::now());
+                        let _ = bots::rules::record_person_message(&db, id, record, &body.task, at_ms, has_files);
+                    }
+                }
                 w.history
                     .link_profile(&hello.core.id, &terminal)
                     .map_err(|_| Failure::Uncertain)?;
@@ -3227,14 +3231,14 @@ async fn steer_turn(w: Workspace, (address, created): (String, u64), body: Steer
             Ok(delivery) => delivery,
             Err(err) => return Err(err.into()),
         };
+        let delivered = delivery.started != Some(false);
         if let Ok(db) = w.history.db() {
             let _ = bots::rules::note_person_steer(&db, key);
-            let at_ms: i64 = db
-                .query_row("SELECT at_ms FROM journal WHERE id=?1", [record], |r| r.get(0))
-                .unwrap_or_else(|_| history::now());
-            let _ = bots::rules::record_person_message_for_launch(&db, key, record, &body.text, at_ms, !files.is_empty());
+            if delivered {
+                mirror_person_message_for_launch(&db, key, record, &body.text, !files.is_empty());
+            }
         }
-        return Ok(Json(json!({"delivered":delivery.started != Some(false),"task_id":record})).into_response());
+        return Ok(Json(json!({"delivered":delivered,"task_id":record})).into_response());
     }
     if let Some(mut transport) = dispatch::structured::route(&w.history, &agent, None)? {
         let record = record_steer_task(&w, arrival, client_id, &hello.core.id, &agent, &masked, &files)?;
@@ -3247,24 +3251,20 @@ async fn steer_turn(w: Workspace, (address, created): (String, u64), body: Steer
                 return Err(ApiError::Storage(error).recorded(record));
             }
             if let Ok(db) = w.history.db() {
-                let at_ms: i64 = db
-                    .query_row("SELECT at_ms FROM journal WHERE id=?1", [record], |r| r.get(0))
-                    .unwrap_or_else(|_| history::now());
-                let _ = bots::rules::record_person_message_for_launch(&db, key, record, &body.text, at_ms, !files.is_empty());
+                mirror_person_message_for_launch(&db, key, record, &body.text, !files.is_empty());
             }
             return Ok(Json(json!({"delivered":false,"queued":true,"task_id":record})).into_response());
         }
         transport.task = Some(record);
         transport.reference = Some(body.reference.clone());
         let result = transport.steer(&agent, &prompt).await.map(|s| s.delivery);
-        finish_steer_task(&w.history, record, result)?;
+        let delivery = finish_steer_task(&w.history, record, result)?;
         fast_desk::steer_accepted(&w.history, record);
         if let Ok(db) = w.history.db() {
             let _ = bots::rules::note_person_steer(&db, key);
-            let at_ms: i64 = db
-                .query_row("SELECT at_ms FROM journal WHERE id=?1", [record], |r| r.get(0))
-                .unwrap_or_else(|_| history::now());
-            let _ = bots::rules::record_person_message_for_launch(&db, key, record, &body.text, at_ms, !files.is_empty());
+            if delivery.started != Some(false) {
+                mirror_person_message_for_launch(&db, key, record, &body.text, !files.is_empty());
+            }
         }
         return Ok(Json(json!({"delivered":true,"task_id":record})).into_response());
     }
@@ -3278,10 +3278,7 @@ async fn steer_turn(w: Workspace, (address, created): (String, u64), body: Steer
         fast_desk::steer_accepted(&w.history, record);
         if let Ok(db) = w.history.db() {
             let _ = bots::rules::note_person_steer(&db, key);
-            let at_ms: i64 = db
-                .query_row("SELECT at_ms FROM journal WHERE id=?1", [record], |r| r.get(0))
-                .unwrap_or_else(|_| history::now());
-            let _ = bots::rules::record_person_message_for_launch(&db, key, record, &body.text, at_ms, !files.is_empty());
+            mirror_person_message_for_launch(&db, key, record, &body.text, !files.is_empty());
         }
         return Ok(Json(json!({"delivered":true,"task_id":record})).into_response());
     }
@@ -3342,14 +3339,27 @@ async fn steer_turn(w: Workspace, (address, created): (String, u64), body: Steer
         Ok(delivery) => delivery,
         Err(err) => return Err(err.into()),
     };
+    let delivered = delivery.started != Some(false);
     if let Ok(db) = w.history.db() {
         let _ = bots::rules::note_person_steer(&db, key);
-        let at_ms: i64 = db
-            .query_row("SELECT at_ms FROM journal WHERE id=?1", [record], |r| r.get(0))
-            .unwrap_or_else(|_| history::now());
-        let _ = bots::rules::record_person_message_for_launch(&db, key, record, &body.text, at_ms, !files.is_empty());
+        if delivered {
+            mirror_person_message_for_launch(&db, key, record, &body.text, !files.is_empty());
+        }
     }
-    Ok(Json(json!({"delivered":delivery.started != Some(false),"task_id":record})).into_response())
+    Ok(Json(json!({"delivered":delivered,"task_id":record})).into_response())
+}
+
+fn mirror_person_message_for_launch(
+    db: &rusqlite::Connection,
+    launch_key: &str,
+    record: i64,
+    text: &str,
+    has_files: bool,
+) {
+    let at_ms: i64 = db
+        .query_row("SELECT at_ms FROM journal WHERE id=?1", [record], |r| r.get(0))
+        .unwrap_or_else(|_| history::now());
+    let _ = bots::rules::record_person_message_for_launch(db, launch_key, record, text, at_ms, has_files);
 }
 
 async fn send_message(
@@ -3538,17 +3548,12 @@ async fn send_message_inner(
         }
         Some((bot_id, Some(key)))
     }).unwrap_or((None, None));
-    if let Ok(db) = w.history.db() {
-        if let Some(ref bid) = bot_id {
-            let _ = bots::missions::reset_backoff(&db, bid, history::now());
-        }
-        if let Some(ref key) = bot_launch_key {
-            let at_ms: i64 = db
-                .query_row("SELECT at_ms FROM journal WHERE id=?1", [record], |r| r.get(0))
-                .unwrap_or_else(|_| history::now());
-            let _ = bots::rules::record_person_message_for_launch(&db, key, record, &body.text, at_ms, !files.is_empty());
-        }
+    if let Some(ref bid) = bot_id
+        && let Ok(db) = w.history.db()
+    {
+        let _ = bots::missions::reset_backoff(&db, bid, history::now());
     }
+    let has_files = !files.is_empty();
     if bot_id.is_some() {
         let tag = format!("[SwarmHub message #{record}]\n");
         if prompt.len() + tag.len() <= core::MAX_TASK_BYTES {
@@ -3590,10 +3595,12 @@ async fn send_message_inner(
                     Some("The workspace could not queue the message."),
                     None,
                 );
-                if let Ok(db) = w.history.db() {
-                    let _ = bots::rules::delete_person_message(&db, record);
-                }
                 return Err(ApiError::Storage(err).recorded(record));
+            }
+            if let Some(ref key) = bot_launch_key
+                && let Ok(db) = w.history.db()
+            {
+                mirror_person_message_for_launch(&db, key, record, &body.text, has_files);
             }
             // ACK generation never owns preemption or delivery.
             if agent_busy && let Some(bot_id) = bot_id.clone() {
@@ -3639,12 +3646,16 @@ async fn send_message_inner(
         // Keep the 202 receipt even after the warm agent becomes ready.
         if let Err(error) = w.history.mark_warm_message_queued(record) {
             let _ = w.history.finish(record, DeliveryState::NotSent, None, None);
-            if let Ok(db) = w.history.db() {
-                let _ = bots::rules::delete_person_message(&db, record);
-            }
             return Err(ApiError::Storage(error).recorded(record));
         }
     }
+    if queued
+        && let Some(ref key) = bot_launch_key
+        && let Ok(db) = w.history.db()
+    {
+        mirror_person_message_for_launch(&db, key, record, &body.text, has_files);
+    }
+    let person_text = body.text;
     let action = tokio::spawn(async move {
         let _turn = task_turn(&w, &agent.address, agent.created_ms).await;
         let wait = if queued {
@@ -3655,6 +3666,16 @@ async fn send_message_inner(
         let sent = type_recorded_task(&w, &agent, record, prompt, wait).await;
         if sent.is_ok() {
             bots::desk::person_rode(&w.history, &riding, record);
+            if !queued
+                && let Some(ref key) = bot_launch_key
+                && let Ok(db) = w.history.db()
+            {
+                mirror_person_message_for_launch(&db, key, record, &person_text, has_files);
+            }
+        } else if queued
+            && let Ok(db) = w.history.db()
+        {
+            let _ = bots::rules::delete_person_message(&db, record);
         }
         sent
     });

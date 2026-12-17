@@ -620,24 +620,27 @@ extension AppStore {
     /// reports a non-empty `clientMessageId`, because another device's UUID must never match a local bubble.
     private func matchingInFlightLocalUser(for item: HerdrClient.TeamPage.Entry, in bot: Bot) -> ChatMessage? {
         guard item.clientMessageId?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true else { return nil }
-        let unstamped = bot.messages.filter { row in
+        let itemDate = item.atMs > 0 ? Date(timeIntervalSince1970: Double(item.atMs) / 1000.0) : now()
+        let window: TimeInterval = 300
+        let candidates = bot.messages.filter { row in
             row.role == .user
                 && row.metadata["herdrTeamEntry"] == nil
                 && row.metadata[Self.herdrTaskIDKey] == nil
                 && row.metadata["herdrJournal"] == nil
-        }
-        if let active = unstamped.first(where: { isInFlightLocalUser($0, in: bot) && matchesPersonText($0, item: item) }) {
-            return active
-        }
-        let reference = now()
-        return unstamped.first { row in
-            (row.metadata[SteerKey.steer] != nil || abs(reference.timeIntervalSince(row.createdAt)) < 300)
+                && abs(itemDate.timeIntervalSince(row.createdAt)) < window
                 && matchesPersonText(row, item: item)
         }
+        let closest: ([ChatMessage]) -> ChatMessage? = { rows in
+            rows.min { abs(itemDate.timeIntervalSince($0.createdAt)) < abs(itemDate.timeIntervalSince($1.createdAt)) }
+        }
+        if let active = closest(candidates.filter { isInFlightLocalUser($0, in: bot) }) {
+            return active
+        }
+        return closest(candidates)
     }
 
     /// Imports a cross-device person-authored message (`kind == "person"`) as a `.user` row, or stamps
-    /// `herdrTeamEntry`/`herdrJournal`/`herdrTaskID` onto an existing locally-authored `.user` bubble without duplicating it.
+    /// `herdrTeamEntry`/`herdrTaskID` onto an existing locally-authored `.user` bubble without duplicating it.
     private func applyServerPersonMessage(
         _ item: HerdrClient.TeamPage.Entry,
         entry: String,
@@ -653,15 +656,9 @@ extension AppStore {
                 existing.metadata["herdrTeamEntry"] = entry
                 updated = true
             }
-            if let journal {
-                if existing.metadata["herdrJournal"] == nil {
-                    existing.metadata["herdrJournal"] = journal
-                    updated = true
-                }
-                if existing.role == .user, existing.metadata[Self.herdrTaskIDKey] == nil {
-                    existing.metadata[Self.herdrTaskIDKey] = journal
-                    updated = true
-                }
+            if let journal, existing.role == .user, existing.metadata[Self.herdrTaskIDKey] == nil {
+                existing.metadata[Self.herdrTaskIDKey] = journal
+                updated = true
             }
             if updated { rowIndex.updated(existing, in: bot) }
             return updated
@@ -677,7 +674,6 @@ extension AppStore {
         }
         var metadata = ["herdrTeamEntry": entry]
         if let journal {
-            metadata["herdrJournal"] = journal
             metadata[Self.herdrTaskIDKey] = journal
         }
         if let files = item.files, !files.isEmpty {

@@ -625,7 +625,7 @@ async fn history(State(w): State<Workspace>, Query(query): Query<HistoryQuery>) 
         let include_person = query
             .include_person
             .as_deref()
-            .is_some_and(|v| v != "0" && v != "false");
+            .is_some_and(|v| !v.is_empty() && v != "0" && !v.eq_ignore_ascii_case("false"));
         let mut items = rules::entries(
             db,
             &rules::Lines {
@@ -2718,12 +2718,19 @@ mod tests {
             )
             .unwrap();
 
-        // Legacy GET /api/bots/history (no include_person) must omit person messages completely.
-        let legacy = json_of(get_json(format!("{base}/api/bots/history?after=0&limit=50")).await.unwrap()).await;
-        let legacy_items = legacy["items"].as_array().unwrap();
-        assert_eq!(legacy_items.len(), 1);
-        assert_eq!(legacy_items[0]["kind"], "notice");
-        assert_eq!(legacy_items[0]["text"], "Bot woke up.");
+        // Legacy GET /api/bots/history (no include_person) and falsy query values must omit person messages completely.
+        for suffix in ["", "&include_person=", "&include_person=0", "&include_person=false", "&include_person=FALSE"] {
+            let legacy = json_of(
+                get_json(format!("{base}/api/bots/history?after=0&limit=50{suffix}"))
+                    .await
+                    .unwrap(),
+            )
+            .await;
+            let legacy_items = legacy["items"].as_array().unwrap();
+            assert_eq!(legacy_items.len(), 1, "person rows leaked for query suffix {suffix:?}");
+            assert_eq!(legacy_items[0]["kind"], "notice");
+            assert_eq!(legacy_items[0]["text"], "Bot woke up.");
+        }
 
         // Opt-in GET /api/bots/history?include_person=1 returns person entries with clean fields.
         let opt_in = json_of(
@@ -2811,9 +2818,85 @@ mod tests {
             rules::clean_person_message("[SwarmHub message #7]\nIn reply to “Jarvis: Ship?”\nYes"),
             "In reply to “Jarvis: Ship?”\nYes"
         );
+        // Attachment-only messages (without preceding text) strip leading attached-file JSON cleanly.
+        assert_eq!(
+            rules::clean_person_message(
+                "\n\nAttached files (name and terminal path):\n[{\"name\":\"a.png\",\"path\":\"/tmp/a.png\"}]"
+            ),
+            ""
+        );
+        assert_eq!(
+            rules::clean_person_message(
+                "Attached files (name and terminal path):\n[{\"name\":\"a.png\",\"path\":\"/tmp/a.png\"}]"
+            ),
+            ""
+        );
+        assert_eq!(
+            rules::clean_person_message(
+                "[SwarmHub message #42]\nAttached files (name and terminal path):\n[{\"name\":\"a.png\",\"path\":\"/tmp/a.png\"}]"
+            ),
+            ""
+        );
 
-        // Internal bot-to-bot, mission, check-in, goal, and routine tasks are never mirrored.
+        // Genuine user messages with SwarmHub envelope tags or literal "[SwarmHub]" prefix must NOT be dropped.
+        assert!(
+            rules::record_person_message(&db, &bot.id, 880, "[SwarmHub message #42]\nHello", 900, false)
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            rules::record_person_message(&db, &bot.id, 881, "[SwarmHub] deploy prod", 901, false)
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            rules::record_person_message(
+                &db,
+                &bot.id,
+                882,
+                "[SwarmHub person profile]\nTimezone: UTC\n[/SwarmHub person profile]\n\nHello profile",
+                902,
+                false
+            )
+            .unwrap()
+            .is_some()
+        );
+        assert!(
+            rules::record_person_message(
+                &db,
+                &bot.id,
+                883,
+                "\n\nAttached files (name and terminal path):\n[{\"name\":\"doc.pdf\",\"path\":\"/tmp/doc.pdf\"}]",
+                903,
+                true
+            )
+            .unwrap()
+            .is_some()
+        );
+        let recorded_texts: Vec<(i64, String)> = db
+            .prepare("SELECT journal, text FROM bot_history WHERE journal IN (880, 881, 882, 883) ORDER BY journal")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(
+            recorded_texts,
+            vec![
+                (880, "Hello".to_owned()),
+                (881, "[SwarmHub] deploy prod".to_owned()),
+                (882, "Hello profile".to_owned()),
+                (883, String::new()),
+            ]
+        );
+        db.execute("DELETE FROM bot_history WHERE journal IN (880, 881, 882, 883)", [])
+            .unwrap();
+
+        // Internal bot-to-bot, mission, check-in, goal, routine, and [From SwarmHub] tasks are never mirrored.
         for internal in [
+            "[From SwarmHub] Your helper h1 finished.",
+            "[SwarmHub message #99]\n[From SwarmHub] Check status",
+            "[Open hand-off, from SwarmHub] Pick up work",
             "[Message from the bot Scout, passed on by SwarmHub] Check logs",
             "[Mission cycle 3, from SwarmHub] Continue mission",
             "[Scheduled check-in, from SwarmHub] Report status",
@@ -2826,6 +2909,32 @@ mod tests {
                 "internal task must not be recorded: {internal}"
             );
         }
+
+        // Finishing a pending task as NotSent cleans up any mirrored person_message row.
+        db.execute(
+            "INSERT INTO journal (id, core_id, address, created_ms, agent, kind, state, text, at_ms, task_origin)
+             VALUES (950, 'core-1', 't1', 1, ?1, 'task', 'pending', 'Will fail', 1500, 'user')",
+            [&bot.agent_name],
+        )
+        .unwrap();
+        assert!(
+            rules::record_person_message(&db, &bot.id, 950, "Will fail", 1500, false)
+                .unwrap()
+                .is_some()
+        );
+        drop(db);
+        history
+            .finish(950, crate::history::State::NotSent, Some("failed"), None)
+            .unwrap();
+        let db = history.db().unwrap();
+        let remaining_950: i64 = db
+            .query_row(
+                "SELECT COUNT(*) FROM bot_history WHERE journal=950 AND code=?1",
+                [rules::PERSON_MESSAGE_CODE],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(remaining_950, 0, "NotSent finish must remove mirrored person_message");
 
         // Direct session launch for a registered bot mirrors with journal.client_message_id.
         db.execute(

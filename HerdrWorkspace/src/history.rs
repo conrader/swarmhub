@@ -724,7 +724,8 @@ impl History {
     pub(crate) fn finish_state(
         &self, id: i64, state: State, detail: Option<&str>, terminal: Option<&Terminal>,
     ) -> Result<String, StoreError> {
-        Ok(self.db()?.query_row(
+        let db = self.db()?;
+        let saved: String = db.query_row(
             "UPDATE journal SET state = CASE WHEN ?2='start_not_observed' AND EXISTS
                 (SELECT 1 FROM task_reply_receipts WHERE task=?1) THEN 'sent'
                 WHEN ?2='unconfirmed' AND ?4 IS NOT NULL AND EXISTS (
@@ -735,7 +736,11 @@ impl History {
              WHERE id = ?1 AND state = 'pending' RETURNING state",
             params![id, state.as_str(), detail, terminal.map(|t| &t.address), terminal.map(|t| t.created_ms)],
             |r| r.get(0),
-        )?)
+        )?;
+        if saved == "not_sent" {
+            let _ = crate::bots::rules::delete_person_message(&db, id);
+        }
+        Ok(saved)
     }
 
     pub fn recover_launch(&self, core_id: &str, agent: &Terminal) -> Result<(), StoreError> {
@@ -746,15 +751,25 @@ impl History {
                 params![core_id, key], |row| row.get::<_, bool>(0),
             )?
         {
-            self.db()?.execute(
+            let not_sent = agent.first_message.as_ref().is_some_and(|first| !first.sent);
+            let db = self.db()?;
+            db.execute(
                 "UPDATE journal SET address = ?3, created_ms = ?4,
                    state = CASE WHEN ?5 THEN 'not_sent' ELSE state END,
                    client_message_id = CASE WHEN ?5 THEN NULL ELSE client_message_id END, detail = coalesce(?6, detail)
                  WHERE core_id = ?1 AND launch_key = ?2 AND address IS NULL AND state = 'unconfirmed'",
                 params![core_id, key, agent.address, agent.created_ms,
-                    agent.first_message.as_ref().is_some_and(|first| !first.sent),
+                    not_sent,
                     agent.first_message.as_ref().and_then(|first| first.reason.as_deref())],
             )?;
+            if not_sent {
+                let _ = db.execute(
+                    "DELETE FROM bot_history WHERE code=?1 AND journal IN (
+                        SELECT id FROM journal WHERE core_id=?2 AND launch_key=?3 AND state='not_sent'
+                    )",
+                    params![crate::bots::rules::PERSON_MESSAGE_CODE, core_id, key],
+                );
+            }
         }
         Ok(())
     }

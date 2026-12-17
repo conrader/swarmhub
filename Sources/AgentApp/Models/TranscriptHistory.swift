@@ -61,7 +61,11 @@ enum TranscriptHistory {
                 if followup {
                     precedes = saved.createdAt > row.createdAt
                 } else if row.role == .user, let journal, let savedJournal = firstJournal(in: saved) {
-                    precedes = savedJournal > journal || (savedJournal == journal && id > entry)
+                    if saved.role != .user {
+                        precedes = savedJournal >= journal
+                    } else {
+                        precedes = savedJournal > journal || (savedJournal == journal && id > entry)
+                    }
                 } else {
                     precedes = id > entry
                 }
@@ -79,7 +83,8 @@ enum TranscriptHistory {
                 }
                 afterEarlierEntry = i + 1
             } else if orderByJournal, let journal, let first = firstJournal(in: saved) {
-                if first > journal {
+                let precedes = row.role == .user && saved.role != .user ? first >= journal : first > journal
+                if precedes {
                     // Keep the next locally authored question with its reply.
                     let trigger = saved.metadata[TurnKey.forUser]
                     index = rows[afterEarlierEntry..<i].firstIndex {

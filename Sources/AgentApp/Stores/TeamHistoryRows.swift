@@ -6,16 +6,16 @@ import Foundation
 struct TeamHistoryRows {
     private struct Rows {
         var revision: Int
-        /// The first row with each entry, and the first holding each journal id.
+        /// The first row with each entry, and the first non-user row holding each journal id.
         var entries: [String: ChatMessage] = [:], journals: [String: ChatMessage] = [:]
-        /// User rows indexed by server task/journal id (`herdrTaskID` / `herdrJournal`) and lowercase UUID (`clientMessageId`).
+        /// User rows indexed by server task/journal id (`herdrTaskID` / legacy `herdrJournal`) and lowercase UUID (`clientMessageId`).
         var userTasks: [String: ChatMessage] = [:], userIDs: [String: ChatMessage] = [:]
 
         mutating func add(_ row: ChatMessage) {
             if let entry = row.metadata["herdrTeamEntry"], entries[entry] == nil { entries[entry] = row }
             for id in row.metadata["herdrJournal"]?.split(separator: " ") ?? [] {
                 let key = String(id)
-                if journals[key] == nil { journals[key] = row }
+                if row.role != .user, journals[key] == nil { journals[key] = row }
                 if row.role == .user, userTasks[key] == nil { userTasks[key] = row }
             }
             if row.role == .user {

@@ -14,11 +14,7 @@ extension ChatMessage {
     @MainActor
     func confirmWorkspaceTask(_ task: Int, server: String) {
         workspaceConfirmedAt = .now
-        let key = AppStore.herdrTaskIDValue(serverID: server, taskID: task)
-        metadata[AppStore.herdrTaskIDKey] = key
-        if metadata["herdrJournal"] == nil {
-            metadata["herdrJournal"] = key
-        }
+        metadata[AppStore.herdrTaskIDKey] = AppStore.herdrTaskIDValue(serverID: server, taskID: task)
     }
 
     /// Revision is an opaque identity, not a counter. Order overlapping reads by

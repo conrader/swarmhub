@@ -2887,35 +2887,68 @@ fn is_internal_task_text(text: &str) -> bool {
     if super::rotation::background_marker(trimmed).is_some() {
         return true;
     }
-    if let Some(rest) = trimmed.strip_prefix('[')
+    if trimmed.starts_with(notes::SERVER_LEAD)
+        || trimmed.starts_with(notes::GIVEN_BACK_LEAD)
+        || trimmed.starts_with(notes::MAIN_LEAD)
+        || trimmed.starts_with("[SwarmHub] Unanswered user message(s):")
+        || trimmed.starts_with("[SwarmHub] Vault request ")
+    {
+        return true;
+    }
+    let first_line = trimmed.lines().next().unwrap_or("");
+    if let Some(rest) = first_line.strip_prefix('[')
         && let Some(close) = rest.find(']')
     {
         let header = &rest[..close];
-        if header.contains("SwarmHub") || header.starts_with("Message from the bot") {
+        if header.ends_with(", from SwarmHub")
+            || header.ends_with("passed on by SwarmHub")
+            || header.starts_with("Message from the bot")
+            || header.starts_with("Answer from the bot")
+            || header.starts_with("Report from the bot")
+        {
             return true;
         }
     }
     false
 }
 
+fn strip_message_tag(s: &str) -> &str {
+    if let Some(rest) = s.strip_prefix("[SwarmHub message #")
+        && let Some((_, after)) = rest.split_once("]\n")
+    {
+        return after.trim();
+    }
+    s
+}
+
+fn strip_attached_files(s: &str) -> &str {
+    const HEADER: &str = "Attached files (name and terminal path):\n";
+    let candidate = if let Some(rest) = s.strip_prefix(HEADER) {
+        Some(("", rest))
+    } else if let Some(at) = s.rfind(&format!("\n\n{HEADER}")) {
+        Some((&s[..at], &s[at + 2 + HEADER.len()..]))
+    } else if let Some(at) = s.rfind(&format!("\n{HEADER}")) {
+        Some((&s[..at], &s[at + 1 + HEADER.len()..]))
+    } else {
+        None
+    };
+    if let Some((before, json_part)) = candidate
+        && serde_json::from_str::<Vec<serde_json::Value>>(json_part.trim()).is_ok()
+    {
+        return before.trim();
+    }
+    s
+}
+
 /// Strips workspace envelopes (message tags, standing instructions, person profile, workspace
 /// notes, dynamic context, attached-file JSON) down to the clean user-authored text while
 /// preserving `"In reply to “...”\n..."` choice-answer quotes and masking secret-shaped tokens.
 pub(crate) fn clean_person_message(raw: &str) -> String {
-    let mut s = raw.trim();
-    if let Some(rest) = s.strip_prefix("[SwarmHub message #")
-        && let Some((_, after)) = rest.split_once("]\n")
-    {
-        s = after.trim();
-    }
-    const ATTACHED_MARKER: &str = "\n\nAttached files (name and terminal path):\n";
-    if let Some(at) = s.rfind(ATTACHED_MARKER) {
-        let json_part = s[at + ATTACHED_MARKER.len()..].trim();
-        if serde_json::from_str::<Vec<serde_json::Value>>(json_part).is_ok() {
-            s = s[..at].trim();
-        }
-    }
+    let s = strip_message_tag(raw.trim());
+    let s = strip_attached_files(s);
     let cleaned = super::rotation::sanitize_task(s, "");
+    let cleaned = strip_message_tag(cleaned.trim());
+    let cleaned = strip_attached_files(cleaned);
     crate::secret_mask::mask(cleaned.trim())
 }
 
@@ -2930,7 +2963,7 @@ pub(crate) fn record_person_message(
     at_ms: i64,
     has_files: bool,
 ) -> rusqlite::Result<Option<i64>> {
-    if is_internal_task_text(raw_text) {
+    if super::rotation::background_marker(raw_text).is_some() {
         return Ok(None);
     }
     let cleaned = clean_person_message(raw_text);
