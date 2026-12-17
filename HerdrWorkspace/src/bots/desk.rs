@@ -1069,6 +1069,14 @@ pub(super) fn latest_turn_replied(db: &rusqlite::Connection, key: &str) -> bool 
                    JOIN journal l ON l.launch_key = ?1
                    WHERE t.kind = 'task'
                      AND t.state != 'not_sent' AND t.detail IS NOT 'fast_desk_direct' AND t.detail IS NOT 'fast_desk_action' AND t.detail IS NOT 'quota_choice'
+                     AND t.id NOT IN (SELECT launch FROM warm_launches WHERE first_task_ms IS NULL)
+                     AND NOT EXISTS (SELECT 1 FROM person_pending p WHERE p.task = t.id
+                         AND p.state != 'delivered'
+                         AND (p.state != 'delivering' OR NOT EXISTS (
+                             SELECT 1 FROM session_active_task a WHERE a.launch_key = ?1 AND a.task_id = p.task)))
+                     AND (t.state NOT IN ('pending', 'sending') OR EXISTS (
+                         SELECT 1 FROM session_active_task a WHERE a.launch_key = ?1 AND a.task_id = t.id))
+                     AND NOT EXISTS (SELECT 1 FROM person_turn_members m WHERE m.task = t.id AND m.lead != m.task)
                      AND (t.launch_key = ?1
                           OR (t.core_id = l.core_id AND t.address = l.address AND t.created_ms = l.created_ms))
                ), 0)
@@ -1080,7 +1088,8 @@ pub(super) fn latest_turn_replied(db: &rusqlite::Connection, key: &str) -> bool 
 }
 
 /// Pure decision helper: whether an agent whose terminal status reports `"working"` / `"running"`
-/// is genuinely mid-turn, or is actually idle at the composer with only a hanging background task.
+/// is genuinely mid-turn, or is actually idle at the composer with only a hanging background task
+/// (or an already-replied turn sitting at an idle composer with no active turn indicator).
 pub(crate) fn is_effectively_working(
     raw_working: bool,
     screen_text: Option<&str>,
@@ -1093,8 +1102,18 @@ pub(crate) fn is_effectively_working(
     let Some(screen) = screen_text else {
         return true;
     };
-    !(crate::antigravity_agent::idle_with_background_tasks(screen)
-        && (!has_live_draft || turn_replied))
+    if crate::antigravity_agent::idle_with_background_tasks(screen)
+        && (!has_live_draft || turn_replied)
+    {
+        return false;
+    }
+    if turn_replied
+        && !has_live_draft
+        && crate::antigravity_agent::idle_composer_after_reply(screen)
+    {
+        return false;
+    }
+    true
 }
 
 /// A queued message can use Fast Front Desk only after the current turn has
@@ -1136,16 +1155,10 @@ pub(crate) async fn effectively_working(w: &Workspace, agent: &Terminal) -> bool
         return true;
     }
     let key = agent.launch_key();
-    let has_live_draft = key.is_some_and(|k| {
-        w.drafts
-            .preview(k)
-            .ok()
-            .and_then(|p| p.draft)
-            .is_some()
-    });
+    let has_live_draft = key.is_some_and(|k| w.drafts.has_agent_draft(k).unwrap_or(false));
     let turn_replied = key.is_some_and(|k| {
         w.history
-            .db()
+            .reader()
             .is_ok_and(|db| latest_turn_replied(&db, k))
     });
     if has_live_draft && !turn_replied {
@@ -1169,7 +1182,7 @@ pub(crate) async fn completed_background_only(w: &Workspace, agent: &Terminal) -
     let Some(key) = agent.launch_key() else { return false };
     if !crate::antigravity_agent::working(agent)
         || !w.history.reader().is_ok_and(|db| latest_turn_replied(&db,key))
-        || !w.drafts.preview(key).is_ok_and(|p| p.draft.is_none()) {
+        || !w.drafts.has_agent_draft(key).is_ok_and(|has| !has) {
         return false;
     }
     !effectively_working(w,agent).await
@@ -5054,6 +5067,12 @@ Done.\n\
 >\n\
 ────────────────────────────────────────────────────────────────────────────────\n\
   ? for shortcuts                                 auto · Gemini 4 Neon · high\n";
+        let active_cancel_no_bg = "\
+Done.\n\
+────────────────────────────────────────────────────────────────────────────────\n\
+>\n\
+────────────────────────────────────────────────────────────────────────────────\n\
+  esc to cancel                                   auto · Gemini 4 Neon · high\n";
 
         assert!(!is_effectively_working(false, Some(active_spinner), true, false));
         // Hanging bg task on idle composer with no live draft => NOT effectively working (unblock outbox!).
@@ -5064,9 +5083,185 @@ Done.\n\
         assert!(!is_effectively_working(true, Some(hanging_bg), true, true));
         // Genuine active spinner => keep working!
         assert!(is_effectively_working(true, Some(active_spinner), false, true));
-        // Unreadable screen or no running-tasks footer => fail-closed (keep working).
+        // Unreadable screen => fail-closed (keep working).
         assert!(is_effectively_working(true, None, false, true));
-        assert!(is_effectively_working(true, Some(normal_idle), false, true));
+        // Normal idle screen BEFORE reply is recorded => fail-closed (keep working).
+        assert!(is_effectively_working(true, Some(normal_idle), false, false));
+        // Normal idle screen WITH live agent draft => keep working.
+        assert!(is_effectively_working(true, Some(normal_idle), true, true));
+        // Normal idle screen AFTER reply is recorded and no live draft (e.g. clipped 1 task(s)
+        // footer or stale Core working status) => unblock!
+        assert!(!is_effectively_working(true, Some(normal_idle), false, true));
+        // Active-turn `esc to cancel` footer without running background tasks => keep working even after reply!
+        assert!(is_effectively_working(true, Some(active_cancel_no_bg), false, true));
+    }
+
+    #[test]
+    fn latest_turn_replied_ignores_unsent_pending_tasks_but_blocks_in_flight_active_task() {
+        let (_scratch, history) = testing::journal(&["Alpha"]);
+        let key = testing::session(&history, "Alpha", "t67d");
+        let bot = testing::bot(&history, "Alpha");
+        let db = history.db().unwrap();
+
+        // Turn #46980 sent and replied (#46984).
+        db.execute_batch(&format!(
+            "INSERT INTO journal(id,core_id,address,created_ms,agent,kind,state,text,at_ms,task_origin)
+             VALUES (46980,'core','t67d',42,'{}','task','sent','Run check',1000,'user');",
+            bot.agent_name
+        ))
+        .unwrap();
+        crate::history::publish_reply_on(&db, &key, "antigravity", "Started task-170.", None).unwrap();
+        assert!(latest_turn_replied(&db, &key));
+
+        // Queued human message #47073 (direct pending row on same session, NOT yet dispatched)
+        // must NOT poison latest_turn_replied!
+        db.execute_batch(&format!(
+            "INSERT INTO journal(id,core_id,address,created_ms,agent,kind,state,text,at_ms,task_origin)
+             VALUES (47073,'core','t67d',42,'{}','task','pending','Ping?',2000,'user');
+             INSERT INTO person_pending(bot,core_id,address,created_ms,task,prompt,created_at_ms,preempt_after_ms)
+             VALUES ('{}','core','t67d',42,47073,'Ping?',2000,2000);",
+            bot.agent_name, bot.id
+        ))
+        .unwrap();
+        assert!(
+            latest_turn_replied(&db, &key),
+            "queued pending person message must not clear latest_turn_replied"
+        );
+
+        // Once #47073 actually begins in-flight delivery (`delivering` + `session_active_task`),
+        // latest_turn_replied MUST become false until #47073 gets its own reply.
+        db.execute_batch(&format!(
+            "UPDATE person_pending SET state='delivering' WHERE task=47073;
+             INSERT OR REPLACE INTO session_active_task(launch_key,task_id,is_user,dispatched_ms)
+             VALUES ('{key}',47073,1,2100);"
+        ))
+        .unwrap();
+        assert!(
+            !latest_turn_replied(&db, &key),
+            "in-flight active task must clear latest_turn_replied"
+        );
+    }
+
+    #[tokio::test]
+    async fn deliver_person_unblocks_replied_agy_bg_task_with_thought_tip_and_fast_desk_draft() {
+        use std::sync::{Arc, Mutex};
+        use serde_json::json;
+
+        let (scratch, history) = testing::journal(&["SwarmHub"]);
+        let key = testing::session(&history, "SwarmHub", "t67d");
+        let bot = testing::bot(&history, "SwarmHub");
+
+        // Real agy 1.5.32 screen after turn #46980 replied (#46984) while task-170 stayed RUNNING:
+        // contains prior tool + collapsed thought within 16 lines, a Tip line, and a fast_desk draft.
+        let agy_replied_screen = "\
+● Running ssh mini-m4 cargo test\n\
+  └ Tool is running as a background task with task id: conv/task-170\n\
+▸ Thought for 5s\n\
+Done — kicked off the background check and posted the status.\n\
+────────────────────────────────────────────────────────────────────────────────\n\
+> Type a message...\n\
+────────────────────────────────────────────────────────────────────────────────\n\
+● [17:44:02] ssh mini-m4 cargo test ... running\n\
+  Tip: Use /tasks to inspect running background tasks\n\
+  ? for shortcuts                                 auto · Gemini 4 Neon · high · 1 task(s) · /tasks\n";
+
+        let terminals = Arc::new(Mutex::new(vec![json!({
+            "address": "t67d", "created_ms": 42, "name": bot.agent_name, "state": "live",
+            "template": "antigravity", "turn": 3,
+            "status": {"app": "antigravity", "state": "working"},
+            "labels": {"swarmhub.workspace": "agent", "swarmhub.launch": key},
+            "test_screen": agy_replied_screen
+        })]));
+        let killed = Arc::new(Mutex::new(Vec::new()));
+        let sends = Arc::new(Mutex::new(Vec::new()));
+        let socket = scratch.path().join("t67d-47083.sock");
+        let server = spawn_mock_error_core(socket.clone(), terminals.clone(), killed, sends.clone());
+        let w = test_workspace(&history, socket);
+
+        // Previous human turn #46980 replied (#46984).
+        {
+            let db = history.db().unwrap();
+            db.execute_batch(&format!(
+                "INSERT INTO journal(id,core_id,address,created_ms,agent,kind,state,text,at_ms,task_origin)
+                 VALUES (46980,'core','t67d',42,'{}','task','sent','Check build',1000,'user');",
+                bot.agent_name
+            ))
+            .unwrap();
+            crate::history::publish_reply_on(&db, &key, "antigravity", "Started task-170.", None).unwrap();
+        }
+        // Fast Front Desk acknowledgement draft must NEVER block heavy-lane person delivery.
+        w.drafts.set_fast_draft(&key, "fd-1", "On it — checking now.");
+
+        // 1. Durable human message must deliver cleanly (not hold with "Waiting for the current task to finish.").
+        let task = crate::bot_messages::admit(
+            &history,
+            &bot.id,
+            serde_json::from_value(json!({"text":"Follow-up #47073","client_message_id":"k-47073"}))
+                .unwrap(),
+            &[],
+        )
+        .unwrap();
+        let head = crate::History::pending_person_messages(&history.db().unwrap())
+            .unwrap()
+            .remove(0);
+        assert_eq!(head.task, task);
+        assert!(deliver_person(&w, &head).await);
+        assert_eq!(sends.lock().unwrap().len(), 1);
+        assert!(sends.lock().unwrap()[0]["text"].as_str().unwrap().contains("Follow-up #47073"));
+
+        // 2. Also unblocks when reply is recorded and `1 task(s)` was clipped off a narrow footer.
+        crate::history::publish_reply_on(&history.db().unwrap(), &key, "antigravity", "Handled #47073.", None).unwrap();
+        terminals.lock().unwrap()[0]["test_screen"] = json!("\
+Handled #47073.\n\
+────────────────────────────────────────────────────────────────────────────────\n\
+>\n\
+────────────────────────────────────────────────────────────────────────────────\n\
+  ? for shortcuts                                 auto · Gemini 4 Neon · high\n");
+        let task2 = crate::bot_messages::admit(
+            &history,
+            &bot.id,
+            serde_json::from_value(json!({"text":"Follow-up #47074","client_message_id":"k-47074"}))
+                .unwrap(),
+            &[],
+        )
+        .unwrap();
+        let head2 = crate::History::pending_person_messages(&history.db().unwrap())
+            .unwrap()
+            .remove(0);
+        assert_eq!(head2.task, task2);
+        assert!(deliver_person(&w, &head2).await);
+        assert_eq!(sends.lock().unwrap().len(), 2);
+
+        // 3. Genuine active turn (spinner above composer) MUST STILL block with "Waiting for the current task to finish."!
+        crate::history::publish_reply_on(&history.db().unwrap(), &key, "antigravity", "Handled #47074.", None).unwrap();
+        terminals.lock().unwrap()[0]["test_screen"] = json!("\
+⠋ Thinking...\n\
+────────────────────────────────────────────────────────────────────────────────\n\
+>\n\
+────────────────────────────────────────────────────────────────────────────────\n\
+  esc to cancel · 1 task(s) · /tasks              auto · Gemini 4 Neon · high\n");
+        let task3 = crate::bot_messages::admit(
+            &history,
+            &bot.id,
+            serde_json::from_value(json!({"text":"Follow-up #47075","client_message_id":"k-47075"}))
+                .unwrap(),
+            &[],
+        )
+        .unwrap();
+        let head3 = crate::History::pending_person_messages(&history.db().unwrap())
+            .unwrap()
+            .remove(0);
+        assert_eq!(head3.task, task3);
+        assert!(!deliver_person(&w, &head3).await);
+        assert_eq!(sends.lock().unwrap().len(), 2);
+        let detail: Option<String> = history
+            .db()
+            .unwrap()
+            .query_row("SELECT detail FROM journal WHERE id=?1", [task3], |r| r.get(0))
+            .unwrap();
+        assert_eq!(detail.as_deref(), Some("Waiting for the current task to finish."));
+
+        server.abort();
     }
 
     #[tokio::test]

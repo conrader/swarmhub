@@ -3059,10 +3059,7 @@ async fn fallback_steerable_agent(
     match current.status.as_ref().map(|s| s.state.as_str()) {
         Some("idle" | "done") => Some(current),
         Some("working" | "running") => {
-            let screen = w.core.output(&current).await.ok()?;
-            (screen.is_complete()
-                && antigravity_agent::idle_with_background_tasks(&screen.text))
-            .then_some(current)
+            (!bots::desk::effectively_working(w, &current).await).then_some(current)
         }
         _ => None,
     }

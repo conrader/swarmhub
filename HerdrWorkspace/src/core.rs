@@ -1867,12 +1867,36 @@ pub(crate) fn is_composer_footer(line: &str) -> bool {
         || lower.contains("esc again to clear")
         || lower.contains("press up to edit queued messages")
         || lower.contains("/tasks")
-        || (line.contains(" · ")
-            && (lower.contains("auto · ")
+        || lower.contains("/artifact")
+        || lower.starts_with("tip: ")
+        || line.starts_with("💡")
+        || ((line.contains('·') || line.contains('•') || line.contains('|'))
+            && (lower.contains("auto ·")
+                || lower.contains("ask ·")
+                || lower.contains("plan ·")
+                || lower.contains("yolo ·")
+                || lower.contains("review ·")
+                || lower.contains("fast ·")
                 || lower.contains("task(s)")
+                || lower.contains("background task")
                 || lower
                     .split(|c: char| !c.is_ascii_alphanumeric())
-                    .any(|word| matches!(word, "gemini" | "claude" | "codex"))))
+                    .any(|word| {
+                        matches!(
+                            word,
+                            "gemini"
+                                | "claude"
+                                | "codex"
+                                | "opus"
+                                | "sonnet"
+                                | "haiku"
+                                | "gpt"
+                                | "neon"
+                                | "carbon"
+                                | "hydrogen"
+                                | "orchestrator"
+                        )
+                    })))
 }
 
 pub(crate) fn is_composer_placeholder(rest: &str) -> bool {
@@ -1881,10 +1905,33 @@ pub(crate) fn is_composer_placeholder(rest: &str) -> bool {
         return true;
     }
     let lower = trimmed.to_ascii_lowercase();
-    lower.contains("(shift+tab to cycle)")
-        || lower.starts_with("auto mode: edits & safe commands auto-approved")
+    if lower.contains("shift+tab to cycle")
+        || lower.starts_with("auto mode:")
         || lower.starts_with("ask mode:")
         || lower.starts_with("plan mode:")
+        || lower.starts_with("review mode:")
+        || lower.starts_with("yolo mode:")
+        || lower.starts_with("safe mode:")
+        || lower.starts_with("fast mode:")
+    {
+        return true;
+    }
+    let normalized = lower
+        .split_once(" (")
+        .map_or(lower.as_str(), |(head, _)| head)
+        .trim_end_matches(|c: char| c.is_whitespace() || matches!(c, '.' | '…' | '?'));
+    matches!(
+        normalized,
+        "type a message"
+            | "type your message"
+            | "ask anything"
+            | "ask antigravity"
+            | "message antigravity"
+            | "send a message"
+            | "enter a message"
+            | "enter a prompt"
+            | "what would you like to do"
+    )
 }
 
 fn composer_slice_matches_prompt(lines: &[&str], prompt: &str) -> bool {
