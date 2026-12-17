@@ -43,17 +43,12 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
             continue;
         }
         let response = match serde_json::from_str::<Value>(line) {
-            Ok(message) => {
-                let (include_gmail_read, include_gmail_send) =
-                    session_gmail_caps(launch_key.as_deref());
-                handle_message_with_gmail_caps(
-                    &message,
-                    tools_enabled,
-                    include_gmail_read,
-                    include_gmail_send,
-                    &dispatch,
-                )
-            }
+            Ok(message) => handle_message_with_caps_resolver(
+                &message,
+                tools_enabled,
+                &|| session_gmail_caps(launch_key.as_deref()),
+                &dispatch,
+            ),
             Err(_) => Some(rpc_error(Value::Null, -32700, "Parse error: expected a JSON-RPC 2.0 object.")),
         };
         if let Some(reply) = response {
@@ -183,6 +178,7 @@ fn session_gmail_caps(launch_key: Option<&str>) -> (bool, bool) {
 }
 
 /// Handles one parsed JSON-RPC 2.0 message. Returns `None` for notifications (no `id`).
+#[cfg(test)]
 pub(super) fn handle_message(
     message: &Value,
     tools_enabled: bool,
@@ -191,11 +187,26 @@ pub(super) fn handle_message(
     handle_message_with_gmail_caps(message, tools_enabled, true, true, exec)
 }
 
+#[cfg(test)]
 pub(super) fn handle_message_with_gmail_caps(
     message: &Value,
     tools_enabled: bool,
     include_gmail_read: bool,
     include_gmail_send: bool,
+    exec: &dyn Fn(Action) -> Result<String, String>,
+) -> Option<Value> {
+    handle_message_with_caps_resolver(
+        message,
+        tools_enabled,
+        &|| (include_gmail_read, include_gmail_send),
+        exec,
+    )
+}
+
+fn handle_message_with_caps_resolver(
+    message: &Value,
+    tools_enabled: bool,
+    gmail_caps: &dyn Fn() -> (bool, bool),
     exec: &dyn Fn(Action) -> Result<String, String>,
 ) -> Option<Value> {
     let id = message.get("id").cloned();
@@ -232,10 +243,13 @@ pub(super) fn handle_message_with_gmail_caps(
         "tools/call" if !tools_enabled => {
             rpc_result(id, tool_err("SwarmHub MCP tools require an enabled SwarmHub launch.".into()))
         }
-        "tools/list" => rpc_result(
-            id,
-            json!({ "tools": tool_definitions_for(include_gmail_read, include_gmail_send) }),
-        ),
+        "tools/list" => {
+            let (include_gmail_read, include_gmail_send) = gmail_caps();
+            rpc_result(
+                id,
+                json!({ "tools": tool_definitions_for(include_gmail_read, include_gmail_send) }),
+            )
+        }
         "tools/call" => {
             let name = params
                 .and_then(|p| p.get("name"))
@@ -1693,6 +1707,7 @@ fn tool_definitions_for(include_gmail_read: bool, include_gmail_send: bool) -> V
     tools
 }
 
+#[cfg(test)]
 fn tool_definitions() -> Value {
     tool_definitions_for(true, true)
 }
@@ -2461,5 +2476,55 @@ mod tests {
         assert!(
             parse_tool_call("mission_set", &json!({"objective": "", "reason": "   "})).is_err()
         );
+    }
+
+    #[test]
+    fn gmail_caps_resolver_is_only_called_on_enabled_tools_list() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let calls = AtomicUsize::new(0);
+        let resolver = || {
+            calls.fetch_add(1, Ordering::SeqCst);
+            (false, true)
+        };
+        let noop = |_: Action| Ok("ok".into());
+
+        // Non-tools/list messages must NOT invoke the Gmail caps resolver.
+        for msg in [
+            json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}),
+            json!({"jsonrpc":"2.0","id":2,"method":"ping"}),
+            json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+            json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"bot_list","arguments":{}}}),
+            json!({"jsonrpc":"2.0","id":4,"method":"unknown/method"}),
+        ] {
+            let _ = handle_message_with_caps_resolver(&msg, true, &resolver, &noop);
+        }
+        // Disabled tools/list must also NOT invoke the resolver.
+        let disabled = handle_message_with_caps_resolver(
+            &json!({"jsonrpc":"2.0","id":5,"method":"tools/list"}),
+            false,
+            &resolver,
+            &noop,
+        )
+        .unwrap();
+        assert_eq!(disabled["result"]["tools"].as_array().unwrap().len(), 0);
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+        // Enabled tools/list invokes the resolver exactly once and honors returned caps.
+        let listed = handle_message_with_caps_resolver(
+            &json!({"jsonrpc":"2.0","id":6,"method":"tools/list"}),
+            true,
+            &resolver,
+            &noop,
+        )
+        .unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        let names: Vec<&str> = listed["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["name"].as_str().unwrap())
+            .collect();
+        assert!(names.contains(&"gmail_send"));
+        assert!(!names.contains(&"gmail_search"));
     }
 }

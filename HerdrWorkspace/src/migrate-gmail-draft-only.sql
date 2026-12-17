@@ -34,10 +34,11 @@ CREATE TABLE IF NOT EXISTS gmail_direct_sends (
 );
 
 CREATE INDEX IF NOT EXISTS gmail_direct_sends_rate_idx
-    ON gmail_direct_sends(account_id, bot_name, created_ms);
+    ON gmail_direct_sends(account_id, lower(bot_name), created_ms);
 
 CREATE UNIQUE INDEX IF NOT EXISTS gmail_direct_sends_dedup_idx
-    ON gmail_direct_sends(account_id, bot_name, dedup_key);
+    ON gmail_direct_sends(account_id, lower(bot_name), dedup_key)
+    WHERE dedup_key IS NOT NULL AND dedup_key != '';
 
 PRAGMA user_version = 159;
 COMMIT;

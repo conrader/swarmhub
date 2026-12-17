@@ -496,14 +496,66 @@ fn resolve_granted_account(
     ))
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum DirectSendError {
+    Forbidden(String),
+    RateLimited(String),
+    InvalidInput(String),
+    Conflict(String),
+    Upstream(String),
+    Internal(String),
+}
+
+impl DirectSendError {
+    fn status_code(&self) -> StatusCode {
+        match self {
+            Self::Forbidden(_) => StatusCode::FORBIDDEN,
+            Self::RateLimited(_) => StatusCode::TOO_MANY_REQUESTS,
+            Self::InvalidInput(_) => StatusCode::BAD_REQUEST,
+            Self::Conflict(_) => StatusCode::CONFLICT,
+            Self::Upstream(_) => StatusCode::BAD_GATEWAY,
+            Self::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
+        }
+    }
+
+    fn error_code(&self) -> &'static str {
+        match self {
+            Self::Forbidden(_) => "gmail_send_denied",
+            Self::RateLimited(_) => "gmail_send_rate_limited",
+            Self::InvalidInput(_) => "invalid_input",
+            Self::Conflict(_) => "gmail_send_in_progress",
+            Self::Upstream(_) => "gmail_upstream_error",
+            Self::Internal(_) => "gmail_internal_error",
+        }
+    }
+
+    fn into_message(self) -> String {
+        match self {
+            Self::Forbidden(m)
+            | Self::RateLimited(m)
+            | Self::InvalidInput(m)
+            | Self::Conflict(m)
+            | Self::Upstream(m)
+            | Self::Internal(m) => m,
+        }
+    }
+
+    fn into_response(self) -> axum::response::Response {
+        let status = self.status_code();
+        let code = self.error_code();
+        let detail = self.into_message();
+        (status, Json(json!({ "error": code, "detail": detail }))).into_response()
+    }
+}
+
 fn resolve_direct_send_account(
     db: &Connection,
     bot_name: &str,
     bot_id: Option<&str>,
     requested: Option<&str>,
-) -> Result<AccountRecord, String> {
+) -> Result<AccountRecord, DirectSendError> {
     let all_grants = bot_enabled_grants(db, bot_name, bot_id)
-        .map_err(|_| "Could not check Gmail permissions.".to_owned())?;
+        .map_err(|_| DirectSendError::Internal("Could not check Gmail permissions.".to_owned()))?;
     let sendable: Vec<AccountRecord> = all_grants
         .iter()
         .filter(|(_, access)| access.can_send_direct())
@@ -520,25 +572,25 @@ fn resolve_direct_send_account(
             .iter()
             .find(|(acc, _)| account_matches_requested(acc, req))
         {
-            return Err(format!(
+            return Err(DirectSendError::Forbidden(format!(
                 "Gmail direct send denied for bot `{bot_name}` on account `{req}`: grant is `{}` (requires `send_only` or `read_send` in Settings → Integrations).",
                 access.as_str()
-            ));
+            )));
         } else {
-            return Err(format!(
+            return Err(DirectSendError::Forbidden(format!(
                 "Gmail direct send denied: account `{req}` is not connected, is disabled, or is not granted `send_only`/`read_send` to `{bot_name}`."
-            ));
+            )));
         }
     } else if sendable.is_empty() {
         if let Some((_, access)) = all_grants.first() {
-            return Err(format!(
+            return Err(DirectSendError::Forbidden(format!(
                 "Gmail direct send denied for bot `{bot_name}`: grant is `{}` (requires `send_only` or `read_send` in Settings → Integrations).",
                 access.as_str()
-            ));
+            )));
         }
-        return Err(format!(
+        return Err(DirectSendError::Forbidden(format!(
             "Gmail direct send denied for bot `{bot_name}`. Ask the operator to grant `send_only` or `read_send` in Settings → Integrations."
-        ));
+        )));
     } else if sendable.len() == 1 {
         sendable.into_iter().next().unwrap()
     } else {
@@ -552,17 +604,17 @@ fn resolve_direct_send_account(
                 }
             })
             .collect();
-        return Err(format!(
+        return Err(DirectSendError::InvalidInput(format!(
             "Multiple Gmail accounts grant direct send to `{bot_name}`: {}. Specify `account`.",
             names.join(", ")
-        ));
+        )));
     };
 
     if !gmail_oauth::scopes_allow_send(&selected.scopes) {
-        return Err(format!(
+        return Err(DirectSendError::Forbidden(format!(
             "Gmail direct send denied on `{}`: this Gmail account is read-only (missing gmail.send OAuth scope). Reconnect with send scope enabled.",
             selected.email
-        ));
+        )));
     }
     Ok(selected)
 }
@@ -1216,7 +1268,7 @@ pub(crate) async fn send_approved_email_with_api(
                 .map_err(StoreError::from)?;
             if !allowed {
                 return Err(ApiError::Conflict(
-                    "This bot does not have draft permission on this Gmail account (requires draft_only or read_draft).",
+                    "This bot does not have draft permission on this Gmail account (requires draft_only, send_only, read_draft, or read_send).",
                 ));
             }
         }
@@ -2404,6 +2456,48 @@ fn sha256_hex(bytes: &[u8]) -> String {
     out
 }
 
+fn format_direct_send_recipients(to: &[String], cc: &[String], bcc: &[String]) -> String {
+    let mut parts = vec![format!("to: {}", to.join(", "))];
+    if !cc.is_empty() {
+        parts.push(format!("cc: {}", cc.join(", ")));
+    }
+    if !bcc.is_empty() {
+        parts.push(format!("bcc: {}", bcc.join(", ")));
+    }
+    parts.join("; ")
+}
+
+fn parse_audited_recipients(raw: &str) -> (Vec<String>, Vec<String>, Vec<String>) {
+    let split_addrs = |list: &str| -> Vec<String> {
+        list.split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .collect()
+    };
+    let mut to = Vec::new();
+    let mut cc = Vec::new();
+    let mut bcc = Vec::new();
+    let mut saw_labeled = false;
+    for part in raw.split(';') {
+        let part = part.trim();
+        if let Some(rest) = part.strip_prefix("to:") {
+            saw_labeled = true;
+            to.extend(split_addrs(rest));
+        } else if let Some(rest) = part.strip_prefix("cc:") {
+            saw_labeled = true;
+            cc.extend(split_addrs(rest));
+        } else if let Some(rest) = part.strip_prefix("bcc:") {
+            saw_labeled = true;
+            bcc.extend(split_addrs(rest));
+        }
+    }
+    if !saw_labeled && !raw.trim().is_empty() {
+        to = split_addrs(raw);
+    }
+    (to, cc, bcc)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn execute_direct_send(
     history: &History,
@@ -2420,24 +2514,29 @@ async fn execute_direct_send(
     thread_id: Option<String>,
     account_req: Option<String>,
     idempotency_key: Option<String>,
-) -> Result<Value, String> {
+) -> Result<Value, DirectSendError> {
+    let bot_name_trimmed = bot_name.trim();
     let account = {
         let db = history
             .db()
-            .map_err(|_| "Could not open workspace database.".to_owned())?;
-        resolve_direct_send_account(&db, bot_name, bot_id, account_req.as_deref())?
+            .map_err(|_| DirectSendError::Internal("Could not open workspace database.".to_owned()))?;
+        resolve_direct_send_account(&db, bot_name_trimmed, bot_id, account_req.as_deref())?
     };
 
-    let to_vec = parse_email_list(Some(&to), false)?;
-    let cc_vec = parse_email_list(cc.as_deref(), true)?;
-    let bcc_vec = parse_email_list(bcc.as_deref(), true)?;
+    let to_vec = parse_email_list(Some(&to), false).map_err(DirectSendError::InvalidInput)?;
+    let cc_vec = parse_email_list(cc.as_deref(), true).map_err(DirectSendError::InvalidInput)?;
+    let bcc_vec = parse_email_list(bcc.as_deref(), true).map_err(DirectSendError::InvalidInput)?;
     let total_recipients = to_vec.len() + cc_vec.len() + bcc_vec.len();
     if total_recipients == 0 || total_recipients > 10 {
-        return Err("Direct send supports between 1 and 10 total recipients.".to_owned());
+        return Err(DirectSendError::InvalidInput(
+            "Direct send supports between 1 and 10 total recipients.".to_owned(),
+        ));
     }
     let subject = subject.trim().to_owned();
     if subject.len() > 240 || subject.chars().any(crate::email_drafts::control) {
-        return Err("Subject must be one line of plain text up to 240 bytes.".to_owned());
+        return Err(DirectSendError::InvalidInput(
+            "Subject must be one line of plain text up to 240 bytes.".to_owned(),
+        ));
     }
     let body = body.replace("\r\n", "\n");
     if body.trim().is_empty()
@@ -2446,14 +2545,18 @@ async fn execute_direct_send(
             .chars()
             .any(|c| crate::email_drafts::control(c) && !matches!(c, '\n' | '\t'))
     {
-        return Err("Body must be non-empty plain text up to 24 KiB.".to_owned());
+        return Err(DirectSendError::InvalidInput(
+            "Body must be non-empty plain text up to 24 KiB.".to_owned(),
+        ));
     }
     let in_reply_to = in_reply_to
         .map(|v| v.trim().to_owned())
         .filter(|v| !v.is_empty());
     if let Some(ref reply_id) = in_reply_to {
         if !outbound::message_id(reply_id) {
-            return Err("Invalid `in_reply_to` RFC-2822 Message-ID.".to_owned());
+            return Err(DirectSendError::InvalidInput(
+                "Invalid `in_reply_to` RFC-2822 Message-ID.".to_owned(),
+            ));
         }
     }
     let thread_id = thread_id
@@ -2461,7 +2564,7 @@ async fn execute_direct_send(
         .filter(|v| !v.is_empty());
     if let Some(ref tid) = thread_id {
         if !valid_gmail_id(tid) {
-            return Err("Invalid `thread_id`.".to_owned());
+            return Err(DirectSendError::InvalidInput("Invalid `thread_id`.".to_owned()));
         }
     }
 
@@ -2471,7 +2574,9 @@ async fn execute_direct_send(
         .filter(|k| !k.is_empty())
     {
         if key.len() > 128 || key.chars().any(crate::email_drafts::control) {
-            return Err("`idempotency_key` must be plain text up to 128 bytes.".to_owned());
+            return Err(DirectSendError::InvalidInput(
+                "`idempotency_key` must be plain text up to 128 bytes.".to_owned(),
+            ));
         }
         format!("key:{}", sha256_hex(key.as_bytes()))
     } else {
@@ -2488,49 +2593,81 @@ async fn execute_direct_send(
         format!("hash:{}", sha256_hex(canonical.as_bytes()))
     };
 
-    let recipients_summary = to_vec.join(", ");
-    let bot_key = bot_name.trim().to_ascii_lowercase();
+    let recipients_summary = format_direct_send_recipients(&to_vec, &cc_vec, &bcc_vec);
+    let bot_key = bot_name_trimmed.to_ascii_lowercase();
     let bot_id_str = bot_id.unwrap_or("").to_owned();
 
     // Reserve audit row atomically with dedup + per-bot/per-mailbox rate cap.
     let audit_id: i64 = {
         let mut db = history
             .db()
-            .map_err(|_| "Could not open workspace database.".to_owned())?;
+            .map_err(|_| DirectSendError::Internal("Could not open workspace database.".to_owned()))?;
         let tx = db
             .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(|_| "Could not begin Gmail send audit transaction.".to_owned())?;
-        let existing: Option<(i64, String, Option<String>, i64)> = tx
+            .map_err(|_| {
+                DirectSendError::Internal("Could not begin Gmail send audit transaction.".to_owned())
+            })?;
+        let existing: Option<(i64, String, Option<String>, i64, String, String, String)> = tx
             .query_row(
-                "SELECT id, status, provider_message_id, updated_ms
+                "SELECT id, status, provider_message_id, updated_ms, recipients, subject, bot_name
                  FROM gmail_direct_sends
-                 WHERE account_id = ?1 AND lower(bot_name) = ?2 AND dedup_key = ?3",
+                 WHERE account_id = ?1 AND lower(bot_name) = ?2 AND dedup_key = ?3
+                   AND dedup_key IS NOT NULL AND dedup_key != ''",
                 params![account.id, bot_key, dedup_key],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                        row.get(6)?,
+                    ))
+                },
             )
             .optional()
-            .map_err(|_| "Could not check Gmail send deduplication state.".to_owned())?;
-        if let Some((existing_id, status, provider_id, updated_ms)) = existing {
+            .map_err(|_| {
+                DirectSendError::Internal("Could not check Gmail send deduplication state.".to_owned())
+            })?;
+        if let Some((
+            existing_id,
+            status,
+            provider_id,
+            updated_ms,
+            orig_recipients,
+            orig_subject,
+            orig_bot_name,
+        )) = existing
+        {
             match status.as_str() {
                 "sent" => {
+                    let (orig_to, orig_cc, orig_bcc) = parse_audited_recipients(&orig_recipients);
                     return Ok(json!({
                         "sent": true,
                         "deduplicated": true,
                         "audit_id": existing_id,
                         "account": account.email,
-                        "bot_name": bot_name,
-                        "to": to_vec,
-                        "subject": subject,
+                        "bot_name": orig_bot_name,
+                        "to": orig_to,
+                        "cc": orig_cc,
+                        "bcc": orig_bcc,
+                        "recipients": orig_recipients,
+                        "subject": orig_subject,
                         "provider_message_id": provider_id,
                         "sent_at_ms": updated_ms,
                     }));
                 }
                 "pending" => {
-                    return Err("Duplicate Gmail direct send is already in progress.".to_owned());
+                    return Err(DirectSendError::Conflict(
+                        "Duplicate Gmail direct send is already in progress.".to_owned(),
+                    ));
                 }
                 _ => {
                     tx.execute("DELETE FROM gmail_direct_sends WHERE id = ?1", [existing_id])
-                        .map_err(|_| "Could not clear prior failed send record.".to_owned())?;
+                        .map_err(|_| {
+                            DirectSendError::Internal("Could not clear prior failed send record.".to_owned())
+                        })?;
                 }
             }
         }
@@ -2544,12 +2681,14 @@ async fn execute_direct_send(
                 params![account.id, bot_key, window_start],
                 |row| row.get(0),
             )
-            .map_err(|_| "Could not check Gmail direct send rate limit.".to_owned())?;
+            .map_err(|_| {
+                DirectSendError::Internal("Could not check Gmail direct send rate limit.".to_owned())
+            })?;
         if recent_count >= MAX_DIRECT_SENDS_PER_HOUR {
-            return Err(format!(
-                "Gmail direct send rate limit reached for bot `{bot_name}` on `{}` (max {MAX_DIRECT_SENDS_PER_HOUR}/hour). Wait before sending more.",
+            return Err(DirectSendError::RateLimited(format!(
+                "Gmail direct send rate limit reached for bot `{bot_name_trimmed}` on `{}` (max {MAX_DIRECT_SENDS_PER_HOUR}/hour). Wait before sending more.",
                 account.email
-            ));
+            )));
         }
         let row_id: i64 = tx
             .query_row(
@@ -2560,7 +2699,7 @@ async fn execute_direct_send(
                 params![
                     account.id,
                     account.email,
-                    bot_name.trim(),
+                    bot_name_trimmed,
                     bot_id_str,
                     recipients_summary,
                     subject,
@@ -2569,17 +2708,20 @@ async fn execute_direct_send(
                 ],
                 |row| row.get(0),
             )
-            .map_err(|_| "Could not record Gmail direct send audit entry.".to_owned())?;
-        tx.commit()
-            .map_err(|_| "Could not commit Gmail direct send reservation.".to_owned())?;
+            .map_err(|_| {
+                DirectSendError::Internal("Could not record Gmail direct send audit entry.".to_owned())
+            })?;
+        tx.commit().map_err(|_| {
+            DirectSendError::Internal("Could not commit Gmail direct send reservation.".to_owned())
+        })?;
         row_id
     };
 
     let email = outbound::Email {
         sender: account.email.clone(),
         to: to_vec.clone(),
-        cc: cc_vec,
-        bcc: bcc_vec,
+        cc: cc_vec.clone(),
+        bcc: bcc_vec.clone(),
         subject: subject.clone(),
         in_reply_to,
         thread_id,
@@ -2593,7 +2735,9 @@ async fn execute_direct_send(
                 params![audit_id, "Could not encode email to RFC-2822.", now()],
             );
         }
-        return Err("Could not encode email to RFC-2822.".to_owned());
+        return Err(DirectSendError::InvalidInput(
+            "Could not encode email to RFC-2822.".to_owned(),
+        ));
     };
 
     let reply = api
@@ -2616,22 +2760,49 @@ async fn execute_direct_send(
                 "deduplicated": false,
                 "audit_id": audit_id,
                 "account": account.email,
-                "bot_name": bot_name,
+                "bot_name": bot_name_trimmed,
                 "to": to_vec,
+                "cc": cc_vec,
+                "bcc": bcc_vec,
+                "recipients": recipients_summary,
                 "subject": subject,
                 "provider_message_id": id,
                 "sent_at_ms": done_ts,
             }))
         }
-        other => {
-            let err_msg = format!("Gmail API rejected direct send ({other:?}).");
+        outbound_gmail::SendReply::Response { status, .. } => {
+            let err_msg = format!("Gmail API rejected direct send with HTTP status {status}.");
             if let Ok(db) = history.db() {
                 let _ = db.execute(
                     "UPDATE gmail_direct_sends SET status = 'failed', error = ?2, updated_ms = ?3 WHERE id = ?1",
                     params![audit_id, &err_msg, done_ts],
                 );
             }
-            Err(err_msg)
+            Err(DirectSendError::Upstream(err_msg))
+        }
+        outbound_gmail::SendReply::NotSubmitted => {
+            let err_msg =
+                "Could not submit email to Gmail API (token refresh or connection failed)."
+                    .to_owned();
+            if let Ok(db) = history.db() {
+                let _ = db.execute(
+                    "UPDATE gmail_direct_sends SET status = 'failed', error = ?2, updated_ms = ?3 WHERE id = ?1",
+                    params![audit_id, &err_msg, done_ts],
+                );
+            }
+            Err(DirectSendError::Upstream(err_msg))
+        }
+        outbound_gmail::SendReply::Uncertain => {
+            let err_msg =
+                "Gmail API delivery status is uncertain due to a transport error; check Sent mail before retrying."
+                    .to_owned();
+            if let Ok(db) = history.db() {
+                let _ = db.execute(
+                    "UPDATE gmail_direct_sends SET status = 'failed', error = ?2, updated_ms = ?3 WHERE id = ?1",
+                    params![audit_id, &err_msg, done_ts],
+                );
+            }
+            Err(DirectSendError::Upstream(err_msg))
         }
     }
 }
@@ -2673,7 +2844,8 @@ async fn execute_bot_ask(
             account,
             idempotency_key,
         )
-        .await;
+        .await
+        .map_err(DirectSendError::into_message);
     }
     let requested_account = match &ask {
         Ask::Search { account, .. }
@@ -2828,50 +3000,56 @@ async fn bot_send_route(
     State(w): State<Workspace>,
     Json(body): Json<BotSendHttp>,
 ) -> impl IntoResponse {
-    if !valid_bot_name(&body.bot_name) {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "error": "invalid_input", "detail": "Invalid bot_name." })),
-        )
-            .into_response();
+    bot_send_with_api(&w.history, w.vault.as_ref(), &GmailApi::default(), body).await
+}
+
+async fn bot_send_with_api(
+    history: &History,
+    vault: Option<&Vault>,
+    api: &GmailApi,
+    body: BotSendHttp,
+) -> axum::response::Response {
+    let bot_name = body.bot_name.trim();
+    if !valid_bot_name(bot_name) {
+        return DirectSendError::InvalidInput("Invalid bot_name.".to_owned()).into_response();
     }
-    let bot_id = w
-        .history
-        .db()
-        .ok()
-        .and_then(|db| bots::of_agent(&db, &body.bot_name).ok().flatten())
-        .map(|b| b.id);
-    match execute_bot_ask(
-        &w.history,
-        w.vault.as_ref(),
-        &GmailApi::default(),
-        body.bot_name.trim(),
-        bot_id.as_deref(),
-        Ask::Send {
-            to: body.to,
-            subject: body.subject,
-            body: body.body,
-            cc: body.cc,
-            bcc: body.bcc,
-            in_reply_to: body.in_reply_to,
-            thread_id: body.thread_id,
-            account: body.account,
-            idempotency_key: body.idempotency_key,
+    let Some(vault) = vault else {
+        return DirectSendError::Internal("SwarmHub Vault is not configured.".to_owned())
+            .into_response();
+    };
+    let bot_id = match history.db() {
+        Ok(db) => match bots::of_agent(&db, bot_name) {
+            Ok(found) => found.map(|b| b.id),
+            Err(_) => {
+                return DirectSendError::Internal("Could not look up calling bot.".to_owned())
+                    .into_response();
+            }
         },
+        Err(_) => {
+            return DirectSendError::Internal("Could not open workspace database.".to_owned())
+                .into_response();
+        }
+    };
+    match execute_direct_send(
+        history,
+        vault,
+        api,
+        bot_name,
+        bot_id.as_deref(),
+        body.to,
+        body.subject,
+        body.body,
+        body.cc,
+        body.bcc,
+        body.in_reply_to,
+        body.thread_id,
+        body.account,
+        body.idempotency_key,
     )
     .await
     {
         Ok(value) => (StatusCode::OK, Json(value)).into_response(),
-        Err(msg) => {
-            let status = if msg.contains("rate limit") {
-                StatusCode::TOO_MANY_REQUESTS
-            } else if msg.contains("denied") {
-                StatusCode::FORBIDDEN
-            } else {
-                StatusCode::BAD_REQUEST
-            };
-            (status, Json(json!({ "error": "gmail_send_rejected", "detail": msg }))).into_response()
-        }
+        Err(err) => err.into_response(),
     }
 }
 
@@ -2880,6 +3058,7 @@ async fn run_bot_http(
     bot_name: &str,
     ask: Ask,
 ) -> Result<Json<Value>, ApiError> {
+    let bot_name = bot_name.trim();
     if !valid_bot_name(bot_name) {
         return Err(Failure::Input("Invalid bot_name.").into());
     }
@@ -2893,7 +3072,7 @@ async fn run_bot_http(
         &w.history,
         w.vault.as_ref(),
         &GmailApi::default(),
-        bot_name.trim(),
+        bot_name,
         bot_id.as_deref(),
         ask,
     )
@@ -3114,7 +3293,7 @@ pub(crate) fn parse_mcp_call(name: &str, args: &Value) -> Result<Option<Ask>, St
 }
 
 // =============================================================================
-// CLI Subcommand: `swarmhub-herdr gmail search|read|thread|wait-code`
+// CLI Subcommand: `swarmhub-herdr gmail search|read|thread|wait-code|send`
 // =============================================================================
 
 fn parse_cli_args(args: &[String]) -> Result<Option<Ask>, String> {
@@ -3249,7 +3428,7 @@ fn parse_cli_args(args: &[String]) -> Result<Option<Ask>, String> {
         }
         "send" => {
             if !positional.is_empty() {
-                return Err("Usage: swarmhub-herdr gmail send --to ADDR --subject TEXT --body TEXT [--cc ADDR] [--bcc ADDR] [--account ACCOUNT] [--idempotency-key KEY]".into());
+                return Err("Usage: swarmhub-herdr gmail send --to ADDR --subject TEXT --body TEXT [--cc ADDR] [--bcc ADDR] [--in-reply-to MSG_ID] [--thread-id ID] [--account ACCOUNT] [--idempotency-key KEY]".into());
             }
             Ask::Send {
                 to: to.ok_or("Missing required --to flag for `gmail send`.")?,
@@ -3265,7 +3444,7 @@ fn parse_cli_args(args: &[String]) -> Result<Option<Ask>, String> {
         }
         other => {
             return Err(format!(
-                "Unknown gmail subcommand `{other}`. Use: search, read, thread, wait-code."
+                "Unknown gmail subcommand `{other}`. Use: search, read, thread, wait-code, send."
             ));
         }
     };
@@ -4908,10 +5087,14 @@ mod tests {
                 .unwrap();
             assert_eq!(sender_email, "konrad@example.com");
             assert_eq!(bot_name, "SendOnlyBot");
-            assert_eq!(recipients, "partner@example.com");
+            assert_eq!(recipients, "to: partner@example.com");
             assert_eq!(subject, "Update idem-1");
             assert_eq!(provider_id, "gmail-direct-1");
             assert_eq!(status, "sent");
+            assert_eq!(first["to"], json!(["partner@example.com"]));
+            assert_eq!(first["cc"], json!([]));
+            assert_eq!(first["bcc"], json!([]));
+            assert_eq!(first["recipients"], "to: partner@example.com");
         }
 
         // 4) Per-bot/per-mailbox rate cap (20/hour): 19 more unique sends succeed, 21st fails closed!
@@ -5019,6 +5202,382 @@ mod tests {
         assert!(matches!(parse_cli_args(&cli_args).unwrap(), Some(Ask::Send { .. })));
 
         ws_server.abort();
+        mock_server.abort();
+    }
+
+    #[tokio::test]
+    async fn direct_send_audit_cc_bcc_case_insensitive_dedup_indexes_and_http_error_mapping() {
+        use axum::body::to_bytes;
+
+        let _dir = tempfile::tempdir().unwrap();
+        let history = History::open_at(&_dir.path().join("workspace")).unwrap();
+        let vault = Vault::fixture();
+        vault
+            .put_connector(
+                &history,
+                gmail_oauth::OAUTH_CLIENT_VAULT_KEY,
+                r#"{"client_id":"cid","client_secret":"csec"}"#.into(),
+            )
+            .unwrap();
+
+        let send_hits = Arc::new(AtomicUsize::new(0));
+        let fail_upstream = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let send_hits_c = send_hits.clone();
+        let fail_upstream_c = fail_upstream.clone();
+
+        let mock_app = Router::new().route(
+            "/gmail/v1/users/me/messages/send",
+            post(move |Json(_body): Json<Value>| {
+                let send_hits_c = send_hits_c.clone();
+                let fail_upstream_c = fail_upstream_c.clone();
+                async move {
+                    if fail_upstream_c.load(Ordering::SeqCst) {
+                        return (
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            Json(json!({ "error": { "message": "temporary outage" } })),
+                        )
+                            .into_response();
+                    }
+                    let n = send_hits_c.fetch_add(1, Ordering::SeqCst) + 1;
+                    (
+                        StatusCode::OK,
+                        Json(json!({ "id": format!("gmail-audit-{n}"), "threadId": "t_aud" })),
+                    )
+                        .into_response()
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mock_server = tokio::spawn(async move { axum::serve(listener, mock_app).await.unwrap() });
+        let api = GmailApi {
+            api_base: format!("http://{addr}"),
+            oauth: OAuthEndpoints {
+                auth_url: format!("http://{addr}/auth"),
+                token_url: format!("http://{addr}/token"),
+                profile_url: format!("http://{addr}/profile"),
+                userinfo_url: format!("http://{addr}/userinfo"),
+                https_only: false,
+            },
+        };
+
+        seed_account(&history, &vault, "acc_audit", "ops@example.com", "Ops", "read_send", true);
+        seed_account(&history, &vault, "acc_ro", "ro@example.com", "RO", "readonly", true);
+        {
+            let db = history.db().unwrap();
+            db.execute(
+                "INSERT INTO bots(id, name, agent_name, main, template, instructions, noted_launch, created_ms, updated_ms)
+                 VALUES ('bot-comms-id', 'Comms', 'Comms', 0, 'claude', '', 'launch-comms', 1000, 1000)",
+                [],
+            )
+            .unwrap();
+        }
+        // Grant by bot_id to prove trimmed `bot_name` resolves `bots::of_agent` in `bot_send_with_api`!
+        seed_grant(&history, "acc_audit", "bot-comms-id", "send_only");
+        seed_grant(&history, "acc_audit", "DraftOnlyBot", "draft_only");
+        seed_grant(&history, "acc_ro", "ReadOnlyScopeBot", "send_only");
+
+        // 1) Verify `cc` and `bcc` are persisted in `gmail_direct_sends.recipients` AND returned in receipt,
+        //    and padded `bot_name` ("  Comms  ") trims before `bots::of_agent` lookup.
+        let resp = bot_send_with_api(
+            &history,
+            Some(&vault),
+            &api,
+            BotSendHttp {
+                bot_name: "  Comms  ".into(),
+                to: "alice@example.com, bob@example.com".into(),
+                subject: "Original Subject".into(),
+                body: "Hello team.".into(),
+                cc: Some("cc1@example.com, cc2@example.com".into()),
+                bcc: Some("audit@example.com".into()),
+                in_reply_to: None,
+                thread_id: None,
+                account: Some("ops@example.com".into()),
+                idempotency_key: Some("idem-cc-bcc".into()),
+            },
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let first: Value =
+            serde_json::from_slice(&to_bytes(resp.into_body(), 64 * 1024).await.unwrap()).unwrap();
+        assert_eq!(first["sent"], true);
+        assert_eq!(first["deduplicated"], false);
+        assert_eq!(first["bot_name"], "Comms");
+        assert_eq!(first["to"], json!(["alice@example.com", "bob@example.com"]));
+        assert_eq!(first["cc"], json!(["cc1@example.com", "cc2@example.com"]));
+        assert_eq!(first["bcc"], json!(["audit@example.com"]));
+        assert_eq!(
+            first["recipients"],
+            "to: alice@example.com, bob@example.com; cc: cc1@example.com, cc2@example.com; bcc: audit@example.com"
+        );
+        assert_eq!(first["subject"], "Original Subject");
+        assert_eq!(send_hits.load(Ordering::SeqCst), 1);
+
+        {
+            let db = history.db().unwrap();
+            let (stored_bot, stored_bot_id, stored_recipients, stored_subject): (
+                String,
+                String,
+                String,
+                String,
+            ) = db
+                .query_row(
+                    "SELECT bot_name, bot_id, recipients, subject FROM gmail_direct_sends WHERE id = ?1",
+                    [first["audit_id"].as_i64().unwrap()],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )
+                .unwrap();
+            assert_eq!(stored_bot, "Comms");
+            assert_eq!(stored_bot_id, "bot-comms-id");
+            assert_eq!(
+                stored_recipients,
+                "to: alice@example.com, bob@example.com; cc: cc1@example.com, cc2@example.com; bcc: audit@example.com"
+            );
+            assert_eq!(stored_subject, "Original Subject");
+
+            // 2) Verify SQLite uses BOTH case-insensitive expression indexes AND enforces case-insensitive UNIQUE!
+            let dedup_plan: String = db
+                .query_row(
+                    "EXPLAIN QUERY PLAN
+                     SELECT id, status, provider_message_id, updated_ms, recipients, subject, bot_name
+                     FROM gmail_direct_sends
+                     WHERE account_id = 'acc_audit' AND lower(bot_name) = 'comms' AND dedup_key = 'key:x'
+                       AND dedup_key IS NOT NULL AND dedup_key != ''",
+                    [],
+                    |r| r.get(3),
+                )
+                .unwrap();
+            assert!(
+                dedup_plan.contains("gmail_direct_sends_dedup_idx"),
+                "expected dedup index use, got: {dedup_plan}"
+            );
+            let rate_plan: String = db
+                .query_row(
+                    "EXPLAIN QUERY PLAN
+                     SELECT COUNT(*) FROM gmail_direct_sends
+                     WHERE account_id = 'acc_audit' AND lower(bot_name) = 'comms'
+                       AND status IN ('pending', 'sent') AND created_ms >= 0",
+                    [],
+                    |r| r.get(3),
+                )
+                .unwrap();
+            assert!(
+                rate_plan.contains("gmail_direct_sends_rate_idx"),
+                "expected rate index use, got: {rate_plan}"
+            );
+
+            // Direct duplicate insert with different case ("comms" vs "Comms") MUST violate UNIQUE index!
+            let dup_key: String = db
+                .query_row(
+                    "SELECT dedup_key FROM gmail_direct_sends WHERE id = ?1",
+                    [first["audit_id"].as_i64().unwrap()],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            let dup_insert = db.execute(
+                "INSERT INTO gmail_direct_sends
+                 (account_id, sender_email, bot_name, bot_id, recipients, subject, dedup_key, status, created_ms, updated_ms)
+                 VALUES ('acc_audit', 'ops@example.com', 'comms', '', 'to: x@y.com', 'Dup', ?1, 'sent', 1000, 1000)",
+                [&dup_key],
+            );
+            assert!(
+                dup_insert.is_err(),
+                "expected case-insensitive UNIQUE violation on gmail_direct_sends_dedup_idx"
+            );
+        }
+
+        // 3) Case-insensitive dedup ("Comms" -> "comms") with DIFFERENT replay fields returns ORIGINAL audited fields!
+        let replay = execute_direct_send(
+            &history,
+            &vault,
+            &api,
+            "comms",
+            Some("bot-comms-id"),
+            "different@example.com".into(),
+            "Spoofed Replay Subject".into(),
+            "Different body.".into(),
+            Some("othercc@example.com".into()),
+            None,
+            None,
+            None,
+            Some("ops@example.com".into()),
+            Some("idem-cc-bcc".into()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(replay["sent"], true);
+        assert_eq!(replay["deduplicated"], true);
+        assert_eq!(replay["audit_id"], first["audit_id"]);
+        assert_eq!(replay["bot_name"], "Comms");
+        assert_eq!(replay["to"], json!(["alice@example.com", "bob@example.com"]));
+        assert_eq!(replay["cc"], json!(["cc1@example.com", "cc2@example.com"]));
+        assert_eq!(replay["bcc"], json!(["audit@example.com"]));
+        assert_eq!(replay["recipients"], first["recipients"]);
+        assert_eq!(replay["subject"], "Original Subject");
+        assert_eq!(send_hits.load(Ordering::SeqCst), 1);
+
+        // 4) Structured HTTP status mapping in `bot_send_with_api`:
+        // 403 Forbidden (permission denial & read-only scope)
+        for (bot, acct) in [
+            ("DraftOnlyBot", "ops@example.com"),
+            ("ReadOnlyScopeBot", "ro@example.com"),
+        ] {
+            let r = bot_send_with_api(
+                &history,
+                Some(&vault),
+                &api,
+                BotSendHttp {
+                    bot_name: bot.into(),
+                    to: "alice@example.com".into(),
+                    subject: "Denied".into(),
+                    body: "Body".into(),
+                    cc: None,
+                    bcc: None,
+                    in_reply_to: None,
+                    thread_id: None,
+                    account: Some(acct.into()),
+                    idempotency_key: None,
+                },
+            )
+            .await;
+            assert_eq!(r.status(), StatusCode::FORBIDDEN, "expected 403 for {bot}");
+        }
+
+        // 400 Bad Request (validation errors: bad bot_name, bad email address)
+        let bad_bot = bot_send_with_api(
+            &history,
+            Some(&vault),
+            &api,
+            BotSendHttp {
+                bot_name: "   ".into(),
+                to: "alice@example.com".into(),
+                subject: "Sub".into(),
+                body: "Body".into(),
+                cc: None,
+                bcc: None,
+                in_reply_to: None,
+                thread_id: None,
+                account: None,
+                idempotency_key: None,
+            },
+        )
+        .await;
+        assert_eq!(bad_bot.status(), StatusCode::BAD_REQUEST);
+
+        let bad_to = bot_send_with_api(
+            &history,
+            Some(&vault),
+            &api,
+            BotSendHttp {
+                bot_name: "Comms".into(),
+                to: "not-an-email".into(),
+                subject: "Sub".into(),
+                body: "Body".into(),
+                cc: None,
+                bcc: None,
+                in_reply_to: None,
+                thread_id: None,
+                account: Some("ops@example.com".into()),
+                idempotency_key: None,
+            },
+        )
+        .await;
+        assert_eq!(bad_to.status(), StatusCode::BAD_REQUEST);
+
+        // 500 Internal Server Error when Vault is not configured
+        let no_vault = bot_send_with_api(
+            &history,
+            None,
+            &api,
+            BotSendHttp {
+                bot_name: "Comms".into(),
+                to: "alice@example.com".into(),
+                subject: "Sub".into(),
+                body: "Body".into(),
+                cc: None,
+                bcc: None,
+                in_reply_to: None,
+                thread_id: None,
+                account: Some("ops@example.com".into()),
+                idempotency_key: None,
+            },
+        )
+        .await;
+        assert_eq!(no_vault.status(), StatusCode::INTERNAL_SERVER_ERROR);
+
+        // 502 Bad Gateway on upstream Gmail 503 with clean human-readable message (no Debug formatting!)
+        fail_upstream.store(true, Ordering::SeqCst);
+        let upstream_resp = bot_send_with_api(
+            &history,
+            Some(&vault),
+            &api,
+            BotSendHttp {
+                bot_name: "Comms".into(),
+                to: "alice@example.com".into(),
+                subject: "Outage".into(),
+                body: "Body".into(),
+                cc: None,
+                bcc: None,
+                in_reply_to: None,
+                thread_id: None,
+                account: Some("ops@example.com".into()),
+                idempotency_key: Some("idem-outage".into()),
+            },
+        )
+        .await;
+        assert_eq!(upstream_resp.status(), StatusCode::BAD_GATEWAY);
+        let upstream_json: Value = serde_json::from_slice(
+            &to_bytes(upstream_resp.into_body(), 64 * 1024).await.unwrap(),
+        )
+        .unwrap();
+        let detail = upstream_json["detail"].as_str().unwrap();
+        assert!(detail.contains("HTTP status 503"), "{detail}");
+        assert!(!detail.contains("Response {"), "must not leak Debug format: {detail}");
+        fail_upstream.store(false, Ordering::SeqCst);
+
+        // 429 Too Many Requests when per-bot hourly rate limit is reached
+        {
+            let db = history.db().unwrap();
+            let now_ts = now();
+            for i in 1..MAX_DIRECT_SENDS_PER_HOUR {
+                db.execute(
+                    "INSERT INTO gmail_direct_sends
+                     (account_id, sender_email, bot_name, bot_id, recipients, subject, dedup_key, status, created_ms, updated_ms)
+                     VALUES ('acc_audit', 'ops@example.com', 'comms', 'bot-comms-id', 'to: a@b.com', 'S', ?1, 'sent', ?2, ?2)",
+                    params![format!("key:fill-{i}"), now_ts],
+                )
+                .unwrap();
+            }
+        }
+        let rate_resp = bot_send_with_api(
+            &history,
+            Some(&vault),
+            &api,
+            BotSendHttp {
+                bot_name: "Comms".into(),
+                to: "alice@example.com".into(),
+                subject: "Over cap".into(),
+                body: "Body".into(),
+                cc: None,
+                bcc: None,
+                in_reply_to: None,
+                thread_id: None,
+                account: Some("ops@example.com".into()),
+                idempotency_key: Some("idem-over-cap".into()),
+            },
+        )
+        .await;
+        assert_eq!(rate_resp.status(), StatusCode::TOO_MANY_REQUESTS);
+
+        // 5) Updated CLI usage strings include `send`, `--in-reply-to`, and `--thread-id`.
+        let send_usage_err = parse_cli_args(&["send".into(), "extra-pos".into()]).unwrap_err();
+        assert!(
+            send_usage_err.contains("[--in-reply-to MSG_ID] [--thread-id ID]"),
+            "{send_usage_err}"
+        );
+        let unknown_err = parse_cli_args(&["bogus".into()]).unwrap_err();
+        assert!(unknown_err.contains("send"), "{unknown_err}");
+
         mock_server.abort();
     }
 
