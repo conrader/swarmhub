@@ -171,7 +171,7 @@ enum Transcript {
                     at: at,
                     receiverName: receiverName
                 )
-                return headLines + riderLines
+                return assignSubIDs(headLines + riderLines, baseID: id)
             }
 
             text = stripTrailingWorkspaceFooters(text)
@@ -234,6 +234,11 @@ enum Transcript {
                 }
             }
 
+            // Leading `[SwarmHub message #<id>]\n` tag prepended to person turns (`main.rs:3500`).
+            if let stripped = stripSwarmHubMessageTag(text) {
+                text = stripped
+            }
+
             // The workspace adds the person's time zone to what is typed; it is not part of what they wrote.
             text = stripProfile(text)
             if text == before { break }
@@ -241,36 +246,108 @@ enum Transcript {
         return .body(text)
     }
 
+    private static let playbookHeadings = [
+        "## Canonical State",
+        "## Preflight (run before delegating or reporting a block)",
+        "## Steps",
+        "## Known Error Recovery",
+    ]
+
+    private static func stripSwarmHubMessageTag(_ text: String) -> String? {
+        let prefix = "[SwarmHub message #"
+        guard text.hasPrefix(prefix), let close = text.range(of: "]\n") else { return nil }
+        let idSlice = text[text.index(text.startIndex, offsetBy: prefix.count)..<close.lowerBound]
+        guard !idSlice.isEmpty, idSlice.allSatisfy(\.isNumber) else { return nil }
+        return String(text[close.upperBound...])
+    }
+
     private static func stripStandingInstructionsToWorkspaceBlock(_ text: String) -> String? {
         guard text.hasPrefix(instructionsLead) else { return nil }
         let afterLead = String(text.dropFirst(instructionsLead.count))
-        let parts = afterLead.components(separatedBy: "\n\n")
+        let searchRegion: String
+        let trailingBackground: String
+        if let sep = afterLead.range(of: personBackgroundSeparator) {
+            searchRegion = String(afterLead[..<sep.lowerBound])
+            trailingBackground = String(afterLead[sep.lowerBound...])
+        } else {
+            searchRegion = afterLead
+            trailingBackground = ""
+        }
+        let parts = searchRegion.components(separatedBy: "\n\n")
         guard parts.count >= 2 else { return nil }
         for index in 1..<parts.count {
             let candidate = parts[index]
             if isWorkspaceBlockStart(candidate) {
-                return parts[index...].joined(separator: "\n\n")
+                return parts[index...].joined(separator: "\n\n") + trailingBackground
             }
         }
         return nil
     }
 
     private static func stripLeadingMatchedPlaybooks(_ text: String) -> String? {
+        // Never scan past a person message into trailing `Background notices` riders.
+        if let sep = text.range(of: personBackgroundSeparator) {
+            let head = String(text[..<sep.lowerBound])
+            let suffix = String(text[sep.lowerBound...])
+            guard let strippedHead = stripLeadingMatchedPlaybooksFromHead(head) else { return nil }
+            return strippedHead + suffix
+        }
+        return stripLeadingMatchedPlaybooksFromHead(text)
+    }
+
+    private static func stripLeadingMatchedPlaybooksFromHead(_ text: String) -> String? {
         let parts = text.components(separatedBy: "\n\n")
         guard parts.count >= 2 else { return nil }
-        // Prefer jumping straight to the next unmistakable workspace/exchange block when present.
+        // Prefer jumping straight to the next unmistakable workspace/exchange block or `[SwarmHub message #...]` tag when present.
         for index in 1..<parts.count {
             let candidate = parts[index]
-            if isWorkspaceBlockStart(candidate),
-               !candidate.hasPrefix(matchedPlaybookLead),
-               !candidate.hasPrefix("[STALE PLAYBOOK") {
+            if candidate == "---" { break }
+            if stripSwarmHubMessageTag(candidate) != nil
+                || (isWorkspaceBlockStart(candidate)
+                    && !candidate.hasPrefix(matchedPlaybookLead)
+                    && !candidate.hasPrefix("[STALE PLAYBOOK"))
+            {
                 return parts[index...].joined(separator: "\n\n")
             }
         }
-        // Otherwise drop leading `[Matched Playbook: ...]` paragraphs (e.g., ahead of a person message).
+        // Otherwise consume leading `[Matched Playbook: ...]` block(s) ahead of a person message,
+        // handling both single-paragraph playbooks and multi-paragraph structured playbooks
+        // (`## Canonical State` .. `## Known Error Recovery`), without swallowing the person's text.
         var index = 0
         while index < parts.count && parts[index].hasPrefix(matchedPlaybookLead) {
+            let headerParagraph = parts[index]
+            let isStructured = headerParagraph.contains("\n## Canonical State")
+                || (index + 1 < parts.count && parts[index + 1].hasPrefix("## Canonical State"))
             index += 1
+
+            // Multiple matched playbooks are always adjacent at the front; consume up to the next header.
+            if let nextPlaybook = parts[index...].firstIndex(where: { $0.hasPrefix(matchedPlaybookLead) }) {
+                index = nextPlaybook
+                continue
+            }
+
+            if index < parts.count && parts[index].hasPrefix("[STALE PLAYBOOK") {
+                index += 1
+            }
+
+            if isStructured {
+                var nextHeadingSlot = headerParagraph.contains("\n## Canonical State") ? 1 : 0
+                while index < parts.count && nextHeadingSlot < playbookHeadings.count {
+                    let remainingHeadings = playbookHeadings[nextHeadingSlot...]
+                    if let matchedOffset = remainingHeadings.indices.first(where: { hIdx in
+                        parts[index].hasPrefix(playbookHeadings[hIdx])
+                    }) {
+                        index += 1
+                        nextHeadingSlot = matchedOffset + 1
+                    } else if let futureHeadingIdx = parts[(index + 1)...].firstIndex(where: { part in
+                        remainingHeadings.contains(where: { part.hasPrefix($0) })
+                    }) {
+                        index = futureHeadingIdx
+                    } else {
+                        break
+                    }
+                }
+            }
         }
         guard index < parts.count else { return nil }
         let remainder = parts[index...].joined(separator: "\n\n").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -293,8 +370,9 @@ enum Transcript {
         guard let range = text.range(of: marker, options: .backwards) else { return text }
         let afterHeader = String(text[range.upperBound...])
         let lines = afterHeader.components(separatedBy: "\n")
+        guard let firstLine = lines.first, firstLine.trimmingCharacters(in: .whitespaces).isEmpty else { return text }
         // Verify that the lines following the marker belong to the todo footer (bullets / closing agent hint).
-        var idx = 1 // index 0 is remainder of header line (empty)
+        var idx = 1
         while idx < lines.count {
             let trimmed = lines[idx].trimmingCharacters(in: .whitespaces)
             if trimmed.isEmpty || trimmed.hasPrefix("- ") || trimmed.hasPrefix("Before finishing your turn, ") {
@@ -316,6 +394,7 @@ enum Transcript {
         guard let range = text.range(of: marker, options: .backwards) else { return text }
         let head = String(text[..<range.lowerBound])
         let afterMarker = String(text[range.upperBound...])
+        guard afterMarker.isEmpty || afterMarker.hasPrefix("\n") else { return text }
         if let nextParagraph = afterMarker.range(of: "\n\n") {
             let tail = String(afterMarker[nextParagraph.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
             if tail.isEmpty || tail.hasPrefix("Before finishing your turn, ") {
@@ -355,7 +434,14 @@ enum Transcript {
             let sections = text.components(separatedBy: "\n\n---\n\n")
             if sections.count > 1, sections.allSatisfy({ isWorkspaceTaskSection($0, receiverName: receiverName) }) {
                 let parsed = sections.flatMap { section in
-                    parseSingleTask(section, id: id, at: at, state: state, fileNames: [], receiverName: receiverName)
+                    parseSingleTask(
+                        section.trimmingCharacters(in: .whitespacesAndNewlines),
+                        id: id,
+                        at: at,
+                        state: state,
+                        fileNames: [],
+                        receiverName: receiverName
+                    )
                 }
                 if !parsed.isEmpty {
                     return assignSubIDs(parsed, baseID: id)
@@ -436,6 +522,7 @@ enum Transcript {
     }
 
     private static func isDeferredItemStart(_ text: String) -> Bool {
+        let normalized = BotExchangeInfo.stripFirstRunPrefix(text)
         let prefixes = [
             "[Message from the bot ",
             "[Answer from the bot ",
@@ -444,15 +531,19 @@ enum Transcript {
             "[From SwarmHub]",
             "[Message from ",
             "[SwarmHub ",
+            "[SwarmHub]",
             "[Planned check-in",
             "[Mission cycle ",
             "[Goal step ",
+            deliveryReadLead,
         ]
-        return prefixes.contains(where: { text.hasPrefix($0) })
+        return prefixes.contains(where: { normalized.hasPrefix($0) })
     }
 
     private static func isWorkspaceBlockStart(_ text: String) -> Bool {
-        if startsWithDeferredGroupHeader(text) || isDeferredItemStart(text) { return true }
+        if deferredGroupHeader(text) != nil || startsWithDeferredGroupHeader(text) || isDeferredItemStart(text) {
+            return true
+        }
         let prefixes = [
             "[SwarmHub notes",
             matchedPlaybookLead,
@@ -526,6 +617,8 @@ enum Transcript {
                 out.append(ChatLine(id: subID, role: .system, text: lead, atMs: at, exchange: exchange))
             } else if let lead = workspaceLead(normalized) {
                 out.append(ChatLine(id: subID, role: .system, text: lead, atMs: at))
+            } else if normalized.hasPrefix(deliveryReadLead) {
+                out.append(ChatLine(id: subID, role: .system, text: "SwarmHub task delivery", atMs: at))
             } else {
                 let cleaned = BotExchangeInfo.cleanBody(normalized)
                 let summary = cleaned
@@ -641,12 +734,14 @@ enum Transcript {
         guard inside.contains("SwarmHub") || inside.hasPrefix("Message from the bot") else { return nil }
         let label = inside.replacingOccurrences(of: ", from SwarmHub", with: "")
             .replacingOccurrences(of: ", passed on by SwarmHub", with: "")
-        if label == "From SwarmHub" {
+        if label == "From SwarmHub" || label == "SwarmHub" {
             let rest = text[text.index(after: close)...].trimmingCharacters(in: .whitespacesAndNewlines)
             let firstLine = rest.components(separatedBy: .newlines)
                 .map { $0.trimmingCharacters(in: .whitespaces) }
                 .first(where: { !$0.isEmpty }) ?? rest
-            return String(firstLine.prefix(140))
+            if !firstLine.isEmpty {
+                return String(firstLine.prefix(140))
+            }
         }
         return String(label.prefix(140))
     }
