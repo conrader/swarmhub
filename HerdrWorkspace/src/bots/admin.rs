@@ -994,4 +994,53 @@ mod tests {
         assert_eq!(tg.len(), 1);
         assert_eq!(tg[0]["id"], "tg2");
     }
+
+    #[test]
+    fn wechat_multi_account_rights_require_disambiguation_and_filter_non_main() {
+        let (_scratch, history) = testing::journal(&["Jarvis", "Shop"]);
+        seed_integrations(&history);
+        history
+            .db()
+            .unwrap()
+            .execute(
+                "INSERT INTO wechat_accounts(id,mode,label,corp_id,agent_id,account_handle,display_name,status,enabled,ingest_groups,created_ms,updated_ms)
+                 VALUES('wx2','wecom','WeCom Alerts','ww9999888877776666',1000009,'@wecom_alerts','WeCom Alerts','connected',1,0,200,200)",
+                [],
+            )
+            .unwrap();
+        let jarvis = testing::bot(&history, "Jarvis");
+        let shop = testing::bot(&history, "Shop");
+
+        let err = write(&history, |ctx| {
+            rights_set(ctx, Some(&jarvis), "wechat", "Shop", "read", None, None)
+        })
+        .unwrap()
+        .unwrap_err();
+        assert!(err.contains("Multiple WeChat accounts"), "{err}");
+
+        let ok = write(&history, |ctx| {
+            rights_set(
+                ctx,
+                Some(&jarvis),
+                "wechat",
+                "Shop",
+                "read_send",
+                Some("ww9999888877776666"),
+                Some(false),
+            )
+        })
+        .unwrap()
+        .unwrap();
+        let parsed: Value = serde_json::from_str(&ok).unwrap();
+        assert_eq!(parsed["updated"][0]["account_id"], "wx2");
+        assert_eq!(parsed["updated"][0]["access"], "read_send");
+
+        let shown = write(&history, |ctx| rights_show(ctx, Some(&shop), None))
+            .unwrap()
+            .unwrap();
+        let view: Value = serde_json::from_str(&shown).unwrap();
+        let wx = view["wechat"].as_array().unwrap();
+        assert_eq!(wx.len(), 1);
+        assert_eq!(wx[0]["id"], "wx2");
+    }
 }

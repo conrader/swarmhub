@@ -618,6 +618,137 @@ struct IntegrationsHubTests {
         ])
     }
 
+    @Test func wechatListingMapsGrantsAccessChoicesAndHubActions() async throws {
+        let fixture = MockHTTPProtocol.serve { request in
+            let wechatAccount: [String: Any] = [
+                "id": "wx_ops",
+                "mode": "wecom",
+                "label": "WeCom Support",
+                "corp_id": "ww1234567890abcdef",
+                "agent_id": 1000002,
+                "account_handle": "gh_wecom_ops",
+                "display_name": "SwarmHub WeCom",
+                "webhook_url": "https://example.test/hooks/wechat/wx_ops",
+                "webhook_path": "/api/integrations/wechat/accounts/wx_ops/webhook",
+                "status": "connected",
+                "enabled": true,
+                "ingest_groups": true,
+                "created_ms": 1,
+                "updated_ms": 2,
+                "chat_count": 4,
+                "message_count": 19,
+                "bridge_has_session": false,
+                "grants": [
+                    ["bot_name": "Chief", "access": "read", "allow_groups": false, "chat_allowlist": [], "updated_ms": 1],
+                    ["bot_name": "Comms", "access": "read_draft", "allow_groups": true, "chat_allowlist": ["123456@chatroom"], "updated_ms": 1],
+                    ["bot_name": "Exec", "access": "read_send", "allow_groups": true, "chat_allowlist": [], "updated_ms": 1],
+                    ["bot_name": "Notifier", "access": "send_only", "allow_groups": false, "chat_allowlist": [], "updated_ms": 1],
+                ],
+                "pending_drafts": [],
+            ]
+            let path = request.url?.path ?? ""
+            let method = request.httpMethod ?? "GET"
+            let body = request.bodyData.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] } ?? [:]
+            switch (method, path) {
+            case ("GET", "/api/integrations/wechat/accounts"):
+                return (200, [
+                    "accounts": [wechatAccount],
+                    "bots": ["Chief", "Comms", "Exec", "Notifier"],
+                    "vault_configured": true,
+                    "wecom_ready": true,
+                    "official_account_ready": true,
+                    "bridge_ready": false,
+                    "bridge_hint": "Set SWARMHUB_WECHAT_BRIDGE_URL to enable personal WeChat accounts.",
+                ])
+            case ("PATCH", "/api/integrations/wechat/accounts/wx_ops"):
+                #expect(body["enabled"] as? Bool == false)
+                return (200, wechatAccount)
+            case ("PUT", "/api/integrations/wechat/accounts/wx_ops/grants"):
+                let grants = body["grants"] as? [[String: Any]] ?? []
+                #expect(grants.count == 1)
+                #expect(grants[0]["bot_name"] as? String == "Comms")
+                #expect(grants[0]["access"] as? String == "read")
+                #expect(grants[0]["allow_groups"] as? Bool == true)
+                #expect(grants[0]["chat_allowlist"] as? [String] == ["123456@chatroom"])
+                return (200, wechatAccount)
+            case ("POST", "/api/integrations/wechat/accounts/wx_ops/test"):
+                return (200, ["ok": true, "mode": "wecom", "corp_id": "ww1234567890abcdef", "agent_id": 1000002, "status": "connected"])
+            case ("POST", "/api/integrations/wechat/accounts/wx_ops/disconnect"):
+                return (200, wechatAccount)
+            default:
+                return (404, [:])
+            }
+        }
+
+        let client = HerdrClient(baseURL: URL(string: "https://\(fixture.host)")!, token: "fixture", session: fixture.session)
+        let listing = try await client.integrationAccounts(.wechat)
+        #expect(listing.ready)
+        #expect(listing.wechatWecomReady)
+        #expect(listing.wechatOfficialAccountReady)
+        #expect(!listing.wechatBridgeReady)
+        #expect(listing.bridgeHint == "Set SWARMHUB_WECHAT_BRIDGE_URL to enable personal WeChat accounts.")
+        let acct = try #require(listing.accounts.first)
+        #expect(acct.isConnected)
+        #expect(acct.name == "WeCom Support")
+        #expect(acct.wechat?.modeBadge == "WeCom")
+        #expect(acct.wechat?.canSync == false)
+        #expect(acct.wechat?.usesWebhook == true)
+        #expect(acct.wechat?.webhookPath == "/api/integrations/wechat/accounts/wx_ops/webhook")
+        #expect(acct.access(for: "Chief") == .read)
+        #expect(acct.access(for: "Comms") == .readDraft)
+        #expect(acct.access(for: "Exec") == .readSend)
+        #expect(acct.access(for: "Notifier") == .sendOnly)
+        #expect(acct.access(for: "Unknown") == .none)
+        #expect(IntegrationProvider.wechat.accessChoices(for: acct, current: .none) == [.none, .read, .readDraft, .readSend, .sendOnly])
+        #expect(IntegrationAccess.read.title(for: .wechat) == "Read only")
+        #expect(IntegrationAccess.readDraft.title(for: .wechat) == "Read & Draft")
+        #expect(IntegrationAccess.readSend.title(for: .wechat) == "Read & Send")
+        #expect(IntegrationAccess.sendOnly.title(for: .wechat) == "Send only")
+        #expect(IntegrationsHubView.disconnectDialogTitle(for: acct) == "Remove WeChat account?")
+        #expect(IntegrationCardStatus(accounts: listing.accounts, loadIssue: nil) == .connected)
+
+        try await client.setIntegrationEnabled(.wechat, id: "wx_ops", enabled: false)
+        try await client.setIntegrationGrant(
+            .wechat,
+            id: "wx_ops",
+            bot: "Comms",
+            access: .read,
+            allowGroups: true,
+            chatAllowlist: ["123456@chatroom"]
+        )
+        let testMsg = try await client.testIntegration(.wechat, id: "wx_ops")
+        #expect(testMsg == "Connected to WeCom ww1234567890abcdef (Agent 1000002)")
+        try await client.disconnectIntegration(.wechat, id: "wx_ops")
+    }
+
+    @Test(arguments: HerdrWeChat.DraftAction.allCases)
+    func wechatDraftDecisionRefreshesEvenWhenPostResponseIsLost(_ action: HerdrWeChat.DraftAction) async throws {
+        let fixture = MockHTTPProtocol.serve { request in
+            if request.httpMethod == "POST" { return (0, URLError(.networkConnectionLost)) }
+            return (200, [
+                "accounts": [],
+                "bots": [],
+                "vault_configured": true,
+                "wecom_ready": true,
+                "official_account_ready": true,
+                "bridge_ready": false,
+            ])
+        }
+        let client = HerdrClient(baseURL: URL(string: "https://\(fixture.host)")!, token: "fixture", session: fixture.session)
+        let result = await client.decideWeChatDraft("wx_draft_1", action: action)
+        if case .success = result.decision { Issue.record("Expected a lost response") }
+        let listing = try result.listing.get()
+        #expect(listing.accounts.isEmpty)
+
+        let operation = action == .approve ? "approve" : "reject"
+        let requests = MockHTTPProtocol.recorded(fixture.host)
+        #expect(requests.compactMap(\.httpMethod) == ["POST", "GET"])
+        #expect(requests.compactMap { $0.url?.path } == [
+            "/api/integrations/wechat/drafts/wx_draft_1/\(operation)",
+            "/api/integrations/wechat/accounts",
+        ])
+    }
+
     static func integrationResponse(accounts: [[String: Any]]) -> [String: Any] {
         [
             "accounts": accounts, "bots": [], "oauth_configured": true, "vault_configured": true,
@@ -625,6 +756,7 @@ struct IntegrationsHubTests {
             "bridge_ready": true, "bridge_dir": "/fixture",
             "bot_api_ready": true, "mtproto_ready": false,
             "messaging_api_ready": true,
+            "wecom_ready": true, "official_account_ready": true,
         ]
     }
 

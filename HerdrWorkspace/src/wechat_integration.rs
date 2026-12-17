@@ -5470,3 +5470,1440 @@ pub(crate) fn set_bot_grant(
     }
     Ok(Ok(updated))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::wechat_runtime::{compute_callback_signature, register_manager_for_test};
+    use axum::{
+        Router as AxumRouter,
+        extract::State as AxumState,
+        routing::{get as axum_get, post as axum_post},
+    };
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::net::TcpListener;
+
+    fn test_history() -> (tempfile::TempDir, History) {
+        let dir = tempfile::tempdir().unwrap();
+        let history = History::open_at(&dir.path().join("workspace")).unwrap();
+        (dir, history)
+    }
+
+    fn seed_bot(history: &History, name: &str) -> bots::Bot {
+        let db = history.db().unwrap();
+        let id = name.to_ascii_lowercase();
+        let ts = now();
+        db.execute(
+            "INSERT INTO bots (id, name, agent_name, main, instructions, created_ms, updated_ms)
+             VALUES (?1, ?2, ?2, 0, 'test', ?3, ?3)",
+            params![id, name, ts],
+        )
+        .unwrap();
+        bots::one(&db, &id).unwrap().unwrap()
+    }
+
+    fn test_workspace(history: &History) -> Workspace {
+        Workspace {
+            core: crate::core::Core(history.file().with_extension("sock")),
+            worker_core: None,
+            history: history.clone(),
+            fleet_policy: Ok(None),
+            parks: crate::parks::Service::default(),
+            approvals: crate::approvals::Desk::default(),
+            drafts: crate::live_reply::Drafts::default(),
+            connected_files: None,
+            drive_access: crate::drive_access::Desk::default(),
+            drive_files: None,
+            github_project: None,
+            vault: None,
+            slack: None,
+            browser_boxes: Default::default(),
+            port: 0,
+            token: "test-token".into(),
+        }
+    }
+
+    async fn spawn_mock_server(app: AxumRouter) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        format!("http://{addr}")
+    }
+
+    fn empty_patch() -> PatchAccountBody {
+        PatchAccountBody {
+            label: None,
+            enabled: None,
+            ingest_groups: None,
+            corp_id: None,
+            agent_id: None,
+            corp_secret: None,
+            app_id: None,
+            app_secret: None,
+            callback_token: None,
+            encoding_aes_key: None,
+            account_handle: None,
+            display_name: None,
+            webhook_url: None,
+            bridge_url: None,
+            bridge_token: None,
+            session_mode: None,
+        }
+    }
+
+    #[test]
+    fn validate_bridge_url_blocks_ssrf_and_plaintext_bypass() {
+        assert_eq!(
+            validate_bridge_url("https://wechat-bridge.example.com/").unwrap(),
+            "https://wechat-bridge.example.com"
+        );
+        assert_eq!(
+            validate_bridge_url("http://127.0.0.1:8792").unwrap(),
+            "http://127.0.0.1:8792"
+        );
+        assert_eq!(
+            validate_bridge_url("http://localhost:8792/api").unwrap(),
+            "http://localhost:8792/api"
+        );
+        assert_eq!(
+            validate_bridge_url("http://[::1]:8792").unwrap(),
+            "http://[::1]:8792"
+        );
+
+        for bad in [
+            "http://169.254.169.254/latest/meta-data",
+            "http://evil.example.com",
+            "http://127.0.0.1.evil.com:8792",
+            "http://127.0.0.1@evil.example.com",
+            "https://user:pass@bridge.example.com",
+            "https://bridge.example.com?token=leak",
+            "https://bridge.example.com#frag",
+            "ftp://127.0.0.1:21",
+            "file:///etc/passwd",
+            "http://localhost:8792\r\nX-Injected: 1",
+            "",
+        ] {
+            assert!(
+                validate_bridge_url(bad).is_err(),
+                "expected validate_bridge_url to reject: {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn is_webhook_path_validates_id_strictly() {
+        assert!(is_webhook_path("/api/integrations/wechat/accounts/wx_abc123/webhook"));
+        assert!(is_webhook_path("/hooks/wechat/wx_abc123"));
+        assert!(!is_webhook_path("/api/integrations/wechat/accounts/../secret/webhook"));
+        assert!(!is_webhook_path("/api/integrations/wechat/accounts//webhook"));
+        assert!(!is_webhook_path("/hooks/wechat/"));
+        assert!(!is_webhook_path("/api/integrations/wechat/accounts/wx_1/grants"));
+    }
+
+    #[test]
+    fn sha1_signature_echostr_challenge_and_xml_json_webhook_trigger_firing() {
+        let (_dir, history) = test_history();
+        let ts = now();
+
+        // 1) WeCom account with callback_token
+        let wecom_id = "wx_wecom_cb";
+        let wecom_token = "wecom_cb_token_123456";
+        let wecom_vault_key = vault_key_for_account(wecom_id);
+        save_account_secret(
+            &history,
+            None,
+            &wecom_vault_key,
+            &AccountSecret::Wecom {
+                corp_id: "ww1234567890abcdef".into(),
+                agent_id: 1000002,
+                corp_secret: "wecom_secret_0123456789abcdef".into(),
+                callback_token: Some(wecom_token.into()),
+                encoding_aes_key: None,
+            },
+        )
+        .unwrap();
+
+        // Verify local key file created with 0o600 permissions
+        let key_path = history
+            .file()
+            .parent()
+            .unwrap()
+            .join("wechat-secrets/.master.key");
+        let mode = std::fs::metadata(&key_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+
+        // 2) Official Account with callback_token
+        let oa_id = "wx_oa_cb";
+        let oa_token = "oa_cb_token_987654";
+        let oa_vault_key = vault_key_for_account(oa_id);
+        save_account_secret(
+            &history,
+            None,
+            &oa_vault_key,
+            &AccountSecret::OfficialAccount {
+                app_id: "wx1234567890abcdef".into(),
+                app_secret: "oa_app_secret_0123456789abcdef".into(),
+                callback_token: Some(oa_token.into()),
+                encoding_aes_key: None,
+            },
+        )
+        .unwrap();
+
+        {
+            let db = history.db().unwrap();
+            db.execute(
+                "INSERT INTO wechat_accounts (id, mode, label, corp_id, agent_id, vault_token_key, status, enabled, ingest_groups, created_ms, updated_ms)
+                 VALUES (?1, 'wecom', 'WeCom Ops', 'ww1234567890abcdef', 1000002, ?2, 'connected', 1, 1, ?3, ?3)",
+                params![wecom_id, wecom_vault_key, ts],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO wechat_accounts (id, mode, label, app_id, vault_token_key, status, enabled, ingest_groups, created_ms, updated_ms)
+                 VALUES (?1, 'official_account', 'Official Support', 'wx1234567890abcdef', ?2, 'connected', 1, 1, ?3, ?3)",
+                params![oa_id, oa_vault_key, ts],
+            )
+            .unwrap();
+        }
+
+        // GET echostr challenge verification for WeCom (msg_signature over token, timestamp, nonce, echostr)
+        let timestamp = "1734400000";
+        let nonce = "nonce_abc";
+        let echostr = "echo_challenge_xyz";
+        let wecom_msg_sig =
+            compute_callback_signature(wecom_token, timestamp, nonce, Some(echostr));
+        let echoed = verify_webhook_challenge(
+            &history,
+            None,
+            wecom_id,
+            &WebhookQuery {
+                signature: None,
+                msg_signature: Some(wecom_msg_sig),
+                timestamp: Some(timestamp.into()),
+                nonce: Some(nonce.into()),
+                echostr: Some(echostr.into()),
+            },
+        )
+        .unwrap();
+        assert_eq!(echoed, echostr);
+
+        // Wrong signature rejected with 401
+        let bad_challenge = verify_webhook_challenge(
+            &history,
+            None,
+            wecom_id,
+            &WebhookQuery {
+                signature: None,
+                msg_signature: Some("0".repeat(40)),
+                timestamp: Some(timestamp.into()),
+                nonce: Some(nonce.into()),
+                echostr: Some(echostr.into()),
+            },
+        )
+        .unwrap_err();
+        assert_eq!(bad_challenge.0, StatusCode::UNAUTHORIZED);
+
+        // GET echostr challenge verification for Official Account (signature over token, timestamp, nonce)
+        let oa_sig = compute_callback_signature(oa_token, timestamp, nonce, None);
+        let oa_echoed = verify_webhook_challenge(
+            &history,
+            None,
+            oa_id,
+            &WebhookQuery {
+                signature: Some(oa_sig.clone()),
+                msg_signature: None,
+                timestamp: Some(timestamp.into()),
+                nonce: Some(nonce.into()),
+                echostr: Some("oa_echo_123".into()),
+            },
+        )
+        .unwrap();
+        assert_eq!(oa_echoed, "oa_echo_123");
+
+        // Seed bots and webhook triggers accepting source "wechat"
+        let reader_bot = seed_bot(&history, "Support");
+        let denied_bot = seed_bot(&history, "Blocked");
+        {
+            let db = history.db().unwrap();
+            for aid in [wecom_id, oa_id] {
+                db.execute(
+                    "INSERT INTO wechat_bot_grants (account_id, bot_name, access, allow_groups, updated_ms)
+                     VALUES (?1, ?2, 'read', 0, ?3)",
+                    params![aid, reader_bot.name, ts],
+                )
+                .unwrap();
+                db.execute(
+                    "INSERT INTO wechat_bot_grants (account_id, bot_name, access, allow_groups, updated_ms)
+                     VALUES (?1, ?2, 'send_only', 1, ?3)",
+                    params![aid, denied_bot.name, ts],
+                )
+                .unwrap();
+            }
+        }
+
+        let (support_trig_id, blocked_trig_id) = bots::write(&history, |ctx| {
+            let (t1, _) = crate::triggers::create(
+                ctx.db,
+                &crate::triggers::CreateTrigger {
+                    name: "WeChat Support".into(),
+                    owner_bot: reader_bot.id.clone(),
+                    source_kind: "webhook".into(),
+                    config_json: json!({"accept_sources": ["wechat"]}).to_string(),
+                    remediation_scope: Some("investigate_only".into()),
+                    poll_interval_secs: None,
+                    cooldown_secs: Some(0),
+                    max_consecutive_failures: None,
+                    daily_action_cap: None,
+                    webhook_secret: None,
+                },
+                ctx.now,
+            )?
+            .unwrap();
+            let (t2, _) = crate::triggers::create(
+                ctx.db,
+                &crate::triggers::CreateTrigger {
+                    name: "WeChat Blocked".into(),
+                    owner_bot: denied_bot.id.clone(),
+                    source_kind: "webhook".into(),
+                    config_json: json!({"accept_sources": ["wechat"]}).to_string(),
+                    remediation_scope: Some("investigate_only".into()),
+                    poll_interval_secs: None,
+                    cooldown_secs: Some(0),
+                    max_consecutive_failures: None,
+                    daily_action_cap: None,
+                    webhook_secret: None,
+                },
+                ctx.now,
+            )?
+            .unwrap();
+            Ok((t1.id, t2.id))
+        })
+        .unwrap();
+
+        // POST XML inbound DM to Official Account
+        let xml_body = br#"<xml>
+            <ToUserName><![CDATA[gh_swarmhub_oa]]></ToUserName>
+            <FromUserName><![CDATA[wxid_customer_01]]></FromUserName>
+            <CreateTime>1734400100</CreateTime>
+            <MsgType><![CDATA[text]]></MsgType>
+            <Content><![CDATA[Order #99 update?]]></Content>
+            <MsgId>msg_xml_001</MsgId>
+        </xml>"#;
+
+        // Missing or wrong signature rejected with 401
+        assert_eq!(
+            ingest_webhook_payload(
+                &history,
+                None,
+                oa_id,
+                &WebhookQuery {
+                    signature: None,
+                    msg_signature: None,
+                    timestamp: Some(timestamp.into()),
+                    nonce: Some(nonce.into()),
+                    echostr: None,
+                },
+                xml_body,
+            )
+            .unwrap_err()
+            .0,
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            ingest_webhook_payload(
+                &history,
+                None,
+                oa_id,
+                &WebhookQuery {
+                    signature: Some("f".repeat(40)),
+                    msg_signature: None,
+                    timestamp: Some(timestamp.into()),
+                    nonce: Some(nonce.into()),
+                    echostr: None,
+                },
+                xml_body,
+            )
+            .unwrap_err()
+            .0,
+            StatusCode::UNAUTHORIZED
+        );
+
+        let valid_oa_query = WebhookQuery {
+            signature: Some(oa_sig),
+            msg_signature: None,
+            timestamp: Some(timestamp.into()),
+            nonce: Some(nonce.into()),
+            echostr: None,
+        };
+        let (stored_xml, trig_xml) =
+            ingest_webhook_payload(&history, None, oa_id, &valid_oa_query, xml_body).unwrap();
+        assert_eq!(stored_xml, 1);
+        assert_eq!(trig_xml, 1);
+
+        // Redelivering identical XML does NOT duplicate trigger events
+        let (stored_dup, trig_dup) =
+            ingest_webhook_payload(&history, None, oa_id, &valid_oa_query, xml_body).unwrap();
+        assert_eq!(stored_dup, 1);
+        assert_eq!(trig_dup, 0);
+
+        // POST JSON batch (1 DM + 1 group) to WeCom: DM triggers Support, group blocked by allow_groups=0, Blocked denied by send_only
+        let wecom_sig = compute_callback_signature(wecom_token, timestamp, nonce, None);
+        let wecom_query = WebhookQuery {
+            signature: Some(wecom_sig),
+            msg_signature: None,
+            timestamp: Some(timestamp.into()),
+            nonce: Some(nonce.into()),
+            echostr: None,
+        };
+        let json_body = serde_json::to_vec(&json!({
+            "messages": [
+                {
+                    "id": "msg_json_dm_1",
+                    "FromUserName": "wxid_staff_01",
+                    "SenderName": "Mei",
+                    "MsgType": "text",
+                    "Content": "Deploying release v2",
+                    "CreateTime": 1734400200i64
+                },
+                {
+                    "id": "msg_json_grp_1",
+                    "FromUserName": "wxid_staff_01",
+                    "ChatId": "12345678@chatroom",
+                    "GroupName": "Ops Group",
+                    "MsgType": "text",
+                    "Content": "Group ping",
+                    "CreateTime": 1734400201i64
+                }
+            ]
+        }))
+        .unwrap();
+        let (stored_json, trig_json) =
+            ingest_webhook_payload(&history, None, wecom_id, &wecom_query, &json_body).unwrap();
+        assert_eq!(stored_json, 2);
+        assert_eq!(trig_json, 1);
+
+        // Verify trigger_events dedupe keys and source="wechat"
+        {
+            let db = history.db().unwrap();
+            let xml_evt: i64 = db
+                .query_row(
+                    "SELECT COUNT(*) FROM trigger_events WHERE trigger_id = ?1 AND dedupe_key = ?2",
+                    params![support_trig_id, format!("wechat:{oa_id}:msg_xml_001")],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(xml_evt, 1);
+
+            let json_evt: i64 = db
+                .query_row(
+                    "SELECT COUNT(*) FROM trigger_events WHERE trigger_id = ?1 AND dedupe_key = ?2",
+                    params![support_trig_id, format!("wechat:{wecom_id}:msg_json_dm_1")],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(json_evt, 1);
+
+            let grp_evt: i64 = db
+                .query_row(
+                    "SELECT COUNT(*) FROM trigger_events WHERE trigger_id = ?1 AND dedupe_key = ?2",
+                    params![support_trig_id, format!("wechat:{wecom_id}:msg_json_grp_1")],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(grp_evt, 0);
+
+            let blocked_evts: i64 = db
+                .query_row(
+                    "SELECT COUNT(*) FROM trigger_events WHERE trigger_id = ?1",
+                    [blocked_trig_id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(blocked_evts, 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn wecom_and_official_connect_send_and_unconfirmed_handling() {
+        let (_dir, history) = test_history();
+        let send_calls = Arc::new(AtomicUsize::new(0));
+        let fail_mode = Arc::new(Mutex::new(StatusCode::OK));
+        let send_counter = Arc::clone(&send_calls);
+        let fail_state = Arc::clone(&fail_mode);
+
+        let app = AxumRouter::new()
+            .route(
+                "/cgi-bin/gettoken",
+                axum_get(|| async {
+                    Json(json!({
+                        "errcode": 0,
+                        "errmsg": "ok",
+                        "access_token": "wecom_tok_live",
+                        "expires_in": 7200
+                    }))
+                }),
+            )
+            .route(
+                "/cgi-bin/token",
+                axum_get(|| async {
+                    Json(json!({
+                        "access_token": "oa_tok_live",
+                        "expires_in": 7200
+                    }))
+                }),
+            )
+            .route(
+                "/cgi-bin/message/send",
+                axum_post(
+                    move |AxumState((cnt, status_lock)): AxumState<(
+                        Arc<AtomicUsize>,
+                        Arc<Mutex<StatusCode>>,
+                    )>| async move {
+                        let n = cnt.fetch_add(1, Ordering::SeqCst) + 1;
+                        let code = *status_lock.lock().unwrap();
+                        if code != StatusCode::OK {
+                            return (
+                                code,
+                                Json(json!({ "errcode": -1, "errmsg": "upstream failure" })),
+                            )
+                                .into_response();
+                        }
+                        (
+                            StatusCode::OK,
+                            Json(json!({
+                                "errcode": 0,
+                                "errmsg": "ok",
+                                "msgid": format!("wecom_msg_{n}")
+                            })),
+                        )
+                            .into_response()
+                    },
+                )
+                .with_state((send_counter, fail_state)),
+            )
+            .route(
+                "/cgi-bin/message/custom/send",
+                axum_post(|| async {
+                    Json(json!({
+                        "errcode": 0,
+                        "errmsg": "ok"
+                    }))
+                }),
+            );
+
+        let base = spawn_mock_server(app).await;
+        let mgr = WeChatManager::new(history.clone(), &base, &base);
+        register_manager_for_test(&history, Arc::clone(&mgr));
+
+        let wecom = connect_wecom_account(
+            &history,
+            None,
+            &mgr,
+            "ww1234567890abcdef",
+            1000002,
+            "wecom_corp_secret_1234567890",
+            Some("wecom_cb_tok"),
+            None,
+            Some("WeCom Ops"),
+            None,
+            None,
+            None,
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(wecom.mode, "wecom");
+        assert_eq!(wecom.status, "connected");
+        assert_eq!(wecom.corp_id.as_deref(), Some("ww1234567890abcdef"));
+        assert_eq!(wecom.agent_id, Some(1000002));
+
+        let oa = connect_official_account(
+            &history,
+            None,
+            &mgr,
+            "wx1234567890abcdef",
+            "oa_secret_1234567890abcdef",
+            Some("oa_cb_tok"),
+            None,
+            Some("Support OA"),
+            Some("gh_support"),
+            Some("SwarmHub Support"),
+            None,
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(oa.mode, "official_account");
+        assert_eq!(oa.status, "connected");
+        assert_eq!(oa.app_id.as_deref(), Some("wx1234567890abcdef"));
+
+        let bot = seed_bot(&history, "Dispatcher");
+        {
+            let db = history.db().unwrap();
+            set_bot_grant(&db, &bot.name, "read_send", Some(&wecom.id), Some(false), now())
+                .unwrap()
+                .unwrap();
+        }
+
+        let dm = "wxid_recipient_01";
+        let res_str = execute_bot_command_for_launch(
+            &history,
+            None,
+            &mgr,
+            &bot,
+            None,
+            Command::Send {
+                account_id: Some(wecom.id.clone()),
+                chat_id: dm.into(),
+                recipient_name: Some("Lin".into()),
+                body: "Release is live!".into(),
+                reply_to: None,
+            },
+        )
+        .await
+        .unwrap();
+        let res: Value = serde_json::from_str(&res_str).unwrap();
+        assert_eq!(res["status"], "sent");
+        assert_eq!(res["provider_msg_id"], "wecom_msg_1");
+        assert_eq!(send_calls.load(Ordering::SeqCst), 1);
+
+        // 500 / 408 / 429 must yield SendError::Unconfirmed
+        for ambiguous in [
+            StatusCode::INTERNAL_SERVER_ERROR,
+            StatusCode::REQUEST_TIMEOUT,
+            StatusCode::TOO_MANY_REQUESTS,
+        ] {
+            *fail_mode.lock().unwrap() = ambiguous;
+            let err = mgr
+                .send_message_for_account(&wecom.id, None, dm, "retry probe", None)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, SendError::Unconfirmed(_)),
+                "expected Unconfirmed for {ambiguous}, got {err:?}"
+            );
+        }
+
+        // 400 Bad Request must yield SendError::NotSent
+        *fail_mode.lock().unwrap() = StatusCode::BAD_REQUEST;
+        let err = mgr
+            .send_message_for_account(&wecom.id, None, dm, "bad payload", None)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, SendError::NotSent(_)), "got {err:?}");
+        mgr.clear_token_cache();
+    }
+
+    #[tokio::test]
+    async fn poller_preserves_qr_during_pairing_and_syncs_only_after_connected() {
+        let (_dir, history) = test_history();
+        let status_hits = Arc::new(AtomicUsize::new(0));
+        let sync_hits = Arc::new(AtomicUsize::new(0));
+        let status_hits_c = Arc::clone(&status_hits);
+        let sync_hits_c = Arc::clone(&sync_hits);
+
+        let app = AxumRouter::new()
+            .route(
+                "/sessions/{id}/start",
+                axum_post(|| async {
+                    Json(json!({
+                        "status": "pairing",
+                        "qr": "https://login.weixin.qq.com/l/PAIRING_QR_1",
+                        "qr_expires_ms": 9_999_999_999_i64
+                    }))
+                }),
+            )
+            .route(
+                "/sessions/{id}/status",
+                axum_get(move || {
+                    let hits = Arc::clone(&status_hits_c);
+                    async move {
+                        let n = hits.fetch_add(1, Ordering::SeqCst);
+                        match n {
+                            0 => (StatusCode::OK, Json(json!({ "status": "pairing" }))).into_response(),
+                            1 => (StatusCode::SERVICE_UNAVAILABLE, "bridge busy").into_response(),
+                            _ => (
+                                StatusCode::OK,
+                                Json(json!({
+                                    "status": "connected",
+                                    "display_name": "Konrad WeChat",
+                                    "account_handle": "wxid_paired_12345"
+                                })),
+                            )
+                                .into_response(),
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/sessions/{id}/sync",
+                axum_post(move || {
+                    let hits = Arc::clone(&sync_hits_c);
+                    async move {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        Json(json!({
+                            "messages": [{
+                                "id": "wx_pair_sync_1",
+                                "chat_id": "wxid_friend_01",
+                                "chat_type": "user",
+                                "chat_title": "Wei",
+                                "is_group": false,
+                                "sender_id": "wxid_friend_01",
+                                "sender_name": "Wei",
+                                "from_me": false,
+                                "body": "Welcome back!"
+                            }]
+                        }))
+                    }
+                }),
+            );
+
+        let bridge_base = spawn_mock_server(app).await;
+        let mgr = WeChatManager::new(history.clone(), "http://127.0.0.1:1", "http://127.0.0.1:1");
+
+        let acct = connect_browser_bridge_account(
+            &history,
+            None,
+            &mgr,
+            Some("Pairing WeChat"),
+            Some(&bridge_base),
+            Some("bridge_tok"),
+            Some("browser_box"),
+            None,
+            true,
+        )
+        .await
+        .unwrap();
+        mgr.stop_poller(&acct.id);
+
+        assert_eq!(acct.status, "pairing");
+        assert_eq!(
+            acct.qr.as_deref(),
+            Some("https://login.weixin.qq.com/l/PAIRING_QR_1")
+        );
+
+        // Reset hit counters and seed deterministic pairing state
+        status_hits.store(0, Ordering::SeqCst);
+        sync_hits.store(0, Ordering::SeqCst);
+        {
+            let db = history.db().unwrap();
+            db.execute(
+                "UPDATE wechat_accounts SET status = 'pairing', last_error = NULL WHERE id = ?1",
+                [&acct.id],
+            )
+            .unwrap();
+        }
+        mgr.set_live_state(
+            &acct.id,
+            crate::wechat_runtime::LiveState {
+                status: "pairing".into(),
+                last_error: None,
+                qr: Some("https://login.weixin.qq.com/l/PAIRING_QR_1".into()),
+                qr_expires_ms: Some(9_999_999_999),
+            },
+        );
+
+        // Tick 1: still pairing without qr -> QR preserved, /sync NOT called
+        assert_eq!(mgr.poll_bridge_once(&acct.id, None).await.unwrap(), true);
+        assert_eq!(sync_hits.load(Ordering::SeqCst), 0);
+        let live1 = mgr.live_state(&acct.id).unwrap();
+        assert_eq!(live1.status, "pairing");
+        assert_eq!(
+            live1.qr.as_deref(),
+            Some("https://login.weixin.qq.com/l/PAIRING_QR_1")
+        );
+
+        // Tick 2: transient status error while pairing -> QR still preserved, /sync NOT called
+        assert!(mgr.poll_bridge_once(&acct.id, None).await.is_err());
+        assert_eq!(sync_hits.load(Ordering::SeqCst), 0);
+        let live2 = mgr.live_state(&acct.id).unwrap();
+        assert_eq!(live2.status, "pairing");
+        assert_eq!(
+            live2.qr.as_deref(),
+            Some("https://login.weixin.qq.com/l/PAIRING_QR_1")
+        );
+        assert!(live2.last_error.is_some());
+
+        // Tick 3: transitions to connected -> metadata persisted, QR cleared, /sync NOT called yet
+        assert_eq!(mgr.poll_bridge_once(&acct.id, None).await.unwrap(), true);
+        assert_eq!(sync_hits.load(Ordering::SeqCst), 0);
+        let live3 = mgr.live_state(&acct.id).unwrap();
+        assert_eq!(live3.status, "connected");
+        assert!(live3.qr.is_none());
+        {
+            let db = history.db().unwrap();
+            let (st, dn, handle): (String, Option<String>, Option<String>) = db
+                .query_row(
+                    "SELECT status, display_name, account_handle FROM wechat_accounts WHERE id = ?1",
+                    [&acct.id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .unwrap();
+            assert_eq!(st, "connected");
+            assert_eq!(dn.as_deref(), Some("Konrad WeChat"));
+            assert_eq!(handle.as_deref(), Some("wxid_paired_12345"));
+        }
+
+        // Tick 4: now connected -> calls sync_bridge_once
+        assert_eq!(mgr.poll_bridge_once(&acct.id, None).await.unwrap(), true);
+        assert_eq!(sync_hits.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn allow_groups_fails_closed_escape_like_and_sql_chat_allowlist() {
+        let (_dir, history) = test_history();
+        let mgr = WeChatManager::new(history.clone(), "http://127.0.0.1:1", "http://127.0.0.1:1");
+        let ts = now();
+        let acct_id = "wx_guard_test";
+        let allowed_dm = "wxid_vip_client_01";
+        let other_dm = "wxid_other_user_02";
+        let group_chat = "99887766@chatroom";
+
+        let bot = seed_bot(&history, "Analyst");
+        {
+            let db = history.db().unwrap();
+            db.execute(
+                "INSERT INTO wechat_accounts (id, mode, label, status, enabled, ingest_groups, created_ms, updated_ms)
+                 VALUES (?1, 'wecom', 'WeCom', 'connected', 1, 1, ?2, ?2)",
+                params![acct_id, ts],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO wechat_bot_grants (account_id, bot_name, access, allow_groups, chat_allowlist, updated_ms)
+                 VALUES (?1, ?2, 'read_draft', 0, ?3, ?4)",
+                params![
+                    acct_id,
+                    bot.name,
+                    serde_json::to_string(&vec![allowed_dm]).unwrap(),
+                    ts,
+                ],
+            )
+            .unwrap();
+
+            // Seed 10 newer unallowlisted chats + 1 older allowlisted chat to prove SQL pushdown
+            for i in 0..10 {
+                let cid = format!("wxid_other_{i:04}");
+                db.execute(
+                    "INSERT INTO wechat_chats (account_id, chat_id, chat_type, title, is_group, last_message_ms)
+                     VALUES (?1, ?2, 'user', 'Other', 0, ?3)",
+                    params![acct_id, cid, ts + 1000 + i],
+                )
+                .unwrap();
+            }
+            db.execute(
+                "INSERT INTO wechat_chats (account_id, chat_id, chat_type, title, is_group, last_message_ms)
+                 VALUES (?1, ?2, 'user', 'VIP Client', 0, ?3)",
+                params![acct_id, allowed_dm, ts],
+            )
+            .unwrap();
+            // Multi-person room with is_group = 0 but chat_type != 'user' -> fail closed
+            db.execute(
+                "INSERT INTO wechat_chats (account_id, chat_id, chat_type, title, is_group, last_message_ms)
+                 VALUES (?1, 'room_non_user', 'room', 'Side Room', 0, ?2)",
+                params![acct_id, ts],
+            )
+            .unwrap();
+
+            // Verify fail-closed chat_is_group on canonical user, group, room, and unresolved target
+            assert!(!chat_is_group(&db, acct_id, allowed_dm));
+            assert!(!chat_is_group(&db, acct_id, other_dm));
+            assert!(chat_is_group(&db, acct_id, group_chat));
+            assert!(chat_is_group(&db, acct_id, "room_non_user"));
+            assert!(chat_is_group(&db, acct_id, "unresolved_target"));
+
+            // Seed messages for FTS5 + LIKE wildcard escaping + fail-closed search checks
+            for (id, chat_id, body) in [
+                ("m1", allowed_dm, "secretword 100% discount foo_bar 上海"),
+                ("m2", allowed_dm, "1000 discount fooxbar"),
+                ("m3", "room_non_user", "secretword 100% 上海 room"),
+                ("m4", "orphan_chat", "secretword 100% 上海 orphan"),
+            ] {
+                db.execute(
+                    "INSERT INTO wechat_messages (id, account_id, chat_id, sender_id, sender_name, from_me, body, timestamp_ms)
+                     VALUES (?1, ?2, ?3, 'S1', 'Sender', 0, ?4, ?5)",
+                    params![id, acct_id, chat_id, body, ts],
+                )
+                .unwrap();
+            }
+
+            let dm_only_grant = ResolvedGrant {
+                account_id: acct_id.into(),
+                account_label: "WeCom".into(),
+                account_handle: None,
+                account_display_name: None,
+                allow_groups: false,
+                chat_allowlist: Vec::new(),
+            };
+
+            let fts_hits =
+                search_wechat_messages(&db, &dm_only_grant, None, "secretword", "secretword", 10)
+                    .unwrap();
+            let ids: Vec<&str> = fts_hits.iter().filter_map(|v| v["id"].as_str()).collect();
+            assert_eq!(ids, vec!["m1"]);
+
+            let cjk_hits = search_wechat_messages(
+                &db,
+                &dm_only_grant,
+                None,
+                "上海",
+                "\"__no_fts_match__\"",
+                10,
+            )
+            .unwrap();
+            let ids: Vec<&str> = cjk_hits.iter().filter_map(|v| v["id"].as_str()).collect();
+            assert_eq!(ids, vec!["m1"]);
+
+            assert_eq!(escape_like_pattern("100%_\\x"), "100\\%\\_\\\\x");
+            let pct_hits = search_wechat_messages(
+                &db,
+                &dm_only_grant,
+                None,
+                "100%",
+                "\"__no_fts_match__\"",
+                10,
+            )
+            .unwrap();
+            let ids: Vec<&str> = pct_hits.iter().filter_map(|v| v["id"].as_str()).collect();
+            assert_eq!(ids, vec!["m1"]);
+
+            let underscore_hits = search_wechat_messages(
+                &db,
+                &dm_only_grant,
+                None,
+                "foo_bar",
+                "\"__no_fts_match__\"",
+                10,
+            )
+            .unwrap();
+            let ids: Vec<&str> = underscore_hits
+                .iter()
+                .filter_map(|v| v["id"].as_str())
+                .collect();
+            assert_eq!(ids, vec!["m1"]);
+
+            let all_grant = ResolvedGrant {
+                allow_groups: true,
+                ..dm_only_grant
+            };
+            let all_hits =
+                search_wechat_messages(&db, &all_grant, None, "secretword", "secretword", 10)
+                    .unwrap();
+            assert_eq!(all_hits.len(), 3);
+        }
+
+        // LIMIT 1 must still return the older allowlisted chat (proves SQL pushdown)
+        let chats_json = execute_bot_command_for_launch(
+            &history,
+            None,
+            &mgr,
+            &bot,
+            None,
+            Command::Chats {
+                account_id: Some(acct_id.into()),
+                limit: Some(1),
+            },
+        )
+        .await
+        .unwrap();
+        let chats_val: Value = serde_json::from_str(&chats_json).unwrap();
+        let chats = chats_val["chats"].as_array().unwrap();
+        assert_eq!(chats.len(), 1);
+        assert_eq!(chats[0]["chat_id"], allowed_dm);
+
+        // Reading unallowlisted chat is denied
+        let err = execute_bot_command_for_launch(
+            &history,
+            None,
+            &mgr,
+            &bot,
+            None,
+            Command::Read {
+                account_id: Some(acct_id.into()),
+                chat_id: other_dm.into(),
+                limit: None,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("allowlist"), "{err}");
+
+        // Clear allowlist and verify fail-closed group enforcement on Draft
+        {
+            let db = history.db().unwrap();
+            db.execute(
+                "UPDATE wechat_bot_grants SET chat_allowlist = NULL WHERE account_id = ?1",
+                [acct_id],
+            )
+            .unwrap();
+        }
+        for blocked_target in [group_chat, "room_non_user", "unresolved_group_id"] {
+            let err = execute_bot_command_for_launch(
+                &history,
+                None,
+                &mgr,
+                &bot,
+                None,
+                Command::Draft {
+                    account_id: Some(acct_id.into()),
+                    chat_id: blocked_target.into(),
+                    recipient_name: None,
+                    body: "Hello".into(),
+                    reply_to: None,
+                },
+            )
+            .await
+            .unwrap_err();
+            assert!(err.contains("group chat"), "target={blocked_target}: {err}");
+        }
+    }
+
+    #[tokio::test]
+    async fn execute_claimed_draft_sets_in_flight_sentinel_and_cards_close_on_approve_reject() {
+        let (_dir, history) = test_history();
+        let bot = seed_bot(&history, "Jarvis");
+        let hist_for_mock = history.clone();
+        let saw_sentinel = Arc::new(AtomicUsize::new(0));
+        let saw_sentinel_c = Arc::clone(&saw_sentinel);
+
+        let app = AxumRouter::new()
+            .route(
+                "/cgi-bin/gettoken",
+                axum_get(|| async {
+                    Json(json!({
+                        "errcode": 0,
+                        "errmsg": "ok",
+                        "access_token": "tok_inflight",
+                        "expires_in": 7200
+                    }))
+                }),
+            )
+            .route(
+                "/cgi-bin/message/send",
+                axum_post(move || {
+                    let h = hist_for_mock.clone();
+                    let flag = Arc::clone(&saw_sentinel_c);
+                    async move {
+                        let db = h.db().unwrap();
+                        let (st, err): (String, Option<String>) = db
+                            .query_row(
+                                "SELECT status, error FROM wechat_drafts WHERE id = 'draft_inflight'",
+                                [],
+                                |r| Ok((r.get(0)?, r.get(1)?)),
+                            )
+                            .unwrap();
+                        let ready = ready_approved_draft_ids(&db).unwrap();
+                        if st == "approved"
+                            && err.as_deref() == Some(IN_FLIGHT_ERROR)
+                            && !ready.contains(&"draft_inflight".to_owned())
+                        {
+                            flag.fetch_add(1, Ordering::SeqCst);
+                        }
+                        Json(json!({
+                            "errcode": 0,
+                            "errmsg": "ok",
+                            "msgid": "wecom_sent_1"
+                        }))
+                    }
+                }),
+            );
+        let api_base = spawn_mock_server(app).await;
+        let mgr = WeChatManager::new(history.clone(), &api_base, &api_base);
+
+        let ts = now();
+        let vault_key = vault_key_for_account("wx_inflight");
+        save_account_secret(
+            &history,
+            None,
+            &vault_key,
+            &AccountSecret::Wecom {
+                corp_id: "ww1234567890abcdef".into(),
+                agent_id: 1000002,
+                corp_secret: "wecom_secret_0123456789abcdef".into(),
+                callback_token: None,
+                encoding_aes_key: None,
+            },
+        )
+        .unwrap();
+
+        let (card1_id, card2_id) = {
+            let mut db = history.db().unwrap();
+            let tx = db.transaction().unwrap();
+            tx.execute(
+                "INSERT INTO wechat_accounts (id, mode, label, corp_id, agent_id, vault_token_key, status, enabled, created_ms, updated_ms)
+                 VALUES ('wx_inflight', 'wecom', 'WeCom', 'ww1234567890abcdef', 1000002, ?1, 'connected', 1, ?2, ?2)",
+                params![vault_key, ts],
+            )
+            .unwrap();
+            let card1_text = format_wechat_draft_card_markdown(
+                "wxid_alice_01",
+                "Alice",
+                "WeCom",
+                "Hi Alice",
+                None,
+            );
+            let c1 = create_approval_card_in_tx(
+                &tx,
+                &bot,
+                None,
+                "draft_inflight",
+                &card1_text,
+                ts,
+            )
+            .unwrap();
+            let card2_text = format_wechat_draft_card_markdown(
+                "wxid_bob_02",
+                "Bob",
+                "WeCom",
+                "Hi Bob",
+                None,
+            );
+            let c2 = create_approval_card_in_tx(
+                &tx,
+                &bot,
+                None,
+                "draft_reject_card",
+                &card2_text,
+                ts,
+            )
+            .unwrap();
+            tx.execute(
+                "INSERT INTO wechat_drafts (id, account_id, bot_name, chat_id, recipient_name, body, status, card_id, created_ms, updated_ms)
+                 VALUES ('draft_inflight', 'wx_inflight', 'Jarvis', 'wxid_alice_01', 'Alice', 'Hi Alice', 'pending', ?1, ?2, ?2)",
+                params![c1.to_string(), ts],
+            )
+            .unwrap();
+            tx.execute(
+                "INSERT INTO wechat_drafts (id, account_id, bot_name, chat_id, recipient_name, body, status, card_id, created_ms, updated_ms)
+                 VALUES ('draft_reject_card', 'wx_inflight', 'Jarvis', 'wxid_bob_02', 'Bob', 'Hi Bob', 'pending', ?1, ?2, ?2)",
+                params![c2.to_string(), ts],
+            )
+            .unwrap();
+            tx.execute(
+                "INSERT INTO wechat_drafts (id, account_id, bot_name, chat_id, recipient_name, body, status, error, created_ms, updated_ms)
+                 VALUES ('draft_approved_no_err', 'wx_inflight', 'Jarvis', 'wxid_eve_03', 'Eve', 'In flight', 'approved', NULL, ?1, ?1)",
+                [ts],
+            )
+            .unwrap();
+            tx.commit().unwrap();
+            (c1, c2)
+        };
+
+        // Approving draft sets IN_FLIGHT_ERROR before network call, sends, clears error, and closes card as 'answered'
+        let sent = approve_draft(&history, None, &mgr, "draft_inflight")
+            .await
+            .unwrap();
+        assert_eq!(saw_sentinel.load(Ordering::SeqCst), 1);
+        assert_eq!(sent.status, "sent");
+        assert!(sent.error.is_none());
+        assert_eq!(sent.provider_msg_id.as_deref(), Some("wecom_sent_1"));
+        {
+            let db = history.db().unwrap();
+            let state: String = db
+                .query_row("SELECT state FROM bot_cards WHERE id = ?1", [card1_id], |r| r.get(0))
+                .unwrap();
+            assert_eq!(state, "answered");
+        }
+
+        // Rejecting draft closes its linked chat card as 'withdrawn'
+        let rejected =
+            reject_draft(&history, "draft_reject_card", Some("Not needed"), false).unwrap();
+        assert_eq!(rejected.status, "rejected");
+        {
+            let db = history.db().unwrap();
+            let state: String = db
+                .query_row("SELECT state FROM bot_cards WHERE id = ?1", [card2_id], |r| r.get(0))
+                .unwrap();
+            assert_eq!(state, "withdrawn");
+        }
+
+        // Dismissing an approved draft with error == NULL is rejected with 409 CONFLICT
+        let (code, _) = reject_draft(&history, "draft_approved_no_err", None, true).unwrap_err();
+        assert_eq!(code, StatusCode::CONFLICT);
+    }
+
+    #[tokio::test]
+    async fn patch_account_http_validates_secrets_vault_key_and_bridge() {
+        let (_dir, history) = test_history();
+        let app = AxumRouter::new()
+            .route(
+                "/cgi-bin/gettoken",
+                axum_get(|| async {
+                    Json(json!({
+                        "errcode": 0,
+                        "errmsg": "ok",
+                        "access_token": "tok_rotated",
+                        "expires_in": 7200
+                    }))
+                }),
+            )
+            .route(
+                "/sessions/{id}/status",
+                axum_get(|| async {
+                    Json(json!({
+                        "status": "pairing",
+                        "qr": "https://login.weixin.qq.com/l/PATCH_QR",
+                        "qr_expires_ms": 9_999_999_999_i64
+                    }))
+                }),
+            );
+        let mock_base = spawn_mock_server(app).await;
+        let mgr = WeChatManager::new(history.clone(), &mock_base, &mock_base);
+        register_manager_for_test(&history, Arc::clone(&mgr));
+        let ws = test_workspace(&history);
+        let ts = now();
+
+        // 1) Corrupt stored secret file -> patching bridge_token returns 500 and preserves file
+        let corrupt_key = vault_key_for_account("wx_corrupt");
+        save_account_secret(
+            &history,
+            None,
+            &corrupt_key,
+            &AccountSecret::BrowserBridge {
+                bridge_token: Some("old_tok".into()),
+                session_token: Some("sess_must_not_be_wiped".into()),
+            },
+        )
+        .unwrap();
+        let secret_file = history
+            .file()
+            .parent()
+            .unwrap()
+            .join("wechat-secrets")
+            .join(format!("{corrupt_key}.enc"));
+        std::fs::write(&secret_file, b"corrupt-ciphertext").unwrap();
+        {
+            let db = history.db().unwrap();
+            db.execute(
+                "INSERT INTO wechat_accounts (id, mode, label, vault_token_key, status, enabled, created_ms, updated_ms)
+                 VALUES ('wx_corrupt', 'browser_bridge', 'Corrupt', ?1, 'disconnected', 0, ?2, ?2)",
+                params![corrupt_key, ts],
+            )
+            .unwrap();
+        }
+        let mut p1 = empty_patch();
+        p1.bridge_token = Some("new_tok".into());
+        let resp = patch_account_http(State(ws.clone()), Path("wx_corrupt".into()), Json(p1)).await;
+        assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(std::fs::read(&secret_file).unwrap(), b"corrupt-ciphertext");
+
+        // 2) NULL vault_token_key is persisted when saving bridge_token; enabling without bridge_url returns 400
+        {
+            let db = history.db().unwrap();
+            db.execute(
+                "INSERT INTO wechat_accounts (id, mode, label, vault_token_key, bridge_config_json, status, enabled, created_ms, updated_ms)
+                 VALUES ('wx_nullkey', 'browser_bridge', 'NullKey', NULL, '{\"bridge_url\":null,\"session_mode\":\"browser_box\",\"has_session\":false}', 'disconnected', 0, ?1, ?1)",
+                [ts],
+            )
+            .unwrap();
+        }
+        let mut p2 = empty_patch();
+        p2.bridge_token = Some("fresh_tok".into());
+        let resp = patch_account_http(State(ws.clone()), Path("wx_nullkey".into()), Json(p2)).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        {
+            let db = history.db().unwrap();
+            let stored_key: Option<String> = db
+                .query_row(
+                    "SELECT vault_token_key FROM wechat_accounts WHERE id = 'wx_nullkey'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(
+                stored_key.as_deref(),
+                Some(vault_key_for_account("wx_nullkey").as_str())
+            );
+        }
+
+        if std::env::var("SWARMHUB_WECHAT_BRIDGE_URL").is_err() {
+            let mut p_enable_no_url = empty_patch();
+            p_enable_no_url.enabled = Some(true);
+            let resp = patch_account_http(
+                State(ws.clone()),
+                Path("wx_nullkey".into()),
+                Json(p_enable_no_url),
+            )
+            .await;
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        }
+
+        // SSRF bridge_url rejected with 400
+        let mut p_bad_url = empty_patch();
+        p_bad_url.bridge_url = Some("http://169.254.169.254/latest".into());
+        let resp =
+            patch_account_http(State(ws.clone()), Path("wx_nullkey".into()), Json(p_bad_url)).await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+        // Enabling browser_bridge with valid bridge_url probes live status ('pairing', not blindly 'connected')
+        let mut p_enable = empty_patch();
+        p_enable.enabled = Some(true);
+        p_enable.bridge_url = Some(mock_base.clone());
+        let resp =
+            patch_account_http(State(ws.clone()), Path("wx_nullkey".into()), Json(p_enable)).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        mgr.stop_poller("wx_nullkey");
+        {
+            let db = history.db().unwrap();
+            let (en, st): (i64, String) = db
+                .query_row(
+                    "SELECT enabled, status FROM wechat_accounts WHERE id = 'wx_nullkey'",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!(en, 1);
+            assert_eq!(st, "pairing");
+        }
+
+        // 3) Disabled WeCom account stays 'disconnected' when rotating corp_secret
+        let wecom_key = vault_key_for_account("wx_disabled_wecom");
+        save_account_secret(
+            &history,
+            None,
+            &wecom_key,
+            &AccountSecret::Wecom {
+                corp_id: "ww1234567890abcdef".into(),
+                agent_id: 1000002,
+                corp_secret: "old_corp_secret_1234567890".into(),
+                callback_token: None,
+                encoding_aes_key: None,
+            },
+        )
+        .unwrap();
+        {
+            let db = history.db().unwrap();
+            db.execute(
+                "INSERT INTO wechat_accounts (id, mode, label, corp_id, agent_id, vault_token_key, status, enabled, created_ms, updated_ms)
+                 VALUES ('wx_disabled_wecom', 'wecom', 'DisabledWeCom', 'ww1234567890abcdef', 1000002, ?1, 'disconnected', 0, ?2, ?2)",
+                params![wecom_key, ts],
+            )
+            .unwrap();
+        }
+        let mut p_rot = empty_patch();
+        p_rot.corp_secret = Some("rotated_corp_secret_1234567890".into());
+        let resp = patch_account_http(
+            State(ws.clone()),
+            Path("wx_disabled_wecom".into()),
+            Json(p_rot),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        {
+            let db = history.db().unwrap();
+            let (en, st): (i64, String) = db
+                .query_row(
+                    "SELECT enabled, status FROM wechat_accounts WHERE id = 'wx_disabled_wecom'",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!(en, 0);
+            assert_eq!(st, "disconnected");
+        }
+    }
+
+    #[tokio::test]
+    async fn put_grants_http_propagates_revocation_delete_error() {
+        let (_dir, history) = test_history();
+        let ws = test_workspace(&history);
+        let ts = now();
+        {
+            let db = history.db().unwrap();
+            db.execute(
+                "INSERT INTO wechat_accounts (id, mode, label, status, enabled, created_ms, updated_ms)
+                 VALUES ('wx_grants_err', 'wecom', 'Grants', 'connected', 1, ?1, ?1)",
+                [ts],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO wechat_bot_grants (account_id, bot_name, access, allow_groups, updated_ms)
+                 VALUES ('wx_grants_err', 'Jarvis', 'read', 0, ?1)",
+                [ts],
+            )
+            .unwrap();
+            db.execute(
+                "CREATE TRIGGER fail_wechat_grant_delete BEFORE DELETE ON wechat_bot_grants
+                 BEGIN
+                     SELECT RAISE(ABORT, 'simulated delete failure');
+                 END",
+                [],
+            )
+            .unwrap();
+        }
+
+        let resp = put_grants_http(
+            State(ws.clone()),
+            Path("wx_grants_err".into()),
+            Json(PutGrantsBody::Batch {
+                grants: vec![GrantEntryInput {
+                    bot_name: "Jarvis".into(),
+                    access: "none".into(),
+                    allow_groups: false,
+                    chat_allowlist: None,
+                }],
+            }),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+
+        let resp2 = put_grants_http(
+            State(ws.clone()),
+            Path("wx_grants_err".into()),
+            Json(PutGrantsBody::Batch {
+                grants: vec![GrantEntryInput {
+                    bot_name: "Jarvis".into(),
+                    access: "read_draft".into(),
+                    allow_groups: false,
+                    chat_allowlist: None,
+                }],
+            }),
+        )
+        .await;
+        assert_eq!(resp2.status(), StatusCode::INTERNAL_SERVER_ERROR);
+
+        let count: i64 = history
+            .db()
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM wechat_bot_grants WHERE account_id = 'wx_grants_err'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 1);
+    }
+
+    #[test]
+    fn parse_cli_covers_all_wechat_subcommands() {
+        let parse = |line: &str| {
+            let parts: Vec<String> = line.split_whitespace().map(str::to_owned).collect();
+            parse_cli(&parts)
+        };
+        assert!(matches!(
+            parse("chats --account wx1 --limit 10").unwrap(),
+            Command::Chats { account_id: Some(ref a), limit: Some(10) } if a == "wx1"
+        ));
+        assert!(matches!(
+            parse("search invoice --chat wxid_123 --limit 5").unwrap(),
+            Command::Search { ref query, chat_id: Some(ref c), limit: Some(5), .. }
+            if query == "invoice" && c == "wxid_123"
+        ));
+        assert!(matches!(
+            parse("read wxid_123 --limit 20").unwrap(),
+            Command::Read { ref chat_id, limit: Some(20), .. } if chat_id == "wxid_123"
+        ));
+        assert!(matches!(
+            parse("draft wxid_123 Hello world --recipient Lin --reply-to msg1").unwrap(),
+            Command::Draft { ref chat_id, ref body, recipient_name: Some(ref r), reply_to: Some(ref rt), .. }
+            if chat_id == "wxid_123" && body == "Hello world" && r == "Lin" && rt == "msg1"
+        ));
+        assert!(matches!(
+            parse("send wxid_123 Shipped --account wx1").unwrap(),
+            Command::Send { account_id: Some(ref a), ref chat_id, ref body, .. }
+            if a == "wx1" && chat_id == "wxid_123" && body == "Shipped"
+        ));
+        assert!(parse("approve d1").is_err());
+    }
+}

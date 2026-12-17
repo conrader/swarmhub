@@ -22,7 +22,7 @@ use crate::{
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 use ring::{
     aead::{AES_256_GCM, Aad, LessSafeKey, NONCE_LEN, Nonce, UnboundKey},
-    constant_time, digest,
+    digest,
     rand::{SecureRandom, SystemRandom},
 };
 use rusqlite::{Connection, OptionalExtension, params};
@@ -266,7 +266,18 @@ pub(crate) fn verify_callback_signature(
         return false;
     }
     let expected = compute_callback_signature(token, timestamp, nonce, encrypt_or_echostr);
-    constant_time::verify_slices_are_equal(expected.as_bytes(), provided.as_bytes()).is_ok()
+    constant_time_eq(expected.as_bytes(), provided.as_bytes())
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= std::hint::black_box(x ^ y);
+    }
+    diff == 0
 }
 
 /// Extracts `<Encrypt>` from XML or `"encrypt"` / `"Encrypt"` from JSON if present.
@@ -1169,6 +1180,7 @@ impl WeChatManager {
             .remove(account_id);
     }
 
+    #[cfg(test)]
     pub(crate) fn clear_token_cache(&self) {
         self.token_cache
             .lock()

@@ -12,6 +12,7 @@ struct IntegrationsHubView: View {
     nonisolated static func disconnectDialogTitle(for account: IntegrationAccount?) -> String {
         if account?.telegram != nil { return "Remove Telegram account?" }
         if account?.line != nil { return "Remove LINE account?" }
+        if account?.wechat != nil { return "Remove WeChat account?" }
         guard let whatsapp = account?.whatsapp else { return "Disconnect account?" }
         return whatsapp.canPause ? "Disconnect account?" : "Log out WhatsApp account?"
     }
@@ -77,6 +78,7 @@ private struct IntegrationsHubContent: View {
     @State private var showOAuthSetup = false
     @State private var showTelegramConnect = false
     @State private var showLineConnect = false
+    @State private var showWeChatConnect = false
     @State private var disconnectCandidate: IntegrationAccount?
     @State private var defaultsAccount: IntegrationAccount?
     @State private var draftDecisions = IntegrationDraftDecisions()
@@ -181,6 +183,25 @@ private struct IntegrationsHubContent: View {
                 selected = .line
             }
         }
+        .sheet(isPresented: $showWeChatConnect) {
+            let listing = listings[.wechat]
+            WeChatConnectSheet(
+                vaultReady: listing?.vaultReady ?? true,
+                wecomReady: listing?.wechatWecomReady ?? true,
+                officialAccountReady: listing?.wechatOfficialAccountReady ?? true,
+                bridgeReady: listing?.wechatBridgeReady ?? false,
+                bridgeHint: listing?.bridgeHint
+            ) { payload in
+                let api = try client()
+                let created = try await api.wechatCreateAccount(payload)
+                let refreshed = try await api.integrationAccounts(.wechat)
+                guard isCurrentServer else { return }
+                record(refreshed, for: .wechat)
+                accountFeedback[created.id] = nil
+                notices[.wechat] = nil
+                selected = .wechat
+            }
+        }
         .confirmationDialog(
             IntegrationsHubView.disconnectDialogTitle(for: disconnectCandidate),
             isPresented: Binding(
@@ -202,6 +223,13 @@ private struct IntegrationsHubContent: View {
                     perform(.line) { client in
                         _ = try await client.lineDeleteAccount(accountId: line.id)
                         accountFeedback[line.id] = nil
+                    }
+                }
+            } else if let wechat = account.wechat {
+                Button("Remove", role: .destructive) {
+                    perform(.wechat) { client in
+                        _ = try await client.wechatDeleteAccount(accountId: wechat.id)
+                        accountFeedback[wechat.id] = nil
                     }
                 }
             } else if let whatsapp = account.whatsapp {
@@ -229,6 +257,8 @@ private struct IntegrationsHubContent: View {
             if account.telegram != nil {
                 Text("Bots will lose access to \(account.name), and its stored credentials and synced messages will be removed from SwarmHub.")
             } else if account.line != nil {
+                Text("Bots will lose access to \(account.name), and its stored credentials and synced messages will be removed from SwarmHub.")
+            } else if account.wechat != nil {
                 Text("Bots will lose access to \(account.name), and its stored credentials and synced messages will be removed from SwarmHub.")
             } else if let whatsapp = account.whatsapp {
                 if whatsapp.canPause {
@@ -429,6 +459,11 @@ private struct IntegrationsHubContent: View {
                                 .font(.caption2.weight(.semibold))
                                 .padding(.horizontal, 7).padding(.vertical, 2)
                                 .background(.primary.opacity(0.08), in: Capsule())
+                        } else if let wechat = account.wechat {
+                            Text(wechat.modeBadge)
+                                .font(.caption2.weight(.semibold))
+                                .padding(.horizontal, 7).padding(.vertical, 2)
+                                .background(.primary.opacity(0.08), in: Capsule())
                         }
                     }
                     if let telegram = account.telegram {
@@ -491,6 +526,46 @@ private struct IntegrationsHubContent: View {
                             }
                         }
                         if let error = line.lastError, !error.isEmpty {
+                            Text(error).font(.caption).foregroundStyle(.orange)
+                        }
+                    } else if let wechat = account.wechat {
+                        HStack(spacing: 10) {
+                            status(wechat.statusLabel, color: wechatStatusColor(wechat))
+                            if let handle = wechat.handle {
+                                Text(handle)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .textSelection(.enabled)
+                            }
+                            Text(wechat.statsSummary)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        if wechat.usesWebhook {
+                            Text("Webhook path: \(wechat.webhookPath)")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .textSelection(.enabled)
+                            if let webhookUrl = wechat.webhookUrl, !webhookUrl.isEmpty {
+                                Text("Webhook URL: \(webhookUrl)")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .textSelection(.enabled)
+                            }
+                        } else if wechat.isBrowserBridge {
+                            if let bridge = wechat.bridgeUrl, !bridge.isEmpty {
+                                Text("Bridge: \(bridge)")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .textSelection(.enabled)
+                            }
+                            if let sessionMode = wechat.sessionMode, !sessionMode.isEmpty {
+                                Text("Session mode: \(sessionMode)\(wechat.bridgeHasSession ? " (session active)" : "")")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                        if let error = wechat.lastError, !error.isEmpty {
                             Text(error).font(.caption).foregroundStyle(.orange)
                         }
                     } else if let whatsapp = account.whatsapp {
@@ -559,6 +634,26 @@ private struct IntegrationsHubContent: View {
                     .background(.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 10))
                 }
                 lineSettings(line)
+                    .disabled(working)
+            }
+
+            if let wechat = account.wechat {
+                if wechat.isPairing, let qr = wechat.qr, let image = HerdrWeChat.qrImage(from: qr) {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("Scan with WeChat").font(.subheadline.weight(.semibold))
+                        Text("Open WeChat on your phone and scan this QR code to pair your Personal Browser Box session.")
+                            .font(.caption).foregroundStyle(.secondary)
+                        Image(nsImage: image)
+                            .interpolation(.none)
+                            .resizable().scaledToFit()
+                            .frame(width: 164, height: 164)
+                            .padding(12).background(.white, in: RoundedRectangle(cornerRadius: 8))
+                            .accessibilityLabel("WeChat pairing QR code")
+                    }
+                    .padding(12)
+                    .background(.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 10))
+                }
+                wechatSettings(wechat)
                     .disabled(working)
             }
 
@@ -633,6 +728,17 @@ private struct IntegrationsHubContent: View {
                 }
             }
 
+            if let wechat = account.wechat {
+                let pending = wechat.pendingDrafts.filter { !draftDecisions.isCompleted($0.id) }
+                if !pending.isEmpty {
+                    Divider()
+                    Text("WeChat drafts").font(.subheadline.weight(.semibold))
+                    ForEach(pending) { draft in
+                        wechatDraftRow(draft, sender: wechat.handle ?? wechat.resolvedName)
+                    }
+                }
+            }
+
             if let feedback = accountFeedback[account.id] {
                 Text(feedback).font(.caption).foregroundStyle(.secondary)
             }
@@ -695,6 +801,35 @@ private struct IntegrationsHubContent: View {
                             }
                         }
                     }
+                } else if let wechat = account.wechat {
+                    Button("Test") {
+                        perform(.wechat) { client in
+                            accountFeedback[account.id] = try await client.testIntegration(.wechat, id: account.id)
+                        }
+                    }
+                    if wechat.canSync {
+                        Button("Sync") {
+                            perform(.wechat) { client in
+                                let result = try await client.wechatSyncAccount(accountId: wechat.id)
+                                accountFeedback[account.id] = result.summaryMessage
+                            }
+                        }
+                    }
+                    if wechat.isConnected {
+                        Button("Disconnect") {
+                            perform(.wechat) { client in
+                                _ = try await client.wechatDisconnect(accountId: wechat.id)
+                                accountFeedback[account.id] = nil
+                            }
+                        }
+                    } else {
+                        Button("Connect") {
+                            perform(.wechat) { client in
+                                _ = try await client.wechatConnect(accountId: wechat.id)
+                                accountFeedback[account.id] = nil
+                            }
+                        }
+                    }
                 } else if let whatsapp = account.whatsapp, whatsapp.isLoggedOut {
                     Text("Local session cleanup failed. Retry logout to remove this session.").font(.caption)
                     if whatsapp.cleanupFailed ?? (whatsapp.lastError != nil) {
@@ -714,14 +849,14 @@ private struct IntegrationsHubContent: View {
                 if account.defaults != nil {
                     Button("Edit defaults…") { defaultsAccount = account }
                 }
-                if account.whatsapp == nil && account.telegram == nil && account.line == nil && !account.elevatedAccess {
+                if account.whatsapp == nil && account.telegram == nil && account.line == nil && account.wechat == nil && !account.elevatedAccess {
                     Button(provider == .gmail ? "Authorize sending…" : "Authorize write access…") {
                         connect(provider, upgrading: account.id)
                     }
                     .help("Choose \(account.name) when Google asks which account to authorize.")
                 }
                 Spacer()
-                if account.telegram != nil || account.line != nil {
+                if account.telegram != nil || account.line != nil || account.wechat != nil {
                     Button("Remove", role: .destructive) { disconnectCandidate = account }
                 } else if let whatsapp = account.whatsapp {
                     if !whatsapp.isLoggedOut {
@@ -779,6 +914,23 @@ private struct IntegrationsHubContent: View {
         }
     }
 
+    private func wechatStatusColor(_ account: HerdrWeChat.Account) -> Color {
+        if account.isConnected { return .green }
+        if account.isPairing || account.isReconnecting { return .blue }
+        if account.isError || (account.lastError?.isEmpty == false) { return .orange }
+        return .secondary
+    }
+
+    private func wechatSettings(_ account: HerdrWeChat.Account) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Toggle("Ingest group chats", isOn: Binding(get: { account.ingestGroups }, set: { enabled in
+                perform(.wechat) {
+                    _ = try await $0.wechatUpdateAccount(accountId: account.id, .init(ingestGroups: enabled))
+                }
+            }))
+        }
+    }
+
     private func whatsappSettings(_ account: HerdrWhatsApp.Account) -> some View {
         VStack(alignment: .leading, spacing: 6) {
             Toggle("Ingest group chats", isOn: Binding(get: { account.ingestGroups }, set: { enabled in
@@ -800,6 +952,7 @@ private struct IntegrationsHubContent: View {
         let allowGroups = account.whatsapp?.grant(for: bot).allowGroups
             ?? account.telegram?.grant(for: bot).allowGroups
             ?? account.line?.grant(for: bot).allowGroups
+            ?? account.wechat?.grant(for: bot).allowGroups
             ?? false
         let existingAllowlist: [String]? = account.telegram.flatMap { tg in
             let list = tg.grant(for: bot).chatAllowlist
@@ -807,11 +960,15 @@ private struct IntegrationsHubContent: View {
         } ?? account.line.flatMap { line in
             let list = line.grant(for: bot).chatAllowlist
             return list.isEmpty ? nil : list
+        } ?? account.wechat.flatMap { wechat in
+            let list = wechat.grant(for: bot).chatAllowlist
+            return list.isEmpty ? nil : list
         }
         let showGroupToggle = (
             account.whatsapp?.ingestGroups == true
                 || account.telegram?.ingestGroups == true
                 || account.line?.ingestGroups == true
+                || account.wechat?.ingestGroups == true
         ) && access != .none
         return HStack(spacing: 12) {
             Text(bot).font(.callout)
@@ -902,6 +1059,39 @@ private struct IntegrationsHubContent: View {
                 Text("Delivery unconfirmed. Check LINE before sending another message.")
                     .foregroundStyle(.orange)
                 Button("Dismiss") { decideLineDraft(draft.id, action: .dismiss) }
+                    .disabled(working || !draftDecisions.canDecide(draft.id))
+            } else if draft.status == "approved" {
+                Text("Sending…")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(10)
+        .background(.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 8))
+    }
+
+    private func wechatDraftRow(_ draft: HerdrWeChat.OutboundDraft, sender: String?) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text("From \(sender ?? "WeChat account")").textSelection(.enabled)
+            Text("To \(draft.recipientLabel)").font(.callout.weight(.semibold))
+                .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
+            Text("Draft by \(draft.botName)").font(.caption)
+            if !draft.recipientName.isEmpty && draft.recipientName != draft.chatId {
+                Text("Label \(draft.recipientName)").font(.caption).foregroundStyle(.secondary)
+            }
+            Text(draft.body).font(.callout).textSelection(.enabled)
+            if draft.canApprove {
+                HStack {
+                    Button("Approve & Send") { decideWeChatDraft(draft.id, action: .approve) }
+                        .buttonStyle(.borderedProminent)
+                    Button("Reject", role: .destructive) { decideWeChatDraft(draft.id, action: .reject) }
+                }
+                .disabled(working || !draftDecisions.canDecide(draft.id))
+            } else if draft.canDismiss {
+                Text("Delivery unconfirmed. Check WeChat before sending another message.")
+                    .foregroundStyle(.orange)
+                Button("Dismiss") { decideWeChatDraft(draft.id, action: .dismiss) }
                     .disabled(working || !draftDecisions.canDecide(draft.id))
             } else if draft.status == "approved" {
                 Text("Sending…")
@@ -1011,7 +1201,7 @@ private struct IntegrationsHubContent: View {
     private func record(_ listing: IntegrationListing, for provider: IntegrationProvider) {
         listings[provider] = listing
         loadIssues[provider] = nil
-        if provider == .whatsapp || provider == .telegram || provider == .line { draftDecisions.reconcile() }
+        if provider == .whatsapp || provider == .telegram || provider == .line || provider == .wechat { draftDecisions.reconcile() }
         if let server, !listing.connectedAccounts.isEmpty {
             store.integrationStatusServer = server
         } else if listings.count == IntegrationProvider.allCases.count,
@@ -1030,6 +1220,11 @@ private struct IntegrationsHubContent: View {
         if provider == .line {
             notices[.line] = nil
             showLineConnect = true
+            return
+        }
+        if provider == .wechat {
+            notices[.wechat] = nil
+            showWeChatConnect = true
             return
         }
         busy = true
@@ -1276,6 +1471,31 @@ private struct IntegrationsHubContent: View {
                 record(listing, for: .line)
             case .failure:
                 loadIssues[.line] = "Couldn’t refresh pending drafts. Choose Refresh to check their status."
+            }
+        }
+    }
+
+    private func decideWeChatDraft(_ draftID: String, action: HerdrWeChat.DraftAction) {
+        guard !working, draftDecisions.canDecide(draftID) else { return }
+        busy = true
+        notices[.wechat] = nil
+        Task {
+            defer { busy = false }
+            guard let client = try? client() else { return }
+            let result = await client.decideWeChatDraft(draftID, action: action)
+            guard isCurrentServer else { return }
+            switch result.decision {
+            case .success:
+                draftDecisions.recordResult(for: draftID, succeeded: true)
+            case .failure(let error):
+                draftDecisions.recordResult(for: draftID, succeeded: false)
+                notices[.wechat] = error.localizedDescription
+            }
+            switch result.listing {
+            case .success(let listing):
+                record(listing, for: .wechat)
+            case .failure:
+                loadIssues[.wechat] = "Couldn’t refresh pending drafts. Choose Refresh to check their status."
             }
         }
     }
@@ -1728,6 +1948,210 @@ private struct LineConnectSheet: View {
                 channelSecret: channelSecret,
                 label: label,
                 channelId: channelId,
+                webhookUrl: webhookUrl,
+                ingestGroups: ingestGroups
+            )
+        case .browserBridge:
+            payload = .browserBridge(
+                label: label,
+                bridgeUrl: bridgeUrl,
+                bridgeToken: bridgeToken,
+                sessionMode: sessionMode,
+                sessionToken: sessionToken,
+                ingestGroups: ingestGroups
+            )
+        }
+        Task {
+            defer { saving = false }
+            do {
+                try await connect(payload)
+                dismiss()
+            } catch {
+                self.error = error.localizedDescription
+            }
+        }
+    }
+}
+
+private struct WeChatConnectSheet: View {
+    let vaultReady: Bool
+    let wecomReady: Bool
+    let officialAccountReady: Bool
+    let bridgeReady: Bool
+    let bridgeHint: String?
+    let connect: (HerdrWeChat.CreateRequest) async throws -> Void
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var mode: HerdrWeChat.Mode = .wecom
+    @State private var label = ""
+    @State private var corpId = ""
+    @State private var agentIdText = ""
+    @State private var corpSecret = ""
+    @State private var appId = ""
+    @State private var appSecret = ""
+    @State private var callbackToken = ""
+    @State private var encodingAesKey = ""
+    @State private var accountHandle = ""
+    @State private var displayName = ""
+    @State private var webhookUrl = ""
+    @State private var bridgeUrl = ""
+    @State private var bridgeToken = ""
+    @State private var sessionMode = "browser_box"
+    @State private var sessionToken = ""
+    @State private var ingestGroups = true
+    @State private var saving = false
+    @State private var error: String?
+
+    private var parsedAgentId: Int64? {
+        let trimmed = agentIdText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let value = Int64(trimmed), value > 0 else { return nil }
+        return value
+    }
+
+    private var canSubmit: Bool {
+        guard !saving else { return false }
+        switch mode {
+        case .wecom:
+            return !corpId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                && parsedAgentId != nil
+                && !corpSecret.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        case .officialAccount:
+            return !appId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                && !appSecret.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        case .browserBridge:
+            return bridgeReady || !bridgeUrl.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("Connect WeChat").font(.title2.weight(.semibold))
+            Picker("Mode", selection: $mode) {
+                ForEach(HerdrWeChat.Mode.allCases) { item in
+                    Text(item.displayName).tag(item)
+                }
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+
+            if !vaultReady {
+                Text("Vault isn’t configured on this workspace; WeChat credentials will be stored encrypted locally on the server.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            switch mode {
+            case .wecom:
+                Text("Connect a WeCom (Enterprise WeChat) application using its Corp ID, Agent ID, and Corp Secret.")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                if !wecomReady {
+                    Text("WeCom setup isn’t reported ready on this workspace; check server configuration if connection fails.")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                }
+                TextField("Corp ID (e.g. ww…)", text: $corpId)
+                TextField("Agent ID (e.g. 1000002)", text: $agentIdText)
+                SecureField("Corp secret", text: $corpSecret)
+                SecureField("Callback token (optional, for inbound webhooks)", text: $callbackToken)
+                SecureField("EncodingAESKey (optional, 43 chars)", text: $encodingAesKey)
+                TextField("Label (optional)", text: $label)
+                TextField("Public webhook URL (optional, https://…)", text: $webhookUrl)
+            case .officialAccount:
+                Text("Connect a WeChat Official Account using its AppID and AppSecret from the WeChat MP console.")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                if !officialAccountReady {
+                    Text("Official Account setup isn’t reported ready on this workspace; check server configuration if connection fails.")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                }
+                TextField("AppID (e.g. wx…)", text: $appId)
+                SecureField("AppSecret", text: $appSecret)
+                SecureField("Callback token (optional, for inbound webhooks)", text: $callbackToken)
+                SecureField("EncodingAESKey (optional, 43 chars)", text: $encodingAesKey)
+                TextField("Label (optional)", text: $label)
+                TextField("Account handle (optional, e.g. gh_…)", text: $accountHandle)
+                TextField("Display name (optional)", text: $displayName)
+                TextField("Public webhook URL (optional, https://…)", text: $webhookUrl)
+            case .browserBridge:
+                Text("Connect a personal WeChat account through a Browser Box bridge service.")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                if !bridgeReady, let hint = bridgeHint, !hint.isEmpty {
+                    Text(hint)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .padding(10)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 8))
+                        .textSelection(.enabled)
+                }
+                TextField("Label (optional)", text: $label)
+                TextField("Bridge URL (e.g. http://127.0.0.1:8792)", text: $bridgeUrl)
+                SecureField("Bridge token (optional)", text: $bridgeToken)
+                Picker("Session mode", selection: $sessionMode) {
+                    Text("Browser Box").tag("browser_box")
+                    Text("QR code").tag("qr")
+                    Text("Cookie").tag("cookie")
+                    Text("Auto").tag("auto")
+                }
+                SecureField("Session token (optional)", text: $sessionToken)
+            }
+
+            Toggle("Ingest group chats", isOn: $ingestGroups)
+
+            if let error {
+                Text(error).font(.callout).foregroundStyle(.orange)
+            }
+
+            HStack {
+                Spacer()
+                Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
+                Button("Connect") { submit() }
+                    .buttonStyle(.borderedProminent)
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(!canSubmit)
+            }
+        }
+        .textFieldStyle(.roundedBorder)
+        .disabled(saving)
+        .interactiveDismissDisabled(saving)
+        .padding(24)
+        .frame(width: 500)
+    }
+
+    private func submit() {
+        guard canSubmit else { return }
+        saving = true
+        error = nil
+        let payload: HerdrWeChat.CreateRequest
+        switch mode {
+        case .wecom:
+            guard let agentId = parsedAgentId else {
+                saving = false
+                error = "Agent ID must be a positive integer."
+                return
+            }
+            payload = .wecom(
+                corpId: corpId,
+                agentId: agentId,
+                corpSecret: corpSecret,
+                callbackToken: callbackToken,
+                encodingAesKey: encodingAesKey,
+                label: label,
+                webhookUrl: webhookUrl,
+                ingestGroups: ingestGroups
+            )
+        case .officialAccount:
+            payload = .officialAccount(
+                appId: appId,
+                appSecret: appSecret,
+                callbackToken: callbackToken,
+                encodingAesKey: encodingAesKey,
+                label: label,
+                accountHandle: accountHandle,
+                displayName: displayName,
                 webhookUrl: webhookUrl,
                 ingestGroups: ingestGroups
             )
