@@ -91,6 +91,14 @@ pub fn run(command: &OsStr) -> Result<(), Box<dyn std::error::Error>> {
             crate::approvals::permission_hook(crate::approvals::Provider::Codex);
             Ok(())
         }
+        Some("review-antigravity-tool") => {
+            crate::approvals::antigravity_tool_hook();
+            Ok(())
+        }
+        Some("review-antigravity-permission") => {
+            crate::approvals::antigravity_permission_hook();
+            Ok(())
+        }
         Some("tool-activity") => {
             crate::tool_activity::hook();
             Ok(())

@@ -138,18 +138,12 @@ pub fn launch() -> Result<(), Error> {
         .to_str()
         .filter(|s| !s.chars().any(char::is_control))
         .ok_or("Invalid workspace program path.")?;
-    let plain = args.is_empty();
-    if review_helper && !plain {
-        return Err(crate::helpers::REVIEW_UNVERIFIED.into());
-    }
+    let every_tool = env::var(agent::TOOL_REVIEW_ENV).as_deref() == Ok("1");
+    let (approvals, plain) = parse_launch_flags(&mut args, every_tool, review_helper)?;
     let agent = crate::runtimes::ModelAgent::Antigravity;
     let pinned_protocol = crate::dispatch::structured::pinned(&history::connection(&journal)?, &key)?;
     if let Some(protocol) = pinned_protocol {
-        // ACP cannot enforce the review helper's --settings deny list. Keep
-        // provider trust defaults and cancel permission requests for other sessions.
-        if !plain || review_helper || protocol != crate::dispatch::structured::Protocol::Acp {
-            return Err("Incompatible ACP launch.".into());
-        }
+        validate_acp_launch(plain, review_helper, every_tool, protocol)?;
     }
     if review_helper {
         if agent.env_model()?.is_none() {
@@ -158,13 +152,20 @@ pub fn launch() -> Result<(), Error> {
         agent.add_model_arg(&mut args)?;
         crate::helpers::verify_wrapper_review(&journal, &key, agent, plain, &args)?;
     }
+    let project_auto = crate::bot_agent_settings::project_auto();
+    let auto_mode = plain && project_auto && !review_helper && !every_tool;
     if is_helper {
         install_helper_hook(home.as_deref().ok_or("Missing home directory.")?)?;
     } else {
         if !crate::gemini_agent::bridge_made(&folder) {
             return Err("Antigravity needs a SwarmHub bot workspace.".into());
         }
-        install_hook(&folder, path)?;
+        install_hook(
+            &folder,
+            path,
+            every_tool,
+            approvals && !auto_mode && !every_tool && !review_helper,
+        )?;
         remove_legacy_browser_plugin(&folder)?;
     }
     if !review_helper
@@ -197,10 +198,49 @@ pub fn launch() -> Result<(), Error> {
         &folder,
         home.as_deref(),
         plain,
-        crate::bot_agent_settings::project_auto(),
+        project_auto,
         review_helper,
+        every_tool,
     );
     Err(cmd.args(args).exec().into())
+}
+
+fn parse_launch_flags(
+    args: &mut Vec<std::ffi::OsString>,
+    every_tool: bool,
+    review_helper: bool,
+) -> Result<(bool, bool), Error> {
+    let approvals = args
+        .first()
+        .is_some_and(|arg| arg == "--workspace-approvals");
+    if approvals {
+        args.remove(0);
+    }
+    if every_tool && !args.is_empty() {
+        return Err(
+            "Use the standard Antigravity launch arguments when every tool call requires approval."
+                .into(),
+        );
+    }
+    let plain = args.is_empty();
+    if review_helper && !plain {
+        return Err(crate::helpers::REVIEW_UNVERIFIED.into());
+    }
+    Ok((approvals, plain))
+}
+
+fn validate_acp_launch(
+    plain: bool,
+    review_helper: bool,
+    every_tool: bool,
+    protocol: crate::dispatch::structured::Protocol,
+) -> Result<(), Error> {
+    // ACP cannot enforce the review helper's --settings deny list or per-tool
+    // review hooks. Keep provider trust defaults and cancel permission requests for other sessions.
+    if !plain || review_helper || every_tool || protocol != crate::dispatch::structured::Protocol::Acp {
+        return Err("Incompatible ACP launch.".into());
+    }
+    Ok(())
 }
 
 pub(crate) fn working(agent: &crate::core::Terminal) -> bool {
@@ -554,13 +594,14 @@ fn session_settings(
     home: Option<&Path>,
     auto_mode: bool,
     review_helper: bool,
+    every_tool: bool,
 ) -> Option<String> {
     let mut trusted = existing_trusted_workspaces(home);
     push_unique_path(&mut trusted, folder);
     if let Ok(real) = folder.canonicalize() {
         push_unique_path(&mut trusted, &real);
     }
-    if trusted.is_empty() && !auto_mode && !review_helper {
+    if trusted.is_empty() && !auto_mode && !review_helper && !every_tool {
         return None;
     }
     let mut settings = json!({ "trustedWorkspaces": trusted });
@@ -581,6 +622,8 @@ fn session_settings(
             ],
             "allow": ["read_file(*)"]
         });
+    } else if every_tool {
+        settings["toolPermission"] = json!("request-review");
     } else if auto_mode {
         settings["allowNonWorkspaceAccess"] = json!(true);
         settings["artifactReviewPolicy"] = json!("always-proceed");
@@ -596,11 +639,14 @@ fn apply_session_args(
     plain: bool,
     auto: bool,
     review: bool,
+    every_tool: bool,
 ) {
     let review_helper = plain && review;
-    let auto_mode = plain && auto && !review_helper;
+    let review_all = plain && every_tool && !review_helper;
+    let auto_mode = plain && auto && !review_helper && !review_all;
     if !has_settings_arg(args)
-        && let Some(settings) = session_settings(folder, home, auto_mode, review_helper)
+        && let Some(settings) =
+            session_settings(folder, home, auto_mode, review_helper, review_all)
     {
         args.extend(["--settings".into(), settings.into()]);
     }
@@ -718,17 +764,56 @@ fn install_hook_in(
     Ok(())
 }
 
-fn install_hook(folder: &Path, exe: &str) -> Result<(), Error> {
+const APPROVAL_TOOL_MATCHER: &str = "run_command|write_file|edit_file|write_to_file|replace_file_content|multi_replace_file_content|call_mcp_tool|read_url_content";
+
+fn install_hook(folder: &Path, exe: &str, every_tool: bool, approvals: bool) -> Result<(), Error> {
     let dir = folder.join(".agents");
+    let quoted = agent::shell_quote(exe);
+    let activity = format!("{quoted} tool-activity");
+    let mut pre_all = vec![json!({
+        "type": "command",
+        "command": activity,
+        "timeout": agent::TOOL_HOOK_SECONDS
+    })];
+    if every_tool {
+        pre_all.push(json!({
+            "type": "command",
+            "command": format!("{quoted} review-antigravity-tool || exit 2"),
+            "timeout": 55
+        }));
+    }
+    let mut pre_tool = vec![json!({
+        "matcher": "*",
+        "hooks": pre_all
+    })];
+    if approvals && !every_tool {
+        pre_tool.push(json!({
+            "matcher": APPROVAL_TOOL_MATCHER,
+            "hooks": [{
+                "type": "command",
+                "command": format!("{quoted} review-antigravity-permission"),
+                "timeout": 55
+            }]
+        }));
+    }
     let definition = json!({
         "SessionStart": [{
             "type": "command",
-            "command": format!("{} antigravity-session", agent::shell_quote(exe)),
+            "command": format!("{quoted} antigravity-session"),
             "timeout": 10
+        }],
+        "PreToolUse": pre_tool,
+        "PostToolUse": [{
+            "matcher": "*",
+            "hooks": [{
+                "type": "command",
+                "command": format!("{quoted} tool-activity"),
+                "timeout": agent::TOOL_HOOK_SECONDS
+            }]
         }],
         "Stop": [{
             "type": "command",
-            "command": format!("{} antigravity-reply", agent::shell_quote(exe)),
+            "command": format!("{quoted} antigravity-reply"),
             "timeout": agent::REPLY_HOOK_SECONDS
         }]
     });
@@ -744,6 +829,13 @@ fn install_hook(folder: &Path, exe: &str) -> Result<(), Error> {
 fn helper_hook_command(subcommand: &str) -> String {
     format!(
         "case \"${{{HELPER_ENV}}}:${{{HOOK_EXE_ENV}}}\" in 1:/*) exec \"${HOOK_EXE_ENV}\" {subcommand};; *) printf '{{}}\\n';; esac"
+    )
+}
+
+fn helper_tool_review_command() -> String {
+    let review_env = agent::TOOL_REVIEW_ENV;
+    format!(
+        "case \"${{{HELPER_ENV}}}:${{{review_env}}}:${{{HOOK_EXE_ENV}}}\" in 1:1:/*) exec \"${HOOK_EXE_ENV}\" review-antigravity-tool || exit 2;; 1:1:*) printf '{{\"decision\":\"deny\",\"reason\":\"SwarmHub could not locate its approval hook.\"}}\\n';; *) printf '{{}}\\n';; esac"
     )
 }
 
@@ -763,6 +855,29 @@ fn install_helper_hook(home: &Path) -> Result<(), Error> {
             "type": "command",
             "command": helper_hook_command("antigravity-session"),
             "timeout": 10
+        }],
+        "PreToolUse": [{
+            "matcher": "*",
+            "hooks": [
+                {
+                    "type": "command",
+                    "command": helper_hook_command("tool-activity"),
+                    "timeout": agent::TOOL_HOOK_SECONDS
+                },
+                {
+                    "type": "command",
+                    "command": helper_tool_review_command(),
+                    "timeout": 55
+                }
+            ]
+        }],
+        "PostToolUse": [{
+            "matcher": "*",
+            "hooks": [{
+                "type": "command",
+                "command": helper_hook_command("tool-activity"),
+                "timeout": agent::TOOL_HOOK_SECONDS
+            }]
         }],
         "Stop": [{
             "type": "command",
@@ -3819,7 +3934,7 @@ mod tests {
         fs::create_dir_all(&bot_ws).unwrap();
 
         let mut normal = Vec::new();
-        super::apply_session_args(&mut normal, &bot_ws, Some(&home), true, false, false);
+        super::apply_session_args(&mut normal, &bot_ws, Some(&home), true, false, false, false);
         assert_eq!(normal.len(), 2);
         assert_eq!(normal[0], "--settings");
         let normal_cfg: Value = serde_json::from_str(normal[1].to_str().unwrap()).unwrap();
@@ -3830,11 +3945,11 @@ mod tests {
         assert!(normal_cfg.get("toolPermission").is_none());
 
         let mut custom = vec!["--mode".into(), "plan".into(), "--settings".into(), "{}".into()];
-        super::apply_session_args(&mut custom, &bot_ws, Some(&home), false, true, true);
+        super::apply_session_args(&mut custom, &bot_ws, Some(&home), false, true, true, true);
         assert_eq!(custom, vec!["--mode", "plan", "--settings", "{}"]);
 
         let mut auto = vec!["--model".into(), "gemini-4-neon-high".into()];
-        super::apply_session_args(&mut auto, &bot_ws, Some(&home), true, true, false);
+        super::apply_session_args(&mut auto, &bot_ws, Some(&home), true, true, false, false);
         assert_eq!(auto[0], "--model");
         assert_eq!(auto[1], "gemini-4-neon-high");
         assert_eq!(auto[2], "--settings");
@@ -3854,8 +3969,18 @@ mod tests {
             &["--mode", "auto", "--dangerously-skip-permissions"]
         );
 
+        // every_tool overrides auto mode: forces request-review and omits --mode / --dangerously-skip-permissions.
+        let mut guarded = vec!["--model".into(), "gemini-4-neon-high".into()];
+        super::apply_session_args(&mut guarded, &bot_ws, Some(&home), true, true, false, true);
+        assert_eq!(guarded.len(), 4);
+        let guarded_cfg: Value = serde_json::from_str(guarded[3].to_str().unwrap()).unwrap();
+        assert_eq!(guarded_cfg["toolPermission"], "request-review");
+        assert!(guarded_cfg.get("allowNonWorkspaceAccess").is_none());
+        assert!(!guarded.iter().any(|arg| arg == "--dangerously-skip-permissions"));
+        assert!(!guarded.iter().any(|arg| arg == "--mode"));
+
         let mut review = vec!["--model".into(), "gemini-4-neon-high".into()];
-        super::apply_session_args(&mut review, &bot_ws, Some(&home), true, true, true);
+        super::apply_session_args(&mut review, &bot_ws, Some(&home), true, true, true, false);
         assert_eq!(review.len(), 4);
         assert_eq!(review[0], "--model");
         assert_eq!(review[1], "gemini-4-neon-high");
@@ -4096,6 +4221,26 @@ mod tests {
         assert_eq!(
             parsed[super::HELPER_HOOK]["SessionStart"][0]["command"],
             super::helper_hook_command("antigravity-session")
+        );
+        assert_eq!(
+            parsed[super::HELPER_HOOK]["PreToolUse"][0]["matcher"],
+            "*"
+        );
+        assert_eq!(
+            parsed[super::HELPER_HOOK]["PreToolUse"][0]["hooks"][0]["command"],
+            super::helper_hook_command("tool-activity")
+        );
+        assert_eq!(
+            parsed[super::HELPER_HOOK]["PreToolUse"][0]["hooks"][1]["command"],
+            super::helper_tool_review_command()
+        );
+        assert_eq!(
+            parsed[super::HELPER_HOOK]["PostToolUse"][0]["matcher"],
+            "*"
+        );
+        assert_eq!(
+            parsed[super::HELPER_HOOK]["PostToolUse"][0]["hooks"][0]["command"],
+            super::helper_hook_command("tool-activity")
         );
         assert!(parsed[super::HELPER_HOOK].get("UserPromptSubmit").is_none());
 
@@ -5445,7 +5590,7 @@ Done — posted the summary.\n\
         let scratch = tempfile::tempdir().unwrap();
         let folder = scratch.path().join("bot");
         fs::create_dir_all(&folder).unwrap();
-        super::install_hook(&folder, "/usr/local/bin/swarmhub-herdr").unwrap();
+        super::install_hook(&folder, "/usr/local/bin/swarmhub-herdr", false, false).unwrap();
         let parsed: Value = serde_json::from_str(
             &fs::read_to_string(folder.join(".agents/hooks.json")).unwrap(),
         )
@@ -5460,6 +5605,79 @@ Done — posted the summary.\n\
             hook["Stop"][0]["command"],
             "'/usr/local/bin/swarmhub-herdr' antigravity-reply"
         );
+        assert_eq!(hook["PreToolUse"].as_array().unwrap().len(), 1);
+        assert_eq!(hook["PreToolUse"][0]["matcher"], "*");
+        assert_eq!(
+            hook["PreToolUse"][0]["hooks"][0]["command"],
+            "'/usr/local/bin/swarmhub-herdr' tool-activity"
+        );
+        assert_eq!(hook["PostToolUse"][0]["matcher"], "*");
+        assert_eq!(
+            hook["PostToolUse"][0]["hooks"][0]["command"],
+            "'/usr/local/bin/swarmhub-herdr' tool-activity"
+        );
+
+        // --workspace-approvals adds review-antigravity-permission on mutating/shell/MCP tools.
+        super::install_hook(&folder, "/usr/local/bin/swarmhub-herdr", false, true).unwrap();
+        let with_approvals: Value = serde_json::from_str(
+            &fs::read_to_string(folder.join(".agents/hooks.json")).unwrap(),
+        )
+        .unwrap();
+        let pre = with_approvals[super::HOOK]["PreToolUse"].as_array().unwrap();
+        assert_eq!(pre.len(), 2);
+        assert_eq!(pre[1]["matcher"], super::APPROVAL_TOOL_MATCHER);
+        assert_eq!(
+            pre[1]["hooks"][0]["command"],
+            "'/usr/local/bin/swarmhub-herdr' review-antigravity-permission"
+        );
+        assert_eq!(pre[1]["hooks"][0]["timeout"], 55);
+
+        // every_tool registers fail-closed review-antigravity-tool on "*" and omits workspace-approvals hook.
+        super::install_hook(&folder, "/usr/local/bin/swarmhub-herdr", true, true).unwrap();
+        let with_review: Value = serde_json::from_str(
+            &fs::read_to_string(folder.join(".agents/hooks.json")).unwrap(),
+        )
+        .unwrap();
+        let pre = with_review[super::HOOK]["PreToolUse"].as_array().unwrap();
+        assert_eq!(pre.len(), 1);
+        assert_eq!(pre[0]["matcher"], "*");
+        let handlers = pre[0]["hooks"].as_array().unwrap();
+        assert_eq!(handlers.len(), 2);
+        assert_eq!(
+            handlers[0]["command"],
+            "'/usr/local/bin/swarmhub-herdr' tool-activity"
+        );
+        assert_eq!(
+            handlers[1]["command"],
+            "'/usr/local/bin/swarmhub-herdr' review-antigravity-tool || exit 2"
+        );
+        assert_eq!(handlers[1]["timeout"], 55);
+    }
+
+    #[test]
+    fn launch_flags_strip_workspace_approvals_and_reject_extra_args_or_acp_under_every_tool() {
+        let mut standard = vec!["--workspace-approvals".into()];
+        assert_eq!(
+            super::parse_launch_flags(&mut standard, true, false).unwrap(),
+            (true, true)
+        );
+        assert!(standard.is_empty());
+
+        let mut extra = vec!["--workspace-approvals".into(), "--mode".into(), "auto".into()];
+        assert!(super::parse_launch_flags(&mut extra, true, false).is_err());
+
+        let mut review_standard = vec!["--workspace-approvals".into()];
+        assert_eq!(
+            super::parse_launch_flags(&mut review_standard, false, true).unwrap(),
+            (true, true)
+        );
+        assert!(review_standard.is_empty());
+
+        use crate::dispatch::structured::Protocol;
+        assert!(super::validate_acp_launch(true, false, false, Protocol::Acp).is_ok());
+        assert!(super::validate_acp_launch(true, false, true, Protocol::Acp).is_err());
+        assert!(super::validate_acp_launch(true, true, false, Protocol::Acp).is_err());
+        assert!(super::validate_acp_launch(false, false, false, Protocol::Acp).is_err());
     }
 
     #[test]

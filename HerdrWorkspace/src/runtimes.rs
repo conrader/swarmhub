@@ -649,7 +649,7 @@ fn assignment(word: &str) -> Option<(&str, &str)> {
     })
 }
 
-/// Only the standard Claude and Codex wrappers can enforce per-call review. Catalog labels and shell wrappers are insufficient.
+/// Only the standard Claude, Codex, and Antigravity wrappers can enforce per-call review. Catalog labels and shell wrappers are insufficient.
 pub(crate) fn supports_tool_review(command: &str) -> bool {
     tool_review_program(command).is_some()
 }
@@ -659,7 +659,7 @@ pub(crate) fn tool_review_program(command: &str) -> Option<&'static str> {
         return None;
     }
     model_agent(command)
-        .filter(|agent| matches!(agent, ModelAgent::Claude | ModelAgent::Codex))
+        .filter(|agent| matches!(agent, ModelAgent::Claude | ModelAgent::Codex | ModelAgent::Antigravity))
         .map(ModelAgent::tag)
 }
 
@@ -737,6 +737,13 @@ mod tests {
         let standard = "/opt/bin/swarmhub-herdr run-claude --workspace-approvals --workspace-preview";
         assert_eq!(super::tool_review_program(standard), Some("claude"));
         assert!(super::supports_tool_review(standard));
+        for command in [
+            "/opt/bin/swarmhub-herdr run-antigravity",
+            "/opt/bin/swarmhub-herdr run-antigravity --workspace-approvals",
+        ] {
+            assert_eq!(super::tool_review_program(command), Some("antigravity"), "{command}");
+            assert!(super::supports_tool_review(command), "{command}");
+        }
         for codex in [
             "/opt/bin/swarmhub-herdr run-codex",
             "/opt/bin/swarmhub-herdr run-codex --workspace-approvals",
@@ -745,15 +752,18 @@ mod tests {
             assert!(super::supports_tool_review(codex), "{codex}");
         }
         for command in [
-            "/opt/bin/swarmhub-herdr run-antigravity",
             "/opt/bin/swarmhub-herdr run-gemini",
             "/opt/bin/swarmhub-herdr run-opencode mini",
             "claude",
             "codex",
+            "agy",
             "SWARMHUB_REVIEW_EVERY_TOOL=0 /opt/bin/swarmhub-herdr run-claude",
             "SWARMHUB_REVIEW_EVERY_TOOL=0 /opt/bin/swarmhub-herdr run-codex",
+            "SWARMHUB_REVIEW_EVERY_TOOL=0 /opt/bin/swarmhub-herdr run-antigravity",
             "/opt/bin/swarmhub-herdr run-claude --settings other",
             "/opt/bin/swarmhub-herdr run-codex -c approval_policy=never",
+            "/opt/bin/swarmhub-herdr run-antigravity --settings other",
+            "/opt/bin/swarmhub-herdr run-antigravity --mode auto",
         ] {
             assert_eq!(super::tool_review_program(command), None, "{command}");
             assert!(!super::supports_tool_review(command));
