@@ -951,7 +951,7 @@ impl LineManager {
             .cloned()
     }
 
-    fn set_live_state(&self, account_id: &str, state: LiveState) {
+    pub(crate) fn set_live_state(&self, account_id: &str, state: LiveState) {
         self.live
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -1266,7 +1266,7 @@ impl LineManager {
         }
         let val: Value = serde_json::from_str(&text)
             .map_err(|_| "LINE bridge status returned unreadable JSON.".to_owned())?;
-        let outcome = BridgeStartOutcome {
+        let mut outcome = BridgeStartOutcome {
             status: val["status"].as_str().unwrap_or("disconnected").to_owned(),
             qr: val["qr"].as_str().map(str::to_owned),
             qr_expires_ms: val["qr_expires_ms"].as_i64(),
@@ -1277,6 +1277,19 @@ impl LineManager {
                 .map(str::to_owned),
             last_error: val["error"].as_str().map(str::to_owned),
         };
+        if outcome.status == "pairing" {
+            if let Some(prev) = self.live_state(account_id).filter(|p| p.status == "pairing") {
+                if outcome.qr.is_none() {
+                    outcome.qr = prev.qr;
+                }
+                if outcome.qr_expires_ms.is_none() {
+                    outcome.qr_expires_ms = prev.qr_expires_ms;
+                }
+            }
+        } else {
+            outcome.qr = None;
+            outcome.qr_expires_ms = None;
+        }
         self.set_live_state(
             account_id,
             LiveState {
@@ -1676,6 +1689,168 @@ impl LineManager {
         }
     }
 
+    pub(crate) async fn poll_bridge_once(
+        &self,
+        account_id: &str,
+        vault: Option<&Vault>,
+    ) -> Result<bool, String> {
+        let row: Option<(String, String, bool, Option<String>, Option<String>)> = {
+            let db = self
+                .history
+                .db()
+                .map_err(|_| "Could not open workspace history.".to_owned())?;
+            db.query_row(
+                "SELECT mode, status, enabled, vault_token_key, bridge_config_json
+                 FROM line_accounts WHERE id = ?1",
+                [account_id],
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get::<_, i64>(2)? != 0,
+                        r.get(3)?,
+                        r.get(4)?,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(|_| "Could not load LINE account.".to_owned())?
+        };
+        let Some((mode, db_status, enabled, vault_key, bridge_json)) = row else {
+            return Ok(false);
+        };
+        if !enabled || mode != "browser_bridge" {
+            return Ok(false);
+        }
+
+        let prev_live = self.live_state(account_id);
+        let live_status = prev_live
+            .as_ref()
+            .map(|s| s.status.as_str())
+            .unwrap_or(db_status.as_str());
+        let is_pairing = db_status == "pairing" || live_status == "pairing";
+
+        if !is_pairing && db_status == "connected" && live_status == "connected" {
+            match self.sync_bridge_once(account_id, vault).await {
+                Ok(_) => return Ok(true),
+                Err(err) => {
+                    let changed = if let Ok(db) = self.history.db() {
+                        db.execute(
+                            "UPDATE line_accounts SET last_error = ?2, updated_ms = ?3 WHERE id = ?1 AND enabled = 1",
+                            params![account_id, err, now()],
+                        )
+                        .unwrap_or(0)
+                    } else {
+                        0
+                    };
+                    if changed == 1 {
+                        self.set_live_state(
+                            account_id,
+                            LiveState {
+                                status: "error".into(),
+                                last_error: Some(err.clone()),
+                                qr: None,
+                                qr_expires_ms: None,
+                            },
+                        );
+                    }
+                    return Err(err);
+                }
+            }
+        }
+
+        let config: BridgeConfig = bridge_json
+            .as_deref()
+            .and_then(|raw| serde_json::from_str(raw).ok())
+            .unwrap_or_default();
+        let bridge_token = if let Some(ref key) = vault_key {
+            load_account_secret(&self.history, vault, key)?
+                .and_then(|sec| match sec {
+                    AccountSecret::BrowserBridge { bridge_token, .. } => bridge_token,
+                    AccountSecret::MessagingApi { .. } => None,
+                })
+        } else {
+            None
+        };
+
+        match self
+            .bridge_status(account_id, &config, bridge_token.as_deref())
+            .await
+        {
+            Ok(outcome) => {
+                let ts = now();
+                let changed = if let Ok(db) = self.history.db() {
+                    db.execute(
+                        "UPDATE line_accounts
+                         SET status = ?2,
+                             display_name = COALESCE(?3, display_name),
+                             bot_user_id = COALESCE(?4, bot_user_id),
+                             last_connected_ms = CASE WHEN ?2 = 'connected' THEN ?5 ELSE last_connected_ms END,
+                             last_error = ?6,
+                             updated_ms = ?5
+                         WHERE id = ?1 AND enabled = 1",
+                        params![
+                            account_id,
+                            outcome.status,
+                            outcome.display_name,
+                            outcome.bot_user_id,
+                            ts,
+                            outcome.last_error,
+                        ],
+                    )
+                    .unwrap_or(0)
+                } else {
+                    0
+                };
+                if changed == 0 {
+                    self.clear_live_state(account_id);
+                    return Ok(false);
+                }
+                self.history.notify_changed();
+                Ok(true)
+            }
+            Err(err) => {
+                let changed = if let Ok(db) = self.history.db() {
+                    db.execute(
+                        "UPDATE line_accounts SET last_error = ?2, updated_ms = ?3 WHERE id = ?1 AND enabled = 1",
+                        params![account_id, err, now()],
+                    )
+                    .unwrap_or(0)
+                } else {
+                    0
+                };
+                if changed == 1 {
+                    if is_pairing {
+                        let (qr, qr_expires_ms) = prev_live
+                            .as_ref()
+                            .map(|p| (p.qr.clone(), p.qr_expires_ms))
+                            .unwrap_or((None, None));
+                        self.set_live_state(
+                            account_id,
+                            LiveState {
+                                status: "pairing".into(),
+                                last_error: Some(err.clone()),
+                                qr,
+                                qr_expires_ms,
+                            },
+                        );
+                    } else {
+                        self.set_live_state(
+                            account_id,
+                            LiveState {
+                                status: "error".into(),
+                                last_error: Some(err.clone()),
+                                qr: None,
+                                qr_expires_ms: None,
+                            },
+                        );
+                    }
+                }
+                Err(err)
+            }
+        }
+    }
+
     pub(crate) fn start_poller(self: &Arc<Self>, account_id: &str, vault: Option<Vault>) {
         self.stop_poller(account_id);
         let (tx, mut rx) = watch::channel(false);
@@ -1692,7 +1867,7 @@ impl LineManager {
                     if *rx.borrow() {
                         break;
                     }
-                    let poll_fut = mgr.sync_bridge_once(&id, vault.as_ref());
+                    let poll_fut = mgr.poll_bridge_once(&id, vault.as_ref());
                     let res = tokio::select! {
                         changed = rx.changed() => {
                             if changed.is_err() || *rx.borrow() {
@@ -1703,30 +1878,11 @@ impl LineManager {
                         res = poll_fut => res,
                     };
                     match res {
-                        Ok(_) => {
+                        Ok(false) => break,
+                        Ok(true) => {
                             backoff_secs = BRIDGE_POLL_INTERVAL_SECS;
                         }
-                        Err(err) => {
-                            let changed = if let Ok(db) = mgr.history.db() {
-                                db.execute(
-                                    "UPDATE line_accounts SET last_error = ?2, updated_ms = ?3 WHERE id = ?1 AND enabled = 1",
-                                    params![id, err, now()],
-                                )
-                                .unwrap_or(0)
-                            } else {
-                                0
-                            };
-                            if changed == 1 {
-                                mgr.set_live_state(
-                                    &id,
-                                    LiveState {
-                                        status: "error".into(),
-                                        last_error: Some(err),
-                                        qr: None,
-                                        qr_expires_ms: None,
-                                    },
-                                );
-                            }
+                        Err(_) => {
                             backoff_secs = (backoff_secs * 2).min(120);
                         }
                     }

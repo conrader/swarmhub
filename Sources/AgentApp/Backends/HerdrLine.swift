@@ -142,7 +142,10 @@ enum HerdrLine {
 
         var recipientLabel: String { chatId }
         var canApprove: Bool { status == "pending" }
-        var canDismiss: Bool { status == "approved" }
+        var canDismiss: Bool {
+            status == "approved"
+                && !(error?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+        }
         var createdAt: Date { Date(timeIntervalSince1970: Double(createdMs) / 1_000) }
     }
 

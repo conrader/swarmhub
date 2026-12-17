@@ -51,6 +51,7 @@ const RATE_LIMIT_TOTAL_PER_HOUR: i64 = 10;
 const RATE_LIMIT_PER_CHAT_PER_HOUR: i64 = 3;
 const BOT_NOTICE_TTL_MS: i64 = 6 * 60 * 60 * 1_000;
 const UNCONFIRMED_ERROR: &str = "Delivery unconfirmed. Check LINE before resending.";
+const IN_FLIGHT_ERROR: &str = "Delivery in flight; verify LINE before retrying.";
 
 static DISPATCHING_DRAFTS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
 
@@ -1405,14 +1406,22 @@ async fn patch_account_http(
                 "Could not open workspace history.",
             );
         };
-        db.query_row(
-            "SELECT mode, vault_token_key, bridge_config_json, enabled FROM line_accounts WHERE id = ?1",
-            [&id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get::<_, i64>(3)? != 0)),
-        )
-        .optional()
-        .ok()
-        .flatten()
+        match db
+            .query_row(
+                "SELECT mode, vault_token_key, bridge_config_json, enabled FROM line_accounts WHERE id = ?1",
+                [&id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get::<_, i64>(3)? != 0)),
+            )
+            .optional()
+        {
+            Ok(row) => row,
+            Err(_) => {
+                return json_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Could not read LINE account.",
+                );
+            }
+        }
     };
     let Some((mode, vault_key, bridge_json, current_enabled)) = existing else {
         return json_error(StatusCode::NOT_FOUND, "LINE account not found.");
@@ -1436,14 +1445,21 @@ async fn patch_account_http(
 
     let mut updated_bot_info: Option<crate::line_runtime::BotInfo> = None;
     let mut updated_bridge_json: Option<String> = None;
+    let mut saved_secret = false;
     let key_name = vault_key.unwrap_or_else(|| vault_key_for_account(&id));
+    let mut effective_bridge_cfg: BridgeConfig = bridge_json
+        .as_deref()
+        .and_then(|raw| serde_json::from_str(raw).ok())
+        .unwrap_or_default();
+    let mut effective_bridge_token: Option<Option<String>> = None;
 
     if mode == "messaging_api"
         && (body.channel_access_token.is_some() || body.channel_secret.is_some())
     {
-        let current = load_account_secret(&w.history, w.vault.as_ref(), &key_name)
-            .ok()
-            .flatten();
+        let current = match load_account_secret(&w.history, w.vault.as_ref(), &key_name) {
+            Ok(sec) => sec,
+            Err(err) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, err),
+        };
         let (old_token, old_secret) = match current {
             Some(AccountSecret::MessagingApi {
                 channel_access_token,
@@ -1498,108 +1514,279 @@ async fn patch_account_http(
         ) {
             return json_error(StatusCode::INTERNAL_SERVER_ERROR, err);
         }
+        saved_secret = true;
     } else if mode == "browser_bridge" {
         if body.bridge_url.is_some() || body.session_mode.is_some() {
-            let mut cfg: BridgeConfig = bridge_json
-                .as_deref()
-                .and_then(|raw| serde_json::from_str(raw).ok())
-                .unwrap_or_default();
             if let Some(ref raw_url) = body.bridge_url {
                 if raw_url.trim().is_empty() {
-                    cfg.bridge_url = None;
+                    effective_bridge_cfg.bridge_url = None;
                 } else {
                     match validate_bridge_url(raw_url) {
-                        Ok(valid) => cfg.bridge_url = Some(valid),
+                        Ok(valid) => effective_bridge_cfg.bridge_url = Some(valid),
                         Err(err) => return json_error(StatusCode::BAD_REQUEST, err),
                     }
                 }
             }
             if let Some(ref raw_mode) = body.session_mode {
                 match validate_session_mode(raw_mode) {
-                    Ok(m) => cfg.session_mode = m,
+                    Ok(m) => effective_bridge_cfg.session_mode = m,
                     Err(err) => return json_error(StatusCode::BAD_REQUEST, err),
                 }
             }
-            updated_bridge_json = serde_json::to_string(&cfg).ok();
+            match serde_json::to_string(&effective_bridge_cfg) {
+                Ok(serialized) => updated_bridge_json = Some(serialized),
+                Err(_) => {
+                    return json_error(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "Could not serialize LINE bridge configuration.",
+                    );
+                }
+            }
         }
         if let Some(ref raw_tok) = body.bridge_token {
-            let existing_session = load_account_secret(&w.history, w.vault.as_ref(), &key_name)
-                .ok()
-                .flatten()
-                .and_then(|sec| match sec {
-                    AccountSecret::BrowserBridge { session_token, .. } => session_token,
-                    AccountSecret::MessagingApi { .. } => None,
-                });
+            let existing_session =
+                match load_account_secret(&w.history, w.vault.as_ref(), &key_name) {
+                    Ok(sec) => sec.and_then(|sec| match sec {
+                        AccountSecret::BrowserBridge { session_token, .. } => session_token,
+                        AccountSecret::MessagingApi { .. } => None,
+                    }),
+                    Err(err) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, err),
+                };
             let next_tok = (!raw_tok.trim().is_empty()).then(|| raw_tok.trim().to_owned());
             if let Err(err) = save_account_secret(
                 &w.history,
                 w.vault.as_ref(),
                 &key_name,
                 &AccountSecret::BrowserBridge {
-                    bridge_token: next_tok,
+                    bridge_token: next_tok.clone(),
                     session_token: existing_session,
                 },
             ) {
                 return json_error(StatusCode::INTERNAL_SERVER_ERROR, err);
             }
+            saved_secret = true;
+            effective_bridge_token = Some(next_tok);
         }
+    }
+
+    let mut bridge_enable_outcome: Option<Result<crate::line_runtime::BridgeStartOutcome, String>> =
+        None;
+    if mode == "browser_bridge" && body.enabled == Some(true) {
+        if effective_bridge_cfg.bridge_url.is_none() && LineManager::default_bridge_url().is_none()
+        {
+            return json_error(StatusCode::BAD_REQUEST, BROWSER_BRIDGE_HINT);
+        }
+        let bridge_token = match effective_bridge_token {
+            Some(tok) => tok,
+            None => match load_account_secret(&w.history, w.vault.as_ref(), &key_name) {
+                Ok(sec) => sec.and_then(|s| match s {
+                    AccountSecret::BrowserBridge { bridge_token, .. } => bridge_token,
+                    AccountSecret::MessagingApi { .. } => None,
+                }),
+                Err(err) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, err),
+            },
+        };
+        bridge_enable_outcome = Some(
+            mgr.bridge_status(&id, &effective_bridge_cfg, bridge_token.as_deref())
+                .await,
+        );
     }
 
     let next_enabled = body.enabled.unwrap_or(current_enabled);
     let ts = now();
-    let Ok(db) = w.history.db() else {
+    let Ok(mut db) = w.history.db() else {
         return json_error(
             StatusCode::INTERNAL_SERVER_ERROR,
             "Could not open workspace history.",
         );
     };
-    if let Some(ref lbl) = new_label {
-        let _ = db.execute(
-            "UPDATE line_accounts SET label = ?2, updated_ms = ?3 WHERE id = ?1",
-            params![id, lbl, ts],
+    let Ok(tx) = db.transaction() else {
+        return json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Could not start LINE account update transaction.",
         );
+    };
+    if let Some(ref lbl) = new_label {
+        if tx
+            .execute(
+                "UPDATE line_accounts SET label = ?2, updated_ms = ?3 WHERE id = ?1",
+                params![id, lbl, ts],
+            )
+            .is_err()
+        {
+            return json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Could not update LINE account label.",
+            );
+        }
     }
     if let Some(ingest) = body.ingest_groups {
-        let _ = db.execute(
-            "UPDATE line_accounts SET ingest_groups = ?2, updated_ms = ?3 WHERE id = ?1",
-            params![id, if ingest { 1 } else { 0 }, ts],
-        );
+        if tx
+            .execute(
+                "UPDATE line_accounts SET ingest_groups = ?2, updated_ms = ?3 WHERE id = ?1",
+                params![id, if ingest { 1 } else { 0 }, ts],
+            )
+            .is_err()
+        {
+            return json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Could not update LINE group ingestion setting.",
+            );
+        }
     }
     if let Some(wh) = new_webhook {
-        let _ = db.execute(
-            "UPDATE line_accounts SET webhook_url = ?2, updated_ms = ?3 WHERE id = ?1",
-            params![id, wh, ts],
-        );
+        if tx
+            .execute(
+                "UPDATE line_accounts SET webhook_url = ?2, updated_ms = ?3 WHERE id = ?1",
+                params![id, wh, ts],
+            )
+            .is_err()
+        {
+            return json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Could not update LINE webhook URL.",
+            );
+        }
+    }
+    if saved_secret {
+        if tx
+            .execute(
+                "UPDATE line_accounts
+                 SET vault_token_key = COALESCE(?2, vault_token_key), updated_ms = ?3
+                 WHERE id = ?1",
+                params![id, key_name, ts],
+            )
+            .is_err()
+        {
+            return json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Could not persist LINE credential key.",
+            );
+        }
     }
     if let Some(ref info) = updated_bot_info {
-        let _ = db.execute(
-            "UPDATE line_accounts
-             SET bot_user_id = ?2, basic_id = ?3, display_name = ?4, vault_token_key = ?5,
-                 status = 'connected', last_error = NULL, last_connected_ms = ?6, updated_ms = ?6
-             WHERE id = ?1",
-            params![id, info.user_id, info.basic_id, info.display_name, key_name, ts],
-        );
+        let res = if next_enabled {
+            tx.execute(
+                "UPDATE line_accounts
+                 SET bot_user_id = ?2, basic_id = ?3, display_name = ?4,
+                     vault_token_key = COALESCE(?5, vault_token_key),
+                     status = 'connected', last_error = NULL, last_connected_ms = ?6, updated_ms = ?6
+                 WHERE id = ?1",
+                params![id, info.user_id, info.basic_id, info.display_name, key_name, ts],
+            )
+        } else {
+            tx.execute(
+                "UPDATE line_accounts
+                 SET bot_user_id = ?2, basic_id = ?3, display_name = ?4,
+                     vault_token_key = COALESCE(?5, vault_token_key),
+                     updated_ms = ?6
+                 WHERE id = ?1",
+                params![id, info.user_id, info.basic_id, info.display_name, key_name, ts],
+            )
+        };
+        if res.is_err() {
+            return json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Could not update LINE bot details.",
+            );
+        }
     }
     if let Some(ref cfg_json) = updated_bridge_json {
-        let _ = db.execute(
-            "UPDATE line_accounts SET bridge_config_json = ?2, updated_ms = ?3 WHERE id = ?1",
-            params![id, cfg_json, ts],
+        if tx
+            .execute(
+                "UPDATE line_accounts SET bridge_config_json = ?2, updated_ms = ?3 WHERE id = ?1",
+                params![id, cfg_json, ts],
+            )
+            .is_err()
+        {
+            return json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Could not update LINE bridge configuration.",
+            );
+        }
+    }
+    if let Some(en) = body.enabled {
+        let res = if !en {
+            tx.execute(
+                "UPDATE line_accounts SET enabled = 0, status = 'disconnected', updated_ms = ?2 WHERE id = ?1",
+                params![id, ts],
+            )
+        } else if mode == "browser_bridge" {
+            match bridge_enable_outcome.as_ref() {
+                Some(Ok(out)) => {
+                    let connected_ms = (out.status == "connected").then_some(ts);
+                    tx.execute(
+                        "UPDATE line_accounts
+                         SET enabled = 1,
+                             status = ?2,
+                             display_name = COALESCE(?3, display_name),
+                             bot_user_id = COALESCE(?4, bot_user_id),
+                             last_connected_ms = COALESCE(?5, last_connected_ms),
+                             last_error = ?6,
+                             updated_ms = ?7
+                         WHERE id = ?1",
+                        params![
+                            id,
+                            out.status,
+                            out.display_name,
+                            out.bot_user_id,
+                            connected_ms,
+                            out.last_error,
+                            ts
+                        ],
+                    )
+                }
+                Some(Err(err)) => tx.execute(
+                    "UPDATE line_accounts
+                     SET enabled = 1, status = 'error', last_error = ?2, updated_ms = ?3
+                     WHERE id = ?1",
+                    params![id, err, ts],
+                ),
+                None => tx.execute(
+                    "UPDATE line_accounts
+                     SET enabled = 1, status = 'disconnected', updated_ms = ?2
+                     WHERE id = ?1",
+                    params![id, ts],
+                ),
+            }
+        } else {
+            tx.execute(
+                "UPDATE line_accounts SET enabled = 1, status = 'connected', updated_ms = ?2 WHERE id = ?1",
+                params![id, ts],
+            )
+        };
+        if res.is_err() {
+            return json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Could not update LINE account status.",
+            );
+        }
+    }
+    if tx.commit().is_err() {
+        return json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Could not commit LINE account changes.",
         );
     }
     if let Some(en) = body.enabled {
-        let status = if en { "connected" } else { "disconnected" };
-        let _ = db.execute(
-            "UPDATE line_accounts SET enabled = ?2, status = ?3, updated_ms = ?4 WHERE id = ?1",
-            params![id, if en { 1 } else { 0 }, status, ts],
-        );
         if !en {
             mgr.stop_poller(&id);
             mgr.clear_live_state(&id);
         } else if mode == "browser_bridge" {
+            if let Some(Err(ref err)) = bridge_enable_outcome {
+                mgr.set_live_state(
+                    &id,
+                    crate::line_runtime::LiveState {
+                        status: "error".into(),
+                        last_error: Some(err.clone()),
+                        qr: None,
+                        qr_expires_ms: None,
+                    },
+                );
+            }
             mgr.start_poller(&id, w.vault.clone());
         }
     }
-    let _ = next_enabled;
     w.history.notify_changed();
     match load_account_summary(&db, &mgr, &id) {
         Ok(Some(summary)) => Json(summary).into_response(),
@@ -2130,16 +2317,32 @@ async fn put_grants_http(
     };
     for (bot_name, access, allow_groups, allowlist) in validated {
         if access == "none" {
-            let _ = tx.execute(
-                "DELETE FROM line_bot_grants WHERE account_id = ?1 AND lower(bot_name) = lower(?2)",
-                params![id, bot_name],
-            );
+            if tx
+                .execute(
+                    "DELETE FROM line_bot_grants WHERE account_id = ?1 AND lower(bot_name) = lower(?2)",
+                    params![id, bot_name],
+                )
+                .is_err()
+            {
+                return json_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Could not revoke LINE grant.",
+                );
+            }
         } else {
             let allowlist_json = serialize_allowlist_json(&allowlist);
-            let _ = tx.execute(
-                "DELETE FROM line_bot_grants WHERE account_id = ?1 AND lower(bot_name) = lower(?2)",
-                params![id, bot_name],
-            );
+            if tx
+                .execute(
+                    "DELETE FROM line_bot_grants WHERE account_id = ?1 AND lower(bot_name) = lower(?2)",
+                    params![id, bot_name],
+                )
+                .is_err()
+            {
+                return json_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Could not replace LINE grant.",
+                );
+            }
             if tx
                 .execute(
                     "INSERT INTO line_bot_grants (account_id, bot_name, access, allow_groups, chat_allowlist, updated_ms)
@@ -2588,6 +2791,41 @@ pub(crate) fn ready_approved_draft_ids(db: &Connection) -> rusqlite::Result<Vec<
     rows.collect()
 }
 
+async fn execute_draft_update_with_retry<F>(
+    history: &History,
+    draft_id: &str,
+    action: &str,
+    mut f: F,
+) -> Result<(), String>
+where
+    F: FnMut(&Connection) -> rusqlite::Result<usize>,
+{
+    let mut last_err = String::new();
+    for attempt in 0..3 {
+        let res: Result<usize, String> = match history.db() {
+            Ok(db) => f(&db).map_err(|err| err.to_string()),
+            Err(_) => Err("Could not open workspace history.".to_owned()),
+        };
+        match res {
+            Ok(_) => return Ok(()),
+            Err(err) => {
+                last_err = err;
+                eprintln!(
+                    "LINE draft #{draft_id}: failed to persist {action} (attempt {}/3): {last_err}",
+                    attempt + 1
+                );
+                if attempt < 2 {
+                    tokio::time::sleep(std::time::Duration::from_millis(
+                        25 * (attempt as u64 + 1),
+                    ))
+                    .await;
+                }
+            }
+        }
+    }
+    Err(last_err)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn execute_claimed_draft(
     history: &History,
@@ -2673,10 +2911,16 @@ async fn execute_claimed_draft(
             check_send_guards(&tx, &draft.account_id, &draft.chat_id, &draft.id, &final_body, ts)
         {
             if claim_mode == DraftClaimMode::StagedApproved {
-                let _ = tx.execute(
+                if let Err(err) = tx.execute(
                     "UPDATE line_drafts SET status = 'failed', error = ?2, updated_ms = ?3 WHERE id = ?1",
                     params![draft.id, reason, ts],
-                );
+                ) {
+                    eprintln!("LINE draft #{}: could not persist guard failure: {err}", draft.id);
+                    return Err((
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "Could not persist LINE draft failure.".to_owned(),
+                    ));
+                }
                 if notify_bot {
                     let notice = format!(
                         "[From SwarmHub] LINE draft #{} to {} was NOT sent: {reason}",
@@ -2684,31 +2928,47 @@ async fn execute_claimed_draft(
                     );
                     notify_bot_draft_outcome(&tx, &draft.bot_name, &notice, ts);
                 }
-                let _ = tx.commit();
+                if let Err(err) = tx.commit() {
+                    eprintln!("LINE draft #{}: could not commit guard failure: {err}", draft.id);
+                    return Err((
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "Could not commit LINE draft failure.".to_owned(),
+                    ));
+                }
                 history.notify_changed();
             }
             return Err((status, reason));
         }
 
         let is_group = chat_is_group(&tx, &draft.account_id, &draft.chat_id);
-        let changed = tx
-            .execute(
+        let changed = match claim_mode {
+            DraftClaimMode::Pending => tx.execute(
                 "UPDATE line_drafts
-                 SET status = 'approved', decided_by = ?2, error = NULL, updated_ms = ?3
-                 WHERE id = ?1 AND status = ?4",
-                params![draft.id, decided_by, ts, expected_status],
+                 SET status = 'approved', decided_by = ?2, error = ?3, updated_ms = ?4
+                 WHERE id = ?1 AND status = 'pending'",
+                params![draft.id, decided_by, IN_FLIGHT_ERROR, ts],
+            ),
+            DraftClaimMode::StagedApproved => tx.execute(
+                "UPDATE line_drafts
+                 SET decided_by = COALESCE(decided_by, ?2), error = ?3, updated_ms = ?4
+                 WHERE id = ?1 AND status = 'approved' AND error IS NULL",
+                params![draft.id, decided_by, IN_FLIGHT_ERROR, ts],
+            ),
+        }
+        .map_err(|_| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Could not claim LINE draft.".to_owned(),
             )
-            .map_err(|_| {
-                (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "Could not claim LINE draft.".to_owned(),
-                )
-            })?;
+        })?;
         if changed != 1 {
             return Err((
                 StatusCode::CONFLICT,
                 "LINE draft was already claimed.".to_owned(),
             ));
+        }
+        if let Some(card_id) = draft.card_id.as_deref().and_then(|s| s.parse::<i64>().ok()) {
+            let _ = bots::card_life::close_draft_card(&tx, ts, card_id, "answered", None);
         }
         tx.commit().map_err(|_| {
             (
@@ -2718,6 +2978,7 @@ async fn execute_claimed_draft(
         })?;
         (draft, sender_id, sender_name, final_body, is_group)
     };
+    history.notify_changed();
 
     let send_res = mgr
         .send_message_for_account(
@@ -2730,20 +2991,36 @@ async fn execute_claimed_draft(
         .await;
 
     let done_ts = now();
-    let db = history.db().map_err(|_| {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "Could not open workspace history.".to_owned(),
-        )
-    })?;
     match send_res {
         Ok(provider_msg_id) => {
-            let _ = db.execute(
-                "UPDATE line_drafts
-                 SET status = 'sent', provider_msg_id = ?2, sent_ms = ?3, error = NULL, updated_ms = ?3
-                 WHERE id = ?1",
-                params![draft.id, provider_msg_id, done_ts],
-            );
+            if let Err(db_err) = execute_draft_update_with_retry(
+                history,
+                &draft.id,
+                "sent status",
+                |db| {
+                    db.execute(
+                        "UPDATE line_drafts
+                         SET status = 'sent', provider_msg_id = ?2, sent_ms = ?3, error = NULL, updated_ms = ?3
+                         WHERE id = ?1",
+                        params![draft.id, provider_msg_id, done_ts],
+                    )
+                },
+            )
+            .await
+            {
+                return Err((
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!(
+                        "LINE message sent (id {provider_msg_id}) but could not update draft state: {db_err}"
+                    ),
+                ));
+            }
+            let db = history.db().map_err(|_| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Could not open workspace history.".to_owned(),
+                )
+            })?;
             let outbound_msg = IngestMessage {
                 id: provider_msg_id.clone(),
                 chat_id: draft.chat_id.clone(),
@@ -2760,7 +3037,12 @@ async fn execute_claimed_draft(
                 timestamp_ms: done_ts,
                 raw_json: None,
             };
-            let _ = upsert_message_row(&db, &draft.account_id, &outbound_msg, true);
+            if let Err(err) = upsert_message_row(&db, &draft.account_id, &outbound_msg, true) {
+                eprintln!(
+                    "LINE draft #{}: sent message {provider_msg_id} but failed to log outbound message: {err}",
+                    draft.id
+                );
+            }
             if notify_bot {
                 let notice = format!(
                     "[From SwarmHub] LINE draft #{} to {} was approved and sent.",
@@ -2784,16 +3066,34 @@ async fn execute_claimed_draft(
             })
         }
         Err(SendError::NotSent(reason)) => {
-            let _ = db.execute(
-                "UPDATE line_drafts SET status = 'failed', error = ?2, updated_ms = ?3 WHERE id = ?1",
-                params![draft.id, reason, done_ts],
-            );
+            if let Err(db_err) = execute_draft_update_with_retry(
+                history,
+                &draft.id,
+                "failed status",
+                |db| {
+                    db.execute(
+                        "UPDATE line_drafts SET status = 'failed', error = ?2, updated_ms = ?3 WHERE id = ?1",
+                        params![draft.id, reason, done_ts],
+                    )
+                },
+            )
+            .await
+            {
+                return Err((
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!(
+                        "LINE draft failed to send ({reason}) and could not persist failure status: {db_err}"
+                    ),
+                ));
+            }
             if notify_bot {
-                let notice = format!(
-                    "[From SwarmHub] LINE draft #{} to {} failed to send: {reason}",
-                    draft.id, draft.recipient_name
-                );
-                notify_bot_draft_outcome(&db, &draft.bot_name, &notice, done_ts);
+                if let Ok(db) = history.db() {
+                    let notice = format!(
+                        "[From SwarmHub] LINE draft #{} to {} failed to send: {reason}",
+                        draft.id, draft.recipient_name
+                    );
+                    notify_bot_draft_outcome(&db, &draft.bot_name, &notice, done_ts);
+                }
             }
             history.notify_changed();
             Err((StatusCode::BAD_GATEWAY, reason))
@@ -2801,16 +3101,32 @@ async fn execute_claimed_draft(
         Err(SendError::Unconfirmed(reason)) => {
             // Keep status = 'approved' with error set so the operator must verify LINE before retrying.
             let full_err = format!("{UNCONFIRMED_ERROR} ({reason})");
-            let _ = db.execute(
-                "UPDATE line_drafts SET status = 'approved', error = ?2, updated_ms = ?3 WHERE id = ?1",
-                params![draft.id, full_err, done_ts],
-            );
+            if let Err(db_err) = execute_draft_update_with_retry(
+                history,
+                &draft.id,
+                "unconfirmed status",
+                |db| {
+                    db.execute(
+                        "UPDATE line_drafts SET status = 'approved', error = ?2, updated_ms = ?3 WHERE id = ?1",
+                        params![draft.id, full_err, done_ts],
+                    )
+                },
+            )
+            .await
+            {
+                return Err((
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("{full_err} (could not persist unconfirmed status: {db_err})"),
+                ));
+            }
             if notify_bot {
-                let notice = format!(
-                    "[From SwarmHub] LINE draft #{} to {}: {full_err}",
-                    draft.id, draft.recipient_name
-                );
-                notify_bot_draft_outcome(&db, &draft.bot_name, &notice, done_ts);
+                if let Ok(db) = history.db() {
+                    let notice = format!(
+                        "[From SwarmHub] LINE draft #{} to {}: {full_err}",
+                        draft.id, draft.recipient_name
+                    );
+                    notify_bot_draft_outcome(&db, &draft.bot_name, &notice, done_ts);
+                }
             }
             history.notify_changed();
             Err((StatusCode::BAD_GATEWAY, full_err))
@@ -2862,14 +3178,28 @@ pub(crate) fn reject_draft(
     reason: Option<&str>,
     dismiss_approved: bool,
 ) -> Result<OutboundDraft, (StatusCode, String)> {
+    let _dispatch_guard = DraftDispatchGuard::acquire(draft_id).ok_or_else(|| {
+        (
+            StatusCode::CONFLICT,
+            "LINE draft is already being dispatched.".to_owned(),
+        )
+    })?;
     let ts = now();
-    let db = history.db().map_err(|_| {
+    let mut db = history.db().map_err(|_| {
         (
             StatusCode::INTERNAL_SERVER_ERROR,
             "Could not open workspace history.".to_owned(),
         )
     })?;
-    let draft: Option<OutboundDraft> = db
+    let tx = db
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|_| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Could not start LINE draft rejection transaction.".to_owned(),
+            )
+        })?;
+    let draft: Option<OutboundDraft> = tx
         .query_row(
             "SELECT id, account_id, bot_name, chat_id, recipient_name, body, reply_to,
                     status, card_id, provider_msg_id, decided_by, sent_ms, error, created_ms, updated_ms
@@ -2887,8 +3217,12 @@ pub(crate) fn reject_draft(
     let Some(draft) = draft else {
         return Err((StatusCode::NOT_FOUND, "LINE draft not found.".to_owned()));
     };
+    let has_error = draft
+        .error
+        .as_deref()
+        .is_some_and(|e| !e.trim().is_empty());
     let can_transition = draft.status == "pending"
-        || (dismiss_approved && draft.status == "approved" && draft.error.is_some());
+        || (dismiss_approved && draft.status == "approved" && has_error);
     if !can_transition {
         return Err((
             StatusCode::CONFLICT,
@@ -2904,23 +3238,44 @@ pub(crate) fn reject_draft(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
-    db.execute(
-        "UPDATE line_drafts
-         SET status = ?2, decided_by = 'operator', error = COALESCE(?3, error), updated_ms = ?4
-         WHERE id = ?1",
-        params![draft.id, next_status, note, ts],
-    )
-    .map_err(|_| {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "Could not update LINE draft.".to_owned(),
+    let changed = tx
+        .execute(
+            "UPDATE line_drafts
+             SET status = ?2, decided_by = 'operator', error = COALESCE(?3, error), updated_ms = ?4
+             WHERE id = ?1 AND status = ?5",
+            params![draft.id, next_status, note, ts, draft.status],
         )
-    })?;
+        .map_err(|_| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Could not update LINE draft.".to_owned(),
+            )
+        })?;
+    if changed != 1 {
+        return Err((
+            StatusCode::CONFLICT,
+            "LINE draft was already acted on.".to_owned(),
+        ));
+    }
+    if let Some(cid) = draft.card_id.as_deref().and_then(|s| s.parse::<i64>().ok()) {
+        let card_note = note.as_deref().unwrap_or(if next_status == "cancelled" {
+            "Dismissed by operator"
+        } else {
+            "Rejected by operator"
+        });
+        let _ = bots::card_life::close_draft_card(&tx, ts, cid, "withdrawn", Some(card_note));
+    }
     let notice = format!(
         "[From SwarmHub] LINE draft #{} to {} was {next_status}.",
         draft.id, draft.recipient_name
     );
-    notify_bot_draft_outcome(&db, &draft.bot_name, &notice, ts);
+    notify_bot_draft_outcome(&tx, &draft.bot_name, &notice, ts);
+    tx.commit().map_err(|_| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Could not commit LINE draft rejection.".to_owned(),
+        )
+    })?;
     history.notify_changed();
     db.query_row(
         "SELECT id, account_id, bot_name, chat_id, recipient_name, body, reply_to,
@@ -3146,6 +3501,20 @@ fn build_fts_query(raw: &str) -> Result<String, String> {
     Ok(tokens.join(" "))
 }
 
+fn escape_like_pattern(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '\\' | '%' | '_' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
 fn search_line_messages(
     db: &Connection,
     grant: &ResolvedGrant,
@@ -3177,7 +3546,7 @@ fn search_line_messages(
          JOIN line_messages m ON m.rowid = f.rowid
          LEFT JOIN line_chats c ON c.account_id = m.account_id AND c.chat_id = m.chat_id
          WHERE m.account_id = ?1
-           AND (?2 = 1 OR COALESCE(c.is_group, 0) = 0)
+           AND (?2 = 1 OR (c.is_group = 0 AND c.chat_type = 'user'))
            AND line_messages_fts MATCH ?3
            {allowlist_clause}
            {chat_clause}
@@ -3211,7 +3580,7 @@ fn search_line_messages(
     }
 
     // Fallback LIKE search for CJK/Japanese/Thai substrings where unicode61 tokenizer splits differently.
-    let needle = format!("%{}%", raw_query.trim());
+    let needle = format!("%{}%", escape_like_pattern(raw_query.trim()));
     let mut like_params: Vec<rusqlite::types::Value> = vec![
         rusqlite::types::Value::Text(grant.account_id.clone()),
         rusqlite::types::Value::Integer(if grant.allow_groups { 1 } else { 0 }),
@@ -3234,8 +3603,8 @@ fn search_line_messages(
          FROM line_messages m
          LEFT JOIN line_chats c ON c.account_id = m.account_id AND c.chat_id = m.chat_id
          WHERE m.account_id = ?1
-           AND (?2 = 1 OR COALESCE(c.is_group, 0) = 0)
-           AND (m.body LIKE ?3 OR m.sender_name LIKE ?3)
+           AND (?2 = 1 OR (c.is_group = 0 AND c.chat_type = 'user'))
+           AND (m.body LIKE ?3 ESCAPE '\\' OR m.sender_name LIKE ?3 ESCAPE '\\')
            {allowlist_clause}
            {chat_clause}
          ORDER BY m.timestamp_ms DESC
@@ -4950,5 +5319,763 @@ mod tests {
             if a == "ln1" && chat_id == "U123" && body == "Shipped"
         ));
         assert!(parse("approve d1").is_err());
+    }
+
+    fn test_workspace(history: &History) -> Workspace {
+        Workspace {
+            core: crate::core::Core(history.file().with_extension("sock")),
+            worker_core: None,
+            history: history.clone(),
+            fleet_policy: Ok(None),
+            parks: crate::parks::Service::default(),
+            approvals: crate::approvals::Desk::default(),
+            drafts: crate::live_reply::Drafts::default(),
+            connected_files: None,
+            drive_access: crate::drive_access::Desk::default(),
+            drive_files: None,
+            github_project: None,
+            vault: None,
+            slack: None,
+            browser_boxes: Default::default(),
+            port: 0,
+            token: "test-token".into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn poller_preserves_qr_during_pairing_and_syncs_only_after_connected() {
+        let (_dir, history) = test_history();
+        let status_hits = Arc::new(AtomicUsize::new(0));
+        let sync_hits = Arc::new(AtomicUsize::new(0));
+        let status_hits_c = Arc::clone(&status_hits);
+        let sync_hits_c = Arc::clone(&sync_hits);
+
+        let app = AxumRouter::new()
+            .route(
+                "/sessions/{id}/start",
+                axum_post(|| async {
+                    Json(json!({
+                        "status": "pairing",
+                        "qr": "https://line.me/R/au/q/PAIRING_QR_1",
+                        "qr_expires_ms": 9_999_999_999_i64
+                    }))
+                }),
+            )
+            .route(
+                "/sessions/{id}/status",
+                axum_get(move || {
+                    let hits = Arc::clone(&status_hits_c);
+                    async move {
+                        let n = hits.fetch_add(1, Ordering::SeqCst);
+                        match n {
+                            // Tick 1: still pairing, omits qr (must NOT wipe cached QR)
+                            0 => (
+                                StatusCode::OK,
+                                Json(json!({ "status": "pairing" })),
+                            )
+                                .into_response(),
+                            // Tick 2: transient bridge error while pairing (must NOT wipe QR)
+                            1 => (
+                                StatusCode::SERVICE_UNAVAILABLE,
+                                "bridge busy",
+                            )
+                                .into_response(),
+                            // Tick 3: user scanned QR -> connected
+                            _ => (
+                                StatusCode::OK,
+                                Json(json!({
+                                    "status": "connected",
+                                    "display_name": "Konrad LINE",
+                                    "user_id": "U_PAIRED_12345"
+                                })),
+                            )
+                                .into_response(),
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/sessions/{id}/sync",
+                axum_post(move || {
+                    let hits = Arc::clone(&sync_hits_c);
+                    async move {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        Json(json!({
+                            "messages": [{
+                                "id": "pair_sync_msg_1",
+                                "chat_id": "U_FRIEND_1",
+                                "chat_type": "user",
+                                "chat_title": "Hana",
+                                "is_group": false,
+                                "sender_id": "U_FRIEND_1",
+                                "sender_name": "Hana",
+                                "from_me": false,
+                                "body": "Welcome back!"
+                            }]
+                        }))
+                    }
+                }),
+            );
+
+        let bridge_base = spawn_mock_server(app).await;
+        let mgr = LineManager::new(history.clone(), "http://127.0.0.1:1");
+
+        let acct = connect_browser_bridge_account(
+            &history,
+            None,
+            &mgr,
+            Some("Pairing LINE"),
+            Some(&bridge_base),
+            Some("bridge_tok"),
+            Some("browser_box"),
+            None,
+            true,
+        )
+        .await
+        .unwrap();
+        mgr.stop_poller(&acct.id);
+
+        assert_eq!(acct.status, "pairing");
+        assert_eq!(
+            acct.qr.as_deref(),
+            Some("https://line.me/R/au/q/PAIRING_QR_1")
+        );
+
+        // Reset hit counters in case background poller fired tick 0 before stop_poller
+        // and re-seed initial pairing state cleanly for deterministic step assertions.
+        status_hits.store(0, Ordering::SeqCst);
+        sync_hits.store(0, Ordering::SeqCst);
+        {
+            let db = history.db().unwrap();
+            db.execute(
+                "UPDATE line_accounts SET status = 'pairing', last_error = NULL WHERE id = ?1",
+                [&acct.id],
+            )
+            .unwrap();
+        }
+        mgr.set_live_state(
+            &acct.id,
+            crate::line_runtime::LiveState {
+                status: "pairing".into(),
+                last_error: None,
+                qr: Some("https://line.me/R/au/q/PAIRING_QR_1".into()),
+                qr_expires_ms: Some(9_999_999_999),
+            },
+        );
+
+        // Tick 1: bridge_status returns pairing without qr -> QR preserved, /sync NOT called
+        assert_eq!(mgr.poll_bridge_once(&acct.id, None).await.unwrap(), true);
+        assert_eq!(sync_hits.load(Ordering::SeqCst), 0);
+        let live1 = mgr.live_state(&acct.id).unwrap();
+        assert_eq!(live1.status, "pairing");
+        assert_eq!(
+            live1.qr.as_deref(),
+            Some("https://line.me/R/au/q/PAIRING_QR_1")
+        );
+
+        // Tick 2: transient status error while pairing -> QR still preserved, /sync NOT called
+        assert!(mgr.poll_bridge_once(&acct.id, None).await.is_err());
+        assert_eq!(sync_hits.load(Ordering::SeqCst), 0);
+        let live2 = mgr.live_state(&acct.id).unwrap();
+        assert_eq!(live2.status, "pairing");
+        assert_eq!(
+            live2.qr.as_deref(),
+            Some("https://line.me/R/au/q/PAIRING_QR_1")
+        );
+        assert!(live2.last_error.is_some());
+
+        // Tick 3: bridge_status returns connected -> status transitions, metadata persisted, QR cleared
+        assert_eq!(mgr.poll_bridge_once(&acct.id, None).await.unwrap(), true);
+        assert_eq!(sync_hits.load(Ordering::SeqCst), 0);
+        let live3 = mgr.live_state(&acct.id).unwrap();
+        assert_eq!(live3.status, "connected");
+        assert!(live3.qr.is_none());
+        {
+            let db = history.db().unwrap();
+            let (st, dn, uid): (String, Option<String>, Option<String>) = db
+                .query_row(
+                    "SELECT status, display_name, bot_user_id FROM line_accounts WHERE id = ?1",
+                    [&acct.id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .unwrap();
+            assert_eq!(st, "connected");
+            assert_eq!(dn.as_deref(), Some("Konrad LINE"));
+            assert_eq!(uid.as_deref(), Some("U_PAIRED_12345"));
+        }
+
+        // Tick 4: now connected -> calls sync_bridge_once
+        assert_eq!(mgr.poll_bridge_once(&acct.id, None).await.unwrap(), true);
+        assert_eq!(sync_hits.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn search_line_messages_fail_closed_groups_and_escapes_like_wildcards() {
+        let (_dir, history) = test_history();
+        let db = history.db().unwrap();
+        let ts = now();
+        db.execute(
+            "INSERT INTO line_accounts (id, mode, label, status, enabled, ingest_groups, created_ms, updated_ms)
+             VALUES ('ln_search', 'messaging_api', 'SearchTest', 'connected', 1, 1, ?1, ?1)",
+            [ts],
+        )
+        .unwrap();
+
+        // Direct user chat
+        db.execute(
+            "INSERT INTO line_chats (account_id, chat_id, chat_type, title, is_group, last_message_ms)
+             VALUES ('ln_search', 'U_direct', 'user', 'Alice', 0, ?1)",
+            [ts],
+        )
+        .unwrap();
+        // Multi-person room chat with is_group = 0 but chat_type = 'room' (must be excluded when allow_groups = false)
+        db.execute(
+            "INSERT INTO line_chats (account_id, chat_id, chat_type, title, is_group, last_message_ms)
+             VALUES ('ln_search', 'R_room', 'room', 'Side Room', 0, ?1)",
+            [ts],
+        )
+        .unwrap();
+        // Note: 'C_orphan' has NO row in line_chats (LEFT JOIN yields NULL -> must fail closed!)
+
+        for (id, chat_id, body) in [
+            ("m1", "U_direct", "secretword 100% discount foo_bar 東京"),
+            ("m2", "U_direct", "1000 discount fooxbar"),
+            ("m3", "R_room", "secretword 100% 東京 room"),
+            ("m4", "C_orphan", "secretword 100% 東京 orphan"),
+        ] {
+            db.execute(
+                "INSERT INTO line_messages (id, account_id, chat_id, sender_id, sender_name, from_me, body, timestamp_ms)
+                 VALUES (?1, 'ln_search', ?2, 'S1', 'Sender', 0, ?3, ?4)",
+                params![id, chat_id, body, ts],
+            )
+            .unwrap();
+        }
+
+        let dm_only_grant = ResolvedGrant {
+            account_id: "ln_search".into(),
+            account_label: "SearchTest".into(),
+            account_basic_id: None,
+            account_display_name: None,
+            allow_groups: false,
+            chat_allowlist: Vec::new(),
+        };
+
+        // FTS5 path: fail-closed excludes R_room and C_orphan
+        let fts_hits = search_line_messages(&db, &dm_only_grant, None, "secretword", "secretword", 10).unwrap();
+        let ids: Vec<&str> = fts_hits.iter().filter_map(|v| v["id"].as_str()).collect();
+        assert_eq!(ids, vec!["m1"]);
+
+        // Fallback LIKE path (CJK substring where unicode61 FTS misses): fail-closed excludes R_room and C_orphan
+        let like_cjk = search_line_messages(&db, &dm_only_grant, None, "東京", "\"__no_fts_match__\"", 10).unwrap();
+        let ids: Vec<&str> = like_cjk.iter().filter_map(|v| v["id"].as_str()).collect();
+        assert_eq!(ids, vec!["m1"]);
+
+        // Wildcard escaping: '%' must NOT match '1000', '_' must NOT match 'fooxbar'
+        let pct_hits = search_line_messages(&db, &dm_only_grant, None, "100%", "\"__no_fts_match__\"", 10).unwrap();
+        let ids: Vec<&str> = pct_hits.iter().filter_map(|v| v["id"].as_str()).collect();
+        assert_eq!(ids, vec!["m1"]);
+
+        let lone_pct = search_line_messages(&db, &dm_only_grant, None, "%", "\"__no_fts_match__\"", 10).unwrap();
+        let ids: Vec<&str> = lone_pct.iter().filter_map(|v| v["id"].as_str()).collect();
+        assert_eq!(ids, vec!["m1"]);
+
+        let underscore_hits = search_line_messages(&db, &dm_only_grant, None, "foo_bar", "\"__no_fts_match__\"", 10).unwrap();
+        let ids: Vec<&str> = underscore_hits.iter().filter_map(|v| v["id"].as_str()).collect();
+        assert_eq!(ids, vec!["m1"]);
+
+        // With allow_groups = true, room and orphan rows ARE included
+        let all_grant = ResolvedGrant {
+            allow_groups: true,
+            ..dm_only_grant
+        };
+        let all_hits = search_line_messages(&db, &all_grant, None, "secretword", "secretword", 10).unwrap();
+        assert_eq!(all_hits.len(), 3);
+    }
+
+    #[tokio::test]
+    async fn execute_claimed_draft_sets_in_flight_sentinel_before_send_and_blocks_resends() {
+        let (_dir, history) = test_history();
+        let hist_for_mock = history.clone();
+        let saw_sentinel = Arc::new(AtomicUsize::new(0));
+        let saw_sentinel_c = Arc::clone(&saw_sentinel);
+
+        let app = AxumRouter::new().route(
+            "/v2/bot/message/push",
+            axum_post(move || {
+                let h = hist_for_mock.clone();
+                let flag = Arc::clone(&saw_sentinel_c);
+                async move {
+                    let db = h.db().unwrap();
+                    let (st, err): (String, Option<String>) = db
+                        .query_row(
+                            "SELECT status, error FROM line_drafts WHERE id = 'draft_inflight'",
+                            [],
+                            |r| Ok((r.get(0)?, r.get(1)?)),
+                        )
+                        .unwrap();
+                    let ready = ready_approved_draft_ids(&db).unwrap();
+                    if st == "approved" && err.is_some() && !ready.contains(&"draft_inflight".to_owned()) {
+                        flag.fetch_add(1, Ordering::SeqCst);
+                    }
+                    Json(json!({
+                        "sentMessages": [{ "id": "line_msg_sent_1", "quoteToken": "qt_1" }]
+                    }))
+                }
+            }),
+        );
+        let api_base = spawn_mock_server(app).await;
+        let mgr = LineManager::new(history.clone(), &api_base);
+
+        let ts = now();
+        let vault_key = vault_key_for_account("ln_inflight");
+        save_account_secret(
+            &history,
+            None,
+            &vault_key,
+            &AccountSecret::MessagingApi {
+                channel_access_token: "a_valid_channel_access_token_1234567890".into(),
+                channel_secret: "abcdef1234567890abcdef1234567890".into(),
+            },
+        )
+        .unwrap();
+        {
+            let db = history.db().unwrap();
+            db.execute(
+                "INSERT INTO line_accounts (id, mode, label, vault_token_key, status, enabled, created_ms, updated_ms)
+                 VALUES ('ln_inflight', 'messaging_api', 'Official', ?1, 'connected', 1, ?2, ?2)",
+                params![vault_key, ts],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO line_drafts (id, account_id, bot_name, chat_id, recipient_name, body, status, created_ms, updated_ms)
+                 VALUES ('draft_inflight', 'ln_inflight', 'Jarvis', 'U12345678901234567890123456789012', 'Yuki', 'Hi there', 'pending', ?1, ?1)",
+                [ts],
+            )
+            .unwrap();
+        }
+
+        let sent = approve_draft(&history, None, &mgr, "draft_inflight")
+            .await
+            .unwrap();
+        assert_eq!(saw_sentinel.load(Ordering::SeqCst), 1);
+        assert_eq!(sent.status, "sent");
+        assert!(sent.error.is_none());
+        assert_eq!(sent.provider_msg_id.as_deref(), Some("line_msg_sent_1"));
+    }
+
+    #[tokio::test]
+    async fn patch_account_http_preserves_secrets_persists_vault_key_and_checks_bridge_on_enable() {
+        let (_dir, history) = test_history();
+        let app = AxumRouter::new()
+            .route(
+                "/v2/bot/info",
+                axum_get(|| async {
+                    Json(json!({
+                        "userId": "U_BOT_999",
+                        "basicId": "@bot999",
+                        "displayName": "Bot 999"
+                    }))
+                }),
+            )
+            .route(
+                "/sessions/{id}/status",
+                axum_get(|| async {
+                    Json(json!({
+                        "status": "pairing",
+                        "qr": "https://line.me/R/au/q/PATCH_QR",
+                        "qr_expires_ms": 9_999_999_999_i64
+                    }))
+                }),
+            );
+        let mock_base = spawn_mock_server(app).await;
+        let mgr = LineManager::new(history.clone(), &mock_base);
+        register_manager_for_test(&history, Arc::clone(&mgr));
+        let ws = test_workspace(&history);
+        let ts = now();
+
+        // 1) Corrupt stored secret file -> patching bridge_token returns 500 and does NOT overwrite file
+        let corrupt_key = vault_key_for_account("ln_corrupt");
+        save_account_secret(
+            &history,
+            None,
+            &corrupt_key,
+            &AccountSecret::BrowserBridge {
+                bridge_token: Some("old_tok".into()),
+                session_token: Some("sess_must_not_be_wiped".into()),
+            },
+        )
+        .unwrap();
+        let secret_file = history
+            .file()
+            .parent()
+            .unwrap()
+            .join("line-secrets")
+            .join(format!("{corrupt_key}.enc"));
+        std::fs::write(&secret_file, b"corrupt-ciphertext").unwrap();
+        {
+            let db = history.db().unwrap();
+            db.execute(
+                "INSERT INTO line_accounts (id, mode, label, vault_token_key, status, enabled, created_ms, updated_ms)
+                 VALUES ('ln_corrupt', 'browser_bridge', 'Corrupt', ?1, 'disconnected', 0, ?2, ?2)",
+                params![corrupt_key, ts],
+            )
+            .unwrap();
+        }
+        let resp = patch_account_http(
+            State(ws.clone()),
+            Path("ln_corrupt".into()),
+            Json(PatchAccountBody {
+                label: None,
+                enabled: None,
+                ingest_groups: None,
+                webhook_url: None,
+                channel_access_token: None,
+                channel_secret: None,
+                bridge_url: None,
+                bridge_token: Some("new_tok".into()),
+                session_mode: None,
+            }),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(std::fs::read(&secret_file).unwrap(), b"corrupt-ciphertext");
+
+        // 2) NULL vault_token_key is persisted when saving bridge_token; enabling without bridge_url returns 400
+        {
+            let db = history.db().unwrap();
+            db.execute(
+                "INSERT INTO line_accounts (id, mode, label, vault_token_key, bridge_config_json, status, enabled, created_ms, updated_ms)
+                 VALUES ('ln_nullkey', 'browser_bridge', 'NullKey', NULL, '{\"bridge_url\":null,\"session_mode\":\"browser_box\",\"has_session\":false}', 'disconnected', 0, ?1, ?1)",
+                [ts],
+            )
+            .unwrap();
+        }
+        let resp = patch_account_http(
+            State(ws.clone()),
+            Path("ln_nullkey".into()),
+            Json(PatchAccountBody {
+                label: None,
+                enabled: None,
+                ingest_groups: None,
+                webhook_url: None,
+                channel_access_token: None,
+                channel_secret: None,
+                bridge_url: None,
+                bridge_token: Some("fresh_tok".into()),
+                session_mode: None,
+            }),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        {
+            let db = history.db().unwrap();
+            let stored_key: Option<String> = db
+                .query_row(
+                    "SELECT vault_token_key FROM line_accounts WHERE id = 'ln_nullkey'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(stored_key.as_deref(), Some(vault_key_for_account("ln_nullkey").as_str()));
+        }
+
+        // Enabling browser_bridge without bridge_url (and without env var) -> 400
+        if std::env::var("SWARMHUB_LINE_BRIDGE_URL").is_err() {
+            let resp = patch_account_http(
+                State(ws.clone()),
+                Path("ln_nullkey".into()),
+                Json(PatchAccountBody {
+                    label: None,
+                    enabled: Some(true),
+                    ingest_groups: None,
+                    webhook_url: None,
+                    channel_access_token: None,
+                    channel_secret: None,
+                    bridge_url: None,
+                    bridge_token: None,
+                    session_mode: None,
+                }),
+            )
+            .await;
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        }
+
+        // Enabling browser_bridge with bridge_url checks live status (returns pairing, NOT blindly connected)
+        let resp = patch_account_http(
+            State(ws.clone()),
+            Path("ln_nullkey".into()),
+            Json(PatchAccountBody {
+                label: None,
+                enabled: Some(true),
+                ingest_groups: None,
+                webhook_url: None,
+                channel_access_token: None,
+                channel_secret: None,
+                bridge_url: Some(mock_base.clone()),
+                bridge_token: None,
+                session_mode: None,
+            }),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        mgr.stop_poller("ln_nullkey");
+        {
+            let db = history.db().unwrap();
+            let (en, st): (i64, String) = db
+                .query_row(
+                    "SELECT enabled, status FROM line_accounts WHERE id = 'ln_nullkey'",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!(en, 1);
+            assert_eq!(st, "pairing");
+        }
+
+        // 3) Disabled messaging_api account does NOT flip to 'connected' when updating channel_access_token
+        let msg_key = vault_key_for_account("ln_disabled_msg");
+        save_account_secret(
+            &history,
+            None,
+            &msg_key,
+            &AccountSecret::MessagingApi {
+                channel_access_token: "old_channel_access_token_1234567890".into(),
+                channel_secret: "abcdef1234567890abcdef1234567890".into(),
+            },
+        )
+        .unwrap();
+        {
+            let db = history.db().unwrap();
+            db.execute(
+                "INSERT INTO line_accounts (id, mode, label, vault_token_key, status, enabled, created_ms, updated_ms)
+                 VALUES ('ln_disabled_msg', 'messaging_api', 'DisabledOfficial', ?1, 'disconnected', 0, ?2, ?2)",
+                params![msg_key, ts],
+            )
+            .unwrap();
+        }
+        let resp = patch_account_http(
+            State(ws.clone()),
+            Path("ln_disabled_msg".into()),
+            Json(PatchAccountBody {
+                label: None,
+                enabled: None,
+                ingest_groups: None,
+                webhook_url: None,
+                channel_access_token: Some("rotated_channel_access_token_1234567890".into()),
+                channel_secret: None,
+                bridge_url: None,
+                bridge_token: None,
+                session_mode: None,
+            }),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        {
+            let db = history.db().unwrap();
+            let (en, st, uid): (i64, String, Option<String>) = db
+                .query_row(
+                    "SELECT enabled, status, bot_user_id FROM line_accounts WHERE id = 'ln_disabled_msg'",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .unwrap();
+            assert_eq!(en, 0);
+            assert_eq!(st, "disconnected");
+            assert_eq!(uid.as_deref(), Some("U_BOT_999"));
+        }
+    }
+
+    #[tokio::test]
+    async fn approve_and_reject_draft_close_linked_chat_cards() {
+        let (_dir, history) = test_history();
+        let bot = seed_bot(&history, "Jarvis");
+        let app = AxumRouter::new().route(
+            "/v2/bot/message/push",
+            axum_post(|| async {
+                Json(json!({
+                    "sentMessages": [{ "id": "line_msg_card_1", "quoteToken": "qt_c1" }]
+                }))
+            }),
+        );
+        let api_base = spawn_mock_server(app).await;
+        let mgr = LineManager::new(history.clone(), &api_base);
+
+        let ts = now();
+        let vault_key = vault_key_for_account("ln_cards");
+        save_account_secret(
+            &history,
+            None,
+            &vault_key,
+            &AccountSecret::MessagingApi {
+                channel_access_token: "a_valid_channel_access_token_1234567890".into(),
+                channel_secret: "abcdef1234567890abcdef1234567890".into(),
+            },
+        )
+        .unwrap();
+        let (card1_id, card2_id) = {
+            let mut db = history.db().unwrap();
+            let tx = db.transaction().unwrap();
+            tx.execute(
+                "INSERT INTO line_accounts (id, mode, label, vault_token_key, status, enabled, created_ms, updated_ms)
+                 VALUES ('ln_cards', 'messaging_api', 'Official', ?1, 'connected', 1, ?2, ?2)",
+                params![vault_key, ts],
+            )
+            .unwrap();
+            let card1_text = format_line_draft_card_markdown(
+                "U12345678901234567890123456789012",
+                "Alice",
+                "Official",
+                "Hello Alice",
+                None,
+            );
+            let c1 = create_approval_card_in_tx(
+                &tx,
+                &bot,
+                None,
+                "draft_card_approve",
+                &card1_text,
+                ts,
+            )
+            .unwrap();
+            let card2_text = format_line_draft_card_markdown(
+                "U12345678901234567890123456789012",
+                "Bob",
+                "Official",
+                "Hello Bob",
+                None,
+            );
+            let c2 = create_approval_card_in_tx(
+                &tx,
+                &bot,
+                None,
+                "draft_card_reject",
+                &card2_text,
+                ts,
+            )
+            .unwrap();
+            tx.execute(
+                "INSERT INTO line_drafts (id, account_id, bot_name, chat_id, recipient_name, body, status, card_id, created_ms, updated_ms)
+                 VALUES ('draft_card_approve', 'ln_cards', 'Jarvis', 'U12345678901234567890123456789012', 'Alice', 'Hello Alice', 'pending', ?1, ?2, ?2)",
+                params![c1.to_string(), ts],
+            )
+            .unwrap();
+            tx.execute(
+                "INSERT INTO line_drafts (id, account_id, bot_name, chat_id, recipient_name, body, status, card_id, created_ms, updated_ms)
+                 VALUES ('draft_card_reject', 'ln_cards', 'Jarvis', 'U12345678901234567890123456789012', 'Bob', 'Hello Bob', 'pending', ?1, ?2, ?2)",
+                params![c2.to_string(), ts],
+            )
+            .unwrap();
+            tx.execute(
+                "INSERT INTO line_drafts (id, account_id, bot_name, chat_id, recipient_name, body, status, error, created_ms, updated_ms)
+                 VALUES ('draft_approved_no_err', 'ln_cards', 'Jarvis', 'U12345678901234567890123456789012', 'Eve', 'In flight', 'approved', NULL, ?1, ?1)",
+                [ts],
+            )
+            .unwrap();
+            tx.commit().unwrap();
+            (c1, c2)
+        };
+
+        // Approving draft closes its linked chat card as 'answered'
+        let approved = approve_draft(&history, None, &mgr, "draft_card_approve")
+            .await
+            .unwrap();
+        assert_eq!(approved.status, "sent");
+        {
+            let db = history.db().unwrap();
+            let state: String = db
+                .query_row("SELECT state FROM bot_cards WHERE id = ?1", [card1_id], |r| r.get(0))
+                .unwrap();
+            assert_eq!(state, "answered");
+        }
+
+        // Rejecting draft closes its linked chat card as 'withdrawn'
+        let rejected = reject_draft(&history, "draft_card_reject", Some("Changed mind"), false)
+            .unwrap();
+        assert_eq!(rejected.status, "rejected");
+        {
+            let db = history.db().unwrap();
+            let state: String = db
+                .query_row("SELECT state FROM bot_cards WHERE id = ?1", [card2_id], |r| r.get(0))
+                .unwrap();
+            assert_eq!(state, "withdrawn");
+        }
+
+        // Dismissing an approved draft with error == NULL is rejected with 409 CONFLICT
+        let (code, _) = reject_draft(&history, "draft_approved_no_err", None, true).unwrap_err();
+        assert_eq!(code, StatusCode::CONFLICT);
+    }
+
+    #[tokio::test]
+    async fn put_grants_http_propagates_revocation_delete_error() {
+        let (_dir, history) = test_history();
+        let ws = test_workspace(&history);
+        let ts = now();
+        {
+            let db = history.db().unwrap();
+            db.execute(
+                "INSERT INTO line_accounts (id, mode, label, status, enabled, created_ms, updated_ms)
+                 VALUES ('ln_grants_err', 'messaging_api', 'Grants', 'connected', 1, ?1, ?1)",
+                [ts],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO line_bot_grants (account_id, bot_name, access, allow_groups, updated_ms)
+                 VALUES ('ln_grants_err', 'Jarvis', 'read', 0, ?1)",
+                [ts],
+            )
+            .unwrap();
+            db.execute(
+                "CREATE TRIGGER fail_line_grant_delete BEFORE DELETE ON line_bot_grants
+                 BEGIN
+                     SELECT RAISE(ABORT, 'simulated delete failure');
+                 END",
+                [],
+            )
+            .unwrap();
+        }
+
+        // Revocation (access = "none") must return 500 instead of silently succeeding
+        let resp = put_grants_http(
+            State(ws.clone()),
+            Path("ln_grants_err".into()),
+            Json(PutGrantsBody::Batch {
+                grants: vec![GrantEntryInput {
+                    bot_name: "Jarvis".into(),
+                    access: "none".into(),
+                    allow_groups: false,
+                    chat_allowlist: None,
+                }],
+            }),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+
+        // Replacing an existing grant must also return 500 when DELETE fails
+        let resp2 = put_grants_http(
+            State(ws.clone()),
+            Path("ln_grants_err".into()),
+            Json(PutGrantsBody::Batch {
+                grants: vec![GrantEntryInput {
+                    bot_name: "Jarvis".into(),
+                    access: "read_draft".into(),
+                    allow_groups: false,
+                    chat_allowlist: None,
+                }],
+            }),
+        )
+        .await;
+        assert_eq!(resp2.status(), StatusCode::INTERNAL_SERVER_ERROR);
+
+        // Grant row must still exist because transaction rolled back
+        let count: i64 = history
+            .db()
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM line_bot_grants WHERE account_id = 'ln_grants_err'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 1);
     }
 }

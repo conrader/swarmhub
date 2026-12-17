@@ -157,7 +157,15 @@ struct LineIntegrationTests {
         #expect(personal.bridgeHasSession)
         #expect(personal.qr == "https://line.me/R/au/q/SAMPLETOKEN")
 
-        let unconfirmedJSON = json.replacingOccurrences(of: "\"status\": \"pending\"", with: "\"status\": \"approved\"")
+        let inFlightJSON = json.replacingOccurrences(of: "\"status\": \"pending\"", with: "\"status\": \"approved\"")
+        let inFlight = try decoder.decode(HerdrLine.AccountsResponse.self, from: Data(inFlightJSON.utf8))
+        #expect(!inFlight.accounts[0].pendingDrafts[0].canApprove)
+        #expect(!inFlight.accounts[0].pendingDrafts[0].canDismiss)
+
+        let unconfirmedJSON = inFlightJSON.replacingOccurrences(
+            of: "\"error\": null",
+            with: "\"error\": \"Delivery unconfirmed. Check LINE before resending.\""
+        )
         let unconfirmed = try decoder.decode(HerdrLine.AccountsResponse.self, from: Data(unconfirmedJSON.utf8))
         #expect(!unconfirmed.accounts[0].pendingDrafts[0].canApprove)
         #expect(unconfirmed.accounts[0].pendingDrafts[0].canDismiss)
@@ -479,5 +487,46 @@ struct LineIntegrationTests {
         #expect((image?.size.width ?? 0) > 40)
         #expect(HerdrLine.qrImage(from: "  \n ") == nil)
         #endif
+    }
+
+    @Test("OutboundDraft.canDismiss requires approved status AND non-empty error")
+    func outboundDraftCanDismissRequiresApprovedAndError() {
+        func makeDraft(status: String, error: String?) -> HerdrLine.OutboundDraft {
+            HerdrLine.OutboundDraft(
+                id: "d1",
+                accountId: "ln_1",
+                botName: "Jarvis",
+                chatId: "U123456",
+                recipientName: "Alice",
+                body: "Hello",
+                replyTo: nil,
+                status: status,
+                cardId: nil,
+                providerMsgId: nil,
+                decidedBy: "operator",
+                sentMs: nil,
+                error: error,
+                createdMs: 1_700_000_000_000,
+                updatedMs: 1_700_000_000_000
+            )
+        }
+
+        let inFlight = makeDraft(status: "approved", error: nil)
+        #expect(!inFlight.canApprove)
+        #expect(!inFlight.canDismiss)
+
+        let whitespaceErr = makeDraft(status: "approved", error: "   \n ")
+        #expect(!whitespaceErr.canDismiss)
+
+        let unconfirmed = makeDraft(
+            status: "approved",
+            error: "Delivery unconfirmed. Check LINE before resending."
+        )
+        #expect(!unconfirmed.canApprove)
+        #expect(unconfirmed.canDismiss)
+
+        let pending = makeDraft(status: "pending", error: "prior note")
+        #expect(pending.canApprove)
+        #expect(!pending.canDismiss)
     }
 }

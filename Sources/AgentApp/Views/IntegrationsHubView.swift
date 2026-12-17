@@ -903,6 +903,10 @@ private struct IntegrationsHubContent: View {
                     .foregroundStyle(.orange)
                 Button("Dismiss") { decideLineDraft(draft.id, action: .dismiss) }
                     .disabled(working || !draftDecisions.canDecide(draft.id))
+            } else if draft.status == "approved" {
+                Text("Sending…")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
