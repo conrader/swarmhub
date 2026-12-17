@@ -876,6 +876,7 @@ enum Transcript {
     /// Splits one GFM table row on unescaped pipes outside inline backtick code spans.
     /// Returns `nil` when the line has no unescaped pipe separator (so plain prose / Setext headings never match).
     static func splitTableRow(_ line: String) -> [String]? {
+        guard line.contains("|") else { return nil }
         let trimmed = line.trimmingCharacters(in: .whitespaces)
         guard !trimmed.isEmpty else { return nil }
 

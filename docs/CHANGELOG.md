@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.8.214 (build 248)
+
+- Fixes a panic in Gmail HTML entity decoding (`decode_html_entities`) when multibyte UTF-8 characters straddle the 12-byte lookahead boundary.
+- Adds 6-tier per-bot Gmail access grants (`none`, `read`, `draft_only`, `send_only`, `read_draft`, `read_send`) with autonomous `gmail_send` support (subject to rate limits and deduplication), Integrations Hub picker controls, and updated bot standing instructions.
+- Fixes renamed-bot `last_line` history lookups across prior agent sessions and bumps active bots immediately to the top of the iOS bot list using local conversation recency.
+- Renders batched deferred intra-bot messages and background riders in iOS chat transcripts as compact bot-exchange cards and system lines instead of outgoing user bubbles.
+- Adds full GFM Markdown table parsing and horizontally scrollable table rendering with inline formatting, column alignment, clipboard copy, and clean list previews in the iOS app.
+- Pairs with workspace server 0.2.121 and SwarmHub iOS 0.8.214 (build 12).
+
 ## 0.8.213 (build 247)
 
 - Brings Codex and Antigravity to full feature parity with Claude across per-tool guarded review, Sensitive Role bot creation, runtime-agnostic command reviewer and Settings UI, and Antigravity `/model` allowlists and badges.

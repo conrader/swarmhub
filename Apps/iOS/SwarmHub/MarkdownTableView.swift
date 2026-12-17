@@ -50,7 +50,7 @@ struct MarkdownTableView: View {
         GridRow {
             ForEach(Array(cells.enumerated()), id: \.offset) { columnIndex, cell in
                 let alignment = table.alignment(at: columnIndex)
-                MarkdownTableCellLayout(maxWidth: maxCellWidth) {
+                MarkdownTableCellLayout(maxWidth: min(maxCellWidth, 300)) {
                     cellText(cell, isHeader: isHeader, alignment: alignment)
                 }
                 .padding(.horizontal, cellHorizontalPadding)

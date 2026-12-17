@@ -496,7 +496,9 @@ enum BotListModel {
                     case .item(let s): return s
                     case .text(let s): return s
                     case .code(let s): return s
-                    case .draft(let d): return d.subject ?? d.body
+                    case .draft(let d):
+                        let subject = d.subject?.trimmingCharacters(in: .whitespacesAndNewlines)
+                        return (subject?.isEmpty == false) ? subject : d.body
                     case .table(let t): return t.previewText
                     }
                 }.joined(separator: " ")
