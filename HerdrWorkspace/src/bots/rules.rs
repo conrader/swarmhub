@@ -1236,6 +1236,7 @@ pub(crate) fn close(
                      )",
                     params![about.work, about.sender, bot.id],
                 )?;
+                super::todos::on_handoff_replied(ctx.db, &bot.id, id, ctx.now)?;
             }
             let typed = if handoff {
                 notes::report(&bot.name, id, &text, from_person)
@@ -1264,6 +1265,9 @@ pub(crate) fn close(
                 "UPDATE bot_work SET owner=?2 WHERE id=?1 AND owner=?3",
                 params![about.work, about.sender, bot.id],
             )?;
+            if about.kind == "handoff" {
+                super::todos::on_handoff_declined(ctx.db, &bot.id, id, ctx.now)?;
+            }
             outcome(notes::declined(&bot.name, id, &kind, &reason), decline)?;
             super::circuit_breaker::replied(ctx.db, about.work, ctx.now, decline, &reason, true);
             Ok(Ok(format!(
@@ -1281,6 +1285,7 @@ pub(crate) fn close(
                 "UPDATE bot_work SET owner=?2 WHERE id=?1",
                 params![about.work, bot.id],
             )?;
+            super::todos::on_handoff_accepted(ctx.db, &bot.id, id, &asker, &about.text, ctx.now)?;
             Ok(Ok(format!(
                 "Accepted hand-off #{id}: the work is yours now. Continue within the current user authorization and report the result or blocker to {asker} with: {cmd} bot reply {id} \"RESULT\".{}",
                 if from_person {
