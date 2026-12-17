@@ -29,10 +29,14 @@ struct ArtifactLibraryView: View {
         .task(id: "\(bot.id)|\(bot.messages.count)") { reload() }
         .sheet(item: $preview) { artifact in
             VStack(alignment: .leading, spacing: 12) {
-                Text(artifact.name).font(.headline)
-                ScrollView { Text(previewText).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading) }
-                HStack { Spacer(); Button("Close") { preview = nil }.keyboardShortcut(.cancelAction) }
-            }.padding(20).frame(width: 640, height: 480)
+                HStack {
+                    Text(artifact.name).font(.headline).lineLimit(1)
+                    Spacer()
+                    CopyButton(text: previewText, subject: artifact.name, iconOnly: false)
+                    Button("Close") { preview = nil }.keyboardShortcut(.cancelAction)
+                }
+                SelectableTextContainer(text: previewText, monospaced: true)
+            }.padding(20).frame(minWidth: 520, idealWidth: 680, minHeight: 380, idealHeight: 500)
         }
     }
 

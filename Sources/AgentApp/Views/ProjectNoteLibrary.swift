@@ -230,6 +230,9 @@ private struct ProjectNoteReader: View {
             HStack {
                 Text(row.title).font(WorkspaceType.title).accessibilityAddTraits(.isHeader)
                 Spacer()
+                if let body = content?.body {
+                    CopyButton(text: body, subject: row.title, iconOnly: false)
+                }
                 Button("Done") { dismiss() }.buttonStyle(.appleSecondary).keyboardShortcut(.cancelAction)
             }
             if let error {
@@ -242,13 +245,7 @@ private struct ProjectNoteReader: View {
                 if let note = content.note, let revision = content.revision ?? content.base {
                     Text("Note #\(note) · Revision \(revision)").font(.caption)
                 }
-                ScrollView {
-                    Text(verbatim: body)
-                        .font(.system(size: ReadingMetrics.typeSize)).lineSpacing(3)
-                        .textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
-                        .modifier(ReadingInset()).padding(.vertical, 14)
-                }
-                .background(AppColor.raised, in: RoundedRectangle(cornerRadius: 10))
+                SelectableTextContainer(text: body, monospaced: false, fontSize: ReadingMetrics.typeSize)
                 Text("Source: \(source)").textSelection(.enabled)
                 if let provenance = content.provenance {
                     DisclosureGroup("Source record details") {

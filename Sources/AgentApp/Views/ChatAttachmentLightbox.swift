@@ -204,6 +204,7 @@ struct ChatAttachmentActions: View {
     @State private var saved: URL?
     @State private var previewFile: PublishedLocalFile?
     @State private var previewURL: URL?
+    @State private var textPreviewItem: LocalTextFilePreviewItem?
     @State private var error: String?
 
     var body: some View {
@@ -237,6 +238,9 @@ struct ChatAttachmentActions: View {
         }
         .buttonStyle(.borderless)
         .quickLookPreview($previewURL)
+        .sheet(item: $textPreviewItem) { item in
+            LocalTextFilePreviewSheet(item: item)
+        }
         .onChange(of: previewURL) { _, url in
             if url == nil { previewFile = nil }
         }
@@ -254,6 +258,26 @@ struct ChatAttachmentActions: View {
                 case .save:
                     saved = try await ChatAttachmentFileActions.shared.save(original, filename: attachment.filename)
                 case .preview:
+                    if attachment.kind == nil {
+                        let name = attachment.filename
+                        let loaded = await Task.detached(priority: .userInitiated) {
+                            TextFilePreview.load(from: original, filename: name)
+                        }.value
+                        try Task.checkCancellation()
+                        if let loaded {
+                            let folderKey: String = switch attachment.id {
+                            case .published(_, let item): String(item)
+                            case .local: "local-\(attachment.messageID.uuidString)"
+                            }
+                            textPreviewItem = LocalTextFilePreviewItem(
+                                title: attachment.filename,
+                                fileURL: original,
+                                folderKey: folderKey,
+                                content: loaded
+                            )
+                            return
+                        }
+                    }
                     let file = try await ChatAttachmentFileActions.shared.quickLookCopy(original, filename: attachment.filename)
                     try Task.checkCancellation()
                     previewFile = file
