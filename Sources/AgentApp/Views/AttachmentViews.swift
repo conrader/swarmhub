@@ -60,7 +60,9 @@ private struct AttachmentTileBody: View {
                     .accessibilityLabel("Remove " + attachment.name).help("Remove")
             }
         }
-        .sheet(isPresented: $previewing) { ImagePreviewSheet(title: attachment.name) { preview } }
+        .sheet(isPresented: $previewing) {
+            ImagePreviewSheet(title: attachment.name, copyText: attachment.kind == .text ? (attachment.text ?? "") : nil) { preview }
+        }
     }
     @ViewBuilder private var tile: some View {
         if attachment.kind == .image, let url = store.attachmentURL(attachment) {
@@ -88,9 +90,11 @@ private struct AttachmentTileBody: View {
         } else {
             let shown = AttachmentPreview.capped(attachment.text ?? "")
             VStack(alignment: .leading, spacing: 8) {
-                if let note = shown.note { Text(note).font(.caption).foregroundStyle(.secondary) }
-                ScrollView { Text(shown.text).font(.system(.callout, design: .monospaced)).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading).padding(14) }
-            }.frame(width: 720, height: 520)
+                if let note = shown.note {
+                    Text(note).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
+                }
+                SelectableTextContainer(text: shown.text, monospaced: true)
+            }.frame(minWidth: 520, idealWidth: 720, minHeight: 380, idealHeight: 520)
         }
     }
 }
@@ -111,11 +115,20 @@ enum AttachmentPreview {
 }
 
 struct ImagePreviewSheet<Content: View>: View {
-    let title: String; @ViewBuilder let content: () -> Content
+    let title: String
+    var copyText: String? = nil
+    @ViewBuilder let content: () -> Content
     @Environment(\.dismiss) private var dismiss
     var body: some View {
         VStack(spacing: 0) {
-            HStack { Text(title).font(.headline).lineLimit(1); Spacer(); Button("Done") { dismiss() }.keyboardShortcut(.cancelAction) }.padding(12)
+            HStack {
+                Text(title).font(.headline).lineLimit(1)
+                Spacer()
+                if let copyText {
+                    CopyButton(text: copyText, subject: title, iconOnly: false)
+                }
+                Button("Done") { dismiss() }.keyboardShortcut(.cancelAction)
+            }.padding(12)
             Divider()
             content().padding(14)
         }.background(AppColor.panel)

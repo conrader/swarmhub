@@ -52,6 +52,9 @@ struct WorkspacePageReader: View {
                     if let revision = link.revision { Text("Revision \(revision)").font(.caption).foregroundStyle(.secondary) }
                 }
                 Spacer()
+                if let page {
+                    CopyButton(text: page.markdown, subject: page.title, iconOnly: false)
+                }
                 Button("Done") { dismiss() }.keyboardShortcut(.cancelAction)
             }
             if let page {

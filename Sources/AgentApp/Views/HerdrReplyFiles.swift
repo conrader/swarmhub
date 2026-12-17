@@ -307,6 +307,7 @@ struct HerdrResultSheet: View {
     let preview: PublishedLocalFile?
     @State private var downloaded: PublishedLocalFile?
     @State private var videoSource: ChatVideoSource?
+    @State private var textPreview: TextFilePreviewState = .pending
     let imagePreview: URL?
     @State private var originalAction: OriginalAction?
 
@@ -341,8 +342,11 @@ struct HerdrResultSheet: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
-                Text(title).font(.headline)
+                Text(title).font(.headline).lineLimit(1)
                 Spacer()
+                if case .text(let content) = textPreview {
+                    CopyButton(text: content.text, subject: title, iconOnly: false)
+                }
                 if file != nil || publishedKind == .video, PublishedFileOpening.canOpenExternally(filename: title) {
                     Button("Open in Default App") { withOriginal(.open) }
                         .disabled(originalAction != nil)
@@ -357,7 +361,15 @@ struct HerdrResultSheet: View {
             if let videoSource {
                 ChatVideo(source: videoSource).frame(minHeight: 300, idealHeight: 440)
             } else if let file {
-                HerdrFilePreview(url: file)
+                switch textPreview {
+                case .text(let content):
+                    TextFilePreviewBody(content: content)
+                case .nonText:
+                    HerdrFilePreview(url: file)
+                case .pending:
+                    ProgressView("Opening…")
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
             } else if let imagePreview {
                 PreparedImage(source: .file(imagePreview), bounds: CGSize(width: 720, height: 440))
                 if error == nil { ProgressView("Loading full-resolution image…").controlSize(.small) }
@@ -365,9 +377,28 @@ struct HerdrResultSheet: View {
                 ProgressView("Opening…")
             }
             if originalAction != nil { ProgressView("Downloading original…").controlSize(.small) }
-            Spacer(minLength: 0)
-        }.padding().frame(minWidth: 480, idealWidth: 640, minHeight: 360, idealHeight: 480)
+            if videoSource == nil && file == nil {
+                Spacer(minLength: 0)
+            }
+        }.padding().frame(minWidth: 480, idealWidth: 700, minHeight: 360, idealHeight: 520)
         .task { await loadPreview() }
+        .task(id: file) {
+            guard let file else {
+                textPreview = .pending
+                return
+            }
+            if publishedKind != nil {
+                textPreview = .nonText
+                return
+            }
+            textPreview = .pending
+            let name = title
+            let loaded = await Task.detached(priority: .userInitiated) {
+                TextFilePreview.load(from: file, filename: name)
+            }.value
+            guard !Task.isCancelled else { return }
+            textPreview = loaded.map { .text($0) } ?? .nonText
+        }
         .task(id: originalAction) {
             guard let action = originalAction else { return }
             error = nil
@@ -454,5 +485,9 @@ private struct HerdrFilePreview: NSViewRepresentable {
         view.previewItem = url as NSURL
         return view
     }
-    func updateNSView(_ view: QLPreviewView, context: Context) {}
+    func updateNSView(_ view: QLPreviewView, context: Context) {
+        if (view.previewItem as? URL) != url {
+            view.previewItem = url as NSURL
+        }
+    }
 }
