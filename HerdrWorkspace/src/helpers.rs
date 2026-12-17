@@ -1448,7 +1448,9 @@ fn valid_review_wrapper_args(agent: crate::runtimes::ModelAgent, args: &[&str]) 
     use crate::runtimes::ModelAgent;
     match agent {
         ModelAgent::Codex => matches!(args, ["run-codex"] | ["run-codex", "--workspace-approvals"]),
-        ModelAgent::Antigravity => matches!(args, ["run-antigravity"]),
+        ModelAgent::Antigravity => {
+            matches!(args, ["run-antigravity"] | ["run-antigravity", "--workspace-approvals"])
+        }
         ModelAgent::Claude => matches!(
             args,
             ["run-claude"]

@@ -26,14 +26,59 @@ const SESSIONS: usize = 256;
 const KEEP: Duration = Duration::from_secs(30 * 60);
 
 #[derive(Deserialize)]
+struct AntigravityToolCall {
+    id: Option<String>,
+    name: Option<String>,
+    args: Option<Value>,
+}
+
+#[derive(Deserialize)]
 struct Hook {
     prompt_id: Option<String>,
     agent_id: Option<String>,
+    #[serde(alias = "conversationId")]
     session_id: Option<String>,
+    #[serde(alias = "hookEventName")]
     hook_event_name: String,
     tool_name: Option<String>,
     tool_input: Option<Value>,
     tool_use_id: Option<String>,
+    #[serde(rename = "toolCall")]
+    tool_call: Option<AntigravityToolCall>,
+    error: Option<Value>,
+}
+
+fn hook_failed(error: Option<&Value>) -> bool {
+    error.is_some_and(|value| match value {
+        Value::Null | Value::Bool(false) => false,
+        Value::String(text) => !text.trim().is_empty(),
+        _ => true,
+    })
+}
+
+fn resolve_hook(hook: &Hook) -> Option<(Phase, String, Option<&Value>, Option<String>)> {
+    let phase = match hook.hook_event_name.as_str() {
+        "PreToolUse" => Phase::Started,
+        "PostToolUse" if hook_failed(hook.error.as_ref()) => Phase::Failed,
+        "PostToolUse" => Phase::Finished,
+        "PostToolUseFailure" => Phase::Failed,
+        _ => return None,
+    };
+    let tool = hook
+        .tool_name
+        .as_deref()
+        .or_else(|| hook.tool_call.as_ref().and_then(|call| call.name.as_deref()))
+        .filter(|tool| !tool.is_empty())?
+        .to_owned();
+    let input = hook
+        .tool_input
+        .as_ref()
+        .or_else(|| hook.tool_call.as_ref().and_then(|call| call.args.as_ref()));
+    let call_id = hook
+        .tool_use_id
+        .clone()
+        .or_else(|| hook.tool_call.as_ref().and_then(|call| call.id.clone()));
+    Some((phase, tool, input, call_id))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
@@ -144,13 +189,23 @@ pub(crate) struct Call {
 /// Keep command arguments, search queries and terminal output out of a roster row.
 pub(crate) fn sidebar_label(tool: &str, path: Option<&str>) -> String {
     let (label, file) = match tool.to_ascii_lowercase().as_str() {
-        "read" | "read_file" | "readfile" | "read file" => ("Read", true),
-        "edit" | "write" | "write_file" | "edit_file" | "replace" | "filechange" => ("Edit", true),
+        "read" | "read_file" | "readfile" | "read file" | "view_file" => ("Read", true),
+        "edit"
+        | "write"
+        | "write_file"
+        | "edit_file"
+        | "replace"
+        | "filechange"
+        | "write_to_file"
+        | "replace_file_content"
+        | "multi_replace_file_content" => ("Edit", true),
         "imageview" | "view_image" => ("View image", true),
-        "bash" | "shell" | "commandexecution" | "run_shell_command" | "exec_command" => ("Shell command", false),
-        "grep" | "glob" | "websearch" | "web_search" | "search" => ("Search", false),
+        "bash" | "shell" | "commandexecution" | "run_shell_command" | "exec_command"
+        | "run_command" => ("Shell command", false),
+        "grep" | "glob" | "websearch" | "web_search" | "search" | "search_web"
+        | "grep_search" | "find_by_name" => ("Search", false),
         "apply_patch" => ("Edit files", false),
-        "agent" | "task" | "collabagenttoolcall" => ("Agent task", false),
+        "agent" | "task" | "collabagenttoolcall" | "invoke_subagent" => ("Agent task", false),
         "imagegeneration" => ("Generate image", false),
         _ => ("Tool call", false),
     };
@@ -357,18 +412,12 @@ fn report(decision: &mut Option<&'static str>) {
     let Ok(hook) = serde_json::from_reader::<_, Hook>(io::stdin().lock().take(HOOK_LIMIT)) else {
         return;
     };
-    let phase = match hook.hook_event_name.as_str() {
-        "PreToolUse" => Phase::Started,
-        "PostToolUse" => Phase::Finished,
-        "PostToolUseFailure" => Phase::Failed,
-        _ => return,
-    };
-    let Some(tool) = hook.tool_name.filter(|tool| !tool.is_empty()) else {
+    let Some((phase, tool, input, call_id)) = resolve_hook(&hook) else {
         return;
     };
     if phase == Phase::Started && std::env::var_os(crate::agent::claude_control::ENABLED).is_some()
         && let Some(session) = &hook.session_id
-        && crate::agent::claude_control::deny_tool(&journal, &key, session, hook.prompt_id.as_deref().unwrap_or(""), &tool, hook.tool_input.as_ref())
+        && crate::agent::claude_control::deny_tool(&journal, &key, session, hook.prompt_id.as_deref().unwrap_or(""), &tool, input)
     {
         *decision = Some("This SwarmHub stop request applies only to the selected helper run.");
         return;
@@ -376,10 +425,8 @@ fn report(decision: &mut Option<&'static str>) {
     if let (Some(child), Some(session)) = (&hook.agent_id, &hook.session_id)
         && std::env::var_os("SWARMHUB_CLAUDE_CHILD_HOOKS").is_some()
     {
-        if let Some(call) = &hook.tool_use_id {
-            let label = hook
-                .tool_input
-                .as_ref()
+        if let Some(call) = &call_id {
+            let label = input
                 .and_then(|args| detail(&tool, args))
                 .map_or_else(|| tool.clone(), |d| format!("{tool} {d}"));
             let state = match phase {
@@ -391,14 +438,7 @@ fn report(decision: &mut Option<&'static str>) {
         }
         return;
     }
-    send(
-        &journal,
-        key,
-        phase,
-        &tool,
-        hook.tool_input.as_ref(),
-        hook.tool_use_id,
-    );
+    send(&journal, key, phase, &tool, input, call_id);
 }
 
 /// Tells the running workspace that a tool call of launch `key` started or ended. Gives up at once when the
@@ -448,7 +488,7 @@ pub(crate) fn send(
 /// What the call is about, in one line: the command, the file, the search or the address.
 fn detail(tool: &str, input: &Value) -> Option<String> {
     let text = |key: &str| input.get(key).and_then(Value::as_str);
-    let raw = match input.get("command") {
+    let raw = match input.get("command").or_else(|| input.get("CommandLine")) {
         Some(Value::String(command)) if tool == "apply_patch" => patched_files(command),
         Some(Value::String(command)) => command.clone(),
         Some(Value::Array(words)) => words
@@ -459,12 +499,22 @@ fn detail(tool: &str, input: &Value) -> Option<String> {
         _ => [
             "file_path",
             "path",
+            "Path",
+            "TargetFile",
+            "AbsolutePath",
             "dir_path",
+            "DirectoryPath",
+            "SearchDirectory",
+            "SearchPath",
             "notebook_path",
             "pattern",
+            "Pattern",
             "query",
+            "Query",
             "url",
+            "Url",
             "description",
+            "toolSummary",
             "prompt",
         ]
         .iter()
@@ -684,5 +734,60 @@ mod tests {
         assert!(!short.valid());
         // A reply preview on the same socket is not an activity line.
         assert!(serde_json::from_value::<Frame>(json!({"key":KEY,"id":"x","text":"y"})).is_err());
+    }
+
+    #[test]
+    fn maps_antigravity_pre_and_post_tool_use_hooks_and_details() {
+        let pre: Hook = serde_json::from_value(json!({
+            "conversationId": "conv-1",
+            "hookEventName": "PreToolUse",
+            "cwd": "/tmp/ws",
+            "toolCall": {
+                "id": "toolu_01",
+                "name": "run_command",
+                "args": {"CommandLine": "cargo test --locked"}
+            }
+        }))
+        .unwrap();
+        let (phase, tool, input, call_id) = resolve_hook(&pre).unwrap();
+        assert_eq!(phase, Phase::Started);
+        assert_eq!(tool, "run_command");
+        assert_eq!(call_id.as_deref(), Some("toolu_01"));
+        assert_eq!(
+            detail(&tool, input.unwrap()).as_deref(),
+            Some("cargo test --locked")
+        );
+        assert_eq!(sidebar_label(&tool, Some("cargo test")), "Shell command");
+
+        let post_ok: Hook = serde_json::from_value(json!({
+            "hookEventName": "PostToolUse",
+            "error": "",
+            "toolCall": {"id": "toolu_01", "name": "run_command"}
+        }))
+        .unwrap();
+        assert_eq!(resolve_hook(&post_ok).unwrap().0, Phase::Finished);
+
+        let post_err: Hook = serde_json::from_value(json!({
+            "hookEventName": "PostToolUse",
+            "error": "exit status 1",
+            "toolCall": {"id": "toolu_01", "name": "run_command"}
+        }))
+        .unwrap();
+        assert_eq!(resolve_hook(&post_err).unwrap().0, Phase::Failed);
+
+        assert_eq!(
+            detail("read_file", &json!({"Path": "/tmp/ws/src/main.rs"})).as_deref(),
+            Some("/tmp/ws/src/main.rs")
+        );
+        assert_eq!(
+            sidebar_label("view_file", Some("/tmp/ws/src/main.rs")),
+            "Read · main.rs"
+        );
+        assert_eq!(
+            sidebar_label("write_to_file", Some("/tmp/ws/src/lib.rs")),
+            "Edit · lib.rs"
+        );
+        assert_eq!(sidebar_label("search_web", Some("rust")), "Search");
+        assert_eq!(sidebar_label("invoke_subagent", None), "Agent task");
     }
 }

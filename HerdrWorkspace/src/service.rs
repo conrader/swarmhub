@@ -168,7 +168,7 @@ static PROGRAMS: [Program; 5] = [
         full: "Antigravity CLI",
         bin: "agy",
         template: "swarmhub-antigravity",
-        wrapper: "run-antigravity",
+        wrapper: "run-antigravity --workspace-approvals",
         description: "Gemini through Google Antigravity CLI",
         how: "Install Antigravity CLI (agy) as the workspace user (`curl -fsSL https://antigravity.google/cli/install.sh | bash`), then check again in SwarmHub.",
         first_time: "Antigravity CLI shows its permission prompts in the terminal.",

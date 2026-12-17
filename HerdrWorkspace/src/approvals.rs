@@ -325,6 +325,8 @@ pub enum Provider {
     ClaudeTool,
     Codex,
     OpenCode,
+    Antigravity,
+    AntigravityTool,
 }
 
 impl Provider {
@@ -333,6 +335,7 @@ impl Provider {
             Self::Claude | Self::ClaudeTool => "Claude Code",
             Self::Codex => "Codex",
             Self::OpenCode => "OpenCode",
+            Self::Antigravity | Self::AntigravityTool => "Antigravity CLI",
         }
     }
 }
@@ -553,7 +556,10 @@ async fn serve_hook(w: Workspace, mut stream: UnixStream) {
         Ok(Ok(request)) if supported(&request) => request,
         _ => return,
     };
-    let every_tool = matches!(request.provider, Provider::ClaudeTool);
+    let every_tool = matches!(
+        request.provider,
+        Provider::ClaudeTool | Provider::AntigravityTool
+    );
     let confirmed = matches!(request.provider, Provider::OpenCode);
     let session = request
         .native_session
@@ -572,7 +578,20 @@ async fn serve_hook(w: Workspace, mut stream: UnixStream) {
     };
     let launch = request.key.clone();
     if every_tool && !launch_live(&w, &launch).await { return }
-    let command = if request.tool == "Bash" && matches!(request.provider, Provider::Claude | Provider::Codex) {
+    let antigravity_command = (request.tool == "run_command"
+        && matches!(request.provider, Provider::Antigravity))
+    .then(|| normalize_antigravity_command(request.input.get()))
+    .flatten();
+    let command = if let Some(normalized) = antigravity_command.as_deref() {
+        crate::project_command_rules::Command::identify(
+            &w.history,
+            &launch,
+            request.provider.name(),
+            &request.cwd,
+            normalized,
+        )
+        .await
+    } else if request.tool == "Bash" && matches!(request.provider, Provider::Claude | Provider::Codex) {
         crate::project_command_rules::Command::identify(&w.history, &launch, request.provider.name(), &request.cwd, request.input.get()).await
     } else { None };
     let command_match = || command.as_ref().and_then(|c| c.matching(&*w.history.db().ok()?).ok().flatten());
@@ -882,7 +901,8 @@ async fn receive(stream: &mut UnixStream) -> io::Result<HookRequest> {
 
 fn supported(request: &HookRequest) -> bool {
     let permitted = match request.provider {
-        Provider::ClaudeTool => !request.tool.is_empty() && request.tool.len() <= 256
+        Provider::ClaudeTool | Provider::AntigravityTool => !request.tool.is_empty()
+            && request.tool.len() <= 256
             && request.tool.bytes().all(|b| b.is_ascii_alphanumeric() || b"_.:-".contains(&b)),
         Provider::Claude => matches!(
             request.tool.as_str(),
@@ -896,6 +916,25 @@ fn supported(request: &HookRequest) -> bool {
                 | "WebFetch"
                 | "WebSearch"
         ),
+        Provider::Antigravity => match request.tool.as_str() {
+            "run_command" => {
+                #[derive(Deserialize)]
+                struct Command {
+                    #[serde(rename = "CommandLine", alias = "command")]
+                    command: String,
+                }
+                serde_json::from_str::<Command>(request.input.get())
+                    .is_ok_and(|input| !input.command.trim().is_empty())
+            }
+            "write_file"
+            | "edit_file"
+            | "write_to_file"
+            | "replace_file_content"
+            | "multi_replace_file_content"
+            | "call_mcp_tool"
+            | "read_url_content" => true,
+            _ => false,
+        },
         Provider::Codex => {
             #[derive(Deserialize)]
             struct Command {
@@ -950,6 +989,118 @@ pub fn claude_tool_hook() {
     };
     println!("{}", json!({"hookSpecificOutput":{"hookEventName":"PreToolUse",
         "permissionDecision":decision,"permissionDecisionReason":reason}}));
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AntigravityToolCall {
+    name: String,
+    #[serde(default)]
+    args: Option<Box<RawValue>>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AntigravityPermission {
+    hook_event_name: String,
+    #[serde(default)]
+    cwd: Option<String>,
+    #[serde(default)]
+    workspace_paths: Vec<String>,
+    tool_call: AntigravityToolCall,
+}
+
+fn parse_antigravity_hook(raw: &str) -> Result<Permission, Box<dyn std::error::Error>> {
+    let hook: AntigravityPermission = serde_json::from_str(raw)?;
+    let cwd = hook
+        .cwd
+        .filter(|path| !path.is_empty())
+        .or_else(|| hook.workspace_paths.into_iter().find(|path| !path.is_empty()))
+        .unwrap_or_default();
+    let tool_input = match hook.tool_call.args {
+        Some(args) => args,
+        None => RawValue::from_string("{}".to_owned())?,
+    };
+    Ok(Permission {
+        hook_event_name: hook.hook_event_name,
+        tool_name: hook.tool_call.name,
+        tool_input,
+        cwd,
+    })
+}
+
+fn antigravity_hook_answer(
+    provider: Provider,
+    event: &str,
+) -> Result<Option<u8>, Box<dyn std::error::Error>> {
+    ask(provider, event, parse_antigravity_hook(&read_input(MAX_MESSAGE)?)?)
+}
+
+fn antigravity_tool_output(answer: Result<Option<u8>, ()>) -> serde_json::Value {
+    let (decision, reason) = match answer {
+        Ok(Some(b'A')) => ("allow", "Approved once in SwarmHub."),
+        Ok(Some(b'T')) => ("force_ask", "Review this tool call in the terminal."),
+        Ok(Some(b'D')) => ("deny", "SwarmHub did not approve this tool call."),
+        _ => ("deny", "SwarmHub could not obtain approval for this tool call."),
+    };
+    json!({"decision": decision, "reason": reason})
+}
+
+fn antigravity_permission_output(answer: Result<Option<u8>, ()>) -> serde_json::Value {
+    match answer {
+        Ok(Some(b'A')) => json!({"decision": "allow", "reason": "Approved in SwarmHub."}),
+        Ok(Some(b'D')) => {
+            json!({"decision": "deny", "reason": "SwarmHub did not approve this tool call."})
+        }
+        Ok(Some(b'T')) => {
+            json!({"decision": "ask", "reason": "Review this tool call in the terminal."})
+        }
+        _ => json!({}),
+    }
+}
+
+/// Fail-closed Antigravity PreToolUse review hook for `SWARMHUB_REVIEW_EVERY_TOOL=1`.
+pub fn antigravity_tool_hook() {
+    let answer = antigravity_hook_answer(Provider::AntigravityTool, "PreToolUse").map_err(|_| ());
+    println!("{}", antigravity_tool_output(answer));
+}
+
+/// Antigravity PreToolUse workspace approval hook (`--workspace-approvals`); fails open to `agy`'s flow.
+pub fn antigravity_permission_hook() {
+    let answer = antigravity_hook_answer(Provider::Antigravity, "PreToolUse").map_err(|_| ());
+    println!("{}", antigravity_permission_output(answer));
+}
+
+/// Normalizes Antigravity `run_command` args into `project_command_rules`'s strict foreground Bash schema.
+fn normalize_antigravity_command(input: &str) -> Option<String> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct AntigravityCommand {
+        #[serde(rename = "CommandLine", alias = "command")]
+        command: String,
+        #[serde(rename = "Cwd", alias = "cwd")]
+        cwd: Option<String>,
+        #[serde(rename = "WaitMsBeforeAsync")]
+        _wait_ms: Option<u64>,
+        #[serde(rename = "NotificationTimeoutSeconds")]
+        _notify_timeout: Option<u64>,
+        #[serde(rename = "toolSummary")]
+        _summary: Option<String>,
+        #[serde(rename = "IsDaemon", default)]
+        is_daemon: bool,
+        #[serde(rename = "SafeToAutoRun")]
+        _safe: Option<bool>,
+    }
+    let parsed: AntigravityCommand = serde_json::from_str(input).ok()?;
+    if parsed.is_daemon {
+        return None;
+    }
+    let mut normalized = serde_json::Map::new();
+    normalized.insert("command".into(), json!(parsed.command));
+    if let Some(cwd) = parsed.cwd {
+        normalized.insert("cwd".into(), json!(cwd));
+    }
+    serde_json::to_string(&serde_json::Value::Object(normalized)).ok()
 }
 
 fn read_hook() -> Result<Permission, Box<dyn std::error::Error>> {
@@ -1632,5 +1783,78 @@ mod helper_auto_tests {
             .unwrap();
         assert!(desk.decide_child_helper(&history, &boppy_key, 105, true, None).is_err());
         assert!(matches!(rx_stale.try_recv(), Err(oneshot::error::TryRecvError::Closed)));
+    }
+
+    #[test]
+    fn antigravity_providers_and_hooks_enforce_strict_per_tool_and_permission_contracts() {
+        let req = |provider: Provider, tool: &str, input: &str| HookRequest {
+            key: "00112233445566778899aabbccddeeff".into(),
+            tool: tool.into(),
+            provider,
+            cwd: "/tmp/ws".into(),
+            input: RawValue::from_string(input.into()).unwrap(),
+            native_session: None,
+        };
+        assert_eq!(Provider::Antigravity.name(), "Antigravity CLI");
+        assert_eq!(Provider::AntigravityTool.name(), "Antigravity CLI");
+
+        // AntigravityTool accepts every valid tool name (matching ClaudeTool) and rejects empty/bad names.
+        assert!(supported(&req(Provider::AntigravityTool, "read_file", r#"{"Path":"/tmp/a"}"#)));
+        assert!(supported(&req(Provider::AntigravityTool, "run_command", r#"{"CommandLine":"ls"}"#)));
+        assert!(supported(&req(Provider::AntigravityTool, "mcp.server:tool-1", r#"{}"#)));
+        assert!(!supported(&req(Provider::AntigravityTool, "", r#"{}"#)));
+        assert!(!supported(&req(Provider::AntigravityTool, "bad tool", r#"{}"#)));
+
+        // Antigravity workspace-approvals provider gates mutating/shell/MCP tools and requires non-empty command.
+        assert!(supported(&req(Provider::Antigravity, "run_command", r#"{"CommandLine":"cargo test"}"#)));
+        assert!(!supported(&req(Provider::Antigravity, "run_command", r#"{"CommandLine":"   "}"#)));
+        assert!(!supported(&req(Provider::Antigravity, "run_command", r#"{}"#)));
+        assert!(supported(&req(Provider::Antigravity, "write_file", r#"{"Path":"/tmp/a"}"#)));
+        assert!(supported(&req(Provider::Antigravity, "edit_file", r#"{"Path":"/tmp/a"}"#)));
+        assert!(supported(&req(Provider::Antigravity, "call_mcp_tool", r#"{"ToolName":"x"}"#)));
+        assert!(!supported(&req(Provider::Antigravity, "read_file", r#"{"Path":"/tmp/a"}"#)));
+
+        // Hook payload parsing maps camelCase fields and falls back to workspacePaths / empty args.
+        let parsed = parse_antigravity_hook(
+            r#"{"hookEventName":"PreToolUse","cwd":"/tmp/ws","toolCall":{"id":"t1","name":"run_command","args":{"CommandLine":"ls"}}}"#,
+        )
+        .unwrap();
+        assert_eq!(parsed.hook_event_name, "PreToolUse");
+        assert_eq!(parsed.tool_name, "run_command");
+        assert_eq!(parsed.cwd, "/tmp/ws");
+        assert_eq!(parsed.tool_input.get(), r#"{"CommandLine":"ls"}"#);
+
+        let fallback = parse_antigravity_hook(
+            r#"{"hookEventName":"PreToolUse","workspacePaths":["/tmp/fallback"],"toolCall":{"name":"read_file"}}"#,
+        )
+        .unwrap();
+        assert_eq!(fallback.cwd, "/tmp/fallback");
+        assert_eq!(fallback.tool_input.get(), "{}");
+
+        // Strict AntigravityTool hook fails closed and uses force_ask for terminal review.
+        assert_eq!(antigravity_tool_output(Ok(Some(b'A')))["decision"], "allow");
+        assert_eq!(antigravity_tool_output(Ok(Some(b'T')))["decision"], "force_ask");
+        assert_eq!(antigravity_tool_output(Ok(Some(b'D')))["decision"], "deny");
+        assert_eq!(antigravity_tool_output(Ok(None))["decision"], "deny");
+        assert_eq!(antigravity_tool_output(Err(()))["decision"], "deny");
+
+        // Workspace approval hook returns ask/allow/deny or empty JSON on miss/error.
+        assert_eq!(antigravity_permission_output(Ok(Some(b'A')))["decision"], "allow");
+        assert_eq!(antigravity_permission_output(Ok(Some(b'T')))["decision"], "ask");
+        assert_eq!(antigravity_permission_output(Ok(Some(b'D')))["decision"], "deny");
+        assert_eq!(antigravity_permission_output(Ok(None)), json!({}));
+        assert_eq!(antigravity_permission_output(Err(())), json!({}));
+
+        // Antigravity run_command normalization allows safe foreground commands and rejects daemons/unknown keys.
+        let norm: serde_json::Value = serde_json::from_str(
+            &normalize_antigravity_command(
+                r#"{"CommandLine":"git status","Cwd":"/tmp/ws","WaitMsBeforeAsync":5000,"toolSummary":"Check git"}"#,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(norm, json!({"command": "git status", "cwd": "/tmp/ws"}));
+        assert!(normalize_antigravity_command(r#"{"CommandLine":"npm run dev","IsDaemon":true}"#).is_none());
+        assert!(normalize_antigravity_command(r#"{"CommandLine":"ls","UnexpectedEnv":"1"}"#).is_none());
     }
 }
