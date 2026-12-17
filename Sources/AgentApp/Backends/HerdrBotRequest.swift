@@ -136,7 +136,7 @@ struct HerdrBotRequest: Codable, Equatable, Sendable {
     static func note(shapes: [String], colours: [String], asksFirst: Bool = false) -> String {
         let decision = asksFirst
             ? "The person chose to confirm every new bot. Describe yours as proposed until they choose Create."
-            : "Use \"decided\" to create a routine bot the person needs. Use \"ask\" to propose one for their decision."
+            : "When the person asks you to create a bot, create it immediately via MCP bot_create (or swarmhub-herdr bot create) when available, or use \"decided\" here without a second approval card. Use \"decided\" for a routine bot the person needs, and \"ask\" to propose one for their decision."
         return """
         You are the main bot here. Only you can ask SwarmHub to create a bot. If a new role serves a specific need, end your reply with a block like:
 

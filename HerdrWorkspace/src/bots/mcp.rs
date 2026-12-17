@@ -517,6 +517,11 @@ fn parse_tool_call(name: &str, args: &Value) -> Result<Action, String> {
             cli::Ask::Playbook { scope, command }
         }
         "bot_list" => cli::Ask::List,
+        "bot_create" => cli::Ask::Create {
+            request: Box::new(super::create::parse_mcp(
+                args.as_object().ok_or("Provide a bot_create arguments object.")?,
+            )?),
+        },
         "bot_delivery_read" => cli::Ask::DeliveryRead { id: required_id(args, "id")? },
         "bot_ask" => cli::Ask::Send {
             options: Default::default(),
@@ -1077,6 +1082,24 @@ fn tool_definitions_for(include_gmail_read: bool, include_gmail_send: bool) -> V
             "inputSchema": {
                 "type": "object",
                 "properties": {},
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "bot_create",
+            "description": "Create a new bot on this server immediately (main bot only). Use when the person asks you to create a bot without waiting for a separate approval card.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string", "minLength": 1, "maxLength": 40, "description": "Display name for the new bot (1-40 characters, unique on this server)." },
+                    "instructions": { "type": "string", "minLength": 1, "description": "Standing instructions addressed to the new bot." },
+                    "template": { "type": "string", "description": "Optional runtime template name; defaults to the main bot's template." },
+                    "model": { "type": "string", "description": "Optional model ID; defaults to the main bot's model when template matches, or the server default." },
+                    "mission": { "type": "string", "description": "Optional initial standing mission objective." },
+                    "autonomy": { "type": "string", "enum": ["careful", "balanced", "full"], "description": "Optional autonomy level." },
+                    "document_read_only": { "type": "boolean", "default": false, "description": "Optional read-only document review mode." }
+                },
+                "required": ["name", "instructions"],
                 "additionalProperties": false
             }
         },
@@ -1862,7 +1885,7 @@ mod tests {
         )
         .unwrap();
         let tools = listed["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 84);
+        assert_eq!(tools.len(), 85);
 
         let listed_draft_only = handle_message_with_gmail_caps(
             &json!({"jsonrpc":"2.0","id":22,"method":"tools/list"}),
@@ -1878,7 +1901,7 @@ mod tests {
             .iter()
             .map(|t| t["name"].as_str().unwrap())
             .collect();
-        assert_eq!(draft_names.len(), 79);
+        assert_eq!(draft_names.len(), 80);
         for omitted in ["gmail_search", "gmail_read", "gmail_thread", "gmail_wait_code", "gmail_send"] {
             assert!(!draft_names.contains(&omitted), "expected {omitted} omitted for draft_only");
         }
@@ -1897,7 +1920,7 @@ mod tests {
             .iter()
             .map(|t| t["name"].as_str().unwrap())
             .collect();
-        assert_eq!(send_only_names.len(), 80);
+        assert_eq!(send_only_names.len(), 81);
         assert!(send_only_names.contains(&"gmail_send"));
         for omitted in ["gmail_search", "gmail_read", "gmail_thread", "gmail_wait_code"] {
             assert!(!send_only_names.contains(&omitted), "expected {omitted} omitted for send_only");
@@ -1938,6 +1961,7 @@ mod tests {
             "note_delta",
             "note_context_pack",
             "bot_list",
+            "bot_create",
             "bot_delivery_read",
             "bot_ask",
             "bot_tell",
@@ -2526,5 +2550,52 @@ mod tests {
             .collect();
         assert!(names.contains(&"gmail_send"));
         assert!(!names.contains(&"gmail_search"));
+    }
+
+    #[test]
+    fn mcp_bot_create_executes_for_main_and_rejects_non_main() {
+        use super::super::{create, testing, write};
+
+        let (_scratch, history) = testing::journal(&["Jarvis", "Ops"]);
+        let main = testing::bot(&history, "Jarvis");
+        let ops = testing::bot(&history, "Ops");
+        let call = |actor: &super::super::Bot, arguments: Value| {
+            handle_message(
+                &json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"bot_create","arguments":arguments}}),
+                true,
+                &|action| {
+                    let Action::Bot(cli::Ask::Create { request }) = action else {
+                        panic!("expected Action::Bot(Ask::Create)");
+                    };
+                    write(&history, |ctx| create::create(ctx, actor, *request)).unwrap()
+                },
+            )
+            .unwrap()["result"]
+                .clone()
+        };
+
+        let denied = call(&ops, json!({"name": "Blocked", "instructions": "No access."}));
+        assert_eq!(denied["isError"], true);
+        assert!(denied["content"][0]["text"].as_str().unwrap().contains("main bot"));
+
+        let created = call(
+            &main,
+            json!({
+                "name": "JetClerk",
+                "instructions": "Manage private aviation itineraries.",
+                "autonomy": "balanced"
+            }),
+        );
+        assert_ne!(created["isError"], true);
+        let payload: Value =
+            serde_json::from_str(created["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(payload["name"], "JetClerk");
+        assert!(payload["agent_name"].as_str().unwrap().starts_with("jetclerk-"));
+
+        let dup = call(
+            &main,
+            json!({"name": "jetclerk", "instructions": "Duplicate name."}),
+        );
+        assert_eq!(dup["isError"], true);
     }
 }

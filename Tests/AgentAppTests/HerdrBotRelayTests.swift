@@ -583,3 +583,56 @@ private enum ReviewFixture: CaseIterable, Equatable, Sendable {
     #expect(agent.reviewedRole == binding)
     #expect(MockHTTPProtocol.recorded(mock.host).compactMap(\.httpMethod) == ["POST"])
 }
+
+@MainActor @Test func personRequestedDecidedCreationRespectsPendingRoleReviewWhileBotAskedStaysBlocked() async throws {
+    // 1. Direct person request with decision="decided" and no review_reason must NOT bypass an existing pendingRoleReviews card.
+    let (store, jarvis, _) = relayStore()
+    let staleFlagged = ChatMessage(
+        role: .assistant,
+        content: block(#"{"op":"create_bot","name":"JetClerk","decision":"decided","review_reason":"Early travel booking flag.","instructions":"Old instructions."}"#)
+    )
+    jarvis.messages.append(staleFlagged)
+    store.herdrReplyEnded(staleFlagged, from: jarvis, finished: true)
+    try await waitUntil { store.herdrSettling.isEmpty }
+    #expect(jarvis.pendingRoleReviews.map(\.request.name) == ["JetClerk"])
+    #expect(!store.bots.contains { $0.name == "JetClerk" })
+
+    let personAsk = ChatMessage(role: .user, content: "Create JetClerk now to manage my flight itineraries.")
+    let personReply = ChatMessage(
+        role: .assistant,
+        content: block(#"{"op":"create_bot","decision":"decided","name":"jetclerk","instructions":"Manage flight itineraries."}"#),
+        metadata: [TurnKey.forUser: personAsk.id.uuidString]
+    )
+    jarvis.messages.append(contentsOf: [personAsk, personReply])
+    store.herdrReplyEnded(personReply, from: jarvis, finished: true)
+    try await waitUntil { store.herdrSettling.isEmpty }
+
+    #expect(!store.bots.contains { $0.name.caseInsensitiveCompare("JetClerk") == .orderedSame })
+    #expect(jarvis.pendingRoleReviews.map(\.request.name) == ["JetClerk"])
+
+    // 2. A bot-asked relay (askerID != nil) without review_reason MUST remain blocked by an existing role review.
+    let (relayStore2, jarvis2, boppy2) = relayStore()
+    let flagged2 = ChatMessage(
+        role: .assistant,
+        content: block(#"{"op":"create_bot","name":"JetClerk","decision":"decided","review_reason":"Early travel booking flag.","instructions":"Old instructions."}"#)
+    )
+    jarvis2.messages.append(flagged2)
+    relayStore2.herdrReplyEnded(flagged2, from: jarvis2, finished: true)
+    try await waitUntil { relayStore2.herdrSettling.isEmpty }
+
+    let relayTrigger = ChatMessage(
+        role: .user,
+        content: HerdrBotRelay.request(from: boppy2.name, HerdrBotAsk(name: "JetClerk", purpose: "Track flights.")),
+        metadata: [HerdrBotRelay.Key.kind: HerdrBotRelay.request, HerdrBotRelay.Key.asker: boppy2.id.uuidString.lowercased(), HerdrBotRelay.Key.name: "JetClerk"]
+    )
+    let relayReply = ChatMessage(
+        role: .assistant,
+        content: block(#"{"op":"create_bot","decision":"decided","name":"JetClerk","instructions":"Relay attempt."}"#),
+        metadata: [TurnKey.forUser: relayTrigger.id.uuidString]
+    )
+    jarvis2.messages.append(contentsOf: [relayTrigger, relayReply])
+    relayStore2.herdrReplyEnded(relayReply, from: jarvis2, finished: true)
+    try await waitUntil { relayStore2.herdrSettling.isEmpty && relayStore2.isIdle(boppy2) }
+    #expect(!relayStore2.bots.contains { $0.name == "JetClerk" })
+    #expect(jarvis2.pendingRoleReviews.map(\.request.name) == ["JetClerk"])
+}

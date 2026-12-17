@@ -173,12 +173,19 @@ extension AppStore {
             // The bots to send: only what the person changed (nil: every bot whole, as to a server without revisions).
             var changes: [TeamSync.PartialMember]?
             // The roster this write settles: a bot added or edited while it is on its way is sent in the next round.
+            var settledLocal = local
+            var settledIDs = ids
             var planned = members
             var syncedSig = sig
             if !legacy, let read = await teamDirectory(server, client: client, ids: ids) {
-                changes = absorbTeam(read.bots, complete: read.complete, into: local, on: server)
-                planned = (try? teamMembers(local, on: server, copies: TeamSync.copies(in: defaults, server: server.id))) ?? members
-                syncedSig = teamSyncSignature(local, on: server)
+                let absorbed = absorbTeam(read.bots, complete: read.complete, into: settledLocal, on: server)
+                changes = absorbed.send
+                if !absorbed.imported.isEmpty {
+                    settledLocal += absorbed.imported
+                    settledIDs.formUnion(absorbed.imported.map { $0.id.uuidString.lowercased() })
+                }
+                planned = (try? teamMembers(settledLocal, on: server, copies: TeamSync.copies(in: defaults, server: server.id))) ?? members
+                syncedSig = teamSyncSignature(settledLocal, on: server)
             }
             var batches: [HerdrClient.TeamRegistrationBatch], resolved: [String: (from: String, to: String)] = [:]
             if let changes { (batches, resolved) = try await teamBatches(changes, client: client) }
@@ -237,7 +244,14 @@ extension AppStore {
                     TeamSync.save(copies, in: defaults, server: server.id)
                 }
                 if let bots = answer?.bots, bots.allSatisfy({ $0.revision != nil }) {
-                    unsent = !absorbTeam(bots, complete: true, into: local, on: server, resolved: resolved).isEmpty
+                    let after = absorbTeam(bots, complete: true, into: settledLocal, on: server, resolved: resolved)
+                    if !after.imported.isEmpty {
+                        settledLocal += after.imported
+                        settledIDs.formUnion(after.imported.map { $0.id.uuidString.lowercased() })
+                        planned = (try? teamMembers(settledLocal, on: server, copies: TeamSync.copies(in: defaults, server: server.id))) ?? planned
+                        syncedSig = teamSyncSignature(settledLocal, on: server)
+                    }
+                    unsent = !after.send.isEmpty
                 } else {
                     // A server that answers without revisions keeps none: from now on every bot goes whole, as before.
                     teamLegacyServers.insert(server.id)
@@ -252,8 +266,8 @@ extension AppStore {
                 catch HerdrClient.Failure.http(404, _) { /* Already removed on the bridge. */ }
                 forgotten.insert(removed)
             }
-            defaults.set(Array(owned.union(ids).subtracting(forgotten)), forKey: "herdrTeamMembers.\(server.id)")
-            outstanding.subtract(ids.union(forgotten))
+            defaults.set(Array(owned.union(settledIDs).subtracting(forgotten)), forKey: "herdrTeamMembers.\(server.id)")
+            outstanding.subtract(settledIDs.union(forgotten))
             savePendingMembers(outstanding, key: pendingKey)
             defaults.removeObject(forKey: partialKey)
             if !unsent {
@@ -306,11 +320,23 @@ extension AppStore {
         }
     }
 
-    /// The server changed a bot since the app last read it, or the app has never read one of them.
+    /// True when the server's revision map lists a bot this Mac does not have locally and has not removed.
+    private func hasUnknownServerBots(on server: HerdrServer, revisions: [String: Int64]) -> Bool {
+        let removed = removedBots[server.id] ?? []
+        let localIDs = Set(bots.map { $0.id.uuidString.lowercased() })
+        return revisions.keys.contains { key in
+            guard let normalized = UUID(uuidString: key)?.uuidString.lowercased() else { return false }
+            return !localIDs.contains(normalized) && !removed.contains(normalized)
+        }
+    }
+
+    /// The server changed a bot since the app last read it, has a new bot this Mac does not have yet,
+    /// or the app has never read one of its local bots.
     private func teamNeedsRead(_ server: HerdrServer, ids: Set<String>) -> Bool {
         let copies = TeamSync.copies(in: defaults, server: server.id)
         if ids.contains(where: { copies[$0] == nil }) { return true }
         guard let feed = teamFeedRevisions[server.id] else { return false }
+        if hasUnknownServerBots(on: server, revisions: feed) { return true }
         return ids.contains { id in
             copies[id]?.removed != true && (feed[id].map { $0 > (copies[id]?.member.revision ?? 0) } ?? true)
         }
@@ -330,17 +356,18 @@ extension AppStore {
         return (read.bots, true)
     }
 
-    /// Takes the server's copies in: what the server changed and the person did not becomes the app's, each copy
-    /// becomes the bot's synced copy, and a field both changed keeps the person's edit with a notice. Answers what
-    /// the person changed, to send. `local`: the bots of this round (one added since waits for the next);
+    /// Takes the server's copies in: imports server-created bots not yet on this Mac (unless locally removed),
+    /// adopts what the server changed and the person did not, updates each synced copy, and keeps the person's edit
+    /// with a notice when both changed a field. Answers what the person changed to send, plus any newly imported bots.
+    /// `local`: the bots of this round (one added since waits for the next);
     /// `resolved`: models just sent for a choice the app resolved, by bot.
     @discardableResult
     private func absorbTeam(_ read: [HerdrClient.TeamMember], complete: Bool, into local: [Bot], on server: HerdrServer,
-                            resolved: [String: (from: String, to: String)] = [:]) -> [TeamSync.PartialMember] {
+                            resolved: [String: (from: String, to: String)] = [:]) -> (send: [TeamSync.PartialMember], imported: [Bot]) {
         var copies = TeamSync.copies(in: defaults, server: server.id)
         let theirs = Dictionary(read.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         let current = Set(herdrBots(on: server).filter { !$0.isReadOnlyArchive }.map(\.id))
-        var sends: [TeamSync.PartialMember] = [], changed = false
+        var sends: [TeamSync.PartialMember] = [], imported: [Bot] = [], changed = false
         for bot in local where current.contains(bot.id) {
             let id = bot.id.uuidString.lowercased()
             guard var mine = try? teamMembers([bot], on: server, copies: copies).first else { continue }
@@ -362,6 +389,12 @@ extension AppStore {
             if !clashes.isEmpty { showTeamSyncNotice(TeamSync.keptNotice(clashes), for: bot) }
             if let adopt = plan.adopt { adoptTeamMember(adopt, over: mine, into: bot); changed = true }
             if let their {
+                let serverRO = their.documentReadOnly == true
+                if serverRO != bot.documentReadOnly,
+                   (copy == nil && serverRO) || (copy != nil && (copy?.member.documentReadOnly == true) == bot.documentReadOnly) {
+                    bot.documentReadOnly = serverRO
+                    changed = true
+                }
                 // The person's choice stays theirs while the server runs the model it was resolved to.
                 let resolution = leftToApp && mine.model != chosen && mine.model == their.model
                     && (plan.adopt.map { $0.model == mine.model } ?? true)
@@ -374,10 +407,54 @@ extension AppStore {
                 sends.append(send)
             }
         }
+        if complete {
+            let removed = removedBots[server.id] ?? []
+            var existingIDs = Set(bots.map { $0.id.uuidString.lowercased() })
+            for their in read {
+                guard let uuid = UUID(uuidString: their.id) else { continue }
+                let id = uuid.uuidString.lowercased()
+                guard !existingIDs.contains(id), !removed.contains(id), copies[id]?.removed != true else { continue }
+                let bot = importServerBot(their, uuid: uuid, on: server)
+                existingIDs.insert(id)
+                copies[id] = TeamSync.Copy(member: their, notesSent: nil)
+                if let mine = try? teamMembers([bot], on: server, copies: copies).first {
+                    copies[id]?.notesSent = TeamSync.notes(of: mine.instructions)
+                }
+                imported.append(bot)
+                changed = true
+            }
+        }
         let kept = Set(herdrBots(on: server).map { $0.id.uuidString.lowercased() })
         TeamSync.save(copies.filter { kept.contains($0.key) }, in: defaults, server: server.id)
         if changed { objectWillChange.send(); save() }
-        return sends
+        return (sends, imported)
+    }
+
+    /// Creates a local `Bot` record for a bot that already exists on `server` (e.g. created by the main bot via
+    /// server-side `bot_create` or from mobile) without overwriting its server settings.
+    private func importServerBot(_ member: HerdrClient.TeamMember, uuid: UUID, on server: HerdrServer) -> Bot {
+        let persona = TeamSync.persona(of: member.instructions)
+        let name = member.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let bot = Bot(
+            id: uuid,
+            name: name.isEmpty ? "Bot" : name,
+            persona: persona.isEmpty ? Bot.defaultPersona : persona,
+            backend: .herdr,
+            notificationsEnabled: member.notifications,
+            herdrAgentName: member.agentName
+        )
+        bot.documentReadOnly = member.documentReadOnly == true
+        bots.append(bot)
+        setHerdrServer(server.id, for: bot)
+        setHerdrTemplate(member.template, for: bot)
+        setHerdrModel(member.model, for: bot)
+        if !member.projects.isEmpty {
+            setHerdrProjects(member.projects.map { HerdrBotProject(id: $0, name: "Project \($0)", machine: "") }, for: bot)
+        }
+        if member.main { updateMainRole(of: bot, enabled: true) }
+        setHerdrTakesMessages(member.takesMessages, for: bot)
+        setInitiative(member.takesInitiative, for: bot)
+        return bot
     }
 
     /// Makes a bot's settings what the server changed them to: only the fields that differ from `current`.
@@ -431,17 +508,22 @@ extension AppStore {
         let key = "herdrTeamCursor.\(server.id)"
         var cursor = defaults.integer(forKey: key)
         var selectedRead = cursor
+        var attemptedServerBotImport = false
         repeat {
             let revision = sleepRevision[server.id, default: 0]
             let page: HerdrClient.TeamPage = try await client.get("/api/bots/history?after=\(cursor)&limit=200")
+            if let revisions = page.botRevisions {
+                teamFeedRevisions[server.id] = revisions
+                teamLegacyServers.remove(server.id)
+                if !attemptedServerBotImport, hasUnknownServerBots(on: server, revisions: revisions) {
+                    attemptedServerBotImport = true
+                    _ = try? await ensureTeam(server)
+                }
+            }
             if revision == sleepRevision[server.id, default: 0] { applySleepingBots(page.sleepingBots, on: server) }
             if let goals = page.goals { applyServerGoals(goals, server: server) }
             if let missions = page.missions { applyServerMissions(missions, server: server) }
             if let fallbacks = page.quotaFallbacks { await applyQuotaFallbacks(fallbacks, on: server, client: client) }
-            if let revisions = page.botRevisions {
-                teamFeedRevisions[server.id] = revisions
-                teamLegacyServers.remove(server.id)
-            }
             var changed = false, held = false, goalCheck = false
             let before = cursor
             // Lines the server no longer writes and the chats no longer show: cached ones go once per server.

@@ -232,6 +232,7 @@ pub(crate) fn standing_with_playbooks(
         note.push_str(&format!("\n- Fixture jobs: `{cmd} bot job submit KEY -`. Review/reserve fixes: `bot job review -`. Escalate at the limit.\n- Recover: `bot completion inbox [JOB:ATTEMPT]`. Ack: `bot completion ack JOB:ATTEMPT` and reuse its key.\n- Park: `{cmd} bot park file ID -`."));
     }
     if bot.main {
+        note.push_str(&format!("\n- When the person directly asks you to create a bot and does not require prior confirmation (honoring any confirmation-first policy in your instructions), create it immediately via MCP `bot_create` or `{cmd} bot create NAME --instructions TEXT` (no separate approval card)."));
         note.push_str(&format!("\n- For a fact every bot should know (a model to use, a rule, a changed address), set a fleet note (MCP fleet_note_set or \"{cmd} bot fleet-note set KEY TEXT\") instead of telling each bot."));
         note.push_str("\n- Offer to sleep or wake bots as needed. Sleep pauses routines, triggers, check-ins, missions, goals and peer messages. Direct person chats still work. `bot_list` marks sleepers.");
         if !full {

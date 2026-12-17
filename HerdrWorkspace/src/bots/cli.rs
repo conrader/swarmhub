@@ -9,6 +9,8 @@ use std::time::Duration;
 
 pub(crate) const USAGE: &str = "Bots (messages to the other bots of this server; the person can read them in both chats):
   swarmhub-herdr bot list                     who you can write to, and what is open
+  swarmhub-herdr bot create NAME --instructions TEXT [--template T] [--model M] [--mission TEXT] [--autonomy careful|balanced|full] [--document-read-only]
+      Main bot only: create a new bot immediately (also accepts `-` for JSON on stdin, or `-` for --instructions/--mission).
   swarmhub-herdr bot policy show [BOT]
   swarmhub-herdr bot policy set BOT [--internal-spend-cap USD] [--internal-spend-scope ITEM,...] [--ephemeral-tokens BOOL] [--deploy TARGET,...]
   swarmhub-herdr bot playbook [--bot BOT|*] list|show SLUG|upsert JSON_OR_-|verify SLUG|disable SLUG|enable SLUG|seed
@@ -133,6 +135,7 @@ impl TellOptions {
 pub(crate) enum Ask {
     Breaker { command: super::circuit_breaker::Command },
     List,
+    Create { request: Box<super::create::CreateRequest> },
     PolicyShow { bot: Option<String> },
     PolicySet { bot: String, edit: crate::bot_agent_settings::PolicyEdit },
     Playbook { scope: Option<String>, command: super::playbooks::Command },
@@ -473,6 +476,11 @@ fn parse(
     };
     if matches!(*verb, "--help" | "-h" | "help") {
         return Ok(Command::Help);
+    }
+    if (family, *verb) == ("bot", "create") {
+        return Ok(Command::Ask(Ask::Create {
+            request: Box::new(super::create::parse_cli(rest, stdin)?),
+        }));
     }
     let text = |words: &[&str], what: &str| -> Result<String, String> {
         match words {
@@ -1145,6 +1153,30 @@ mod tests {
             assert!(parsed("bot", line).is_err(), "{line}");
         }
         assert!(USAGE.contains("bot browser give NAME") && USAGE.contains("bot browser take"));
+    }
+
+    #[test]
+    fn reads_bot_create_command() {
+        let args = [
+            "create",
+            "JetClerk",
+            "--instructions",
+            "Track flights.",
+            "--autonomy",
+            "full",
+            "--document-read-only",
+        ]
+        .map(str::to_owned);
+        let Command::Ask(Ask::Create { request }) =
+            parse("bot", &args, || unreachable!()).unwrap()
+        else {
+            panic!("expected Ask::Create");
+        };
+        assert_eq!(request.name, "JetClerk");
+        assert_eq!(request.instructions, "Track flights.");
+        assert_eq!(request.autonomy, Some(crate::bot_agent_settings::Autonomy::Full));
+        assert!(request.document_read_only);
+        assert!(USAGE.contains("bot create NAME --instructions TEXT"));
     }
 
     #[test]

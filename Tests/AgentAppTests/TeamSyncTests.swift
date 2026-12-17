@@ -502,4 +502,219 @@ struct TeamSyncTests {
         #expect(writes.all.count == 1, "not sent again")
         #expect(store.bots.contains { $0 === bot })
     }
+
+    @MainActor @Test func serverCreatedBotIsImportedWithoutOverwriteOrRemovalAndAdoptsUpdates() async throws {
+        let jarvis = Bot(name: "Jarvis", persona: "Coordinate the team.", backend: .herdr)
+        let jarvisID = jarvis.id.uuidString.lowercased()
+        let jetID = UUID()
+        let jetKey = jetID.uuidString.lowercased()
+        let removedKey = UUID().uuidString.lowercased()
+        let serverBots = LockedValue<Data?>(nil)
+        let writes = AwaitableLog<Data>()
+        let removals = LockedTrace()
+        let encodeBots: @Sendable ([[String: Any]]) -> Data? = { list in
+            try? JSONSerialization.data(withJSONObject: list)
+        }
+        let decodeBots: @Sendable (Data?) -> [[String: Any]] = { data in
+            (data.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [[String: Any]] }) ?? []
+        }
+        let (store, server, _) = store { request in
+            let path = request.url?.path ?? ""
+            if path.hasSuffix("/remove") {
+                removals.add(path)
+                return (200, [:])
+            }
+            switch (request.httpMethod, path) {
+            case (_, "/api/workspace"): return (200, ["core": "c", "agents": [], "templates": []])
+            case ("GET", "/api/bots"): return (200, ["bots": decodeBots(serverBots.current)])
+            case ("POST", "/api/bots"):
+                guard let body = Self.object(request.bodyData), let sent = body["bots"] as? [[String: Any]],
+                      let data = request.bodyData else { return (422, [:]) }
+                writes.append(data)
+                var current = decodeBots(serverBots.current)
+                for row in sent {
+                    guard let id = row["id"] as? String else { continue }
+                    if let idx = current.firstIndex(where: { $0["id"] as? String == id }) {
+                        var updated = current[idx]
+                        for (k, v) in row where k != "base_revision" && k != "base" { updated[k] = v }
+                        updated["revision"] = (updated["revision"] as? Int ?? 0) + 1
+                        current[idx] = updated
+                    } else {
+                        var created = row
+                        created.removeValue(forKey: "base_revision")
+                        created.removeValue(forKey: "base")
+                        created["revision"] = 1
+                        current.append(created)
+                    }
+                }
+                _ = serverBots.swap(encodeBots(current))
+                return (200, ["bots": current])
+            default: return (404, [:])
+            }
+        }
+        store.bots = [jarvis]
+        store.setCanManageBots(jarvis, true)
+        store.removedBots[server.id] = [removedKey]
+        #expect(try await store.ensureTeam(server))
+        #expect(writes.all.count == 1)
+
+        // Server creates JetClerk directly (e.g. via MCP bot_create from mobile or desktop) and also still lists a locally-removed bot.
+        let jetRow: [String: Any] = [
+            "id": jetKey,
+            "name": "JetClerk",
+            "agent_name": "jetclerk-abcdef",
+            "template": "swarmhub-codex",
+            "model": "custom-model-1",
+            "instructions": "Handle flight ops.",
+            "projects": [7],
+            "main": false,
+            "takes_messages": true,
+            "takes_initiative": true,
+            "notifications": true,
+            "document_read_only": true,
+            "revision": 1
+        ]
+        let removedRow: [String: Any] = [
+            "id": removedKey,
+            "name": "OldDeleted",
+            "agent_name": "olddeleted-123456",
+            "template": "swarmhub-codex",
+            "model": "custom-model-1",
+            "instructions": "Already removed locally.",
+            "projects": [],
+            "main": false,
+            "takes_messages": true,
+            "takes_initiative": true,
+            "notifications": true,
+            "revision": 1
+        ]
+        var list = decodeBots(serverBots.current)
+        list.append(contentsOf: [jetRow, removedRow])
+        _ = serverBots.swap(encodeBots(list))
+        store.teamFeedRevisions[server.id] = [jarvisID: 1, jetKey: 1, removedKey: 1]
+
+        // Next sync reads /api/bots, imports JetClerk, skips the locally removed bot, and sends zero POSTs or /remove calls.
+        #expect(try await store.ensureTeam(server))
+        #expect(writes.all.count == 1)
+        #expect(removals.read().isEmpty)
+        let imported = try #require(store.bots.first { $0.id == jetID })
+        #expect(!store.bots.contains { $0.id.uuidString.lowercased() == removedKey })
+        #expect(imported.name == "JetClerk")
+        #expect(imported.herdrAgentName == "jetclerk-abcdef")
+        #expect(imported.persona == "Handle flight ops.")
+        #expect(store.herdrTemplate(for: imported) == "swarmhub-codex")
+        #expect(store.herdrModel(for: imported) == "custom-model-1")
+        #expect(imported.documentReadOnly)
+        #expect(store.bridgeCoordinates(imported))
+        #expect(TeamSync.copies(in: store.defaults, server: server.id)[jetKey]?.member.revision == 1)
+
+        // Subsequent syncs (including after simulated restart with empty teamSynced) neither delete nor overwrite JetClerk.
+        #expect(try await store.ensureTeam(server))
+        store.teamSynced[server.id] = nil
+        #expect(try await store.ensureTeam(server))
+        #expect(writes.all.count == 1)
+        #expect(removals.read().isEmpty)
+        #expect(store.bots.contains { $0.id == jetID })
+
+        // Server updates JetClerk's instructions and model (revision 2): Mac adopts the update cleanly without posting back.
+        var updatedList = decodeBots(serverBots.current)
+        if let idx = updatedList.firstIndex(where: { $0["id"] as? String == jetKey }) {
+            updatedList[idx]["instructions"] = "Handle international flight ops."
+            updatedList[idx]["model"] = "custom-model-2"
+            updatedList[idx]["revision"] = 2
+        }
+        _ = serverBots.swap(encodeBots(updatedList))
+        store.teamFeedRevisions[server.id] = [jarvisID: 1, jetKey: 2, removedKey: 1]
+
+        #expect(try await store.ensureTeam(server))
+        #expect(writes.all.count == 1)
+        #expect(imported.persona == "Handle international flight ops.")
+        #expect(store.herdrModel(for: imported) == "custom-model-2")
+        #expect(TeamSync.copies(in: store.defaults, server: server.id)[jetKey]?.member.revision == 2)
+    }
+
+    @MainActor @Test func localDocumentReadOnlyToggleFalseIsPreservedOnSync() async throws {
+        let bot = Bot(name: "Reader", persona: "Read docs.", backend: .herdr)
+        bot.documentReadOnly = true
+        let id = bot.id.uuidString.lowercased()
+        let serverRow: @Sendable () -> [String: Any] = {
+            [
+                "id": id,
+                "name": "Reader",
+                "agent_name": "reader-123456",
+                "template": "t",
+                "model": "m",
+                "instructions": "Read docs.",
+                "projects": [],
+                "main": false,
+                "takes_messages": true,
+                "takes_initiative": true,
+                "notifications": true,
+                "document_read_only": true,
+                "revision": 2
+            ]
+        }
+        let (store, server, _) = store { request in
+            switch (request.httpMethod, request.url?.path) {
+            case (_, "/api/workspace"): return (200, ["core": "c", "agents": [], "templates": []])
+            case ("GET", "/api/bots"): return (200, ["bots": [serverRow()]])
+            case ("POST", "/api/bots"): return (200, ["bots": [serverRow()]])
+            default: return (404, [:])
+            }
+        }
+        store.bots = [bot]
+        #expect(try await store.ensureTeam(server))
+        #expect(bot.documentReadOnly)
+
+        // Person toggles documentReadOnly locally from true to false; next sync must not clobber it back to true.
+        bot.documentReadOnly = false
+        store.teamSynced[server.id] = nil
+        store.teamFeedRevisions[server.id] = [id: 2]
+        #expect(try await store.ensureTeam(server))
+        #expect(!bot.documentReadOnly)
+    }
+
+    @MainActor @Test func uppercaseRevisionKeyNormalizesKnownAndRemovedBots() async throws {
+        let jarvis = Bot(name: "Jarvis", persona: "Coordinate.", backend: .herdr)
+        let jarvisKey = jarvis.id.uuidString.lowercased()
+        let removedKey = UUID().uuidString.lowercased()
+        let reads = LockedTrace()
+        let jarvisRow: @Sendable () -> [String: Any] = {
+            [
+                "id": jarvisKey,
+                "name": "Jarvis",
+                "agent_name": "jarvis-123456",
+                "template": "t",
+                "model": "m",
+                "instructions": "Coordinate.",
+                "projects": [],
+                "main": true,
+                "takes_messages": true,
+                "takes_initiative": true,
+                "notifications": true,
+                "revision": 1
+            ]
+        }
+        let (store, server, _) = store { request in
+            switch (request.httpMethod, request.url?.path) {
+            case (_, "/api/workspace"): return (200, ["core": "c", "agents": [], "templates": []])
+            case ("GET", "/api/bots"):
+                reads.add("GET")
+                return (200, ["bots": [jarvisRow()]])
+            case ("POST", "/api/bots"):
+                return (200, ["bots": [jarvisRow()]])
+            default: return (404, [:])
+            }
+        }
+        store.bots = [jarvis]
+        store.removedBots[server.id] = [removedKey]
+        #expect(try await store.ensureTeam(server))
+        let readsAfterInitial = reads.read().count
+
+        // Uppercase UUID revision key for an already-removed bot must normalize and NOT trigger a full GET /api/bots read.
+        store.teamSynced[server.id] = nil
+        store.teamFeedRevisions[server.id] = [jarvisKey: 1, removedKey.uppercased(): 1]
+        #expect(try await store.ensureTeam(server))
+        #expect(reads.read().count == readsAfterInitial)
+    }
 }

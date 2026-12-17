@@ -159,7 +159,10 @@ pub(crate) async fn answer(
     })?;
     let sending = matches!(&ask, Ask::Send { .. });
     let browser_change = matches!(&ask, Ask::Browser { .. });
+    let created_bot = matches!(&ask, Ask::Create { .. });
     let said = match ask {
+        Ask::Create { .. } => super::attempt(&w.history, |ctx| perform(ctx, key, ask))
+            .map_err(|_| STORAGE.to_owned())?,
         Ask::FinalStatus { id, text } => {
             // A history-only command has no delivery for the desk to process.
             return super::write(&w.history, |ctx| rules::final_status(ctx, &core_id, key, id, &text))
@@ -197,6 +200,9 @@ pub(crate) async fn answer(
         _ => super::write(&w.history, |ctx| perform(ctx, key, ask))
             .map_err(|_| STORAGE.to_owned())?,
     };
+    if created_bot && said.is_ok() {
+        w.history.notify_changed();
+    }
     if browser_change && said.is_ok() {
         w.browser_boxes.chrome.invalidate_pairing();
         crate::browser_box::chrome::endpoint::revoke_all(&w.browser_boxes.chrome);
@@ -269,6 +275,7 @@ fn perform(ctx: &super::Ctx<'_>, key: &str, ask: Ask) -> rusqlite::Result<Result
         ask @ (Ask::PolicyShow { .. } | Ask::PolicySet { .. } | Ask::Playbook { .. }) => guidance(ctx, Some(&bot), ask)?,
         Ask::Breaker { .. } => Err("Breaker inspection requires the operator's workspace credentials.".into()),
         Ask::List => Ok(rules::list_text(ctx, &bot)?),
+        Ask::Create { request } => super::create::create(ctx, &bot, *request)?,
         Ask::ProjectNote { command } => crate::project_notes::bot_command(ctx.db, key, &bot, command, ctx.now)?,
         Ask::DeliveryRead { id } => ctx.db.query_row(
             "SELECT o.text FROM bot_outbox o JOIN journal t ON t.id=o.task
