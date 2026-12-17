@@ -105,6 +105,7 @@ pub fn launch() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         Vec::new()
     };
+    let core_files = crate::service::core_files_directory();
     let (mut hooks, commands, mut remote_configs, server_only_configs, trusted_dir) = session_configs(
         path,
         approvals,
@@ -114,6 +115,7 @@ pub fn launch() -> Result<(), Box<dyn std::error::Error>> {
         &writable,
         cwd.as_deref(),
         reviews_dir.as_deref(),
+        core_files.as_deref(),
     );
     // Where the person agreed to it at setup, Codex is told at launch that these hooks, and no others, are
     // trusted, so it does not stop to ask in a terminal nobody is looking at (`trust`).
@@ -297,6 +299,79 @@ fn check_tool_review_args(
     Ok(())
 }
 
+/// Filters out any writable root that equals, lies inside, or contains `core_files` so SwarmHub's
+/// shared attachment directory is never granted write access in Codex's sandbox.
+pub(crate) fn filter_writable_roots(
+    writable: &[std::path::PathBuf],
+    core_files: Option<&Path>,
+) -> Vec<std::path::PathBuf> {
+    let Some(core_files) = core_files else {
+        return writable.to_vec();
+    };
+    let protected: Vec<std::path::PathBuf> = crate::service::safe_core_files_paths(core_files)
+        .into_iter()
+        .map(std::path::PathBuf::from)
+        .collect();
+    if protected.is_empty() {
+        return writable.to_vec();
+    }
+    writable
+        .iter()
+        .filter(|root| {
+            let mut candidates = vec![(*root).clone()];
+            if let Ok(real) = std::fs::canonicalize(root)
+                && real != **root
+            {
+                candidates.push(real);
+            }
+            !candidates.iter().any(|candidate| {
+                protected.iter().any(|dir| {
+                    candidate == dir || candidate.starts_with(dir) || dir.starts_with(candidate)
+                })
+            })
+        })
+        .cloned()
+        .collect()
+}
+
+/// Server-only Codex `-c` overrides that keep `core_files_directory()` read-only inside Codex's
+/// `:workspace` sandbox while preserving any safe `writable` roots (helper spool / results).
+pub(crate) fn core_files_readonly_configs(
+    core_files: Option<&Path>,
+    writable: &[std::path::PathBuf],
+) -> Vec<String> {
+    let Some(core_files) = core_files else {
+        return Vec::new();
+    };
+    let protected = crate::service::safe_core_files_paths(core_files);
+    if protected.is_empty() {
+        return Vec::new();
+    }
+    let mut seen: Vec<String> = Vec::new();
+    let mut entries: Vec<String> = Vec::new();
+    for dir in filter_writable_roots(writable, Some(core_files)) {
+        if let Some(path) = dir.to_str()
+            && !path.is_empty()
+            && !path.chars().any(char::is_control)
+            && !seen.iter().any(|existing| existing == path)
+        {
+            seen.push(path.to_owned());
+            entries.push(format!("{}=\"write\"", json!(path)));
+        }
+    }
+    for path in protected {
+        if !seen.iter().any(|existing| existing == &path) {
+            seen.push(path.clone());
+            entries.push(format!("{}=\"read\"", json!(path)));
+        }
+    }
+    vec![
+        r#"default_permissions="swarmhub""#.to_owned(),
+        r#"permissions.swarmhub.extends=":workspace""#.to_owned(),
+        format!("permissions.swarmhub.filesystem={{{}}}", entries.join(",")),
+    ]
+}
+
 fn session_configs(
     path: &str,
     approvals: bool,
@@ -306,6 +381,7 @@ fn session_configs(
     writable: &[std::path::PathBuf],
     cwd: Option<&Path>,
     reviews_dir: Option<&Path>,
+    core_files: Option<&Path>,
 ) -> (Vec<String>, Vec<String>, Vec<String>, Vec<String>, Option<String>) {
     // Auto bots use Codex's own reviewer and must not intercept approvals in SwarmHub.
     // Auto coding helpers and review helpers use approval_policy="never".
@@ -317,7 +393,8 @@ fn session_configs(
         approvals && !auto_enabled && !read_only && !every_tool,
         every_tool,
     );
-    let (remote, server_only) = if read_only {
+    let safe_writable = filter_writable_roots(writable, core_files);
+    let (remote, mut server_only) = if read_only {
         (review_configs(), Vec::new())
     } else if auto_enabled && role == LaunchRole::CodingHelper {
         // Codex CLI 0.169.0 Seatbelt workspace-write protects .git even in writable roots,
@@ -330,10 +407,16 @@ fn session_configs(
             Vec::new(),
         )
     } else if auto_enabled {
-        auto_configs(true, writable)
+        auto_configs(true, &safe_writable)
     } else {
         (Vec::new(), Vec::new())
     };
+    // ReviewHelper/Unresolved are already globally read-only; Auto CodingHelper intentionally uses
+    // danger-full-access for .git worktree commits (checked by stream::launch_status). Protect
+    // core_files_directory() as read-only for all workspace-scoped Codex sessions.
+    if !read_only && !(auto_enabled && role == LaunchRole::CodingHelper) {
+        server_only.extend(core_files_readonly_configs(core_files, &safe_writable));
+    }
     let trusted_dir = cwd.and_then(|cwd| {
         subfolder_trust_config(cwd).or_else(|| {
             (role == LaunchRole::ReviewHelper)
@@ -577,6 +660,7 @@ mod tests {
                 &writable,
                 None,
                 None,
+                None,
             );
             assert!(hooks.iter().all(|hook| !hook.starts_with("hooks.PermissionRequest=")));
             if role == LaunchRole::CodingHelper {
@@ -601,6 +685,7 @@ mod tests {
             &writable,
             None,
             None,
+            None,
         );
         assert!(remote.is_empty());
         assert!(server_only.is_empty());
@@ -619,6 +704,7 @@ mod tests {
             false,
             role,
             &writable,
+            None,
             None,
             None,
         );
@@ -696,6 +782,7 @@ mod tests {
             &[],
             Some(&review_cwd),
             Some(&reviews_dir),
+            None,
         );
         assert!(hooks.iter().all(|h| !h.starts_with("hooks.PermissionRequest=")), "{hooks:?}");
         assert!(commands.iter().all(|c| !c.contains("review-codex-permission")), "{commands:?}");
@@ -726,6 +813,7 @@ mod tests {
             &[],
             Some(&review_cwd),
             Some(&reviews_dir),
+            None,
         );
         assert!(hooks.iter().any(|h| h.starts_with("hooks.PermissionRequest=")), "{hooks:?}");
         assert!(commands.iter().any(|c| c.contains("review-codex-permission")), "{commands:?}");
@@ -744,6 +832,7 @@ mod tests {
             &writable,
             Some(&review_cwd),
             Some(&reviews_dir),
+            None,
         );
         assert!(hooks.iter().all(|h| !h.starts_with("hooks.PermissionRequest=")), "{hooks:?}");
         assert_eq!(
@@ -774,6 +863,7 @@ mod tests {
                 true,
                 role,
                 &writable,
+                None,
                 None,
                 None,
             );
@@ -812,10 +902,99 @@ mod tests {
             &writable,
             None,
             None,
+            None,
         );
         assert_eq!(remote, super::review_configs());
         assert!(server_only.is_empty());
         assert!(hooks.iter().all(|h| !h.starts_with("hooks.PermissionRequest=")));
         assert!(commands.iter().any(|c| c == expected_review_cmd));
+    }
+
+    #[test]
+    fn core_files_directory_is_read_only_and_excluded_from_codex_writable_roots() {
+        let scratch = tempfile::tempdir().unwrap();
+        let state = scratch.path().join("herdr-state");
+        let core_files = state.join("files");
+        let nested = core_files.join("sub");
+        let safe_results = scratch.path().join("results");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::create_dir_all(&safe_results).unwrap();
+
+        let writable = [
+            safe_results.clone(),
+            core_files.clone(),
+            nested.clone(),
+            state.clone(), // ancestor of core_files must also be excluded
+        ];
+
+        // Auto NotHelper launch: protects core_files as read-only, keeps safe_results writable,
+        // and strips core_files, nested, and ancestor paths from both writable_roots and permissions.
+        let (_, _, remote, server_only, _) = super::session_configs(
+            "/opt/bin/swarmhub-herdr",
+            true,
+            true,
+            false,
+            LaunchRole::NotHelper,
+            &writable,
+            None,
+            None,
+            Some(&core_files),
+        );
+        assert!(remote.iter().all(|c| !c.contains("default_permissions") && !c.contains("permissions.swarmhub")));
+        assert!(server_only.iter().any(|c| c == r#"default_permissions="swarmhub""#), "{server_only:?}");
+        assert!(server_only.iter().any(|c| c == r#"permissions.swarmhub.extends=":workspace""#), "{server_only:?}");
+        let fs_cfg = server_only
+            .iter()
+            .find(|c| c.starts_with("permissions.swarmhub.filesystem={"))
+            .expect("filesystem permissions config");
+        let canon_files = std::fs::canonicalize(&core_files).unwrap();
+        assert!(fs_cfg.contains(&format!("\"{}\"=\"read\"", core_files.to_str().unwrap())), "{fs_cfg}");
+        assert!(fs_cfg.contains(&format!("\"{}\"=\"read\"", canon_files.to_str().unwrap())), "{fs_cfg}");
+        assert!(fs_cfg.contains(&format!("\"{}\"=\"write\"", safe_results.to_str().unwrap())), "{fs_cfg}");
+        assert!(!fs_cfg.contains(&format!("\"{}\"=\"write\"", core_files.to_str().unwrap())), "{fs_cfg}");
+        assert!(!fs_cfg.contains(&format!("\"{}\"=\"write\"", nested.to_str().unwrap())), "{fs_cfg}");
+        assert!(!fs_cfg.contains(&format!("\"{}\"=\"write\"", state.to_str().unwrap())), "{fs_cfg}");
+        let roots_cfg = server_only
+            .iter()
+            .find(|c| c.starts_with("sandbox_workspace_write.writable_roots="))
+            .expect("writable_roots config");
+        assert!(roots_cfg.contains(safe_results.to_str().unwrap()), "{roots_cfg}");
+        assert!(!roots_cfg.contains(core_files.to_str().unwrap()), "{roots_cfg}");
+        assert!(!roots_cfg.contains(state.to_str().unwrap()), "{roots_cfg}");
+
+        // Normal non-auto NotHelper launch also keeps core_files read-only in server_only.
+        let (_, _, remote, server_only, _) = super::session_configs(
+            "/opt/bin/swarmhub-herdr",
+            true,
+            false,
+            false,
+            LaunchRole::NotHelper,
+            &[],
+            None,
+            None,
+            Some(&core_files),
+        );
+        assert!(remote.is_empty());
+        assert_eq!(server_only.len(), 3, "{server_only:?}");
+        assert!(server_only[2].contains(&format!("\"{}\"=\"read\"", canon_files.to_str().unwrap())));
+
+        // ReviewHelper stays purely read-only without a :workspace permissions override.
+        let (_, _, remote, server_only, _) = super::session_configs(
+            "/opt/bin/swarmhub-herdr",
+            true,
+            true,
+            false,
+            LaunchRole::ReviewHelper,
+            &writable,
+            None,
+            None,
+            Some(&core_files),
+        );
+        assert_eq!(remote, super::review_configs());
+        assert!(server_only.is_empty());
+
+        // Unsafe glob / relative paths are ignored.
+        assert!(super::core_files_readonly_configs(Some(std::path::Path::new("/tmp/bad*dir")), &[]).is_empty());
+        assert!(super::core_files_readonly_configs(Some(std::path::Path::new("relative/files")), &[]).is_empty());
     }
 }

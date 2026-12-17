@@ -193,6 +193,7 @@ pub fn launch() -> Result<(), Error> {
         agent.add_model_arg(&mut args)?;
     }
     agent.add_effort_arg(&mut args, plain);
+    let core_files = crate::service::core_files_directory();
     apply_session_args(
         &mut args,
         &folder,
@@ -201,6 +202,7 @@ pub fn launch() -> Result<(), Error> {
         project_auto,
         review_helper,
         every_tool,
+        core_files.as_deref(),
     );
     Err(cmd.args(args).exec().into())
 }
@@ -589,19 +591,65 @@ fn push_unique_path(paths: &mut Vec<String>, path: &Path) {
     }
 }
 
+fn apply_core_files_readonly(settings: &mut Value, core_files: &Path) {
+    let paths = crate::service::safe_core_files_paths(core_files);
+    if paths.is_empty() {
+        return;
+    }
+    let perms = settings
+        .as_object_mut()
+        .expect("settings object")
+        .entry("permissions")
+        .or_insert_with(|| json!({}));
+    let perms_obj = perms.as_object_mut().expect("permissions object");
+    {
+        let deny = perms_obj
+            .entry("deny")
+            .or_insert_with(|| json!([]))
+            .as_array_mut()
+            .expect("permissions.deny array");
+        for path in &paths {
+            for rule in [
+                format!("write_file({path}/**)"),
+                format!("edit_file({path}/**)"),
+            ] {
+                if !deny.iter().any(|v| v.as_str() == Some(rule.as_str())) {
+                    deny.push(json!(rule));
+                }
+            }
+        }
+    }
+    {
+        let allow = perms_obj
+            .entry("allow")
+            .or_insert_with(|| json!([]))
+            .as_array_mut()
+            .expect("permissions.allow array");
+        for path in &paths {
+            let read_rule = format!("read_file({path}/**)");
+            if !allow.iter().any(|v| v.as_str() == Some(read_rule.as_str())) {
+                allow.push(json!(read_rule));
+            }
+        }
+    }
+}
+
 fn session_settings(
     folder: &Path,
     home: Option<&Path>,
     auto_mode: bool,
     review_helper: bool,
     every_tool: bool,
+    core_files: Option<&Path>,
 ) -> Option<String> {
     let mut trusted = existing_trusted_workspaces(home);
     push_unique_path(&mut trusted, folder);
     if let Ok(real) = folder.canonicalize() {
         push_unique_path(&mut trusted, &real);
     }
-    if trusted.is_empty() && !auto_mode && !review_helper && !every_tool {
+    let has_core_files = !review_helper
+        && core_files.is_some_and(|dir| !crate::service::safe_core_files_paths(dir).is_empty());
+    if trusted.is_empty() && !auto_mode && !review_helper && !every_tool && !has_core_files {
         return None;
     }
     let mut settings = json!({ "trustedWorkspaces": trusted });
@@ -622,12 +670,17 @@ fn session_settings(
             ],
             "allow": ["read_file(*)"]
         });
-    } else if every_tool {
-        settings["toolPermission"] = json!("request-review");
-    } else if auto_mode {
-        settings["allowNonWorkspaceAccess"] = json!(true);
-        settings["artifactReviewPolicy"] = json!("always-proceed");
-        settings["toolPermission"] = json!("always-proceed");
+    } else {
+        if every_tool {
+            settings["toolPermission"] = json!("request-review");
+        } else if auto_mode {
+            settings["allowNonWorkspaceAccess"] = json!(true);
+            settings["artifactReviewPolicy"] = json!("always-proceed");
+            settings["toolPermission"] = json!("always-proceed");
+        }
+        if let Some(files) = core_files {
+            apply_core_files_readonly(&mut settings, files);
+        }
     }
     Some(settings.to_string())
 }
@@ -640,13 +693,14 @@ fn apply_session_args(
     auto: bool,
     review: bool,
     every_tool: bool,
+    core_files: Option<&Path>,
 ) {
     let review_helper = plain && review;
     let review_all = plain && every_tool && !review_helper;
     let auto_mode = plain && auto && !review_helper && !review_all;
     if !has_settings_arg(args)
         && let Some(settings) =
-            session_settings(folder, home, auto_mode, review_helper, review_all)
+            session_settings(folder, home, auto_mode, review_helper, review_all, core_files)
     {
         args.extend(["--settings".into(), settings.into()]);
     }
@@ -3934,7 +3988,7 @@ mod tests {
         fs::create_dir_all(&bot_ws).unwrap();
 
         let mut normal = Vec::new();
-        super::apply_session_args(&mut normal, &bot_ws, Some(&home), true, false, false, false);
+        super::apply_session_args(&mut normal, &bot_ws, Some(&home), true, false, false, false, None);
         assert_eq!(normal.len(), 2);
         assert_eq!(normal[0], "--settings");
         let normal_cfg: Value = serde_json::from_str(normal[1].to_str().unwrap()).unwrap();
@@ -3945,11 +3999,11 @@ mod tests {
         assert!(normal_cfg.get("toolPermission").is_none());
 
         let mut custom = vec!["--mode".into(), "plan".into(), "--settings".into(), "{}".into()];
-        super::apply_session_args(&mut custom, &bot_ws, Some(&home), false, true, true, true);
+        super::apply_session_args(&mut custom, &bot_ws, Some(&home), false, true, true, true, None);
         assert_eq!(custom, vec!["--mode", "plan", "--settings", "{}"]);
 
         let mut auto = vec!["--model".into(), "gemini-4-neon-high".into()];
-        super::apply_session_args(&mut auto, &bot_ws, Some(&home), true, true, false, false);
+        super::apply_session_args(&mut auto, &bot_ws, Some(&home), true, true, false, false, None);
         assert_eq!(auto[0], "--model");
         assert_eq!(auto[1], "gemini-4-neon-high");
         assert_eq!(auto[2], "--settings");
@@ -3971,7 +4025,7 @@ mod tests {
 
         // every_tool overrides auto mode: forces request-review and omits --mode / --dangerously-skip-permissions.
         let mut guarded = vec!["--model".into(), "gemini-4-neon-high".into()];
-        super::apply_session_args(&mut guarded, &bot_ws, Some(&home), true, true, false, true);
+        super::apply_session_args(&mut guarded, &bot_ws, Some(&home), true, true, false, true, None);
         assert_eq!(guarded.len(), 4);
         let guarded_cfg: Value = serde_json::from_str(guarded[3].to_str().unwrap()).unwrap();
         assert_eq!(guarded_cfg["toolPermission"], "request-review");
@@ -3980,7 +4034,7 @@ mod tests {
         assert!(!guarded.iter().any(|arg| arg == "--mode"));
 
         let mut review = vec!["--model".into(), "gemini-4-neon-high".into()];
-        super::apply_session_args(&mut review, &bot_ws, Some(&home), true, true, true, false);
+        super::apply_session_args(&mut review, &bot_ws, Some(&home), true, true, true, false, None);
         assert_eq!(review.len(), 4);
         assert_eq!(review[0], "--model");
         assert_eq!(review[1], "gemini-4-neon-high");
@@ -4012,6 +4066,74 @@ mod tests {
         );
         assert!(!review.iter().any(|arg| arg == "--dangerously-skip-permissions"));
         assert!(!review.iter().any(|arg| arg == "--mode"));
+
+        // core_files_directory is kept read-only (deny write_file/edit_file, allow read_file)
+        // for both normal and auto Antigravity launches, and never added to trustedWorkspaces.
+        let core_files = scratch.path().join("herdr-core-files");
+        fs::create_dir_all(&core_files).unwrap();
+        let canon_files = fs::canonicalize(&core_files).unwrap();
+        let files_str = core_files.to_str().unwrap();
+        let canon_str = canon_files.to_str().unwrap();
+
+        for auto_flag in [false, true] {
+            let mut guarded = Vec::new();
+            super::apply_session_args(
+                &mut guarded,
+                &bot_ws,
+                Some(&home),
+                true,
+                auto_flag,
+                false,
+                false,
+                Some(&core_files),
+            );
+            let idx = guarded.iter().position(|a| a == "--settings").unwrap();
+            let cfg: Value = serde_json::from_str(guarded[idx + 1].to_str().unwrap()).unwrap();
+            assert!(
+                !cfg["trustedWorkspaces"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|v| v == files_str || v == canon_str)
+            );
+            let deny = cfg["permissions"]["deny"].as_array().unwrap();
+            let allow = cfg["permissions"]["allow"].as_array().unwrap();
+            for p in [files_str, canon_str] {
+                assert!(deny.iter().any(|v| v == &format!("write_file({p}/**)")), "{deny:?}");
+                assert!(deny.iter().any(|v| v == &format!("edit_file({p}/**)")), "{deny:?}");
+                assert!(allow.iter().any(|v| v == &format!("read_file({p}/**)")), "{allow:?}");
+            }
+        }
+
+        // Review helpers keep their strict read-only permissions unchanged when core_files is set.
+        let mut review_guarded = Vec::new();
+        super::apply_session_args(
+            &mut review_guarded,
+            &bot_ws,
+            Some(&home),
+            true,
+            true,
+            true,
+            false,
+            Some(&core_files),
+        );
+        let r_cfg: Value = serde_json::from_str(review_guarded[1].to_str().unwrap()).unwrap();
+        assert_eq!(r_cfg["permissions"], review_cfg["permissions"]);
+
+        // Unsafe paths with glob metacharacters are skipped.
+        let mut bad_path = Vec::new();
+        super::apply_session_args(
+            &mut bad_path,
+            &bot_ws,
+            Some(&home),
+            true,
+            false,
+            false,
+            false,
+            Some(Path::new("/tmp/core*files")),
+        );
+        let bad_cfg: Value = serde_json::from_str(bad_path[1].to_str().unwrap()).unwrap();
+        assert!(bad_cfg.get("permissions").is_none());
 
         let local_bin = home.join(".local/bin");
         fs::create_dir_all(&local_bin).unwrap();
