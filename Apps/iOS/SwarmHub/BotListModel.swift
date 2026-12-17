@@ -164,10 +164,18 @@ struct BotListSection: Identifiable, Equatable, Sendable {
 
 /// The rules of the phone's bot list, free of the views so they can be tested.
 enum BotListModel {
+    /// Local newest conversation activity for a bot (e.g., pending outbox send, held burst, or newly loaded
+    /// transcript line) so the list bumps the bot immediately before the next `/api/bots` poll finishes.
+    struct LocalActivity: Equatable, Sendable {
+        let atMs: Int64
+        var preview: String? = nil
+    }
+
     /// The Mac's `SidebarLayout.make`: Pinned in pin order, then the sections in order, then the rest; inside each,
     /// newest conversation first. `folds` are the person's own folds on this phone, by section id ("unsectioned").
-    static func sections(_ bots: [Bot], layout: PhoneLayout?, folds: [String: Bool]) -> [BotListSection] {
-        let recent = newestFirst(bots)
+    static func sections(_ bots: [Bot], layout: PhoneLayout?, folds: [String: Bool],
+                         localLatestAtMs: [String: Int64] = [:]) -> [BotListSection] {
+        let recent = newestFirst(bots, localLatestAtMs: localLatestAtMs)
         guard let layout, !(layout.pinned.isEmpty && layout.sections.isEmpty) else {
             return [BotListSection(id: "all", title: nil, kind: .rest, collapsed: false, bots: recent)]
         }
@@ -200,13 +208,54 @@ enum BotListModel {
     }
 
     /// Newest conversation first; bots with none keep the order they came in (main bot, unread, name).
-    static func newestFirst(_ bots: [Bot]) -> [Bot] {
+    static func newestFirst(_ bots: [Bot], localLatestAtMs: [String: Int64] = [:]) -> [Bot] {
         MobileStore.ordered(bots, main: bots.first(where: \.main)?.id).enumerated()
             .sorted { a, b in
-                let x = a.element.last?.atMs ?? 0, y = b.element.last?.atMs ?? 0
+                let x = max(a.element.last?.atMs ?? 0, localLatestAtMs[a.element.id] ?? 0)
+                let y = max(b.element.last?.atMs ?? 0, localLatestAtMs[b.element.id] ?? 0)
                 return x == y ? a.offset < b.offset : x > y
             }
             .map(\.element)
+    }
+
+    /// Derives the newest visible local message or active outgoing send for a bot, ignoring drafts and failed sends.
+    @MainActor
+    static func localActivity(chat: MobileStore.Chat?, heldBurst: MobileStore.HeldBurst?) -> LocalActivity? {
+        var best: LocalActivity?
+        if let chat {
+            if let line = chat.lines.last(where: { line in
+                guard line.delivery?.isFailure != true else { return false }
+                return preview(line) != nil || !line.attachments.isEmpty || !line.attachmentNames.isEmpty
+            }) {
+                let text = preview(line) ?? (line.role == .person ? "You: Attachment" : nil)
+                best = LocalActivity(atMs: line.atMs, preview: text)
+            }
+            for item in chat.outbox where !item.delivery.isFailure {
+                let text = personPreview(item.text, hasAttachments: !item.attachments.isEmpty)
+                guard text != nil || !item.attachments.isEmpty else { continue }
+                if best == nil || item.atMs > best!.atMs {
+                    best = LocalActivity(atMs: item.atMs, preview: text)
+                }
+            }
+        }
+        if let burst = heldBurst {
+            let merged = burst.mergedText
+            let text = personPreview(merged, hasAttachments: !burst.attachments.isEmpty)
+            if text != nil || !burst.attachments.isEmpty {
+                let burstAtMs = Int64(burst.createdAt.timeIntervalSince1970 * 1000)
+                if best == nil || burstAtMs > best!.atMs {
+                    best = LocalActivity(atMs: burstAtMs, preview: text)
+                }
+            }
+        }
+        return best
+    }
+
+    private static func personPreview(_ raw: String, hasAttachments: Bool) -> String? {
+        let body = Transcript.splitAnswerQuote(raw)?.body ?? raw
+        let compact = body.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        if !compact.isEmpty { return "You: " + compact }
+        return hasAttachments ? "You: Attachment" : nil
     }
 
     // MARK: State
@@ -272,21 +321,25 @@ enum BotListModel {
         var rowsByBot: [String: Row] = [:]
         var activitiesByBot: [String: BotActivity] = [:]
         var helperRowsByBot: [String: [HelperRow]] = [:]
+        var latestAtMsByBot: [String: Int64] = [:]
         var hasUnread: Bool = false
     }
 
     static func snapshot(bots: [Bot], mainBot: String?, browserBot: String?, missions: [String: Mission],
                          layout: PhoneLayout?, folds: [String: Bool], workspace: Workspace?,
                          helperLists: [String: HelperList], approvals: [Approvals.Pending],
-                         failedSendBots: Set<String>, avatarProvider: (Bot) -> Avatar,
+                         failedSendBots: Set<String>, localActivity: [String: LocalActivity] = [:],
+                         avatarProvider: (Bot) -> Avatar,
                          now: Date = .now, calendar: Calendar = .current) -> Snapshot {
-        let sections = Self.sections(bots, layout: layout, folds: folds)
+        let localLatestAtMs = localActivity.mapValues(\.atMs)
+        let sections = Self.sections(bots, layout: layout, folds: folds, localLatestAtMs: localLatestAtMs)
         let agentIndex = AgentIndex(workspace: workspace)
         let approvalAgents = Set(approvals.map(\.agent))
 
         var rowsByBot: [String: Row] = Dictionary(minimumCapacity: bots.count)
         var activitiesByBot: [String: BotActivity] = Dictionary(minimumCapacity: bots.count)
         var helperRowsByBot: [String: [HelperRow]] = [:]
+        var latestAtMsByBot: [String: Int64] = [:]
         var hasUnread = false
 
         for bot in bots {
@@ -298,6 +351,13 @@ enum BotListModel {
                 let rows = Self.helperRows(helperList, now: now)
                 if !rows.isEmpty { helperRowsByBot[bot.id] = rows }
             }
+            let local = localActivity[bot.id]
+            let serverAtMs = bot.last?.atMs ?? 0
+            let useLocal = (local?.atMs ?? 0) > serverAtMs
+            let effectiveAtMs = max(serverAtMs, local?.atMs ?? 0)
+            if effectiveAtMs > 0 { latestAtMsByBot[bot.id] = effectiveAtMs }
+            let preview = useLocal ? (local?.preview ?? Self.preview(bot.last)) : Self.preview(bot.last)
+            let timeAtMs = useLocal ? local?.atMs : bot.last?.atMs
             rowsByBot[bot.id] = Row(
                 bot: bot,
                 main: bot.main || bot.id == mainBot,
@@ -306,8 +366,8 @@ enum BotListModel {
                 activity: activity,
                 browserBot: Self.isBrowserBot(bot, holder: browserBot),
                 failedSend: failedSendBots.contains(bot.id),
-                preview: Self.preview(bot.last),
-                timeText: bot.last.map { Self.listTime($0.atMs, now: now, calendar: calendar) }
+                preview: preview,
+                timeText: timeAtMs.map { Self.listTime($0, now: now, calendar: calendar) }
             )
         }
 
@@ -316,6 +376,7 @@ enum BotListModel {
             rowsByBot: rowsByBot,
             activitiesByBot: activitiesByBot,
             helperRowsByBot: helperRowsByBot,
+            latestAtMsByBot: latestAtMsByBot,
             hasUnread: hasUnread
         )
     }
@@ -413,6 +474,10 @@ enum BotListModel {
             line = Transcript.line(BotHistory.Entry(id: 0, kind: last.kind, text: last.text, atMs: last.atMs, unread: false))
         }
         guard let line else { return nil }
+        return preview(line)
+    }
+
+    static func preview(_ line: ChatLine) -> String? {
         if let exchange = line.exchange {
             let route = exchange.routeTitle
             let summary = exchange.summary
