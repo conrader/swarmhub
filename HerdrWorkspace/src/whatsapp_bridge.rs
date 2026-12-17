@@ -60,6 +60,12 @@ pub(crate) enum WorkerEvent {
         #[serde(default)]
         error: Option<String>,
     },
+    ChatMetadata {
+        jid: String,
+        name: String,
+        #[serde(default)]
+        is_group: bool,
+    },
     Message {
         id: String,
         chat_jid: String,
@@ -116,6 +122,9 @@ pub(crate) enum WorkerCommand {
         reply_to_from_me: Option<bool>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reply_to_body: Option<String>,
+    },
+    SetConfig {
+        ingest_groups: bool,
     },
     Logout,
     Stop,
@@ -191,6 +200,7 @@ pub(crate) trait TransportFactory: Send + Sync {
         state_dir: &Path,
         account_id: &str,
         auth_dir: &Path,
+        ingest_groups: bool,
     ) -> Result<WorkerSession, SpawnError>;
 }
 
@@ -508,6 +518,18 @@ impl BridgeManager {
         Ok(())
     }
 
+    pub(crate) fn set_ingest_groups(&self, account_id: &str, ingest_groups: bool) {
+        let tx = self
+            .accounts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(account_id)
+            .and_then(|rt| rt.commands.clone());
+        if let Some(tx) = tx {
+            let _ = tx.send(WorkerCommand::SetConfig { ingest_groups });
+        }
+    }
+
     fn stop_supervisor(&self, account_id: &str) {
         let (cmd_tx, stop_tx, task) = {
             let mut guard = self.accounts.lock().unwrap_or_else(|e| e.into_inner());
@@ -655,7 +677,24 @@ impl BridgeManager {
                     );
                     return;
                 }
-                self.factory.spawn(&self.state_dir, &account_id, &auth_dir)
+                let ingest_groups = self
+                    .history
+                    .db()
+                    .ok()
+                    .and_then(|db| {
+                        db.query_row(
+                            "SELECT ingest_groups FROM whatsapp_accounts WHERE id = ?1",
+                            [&account_id],
+                            |row| row.get::<_, i64>(0),
+                        )
+                        .optional()
+                        .ok()
+                        .flatten()
+                    })
+                    .map(|v| v != 0)
+                    .unwrap_or(true);
+                self.factory
+                    .spawn(&self.state_dir, &account_id, &auth_dir, ingest_groups)
             };
             let session = match spawned {
                 Ok(session) => session,
@@ -882,6 +921,20 @@ impl BridgeManager {
                     }
                 }
             }
+            WorkerEvent::ChatMetadata {
+                jid,
+                name,
+                is_group,
+            } => {
+                if !self.live_state(account_id).is_some_and(|state| state.status == "connected") {
+                    return;
+                }
+                if let Ok(changed) = self.upsert_chat_metadata(account_id, &jid, &name, is_group)
+                    && changed
+                {
+                    self.history.notify_changed();
+                }
+            }
             WorkerEvent::Message {
                 id,
                 chat_jid,
@@ -1016,6 +1069,46 @@ impl BridgeManager {
         self.history.notify_changed();
     }
 
+    /// Updates or inserts a chat's display name / group subject while respecting `enabled` and
+    /// `ingest_groups` flags and never overwriting a real name with a raw JID.
+    pub(crate) fn upsert_chat_metadata(
+        &self,
+        account_id: &str,
+        jid: &str,
+        name: &str,
+        is_group: bool,
+    ) -> Result<bool, String> {
+        let trimmed_jid = jid.trim();
+        let trimmed_name = name.trim();
+        if trimmed_jid.is_empty()
+            || trimmed_name.is_empty()
+            || trimmed_name.eq_ignore_ascii_case(trimmed_jid)
+        {
+            return Ok(false);
+        }
+        let is_group = is_group || trimmed_jid.ends_with("@g.us");
+        let db = self
+            .history
+            .db()
+            .map_err(|_| "Could not open workspace history database.".to_owned())?;
+        let flags: Option<(i64, i64)> = db
+            .query_row(
+                "SELECT enabled, ingest_groups FROM whatsapp_accounts WHERE id = ?1 AND status = 'connected' AND jid IS NOT NULL",
+                [account_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(|e| format!("Could not query WhatsApp account: {e}"))?;
+        let Some((enabled, ingest_groups)) = flags else {
+            return Ok(false);
+        };
+        if enabled == 0 || (is_group && ingest_groups == 0) {
+            return Ok(false);
+        }
+        upsert_chat_metadata_row(&db, account_id, trimmed_jid, trimmed_name, is_group)
+            .map_err(|e| format!("Could not store WhatsApp chat metadata: {e}"))
+    }
+
     /// Persists an incoming/outgoing WhatsApp message into SQLite (+ FTS5 via trigger) and, for
     /// qualifying inbound messages, forwards them to any matching WhatsApp triggers with
     /// `quiet: true` burst batching.
@@ -1078,30 +1171,69 @@ pub(crate) struct IngestMessage {
     pub raw_json: Option<String>,
 }
 
+pub(crate) fn upsert_chat_metadata_row(
+    db: &Connection,
+    account_id: &str,
+    jid: &str,
+    name: &str,
+    is_group: bool,
+) -> rusqlite::Result<bool> {
+    let trimmed_jid = jid.trim();
+    let trimmed_name = name.trim();
+    if trimmed_jid.is_empty()
+        || trimmed_name.is_empty()
+        || trimmed_name.eq_ignore_ascii_case(trimmed_jid)
+    {
+        return Ok(false);
+    }
+    let is_group = is_group || trimmed_jid.ends_with("@g.us");
+    let changed = db.execute(
+        "INSERT INTO whatsapp_chats (account_id, jid, name, is_group, muted, last_message_ms, unread_count)
+         VALUES (?1, ?2, ?3, ?4, 0, NULL, 0)
+         ON CONFLICT(account_id, jid) DO UPDATE SET
+           name = excluded.name,
+           is_group = MAX(whatsapp_chats.is_group, excluded.is_group)
+         WHERE whatsapp_chats.name != excluded.name
+            OR whatsapp_chats.is_group < excluded.is_group",
+        params![
+            account_id,
+            trimmed_jid,
+            trimmed_name,
+            if is_group { 1 } else { 0 },
+        ],
+    )?;
+    Ok(changed > 0)
+}
+
 pub(crate) fn upsert_message_row(
     db: &Connection,
     account_id: &str,
     msg: &IngestMessage,
     is_group: bool,
 ) -> rusqlite::Result<bool> {
+    let trimmed_jid = msg.chat_jid.trim();
     let chat_name = msg
         .chat_name
         .as_deref()
         .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(&msg.chat_jid);
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case(trimmed_jid))
+        .unwrap_or(trimmed_jid);
     let unread_inc: i64 = if msg.from_me { 0 } else { 1 };
     db.execute(
         "INSERT INTO whatsapp_chats (account_id, jid, name, is_group, muted, last_message_ms, unread_count)
          VALUES (?1, ?2, ?3, ?4, 0, ?5, ?6)
          ON CONFLICT(account_id, jid) DO UPDATE SET
-           name = CASE WHEN excluded.name != '' AND excluded.name != excluded.jid THEN excluded.name ELSE whatsapp_chats.name END,
+           name = CASE
+             WHEN excluded.name != '' AND lower(excluded.name) != lower(excluded.jid) THEN excluded.name
+             WHEN whatsapp_chats.name = '' THEN excluded.name
+             ELSE whatsapp_chats.name
+           END,
            is_group = MAX(whatsapp_chats.is_group, excluded.is_group),
            last_message_ms = MAX(COALESCE(whatsapp_chats.last_message_ms, 0), excluded.last_message_ms),
            unread_count = whatsapp_chats.unread_count + excluded.unread_count",
         params![
             account_id,
-            msg.chat_jid,
+            trimmed_jid,
             chat_name,
             if is_group { 1 } else { 0 },
             msg.timestamp_ms,
@@ -1144,11 +1276,27 @@ fn forward_to_triggers(
         return Ok(false);
     }
 
-    let chat_name = msg
+    let chat_name_owned: String = msg
         .chat_name
         .as_deref()
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or(&msg.chat_jid);
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case(&msg.chat_jid))
+        .map(str::to_owned)
+        .or_else(|| {
+            ctx.db
+                .query_row(
+                    "SELECT name FROM whatsapp_chats WHERE account_id = ?1 AND jid = ?2",
+                    params![account_id, msg.chat_jid],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()
+                .ok()
+                .flatten()
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or_else(|| msg.chat_jid.clone());
+    let chat_name = chat_name_owned.as_str();
     let payload = json!({
         "source": "whatsapp",
         "quiet": true,
@@ -1290,6 +1438,7 @@ impl TransportFactory for SubprocessTransportFactory {
         state_dir: &Path,
         account_id: &str,
         auth_dir: &Path,
+        ingest_groups: bool,
     ) -> Result<WorkerSession, SpawnError> {
         let bridge_dir = resolve_bridge_dir(state_dir);
         ensure_private_dir(auth_dir).map_err(|e| SpawnError {
@@ -1303,6 +1452,8 @@ impl TransportFactory for SubprocessTransportFactory {
             .arg(auth_dir)
             .arg("--account-id")
             .arg(account_id)
+            .arg("--ingest-groups")
+            .arg(if ingest_groups { "1" } else { "0" })
             .current_dir(&bridge_dir)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -1510,7 +1661,7 @@ pub(crate) mod mock {
                 })
             }
 
-            fn spawn(&self, _: &Path, _: &str, _: &Path) -> Result<WorkerSession, SpawnError> {
+            fn spawn(&self, _: &Path, _: &str, _: &Path, _: bool) -> Result<WorkerSession, SpawnError> {
                 panic!("stopped account spawned a worker")
             }
         }
@@ -1548,6 +1699,135 @@ pub(crate) mod mock {
         tokio::time::timeout(limit, setup.finished.notified())
             .await
             .unwrap();
+    }
+
+    #[test]
+    fn chat_metadata_event_upgrades_raw_jid_and_respects_ingest_groups() {
+        let root = tempfile::tempdir().unwrap();
+        let history = History::open_at(&root.path().join("workspace")).unwrap();
+        {
+            let db = history.db().unwrap();
+            db.execute(
+                "INSERT INTO whatsapp_accounts
+                    (id, label, status, enabled, ingest_groups, self_chat_drafts, created_ms, updated_ms)
+                 VALUES ('acc1', 'Personal', 'disconnected', 1, 1, 1, 1000, 1000),
+                        ('acc-nogrp', 'DMOnly', 'disconnected', 1, 0, 1, 1000, 1000)",
+                [],
+            )
+            .unwrap();
+        }
+        let bridge = BridgeManager::with_factory(history.clone(), MockTransportFactory::new());
+        bridge.handle_event(
+            "acc1",
+            WorkerEvent::Status {
+                status: "connected".into(),
+                jid: Some("48111222333:1@s.whatsapp.net".into()),
+                phone: Some("+48111222333".into()),
+                error: None,
+            },
+            1001,
+        );
+        bridge.handle_event(
+            "acc-nogrp",
+            WorkerEvent::Status {
+                status: "connected".into(),
+                jid: Some("48111222334:1@s.whatsapp.net".into()),
+                phone: Some("+48111222334".into()),
+                error: None,
+            },
+            1001,
+        );
+
+        let group_jid = "120363431844113705@g.us";
+        // First message arrives before group metadata -> stored with raw JID as fallback name.
+        bridge.handle_event(
+            "acc1",
+            WorkerEvent::Message {
+                id: "m1".into(),
+                chat_jid: group_jid.into(),
+                chat_name: Some(group_jid.into()),
+                is_group: true,
+                sender_jid: "48500111222@s.whatsapp.net".into(),
+                sender_name: "Konrad".into(),
+                from_me: false,
+                body: "KRS\n0001285704".into(),
+                media_type: None,
+                timestamp_ms: 2000,
+                raw_json: None,
+            },
+            2000,
+        );
+
+        let name_before: String = history
+            .db()
+            .unwrap()
+            .query_row(
+                "SELECT name FROM whatsapp_chats WHERE account_id = 'acc1' AND jid = ?1",
+                [group_jid],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(name_before, group_jid);
+
+        // NDJSON chat_metadata event upgrades raw JID to real group subject.
+        let event: WorkerEvent = serde_json::from_str(
+            r#"{"type":"chat_metadata","jid":"120363431844113705@g.us","name":"saldora.pl","is_group":true}"#,
+        )
+        .unwrap();
+        bridge.handle_event("acc1", event.clone(), 2100);
+        bridge.handle_event("acc-nogrp", event, 2100);
+
+        let db = history.db().unwrap();
+        let (name_after, last_ms, unread): (String, Option<i64>, i64) = db
+            .query_row(
+                "SELECT name, last_message_ms, unread_count FROM whatsapp_chats WHERE account_id = 'acc1' AND jid = ?1",
+                [group_jid],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(name_after, "saldora.pl");
+        assert_eq!(last_ms, Some(2000));
+        assert_eq!(unread, 1);
+
+        // Account with ingest_groups = 0 must ignore group chat_metadata.
+        let nogrp_count: i64 = db
+            .query_row(
+                "SELECT COUNT(*) FROM whatsapp_chats WHERE account_id = 'acc-nogrp' AND jid = ?1",
+                [group_jid],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(nogrp_count, 0);
+
+        // Later message without a subject (or raw JID) never reverts real name back to raw JID.
+        drop(db);
+        bridge.handle_event(
+            "acc1",
+            WorkerEvent::Message {
+                id: "m2".into(),
+                chat_jid: group_jid.into(),
+                chat_name: None,
+                is_group: true,
+                sender_jid: "48500111222@s.whatsapp.net".into(),
+                sender_name: "Konrad".into(),
+                from_me: false,
+                body: "follow up".into(),
+                media_type: None,
+                timestamp_ms: 2200,
+                raw_json: None,
+            },
+            2200,
+        );
+        let name_final: String = history
+            .db()
+            .unwrap()
+            .query_row(
+                "SELECT name FROM whatsapp_chats WHERE account_id = 'acc1' AND jid = ?1",
+                [group_jid],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(name_final, "saldora.pl");
     }
 
     /// Deterministic in-process mock transport for unit tests (zero Node subprocess or network).
@@ -1622,6 +1902,7 @@ pub(crate) mod mock {
             _state_dir: &Path,
             account_id: &str,
             _auth_dir: &Path,
+            _ingest_groups: bool,
         ) -> Result<WorkerSession, SpawnError> {
             let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
             let (event_tx, event_rx) = mpsc::unbounded_channel();

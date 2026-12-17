@@ -7,11 +7,13 @@
  *     {"type":"logout_result","remote_unlinked":true}
  *     {"type":"qr","qr":"..."}
  *     {"type":"status","status":"pairing|connected|reconnecting|disconnected|logged_out","jid":null,"phone":null,"error":null}
+ *     {"type":"chat_metadata","jid":"...","name":"...","is_group":true}
  *     {"type":"message","id":"...","chat_jid":"...","chat_name":"...","is_group":false,"sender_jid":"...","sender_name":"...","from_me":false,"body":"...","media_type":null,"timestamp_ms":0}
  *     {"type":"send_result","req_id":"...","ok":true,"msg_id":"...","error":null}
  *
  *   stdin <- Rust supervisor (one JSON object per line):
  *     {"cmd":"send","owner_jid":"...","req_id":"...","chat_jid":"...","body":"...","reply_to":"...","reply_to_sender_jid":"...","reply_to_from_me":false,"reply_to_body":"..."}
+ *     {"cmd":"set_config","ingest_groups":true}
  *     {"cmd":"logout"}
  *     {"cmd":"stop"}
  */
@@ -19,43 +21,48 @@
 import fs from "node:fs";
 import path from "node:path";
 import readline from "node:readline";
-import makeWASocket, {
-  Browsers,
-  DisconnectReason,
-  fetchLatestBaileysVersion,
-  useMultiFileAuthState,
-} from "@whiskeysockets/baileys";
-import pino from "pino";
+import { fileURLToPath } from "node:url";
 
-// Ensure all credential files written by Baileys are owner-only (0600/0700).
-try {
-  process.umask(0o077);
-} catch {
-  // Ignore on platforms where umask is unavailable.
+const DEFAULT_GROUP_LOOKUP_BACKOFF_MS = 60_000;
+const MAX_GROUP_LOOKUP_BACKOFF_MS = 30 * 60_000;
+const MAX_CONCURRENT_GROUP_LOOKUPS = 5;
+const MAX_GROUP_BACKOFF_ENTRIES = 500;
+
+export function parseBoolFlag(raw, defaultValue = true) {
+  if (raw == null || raw === "") return defaultValue;
+  const normalized = String(raw).trim().toLowerCase();
+  if (["0", "false", "no", "off"].includes(normalized)) return false;
+  if (["1", "true", "yes", "on"].includes(normalized)) return true;
+  return defaultValue;
 }
 
-function parseArgs(argv) {
-  const args = { authDir: process.env.WA_AUTH_DIR || "", accountId: process.env.WA_ACCOUNT_ID || "" };
+export function parseArgs(argv, env = process.env) {
+  const args = {
+    authDir: env.WA_AUTH_DIR || "",
+    accountId: env.WA_ACCOUNT_ID || "",
+    ingestGroups: parseBoolFlag(env.WA_INGEST_GROUPS, true),
+  };
   for (let i = 2; i < argv.length; i += 1) {
     if (argv[i] === "--auth-dir" && argv[i + 1]) {
       args.authDir = argv[++i];
     } else if (argv[i] === "--account-id" && argv[i + 1]) {
       args.accountId = argv[++i];
+    } else if (argv[i] === "--ingest-groups" && argv[i + 1]) {
+      args.ingestGroups = parseBoolFlag(argv[++i], true);
     }
   }
   return args;
 }
 
-function emit(payload) {
-  try {
-    process.stdout.write(`${JSON.stringify(payload)}\n`);
-  } catch (err) {
-    process.stderr.write(`whatsapp-bridge emit error: ${err?.message || err}\n`);
+export function normalizeChatName(jid, rawName) {
+  if (!jid || typeof jid !== "string" || !rawName || typeof rawName !== "string") {
+    return null;
   }
-}
-
-function emitStatus(status, { jid = null, phone = null, error = null } = {}) {
-  emit({ type: "status", status, jid, phone, error });
+  const trimmedJid = jid.trim();
+  const trimmedName = rawName.trim();
+  if (!trimmedJid || !trimmedName) return null;
+  if (trimmedName.toLowerCase() === trimmedJid.toLowerCase()) return null;
+  return trimmedName;
 }
 
 function tightenAuthPermissions(authDir) {
@@ -74,7 +81,7 @@ function tightenAuthPermissions(authDir) {
   }
 }
 
-function phoneFromJid(jid) {
+export function phoneFromJid(jid) {
   if (!jid || typeof jid !== "string") return null;
   const userPart = jid.split("@")[0] || "";
   const digits = userPart.split(":")[0].replace(/\D/g, "");
@@ -99,7 +106,7 @@ function unwrapMessage(message) {
   return current;
 }
 
-function extractBodyAndMedia(rawMessage) {
+export function extractBodyAndMedia(rawMessage) {
   const msg = unwrapMessage(rawMessage);
   if (!msg) return { body: "", mediaType: null };
 
@@ -149,256 +156,536 @@ function normalizeTimestampMs(rawTs) {
   return numeric < 1e12 ? Math.trunc(numeric * 1000) : Math.trunc(numeric);
 }
 
-const { authDir } = parseArgs(process.argv);
-if (!authDir) {
-  emitStatus("disconnected", { error: "Missing --auth-dir argument for WhatsApp worker." });
-  process.exit(2);
-}
+export function createBridgeController({
+  emit,
+  getSock,
+  ingestGroups = true,
+  logError = (line) => process.stderr.write(`${line}\n`),
+  now = () => Date.now(),
+  baseBackoffMs = DEFAULT_GROUP_LOOKUP_BACKOFF_MS,
+  maxBackoffMs = MAX_GROUP_LOOKUP_BACKOFF_MS,
+  maxConcurrentLookups = MAX_CONCURRENT_GROUP_LOOKUPS,
+  maxBackoffEntries = MAX_GROUP_BACKOFF_ENTRIES,
+}) {
+  let ingestGroupsEnabled = Boolean(ingestGroups);
+  let connected = false;
+  let stopping = false;
+  let participatingSyncPromise = null;
 
-tightenAuthPermissions(authDir);
+  const chatNames = new Map();
+  const emittedChatNames = new Map();
+  const groupLookupInFlight = new Map();
+  const groupLookupBackoff = new Map();
 
-let sock = null;
-let stopping = false;
-const chatNames = new Map();
-
-function rememberChat(jid, name) {
-  if (jid && name && typeof name === "string" && name.trim()) {
-    chatNames.set(jid, name.trim());
-  }
-}
-
-function emitMessageRecord(record) {
-  const key = record?.key;
-  if (!key?.remoteJid || !key?.id) return;
-  if (key.remoteJid === "status@broadcast") return;
-
-  const { body, mediaType } = extractBodyAndMedia(record.message);
-  if (!body && !mediaType) return;
-
-  const chatJid = key.remoteJid;
-  const isGroup = chatJid.endsWith("@g.us");
-  const fromMe = Boolean(key.fromMe);
-  const senderJid = isGroup ? (key.participant || "") : (fromMe ? (sock?.user?.id || "") : chatJid);
-  const pushName = typeof record.pushName === "string" ? record.pushName.trim() : "";
-  if (!isGroup && !fromMe && pushName) {
-    rememberChat(chatJid, pushName);
-  }
-  const chatName = chatNames.get(chatJid) || (!isGroup ? pushName : "") || chatJid;
-  const senderName = fromMe ? "Me" : (pushName || chatNames.get(senderJid) || senderJid);
-  const timestampMs = normalizeTimestampMs(record.messageTimestamp);
-
-  emit({
-    type: "message",
-    id: String(key.id),
-    chat_jid: chatJid,
-    chat_name: chatName,
-    is_group: isGroup,
-    sender_jid: senderJid,
-    sender_name: senderName,
-    from_me: fromMe,
-    body,
-    media_type: mediaType,
-    timestamp_ms: timestampMs,
-  });
-}
-
-async function main() {
-  const { state, saveCreds } = await useMultiFileAuthState(authDir);
-  let version;
-  try {
-    const latest = await fetchLatestBaileysVersion();
-    version = latest?.version;
-  } catch (err) {
-    process.stderr.write(`whatsapp-bridge version lookup failed, using bundled default: ${err?.message || err}\n`);
+  function rememberChat(jid, rawName) {
+    const name = normalizeChatName(jid, rawName);
+    if (!name) return false;
+    const trimmedJid = jid.trim();
+    if (chatNames.get(trimmedJid) === name) return false;
+    chatNames.set(trimmedJid, name);
+    return true;
   }
 
-  const logger = pino({ level: "silent" });
-  sock = makeWASocket({
-    version,
-    auth: state,
-    logger,
-    browser: Browsers.macOS("SwarmHub"),
-    printQRInTerminal: false,
-    syncFullHistory: false,
-    markOnlineOnConnect: false,
-  });
+  function emitChatMetadata(jid, rawName, isGroupHint = false) {
+    if (!jid || typeof jid !== "string") return false;
+    const trimmedJid = jid.trim();
+    if (!trimmedJid || trimmedJid === "status@broadcast") return false;
+    const isGroup = Boolean(isGroupHint) || trimmedJid.endsWith("@g.us");
+    if (isGroup && !ingestGroupsEnabled) return false;
+    const name = normalizeChatName(trimmedJid, rawName);
+    if (!name) return false;
+    chatNames.set(trimmedJid, name);
+    if (!connected || stopping) return false;
+    if (emittedChatNames.get(trimmedJid) === name) return false;
+    emittedChatNames.set(trimmedJid, name);
+    emit({
+      type: "chat_metadata",
+      jid: trimmedJid,
+      name,
+      is_group: isGroup,
+    });
+    return true;
+  }
 
-  sock.ev.on("creds.update", async () => {
-    if (stopping) return;
-    await saveCreds();
-    tightenAuthPermissions(authDir);
-  });
+  function flushCachedChatMetadata() {
+    for (const [jid, name] of chatNames.entries()) {
+      emitChatMetadata(jid, name, jid.endsWith("@g.us"));
+    }
+  }
 
-  sock.ev.on("chats.upsert", (chats) => {
-    for (const chat of chats || []) {
-      rememberChat(chat?.id, chat?.name || chat?.subject);
-    }
-  });
-
-  sock.ev.on("contacts.upsert", (contacts) => {
-    for (const contact of contacts || []) {
-      rememberChat(contact?.id, contact?.name || contact?.notify);
-    }
-  });
-
-  sock.ev.on("messaging-history.set", ({ chats, contacts, messages }) => {
-    for (const contact of contacts || []) {
-      rememberChat(contact?.id, contact?.name || contact?.notify);
-    }
-    for (const chat of chats || []) {
-      rememberChat(chat?.id, chat?.name || chat?.subject);
-    }
-    for (const message of messages || []) {
-      emitMessageRecord(message);
-    }
-  });
-
-  sock.ev.on("messages.upsert", ({ messages }) => {
-    for (const message of messages || []) {
-      emitMessageRecord(message);
-    }
-  });
-
-  sock.ev.on("connection.update", (update) => {
-    const { connection, lastDisconnect, qr } = update;
-    if (qr) {
-      emit({ type: "qr", qr });
-      emitStatus("pairing");
-    }
-    if (connection === "open") {
-      const jid = sock?.user?.id || null;
-      const phone = phoneFromJid(jid);
-      emitStatus("connected", { jid, phone });
-    } else if (connection === "close") {
-      // logout() may close the socket before its promise resolves.
-      if (stopping) return;
-      const statusCode = lastDisconnect?.error?.output?.statusCode;
-      const reason = lastDisconnect?.error?.message || `Disconnected (code ${statusCode ?? "unknown"})`;
-      if (statusCode === DisconnectReason.loggedOut) {
-        // Rust owns local cleanup after durable revocation.
-        emitStatus("logged_out", { error: "Device was unlinked from WhatsApp." });
-        process.exit(0);
-      } else {
-        // Exit non-zero so the Rust supervisor drives backoff reconnects cleanly.
-        emitStatus("reconnecting", { error: reason });
-        process.exit(1);
+  function recordLookupFailure(jid) {
+    const prev = groupLookupBackoff.get(jid);
+    const failures = (prev?.failures || 0) + 1;
+    const delayMs = Math.min(maxBackoffMs, baseBackoffMs * 2 ** (failures - 1));
+    groupLookupBackoff.set(jid, { untilMs: now() + delayMs, failures });
+    if (groupLookupBackoff.size > maxBackoffEntries) {
+      const oldestKey = groupLookupBackoff.keys().next().value;
+      if (oldestKey !== undefined) {
+        groupLookupBackoff.delete(oldestKey);
       }
     }
-  });
-}
-
-const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
-rl.on("line", async (rawLine) => {
-  const line = rawLine.trim();
-  if (!line) return;
-  let cmd;
-  try {
-    cmd = JSON.parse(line);
-  } catch (err) {
-    process.stderr.write(`whatsapp-bridge invalid command JSON: ${err?.message || err}\n`);
-    return;
   }
 
-  if (cmd.cmd === "send") {
-    const reqId = String(cmd.req_id || "");
-    try {
-      if (!sock) throw new Error("WhatsApp socket is not connected.");
-      if (!cmd.owner_jid || sock.user?.id !== cmd.owner_jid) {
-        throw new Error("WhatsApp sender identity changed.");
-      }
-      const chatJid = String(cmd.chat_jid || "");
-      const options = {};
-      if (typeof cmd.reply_to === "string" && cmd.reply_to.trim()) {
-        const quotedKey = {
-          remoteJid: chatJid,
-          id: cmd.reply_to.trim(),
-          fromMe: Boolean(cmd.reply_to_from_me),
-        };
-        if (chatJid.endsWith("@g.us")) {
-          const participant =
-            typeof cmd.reply_to_sender_jid === "string" && cmd.reply_to_sender_jid.trim()
-              ? cmd.reply_to_sender_jid.trim()
-              : quotedKey.fromMe
-                ? sock.user?.id || ""
-                : "";
-          if (participant) {
-            quotedKey.participant = participant;
+  function syncParticipatingGroups() {
+    if (!ingestGroupsEnabled || !connected || stopping) return Promise.resolve();
+    const sock = getSock();
+    if (!sock || typeof sock.groupFetchAllParticipating !== "function") {
+      return Promise.resolve();
+    }
+    if (participatingSyncPromise) return participatingSyncPromise;
+    participatingSyncPromise = (async () => {
+      try {
+        const groups = await sock.groupFetchAllParticipating();
+        if (stopping || !ingestGroupsEnabled) return;
+        const entries = groups instanceof Map
+          ? Array.from(groups.entries())
+          : Array.isArray(groups)
+            ? groups.map((g) => [g?.id, g])
+            : Object.entries(groups || {});
+        for (const [key, meta] of entries) {
+          const jid = typeof meta?.id === "string" && meta.id.trim()
+            ? meta.id.trim()
+            : typeof key === "string"
+              ? key.trim()
+              : "";
+          const subject = meta?.subject || meta?.name;
+          if (jid && jid.endsWith("@g.us") && subject) {
+            groupLookupBackoff.delete(jid);
+            emitChatMetadata(jid, subject, true);
           }
         }
-        options.quoted = {
-          key: quotedKey,
-          message: {
-            conversation: typeof cmd.reply_to_body === "string" ? cmd.reply_to_body : "",
-          },
-        };
+      } catch (err) {
+        logError(`whatsapp-bridge groupFetchAllParticipating error: ${err?.message || err}`);
+      } finally {
+        participatingSyncPromise = null;
       }
-      const sent = await sock.sendMessage(chatJid, { text: String(cmd.body || "") }, options);
-      emit({
-        type: "send_result",
-        req_id: reqId,
-        ok: true,
-        msg_id: sent?.key?.id || null,
-        error: null,
-      });
-    } catch (err) {
-      emit({
-        type: "send_result",
-        req_id: reqId,
-        ok: false,
-        msg_id: null,
-        error: err?.message || String(err),
-      });
-    }
-  } else if (cmd.cmd === "logout") {
-    stopping = true;
-    let remote_unlinked = false;
-    try {
-      if (sock) {
-        await sock.logout();
-        remote_unlinked = true;
-      }
-    } catch (err) {
-      process.stderr.write(`whatsapp-bridge logout error: ${err?.message || err}\n`);
-    }
-    // Rust owns local cleanup after durable revocation.
-    process.stdout.write(JSON.stringify({ type: "logout_result", remote_unlinked }) + "\n",
-      () => process.exit(0));
-  } else if (cmd.cmd === "stop") {
-    stopping = true;
-    try {
-      sock?.end?.(new Error("Stopped by SwarmHub"));
-    } catch {
-      // Ignore close error.
-    }
-    emitStatus("disconnected");
-    process.exit(0);
+    })();
+    return participatingSyncPromise;
   }
-});
 
-rl.on("close", () => {
-  // The supervisor also closes stdin when the remote logout deadline expires.
-  stopping = true;
+  function maybeResolveGroupSubject(chatJid) {
+    if (!ingestGroupsEnabled || !connected || stopping) return null;
+    if (!chatJid || !chatJid.endsWith("@g.us")) return null;
+    if (chatNames.has(chatJid)) return null;
+    if (groupLookupInFlight.has(chatJid)) return groupLookupInFlight.get(chatJid);
+    if (groupLookupInFlight.size >= maxConcurrentLookups) return null;
+    const backoff = groupLookupBackoff.get(chatJid);
+    if (backoff && now() < backoff.untilMs) return null;
+    const sock = getSock();
+    if (!sock || typeof sock.groupMetadata !== "function") return null;
+
+    const task = (async () => {
+      try {
+        const meta = await sock.groupMetadata(chatJid);
+        if (stopping || !ingestGroupsEnabled) return;
+        const subject = normalizeChatName(chatJid, meta?.subject || meta?.name);
+        if (subject) {
+          groupLookupBackoff.delete(chatJid);
+          emitChatMetadata(chatJid, subject, true);
+        } else {
+          recordLookupFailure(chatJid);
+        }
+      } catch (err) {
+        recordLookupFailure(chatJid);
+        logError(`whatsapp-bridge groupMetadata(${chatJid}) error: ${err?.message || err}`);
+      } finally {
+        groupLookupInFlight.delete(chatJid);
+      }
+    })();
+    groupLookupInFlight.set(chatJid, task);
+    return task;
+  }
+
+  function handleChatsEvent(chats) {
+    for (const chat of chats || []) {
+      const jid = chat?.id;
+      const name = chat?.subject || chat?.name;
+      if (jid && name) {
+        const isGroup = jid.endsWith("@g.us");
+        if (isGroup) {
+          groupLookupBackoff.delete(jid.trim());
+        }
+        emitChatMetadata(jid, name, isGroup);
+      }
+    }
+  }
+
+  function handleGroupsEvent(groups) {
+    for (const group of groups || []) {
+      const jid = group?.id;
+      const subject = group?.subject || group?.name;
+      if (jid && subject) {
+        groupLookupBackoff.delete(jid.trim());
+        emitChatMetadata(jid, subject, true);
+      }
+    }
+  }
+
+  function handleContactsEvent(contacts) {
+    for (const contact of contacts || []) {
+      rememberChat(contact?.id, contact?.name || contact?.notify);
+    }
+  }
+
+  function emitMessageRecord(record, { resolveGroupSubject = false } = {}) {
+    const key = record?.key;
+    if (!key?.remoteJid || !key?.id) return;
+    if (key.remoteJid === "status@broadcast") return;
+
+    const { body, mediaType } = extractBodyAndMedia(record.message);
+    if (!body && !mediaType) return;
+
+    const sock = getSock();
+    const chatJid = key.remoteJid;
+    const isGroup = chatJid.endsWith("@g.us");
+    const fromMe = Boolean(key.fromMe);
+    const senderJid = isGroup ? (key.participant || "") : (fromMe ? (sock?.user?.id || "") : chatJid);
+    const pushName = typeof record.pushName === "string" ? record.pushName.trim() : "";
+    if (!isGroup && !fromMe && pushName) {
+      rememberChat(chatJid, pushName);
+    }
+    const chatName = chatNames.get(chatJid) || (!isGroup ? pushName : "") || chatJid;
+    const senderName = fromMe ? "Me" : (pushName || chatNames.get(senderJid) || senderJid);
+    const timestampMs = normalizeTimestampMs(record.messageTimestamp);
+
+    emit({
+      type: "message",
+      id: String(key.id),
+      chat_jid: chatJid,
+      chat_name: chatName,
+      is_group: isGroup,
+      sender_jid: senderJid,
+      sender_name: senderName,
+      from_me: fromMe,
+      body,
+      media_type: mediaType,
+      timestamp_ms: timestampMs,
+    });
+
+    if (resolveGroupSubject && isGroup && !chatNames.has(chatJid)) {
+      maybeResolveGroupSubject(chatJid);
+    }
+  }
+
+  function handleMessagingHistorySet({ chats, contacts, messages } = {}) {
+    handleContactsEvent(contacts);
+    handleChatsEvent(chats);
+    for (const message of messages || []) {
+      emitMessageRecord(message, { resolveGroupSubject: false });
+    }
+  }
+
+  function handleMessagesUpsert({ messages } = {}) {
+    for (const message of messages || []) {
+      emitMessageRecord(message, { resolveGroupSubject: true });
+    }
+  }
+
+  function onConnectionOpen({ jid, phone }) {
+    emit({ type: "status", status: "connected", jid, phone, error: null });
+    connected = true;
+    flushCachedChatMetadata();
+    return syncParticipatingGroups();
+  }
+
+  function onConnectionClose() {
+    connected = false;
+  }
+
+  function setIngestGroups(enabled) {
+    const next = Boolean(enabled);
+    const wasEnabled = ingestGroupsEnabled;
+    ingestGroupsEnabled = next;
+    if (next && !wasEnabled && connected && !stopping) {
+      flushCachedChatMetadata();
+      return syncParticipatingGroups();
+    }
+    return Promise.resolve();
+  }
+
+  function setStopping(value) {
+    stopping = Boolean(value);
+  }
+
+  function attachSocketEvents(sock) {
+    sock.ev.on("chats.upsert", handleChatsEvent);
+    sock.ev.on("chats.update", handleChatsEvent);
+    sock.ev.on("groups.upsert", handleGroupsEvent);
+    sock.ev.on("groups.update", handleGroupsEvent);
+    sock.ev.on("contacts.upsert", handleContactsEvent);
+    sock.ev.on("messaging-history.set", handleMessagingHistorySet);
+    sock.ev.on("messages.upsert", handleMessagesUpsert);
+  }
+
+  async function waitForPending() {
+    const pending = [];
+    if (participatingSyncPromise) pending.push(participatingSyncPromise);
+    for (const task of groupLookupInFlight.values()) pending.push(task);
+    await Promise.allSettled(pending);
+  }
+
+  return {
+    chatNames,
+    rememberChat,
+    emitChatMetadata,
+    syncParticipatingGroups,
+    maybeResolveGroupSubject,
+    handleChatsEvent,
+    handleGroupsEvent,
+    handleContactsEvent,
+    handleMessagingHistorySet,
+    handleMessagesUpsert,
+    emitMessageRecord,
+    onConnectionOpen,
+    onConnectionClose,
+    setIngestGroups,
+    setStopping,
+    attachSocketEvents,
+    waitForPending,
+  };
+}
+
+function runCli() {
+  // Ensure all credential files written by Baileys are owner-only (0600/0700).
   try {
-    sock?.end?.(new Error("Supervisor closed stdin"));
+    process.umask(0o077);
   } catch {
-    // Ignore close error.
+    // Ignore on platforms where umask is unavailable.
   }
-  process.exit(0);
-});
 
-for (const signal of ["SIGINT", "SIGTERM"]) {
-  process.on(signal, () => {
-    stopping = true;
+  function emit(payload) {
     try {
-      sock?.end?.(new Error(`Received ${signal}`));
+      process.stdout.write(`${JSON.stringify(payload)}\n`);
+    } catch (err) {
+      process.stderr.write(`whatsapp-bridge emit error: ${err?.message || err}\n`);
+    }
+  }
+
+  function emitStatus(status, { jid = null, phone = null, error = null } = {}) {
+    emit({ type: "status", status, jid, phone, error });
+  }
+
+  const { authDir, ingestGroups } = parseArgs(process.argv);
+  if (!authDir) {
+    emitStatus("disconnected", { error: "Missing --auth-dir argument for WhatsApp worker." });
+    process.exit(2);
+  }
+
+  tightenAuthPermissions(authDir);
+
+  let sock = null;
+  let stopping = false;
+  const controller = createBridgeController({
+    emit,
+    getSock: () => sock,
+    ingestGroups,
+  });
+
+  async function main() {
+    const [baileysModule, pinoModule] = await Promise.all([
+      import("@whiskeysockets/baileys"),
+      import("pino"),
+    ]);
+    const makeWASocket = baileysModule.default;
+    const {
+      Browsers,
+      DisconnectReason,
+      fetchLatestBaileysVersion,
+      useMultiFileAuthState,
+    } = baileysModule;
+    const pino = pinoModule.default;
+
+    const { state, saveCreds } = await useMultiFileAuthState(authDir);
+    let version;
+    try {
+      const latest = await fetchLatestBaileysVersion();
+      version = latest?.version;
+    } catch (err) {
+      process.stderr.write(`whatsapp-bridge version lookup failed, using bundled default: ${err?.message || err}\n`);
+    }
+
+    const logger = pino({ level: "silent" });
+    sock = makeWASocket({
+      version,
+      auth: state,
+      logger,
+      browser: Browsers.macOS("SwarmHub"),
+      printQRInTerminal: false,
+      syncFullHistory: false,
+      markOnlineOnConnect: false,
+    });
+
+    sock.ev.on("creds.update", async () => {
+      if (stopping) return;
+      await saveCreds();
+      tightenAuthPermissions(authDir);
+    });
+
+    controller.attachSocketEvents(sock);
+
+    sock.ev.on("connection.update", (update) => {
+      const { connection, lastDisconnect, qr } = update;
+      if (qr) {
+        emit({ type: "qr", qr });
+        emitStatus("pairing");
+      }
+      if (connection === "open") {
+        const jid = sock?.user?.id || null;
+        const phone = phoneFromJid(jid);
+        controller.onConnectionOpen({ jid, phone });
+      } else if (connection === "close") {
+        controller.onConnectionClose();
+        // logout() may close the socket before its promise resolves.
+        if (stopping) return;
+        const statusCode = lastDisconnect?.error?.output?.statusCode;
+        const reason = lastDisconnect?.error?.message || `Disconnected (code ${statusCode ?? "unknown"})`;
+        if (statusCode === DisconnectReason.loggedOut) {
+          // Rust owns local cleanup after durable revocation.
+          emitStatus("logged_out", { error: "Device was unlinked from WhatsApp." });
+          process.exit(0);
+        } else {
+          // Exit non-zero so the Rust supervisor drives backoff reconnects cleanly.
+          emitStatus("reconnecting", { error: reason });
+          process.exit(1);
+        }
+      }
+    });
+  }
+
+  const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+  rl.on("line", async (rawLine) => {
+    const line = rawLine.trim();
+    if (!line) return;
+    let cmd;
+    try {
+      cmd = JSON.parse(line);
+    } catch (err) {
+      process.stderr.write(`whatsapp-bridge invalid command JSON: ${err?.message || err}\n`);
+      return;
+    }
+
+    if (cmd.cmd === "send") {
+      const reqId = String(cmd.req_id || "");
+      try {
+        if (!sock) throw new Error("WhatsApp socket is not connected.");
+        if (!cmd.owner_jid || sock.user?.id !== cmd.owner_jid) {
+          throw new Error("WhatsApp sender identity changed.");
+        }
+        const chatJid = String(cmd.chat_jid || "");
+        const options = {};
+        if (typeof cmd.reply_to === "string" && cmd.reply_to.trim()) {
+          const quotedKey = {
+            remoteJid: chatJid,
+            id: cmd.reply_to.trim(),
+            fromMe: Boolean(cmd.reply_to_from_me),
+          };
+          if (chatJid.endsWith("@g.us")) {
+            const participant =
+              typeof cmd.reply_to_sender_jid === "string" && cmd.reply_to_sender_jid.trim()
+                ? cmd.reply_to_sender_jid.trim()
+                : quotedKey.fromMe
+                  ? sock.user?.id || ""
+                  : "";
+            if (participant) {
+              quotedKey.participant = participant;
+            }
+          }
+          options.quoted = {
+            key: quotedKey,
+            message: {
+              conversation: typeof cmd.reply_to_body === "string" ? cmd.reply_to_body : "",
+            },
+          };
+        }
+        const sent = await sock.sendMessage(chatJid, { text: String(cmd.body || "") }, options);
+        emit({
+          type: "send_result",
+          req_id: reqId,
+          ok: true,
+          msg_id: sent?.key?.id || null,
+          error: null,
+        });
+      } catch (err) {
+        emit({
+          type: "send_result",
+          req_id: reqId,
+          ok: false,
+          msg_id: null,
+          error: err?.message || String(err),
+        });
+      }
+    } else if (cmd.cmd === "set_config") {
+      if (typeof cmd.ingest_groups === "boolean") {
+        controller.setIngestGroups(cmd.ingest_groups);
+      }
+    } else if (cmd.cmd === "logout") {
+      stopping = true;
+      controller.setStopping(true);
+      let remote_unlinked = false;
+      try {
+        if (sock) {
+          await sock.logout();
+          remote_unlinked = true;
+        }
+      } catch (err) {
+        process.stderr.write(`whatsapp-bridge logout error: ${err?.message || err}\n`);
+      }
+      // Rust owns local cleanup after durable revocation.
+      process.stdout.write(JSON.stringify({ type: "logout_result", remote_unlinked }) + "\n",
+        () => process.exit(0));
+    } else if (cmd.cmd === "stop") {
+      stopping = true;
+      controller.setStopping(true);
+      try {
+        sock?.end?.(new Error("Stopped by SwarmHub"));
+      } catch {
+        // Ignore close error.
+      }
+      emitStatus("disconnected");
+      process.exit(0);
+    }
+  });
+
+  rl.on("close", () => {
+    // The supervisor also closes stdin when the remote logout deadline expires.
+    stopping = true;
+    controller.setStopping(true);
+    try {
+      sock?.end?.(new Error("Supervisor closed stdin"));
     } catch {
       // Ignore close error.
     }
     process.exit(0);
   });
+
+  for (const signal of ["SIGINT", "SIGTERM"]) {
+    process.on(signal, () => {
+      stopping = true;
+      controller.setStopping(true);
+      try {
+        sock?.end?.(new Error(`Received ${signal}`));
+      } catch {
+        // Ignore close error.
+      }
+      process.exit(0);
+    });
+  }
+
+  main().catch((err) => {
+    emitStatus("disconnected", { error: err?.message || String(err) });
+    process.exit(1);
+  });
 }
 
-main().catch((err) => {
-  emitStatus("disconnected", { error: err?.message || String(err) });
-  process.exit(1);
-});
+function isMainModule() {
+  if (!process.argv[1]) return false;
+  try {
+    return fs.realpathSync(process.argv[1]) === fs.realpathSync(fileURLToPath(import.meta.url));
+  } catch {
+    return path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
+  }
+}
+
+if (isMainModule()) {
+  runCli();
+}
