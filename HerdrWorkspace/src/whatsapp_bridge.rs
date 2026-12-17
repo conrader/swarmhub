@@ -1845,12 +1845,6 @@ pub(crate) mod mock {
                     [],
                 )
                 .unwrap();
-                db.execute(
-                    "INSERT INTO whatsapp_bot_grants (account_id, bot_name, access, allow_groups, updated_ms)
-                     VALUES ('acc-trim', ?1, 'read', 1, 1000)",
-                    [&b.name],
-                )
-                .unwrap();
                 let (trigger, _) = crate::triggers::create(
                     &db,
                     &crate::triggers::CreateTrigger {
@@ -1881,6 +1875,15 @@ pub(crate) mod mock {
                 },
                 1001,
             );
+            {
+                let db = h2.db().unwrap();
+                db.execute(
+                    "INSERT INTO whatsapp_bot_grants (account_id, bot_name, access, allow_groups, updated_ms)
+                     VALUES ('acc-trim', ?1, 'read', 1, 1001)",
+                    [&b.name],
+                )
+                .unwrap();
+            }
             bridge2.handle_event(
                 "acc-trim",
                 WorkerEvent::ChatMetadata {
