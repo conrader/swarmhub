@@ -279,12 +279,20 @@ pub(crate) fn composer_contains_only(screen: &str, message: &str) -> bool {
     false
 }
 
-/// Detects Antigravity CLI's queued-message indicator while a turn is active,
-/// which means a mid-turn steer is waiting for `alt+m` to fire immediately.
+/// Detects Antigravity CLI's queued-message indicator in the bottom composer/footer tail
+/// while a turn is active, which means a mid-turn steer is waiting for `alt+m` to fire immediately.
 pub(crate) fn has_queued_steer(screen: &str) -> bool {
-    let lower = screen.to_ascii_lowercase();
-    lower.contains("(alt+m to send immediately)")
-        || lower.contains("press up to edit queued messages")
+    screen
+        .lines()
+        .rev()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .take(12)
+        .any(|line| {
+            let lower = line.to_ascii_lowercase();
+            lower.contains("press up to edit queued messages")
+                || (line.starts_with('▸') && lower.contains("(alt+m to send immediately)"))
+        })
 }
 
 pub(crate) fn artifact_footer(agent: &crate::core::Terminal) -> bool {
@@ -3212,24 +3220,30 @@ fn parse_main_turn_metrics(log: &Transcript, session_usage_ctx: Option<i64>) -> 
                         turn_context_tokens = turn_context_tokens.max(total);
                     }
                 }
+                let cancelled = matches!(step["status"].as_str(), Some("CANCELLED" | "CANCELED"));
                 if let Some(calls) = step["tool_calls"].as_array().filter(|c| !c.is_empty()) {
-                    mid_tool_loop = true;
-                    let tools_unseen = match step["step_index"].as_u64() {
-                        Some(idx) => seen_planner_tool_indices.insert(idx),
-                        None => true,
-                    };
-                    if tools_unseen {
-                        tool_calls = tool_calls.saturating_add(calls.len() as u32);
-                        pending_planner_calls = calls.len();
-                        for call in calls {
-                            let name = call["name"]
-                                .as_str()
-                                .or_else(|| call["tool_name"].as_str())
-                                .unwrap_or("");
-                            if is_pure_poll_tool(name, &call["args"], None) {
-                                consecutive_polls = consecutive_polls.saturating_add(1);
-                            } else {
-                                consecutive_polls = 0;
+                    if cancelled {
+                        pending_planner_calls = 0;
+                        mid_tool_loop = false;
+                    } else {
+                        mid_tool_loop = true;
+                        let tools_unseen = match step["step_index"].as_u64() {
+                            Some(idx) => seen_planner_tool_indices.insert(idx),
+                            None => true,
+                        };
+                        if tools_unseen {
+                            tool_calls = tool_calls.saturating_add(calls.len() as u32);
+                            pending_planner_calls = calls.len();
+                            for call in calls {
+                                let name = call["name"]
+                                    .as_str()
+                                    .or_else(|| call["tool_name"].as_str())
+                                    .unwrap_or("");
+                                if is_pure_poll_tool(name, &call["args"], None) {
+                                    consecutive_polls = consecutive_polls.saturating_add(1);
+                                } else {
+                                    consecutive_polls = 0;
+                                }
                             }
                         }
                     }
@@ -3251,7 +3265,12 @@ fn parse_main_turn_metrics(log: &Transcript, session_usage_ctx: Option<i64>) -> 
                         running.remove(&idx);
                     }
                 }
-                if !matches!(step["status"].as_str(), Some("ERROR" | "CANCELLED" | "CANCELED")) {
+                if matches!(step["status"].as_str(), Some("CANCELLED" | "CANCELED")) {
+                    if running.is_empty() {
+                        pending_planner_calls = 0;
+                        mid_tool_loop = false;
+                    }
+                } else {
                     mid_tool_loop = true;
                 }
                 let unseen = match step["step_index"].as_u64() {
@@ -6162,6 +6181,25 @@ Done.\n\
             "content": "Done."
         }));
         assert!(!parse(&steps).tool_running);
+
+        // Cancelled tool clears mid_tool_loop/pending_planner_calls when no tools remain running.
+        let cancelled = vec![
+            json!({"step_index": 1, "type": "USER_INPUT", "source": "USER_EXPLICIT", "status": "DONE", "content": "Run"}),
+            json!({"step_index": 2, "type": "PLANNER_RESPONSE", "source": "MODEL", "status": "DONE", "tool_calls": [{"name": "run_command", "args": {}}]}),
+            json!({"step_index": 3, "type": "TOOL_CALL", "source": "MODEL", "status": "RUNNING", "name": "run_command"}),
+            json!({"step_index": 3, "type": "TOOL_CALL", "source": "MODEL", "status": "CANCELLED", "name": "run_command"}),
+        ];
+        assert!(!parse(&cancelled).tool_running);
+
+        // Scrollback containing "(alt+m to send immediately)" far above the composer must not trigger.
+        let scrollback_only = format!(
+            "diff: lower.contains(\"(alt+m to send immediately)\")\n{}\n────────────────────\n>\n────────────────────\n  esc to cancel\n",
+            "output line\n".repeat(15)
+        );
+        assert!(!has_queued_steer(&scrollback_only));
+        assert!(has_queued_steer(
+            "⢿ Working...\n▸ [From SwarmHub] Main-turn guardrail (alt+m to send immediately)\n────────────────────\n>\n────────────────────\n  Press up to edit queued messages\n"
+        ));
     }
 
     #[test]
