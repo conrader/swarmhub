@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.8.217 (build 251)
+
+- Fixes Antigravity live mid-turn steer delivery by flushing queued steers immediately with `alt+m` (including helper soft budget warnings) and tracks thinking-phase tool loops in the main-turn guardrail.
+- Pairs with workspace server 0.2.124.
+
 ## 0.8.216 (build 250)
 
 - Fixes a Browser Box tab-focus regression where CDP `Runtime` probes and `Target.setAutoAttach` bursts snapped Chrome back to Tab 0 while working on Tab 2+, and pins the updated multi-arch `swarmhub-browser` container image.
