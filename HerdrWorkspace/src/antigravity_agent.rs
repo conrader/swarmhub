@@ -23,6 +23,7 @@ pub(crate) const ROOT_PID_ENV: &str = "SWARMHUB_ANTIGRAVITY_ROOT_PID";
 const HOOK: &str = "swarmhub-chat-reply";
 const HELPER_HOOK: &str = "swarmhub-helper-reply";
 const HELPER_ENV: &str = "SWARMHUB_ANTIGRAVITY_HELPER";
+const HELPER_APPROVALS_ENV: &str = "SWARMHUB_ANTIGRAVITY_HELPER_APPROVALS";
 const HOOK_EXE_ENV: &str = "SWARMHUB_ANTIGRAVITY_HOOK_EXE";
 const LOGS: &str = ".system_generated/logs";
 
@@ -154,18 +155,14 @@ pub fn launch() -> Result<(), Error> {
     }
     let project_auto = crate::bot_agent_settings::project_auto();
     let auto_mode = plain && project_auto && !review_helper && !every_tool;
+    let workspace_approvals = approvals && !auto_mode && !every_tool && !review_helper;
     if is_helper {
         install_helper_hook(home.as_deref().ok_or("Missing home directory.")?)?;
     } else {
         if !crate::gemini_agent::bridge_made(&folder) {
             return Err("Antigravity needs a SwarmHub bot workspace.".into());
         }
-        install_hook(
-            &folder,
-            path,
-            every_tool,
-            approvals && !auto_mode && !every_tool && !review_helper,
-        )?;
+        install_hook(&folder, path, every_tool, workspace_approvals)?;
         remove_legacy_browser_plugin(&folder)?;
     }
     if !review_helper
@@ -183,8 +180,15 @@ pub fn launch() -> Result<(), Error> {
         .env_remove(crate::TOKEN_ENV);
     if is_helper {
         cmd.env(HELPER_ENV, "1").env(HOOK_EXE_ENV, path);
+        if workspace_approvals {
+            cmd.env(HELPER_APPROVALS_ENV, "1");
+        } else {
+            cmd.env_remove(HELPER_APPROVALS_ENV);
+        }
     } else {
-        cmd.env_remove(HELPER_ENV).env_remove(HOOK_EXE_ENV);
+        cmd.env_remove(HELPER_ENV)
+            .env_remove(HOOK_EXE_ENV)
+            .env_remove(HELPER_APPROVALS_ENV);
     }
     if pinned_protocol.is_some() {
         return acp::launch(cmd, &journal, &key, agent.env_model()?.as_deref());
@@ -889,7 +893,14 @@ fn helper_hook_command(subcommand: &str) -> String {
 fn helper_tool_review_command() -> String {
     let review_env = agent::TOOL_REVIEW_ENV;
     format!(
-        "case \"${{{HELPER_ENV}}}:${{{review_env}}}:${{{HOOK_EXE_ENV}}}\" in 1:1:/*) exec \"${HOOK_EXE_ENV}\" review-antigravity-tool || exit 2;; 1:1:*) printf '{{\"decision\":\"deny\",\"reason\":\"SwarmHub could not locate its approval hook.\"}}\\n';; *) printf '{{}}\\n';; esac"
+        "case \"${{{HELPER_ENV}}}:${{{review_env}}}:${{{HOOK_EXE_ENV}}}\" in 1:1:/*) \"${HOOK_EXE_ENV}\" review-antigravity-tool || exit 2;; 1:1:*) printf '{{\"decision\":\"deny\",\"reason\":\"SwarmHub could not locate its approval hook.\"}}\\n';; *) printf '{{}}\\n';; esac"
+    )
+}
+
+fn helper_permission_command() -> String {
+    let review_env = agent::TOOL_REVIEW_ENV;
+    format!(
+        "case \"${{{HELPER_ENV}}}:${{{HELPER_APPROVALS_ENV}}}:${{{review_env}}}:${{{HOOK_EXE_ENV}}}\" in 1:1:1:*) printf '{{}}\\n';; 1:1:*:/*) exec \"${HOOK_EXE_ENV}\" review-antigravity-permission;; *) printf '{{}}\\n';; esac"
     )
 }
 
@@ -910,21 +921,31 @@ fn install_helper_hook(home: &Path) -> Result<(), Error> {
             "command": helper_hook_command("antigravity-session"),
             "timeout": 10
         }],
-        "PreToolUse": [{
-            "matcher": "*",
-            "hooks": [
-                {
+        "PreToolUse": [
+            {
+                "matcher": "*",
+                "hooks": [
+                    {
+                        "type": "command",
+                        "command": helper_hook_command("tool-activity"),
+                        "timeout": agent::TOOL_HOOK_SECONDS
+                    },
+                    {
+                        "type": "command",
+                        "command": helper_tool_review_command(),
+                        "timeout": 55
+                    }
+                ]
+            },
+            {
+                "matcher": APPROVAL_TOOL_MATCHER,
+                "hooks": [{
                     "type": "command",
-                    "command": helper_hook_command("tool-activity"),
-                    "timeout": agent::TOOL_HOOK_SECONDS
-                },
-                {
-                    "type": "command",
-                    "command": helper_tool_review_command(),
+                    "command": helper_permission_command(),
                     "timeout": 55
-                }
-            ]
-        }],
+                }]
+            }
+        ],
         "PostToolUse": [{
             "matcher": "*",
             "hooks": [{
@@ -4356,6 +4377,63 @@ mod tests {
             parsed[super::HELPER_HOOK]["PreToolUse"][0]["hooks"][1]["command"],
             super::helper_tool_review_command()
         );
+        assert!(
+            !super::helper_tool_review_command().contains("exec "),
+            "helper_tool_review_command must not use exec so || exit 2 executes on failure"
+        );
+        assert_eq!(
+            parsed[super::HELPER_HOOK]["PreToolUse"][1]["matcher"],
+            super::APPROVAL_TOOL_MATCHER
+        );
+        assert_eq!(
+            parsed[super::HELPER_HOOK]["PreToolUse"][1]["hooks"][0]["command"],
+            super::helper_permission_command()
+        );
+        // Verify helper_tool_review_command exits with 2 when the hook binary fails/missing.
+        let missing_status = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(super::helper_tool_review_command())
+            .env(super::HELPER_ENV, "1")
+            .env(crate::agent::TOOL_REVIEW_ENV, "1")
+            .env(super::HOOK_EXE_ENV, "/nonexistent/swarmhub-herdr")
+            .status()
+            .unwrap();
+        assert_eq!(missing_status.code(), Some(2));
+        // Verify helper_permission_command invokes review-antigravity-permission when enabled,
+        // and no-ops when disabled or when SWARMHUB_REVIEW_EVERY_TOOL=1.
+        let fake_exe = scratch.path().join("fake-herdr");
+        fs::write(&fake_exe, "#!/bin/sh\nprintf 'ran:%s\\n' \"$1\"\n").unwrap();
+        fs::set_permissions(&fake_exe, fs::Permissions::from_mode(0o755)).unwrap();
+        let perm_on = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(super::helper_permission_command())
+            .env(super::HELPER_ENV, "1")
+            .env(super::HELPER_APPROVALS_ENV, "1")
+            .env_remove(crate::agent::TOOL_REVIEW_ENV)
+            .env(super::HOOK_EXE_ENV, &fake_exe)
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&perm_on.stdout).trim(), "ran:review-antigravity-permission");
+        let perm_every = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(super::helper_permission_command())
+            .env(super::HELPER_ENV, "1")
+            .env(super::HELPER_APPROVALS_ENV, "1")
+            .env(crate::agent::TOOL_REVIEW_ENV, "1")
+            .env(super::HOOK_EXE_ENV, &fake_exe)
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&perm_every.stdout).trim(), "{}");
+        let perm_off = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(super::helper_permission_command())
+            .env(super::HELPER_ENV, "1")
+            .env_remove(super::HELPER_APPROVALS_ENV)
+            .env_remove(crate::agent::TOOL_REVIEW_ENV)
+            .env(super::HOOK_EXE_ENV, &fake_exe)
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&perm_off.stdout).trim(), "{}");
         assert_eq!(
             parsed[super::HELPER_HOOK]["PostToolUse"][0]["matcher"],
             "*"

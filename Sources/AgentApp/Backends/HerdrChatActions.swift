@@ -84,8 +84,9 @@ extension HerdrClient {
             }
 
             private var providerLabel: String? {
-                guard let raw = provider?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else { return nil }
-                return Approval.visible(raw)
+                guard let raw = provider else { return nil }
+                let clean = Approval.visible(raw).trimmingCharacters(in: .whitespacesAndNewlines)
+                return clean.isEmpty ? nil : clean
             }
 
             private var modelLabel: String {

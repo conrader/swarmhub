@@ -27,7 +27,10 @@ const TOOL_REVIEW_CACHE: &str = "codex-hook-tool-review-trust.json";
 fn cache_file(hooks: &[String]) -> &'static str {
     if hooks.iter().any(|hook| hook.starts_with("hooks.PermissionRequest=")) {
         REVIEW_CACHE
-    } else if hooks.iter().any(|hook| hook.contains("review-codex-tool")) {
+    } else if hooks
+        .iter()
+        .any(|hook| hook.starts_with("hooks.PreToolUse=") && hook.contains(" review-codex-tool"))
+    {
         TOOL_REVIEW_CACHE
     } else {
         CACHE
@@ -348,6 +351,14 @@ printf '%s\n' "$TEST_HOOKS_REPLY"
     fn tool_review_hooks_count_dual_pre_tool_use_handlers_and_use_own_cache() {
         let (hooks, commands) = crate::codex_agent::hook_values_for("/x/swarmhub-herdr", true, true);
         assert_eq!(cache_file(&hooks), TOOL_REVIEW_CACHE);
+        // Substring outside hooks.PreToolUse= (e.g. a binary path in hooks.Stop=) must not trigger TOOL_REVIEW_CACHE.
+        assert_eq!(
+            cache_file(&[
+                "hooks.Stop=[{hooks=[{type=\"command\",command=\"'/tmp/review-codex-tool/swarmhub-herdr' capture-codex-reply\"}]}]".to_owned(),
+                "hooks.PreToolUse=[{hooks=[{type=\"command\",command=\"'/tmp/review-codex-tool/swarmhub-herdr' tool-activity\"}]}]".to_owned(),
+            ]),
+            CACHE
+        );
         assert_eq!(expected_hook_count(&hooks), 4);
         let answer = format!(
             r#"{{"data":[{{"cwd":"/bots","hooks":[

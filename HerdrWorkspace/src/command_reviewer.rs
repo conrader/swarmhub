@@ -291,8 +291,22 @@ fn scrub_env(command: &mut Command) {
     }
 }
 
-fn antigravity_review_settings() -> String {
+fn antigravity_review_settings(workdir: &Path) -> String {
+    let mut trusted = Vec::new();
+    if let Some(raw) = workdir.to_str()
+        && !raw.is_empty()
+    {
+        trusted.push(raw.to_owned());
+    }
+    if let Ok(real) = std::fs::canonicalize(workdir)
+        && let Some(raw) = real.to_str()
+        && !raw.is_empty()
+        && !trusted.iter().any(|existing| existing == raw)
+    {
+        trusted.push(raw.to_owned());
+    }
     json!({
+        "trustedWorkspaces": trusted,
         "allowNonWorkspaceAccess": false,
         "artifactReviewPolicy": "always-proceed",
         "toolPermission": "request-review",
@@ -305,6 +319,8 @@ fn antigravity_review_settings() -> String {
                 "read_url(*)",
                 "execute_url(*)",
                 "download_url(*)",
+                "search_web(*)",
+                "invoke_subagent(*)",
                 "mcp(*)"
             ]
         }
@@ -318,6 +334,7 @@ fn review_args(
     instructions: &str,
     input: &str,
     codex_out: &Path,
+    workdir: &Path,
 ) -> Option<Vec<OsString>> {
     let mut args = Vec::new();
     let mut push = |items: &[&str]| args.extend(items.iter().map(OsString::from));
@@ -348,6 +365,8 @@ fn review_args(
                 "--disable",
                 "shell_tool",
                 "--disable",
+                "unified_exec",
+                "--disable",
                 "apps",
                 "--disable",
                 "plugins",
@@ -357,6 +376,10 @@ fn review_args(
                 "read-only",
                 "-c",
                 "approval_policy=\"never\"",
+                "-c",
+                "mcp_servers={}",
+                "-c",
+                "web_search=\"disabled\"",
                 "-c",
                 "model_reasoning_effort=\"low\"",
             ]);
@@ -372,7 +395,7 @@ fn review_args(
             args.push("-".into());
         }
         ModelAgent::Antigravity => {
-            let settings = antigravity_review_settings();
+            let settings = antigravity_review_settings(workdir);
             push(&[
                 "--mode",
                 "plan",
@@ -460,7 +483,14 @@ async fn run_with(
     auth: &AccountAuth,
 ) -> Option<String> {
     let dir = tempfile::tempdir().ok()?;
-    let args = review_args(agent, model, instructions, input, Path::new(CODEX_OUTPUT_FILE))?;
+    let args = review_args(
+        agent,
+        model,
+        instructions,
+        input,
+        Path::new(CODEX_OUTPUT_FILE),
+        dir.path(),
+    )?;
     let mut command = Command::from(program);
     scrub_env(&mut command);
     apply_account_auth(&mut command, agent, auth)?;
@@ -497,7 +527,17 @@ async fn run_with(
         return None;
     }
     let raw = if agent == ModelAgent::Codex {
-        let bytes = std::fs::read(dir.path().join(CODEX_OUTPUT_FILE)).ok()?;
+        let out_path = dir.path().join(CODEX_OUTPUT_FILE);
+        let bytes = tokio::task::spawn_blocking(move || -> std::io::Result<Vec<u8>> {
+            use std::io::Read as _;
+            let file = std::fs::File::open(out_path)?;
+            let mut buf = Vec::new();
+            file.take((MAX_OUTPUT_BYTES + 1) as u64).read_to_end(&mut buf)?;
+            Ok(buf)
+        })
+        .await
+        .ok()?
+        .ok()?;
         if bytes.len() > MAX_OUTPUT_BYTES {
             return None;
         }
@@ -623,46 +663,59 @@ mod tests {
     #[test]
     fn review_args_enforce_read_only_boundaries_for_each_agent() {
         let out = Path::new("answer.txt");
+        let workdir = tempfile::tempdir().unwrap();
         let input = r#"{"tool":"Bash","arguments":{"command":"ls"}}"#;
 
-        let claude: Vec<String> = review_args(ModelAgent::Claude, "test-c", "sys", input, out)
-            .unwrap()
-            .into_iter()
-            .map(|s| s.to_string_lossy().into_owned())
-            .collect();
+        let claude: Vec<String> =
+            review_args(ModelAgent::Claude, "test-c", "sys", input, out, workdir.path())
+                .unwrap()
+                .into_iter()
+                .map(|s| s.to_string_lossy().into_owned())
+                .collect();
         assert!(claude.windows(2).any(|w| w == ["--model", "test-c"]));
         assert!(claude.windows(2).any(|w| w == ["--tools", ""]));
         assert!(claude.contains(&"--safe-mode".to_owned()));
         assert!(claude.contains(&"--restricted".to_owned()));
         assert!(claude.contains(&"--strict-mcp-config".to_owned()));
 
-        let codex: Vec<String> = review_args(ModelAgent::Codex, "test-x", "sys", input, out)
-            .unwrap()
-            .into_iter()
-            .map(|s| s.to_string_lossy().into_owned())
-            .collect();
+        let codex: Vec<String> =
+            review_args(ModelAgent::Codex, "test-x", "sys", input, out, workdir.path())
+                .unwrap()
+                .into_iter()
+                .map(|s| s.to_string_lossy().into_owned())
+                .collect();
         assert_eq!(codex[0], "exec");
         assert!(codex.contains(&"--ephemeral".to_owned()));
         assert!(codex.contains(&"--ignore-rules".to_owned()));
         assert!(codex.windows(2).any(|w| w == ["--sandbox", "read-only"]));
         assert!(codex.windows(2).any(|w| w == ["--disable", "shell_tool"]));
+        assert!(codex.windows(2).any(|w| w == ["--disable", "unified_exec"]));
+        assert!(codex.windows(2).any(|w| w == ["-c", "mcp_servers={}"]));
+        assert!(codex.windows(2).any(|w| w == ["-c", "web_search=\"disabled\""]));
         assert!(codex.windows(2).any(|w| w == ["-m", "test-x"]));
         assert!(codex.windows(2).any(|w| w == ["-o", "answer.txt"]));
         assert_eq!(codex.last().map(String::as_str), Some("-"));
 
-        let codex_default: Vec<String> =
-            review_args(ModelAgent::Codex, "@provider-default", "sys", input, out)
+        let codex_default: Vec<String> = review_args(
+            ModelAgent::Codex,
+            "@provider-default",
+            "sys",
+            input,
+            out,
+            workdir.path(),
+        )
+        .unwrap()
+        .into_iter()
+        .map(|s| s.to_string_lossy().into_owned())
+        .collect();
+        assert!(!codex_default.contains(&"-m".to_owned()));
+
+        let agy: Vec<String> =
+            review_args(ModelAgent::Antigravity, "test-a", "sys", input, out, workdir.path())
                 .unwrap()
                 .into_iter()
                 .map(|s| s.to_string_lossy().into_owned())
                 .collect();
-        assert!(!codex_default.contains(&"-m".to_owned()));
-
-        let agy: Vec<String> = review_args(ModelAgent::Antigravity, "test-a", "sys", input, out)
-            .unwrap()
-            .into_iter()
-            .map(|s| s.to_string_lossy().into_owned())
-            .collect();
         assert!(agy.windows(2).any(|w| w == ["--mode", "plan"]));
         assert!(agy.contains(&"--sandbox".to_owned()));
         assert!(agy.contains(&"--disable-slash-commands".to_owned()));
@@ -670,16 +723,23 @@ mod tests {
         let settings_idx = agy.iter().position(|a| a == "--settings").unwrap();
         let settings: serde_json::Value = serde_json::from_str(&agy[settings_idx + 1]).unwrap();
         assert_eq!(settings["allowNonWorkspaceAccess"], false);
+        let trusted = settings["trustedWorkspaces"].as_array().unwrap();
+        assert!(
+            trusted.iter().any(|v| v == workdir.path().to_str().unwrap()),
+            "{trusted:?}"
+        );
         let deny = settings["permissions"]["deny"].as_array().unwrap();
         assert!(deny.iter().any(|v| v == "command(*)"));
         assert!(deny.iter().any(|v| v == "write_file(*)"));
         assert!(deny.iter().any(|v| v == "edit_file(*)"));
+        assert!(deny.iter().any(|v| v == "search_web(*)"));
+        assert!(deny.iter().any(|v| v == "invoke_subagent(*)"));
         assert!(deny.iter().any(|v| v == "mcp(*)"));
         let print_idx = agy.iter().position(|a| a == "--print").unwrap();
         assert!(agy[print_idx + 1].contains("sys"));
         assert!(agy[print_idx + 1].contains(input));
 
-        assert!(review_args(ModelAgent::OpenCode, "p/m", "sys", input, out).is_none());
+        assert!(review_args(ModelAgent::OpenCode, "p/m", "sys", input, out, workdir.path()).is_none());
     }
 
     #[tokio::test]
@@ -829,6 +889,34 @@ printf 'Antigravity review: removes /tmp/x.\n'
                 huge_cmd,
                 ModelAgent::Antigravity,
                 "test-agy-model",
+                "sys",
+                input,
+                &AccountAuth::Ambient,
+            )
+            .await,
+            None
+        );
+
+        let huge_codex = fake_script(
+            scratch.path(),
+            "fake-huge-codex",
+            r#"
+out=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    -o) out="$2"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+cat >/dev/null
+head -c 9000 /dev/zero | tr '\0' 'x' > "$out"
+"#,
+        );
+        assert_eq!(
+            run_with(
+                huge_codex,
+                ModelAgent::Codex,
+                "test-codex-model",
                 "sys",
                 input,
                 &AccountAuth::Ambient,

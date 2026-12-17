@@ -308,10 +308,16 @@ pub(crate) fn filter_writable_roots(
     let Some(core_files) = core_files else {
         return writable.to_vec();
     };
-    let protected: Vec<std::path::PathBuf> = crate::service::safe_core_files_paths(core_files)
-        .into_iter()
-        .map(std::path::PathBuf::from)
-        .collect();
+    let mut protected = Vec::new();
+    if core_files.is_absolute() {
+        protected.push(core_files.to_path_buf());
+    }
+    if let Ok(real) = std::fs::canonicalize(core_files)
+        && real.is_absolute()
+        && !protected.iter().any(|existing| existing == &real)
+    {
+        protected.push(real);
+    }
     if protected.is_empty() {
         return writable.to_vec();
     }
@@ -350,13 +356,26 @@ pub(crate) fn core_files_readonly_configs(
     let mut seen: Vec<String> = Vec::new();
     let mut entries: Vec<String> = Vec::new();
     for dir in filter_writable_roots(writable, Some(core_files)) {
-        if let Some(path) = dir.to_str()
-            && !path.is_empty()
-            && !path.chars().any(char::is_control)
-            && !seen.iter().any(|existing| existing == path)
+        let mut candidates = vec![dir.clone()];
+        if let Ok(real) = std::fs::canonicalize(&dir)
+            && real != dir
         {
-            seen.push(path.to_owned());
-            entries.push(format!("{}=\"write\"", json!(path)));
+            candidates.push(real);
+        }
+        for candidate in candidates {
+            if !candidate.is_absolute() {
+                continue;
+            }
+            if let Some(path) = candidate.to_str() {
+                let trimmed = path.trim_end_matches('/');
+                if !trimmed.is_empty()
+                    && !trimmed.chars().any(char::is_control)
+                    && !seen.iter().any(|existing| existing == trimmed)
+                {
+                    seen.push(trimmed.to_owned());
+                    entries.push(format!("{}=\"write\"", json!(trimmed)));
+                }
+            }
         }
     }
     for path in protected {
@@ -394,7 +413,7 @@ fn session_configs(
         every_tool,
     );
     let safe_writable = filter_writable_roots(writable, core_files);
-    let (remote, mut server_only) = if read_only {
+    let (remote, server_only) = if read_only {
         (review_configs(), Vec::new())
     } else if auto_enabled && role == LaunchRole::CodingHelper {
         // Codex CLI 0.169.0 Seatbelt workspace-write protects .git even in writable roots,
@@ -407,16 +426,15 @@ fn session_configs(
             Vec::new(),
         )
     } else if auto_enabled {
-        auto_configs(true, &safe_writable)
+        // Protect core_files_directory() as read-only when SwarmHub configures workspace-write
+        // auto permissions, without overriding stricter user ~/.codex/config.toml profiles in
+        // non-auto launches.
+        let (remote, mut server_only) = auto_configs(true, &safe_writable);
+        server_only.extend(core_files_readonly_configs(core_files, &safe_writable));
+        (remote, server_only)
     } else {
         (Vec::new(), Vec::new())
     };
-    // ReviewHelper/Unresolved are already globally read-only; Auto CodingHelper intentionally uses
-    // danger-full-access for .git worktree commits (checked by stream::launch_status). Protect
-    // core_files_directory() as read-only for all workspace-scoped Codex sessions.
-    if !read_only && !(auto_enabled && role == LaunchRole::CodingHelper) {
-        server_only.extend(core_files_readonly_configs(core_files, &safe_writable));
-    }
     let trusted_dir = cwd.and_then(|cwd| {
         subfolder_trust_config(cwd).or_else(|| {
             (role == LaunchRole::ReviewHelper)
@@ -962,7 +980,8 @@ mod tests {
         assert!(!roots_cfg.contains(core_files.to_str().unwrap()), "{roots_cfg}");
         assert!(!roots_cfg.contains(state.to_str().unwrap()), "{roots_cfg}");
 
-        // Normal non-auto NotHelper launch also keeps core_files read-only in server_only.
+        // Normal non-auto NotHelper launch preserves stricter user ~/.codex/config.toml profiles
+        // instead of forcing default_permissions="swarmhub" (extends=":workspace").
         let (_, _, remote, server_only, _) = super::session_configs(
             "/opt/bin/swarmhub-herdr",
             true,
@@ -975,8 +994,7 @@ mod tests {
             Some(&core_files),
         );
         assert!(remote.is_empty());
-        assert_eq!(server_only.len(), 3, "{server_only:?}");
-        assert!(server_only[2].contains(&format!("\"{}\"=\"read\"", canon_files.to_str().unwrap())));
+        assert!(server_only.is_empty(), "{server_only:?}");
 
         // ReviewHelper stays purely read-only without a :workspace permissions override.
         let (_, _, remote, server_only, _) = super::session_configs(
@@ -992,6 +1010,37 @@ mod tests {
         );
         assert_eq!(remote, super::review_configs());
         assert!(server_only.is_empty());
+
+        // filter_writable_roots does not fail open when core_files contains glob metacharacters.
+        let glob_core = scratch.path().join("files*glob");
+        let glob_nested = glob_core.join("nested");
+        std::fs::create_dir_all(&glob_nested).unwrap();
+        let filtered = super::filter_writable_roots(
+            &[
+                safe_results.clone(),
+                glob_core.clone(),
+                glob_nested.clone(),
+                scratch.path().to_path_buf(),
+            ],
+            Some(&glob_core),
+        );
+        assert_eq!(filtered, vec![safe_results.clone()]);
+
+        // core_files_readonly_configs skips relative writable roots and includes canonical paths for symlinked writable roots.
+        let link_results = scratch.path().join("results-link");
+        std::os::unix::fs::symlink(&safe_results, &link_results).unwrap();
+        let canon_results = std::fs::canonicalize(&safe_results).unwrap();
+        let configs = super::core_files_readonly_configs(
+            Some(&core_files),
+            &[std::path::PathBuf::from("relative/dir"), link_results.clone()],
+        );
+        let fs_cfg = configs
+            .iter()
+            .find(|c| c.starts_with("permissions.swarmhub.filesystem={"))
+            .unwrap();
+        assert!(!fs_cfg.contains("relative/dir"), "{fs_cfg}");
+        assert!(fs_cfg.contains(&format!("\"{}\"=\"write\"", link_results.to_str().unwrap())), "{fs_cfg}");
+        assert!(fs_cfg.contains(&format!("\"{}\"=\"write\"", canon_results.to_str().unwrap())), "{fs_cfg}");
 
         // Unsafe glob / relative paths are ignored.
         assert!(super::core_files_readonly_configs(Some(std::path::Path::new("/tmp/bad*dir")), &[]).is_empty());

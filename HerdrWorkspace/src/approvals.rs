@@ -1050,7 +1050,7 @@ struct AntigravityPermission {
     #[serde(default)]
     cwd: Option<String>,
     #[serde(default)]
-    workspace_paths: Vec<String>,
+    workspace_paths: Option<Vec<String>>,
     tool_call: AntigravityToolCall,
 }
 
@@ -1059,7 +1059,12 @@ fn parse_antigravity_hook(raw: &str) -> Result<Permission, Box<dyn std::error::E
     let cwd = hook
         .cwd
         .filter(|path| !path.is_empty())
-        .or_else(|| hook.workspace_paths.into_iter().find(|path| !path.is_empty()))
+        .or_else(|| {
+            hook.workspace_paths
+                .into_iter()
+                .flatten()
+                .find(|path| !path.is_empty())
+        })
         .unwrap_or_default();
     let tool_input = match hook.tool_call.args {
         Some(args) => args,
@@ -1130,13 +1135,15 @@ fn normalize_antigravity_command(input: &str) -> Option<String> {
         _notify_timeout: Option<u64>,
         #[serde(rename = "toolSummary")]
         _summary: Option<String>,
-        #[serde(rename = "IsDaemon", default)]
-        is_daemon: bool,
+        #[serde(rename = "IsDaemon")]
+        is_daemon: Option<bool>,
+        #[serde(rename = "BypassSandbox")]
+        bypass_sandbox: Option<bool>,
         #[serde(rename = "SafeToAutoRun")]
         _safe: Option<bool>,
     }
     let parsed: AntigravityCommand = serde_json::from_str(input).ok()?;
-    if parsed.is_daemon {
+    if parsed.is_daemon == Some(true) || parsed.bypass_sandbox == Some(true) {
         return None;
     }
     let mut normalized = serde_json::Map::new();
@@ -1958,6 +1965,13 @@ mod helper_auto_tests {
         assert_eq!(fallback.cwd, "/tmp/fallback");
         assert_eq!(fallback.tool_input.get(), "{}");
 
+        // Null workspacePaths does not fail deserialization.
+        let null_paths = parse_antigravity_hook(
+            r#"{"hookEventName":"PreToolUse","cwd":"/tmp/ws","workspacePaths":null,"toolCall":{"name":"read_file"}}"#,
+        )
+        .unwrap();
+        assert_eq!(null_paths.cwd, "/tmp/ws");
+
         // Strict AntigravityTool hook fails closed and uses force_ask for terminal review.
         assert_eq!(antigravity_tool_output(Ok(Some(b'A')))["decision"], "allow");
         assert_eq!(antigravity_tool_output(Ok(Some(b'T')))["decision"], "force_ask");
@@ -1972,16 +1986,23 @@ mod helper_auto_tests {
         assert_eq!(antigravity_permission_output(Ok(None)), json!({}));
         assert_eq!(antigravity_permission_output(Err(())), json!({}));
 
-        // Antigravity run_command normalization allows safe foreground commands and rejects daemons/unknown keys.
+        // Antigravity run_command normalization allows safe foreground commands and rejects daemons/bypass/unknown keys.
         let norm: serde_json::Value = serde_json::from_str(
             &normalize_antigravity_command(
-                r#"{"CommandLine":"git status","Cwd":"/tmp/ws","WaitMsBeforeAsync":5000,"toolSummary":"Check git"}"#,
+                r#"{"CommandLine":"git status","Cwd":"/tmp/ws","WaitMsBeforeAsync":5000,"toolSummary":"Check git","IsDaemon":false,"BypassSandbox":false}"#,
             )
             .unwrap(),
         )
         .unwrap();
         assert_eq!(norm, json!({"command": "git status", "cwd": "/tmp/ws"}));
+        assert!(
+            normalize_antigravity_command(
+                r#"{"CommandLine":"git status","IsDaemon":null,"BypassSandbox":null}"#
+            )
+            .is_some()
+        );
         assert!(normalize_antigravity_command(r#"{"CommandLine":"npm run dev","IsDaemon":true}"#).is_none());
+        assert!(normalize_antigravity_command(r#"{"CommandLine":"git status","BypassSandbox":true}"#).is_none());
         assert!(normalize_antigravity_command(r#"{"CommandLine":"ls","UnexpectedEnv":"1"}"#).is_none());
     }
 }

@@ -378,7 +378,7 @@ pub(crate) fn safe_core_files_paths(dir: &Path) -> Vec<String> {
         if trimmed.is_empty()
             || trimmed
                 .chars()
-                .any(|c| c.is_control() || r"\*?[]{}".contains(c))
+                .any(|c| c.is_control() || r"\*?[]{}()".contains(c))
         {
             return;
         }
@@ -2858,6 +2858,8 @@ mod tests {
         assert!(safe_core_files_paths(Path::new("/tmp/has?glob")).is_empty());
         assert!(safe_core_files_paths(Path::new("/tmp/has[0]")).is_empty());
         assert!(safe_core_files_paths(Path::new("/tmp/has{a}")).is_empty());
+        assert!(safe_core_files_paths(Path::new("/tmp/has(a)")).is_empty());
+        assert!(safe_core_files_paths(Path::new("/tmp/has)b")).is_empty());
         assert!(safe_core_files_paths(Path::new("/tmp/has\\slash")).is_empty());
         assert!(safe_core_files_paths(Path::new("/tmp/has\nctrl")).is_empty());
 

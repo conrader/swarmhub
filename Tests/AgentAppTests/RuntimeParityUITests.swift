@@ -133,6 +133,45 @@ import Testing
             .init(id: "model-agy-1", label: "Antigravity Quick"),
             .init(id: "model-codex-1", label: "Codex · Fast Runner")
         ])
+
+        // Empty, "off", and "bot:"-prefixed IDs are filtered out in both server-offered and template fallback modes.
+        #expect(HerdrHelperModelSection.normalizedCommandReviewer("") == "off")
+        #expect(HerdrHelperModelSection.normalizedCommandReviewer("off") == "off")
+        #expect(HerdrHelperModelSection.normalizedCommandReviewer("model-a") == "model-a")
+
+        let noisyServer = try decodeSettings("""
+        {
+            "choice": null,
+            "auto_mode": true,
+            "command_reviewer": "",
+            "command_reviewer_models": [
+                {"id": "", "label": "Blank"},
+                {"id": "   ", "label": "Spaces"},
+                {"id": "off", "label": "Off duplicate"},
+                {"id": "bot:b1", "label": "Spoofed bot"},
+                {"id": "model-ok", "label": "Valid Model"}
+            ]
+        }
+        """)
+        #expect(HerdrHelperModelSection.commandReviewerOptions(saved: noisyServer, templates: []) == [
+            .init(id: "model-ok", label: "Valid Model")
+        ])
+
+        let noisyTemplate = template(
+            name: "tpl-noisy",
+            harness: "Codex",
+            display: "Codex",
+            modelAgent: "Codex",
+            models: [
+                .init(id: "", label: "Blank"),
+                .init(id: "off", label: "Off"),
+                .init(id: "bot:spoof", label: "Bot"),
+                .init(id: "model-clean", label: "Clean")
+            ]
+        )
+        #expect(HerdrHelperModelSection.commandReviewerOptions(saved: emptySettings, templates: [noisyTemplate]) == [
+            .init(id: "model-clean", label: "Clean")
+        ])
     }
 
     // MARK: - BotAgentSettings & Approval Reviewer Badges
@@ -193,6 +232,23 @@ import Testing
 
         let providerModel = HerdrClient.Approval.Reviewer(model: "fast-1", assessment: "Read-only command.", provider: "Antigravity")
         #expect(providerModel.title == "Antigravity fast-1 review")
+
+        // Invisible/control-only provider strings sanitize to nil instead of rendering empty parens or leading spaces.
+        let controlProviderBot = HerdrClient.Approval.Reviewer(
+            model: "rev-1",
+            assessment: "Looks safe.",
+            botName: "Scout",
+            provider: "\u{0000}\u{0007}\u{200B}\u{202E} "
+        )
+        #expect(controlProviderBot.resultTitle == "Reviewed by Scout")
+        #expect(controlProviderBot.title == "Scout · Command review")
+
+        let controlProviderModel = HerdrClient.Approval.Reviewer(
+            model: "fast-1",
+            assessment: "Read-only command.",
+            provider: "\u{0007}\u{001B}"
+        )
+        #expect(controlProviderModel.title == "fast-1 review")
 
         let decoded = try decodeApproval(
             tool: "run_command",
