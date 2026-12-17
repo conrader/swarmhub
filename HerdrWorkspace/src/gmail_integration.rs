@@ -2565,6 +2565,11 @@ pub(crate) fn set_bot_grant(
             if matched.is_empty() {
                 return Ok(Err(format!("No Gmail account matches \"{req}\".")));
             }
+            if matched.len() > 1 {
+                return Ok(Err(format!(
+                    "Multiple Gmail accounts match \"{req}\". Use an exact account id."
+                )));
+            }
             matched
         }
     };
@@ -3470,5 +3475,27 @@ mod tests {
     #[allow(dead_code)]
     fn _ensure_parks_import_used() -> Option<parks::State> {
         None
+    }
+
+    #[test]
+    fn set_bot_grant_rejects_ambiguous_account_match() {
+        let (_scratch, history) = crate::bots::testing::journal(&["Jarvis", "Shop"]);
+        let db = history.db().unwrap();
+        db.execute(
+            "INSERT INTO gmail_accounts(id,email,label,scopes,enabled,vault_token_key,created_ms,updated_ms)
+             VALUES('one@example.com','two@example.com','Gmail 1','readonly',1,'km1',100,100),
+                   ('gm2','one@example.com','Gmail 2','readonly',1,'km2',200,200)",
+            [],
+        )
+        .unwrap();
+        let err = set_bot_grant(&db, "Shop", "read", Some("one@example.com"), 300)
+            .unwrap()
+            .unwrap_err();
+        assert!(err.contains("Multiple Gmail accounts match"), "{err}");
+        assert!(err.contains("exact account id"), "{err}");
+        let count: i64 = db
+            .query_row("SELECT COUNT(*) FROM gmail_bot_grants", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 0);
     }
 }

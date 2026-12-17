@@ -166,10 +166,22 @@ pub(crate) fn rights_show(
         (_, None) => None,
     };
     let filter = target.as_ref().map(|b| b.name.as_str());
-    let gmail = crate::gmail_integration::list_rights(ctx.db, filter)?;
-    let gdrive = crate::gdrive_integration::list_rights(ctx.db, filter)?;
-    let gcal = crate::gcal_integration::list_rights(ctx.db, filter)?;
-    let whatsapp = crate::whatsapp_integration::list_rights(ctx.db, filter)?;
+    let mut gmail = crate::gmail_integration::list_rights(ctx.db, filter)?;
+    let mut gdrive = crate::gdrive_integration::list_rights(ctx.db, filter)?;
+    let mut gcal = crate::gcal_integration::list_rights(ctx.db, filter)?;
+    let mut whatsapp = crate::whatsapp_integration::list_rights(ctx.db, filter)?;
+    if actor.is_some_and(|caller| !caller.main) {
+        let has_grants = |account: &Value| {
+            account
+                .get("grants")
+                .and_then(Value::as_array)
+                .is_some_and(|g| !g.is_empty())
+        };
+        gmail.retain(has_grants);
+        gdrive.retain(has_grants);
+        gcal.retain(has_grants);
+        whatsapp.retain(has_grants);
+    }
     let body = json!({
         "bot": target.as_ref().map(|b| json!({ "id": b.id, "name": b.name })),
         "gmail": gmail,
@@ -785,5 +797,58 @@ mod tests {
         let agent = bot_agent_settings::for_bot(&history.db().unwrap(), &shop_before.id).unwrap();
         assert_eq!(agent.autonomy, None);
         assert_eq!(agent.context_rotation_tokens, None);
+    }
+
+    #[test]
+    fn non_main_bot_rights_show_hides_ungranted_accounts() {
+        let (_scratch, history) = testing::journal(&["Jarvis", "Shop", "Infra"]);
+        seed_integrations(&history);
+        let jarvis = testing::bot(&history, "Jarvis");
+        let shop = testing::bot(&history, "Shop");
+
+        // Grant Shop access to gm1 only, and Infra access to gm2 and gdrive.
+        write(&history, |ctx| {
+            rights_set(
+                ctx,
+                Some(&jarvis),
+                "gmail",
+                "Shop",
+                "read",
+                Some("gm1"),
+                None,
+            )
+        })
+        .unwrap()
+        .unwrap();
+        write(&history, |ctx| {
+            rights_set(
+                ctx,
+                Some(&jarvis),
+                "gmail",
+                "Infra",
+                "read",
+                Some("gm2"),
+                None,
+            )
+        })
+        .unwrap()
+        .unwrap();
+        write(&history, |ctx| {
+            rights_set(ctx, Some(&jarvis), "gdrive", "Infra", "read", None, None)
+        })
+        .unwrap()
+        .unwrap();
+
+        let shown = write(&history, |ctx| rights_show(ctx, Some(&shop), None))
+            .unwrap()
+            .unwrap();
+        let view: Value = serde_json::from_str(&shown).unwrap();
+        let gmail = view["gmail"].as_array().unwrap();
+        assert_eq!(gmail.len(), 1);
+        assert_eq!(gmail[0]["id"], "gm1");
+        assert_eq!(gmail[0]["email"], "work@example.com");
+        assert!(view["gdrive"].as_array().unwrap().is_empty());
+        assert!(view["gcal"].as_array().unwrap().is_empty());
+        assert!(view["whatsapp"].as_array().unwrap().is_empty());
     }
 }

@@ -904,7 +904,7 @@ pub(crate) fn validate_settings_patch(
             Some(Some(tokens))
         }
     };
-    if patch.document_read_only == Some(false) {
+    if patch.document_read_only == Some(false) && current.document_read_only {
         return Ok(Err("This role keeps read-only document access.".into()));
     }
     if patch.review_every_tool == Some(false) && current.reviewed_role.is_some() {
@@ -916,8 +916,8 @@ pub(crate) fn validate_settings_patch(
     let next_review = patch.review_every_tool.unwrap_or(current.review_every_tool);
     let next_auto = match (patch.auto_mode, patch.review_every_tool) {
         (Some(auto_mode), _) => auto_mode,
-        (None, Some(review)) => !review,
-        (None, None) => current.auto_mode,
+        (None, Some(true)) => false,
+        (None, Some(false)) | (None, None) => current.auto_mode,
     };
     if next_review && next_auto {
         return Ok(Err(
@@ -1337,5 +1337,90 @@ mod tests {
         assert_eq!(policy.review, None);
         core.abort();
         server.abort();
+    }
+
+    #[test]
+    fn validate_patch_keeps_auto_mode_false_when_disabling_review_every_tool() {
+        let (_scratch, history) = crate::bots::testing::journal(&["Jarvis", "Shop"]);
+        let shop = crate::bots::testing::bot(&history, "Shop");
+        crate::bots::write(&history, |ctx| {
+            let db = ctx.db;
+            let validated = validate_settings_patch(
+                db,
+                &shop.id,
+                &AgentSettingsPatch {
+                    auto_mode: Some(false),
+                    review_every_tool: Some(true),
+                    ..Default::default()
+                },
+            )?
+            .unwrap();
+            apply_validated_settings_patch(ctx, &shop, &validated)?;
+
+            let patch = validate_settings_patch(
+                db,
+                &shop.id,
+                &AgentSettingsPatch {
+                    review_every_tool: Some(false),
+                    ..Default::default()
+                },
+            )?
+            .unwrap();
+            assert!(!patch.next_review);
+            assert!(!patch.next_auto);
+            let updated = apply_validated_settings_patch(ctx, &shop, &patch)?;
+            assert!(!updated.auto_mode);
+            assert!(!updated.review_every_tool);
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn validate_patch_document_read_only_false_noop_when_unset_and_rejected_when_set() {
+        let (_scratch, history) = crate::bots::testing::journal(&["Jarvis", "Shop"]);
+        let shop = crate::bots::testing::bot(&history, "Shop");
+        crate::bots::write(&history, |ctx| {
+            let db = ctx.db;
+            // Currently false: passing document_read_only=false is a no-op success.
+            let noop = validate_settings_patch(
+                db,
+                &shop.id,
+                &AgentSettingsPatch {
+                    document_read_only: Some(false),
+                    ..Default::default()
+                },
+            )?
+            .unwrap();
+            let after_noop = apply_validated_settings_patch(ctx, &shop, &noop)?;
+            assert!(!after_noop.document_read_only);
+
+            // Enable document_read_only=true, then disabling it is rejected.
+            let enable = validate_settings_patch(
+                db,
+                &shop.id,
+                &AgentSettingsPatch {
+                    document_read_only: Some(true),
+                    ..Default::default()
+                },
+            )?
+            .unwrap();
+            let after_enable = apply_validated_settings_patch(ctx, &shop, &enable)?;
+            assert!(after_enable.document_read_only);
+
+            let Err(err) = validate_settings_patch(
+                db,
+                &shop.id,
+                &AgentSettingsPatch {
+                    document_read_only: Some(false),
+                    ..Default::default()
+                },
+            )? else {
+                panic!("expected document_read_only=false to be rejected once set");
+            };
+            assert!(err.contains("read-only document access"), "{err}");
+            Ok(())
+        })
+        .unwrap();
     }
 }

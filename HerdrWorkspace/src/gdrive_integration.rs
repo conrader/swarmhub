@@ -2080,6 +2080,11 @@ pub(crate) fn set_bot_grant(
             if matched.is_empty() {
                 return Ok(Err(format!("No Google Drive account matches \"{req}\".")));
             }
+            if matched.len() > 1 {
+                return Ok(Err(format!(
+                    "Multiple Google Drive accounts match \"{req}\". Use an exact account id."
+                )));
+            }
             matched
         }
     };
@@ -3095,6 +3100,28 @@ mod tests {
         assert!(unknown_html.contains("Google sign-in incomplete"));
 
         server.abort();
+    }
+
+    #[test]
+    fn set_bot_grant_rejects_ambiguous_account_match() {
+        let (_scratch, history) = crate::bots::testing::journal(&["Jarvis", "Shop"]);
+        let db = history.db().unwrap();
+        db.execute(
+            "INSERT INTO gdrive_accounts(id,email,label,scopes,enabled,vault_token_key,created_ms,updated_ms)
+             VALUES('one@example.com','two@example.com','Drive 1','drive',1,'kd1',100,100),
+                   ('gd2','one@example.com','Drive 2','drive',1,'kd2',200,200)",
+            [],
+        )
+        .unwrap();
+        let err = set_bot_grant(&db, "Shop", "read", Some("one@example.com"), 300)
+            .unwrap()
+            .unwrap_err();
+        assert!(err.contains("Multiple Google Drive accounts match"), "{err}");
+        assert!(err.contains("exact account id"), "{err}");
+        let count: i64 = db
+            .query_row("SELECT COUNT(*) FROM gdrive_bot_grants", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 0);
     }
 }
 

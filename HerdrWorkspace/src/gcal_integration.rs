@@ -2563,6 +2563,11 @@ pub(crate) fn set_bot_grant(
             if matched.is_empty() {
                 return Ok(Err(format!("No Google Calendar account matches \"{req}\".")));
             }
+            if matched.len() > 1 {
+                return Ok(Err(format!(
+                    "Multiple Google Calendar accounts match \"{req}\". Use an exact account id."
+                )));
+            }
             matched
         }
     };
@@ -3498,6 +3503,28 @@ mod tests {
             "team.cal@group.calendar.google.com"
         );
         assert_eq!(valid_event_id("evt_123.abc").unwrap(), "evt_123.abc");
+    }
+
+    #[test]
+    fn set_bot_grant_rejects_ambiguous_account_match() {
+        let (_scratch, history) = crate::bots::testing::journal(&["Jarvis", "Shop"]);
+        let db = history.db().unwrap();
+        db.execute(
+            "INSERT INTO gcal_accounts(id,email,label,scopes,default_calendar_id,timezone,enabled,vault_token_key,created_ms,updated_ms)
+             VALUES('one@example.com','two@example.com','Cal 1','calendar','primary','UTC',1,'kc1',100,100),
+                   ('gc2','one@example.com','Cal 2','calendar','primary','UTC',1,'kc2',200,200)",
+            [],
+        )
+        .unwrap();
+        let err = set_bot_grant(&db, "Shop", "read", Some("one@example.com"), 300)
+            .unwrap()
+            .unwrap_err();
+        assert!(err.contains("Multiple Google Calendar accounts match"), "{err}");
+        assert!(err.contains("exact account id"), "{err}");
+        let count: i64 = db
+            .query_row("SELECT COUNT(*) FROM gcal_bot_grants", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 0);
     }
 }
 
