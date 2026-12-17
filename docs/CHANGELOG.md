@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.8.220 (build 254)
+
+- Adds direct WhatsApp sending with per-bot `read_send` and `send_only` access grants, the `whatsapp_send` MCP tool and CLI command, and Mac/iOS Integrations Hub grant controls.
+- Hardens draft-card `"Send it"` approval dispatch for preamble-wrapped and multi-line JSON replies while preventing automatic or spoofed tasks from approving cards.
+- Reports distinct WhatsApp `reconnecting` and `disconnected` status errors instead of misleading `Permission denied` failures when an account is temporarily offline.
+- Pairs with workspace server 0.2.127.
+
 ## 0.8.219 (build 253)
 
 - Adds LINE integration (Phase 2) with Messaging API support, per-bot access grants, draft approval workflows, MCP tools, and Mac Integrations Hub management UI.
