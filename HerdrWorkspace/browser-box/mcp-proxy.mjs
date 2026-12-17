@@ -21,6 +21,12 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
+import {
+  formatFileUploadFallbackResult,
+  resolveBoxFilePaths,
+} from "./file-upload.mjs";
+
+export { formatFileUploadFallbackResult, resolveBoxFilePaths };
 
 const execFileAsync = promisify(execFileCb);
 const TEMP_PREFIX = ".swarmhub-tmp-";
@@ -186,65 +192,6 @@ export function listBoxFiles(filesDir = process.env.SWARMHUB_FILES_DIR || "/file
   }
   files.sort((a, b) => b.modified_ms - a.modified_ms || a.name.localeCompare(b.name));
   return files;
-}
-
-export function resolveBoxFilePaths(filesDir, rawPaths) {
-  if (rawPaths === undefined || rawPaths === null) return { ok: true, paths: rawPaths };
-  if (!Array.isArray(rawPaths)) {
-    return { ok: false, error: "paths must be an array of file paths inside /files." };
-  }
-  let realRoot;
-  try {
-    realRoot = fs.realpathSync(filesDir);
-  } catch {
-    return { ok: false, error: "Browser Box files directory is not available." };
-  }
-  const rootPrefix = realRoot.endsWith(path.sep) ? realRoot : realRoot + path.sep;
-  const resolved = [];
-  for (const raw of rawPaths) {
-    if (typeof raw !== "string" || !raw.trim()) {
-      return { ok: false, error: "Each upload path must be a non-empty file name or /files/<name> path." };
-    }
-    const candidate = raw.includes("/")
-      ? (raw.startsWith("/files/") ? path.join(realRoot, raw.slice("/files/".length)) : path.resolve(realRoot, raw))
-      : path.join(realRoot, raw);
-    const rel = path.relative(realRoot, candidate);
-    if (!rel || rel === "." || rel === ".." || rel.startsWith(".." + path.sep) || path.isAbsolute(rel)) {
-      return {
-        ok: false,
-        error: "Files for upload must be inside /files. Use browser_list_files to see available files.",
-      };
-    }
-    let stat;
-    try {
-      stat = fs.lstatSync(candidate);
-    } catch {
-      return {
-        ok: false,
-        error: `File not found in /files: ${raw}. Use browser_list_files to see available files.`,
-      };
-    }
-    if (stat.isSymbolicLink() || !stat.isFile()) {
-      return {
-        ok: false,
-        error: "Only regular files inside /files can be uploaded.",
-      };
-    }
-    let realTarget;
-    try {
-      realTarget = fs.realpathSync(candidate);
-    } catch {
-      return { ok: false, error: `Could not access file in /files: ${raw}.` };
-    }
-    if (!realTarget.startsWith(rootPrefix)) {
-      return {
-        ok: false,
-        error: "Files for upload must be inside /files. Use browser_list_files to see available files.",
-      };
-    }
-    resolved.push(realTarget);
-  }
-  return { ok: true, paths: resolved };
 }
 
 function shortHost(urlString) {
@@ -679,6 +626,9 @@ export function startMcpProxy(options = {}) {
     ...(hasFilesDir ? ["--output-dir", filesDir] : []),
   ];
   const controlPort = Number(options.controlPort || process.env.CONTROL_PORT || 9224);
+  const fileUploadTimeoutMs = Number(
+    options.fileUploadTimeoutMs ?? process.env.SWARMHUB_FILE_UPLOAD_TIMEOUT_MS ?? 10000,
+  );
   const input = options.stdin || process.stdin;
   const output = options.stdout || process.stdout;
   const errOut = options.stderr || process.stderr;
@@ -696,6 +646,24 @@ export function startMcpProxy(options = {}) {
   child.stderr.on("data", (chunk) => errOut.write(chunk));
 
   const toolsListIds = new Set();
+  const pendingFileUploads = new Map();
+  const swallowedFileUploadIds = new Set();
+
+  function trackSwallowedId(idKey) {
+    swallowedFileUploadIds.add(idKey);
+    if (swallowedFileUploadIds.size > 200) {
+      const oldest = swallowedFileUploadIds.values().next().value;
+      swallowedFileUploadIds.delete(oldest);
+    }
+  }
+
+  function clearPendingFileUploads() {
+    for (const entry of pendingFileUploads.values()) {
+      if (entry.timer) clearTimeout(entry.timer);
+    }
+    pendingFileUploads.clear();
+  }
+  child.on("exit", clearPendingFileUploads);
 
   function writeClient(obj) {
     output.write(JSON.stringify(obj) + "\n");
@@ -723,6 +691,38 @@ export function startMcpProxy(options = {}) {
     sendToolContent(id, [{ type: "text", text }], isError);
   }
 
+  async function runFileUploadFallback(entry, originalReply) {
+    const payload = {
+      ...(entry.resolvedPaths !== undefined ? { paths: entry.resolvedPaths } : {}),
+      cancel: entry.cancel,
+    };
+    let fallbackRes = null;
+    let fallbackErr = "";
+    try {
+      fallbackRes = await postControl(controlPort, "/file-upload", payload, 15000);
+    } catch (err) {
+      fallbackErr = err instanceof Error ? err.message : String(err);
+    }
+
+    if (fallbackRes && fallbackRes.ok === true) {
+      const formatted = formatFileUploadFallbackResult(fallbackRes);
+      sendToolResult(entry.id, formatted.text, formatted.isError);
+      return;
+    }
+
+    if (originalReply) {
+      writeClient(originalReply);
+      return;
+    }
+
+    const detail = fallbackRes?.error || fallbackErr || "no upload target found";
+    sendToolResult(
+      entry.id,
+      `File upload timed out waiting for Playwright's file chooser and fallback failed: ${detail}`,
+      true,
+    );
+  }
+
   attachLineReader(child.stdout, (line) => {
     let msg;
     try {
@@ -732,6 +732,22 @@ export function startMcpProxy(options = {}) {
       return;
     }
     const idKey = msg && msg.id !== undefined && msg.id !== null ? JSON.stringify(msg.id) : null;
+    if (idKey && swallowedFileUploadIds.has(idKey)) {
+      swallowedFileUploadIds.delete(idKey);
+      return;
+    }
+    if (idKey && pendingFileUploads.has(idKey)) {
+      const entry = pendingFileUploads.get(idKey);
+      pendingFileUploads.delete(idKey);
+      if (entry.timer) clearTimeout(entry.timer);
+      const isFailure = Boolean(msg.error || msg.result?.isError);
+      if (!isFailure) {
+        output.write(line + "\n");
+        return;
+      }
+      runFileUploadFallback(entry, msg).catch(() => writeClient(msg));
+      return;
+    }
     if (idKey && toolsListIds.has(idKey)) {
       toolsListIds.delete(idKey);
       if (msg.result && Array.isArray(msg.result.tools)) {
@@ -828,7 +844,55 @@ export function startMcpProxy(options = {}) {
         return;
       }
 
-      if ((name === "browser_file_upload" || name === "browser_drop") && toolArgs.paths !== undefined) {
+      if (name === "browser_file_upload") {
+        let resolvedPaths = undefined;
+        const isCancel =
+          toolArgs.paths === undefined ||
+          toolArgs.paths === null ||
+          (Array.isArray(toolArgs.paths) && toolArgs.paths.length === 0);
+        if (toolArgs.paths !== undefined && toolArgs.paths !== null) {
+          const checked = resolveBoxFilePaths(filesDir, toolArgs.paths);
+          if (!checked.ok) {
+            sendToolResult(msg.id, checked.error, true);
+            return;
+          }
+          resolvedPaths = checked.paths;
+          msg = {
+            ...msg,
+            params: {
+              ...msg.params,
+              arguments: {
+                ...toolArgs,
+                paths: checked.paths,
+              },
+            },
+          };
+        }
+        if (msg.id !== undefined && msg.id !== null) {
+          const idKey = JSON.stringify(msg.id);
+          swallowedFileUploadIds.delete(idKey);
+          const existing = pendingFileUploads.get(idKey);
+          if (existing?.timer) {
+            clearTimeout(existing.timer);
+          }
+          const entry = {
+            id: msg.id,
+            resolvedPaths,
+            cancel: isCancel,
+            timer: null,
+          };
+          if (fileUploadTimeoutMs > 0) {
+            entry.timer = setTimeout(() => {
+              if (!pendingFileUploads.has(idKey)) return;
+              pendingFileUploads.delete(idKey);
+              trackSwallowedId(idKey);
+              runFileUploadFallback(entry, null).catch(() => {});
+            }, fileUploadTimeoutMs);
+            entry.timer.unref?.();
+          }
+          pendingFileUploads.set(idKey, entry);
+        }
+      } else if (name === "browser_drop" && toolArgs.paths !== undefined) {
         const checked = resolveBoxFilePaths(filesDir, toolArgs.paths);
         if (!checked.ok) {
           sendToolResult(msg.id, checked.error, true);
