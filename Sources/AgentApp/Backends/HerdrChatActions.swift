@@ -85,8 +85,13 @@ extension HerdrClient {
 
             private var providerLabel: String? {
                 guard let raw = provider else { return nil }
-                let clean = Approval.visible(raw).trimmingCharacters(in: .whitespacesAndNewlines)
-                return clean.isEmpty ? nil : clean
+                let stripped = String(raw.unicodeScalars.filter { scalar in
+                    switch scalar.properties.generalCategory {
+                    case .control, .format, .lineSeparator, .paragraphSeparator: return false
+                    default: return true
+                    }
+                }).trimmingCharacters(in: .whitespacesAndNewlines)
+                return stripped.isEmpty ? nil : Approval.visible(stripped)
             }
 
             private var modelLabel: String {
