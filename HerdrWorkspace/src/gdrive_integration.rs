@@ -1983,6 +1983,155 @@ fn parse_cli_args(args: &[String]) -> Result<Command, Box<dyn std::error::Error>
     }
 }
 
+/// Lists all connected Google Drive accounts and their per-bot grants (optionally filtered to one bot name).
+pub(crate) fn list_rights(
+    db: &Connection,
+    bot_filter: Option<&str>,
+) -> rusqlite::Result<Vec<Value>> {
+    let mut stmt = db.prepare(
+        "SELECT id, email, label, scopes, root_folder_id, enabled
+         FROM gdrive_accounts
+         ORDER BY created_ms ASC, email COLLATE NOCASE",
+    )?;
+    let accounts: Vec<(String, String, String, String, Option<String>, bool)> = stmt
+        .query_map([], |row| {
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+                row.get::<_, i64>(5)? != 0,
+            ))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut grant_stmt = db.prepare(
+        "SELECT bot_name, access FROM gdrive_bot_grants
+         WHERE account_id = ?1
+         ORDER BY bot_name COLLATE NOCASE",
+    )?;
+    let mut out = Vec::with_capacity(accounts.len());
+    for (id, email, label, scopes, root_folder_id, enabled) in accounts {
+        let grants: Vec<Value> = grant_stmt
+            .query_map([&id], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+            .into_iter()
+            .filter(|(name, _)| bot_filter.is_none_or(|wanted| name.eq_ignore_ascii_case(wanted)))
+            .map(|(bot_name, access)| json!({ "bot_name": bot_name, "access": access }))
+            .collect();
+        out.push(json!({
+            "id": id,
+            "email": email,
+            "label": label,
+            "scopes": scopes,
+            "root_folder_id": root_folder_id,
+            "enabled": enabled,
+            "grants": grants,
+        }));
+    }
+    Ok(out)
+}
+
+/// Sets or revokes (`"none"`) a bot's Google Drive grant on the target account(s) inside an open transaction.
+pub(crate) fn set_bot_grant(
+    db: &Connection,
+    bot_name: &str,
+    access: &str,
+    account: Option<&str>,
+    now_ms: i64,
+) -> rusqlite::Result<Result<Vec<Value>, String>> {
+    let canonical_bot = bot_name.trim();
+    if canonical_bot.is_empty() || canonical_bot.len() > 120 || canonical_bot.chars().any(char::is_control) {
+        return Ok(Err("Bot name in grants map is invalid.".into()));
+    }
+    let level = access.trim().to_ascii_lowercase();
+    if !valid_access(&level) {
+        return Ok(Err("Grant access must be 'none', 'read', or 'read_write'.".into()));
+    }
+    let mut stmt = db.prepare(
+        "SELECT id, email, label FROM gdrive_accounts ORDER BY created_ms ASC, email COLLATE NOCASE",
+    )?;
+    let accounts: Vec<(String, String, String)> = stmt
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    if accounts.is_empty() {
+        return Ok(Err("No Google Drive accounts are connected.".into()));
+    }
+    let targets: Vec<(String, String, String)> = match account.map(str::trim).filter(|s| !s.is_empty()) {
+        None => {
+            if accounts.len() == 1 {
+                accounts
+            } else {
+                let emails: Vec<&str> = accounts.iter().map(|(_, email, _)| email.as_str()).collect();
+                return Ok(Err(format!(
+                    "Multiple Google Drive accounts are connected ({}). Specify --account EMAIL_OR_ID or --account all.",
+                    emails.join(", ")
+                )));
+            }
+        }
+        Some(req) if req.eq_ignore_ascii_case("all") => accounts,
+        Some(req) => {
+            let matched: Vec<_> = accounts
+                .into_iter()
+                .filter(|(id, email, _)| id == req || email.eq_ignore_ascii_case(req))
+                .collect();
+            if matched.is_empty() {
+                return Ok(Err(format!("No Google Drive account matches \"{req}\".")));
+            }
+            if matched.len() > 1 {
+                return Ok(Err(format!(
+                    "Multiple Google Drive accounts match \"{req}\". Use an exact account id."
+                )));
+            }
+            matched
+        }
+    };
+    let mut updated = Vec::with_capacity(targets.len());
+    for (account_id, email, label) in targets {
+        let previous: String = db
+            .query_row(
+                "SELECT access FROM gdrive_bot_grants
+                 WHERE account_id = ?1 AND lower(bot_name) = lower(?2)
+                 ORDER BY updated_ms DESC LIMIT 1",
+                params![account_id, canonical_bot],
+                |row| row.get(0),
+            )
+            .optional()?
+            .unwrap_or_else(|| "none".into());
+        if level == "none" {
+            db.execute(
+                "DELETE FROM gdrive_bot_grants
+                 WHERE account_id = ?1 AND lower(bot_name) = lower(?2)",
+                params![account_id, canonical_bot],
+            )?;
+        } else {
+            db.execute(
+                "INSERT INTO gdrive_bot_grants (account_id, bot_name, access, updated_ms)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(account_id, bot_name) DO UPDATE SET
+                     bot_name = excluded.bot_name,
+                     access = excluded.access,
+                     updated_ms = excluded.updated_ms",
+                params![account_id, canonical_bot, level, now_ms],
+            )?;
+        }
+        db.execute(
+            "UPDATE gdrive_accounts SET updated_ms = ?2 WHERE id = ?1",
+            params![account_id, now_ms],
+        )?;
+        updated.push(json!({
+            "account_id": account_id,
+            "email": email,
+            "label": label,
+            "previous": previous,
+            "access": level,
+        }));
+    }
+    Ok(Ok(updated))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2951,6 +3100,28 @@ mod tests {
         assert!(unknown_html.contains("Google sign-in incomplete"));
 
         server.abort();
+    }
+
+    #[test]
+    fn set_bot_grant_rejects_ambiguous_account_match() {
+        let (_scratch, history) = crate::bots::testing::journal(&["Jarvis", "Shop"]);
+        let db = history.db().unwrap();
+        db.execute(
+            "INSERT INTO gdrive_accounts(id,email,label,scopes,enabled,vault_token_key,created_ms,updated_ms)
+             VALUES('one@example.com','two@example.com','Drive 1','drive',1,'kd1',100,100),
+                   ('gd2','one@example.com','Drive 2','drive',1,'kd2',200,200)",
+            [],
+        )
+        .unwrap();
+        let err = set_bot_grant(&db, "Shop", "read", Some("one@example.com"), 300)
+            .unwrap()
+            .unwrap_err();
+        assert!(err.contains("Multiple Google Drive accounts match"), "{err}");
+        assert!(err.contains("exact account id"), "{err}");
+        let count: i64 = db
+            .query_row("SELECT COUNT(*) FROM gdrive_bot_grants", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 0);
     }
 }
 

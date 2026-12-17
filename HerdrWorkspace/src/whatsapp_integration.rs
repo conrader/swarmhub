@@ -3061,6 +3061,236 @@ pub(crate) fn parse_cli(args: &[String]) -> Result<Command, String> {
     }
 }
 
+/// Lists all connected WhatsApp accounts and their per-bot grants (optionally filtered to one bot name).
+pub(crate) fn list_rights(
+    db: &Connection,
+    bot_filter: Option<&str>,
+) -> rusqlite::Result<Vec<Value>> {
+    let mut stmt = db.prepare(
+        "SELECT id, label, phone_number, jid, status, enabled, ingest_groups, self_chat_drafts
+         FROM whatsapp_accounts
+         ORDER BY created_ms ASC, id ASC",
+    )?;
+    let accounts: Vec<(String, String, Option<String>, Option<String>, String, bool, bool, bool)> =
+        stmt.query_map([], |row| {
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+                row.get::<_, i64>(5)? != 0,
+                row.get::<_, i64>(6)? != 0,
+                row.get::<_, i64>(7)? != 0,
+            ))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut grant_stmt = db.prepare(
+        "SELECT bot_name, access, allow_groups FROM whatsapp_bot_grants
+         WHERE account_id = ?1
+         ORDER BY lower(bot_name) ASC",
+    )?;
+    let mut out = Vec::with_capacity(accounts.len());
+    for (id, label, phone_number, jid, status, enabled, ingest_groups, self_chat_drafts) in accounts {
+        let grants: Vec<Value> = grant_stmt
+            .query_map([&id], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(2)? != 0,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+            .into_iter()
+            .filter(|(name, _, _)| bot_filter.is_none_or(|wanted| name.eq_ignore_ascii_case(wanted)))
+            .map(|(bot_name, access, allow_groups)| {
+                json!({
+                    "bot_name": bot_name,
+                    "access": access,
+                    "allow_groups": allow_groups,
+                })
+            })
+            .collect();
+        out.push(json!({
+            "id": id,
+            "label": label,
+            "phone_number": phone_number,
+            "jid": jid,
+            "status": status,
+            "enabled": enabled,
+            "ingest_groups": ingest_groups,
+            "self_chat_drafts": self_chat_drafts,
+            "grants": grants,
+        }));
+    }
+    Ok(out)
+}
+
+/// Sets or revokes (`"none"`) a bot's WhatsApp grant on the target account(s) inside an open transaction.
+pub(crate) fn set_bot_grant(
+    db: &Connection,
+    bot_name: &str,
+    access: &str,
+    account: Option<&str>,
+    allow_groups: Option<bool>,
+    now_ms: i64,
+) -> rusqlite::Result<Result<Vec<Value>, String>> {
+    let canonical_bot = bot_name.trim();
+    if canonical_bot.is_empty()
+        || canonical_bot.chars().count() > 80
+        || canonical_bot.chars().any(char::is_control)
+    {
+        return Ok(Err("bot_name must be 1 to 80 plain characters.".into()));
+    }
+    let level = match validate_access(access) {
+        Ok(v) => v,
+        Err(err) => return Ok(Err(err)),
+    };
+    let mut stmt = db.prepare(
+        "SELECT id, label, phone_number, jid, status, enabled
+         FROM whatsapp_accounts
+         ORDER BY created_ms ASC, id ASC",
+    )?;
+    let accounts: Vec<(String, String, Option<String>, Option<String>, String, bool)> = stmt
+        .query_map([], |row| {
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+                row.get::<_, i64>(5)? != 0,
+            ))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    if accounts.is_empty() {
+        return Ok(Err("No WhatsApp accounts are connected.".into()));
+    }
+    let targets: Vec<(String, String, Option<String>, Option<String>, String, bool)> =
+        match account.map(str::trim).filter(|s| !s.is_empty()) {
+            None => {
+                if accounts.len() == 1 {
+                    accounts
+                } else {
+                    let labels: Vec<String> = accounts
+                        .iter()
+                        .map(|(id, label, phone, _, _, _)| {
+                            phone
+                                .as_deref()
+                                .map(|p| format!("{id} ({label}, {p})"))
+                                .unwrap_or_else(|| format!("{id} ({label})"))
+                        })
+                        .collect();
+                    return Ok(Err(format!(
+                        "Multiple WhatsApp accounts are connected ({}). Specify --account ID_OR_PHONE_OR_LABEL or --account all.",
+                        labels.join(", ")
+                    )));
+                }
+            }
+            Some(req) if req.eq_ignore_ascii_case("all") => accounts,
+            Some(req) => {
+                let norm_phone = |s: &str| {
+                    s.chars()
+                        .filter(|c| !c.is_whitespace() && *c != '+')
+                        .collect::<String>()
+                };
+                let req_phone = norm_phone(req);
+                let matched: Vec<_> = accounts
+                    .into_iter()
+                    .filter(|(id, label, phone, jid, _, _)| {
+                        id == req
+                            || label.eq_ignore_ascii_case(req)
+                            || jid.as_deref().is_some_and(|j| j.eq_ignore_ascii_case(req))
+                            || phone.as_deref().is_some_and(|p| {
+                                p.eq_ignore_ascii_case(req)
+                                    || (!req_phone.is_empty() && norm_phone(p) == req_phone)
+                            })
+                    })
+                    .collect();
+                if matched.is_empty() {
+                    return Ok(Err(format!("No WhatsApp account matches \"{req}\".")));
+                }
+                if matched.len() > 1 {
+                    return Ok(Err(format!(
+                        "Multiple WhatsApp accounts match \"{req}\". Use an exact account id."
+                    )));
+                }
+                matched
+            }
+        };
+
+    // Validate pairing before any mutation so partial writes never occur.
+    if level != "none" {
+        for (_, label, _, jid, status, enabled) in &targets {
+            if jid.is_none() || status != "connected" || !enabled {
+                return Ok(Err(format!(
+                    "Pair and connect WhatsApp account \"{label}\" before granting access."
+                )));
+            }
+        }
+    }
+
+    let mut updated = Vec::with_capacity(targets.len());
+    for (account_id, label, phone_number, _, _, _) in targets {
+        let existing: Option<(String, bool)> = db
+            .query_row(
+                "SELECT access, allow_groups FROM whatsapp_bot_grants
+                 WHERE account_id = ?1 AND lower(bot_name) = lower(?2)
+                 ORDER BY updated_ms DESC LIMIT 1",
+                params![account_id, canonical_bot],
+                |row| Ok((row.get(0)?, row.get::<_, i64>(1)? != 0)),
+            )
+            .optional()?;
+        let (previous, prev_groups) = existing.unwrap_or_else(|| ("none".into(), false));
+        let next_groups = if level == "none" {
+            false
+        } else {
+            allow_groups.unwrap_or(prev_groups)
+        };
+        if level == "none" {
+            db.execute(
+                "DELETE FROM whatsapp_bot_grants
+                 WHERE account_id = ?1 AND lower(bot_name) = lower(?2)",
+                params![account_id, canonical_bot],
+            )?;
+        } else {
+            db.execute(
+                "DELETE FROM whatsapp_bot_grants
+                 WHERE account_id = ?1 AND lower(bot_name) = lower(?2) AND bot_name != ?2",
+                params![account_id, canonical_bot],
+            )?;
+            db.execute(
+                "INSERT INTO whatsapp_bot_grants (account_id, bot_name, access, allow_groups, updated_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(account_id, bot_name) DO UPDATE SET
+                   access = excluded.access,
+                   allow_groups = excluded.allow_groups,
+                   updated_ms = excluded.updated_ms",
+                params![
+                    account_id,
+                    canonical_bot,
+                    level,
+                    if next_groups { 1 } else { 0 },
+                    now_ms
+                ],
+            )?;
+        }
+        db.execute(
+            "UPDATE whatsapp_accounts SET updated_ms = ?2 WHERE id = ?1",
+            params![account_id, now_ms],
+        )?;
+        updated.push(json!({
+            "account_id": account_id,
+            "label": label,
+            "phone_number": phone_number,
+            "previous": previous,
+            "access": level,
+            "allow_groups": next_groups,
+        }));
+    }
+    Ok(Ok(updated))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

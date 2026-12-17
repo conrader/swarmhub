@@ -3464,6 +3464,156 @@ pub(crate) fn cli() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+/// Lists all connected Gmail accounts and their per-bot grants (optionally filtered to one bot name).
+pub(crate) fn list_rights(
+    db: &Connection,
+    bot_filter: Option<&str>,
+) -> rusqlite::Result<Vec<Value>> {
+    let mut stmt = db.prepare(
+        "SELECT id, email, label, scopes, enabled
+         FROM gmail_accounts
+         ORDER BY created_ms ASC, email COLLATE NOCASE",
+    )?;
+    let accounts: Vec<(String, String, String, String, bool)> = stmt
+        .query_map([], |row| {
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get::<_, i64>(4)? != 0,
+            ))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut grant_stmt = db.prepare(
+        "SELECT bot_name, access FROM gmail_bot_grants
+         WHERE account_id = ?1
+         ORDER BY bot_name COLLATE NOCASE",
+    )?;
+    let mut out = Vec::with_capacity(accounts.len());
+    for (id, email, label, scopes, enabled) in accounts {
+        let grants: Vec<Value> = grant_stmt
+            .query_map([&id], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+            .into_iter()
+            .filter(|(name, _)| bot_filter.is_none_or(|wanted| name.eq_ignore_ascii_case(wanted)))
+            .map(|(bot_name, access)| json!({ "bot_name": bot_name, "access": access }))
+            .collect();
+        out.push(json!({
+            "id": id,
+            "email": email,
+            "label": label,
+            "scopes": scopes,
+            "enabled": enabled,
+            "grants": grants,
+        }));
+    }
+    Ok(out)
+}
+
+/// Sets or revokes (`"none"`) a bot's Gmail grant on the target account(s) inside an open transaction.
+pub(crate) fn set_bot_grant(
+    db: &Connection,
+    bot_name: &str,
+    access: &str,
+    account: Option<&str>,
+    now_ms: i64,
+) -> rusqlite::Result<Result<Vec<Value>, String>> {
+    let canonical_bot = bot_name.trim();
+    if !valid_bot_name(canonical_bot) {
+        return Ok(Err("Invalid bot_name in Gmail grants.".into()));
+    }
+    let level = access.trim().to_ascii_lowercase();
+    if !valid_access(&level) {
+        return Ok(Err("Invalid Gmail grant access tier.".into()));
+    }
+    let mut stmt = db.prepare(
+        "SELECT id, email, label FROM gmail_accounts ORDER BY created_ms ASC, email COLLATE NOCASE",
+    )?;
+    let accounts: Vec<(String, String, String)> = stmt
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    if accounts.is_empty() {
+        return Ok(Err("No Gmail accounts are connected.".into()));
+    }
+    let targets: Vec<(String, String, String)> = match account.map(str::trim).filter(|s| !s.is_empty()) {
+        None => {
+            if accounts.len() == 1 {
+                accounts
+            } else {
+                let emails: Vec<&str> = accounts.iter().map(|(_, email, _)| email.as_str()).collect();
+                return Ok(Err(format!(
+                    "Multiple Gmail accounts are connected ({}). Specify --account EMAIL_OR_ID or --account all.",
+                    emails.join(", ")
+                )));
+            }
+        }
+        Some(req) if req.eq_ignore_ascii_case("all") => accounts,
+        Some(req) => {
+            let matched: Vec<_> = accounts
+                .into_iter()
+                .filter(|(id, email, _)| id == req || email.eq_ignore_ascii_case(req))
+                .collect();
+            if matched.is_empty() {
+                return Ok(Err(format!("No Gmail account matches \"{req}\".")));
+            }
+            if matched.len() > 1 {
+                return Ok(Err(format!(
+                    "Multiple Gmail accounts match \"{req}\". Use an exact account id."
+                )));
+            }
+            matched
+        }
+    };
+    let mut updated = Vec::with_capacity(targets.len());
+    for (account_id, email, label) in targets {
+        let previous: String = db
+            .query_row(
+                "SELECT access FROM gmail_bot_grants
+                 WHERE account_id = ?1 AND lower(bot_name) = lower(?2)
+                 ORDER BY updated_ms DESC LIMIT 1",
+                params![account_id, canonical_bot],
+                |row| row.get(0),
+            )
+            .optional()?
+            .unwrap_or_else(|| "none".into());
+        if level == "none" {
+            db.execute(
+                "DELETE FROM gmail_bot_grants
+                 WHERE account_id = ?1 AND lower(bot_name) = lower(?2)",
+                params![account_id, canonical_bot],
+            )?;
+        } else {
+            db.execute(
+                "DELETE FROM gmail_bot_grants
+                 WHERE account_id = ?1 AND lower(bot_name) = lower(?2) AND bot_name != ?2",
+                params![account_id, canonical_bot],
+            )?;
+            db.execute(
+                "INSERT INTO gmail_bot_grants (account_id, bot_name, access, updated_ms)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(account_id, bot_name) DO UPDATE
+                 SET access = excluded.access, updated_ms = excluded.updated_ms",
+                params![account_id, canonical_bot, level, now_ms],
+            )?;
+        }
+        db.execute(
+            "UPDATE gmail_accounts SET updated_ms = ?2 WHERE id = ?1",
+            params![account_id, now_ms],
+        )?;
+        updated.push(json!({
+            "account_id": account_id,
+            "email": email,
+            "label": label,
+            "previous": previous,
+            "access": level,
+        }));
+    }
+    Ok(Ok(updated))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5610,5 +5760,27 @@ mod tests {
     #[allow(dead_code)]
     fn _ensure_parks_import_used() -> Option<parks::State> {
         None
+    }
+
+    #[test]
+    fn set_bot_grant_rejects_ambiguous_account_match() {
+        let (_scratch, history) = crate::bots::testing::journal(&["Jarvis", "Shop"]);
+        let db = history.db().unwrap();
+        db.execute(
+            "INSERT INTO gmail_accounts(id,email,label,scopes,enabled,vault_token_key,created_ms,updated_ms)
+             VALUES('one@example.com','two@example.com','Gmail 1','readonly',1,'km1',100,100),
+                   ('gm2','one@example.com','Gmail 2','readonly',1,'km2',200,200)",
+            [],
+        )
+        .unwrap();
+        let err = set_bot_grant(&db, "Shop", "read", Some("one@example.com"), 300)
+            .unwrap()
+            .unwrap_err();
+        assert!(err.contains("Multiple Gmail accounts match"), "{err}");
+        assert!(err.contains("exact account id"), "{err}");
+        let count: i64 = db
+            .query_row("SELECT COUNT(*) FROM gmail_bot_grants", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 0);
     }
 }
