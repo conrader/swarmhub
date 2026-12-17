@@ -6,10 +6,13 @@
 //!    interactive session or posting in chat;
 //! 2. Any bot's main-chat turn hits the marathon soft threshold (>=8 tool calls, >=3 calls after 45 seconds,
 //!    >=180k context tokens, or >=6 consecutive pure-poll calls) — sends a soft nudge to wrap up & offload to a
-//!    `--worktree` helper;
-//! 3. The main bot runs a background outbox turn for more than 15 seconds while a direct person
+//!    `--worktree` helper (or a wrap-up steer when helpers are already active/delegated/unavailable);
+//! 3. A human-initiated turn has been running >=15 seconds while a new human message (including a
+//!    `queue_only` follow-up) is queued waiting behind it — sends an urgent wrap-up steer regardless of
+//!    active helpers or whether a tool call is currently executing;
+//! 4. The main bot runs a background outbox turn for more than 15 seconds while a direct person
 //!    message is waiting; or
-//! 4. The main bot runs heavy inline tools for more than 45 seconds with 0 active helpers.
+//! 5. The main bot runs heavy inline tools for more than 45 seconds with 0 active helpers.
 
 #![allow(dead_code)]
 
@@ -25,6 +28,8 @@ use std::path::Path;
 pub(crate) const HEAVY_INLINE_MS: i64 = 45_000;
 /// Background outbox turn age threshold (15 seconds) when a direct person message is waiting.
 pub(crate) const BACKGROUND_PERSON_WAITING_MS: i64 = 15_000;
+/// Active human-turn age threshold (15 seconds) when a new human message is queued waiting behind it.
+pub(crate) const HUMAN_WAITING_ON_HUMAN_TURN_MS: i64 = 15_000;
 
 /// Soft main-chat turn tool-call limit before nudging the bot to wrap up & offload to a helper.
 pub(crate) const MAIN_SOFT_TOOL_CALLS: u32 = 8;
@@ -47,6 +52,8 @@ pub(crate) const MARATHON_STEER_PREFIX: &str = "[From SwarmHub] Main-turn guardr
 pub(crate) const HEAVY_INLINE_NUDGE: &str = "[From SwarmHub] Your main session has been running inline tools for over 45s with no active helper. Offload heavy or multi-step work via `swarmhub-herdr helper start --difficulty easy|medium|hard --worktree --after \"NEXT STEP\" \"TASK\"` (or MCP `helper_start` with `after`), then finish this turn so main chat stays responsive.";
 
 pub(crate) const PERSON_WAITING_NUDGE: &str = "[From SwarmHub] A message from the person is waiting while this background turn runs (>15s). Save state and finish this turn promptly so the person gets an answer.";
+
+pub(crate) const HUMAN_WAITING_ON_HUMAN_TURN_STEER: &str = "[From SwarmHub] URGENT — A new message from the person just arrived and is queued waiting for you. Wrap up this turn concisely right now (offload any remaining work to helpers) so their new message is delivered immediately.";
 
 pub(crate) const HUMAN_PREEMPT_HELPER_STEER: &str = "[From SwarmHub] URGENT — A human message just arrived while you are handling a background helper wakeup. Pause and wrap up this background housekeeping immediately and finish this turn now so the human's message can be delivered and answered directly. Nothing is lost: the helper result stays readable via `swarmhub-herdr helper read`.";
 
@@ -175,6 +182,12 @@ fn format_marathon_soft_nudge(reasons: &str) -> String {
     )
 }
 
+fn format_marathon_soft_wrapup_nudge(reasons: &str) -> String {
+    format!(
+        "{MARATHON_STEER_PREFIX}: {reasons}. Wrap up this turn soon, stop running extra inline tool calls, and reply concisely so main chat stays responsive."
+    )
+}
+
 fn format_marathon_ceiling_nudge(reasons: &str) -> String {
     format!(
         "{MARATHON_STEER_PREFIX} ceiling reached: {reasons}. Stop starting new tool calls now, save or commit any progress, and send your concise answer immediately so this session can rotate cleanly."
@@ -212,8 +225,10 @@ pub(crate) struct Observation {
     pub turn_kind: ActiveTurnKind,
     /// Whether this background turn already received an immediate human-preemption steer.
     pub already_preempted: bool,
-    /// Whether a direct message from the person is waiting to be delivered to this bot.
+    /// Whether a due direct message from the person is waiting (`preempt_after_ms <= now`, eligible for background preemption).
     pub person_waiting: bool,
+    /// Whether any direct message from the person is pending in `person_pending` (including `queue_only` follow-ups).
+    pub person_queued: bool,
     /// Number of active (live or pending) helpers owned by this launch.
     pub active_helpers: usize,
     /// Includes helpers that already finished between watchdog ticks.
@@ -251,6 +266,10 @@ impl Observation {
     fn can_offload(&self) -> bool {
         self.helpers_enabled && !self.delegated && self.active_helpers == 0 && !self.active_native_children
     }
+
+    fn any_person_waiting(&self) -> bool {
+        self.person_waiting || self.person_queued
+    }
 }
 
 /// Why the watchdog decided to steer a bot's active main-chat turn.
@@ -259,6 +278,7 @@ pub(crate) enum NudgeReason {
     HeavyInlineTools,
     HumanPreemptBackground,
     BackgroundPersonWaiting,
+    HumanWaitingOnHumanTurn,
     MarathonSoftWarn,
     MarathonCeiling,
 }
@@ -283,9 +303,16 @@ impl Steer {
                 NudgeReason::BackgroundPersonWaiting | NudgeReason::HumanPreemptBackground => {
                     obs.background_outbox && obs.person_waiting && !obs.already_preempted
                 }
+                NudgeReason::HumanWaitingOnHumanTurn => {
+                    !obs.background_outbox
+                        && !obs.turn_kind.is_background_outbox()
+                        && obs.any_person_waiting()
+                }
                 NudgeReason::MarathonCeiling => obs.tool_running(drafts),
-                NudgeReason::HeavyInlineTools | NudgeReason::MarathonSoftWarn => {
-                    obs.tool_running(drafts) && obs.can_offload()
+                NudgeReason::HeavyInlineTools => obs.tool_running(drafts) && obs.can_offload(),
+                NudgeReason::MarathonSoftWarn => {
+                    obs.tool_running(drafts)
+                        && (!self.message.contains("helper start") || obs.can_offload())
                 }
             }
     }
@@ -299,6 +326,7 @@ struct ActiveTurn {
     baseline_tool_calls: u64,
     inline_or_waiting_nudged: bool,
     background_preempted: bool,
+    human_waiting_nudged: bool,
     marathon_soft_warned: bool,
     marathon_ceiling_hit: bool,
 }
@@ -408,6 +436,7 @@ impl TurnGuard {
                     baseline_tool_calls: total_tools.saturating_sub(recent_tools),
                     inline_or_waiting_nudged: false,
                     background_preempted: false,
+                    human_waiting_nudged: false,
                     marathon_soft_warned: false,
                     marathon_ceiling_hit: false,
                 }
@@ -471,7 +500,24 @@ impl TurnGuard {
                 }));
                 continue;
             }
-            // Human preemption above is independent of tool use. Never wake a bot
+            if !obs.background_outbox
+                && !obs.turn_kind.is_background_outbox()
+                && obs.any_person_waiting()
+                && !entry.human_waiting_nudged
+                && age_ms >= HUMAN_WAITING_ON_HUMAN_TURN_MS
+            {
+                steers.push((obs, Steer {
+                    bot_id: obs.bot_id.clone(),
+                    launch_key: obs.launch_key.clone(),
+                    turn_id: obs.turn_id,
+                    started_ms,
+                    reason: NudgeReason::HumanWaitingOnHumanTurn,
+                    reasons_summary: None,
+                    message: HUMAN_WAITING_ON_HUMAN_TURN_STEER.to_owned(),
+                }));
+                continue;
+            }
+            // Human waiting steers above are independent of tool use. Never wake a bot
             // just because its last completed tool or session usage crossed a threshold.
             if !obs.tool_running(drafts) {
                 continue;
@@ -510,15 +556,17 @@ impl TurnGuard {
                 }
             }
 
-            // Hard runaway protection only asks the bot to stop. Soft nudges
-            // request delegation, so skip them once work has been handed off.
-            if !obs.can_offload() {
-                continue;
-            }
             if !entry.marathon_soft_warned {
+                // While helpers or native children block rotation, do not fire a
+                // context-only soft nudge on the first tool call of a turn.
+                let soft_context = if obs.active_helpers > 0 || obs.active_native_children {
+                    0
+                } else {
+                    context_tokens
+                };
                 let mut reasons = soft_reasons(
                     turn_tool_calls,
-                    context_tokens,
+                    soft_context,
                     obs.consecutive_polls,
                     context_soft,
                     context_ceiling,
@@ -528,20 +576,26 @@ impl TurnGuard {
                 }
                 if !reasons.is_empty() {
                     let summary = reasons.join(", ");
+                    let message = if obs.can_offload() {
+                        format_marathon_soft_nudge(&summary)
+                    } else {
+                        format_marathon_soft_wrapup_nudge(&summary)
+                    };
                     steers.push((obs, Steer {
                         bot_id: obs.bot_id.clone(),
                         launch_key: obs.launch_key.clone(),
                         turn_id: obs.turn_id,
                         started_ms,
                         reason: NudgeReason::MarathonSoftWarn,
-                        message: format_marathon_soft_nudge(&summary),
+                        message,
                         reasons_summary: Some(summary),
                     }));
                     continue;
                 }
             }
 
-            if !obs.is_main_bot || entry.inline_or_waiting_nudged {
+            // Heavy inline tool nudge specifically asks the main bot to spawn a helper.
+            if !obs.can_offload() || !obs.is_main_bot || entry.inline_or_waiting_nudged {
                 continue;
             }
             if !entry.marathon_soft_warned && age_ms >= HEAVY_INLINE_MS
@@ -576,6 +630,7 @@ impl TurnGuard {
                 entry.inline_or_waiting_nudged = true;
             }
             NudgeReason::BackgroundPersonWaiting => entry.inline_or_waiting_nudged = true,
+            NudgeReason::HumanWaitingOnHumanTurn => entry.human_waiting_nudged = true,
             NudgeReason::HeavyInlineTools => {
                 entry.inline_or_waiting_nudged = true;
                 entry.marathon_soft_warned = true;
@@ -657,6 +712,12 @@ fn observe_bots(
     )?;
     let mut helpers_stmt = db.prepare_cached(
         "SELECT j.launch_key, j.state, j.at_ms FROM helpers h JOIN journal j ON j.id=h.launch WHERE h.parent_key=?1",
+    )?;
+    let mut queued_person_stmt = db.prepare_cached(
+        "SELECT EXISTS(SELECT 1 FROM person_pending p JOIN bots b ON b.id=p.bot
+                       WHERE p.bot=?1 AND p.state='pending' AND b.removed_ms IS NULL AND NOT b.sleeping
+                         AND p.core_id IN ('',?2)
+                         AND (p.bot_message OR p.address='' OR (p.address=?3 AND p.created_ms=?4)))",
     )?;
 
     let mut out = Vec::new();
@@ -809,6 +870,11 @@ fn observe_bots(
             (0, 0, 0)
         };
 
+        let person_queued: bool = queued_person_stmt
+            .query_row(
+                params![&bot.id, core_id, &terminal.address, terminal.created_ms as i64],
+                |row| row.get(0),
+            )?;
         out.push(Observation {
             bot_id: bot.id.clone(),
             is_main_bot: bot.main,
@@ -820,6 +886,7 @@ fn observe_bots(
             turn_kind,
             already_preempted,
             person_waiting: person_waiting_bots.contains(&bot.id),
+            person_queued,
             active_helpers,
             delegated,
             helpers_enabled,
@@ -1315,6 +1382,7 @@ mod tests {
             turn_kind: ActiveTurnKind::Human,
             already_preempted: false,
             person_waiting: false,
+            person_queued: false,
             active_helpers: 0,
             delegated: false,
             helpers_enabled: true,
@@ -1432,12 +1500,22 @@ mod tests {
         let drafts = Drafts::default();
         let now = crate::history::now();
 
+        // Human turn under 15s with person waiting does not fire BackgroundPersonWaiting or HumanWaitingOnHumanTurn.
+        let mut young_direct_turn = base_obs(now - 10_000);
+        young_direct_turn.background_outbox = false;
+        young_direct_turn.person_waiting = true;
+        assert!(guard.tick(&[young_direct_turn], &drafts, now).is_empty());
+
+        // Human turn >= 15s with person waiting fires HumanWaitingOnHumanTurn (never BackgroundPersonWaiting).
         let mut direct_turn = base_obs(now - 30_000);
         direct_turn.background_outbox = false;
         direct_turn.person_waiting = true;
-        assert!(guard.tick(&[direct_turn], &drafts, now).is_empty());
+        let steers = guard.tick(&[direct_turn], &drafts, now);
+        assert_eq!(steers.len(), 1);
+        assert_eq!(steers[0].reason, NudgeReason::HumanWaitingOnHumanTurn);
 
         let mut bg_no_person = base_obs(now - 30_000);
+        bg_no_person.turn_id = 11;
         bg_no_person.background_outbox = true;
         bg_no_person.person_waiting = false;
         assert!(guard.tick(&[bg_no_person], &drafts, now).is_empty());
@@ -1816,7 +1894,7 @@ mod tests {
     }
 
     #[test]
-    fn no_offload_after_delegation_or_when_helpers_unavailable() {
+    fn wrapup_soft_warn_still_fires_after_delegation_or_with_active_helpers_without_offload_copy() {
         let drafts = Drafts::default();
         for (delegated, active, enabled) in [(true, 0, true), (false, 6, true), (false, 0, false)] {
             let mut obs = base_obs(1000);
@@ -1825,22 +1903,167 @@ mod tests {
             obs.helpers_enabled = enabled;
             obs.turn_tool_calls = MAIN_SOFT_TOOL_CALLS;
             let mut guard = TurnGuard::new();
-            assert!(guard.tick(&[obs.clone()], &drafts, 50_000).is_empty());
+            let soft = guard.tick(&[obs.clone()], &drafts, 50_000);
+            assert_eq!(soft.len(), 1, "delegated={delegated}, active={active}, enabled={enabled}");
+            assert_eq!(soft[0].reason, NudgeReason::MarathonSoftWarn);
+            assert!(soft[0].message.starts_with(MARATHON_STEER_PREFIX));
+            assert!(!soft[0].message.contains("helper"), "msg={}", soft[0].message);
+            assert!(soft[0].still_applicable(&obs, &drafts));
+            // Rate-limited at soft level.
+            assert!(guard.tick(&[obs.clone()], &drafts, 55_000).is_empty());
+            // Escalates cleanly to ceiling.
             obs.consecutive_polls = MAIN_CEILING_CONSECUTIVE_POLLS;
-            let hard = guard.tick(&[obs], &drafts, 51_000);
+            let hard = guard.tick(&[obs], &drafts, 56_000);
             assert_eq!(hard[0].reason, NudgeReason::MarathonCeiling);
             assert!(!hard[0].message.contains("helper"));
         }
     }
 
     #[test]
+    fn marathon_soft_warn_after_45s_fires_even_with_active_helpers_but_skips_context_only_nudge() {
+        let drafts = Drafts::default();
+        // RunStage #49872 regression: active helper present + 3 tools after 45s -> wrap-up steer.
+        let mut obs = base_obs(1_000);
+        obs.is_main_bot = false;
+        obs.active_helpers = 1;
+        obs.turn_tool_calls = 3;
+        let mut guard = TurnGuard::new();
+        assert!(guard.tick(&[obs.clone()], &drafts, 45_999).is_empty());
+        let steers = guard.tick(&[obs.clone()], &drafts, 46_000);
+        assert_eq!(steers.len(), 1);
+        assert_eq!(steers[0].reason, NudgeReason::MarathonSoftWarn);
+        assert!(steers[0].message.contains("3 tool calls after 45 seconds"));
+        assert!(!steers[0].message.contains("helper"));
+
+        // Context-only soft threshold while waiting on an active helper does not fire on tool #1.
+        let mut ctx_only = base_obs(1_000);
+        ctx_only.active_helpers = 1;
+        ctx_only.turn_tool_calls = 1;
+        ctx_only.context_tokens = MAIN_SOFT_CONTEXT_TOKENS + 10_000;
+        assert!(TurnGuard::new().tick(&[ctx_only], &drafts, 10_000).is_empty());
+    }
+
+    #[test]
+    fn human_waiting_on_active_human_turn_steers_even_with_helpers_and_during_thinking() {
+        let drafts = Drafts::default();
+        let mut guard = TurnGuard::new();
+        let mut obs = base_obs(1_000);
+        obs.bot_id = "runstage".into();
+        obs.is_main_bot = false;
+        obs.active_helpers = 1;
+        obs.delegated = true;
+        obs.transcript_running = Some(false); // thinking, no active tool call
+        obs.person_queued = true; // e.g. queue_only follow-up like #49874
+
+        // Under 15s: let quick turns finish naturally.
+        assert!(guard.tick(&[obs.clone()], &drafts, 15_999).is_empty());
+
+        // At 15s (or immediately when queued behind a turn that already ran >= 15s): fires once.
+        let steers = guard.tick(&[obs.clone()], &drafts, 16_000);
+        assert_eq!(steers.len(), 1);
+        assert_eq!(steers[0].reason, NudgeReason::HumanWaitingOnHumanTurn);
+        assert_eq!(steers[0].message, HUMAN_WAITING_ON_HUMAN_TURN_STEER);
+        assert!(steers[0].still_applicable(&obs, &drafts));
+
+        // Cancelling or delivering the queued message makes the steer no longer applicable.
+        let mut cleared = obs.clone();
+        cleared.person_queued = false;
+        assert!(!steers[0].still_applicable(&cleared, &drafts));
+
+        // Rate-limited on the same turn.
+        assert!(guard.tick(&[obs.clone()], &drafts, 90_000).is_empty());
+
+        // An earlier MarathonSoftWarn at 45s does NOT suppress HumanWaitingOnHumanTurn at 67s (#49872/#49874).
+        let mut guard2 = TurnGuard::new();
+        let mut turn = base_obs(1_000);
+        turn.is_main_bot = false;
+        turn.active_helpers = 1;
+        turn.turn_tool_calls = 8;
+        let soft = guard2.tick(&[turn.clone()], &drafts, 46_000);
+        assert_eq!(soft.len(), 1);
+        assert_eq!(soft[0].reason, NudgeReason::MarathonSoftWarn);
+        turn.person_queued = true;
+        turn.transcript_running = Some(false);
+        let urgent = guard2.tick(&[turn], &drafts, 68_000);
+        assert_eq!(urgent.len(), 1);
+        assert_eq!(urgent[0].reason, NudgeReason::HumanWaitingOnHumanTurn);
+        assert_eq!(urgent[0].message, HUMAN_WAITING_ON_HUMAN_TURN_STEER);
+    }
+
+    #[test]
+    fn observe_bot_turns_sets_person_queued_for_queue_only_followup_without_bg_preempt() {
+        let (_scratch, history) = crate::bots::testing::journal(&["Jarvis", "RunStage"]);
+        let bot = crate::bots::testing::bot(&history, "RunStage");
+        {
+            let db = history.db().unwrap();
+            db.execute_batch(&format!(
+                "INSERT INTO journal(id,launch_key,core_id,address,created_ms,agent,kind,state,text,at_ms,task_origin)
+                 VALUES (100,'{MAIN_KEY}','core','t1',100,'{}','task','sent','First human msg',1000,'user');",
+                bot.agent_name
+            ))
+            .unwrap();
+        }
+        let terminal: Terminal = serde_json::from_value(json!({
+            "address": "t1",
+            "name": bot.agent_name,
+            "state": "live",
+            "created_ms": 100,
+            "status": { "state": "working", "app": "antigravity" },
+            "labels": { "swarmhub.launch": MAIN_KEY },
+        }))
+        .unwrap();
+
+        // Admit a queue_only follow-up (like UI-queued #49874 -> preempt_after_ms = i64::MAX).
+        let queued_task = crate::bot_messages::admit(
+            &history,
+            &bot.id,
+            serde_json::from_value(json!({"text":"Follow up","client_message_id":"q1","queue_only":true}))
+                .unwrap(),
+            &[],
+        )
+        .unwrap();
+        let obs = {
+            let db = history.db().unwrap();
+            assert_eq!(
+                db.query_row("SELECT preempt_after_ms FROM person_pending WHERE task=?1", [queued_task], |r| r.get::<_, i64>(0)).unwrap(),
+                i64::MAX
+            );
+            // due_people (person_waiting_bots) is empty for queue_only, yet observe_bot_turns sets person_queued = true.
+            observe_bot_turns(&db, "core", std::slice::from_ref(&terminal), &HashSet::new(), None)
+                .unwrap()
+                .pop()
+                .unwrap()
+        };
+        assert!(!obs.person_waiting);
+        assert!(obs.person_queued);
+        let mut guard = TurnGuard::new();
+        let steers = guard.tick(&[obs], &Drafts::default(), 68_000);
+        assert_eq!(steers.len(), 1);
+        assert_eq!(steers[0].reason, NudgeReason::HumanWaitingOnHumanTurn);
+
+        // Cancelling the queued message clears person_queued.
+        assert!(crate::bot_messages::cancel_pending(&history, &bot.id, queued_task).unwrap());
+        let cleared = {
+            let db = history.db().unwrap();
+            observe_bot_turns(&db, "core", std::slice::from_ref(&terminal), &HashSet::new(), None)
+                .unwrap()
+                .pop()
+                .unwrap()
+        };
+        assert!(!cleared.person_queued);
+    }
+
+    #[test]
     fn nudge_messages_are_valid_prompts_and_tool_classifier_covers_sidebar_labels() {
         let soft_msg = format_marathon_soft_nudge("8 tool calls in this turn (ceiling 28)");
+        let soft_wrapup_msg = format_marathon_soft_wrapup_nudge("8 tool calls in this turn (ceiling 28)");
         let ceiling_msg = format_marathon_ceiling_nudge("28/28 tool calls in this turn");
         for prompt in [
             HEAVY_INLINE_NUDGE,
             PERSON_WAITING_NUDGE,
+            HUMAN_WAITING_ON_HUMAN_TURN_STEER,
             soft_msg.as_str(),
+            soft_wrapup_msg.as_str(),
             ceiling_msg.as_str(),
         ] {
             assert!(crate::core::validate_task(prompt).is_ok(), "{prompt}");
@@ -2143,13 +2366,22 @@ mod tests {
         assert_eq!(steers[0].reason, NudgeReason::HumanPreemptBackground);
         assert_eq!(steers[0].message, HUMAN_PREEMPT_CHECKIN_STEER);
 
-        // Human-initiated turn with another human message waiting: NEVER triggers background preemption.
+        // Human-initiated turn with another human message waiting: NEVER triggers immediate background preemption.
+        let mut young_human = base_obs(now - 5_000);
+        young_human.turn_id = 30;
+        young_human.background_outbox = false;
+        young_human.turn_kind = ActiveTurnKind::Human;
+        young_human.person_waiting = true;
+        assert!(guard.tick(&[young_human], &drafts, now).is_empty());
+
         let mut human_turn = base_obs(now - 30_000);
-        human_turn.turn_id = 30;
+        human_turn.turn_id = 31;
         human_turn.background_outbox = false;
         human_turn.turn_kind = ActiveTurnKind::Human;
         human_turn.person_waiting = true;
-        assert!(guard.tick(&[human_turn], &drafts, now).is_empty());
+        let steers = guard.tick(&[human_turn], &drafts, now);
+        assert_eq!(steers.len(), 1);
+        assert_eq!(steers[0].reason, NudgeReason::HumanWaitingOnHumanTurn);
     }
 
     #[test]

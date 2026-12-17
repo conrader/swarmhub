@@ -3152,6 +3152,7 @@ fn is_mid_turn_guard_steer(content: Option<&str>) -> bool {
         || text.starts_with("[From SwarmHub] A message from the person is waiting while this background turn runs")
         || text.starts_with("[From SwarmHub] Human waiting.")
         || text.starts_with("[From SwarmHub] URGENT — A human message")
+        || text.starts_with("[From SwarmHub] URGENT — A new message from the person")
 }
 
 fn parse_main_turn_metrics(log: &Transcript, session_usage_ctx: Option<i64>) -> MainTurnMetrics {
@@ -6214,7 +6215,9 @@ Done.\n\
                 "content": "<USER_REQUEST>\n[From SwarmHub] Human waiting. Wrap up this turn now.\n</USER_REQUEST>"}),
             json!({"step_index": 5, "type": "USER_INPUT", "source": "USER_EXPLICIT", "status": "DONE",
                 "content": "[From SwarmHub] URGENT — A human message just arrived while you are handling a background helper wakeup."}),
-            json!({"step_index": 6, "type": "PLANNER_RESPONSE", "source": "MODEL", "status": "DONE", "tool_calls": [
+            json!({"step_index": 6, "type": "USER_INPUT", "source": "USER_EXPLICIT", "status": "DONE",
+                "content": format!("<USER_REQUEST>\n{}\n</USER_REQUEST>", crate::bots::turn_guard::HUMAN_WAITING_ON_HUMAN_TURN_STEER)}),
+            json!({"step_index": 7, "type": "PLANNER_RESPONSE", "source": "MODEL", "status": "DONE", "tool_calls": [
                 {"name": "read_file", "args": {"Path": "b.rs"}}
             ]}),
         ];
@@ -6231,6 +6234,7 @@ Done.\n\
         assert!(metrics.tool_running);
         assert!(is_mid_turn_guard_steer(Some("[From SwarmHub] Human waiting. Wrap up this turn now.")));
         assert!(is_mid_turn_guard_steer(Some("[From SwarmHub] URGENT — A human message just arrived.")));
+        assert!(is_mid_turn_guard_steer(Some(crate::bots::turn_guard::HUMAN_WAITING_ON_HUMAN_TURN_STEER)));
         assert!(!is_mid_turn_guard_steer(Some("Normal human message")));
     }
 

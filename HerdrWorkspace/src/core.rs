@@ -1243,21 +1243,30 @@ impl Core {
         ) {
             return;
         }
-        sleep(Duration::from_millis(150)).await;
         let expected_turn = sent_turn.unwrap_or_else(|| agent.turn());
-        let Some(current) = self.live_same_launch(agent).await else {
+        // Retry once after a short delay in case Antigravity's TUI is still rendering the
+        // queued-steer banner on the first probe.
+        let mut queued_current = None;
+        for delay_ms in [150_u64, 250] {
+            sleep(Duration::from_millis(delay_ms)).await;
+            let Some(current) = self.live_same_launch(agent).await else {
+                return;
+            };
+            if !crate::antigravity_agent::working(&current) || current.turn() != expected_turn {
+                return;
+            }
+            let Ok(Ok(screen)) = timeout(Duration::from_millis(800), self.read_screen(&current)).await
+            else {
+                return;
+            };
+            if crate::antigravity_agent::has_queued_steer(&screen.text) {
+                queued_current = Some(current);
+                break;
+            }
+        }
+        let Some(current) = queued_current else {
             return;
         };
-        if !crate::antigravity_agent::working(&current) || current.turn() != expected_turn {
-            return;
-        }
-        let Ok(Ok(screen)) = timeout(Duration::from_millis(800), self.read_screen(&current)).await
-        else {
-            return;
-        };
-        if !crate::antigravity_agent::has_queued_steer(&screen.text) {
-            return;
-        }
         // Recheck after reading the screen so a turn that finished meanwhile never gets alt+m.
         let Some(latest) = self.live_same_launch(&current).await else {
             return;
@@ -2472,6 +2481,49 @@ mod tests {
             }).await;
             assert_eq!(server.await.unwrap(), expected_keys);
         }
+
+        // Delayed queued-steer banner (absent on first probe, visible on second) still flushes alt+m.
+        let (connect, mut connections) = mpsc::unbounded_channel::<UnixStream>();
+        let fetched = make_agent(Some("antigravity"), 7);
+        let server = tokio::spawn(async move {
+            let mut keys = Vec::new();
+            let mut reads = 0usize;
+            while let Some(stream) = connections.recv().await {
+                let mut stream = BufReader::new(stream);
+                let mut line = String::new();
+                stream.read_line(&mut line).await.unwrap();
+                let call: Value = serde_json::from_str(&line).unwrap();
+                let result = match call["method"].as_str().unwrap() {
+                    "terminal.send" => json!({"status":"working","started":true,"turn":7}),
+                    "hello" => hello(true),
+                    "terminal.get" => fetched.clone(),
+                    "terminal.read" => {
+                        reads += 1;
+                        let text = if reads == 1 {
+                            "Running tool..."
+                        } else {
+                            "▸ [From SwarmHub] URGENT (alt+m to send immediately)"
+                        };
+                        json!({"text": text, "complete": true})
+                    }
+                    "terminal.keys" => {
+                        keys.push(call["params"]["keys"][0].as_str().unwrap().to_owned());
+                        Value::Null
+                    }
+                    other => panic!("unexpected Core method: {other}"),
+                };
+                let reply = json!({"jsonrpc":"2.0","id":1,"result":result});
+                stream.get_mut().write_all(format!("{reply}\n").as_bytes()).await.unwrap();
+            }
+            (reads, keys)
+        });
+        let core = Core(PathBuf::new());
+        CONNECTIONS.scope(connect, async {
+            let agent: Terminal = serde_json::from_value(make_agent(Some("antigravity"), 7)).unwrap();
+            let sent = core.send_if_working(&agent, "Wrap up now.").await.unwrap();
+            assert_eq!(sent.delivery.started, Some(true));
+        }).await;
+        assert_eq!(server.await.unwrap(), (2, vec!["alt+m".to_owned()]));
     }
 
     const CODEX_WELCOME: &str = "
