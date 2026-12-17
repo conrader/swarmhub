@@ -1850,6 +1850,25 @@ fn codex_welcome(screen: &str, cwd: Option<&str>) -> bool {
     }
 }
 
+fn has_footer_mode_prefix(lower: &str) -> bool {
+    for sep in [" · ", " • ", " | "] {
+        let mut rest = lower;
+        while let Some((before, after)) = rest.split_once(sep) {
+            let before = before.trim_end();
+            if ["auto", "ask", "plan", "yolo", "review", "fast"].iter().any(|mode| {
+                before == *mode
+                    || before
+                        .strip_suffix(mode)
+                        .is_some_and(|head| head.ends_with(|c: char| !c.is_ascii_alphanumeric()))
+            }) {
+                return true;
+            }
+            rest = after;
+        }
+    }
+    false
+}
+
 pub(crate) fn is_composer_footer(line: &str) -> bool {
     if line.starts_with(['>', '❯', '$']) {
         return false;
@@ -1858,7 +1877,7 @@ pub(crate) fn is_composer_footer(line: &str) -> bool {
         return true;
     }
     let lower = line.to_ascii_lowercase();
-    lower.contains("? for shortcuts")
+    if lower.contains("? for shortcuts")
         || lower.contains("shift+tab")
         || lower.contains("ctrl+")
         || lower.contains("esc to cancel")
@@ -1867,12 +1886,31 @@ pub(crate) fn is_composer_footer(line: &str) -> bool {
         || lower.contains("esc again to clear")
         || lower.contains("press up to edit queued messages")
         || lower.contains("/tasks")
-        || (line.contains(" · ")
-            && (lower.contains("auto · ")
-                || lower.contains("task(s)")
-                || lower
-                    .split(|c: char| !c.is_ascii_alphanumeric())
-                    .any(|word| matches!(word, "gemini" | "claude" | "codex"))))
+        || lower.contains("/artifact")
+    {
+        return true;
+    }
+    // Reject ordinary Markdown bullets and table rows so assistant prose mentioning
+    // model names or task counts is never misclassified as a CLI status footer.
+    if line.starts_with(['•', '|', '-', '*']) || line.ends_with('|') {
+        return false;
+    }
+    let has_dot_sep = line.contains(" · ") || line.contains(" • ");
+    let has_sep = has_dot_sep || line.contains(" | ");
+    if !has_sep {
+        return false;
+    }
+    if has_footer_mode_prefix(&lower)
+        || lower.contains("task(s)")
+        || lower.contains("background task")
+    {
+        return true;
+    }
+    has_dot_sep
+        && !line.ends_with(['.', '!', '?'])
+        && lower
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|word| matches!(word, "gemini" | "claude" | "codex" | "opus" | "sonnet" | "haiku" | "gpt"))
 }
 
 pub(crate) fn is_composer_placeholder(rest: &str) -> bool {
@@ -1881,10 +1919,33 @@ pub(crate) fn is_composer_placeholder(rest: &str) -> bool {
         return true;
     }
     let lower = trimmed.to_ascii_lowercase();
-    lower.contains("(shift+tab to cycle)")
-        || lower.starts_with("auto mode: edits & safe commands auto-approved")
+    if lower.contains("shift+tab to cycle")
+        || lower.starts_with("auto mode:")
         || lower.starts_with("ask mode:")
         || lower.starts_with("plan mode:")
+        || lower.starts_with("review mode:")
+        || lower.starts_with("yolo mode:")
+        || lower.starts_with("safe mode:")
+        || lower.starts_with("fast mode:")
+    {
+        return true;
+    }
+    let normalized = lower
+        .split_once(" (")
+        .map_or(lower.as_str(), |(head, _)| head)
+        .trim_end_matches(|c: char| c.is_whitespace() || matches!(c, '.' | '…' | '?'));
+    matches!(
+        normalized,
+        "type a message"
+            | "type your message"
+            | "ask anything"
+            | "ask antigravity"
+            | "message antigravity"
+            | "send a message"
+            | "enter a message"
+            | "enter a prompt"
+            | "what would you like to do"
+    )
 }
 
 fn composer_slice_matches_prompt(lines: &[&str], prompt: &str) -> bool {
@@ -3217,6 +3278,29 @@ Started background server.\n\
             composer_input(">\n● [18:29:09] random log line\n", PROMPT),
             None
         );
+
+        // Ordinary assistant prose (`Tip:`, `💡`, bullets, Markdown tables mentioning models)
+        // must NOT be misclassified as CLI composer footers; real footers across `·`/`•`/`|` match.
+        for prose in [
+            "Tip: run cargo test --locked before pushing.",
+            "💡 Remember to restart nginx after config edits.",
+            "• Switched to Gemini 4 Neon.",
+            "• Completed 2 tasks.",
+            "| Model | Claude Opus |",
+            "| Element | Carbon |",
+            "- Compare Claude | Gemini",
+        ] {
+            assert!(!is_composer_footer(prose), "prose must not match is_composer_footer: {prose:?}");
+        }
+        for footer in [
+            "auto · Gemini 4 Neon · high",
+            "auto • Gemini 4 Neon • 1 running task",
+            "auto | Claude Sonnet | high",
+            "Gemini 4 Neon · medium",
+            "Tip: Use /tasks to view running background tasks",
+        ] {
+            assert!(is_composer_footer(footer), "CLI footer must match is_composer_footer: {footer:?}");
+        }
     }
 
     #[tokio::test]

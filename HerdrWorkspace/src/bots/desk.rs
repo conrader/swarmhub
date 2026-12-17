@@ -1069,6 +1069,14 @@ pub(super) fn latest_turn_replied(db: &rusqlite::Connection, key: &str) -> bool 
                    JOIN journal l ON l.launch_key = ?1
                    WHERE t.kind = 'task'
                      AND t.state != 'not_sent' AND t.detail IS NOT 'fast_desk_direct' AND t.detail IS NOT 'fast_desk_action' AND t.detail IS NOT 'quota_choice'
+                     AND NOT EXISTS (SELECT 1 FROM warm_launches w WHERE w.launch = t.id AND w.first_task_ms IS NULL)
+                     AND NOT EXISTS (SELECT 1 FROM person_pending p WHERE p.task = t.id
+                         AND p.state != 'delivered'
+                         AND (p.state != 'delivering' OR NOT EXISTS (
+                             SELECT 1 FROM session_active_task a WHERE a.launch_key = ?1 AND a.task_id = p.task)))
+                     AND (t.state NOT IN ('pending', 'sending') OR EXISTS (
+                         SELECT 1 FROM session_active_task a WHERE a.launch_key = ?1 AND a.task_id = t.id))
+                     AND NOT EXISTS (SELECT 1 FROM person_turn_members m WHERE m.task = t.id AND m.lead != m.task)
                      AND (t.launch_key = ?1
                           OR (t.core_id = l.core_id AND t.address = l.address AND t.created_ms = l.created_ms))
                ), 0)
@@ -1080,7 +1088,8 @@ pub(super) fn latest_turn_replied(db: &rusqlite::Connection, key: &str) -> bool 
 }
 
 /// Pure decision helper: whether an agent whose terminal status reports `"working"` / `"running"`
-/// is genuinely mid-turn, or is actually idle at the composer with only a hanging background task.
+/// is genuinely mid-turn, or is actually idle at the composer with only a hanging background task
+/// (or an already-replied turn sitting at an idle composer with no active turn indicator).
 pub(crate) fn is_effectively_working(
     raw_working: bool,
     screen_text: Option<&str>,
@@ -1090,11 +1099,19 @@ pub(crate) fn is_effectively_working(
     if !raw_working {
         return false;
     }
+    if has_live_draft {
+        return true;
+    }
     let Some(screen) = screen_text else {
         return true;
     };
-    !(crate::antigravity_agent::idle_with_background_tasks(screen)
-        && (!has_live_draft || turn_replied))
+    if crate::antigravity_agent::idle_with_background_tasks(screen) {
+        return false;
+    }
+    if turn_replied && crate::antigravity_agent::idle_composer_after_reply(screen) {
+        return false;
+    }
+    true
 }
 
 /// A queued message can use Fast Front Desk only after the current turn has
@@ -1136,21 +1153,15 @@ pub(crate) async fn effectively_working(w: &Workspace, agent: &Terminal) -> bool
         return true;
     }
     let key = agent.launch_key();
-    let has_live_draft = key.is_some_and(|k| {
-        w.drafts
-            .preview(k)
-            .ok()
-            .and_then(|p| p.draft)
-            .is_some()
-    });
-    let turn_replied = key.is_some_and(|k| {
-        w.history
-            .db()
-            .is_ok_and(|db| latest_turn_replied(&db, k))
-    });
-    if has_live_draft && !turn_replied {
+    let has_live_draft = key.is_some_and(|k| w.drafts.has_agent_draft(k).unwrap_or(true));
+    if has_live_draft {
         return true;
     }
+    let turn_replied = key.is_some_and(|k| {
+        w.history
+            .reader()
+            .is_ok_and(|db| latest_turn_replied(&db, k))
+    });
     let screen = match tokio::time::timeout(
         std::time::Duration::from_secs(2),
         w.core.output(agent),
@@ -1169,7 +1180,7 @@ pub(crate) async fn completed_background_only(w: &Workspace, agent: &Terminal) -
     let Some(key) = agent.launch_key() else { return false };
     if !crate::antigravity_agent::working(agent)
         || !w.history.reader().is_ok_and(|db| latest_turn_replied(&db,key))
-        || !w.drafts.preview(key).is_ok_and(|p| p.draft.is_none()) {
+        || !w.drafts.has_agent_draft(key).is_ok_and(|has| !has) {
         return false;
     }
     !effectively_working(w,agent).await
@@ -5054,19 +5065,229 @@ Done.\n\
 >\n\
 ────────────────────────────────────────────────────────────────────────────────\n\
   ? for shortcuts                                 auto · Gemini 4 Neon · high\n";
+        let active_cancel_no_bg = "\
+Done.\n\
+────────────────────────────────────────────────────────────────────────────────\n\
+>\n\
+────────────────────────────────────────────────────────────────────────────────\n\
+  esc to cancel                                   auto · Gemini 4 Neon · high\n";
 
         assert!(!is_effectively_working(false, Some(active_spinner), true, false));
         // Hanging bg task on idle composer with no live draft => NOT effectively working (unblock outbox!).
         assert!(!is_effectively_working(true, Some(hanging_bg), false, false));
-        // Hanging bg task with live draft still streaming and no reply yet => keep working!
+        // Hanging bg task with real agent draft streaming => keep working even if turn_replied is true!
         assert!(is_effectively_working(true, Some(hanging_bg), true, false));
-        // Hanging bg task with stale draft but latest turn already replied => unblock!
-        assert!(!is_effectively_working(true, Some(hanging_bg), true, true));
+        assert!(is_effectively_working(true, Some(hanging_bg), true, true));
         // Genuine active spinner => keep working!
         assert!(is_effectively_working(true, Some(active_spinner), false, true));
-        // Unreadable screen or no running-tasks footer => fail-closed (keep working).
+        // Unreadable screen => fail-closed (keep working).
         assert!(is_effectively_working(true, None, false, true));
-        assert!(is_effectively_working(true, Some(normal_idle), false, true));
+        // Normal idle screen BEFORE reply is recorded => fail-closed (keep working).
+        assert!(is_effectively_working(true, Some(normal_idle), false, false));
+        // Normal idle screen WITH live agent draft => keep working.
+        assert!(is_effectively_working(true, Some(normal_idle), true, true));
+        // Normal idle screen AFTER reply is recorded and no live draft (e.g. clipped 1 task(s)
+        // footer or stale Core working status) => unblock!
+        assert!(!is_effectively_working(true, Some(normal_idle), false, true));
+        // Active-turn `esc to cancel` footer without running background tasks => keep working even after reply!
+        assert!(is_effectively_working(true, Some(active_cancel_no_bg), false, true));
+    }
+
+    #[test]
+    fn latest_turn_replied_ignores_unsent_pending_tasks_but_blocks_in_flight_active_task() {
+        let (_scratch, history) = testing::journal(&["Alpha"]);
+        let key = testing::session(&history, "Alpha", "t67d");
+        let bot = testing::bot(&history, "Alpha");
+        let db = history.db().unwrap();
+
+        // Turn #46980 sent and replied (#46984).
+        db.execute_batch(&format!(
+            "INSERT INTO journal(id,core_id,address,created_ms,agent,kind,state,text,at_ms,task_origin)
+             VALUES (46980,'core','t67d',42,'{}','task','sent','Run check',1000,'user');",
+            bot.agent_name
+        ))
+        .unwrap();
+        crate::history::publish_reply_on(&db, &key, "antigravity", "Started task-170.", None).unwrap();
+        assert!(latest_turn_replied(&db, &key));
+
+        // Queued human message #47073 (direct pending row on same session, NOT yet dispatched)
+        // must NOT poison latest_turn_replied!
+        db.execute_batch(&format!(
+            "INSERT INTO journal(id,core_id,address,created_ms,agent,kind,state,text,at_ms,task_origin)
+             VALUES (47073,'core','t67d',42,'{}','task','pending','Ping?',2000,'user');
+             INSERT INTO person_pending(bot,core_id,address,created_ms,task,prompt,created_at_ms,preempt_after_ms)
+             VALUES ('{}','core','t67d',42,47073,'Ping?',2000,2000);",
+            bot.agent_name, bot.id
+        ))
+        .unwrap();
+        assert!(
+            latest_turn_replied(&db, &key),
+            "queued pending person message must not clear latest_turn_replied"
+        );
+
+        // Once #47073 actually begins in-flight delivery (`delivering` + `session_active_task`),
+        // latest_turn_replied MUST become false until #47073 gets its own reply.
+        db.execute_batch(&format!(
+            "UPDATE person_pending SET state='delivering' WHERE task=47073;
+             INSERT OR REPLACE INTO session_active_task(launch_key,task_id,is_user,dispatched_ms)
+             VALUES ('{key}',47073,1,2100);"
+        ))
+        .unwrap();
+        assert!(
+            !latest_turn_replied(&db, &key),
+            "in-flight active task must clear latest_turn_replied"
+        );
+    }
+
+    #[tokio::test]
+    async fn deliver_person_unblocks_replied_agy_bg_task_with_thought_tip_and_fast_desk_draft() {
+        use std::sync::{Arc, Mutex};
+        use serde_json::json;
+
+        let (scratch, history) = testing::journal(&["SwarmHub"]);
+        let key = testing::session(&history, "SwarmHub", "t67d");
+        let bot = testing::bot(&history, "SwarmHub");
+
+        // Real agy 1.5.32 screen after turn #46980 replied (#46984) while task-170 stayed RUNNING:
+        // contains prior tool + collapsed thought within 16 lines, a Tip line, and a fast_desk draft.
+        let agy_replied_screen = "\
+● Running ssh mini-m4 cargo test\n\
+  └ Tool is running as a background task with task id: conv/task-170\n\
+▸ Thought for 5s\n\
+Done — kicked off the background check and posted the status.\n\
+────────────────────────────────────────────────────────────────────────────────\n\
+> Type a message...\n\
+────────────────────────────────────────────────────────────────────────────────\n\
+● [17:44:02] ssh mini-m4 cargo test ... running\n\
+  Tip: Use /tasks to inspect running background tasks\n\
+  ? for shortcuts                                 auto · Gemini 4 Neon · high · 1 task(s) · /tasks\n";
+
+        let terminals = Arc::new(Mutex::new(vec![json!({
+            "address": "t67d", "created_ms": 42, "name": bot.agent_name, "state": "live",
+            "template": "antigravity", "turn": 3,
+            "status": {"app": "antigravity", "state": "working"},
+            "labels": {"swarmhub.workspace": "agent", "swarmhub.launch": key},
+            "test_screen": agy_replied_screen
+        })]));
+        let killed = Arc::new(Mutex::new(Vec::new()));
+        let sends = Arc::new(Mutex::new(Vec::new()));
+        let socket = scratch.path().join("t67d-47083.sock");
+        let server = spawn_mock_error_core(socket.clone(), terminals.clone(), killed, sends.clone());
+        let w = test_workspace(&history, socket);
+
+        // Previous human turn #46980 replied (#46984).
+        {
+            let db = history.db().unwrap();
+            db.execute_batch(&format!(
+                "INSERT INTO journal(id,core_id,address,created_ms,agent,kind,state,text,at_ms,task_origin)
+                 VALUES (46980,'core','t67d',42,'{}','task','sent','Check build',1000,'user');",
+                bot.agent_name
+            ))
+            .unwrap();
+            crate::history::publish_reply_on(&db, &key, "antigravity", "Started task-170.", None).unwrap();
+        }
+        // Fast Front Desk acknowledgement draft must NEVER block heavy-lane person delivery.
+        w.drafts.set_fast_draft(&key, "fd-1", "On it — checking now.");
+
+        // 1. Durable human message must deliver cleanly (not hold with "Waiting for the current task to finish.").
+        let task = crate::bot_messages::admit(
+            &history,
+            &bot.id,
+            serde_json::from_value(json!({"text":"Follow-up #47073","client_message_id":"k-47073"}))
+                .unwrap(),
+            &[],
+        )
+        .unwrap();
+        let head = crate::History::pending_person_messages(&history.db().unwrap())
+            .unwrap()
+            .remove(0);
+        assert_eq!(head.task, task);
+        assert!(deliver_person(&w, &head).await);
+        assert_eq!(sends.lock().unwrap().len(), 1);
+        assert!(sends.lock().unwrap()[0]["text"].as_str().unwrap().contains("Follow-up #47073"));
+
+        // 2. Also unblocks when reply is recorded and `1 task(s)` was clipped off a narrow footer.
+        crate::history::publish_reply_on(&history.db().unwrap(), &key, "antigravity", "Handled #47073.", None).unwrap();
+        terminals.lock().unwrap()[0]["test_screen"] = json!("\
+Handled #47073.\n\
+────────────────────────────────────────────────────────────────────────────────\n\
+>\n\
+────────────────────────────────────────────────────────────────────────────────\n\
+  ? for shortcuts                                 auto · Gemini 4 Neon · high\n");
+        let task2 = crate::bot_messages::admit(
+            &history,
+            &bot.id,
+            serde_json::from_value(json!({"text":"Follow-up #47074","client_message_id":"k-47074"}))
+                .unwrap(),
+            &[],
+        )
+        .unwrap();
+        let head2 = crate::History::pending_person_messages(&history.db().unwrap())
+            .unwrap()
+            .remove(0);
+        assert_eq!(head2.task, task2);
+        assert!(deliver_person(&w, &head2).await);
+        assert_eq!(sends.lock().unwrap().len(), 2);
+
+        // 3. Genuine active turn (spinner above composer) MUST STILL block with "Waiting for the current task to finish."!
+        crate::history::publish_reply_on(&history.db().unwrap(), &key, "antigravity", "Handled #47074.", None).unwrap();
+        terminals.lock().unwrap()[0]["test_screen"] = json!("\
+⠋ Thinking...\n\
+────────────────────────────────────────────────────────────────────────────────\n\
+>\n\
+────────────────────────────────────────────────────────────────────────────────\n\
+  esc to cancel · 1 task(s) · /tasks              auto · Gemini 4 Neon · high\n");
+        let task3 = crate::bot_messages::admit(
+            &history,
+            &bot.id,
+            serde_json::from_value(json!({"text":"Follow-up #47075","client_message_id":"k-47075"}))
+                .unwrap(),
+            &[],
+        )
+        .unwrap();
+        let head3 = crate::History::pending_person_messages(&history.db().unwrap())
+            .unwrap()
+            .remove(0);
+        assert_eq!(head3.task, task3);
+        assert!(!deliver_person(&w, &head3).await);
+        assert_eq!(sends.lock().unwrap().len(), 2);
+        let detail: Option<String> = history
+            .db()
+            .unwrap()
+            .query_row("SELECT detail FROM journal WHERE id=?1", [task3], |r| r.get(0))
+            .unwrap();
+        assert_eq!(detail.as_deref(), Some("Waiting for the current task to finish."));
+
+        // 4. An unreplied in-flight active turn MUST block person delivery even if the screen
+        //    currently looks idle with a lingering `1 task(s) · /tasks` background footer!
+        terminals.lock().unwrap()[0]["test_screen"] = json!(agy_replied_screen);
+        {
+            let db = history.db().unwrap();
+            db.execute_batch(&format!(
+                "INSERT INTO journal(id,core_id,address,created_ms,agent,kind,state,text,at_ms,task_origin)
+                 VALUES (47090,'core','t67d',42,'{}','task','sent','In-flight turn',3000,'user');
+                 INSERT OR REPLACE INTO session_active_task(launch_key,task_id,is_user,dispatched_ms)
+                 VALUES ('{key}',47090,1,3000);",
+                bot.agent_name
+            ))
+            .unwrap();
+        }
+        assert!(
+            !deliver_person(&w, &head3).await,
+            "must not inject queued person message into unreplied in-flight turn during bg task"
+        );
+        assert_eq!(sends.lock().unwrap().len(), 2);
+
+        // 5. Once #47090 replies, a real agent draft (unlike Fast Front Desk) MUST still block delivery.
+        crate::history::publish_reply_on(&history.db().unwrap(), &key, "antigravity", "Handled #47090.", None).unwrap();
+        w.drafts.set_agent_draft(&key, "ag-1", "Streaming real agent draft...");
+        assert!(
+            !deliver_person(&w, &head3).await,
+            "real agent draft must keep person delivery blocked even after reply"
+        );
+        assert_eq!(sends.lock().unwrap().len(), 2);
+
+        server.abort();
     }
 
     #[tokio::test]
@@ -7167,5 +7388,199 @@ Done — finished background check-in.\n\
         );
 
         server.abort();
+    }
+
+    #[test]
+    fn handoff_accept_reply_and_decline_auto_track_persistent_todos() {
+        let (_scratch, history) = testing::journal(&["Jarvis", "Infra"]);
+        let (jarvis, infra) = (
+            testing::session(&history, "Jarvis", "t10"),
+            testing::session(&history, "Infra", "t11"),
+        );
+        let jarvis_id = testing::id_of("Jarvis");
+        let infra_id = testing::id_of("Infra");
+        let set = Settings {
+            timezone: "UTC".into(),
+            ..Settings::default()
+        };
+        let run = |now_ms: i64, key: &str, ask: Ask| {
+            testing::at(&history, now_ms, &set, |ctx| perform(ctx, key, ask))
+        };
+        let send_handoff = |now_ms: i64, text: &str| {
+            // Start a fresh person-owned turn for Jarvis so each hand-off starts its own work.
+            history
+                .db()
+                .unwrap()
+                .execute(
+                    "INSERT INTO journal (core_id, address, created_ms, agent, kind, state, text, at_ms)
+                     SELECT core_id, address, created_ms, agent, 'task', 'sent', ?2, ?3
+                     FROM journal WHERE launch_key = ?1",
+                    params![&jarvis, format!("User task: {text}"), now_ms - 10],
+                )
+                .unwrap();
+            run(
+                now_ms,
+                &jarvis,
+                Ask::Send {
+                    options: Default::default(),
+                    kind: "handoff".into(),
+                    to: "Infra".into(),
+                    text: text.into(),
+                },
+            )
+            .unwrap()
+        };
+
+        // 1. Accepting handoff #1 auto-creates an in_progress todo visible in TodoList & Fleet Todos.
+        assert!(send_handoff(1_000, "Fix Browser Box login on mini-m4").contains("#1"));
+        // Jarvis also has its own todo referencing handoff #1; Infra's reply must never touch it.
+        run(
+            1_050,
+            &jarvis,
+            Ask::TodoAdd {
+                title: "Waiting on Infra handoff #1".into(),
+                eta: None,
+                active: true,
+                placement: Default::default(),
+            },
+        )
+        .unwrap();
+        // Infra also has an unrelated manual todo.
+        run(
+            1_060,
+            &infra,
+            Ask::TodoAdd {
+                title: "Audit nightly backups".into(),
+                eta: None,
+                active: false,
+                placement: Default::default(),
+            },
+        )
+        .unwrap();
+
+        assert!(run(1_100, &infra, Ask::Accept { id: 1 }).unwrap().contains("the work is yours now"));
+        let infra_list = run(1_150, &infra, Ask::TodoList).unwrap();
+        assert!(
+            infra_list.contains("Handoff #1 (Jarvis): Fix Browser Box login on mini-m4"),
+            "expected auto-created handoff todo in TodoList, got:\n{infra_list}"
+        );
+        let fleet = super::super::fleet_todos::collect(
+            &history.db().unwrap(),
+            &crate::live_reply::Drafts::default(),
+            1_200,
+        )
+        .unwrap();
+        let h1_todo = fleet
+            .todos
+            .iter()
+            .find(|t| t.bot_id == infra_id && t.title.starts_with("Handoff #1 (Jarvis):"))
+            .expect("auto-created handoff #1 todo must appear in Fleet Todos")
+            .clone();
+        assert_eq!(h1_todo.status, "in_progress");
+        assert_eq!(h1_todo.source, "bot");
+
+        // Re-accepting handoff #1 fails gracefully and does not duplicate the todo.
+        assert!(run(1_250, &infra, Ask::Accept { id: 1 }).is_err());
+        let open_after_reaccept = super::super::todos::open_for_bot(&history.db().unwrap(), &infra_id).unwrap();
+        assert_eq!(
+            open_after_reaccept
+                .iter()
+                .filter(|t| t.title.starts_with("Handoff #1"))
+                .count(),
+            1
+        );
+
+        // Replying to handoff #1 marks Infra's linked todo done and leaves other todos untouched.
+        assert!(
+            run(1_300, &infra, Ask::Reply { id: 1, text: "Browser Box verified.".into() })
+                .unwrap()
+                .contains("Reported the result of hand-off #1")
+        );
+        let h1_after = super::super::todos::one(&history.db().unwrap(), &infra_id, h1_todo.id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(h1_after.status, "done");
+        assert_eq!(h1_after.completed_ms, Some(1_300));
+        let jarvis_open = super::super::todos::open_for_bot(&history.db().unwrap(), &jarvis_id).unwrap();
+        assert_eq!(jarvis_open.len(), 1);
+        assert_eq!(jarvis_open[0].status, "in_progress");
+        let infra_open = super::super::todos::open_for_bot(&history.db().unwrap(), &infra_id).unwrap();
+        assert_eq!(infra_open.len(), 1);
+        assert_eq!(infra_open[0].title, "Audit nightly backups");
+
+        // 2. Pre-existing queued todo referencing handoff #4 is promoted on accept (no duplicate),
+        //    then automatically dismissed on decline.
+        let sent2 = send_handoff(2_000, "Restart staging worker");
+        let h2_id: i64 = sent2
+            .split('#')
+            .nth(1)
+            .unwrap()
+            .chars()
+            .take_while(|c| c.is_ascii_digit())
+            .collect::<String>()
+            .parse()
+            .unwrap();
+        let added_h2 = run(
+            2_050,
+            &infra,
+            Ask::TodoAdd {
+                title: format!("Handle handoff #{h2_id} staging worker"),
+                eta: None,
+                active: false,
+                placement: Default::default(),
+            },
+        )
+        .unwrap();
+        let h2_todo_id: i64 = added_h2.strip_prefix("#todo-").unwrap().parse().unwrap();
+
+        run(2_100, &infra, Ask::Accept { id: h2_id }).unwrap();
+        let open_h2 = super::super::todos::open_for_bot(&history.db().unwrap(), &infra_id).unwrap();
+        assert_eq!(
+            open_h2.iter().filter(|t| t.title.contains(&format!("#{h2_id}"))).count(),
+            1,
+            "accepting with existing open todo for handoff must not duplicate"
+        );
+        let promoted = super::super::todos::one(&history.db().unwrap(), &infra_id, h2_todo_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(promoted.status, "in_progress");
+
+        run(
+            2_200,
+            &infra,
+            Ask::Decline { id: h2_id, reason: "Blocked by maintenance window".into() },
+        )
+        .unwrap();
+        let dismissed = super::super::todos::one(&history.db().unwrap(), &infra_id, h2_todo_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(dismissed.status, "dismissed");
+
+        // 3. Manually closing the auto-tracked todo before replying is a clean idempotent no-op.
+        let sent3 = send_handoff(3_000, "Verify DNS records");
+        let h3_id: i64 = sent3
+            .split('#')
+            .nth(1)
+            .unwrap()
+            .chars()
+            .take_while(|c| c.is_ascii_digit())
+            .collect::<String>()
+            .parse()
+            .unwrap();
+        run(3_100, &infra, Ask::Accept { id: h3_id }).unwrap();
+        let h3_todo = super::super::todos::open_for_bot(&history.db().unwrap(), &infra_id)
+            .unwrap()
+            .into_iter()
+            .find(|t| t.title.starts_with(&format!("Handoff #{h3_id} (Jarvis):")))
+            .expect("handoff #3 todo should exist");
+        run(3_150, &infra, Ask::TodoDone { id: h3_todo.id }).unwrap();
+        assert!(
+            run(3_200, &infra, Ask::Reply { id: h3_id, text: "DNS verified.".into() }).is_ok()
+        );
+        let h3_after = super::super::todos::one(&history.db().unwrap(), &infra_id, h3_todo.id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(h3_after.status, "done");
+        assert_eq!(h3_after.completed_ms, Some(3_150));
     }
 }

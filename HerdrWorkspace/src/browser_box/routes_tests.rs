@@ -899,3 +899,254 @@ async fn failed_takeover_does_not_replace_the_viewed_box() {
     assert_eq!(boxes.running(&r.bot).unwrap().1.digest(), original.digest());
     assert!(!crate::desktop::controlled(&r.key()));
 }
+
+#[tokio::test]
+async fn release_handoff_endpoint_requires_auth_and_status_exposes_active_handoff() {
+    let r = rig("box-handoff-api", true).await;
+    let data = crate::browser_box::data(&r.w);
+
+    // Unauthenticated POST is rejected with 401.
+    let unauth = r
+        .http
+        .post(r.url("/api/browser-box/release-handoff"))
+        .header("origin", r.origin())
+        .header("content-type", "application/json")
+        .body("{}")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauth.status().as_u16(), 401);
+
+    // Initially no active waiting_for_person hold.
+    let (code, status) = r.get("/api/browser-box").await;
+    assert_eq!(code, 200);
+    assert_eq!(status["bot"], json!(r.bot));
+    assert!(status["waiting_for_person"].is_null(), "{status}");
+
+    // Releasing when none exists returns {"released": false}.
+    let (code, empty_rel) = r.post("/api/browser-box/release-handoff", json!({})).await;
+    assert_eq!((code, empty_rel), (200, json!({"released": false})));
+
+    // Start box and insert an active waiting_for_person hold + page watch.
+    let (_, secrets) = r.w.browser_boxes.ensure(data, &r.bot).await.unwrap();
+    let since_ms = crate::history::now();
+    crate::browser_box::cleanup::hold(
+        data,
+        &r.bot,
+        &crate::browser_box::WaitingForPerson {
+            since_ms,
+            handback_seq: 0,
+            reason: Some("Shopify 2FA".into()),
+            tab_index: Some(2),
+            door_digest: secrets.digest(),
+        },
+    )
+    .unwrap();
+    assert!(r.w.browser_boxes.page_probe.set(Arc::new(|_, _| {
+        Ok(crate::browser_box::keys::PageProbeOutcome::Tab(
+            crate::browser_box::keys::PageTabSnapshot {
+                target_id: "T1".into(),
+                url: "https://example.org/2fa".into(),
+                title: "2FA".into(),
+                ready_state: "complete".into(),
+                time_origin: Some("1000".into()),
+                text_appears_match: None,
+                text_gone_present: None,
+            },
+        ))
+    })).is_ok());
+    r.w.browser_boxes
+        .arm_page_watch(
+            data,
+            &r.bot,
+            crate::browser_box::watch::WatchSpec {
+                reason: Some("Shopify 2FA".into()),
+                url_contains: None,
+                url_not_contains: None,
+                text_appears: None,
+                text_gone: None,
+                on_reload: None,
+                timeout: Duration::from_secs(600),
+                notify_on_timeout: false,
+                tab_index: Some(2),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(r.w.browser_boxes.has_page_watch(&r.bot));
+
+    // GET /api/browser-box exposes active non-expired waiting_for_person summary.
+    let (code, status) = r.get("/api/browser-box").await;
+    assert_eq!(code, 200);
+    assert_eq!(
+        status["waiting_for_person"],
+        json!({
+            "since_ms": since_ms,
+            "expires_at_ms": since_ms + crate::browser_box::WAITING_FOR_PERSON_TTL_MS,
+            "reason": "Shopify 2FA",
+            "tab_index": 2,
+        })
+    );
+
+    // POST /api/browser-box/release-handoff (defaulting to current holder bot) clears hold and page watch.
+    let (code, released) = r.post("/api/browser-box/release-handoff", json!({})).await;
+    assert_eq!((code, released), (200, json!({"released": true})));
+    assert!(crate::browser_box::cleanup::handoff(data, &r.bot).unwrap().is_none());
+    assert!(!r.w.browser_boxes.has_page_watch(&r.bot));
+    assert!(r.get("/api/browser-box").await.1["waiting_for_person"].is_null());
+
+    // Calling again returns {"released": false}.
+    let (code, again) = r.post("/api/browser-box/release-handoff", json!({})).await;
+    assert_eq!((code, again), (200, json!({"released": false})));
+
+    // Explicit bot parameter and empty body work; unknown bot returns 404; invalid field returns 422.
+    let expired_since = crate::history::now() - crate::browser_box::WAITING_FOR_PERSON_TTL_MS - 60_000;
+    crate::browser_box::cleanup::hold(
+        data,
+        &r.bot,
+        &crate::browser_box::WaitingForPerson {
+            since_ms: expired_since,
+            handback_seq: 0,
+            reason: Some("Expired hold".into()),
+            tab_index: None,
+            door_digest: secrets.digest(),
+        },
+    )
+    .unwrap();
+    // Expired hold without Take Control is hidden in GET /api/browser-box.
+    assert!(r.get("/api/browser-box").await.1["waiting_for_person"].is_null());
+    // While Take Control is active, even an expired hold is still reported in GET /api/browser-box.
+    let _tc = crate::desktop::acquire(r.key()).unwrap();
+    assert_eq!(
+        r.get("/api/browser-box").await.1["waiting_for_person"]["reason"],
+        json!("Expired hold")
+    );
+    drop(_tc);
+    assert_eq!(
+        r.post("/api/browser-box/release-handoff", json!({"bot": r.bot})).await,
+        (200, json!({"released": true}))
+    );
+
+    // A non-expired hold whose handback_seq is behind desktop::handback_seq is hidden when not controlled.
+    let current_seq = crate::desktop::handback_seq(&r.key());
+    assert!(current_seq >= 1, "dropping Take Control should advance handback_seq");
+    crate::browser_box::cleanup::hold(
+        data,
+        &r.bot,
+        &crate::browser_box::WaitingForPerson {
+            since_ms: crate::history::now(),
+            handback_seq: current_seq - 1,
+            reason: Some("Already handed back".into()),
+            tab_index: None,
+            door_digest: secrets.digest(),
+        },
+    )
+    .unwrap();
+    assert!(r.get("/api/browser-box").await.1["waiting_for_person"].is_null());
+
+    // A fresh hold at current handback_seq is hidden once the person writes to the bot (`asked == true`).
+    let asked_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let asked_clone = asked_flag.clone();
+    r.w.browser_boxes.set_asked(Arc::new(move |_, _| {
+        ("Bot".into(), asked_clone.load(std::sync::atomic::Ordering::SeqCst))
+    }));
+    crate::browser_box::cleanup::hold(
+        data,
+        &r.bot,
+        &crate::browser_box::WaitingForPerson {
+            since_ms: crate::history::now(),
+            handback_seq: current_seq,
+            reason: Some("Waiting on user".into()),
+            tab_index: None,
+            door_digest: secrets.digest(),
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        r.get("/api/browser-box").await.1["waiting_for_person"]["reason"],
+        json!("Waiting on user")
+    );
+    asked_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+    assert!(r.get("/api/browser-box").await.1["waiting_for_person"].is_null());
+    // While live Take Control is active, `waiting_for_person` remains visible.
+    let _tc2 = crate::desktop::acquire(r.key()).unwrap();
+    assert_eq!(
+        r.get("/api/browser-box").await.1["waiting_for_person"]["reason"],
+        json!("Waiting on user")
+    );
+    drop(_tc2);
+    assert_eq!(
+        r.post("/api/browser-box/release-handoff", json!({"bot": r.bot})).await,
+        (200, json!({"released": true}))
+    );
+
+    // connect_screen performs a read-only expiry check without mutating SQLite or cancelling page watches.
+    crate::browser_box::cleanup::hold(
+        data,
+        &r.bot,
+        &crate::browser_box::WaitingForPerson {
+            since_ms: expired_since,
+            handback_seq: crate::desktop::handback_seq(&r.key()),
+            reason: Some("Expired during screen connect".into()),
+            tab_index: Some(1),
+            door_digest: vec![9; 32],
+        },
+    )
+    .unwrap();
+    r.w.browser_boxes
+        .arm_page_watch(
+            data,
+            &r.bot,
+            crate::browser_box::watch::WatchSpec {
+                reason: Some("Expired during screen connect".into()),
+                url_contains: None,
+                url_not_contains: None,
+                text_appears: None,
+                text_gone: None,
+                on_reload: None,
+                timeout: Duration::from_secs(600),
+                notify_on_timeout: false,
+                tab_index: Some(1),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(r.w.browser_boxes.has_page_watch(&r.bot));
+    let (_stream, _viewer) = crate::browser_box::connect_screen(
+        &r.w,
+        &r.bot,
+        crate::browser_box::Service::View,
+        &secrets.digest(),
+    )
+    .await
+    .expect("expired hold with mismatched door_digest must not block connect_screen");
+    assert!(
+        crate::browser_box::cleanup::handoff(data, &r.bot).unwrap().is_some(),
+        "connect_screen must not mutate SQLite handoff row"
+    );
+    assert!(
+        r.w.browser_boxes.has_page_watch(&r.bot),
+        "connect_screen must not cancel armed page watch"
+    );
+    assert_eq!(
+        r.post("/api/browser-box/release-handoff", json!({"bot": r.bot})).await,
+        (200, json!({"released": true}))
+    );
+    assert_eq!(
+        r.post("/api/browser-box/release-handoff", json!({"bot": "unknown-bot-id"})).await.0,
+        404
+    );
+    assert_eq!(
+        r.post("/api/browser-box/release-handoff", json!({"unexpected": true})).await.0,
+        422
+    );
+    let empty_body_resp = r
+        .http
+        .post(r.url("/api/browser-box/release-handoff"))
+        .bearer_auth(TOKEN)
+        .header("origin", r.origin())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(empty_body_resp.status().as_u16(), 200);
+}

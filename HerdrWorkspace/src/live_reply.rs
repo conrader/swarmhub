@@ -266,6 +266,29 @@ impl Drafts {
         Ok(self.lock().map_err(|_| StoreError)?.preview(key))
     }
 
+    /// Whether the underlying agent itself (excluding Fast Front Desk acknowledgements)
+    /// currently has a live streaming draft.
+    pub(crate) fn has_agent_draft(&self, key: &str) -> Result<bool, StoreError> {
+        let state = self.lock().map_err(|_| StoreError)?;
+        Ok(state.streamed.contains_key(key) || state.claude.get(key).is_some())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_agent_draft(&self, key: &str, id: &str, text: &str) {
+        if let Ok(mut state) = self.lock() {
+            state.streamed.insert(
+                key.to_owned(),
+                (
+                    1,
+                    Draft {
+                        id: id.to_owned(),
+                        text: text.to_owned(),
+                    },
+                ),
+            );
+        }
+    }
+
     /// Publishes a live streaming draft delta from Fast Front Desk (`fast_desk`), waking SSE streams.
     #[cfg(test)]
     pub(crate) fn set_fast_draft(&self, key: &str, id: &str, text: &str) {

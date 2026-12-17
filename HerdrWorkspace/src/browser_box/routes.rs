@@ -60,6 +60,7 @@ pub(crate) fn routes() -> Router<Workspace> {
         )
         .route("/api/browser-box", get(server_status).post(server_set))
         .route("/api/browser-box/bot", get(holder).post(give))
+        .route("/api/browser-box/release-handoff", post(release_handoff))
 }
 
 /// `{"bot": ID}` gives the server's one browser to that bot; `{"bot": null}` gives it back to the main bot.
@@ -76,6 +77,73 @@ fn with_holder(w: &Workspace, mut value: serde_json::Value) -> serde_json::Value
         fields.insert("bot".into(), json!(holder.map(|bot| bot.id)));
     }
     value
+}
+
+/// Adds `waiting_for_person`: active non-expired hold summary (or `null`) for the current holder bot.
+fn with_waiting_for_person(w: &Workspace, mut value: serde_json::Value) -> serde_json::Value {
+    let bot_id = value.get("bot").and_then(serde_json::Value::as_str).map(str::to_owned);
+    let summary = bot_id.and_then(|bot| {
+        let wait = super::cleanup::handoff(super::data(w), &bot).ok().flatten()?;
+        let key = desktop::Screen::Box { bot: bot.clone() }.key();
+        if !desktop::controlled(&key)
+            && (wait.is_expired(crate::history::now())
+                || desktop::handback_seq(&key) > wait.handback_seq
+                || w.browser_boxes.asked(&bot, wait.since_ms).1)
+        {
+            return None;
+        }
+        Some(json!({
+            "since_ms": wait.since_ms,
+            "expires_at_ms": wait.expires_at_ms(),
+            "reason": wait.reason,
+            "tab_index": wait.tab_index,
+        }))
+    });
+    if let Some(fields) = value.as_object_mut() {
+        fields.insert("waiting_for_person".into(), summary.unwrap_or(serde_json::Value::Null));
+    }
+    value
+}
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct ReleaseHandoff {
+    bot: Option<String>,
+}
+
+/// Releases any stored `WaitingForPerson` handoff (and cancels any page watch) for `bot`
+/// (or the current Browser Box holder bot when omitted), returning `{"released": true/false}`.
+async fn release_handoff(
+    State(w): State<Workspace>,
+    body: Bytes,
+) -> Result<Response, ApiError> {
+    let input = if body.iter().all(u8::is_ascii_whitespace) {
+        ReleaseHandoff::default()
+    } else {
+        match serde_json::from_slice::<ReleaseHandoff>(&body) {
+            Ok(parsed) => parsed,
+            Err(_) => {
+                return Ok((
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    Json(json!({"error": "Invalid release-handoff request body."})),
+                )
+                    .into_response());
+            }
+        }
+    };
+    let bot = match input.bot {
+        Some(bot) => Some(known(&w, &bot)?),
+        None => super::holder(&*w.history.db()?, super::data(&w))
+            .map_err(crate::history::StoreError::from)?
+            .map(|bot| bot.id),
+    };
+    let Some(bot) = bot else {
+        return Ok(Json(json!({"released": false})).into_response());
+    };
+    match w.browser_boxes.release_handoff(super::data(&w), &bot).await {
+        Ok(released) => Ok(Json(json!({"released": released})).into_response()),
+        Err(why) => Ok((StatusCode::CONFLICT, Json(json!({"error": why}))).into_response()),
+    }
 }
 
 /// Only who has the browser (`{"bot": ID or null}`): cheap, no runtime probe, for the app's Desktop tab.
@@ -119,7 +187,7 @@ struct Turn {
 /// Whether the browser box is on for this server, and what it would run on (`service browser status`).
 async fn server_status(State(w): State<Workspace>) -> Json<serde_json::Value> {
     let status = super::setup::status(super::data(&w), &w.browser_boxes.folders(), w.browser_boxes.image()).await;
-    Json(with_holder(&w, status))
+    Json(with_waiting_for_person(&w, with_holder(&w, status)))
 }
 
 /// Turns the box on (the same refusals as `service browser enable`, as a 409) or off.
@@ -149,7 +217,7 @@ async fn server_set(State(w): State<Workspace>, Json(turn): Json<Turn>) -> Respo
             if let Some(fields) = value.as_object_mut() {
                 fields.remove("did");
             }
-            Json(with_holder(&w, value)).into_response()
+            Json(with_waiting_for_person(&w, with_holder(&w, value))).into_response()
         }
         Err(why) => (StatusCode::CONFLICT, Json(json!({"error":why}))).into_response(),
     }

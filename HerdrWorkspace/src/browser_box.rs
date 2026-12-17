@@ -336,6 +336,10 @@ pub(crate) enum Service {
     Tool,
 }
 
+/// Default automatic expiry TTL for soft `WaitingForPerson` handoffs (15 minutes).
+/// Never expires while the person actively holds Take Control (`desktop::controlled`).
+pub(crate) const WAITING_FOR_PERSON_TTL_MS: i64 = 15 * 60 * 1000;
+
 /// Soft lock held while Browser Box is waiting for the person to act (e.g. 2FA/CAPTCHA/login)
 /// before they click Take Control, preventing inter-bot tasks from yanking focus or mutating tabs.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -345,6 +349,16 @@ pub(crate) struct WaitingForPerson {
     pub(crate) reason: Option<String>,
     pub(crate) tab_index: Option<u64>,
     door_digest: Vec<u8>,
+}
+
+impl WaitingForPerson {
+    pub(crate) fn expires_at_ms(&self) -> i64 {
+        self.since_ms.saturating_add(WAITING_FOR_PERSON_TTL_MS)
+    }
+
+    pub(crate) fn is_expired(&self, now_ms: i64) -> bool {
+        now_ms.saturating_sub(self.since_ms) >= WAITING_FOR_PERSON_TTL_MS
+    }
 }
 
 struct Running {
@@ -952,7 +966,7 @@ impl Boxes {
         {
             return Err("Reconnect the original Docker daemon to clean up this bot's browser resources.".into());
         }
-        let (port, secrets) = if let Some(wait) = cleanup::handoff(data, bot)? {
+        let (port, secrets) = if let Some(wait) = self.active_handoff_or_release(data, bot)? {
             // A held session may outlive the bridge. Never fall through to start(), which
             // removes prior containers, even when Docker or the authenticated door is down.
             if prior.is_none_or(|r| r.pending || r.deleted) {
@@ -1296,7 +1310,7 @@ impl Boxes {
             .get(bot)
             .is_some_and(|r| r.secrets.tool == secrets.tool);
         if current {
-            if cleanup::handoff(data, bot)?.is_some() {
+            if self.active_handoff_or_release(data, bot)?.is_some() {
                 return Err(HELD_UNAVAILABLE.into());
             }
             self.stop_on_binding(data, bot, false, None).await?;
@@ -1479,7 +1493,7 @@ impl Boxes {
                     return Err(OFF.into());
                 }
                 self.check_present(bot)?;
-                if cleanup::handoff(data, bot)?.is_some() {
+                if self.active_handoff_or_release(data, bot)?.is_some() {
                     return Err("Hand Browser Box back before importing passwords. The import stops Chrome.".into());
                 }
                 self.stop_on_binding(data, bot, false, None).await?;
@@ -1670,11 +1684,67 @@ impl Boxes {
         self.stop_on_binding(data, bot, remove_volume, None).await
     }
 
+    /// Returns the bot's active `WaitingForPerson` handoff if one exists and is not expired.
+    /// If a stored handoff has exceeded `WAITING_FOR_PERSON_TTL_MS` while the person does not
+    /// currently hold Take Control (`desktop::controlled`), releases it cleanly from SQLite
+    /// and cancels any associated page watch.
+    pub(super) fn active_handoff_or_release(
+        &self,
+        data: &Path,
+        bot: &str,
+    ) -> Result<Option<WaitingForPerson>, String> {
+        let Some(wait) = cleanup::handoff(data, bot)? else {
+            return Ok(None);
+        };
+        let key = crate::desktop::Screen::Box { bot: bot.to_string() }.key();
+        if !crate::desktop::controlled(&key) && wait.is_expired(crate::history::now()) {
+            if cleanup::release(data, bot, &wait)? {
+                self.cancel_page_watch(bot);
+                return Ok(None);
+            }
+            return cleanup::handoff(data, bot);
+        }
+        Ok(Some(wait))
+    }
+
+    /// Releases any soft `WaitingForPerson` handoffs that have exceeded `WAITING_FOR_PERSON_TTL_MS`
+    /// while the person does not hold Take Control, cancelling any associated page watch.
+    async fn release_expired_handoffs(&self, data: &Path) {
+        let bots = match cleanup::handoff_bots(data) {
+            Ok(bots) => bots,
+            Err(why) => {
+                eprintln!("Browser box handoff expiry check: {why}");
+                return;
+            }
+        };
+        for bot in bots {
+            let _guard = self.start_lock(&bot).lock_owned().await;
+            if let Err(why) = self.active_handoff_or_release(data, &bot) {
+                eprintln!("Browser box handoff expiry for {bot}: {why}");
+            }
+        }
+    }
+
+    /// Explicitly releases any stored `WaitingForPerson` handoff for `bot`, cancels any page watch,
+    /// and touches the running box. Returns whether a handoff row was removed.
+    pub(crate) async fn release_handoff(&self, data: &Path, bot: &str) -> Result<bool, String> {
+        let _held = self.start_lock(bot).lock_owned().await;
+        let Some(wait) = cleanup::handoff(data, bot)? else {
+            return Ok(false);
+        };
+        let released = cleanup::release(data, bot, &wait)?;
+        if released {
+            self.cancel_page_watch(bot);
+            self.touch(bot);
+        }
+        Ok(released)
+    }
+
     async fn stop_on_binding(&self, data: &Path, bot: &str, remove_volume: bool, pass: Option<&mut CleanupPass>) -> Result<(), String> {
         let automatic = pass.is_some();
         // The per-bot start lock serializes this final check with handoff publication,
         // including idle, holder changes and pending cleanup retries.
-        if let Some(wait) = cleanup::handoff(data, bot)? {
+        if let Some(wait) = self.active_handoff_or_release(data, bot)? {
             if automatic {
                 return Ok(());
             }
@@ -1814,6 +1884,7 @@ impl Boxes {
     }
 
     pub(crate) async fn adopt_or_stop(&self, data: &Path) {
+        self.release_expired_handoffs(data).await;
         if let Err(e) = cleanup::recover_bridge(data) {
             eprintln!("Browser box recovery: {e}");
         }
@@ -1846,7 +1917,7 @@ impl Boxes {
                     eprintln!("Browser box startup cleanup for {bot}: {why}");
                 }
                 let result = async {
-                    if cleanup::handoff(data, &bot)?.is_some() {
+                    if self.active_handoff_or_release(data, &bot)?.is_some() {
                         return Ok::<_, String>(());
                     }
                     let gone = self.check_present(&bot).is_err_and(|e| e == REMOVED);
@@ -1888,6 +1959,7 @@ impl Boxes {
 
     /// Stops unheld boxes nobody watches after 15 minutes without use.
     pub(crate) async fn sweep(&self, data: &Path) {
+        self.release_expired_handoffs(data).await;
         // Turned off elsewhere: every record goes, whatever its viewers (the containers were stopped).
         let mut pass = CleanupPass::default();
         self.retry_pending(data, &mut pass).await;
@@ -2249,7 +2321,13 @@ pub(crate) async fn connect_screen(
     if row.pending || row.deleted || runtime.daemon.as_ref() != Some(&row.daemon) {
         return Err(ended.into());
     }
-    if cleanup::handoff(data, bot)?.is_some_and(|wait| wait.door_digest != door) {
+    // Read-only expiry check (already serialized by `lock_lifecycle_and_bot` / `start_lock`):
+    // connecting a screen never mutates SQLite or cancels armed page watches.
+    let key = crate::desktop::Screen::Box { bot: bot.to_string() }.key();
+    if cleanup::handoff(data, bot)?.is_some_and(|wait| {
+        (crate::desktop::controlled(&key) || !wait.is_expired(crate::history::now()))
+            && wait.door_digest != door
+    }) {
         return Err(HELD_UNAVAILABLE.into());
     }
     let stream = knock(port, secrets.of(service)).await?;
@@ -3611,7 +3689,7 @@ exec python3 -S '{fixture}' "$@"
         let owner = f.owner(bot);
         let (port, secrets) = f.boxes.ensure(&data, bot).await.unwrap();
         cleanup::hold(&data, bot, &WaitingForPerson {
-            since_ms: 123,
+            since_ms: crate::history::now(),
             handback_seq: 42,
             reason: Some("App Store Connect".into()),
             tab_index: Some(2),
@@ -3649,7 +3727,7 @@ exec python3 -S '{fixture}' "$@"
         let bot = "operator";
         let (_, secrets) = f.boxes.ensure(&data, bot).await.unwrap();
         cleanup::hold(&data, bot, &WaitingForPerson {
-            since_ms: 123,
+            since_ms: crate::history::now(),
             handback_seq: 0,
             reason: None,
             tab_index: Some(2),
@@ -3663,6 +3741,87 @@ exec python3 -S '{fixture}' "$@"
         assert!(cleanup::handoff(&data, bot).unwrap().is_some());
         assert!(f.present("container", &owner.door_name()));
         assert_eq!(f.env_log().lines().count(), 1);
+    }
+
+    #[tokio::test]
+    async fn expired_handoff_is_released_by_idle_sweep_and_startup_recovery() {
+        let f = fake(true, "").await;
+        let data = f.data();
+        let bot = "operator-expired";
+        let owner = f.owner(bot);
+        let (_, secrets) = f.boxes.ensure(&data, bot).await.unwrap();
+        let expired_since = crate::history::now() - WAITING_FOR_PERSON_TTL_MS - 60_000;
+        cleanup::hold(&data, bot, &WaitingForPerson {
+            since_ms: expired_since,
+            handback_seq: 0,
+            reason: Some("Stale 2FA".into()),
+            tab_index: Some(1),
+            door_digest: secrets.digest(),
+        }).unwrap();
+
+        // Idle sweep releases expired handoff and stops the idle container.
+        tokio::time::pause();
+        tokio::time::advance(IDLE + Duration::from_secs(60)).await;
+        tokio::time::resume();
+        f.boxes.sweep(&data).await;
+        assert!(cleanup::handoff(&data, bot).unwrap().is_none());
+        assert!(f.boxes.running(bot).is_none());
+        assert!(!f.present("container", &owner.box_name()));
+        assert!(!f.present("container", &owner.door_name()));
+
+        // Startup recovery also releases expired handoff and cleans up leftover containers.
+        let (_, secrets2) = f.boxes.ensure(&data, bot).await.unwrap();
+        cleanup::hold(&data, bot, &WaitingForPerson {
+            since_ms: crate::history::now() - WAITING_FOR_PERSON_TTL_MS - 1_000,
+            handback_seq: 0,
+            reason: Some("Leftover".into()),
+            tab_index: None,
+            door_digest: secrets2.digest(),
+        }).unwrap();
+        let restarted = Arc::new(Boxes::with_folders(f.boxes.folders()));
+        restarted.adopt_or_stop(&data).await;
+        assert!(cleanup::handoff(&data, bot).unwrap().is_none());
+        assert!(!f.present("container", &owner.box_name()));
+        assert!(!f.present("container", &owner.door_name()));
+    }
+
+    #[tokio::test]
+    async fn expired_handoff_is_preserved_while_person_holds_take_control() {
+        let f = fake(true, "").await;
+        let data = f.data();
+        let bot = "operator-expired-tc";
+        let owner = f.owner(bot);
+        let (_, secrets) = f.boxes.ensure(&data, bot).await.unwrap();
+        let expired_since = crate::history::now() - WAITING_FOR_PERSON_TTL_MS - 60_000;
+        let wait = WaitingForPerson {
+            since_ms: expired_since,
+            handback_seq: 0,
+            reason: Some("Active Take Control".into()),
+            tab_index: Some(0),
+            door_digest: secrets.digest(),
+        };
+        cleanup::hold(&data, bot, &wait).unwrap();
+
+        let key = crate::desktop::Screen::Box { bot: bot.into() }.key();
+        let _control = crate::desktop::acquire(key).unwrap();
+
+        tokio::time::pause();
+        tokio::time::advance(IDLE + Duration::from_secs(60)).await;
+        tokio::time::resume();
+        f.boxes.sweep(&data).await;
+        assert_eq!(cleanup::handoff(&data, bot).unwrap(), Some(wait.clone()));
+        assert!(f.boxes.running(bot).is_some());
+        assert!(f.present("container", &owner.box_name()));
+        assert_eq!(f.boxes.stop_if_current(&data, bot, &secrets).await.unwrap_err(), HELD_UNAVAILABLE);
+        assert!(f.boxes.import_logins(&data, bot, &[]).await.is_err());
+
+        drop(_control);
+        tokio::time::pause();
+        tokio::time::advance(IDLE + Duration::from_secs(60)).await;
+        tokio::time::resume();
+        f.boxes.sweep(&data).await;
+        assert!(cleanup::handoff(&data, bot).unwrap().is_none());
+        assert!(f.boxes.running(bot).is_none());
     }
 
     #[tokio::test]

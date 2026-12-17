@@ -268,13 +268,30 @@ impl Request {
         {
             return Err("Waiting for approval or a terminal decision.");
         }
-        // A runtime without status can still publish its answer. That permits
-        // another turn, but is insufficient evidence to retire the launch.
-        let answered = agent.status.is_none()
-            && agent.launch_key().is_some_and(|key| {
-                w.history.reader().is_ok_and(|db| super::latest_turn_replied(&db, key))
-            });
-        if !answered && !crate::rollover_idle(w, agent).await {
+        // Sending another turn to the same live launch only requires that no
+        // active turn is still running (unlike retiring the launch in `resolve`).
+        let ready = match agent.status.as_ref().map(|s| s.state.as_str()) {
+            Some("idle" | "done") => true,
+            None => {
+                crate::warm::Start::of(&w.history, agent).warm
+                    || agent.launch_key().is_some_and(|key| {
+                        w.history.reader().is_ok_and(|db| super::latest_turn_replied(&db, key))
+                    })
+            }
+            Some("working" | "running") => {
+                let Some(key) = agent.launch_key() else {
+                    return Err("Waiting for the current task to finish.");
+                };
+                let turn_replied = w
+                    .history
+                    .reader()
+                    .is_ok_and(|db| super::latest_turn_replied(&db, key));
+                let has_agent_draft = w.drafts.has_agent_draft(key).unwrap_or(true);
+                turn_replied && !has_agent_draft && !super::effectively_working(w, agent).await
+            }
+            _ => false,
+        };
+        if !ready {
             return Err("Waiting for the current task to finish.");
         }
         Ok(())
