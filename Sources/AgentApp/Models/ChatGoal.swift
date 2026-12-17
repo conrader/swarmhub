@@ -386,6 +386,7 @@ struct ChatGoal: Codable, Equatable {
             switch raw.lowercased() {
             case "claude": return "Claude"
             case "codex": return "Codex"
+            case "antigravity", "antigravity cli", "agy": return "Antigravity"
             case "gemini": return "Gemini"
             case "opencode": return "OpenCode"
             default: return raw.isEmpty ? "Bot" : raw.capitalized

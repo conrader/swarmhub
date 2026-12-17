@@ -20,18 +20,28 @@ struct NativeStepRow: View {
             .accessibilityValue(step.state ?? "Status unavailable")
     }
 
-    static func parts(_ step: Step, runtime: HerdrClient.ChildRuntime, command: String?, running: Bool) -> (label: String, detail: String?) {
+    nonisolated private static let prefixTools: Set<String> = [
+        "Bash", "Read", "Edit", "Write", "Grep", "Glob",
+        "run_command", "run_shell_command", "exec_command", "shell_command", "local_shell",
+        "apply_patch", "read_file", "write_file", "edit_file", "grep_search", "list_directory", "search_file_content"
+    ]
+
+    nonisolated static func parts(_ step: Step, runtime: HerdrClient.ChildRuntime, command: String?, running: Bool) -> (label: String, detail: String?) {
         let text = step.text
         let commandLabel = running ? "Running command" : "Command"
-        if !text.isEmpty && (step.tool == "shell" || text == command) { return (commandLabel, text) }
-        if runtime == .claude, let space = text.firstIndex(of: " ") {
-            let tool = String(text[..<space])
-            if ["Bash", "Read", "Edit", "Write", "Grep", "Glob"].contains(tool) {
-                return (tool == "Bash" ? commandLabel : ActivityCopy.label(HerdrBackend.toolName(tool)), String(text[text.index(after: space)...]))
-            }
+        if !text.isEmpty && (step.tool.map { HerdrBackend.toolName($0) == "bash" } == true || text == command) {
+            return (commandLabel, text)
         }
         if runtime == .opencode, let split = text.range(of: " · ") {
             return (String(text[..<split.lowerBound]), String(text[split.upperBound...]))
+        }
+        if let space = text.firstIndex(of: " ") {
+            let tool = String(text[..<space])
+            if Self.prefixTools.contains(tool) {
+                let normalized = HerdrBackend.toolName(tool)
+                let label = normalized == "bash" ? commandLabel : ActivityCopy.label(normalized)
+                return (label, String(text[text.index(after: space)...]))
+            }
         }
         return (text, nil)
     }

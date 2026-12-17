@@ -7,6 +7,82 @@ struct HerdrHelperModelSection: View {
     var approvalsOnly = false
     var preset: HerdrClient.BotAgentSettings? = nil
 
+    struct CommandReviewerOption: Equatable, Identifiable, Sendable {
+        let id: String
+        let label: String
+    }
+
+    nonisolated static func toolReviewDetail(templates: [HerdrClient.Template]) -> String {
+        var seen = Set<String>()
+        var names: [String] = []
+        for template in templates where template.supportsToolReview == true {
+            let name = template.label
+            if seen.insert(name.lowercased()).inserted {
+                names.append(name)
+            }
+        }
+        let scope: String
+        switch names.count {
+        case 0: scope = ""
+        case 1: scope = " (\(names[0]))"
+        case 2: scope = " (\(names[0]) and \(names[1]))"
+        default: scope = " (\(names.dropLast().joined(separator: ", ")), and \(names.last!))"
+        }
+        return "New sessions and their helpers\(scope) ask for one decision per tool call in Needs Attention. Unsupported agent programs cannot start while this is on."
+    }
+
+    nonisolated static let commandReviewerDetail = "Reviews the command and working directory in the background using the chosen model or bot. A bot uses its own model and standing instructions. You decide whether the command runs."
+
+    nonisolated static func normalizedCommandReviewer(_ reviewer: String) -> String {
+        reviewer.isEmpty ? "off" : reviewer
+    }
+
+    nonisolated static func commandReviewerOptions(
+        saved: HerdrClient.BotAgentSettings,
+        templates: [HerdrClient.Template],
+        selectedTemplate: HerdrClient.Template? = nil,
+        discovered: [String: [HerdrClient.Template.Model]] = [:]
+    ) -> [CommandReviewerOption] {
+        let isValidId: (String) -> Bool = { id in
+            let trimmed = id.trimmingCharacters(in: .whitespacesAndNewlines)
+            return !trimmed.isEmpty && id != "off" && !id.hasPrefix("bot:")
+        }
+        var seen = Set<String>()
+        var options: [CommandReviewerOption] = []
+        if let offered = saved.commandReviewerModels, !offered.isEmpty {
+            for model in offered where isValidId(model.id) && seen.insert(model.id).inserted {
+                options.append(CommandReviewerOption(id: model.id, label: HerdrAgentReading.name(model)))
+            }
+            return options
+        }
+        let usable = HerdrHelperPolicyDraft.templates(in: templates)
+        var ordered: [HerdrClient.Template] = []
+        if let selectedTemplate, let match = usable.first(where: { $0.name == selectedTemplate.name }) {
+            ordered.append(match)
+        }
+        for template in usable where !ordered.contains(where: { $0.name == template.name }) {
+            ordered.append(template)
+        }
+        let sources: [(template: HerdrClient.Template, models: [HerdrClient.Template.Model])] = ordered.compactMap { template in
+            let models = (discovered[template.name] ?? template.models ?? []).filter { isValidId($0.id) }
+            return models.isEmpty ? nil : (template, models)
+        }
+        let multipleRuntimes = sources.count > 1
+        for source in sources {
+            for model in source.models where seen.insert(model.id).inserted {
+                let base = HerdrAgentReading.name(model)
+                let label: String
+                if multipleRuntimes, !base.localizedCaseInsensitiveContains(source.template.label) {
+                    label = "\(source.template.label) · \(base)"
+                } else {
+                    label = base
+                }
+                options.append(CommandReviewerOption(id: model.id, label: label))
+            }
+        }
+        return options
+    }
+
     var body: some View {
         BotStoreAware(bot: bot) { relay in
             HerdrHelperModelSectionBody(store: relay.store, bot: bot, server: server, templates: templates, approvalsOnly: approvalsOnly, preset: preset)
@@ -29,6 +105,7 @@ private struct HerdrHelperModelSectionBody: View {
     @State private var reviewModel = ""
     @State private var reviewProblem = ""
     @State private var approvalTemplates: [HerdrClient.Template] = []
+    @State private var discoveredReviewerModels: [String: [HerdrClient.Template.Model]] = [:]
     @State private var editingControls = false
     @State private var saving = false
     @State private var reviewerError: String?
@@ -143,9 +220,18 @@ private struct HerdrHelperModelSectionBody: View {
 
     @ViewBuilder private var approvalSettings: some View {
         if let saved {
+            let availableTemplates = approvalsOnly ? approvalTemplates : templates
+            let selectedTemplate = HerdrAgentReading.template(own: store.herdrTemplate(for: bot), shared: nil, in: availableTemplates).template
             if let reviewer = saved.commandReviewer {
-                SettingBlock(title: "Command reviewer", detail: "Claude reviews the command and working directory in the background. A bot uses its own model and standing instructions. You decide whether the command runs.") {
-                    Picker("Reviewer", selection: Binding(get: { saved.reviewerBotId.map { "bot:" + $0 } ?? reviewer }, set: { value in Task { await setReviewer(value) } })) {
+                let selectedReviewer = HerdrHelperModelSection.normalizedCommandReviewer(reviewer)
+                let reviewerOptions = HerdrHelperModelSection.commandReviewerOptions(
+                    saved: saved,
+                    templates: availableTemplates,
+                    selectedTemplate: selectedTemplate,
+                    discovered: discoveredReviewerModels
+                )
+                SettingBlock(title: "Command reviewer", detail: HerdrHelperModelSection.commandReviewerDetail) {
+                    Picker("Reviewer", selection: Binding(get: { saved.reviewerBotId.map { "bot:" + $0 } ?? selectedReviewer }, set: { value in Task { await setReviewer(value) } })) {
                         Text("Off").tag("off")
                         if let id = saved.reviewerBotId, saved.reviewerBots?.contains(where: { $0.id == id }) != true {
                             Text("Selected bot unavailable").tag("bot:" + id)
@@ -153,8 +239,11 @@ private struct HerdrHelperModelSectionBody: View {
                         ForEach(saved.reviewerBots ?? []) { candidate in
                             Text(candidate.label).tag("bot:" + candidate.id)
                         }
-                        ForEach(["haiku", "sonnet", "opus"], id: \.self) { model in
-                            Text("Claude " + model.capitalized).tag(model)
+                        if saved.reviewerBotId == nil, selectedReviewer != "off", !reviewerOptions.contains(where: { $0.id == selectedReviewer }) {
+                            Text(saved.reviewerLabel).tag(selectedReviewer)
+                        }
+                        ForEach(reviewerOptions) { option in
+                            Text(option.label).tag(option.id)
                         }
                     }.disabled(saving).accessibilityIdentifier("bot.commandReviewer")
                     if let reviewerError { Text(reviewerError).font(.callout).foregroundStyle(AppColor.caution) }
@@ -212,11 +301,10 @@ private struct HerdrHelperModelSectionBody: View {
                 Text("On by default. The bot works in its sandbox, and automatic review answers requests for wider access, so it does not stop to ask you. Workspace 0.2.40 or later can apply automatic review to the next Codex turn. Claude and Antigravity use this setting on their next launch.")
                     .foregroundStyle(.secondary)
                 if let reviewing = saved.reviewEveryTool {
-                    let selected = HerdrAgentReading.template(own: store.herdrTemplate(for: bot), shared: nil, in: approvalsOnly ? approvalTemplates : templates).template
-                    if reviewing || selected?.supportsToolReview == true {
+                    if reviewing || selectedTemplate?.supportsToolReview == true {
                         Toggle("Ask before every tool call", isOn: Binding(get: { reviewing }, set: { value in Task { await setReview(value) } }))
                             .toggleStyle(.switch).accessibilityLabel("Ask before every tool call").accessibilityIdentifier("bot.reviewEveryTool").disabled(saving || bot.reviewedRole != nil)
-                        Text("New Claude sessions and their Claude helpers ask for one decision per tool call in Needs Attention. Other agent programs cannot start while this is on.")
+                        Text(HerdrHelperModelSection.toolReviewDetail(templates: availableTemplates))
                             .foregroundStyle(.secondary)
                     }
                 }
@@ -239,16 +327,44 @@ private struct HerdrHelperModelSectionBody: View {
 
     private func load() async {
         problem = ""
-        approvalTemplates = []
         reviewProblem = ""
         do {
             let result: HerdrClient.BotAgentSettings
             if let preset { result = preset }
             else { result = try await store.herdrClient(for: server).botAgentSettings(for: bot.id) }
-            if approvalsOnly, result.reviewEveryTool != nil {
-                approvalTemplates = try await store.herdrTemplates(on: server)
+            let needsFallbackModels = result.commandReviewer != nil && (result.commandReviewerModels ?? []).isEmpty
+            var loadedTemplates: [HerdrClient.Template] = []
+            if approvalsOnly, preset == nil, result.reviewEveryTool != nil || needsFallbackModels {
+                try Task.checkCancellation()
+                do {
+                    loadedTemplates = try await store.herdrTemplates(on: server)
+                } catch is CancellationError {
+                    throw CancellationError()
+                } catch {
+                    loadedTemplates = []
+                }
+            }
+            var discovered: [String: [HerdrClient.Template.Model]] = [:]
+            if preset == nil, needsFallbackModels {
+                let catalog = approvalsOnly ? loadedTemplates : templates
+                if let client = try? store.herdrClient(for: server) {
+                    for template in HerdrHelperPolicyDraft.templates(in: catalog)
+                    where template.discoverModels == true && (template.models?.isEmpty ?? true) {
+                        try Task.checkCancellation()
+                        do {
+                            let models = try await client.models(for: template)
+                            if !models.isEmpty { discovered[template.name] = models }
+                        } catch is CancellationError {
+                            throw CancellationError()
+                        } catch {
+                            continue
+                        }
+                    }
+                }
             }
             try Task.checkCancellation()
+            approvalTemplates = loadedTemplates
+            discoveredReviewerModels = discovered
             saved = result
             program = result.choice?.template ?? ""
             model = result.choice?.model ?? ""

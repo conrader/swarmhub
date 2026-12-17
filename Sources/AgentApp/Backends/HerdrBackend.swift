@@ -456,7 +456,7 @@ struct HerdrBackend: AgentBackend {
     /// "Reading a file", "Editing a file"); any other tool keeps its own name.
     static func toolName(_ tool: String) -> String {
         switch tool.lowercased() {
-        case "bash", "shell", "exec", "exec_command", "local_shell", "bashoutput", "killshell", "run_shell_command": "bash"
+        case "bash", "shell", "shell_command", "exec", "exec_command", "local_shell", "bashoutput", "killshell", "run_command", "run_shell_command": "bash"
         case "read", "grep", "glob", "ls", "notebookread", "view_image", "read_many_files", "list_directory", "grep_search", "search_file_content": "read_file"
         case "edit", "write", "multiedit", "notebookedit", "apply_patch", "write_file", "replace": "edit_file"
         case "websearch", "web_search", "google_web_search": "web_search"

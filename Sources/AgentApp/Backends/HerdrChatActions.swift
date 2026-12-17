@@ -76,38 +76,89 @@ extension HerdrClient {
             var botId: String? = nil
             var botName: String? = nil
             var problem: String? = nil
+            var provider: String? = nil
 
             var resultText: String? {
                 guard let text = problem ?? assessment, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
                 return Approval.visible(text)
             }
 
+            private var providerLabel: String? {
+                guard let raw = provider else { return nil }
+                let clean = Approval.visible(raw).trimmingCharacters(in: .whitespacesAndNewlines)
+                return clean.isEmpty ? nil : clean
+            }
+
+            private var modelLabel: String {
+                let trimmed = model.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmed.isEmpty else { return "" }
+                if trimmed == "@provider-default" { return "Default" }
+                if let remembered = HerdrModelNames.label(trimmed), !remembered.isEmpty {
+                    return Approval.visible(remembered)
+                }
+                let display = trimmed.allSatisfy(\.isLetter) && trimmed == trimmed.lowercased() ? trimmed.capitalized : trimmed
+                return Approval.visible(display)
+            }
+
             var resultTitle: String {
                 if problem == nil, let botName, !botName.isEmpty {
-                    return "Reviewed by " + Approval.visible(botName) + " (Claude)"
+                    let suffix = providerLabel.map { " (\($0))" } ?? ""
+                    return "Reviewed by " + Approval.visible(botName) + suffix
                 }
                 return title
             }
 
             var title: String {
-                if let botName { return Approval.visible(botName) + " · Claude review" }
+                if let botName, !botName.isEmpty {
+                    let kind = providerLabel.map { "\($0) review" } ?? "Command review"
+                    return Approval.visible(botName) + " · " + kind
+                }
                 if botId != nil { return "Selected bot review" }
-                return "Claude " + model.capitalized + " review"
+                let label = modelLabel
+                if let provider = providerLabel {
+                    if label.isEmpty { return "\(provider) review" }
+                    if label.localizedCaseInsensitiveContains(provider) { return "\(label) review" }
+                    return "\(provider) \(label) review"
+                }
+                return label.isEmpty ? "Command review" : "\(label) review"
             }
         }
         var reviewer: Reviewer? = nil
         var canRememberCommand: Bool? = nil
         var canRememberCommandHour: Bool? = nil
 
+        static let commandTools: Set<String> = [
+            "bash", "shell", "shell_command", "exec", "exec_command",
+            "local_shell", "run_command", "run_shell_command", "apply_patch"
+        ]
+
+        private static let commandKeys = ["command", "cmd", "CommandLine", "command_line"]
+
+        private var isCommandTool: Bool { Self.commandTools.contains(tool.lowercased()) }
+
+        private static func extractedCommand(from object: [String: Any]) -> String? {
+            for key in commandKeys {
+                if let text = object[key] as? String, !text.isEmpty { return text }
+                if let parts = object[key] as? [String], !parts.isEmpty {
+                    let joined = parts.joined(separator: " ")
+                    if !joined.isEmpty { return joined }
+                }
+            }
+            return nil
+        }
+
         var commandPreview: String? {
-            guard tool == "Bash", let object = try? JSONSerialization.jsonObject(with: Data(arguments.utf8)) as? [String: Any],
-                  let command = object["command"] as? String, !command.isEmpty else { return nil }
+            guard isCommandTool,
+                  let object = try? JSONSerialization.jsonObject(with: Data(arguments.utf8)) as? [String: Any],
+                  let command = Self.extractedCommand(from: object) else { return nil }
             return Self.visible(command)
         }
 
         var inboxArguments: String {
-            if tool == "Bash", let object = try? JSONSerialization.jsonObject(with: Data(arguments.utf8)) as? [String: String],
-               object.count == 1, let command = object["command"], !command.isEmpty {
+            if isCommandTool,
+               let object = try? JSONSerialization.jsonObject(with: Data(arguments.utf8)) as? [String: Any],
+               object.count == 1,
+               let command = Self.extractedCommand(from: object) {
                 return Self.visible(command)
             }
             return Self.visible(arguments)

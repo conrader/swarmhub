@@ -457,7 +457,7 @@ extension HerdrClient {
         struct Candidate: Decodable, Identifiable {
             let id, name, model: String
             var label: String {
-                let display = model == "@provider-default" ? "Claude default" : model
+                let display = model == "@provider-default" ? "Default" : model
                 return Approval.visible(name + " · " + display)
             }
         }
@@ -474,6 +474,7 @@ extension HerdrClient {
         var sessionCapCents: Int? = nil
         var autoChangedMs: UInt64? = nil
         var commandReviewer: String? = nil
+        var commandReviewerModels: [Template.Model]? = nil
         var reviewerBotId: String? = nil
         var reviewerBots: [Candidate]? = nil
         /// How much the bot asks before acting: `careful`, `balanced` or `full`. nil follows Auto mode,
@@ -488,8 +489,16 @@ extension HerdrClient {
             if let id = reviewerBotId {
                 return reviewerBots?.first(where: { $0.id == id })?.label ?? "Selected bot unavailable"
             }
-            guard let model = commandReviewer, model != "off" else { return "Off" }
-            return "Claude " + model.capitalized
+            guard let model = commandReviewer, !model.isEmpty, model != "off" else { return "Off" }
+            if model == "@provider-default" { return "Default" }
+            if let offered = commandReviewerModels?.first(where: { $0.id == model }) {
+                return Approval.visible(HerdrAgentReading.name(offered))
+            }
+            if let remembered = HerdrModelNames.label(model), !remembered.isEmpty {
+                return Approval.visible(remembered)
+            }
+            let display = model.allSatisfy(\.isLetter) && model == model.lowercased() ? model.capitalized : model
+            return Approval.visible(display)
         }
     }
 

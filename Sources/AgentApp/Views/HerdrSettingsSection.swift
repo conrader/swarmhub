@@ -395,6 +395,20 @@ struct HerdrAgentControls: View {
         self.preset = preset
     }
 
+    nonisolated static let terminalModelSwitchPrograms: Set<String> = [
+        "Claude Code", "Codex", "Antigravity", "Antigravity CLI"
+    ]
+
+    nonisolated static func supportsLiveModelSwitch(_ modelAgent: String?) -> Bool {
+        guard let modelAgent else { return false }
+        return modelAgent == "OpenCode" || terminalModelSwitchPrograms.contains(modelAgent)
+    }
+
+    nonisolated static func supportsTerminalModelPicker(_ modelAgent: String?) -> Bool {
+        guard let modelAgent else { return false }
+        return terminalModelSwitchPrograms.contains(modelAgent)
+    }
+
     nonisolated static func restartNote(closed: Bool, starting: Bool) -> String {
         HerdrAgentControlsBody.restartNote(closed: closed, starting: starting)
     }
@@ -498,7 +512,7 @@ private struct HerdrAgentControlsBody: View {
             QuietFold(title: "Advanced", isOpen: Binding(get: { showAdvanced || renderOpen }, set: { showAdvanced = $0 })) {
                 VStack(alignment: .leading, spacing: 18) {
                     if reading?.session != nil, reading?.activeTemplate == effective?.name,
-                       let program = effective?.modelAgent, ["OpenCode", "Claude Code", "Codex"].contains(program),
+                       HerdrAgentControls.supportsLiveModelSwitch(effective?.modelAgent),
                        reading?.pendingLine != nil || reading?.running == .unknown || !note.isEmpty && reading?.confirmed != true {
                         Button("Switch the running session now…") { Task { await switchCurrentModel() } }
                             .disabled(switching || store.isAnswering(bot))
@@ -641,7 +655,7 @@ private struct HerdrAgentControlsBody: View {
                     note = "Switched to \(label) in this conversation."
                 }
                 await store.refreshHerdrAgentReading(for: bot)
-            } else if let program = runtime.modelAgent, ["Claude Code", "Codex"].contains(program), let selected = reading.model {
+            } else if let program = runtime.modelAgent, HerdrAgentControls.supportsTerminalModelPicker(program), let selected = reading.model {
                 let record = HerdrModelConfirmation(server: server.id, core: core, address: session.address, created: session.createdMs, id: selected.id, label: HerdrAgentReading.name(selected))
                 switchTarget = HerdrPickerTarget(record: record, agent: session, program: program)
             } else { note = "This agent program applies the selected model on its next launch." }

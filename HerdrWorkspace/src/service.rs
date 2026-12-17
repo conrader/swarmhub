@@ -168,7 +168,7 @@ static PROGRAMS: [Program; 5] = [
         full: "Antigravity CLI",
         bin: "agy",
         template: "swarmhub-antigravity",
-        wrapper: "run-antigravity",
+        wrapper: "run-antigravity --workspace-approvals",
         description: "Gemini through Google Antigravity CLI",
         how: "Install Antigravity CLI (agy) as the workspace user (`curl -fsSL https://antigravity.google/cli/install.sh | bash`), then check again in SwarmHub.",
         first_time: "Antigravity CLI shows its permission prompts in the terminal.",
@@ -360,6 +360,37 @@ pub(crate) fn core_files_directory() -> Option<PathBuf> {
         }
         Err(_) => None,
     }
+}
+
+/// Normalized absolute paths (original plus canonical target when distinct) for protecting
+/// `core_files_directory()` as read-only in agent sandboxes and permission rules.
+/// Rejects relative paths, root `/`, non-UTF-8 paths, control characters, and glob metacharacters.
+pub(crate) fn safe_core_files_paths(dir: &Path) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut push = |candidate: &Path| {
+        if !candidate.is_absolute() {
+            return;
+        }
+        let Some(raw) = candidate.to_str() else {
+            return;
+        };
+        let trimmed = raw.trim_end_matches('/');
+        if trimmed.is_empty()
+            || trimmed
+                .chars()
+                .any(|c| c.is_control() || r"\*?[]{}()".contains(c))
+        {
+            return;
+        }
+        if !out.iter().any(|existing| existing == trimmed) {
+            out.push(trimmed.to_owned());
+        }
+    };
+    push(dir);
+    if let Ok(real) = fs::canonicalize(dir) {
+        push(&real);
+    }
+    out
 }
 
 fn core_socket_here(home: &Path) -> PathBuf {
@@ -2817,5 +2848,33 @@ mod tests {
             label: LABEL.into(),
         };
         assert_eq!(remove(&places, &asked).await.unwrap_err().kind, "not_macos");
+    }
+
+    #[test]
+    fn safe_core_files_paths_filters_unsafe_inputs_and_includes_canonical_target() {
+        assert!(safe_core_files_paths(Path::new("relative/files")).is_empty());
+        assert!(safe_core_files_paths(Path::new("/")).is_empty());
+        assert!(safe_core_files_paths(Path::new("/tmp/has*glob")).is_empty());
+        assert!(safe_core_files_paths(Path::new("/tmp/has?glob")).is_empty());
+        assert!(safe_core_files_paths(Path::new("/tmp/has[0]")).is_empty());
+        assert!(safe_core_files_paths(Path::new("/tmp/has{a}")).is_empty());
+        assert!(safe_core_files_paths(Path::new("/tmp/has(a)")).is_empty());
+        assert!(safe_core_files_paths(Path::new("/tmp/has)b")).is_empty());
+        assert!(safe_core_files_paths(Path::new("/tmp/has\\slash")).is_empty());
+        assert!(safe_core_files_paths(Path::new("/tmp/has\nctrl")).is_empty());
+
+        let scratch = tempfile::tempdir().unwrap();
+        let real = scratch.path().join("real-files");
+        fs::create_dir_all(&real).unwrap();
+        let link = scratch.path().join("link-files");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let paths = safe_core_files_paths(&link);
+        let canon = fs::canonicalize(&real).unwrap();
+        assert!(paths.iter().any(|p| p == link.to_str().unwrap()), "{paths:?}");
+        assert!(paths.iter().any(|p| p == canon.to_str().unwrap()), "{paths:?}");
+        assert_eq!(
+            safe_core_files_paths(Path::new(&format!("{}/", canon.display()))),
+            vec![canon.to_str().unwrap().to_owned()]
+        );
     }
 }
