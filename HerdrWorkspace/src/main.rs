@@ -413,6 +413,7 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     tokio::spawn(alerts::deliver(workspace.history.clone()));
     bots::start_serving(workspace.clone());
     triggers::start_serving(workspace.clone());
+    gmail_integration::start_polling(workspace.clone());
     warm::start_sweeping(workspace.clone());
     whatsapp_bridge::manager_for(&workspace.history).start_enabled_accounts();
     service::keep_core_running();
