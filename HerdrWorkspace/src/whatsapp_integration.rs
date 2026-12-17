@@ -6,13 +6,13 @@ use crate::{
     helpers::{Action, cli as road},
     history::{History, now},
     whatsapp_bridge::{
-        BridgeManager, IngestMessage, ReplyQuote, SendError, UNLINK_WARNING, manager_for,
-        random_hex_id, upsert_message_row,
+        BridgeManager, DeleteUnlinkedOutcome, IngestMessage, ReplyQuote, SendError, UNLINK_WARNING,
+        manager_for, random_hex_id, upsert_message_row,
     },
 };
 use axum::{
     Json, Router,
-    extract::{Path, State},
+    extract::{Path, Query, State},
     http::StatusCode,
     response::{IntoResponse, Response},
     routing::{get, patch, post, put},
@@ -678,41 +678,7 @@ async fn create_account_http(
     let ts = now();
 
     let bridge = manager_for(&w.history);
-    let _ = bridge.prune_unlinked_pairing_before_create(ts);
-
-    {
-        let Ok(db) = w.history.db() else {
-            return json_error(StatusCode::INTERNAL_SERVER_ERROR, "Could not open workspace history.");
-        };
-        if db
-            .execute(
-                "INSERT INTO whatsapp_accounts
-                    (id, label, status, enabled, ingest_groups, self_chat_drafts, created_ms, updated_ms)
-                 VALUES (?1, ?2, 'pairing', 1, ?3, ?4, ?5, ?5)",
-                params![
-                    id,
-                    label,
-                    if ingest_groups { 1 } else { 0 },
-                    if self_chat_drafts { 1 } else { 0 },
-                    ts,
-                ],
-            )
-            .is_err()
-        {
-            return json_error(StatusCode::INTERNAL_SERVER_ERROR, "Could not create WhatsApp account.");
-        }
-    }
-
-    if let Err(err) = bridge.connect(&id) {
-        if let Ok(db) = w.history.db() {
-            let _ = db.execute(
-                "DELETE FROM whatsapp_accounts WHERE id=?1 AND jid IS NULL
-                 AND NOT EXISTS(SELECT 1 FROM whatsapp_messages WHERE account_id=?1)
-                 AND NOT EXISTS(SELECT 1 FROM whatsapp_chats WHERE account_id=?1)
-                 AND NOT EXISTS(SELECT 1 FROM whatsapp_outbound_drafts WHERE account_id=?1)
-                 AND NOT EXISTS(SELECT 1 FROM whatsapp_bot_grants WHERE account_id=?1)", [id],
-            );
-        }
+    if let Err(err) = bridge.create_and_connect_account(&id, &label, ingest_groups, self_chat_drafts, ts) {
         return json_error(StatusCode::INTERNAL_SERVER_ERROR, err);
     }
 
@@ -890,7 +856,52 @@ async fn logout_account_http(State(w): State<Workspace>, Path(id): Path<String>)
     }
 }
 
-async fn delete_account_http(State(w): State<Workspace>, Path(id): Path<String>) -> Response {
+#[derive(Debug, Default, Deserialize)]
+struct DeleteAccountQuery {
+    #[serde(default)]
+    only_unlinked: Option<String>,
+}
+
+impl DeleteAccountQuery {
+    fn is_only_unlinked(&self) -> bool {
+        matches!(
+            self.only_unlinked.as_deref().map(str::trim),
+            Some("1" | "true" | "TRUE" | "yes")
+        )
+    }
+}
+
+async fn delete_account_http(
+    State(w): State<Workspace>,
+    Path(id): Path<String>,
+    Query(query): Query<DeleteAccountQuery>,
+) -> Response {
+    let bridge = manager_for(&w.history);
+    if query.is_only_unlinked() {
+        return match bridge.delete_if_unlinked(&id).await {
+            Ok(DeleteUnlinkedOutcome::NotFound) => {
+                json_error(StatusCode::NOT_FOUND, "WhatsApp account not found.")
+            }
+            Ok(DeleteUnlinkedOutcome::AlreadyLinked) => Json(json!({
+                "id": id,
+                "deleted": false,
+                "already_linked": true,
+                "remote_unlinked": false,
+                "last_error": Value::Null,
+            }))
+            .into_response(),
+            Ok(DeleteUnlinkedOutcome::Deleted) => Json(json!({
+                "id": id,
+                "deleted": true,
+                "already_linked": false,
+                "remote_unlinked": false,
+                "last_error": Value::Null,
+            }))
+            .into_response(),
+            Err(reason) => json_error(StatusCode::INTERNAL_SERVER_ERROR, reason),
+        };
+    }
+
     let was_linked = {
         let Ok(db) = w.history.db() else {
             return json_error(StatusCode::INTERNAL_SERVER_ERROR, "Could not open workspace history.");
@@ -908,14 +919,28 @@ async fn delete_account_http(State(w): State<Workspace>, Path(id): Path<String>)
         };
         jid.is_some() || phone.is_some()
     };
-    let bridge = manager_for(&w.history);
     let remote_unlinked = match bridge.logout(&id).await {
         Ok(confirmed) => confirmed,
         Err(reason) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, reason),
     };
+    let removed_in_db = match w.history.db() {
+        Ok(db) => match account_summary(&db, &bridge, &id, now()) {
+            Ok(Some(_)) => false,
+            Ok(None) => true,
+            Err(_) => {
+                return json_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Could not verify WhatsApp account deletion.",
+                );
+            }
+        },
+        Err(_) => {
+            return json_error(StatusCode::INTERNAL_SERVER_ERROR, "Could not open workspace history.");
+        }
+    };
     Json(json!({
         "id": id,
-        "deleted": true,
+        "deleted": removed_in_db,
         "remote_unlinked": remote_unlinked,
         "last_error": (was_linked && !remote_unlinked).then_some(UNLINK_WARNING),
     }))
@@ -5761,7 +5786,12 @@ mod tests {
         std::fs::write(bridge.auth_dir(del_id).join("creds.json"), b"{}").unwrap();
 
         let (status, body) = response_json(
-            delete_account_http(State(workspace.clone()), Path(del_id.to_owned())).await,
+            delete_account_http(
+                State(workspace.clone()),
+                Path(del_id.to_owned()),
+                Query(DeleteAccountQuery::default()),
+            )
+            .await,
         )
         .await;
         assert_eq!(status, StatusCode::OK);
@@ -6019,5 +6049,228 @@ mod tests {
         assert_account_removed(&history.db().unwrap(), fresh_qr_id);
         assert!(!bridge.auth_dir(fresh_qr_id).exists());
         assert_eq!(bridge.live_state(active_id).unwrap().status, "connected");
+    }
+
+    #[tokio::test]
+    async fn delete_account_only_unlinked_deletes_unlinked_and_preserves_linked() {
+        let (dir, history) = test_history();
+        let workspace = test_workspace(&dir, history.clone());
+        let bridge = manager_for(&history);
+        let only_unlinked = DeleteAccountQuery {
+            only_unlinked: Some("1".into()),
+        };
+
+        // 1. Unlinked pairing row -> deleted cleanly with auth dir removed.
+        let unlinked_id = "acct_guard_unlinked";
+        insert_account(&history.db().unwrap(), unlinked_id, true, true);
+        std::fs::create_dir_all(bridge.auth_dir(unlinked_id)).unwrap();
+        let (status, body) = response_json(
+            delete_account_http(
+                State(workspace.clone()),
+                Path(unlinked_id.to_owned()),
+                Query(DeleteAccountQuery {
+                    only_unlinked: Some("1".into()),
+                }),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["deleted"], json!(true));
+        assert_eq!(body["already_linked"], json!(false));
+        assert!(body["last_error"].is_null());
+        assert!(!bridge.auth_dir(unlinked_id).exists());
+        assert_account_removed(&history.db().unwrap(), unlinked_id);
+
+        // 2. Linked row (simulating stale UI snapshot that thought it was unlinked) -> preserved untouched!
+        let linked_id = "acct_guard_linked";
+        insert_account(&history.db().unwrap(), linked_id, true, true);
+        bridge.handle_event(linked_id, connected("15556667777:1@s.whatsapp.net"), now());
+        std::fs::create_dir_all(bridge.auth_dir(linked_id)).unwrap();
+        std::fs::write(bridge.auth_dir(linked_id).join("creds.json"), b"keep-me").unwrap();
+
+        let (status, body) = response_json(
+            delete_account_http(
+                State(workspace.clone()),
+                Path(linked_id.to_owned()),
+                Query(only_unlinked),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["deleted"], json!(false));
+        assert_eq!(body["already_linked"], json!(true));
+        assert!(body["last_error"].is_null());
+        assert!(bridge.auth_dir(linked_id).join("creds.json").exists());
+        let (stored_status, stored_jid): (String, Option<String>) = history
+            .db()
+            .unwrap()
+            .query_row(
+                "SELECT status, jid FROM whatsapp_accounts WHERE id = ?1",
+                [linked_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(stored_status, "connected");
+        assert_eq!(stored_jid.as_deref(), Some("15556667777:1@s.whatsapp.net"));
+
+        // 3. Row with phone_number set (even if jid is NULL) -> also preserved.
+        let phone_only_id = "acct_guard_phone_only";
+        insert_account(&history.db().unwrap(), phone_only_id, true, true);
+        history
+            .db()
+            .unwrap()
+            .execute(
+                "UPDATE whatsapp_accounts SET phone_number = '+15558889999' WHERE id = ?1",
+                [phone_only_id],
+            )
+            .unwrap();
+        let (status, body) = response_json(
+            delete_account_http(
+                State(workspace.clone()),
+                Path(phone_only_id.to_owned()),
+                Query(DeleteAccountQuery {
+                    only_unlinked: Some("1".into()),
+                }),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["deleted"], json!(false));
+        assert_eq!(body["already_linked"], json!(true));
+
+        // 4. Missing account -> 404.
+        let (status, _) = response_json(
+            delete_account_http(
+                State(workspace.clone()),
+                Path("nonexistent".into()),
+                Query(DeleteAccountQuery {
+                    only_unlinked: Some("1".into()),
+                }),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn prune_respects_grace_period_and_rechecks_eligibility_inside_tx() {
+        use crate::whatsapp_bridge::{
+            PruneDeadReason, UNLINKED_PRUNE_GRACE_MS,
+            consolidate_duplicate_if_still_eligible_in_tx,
+            prune_dead_row_if_still_eligible_in_tx,
+        };
+
+        let (_dir, history) = test_history();
+        let bridge = BridgeManager::with_factory(history.clone(), MockTransportFactory::new());
+        let ts = now();
+
+        // 1. Freshly created unlinked disconnected row (within grace period, no live task) -> NOT pruned.
+        let fresh_id = "acct_fresh_grace";
+        insert_account(&history.db().unwrap(), fresh_id, true, true);
+        history
+            .db()
+            .unwrap()
+            .execute(
+                "UPDATE whatsapp_accounts SET status = 'disconnected', created_ms = ?2, updated_ms = ?2 WHERE id = ?1",
+                params![fresh_id, ts - 5_000],
+            )
+            .unwrap();
+        std::fs::create_dir_all(bridge.auth_dir(fresh_id)).unwrap();
+
+        assert_eq!(bridge.prune_stale_accounts(ts, false), 0);
+        let exists: bool = history
+            .db()
+            .unwrap()
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM whatsapp_accounts WHERE id = ?1)",
+                [fresh_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(exists, "freshly created unlinked row within grace period must not be pruned");
+
+        // 2. Once linked, neither prune_stale_accounts (even after grace period) nor
+        // prune_unlinked_pairing_before_create deletes it.
+        let linked_id = "acct_newly_linked";
+        insert_account(&history.db().unwrap(), linked_id, true, true);
+        bridge.handle_event(
+            linked_id,
+            WorkerEvent::Status {
+                status: "connected".into(),
+                jid: Some("15552223333:1@s.whatsapp.net".into()),
+                phone: Some("+15552223333".into()),
+                error: None,
+            },
+            ts - UNLINKED_PRUNE_GRACE_MS - 10_000,
+        );
+        assert_eq!(bridge.prune_stale_accounts(ts, false), 0);
+        assert_eq!(bridge.prune_unlinked_pairing_before_create(ts), 1, "only unlinked fresh_id replaced");
+        assert_account_removed(&history.db().unwrap(), fresh_id);
+        let linked_exists: bool = history
+            .db()
+            .unwrap()
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM whatsapp_accounts WHERE id = ?1)",
+                [linked_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(linked_exists, "linked row must never be deleted by pruning");
+
+        // 3. After grace period expires, an abandoned unlinked disconnected row IS pruned.
+        let expired_id = "acct_expired_grace";
+        insert_account(&history.db().unwrap(), expired_id, true, true);
+        history
+            .db()
+            .unwrap()
+            .execute(
+                "UPDATE whatsapp_accounts SET status = 'disconnected', created_ms = ?2, updated_ms = ?2 WHERE id = ?1",
+                params![expired_id, ts - UNLINKED_PRUNE_GRACE_MS - 1_000],
+            )
+            .unwrap();
+        assert_eq!(bridge.prune_stale_accounts(ts, false), 1);
+        assert_account_removed(&history.db().unwrap(), expired_id);
+
+        // 4. TOCTOU simulation: if a row classified as UnlinkedStale became linked before the tx,
+        // prune_dead_row_if_still_eligible_in_tx skips it cleanly.
+        {
+            let mut db = history.db().unwrap();
+            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate).unwrap();
+            let deleted = prune_dead_row_if_still_eligible_in_tx(
+                &tx,
+                linked_id,
+                PruneDeadReason::UnlinkedStale { startup: false },
+                &bridge.auth_dir(linked_id),
+                ts,
+                "test TOCTOU guard",
+            )
+            .unwrap();
+            assert!(!deleted, "row that became linked before tx must be skipped");
+            // Consolidation guard: missing keeper_id must skip cleanly without deleting dup.
+            let consolidated = consolidate_duplicate_if_still_eligible_in_tx(
+                &tx,
+                "missing_keeper",
+                linked_id,
+                ts,
+                "test missing keeper guard",
+            )
+            .unwrap();
+            assert!(!consolidated, "consolidation with missing keeper must be skipped");
+            tx.commit().unwrap();
+        }
+        let still_there: bool = history
+            .db()
+            .unwrap()
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM whatsapp_accounts WHERE id = ?1)",
+                [linked_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(still_there);
     }
 }

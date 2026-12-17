@@ -87,6 +87,8 @@ enum HerdrWhatsApp {
         var isPairing: Bool { status == "pairing" }
         var isConnected: Bool { status == "connected" }
         var isReconnecting: Bool { status == "reconnecting" }
+        var isUnlinked: Bool { jid == nil && phoneNumber == nil }
+        var canPause: Bool { isConnected || isReconnecting || isPairing }
 
         var statusLabel: String {
             switch status {
@@ -125,6 +127,7 @@ enum HerdrWhatsApp {
     struct DeleteResult: Codable, Equatable, Sendable {
         let id: String
         let deleted: Bool
+        var alreadyLinked: Bool? = nil
         let remoteUnlinked: Bool?
         let lastError: String?
     }
@@ -187,9 +190,10 @@ extension HerdrClient {
     }
 
     @discardableResult
-    func whatsappDeleteAccount(accountId: String) async throws -> HerdrWhatsApp.DeleteResult {
-        try await send(
-            request("/api/integrations/whatsapp/accounts/\(accountId)", method: "DELETE", body: nil, timeout: 15)
+    func whatsappDeleteAccount(accountId: String, onlyUnlinked: Bool = false) async throws -> HerdrWhatsApp.DeleteResult {
+        let suffix = onlyUnlinked ? "?only_unlinked=1" : ""
+        return try await send(
+            request("/api/integrations/whatsapp/accounts/\(accountId)\(suffix)", method: "DELETE", body: nil, timeout: 15)
         )
     }
 
