@@ -3296,7 +3296,6 @@ async fn hand_to_person_resumes_only_after_desk_delivers_chat() {
     for (name, id, tool) in [
         ("ChatSnap", "chatsnap-id", "browser_snapshot"),
         ("ChatType", "chattype-id", "browser_type"),
-        ("ChatBack", "chatback-id", TAKE_BACK),
     ] {
         let (_scratch, history) = bots::testing::journal(&[name]);
         let bot = bots::testing::bot(&history, name);
@@ -3365,18 +3364,6 @@ async fn hand_to_person_cannot_be_bypassed_prematurely_and_clears_on_person_repl
     assert!(ack["result"].get("isError").is_none(), "{ack}");
 
     let expected_err = "Browser Box has a waiting-for-person hold (set <1m ago, expires in 15m; person has not taken control) for login on tab 0; defer other browser tasks until they reply, hand it back, or the hold expires.";
-
-    // Premature browser_take_back cannot bypass the lock before the person replies or hands back.
-    c.send(json!({
-        "jsonrpc": "2.0",
-        "id": 3,
-        "method": "tools/call",
-        "params": {"name": TAKE_BACK, "arguments": {}}
-    }))
-    .await;
-    let denied = c.recv().await;
-    assert_eq!(denied["result"]["isError"], true, "{denied}");
-    assert_eq!(text_of(&denied), expected_err);
 
     // An id-less mutating tool notification is dropped and never reaches the box.
     c.send(json!({
@@ -3597,7 +3584,7 @@ async fn expired_handoff_auto_releases_on_next_tool_call_when_not_in_take_contro
     c.send(call(2, "browser_navigate", "start")).await;
     assert_eq!(text_of(&c.recv().await), "start");
 
-    // Fresh handoff (< 15m) still blocks mutating tools and premature browser_take_back.
+    // Fresh handoff (< 15m) still blocks mutating tools.
     c.send(hand_to_person_call(3, Some("Shopify 2FA"), Some(1))).await;
     let ack: Value = serde_json::from_str(text_of(&c.recv().await)).unwrap();
     assert_eq!(ack["waiting_for_person"], true);
@@ -3608,10 +3595,6 @@ async fn expired_handoff_auto_releases_on_next_tool_call_when_not_in_take_contro
     let blocked = c.recv().await;
     assert_eq!(blocked["result"]["isError"], true, "{blocked}");
     assert!(text_of(&blocked).contains("person has not taken control"), "{blocked}");
-
-    c.send(call(5, TAKE_BACK, "")).await;
-    let premature = c.recv().await;
-    assert_eq!(premature["result"]["isError"], true, "{premature}");
 
     // Backdate the stored handoff to >= 15 minutes ago (simulating stale hold without Take Control).
     let expired_since = crate::history::now() - crate::browser_box::WAITING_FOR_PERSON_TTL_MS - 1_000;
@@ -3699,6 +3682,65 @@ async fn expired_handoff_does_not_release_while_person_holds_take_control() {
     assert!(resumed["result"].get("isError").is_none(), "{resumed}");
     assert_eq!(text_of(&resumed), "after-handback");
     assert!(cleanup::handoff(&r.data(), bot).unwrap().is_none());
+}
+
+#[tokio::test]
+async fn take_back_releases_unowned_waiting_hold_but_blocks_live_take_control() {
+    let bot = "relay-hand-take-back-unowned";
+    let r = rig(bot).await;
+    r.boxes
+        .set_asked(Arc::new(|_, _| ("Operator".into(), false)));
+    assert!(r.boxes.page_probe.set(Arc::new(|_, _| {
+        Ok(fake_page_tab("T1", "https://example.org/2fa", "2FA", None, None))
+    })).is_ok());
+    let key = crate::desktop::Screen::Box { bot: bot.into() }.key();
+
+    let mut c1 = r.open().await;
+    c1.start().await;
+    c1.send(call(2, "browser_navigate", "start")).await;
+    assert_eq!(text_of(&c1.recv().await), "start");
+
+    // 1. Fresh soft hold with NO live Take Control (controller is None):
+    // mutating calls remain blocked, but browser_take_back releases the hold and cancels the watcher.
+    c1.send(hand_to_person_call(3, Some("Unattended 2FA"), Some(0))).await;
+    let ack: Value = serde_json::from_str(text_of(&c1.recv().await)).unwrap();
+    assert_eq!(ack["waiting_for_person"], true);
+    assert_eq!(ack["watching"], true);
+    assert!(r.boxes.has_page_watch(bot));
+
+    let mut c2 = r.open().await;
+    c2.start().await;
+    c2.send(call(4, "browser_navigate", "blocked-before-take-back")).await;
+    let blocked = c2.recv().await;
+    assert_eq!(blocked["result"]["isError"], true, "{blocked}");
+    assert!(text_of(&blocked).contains("person has not taken control"), "{blocked}");
+
+    c2.send(call(5, TAKE_BACK, "")).await;
+    let cleared = c2.recv().await;
+    assert!(cleared["result"].get("isError").is_none(), "{cleared}");
+    assert_eq!(text_of(&cleared), WAITING_CLEARED);
+    assert!(cleanup::handoff(&r.data(), bot).unwrap().is_none());
+    assert!(!r.boxes.has_page_watch(bot));
+
+    c2.send(call(6, "browser_navigate", "resumed-after-take-back")).await;
+    let resumed = c2.recv().await;
+    assert!(resumed["result"].get("isError").is_none(), "{resumed}");
+    assert_eq!(text_of(&resumed), "resumed-after-take-back");
+
+    // 2. Fresh soft hold WITH live Take Control (person actively controls the screen):
+    // browser_take_back MUST remain blocked with PAUSED and preserve both control and hold row.
+    c1.send(hand_to_person_call(7, Some("Active login"), Some(0))).await;
+    assert!(c1.recv().await["result"].get("isError").is_none());
+    let held = crate::desktop::acquire(key.clone()).unwrap();
+
+    c2.send(call(8, TAKE_BACK, "")).await;
+    let refused = c2.recv().await;
+    assert_eq!(refused["result"]["isError"], true, "{refused}");
+    assert_eq!(text_of(&refused), PAUSED);
+    assert!(crate::desktop::controlled(&key));
+    assert!(cleanup::handoff(&r.data(), bot).unwrap().is_some());
+
+    drop(held);
 }
 
 fn watch_page_call(id: u64, args: Value) -> Value {

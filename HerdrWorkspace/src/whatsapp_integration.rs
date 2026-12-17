@@ -1854,6 +1854,7 @@ fn build_fts_query(raw: &str) -> Result<String, String> {
 }
 
 const MAX_MATCHED_CHATS_FOR_SEARCH: usize = 100;
+const MAX_HYBRID_GROUPS_FOR_SEARCH: usize = 8;
 
 struct SearchHit {
     id: String,
@@ -1910,7 +1911,7 @@ fn search_whatsapp_messages(
     limit: usize,
 ) -> Result<Vec<Value>, String> {
     let allow_groups_i: i64 = if allow_groups { 1 } else { 0 };
-    let mut hits_by_id: HashMap<String, SearchHit> = HashMap::new();
+    let mut hits_by_key: HashMap<(String, String), SearchHit> = HashMap::new();
 
     // 1. Standard FTS5 search over message body and sender_name.
     {
@@ -1937,7 +1938,9 @@ fn search_whatsapp_messages(
             .map_err(|e| format!("WhatsApp search failed: {e}"))?;
         for row in rows {
             let hit = row.map_err(|e| format!("Could not decode WhatsApp search results: {e}"))?;
-            hits_by_id.entry(hit.id.clone()).or_insert(hit);
+            hits_by_key
+                .entry((hit.chat_jid.clone(), hit.id.clone()))
+                .or_insert(hit);
         }
     }
 
@@ -1948,8 +1951,7 @@ fn search_whatsapp_messages(
         .filter(|tok| !tok.is_empty())
         .collect();
     if !query_tokens.is_empty() {
-        let mut full_match_jids: Vec<String> = Vec::new();
-        let mut hybrid_groups: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        let mut chat_candidates: Vec<(String, String)> = Vec::new();
 
         {
             let mut chat_stmt = db
@@ -1971,34 +1973,12 @@ fn search_whatsapp_messages(
             for row in chat_rows {
                 let (jid, name) =
                     row.map_err(|e| format!("Could not decode WhatsApp chats for search: {e}"))?;
-                let lower_name = name.trim().to_lowercase();
-                if lower_name.is_empty() {
-                    continue;
-                }
-                if query_tokens.iter().all(|tok| lower_name.contains(tok.as_str())) {
-                    if full_match_jids.len() < MAX_MATCHED_CHATS_FOR_SEARCH {
-                        full_match_jids.push(jid);
-                    }
-                } else if query_tokens.len() > 1 {
-                    let mut matched_any = false;
-                    let mut remaining: Vec<&str> = Vec::new();
-                    for tok in &query_tokens {
-                        if tok.chars().count() >= 2 && lower_name.contains(tok.as_str()) {
-                            matched_any = true;
-                        } else {
-                            remaining.push(tok.as_str());
-                        }
-                    }
-                    if matched_any && !remaining.is_empty() {
-                        let key = remaining.join(" ");
-                        let entry = hybrid_groups.entry(key).or_default();
-                        if entry.len() < MAX_MATCHED_CHATS_FOR_SEARCH {
-                            entry.push(jid);
-                        }
-                    }
-                }
+                chat_candidates.push((jid, name));
             }
         }
+
+        let (full_match_jids, hybrid_groups) =
+            classify_chat_name_matches(&query_tokens, &chat_candidates);
 
         // 2a. Recent messages in chats whose name matches all query tokens.
         if !full_match_jids.is_empty() {
@@ -2036,7 +2016,9 @@ fn search_whatsapp_messages(
             for row in rows {
                 let hit =
                     row.map_err(|e| format!("Could not decode WhatsApp chat-name results: {e}"))?;
-                hits_by_id.entry(hit.id.clone()).or_insert(hit);
+                hits_by_key
+                    .entry((hit.chat_jid.clone(), hit.id.clone()))
+                    .or_insert(hit);
             }
         }
 
@@ -2081,19 +2063,66 @@ fn search_whatsapp_messages(
             for row in rows {
                 let hit =
                     row.map_err(|e| format!("Could not decode WhatsApp hybrid results: {e}"))?;
-                hits_by_id.entry(hit.id.clone()).or_insert(hit);
+                hits_by_key
+                    .entry((hit.chat_jid.clone(), hit.id.clone()))
+                    .or_insert(hit);
             }
         }
     }
 
-    let mut merged: Vec<SearchHit> = hits_by_id.into_values().collect();
+    let mut merged: Vec<SearchHit> = hits_by_key.into_values().collect();
     merged.sort_by(|a, b| {
         b.timestamp_ms
             .cmp(&a.timestamp_ms)
             .then_with(|| b.id.cmp(&a.id))
+            .then_with(|| b.chat_jid.cmp(&a.chat_jid))
     });
     merged.truncate(limit);
     Ok(merged.iter().map(SearchHit::to_json).collect())
+}
+
+fn classify_chat_name_matches(
+    query_tokens: &[String],
+    chat_candidates: &[(String, String)],
+) -> (Vec<String>, BTreeMap<String, Vec<String>>) {
+    let mut full_match_jids: Vec<String> = Vec::new();
+    let mut hybrid_groups: BTreeMap<String, Vec<String>> = BTreeMap::new();
+
+    for (jid, name) in chat_candidates {
+        let lower_name = name.trim().to_lowercase();
+        if lower_name.is_empty() {
+            continue;
+        }
+        if query_tokens
+            .iter()
+            .all(|tok| lower_name.contains(tok.as_str()))
+        {
+            if full_match_jids.len() < MAX_MATCHED_CHATS_FOR_SEARCH {
+                full_match_jids.push(jid.clone());
+            }
+        } else if query_tokens.len() > 1 {
+            let mut matched_any = false;
+            let mut remaining: Vec<&str> = Vec::new();
+            for tok in query_tokens {
+                if tok.chars().count() >= 2 && lower_name.contains(tok.as_str()) {
+                    matched_any = true;
+                } else {
+                    remaining.push(tok.as_str());
+                }
+            }
+            if matched_any && !remaining.is_empty() {
+                let key = remaining.join(" ");
+                if let Some(entry) = hybrid_groups.get_mut(&key) {
+                    if entry.len() < MAX_MATCHED_CHATS_FOR_SEARCH {
+                        entry.push(jid.clone());
+                    }
+                } else if hybrid_groups.len() < MAX_HYBRID_GROUPS_FOR_SEARCH {
+                    hybrid_groups.insert(key, vec![jid.clone()]);
+                }
+            }
+        }
+    }
+    (full_match_jids, hybrid_groups)
 }
 
 /// Normalizes a Baileys user JID such as `15551234567:4@s.whatsapp.net` to `15551234567@s.whatsapp.net`
@@ -5508,5 +5537,71 @@ mod tests {
         .await
         .unwrap_err();
         assert!(!denied_err.is_empty());
+    }
+
+    #[test]
+    fn classify_chat_name_matches_caps_distinct_hybrid_groups() {
+        let query_tokens: Vec<String> = (0..12).map(|i| format!("tok{i:02}")).collect();
+        let candidates: Vec<(String, String)> = (0..12)
+            .map(|i| (format!("120363{i:04}@g.us"), format!("Group tok{i:02}")))
+            .collect();
+        let (full, hybrid) = classify_chat_name_matches(&query_tokens, &candidates);
+        assert!(full.is_empty());
+        assert_eq!(hybrid.len(), MAX_HYBRID_GROUPS_FOR_SEARCH);
+    }
+
+    #[test]
+    fn search_whatsapp_messages_preserves_shared_id_across_distinct_chats() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE whatsapp_chats (
+                account_id TEXT NOT NULL,
+                jid TEXT NOT NULL,
+                name TEXT NOT NULL DEFAULT '',
+                is_group INTEGER NOT NULL DEFAULT 0,
+                last_message_ms INTEGER,
+                PRIMARY KEY (account_id, jid)
+            );
+            CREATE TABLE whatsapp_messages (
+                id TEXT NOT NULL,
+                account_id TEXT NOT NULL,
+                chat_jid TEXT NOT NULL,
+                sender_jid TEXT NOT NULL DEFAULT '',
+                sender_name TEXT NOT NULL DEFAULT '',
+                from_me INTEGER NOT NULL DEFAULT 0,
+                body TEXT NOT NULL DEFAULT '',
+                media_type TEXT,
+                timestamp_ms INTEGER NOT NULL,
+                PRIMARY KEY (account_id, chat_jid, id)
+            );
+            CREATE VIRTUAL TABLE whatsapp_messages_fts USING fts5(
+                account_id UNINDEXED,
+                chat_jid UNINDEXED,
+                sender_name,
+                body,
+                content='whatsapp_messages',
+                content_rowid='rowid'
+            );
+            CREATE TRIGGER whatsapp_messages_ai AFTER INSERT ON whatsapp_messages BEGIN
+                INSERT INTO whatsapp_messages_fts(rowid, account_id, chat_jid, sender_name, body)
+                VALUES (new.rowid, new.account_id, new.chat_jid, new.sender_name, new.body);
+            END;
+            INSERT INTO whatsapp_chats(account_id, jid, name, is_group, last_message_ms) VALUES
+                ('acc1', '1203631@g.us', 'Alpha Group', 1, 2000),
+                ('acc1', '1203632@g.us', 'Beta Group', 1, 3000);
+            INSERT INTO whatsapp_messages(id, account_id, chat_jid, sender_jid, sender_name, from_me, body, media_type, timestamp_ms) VALUES
+                ('shared-id', 'acc1', '1203631@g.us', '1@s.whatsapp.net', 'Alice', 0, 'invoice ready', NULL, 2000),
+                ('shared-id', 'acc1', '1203632@g.us', '2@s.whatsapp.net', 'Bob', 0, 'invoice ready', NULL, 3000);",
+        )
+        .unwrap();
+
+        let fts = build_fts_query("invoice").unwrap();
+        let hits = search_whatsapp_messages(&conn, "acc1", true, None, "invoice", &fts, 10).unwrap();
+        assert_eq!(hits.len(), 2, "{hits:?}");
+        let jids: Vec<&str> = hits
+            .iter()
+            .map(|h| h["chat_jid"].as_str().unwrap())
+            .collect();
+        assert_eq!(jids, vec!["1203632@g.us", "1203631@g.us"]);
     }
 }

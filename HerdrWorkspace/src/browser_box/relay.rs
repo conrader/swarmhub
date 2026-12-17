@@ -85,10 +85,11 @@ const STAGE_FILE: &str = "browser_stage_file";
 const NO_STAGE_CHROME: &str =
     "browser_stage_file is only available in Browser Box (staging into /files does not apply to the person's Chrome).";
 
-/// The extra tool every tool list carries: ending the person's take-over when they ask the bot to go on.
+/// The extra tool every tool list carries: ending the person's take-over when they ask the bot to go on,
+/// or releasing an unowned waiting-for-person soft hold when the person never clicked Take Control.
 fn take_back_tool() -> Value {
     json!({"name": TAKE_BACK,
-        "description": "End the person's take-over of your browser (Desktop tab), when they asked you to carry on. A browser action after the person wrote to you does this by itself.",
+        "description": "End the person's take-over of your browser (Desktop tab) when they asked you to carry on, or release an unowned waiting-for-person hold when the person never clicked Take Control. A browser action after the person wrote to you does this by itself.",
         "inputSchema": {"type": "object", "properties": {}, "additionalProperties": false},
         "annotations": {"title": "Take the browser back", "readOnlyHint": false}})
 }
@@ -1643,8 +1644,9 @@ impl Relay {
     /// else the answer to give instead.
     /// Take Control always takes precedence (no tool works meanwhile, not even a screenshot, and CDP detaches).
     /// When Take Control is not active and a soft waiting-for-person lock is held, mutating and focus-changing
-    /// tools (and premature `browser_take_back`) are refused until the person replies or completes Take Control ->
-    /// hand back, while read-only `browser_tabs(action="list")` and `browser_hand_to_person` remain allowed.
+    /// tools are refused until the person replies, completes Take Control -> hand back, the hold expires, or
+    /// `browser_take_back` releases the unowned hold, while read-only `browser_tabs(action="list")` and
+    /// `browser_hand_to_person` remain allowed.
     async fn take_over(
         &self,
         tool: &str,
@@ -1676,7 +1678,8 @@ impl Relay {
             let now_ms = crate::history::now();
             let handed_back = crate::desktop::handback_seq(&self.key) > hold.handback_seq;
             let expired = !live_control && hold.is_expired(now_ms);
-            if !handed_back && !self.boxes.asked(&self.bot, hold.since_ms).1 && !expired {
+            let take_back_unowned = !live_control && tool == TAKE_BACK && !message["id"].is_null();
+            if !handed_back && !self.boxes.asked(&self.bot, hold.since_ms).1 && !expired && !take_back_unowned {
                 return if live_control {
                     refuse_with(PAUSED)
                 } else if allowed_while_waiting_for_person(tool, message) {
@@ -1691,7 +1694,7 @@ impl Relay {
                     released = true;
                 }
                 Ok(false) => {
-                    if expired && matches!(super::cleanup::handoff(&self.data, &self.bot), Ok(None)) {
+                    if (expired || take_back_unowned) && matches!(super::cleanup::handoff(&self.data, &self.bot), Ok(None)) {
                         *wait = None;
                         released = true;
                     } else {

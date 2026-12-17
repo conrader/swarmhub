@@ -297,3 +297,128 @@ test("messages.upsert lazily resolves unknown group subject with negative-cache 
   assert.equal(metadataCalls.filter((j) => j === "120363bad@g.us").length, 2);
   assert.equal(attempts, 3);
 });
+
+test("contacts.upsert and @lid contacts never leak into chat_metadata on flushCachedChatMetadata", async () => {
+  const events = [];
+  const { sock } = makeFakeSock();
+  const controller = createBridgeController({
+    emit: (e) => events.push(e),
+    getSock: () => sock,
+    ingestGroups: false,
+    logError: () => {},
+  });
+  controller.attachSocketEvents(sock);
+
+  // Contacts arrive before connection open (including address-book contact with no chat and @lid contact).
+  sock.ev.emit("contacts.upsert", [
+    { id: "48500999888@s.whatsapp.net", name: "Unused Address Book Contact" },
+    { id: "123456789012345@lid", notify: "Hidden LID Contact" },
+  ]);
+  // An actual chat arriving before connection open IS emittable once connected.
+  sock.ev.emit("chats.upsert", [
+    { id: "48500111222@s.whatsapp.net", name: "Active DM Chat" },
+  ]);
+
+  await controller.onConnectionOpen({ jid: sock.user.id, phone: "+48111222333" });
+  await controller.setIngestGroups(true);
+
+  assert.deepEqual(
+    events.filter((e) => e.type === "chat_metadata"),
+    [
+      {
+        type: "chat_metadata",
+        jid: "48500111222@s.whatsapp.net",
+        name: "Active DM Chat",
+        is_group: false,
+      },
+    ],
+  );
+
+  // Lookup map still resolves sender/chat display names for incoming messages from those contacts.
+  sock.ev.emit("messages.upsert", {
+    messages: [
+      {
+        key: {
+          remoteJid: "48500999888@s.whatsapp.net",
+          id: "m-contact",
+          fromMe: false,
+        },
+        message: { conversation: "hi there" },
+        messageTimestamp: 1700000100,
+      },
+    ],
+  });
+  const msg = events.find((e) => e.type === "message");
+  assert.equal(msg.chat_name, "Unused Address Book Contact");
+  assert.equal(msg.sender_name, "Unused Address Book Contact");
+});
+
+test("handleChatsEvent and handleGroupsEvent guard non-string jids and preserve backoff on invalid names", async () => {
+  let clock = 2_000_000;
+  const events = [];
+  const { sock, metadataCalls } = makeFakeSock({
+    metadataByJid: () => Promise.reject(new Error("forbidden")),
+  });
+  const controller = createBridgeController({
+    emit: (e) => events.push(e),
+    getSock: () => sock,
+    ingestGroups: true,
+    logError: () => {},
+    now: () => clock,
+    baseBackoffMs: 60_000,
+  });
+  controller.attachSocketEvents(sock);
+  await controller.onConnectionOpen({ jid: sock.user.id, phone: "+48111222333" });
+
+  // Non-string jids must not throw.
+  assert.doesNotThrow(() => {
+    sock.ev.emit("chats.upsert", [
+      { id: 12345, name: "Numeric ID" },
+      { id: { nested: true }, subject: "Object ID" },
+      { id: null, name: "Null ID" },
+    ]);
+    sock.ev.emit("groups.upsert", [
+      { id: 99999, subject: "Numeric Group" },
+      { id: undefined, subject: "Undefined Group" },
+    ]);
+  });
+  assert.equal(events.filter((e) => e.type === "chat_metadata").length, 0);
+
+  // Trigger a failed lookup to place the group in backoff.
+  const badGroup = "120363backoff@g.us";
+  sock.ev.emit("messages.upsert", {
+    messages: [
+      {
+        key: { remoteJid: badGroup, id: "mb1", fromMe: false, participant: "1@s.whatsapp.net" },
+        message: { conversation: "first" },
+        messageTimestamp: 1700000200,
+      },
+    ],
+  });
+  await controller.waitForPending();
+  assert.equal(metadataCalls.filter((j) => j === badGroup).length, 1);
+
+  // Invalid / raw-JID updates MUST NOT clear backoff.
+  sock.ev.emit("groups.update", [{ id: badGroup, subject: badGroup }]);
+  sock.ev.emit("chats.update", [{ id: badGroup, name: "   " }]);
+
+  sock.ev.emit("messages.upsert", {
+    messages: [
+      {
+        key: { remoteJid: badGroup, id: "mb2", fromMe: false, participant: "1@s.whatsapp.net" },
+        message: { conversation: "second" },
+        messageTimestamp: 1700000201,
+      },
+    ],
+  });
+  await controller.waitForPending();
+  assert.equal(metadataCalls.filter((j) => j === badGroup).length, 1);
+  assert.equal(events.filter((e) => e.type === "chat_metadata").length, 0);
+
+  // Valid normalized name emits chat_metadata cleanly.
+  sock.ev.emit("groups.update", [{ id: ` ${badGroup} `, subject: "  Real Group  " }]);
+  assert.deepEqual(
+    events.filter((e) => e.type === "chat_metadata"),
+    [{ type: "chat_metadata", jid: badGroup, name: "Real Group", is_group: true }],
+  );
+});

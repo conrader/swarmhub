@@ -173,6 +173,7 @@ export function createBridgeController({
   let participatingSyncPromise = null;
 
   const chatNames = new Map();
+  const emittableChats = new Map();
   const emittedChatNames = new Map();
   const groupLookupInFlight = new Map();
   const groupLookupBackoff = new Map();
@@ -191,10 +192,11 @@ export function createBridgeController({
     const trimmedJid = jid.trim();
     if (!trimmedJid || trimmedJid === "status@broadcast") return false;
     const isGroup = Boolean(isGroupHint) || trimmedJid.endsWith("@g.us");
-    if (isGroup && !ingestGroupsEnabled) return false;
     const name = normalizeChatName(trimmedJid, rawName);
     if (!name) return false;
+    if (isGroup && !ingestGroupsEnabled) return false;
     chatNames.set(trimmedJid, name);
+    emittableChats.set(trimmedJid, { name, isGroup });
     if (!connected || stopping) return false;
     if (emittedChatNames.get(trimmedJid) === name) return false;
     emittedChatNames.set(trimmedJid, name);
@@ -208,8 +210,8 @@ export function createBridgeController({
   }
 
   function flushCachedChatMetadata() {
-    for (const [jid, name] of chatNames.entries()) {
-      emitChatMetadata(jid, name, jid.endsWith("@g.us"));
+    for (const [jid, entry] of emittableChats.entries()) {
+      emitChatMetadata(jid, entry.name, entry.isGroup);
     }
   }
 
@@ -248,7 +250,8 @@ export function createBridgeController({
             : typeof key === "string"
               ? key.trim()
               : "";
-          const subject = meta?.subject || meta?.name;
+          const rawSubject = meta?.subject || meta?.name;
+          const subject = normalizeChatName(jid, rawSubject);
           if (jid && jid.endsWith("@g.us") && subject) {
             groupLookupBackoff.delete(jid);
             emitChatMetadata(jid, subject, true);
@@ -298,26 +301,28 @@ export function createBridgeController({
 
   function handleChatsEvent(chats) {
     for (const chat of chats || []) {
-      const jid = chat?.id;
-      const name = chat?.subject || chat?.name;
-      if (jid && name) {
-        const isGroup = jid.endsWith("@g.us");
-        if (isGroup) {
-          groupLookupBackoff.delete(jid.trim());
-        }
-        emitChatMetadata(jid, name, isGroup);
+      const jid = typeof chat?.id === "string" ? chat.id.trim() : "";
+      const rawName = chat?.subject || chat?.name;
+      if (!jid || !rawName) continue;
+      const name = normalizeChatName(jid, rawName);
+      if (!name) continue;
+      const isGroup = jid.endsWith("@g.us");
+      if (isGroup) {
+        groupLookupBackoff.delete(jid);
       }
+      emitChatMetadata(jid, name, isGroup);
     }
   }
 
   function handleGroupsEvent(groups) {
     for (const group of groups || []) {
-      const jid = group?.id;
-      const subject = group?.subject || group?.name;
-      if (jid && subject) {
-        groupLookupBackoff.delete(jid.trim());
-        emitChatMetadata(jid, subject, true);
-      }
+      const jid = typeof group?.id === "string" ? group.id.trim() : "";
+      const rawSubject = group?.subject || group?.name;
+      if (!jid || !rawSubject) continue;
+      const subject = normalizeChatName(jid, rawSubject);
+      if (!subject) continue;
+      groupLookupBackoff.delete(jid);
+      emitChatMetadata(jid, subject, true);
     }
   }
 

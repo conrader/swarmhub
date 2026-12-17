@@ -1118,7 +1118,7 @@ impl BridgeManager {
         msg: &IngestMessage,
         at_ms: i64,
     ) -> Result<bool, String> {
-        let is_group = msg.is_group || msg.chat_jid.ends_with("@g.us");
+        let is_group = msg.is_group || msg.chat_jid.trim().ends_with("@g.us");
         let inserted = {
             let db = self
                 .history
@@ -1193,7 +1193,7 @@ pub(crate) fn upsert_chat_metadata_row(
          ON CONFLICT(account_id, jid) DO UPDATE SET
            name = excluded.name,
            is_group = MAX(whatsapp_chats.is_group, excluded.is_group)
-         WHERE whatsapp_chats.name != excluded.name
+         WHERE whatsapp_chats.name IS NOT excluded.name
             OR whatsapp_chats.is_group < excluded.is_group",
         params![
             account_id,
@@ -1248,7 +1248,7 @@ pub(crate) fn upsert_message_row(
         params![
             msg.id,
             account_id,
-            msg.chat_jid,
+            trimmed_jid,
             msg.sender_jid,
             msg.sender_name,
             if msg.from_me { 1 } else { 0 },
@@ -1276,17 +1276,18 @@ fn forward_to_triggers(
         return Ok(false);
     }
 
+    let trimmed_jid = msg.chat_jid.trim();
     let chat_name_owned: String = msg
         .chat_name
         .as_deref()
         .map(str::trim)
-        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case(&msg.chat_jid))
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case(trimmed_jid))
         .map(str::to_owned)
         .or_else(|| {
             ctx.db
                 .query_row(
                     "SELECT name FROM whatsapp_chats WHERE account_id = ?1 AND jid = ?2",
-                    params![account_id, msg.chat_jid],
+                    params![account_id, trimmed_jid],
                     |row| row.get::<_, String>(0),
                 )
                 .optional()
@@ -1295,14 +1296,14 @@ fn forward_to_triggers(
                 .map(|s| s.trim().to_owned())
                 .filter(|s| !s.is_empty())
         })
-        .unwrap_or_else(|| msg.chat_jid.clone());
+        .unwrap_or_else(|| trimmed_jid.to_owned());
     let chat_name = chat_name_owned.as_str();
     let payload = json!({
         "source": "whatsapp",
         "quiet": true,
         "account_id": account_id,
         "message_id": msg.id,
-        "chat_jid": msg.chat_jid,
+        "chat_jid": trimmed_jid,
         "chat_name": chat_name,
         "is_group": is_group,
         "sender_jid": msg.sender_jid,
@@ -1828,6 +1829,137 @@ pub(crate) mod mock {
             )
             .unwrap();
         assert_eq!(name_final, "saldora.pl");
+
+        // Whitespace-padded chat_jid is trimmed consistently across storage and trigger forwarding.
+        let padded_jid = format!("  {group_jid}  ");
+        // Create a webhook trigger subscribed to whatsapp so forward_to_triggers runs.
+        let trigger_bot = {
+            let (_s2, h2) = crate::bots::testing::journal(&["WaTrigBot"]);
+            let b = crate::bots::testing::bot(&h2, "WaTrigBot");
+            let state2 = tempfile::tempdir().unwrap();
+            let bridge2 = WhatsAppBridge::new_with_transport(
+                h2.clone(),
+                state2.path().to_path_buf(),
+                MockTransportFactory::new(),
+            );
+            {
+                let db = h2.db().unwrap();
+                db.execute(
+                    "INSERT INTO whatsapp_accounts (id, label, enabled, ingest_groups, status, created_ms, updated_ms)
+                     VALUES ('acc-trim', 'Trim', 1, 1, 'disconnected', 1000, 1000)",
+                    [],
+                )
+                .unwrap();
+                db.execute(
+                    "INSERT INTO whatsapp_grants (account_id, bot_name, access_level, allow_groups, updated_ms)
+                     VALUES ('acc-trim', ?1, 'read', 1, 1000)",
+                    [&b.name],
+                )
+                .unwrap();
+                db.execute(
+                    "INSERT INTO triggers (id, bot, name, kind, enabled, config_json, filter_json, created_ms, updated_ms)
+                     VALUES ('trig-wa-1', ?1, 'wa-watch', 'webhook', 1, '{\"accept_sources\":[\"whatsapp\"]}', NULL, 1000, 1000)",
+                    [&b.name],
+                )
+                .unwrap();
+            }
+            bridge2.handle_event(
+                "acc-trim",
+                WorkerEvent::Status {
+                    status: "connected".into(),
+                    jid: Some("48111222335:1@s.whatsapp.net".into()),
+                    phone: Some("+48111222335".into()),
+                    error: None,
+                },
+                1001,
+            );
+            bridge2.handle_event(
+                "acc-trim",
+                WorkerEvent::ChatMetadata {
+                    jid: group_jid.into(),
+                    name: "saldora.pl".into(),
+                    is_group: true,
+                },
+                1002,
+            );
+            bridge2.handle_event(
+                "acc-trim",
+                WorkerEvent::Message {
+                    id: "m-trim".into(),
+                    chat_jid: padded_jid.clone(),
+                    chat_name: Some(padded_jid),
+                    is_group: false, // inferred from trimmed jid ending in @g.us
+                    sender_jid: "48500111222@s.whatsapp.net".into(),
+                    sender_name: "Konrad".into(),
+                    from_me: false,
+                    body: "trimmed check".into(),
+                    media_type: None,
+                    timestamp_ms: 2300,
+                    raw_json: None,
+                },
+                2300,
+            );
+            let db = h2.db().unwrap();
+            let stored_jid: String = db
+                .query_row(
+                    "SELECT chat_jid FROM whatsapp_messages WHERE account_id = 'acc-trim' AND id = 'm-trim'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(stored_jid, group_jid);
+            let payload_json: String = db
+                .query_row(
+                    "SELECT payload_json FROM trigger_events WHERE trigger_id = 'trig-wa-1'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            let payload: Value = serde_json::from_str(&payload_json).unwrap();
+            assert_eq!(payload["chat_jid"], group_jid);
+            assert_eq!(payload["chat_name"], "saldora.pl");
+            assert_eq!(payload["is_group"], true);
+            b.name
+        };
+        assert_eq!(trigger_bot, "WaTrigBot");
+    }
+
+    #[test]
+    fn upsert_chat_metadata_row_uses_is_not_so_null_name_upgrades() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE whatsapp_chats (
+                account_id TEXT NOT NULL,
+                jid TEXT NOT NULL,
+                name TEXT,
+                is_group INTEGER NOT NULL DEFAULT 0,
+                muted INTEGER NOT NULL DEFAULT 0,
+                last_message_ms INTEGER,
+                unread_count INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (account_id, jid)
+            );
+            INSERT INTO whatsapp_chats (account_id, jid, name, is_group)
+            VALUES ('acc1', '120363null@g.us', NULL, 1);",
+        )
+        .unwrap();
+
+        let changed =
+            upsert_chat_metadata_row(&conn, "acc1", "120363null@g.us", "Recovered Group", true)
+                .unwrap();
+        assert!(changed, "IS NOT must treat NULL != 'Recovered Group' as changed");
+        let name: String = conn
+            .query_row(
+                "SELECT name FROM whatsapp_chats WHERE account_id = 'acc1' AND jid = '120363null@g.us'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(name, "Recovered Group");
+
+        let unchanged =
+            upsert_chat_metadata_row(&conn, "acc1", "120363null@g.us", "Recovered Group", true)
+                .unwrap();
+        assert!(!unchanged);
     }
 
     /// Deterministic in-process mock transport for unit tests (zero Node subprocess or network).

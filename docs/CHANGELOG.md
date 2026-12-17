@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.8.213 (build 247)
+
+- Brings Codex and Antigravity to full feature parity with Claude across per-tool guarded review, Sensitive Role bot creation, runtime-agnostic command reviewer and Settings UI, and Antigravity `/model` allowlists and badges.
+- Adds a 15-minute soft-hold TTL and explicit handoff release for Browser Box, and allows `browser_take_back` to release an unowned `WaitingForPerson` hold when live Take Control is not active (while keeping active Take Control protected).
+- Fixes Antigravity stale background-task deadlocks by honoring replied turns and idle footer state even when lingering background tasks remain reported.
+- Automatically creates persistent bot Todos on `bot accept` and auto-closes or dismisses them on `bot reply` and `bot decline`.
+- Syncs WhatsApp group subjects on connect and live updates (`groupFetchAllParticipating`, `groups.upsert`, `groups.update`), keeps address-book contacts out of `whatsapp_chats`, and matches chat and group names in `whatsapp_search`.
+- Pairs with workspace server 0.2.120.
+
 ## 0.8.212 (build 246)
 
 - Fixes HTTP 403 errors on Google OAuth callbacks and Gmail OAuth result pages when connecting over forwarded SSH loopback ports or configured remote hosts.
