@@ -1832,37 +1832,45 @@ pub(crate) mod mock {
 
         // Whitespace-padded chat_jid is trimmed consistently across storage and trigger forwarding.
         let padded_jid = format!("  {group_jid}  ");
-        // Create a webhook trigger subscribed to whatsapp so forward_to_triggers runs.
         let trigger_bot = {
             let (_s2, h2) = crate::bots::testing::journal(&["WaTrigBot"]);
             let b = crate::bots::testing::bot(&h2, "WaTrigBot");
-            let state2 = tempfile::tempdir().unwrap();
-            let bridge2 = WhatsAppBridge::new_with_transport(
-                h2.clone(),
-                state2.path().to_path_buf(),
-                MockTransportFactory::new(),
-            );
-            {
+            let bridge2 = BridgeManager::with_factory(h2.clone(), MockTransportFactory::new());
+            let trigger_id = {
                 let db = h2.db().unwrap();
                 db.execute(
-                    "INSERT INTO whatsapp_accounts (id, label, enabled, ingest_groups, status, created_ms, updated_ms)
-                     VALUES ('acc-trim', 'Trim', 1, 1, 'disconnected', 1000, 1000)",
+                    "INSERT INTO whatsapp_accounts
+                        (id, label, status, enabled, ingest_groups, self_chat_drafts, created_ms, updated_ms)
+                     VALUES ('acc-trim', 'Trim', 'disconnected', 1, 1, 1, 1000, 1000)",
                     [],
                 )
                 .unwrap();
                 db.execute(
-                    "INSERT INTO whatsapp_grants (account_id, bot_name, access_level, allow_groups, updated_ms)
+                    "INSERT INTO whatsapp_bot_grants (account_id, bot_name, access, allow_groups, updated_ms)
                      VALUES ('acc-trim', ?1, 'read', 1, 1000)",
                     [&b.name],
                 )
                 .unwrap();
-                db.execute(
-                    "INSERT INTO triggers (id, bot, name, kind, enabled, config_json, filter_json, created_ms, updated_ms)
-                     VALUES ('trig-wa-1', ?1, 'wa-watch', 'webhook', 1, '{\"accept_sources\":[\"whatsapp\"]}', NULL, 1000, 1000)",
-                    [&b.name],
+                let (trigger, _) = crate::triggers::create(
+                    &db,
+                    &crate::triggers::CreateTrigger {
+                        name: "wa-watch".into(),
+                        owner_bot: b.name.clone(),
+                        source_kind: "webhook".into(),
+                        config_json: json!({ "accept_sources": ["whatsapp"] }).to_string(),
+                        remediation_scope: Some("investigate_only".into()),
+                        poll_interval_secs: None,
+                        cooldown_secs: Some(60),
+                        max_consecutive_failures: None,
+                        daily_action_cap: None,
+                        webhook_secret: None,
+                    },
+                    1000,
                 )
+                .unwrap()
                 .unwrap();
-            }
+                trigger.id
+            };
             bridge2.handle_event(
                 "acc-trim",
                 WorkerEvent::Status {
@@ -1908,17 +1916,11 @@ pub(crate) mod mock {
                 )
                 .unwrap();
             assert_eq!(stored_jid, group_jid);
-            let payload_json: String = db
-                .query_row(
-                    "SELECT payload_json FROM trigger_events WHERE trigger_id = 'trig-wa-1'",
-                    [],
-                    |r| r.get(0),
-                )
-                .unwrap();
-            let payload: Value = serde_json::from_str(&payload_json).unwrap();
-            assert_eq!(payload["chat_jid"], group_jid);
-            assert_eq!(payload["chat_name"], "saldora.pl");
-            assert_eq!(payload["is_group"], true);
+            let events = crate::triggers::events(&db, trigger_id, 10).unwrap();
+            assert_eq!(events.len(), 1);
+            assert_eq!(events[0].payload["chat_jid"], group_jid);
+            assert_eq!(events[0].payload["chat_name"], "saldora.pl");
+            assert_eq!(events[0].payload["is_group"], true);
             b.name
         };
         assert_eq!(trigger_bot, "WaTrigBot");
