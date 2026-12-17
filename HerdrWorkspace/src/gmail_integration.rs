@@ -8,6 +8,7 @@ use crate::{
     helpers::{Action, cli as road},
     history::{History, StoreError, now},
     outbound::{self, Payload, gmail as outbound_gmail},
+    triggers,
     vault::Vault,
 };
 use axum::{
@@ -25,9 +26,14 @@ use reqwest::StatusCode;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
 const GMAIL_API_BASE: &str = "https://gmail.googleapis.com";
+const GMAIL_POLL_INTERVAL: Duration = Duration::from_secs(60);
+const GMAIL_HISTORY_PAGE_SIZE: usize = 100;
+const GMAIL_MAX_HISTORY_PAGES_PER_TICK: usize = 5;
+const GMAIL_MAX_MESSAGES_PER_TICK: usize = 50;
 const DEFAULT_SEARCH_LIMIT: usize = 10;
 const MAX_SEARCH_LIMIT: usize = 25;
 const MAX_BODY_BYTES: usize = 16 * 1024;
@@ -877,6 +883,74 @@ struct SendApiResponse {
     id: Option<String>,
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct HistoryListResponse {
+    #[serde(default)]
+    history: Vec<HistoryRecord>,
+    #[serde(default)]
+    next_page_token: Option<String>,
+    #[serde(default)]
+    history_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct HistoryRecord {
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    messages_added: Vec<HistoryMessageAdded>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct HistoryMessageAdded {
+    message: HistoryMessageRef,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct HistoryMessageRef {
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    #[allow(dead_code)]
+    thread_id: String,
+    #[serde(default)]
+    #[allow(dead_code)]
+    label_ids: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawInboundMessage {
+    id: String,
+    #[serde(default)]
+    thread_id: String,
+    #[serde(default)]
+    label_ids: Vec<String>,
+    #[serde(default)]
+    snippet: String,
+    #[serde(default)]
+    internal_date: Option<String>,
+    #[serde(default)]
+    payload: Option<RawPart>,
+}
+
+#[derive(Clone, Debug)]
+struct InboundMessageMetadata {
+    id: String,
+    thread_id: String,
+    from: String,
+    to: String,
+    subject: String,
+    date: String,
+    snippet: String,
+    label_ids: Vec<String>,
+    received_at_ms: i64,
+}
+
 impl GmailApi {
     async fn authed_get(
         &self,
@@ -1180,6 +1254,499 @@ impl GmailApi {
             .and_then(|parsed| parsed.id);
         outbound_gmail::SendReply::Response { status, id }
     }
+
+    async fn fetch_profile(
+        &self,
+        history: &History,
+        vault: &Vault,
+        vault_token_key: &str,
+    ) -> Result<GmailProfile, ApiError> {
+        let url = format!("{}/gmail/v1/users/me/profile", self.api_base);
+        let bytes = self.authed_get(history, vault, vault_token_key, &url).await?;
+        serde_json::from_slice(&bytes)
+            .map_err(|_| ApiError::ConnectedFiles("Gmail profile JSON was invalid."))
+    }
+
+    async fn list_history_page(
+        &self,
+        history: &History,
+        vault: &Vault,
+        vault_token_key: &str,
+        start_history_id: &str,
+        page_token: Option<&str>,
+    ) -> Result<HistoryListResponse, ApiError> {
+        let encoded_start = utf8_percent_encode(start_history_id.trim(), NON_ALPHANUMERIC);
+        let mut url = format!(
+            "{}/gmail/v1/users/me/history?startHistoryId={encoded_start}&historyTypes=messageAdded&labelId=INBOX&maxResults={GMAIL_HISTORY_PAGE_SIZE}",
+            self.api_base
+        );
+        if let Some(token) = page_token.map(str::trim).filter(|s| !s.is_empty()) {
+            let encoded_page = utf8_percent_encode(token, NON_ALPHANUMERIC);
+            url.push_str(&format!("&pageToken={encoded_page}"));
+        }
+        let bytes = self.authed_get(history, vault, vault_token_key, &url).await?;
+        serde_json::from_slice(&bytes)
+            .map_err(|_| ApiError::ConnectedFiles("Gmail history response was invalid JSON."))
+    }
+
+    async fn get_message_metadata(
+        &self,
+        history: &History,
+        vault: &Vault,
+        vault_token_key: &str,
+        message_id: &str,
+    ) -> Result<InboundMessageMetadata, ApiError> {
+        if !valid_gmail_id(message_id) {
+            return Err(Failure::Input("Invalid Gmail message ID.").into());
+        }
+        let url = format!(
+            "{}/gmail/v1/users/me/messages/{message_id}?format=metadata&metadataHeaders=From&metadataHeaders=To&metadataHeaders=Subject&metadataHeaders=Date",
+            self.api_base
+        );
+        let bytes = self.authed_get(history, vault, vault_token_key, &url).await?;
+        let raw: RawInboundMessage = serde_json::from_slice(&bytes)
+            .map_err(|_| ApiError::ConnectedFiles("Gmail message metadata was invalid."))?;
+        let payload = raw.payload.as_ref();
+        let received_at_ms = raw
+            .internal_date
+            .as_deref()
+            .and_then(|s| s.trim().parse::<i64>().ok())
+            .unwrap_or_else(now);
+        Ok(InboundMessageMetadata {
+            id: raw.id,
+            thread_id: raw.thread_id,
+            from: header_value(payload, "From"),
+            to: header_value(payload, "To"),
+            subject: header_value(payload, "Subject"),
+            date: header_value(payload, "Date"),
+            snippet: decode_html_entities(&raw.snippet),
+            label_ids: raw.label_ids,
+            received_at_ms,
+        })
+    }
+}
+
+// =============================================================================
+// Inbound Gmail Trigger Poller
+// =============================================================================
+
+/// Starts the background poller that watches enabled connected Gmail accounts for new
+/// inbound `INBOX` messages and emits `source = "gmail"` trigger events to authorized bots.
+pub(crate) fn start_polling(w: Workspace) {
+    tokio::spawn(async move {
+        let api = GmailApi::default();
+        let mut tick = tokio::time::interval(GMAIL_POLL_INTERVAL);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tick.tick().await;
+            let Some(vault) = w.vault.as_ref() else {
+                continue;
+            };
+            poll_enabled_accounts_once(&w.history, vault, &api).await;
+        }
+    });
+}
+
+fn enabled_accounts(db: &Connection) -> rusqlite::Result<Vec<AccountRecord>> {
+    let mut stmt = db.prepare(
+        "SELECT id, email, label, scopes, enabled, vault_token_key, last_history_id, last_sync_ms, last_error, created_ms, updated_ms
+         FROM gmail_accounts
+         WHERE enabled = 1
+         ORDER BY created_ms ASC, id ASC",
+    )?;
+    let rows = stmt
+        .query_map([], read_account_row)?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
+async fn poll_enabled_accounts_once(history: &History, vault: &Vault, api: &GmailApi) {
+    let accounts = match history.db().and_then(|db| Ok(enabled_accounts(&db)?)) {
+        Ok(list) => list,
+        Err(_) => return,
+    };
+    for account in accounts {
+        poll_account_once(history, vault, api, &account).await;
+    }
+}
+
+async fn baseline_account(
+    history: &History,
+    vault: &Vault,
+    api: &GmailApi,
+    account: &AccountRecord,
+) {
+    match api
+        .fetch_profile(history, vault, &account.vault_token_key)
+        .await
+    {
+        Ok(profile) => {
+            let cursor = profile
+                .history_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            record_account_sync(history, &account.id, cursor, None);
+        }
+        Err(err) => {
+            let msg = api_error_summary(&err);
+            record_account_sync(history, &account.id, None, Some(&msg));
+        }
+    }
+}
+
+struct PendingHistoryMessage {
+    id: String,
+    record_history_id: Option<String>,
+}
+
+async fn poll_account_once(
+    history: &History,
+    vault: &Vault,
+    api: &GmailApi,
+    account: &AccountRecord,
+) {
+    let Some(start_history_id) = account
+        .last_history_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        // First-sync baseline: record current profile historyId without emitting historical mail.
+        baseline_account(history, vault, api, account).await;
+        return;
+    };
+
+    let mut page_token: Option<String> = None;
+    let mut latest_history_id: Option<String> = None;
+    let mut last_page_record_id: Option<String> = None;
+    let mut has_more_pages = false;
+    let mut seen_ids: HashSet<String> = HashSet::new();
+    let mut pending_messages: Vec<PendingHistoryMessage> = Vec::new();
+
+    for page_idx in 0..GMAIL_MAX_HISTORY_PAGES_PER_TICK {
+        let page = match api
+            .list_history_page(
+                history,
+                vault,
+                &account.vault_token_key,
+                start_history_id,
+                page_token.as_deref(),
+            )
+            .await
+        {
+            Ok(p) => p,
+            Err(ApiError::NotFound) => {
+                // Saved historyId expired or too old (HTTP 404): re-baseline cleanly without flooding.
+                baseline_account(history, vault, api, account).await;
+                return;
+            }
+            Err(err) => {
+                let msg = api_error_summary(&err);
+                record_account_sync(history, &account.id, None, Some(&msg));
+                return;
+            }
+        };
+
+        if let Some(hid) = page
+            .history_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            latest_history_id = Some(hid.to_owned());
+        }
+
+        for record in page.history {
+            let rec_id = (!record.id.trim().is_empty()).then(|| record.id.trim().to_owned());
+            for added in record.messages_added {
+                let mid = added.message.id.trim();
+                if !valid_gmail_id(mid) {
+                    continue;
+                }
+                if seen_ids.insert(mid.to_owned()) {
+                    pending_messages.push(PendingHistoryMessage {
+                        id: mid.to_owned(),
+                        record_history_id: rec_id.clone(),
+                    });
+                }
+            }
+            if rec_id.is_some() {
+                last_page_record_id = rec_id;
+            }
+        }
+
+        match page
+            .next_page_token
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(tok) if page_idx + 1 < GMAIL_MAX_HISTORY_PAGES_PER_TICK => {
+                page_token = Some(tok.to_owned());
+            }
+            Some(_) => {
+                has_more_pages = true;
+                break;
+            }
+            None => {
+                has_more_pages = false;
+                break;
+            }
+        }
+    }
+
+    let full_pages_cursor = if has_more_pages {
+        last_page_record_id.as_deref()
+    } else {
+        latest_history_id
+            .as_deref()
+            .or(last_page_record_id.as_deref())
+    };
+
+    if pending_messages.is_empty() {
+        record_account_sync(history, &account.id, full_pages_cursor, None);
+        return;
+    }
+
+    // Skip per-message metadata fetches when no enabled gmail trigger has a read grant for this account.
+    let has_targets = history
+        .db()
+        .ok()
+        .and_then(|db| account_has_eligible_gmail_triggers(&db, &account.id).ok())
+        .unwrap_or(false);
+    if !has_targets {
+        record_account_sync(history, &account.id, full_pages_cursor, None);
+        return;
+    }
+
+    let mut truncated_messages = false;
+    let mut last_completed_record_id: Option<String> = None;
+    let mut current_record_id: Option<String> = None;
+    let mut any_woke = false;
+
+    for (idx, item) in pending_messages.into_iter().enumerate() {
+        if item.record_history_id != current_record_id {
+            if current_record_id.is_some() {
+                last_completed_record_id = current_record_id.clone();
+            }
+            if idx >= GMAIL_MAX_MESSAGES_PER_TICK && last_completed_record_id.is_some() {
+                truncated_messages = true;
+                break;
+            }
+            current_record_id = item.record_history_id.clone();
+        } else if idx >= GMAIL_MAX_MESSAGES_PER_TICK * 2 {
+            // Hard safety ceiling if a single history record contains an abnormal burst of messages.
+            truncated_messages = true;
+            break;
+        }
+
+        let meta = match api
+            .get_message_metadata(history, vault, &account.vault_token_key, &item.id)
+            .await
+        {
+            Ok(m) => m,
+            Err(ApiError::NotFound) => continue,
+            Err(err) => {
+                let msg = api_error_summary(&err);
+                record_account_sync(history, &account.id, None, Some(&msg));
+                if any_woke {
+                    bots::desk::kick();
+                }
+                return;
+            }
+        };
+
+        if is_inbound_inbox_message(&meta.label_ids) {
+            let mut woke = false;
+            let emit_res = bots::write(history, |ctx| {
+                woke = forward_gmail_to_triggers(ctx, account, &meta)?;
+                Ok(())
+            });
+            if emit_res.is_err() {
+                record_account_sync(
+                    history,
+                    &account.id,
+                    None,
+                    Some("Failed to record Gmail trigger event."),
+                );
+                if any_woke {
+                    bots::desk::kick();
+                }
+                return;
+            }
+            if woke {
+                any_woke = true;
+            }
+        }
+    }
+
+    let next_cursor = if truncated_messages {
+        last_completed_record_id.as_deref()
+    } else {
+        full_pages_cursor
+    };
+    record_account_sync(history, &account.id, next_cursor, None);
+    if any_woke {
+        bots::desk::kick();
+    }
+}
+
+fn parse_webhook_config(raw: &Value) -> triggers::webhooks::WebhookConfig {
+    let mut cleaned = raw.clone();
+    if let Some(map) = cleaned.as_object_mut() {
+        map.remove("only_if");
+        map.remove("auth_entry");
+    }
+    serde_json::from_value(cleaned).unwrap_or_default()
+}
+
+fn trigger_accepts_gmail(cfg: &triggers::webhooks::WebhookConfig) -> bool {
+    cfg.accept_sources
+        .iter()
+        .any(|s| s.trim().eq_ignore_ascii_case("gmail"))
+        || cfg
+            .filters
+            .iter()
+            .any(|f| f.field == "source" && f.equals.trim().eq_ignore_ascii_case("gmail"))
+}
+
+fn bot_may_read_gmail_trigger(
+    db: &Connection,
+    account_id: &str,
+    owner_bot_id: &str,
+    owner_bot_name: &str,
+) -> rusqlite::Result<bool> {
+    let mut stmt = db.prepare(
+        "SELECT access FROM gmail_bot_grants
+         WHERE account_id = ?1
+           AND (lower(bot_name) = lower(?2) OR lower(bot_name) = lower(?3))",
+    )?;
+    let rows = stmt
+        .query_map(params![account_id, owner_bot_name, owner_bot_id], |row| {
+            row.get::<_, String>(0)
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows
+        .into_iter()
+        .filter_map(|raw| GrantAccess::parse(&raw))
+        .any(GrantAccess::can_read))
+}
+
+fn account_has_eligible_gmail_triggers(
+    db: &Connection,
+    account_id: &str,
+) -> rusqlite::Result<bool> {
+    for trigger in triggers::list(db)? {
+        if !trigger.enabled || trigger.circuit_open || trigger.source_kind != "webhook" {
+            continue;
+        }
+        let cfg = parse_webhook_config(&trigger.config);
+        if !trigger_accepts_gmail(&cfg) {
+            continue;
+        }
+        if bot_may_read_gmail_trigger(db, account_id, &trigger.owner_bot, &trigger.owner_name)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn is_inbound_inbox_message(label_ids: &[String]) -> bool {
+    let has_inbox = label_ids.iter().any(|l| l.eq_ignore_ascii_case("INBOX"));
+    if !has_inbox {
+        return false;
+    }
+    !label_ids.iter().any(|l| {
+        l.eq_ignore_ascii_case("DRAFT")
+            || l.eq_ignore_ascii_case("TRASH")
+            || l.eq_ignore_ascii_case("SPAM")
+    })
+}
+
+/// Forwards a newly discovered inbound Gmail message to any enabled webhook trigger configured
+/// for `gmail` (via `accept_sources: ["gmail"]` or filter `source == "gmail"`) whose owning bot
+/// holds an active read-capable grant (`read`, `read_draft`, or `read_send`) for that account.
+fn forward_gmail_to_triggers(
+    ctx: &bots::Ctx<'_>,
+    account: &AccountRecord,
+    msg: &InboundMessageMetadata,
+) -> rusqlite::Result<bool> {
+    let all_triggers = triggers::list(ctx.db)?;
+    if all_triggers.is_empty() {
+        return Ok(false);
+    }
+
+    let payload = json!({
+        "source": "gmail",
+        "account_id": account.id,
+        "account_email": account.email,
+        "message_id": msg.id,
+        "thread_id": msg.thread_id,
+        "from": msg.from,
+        "to": msg.to,
+        "subject": msg.subject,
+        "date": msg.date,
+        "snippet": msg.snippet,
+        "label_ids": msg.label_ids,
+        "received_at_ms": msg.received_at_ms,
+    });
+
+    let from_display = if msg.from.trim().is_empty() {
+        "(unknown sender)"
+    } else {
+        msg.from.trim()
+    };
+    let subject_display = if msg.subject.trim().is_empty() {
+        "(no subject)"
+    } else {
+        msg.subject.trim()
+    };
+    let subject_preview: String = subject_display.chars().take(160).collect();
+    let snippet_preview: String = msg.snippet.trim().chars().take(140).collect();
+    let summary = if snippet_preview.is_empty() {
+        format!(
+            "Gmail ({}) from {}: {}",
+            account.email, from_display, subject_preview
+        )
+    } else {
+        format!(
+            "Gmail ({}) from {}: {} — {}",
+            account.email, from_display, subject_preview, snippet_preview
+        )
+    };
+    let dedupe_key = format!("gmail:{}:{}", account.id, msg.id);
+
+    let mut woke = false;
+    for trigger in all_triggers {
+        if !trigger.enabled || trigger.circuit_open || trigger.source_kind != "webhook" {
+            continue;
+        }
+        let cfg = parse_webhook_config(&trigger.config);
+        if !trigger_accepts_gmail(&cfg) || !triggers::webhooks::filters_match(&cfg.filters, &payload)
+        {
+            continue;
+        }
+        if !bot_may_read_gmail_trigger(
+            ctx.db,
+            &account.id,
+            &trigger.owner_bot,
+            &trigger.owner_name,
+        )? {
+            continue;
+        }
+        if let Some((_, true)) = triggers::fire_event(
+            ctx,
+            trigger.id,
+            &dedupe_key,
+            "normal",
+            &summary,
+            &payload,
+        )? {
+            woke = true;
+        }
+    }
+    Ok(woke)
 }
 
 /// Real Gmail send executor helper for approved `outbound` email drafts.
@@ -5782,5 +6349,506 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM gmail_bot_grants", [], |r| r.get(0))
             .unwrap();
         assert_eq!(count, 0);
+    }
+
+    fn seed_webhook_trigger(history: &History, owner_bot: &str, name: &str, config: Value) -> i64 {
+        let db = history.db().unwrap();
+        let (trigger, _) = triggers::create(
+            &db,
+            &triggers::CreateTrigger {
+                name: name.into(),
+                owner_bot: owner_bot.into(),
+                source_kind: "webhook".into(),
+                config_json: config.to_string(),
+                remediation_scope: Some("investigate_only".into()),
+                poll_interval_secs: None,
+                cooldown_secs: Some(300),
+                max_consecutive_failures: None,
+                daily_action_cap: None,
+                webhook_secret: None,
+            },
+            now(),
+        )
+        .unwrap()
+        .unwrap();
+        trigger.id
+    }
+
+    fn trigger_events_for(history: &History, trigger_id: i64) -> Vec<(String, String, String, Value)> {
+        let db = history.db().unwrap();
+        let mut stmt = db
+            .prepare(
+                "SELECT dedupe_key, state, summary, payload_json
+                 FROM trigger_events
+                 WHERE trigger_id = ?1
+                 ORDER BY id ASC",
+            )
+            .unwrap();
+        stmt.query_map([trigger_id], |row| {
+            let payload_raw: String = row.get(3)?;
+            let payload: Value = serde_json::from_str(&payload_raw).unwrap_or(Value::Null);
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?, payload))
+        })
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
+    }
+
+    async fn spawn_mock_gmail(app: Router) -> (GmailApi, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let base = format!("http://{addr}");
+        let api = GmailApi {
+            api_base: base.clone(),
+            oauth: OAuthEndpoints {
+                token_url: format!("{base}/token"),
+                https_only: false,
+                ..OAuthEndpoints::default()
+            },
+        };
+        (api, handle)
+    }
+
+    #[tokio::test]
+    async fn gmail_trigger_poller_first_sync_baseline_saves_history_without_events() {
+        let (_scratch, history) = crate::bots::testing::journal(&["Reader"]);
+        let vault = Vault::fixture();
+        seed_account(
+            &history,
+            &vault,
+            "acc_base",
+            "inbox@example.com",
+            "Inbox",
+            "readonly",
+            true,
+        );
+        seed_grant(&history, "acc_base", "Reader", "read");
+        let trig_id = seed_webhook_trigger(
+            &history,
+            "Reader",
+            "gmail-watch",
+            json!({ "accept_sources": ["gmail"] }),
+        );
+
+        let history_calls = Arc::new(AtomicUsize::new(0));
+        let history_calls_ref = history_calls.clone();
+        let app = Router::new()
+            .route(
+                "/gmail/v1/users/me/profile",
+                axum_get(|| async {
+                    Json(json!({
+                        "emailAddress": "inbox@example.com",
+                        "historyId": "9001"
+                    }))
+                }),
+            )
+            .route(
+                "/gmail/v1/users/me/history",
+                axum_get(move || {
+                    let history_calls_ref = history_calls_ref.clone();
+                    async move {
+                        history_calls_ref.fetch_add(1, Ordering::SeqCst);
+                        Json(json!({ "history": [], "historyId": "9001" }))
+                    }
+                }),
+            );
+        let (api, server) = spawn_mock_gmail(app).await;
+
+        poll_enabled_accounts_once(&history, &vault, &api).await;
+
+        assert_eq!(history_calls.load(Ordering::SeqCst), 0);
+        let saved: (Option<String>, Option<String>) = history
+            .db()
+            .unwrap()
+            .query_row(
+                "SELECT last_history_id, last_error FROM gmail_accounts WHERE id = 'acc_base'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(saved.0.as_deref(), Some("9001"));
+        assert_eq!(saved.1, None);
+        assert!(trigger_events_for(&history, trig_id).is_empty());
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn gmail_trigger_poller_routes_by_read_grants_and_accept_sources_and_skips_non_inbox() {
+        let (_scratch, history) = crate::bots::testing::journal(&[
+            "Reader",
+            "Drafter",
+            "Sender",
+            "SendOnly",
+            "NoneBot",
+            "NoGrant",
+            "WhatsAppOnly",
+        ]);
+        let vault = Vault::fixture();
+        seed_account(
+            &history,
+            &vault,
+            "acc_poll",
+            "ops@example.com",
+            "Ops",
+            "read_send",
+            true,
+        );
+        history
+            .db()
+            .unwrap()
+            .execute(
+                "UPDATE gmail_accounts SET last_history_id = '1000' WHERE id = 'acc_poll'",
+                [],
+            )
+            .unwrap();
+
+        seed_grant(&history, "acc_poll", "Reader", "read");
+        seed_grant(&history, "acc_poll", "Drafter", "read_draft");
+        seed_grant(&history, "acc_poll", "Sender", "read_send");
+        seed_grant(&history, "acc_poll", "SendOnly", "send_only");
+        seed_grant(&history, "acc_poll", "NoneBot", "none");
+        seed_grant(&history, "acc_poll", "WhatsAppOnly", "read");
+        // NoGrant intentionally has no row in gmail_bot_grants.
+
+        let t_read = seed_webhook_trigger(
+            &history,
+            "Reader",
+            "t-read",
+            json!({ "accept_sources": ["gmail"] }),
+        );
+        let t_draft = seed_webhook_trigger(
+            &history,
+            "Drafter",
+            "t-draft",
+            json!({ "accept_sources": ["gmail"] }),
+        );
+        let t_send = seed_webhook_trigger(
+            &history,
+            "Sender",
+            "t-send",
+            json!({ "filters": [{ "field": "source", "equals": "gmail" }] }),
+        );
+        let t_send_only = seed_webhook_trigger(
+            &history,
+            "SendOnly",
+            "t-send-only",
+            json!({ "accept_sources": ["gmail"] }),
+        );
+        let t_none = seed_webhook_trigger(
+            &history,
+            "NoneBot",
+            "t-none",
+            json!({ "accept_sources": ["gmail"] }),
+        );
+        let t_no_grant = seed_webhook_trigger(
+            &history,
+            "NoGrant",
+            "t-no-grant",
+            json!({ "accept_sources": ["gmail"] }),
+        );
+        let t_other_source = seed_webhook_trigger(
+            &history,
+            "WhatsAppOnly",
+            "t-wa-only",
+            json!({ "accept_sources": ["whatsapp"] }),
+        );
+
+        let app = Router::new()
+            .route(
+                "/gmail/v1/users/me/history",
+                axum_get(
+                    |axum::extract::Query(q): axum::extract::Query<
+                        std::collections::HashMap<String, String>,
+                    >| async move {
+                        assert_eq!(q.get("startHistoryId").map(String::as_str), Some("1000"));
+                        assert_eq!(q.get("historyTypes").map(String::as_str), Some("messageAdded"));
+                        assert_eq!(q.get("labelId").map(String::as_str), Some("INBOX"));
+                        if q.get("pageToken").map(String::as_str) == Some("page-2") {
+                            return Json(json!({
+                                "history": [
+                                    {
+                                        "id": "1015",
+                                        "messagesAdded": [
+                                            { "message": { "id": "m_sent_only" } },
+                                            { "message": { "id": "m_draft_only" } }
+                                        ]
+                                    }
+                                ],
+                                "historyId": "1020"
+                            }));
+                        }
+                        Json(json!({
+                            "history": [
+                                {
+                                    "id": "1010",
+                                    "messagesAdded": [
+                                        { "message": { "id": "m_inbox_1" } }
+                                    ]
+                                }
+                            ],
+                            "nextPageToken": "page-2",
+                            "historyId": "1020"
+                        }))
+                    },
+                ),
+            )
+            .route(
+                "/gmail/v1/users/me/messages/{id}",
+                axum_get(|Path(id): Path<String>| async move {
+                    match id.as_str() {
+                        "m_inbox_1" => Json(json!({
+                            "id": "m_inbox_1",
+                            "threadId": "thr_1",
+                            "labelIds": ["INBOX", "UNREAD"],
+                            "snippet": "Hello &amp; invoice attached",
+                            "internalDate": "1735689600123",
+                            "payload": {
+                                "headers": [
+                                    { "name": "From", "value": "Alice <alice@vendor.test>" },
+                                    { "name": "To", "value": "ops@example.com" },
+                                    { "name": "Subject", "value": "Invoice #42" },
+                                    { "name": "Date", "value": "Wed, 1 Jan 2025 00:00:00 +0000" }
+                                ]
+                            }
+                        })),
+                        "m_sent_only" => Json(json!({
+                            "id": "m_sent_only",
+                            "threadId": "thr_2",
+                            "labelIds": ["SENT"],
+                            "snippet": "Sent by me",
+                            "internalDate": "1735689605000",
+                            "payload": { "headers": [] }
+                        })),
+                        "m_draft_only" => Json(json!({
+                            "id": "m_draft_only",
+                            "threadId": "thr_3",
+                            "labelIds": ["DRAFT"],
+                            "snippet": "Work in progress",
+                            "internalDate": "1735689606000",
+                            "payload": { "headers": [] }
+                        })),
+                        other => panic!("unexpected message fetch: {other}"),
+                    }
+                }),
+            );
+        let (api, server) = spawn_mock_gmail(app).await;
+
+        poll_enabled_accounts_once(&history, &vault, &api).await;
+
+        for tid in [t_read, t_draft, t_send] {
+            let events = trigger_events_for(&history, tid);
+            assert_eq!(events.len(), 1, "expected 1 event for trigger {tid}");
+            let (dedupe, state, summary, payload) = &events[0];
+            assert_eq!(dedupe, "gmail:acc_poll:m_inbox_1");
+            assert_ne!(state, "suppressed");
+            assert!(summary.contains("Invoice #42"), "{summary}");
+            assert!(summary.contains("alice@vendor.test"), "{summary}");
+            assert_eq!(payload["source"], "gmail");
+            assert_eq!(payload["account_id"], "acc_poll");
+            assert_eq!(payload["account_email"], "ops@example.com");
+            assert_eq!(payload["message_id"], "m_inbox_1");
+            assert_eq!(payload["thread_id"], "thr_1");
+            assert_eq!(payload["from"], "Alice <alice@vendor.test>");
+            assert_eq!(payload["to"], "ops@example.com");
+            assert_eq!(payload["subject"], "Invoice #42");
+            assert_eq!(payload["date"], "Wed, 1 Jan 2025 00:00:00 +0000");
+            assert_eq!(payload["snippet"], "Hello & invoice attached");
+            assert_eq!(payload["label_ids"], json!(["INBOX", "UNREAD"]));
+            assert_eq!(payload["received_at_ms"], 1_735_689_600_123_i64);
+            let serialized = payload.to_string();
+            assert!(!serialized.contains("access-acc_poll"));
+            assert!(!serialized.contains("refresh-acc_poll"));
+            assert!(!serialized.contains("vault_token_key"));
+        }
+
+        for denied_tid in [t_send_only, t_none, t_no_grant, t_other_source] {
+            assert!(
+                trigger_events_for(&history, denied_tid).is_empty(),
+                "expected 0 events for denied/non-gmail trigger {denied_tid}"
+            );
+        }
+
+        let saved_cursor: Option<String> = history
+            .db()
+            .unwrap()
+            .query_row(
+                "SELECT last_history_id FROM gmail_accounts WHERE id = 'acc_poll'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(saved_cursor.as_deref(), Some("1020"));
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn gmail_trigger_poller_404_rebaselines_without_flooding() {
+        let (_scratch, history) = crate::bots::testing::journal(&["Reader"]);
+        let vault = Vault::fixture();
+        seed_account(
+            &history,
+            &vault,
+            "acc_404",
+            "stale@example.com",
+            "Stale",
+            "readonly",
+            true,
+        );
+        history
+            .db()
+            .unwrap()
+            .execute(
+                "UPDATE gmail_accounts SET last_history_id = '500' WHERE id = 'acc_404'",
+                [],
+            )
+            .unwrap();
+        seed_grant(&history, "acc_404", "Reader", "read");
+        let trig_id = seed_webhook_trigger(
+            &history,
+            "Reader",
+            "gmail-watch",
+            json!({ "accept_sources": ["gmail"] }),
+        );
+
+        let app = Router::new()
+            .route(
+                "/gmail/v1/users/me/history",
+                axum_get(|| async { (StatusCode::NOT_FOUND, "historyId too old") }),
+            )
+            .route(
+                "/gmail/v1/users/me/profile",
+                axum_get(|| async {
+                    Json(json!({
+                        "emailAddress": "stale@example.com",
+                        "historyId": "2500"
+                    }))
+                }),
+            );
+        let (api, server) = spawn_mock_gmail(app).await;
+
+        poll_enabled_accounts_once(&history, &vault, &api).await;
+
+        let saved: (Option<String>, Option<String>) = history
+            .db()
+            .unwrap()
+            .query_row(
+                "SELECT last_history_id, last_error FROM gmail_accounts WHERE id = 'acc_404'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(saved.0.as_deref(), Some("2500"));
+        assert_eq!(saved.1, None);
+        assert!(trigger_events_for(&history, trig_id).is_empty());
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn gmail_trigger_poller_dedupes_duplicate_message_ids() {
+        let (_scratch, history) = crate::bots::testing::journal(&["Reader"]);
+        let vault = Vault::fixture();
+        seed_account(
+            &history,
+            &vault,
+            "acc_dup",
+            "dup@example.com",
+            "Dup",
+            "readonly",
+            true,
+        );
+        history
+            .db()
+            .unwrap()
+            .execute(
+                "UPDATE gmail_accounts SET last_history_id = '3000' WHERE id = 'acc_dup'",
+                [],
+            )
+            .unwrap();
+        seed_grant(&history, "acc_dup", "Reader", "read");
+        let trig_id = seed_webhook_trigger(
+            &history,
+            "Reader",
+            "gmail-dup",
+            json!({ "accept_sources": ["gmail"] }),
+        );
+
+        let msg_fetches = Arc::new(AtomicUsize::new(0));
+        let msg_fetches_ref = msg_fetches.clone();
+        let app = Router::new()
+            .route(
+                "/gmail/v1/users/me/history",
+                axum_get(|| async {
+                    Json(json!({
+                        "history": [
+                            {
+                                "id": "3001",
+                                "messagesAdded": [
+                                    { "message": { "id": "m_dup" } },
+                                    { "message": { "id": "m_dup" } }
+                                ]
+                            },
+                            {
+                                "id": "3002",
+                                "messagesAdded": [
+                                    { "message": { "id": "m_dup" } }
+                                ]
+                            }
+                        ],
+                        "historyId": "3005"
+                    }))
+                }),
+            )
+            .route(
+                "/gmail/v1/users/me/messages/{id}",
+                axum_get(move |Path(id): Path<String>| {
+                    let msg_fetches_ref = msg_fetches_ref.clone();
+                    async move {
+                        msg_fetches_ref.fetch_add(1, Ordering::SeqCst);
+                        Json(json!({
+                            "id": id,
+                            "threadId": "thr_dup",
+                            "labelIds": ["INBOX", "UNREAD"],
+                            "snippet": "Only once please",
+                            "internalDate": "1735689700000",
+                            "payload": {
+                                "headers": [
+                                    { "name": "From", "value": "bob@example.com" },
+                                    { "name": "To", "value": "dup@example.com" },
+                                    { "name": "Subject", "value": "Dedup check" },
+                                    { "name": "Date", "value": "Wed, 1 Jan 2025 00:01:40 +0000" }
+                                ]
+                            }
+                        }))
+                    }
+                }),
+            );
+        let (api, server) = spawn_mock_gmail(app).await;
+
+        // First poll: 3 occurrences of m_dup across 2 history records -> fetched once, 1 active event.
+        poll_enabled_accounts_once(&history, &vault, &api).await;
+        assert_eq!(msg_fetches.load(Ordering::SeqCst), 1);
+        let events_after_first = trigger_events_for(&history, trig_id);
+        assert_eq!(events_after_first.len(), 1);
+        assert_eq!(events_after_first[0].0, "gmail:acc_dup:m_dup");
+        assert_ne!(events_after_first[0].1, "suppressed");
+
+        // Second poll returning the same m_dup again (e.g. boundary replay) -> suppressed by dedupe_key.
+        poll_enabled_accounts_once(&history, &vault, &api).await;
+        let events_after_second = trigger_events_for(&history, trig_id);
+        let active_count = events_after_second
+            .iter()
+            .filter(|(_, state, _, _)| state != "suppressed")
+            .count();
+        assert_eq!(active_count, 1);
+        assert_eq!(events_after_second.len(), 2);
+        assert_eq!(events_after_second[1].1, "suppressed");
+
+        server.abort();
     }
 }
