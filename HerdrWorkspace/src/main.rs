@@ -63,6 +63,8 @@ mod helpers;
 mod history;
 mod line_integration;
 mod line_runtime;
+mod wechat_integration;
+mod wechat_runtime;
 mod history_http;
 mod job_reviews;
 mod job_worker;
@@ -424,6 +426,8 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
         .start_enabled_accounts(workspace.vault.clone());
     line_runtime::manager_for(&workspace.history)
         .start_enabled_accounts(workspace.vault.clone());
+    wechat_runtime::manager_for(&workspace.history)
+        .start_enabled_accounts(workspace.vault.clone());
     service::keep_core_running();
     workspace.history.watch_changes();
     let app = workspace_router(workspace);
@@ -564,6 +568,7 @@ fn workspace_router(workspace: Workspace) -> Router {
         .merge(whatsapp_integration::routes())
         .merge(telegram_integration::routes())
         .merge(line_integration::routes())
+        .merge(wechat_integration::routes())
         .route("/api/workspace", get(workspace_state))
         .route("/api/remote-hosts", post(add_remote_host))
         .route("/api/health", get(|| async { StatusCode::OK }))
@@ -729,10 +734,16 @@ async fn local_browser(State(state): State<Workspace>, request: Request, next: N
     let line_webhook = request.method() == axum::http::Method::POST
         && line_integration::is_webhook_path(request.uri().path())
         && !request.headers().contains_key(header::ORIGIN);
+    let wechat_webhook = matches!(
+        *request.method(),
+        axum::http::Method::GET | axum::http::Method::POST
+    ) && wechat_integration::is_webhook_path(request.uri().path())
+        && !request.headers().contains_key(header::ORIGIN);
     let local_hook = (request.uri().path().starts_with("/hooks/routines/")
         || request.uri().path().starts_with("/hooks/triggers/")
         || request.uri().path() == "/hooks/slack"
-        || line_webhook)
+        || line_webhook
+        || wechat_webhook)
         && !request.headers().contains_key(header::ORIGIN);
     let oauth_callback = request.method() == axum::http::Method::GET
         && is_oauth_callback_path(request.uri().path());
@@ -742,7 +753,10 @@ async fn local_browser(State(state): State<Workspace>, request: Request, next: N
     if oauth_browser_page && request.headers().contains_key(header::ORIGIN) {
         return StatusCode::FORBIDDEN.into_response();
     }
-    let api = request.uri().path().starts_with("/api/") && !oauth_callback && !line_webhook;
+    let api = request.uri().path().starts_with("/api/")
+        && !oauth_callback
+        && !line_webhook
+        && !wechat_webhook;
     let authorized = api && request
         .headers()
         .get(header::AUTHORIZATION)
@@ -769,6 +783,8 @@ async fn local_browser(State(state): State<Workspace>, request: Request, next: N
         || (request.method() == axum::http::Method::GET
             && terminal::forwarded_resource(request.uri().path(), request.headers()))
         || (line_webhook
+            && remote_client(request.headers(), &effective_remote_hosts(&state.history)))
+        || (wechat_webhook
             && remote_client(request.headers(), &effective_remote_hosts(&state.history)))
         || (oauth_browser_page
             && forwarded_oauth_callback(

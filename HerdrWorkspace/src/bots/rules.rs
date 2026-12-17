@@ -2478,7 +2478,7 @@ pub(crate) fn on_reply(
     // The turn that ends with this reply began after the reply before it, or after the person's last Stop.
     let previous: i64 = db.query_row(
         "SELECT max(coalesce((SELECT max(id) FROM journal WHERE reply_for=?1 AND kind='reply' AND id<?2
-                                AND answers_task IS NULL AND detail IS NOT 'fast_desk' AND detail IS NOT 'quota_choice' AND detail IS NOT 'whatsapp_draft' AND detail IS NOT 'telegram_draft' AND detail IS NOT 'line_draft'),0),
+                                AND answers_task IS NULL AND detail IS NOT 'fast_desk' AND detail IS NOT 'quota_choice' AND detail IS NOT 'whatsapp_draft' AND detail IS NOT 'telegram_draft' AND detail IS NOT 'line_draft' AND detail IS NOT 'wechat_draft'),0),
                     coalesce((SELECT CAST(value AS INTEGER) FROM bot_state WHERE key='floor:'||?1),0))",
         params![key, reply],
         |row| row.get(0),

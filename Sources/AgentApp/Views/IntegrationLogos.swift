@@ -15,6 +15,7 @@ struct IntegrationLogo: View {
             case .whatsapp: whatsapp(in: context)
             case .telegram: telegram(in: context)
             case .line: line(in: context)
+            case .wechat: wechat(in: context)
             }
         }
         .frame(width: size, height: size)
@@ -132,5 +133,22 @@ struct IntegrationLogo: View {
                 .foregroundStyle(.white),
             at: CGPoint(x: 24, y: 22.5)
         )
+    }
+
+    private func wechat(in context: GraphicsContext) {
+        let wechatGreen = Color(red: 7.0 / 255, green: 193.0 / 255, blue: 96.0 / 255)
+        let backBubble = Path(ellipseIn: CGRect(x: 7, y: 10, width: 24, height: 20))
+        context.fill(backBubble, with: .color(wechatGreen))
+        fill(context, wechatGreen, [(11, 27), (9, 33), (17, 29)])
+        context.fill(Path(ellipseIn: CGRect(x: 13.5, y: 16.5, width: 2.8, height: 2.8)), with: .color(.white))
+        context.fill(Path(ellipseIn: CGRect(x: 21.5, y: 16.5, width: 2.8, height: 2.8)), with: .color(.white))
+
+        let frontOutline = Path(ellipseIn: CGRect(x: 18.5, y: 19.5, width: 22.5, height: 18.5))
+        context.fill(frontOutline, with: .color(.white))
+        let frontBubble = Path(ellipseIn: CGRect(x: 19.8, y: 20.8, width: 20, height: 16))
+        context.fill(frontBubble, with: .color(wechatGreen))
+        fill(context, wechatGreen, [(31, 35.5), (38, 39.5), (36.5, 33.5)])
+        context.fill(Path(ellipseIn: CGRect(x: 25.5, y: 26.2, width: 2.3, height: 2.3)), with: .color(.white))
+        context.fill(Path(ellipseIn: CGRect(x: 32.2, y: 26.2, width: 2.3, height: 2.3)), with: .color(.white))
     }
 }

@@ -14,7 +14,7 @@ pub(crate) const USAGE: &str = "Bots (messages to the other bots of this server;
   swarmhub-herdr bot policy show [BOT]
   swarmhub-herdr bot policy set BOT [--internal-spend-cap USD] [--internal-spend-scope ITEM,...] [--ephemeral-tokens BOOL] [--deploy TARGET,...]
   swarmhub-herdr bot rights show [BOT]        show connected integration accounts and bot grants
-  swarmhub-herdr bot rights set <gmail|gdrive|gcal|whatsapp|telegram|line> BOT ACCESS [--account EMAIL_OR_ID_OR_ALL] [--allow-groups BOOL]   main bot only: grant, update or revoke ('none') integration access
+  swarmhub-herdr bot rights set <gmail|gdrive|gcal|whatsapp|telegram|line|wechat> BOT ACCESS [--account EMAIL_OR_ID_OR_ALL] [--allow-groups BOOL]   main bot only: grant, update or revoke ('none') integration access
   swarmhub-herdr bot settings show [BOT]      show a bot's row settings, agent settings and effective policy
   swarmhub-herdr bot settings set BOT [--template T] [--model M] [--autonomy careful|balanced|full|inherit] [--auto-mode BOOL] [--review-every-tool BOOL] [--document-read-only BOOL] [--context-rotation-tokens N|inherit] [--sleeping BOOL] [--takes-messages BOOL] [--may-message BOOL] [--takes-initiative BOOL] [--notifications BOOL] [--fallback BOOL]   main bot only: patch per-bot settings
   swarmhub-herdr bot playbook [--bot BOT|*] list|show SLUG|upsert JSON_OR_-|verify SLUG|disable SLUG|enable SLUG|seed
@@ -162,6 +162,7 @@ pub(crate) enum Ask {
     Whatsapp { command: crate::whatsapp_integration::Command },
     Telegram { command: crate::telegram_integration::Command },
     Line { command: crate::line_integration::Command },
+    Wechat { command: crate::wechat_integration::Command },
     CompletionInbox { id: Option<String> },
     CompletionAck { id: String },
     Park { command: Box<crate::parks::Command> },
@@ -616,7 +617,7 @@ fn parse(
             }
             _ => {
                 return Err(
-                    "Use bot rights show [BOT] or bot rights set <gmail|gdrive|gcal|whatsapp|telegram|line> BOT ACCESS [--account EMAIL_OR_ID_OR_ALL] [--allow-groups BOOL]."
+                    "Use bot rights show [BOT] or bot rights set <gmail|gdrive|gcal|whatsapp|telegram|line|wechat> BOT ACCESS [--account EMAIL_OR_ID_OR_ALL] [--allow-groups BOOL]."
                         .into(),
                 );
             }
@@ -1856,6 +1857,16 @@ mod tests {
                 bot: "Shop".into(),
                 access: "read_draft".into(),
                 account: Some("ln1".into()),
+                allow_groups: Some(false),
+            }
+        );
+        assert_eq!(
+            ask("bot", "rights set wechat Shop read_draft --account wc1 --allow-groups false"),
+            Ask::RightsSet {
+                provider: "wechat".into(),
+                bot: "Shop".into(),
+                access: "read_draft".into(),
+                account: Some("wc1".into()),
                 allow_groups: Some(false),
             }
         );
