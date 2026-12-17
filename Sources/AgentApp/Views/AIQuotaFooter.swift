@@ -5,18 +5,30 @@ struct QuotaServerLoad: View {
     @State private var load: Double?
     let server: HerdrServer
 
+    private func count(_ value: Int?, short: String, label: String) -> some View {
+        let amount = value.map { String($0) } ?? "—"
+        let description = "Working \(label) on \(server.name)"
+        return Text("\(short) \(amount)")
+            .monospacedDigit().fixedSize()
+            .help("\(description): \(value == nil ? "unavailable" : amount)")
+            .accessibilityLabel(description)
+            .accessibilityValue(value == nil ? "Unavailable" : amount)
+    }
+
     var body: some View {
-        HStack(spacing: 0) {
+        let activity = store.helperRosters[server.id]?.activity(for: server)
+        HStack(spacing: 6) {
             if let load {
                 let value = load.formatted(.number.precision(.fractionLength(2)))
                 Text("1m load \(value)")
                     .monospacedDigit().fixedSize()
-                    .padding(.leading, 8)
                     .help("One-minute load average for \(server.name)")
                     .accessibilityLabel("One-minute load average for \(server.name)")
                     .accessibilityValue(value)
             }
-        }.task {
+            count(activity?.agents, short: "A", label: "agents")
+            count(activity?.helpers, short: "H", label: "helpers")
+        }.padding(.leading, 8).task {
             let clock = ContinuousClock()
             while !Task.isCancelled {
                 let nextPoll = clock.now + .seconds(60)

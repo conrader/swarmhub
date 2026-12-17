@@ -8,6 +8,62 @@ import Testing
     private let helper = HerdrClient.Helper(address: "child", createdMs: 2, name: "Build Scout", modelLabel: "Atlas Pro",
                                             task: "Verify build settings\nReport the results", state: "live", status: .init(state: "working"))
 
+    @Test func serverActivityCountsOnlyDistinctWorkingWorkspaceSessions() {
+        let server = makeStore().herdrServers[0]
+        func session(_ id: String, _ status: String? = "working", state: String = "live",
+                     parent: HerdrClient.AgentRef? = nil) -> HerdrClient.Agent {
+            .init(address: id, name: id, state: state, createdMs: 1, template: nil,
+                  status: status.map { .init(state: $0) }, parent: parent)
+        }
+        let root = session("root"), child = session("child", parent: root.ref)
+        var queued = session("queued"), warm = session("warm"), starting = session("starting")
+        queued.firstMessage = .init(sent: false)
+        warm.warm = true
+        starting.ready = false
+        let activity = ServerActivity(server: server, sessions: [
+            root, root, child, child, session("nested", parent: child.ref), session("group"),
+            session("idle", "idle"), session("blocked", "blocked"), session("unknown", nil),
+            session("completed", "done", parent: root.ref), session("ended", state: "gone", parent: root.ref),
+            session("pending", "queued"), queued, warm, starting
+        ])
+        #expect(activity.agents == 2)
+        #expect(activity.helpers == 2)
+        var replacement = server
+        replacement.address = "http://replacement.test"
+        let roster = HerdrHelperRoster.available(unattributed: 0, activity: activity)
+        #expect(roster.activity(for: replacement) == nil)
+    }
+
+    @Test func serverActivityFollowsRosterChangesFailuresAndExpiry() async throws {
+        let store = makeStore()
+        store.bots = [Bot(name: "Fixture", backend: .herdr)]
+        let http = MockHTTPProtocol.serve { request in
+            let attempt = MockHTTPProtocol.recorded(request.url?.host ?? "").count
+            if attempt == 3 { return (503, [:]) }
+            let status = attempt == 2 ? "idle" : "working"
+            return (200, ["core": "r", "templates": [], "helper_session_parents": [], "archived_helper_parents": [],
+                          "agents": [["address": "p", "created_ms": 1, "name": "other", "state": "live",
+                                      "status": ["state": status]]]])
+        }
+        let server = HerdrServer(id: store.herdrServers[0].id, name: "Fixture", kind: .address, address: "http://\(http.host)")
+        store.saveHerdrServer(server, token: "fixture")
+        store.herdrClientSetup = { $0.session = http.session }
+        func activity() -> ServerActivity? { store.helperRosters[server.id]?.activity(for: server) }
+        #expect(activity() == nil)
+        await store.refreshHerdrHelpers(on: server.id)
+        #expect(activity()?.agents == 1 && activity()?.helpers == 0)
+        await store.refreshHerdrHelpers(on: server.id)
+        #expect(activity()?.agents == 0)
+        await store.refreshHerdrHelpers(on: server.id)
+        #expect(activity() == nil)
+        await store.refreshHerdrHelpers(on: server.id)
+        #expect(activity()?.agents == 1)
+        let observed = try #require(store.helperRosterObserved[server.id])
+        store.expireHerdrHelperRosters(watching: [server.id: true], at: observed + .seconds(25))
+        #expect(activity() == nil)
+        #expect(MockHTTPProtocol.recorded(http.host).count == 4)
+    }
+
     @Test func activeHelpersKeepTheBotWorkingAfterItsReply() {
         let store = makeStore()
         let bot = Bot(name: "Bot fixture", backend: .herdr)
