@@ -69,10 +69,11 @@ pub(crate) const CLI_USAGE: &str = "WhatsApp:
   swarmhub-herdr whatsapp chats [--account ID] [--limit N]
   swarmhub-herdr whatsapp search QUERY [--account ID] [--chat JID] [--limit N]
   swarmhub-herdr whatsapp read CHAT_JID [--account ID] [--limit N]
-  swarmhub-herdr whatsapp draft CHAT_JID BODY [--account ID] [--recipient NAME] [--reply-to MSG_ID] [--mode approval|auto|self_chat]";
+  swarmhub-herdr whatsapp draft CHAT_JID BODY [--account ID] [--recipient NAME] [--reply-to MSG_ID] [--mode approval|auto|self_chat]
+  swarmhub-herdr whatsapp send CHAT_JID BODY [--account ID] [--recipient NAME] [--reply-to MSG_ID]";
 
-/// Bot-callable WhatsApp operations. Deliberately excludes approve/send/account management so bots
-/// can NEVER self-approve drafts or send directly to third parties.
+/// Bot-callable WhatsApp operations. Excludes approve/account management; direct send requires an
+/// explicit `read_send` or `send_only` grant from the operator.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "tool", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum Command {
@@ -116,6 +117,17 @@ pub(crate) enum Command {
         /// `self_chat_drafts = 1`); never delivers to third parties.
         #[serde(default)]
         mode: Option<String>,
+    },
+    Send {
+        #[serde(default)]
+        account_id: Option<String>,
+        chat_jid: String,
+        #[serde(default)]
+        recipient_name: Option<String>,
+        body: String,
+        /// Optional WhatsApp message ID to quote-reply to.
+        #[serde(default)]
+        reply_to: Option<String>,
     },
 }
 
@@ -302,8 +314,22 @@ fn validate_access(raw: &str) -> Result<&'static str, String> {
         "none" => Ok("none"),
         "read" => Ok("read"),
         "read_draft" => Ok("read_draft"),
-        _ => Err("access must be 'none', 'read', or 'read_draft'.".into()),
+        "send_only" => Ok("send_only"),
+        "read_send" => Ok("read_send"),
+        _ => Err("access must be 'none', 'read', 'read_draft', 'send_only', or 'read_send'.".into()),
     }
+}
+
+fn access_allows_read(access: &str) -> bool {
+    matches!(access, "read" | "read_draft" | "read_send")
+}
+
+fn access_allows_draft(access: &str) -> bool {
+    matches!(access, "read_draft" | "read_send" | "send_only")
+}
+
+fn access_allows_direct_send(access: &str) -> bool {
+    matches!(access, "read_send" | "send_only")
 }
 
 fn validate_chat_jid(raw: &str) -> Result<String, String> {
@@ -1851,74 +1877,177 @@ async fn reject_draft_http(
 // Bot-callable execution (MCP tools + CLI via authenticated launch key)
 // ---------------------------------------------------------------------------
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RequiredCapability {
+    Read,
+    Draft,
+    DirectSend,
+}
+
 #[derive(Clone, Debug)]
 struct ResolvedGrant {
     account_id: String,
     account_label: String,
     account_phone: Option<String>,
     account_jid: Option<String>,
+    account_status: String,
+    account_enabled: bool,
     self_chat_drafts: bool,
     access: String,
     allow_groups: bool,
+}
+
+/// Precedence rank for matching a `whatsapp_bot_grants.bot_name` row against a bot's identifiers.
+/// Lower rank wins when deduplicating multiple alias rows for the same `account_id`:
+/// exact `bot.name` > case-insensitive `bot.name` > `bot.id` > `bot.agent_name`.
+fn bot_grant_match_rank(
+    grant_bot_name: &str,
+    bot_name: &str,
+    bot_id: Option<&str>,
+    bot_agent_name: Option<&str>,
+) -> Option<u8> {
+    if grant_bot_name == bot_name {
+        Some(0)
+    } else if grant_bot_name.eq_ignore_ascii_case(bot_name) {
+        Some(1)
+    } else if bot_id.is_some_and(|id| !id.is_empty() && grant_bot_name == id) {
+        Some(2)
+    } else if bot_id.is_some_and(|id| !id.is_empty() && grant_bot_name.eq_ignore_ascii_case(id)) {
+        Some(3)
+    } else if bot_agent_name.is_some_and(|agent| !agent.is_empty() && grant_bot_name == agent) {
+        Some(4)
+    } else if bot_agent_name
+        .is_some_and(|agent| !agent.is_empty() && grant_bot_name.eq_ignore_ascii_case(agent))
+    {
+        Some(5)
+    } else {
+        None
+    }
 }
 
 fn resolve_bot_grant(
     db: &Connection,
     bot: &bots::Bot,
     requested_account: Option<&str>,
-    require_draft: bool,
+    capability: RequiredCapability,
 ) -> Result<ResolvedGrant, String> {
     let mut stmt = db
         .prepare(
-            "SELECT a.id, a.label, a.phone_number, a.jid, a.self_chat_drafts, g.access, g.allow_groups
+            "SELECT a.id, a.label, a.phone_number, a.jid, a.status, a.enabled, a.self_chat_drafts,
+                    g.access, g.allow_groups, g.bot_name
              FROM whatsapp_bot_grants g
              JOIN whatsapp_accounts a ON a.id = g.account_id
-             WHERE a.enabled = 1 AND a.jid IS NOT NULL AND a.status = 'connected'
-               AND (lower(g.bot_name) = lower(?1) OR lower(g.bot_name) = lower(?2))
-               AND g.access != 'none'
-             ORDER BY a.created_ms ASC",
+             WHERE (
+                 lower(g.bot_name) = lower(?1)
+                 OR (?2 != '' AND lower(g.bot_name) = lower(?2))
+                 OR (?3 != '' AND lower(g.bot_name) = lower(?3))
+             )
+             ORDER BY a.created_ms ASC, a.id ASC, g.bot_name ASC",
         )
         .map_err(|_| "Could not check WhatsApp permissions.".to_owned())?;
-    let granted: Vec<ResolvedGrant> = stmt
-        .query_map(params![bot.name, bot.id], |row| {
-            Ok(ResolvedGrant {
-                account_id: row.get(0)?,
-                account_label: row.get(1)?,
-                account_phone: row.get(2)?,
-                account_jid: row.get(3)?,
-                self_chat_drafts: row.get::<_, i64>(4)? != 0,
-                access: row.get(5)?,
-                allow_groups: row.get::<_, i64>(6)? != 0,
-            })
+    let raw_granted: Vec<(ResolvedGrant, String)> = stmt
+        .query_map(params![bot.name, bot.id, bot.agent_name], |row| {
+            Ok((
+                ResolvedGrant {
+                    account_id: row.get(0)?,
+                    account_label: row.get(1)?,
+                    account_phone: row.get(2)?,
+                    account_jid: row.get(3)?,
+                    account_status: row.get(4)?,
+                    account_enabled: row.get::<_, i64>(5)? != 0,
+                    self_chat_drafts: row.get::<_, i64>(6)? != 0,
+                    access: row.get(7)?,
+                    allow_groups: row.get::<_, i64>(8)? != 0,
+                },
+                row.get::<_, String>(9)?,
+            ))
         })
         .map_err(|_| "Could not read WhatsApp grants.".to_owned())?
         .collect::<rusqlite::Result<Vec<_>>>()
         .map_err(|_| "Could not decode WhatsApp grants.".to_owned())?;
 
+    // Deduplicate alias rows for the same account_id (preferring bot.name > bot.id > bot.agent_name)
+    // before filtering out 'none', so an explicit 'none' revocation on a higher-precedence key
+    // cleanly overrides stale lower-precedence alias rows.
+    let mut deduped: Vec<(u8, ResolvedGrant)> = Vec::with_capacity(raw_granted.len());
+    let mut index_by_account: HashMap<String, usize> = HashMap::new();
+    for (grant, grant_bot_name) in raw_granted {
+        let Some(rank) = bot_grant_match_rank(
+            &grant_bot_name,
+            &bot.name,
+            Some(&bot.id),
+            Some(&bot.agent_name),
+        ) else {
+            continue;
+        };
+        if let Some(&idx) = index_by_account.get(&grant.account_id) {
+            if rank < deduped[idx].0 {
+                deduped[idx] = (rank, grant);
+            }
+        } else {
+            let idx = deduped.len();
+            index_by_account.insert(grant.account_id.clone(), idx);
+            deduped.push((rank, grant));
+        }
+    }
+    let granted: Vec<ResolvedGrant> = deduped
+        .into_iter()
+        .map(|(_, g)| g)
+        .filter(|g| g.access != "none")
+        .collect();
+
     let selected = if let Some(raw_id) = requested_account.map(str::trim).filter(|s| !s.is_empty()) {
-        let mut matches = granted.into_iter()
-            .filter(|g| g.account_id == raw_id || g.account_label.eq_ignore_ascii_case(raw_id));
+        let mut matches = granted.into_iter().filter(|g| {
+            g.account_id == raw_id
+                || g.account_label.eq_ignore_ascii_case(raw_id)
+                || g.account_phone
+                    .as_deref()
+                    .is_some_and(|p| p.eq_ignore_ascii_case(raw_id))
+        });
         let first = matches.next();
         if matches.next().is_some() {
             return Err("Ambiguous WhatsApp account. Specify a unique account ID.".into());
         }
         first.ok_or_else(|| {
-                format!(
-                    "Permission denied: bot '{}' does not have WhatsApp access to account '{}'.",
-                    bot.name, raw_id
-                )
-            })?
+            format!(
+                "Permission denied: bot '{}' does not have WhatsApp access to account '{}'.",
+                bot.name, raw_id
+            )
+        })?
     } else {
-        match granted.len() {
+        let pool: Vec<ResolvedGrant> = if granted.len() > 1 {
+            let active: Vec<ResolvedGrant> = granted
+                .iter()
+                .filter(|g| g.account_enabled && g.account_jid.is_some())
+                .cloned()
+                .collect();
+            if active.is_empty() {
+                granted
+            } else {
+                let connected: Vec<ResolvedGrant> = active
+                    .iter()
+                    .filter(|g| g.account_status == "connected")
+                    .cloned()
+                    .collect();
+                if connected.is_empty() {
+                    active
+                } else {
+                    connected
+                }
+            }
+        } else {
+            granted
+        };
+        match pool.len() {
             0 => {
                 return Err(format!(
                     "Permission denied: bot '{}' has no granted WhatsApp account. Ask the operator to grant access in Settings.",
                     bot.name
                 ));
             }
-            1 => granted.into_iter().next().unwrap(),
+            1 => pool.into_iter().next().unwrap(),
             _ => {
-                let choices = granted
+                let choices = pool
                     .iter()
                     .map(|g| format!("{} ({})", g.account_id, g.account_label))
                     .collect::<Vec<_>>()
@@ -1930,16 +2059,49 @@ fn resolve_bot_grant(
         }
     };
 
-    if require_draft && selected.access != "read_draft" {
+    match capability {
+        RequiredCapability::Read => {
+            if !access_allows_read(&selected.access) {
+                return Err(format!(
+                    "Permission denied: bot '{}' has '{}' access on WhatsApp account '{}' (requires 'read', 'read_draft', or 'read_send' to read chats).",
+                    bot.name, selected.access, selected.account_label
+                ));
+            }
+        }
+        RequiredCapability::Draft => {
+            if !access_allows_draft(&selected.access) {
+                return Err(format!(
+                    "Permission denied: bot '{}' has '{}' access on WhatsApp account '{}' (requires 'read_draft', 'read_send', or 'send_only' to create drafts).",
+                    bot.name, selected.access, selected.account_label
+                ));
+            }
+        }
+        RequiredCapability::DirectSend => {
+            if !access_allows_direct_send(&selected.access) {
+                return Err(format!(
+                    "Permission denied: bot '{}' has '{}' access on WhatsApp account '{}' (requires 'read_send' or 'send_only' to send directly; use whatsapp_draft for human-reviewed drafts).",
+                    bot.name, selected.access, selected.account_label
+                ));
+            }
+        }
+    }
+
+    if !selected.account_enabled {
         return Err(format!(
-            "Permission denied: bot '{}' has '{}' access on WhatsApp account '{}' (requires 'read_draft' to create drafts).",
-            bot.name, selected.access, selected.account_label
+            "WhatsApp account '{}' ({}) is disabled. Re-enable it in Settings.",
+            selected.account_label, selected.account_id
         ));
     }
-    if !matches!(selected.access.as_str(), "read" | "read_draft") {
+    if selected.account_jid.is_none() {
         return Err(format!(
-            "Permission denied: bot '{}' does not have read access to WhatsApp account '{}'.",
-            bot.name, selected.account_label
+            "WhatsApp account '{}' ({}) is not paired yet (status: '{}'). Pair it in Settings.",
+            selected.account_label, selected.account_id, selected.account_status
+        ));
+    }
+    if selected.account_status != "connected" {
+        return Err(format!(
+            "WhatsApp account '{}' ({}) is currently {} (not connected); retry shortly.",
+            selected.account_label, selected.account_id, selected.account_status
         ));
     }
     Ok(selected)
@@ -2334,7 +2496,7 @@ pub(crate) fn mcp_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "whatsapp_draft",
-            "description": "Create an outbound plain-text WhatsApp draft linked to an actionable approval card in this bot's chat (or send directly if the target chat and bot are pre-approved in the operator's standing allowlist). Requires 'read_draft' access.",
+            "description": "Create an outbound plain-text WhatsApp draft linked to an actionable approval card in this bot's chat (or send directly if the target chat and bot are pre-approved in the operator's standing allowlist). Requires 'read_draft', 'read_send', or 'send_only' access.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -2348,6 +2510,22 @@ pub(crate) fn mcp_definitions() -> Vec<Value> {
                         "enum": ["approval", "auto", "self_chat"],
                         "description": "'approval' (default) posts an approval card in this bot's chat (or auto-sends if allowlisted); 'auto' requires a standing-allowlist match (fails closed otherwise); 'self_chat' also sends a preview to the owner's own self-chat if enabled."
                     }
+                },
+                "required": ["chat_jid", "body"],
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "whatsapp_send",
+            "description": "Send a plain-text message directly via a connected WhatsApp account granted 'read_send' or 'send_only' to this bot (rate-limited, deduplicated, and audited). Bots with only 'read_draft' must use whatsapp_draft instead.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "chat_jid": { "type": "string", "description": "Destination WhatsApp chat JID (e.g. 15551234567@s.whatsapp.net or 120363...@g.us)." },
+                    "body": { "type": "string", "description": "Exact plain-text message body to send." },
+                    "recipient_name": { "type": "string", "description": "Optional human-readable recipient or group name." },
+                    "reply_to": { "type": "string", "description": "Optional WhatsApp message ID to quote-reply to." },
+                    "account_id": { "type": "string", "description": "Optional WhatsApp account ID or label." }
                 },
                 "required": ["chat_jid", "body"],
                 "additionalProperties": false
@@ -2499,7 +2677,7 @@ pub(crate) async fn execute_bot_command_for_launch(
             let db = history
                 .db()
                 .map_err(|_| "Could not open workspace history.".to_owned())?;
-            let grant = resolve_bot_grant(&db, bot, account_id.as_deref(), false)?;
+            let grant = resolve_bot_grant(&db, bot, account_id.as_deref(), RequiredCapability::Read)?;
             let mut stmt = db
                 .prepare(
                     "SELECT jid, name, is_group, last_message_ms, unread_count
@@ -2548,7 +2726,7 @@ pub(crate) async fn execute_bot_command_for_launch(
             let db = history
                 .db()
                 .map_err(|_| "Could not open workspace history.".to_owned())?;
-            let grant = resolve_bot_grant(&db, bot, account_id.as_deref(), false)?;
+            let grant = resolve_bot_grant(&db, bot, account_id.as_deref(), RequiredCapability::Read)?;
             if let Some(ref jid) = chat_filter
                 && !grant.allow_groups
                 && chat_is_group(&db, &grant.account_id, jid)
@@ -2583,7 +2761,7 @@ pub(crate) async fn execute_bot_command_for_launch(
             let db = history
                 .db()
                 .map_err(|_| "Could not open workspace history.".to_owned())?;
-            let grant = resolve_bot_grant(&db, bot, account_id.as_deref(), false)?;
+            let grant = resolve_bot_grant(&db, bot, account_id.as_deref(), RequiredCapability::Read)?;
             if !grant.allow_groups && chat_is_group(&db, &grant.account_id, &chat_jid) {
                 return Err("Permission denied: group chat access is disabled for this bot.".into());
             }
@@ -2684,14 +2862,14 @@ pub(crate) async fn execute_bot_command_for_launch(
                     let tx = db
                         .transaction_with_behavior(TransactionBehavior::Immediate)
                         .map_err(|_| "Could not start WhatsApp draft transaction.".to_owned())?;
-                    let grant = resolve_bot_grant(&tx, bot, account_id.as_deref(), true)?;
+                    let grant = resolve_bot_grant(&tx, bot, account_id.as_deref(), RequiredCapability::Draft)?;
                     if !grant.allow_groups && chat_is_group(&tx, &grant.account_id, &chat_jid) {
                         return Err(
                             "Permission denied: group chat drafting is disabled for this bot.".into(),
                         );
                     }
-                    let recipient = tx
-                        .query_row(
+                    let recipient = if access_allows_read(&grant.access) {
+                        tx.query_row(
                             "SELECT name FROM whatsapp_chats WHERE account_id = ?1 AND jid = ?2",
                             params![grant.account_id, chat_jid],
                             |row| row.get::<_, String>(0),
@@ -2699,12 +2877,15 @@ pub(crate) async fn execute_bot_command_for_launch(
                         .optional()
                         .map_err(|_| "Could not resolve WhatsApp chat.".to_owned())?
                         .filter(|s| !s.trim().is_empty())
-                        .or_else(|| {
-                            recipient_name
-                                .map(|s| s.trim().to_owned())
-                                .filter(|s| !s.is_empty())
-                        })
-                        .unwrap_or_else(|| entry.label.clone());
+                    } else {
+                        None
+                    }
+                    .or_else(|| {
+                        recipient_name
+                            .map(|s| s.trim().to_owned())
+                            .filter(|s| !s.is_empty())
+                    })
+                    .unwrap_or_else(|| entry.label.clone());
 
                     tx.execute(
                         "INSERT INTO whatsapp_outbound_drafts
@@ -2781,12 +2962,12 @@ pub(crate) async fn execute_bot_command_for_launch(
                 let tx = db
                     .transaction_with_behavior(TransactionBehavior::Immediate)
                     .map_err(|_| "Could not start WhatsApp draft transaction.".to_owned())?;
-                let grant = resolve_bot_grant(&tx, bot, account_id.as_deref(), true)?;
+                let grant = resolve_bot_grant(&tx, bot, account_id.as_deref(), RequiredCapability::Draft)?;
                 if !grant.allow_groups && chat_is_group(&tx, &grant.account_id, &chat_jid) {
                     return Err("Permission denied: group chat drafting is disabled for this bot.".into());
                 }
-                let recipient = tx
-                    .query_row(
+                let recipient = if access_allows_read(&grant.access) {
+                    tx.query_row(
                         "SELECT name FROM whatsapp_chats WHERE account_id = ?1 AND jid = ?2",
                         params![grant.account_id, chat_jid],
                         |row| row.get::<_, String>(0),
@@ -2794,8 +2975,11 @@ pub(crate) async fn execute_bot_command_for_launch(
                     .optional()
                     .map_err(|_| "Could not resolve WhatsApp chat.")?
                     .filter(|s| !s.trim().is_empty())
-                    .or_else(|| recipient_name.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()))
-                    .unwrap_or_else(|| chat_jid.clone());
+                } else {
+                    None
+                }
+                .or_else(|| recipient_name.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()))
+                .unwrap_or_else(|| chat_jid.clone());
 
                 let from_label = grant
                     .account_phone
@@ -2889,6 +3073,119 @@ pub(crate) async fn execute_bot_command_for_launch(
                 "note": self_chat_note.unwrap_or_else(|| "Draft approval card posted in chat. Click 'Send it' to deliver via WhatsApp.".into()),
             })
             .to_string())
+        }
+        Command::Send {
+            account_id,
+            chat_jid,
+            recipient_name,
+            body,
+            reply_to,
+        } => {
+            let chat_jid = validate_chat_jid(&chat_jid)?;
+            let body = validate_draft_body(&body)?;
+            let reply_to = match reply_to {
+                Some(raw) => Some(validate_reply_to(&raw)?),
+                None => None,
+            };
+            let draft_id = random_hex_id();
+            let ts = now();
+
+            let (grant, resolved_recipient) = {
+                let mut db = history
+                    .db()
+                    .map_err(|_| "Could not open workspace history.".to_owned())?;
+                let tx = db
+                    .transaction_with_behavior(TransactionBehavior::Immediate)
+                    .map_err(|_| "Could not start WhatsApp send transaction.".to_owned())?;
+                let grant = resolve_bot_grant(
+                    &tx,
+                    bot,
+                    account_id.as_deref(),
+                    RequiredCapability::DirectSend,
+                )?;
+                if !grant.allow_groups && chat_is_group(&tx, &grant.account_id, &chat_jid) {
+                    return Err(
+                        "Permission denied: group chat sending is disabled for this bot.".into(),
+                    );
+                }
+                let recipient = if access_allows_read(&grant.access) {
+                    tx.query_row(
+                        "SELECT name FROM whatsapp_chats WHERE account_id = ?1 AND jid = ?2",
+                        params![grant.account_id, chat_jid],
+                        |row| row.get::<_, String>(0),
+                    )
+                    .optional()
+                    .map_err(|_| "Could not resolve WhatsApp chat.".to_owned())?
+                    .filter(|s| !s.trim().is_empty())
+                } else {
+                    None
+                }
+                .or_else(|| {
+                    recipient_name
+                        .map(|s| s.trim().to_owned())
+                        .filter(|s| !s.is_empty())
+                })
+                .unwrap_or_else(|| chat_jid.clone());
+
+                tx.execute(
+                    "INSERT INTO whatsapp_outbound_drafts
+                        (id, account_id, bot_name, chat_jid, recipient_name, body, reply_to,
+                         status, card_id, decided_by, created_ms, updated_ms)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'pending', NULL, 'bot_direct_send', ?8, ?8)",
+                    params![
+                        draft_id,
+                        grant.account_id,
+                        bot.name,
+                        chat_jid,
+                        recipient,
+                        body,
+                        reply_to,
+                        ts,
+                    ],
+                )
+                .map_err(|_| "Could not store WhatsApp send audit record.".to_owned())?;
+                tx.commit()
+                    .map_err(|_| "Could not commit WhatsApp send audit record.".to_owned())?;
+                (grant, recipient)
+            };
+
+            match execute_claimed_draft(
+                history,
+                bridge,
+                &draft_id,
+                "bot_direct_send",
+                None,
+                None,
+                false,
+                DraftClaimMode::Pending,
+            )
+            .await
+            {
+                Ok(sent) => Ok(json!({
+                    "draft_id": sent.id,
+                    "account_id": grant.account_id,
+                    "chat_jid": sent.chat_jid,
+                    "recipient_name": resolved_recipient,
+                    "reply_to": sent.reply_to,
+                    "status": sent.status,
+                    "provider_msg_id": sent.provider_msg_id,
+                    "decided_by": sent.decided_by,
+                    "sent_ms": sent.sent_ms,
+                })
+                .to_string()),
+                Err((_status, reason)) => {
+                    if let Ok(db) = history.db() {
+                        let _ = db.execute(
+                            "UPDATE whatsapp_outbound_drafts
+                             SET status = 'failed', error = ?2, updated_ms = ?3
+                             WHERE id = ?1 AND status = 'pending'",
+                            params![draft_id, reason, now()],
+                        );
+                        history.notify_changed();
+                    }
+                    Err(reason)
+                }
+            }
         }
     }
 }
@@ -3057,8 +3354,153 @@ pub(crate) fn parse_cli(args: &[String]) -> Result<Command, String> {
                 mode,
             })
         }
+        "send" => {
+            let mut account_id = None;
+            let mut recipient_name = None;
+            let mut reply_to = None;
+            let mut positional = Vec::new();
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--account" => {
+                        i += 1;
+                        account_id = Some(rest.get(i).ok_or("Missing value after --account.")?.clone());
+                    }
+                    "--recipient" => {
+                        i += 1;
+                        recipient_name = Some(rest.get(i).ok_or("Missing value after --recipient.")?.clone());
+                    }
+                    "--reply-to" => {
+                        i += 1;
+                        reply_to = Some(rest.get(i).ok_or("Missing value after --reply-to.")?.clone());
+                    }
+                    other if other.starts_with("--") => {
+                        return Err(format!("Unknown flag `{other}`.\n{CLI_USAGE}"));
+                    }
+                    other => positional.push(other.to_owned()),
+                }
+                i += 1;
+            }
+            if positional.len() < 2 {
+                return Err(format!("Provide CHAT_JID and BODY.\n{CLI_USAGE}"));
+            }
+            let chat_jid = positional.remove(0);
+            let body = positional.join(" ");
+            Ok(Command::Send {
+                account_id,
+                chat_jid,
+                recipient_name,
+                body,
+                reply_to,
+            })
+        }
         _ => Err(CLI_USAGE.into()),
     }
+}
+
+/// Dynamic launch-note summary of a bot's granted WhatsApp capabilities (parallels `gmail_integration::prompt_hint_for_bot`).
+pub(crate) fn prompt_hint_for_bot(
+    db: &Connection,
+    bot_name: &str,
+    bot_id: Option<&str>,
+    bot_agent_name: Option<&str>,
+    cmd: &str,
+) -> rusqlite::Result<Option<String>> {
+    let mut stmt = db.prepare(
+        "SELECT a.label, a.phone_number, a.id, g.access, g.bot_name
+         FROM whatsapp_bot_grants g
+         JOIN whatsapp_accounts a ON a.id = g.account_id
+         WHERE a.enabled = 1
+           AND (
+               lower(g.bot_name) = lower(?1)
+               OR (?2 IS NOT NULL AND ?2 != '' AND lower(g.bot_name) = lower(?2))
+               OR (?3 IS NOT NULL AND ?3 != '' AND lower(g.bot_name) = lower(?3))
+           )
+         ORDER BY a.created_ms ASC, a.id ASC, g.bot_name ASC",
+    )?;
+    let raw_rows: Vec<(String, Option<String>, String, String, String)> = stmt
+        .query_map(params![bot_name, bot_id, bot_agent_name], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut deduped: Vec<(u8, (String, Option<String>, String, String))> =
+        Vec::with_capacity(raw_rows.len());
+    let mut index_by_account: HashMap<String, usize> = HashMap::new();
+    for (label, phone, id, access, grant_bot_name) in raw_rows {
+        let Some(rank) = bot_grant_match_rank(&grant_bot_name, bot_name, bot_id, bot_agent_name)
+        else {
+            continue;
+        };
+        if let Some(&idx) = index_by_account.get(&id) {
+            if rank < deduped[idx].0 {
+                deduped[idx] = (rank, (label, phone, id, access));
+            }
+        } else {
+            let idx = deduped.len();
+            index_by_account.insert(id.clone(), idx);
+            deduped.push((rank, (label, phone, id, access)));
+        }
+    }
+    let rows: Vec<(String, Option<String>, String, String)> = deduped
+        .into_iter()
+        .map(|(_, row)| row)
+        .filter(|(_, _, _, access)| access != "none")
+        .collect();
+    if rows.is_empty() {
+        return Ok(None);
+    }
+    let format_acc = |label: &str, phone: Option<&str>, id: &str| match (label.trim(), phone.map(str::trim).filter(|s| !s.is_empty())) {
+        ("", Some(p)) => p.to_owned(),
+        ("", None) => id.to_owned(),
+        (l, Some(p)) => format!("{l} ({p})"),
+        (l, None) => l.to_owned(),
+    };
+    let mut read_accounts = Vec::new();
+    let mut direct_send_accounts = Vec::new();
+    let mut draft_only_accounts = Vec::new();
+    for (label, phone, id, access) in &rows {
+        let name = format_acc(label, phone.as_deref(), id);
+        if access_allows_read(access) {
+            read_accounts.push(name.clone());
+        }
+        if access_allows_direct_send(access) {
+            direct_send_accounts.push(name);
+        } else if access_allows_draft(access) {
+            draft_only_accounts.push(name);
+        }
+    }
+    if read_accounts.is_empty() && direct_send_accounts.is_empty() && draft_only_accounts.is_empty() {
+        return Ok(None);
+    }
+    let mut parts = Vec::new();
+    if !read_accounts.is_empty() {
+        parts.push(format!(
+            "read/search ({}) via `whatsapp_chats`/`whatsapp_search`/`whatsapp_read`",
+            read_accounts.join(", ")
+        ));
+    }
+    if !direct_send_accounts.is_empty() {
+        parts.push(format!(
+            "send directly ({}) via `whatsapp_send` or `{cmd} whatsapp send` (no approval card required)",
+            direct_send_accounts.join(", ")
+        ));
+    }
+    if !draft_only_accounts.is_empty() {
+        parts.push(format!(
+            "draft for human approval ({}) via `whatsapp_draft`",
+            draft_only_accounts.join(", ")
+        ));
+    }
+    let mut hint = format!("- WhatsApp: {}.", parts.join("; "));
+    if read_accounts.is_empty() {
+        hint.push_str(" You cannot read or search WhatsApp chats.");
+    }
+    if direct_send_accounts.is_empty() && draft_only_accounts.is_empty() {
+        hint.push_str(" You cannot draft or send WhatsApp messages.");
+    } else if direct_send_accounts.is_empty() {
+        hint.push_str(" Direct autonomous send is disabled; messages require human click approval via `whatsapp_draft`.");
+    }
+    Ok(Some(hint))
 }
 
 /// Lists all connected WhatsApp accounts and their per-bot grants (optionally filtered to one bot name).
@@ -4219,7 +4661,7 @@ mod tests {
                 bridge.handle_event(id, connected(wrong), now());
                 assert_eq!(bridge.live_state(id).unwrap().status, "disconnected");
                 assert_private_rows(&history.db().unwrap(), 1);
-                assert!(resolve_bot_grant(&history.db().unwrap(), &make_bot("Jarvis"), Some(id), false).is_err());
+                assert!(resolve_bot_grant(&history.db().unwrap(), &make_bot("Jarvis"), Some(id), RequiredCapability::Read).is_err());
                 assert!(approve_draft(&history, &bridge, "d").await.is_err());
             }
             if original.is_some() {
@@ -4227,7 +4669,7 @@ mod tests {
                 assert_private_rows(&history.db().unwrap(), 1);
                 bridge.connect(id).unwrap();
                 bridge.handle_event(id, connected("111:2@s.whatsapp.net"), now());
-                assert!(resolve_bot_grant(&history.db().unwrap(), &make_bot("Jarvis"), Some(id), true).is_ok());
+                assert!(resolve_bot_grant(&history.db().unwrap(), &make_bot("Jarvis"), Some(id), RequiredCapability::Draft).is_ok());
                 assert_private_rows(&history.db().unwrap(), 1);
             }
         }
@@ -4284,7 +4726,7 @@ mod tests {
         assert_eq!(std::fs::read(&creds).unwrap(), b"fixture");
         assert_eq!(bridge.live_state(id).unwrap().status, "connected");
         assert_private_rows(&history.db().unwrap(), 1);
-        assert!(resolve_bot_grant(&history.db().unwrap(), &make_bot("Jarvis"), Some(id), true).is_ok());
+        assert!(resolve_bot_grant(&history.db().unwrap(), &make_bot("Jarvis"), Some(id), RequiredCapability::Draft).is_ok());
         history.db().unwrap().execute_batch("DROP TRIGGER block_logout").unwrap();
 
         // A regular file in place of a directory fails even when running as root.
@@ -6502,5 +6944,520 @@ mod tests {
             )
             .unwrap();
         assert!(still_there);
+    }
+
+    #[tokio::test]
+    async fn direct_send_enforces_read_send_and_send_only_grants_and_group_rules() {
+        let (_dir, history) = test_history();
+        let factory = MockTransportFactory::new();
+        let bridge = BridgeManager::with_factory(history.clone(), factory.clone());
+
+        let account_id = "acct-direct-send";
+        let drafter = make_bot("DrafterBot");
+        let sender = make_bot("SenderBot");
+        let send_only = make_bot("SendOnlyBot");
+        {
+            let db = history.db().unwrap();
+            insert_bot_row(&db, &drafter);
+            insert_bot_row(&db, &sender);
+            insert_bot_row(&db, &send_only);
+            insert_account(&db, account_id, true, true);
+            db.execute(
+                "UPDATE whatsapp_accounts SET jid = '15550009999:1@s.whatsapp.net', phone_number = '+15550009999' WHERE id = ?1",
+                [account_id],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO whatsapp_chats(account_id, jid, name, is_group, last_message_ms, unread_count)
+                 VALUES (?1, '15550001111@s.whatsapp.net', 'Alice', 0, 1000, 0)",
+                [account_id],
+            )
+            .unwrap();
+            set_grant(&db, account_id, "DrafterBot", "read_draft", true);
+            set_grant(&db, account_id, "SenderBot", "read_send", false);
+            set_grant(&db, account_id, "SendOnlyBot", "send_only", true);
+        }
+        bridge.connect(account_id).unwrap();
+        for _ in 0..40 {
+            if factory.wait_for_session(account_id) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(factory.wait_for_session(account_id));
+        bridge.handle_event(
+            account_id,
+            WorkerEvent::Status {
+                status: "connected".into(),
+                jid: Some("15550009999:1@s.whatsapp.net".into()),
+                phone: Some("+15550009999".into()),
+                error: None,
+            },
+            now(),
+        );
+
+        // 1. CLI `whatsapp send` parses flags cleanly.
+        let parsed = parse_cli(&[
+            "send".into(),
+            "15550001111@s.whatsapp.net".into(),
+            "Hello".into(),
+            "direct".into(),
+            "--account".into(),
+            account_id.into(),
+            "--recipient".into(),
+            "Alice".into(),
+            "--reply-to".into(),
+            "MSG1".into(),
+        ])
+        .unwrap();
+        assert_eq!(
+            parsed,
+            Command::Send {
+                account_id: Some(account_id.into()),
+                chat_jid: "15550001111@s.whatsapp.net".into(),
+                recipient_name: Some("Alice".into()),
+                body: "Hello direct".into(),
+                reply_to: Some("MSG1".into()),
+            }
+        );
+
+        // 2. DrafterBot (`read_draft`) CANNOT direct-send via `whatsapp_send`.
+        let err = execute_bot_command(
+            &history,
+            &bridge,
+            &drafter,
+            Command::Send {
+                account_id: Some(account_id.into()),
+                chat_jid: "15550001111@s.whatsapp.net".into(),
+                recipient_name: None,
+                body: "Blocked direct send".into(),
+                reply_to: None,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("requires 'read_send' or 'send_only'"), "{err}");
+
+        // 3. SenderBot (`read_send`, allow_groups=false) CAN read and CAN direct-send 1:1,
+        //    but CANNOT direct-send to a `@g.us` group chat.
+        let chats = execute_bot_command(
+            &history,
+            &bridge,
+            &sender,
+            Command::Chats {
+                account_id: Some(account_id.into()),
+                limit: Some(10),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(chats.contains("15550001111@s.whatsapp.net"), "{chats}");
+
+        let group_err = execute_bot_command(
+            &history,
+            &bridge,
+            &sender,
+            Command::Send {
+                account_id: Some(account_id.into()),
+                chat_jid: "120363000000@g.us".into(),
+                recipient_name: None,
+                body: "No group access".into(),
+                reply_to: None,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(group_err.contains("group chat sending is disabled"), "{group_err}");
+
+        let factory_reply = factory.clone();
+        let responder = tokio::spawn(async move {
+            let mut captured = Vec::new();
+            for idx in 1..=3 {
+                let cmd = factory_reply
+                    .next_command(account_id)
+                    .await
+                    .expect("expected Send command");
+                match cmd {
+                    WorkerCommand::Send {
+                        req_id,
+                        chat_jid,
+                        body,
+                        ..
+                    } => {
+                        captured.push((chat_jid, body));
+                        factory_reply.emit(
+                            account_id,
+                            WorkerEvent::SendResult {
+                                req_id,
+                                ok: true,
+                                msg_id: Some(format!("wamid.direct.{idx}")),
+                                error: None,
+                            },
+                        );
+                    }
+                    other => panic!("unexpected command: {other:?}"),
+                }
+            }
+            captured
+        });
+
+        let sent_json = execute_bot_command(
+            &history,
+            &bridge,
+            &sender,
+            Command::Send {
+                account_id: Some(account_id.into()),
+                chat_jid: "15550001111@s.whatsapp.net".into(),
+                recipient_name: Some("Alice".into()),
+                body: "Direct from read_send".into(),
+                reply_to: None,
+            },
+        )
+        .await
+        .unwrap();
+        let sent: Value = serde_json::from_str(&sent_json).unwrap();
+        assert_eq!(sent["status"], "sent");
+        assert_eq!(sent["decided_by"], "bot_direct_send");
+
+        // 4. SendOnlyBot (`send_only`, allow_groups=true) CANNOT read chats, CAN send to 1:1 & group,
+        //    and MUST NOT leak chat display names from `whatsapp_chats` when `recipient_name` is omitted.
+        let read_err = execute_bot_command(
+            &history,
+            &bridge,
+            &send_only,
+            Command::Chats {
+                account_id: Some(account_id.into()),
+                limit: Some(5),
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(read_err.contains("Permission denied"), "{read_err}");
+
+        let send_only_1on1_json = execute_bot_command(
+            &history,
+            &bridge,
+            &send_only,
+            Command::Send {
+                account_id: Some(account_id.into()),
+                chat_jid: "15550001111@s.whatsapp.net".into(),
+                recipient_name: None,
+                body: "Direct 1:1 from send_only".into(),
+                reply_to: None,
+            },
+        )
+        .await
+        .unwrap();
+        let send_only_1on1: Value = serde_json::from_str(&send_only_1on1_json).unwrap();
+        assert_eq!(send_only_1on1["status"], "sent");
+        assert_eq!(
+            send_only_1on1["recipient_name"], "15550001111@s.whatsapp.net",
+            "send_only must not read chat name 'Alice' from whatsapp_chats"
+        );
+
+        let send_only_draft_json = execute_bot_command(
+            &history,
+            &bridge,
+            &send_only,
+            Command::Draft {
+                account_id: Some(account_id.into()),
+                chat_jid: "15550001111@s.whatsapp.net".into(),
+                recipient_name: None,
+                body: "Draft 1:1 from send_only".into(),
+                reply_to: None,
+                mode: None,
+            },
+        )
+        .await
+        .unwrap();
+        let send_only_draft: Value = serde_json::from_str(&send_only_draft_json).unwrap();
+        assert_eq!(send_only_draft["status"], "pending");
+        assert_eq!(
+            send_only_draft["recipient_name"], "15550001111@s.whatsapp.net",
+            "send_only draft must not leak chat name 'Alice' from whatsapp_chats"
+        );
+
+        let group_sent_json = execute_bot_command(
+            &history,
+            &bridge,
+            &send_only,
+            Command::Send {
+                account_id: Some(account_id.into()),
+                chat_jid: "120363000000@g.us".into(),
+                recipient_name: None,
+                body: "Direct group from send_only".into(),
+                reply_to: None,
+            },
+        )
+        .await
+        .unwrap();
+        let group_sent: Value = serde_json::from_str(&group_sent_json).unwrap();
+        assert_eq!(group_sent["status"], "sent");
+
+        // Verify all three sends hit the bridge.
+        let sent_to_bridge = responder.await.unwrap();
+        assert_eq!(
+            sent_to_bridge,
+            vec![
+                ("15550001111@s.whatsapp.net".to_owned(), "Direct from read_send".to_owned()),
+                ("15550001111@s.whatsapp.net".to_owned(), "Direct 1:1 from send_only".to_owned()),
+                ("120363000000@g.us".to_owned(), "Direct group from send_only".to_owned()),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn reconnecting_account_reports_transient_status_not_permission_denied() {
+        let (_dir, history) = test_history();
+        let factory = MockTransportFactory::new();
+        let bridge = BridgeManager::with_factory(history.clone(), factory);
+
+        let account_id = "acct-wa-reconnecting-1";
+        {
+            let db = history.db().unwrap();
+            insert_account(&db, account_id, true, true);
+            set_grant(&db, account_id, "Comms", "read_draft", true);
+            db.execute(
+                "UPDATE whatsapp_accounts SET jid = '15550001111:1@s.whatsapp.net', phone_number = '+15550001111', status = 'reconnecting' WHERE id = ?1",
+                [account_id],
+            )
+            .unwrap();
+        }
+        let comms = make_bot("Comms");
+
+        // Explicit account_id during reconnect must NOT say "Permission denied".
+        let err = execute_bot_command(
+            &history,
+            &bridge,
+            &comms,
+            Command::Draft {
+                account_id: Some(account_id.into()),
+                chat_jid: "15550002222@s.whatsapp.net".into(),
+                recipient_name: Some("Alice".into()),
+                body: "Sample update".into(),
+                reply_to: None,
+                mode: None,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(!err.contains("Permission denied"), "misleading permission error: {err}");
+        assert!(err.contains("reconnecting"), "{err}");
+
+        // Implicit account lookup during reconnect also reports transient status, not missing grant.
+        let err_implicit = execute_bot_command(
+            &history,
+            &bridge,
+            &comms,
+            Command::Chats {
+                account_id: None,
+                limit: Some(10),
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(!err_implicit.contains("Permission denied"), "misleading permission error: {err_implicit}");
+        assert!(err_implicit.contains("reconnecting"), "{err_implicit}");
+
+        // Meanwhile an ungranted bot STILL gets "Permission denied".
+        let stranger = make_bot("NoAccessBot");
+        let denied = execute_bot_command(
+            &history,
+            &bridge,
+            &stranger,
+            Command::Chats {
+                account_id: Some(account_id.into()),
+                limit: Some(10),
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(denied.contains("Permission denied"), "{denied}");
+    }
+
+    #[test]
+    fn resolve_bot_grant_prefers_connected_account_and_deduplicates_aliases() {
+        let (_dir, history) = test_history();
+        let db = history.db().unwrap();
+
+        // 1. Multi-account regression: 1 connected + 1 disconnected (both enabled & paired) with
+        //    omitted `account_id` resolves cleanly to the connected account without ambiguity.
+        let acct_disc = "acct-wa-disc-1";
+        let acct_conn = "acct-wa-conn-1";
+        insert_account(&db, acct_disc, true, true);
+        insert_account(&db, acct_conn, true, true);
+        db.execute(
+            "UPDATE whatsapp_accounts SET label = 'Backup', jid = '15550004444:1@s.whatsapp.net', phone_number = '+15550004444', status = 'disconnected' WHERE id = ?1",
+            [acct_disc],
+        )
+        .unwrap();
+        db.execute(
+            "UPDATE whatsapp_accounts SET label = 'Primary', jid = '15550005555:1@s.whatsapp.net', phone_number = '+15550005555', status = 'connected' WHERE id = ?1",
+            [acct_conn],
+        )
+        .unwrap();
+
+        let mut bot = make_bot("Comms");
+        bot.id = "bot-comms-id".into();
+        bot.agent_name = "comms-agent".into();
+
+        set_grant(&db, acct_disc, "Comms", "read_send", false);
+        set_grant(&db, acct_conn, "Comms", "read_send", false);
+
+        let resolved = resolve_bot_grant(&db, &bot, None, RequiredCapability::DirectSend).unwrap();
+        assert_eq!(resolved.account_id, acct_conn);
+
+        // 2. Alias deduplication on the same `account_id`: rows for `bot.name`, `bot.id`, and
+        //    `bot.agent_name` must NOT cause ambiguity and must prefer `bot.name` > `bot.id` > `bot.agent_name`.
+        set_grant(&db, acct_conn, "bot-comms-id", "read", false);
+        set_grant(&db, acct_conn, "comms-agent", "read_draft", false);
+        let dedup_explicit =
+            resolve_bot_grant(&db, &bot, Some(acct_conn), RequiredCapability::DirectSend).unwrap();
+        assert_eq!(dedup_explicit.account_id, acct_conn);
+        assert_eq!(dedup_explicit.access, "read_send");
+
+        let dedup_implicit =
+            resolve_bot_grant(&db, &bot, None, RequiredCapability::DirectSend).unwrap();
+        assert_eq!(dedup_implicit.account_id, acct_conn);
+        assert_eq!(dedup_implicit.access, "read_send");
+
+        // When `bot.name` has no row, `bot.id` beats `bot.agent_name`.
+        let mut alias_bot = make_bot("AliasDisplay");
+        alias_bot.id = "alias-id".into();
+        alias_bot.agent_name = "alias-agent".into();
+        set_grant(&db, acct_conn, "alias-id", "read_send", false);
+        set_grant(&db, acct_conn, "alias-agent", "read", false);
+        let by_id =
+            resolve_bot_grant(&db, &alias_bot, None, RequiredCapability::DirectSend).unwrap();
+        assert_eq!(by_id.account_id, acct_conn);
+        assert_eq!(by_id.access, "read_send");
+
+        // 3. Explicit rank-0 'none' revocation on `bot.name` cleanly overrides a stale rank-2
+        //    `read_send` alias on `bot.id` (and rank-4 on `bot.agent_name`).
+        let mut revoked_bot = make_bot("RevokedBot");
+        revoked_bot.id = "revoked-id".into();
+        revoked_bot.agent_name = "revoked-agent".into();
+        set_grant(&db, acct_conn, "RevokedBot", "none", false);
+        set_grant(&db, acct_conn, "revoked-id", "read_send", false);
+        set_grant(&db, acct_conn, "revoked-agent", "read_draft", false);
+        let revoked_explicit = resolve_bot_grant(
+            &db,
+            &revoked_bot,
+            Some(acct_conn),
+            RequiredCapability::DirectSend,
+        )
+        .unwrap_err();
+        assert!(revoked_explicit.contains("Permission denied"), "{revoked_explicit}");
+        let revoked_implicit =
+            resolve_bot_grant(&db, &revoked_bot, None, RequiredCapability::Read).unwrap_err();
+        assert!(revoked_implicit.contains("Permission denied"), "{revoked_implicit}");
+    }
+
+    #[test]
+    fn prompt_hint_mentions_direct_whatsapp_send_for_read_send_and_send_only() {
+        let (_dir, history) = test_history();
+        let db = history.db().unwrap();
+        let account_id = "acct-hint";
+        db.execute(
+            "INSERT INTO whatsapp_accounts
+                (id, label, phone_number, jid, status, enabled, ingest_groups, self_chat_drafts, created_ms, updated_ms)
+             VALUES (?1, 'Personal', '+15550003333', '15550003333@s.whatsapp.net', 'connected', 1, 1, 0, 1, 1)",
+            [account_id],
+        )
+        .unwrap();
+        set_grant(&db, account_id, "ReaderBot", "read", false);
+        set_grant(&db, account_id, "DrafterBot", "read_draft", false);
+        set_grant(&db, account_id, "SenderBot", "read_send", false);
+        set_grant(&db, account_id, "SendOnlyBot", "send_only", false);
+        set_grant(&db, account_id, "BlockedBot", "none", false);
+        // Agent-name keyed grant and alias rows for deduplication.
+        set_grant(&db, account_id, "agent-slug-only", "read_send", false);
+        set_grant(&db, account_id, "DedupBot", "read_send", false);
+        set_grant(&db, account_id, "dedup-bot-id", "read", false);
+        set_grant(&db, account_id, "dedup-agent", "read_draft", false);
+        // Rank-0 'none' revocation overriding a stale rank-2 'read_send' alias.
+        set_grant(&db, account_id, "RevokedAliasBot", "none", false);
+        set_grant(&db, account_id, "revoked-alias-id", "read_send", false);
+
+        assert!(
+            prompt_hint_for_bot(&db, "BlockedBot", None, None, "swarmhub-herdr")
+                .unwrap()
+                .is_none()
+        );
+
+        let read_hint = prompt_hint_for_bot(&db, "ReaderBot", None, None, "swarmhub-herdr")
+            .unwrap()
+            .unwrap();
+        assert!(read_hint.contains("`whatsapp_chats`"), "{read_hint}");
+        assert!(!read_hint.contains("`whatsapp_send`"), "{read_hint}");
+
+        let draft_hint = prompt_hint_for_bot(&db, "DrafterBot", None, None, "swarmhub-herdr")
+            .unwrap()
+            .unwrap();
+        assert!(draft_hint.contains("`whatsapp_draft`"), "{draft_hint}");
+        assert!(!draft_hint.contains("`whatsapp_send`"), "{draft_hint}");
+
+        let send_hint = prompt_hint_for_bot(&db, "SenderBot", None, None, "swarmhub-herdr")
+            .unwrap()
+            .unwrap();
+        assert!(send_hint.contains("`whatsapp_send`"), "{send_hint}");
+        assert!(send_hint.contains("swarmhub-herdr whatsapp send"), "{send_hint}");
+        assert!(send_hint.contains("`whatsapp_chats`"), "{send_hint}");
+
+        let send_only_hint =
+            prompt_hint_for_bot(&db, "SendOnlyBot", None, None, "swarmhub-herdr")
+                .unwrap()
+                .unwrap();
+        assert!(send_only_hint.contains("`whatsapp_send`"), "{send_only_hint}");
+        assert!(
+            send_only_hint.contains("cannot read or search WhatsApp chats"),
+            "{send_only_hint}"
+        );
+
+        // Agent-name keyed grant is picked up consistently with resolve_bot_grant.
+        let agent_hint = prompt_hint_for_bot(
+            &db,
+            "DisplayNameDifferent",
+            Some("id-different"),
+            Some("agent-slug-only"),
+            "swarmhub-herdr",
+        )
+        .unwrap()
+        .unwrap();
+        assert!(agent_hint.contains("`whatsapp_send`"), "{agent_hint}");
+
+        // Multiple alias rows for the same account deduplicate with bot.name > bot.id > bot.agent_name.
+        let dedup_hint = prompt_hint_for_bot(
+            &db,
+            "DedupBot",
+            Some("dedup-bot-id"),
+            Some("dedup-agent"),
+            "swarmhub-herdr",
+        )
+        .unwrap()
+        .unwrap();
+        assert!(dedup_hint.contains("`whatsapp_send`"), "{dedup_hint}");
+        assert!(
+            !dedup_hint.contains("`whatsapp_draft`"),
+            "lower-precedence alias row must not leak into prompt hint: {dedup_hint}"
+        );
+        assert_eq!(
+            dedup_hint.matches("Personal (+15550003333)").count(),
+            2,
+            "account should appear once in read and once in direct_send, never duplicated: {dedup_hint}"
+        );
+
+        // Rank-0 'none' on bot.name overrides rank-2 'read_send' on bot.id in prompt hints too.
+        assert!(
+            prompt_hint_for_bot(
+                &db,
+                "RevokedAliasBot",
+                Some("revoked-alias-id"),
+                None,
+                "swarmhub-herdr",
+            )
+            .unwrap()
+            .is_none()
+        );
     }
 }

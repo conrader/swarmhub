@@ -1012,6 +1012,15 @@ fn parse_tool_call(name: &str, args: &Value) -> Result<Action, String> {
                 mode: optional_str(args, "mode"),
             },
         },
+        "whatsapp_send" => cli::Ask::Whatsapp {
+            command: crate::whatsapp_integration::Command::Send {
+                account_id: optional_str(args, "account_id"),
+                chat_jid: required_str(args, "chat_jid")?.to_owned(),
+                recipient_name: optional_str(args, "recipient_name"),
+                body: required_str(args, "body")?.to_owned(),
+                reply_to: optional_str(args, "reply_to"),
+            },
+        },
         "telegram_chats" => cli::Ask::Telegram {
             command: crate::telegram_integration::Command::Chats {
                 account_id: optional_str(args, "account_id"),
@@ -2226,7 +2235,7 @@ mod tests {
         )
         .unwrap();
         let tools = listed["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 105);
+        assert_eq!(tools.len(), 106);
 
         let listed_draft_only = handle_message_with_gmail_caps(
             &json!({"jsonrpc":"2.0","id":22,"method":"tools/list"}),
@@ -2242,7 +2251,7 @@ mod tests {
             .iter()
             .map(|t| t["name"].as_str().unwrap())
             .collect();
-        assert_eq!(draft_names.len(), 100);
+        assert_eq!(draft_names.len(), 101);
         for omitted in ["gmail_search", "gmail_read", "gmail_thread", "gmail_wait_code", "gmail_send"] {
             assert!(!draft_names.contains(&omitted), "expected {omitted} omitted for draft_only");
         }
@@ -2261,7 +2270,7 @@ mod tests {
             .iter()
             .map(|t| t["name"].as_str().unwrap())
             .collect();
-        assert_eq!(send_only_names.len(), 101);
+        assert_eq!(send_only_names.len(), 102);
         assert!(send_only_names.contains(&"gmail_send"));
         for omitted in ["gmail_search", "gmail_read", "gmail_thread", "gmail_wait_code"] {
             assert!(!send_only_names.contains(&omitted), "expected {omitted} omitted for send_only");
@@ -2295,6 +2304,7 @@ mod tests {
             "whatsapp_search",
             "whatsapp_read",
             "whatsapp_draft",
+            "whatsapp_send",
             "telegram_chats",
             "telegram_search",
             "telegram_read",
@@ -2805,8 +2815,23 @@ mod tests {
                 }
             }) if reply_to.as_deref() == Some("3EB0MSG1")
         ));
+        let send = parse_tool_call(
+            "whatsapp_send",
+            &json!({"chat_jid": "1555@s.whatsapp.net", "body": "Ship it", "reply_to": "3EB0MSG2"}),
+        )
+        .unwrap();
+        assert!(matches!(
+            send,
+            Action::Bot(cli::Ask::Whatsapp {
+                command: crate::whatsapp_integration::Command::Send {
+                    ref chat_jid,
+                    ref body,
+                    ref reply_to,
+                    ..
+                }
+            }) if chat_jid == "1555@s.whatsapp.net" && body == "Ship it" && reply_to.as_deref() == Some("3EB0MSG2")
+        ));
         assert!(parse_tool_call("whatsapp_approve", &json!({"draft_id": "abc"})).is_err());
-        assert!(parse_tool_call("whatsapp_send", &json!({"chat_jid": "x", "body": "y"})).is_err());
     }
 
     #[test]

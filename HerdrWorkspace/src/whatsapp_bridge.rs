@@ -1951,7 +1951,7 @@ fn bot_may_read_trigger(
     let Some((access, allow_groups)) = grant else {
         return Ok(false);
     };
-    if !matches!(access.as_str(), "read" | "read_draft") {
+    if !matches!(access.as_str(), "read" | "read_draft" | "read_send") {
         return Ok(false);
     }
     if is_group && allow_groups == 0 {

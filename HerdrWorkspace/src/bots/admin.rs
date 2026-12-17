@@ -1043,4 +1043,32 @@ mod tests {
         assert_eq!(wx.len(), 1);
         assert_eq!(wx[0]["id"], "wx2");
     }
+
+    #[test]
+    fn whatsapp_rights_set_supports_read_send_and_send_only() {
+        let (_scratch, history) = testing::journal(&["Jarvis", "Shop"]);
+        seed_integrations(&history);
+        let jarvis = testing::bot(&history, "Jarvis");
+        let shop = testing::bot(&history, "Shop");
+
+        for tier in ["read_send", "send_only"] {
+            let ok = write(&history, |ctx| {
+                rights_set(ctx, Some(&jarvis), "whatsapp", "Shop", tier, None, Some(true))
+            })
+            .unwrap()
+            .unwrap();
+            let parsed: Value = serde_json::from_str(&ok).unwrap();
+            assert_eq!(parsed["updated"][0]["account_id"], "wa1");
+            assert_eq!(parsed["updated"][0]["access"], tier);
+            assert_eq!(parsed["updated"][0]["allow_groups"], true);
+
+            let shown = write(&history, |ctx| rights_show(ctx, Some(&shop), None))
+                .unwrap()
+                .unwrap();
+            let view: Value = serde_json::from_str(&shown).unwrap();
+            let wa = view["whatsapp"].as_array().unwrap();
+            assert_eq!(wa.len(), 1);
+            assert_eq!(wa[0]["grants"][0]["access"], tier);
+        }
+    }
 }

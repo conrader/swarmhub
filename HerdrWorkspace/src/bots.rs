@@ -875,6 +875,18 @@ pub(crate) fn launch_dynamic_note(
         }
         note.push_str(&gmail_hint);
     }
+    if let Some(wa_hint) = crate::whatsapp_integration::prompt_hint_for_bot(
+        &db,
+        &bot.name,
+        Some(&bot.id),
+        Some(&bot.agent_name),
+        &cmd,
+    )? {
+        if !note.is_empty() {
+            note.push('\n');
+        }
+        note.push_str(&wa_hint);
+    }
     if let Some(mem) = memory::compact_for_launch(&db, &bot.id)? {
         if !note.is_empty() {
             note.push_str("\n\n");

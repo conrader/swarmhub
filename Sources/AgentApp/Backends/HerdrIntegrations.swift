@@ -22,7 +22,7 @@ enum IntegrationProvider: String, CaseIterable, Identifiable, Sendable {
         case .gmail: "Read and draft emails"
         case .drive: "Search and save files"
         case .calendar: "Check availability and events"
-        case .whatsapp: "Read chats and approve replies"
+        case .whatsapp: "Read chats, draft, or send messages"
         case .telegram: "Connect bots or personal accounts"
         case .line: "Connect Official API or personal accounts"
         case .wechat: "Connect WeCom, Official, or personal accounts"
@@ -31,9 +31,9 @@ enum IntegrationProvider: String, CaseIterable, Identifiable, Sendable {
 
     var elevatedAccess: IntegrationAccess {
         switch self {
-        case .gmail, .whatsapp: .readDraft
+        case .gmail: .readDraft
         case .drive, .calendar: .readWrite
-        case .telegram, .line, .wechat: .readSend
+        case .whatsapp, .telegram, .line, .wechat: .readSend
         }
     }
 
@@ -48,9 +48,9 @@ enum IntegrationProvider: String, CaseIterable, Identifiable, Sendable {
                 choices.append(current)
             }
             return choices
-        case .drive, .calendar, .whatsapp:
+        case .drive, .calendar:
             return account.elevatedAccess || current == elevatedAccess ? [.none, .read, elevatedAccess] : [.none, .read]
-        case .telegram, .line, .wechat:
+        case .whatsapp, .telegram, .line, .wechat:
             return [.none, .read, .readDraft, .readSend, .sendOnly]
         }
     }
@@ -81,6 +81,9 @@ enum IntegrationAccess: String, Identifiable, Sendable {
     func title(for provider: IntegrationProvider) -> String {
         if provider == .gmail, let gmail = HerdrGmail.Access(rawValue: rawValue) {
             return gmail.label
+        }
+        if provider == .whatsapp, let whatsapp = HerdrWhatsApp.Access(rawValue: rawValue) {
+            return whatsapp.title
         }
         if provider == .telegram, let telegram = HerdrTelegram.AccessLevel(integrationAccess: self) {
             return telegram.title

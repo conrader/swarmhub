@@ -16,6 +16,8 @@ enum HerdrWhatsApp {
         case none = "none"
         case read = "read"
         case readDraft = "read_draft"
+        case readSend = "read_send"
+        case sendOnly = "send_only"
 
         var id: String { rawValue }
 
@@ -24,6 +26,8 @@ enum HerdrWhatsApp {
             case .none: "Off"
             case .read: "Read & Search"
             case .readDraft: "Read & Draft"
+            case .readSend: "Read & Send"
+            case .sendOnly: "Send only"
             }
         }
     }
