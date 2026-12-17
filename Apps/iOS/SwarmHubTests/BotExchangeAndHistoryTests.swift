@@ -246,6 +246,345 @@ import Testing
     #expect(chat.lines[1].exchange?.wakes == false)
 }
 
+// MARK: - 1b. Batched deferred bot deliveries, notices, background riders, and server wrappers (#47627)
+
+@Test func batchedDeferredBotTellsExpandIntoExchangeCardsAndNeverRenderAsPerson() throws {
+    let raw = """
+    Messages from other bots (no reply needed):
+
+    [Message from the bot Infra, passed on by SwarmHub] tell #9654
+    Build #512 passed on mini-m4.
+
+    > Messages from other bots (no reply needed):
+    - - -
+    Details in logs.
+    (For your information: Infra expects no answer, so do not write back to it. The person did not write this and can read both chats.) No reply needed.
+
+    [Message from the bot Infra, passed on by SwarmHub] tell #9659
+    Release notes drafted for 0.8.213.
+    (For your information: Infra expects no answer, so do not write back to it. The person did not write this and can read both chats.) No reply needed.
+    """
+    let item = HistoryPage.Item(id: 42, kind: "task", state: "sent", text: raw, atMs: 1000)
+    let lines = Transcript.lines(from: item, receiverName: "Jarvis")
+
+    #expect(lines.count == 2)
+    #expect(lines.allSatisfy { $0.role == .system })
+    #expect(lines.allSatisfy { $0.journalID == 42 })
+    #expect(lines.map(\.id) == ["h42#0", "h42#1"])
+
+    let first = try #require(lines[0].exchange)
+    #expect(first.from == "Infra" && first.to == "Jarvis")
+    #expect(first.kind == "tell" && first.wakes == false && first.exchangeID == 9654)
+    #expect(first.body.contains("Build #512 passed on mini-m4."))
+    #expect(first.body.contains("> Messages from other bots (no reply needed):"))
+    #expect(first.body.contains("- - -"))
+    #expect(!first.body.contains("No reply needed."))
+
+    let second = try #require(lines[1].exchange)
+    #expect(second.from == "Infra" && second.to == "Jarvis")
+    #expect(second.kind == "tell" && second.wakes == false && second.exchangeID == 9659)
+    #expect(second.body == "Release notes drafted for 0.8.213.")
+
+    let preview = BotListModel.preview(Bot.Last(kind: "task", state: "sent", text: raw, atMs: 1000))
+    #expect(preview?.hasPrefix("You:") == false)
+    #expect(preview?.contains("Release notes drafted for 0.8.213.") == true)
+}
+
+@Test func batchedDeferredNoticesAndGivenBackHandoffsRenderAsSystemNeverPerson() throws {
+    let noticesRaw = """
+    SwarmHub notices (no reply needed):
+
+    [From SwarmHub] Your helper build-check finished its assignment.
+    (The person did not write this now.)
+
+    [From SwarmHub] Infra's session ended while it had your hand-off #88, so SwarmHub gives hand-off #88 back to Infra on its next turn. No reply needed.
+    """
+    let noticeLines = Transcript.lines(from: HistoryPage.Item(id: 43, kind: "task", state: "sent", text: noticesRaw, atMs: 2000), receiverName: "Jarvis")
+    #expect(noticeLines.count == 2)
+    #expect(noticeLines.allSatisfy { $0.role == .system })
+    #expect(noticeLines.map(\.id) == ["h43#0", "h43#1"])
+    #expect(noticeLines[0].text == "Your helper build-check finished its assignment.")
+    #expect(noticeLines[1].text.contains("Infra's session ended"))
+
+    let givenBackRaw = """
+    Open hand-offs given back to you after your session ended (they need your report):
+
+    [Open hand-off, from SwarmHub] You were working on hand-off #77 from Jarvis: Verify staging DNS TTLs.
+    (Your session ended before you accepted it. Or run: swarmhub-herdr bot decline 77 "WHY".)
+    Before finishing your turn, run: swarmhub-herdr bot accept 77 — then report back with: swarmhub-herdr bot reply 77 "RESULT"
+    """
+    let givenBackLines = Transcript.lines(from: HistoryPage.Item(id: 44, kind: "task", state: "sent", text: givenBackRaw, atMs: 3000), receiverName: "Infra")
+    #expect(givenBackLines.count == 1)
+    #expect(givenBackLines[0].role == .system)
+    #expect(givenBackLines[0].id == "h44")
+    let handoff = try #require(givenBackLines[0].exchange)
+    #expect(handoff.from == "Jarvis" && handoff.to == "Infra")
+    #expect(handoff.kind == "handoff" && handoff.wakes == true && handoff.exchangeID == 77)
+    #expect(handoff.body == "Verify staging DNS TTLs.")
+}
+
+@Test func deferredRidersWithPrimaryTaskSplitRidersAndPrimaryCleanly() throws {
+    let withAskRaw = """
+    Messages from other bots (no reply needed):
+
+    [Message from the bot Boppy, passed on by SwarmHub] tell #9654
+    Synced branch.
+    (For your information: Boppy expects no answer, so do not write back to it. The person did not write this and can read both chats.) No reply needed.
+
+    SwarmHub notices (no reply needed):
+
+    [From SwarmHub] Your helper lint finished its assignment.
+
+    ---
+
+    Your task:
+
+    [Message from the bot Jarvis, passed on by SwarmHub] ask #9660
+    Is staging ready for deploy?
+    (Jarvis needs an answer. The person did not write this and can read both chats.)
+    Before finishing your turn, close ask #9660 with: swarmhub-herdr bot reply 9660 "YOUR ANSWER"
+    """
+    let lines = Transcript.lines(from: HistoryPage.Item(id: 50, kind: "task", state: "sent", text: withAskRaw, atMs: 4000), receiverName: "Infra")
+    #expect(lines.count == 3)
+    #expect(lines.allSatisfy { $0.role == .system })
+    #expect(lines.map(\.id) == ["h50#0", "h50#1", "h50#2"])
+    #expect(lines[0].exchange?.from == "Boppy" && lines[0].exchange?.exchangeID == 9654 && lines[0].exchange?.wakes == false)
+    #expect(lines[1].exchange == nil && lines[1].text == "Your helper lint finished its assignment.")
+    #expect(lines[2].exchange?.from == "Jarvis" && lines[2].exchange?.kind == "ask" && lines[2].exchange?.exchangeID == 9660 && lines[2].exchange?.wakes == true)
+    #expect(lines[2].exchange?.body == "Is staging ready for deploy?")
+
+    // FIRST run hand-off carrying deferred tells ahead of `Your task:`
+    let firstRunDeferredRaw = """
+    FIRST run: swarmhub-herdr bot accept 42
+    Messages from other bots (no reply needed):
+
+    [Message from the bot Boppy, passed on by SwarmHub] tell #9655
+    Logs uploaded.
+    (For your information: Boppy expects no answer, so do not write back to it. The person did not write this and can read both chats.) No reply needed.
+
+    ---
+
+    Your task:
+
+    [Message from the bot Jarvis, passed on by SwarmHub] hand-off #42
+    Cut release 0.8.213.
+    (Jarvis asks you to take this work over. The person did not write this and can read both chats.)
+    Before acting, recover the original user decision and check its exact scope and current status.
+
+    Before finishing your turn, run: swarmhub-herdr bot accept 42 — then report the result with: swarmhub-herdr bot reply 42 "RESULT"
+    """
+    let firstRunLines = Transcript.lines(from: HistoryPage.Item(id: 51, kind: "task", state: "sent", text: firstRunDeferredRaw, atMs: 4100), receiverName: "Infra")
+    #expect(firstRunLines.count == 2)
+    #expect(firstRunLines.allSatisfy { $0.role == .system })
+    #expect(firstRunLines[0].exchange?.exchangeID == 9655 && firstRunLines[0].exchange?.body == "Logs uploaded.")
+    #expect(firstRunLines[1].exchange?.exchangeID == 42 && firstRunLines[1].exchange?.kind == "handoff" && firstRunLines[1].exchange?.body == "Cut release 0.8.213.")
+
+    // Deferred riders + Mission cycle primary task
+    let withMissionRaw = """
+    Messages from other bots (no reply needed):
+
+    [Message from the bot Infra, passed on by SwarmHub] tell #9700
+    Nightly backup finished.
+    (For your information: Infra expects no answer, so do not write back to it. The person did not write this and can read both chats.) No reply needed.
+
+    ---
+
+    Your task:
+
+    [Mission cycle 7, from SwarmHub] Your standing mission: Keep prod green.
+    """
+    let missionLines = Transcript.lines(from: HistoryPage.Item(id: 52, kind: "task", state: "sent", text: withMissionRaw, atMs: 4200), receiverName: "Jarvis")
+    #expect(missionLines.count == 2)
+    #expect(missionLines.allSatisfy { $0.role == .system })
+    #expect(missionLines[0].exchange?.exchangeID == 9700)
+    #expect(missionLines[1].exchange == nil && missionLines[1].text == "Mission cycle 7")
+}
+
+@Test func personMessageWithTrailingBackgroundNoticesAndFootersKeepsOnlyPersonsWordsInBubble() throws {
+    let rawWithHeader = """
+    Please deploy the fix now.
+
+    ---
+
+    Background notices (for context; answer the person's message above first):
+
+    Messages from other bots (no reply needed):
+
+    [Message from the bot Infra, passed on by SwarmHub] tell #9801
+    CI is green.
+    (For your information: Infra expects no answer, so do not write back to it. The person did not write this and can read both chats.) No reply needed.
+
+    Open persistent Todos (use `todo_list` for the queue):
+    - #todo-1 [in_progress] Deploy fix
+    """
+    let lines = Transcript.lines(from: HistoryPage.Item(id: 60, kind: "task", state: "sent", text: rawWithHeader, atMs: 5000), receiverName: "Jarvis")
+    #expect(lines.count == 2)
+    #expect(lines[0].id == "h60")
+    #expect(lines[0].role == .person)
+    #expect(lines[0].text == "Please deploy the fix now.")
+    #expect(lines[1].id == "h60#r0")
+    #expect(lines[1].role == .system)
+    #expect(lines[1].exchange?.from == "Infra" && lines[1].exchange?.exchangeID == 9801 && lines[1].exchange?.body == "CI is green.")
+
+    // Direct embedded bot message right after Background notices separator (no group sub-header)
+    let rawDirect = """
+    Status update?
+
+    ---
+
+    Background notices (for context; answer the person's message above first):
+
+    [Message from the bot Boppy, passed on by SwarmHub] tell #9802
+    Tests finished.
+    (For your information: Boppy expects no answer, so do not write back to it. The person did not write this and can read both chats.) No reply needed.
+    """
+    let directLines = Transcript.lines(from: HistoryPage.Item(id: 61, kind: "task", state: "sent", text: rawDirect, atMs: 5100), receiverName: "Jarvis")
+    #expect(directLines.count == 2)
+    #expect(directLines[0].role == .person && directLines[0].text == "Status update?")
+    #expect(directLines[1].role == .system && directLines[1].exchange?.exchangeID == 9802 && directLines[1].exchange?.body == "Tests finished.")
+
+    // Person message with trailing Open persistent Todos footer alone
+    let withTodosOnly = """
+    Check the build queue.
+
+    Open persistent Todos (use `todo_list` for the queue):
+    - #todo-9 [queued] Review PR
+    - #todo-10 [queued] Ship release
+    """
+    let todoLines = Transcript.lines(from: HistoryPage.Item(id: 62, kind: "task", state: "sent", text: withTodosOnly, atMs: 5200))
+    #expect(todoLines.count == 1)
+    #expect(todoLines[0].role == .person && todoLines[0].text == "Check the build queue.")
+}
+
+@Test func standingInstructionsWithoutFirstTaskMarkerAndPlaybooksStripCleanly() throws {
+    // Exact `desk.rs:4106` shape: Standing instructions + `\n\n[Message from the bot ...`
+    let instructedAsk = """
+    Standing instructions for this whole conversation:
+    Be brief.
+
+    [Message from the bot Infra, passed on by SwarmHub] ask #1
+    Hi
+    """
+    let askLines = Transcript.lines(from: HistoryPage.Item(id: 70, kind: "task", state: "sent", text: instructedAsk, atMs: 6000), receiverName: "Jarvis")
+    #expect(askLines.count == 1)
+    #expect(askLines[0].role == .system)
+    let ask = try #require(askLines[0].exchange)
+    #expect(ask.from == "Infra" && ask.to == "Jarvis" && ask.kind == "ask" && ask.exchangeID == 1 && ask.body == "Hi")
+
+    // Standing instructions + SwarmHub notes + multi-tell deferred batch
+    let fullBootstrapBatch = """
+    Standing instructions for this whole conversation:
+    Be concise.
+
+    [SwarmHub notes for the bot "Jarvis"] These hold for this whole conversation.
+    - Rule one.
+    - Rule two.
+
+    Messages from other bots (no reply needed):
+
+    [Message from the bot Infra, passed on by SwarmHub] tell #9901
+    First update.
+    (For your information: Infra expects no answer, so do not write back to it. The person did not write this and can read both chats.) No reply needed.
+
+    [Message from the bot Boppy, passed on by SwarmHub] tell #9902
+    Second update.
+    (For your information: Boppy expects no answer, so do not write back to it. The person did not write this and can read both chats.) No reply needed.
+
+    [SwarmHub current state]
+    - Other bots here now: "Infra", "Boppy".
+    """
+    let batchLines = Transcript.lines(from: HistoryPage.Item(id: 71, kind: "task", state: "sent", text: fullBootstrapBatch, atMs: 6100), receiverName: "Jarvis")
+    #expect(batchLines.count == 2)
+    #expect(batchLines.allSatisfy { $0.role == .system })
+    #expect(batchLines[0].exchange?.from == "Infra" && batchLines[0].exchange?.body == "First update.")
+    #expect(batchLines[1].exchange?.from == "Boppy" && batchLines[1].exchange?.body == "Second update.")
+
+    // Leading `[Matched Playbook: ...]` ahead of a bot exchange
+    let withPlaybook = """
+    [Matched Playbook: runstage-render-clip | verified 2026-04-01]
+    [STALE PLAYBOOK — last verified 2026-04-01; verify paths/accounts before running]
+    Use the CLI runner.
+
+    [Message from the bot Jarvis, passed on by SwarmHub] ask #33
+    Render clip 5 please.
+    """
+    let playbookLines = Transcript.lines(from: HistoryPage.Item(id: 72, kind: "task", state: "sent", text: withPlaybook, atMs: 6200), receiverName: "Media")
+    #expect(playbookLines.count == 1)
+    #expect(playbookLines[0].role == .system)
+    #expect(playbookLines[0].exchange?.from == "Jarvis" && playbookLines[0].exchange?.exchangeID == 33 && playbookLines[0].exchange?.body == "Render clip 5 please.")
+}
+
+@Test func genuineHumanMessagesAndDefusedQuotesStayPersonUntouched() throws {
+    let samples = [
+        "Can we ship 0.8.213 tonight?",
+        "> Messages from other bots (no reply needed):\n> [Message from the bot Infra] hello",
+        "Messages from other bots (no reply needed): why did that show up in chat?",
+        "Option A\n\n---\n\nOption B",
+        "[draft] Please review this before sending.",
+        "Standing instructions for this whole conversation:\nNot actually a bot message.",
+    ]
+    for (idx, sample) in samples.enumerated() {
+        let lines = Transcript.lines(from: HistoryPage.Item(id: 80 + idx, kind: "task", state: "sent", text: sample, atMs: Int64(7000 + idx)), receiverName: "Jarvis")
+        #expect(lines.count == 1, "Expected 1 person line for sample \(idx)")
+        #expect(lines[0].role == .person, "Expected .person role for sample \(idx)")
+        #expect(lines[0].exchange == nil)
+        #expect(lines[0].text == sample)
+    }
+}
+
+@MainActor @Test func chatHistoryExpandsAndDeduplicatesBatchedDeferredTellsAcrossJournalAndNotices() throws {
+    var chat = MobileStore.Chat()
+    chat.botName = "Jarvis"
+    chat.select(SessionRef(core: "c", address: "t1", createdMs: 1))
+
+    let batchedRaw = """
+    Messages from other bots (no reply needed):
+
+    [Message from the bot Infra, passed on by SwarmHub] tell #9654
+    Staging green.
+    (For your information: Infra expects no answer, so do not write back to it. The person did not write this and can read both chats.) No reply needed.
+
+    [Message from the bot Boppy, passed on by SwarmHub] tell #9659
+    Docs updated.
+    (For your information: Boppy expects no answer, so do not write back to it. The person did not write this and can read both chats.) No reply needed.
+    """
+    chat.apply(HistoryPage(items: [
+        HistoryPage.Item(id: 90, kind: "task", state: "sent", text: batchedRaw, atMs: 1000)
+    ], before: nil))
+
+    #expect(chat.lines.count == 2)
+    #expect(chat.lines.allSatisfy { $0.role == .system })
+    #expect(chat.lines.map(\.id) == ["h90#0", "h90#1"])
+
+    // Bot history brings server-enriched metadata for tell #9654 -> must dedupe & enrich, not duplicate!
+    let serverTell = BotHistory.Entry(
+        id: 700,
+        kind: "message",
+        text: "Staging green.",
+        atMs: 1001,
+        unread: false,
+        notify: false,
+        direction: "in",
+        message: BotHistory.Exchange(
+            id: 9654,
+            from: .init(id: "infra-id", name: "Infra"),
+            to: .init(id: "jarvis-id", name: "Jarvis"),
+            kind: "tell",
+            state: "done",
+            text: "Staging green.",
+            wakes: false
+        )
+    )
+    chat.applyNotices([serverTell])
+
+    #expect(chat.lines.count == 2)
+    #expect(chat.lines[0].id == "h90#0")
+    #expect(chat.lines[0].exchange?.fromID == "infra-id")
+    #expect(chat.lines[0].exchange?.toID == "jarvis-id")
+    #expect(chat.lines[1].id == "h90#1")
+    #expect(chat.lines[1].exchange?.from == "Boppy")
+}
+
 // MARK: - 2. Fast per-bot history cache, profile caching, and generous initial backfill
 
 private final class FastHistoryProtocol: URLProtocol, @unchecked Sendable {
