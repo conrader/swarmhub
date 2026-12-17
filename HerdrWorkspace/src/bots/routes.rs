@@ -364,7 +364,7 @@ async fn set_fleet_note(State(w): State<Workspace>, bytes: Bytes) -> Response {
 }
 
 /// Saves a bot and ends what the change ends.
-fn save(ctx: &super::Ctx<'_>, wanted: &Registration) -> rusqlite::Result<Result<Bot, Refused>> {
+pub(super) fn save(ctx: &super::Ctx<'_>, wanted: &Registration) -> rusqlite::Result<Result<Bot, Refused>> {
     if let Some(template) = wanted.template.as_deref()
         && !crate::ai_accounts::template_registered(ctx.db, template.trim())?
     {

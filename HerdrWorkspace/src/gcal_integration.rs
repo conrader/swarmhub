@@ -2461,6 +2461,155 @@ pub(crate) fn parse_cli_args(args: &[String]) -> Result<GcalCommand, String> {
     }
 }
 
+/// Lists all connected Google Calendar accounts and their per-bot grants (optionally filtered to one bot name).
+pub(crate) fn list_rights(
+    db: &Connection,
+    bot_filter: Option<&str>,
+) -> rusqlite::Result<Vec<Value>> {
+    let mut stmt = db.prepare(
+        "SELECT id, email, label, scopes, default_calendar_id, timezone, enabled
+         FROM gcal_accounts
+         ORDER BY created_ms ASC, email COLLATE NOCASE",
+    )?;
+    let accounts: Vec<(String, String, String, String, String, String, bool)> = stmt
+        .query_map([], |row| {
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+                row.get(5)?,
+                row.get::<_, i64>(6)? != 0,
+            ))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut grant_stmt = db.prepare(
+        "SELECT bot_name, access FROM gcal_bot_grants
+         WHERE account_id = ?1
+         ORDER BY bot_name COLLATE NOCASE",
+    )?;
+    let mut out = Vec::with_capacity(accounts.len());
+    for (id, email, label, scopes, default_calendar_id, timezone, enabled) in accounts {
+        let grants: Vec<Value> = grant_stmt
+            .query_map([&id], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+            .into_iter()
+            .filter(|(name, _)| bot_filter.is_none_or(|wanted| name.eq_ignore_ascii_case(wanted)))
+            .map(|(bot_name, access)| json!({ "bot_name": bot_name, "access": access }))
+            .collect();
+        out.push(json!({
+            "id": id,
+            "email": email,
+            "label": label,
+            "scopes": scopes,
+            "default_calendar_id": default_calendar_id,
+            "timezone": timezone,
+            "enabled": enabled,
+            "grants": grants,
+        }));
+    }
+    Ok(out)
+}
+
+/// Sets or revokes (`"none"`) a bot's Google Calendar grant on the target account(s) inside an open transaction.
+pub(crate) fn set_bot_grant(
+    db: &Connection,
+    bot_name: &str,
+    access: &str,
+    account: Option<&str>,
+    now_ms: i64,
+) -> rusqlite::Result<Result<Vec<Value>, String>> {
+    let canonical_bot = match valid_bot_name(bot_name) {
+        Ok(name) => name,
+        Err(Failure::Input(msg)) => return Ok(Err(msg.to_owned())),
+        Err(_) => return Ok(Err("Bot name is invalid.".into())),
+    };
+    let normalized = access.trim().to_ascii_lowercase();
+    let level = match valid_access(&normalized) {
+        Ok(level) => level,
+        Err(Failure::Input(msg)) => return Ok(Err(msg.to_owned())),
+        Err(_) => return Ok(Err("Invalid Google Calendar grant access tier.".into())),
+    };
+    let mut stmt = db.prepare(
+        "SELECT id, email, label FROM gcal_accounts ORDER BY created_ms ASC, email COLLATE NOCASE",
+    )?;
+    let accounts: Vec<(String, String, String)> = stmt
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    if accounts.is_empty() {
+        return Ok(Err("No Google Calendar accounts are connected.".into()));
+    }
+    let targets: Vec<(String, String, String)> = match account.map(str::trim).filter(|s| !s.is_empty()) {
+        None => {
+            if accounts.len() == 1 {
+                accounts
+            } else {
+                let emails: Vec<&str> = accounts.iter().map(|(_, email, _)| email.as_str()).collect();
+                return Ok(Err(format!(
+                    "Multiple Google Calendar accounts are connected ({}). Specify --account EMAIL_OR_ID or --account all.",
+                    emails.join(", ")
+                )));
+            }
+        }
+        Some(req) if req.eq_ignore_ascii_case("all") => accounts,
+        Some(req) => {
+            let matched: Vec<_> = accounts
+                .into_iter()
+                .filter(|(id, email, _)| id == req || email.eq_ignore_ascii_case(req))
+                .collect();
+            if matched.is_empty() {
+                return Ok(Err(format!("No Google Calendar account matches \"{req}\".")));
+            }
+            matched
+        }
+    };
+    let mut updated = Vec::with_capacity(targets.len());
+    for (account_id, email, label) in targets {
+        let previous: String = db
+            .query_row(
+                "SELECT access FROM gcal_bot_grants
+                 WHERE account_id = ?1 AND lower(bot_name) = lower(?2)
+                 ORDER BY updated_ms DESC LIMIT 1",
+                params![account_id, canonical_bot],
+                |row| row.get(0),
+            )
+            .optional()?
+            .unwrap_or_else(|| ACCESS_NONE.into());
+        if level == ACCESS_NONE {
+            db.execute(
+                "DELETE FROM gcal_bot_grants
+                 WHERE account_id = ?1 AND lower(bot_name) = lower(?2)",
+                params![account_id, canonical_bot],
+            )?;
+        } else {
+            db.execute(
+                "INSERT INTO gcal_bot_grants (account_id, bot_name, access, updated_ms)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(account_id, bot_name) DO UPDATE SET
+                    bot_name = excluded.bot_name,
+                    access = excluded.access,
+                    updated_ms = excluded.updated_ms",
+                params![account_id, canonical_bot, level, now_ms],
+            )?;
+        }
+        db.execute(
+            "UPDATE gcal_accounts SET updated_ms = ?2 WHERE id = ?1",
+            params![account_id, now_ms],
+        )?;
+        updated.push(json!({
+            "account_id": account_id,
+            "email": email,
+            "label": label,
+            "previous": previous,
+            "access": level,
+        }));
+    }
+    Ok(Ok(updated))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

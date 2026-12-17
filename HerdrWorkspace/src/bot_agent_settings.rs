@@ -826,6 +826,182 @@ async fn end_session_stuck_without_auto(w: &Workspace, bot: &str) {
 }
 
 pub(crate) const AUTO_ENV: &str = "SWARMHUB_PROJECT_AUTO";
+
+/// Value for patching `bot_agent_settings.context_rotation_tokens`: either reset to inherit the
+/// workspace default or set a bounded positive token ceiling.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ContextRotationValue {
+    Inherit,
+    Tokens(i64),
+}
+
+/// Partial update to `bot_agent_settings` fields exposed via admin CLI/MCP.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub(crate) struct AgentSettingsPatch {
+    pub autonomy: Option<String>,
+    pub auto_mode: Option<bool>,
+    pub review_every_tool: Option<bool>,
+    pub document_read_only: Option<bool>,
+    pub context_rotation_tokens: Option<ContextRotationValue>,
+}
+
+impl AgentSettingsPatch {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.autonomy.is_none()
+            && self.auto_mode.is_none()
+            && self.review_every_tool.is_none()
+            && self.document_read_only.is_none()
+            && self.context_rotation_tokens.is_none()
+    }
+}
+
+pub(crate) struct ValidatedAgentSettingsPatch {
+    autonomy: Option<Option<Autonomy>>,
+    update_auto_or_review: bool,
+    next_auto: bool,
+    next_review: bool,
+    auto_changed: bool,
+    document_read_only: Option<bool>,
+    context_rotation_tokens: Option<Option<i64>>,
+    prev_effective_autonomy: Autonomy,
+    has_changes: bool,
+}
+
+/// Validates an [`AgentSettingsPatch`] against the exact same invariants as the HTTP settings route,
+/// performing zero database writes.
+pub(crate) fn validate_settings_patch(
+    db: &Connection,
+    bot_id: &str,
+    patch: &AgentSettingsPatch,
+) -> rusqlite::Result<Result<ValidatedAgentSettingsPatch, String>> {
+    let current = for_bot(db, bot_id)?;
+    let autonomy = match patch.autonomy.as_deref() {
+        None => None,
+        Some(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+            "careful" => Some(Some(Autonomy::Careful)),
+            "balanced" => Some(Some(Autonomy::Balanced)),
+            "full" => Some(Some(Autonomy::Full)),
+            "inherit" => Some(None),
+            _ => {
+                return Ok(Err(
+                    "Autonomy must be one of: careful, balanced, full, inherit.".into(),
+                ));
+            }
+        },
+    };
+    let context_rotation_tokens = match patch.context_rotation_tokens {
+        None => None,
+        Some(ContextRotationValue::Inherit) => Some(None),
+        Some(ContextRotationValue::Tokens(tokens)) => {
+            if !(MIN_CONTEXT_ROTATION_TOKENS..=MAX_CONTEXT_ROTATION_TOKENS).contains(&tokens) {
+                return Ok(Err(
+                    "Enter a context rotation limit between 10,000 and 150,000 tokens, or inherit."
+                        .into(),
+                ));
+            }
+            Some(Some(tokens))
+        }
+    };
+    if patch.document_read_only == Some(false) {
+        return Ok(Err("This role keeps read-only document access.".into()));
+    }
+    if patch.review_every_tool == Some(false) && current.reviewed_role.is_some() {
+        return Ok(Err(
+            "This bot keeps its approved per-tool review policy.".into(),
+        ));
+    }
+    let update_auto_or_review = patch.auto_mode.is_some() || patch.review_every_tool.is_some();
+    let next_review = patch.review_every_tool.unwrap_or(current.review_every_tool);
+    let next_auto = match (patch.auto_mode, patch.review_every_tool) {
+        (Some(auto_mode), _) => auto_mode,
+        (None, Some(review)) => !review,
+        (None, None) => current.auto_mode,
+    };
+    if next_review && next_auto {
+        return Ok(Err(
+            "Turn off review for every tool before enabling Auto mode.".into(),
+        ));
+    }
+    let auto_changed = next_auto != current.auto_mode || next_review != current.review_every_tool;
+    Ok(Ok(ValidatedAgentSettingsPatch {
+        autonomy,
+        update_auto_or_review,
+        next_auto,
+        next_review,
+        auto_changed,
+        document_read_only: patch.document_read_only,
+        context_rotation_tokens,
+        prev_effective_autonomy: current.effective_autonomy(),
+        has_changes: !patch.is_empty(),
+    }))
+}
+
+/// Applies a previously validated [`ValidatedAgentSettingsPatch`] inside an active bot transaction,
+/// preserving every untouched column in `bot_agent_settings`.
+pub(crate) fn apply_validated_settings_patch(
+    ctx: &bots::Ctx<'_>,
+    target: &bots::Bot,
+    validated: &ValidatedAgentSettingsPatch,
+) -> rusqlite::Result<Settings> {
+    if !validated.has_changes {
+        return for_bot(ctx.db, &target.id);
+    }
+    ctx.db.execute(
+        "INSERT OR IGNORE INTO bot_agent_settings(bot, auto_mode) VALUES(?1, 1)",
+        [&target.id],
+    )?;
+    if let Some(autonomy) = validated.autonomy {
+        ctx.db.execute(
+            "UPDATE bot_agent_settings SET autonomy = ?2 WHERE bot = ?1",
+            params![target.id, autonomy.map(Autonomy::name)],
+        )?;
+    }
+    if validated.document_read_only == Some(true) {
+        ctx.db.execute(
+            "UPDATE bot_agent_settings SET document_read_only = 1 WHERE bot = ?1",
+            [&target.id],
+        )?;
+    }
+    if let Some(tokens) = validated.context_rotation_tokens {
+        ctx.db.execute(
+            "UPDATE bot_agent_settings SET context_rotation_tokens = ?2 WHERE bot = ?1",
+            params![target.id, tokens],
+        )?;
+    }
+    if validated.update_auto_or_review {
+        ctx.db.execute(
+            "UPDATE bot_agent_settings
+             SET review_every_tool = ?2,
+                 auto_mode = ?3,
+                 auto_changed_ms = CASE WHEN ?4 THEN ?5 ELSE auto_changed_ms END
+             WHERE bot = ?1",
+            params![
+                target.id,
+                validated.next_review,
+                validated.next_auto,
+                validated.auto_changed,
+                ctx.now
+            ],
+        )?;
+    }
+    let saved = for_bot(ctx.db, &target.id)?;
+    if saved.effective_autonomy() != validated.prev_effective_autonomy {
+        let policy = EffectivePolicy::load(ctx.db, &target.id)?;
+        bots::rules::post(
+            ctx,
+            bots::rules::Post {
+                bot: &target.id,
+                text: &bots::notes::autonomy_changed(policy),
+                cause: "notice",
+                deferred: true,
+                ..bots::rules::Post::default()
+            },
+        )?;
+    }
+    Ok(saved)
+}
 pub(crate) fn project_auto() -> bool {
     std::env::var(AUTO_ENV).as_deref() == Ok("1")
 }

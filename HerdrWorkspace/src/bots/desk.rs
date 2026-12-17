@@ -159,6 +159,7 @@ pub(crate) async fn answer(
     })?;
     let sending = matches!(&ask, Ask::Send { .. });
     let browser_change = matches!(&ask, Ask::Browser { .. });
+    let notify_change = matches!(&ask, Ask::RightsSet { .. } | Ask::SettingsSet { .. });
     let said = match ask {
         Ask::FinalStatus { id, text } => {
             // A history-only command has no delivery for the desk to process.
@@ -201,6 +202,9 @@ pub(crate) async fn answer(
         w.browser_boxes.chrome.invalidate_pairing();
         crate::browser_box::chrome::endpoint::revoke_all(&w.browser_boxes.chrome);
     }
+    if notify_change && said.is_ok() {
+        w.history.notify_changed();
+    }
     if !sending || said.is_ok() {
         kick();
     }
@@ -226,6 +230,12 @@ fn guidance(ctx: &super::Ctx<'_>, actor: Option<&Bot>, ask: Ask) -> rusqlite::Re
             crate::bot_agent_settings::EffectivePolicy::update(ctx, &target, actor, edit)?
                 .map(|policy| serde_json::to_string_pretty(&policy).expect("policy serializes"))
         }
+        Ask::RightsShow { bot: target } => super::admin::rights_show(ctx, actor, target.as_deref())?,
+        Ask::RightsSet { provider, bot: target, access, account, allow_groups } => {
+            super::admin::rights_set(ctx, actor, &provider, &target, &access, account.as_deref(), allow_groups)?
+        }
+        Ask::SettingsShow { bot: target } => super::admin::settings_show(ctx, actor, target.as_deref())?,
+        Ask::SettingsSet { bot: target, edit } => super::admin::settings_set(ctx, actor, &target, edit)?,
         Ask::Playbook { scope, command } => {
             let scope = match scope.as_deref() {
                 None => match actor {
@@ -253,7 +263,12 @@ pub(super) async fn person_guidance(
             .map_err(|_| crate::history::StoreError)?;
         return Ok(axum::Json(Ok(report)));
     }
-    Ok(axum::Json(super::write(&w.history, |ctx| guidance(ctx, None, ask))?))
+    let notify_change = matches!(&ask, Ask::RightsSet { .. } | Ask::SettingsSet { .. });
+    let result = super::write(&w.history, |ctx| guidance(ctx, None, ask))?;
+    if notify_change && result.is_ok() {
+        w.history.notify_changed();
+    }
+    Ok(axum::Json(result))
 }
 
 /// What a command of the agent with this launch key does, as rows. A helper and an agent of no registered bot
@@ -266,7 +281,13 @@ fn perform(ctx: &super::Ctx<'_>, key: &str, ask: Ask) -> rusqlite::Result<Result
     };
     let cmd = ctx.cmd;
     Ok(match ask {
-        ask @ (Ask::PolicyShow { .. } | Ask::PolicySet { .. } | Ask::Playbook { .. }) => guidance(ctx, Some(&bot), ask)?,
+        ask @ (Ask::PolicyShow { .. }
+            | Ask::PolicySet { .. }
+            | Ask::RightsShow { .. }
+            | Ask::RightsSet { .. }
+            | Ask::SettingsShow { .. }
+            | Ask::SettingsSet { .. }
+            | Ask::Playbook { .. }) => guidance(ctx, Some(&bot), ask)?,
         Ask::Breaker { .. } => Err("Breaker inspection requires the operator's workspace credentials.".into()),
         Ask::List => Ok(rules::list_text(ctx, &bot)?),
         Ask::ProjectNote { command } => crate::project_notes::bot_command(ctx.db, key, &bot, command, ctx.now)?,
@@ -4163,6 +4184,75 @@ mod tests {
         assert_eq!(saved.bot, None);
         assert_eq!(saved.bot_by.as_deref(), Some("the main bot (Jarvis) on the person's demand"));
         assert_eq!(crate::browser_box::holder(&history.db().unwrap(), data).unwrap().map(|bot| bot.name).as_deref(), Some("Jarvis"));
+    }
+
+    #[test]
+    fn only_the_main_bot_mutates_rights_and_settings_via_desk_and_helpers_are_refused() {
+        let (_scratch, history) = testing::journal(&["Jarvis", "Shop"]);
+        let (jarvis, shop) = (
+            testing::session(&history, "Jarvis", "t7"),
+            testing::session(&history, "Shop", "t8"),
+        );
+        let helper_key = "helper-admin-key";
+        {
+            let db = history.db().unwrap();
+            db.execute(
+                "INSERT INTO journal(launch_key,core_id,address,created_ms,agent,kind,state,text,at_ms)
+                 VALUES(?1,'core','t99',1,'helper','task','sent','work',1)",
+                params![helper_key],
+            )
+            .unwrap();
+            let helper_launch = db.last_insert_rowid();
+            db.execute(
+                "INSERT INTO helpers(launch,parent_key,name,difficulty,template,model)
+                 VALUES(?1,?2,'sub','easy','code','default')",
+                params![helper_launch, &jarvis],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO gcal_accounts(id,email,label,scopes,default_calendar_id,timezone,enabled,vault_token_key,created_ms,updated_ms)
+                 VALUES('gc1','cal@example.com','Cal','calendar','primary','UTC',1,'kc1',100,100)",
+                [],
+            )
+            .unwrap();
+        }
+        let set = Settings::default();
+        let run = |key: &str, ask: Ask| {
+            testing::at(&history, 1_794_830_400_000, &set, |ctx| perform(ctx, key, ask))
+        };
+
+        let grant = || Ask::RightsSet {
+            provider: "gcal".into(),
+            bot: "Shop".into(),
+            access: "read".into(),
+            account: None,
+            allow_groups: None,
+        };
+        let patch = || Ask::SettingsSet {
+            bot: "Shop".into(),
+            edit: super::super::admin::BotSettingsEdit {
+                sleeping: Some(true),
+                ..Default::default()
+            },
+        };
+
+        // Helpers and non-main bots are strictly refused.
+        assert_eq!(run(helper_key, grant()).unwrap_err(), HELPER);
+        assert_eq!(run(helper_key, patch()).unwrap_err(), HELPER);
+        assert_eq!(run(&shop, grant()).unwrap_err(), super::super::admin::RIGHTS_MAIN_ONLY);
+        assert_eq!(run(&shop, patch()).unwrap_err(), super::super::admin::SETTINGS_MAIN_ONLY);
+
+        // Main bot succeeds.
+        let granted: serde_json::Value = serde_json::from_str(&run(&jarvis, grant()).unwrap()).unwrap();
+        assert_eq!(granted["updated"][0]["access"], "read");
+        let patched: serde_json::Value = serde_json::from_str(&run(&jarvis, patch()).unwrap()).unwrap();
+        assert_eq!(patched["bot"]["sleeping"], true);
+
+        // Shop can inspect itself, Jarvis can inspect anyone.
+        let self_settings: serde_json::Value =
+            serde_json::from_str(&run(&shop, Ask::SettingsShow { bot: None }).unwrap()).unwrap();
+        assert_eq!(self_settings["bot"]["name"], "Shop");
+        assert_eq!(self_settings["bot"]["sleeping"], true);
     }
 
     #[test]

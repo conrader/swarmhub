@@ -233,6 +233,7 @@ pub(crate) fn standing_with_playbooks(
     }
     if bot.main {
         note.push_str(&format!("\n- For a fact every bot should know (a model to use, a rule, a changed address), set a fleet note (MCP fleet_note_set or \"{cmd} bot fleet-note set KEY TEXT\") instead of telling each bot."));
+        note.push_str(&format!("\n- You can inspect and update any bot's settings (MCP bot_settings_show / bot_settings_set or `{cmd} bot settings show|set ...`) and integration rights for Gmail, Google Drive, Google Calendar, and WhatsApp (MCP bot_rights_show / bot_rights_set or `{cmd} bot rights show|set ...`)."));
         note.push_str("\n- Offer to sleep or wake bots as needed. Sleep pauses routines, triggers, check-ins, missions, goals and peer messages. Direct person chats still work. `bot_list` marks sleepers.");
         if !full {
             note.push_str("\n- Hard brake (overrides Full/autonomy even with initiative off): unasked/peer actions that deploy, delete, spend, disclose secrets or send outside SwarmHub require the person's yes & tool gates.");
@@ -1594,5 +1595,18 @@ mod tests {
             Some(format!("  - (+{slug_omitted} more; call playbook_list)").as_str()),
             "{rendered_slugs}"
         );
+    }
+
+    #[test]
+    fn only_main_bot_receives_bot_settings_and_rights_admin_guidance() {
+        let (_scratch, history) = crate::bots::testing::journal(&["Jarvis", "Shop"]);
+        let jarvis = crate::bots::testing::bot(&history, "Jarvis");
+        let shop = crate::bots::testing::bot(&history, "Shop");
+        let main_note = standing(&jarvis, "swarmhub-herdr", false, Autonomy::Balanced, &[]);
+        let peer_note = standing(&shop, "swarmhub-herdr", false, Autonomy::Balanced, &[]);
+        assert!(main_note.contains("bot_settings_show") && main_note.contains("bot_settings_set"));
+        assert!(main_note.contains("bot_rights_show") && main_note.contains("bot_rights_set"));
+        assert!(!peer_note.contains("bot_settings_set"));
+        assert!(!peer_note.contains("bot_rights_set"));
     }
 }

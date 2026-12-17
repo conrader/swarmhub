@@ -1,0 +1,789 @@
+//! Main-bot administration for per-bot settings and integration access rights/grants
+//! (Gmail, Google Drive, Google Calendar, WhatsApp).
+//!
+//! All mutations are strictly restricted to the main bot (`actor.main == true`) or the operator
+//! (`actor == None`), reuse canonical per-module validators/setters, emit non-notifying audit rows
+//! in `bot_history`, and trigger `History::notify_changed()` in `bots::desk`.
+
+use super::{Bot, Ctx, Registration, notes};
+use crate::bot_agent_settings::{
+    self, AgentSettingsPatch, ContextRotationValue, EffectivePolicy,
+};
+use rusqlite::{Connection, params};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+pub(crate) const RIGHTS_MAIN_ONLY: &str =
+    "Only the main bot can update bot integration rights.";
+pub(crate) const SETTINGS_MAIN_ONLY: &str = "Only the main bot can update bot settings.";
+pub(crate) const RIGHTS_READ_MAIN_ONLY: &str =
+    "Only the main bot can inspect another bot's integration rights.";
+pub(crate) const SETTINGS_READ_MAIN_ONLY: &str =
+    "Only the main bot can inspect another bot's settings.";
+
+/// Partial update to a bot's row settings (`bots`) and agent settings (`bot_agent_settings`).
+/// Unspecified (`None`) fields are never overwritten.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub(crate) struct BotSettingsEdit {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub template: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub autonomy: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub auto_mode: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub review_every_tool: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub document_read_only: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub context_rotation_tokens: Option<ContextRotationValue>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sleeping: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub takes_messages: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub may_message: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub takes_initiative: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub notifications: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fallback: Option<bool>,
+}
+
+impl BotSettingsEdit {
+    pub(crate) fn has_bot_row_changes(&self) -> bool {
+        self.template.is_some()
+            || self.model.is_some()
+            || self.sleeping.is_some()
+            || self.takes_messages.is_some()
+            || self.may_message.is_some()
+            || self.takes_initiative.is_some()
+            || self.notifications.is_some()
+            || self.fallback.is_some()
+    }
+
+    pub(crate) fn agent_patch(&self) -> AgentSettingsPatch {
+        AgentSettingsPatch {
+            autonomy: self.autonomy.clone(),
+            auto_mode: self.auto_mode,
+            review_every_tool: self.review_every_tool,
+            document_read_only: self.document_read_only,
+            context_rotation_tokens: self.context_rotation_tokens,
+        }
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        !self.has_bot_row_changes() && self.agent_patch().is_empty()
+    }
+}
+
+/// Resolves a bot query by exact id (case-insensitive), canonical name (case-insensitive), or
+/// `agent_name`. Rejects unknown or ambiguous names cleanly.
+pub(crate) fn resolve_bot(db: &Connection, query: &str) -> rusqlite::Result<Result<Bot, String>> {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return Ok(Err("Bot name cannot be empty.".into()));
+    }
+    if let Some(bot) = super::one(db, &trimmed.to_ascii_lowercase())? {
+        return Ok(Ok(bot));
+    }
+    let bots = super::all(db)?;
+    let wanted = notes::line(trimmed).to_lowercase();
+    let by_name: Vec<Bot> = bots
+        .iter()
+        .filter(|bot| notes::line(&bot.name).to_lowercase() == wanted)
+        .cloned()
+        .collect();
+    let matches = if !by_name.is_empty() {
+        by_name
+    } else {
+        bots.into_iter()
+            .filter(|bot| {
+                bot.id.eq_ignore_ascii_case(trimmed)
+                    || bot.agent_name.eq_ignore_ascii_case(trimmed)
+            })
+            .collect()
+    };
+    let label: String = notes::line(trimmed).chars().take(40).collect();
+    match matches.as_slice() {
+        [bot] => Ok(Ok(bot.clone())),
+        [] => Ok(Err(format!(
+            "No bot named \"{label}\" here. `bot list` shows the bots."
+        ))),
+        _ => Ok(Err(format!(
+            "More than one bot matches \"{label}\". Use an exact bot name or id from `bot list`."
+        ))),
+    }
+}
+
+fn actor_label(actor: Option<&Bot>) -> String {
+    match actor {
+        Some(bot) => format!("{} ({})", notes::line(&bot.name), bot.id),
+        None => "person".into(),
+    }
+}
+
+fn record_audit(
+    ctx: &Ctx<'_>,
+    target_bot_id: &str,
+    code: &str,
+    text: &str,
+) -> rusqlite::Result<()> {
+    ctx.db.execute(
+        "INSERT INTO bot_history(bot,kind,code,text,at_ms,unread,notify)
+         VALUES (?1,'notice',?2,?3,?4,0,0)",
+        params![target_bot_id, code, text, ctx.now],
+    )?;
+    Ok(())
+}
+
+/// Lists connected Gmail, Google Drive, Google Calendar, and WhatsApp accounts and their grants.
+pub(crate) fn rights_show(
+    ctx: &Ctx<'_>,
+    actor: Option<&Bot>,
+    bot: Option<&str>,
+) -> rusqlite::Result<Result<String, String>> {
+    let target: Option<Bot> = match (actor, bot) {
+        (Some(caller), Some(name)) if !caller.main => {
+            let resolved = match resolve_bot(ctx.db, name)? {
+                Ok(b) => b,
+                Err(err) => return Ok(Err(err)),
+            };
+            if resolved.id != caller.id {
+                return Ok(Err(RIGHTS_READ_MAIN_ONLY.into()));
+            }
+            Some(resolved)
+        }
+        (Some(caller), None) if !caller.main => Some(caller.clone()),
+        (_, Some(name)) => match resolve_bot(ctx.db, name)? {
+            Ok(b) => Some(b),
+            Err(err) => return Ok(Err(err)),
+        },
+        (_, None) => None,
+    };
+    let filter = target.as_ref().map(|b| b.name.as_str());
+    let gmail = crate::gmail_integration::list_rights(ctx.db, filter)?;
+    let gdrive = crate::gdrive_integration::list_rights(ctx.db, filter)?;
+    let gcal = crate::gcal_integration::list_rights(ctx.db, filter)?;
+    let whatsapp = crate::whatsapp_integration::list_rights(ctx.db, filter)?;
+    let body = json!({
+        "bot": target.as_ref().map(|b| json!({ "id": b.id, "name": b.name })),
+        "gmail": gmail,
+        "gdrive": gdrive,
+        "gcal": gcal,
+        "whatsapp": whatsapp,
+    });
+    Ok(Ok(serde_json::to_string_pretty(&body)
+        .expect("rights view serializes")))
+}
+
+/// Grants, updates, or revokes (`"none"`) an integration grant for a bot. Main bot (or operator) only.
+pub(crate) fn rights_set(
+    ctx: &Ctx<'_>,
+    actor: Option<&Bot>,
+    provider: &str,
+    bot: &str,
+    access: &str,
+    account: Option<&str>,
+    allow_groups: Option<bool>,
+) -> rusqlite::Result<Result<String, String>> {
+    if actor.is_some_and(|caller| !caller.main) {
+        return Ok(Err(RIGHTS_MAIN_ONLY.into()));
+    }
+    let provider = provider.trim().to_ascii_lowercase();
+    if !matches!(provider.as_str(), "gmail" | "gdrive" | "gcal" | "whatsapp") {
+        return Ok(Err(
+            "Provider must be one of: gmail, gdrive, gcal, whatsapp.".into(),
+        ));
+    }
+    if provider != "whatsapp" && allow_groups.is_some() {
+        return Ok(Err(
+            "`allow_groups` is only supported for the whatsapp provider.".into(),
+        ));
+    }
+    let target = match resolve_bot(ctx.db, bot)? {
+        Ok(b) => b,
+        Err(err) => return Ok(Err(err)),
+    };
+    let updated = match provider.as_str() {
+        "gmail" => {
+            crate::gmail_integration::set_bot_grant(ctx.db, &target.name, access, account, ctx.now)?
+        }
+        "gdrive" => crate::gdrive_integration::set_bot_grant(
+            ctx.db,
+            &target.name,
+            access,
+            account,
+            ctx.now,
+        )?,
+        "gcal" => {
+            crate::gcal_integration::set_bot_grant(ctx.db, &target.name, access, account, ctx.now)?
+        }
+        "whatsapp" => crate::whatsapp_integration::set_bot_grant(
+            ctx.db,
+            &target.name,
+            access,
+            account,
+            allow_groups,
+            ctx.now,
+        )?,
+        _ => unreachable!(),
+    };
+    let updated = match updated {
+        Ok(rows) => rows,
+        Err(err) => return Ok(Err(err)),
+    };
+    let level = access.trim().to_ascii_lowercase();
+    let summary_accounts: Vec<String> = updated
+        .iter()
+        .map(|row| {
+            let ident = row["email"]
+                .as_str()
+                .or_else(|| row["phone_number"].as_str())
+                .or_else(|| row["label"].as_str())
+                .or_else(|| row["account_id"].as_str())
+                .unwrap_or("?");
+            let prev = row["previous"].as_str().unwrap_or("none");
+            let next = row["access"].as_str().unwrap_or(&level);
+            format!("{ident}: {prev} -> {next}")
+        })
+        .collect();
+    let audit = format!(
+        "{} updated {} rights for {} ({})",
+        actor_label(actor),
+        provider,
+        notes::line(&target.name),
+        summary_accounts.join(", ")
+    );
+    record_audit(ctx, &target.id, "integration_rights", &audit)?;
+    let out = json!({
+        "provider": provider,
+        "bot": { "id": target.id, "name": target.name },
+        "access": level,
+        "updated": updated,
+    });
+    Ok(Ok(serde_json::to_string_pretty(&out)
+        .expect("rights update serializes")))
+}
+
+fn render_settings_view(db: &Connection, bot: &Bot) -> rusqlite::Result<Value> {
+    let agent = bot_agent_settings::for_bot(db, &bot.id)?;
+    let policy = EffectivePolicy::load(db, &bot.id)?;
+    Ok(json!({
+        "bot": {
+            "id": bot.id,
+            "name": bot.name,
+            "agent_name": bot.agent_name,
+            "main": bot.main,
+            "template": bot.template,
+            "model": bot.model,
+            "sleeping": bot.sleeping,
+            "takes_messages": bot.takes_messages,
+            "may_message": bot.may_message,
+            "takes_initiative": bot.takes_initiative,
+            "notifications": bot.notifications,
+            "fallback": bot.fallback,
+            "revision": bot.revision,
+            "updated_ms": bot.updated_ms,
+        },
+        "agent_settings": {
+            "autonomy": agent.autonomy,
+            "effective_autonomy": agent.effective_autonomy(),
+            "auto_mode": agent.auto_mode,
+            "auto_changed_ms": agent.auto_changed_ms,
+            "review_every_tool": agent.review_every_tool,
+            "document_read_only": agent.document_read_only,
+            "context_rotation_tokens": agent.context_rotation_tokens,
+            "helper_template": agent.choice.as_ref().map(|t| &t.template),
+            "helper_model": agent.choice.as_ref().map(|t| &t.model),
+            "helper_models": {
+                "choice": agent.choice,
+                "review_choice": agent.review_choice,
+            },
+            "command_reviewer": agent.command_reviewer,
+            "reviewer_bot_id": agent.reviewer_bot_id,
+            "session_cap_cents": agent.session_cap_cents,
+            "reviewed_role": agent.reviewed_role,
+        },
+        "effective_policy": policy,
+    }))
+}
+
+/// Shows a bot's row settings, agent settings, and effective policy.
+pub(crate) fn settings_show(
+    ctx: &Ctx<'_>,
+    actor: Option<&Bot>,
+    bot: Option<&str>,
+) -> rusqlite::Result<Result<String, String>> {
+    let target = match bot {
+        Some(name) => match resolve_bot(ctx.db, name)? {
+            Ok(b) => b,
+            Err(err) => return Ok(Err(err)),
+        },
+        None => match actor {
+            Some(caller) => caller.clone(),
+            None => return Ok(Err("Specify a bot name or id.".into())),
+        },
+    };
+    if actor.is_some_and(|caller| !caller.main && caller.id != target.id) {
+        return Ok(Err(SETTINGS_READ_MAIN_ONLY.into()));
+    }
+    let view = render_settings_view(ctx.db, &target)?;
+    Ok(Ok(serde_json::to_string_pretty(&view)
+        .expect("settings view serializes")))
+}
+
+/// Patches a bot's row settings (`bots`) and/or agent settings (`bot_agent_settings`) without
+/// clobbering unspecified fields. Main bot (or operator) only.
+pub(crate) fn settings_set(
+    ctx: &Ctx<'_>,
+    actor: Option<&Bot>,
+    bot: &str,
+    edit: BotSettingsEdit,
+) -> rusqlite::Result<Result<String, String>> {
+    if actor.is_some_and(|caller| !caller.main) {
+        return Ok(Err(SETTINGS_MAIN_ONLY.into()));
+    }
+    if edit.is_empty() {
+        return Ok(Err("Provide at least one setting to update.".into()));
+    }
+    let target = match resolve_bot(ctx.db, bot)? {
+        Ok(b) => b,
+        Err(err) => return Ok(Err(err)),
+    };
+    // Validate agent settings BEFORE any DB mutation so validation failures leave zero writes.
+    let agent_patch = edit.agent_patch();
+    let validated_agent =
+        match bot_agent_settings::validate_settings_patch(ctx.db, &target.id, &agent_patch)? {
+            Ok(v) => v,
+            Err(err) => return Ok(Err(err)),
+        };
+    let updated_bot = if edit.has_bot_row_changes() {
+        let wanted = Registration {
+            id: target.id.clone(),
+            template: edit.template.clone(),
+            model: edit.model.clone(),
+            sleeping: edit.sleeping,
+            takes_messages: edit.takes_messages,
+            may_message: edit.may_message,
+            takes_initiative: edit.takes_initiative,
+            notifications: edit.notifications,
+            fallback: edit.fallback,
+            ..Registration::default()
+        };
+        match super::routes::save(ctx, &wanted)? {
+            Ok(saved) => saved,
+            Err(refused) => return Ok(Err(refused.to_string())),
+        }
+    } else {
+        target
+    };
+    bot_agent_settings::apply_validated_settings_patch(ctx, &updated_bot, &validated_agent)?;
+    let summary = serde_json::to_string(&edit).unwrap_or_else(|_| "{}".into());
+    let audit = format!(
+        "{} updated settings for {}: {}",
+        actor_label(actor),
+        notes::line(&updated_bot.name),
+        summary
+    );
+    record_audit(ctx, &updated_bot.id, "bot_settings", &audit)?;
+    let view = render_settings_view(ctx.db, &updated_bot)?;
+    Ok(Ok(serde_json::to_string_pretty(&view)
+        .expect("settings view serializes")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bots::{testing, write};
+
+    fn seed_integrations(history: &crate::history::History) {
+        let db = history.db().unwrap();
+        db.execute(
+            "INSERT INTO gmail_accounts(id,email,label,scopes,enabled,vault_token_key,created_ms,updated_ms)
+             VALUES('gm1','work@example.com','Work','readonly',1,'k1',100,100),
+                   ('gm2','personal@example.com','Personal','modify',1,'k2',200,200)",
+            [],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO gdrive_accounts(id,email,label,scopes,enabled,vault_token_key,created_ms,updated_ms)
+             VALUES('gd1','drive@example.com','Main Drive','drive',1,'kd1',100,100)",
+            [],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO gcal_accounts(id,email,label,scopes,default_calendar_id,timezone,enabled,vault_token_key,created_ms,updated_ms)
+             VALUES('gc1','cal@example.com','Main Cal','calendar','primary','UTC',1,'kc1',100,100)",
+            [],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO whatsapp_accounts(id,label,phone_number,jid,status,enabled,ingest_groups,self_chat_drafts,created_ms,updated_ms)
+             VALUES('wa1','Personal','+48123456789','48123456789@s.whatsapp.net','connected',1,1,1,100,100)",
+            [],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn main_bot_manages_all_integration_grants_by_email_id_and_all_and_revokes() {
+        let (_scratch, history) = testing::journal(&["Jarvis", "Shop", "Infra"]);
+        seed_integrations(&history);
+        let jarvis = testing::bot(&history, "Jarvis");
+
+        // Multi-account Gmail without --account is refused safely.
+        let err = write(&history, |ctx| {
+            rights_set(ctx, Some(&jarvis), "gmail", "shop", "read", None, None)
+        })
+        .unwrap()
+        .unwrap_err();
+        assert!(err.contains("Multiple Gmail accounts"), "{err}");
+
+        // Grant Gmail by case-insensitive email (resolves canonical bot name "Shop").
+        let res = write(&history, |ctx| {
+            rights_set(
+                ctx,
+                Some(&jarvis),
+                "gmail",
+                "shop",
+                "read_draft",
+                Some("WORK@EXAMPLE.COM"),
+                None,
+            )
+        })
+        .unwrap()
+        .unwrap();
+        let parsed: Value = serde_json::from_str(&res).unwrap();
+        assert_eq!(parsed["bot"]["name"], "Shop");
+        assert_eq!(parsed["updated"].as_array().unwrap().len(), 1);
+        assert_eq!(parsed["updated"][0]["account_id"], "gm1");
+        assert_eq!(parsed["updated"][0]["access"], "read_draft");
+
+        // Grant Gmail across all accounts via --account all.
+        let res_all = write(&history, |ctx| {
+            rights_set(ctx, Some(&jarvis), "gmail", "Shop", "read", Some("all"), None)
+        })
+        .unwrap()
+        .unwrap();
+        let parsed_all: Value = serde_json::from_str(&res_all).unwrap();
+        assert_eq!(parsed_all["updated"].as_array().unwrap().len(), 2);
+
+        // Revoke Gmail on gm2 by exact ID -> row deleted cleanly.
+        write(&history, |ctx| {
+            rights_set(ctx, Some(&jarvis), "gmail", "Shop", "none", Some("gm2"), None)
+        })
+        .unwrap()
+        .unwrap();
+        let gm2_count: i64 = history
+            .db()
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM gmail_bot_grants WHERE account_id='gm2' AND lower(bot_name)='shop'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(gm2_count, 0);
+
+        // Single-account Drive, Calendar, WhatsApp work with omitted account!
+        write(&history, |ctx| {
+            rights_set(ctx, Some(&jarvis), "gdrive", "Shop", "read_write", None, None)
+        })
+        .unwrap()
+        .unwrap();
+        write(&history, |ctx| {
+            rights_set(ctx, Some(&jarvis), "gcal", "Shop", "read_write", None, None)
+        })
+        .unwrap()
+        .unwrap();
+        write(&history, |ctx| {
+            rights_set(
+                ctx,
+                Some(&jarvis),
+                "whatsapp",
+                "Shop",
+                "read_draft",
+                None,
+                Some(true),
+            )
+        })
+        .unwrap()
+        .unwrap();
+
+        // Inspect filtered to Shop.
+        let shown = write(&history, |ctx| rights_show(ctx, Some(&jarvis), Some("shop")))
+            .unwrap()
+            .unwrap();
+        let view: Value = serde_json::from_str(&shown).unwrap();
+        assert_eq!(view["gmail"][0]["grants"][0]["bot_name"], "Shop");
+        assert_eq!(view["gmail"][0]["grants"][0]["access"], "read");
+        assert_eq!(view["gmail"][1]["grants"].as_array().unwrap().len(), 0);
+        assert_eq!(view["gdrive"][0]["grants"][0]["access"], "read_write");
+        assert_eq!(view["gcal"][0]["grants"][0]["access"], "read_write");
+        assert_eq!(view["whatsapp"][0]["grants"][0]["access"], "read_draft");
+        assert_eq!(view["whatsapp"][0]["grants"][0]["allow_groups"], true);
+
+        // Revoke Drive, Calendar, WhatsApp -> rows deleted cleanly.
+        for provider in ["gdrive", "gcal", "whatsapp"] {
+            write(&history, |ctx| {
+                rights_set(ctx, Some(&jarvis), provider, "Shop", "none", None, None)
+            })
+            .unwrap()
+            .unwrap();
+        }
+        let shown_after = write(&history, |ctx| rights_show(ctx, Some(&jarvis), Some("Shop")))
+            .unwrap()
+            .unwrap();
+        let after: Value = serde_json::from_str(&shown_after).unwrap();
+        assert!(after["gdrive"][0]["grants"].as_array().unwrap().is_empty());
+        assert!(after["gcal"][0]["grants"].as_array().unwrap().is_empty());
+        assert!(after["whatsapp"][0]["grants"].as_array().unwrap().is_empty());
+
+        // Non-notifying audit rows recorded in bot_history.
+        let audits: i64 = history
+            .db()
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM bot_history WHERE bot=?1 AND code='integration_rights' AND unread=0 AND notify=0",
+                [testing::id_of("Shop")],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(audits >= 6, "expected audit entries, got {audits}");
+    }
+
+    #[test]
+    fn non_main_bot_cannot_mutate_rights_or_settings_or_peek_at_others() {
+        let (_scratch, history) = testing::journal(&["Jarvis", "Shop", "Infra"]);
+        seed_integrations(&history);
+        let shop = testing::bot(&history, "Shop");
+        let before_infra = testing::bot(&history, "Infra");
+
+        // Mutations strictly rejected with zero DB mutation.
+        let err = write(&history, |ctx| {
+            rights_set(ctx, Some(&shop), "gdrive", "Shop", "read", None, None)
+        })
+        .unwrap()
+        .unwrap_err();
+        assert_eq!(err, RIGHTS_MAIN_ONLY);
+
+        let err = write(&history, |ctx| {
+            settings_set(
+                ctx,
+                Some(&shop),
+                "Infra",
+                BotSettingsEdit {
+                    sleeping: Some(true),
+                    ..Default::default()
+                },
+            )
+        })
+        .unwrap()
+        .unwrap_err();
+        assert_eq!(err, SETTINGS_MAIN_ONLY);
+
+        // Non-main cannot inspect another bot's rights or settings, but CAN inspect its own.
+        assert_eq!(
+            write(&history, |ctx| rights_show(ctx, Some(&shop), Some("Infra")))
+                .unwrap()
+                .unwrap_err(),
+            RIGHTS_READ_MAIN_ONLY
+        );
+        assert_eq!(
+            write(&history, |ctx| settings_show(ctx, Some(&shop), Some("Infra")))
+                .unwrap()
+                .unwrap_err(),
+            SETTINGS_READ_MAIN_ONLY
+        );
+        assert!(
+            write(&history, |ctx| rights_show(ctx, Some(&shop), None))
+                .unwrap()
+                .is_ok()
+        );
+        assert!(
+            write(&history, |ctx| settings_show(ctx, Some(&shop), Some("Shop")))
+                .unwrap()
+                .is_ok()
+        );
+
+        // Confirm zero DB mutation occurred.
+        let grants: i64 = history
+            .db()
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM gdrive_bot_grants", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(grants, 0);
+        let after_infra = testing::bot(&history, "Infra");
+        assert_eq!(after_infra.sleeping, before_infra.sleeping);
+        assert_eq!(after_infra.revision, before_infra.revision);
+    }
+
+    #[test]
+    fn main_bot_reads_and_patches_settings_without_clobbering_and_bumps_revision() {
+        let (_scratch, history) = testing::journal(&["Jarvis", "Shop"]);
+        let jarvis = testing::bot(&history, "Jarvis");
+        let shop_before = testing::bot(&history, "Shop");
+
+        // Pre-seed helper_template/helper_model and command_reviewer to prove untouched columns stay intact.
+        history
+            .db()
+            .unwrap()
+            .execute(
+                "INSERT INTO bot_agent_settings(bot,helper_template,helper_model,command_reviewer,auto_mode)
+                 VALUES(?1,'codex','gpt-custom-helper','sonnet',1)",
+                [&shop_before.id],
+            )
+            .unwrap();
+
+        let res = write(&history, |ctx| {
+            settings_set(
+                ctx,
+                Some(&jarvis),
+                "shop",
+                BotSettingsEdit {
+                    model: Some("custom-runtime-model-v9".into()),
+                    autonomy: Some("full".into()),
+                    context_rotation_tokens: Some(ContextRotationValue::Tokens(64_000)),
+                    sleeping: Some(true),
+                    fallback: Some(false),
+                    ..Default::default()
+                },
+            )
+        })
+        .unwrap()
+        .unwrap();
+        let view: Value = serde_json::from_str(&res).unwrap();
+        assert_eq!(view["bot"]["model"], "custom-runtime-model-v9");
+        assert_eq!(view["bot"]["sleeping"], true);
+        assert_eq!(view["bot"]["fallback"], false);
+        assert_eq!(view["bot"]["takes_messages"], shop_before.takes_messages);
+        assert_eq!(view["bot"]["may_message"], shop_before.may_message);
+        assert_eq!(view["bot"]["takes_initiative"], shop_before.takes_initiative);
+        assert_eq!(view["bot"]["notifications"], shop_before.notifications);
+        assert_eq!(view["bot"]["template"], shop_before.template);
+        assert!(view["bot"]["revision"].as_i64().unwrap() > shop_before.revision);
+
+        assert_eq!(view["agent_settings"]["autonomy"], "full");
+        assert_eq!(view["agent_settings"]["effective_autonomy"], "full");
+        assert_eq!(view["agent_settings"]["context_rotation_tokens"], 64_000);
+        assert_eq!(view["agent_settings"]["auto_mode"], true);
+        assert_eq!(view["agent_settings"]["helper_template"], "codex");
+        assert_eq!(view["agent_settings"]["helper_model"], "gpt-custom-helper");
+        assert_eq!(view["agent_settings"]["command_reviewer"], "sonnet");
+        assert_eq!(view["effective_policy"]["autonomy"], "full");
+
+        // Audit row recorded.
+        let audit_count: i64 = history
+            .db()
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM bot_history WHERE bot=?1 AND code='bot_settings' AND unread=0 AND notify=0",
+                [&shop_before.id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(audit_count, 1);
+    }
+
+    #[test]
+    fn validation_errors_perform_zero_db_mutation() {
+        let (_scratch, history) = testing::journal(&["Jarvis", "Shop"]);
+        seed_integrations(&history);
+        let jarvis = testing::bot(&history, "Jarvis");
+        let shop_before = testing::bot(&history, "Shop");
+
+        // Unknown bot, unknown account, invalid access tier.
+        assert!(
+            write(&history, |ctx| {
+                rights_set(ctx, Some(&jarvis), "gdrive", "Nobody", "read", None, None)
+            })
+            .unwrap()
+            .is_err()
+        );
+        assert!(
+            write(&history, |ctx| {
+                rights_set(
+                    ctx,
+                    Some(&jarvis),
+                    "gmail",
+                    "Shop",
+                    "read",
+                    Some("missing@example.com"),
+                    None,
+                )
+            })
+            .unwrap()
+            .is_err()
+        );
+        assert!(
+            write(&history, |ctx| {
+                rights_set(ctx, Some(&jarvis), "gdrive", "Shop", "superadmin", None, None)
+            })
+            .unwrap()
+            .is_err()
+        );
+
+        // Invalid autonomy paired with a bots field must leave bots untouched too!
+        let err = write(&history, |ctx| {
+            settings_set(
+                ctx,
+                Some(&jarvis),
+                "Shop",
+                BotSettingsEdit {
+                    sleeping: Some(true),
+                    autonomy: Some("reckless".into()),
+                    ..Default::default()
+                },
+            )
+        })
+        .unwrap()
+        .unwrap_err();
+        assert!(err.contains("careful, balanced, full"), "{err}");
+
+        // Out-of-bounds context rotation tokens.
+        let err = write(&history, |ctx| {
+            settings_set(
+                ctx,
+                Some(&jarvis),
+                "Shop",
+                BotSettingsEdit {
+                    context_rotation_tokens: Some(ContextRotationValue::Tokens(500)),
+                    ..Default::default()
+                },
+            )
+        })
+        .unwrap()
+        .unwrap_err();
+        assert!(err.contains("10,000"), "{err}");
+
+        // Conflicting auto_mode=true + review_every_tool=true.
+        let err = write(&history, |ctx| {
+            settings_set(
+                ctx,
+                Some(&jarvis),
+                "Shop",
+                BotSettingsEdit {
+                    auto_mode: Some(true),
+                    review_every_tool: Some(true),
+                    ..Default::default()
+                },
+            )
+        })
+        .unwrap()
+        .unwrap_err();
+        assert!(err.contains("Turn off review"), "{err}");
+
+        // Verify zero mutations happened.
+        let shop_after = testing::bot(&history, "Shop");
+        assert_eq!(shop_after.sleeping, shop_before.sleeping);
+        assert_eq!(shop_after.revision, shop_before.revision);
+        let agent = bot_agent_settings::for_bot(&history.db().unwrap(), &shop_before.id).unwrap();
+        assert_eq!(agent.autonomy, None);
+        assert_eq!(agent.context_rotation_tokens, None);
+    }
+}

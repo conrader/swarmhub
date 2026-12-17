@@ -466,6 +466,92 @@ fn parse_tool_call(name: &str, args: &Value) -> Result<Action, String> {
             cli::Ask::Playbook { scope, command }
         }
         "bot_list" => cli::Ask::List,
+        "bot_rights_show" => cli::Ask::RightsShow {
+            bot: optional_str(args, "bot"),
+        },
+        "bot_rights_set" => {
+            let allow_groups = match args.get("allow_groups") {
+                None | Some(Value::Null) => None,
+                Some(v) => Some(
+                    v.as_bool()
+                        .ok_or_else(|| "Argument `allow_groups` must be a boolean.".to_owned())?,
+                ),
+            };
+            cli::Ask::RightsSet {
+                provider: required_str(args, "provider")?.to_owned(),
+                bot: required_str(args, "bot")?.to_owned(),
+                access: required_str(args, "access")?.to_owned(),
+                account: optional_str(args, "account"),
+                allow_groups,
+            }
+        }
+        "bot_settings_show" => cli::Ask::SettingsShow {
+            bot: optional_str(args, "bot"),
+        },
+        "bot_settings_set" => {
+            let bot = required_str(args, "bot")?.to_owned();
+            let opt_bool = |key: &str| -> Result<Option<bool>, String> {
+                match args.get(key) {
+                    None | Some(Value::Null) => Ok(None),
+                    Some(v) => v
+                        .as_bool()
+                        .map(Some)
+                        .ok_or_else(|| format!("Argument `{key}` must be a boolean.")),
+                }
+            };
+            let opt_text = |key: &str| -> Result<Option<String>, String> {
+                match args.get(key) {
+                    None | Some(Value::Null) => Ok(None),
+                    Some(Value::String(s)) => Ok(Some(s.clone())),
+                    Some(_) => Err(format!("Argument `{key}` must be a string.")),
+                }
+            };
+            let autonomy = match args.get("autonomy") {
+                None => None,
+                Some(Value::Null) => Some("inherit".to_owned()),
+                Some(Value::String(s)) => Some(s.clone()),
+                Some(_) => {
+                    return Err("Argument `autonomy` must be a string or null.".into());
+                }
+            };
+            let context_rotation_tokens = match args.get("context_rotation_tokens") {
+                None => None,
+                Some(Value::Null) => {
+                    Some(crate::bot_agent_settings::ContextRotationValue::Inherit)
+                }
+                Some(Value::String(s))
+                    if s.trim().eq_ignore_ascii_case("inherit")
+                        || s.trim().eq_ignore_ascii_case("none") =>
+                {
+                    Some(crate::bot_agent_settings::ContextRotationValue::Inherit)
+                }
+                Some(v) => {
+                    let tokens = v.as_i64().ok_or_else(|| {
+                        "Argument `context_rotation_tokens` must be an integer or null.".to_owned()
+                    })?;
+                    Some(crate::bot_agent_settings::ContextRotationValue::Tokens(tokens))
+                }
+            };
+            let edit = super::admin::BotSettingsEdit {
+                template: opt_text("template")?,
+                model: opt_text("model")?,
+                autonomy,
+                auto_mode: opt_bool("auto_mode")?,
+                review_every_tool: opt_bool("review_every_tool")?,
+                document_read_only: opt_bool("document_read_only")?,
+                context_rotation_tokens,
+                sleeping: opt_bool("sleeping")?,
+                takes_messages: opt_bool("takes_messages")?,
+                may_message: opt_bool("may_message")?,
+                takes_initiative: opt_bool("takes_initiative")?,
+                notifications: opt_bool("notifications")?,
+                fallback: opt_bool("fallback")?,
+            };
+            if edit.is_empty() {
+                return Err("Provide at least one setting field to update.".into());
+            }
+            cli::Ask::SettingsSet { bot, edit }
+        }
         "bot_delivery_read" => cli::Ask::DeliveryRead { id: required_id(args, "id")? },
         "bot_ask" => cli::Ask::Send {
             options: Default::default(),
@@ -1026,6 +1112,89 @@ fn tool_definitions() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {},
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "bot_rights_show",
+            "description": "Inspect connected Gmail, Google Drive, Google Calendar, and WhatsApp accounts and per-bot access grants. Main bot can inspect all bots or a specific bot; non-main bots can only inspect their own grants.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "bot": { "type": "string", "description": "Optional bot name or id to filter grants to." }
+                },
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "bot_rights_set",
+            "description": "Main bot only: grant, update, or revoke ('none') a bot's integration access for Gmail, Google Drive, Google Calendar, or WhatsApp.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "provider": {
+                        "type": "string",
+                        "enum": ["gmail", "gdrive", "gcal", "whatsapp"],
+                        "description": "Integration provider."
+                    },
+                    "bot": { "type": "string", "description": "Target bot name or id." },
+                    "access": {
+                        "type": "string",
+                        "description": "Access tier: 'none' to revoke, or a valid provider tier (gmail/whatsapp: 'read', 'read_draft', etc.; gdrive/gcal: 'read', 'read_write')."
+                    },
+                    "account": {
+                        "type": "string",
+                        "description": "Optional account id, email (or phone/label for WhatsApp), or 'all'. May be omitted when only one account is connected; pass a specific account or 'all' when multiple accounts are connected."
+                    },
+                    "allow_groups": {
+                        "type": "boolean",
+                        "description": "WhatsApp only: whether the bot may access group chats."
+                    }
+                },
+                "required": ["provider", "bot", "access"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "bot_settings_show",
+            "description": "Inspect a bot's row settings (template, model, sleeping, messaging, initiative, notifications, fallback), agent settings (autonomy, auto_mode, review_every_tool, document_read_only, context_rotation_tokens, helper_model, command_reviewer), and effective policy. Main bot can inspect any bot; non-main bots can only inspect themselves.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "bot": { "type": "string", "description": "Bot name or id (defaults to caller if omitted)." }
+                },
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "bot_settings_set",
+            "description": "Main bot only: update one or more per-bot settings without overwriting unspecified fields.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "bot": { "type": "string", "description": "Target bot name or id." },
+                    "template": { "type": "string", "description": "Runtime template name." },
+                    "model": { "type": "string", "description": "Model identifier (or empty string to inherit workspace default)." },
+                    "autonomy": {
+                        "type": ["string", "null"],
+                        "enum": ["careful", "balanced", "full", "inherit", null],
+                        "description": "Autonomy level ('careful', 'balanced', 'full', or 'inherit'/null)."
+                    },
+                    "auto_mode": { "type": "boolean", "description": "Whether Auto mode is enabled." },
+                    "review_every_tool": { "type": "boolean", "description": "Whether every tool call requires review." },
+                    "document_read_only": { "type": "boolean", "description": "Lock bot to read-only document access (cannot be disabled once set)." },
+                    "context_rotation_tokens": {
+                        "type": ["integer", "string", "null"],
+                        "description": "Context rotation ceiling between 10000 and 150000 tokens, or null/'inherit' to inherit workspace default."
+                    },
+                    "sleeping": { "type": "boolean", "description": "Whether the bot is sleeping." },
+                    "takes_messages": { "type": "boolean", "description": "Whether other bots may message this bot." },
+                    "may_message": { "type": "boolean", "description": "Whether this bot may message other bots." },
+                    "takes_initiative": { "type": "boolean", "description": "Whether this bot takes initiative." },
+                    "notifications": { "type": "boolean", "description": "Whether notifications are enabled." },
+                    "fallback": { "type": "boolean", "description": "Whether quota fallback is enabled." }
+                },
+                "required": ["bot"],
                 "additionalProperties": false
             }
         },
@@ -1840,6 +2009,10 @@ mod tests {
             "note_delta",
             "note_context_pack",
             "bot_list",
+            "bot_rights_show",
+            "bot_rights_set",
+            "bot_settings_show",
+            "bot_settings_set",
             "bot_delivery_read",
             "bot_ask",
             "bot_tell",
@@ -2378,5 +2551,118 @@ mod tests {
         assert!(
             parse_tool_call("mission_set", &json!({"objective": "", "reason": "   "})).is_err()
         );
+    }
+
+    #[test]
+    fn bot_rights_and_settings_mcp_tools_parse_and_dispatch() {
+        use super::super::{admin, testing, write};
+
+        // Parse validation tests.
+        assert!(parse_tool_call("bot_settings_set", &json!({"bot": "Shop"})).is_err());
+        assert!(
+            parse_tool_call("bot_settings_set", &json!({"bot": "Shop", "sleeping": "yes"})).is_err()
+        );
+        assert!(
+            parse_tool_call(
+                "bot_rights_set",
+                &json!({"provider": "whatsapp", "bot": "Shop", "access": "read", "allow_groups": "yes"})
+            )
+            .is_err()
+        );
+        let reset_rot = parse_tool_call(
+            "bot_settings_set",
+            &json!({"bot": "Shop", "context_rotation_tokens": null, "autonomy": null}),
+        )
+        .unwrap();
+        assert!(matches!(
+            reset_rot,
+            Action::Bot(cli::Ask::SettingsSet { ref bot, ref edit })
+                if bot == "Shop"
+                    && edit.autonomy.as_deref() == Some("inherit")
+                    && edit.context_rotation_tokens == Some(crate::bot_agent_settings::ContextRotationValue::Inherit)
+        ));
+
+        // End-to-end dispatch through handle_message for main vs non-main bot.
+        let (_scratch, history) = testing::journal(&["Jarvis", "Shop"]);
+        history
+            .db()
+            .unwrap()
+            .execute(
+                "INSERT INTO gdrive_accounts(id,email,label,scopes,enabled,vault_token_key,created_ms,updated_ms)
+                 VALUES('gd1','drive@example.com','Main','drive',1,'kd1',100,100)",
+                [],
+            )
+            .unwrap();
+        let jarvis = testing::bot(&history, "Jarvis");
+        let shop = testing::bot(&history, "Shop");
+
+        let call = |actor: &super::super::Bot, name: &str, arguments: Value| {
+            handle_message(
+                &json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":name,"arguments":arguments}}),
+                true,
+                &|action| {
+                    let Action::Bot(ask) = action else {
+                        panic!("expected bot action");
+                    };
+                    write(&history, |ctx| match ask {
+                        cli::Ask::RightsShow { bot } => admin::rights_show(ctx, Some(actor), bot.as_deref()),
+                        cli::Ask::RightsSet { provider, bot, access, account, allow_groups } => {
+                            admin::rights_set(ctx, Some(actor), &provider, &bot, &access, account.as_deref(), allow_groups)
+                        }
+                        cli::Ask::SettingsShow { bot } => admin::settings_show(ctx, Some(actor), bot.as_deref()),
+                        cli::Ask::SettingsSet { bot, edit } => admin::settings_set(ctx, Some(actor), &bot, edit),
+                        other => panic!("unexpected ask: {other:?}"),
+                    })
+                    .unwrap()
+                },
+            )
+            .unwrap()["result"]
+                .clone()
+        };
+
+        // Non-main denied on mutating MCP tools.
+        let denied = call(
+            &shop,
+            "bot_rights_set",
+            json!({"provider": "gdrive", "bot": "Shop", "access": "read"}),
+        );
+        assert_eq!(denied["isError"], true);
+        assert!(denied["content"][0]["text"].as_str().unwrap().contains("Only the main bot"));
+
+        let denied_settings = call(
+            &shop,
+            "bot_settings_set",
+            json!({"bot": "Shop", "sleeping": true}),
+        );
+        assert_eq!(denied_settings["isError"], true);
+
+        // Main bot grants gdrive access, inspects rights, updates settings, inspects settings.
+        let granted = call(
+            &jarvis,
+            "bot_rights_set",
+            json!({"provider": "gdrive", "bot": "Shop", "access": "read_write"}),
+        );
+        assert_eq!(granted["isError"], false);
+
+        let rights = call(&jarvis, "bot_rights_show", json!({"bot": "Shop"}));
+        assert_eq!(rights["isError"], false);
+        let rights_json: Value =
+            serde_json::from_str(rights["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(rights_json["gdrive"][0]["grants"][0]["access"], "read_write");
+
+        let updated = call(
+            &jarvis,
+            "bot_settings_set",
+            json!({"bot": "Shop", "model": "dynamic-mcp-model", "autonomy": "careful", "sleeping": true}),
+        );
+        assert_eq!(updated["isError"], false);
+
+        let shown = call(&jarvis, "bot_settings_show", json!({"bot": "Shop"}));
+        assert_eq!(shown["isError"], false);
+        let shown_json: Value =
+            serde_json::from_str(shown["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(shown_json["bot"]["model"], "dynamic-mcp-model");
+        assert_eq!(shown_json["bot"]["sleeping"], true);
+        assert_eq!(shown_json["agent_settings"]["autonomy"], "careful");
     }
 }

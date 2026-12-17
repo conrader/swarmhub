@@ -11,6 +11,10 @@ pub(crate) const USAGE: &str = "Bots (messages to the other bots of this server;
   swarmhub-herdr bot list                     who you can write to, and what is open
   swarmhub-herdr bot policy show [BOT]
   swarmhub-herdr bot policy set BOT [--internal-spend-cap USD] [--internal-spend-scope ITEM,...] [--ephemeral-tokens BOOL] [--deploy TARGET,...]
+  swarmhub-herdr bot rights show [BOT]        show connected integration accounts and bot grants
+  swarmhub-herdr bot rights set <gmail|gdrive|gcal|whatsapp> BOT ACCESS [--account EMAIL_OR_ID_OR_ALL] [--allow-groups BOOL]   main bot only: grant, update or revoke ('none') integration access
+  swarmhub-herdr bot settings show [BOT]      show a bot's row settings, agent settings and effective policy
+  swarmhub-herdr bot settings set BOT [--template T] [--model M] [--autonomy careful|balanced|full|inherit] [--auto-mode BOOL] [--review-every-tool BOOL] [--document-read-only BOOL] [--context-rotation-tokens N|inherit] [--sleeping BOOL] [--takes-messages BOOL] [--may-message BOOL] [--takes-initiative BOOL] [--notifications BOOL] [--fallback BOOL]   main bot only: patch per-bot settings
   swarmhub-herdr bot playbook [--bot BOT|*] list|show SLUG|upsert JSON_OR_-|verify SLUG|disable SLUG|enable SLUG|seed
       Upsert JSON: slug, title, triggers (keywords, regex, error_codes, always), body_md, optional priority and stale_after_d.
       Playbooks default to your bot. Use --bot '*' for fleet-wide playbooks.
@@ -135,6 +139,18 @@ pub(crate) enum Ask {
     List,
     PolicyShow { bot: Option<String> },
     PolicySet { bot: String, edit: crate::bot_agent_settings::PolicyEdit },
+    RightsShow { bot: Option<String> },
+    RightsSet {
+        provider: String,
+        bot: String,
+        access: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        account: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        allow_groups: Option<bool>,
+    },
+    SettingsShow { bot: Option<String> },
+    SettingsSet { bot: String, edit: super::admin::BotSettingsEdit },
     Playbook { scope: Option<String>, command: super::playbooks::Command },
     DeliveryRead { id: i64 },
     ProjectNote { command: crate::project_notes::Command },
@@ -523,6 +539,153 @@ fn parse(
                 Ask::PolicySet { bot: (*bot).into(), edit }
             }
             _ => return Err("Use bot policy show [BOT] or bot policy set BOT FLAGS.".into()),
+        },
+        ("bot", "rights") => match rest {
+            ["show"] => Ask::RightsShow { bot: None },
+            ["show", bot] => Ask::RightsShow { bot: Some((*bot).into()) },
+            ["set", provider, bot, access, flags @ ..] => {
+                let mut account = None;
+                let mut allow_groups = None;
+                let mut i = 0;
+                while i < flags.len() {
+                    if let Some(value) = flags[i].strip_prefix("--account=") {
+                        if account.is_some() {
+                            return Err("Repeated --account flag.".into());
+                        }
+                        if value.trim().is_empty() {
+                            return Err("Provide a non-empty value for --account.".into());
+                        }
+                        account = Some(value.to_owned());
+                        i += 1;
+                    } else if flags[i] == "--account" {
+                        if account.is_some() {
+                            return Err("Repeated --account flag.".into());
+                        }
+                        let Some(value) = flags.get(i + 1) else {
+                            return Err("Provide a value after --account.".into());
+                        };
+                        if value.trim().is_empty() {
+                            return Err("Provide a non-empty value for --account.".into());
+                        }
+                        account = Some((*value).to_owned());
+                        i += 2;
+                    } else if let Some(value) = flags[i].strip_prefix("--allow-groups=") {
+                        if allow_groups.is_some() {
+                            return Err("Repeated --allow-groups flag.".into());
+                        }
+                        allow_groups = Some(
+                            value
+                                .parse::<bool>()
+                                .map_err(|_| "Use true or false for --allow-groups.")?,
+                        );
+                        i += 1;
+                    } else if flags[i] == "--allow-groups" {
+                        if allow_groups.is_some() {
+                            return Err("Repeated --allow-groups flag.".into());
+                        }
+                        let Some(value) = flags.get(i + 1) else {
+                            return Err("Use true or false after --allow-groups.".into());
+                        };
+                        allow_groups = Some(
+                            value
+                                .parse::<bool>()
+                                .map_err(|_| "Use true or false for --allow-groups.")?,
+                        );
+                        i += 2;
+                    } else {
+                        return Err(format!("Unknown rights flag: {}.", flags[i]));
+                    }
+                }
+                Ask::RightsSet {
+                    provider: (*provider).into(),
+                    bot: (*bot).into(),
+                    access: (*access).into(),
+                    account,
+                    allow_groups,
+                }
+            }
+            _ => {
+                return Err(
+                    "Use bot rights show [BOT] or bot rights set <gmail|gdrive|gcal|whatsapp> BOT ACCESS [--account EMAIL_OR_ID_OR_ALL] [--allow-groups BOOL]."
+                        .into(),
+                );
+            }
+        },
+        ("bot", "settings") => match rest {
+            ["show"] => Ask::SettingsShow { bot: None },
+            ["show", bot] => Ask::SettingsShow { bot: Some((*bot).into()) },
+            ["set", bot, flags @ ..] if !flags.is_empty() => {
+                let mut edit = super::admin::BotSettingsEdit::default();
+                let mut i = 0;
+                while i < flags.len() {
+                    let (flag, value, step) = if let Some((f, v)) = flags[i].split_once('=') {
+                        (f, v, 1)
+                    } else {
+                        let Some(v) = flags.get(i + 1) else {
+                            return Err(format!("Missing value after {}.", flags[i]));
+                        };
+                        (flags[i], *v, 2)
+                    };
+                    let parse_bool = |v: &str, name: &str| {
+                        v.parse::<bool>()
+                            .map_err(|_| format!("Use true or false for {name}."))
+                    };
+                    match flag {
+                        "--template" if edit.template.is_none() => edit.template = Some(value.to_owned()),
+                        "--model" if edit.model.is_none() => edit.model = Some(value.to_owned()),
+                        "--autonomy" if edit.autonomy.is_none() => edit.autonomy = Some(value.to_owned()),
+                        "--auto-mode" if edit.auto_mode.is_none() => {
+                            edit.auto_mode = Some(parse_bool(value, flag)?);
+                        }
+                        "--review-every-tool" if edit.review_every_tool.is_none() => {
+                            edit.review_every_tool = Some(parse_bool(value, flag)?);
+                        }
+                        "--document-read-only" if edit.document_read_only.is_none() => {
+                            edit.document_read_only = Some(parse_bool(value, flag)?);
+                        }
+                        "--context-rotation-tokens" if edit.context_rotation_tokens.is_none() => {
+                            let parsed = if value.eq_ignore_ascii_case("inherit")
+                                || value.eq_ignore_ascii_case("none")
+                            {
+                                crate::bot_agent_settings::ContextRotationValue::Inherit
+                            } else {
+                                let tokens = value.parse::<i64>().map_err(|_| {
+                                    "Use an integer token limit or `inherit` for --context-rotation-tokens."
+                                })?;
+                                crate::bot_agent_settings::ContextRotationValue::Tokens(tokens)
+                            };
+                            edit.context_rotation_tokens = Some(parsed);
+                        }
+                        "--sleeping" if edit.sleeping.is_none() => {
+                            edit.sleeping = Some(parse_bool(value, flag)?);
+                        }
+                        "--takes-messages" if edit.takes_messages.is_none() => {
+                            edit.takes_messages = Some(parse_bool(value, flag)?);
+                        }
+                        "--may-message" if edit.may_message.is_none() => {
+                            edit.may_message = Some(parse_bool(value, flag)?);
+                        }
+                        "--takes-initiative" if edit.takes_initiative.is_none() => {
+                            edit.takes_initiative = Some(parse_bool(value, flag)?);
+                        }
+                        "--notifications" if edit.notifications.is_none() => {
+                            edit.notifications = Some(parse_bool(value, flag)?);
+                        }
+                        "--fallback" if edit.fallback.is_none() => {
+                            edit.fallback = Some(parse_bool(value, flag)?);
+                        }
+                        _ => return Err(format!("Unknown or repeated settings flag: {flag}.")),
+                    }
+                    i += step;
+                }
+                Ask::SettingsSet { bot: (*bot).into(), edit }
+            }
+            _ => {
+                return Err(
+                    "Use bot settings show [BOT] or bot settings set BOT FLAGS."
+                        .into(),
+                );
+            }
         },
         ("bot", "playbook") => {
             use super::playbooks::Command as Playbook;
@@ -956,7 +1119,17 @@ fn person_guidance(ask: &Ask) -> Option<Result<String, String>> {
         return Some(Err("Breaker inspection requires the operator's workspace credentials.".into()));
     }
     if std::env::var_os("SWARMHUB_LAUNCH_KEY").is_some()
-        || !matches!(ask, Ask::PolicyShow { .. } | Ask::PolicySet { .. } | Ask::Playbook { .. } | Ask::Breaker { .. })
+        || !matches!(
+            ask,
+            Ask::PolicyShow { .. }
+                | Ask::PolicySet { .. }
+                | Ask::RightsShow { .. }
+                | Ask::RightsSet { .. }
+                | Ask::SettingsShow { .. }
+                | Ask::SettingsSet { .. }
+                | Ask::Playbook { .. }
+                | Ask::Breaker { .. }
+        )
     {
         return None;
     }
@@ -1606,5 +1779,80 @@ mod tests {
         assert!(parsed("bot", "mission wake").is_err());
         assert!(parsed("bot", "mission wake NetROAS --focus").is_err());
         assert!(parsed("bot", "mission wake NetROAS --focus --cleanup").is_err());
+    }
+
+    #[test]
+    fn parses_bot_rights_and_bot_settings_cli_commands() {
+        assert_eq!(ask("bot", "rights show"), Ask::RightsShow { bot: None });
+        assert_eq!(ask("bot", "rights show Shop"), Ask::RightsShow { bot: Some("Shop".into()) });
+        assert_eq!(
+            ask("bot", "rights set gmail Shop read_draft --account work@example.com"),
+            Ask::RightsSet {
+                provider: "gmail".into(),
+                bot: "Shop".into(),
+                access: "read_draft".into(),
+                account: Some("work@example.com".into()),
+                allow_groups: None,
+            }
+        );
+        assert_eq!(
+            ask("bot", "rights set whatsapp Shop read --account=all --allow-groups true"),
+            Ask::RightsSet {
+                provider: "whatsapp".into(),
+                bot: "Shop".into(),
+                access: "read".into(),
+                account: Some("all".into()),
+                allow_groups: Some(true),
+            }
+        );
+        assert!(parsed("bot", "rights set gmail Shop").is_err());
+        assert!(parsed("bot", "rights set gmail Shop read --account").is_err());
+        assert!(parsed("bot", "rights set gmail Shop read --bogus x").is_err());
+        assert!(parsed("bot", "rights set whatsapp Shop read --allow-groups maybe").is_err());
+
+        assert_eq!(ask("bot", "settings show"), Ask::SettingsShow { bot: None });
+        assert_eq!(ask("bot", "settings show Shop"), Ask::SettingsShow { bot: Some("Shop".into()) });
+        assert_eq!(
+            ask(
+                "bot",
+                "settings set Shop --template swarmhub-codex --model custom-model --autonomy full --auto-mode true --review-every-tool false --document-read-only true --context-rotation-tokens 64000 --sleeping true --takes-messages false --may-message true --takes-initiative false --notifications true --fallback false"
+            ),
+            Ask::SettingsSet {
+                bot: "Shop".into(),
+                edit: super::super::admin::BotSettingsEdit {
+                    template: Some("swarmhub-codex".into()),
+                    model: Some("custom-model".into()),
+                    autonomy: Some("full".into()),
+                    auto_mode: Some(true),
+                    review_every_tool: Some(false),
+                    document_read_only: Some(true),
+                    context_rotation_tokens: Some(
+                        crate::bot_agent_settings::ContextRotationValue::Tokens(64_000)
+                    ),
+                    sleeping: Some(true),
+                    takes_messages: Some(false),
+                    may_message: Some(true),
+                    takes_initiative: Some(false),
+                    notifications: Some(true),
+                    fallback: Some(false),
+                },
+            }
+        );
+        assert_eq!(
+            ask("bot", "settings set Shop --context-rotation-tokens=inherit"),
+            Ask::SettingsSet {
+                bot: "Shop".into(),
+                edit: super::super::admin::BotSettingsEdit {
+                    context_rotation_tokens: Some(
+                        crate::bot_agent_settings::ContextRotationValue::Inherit
+                    ),
+                    ..Default::default()
+                },
+            }
+        );
+        assert!(parsed("bot", "settings set Shop").is_err());
+        assert!(parsed("bot", "settings set Shop --sleeping yes").is_err());
+        assert!(parsed("bot", "settings set Shop --model a --model b").is_err());
+        assert!(parsed("bot", "settings set Shop --unknown x").is_err());
     }
 }
