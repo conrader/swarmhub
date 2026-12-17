@@ -17,7 +17,7 @@ enum ManagementIntent {
                                       "ustaw", "zmień", "zmien", "przełącz", "przelacz", "przestaw", "użyj", "uzyj", "daj", "zamień", "zamien"]
     private static let modelNouns = ["model", "models", "modelu", "modele", "modeli", "engine", "engines",
                                      "silnik", "silnika", "silniki", "silników", "silnikow", "runtime"]
-    private static let programsAndModels = ["codex", "claude", "gemini", "opencode", "gpt", "astra", "sol", "neon",
+    private static let programsAndModels = ["codex", "claude", "antigravity", "agy", "gemini", "opencode", "gpt", "astra", "sol", "neon",
                                             "terra", "sonnet", "opus", "haiku", "fable"]
 
     private static let towards = ["to", "on", "onto", "na", "do"]

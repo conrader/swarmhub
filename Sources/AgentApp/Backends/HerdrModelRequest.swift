@@ -126,7 +126,7 @@ struct HerdrModelRequest: Equatable, Sendable {
         ```
 
         "bots" is "\(allWord)" (every bot on your server, you included) or a list of bot names. "runtime" names the agent \
-        program ("Claude", "Codex", "OpenCode" or "Gemini"); leave it out to keep each bot's program. "model" is a model ID, \
+        program ("Claude", "Codex", "Antigravity", "OpenCode" or "Gemini"); leave it out to keep each bot's program. "model" is a model ID, \
         or the model's name as the person said it: SwarmHub matches it against the models your server offers. \
         "recommended" is the program's recommended model. Give "runtime", "model" or both. \
         "decision" is "\(HerdrBotRequest.decidedWord)" when the person asked for exactly this change in the message you are \
