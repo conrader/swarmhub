@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.8.218 (build 252)
+
+- Adds Telegram integration (Phase 1) supporting both Bot API and Personal MTProto accounts, with per-bot access grants, draft approval workflows, MCP tools, and Mac Integrations Hub management UI.
+- Adds a native Gmail inbound trigger poller (`source="gmail"`) using `historyId` cursors and canonical per-bot read-grant filtering to wake bots on matching new emails.
+- Fixes Browser Box file upload timeouts on modern web apps (`showOpenFilePicker`, detached and Shadow DOM `<input type="file">`, same-origin iframes, and dropzones) and pins the updated multi-arch `swarmhub-browser` container image.
+- Pairs with workspace server 0.2.125.
+
 ## 0.8.217 (build 251)
 
 - Fixes Antigravity live mid-turn steer delivery by flushing queued steers immediately with `alt+m` (including helper soft budget warnings) and tracks thinking-phase tool loops in the main-turn guardrail.
