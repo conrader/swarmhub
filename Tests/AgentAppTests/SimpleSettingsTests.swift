@@ -124,8 +124,11 @@ private final class AttributesOnlyKeyStore: KeyStore, @unchecked Sendable {
     #expect(account.access(for: "Other") == .none)
     #expect(listing.accounts[1].scopeBadge == "Read-only")
     #expect(HerdrGmail.Access.none.label == "Off")
-    #expect(HerdrGmail.Access.read.label == "Read & Search")
+    #expect(HerdrGmail.Access.read.label == "Read")
+    #expect(HerdrGmail.Access.draftOnly.label == "Draft only")
+    #expect(HerdrGmail.Access.sendOnly.label == "Send only")
     #expect(HerdrGmail.Access.readDraft.label == "Read & Draft")
+    #expect(HerdrGmail.Access.readSend.label == "Read & Send")
     #expect((try? HerdrGmail.validatedAccountId("acc_01-ok")) == "acc_01-ok")
     #expect((try? HerdrGmail.validatedAccountId("../bad")) == nil)
 }

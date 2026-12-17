@@ -362,8 +362,34 @@ private struct IntegrationsHubContent: View {
             }
 
             VStack(alignment: .leading, spacing: 8) {
-                Text("Bot Access").font(.subheadline.weight(.semibold))
                 let names = botNames(bots, granted: Array(account.grants.keys))
+                HStack {
+                    Text("Bot Access").font(.subheadline.weight(.semibold))
+                    Spacer()
+                    if provider == .gmail && account.elevatedAccess && !names.isEmpty {
+                        let draftUpdates = HerdrGmail.bulkDraftOnlyUpdates(bots: names) { account.access(for: $0) }
+                        let sendUpdates = HerdrGmail.bulkSendOnlyUpdates(bots: names) { account.access(for: $0) }
+                        HStack(spacing: 6) {
+                            Button("All bots: Draft only") {
+                                perform(.gmail) { client in
+                                    _ = try await client.gmailUpdateGrants(accountId: account.id, grants: draftUpdates)
+                                }
+                            }
+                            .controlSize(.small)
+                            .disabled(draftUpdates.isEmpty)
+                            .help("Set every bot currently Off to Draft only (1-click human-approved send, no inbox read). Existing grants stay unchanged.")
+
+                            Button("All other bots: Send only") {
+                                perform(.gmail) { client in
+                                    _ = try await client.gmailUpdateGrants(accountId: account.id, grants: sendUpdates)
+                                }
+                            }
+                            .controlSize(.small)
+                            .disabled(sendUpdates.isEmpty)
+                            .help("Set every non-reader bot (Off or Draft only) to Send only (autonomous direct send, no inbox read). Bots with Read, Read & Draft, or Read & Send stay unchanged.")
+                        }
+                    }
+                }
                 if names.isEmpty {
                     Text("No bots registered on this server yet.").font(.callout).foregroundStyle(.secondary)
                 }
@@ -443,8 +469,7 @@ private struct IntegrationsHubContent: View {
 
     private func botRow(_ bot: String, account: IntegrationAccount, provider: IntegrationProvider) -> some View {
         let access = account.access(for: bot)
-        let elevated = provider.elevatedAccess
-        let choices: [IntegrationAccess] = account.elevatedAccess || access == elevated ? [.none, .read, elevated] : [.none, .read]
+        let choices = provider.accessChoices(for: account, current: access)
         let allowGroups = account.whatsapp?.grant(for: bot).allowGroups ?? false
         return HStack(spacing: 12) {
             Text(bot).font(.callout)

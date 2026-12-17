@@ -865,6 +865,14 @@ pub(crate) fn launch_dynamic_note(
     let cmd = command();
     let mission = missions::standing(&db, &bot)?;
     let mut note = notes::dynamic_context(&bot, &others, &cmd, holder.as_ref(), &mission);
+    if let Some(gmail_hint) =
+        crate::gmail_integration::prompt_hint_for_bot(&db, &bot.name, Some(&bot.id), &cmd)?
+    {
+        if !note.is_empty() {
+            note.push('\n');
+        }
+        note.push_str(&gmail_hint);
+    }
     if let Some(mem) = memory::compact_for_launch(&db, &bot.id)? {
         if !note.is_empty() {
             note.push_str("\n\n");

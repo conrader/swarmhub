@@ -412,56 +412,94 @@ fn publish_error(error: rusqlite::Error) -> &'static str {
     "Could not keep the email draft."
 }
 
-pub fn publish() -> Result<(), Box<dyn std::error::Error>> {
-    if std::env::args_os().nth(2).is_some() {
-        return Err("Usage: swarmhub-herdr propose-email < draft.json".into());
-    }
-    let (path, launch) = agent::session()?;
-    let input = agent::read_input(REQUEST_LIMIT)?;
+pub(crate) fn publish_for_launch(
+    db: &mut Connection,
+    launch: &str,
+    input: &str,
+) -> Result<bool, String> {
     let draft: Draft =
-        serde_json::from_str(&input).map_err(|_| "Use JSON with to, subject, and body.")?;
+        serde_json::from_str(input).map_err(|_| "Use JSON with to, subject, and body.".to_owned())?;
     let draft = draft
         .normalize()
-        .map_err(|_| "Check the draft addresses, subject, and plain-text body.")?;
-    let fingerprint = digest(&SHA256, &serde_json::to_vec(&draft)?);
-    let mut db = history::connection(&path).map_err(publish_error)?;
+        .map_err(|_| "Check the draft addresses, subject, and plain-text body.".to_owned())?;
+    let encoded = serde_json::to_vec(&draft).map_err(|_| "Could not encode email draft.".to_owned())?;
+    let fingerprint = digest(&SHA256, &encoded);
     let tx = db
         .transaction_with_behavior(TransactionBehavior::Immediate)
-        .map_err(publish_error)?;
+        .map_err(|e| publish_error(e).to_owned())?;
+    match bots::of_launch(&tx, launch).map_err(|e| publish_error(e).to_owned())? {
+        bots::Who::Bot(bot) => {
+            crate::gmail_integration::ensure_bot_can_propose_email(&tx, &bot.name, Some(&bot.id))?;
+        }
+        bots::Who::Helper => {
+            if crate::gmail_integration::has_enabled_gmail_accounts(&tx)
+                .map_err(|e| publish_error(e).to_owned())?
+            {
+                return Err(
+                    "Gmail draft permission is strictly scoped per registered bot and is not granted to helper sessions."
+                        .to_owned(),
+                );
+            }
+        }
+        bots::Who::Nobody => {}
+    }
     if tx
         .query_row(
             "SELECT EXISTS(SELECT 1 FROM email_drafts WHERE launch=?1 AND fingerprint=?2)",
             params![launch, fingerprint.as_ref()],
             |row| row.get::<_, bool>(0),
         )
-        .map_err(publish_error)?
+        .map_err(|e| publish_error(e).to_owned())?
     {
-        println!("This email draft is already in the conversation.");
-        return Ok(());
+        return Ok(false);
     }
     if tx
         .query_row(
             "SELECT count(*) FROM email_drafts WHERE launch=?1 AND state='suggested'",
-            [&launch],
+            [launch],
             |row| row.get::<_, i64>(0),
         )
-        .map_err(publish_error)?
+        .map_err(|e| publish_error(e).to_owned())?
         >= 12
     {
-        return Err("Review an existing email draft before adding more.".into());
+        return Err("Review an existing email draft before adding more.".to_owned());
     }
-    let message: i64 = tx.query_row(
-        "INSERT INTO journal (reply_for,core_id,address,created_ms,agent,kind,state,text,detail,at_ms)
-         SELECT launch_key,core_id,address,created_ms,agent,'reply','received','An email draft was suggested.','Email draft',?2
-           FROM journal WHERE launch_key=?1 RETURNING id",
-        params![launch, now()],
-        |row| row.get(0),
-    ).optional().map_err(publish_error)?.ok_or("The receiving agent session is unavailable.")?;
+    let message: i64 = tx
+        .query_row(
+            "INSERT INTO journal (reply_for,core_id,address,created_ms,agent,kind,state,text,detail,at_ms)
+             SELECT launch_key,core_id,address,created_ms,agent,'reply','received','An email draft was suggested.','Email draft',?2
+               FROM journal WHERE launch_key=?1 RETURNING id",
+            params![launch, now()],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|e| publish_error(e).to_owned())?
+        .ok_or_else(|| "The receiving agent session is unavailable.".to_owned())?;
     tx.execute(
         "INSERT INTO email_drafts(message,launch,recipients,subject,body,fingerprint) VALUES(?1,?2,?3,?4,?5,?6)",
         params![message, launch, draft.to, draft.subject, draft.body, fingerprint.as_ref()],
-    ).map_err(publish_error)?;
-    tx.commit().map_err(publish_error)?;
-    println!("Email draft added to the conversation for review. Nothing was sent.");
-    Ok(())
+    )
+    .map_err(|e| publish_error(e).to_owned())?;
+    tx.commit().map_err(|e| publish_error(e).to_owned())?;
+    Ok(true)
+}
+
+pub fn publish() -> Result<(), Box<dyn std::error::Error>> {
+    if std::env::args_os().nth(2).is_some() {
+        return Err("Usage: swarmhub-herdr propose-email < draft.json".into());
+    }
+    let (path, launch) = agent::session()?;
+    let input = agent::read_input(REQUEST_LIMIT)?;
+    let mut db = history::connection(&path).map_err(publish_error)?;
+    match publish_for_launch(&mut db, &launch, &input) {
+        Ok(true) => {
+            println!("Email draft added to the conversation for review. Nothing was sent.");
+            Ok(())
+        }
+        Ok(false) => {
+            println!("This email draft is already in the conversation.");
+            Ok(())
+        }
+        Err(msg) => Err(msg.into()),
+    }
 }
