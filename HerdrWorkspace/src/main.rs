@@ -108,6 +108,8 @@ mod skills;
 mod skillshare;
 mod slack_events;
 mod task_files;
+mod telegram_integration;
+mod telegram_runtime;
 mod terminal;
 mod todo_steps;
 mod tool_activity;
@@ -416,6 +418,8 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     gmail_integration::start_polling(workspace.clone());
     warm::start_sweeping(workspace.clone());
     whatsapp_bridge::manager_for(&workspace.history).start_enabled_accounts();
+    telegram_runtime::manager_for(&workspace.history)
+        .start_enabled_accounts(workspace.vault.clone());
     service::keep_core_running();
     workspace.history.watch_changes();
     let app = workspace_router(workspace);
@@ -554,6 +558,7 @@ fn workspace_router(workspace: Workspace) -> Router {
         .merge(github_project::routes())
         .merge(vault::routes())
         .merge(whatsapp_integration::routes())
+        .merge(telegram_integration::routes())
         .route("/api/workspace", get(workspace_state))
         .route("/api/remote-hosts", post(add_remote_host))
         .route("/api/health", get(|| async { StatusCode::OK }))

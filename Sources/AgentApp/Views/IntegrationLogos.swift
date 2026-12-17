@@ -13,6 +13,7 @@ struct IntegrationLogo: View {
             case .drive: drive(in: context)
             case .calendar: calendar(in: context)
             case .whatsapp: whatsapp(in: context)
+            case .telegram: telegram(in: context)
             }
         }
         .frame(width: size, height: size)
@@ -101,5 +102,21 @@ struct IntegrationLogo: View {
             path.closeSubpath()
         }
         context.fill(handset, with: .color(.white))
+    }
+
+    private func telegram(in context: GraphicsContext) {
+        let telegramBlue = Color(red: 34.0 / 255, green: 158.0 / 255, blue: 217.0 / 255)
+        let circle = Path(ellipseIn: CGRect(x: 8, y: 8, width: 32, height: 32))
+        context.fill(circle, with: .color(telegramBlue))
+        fill(context, .white, [
+            (33.2, 16.4),
+            (13.8, 24.1),
+            (20.1, 26.5),
+            (30.3, 19.6),
+            (22.2, 27.9),
+            (21.8, 32.8),
+            (25.3, 29.7),
+            (29.8, 33.1),
+        ])
     }
 }

@@ -1001,6 +1001,54 @@ fn parse_tool_call(name: &str, args: &Value) -> Result<Action, String> {
                 mode: optional_str(args, "mode"),
             },
         },
+        "telegram_chats" => cli::Ask::Telegram {
+            command: crate::telegram_integration::Command::Chats {
+                account_id: optional_str(args, "account_id"),
+                limit: args
+                    .get("limit")
+                    .and_then(Value::as_u64)
+                    .and_then(|n| usize::try_from(n).ok()),
+            },
+        },
+        "telegram_search" => cli::Ask::Telegram {
+            command: crate::telegram_integration::Command::Search {
+                account_id: optional_str(args, "account_id"),
+                query: required_str(args, "query")?.to_owned(),
+                chat_id: optional_str(args, "chat_id"),
+                limit: args
+                    .get("limit")
+                    .and_then(Value::as_u64)
+                    .and_then(|n| usize::try_from(n).ok()),
+            },
+        },
+        "telegram_read" => cli::Ask::Telegram {
+            command: crate::telegram_integration::Command::Read {
+                account_id: optional_str(args, "account_id"),
+                chat_id: required_str(args, "chat_id")?.to_owned(),
+                limit: args
+                    .get("limit")
+                    .and_then(Value::as_u64)
+                    .and_then(|n| usize::try_from(n).ok()),
+            },
+        },
+        "telegram_draft" => cli::Ask::Telegram {
+            command: crate::telegram_integration::Command::Draft {
+                account_id: optional_str(args, "account_id"),
+                chat_id: required_str(args, "chat_id")?.to_owned(),
+                recipient_name: optional_str(args, "recipient_name"),
+                body: required_str(args, "body")?.to_owned(),
+                reply_to: optional_str(args, "reply_to"),
+            },
+        },
+        "telegram_send" => cli::Ask::Telegram {
+            command: crate::telegram_integration::Command::Send {
+                account_id: optional_str(args, "account_id"),
+                chat_id: required_str(args, "chat_id")?.to_owned(),
+                recipient_name: optional_str(args, "recipient_name"),
+                body: required_str(args, "body")?.to_owned(),
+                reply_to: optional_str(args, "reply_to"),
+            },
+        },
         other => return Err(format!("Unknown SwarmHub tool `{other}`.")),
     };
     Ok(Action::Bot(ask))
@@ -1202,27 +1250,27 @@ fn tool_definitions_for(include_gmail_read: bool, include_gmail_send: bool) -> V
         },
         {
             "name": "bot_rights_set",
-            "description": "Main bot only: grant, update, or revoke ('none') a bot's integration access for Gmail, Google Drive, Google Calendar, or WhatsApp.",
+            "description": "Main bot only: grant, update, or revoke ('none') a bot's integration access for Gmail, Google Drive, Google Calendar, WhatsApp, or Telegram.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "provider": {
                         "type": "string",
-                        "enum": ["gmail", "gdrive", "gcal", "whatsapp"],
+                        "enum": ["gmail", "gdrive", "gcal", "whatsapp", "telegram"],
                         "description": "Integration provider."
                     },
                     "bot": { "type": "string", "description": "Target bot name or id." },
                     "access": {
                         "type": "string",
-                        "description": "Access tier: 'none' to revoke, or a valid provider tier (gmail/whatsapp: 'read', 'read_draft', etc.; gdrive/gcal: 'read', 'read_write')."
+                        "description": "Access tier: 'none' to revoke, or a valid provider tier (gmail/whatsapp/telegram: 'read'/'read_only', 'read_draft', 'read_send', 'send_only', etc.; gdrive/gcal: 'read', 'read_write')."
                     },
                     "account": {
                         "type": "string",
-                        "description": "Optional account id, email (or phone/label for WhatsApp), or 'all'. May be omitted when only one account is connected; pass a specific account or 'all' when multiple accounts are connected."
+                        "description": "Optional account id, email (or phone/label/@username for WhatsApp/Telegram), or 'all'. May be omitted when only one account is connected; pass a specific account or 'all' when multiple accounts are connected."
                     },
                     "allow_groups": {
                         "type": "boolean",
-                        "description": "WhatsApp only: whether the bot may access group chats."
+                        "description": "WhatsApp and Telegram only: whether the bot may access group chats."
                     }
                 },
                 "required": ["provider", "bot", "access"],
@@ -1896,6 +1944,7 @@ fn tool_definitions_for(include_gmail_read: bool, include_gmail_send: bool) -> V
         include_gmail_send,
     ));
     tools.as_array_mut().unwrap().extend(crate::whatsapp_integration::mcp_definitions());
+    tools.as_array_mut().unwrap().extend(crate::telegram_integration::mcp_definitions());
     tools
 }
 
@@ -2054,7 +2103,7 @@ mod tests {
         )
         .unwrap();
         let tools = listed["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 89);
+        assert_eq!(tools.len(), 94);
 
         let listed_draft_only = handle_message_with_gmail_caps(
             &json!({"jsonrpc":"2.0","id":22,"method":"tools/list"}),
@@ -2070,7 +2119,7 @@ mod tests {
             .iter()
             .map(|t| t["name"].as_str().unwrap())
             .collect();
-        assert_eq!(draft_names.len(), 84);
+        assert_eq!(draft_names.len(), 89);
         for omitted in ["gmail_search", "gmail_read", "gmail_thread", "gmail_wait_code", "gmail_send"] {
             assert!(!draft_names.contains(&omitted), "expected {omitted} omitted for draft_only");
         }
@@ -2089,7 +2138,7 @@ mod tests {
             .iter()
             .map(|t| t["name"].as_str().unwrap())
             .collect();
-        assert_eq!(send_only_names.len(), 85);
+        assert_eq!(send_only_names.len(), 90);
         assert!(send_only_names.contains(&"gmail_send"));
         for omitted in ["gmail_search", "gmail_read", "gmail_thread", "gmail_wait_code"] {
             assert!(!send_only_names.contains(&omitted), "expected {omitted} omitted for send_only");
@@ -2123,6 +2172,11 @@ mod tests {
             "whatsapp_search",
             "whatsapp_read",
             "whatsapp_draft",
+            "telegram_chats",
+            "telegram_search",
+            "telegram_read",
+            "telegram_draft",
+            "telegram_send",
             "note_search",
             "note_get",
             "note_propose",
@@ -2619,6 +2673,67 @@ mod tests {
         ));
         assert!(parse_tool_call("whatsapp_approve", &json!({"draft_id": "abc"})).is_err());
         assert!(parse_tool_call("whatsapp_send", &json!({"chat_jid": "x", "body": "y"})).is_err());
+    }
+
+    #[test]
+    fn mcp_telegram_tools_parse_and_disallow_direct_approve() {
+        let chats = parse_tool_call("telegram_chats", &json!({"limit": 10})).unwrap();
+        assert!(matches!(
+            chats,
+            Action::Bot(cli::Ask::Telegram {
+                command: crate::telegram_integration::Command::Chats { limit: Some(10), .. }
+            })
+        ));
+        let search = parse_tool_call(
+            "telegram_search",
+            &json!({"query": "deploy", "chat_id": "-100123", "limit": 5}),
+        )
+        .unwrap();
+        assert!(matches!(
+            search,
+            Action::Bot(cli::Ask::Telegram {
+                command: crate::telegram_integration::Command::Search { ref query, limit: Some(5), .. }
+            }) if query == "deploy"
+        ));
+        let read = parse_tool_call("telegram_read", &json!({"chat_id": "42"})).unwrap();
+        assert!(matches!(
+            read,
+            Action::Bot(cli::Ask::Telegram {
+                command: crate::telegram_integration::Command::Read { ref chat_id, .. }
+            }) if chat_id == "42"
+        ));
+        let draft = parse_tool_call(
+            "telegram_draft",
+            &json!({"chat_id": "42", "body": "Hi", "reply_to": "9", "recipient_name": "Konrad"}),
+        )
+        .unwrap();
+        assert!(matches!(
+            draft,
+            Action::Bot(cli::Ask::Telegram {
+                command: crate::telegram_integration::Command::Draft {
+                    ref chat_id,
+                    ref reply_to,
+                    ref recipient_name,
+                    ..
+                }
+            }) if chat_id == "42" && reply_to.as_deref() == Some("9") && recipient_name.as_deref() == Some("Konrad")
+        ));
+        let send = parse_tool_call(
+            "telegram_send",
+            &json!({"chat_id": "@konrad", "body": "Shipped", "account_id": "tg1"}),
+        )
+        .unwrap();
+        assert!(matches!(
+            send,
+            Action::Bot(cli::Ask::Telegram {
+                command: crate::telegram_integration::Command::Send {
+                    ref account_id,
+                    ref chat_id,
+                    ..
+                }
+            }) if account_id.as_deref() == Some("tg1") && chat_id == "@konrad"
+        ));
+        assert!(parse_tool_call("telegram_approve", &json!({"draft_id": "abc"})).is_err());
     }
 
     #[test]

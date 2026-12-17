@@ -546,6 +546,12 @@ fn close_at(db: &rusqlite::Connection, now: i64, id: i64, state: &str, note: Opt
                  WHERE card_id = CAST(?1 AS TEXT) AND status = 'pending'",
                 params![id, decided_by, reason, now],
             )?;
+            db.execute(
+                "UPDATE telegram_drafts
+                 SET status = 'cancelled', decided_by = ?2, error = ?3, updated_ms = ?4
+                 WHERE card_id = CAST(?1 AS TEXT) AND status = 'pending'",
+                params![id, decided_by, reason, now],
+            )?;
         }
     }
     Ok(changed == 1)
@@ -687,16 +693,16 @@ fn match_draft_approval(
             return Ok(Some(DraftClick::Verbatim));
         }
         if draft_count_in_reply == 1 && !has_intervening_user_task {
-            let is_wa_draft: bool = db
+            let is_outbound_draft: bool = db
                 .query_row(
-                    "SELECT detail = 'whatsapp_draft' FROM journal WHERE id = ?1",
+                    "SELECT detail IN ('whatsapp_draft', 'telegram_draft') FROM journal WHERE id = ?1",
                     [reply],
                     |row| row.get::<_, Option<bool>>(0),
                 )
                 .optional()?
                 .flatten()
                 .unwrap_or(false);
-            if is_wa_draft {
+            if is_outbound_draft {
                 let has_newer_draft: bool = db.query_row(
                     "SELECT EXISTS(SELECT 1 FROM bot_cards WHERE bot=?1 AND kind='draft' AND reply>?2 AND reply<?3)",
                     params![bot_id, reply, task_id],
@@ -824,6 +830,7 @@ pub(crate) fn evaluate_with_approvals(ctx: &Ctx<'_>) -> rusqlite::Result<(usize,
                         original_channel: mine.as_ref().and_then(|m| m.channel.clone()),
                     };
                     crate::whatsapp_integration::stage_card_approved_draft(ctx.db, ctx.now, &approval)?;
+                    crate::telegram_integration::stage_card_approved_draft(ctx.db, ctx.now, &approval)?;
                     approvals.push(approval);
                 }
             }
