@@ -26,6 +26,13 @@ import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
+import {
+  buildUploadInterceptorScript,
+  executeCdpFileUpload,
+  resolveBoxFilePaths,
+} from "./file-upload.mjs";
+
+export { buildUploadInterceptorScript };
 
 const WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 const V10_KEY = crypto.pbkdf2Sync("peanuts", "saltysalt", 1, 16, "sha1");
@@ -975,6 +982,7 @@ export function startVisualProxy(options = {}) {
   const listenPort = Number(options.listenPort ?? process.env.CDP_LISTEN_PORT ?? 9223);
   const controlPort = Number(options.controlPort ?? process.env.CONTROL_PORT ?? 9224);
   const loginDataPath = options.loginDataPath ?? process.env.LOGIN_DATA_PATH ?? "/profile/Default/Login Data";
+  const filesDir = options.filesDir ?? process.env.SWARMHUB_FILES_DIR ?? "/files";
   const glideDelayMs = Number(options.glideDelayMs ?? process.env.GLIDE_DELAY_MS ?? 150);
   const foregroundThrottleMs = Number(options.foregroundThrottleMs ?? process.env.FOREGROUND_THROTTLE_MS ?? 1000);
 
@@ -985,6 +993,7 @@ export function startVisualProxy(options = {}) {
     lastActiveTargetId: null,
     lastActivatedTargetId: null,
     lastActivatedAt: 0,
+    lastFileChooser: null,
     narration: "",
     narrationTs: 0,
     narrationExplicit: false,
@@ -1153,6 +1162,56 @@ export function startVisualProxy(options = {}) {
     }, { tabIndex });
   }
 
+  async function handleFileUpload(body) {
+    const cancel = Boolean(body?.cancel);
+    const rawPaths = body?.paths;
+    const isCancel =
+      cancel ||
+      rawPaths === undefined ||
+      rawPaths === null ||
+      (Array.isArray(rawPaths) && rawPaths.length === 0);
+
+    // Enforce /files boundary before opening any CDP session (defense in depth).
+    let validatedPaths = rawPaths;
+    if (!isCancel) {
+      const checked = resolveBoxFilePaths(filesDir, rawPaths);
+      if (!checked.ok) {
+        return { ok: false, statusCode: 400, reason: "invalid_paths", error: checked.error };
+      }
+      validatedPaths = checked.paths;
+    }
+
+    const tabIndex = body?.tab !== undefined && body?.tab !== null ? body.tab : null;
+    const chooserHint =
+      state.lastFileChooser && Date.now() - state.lastFileChooser.ts < 15_000
+        ? state.lastFileChooser.targetId
+        : null;
+
+    return withPageCdp(
+      upstreamPort,
+      chooserHint || state.lastActiveTargetId,
+      async (client, target) => {
+        if (target?.id) {
+          state.lastActiveTargetId = target.id;
+          state.lastActivatedTargetId = target.id;
+          state.lastActivatedAt = Date.now();
+          await activateTargetViaBrowserCdp(upstreamPort, target.id);
+          await client.send("Page.bringToFront", {}, 1500).catch(() => {});
+        }
+        return executeCdpFileUpload(client, target, {
+          filesDir,
+          paths: validatedPaths,
+          cancel: isCancel,
+          lastFileChooser: state.lastFileChooser,
+          clearLastFileChooser: () => {
+            state.lastFileChooser = null;
+          },
+        });
+      },
+      { tabIndex },
+    );
+  }
+
   // ---- CDP HTTP + WebSocket Proxy Server ----
   const cdpServer = http.createServer((req, res) => {
     const upReq = http.request(
@@ -1243,7 +1302,7 @@ export function startVisualProxy(options = {}) {
     }
 
     function installOverlay(sessionId) {
-      const script = buildOverlayBootstrapScript(currentOverlayInit());
+      const script = `${buildOverlayBootstrapScript(currentOverlayInit())}\n${buildUploadInterceptorScript()}`;
       sendInternal("Page.addScriptToEvaluateOnNewDocument", { source: script }, sessionId);
       sendInternal("Runtime.evaluate", { expression: script, silent: true }, sessionId);
     }
@@ -1272,6 +1331,9 @@ export function startVisualProxy(options = {}) {
         for (const sid of pageSessions) {
           sendInternal("Runtime.evaluate", { expression: expr, silent: true }, sid);
         }
+      },
+      close() {
+        cleanup();
       },
     };
     activeProxies.add(proxyHandle);
@@ -1306,6 +1368,14 @@ export function startVisualProxy(options = {}) {
         state.lastActiveTargetId = msg.params.targetId;
         state.lastActivatedTargetId = msg.params.targetId;
         state.lastActivatedAt = Date.now();
+      }
+      if (msg.method === "DOM.setFileInputFiles" && state.lastFileChooser) {
+        if (
+          !state.lastFileChooser.backendNodeId ||
+          msg.params?.backendNodeId === state.lastFileChooser.backendNodeId
+        ) {
+          state.lastFileChooser = null;
+        }
       }
 
       if (msg.method === "Input.dispatchMouseEvent" && msg.params) {
@@ -1418,10 +1488,24 @@ export function startVisualProxy(options = {}) {
             state.lastActivatedTargetId = null;
             state.lastActivatedAt = 0;
           }
+          if (detachedTargetId && state.lastFileChooser?.targetId === detachedTargetId) {
+            state.lastFileChooser = null;
+          }
           if (sid) {
             pageSessions.delete(sid);
             sessionTargetIds.delete(sid);
           }
+        } else if (msg && msg.method === "Page.fileChooserOpened") {
+          const sid = typeof msg.sessionId === "string" ? msg.sessionId : "";
+          const targetId = (sid ? sessionTargetIds.get(sid) : null) || state.lastActiveTargetId || null;
+          state.lastFileChooser = {
+            targetId,
+            sessionId: sid,
+            frameId: msg.params?.frameId || null,
+            mode: msg.params?.mode || "selectSingle",
+            backendNodeId: typeof msg.params?.backendNodeId === "number" ? msg.params.backendNodeId : null,
+            ts: Date.now(),
+          };
         }
       }
       if (!clientSocket.destroyed) {
@@ -1509,6 +1593,16 @@ export function startVisualProxy(options = {}) {
       }
     }
 
+    if (req.url === "/file-upload") {
+      try {
+        const result = await handleFileUpload(body);
+        const code = typeof result?.statusCode === "number" ? result.statusCode : 200;
+        return sendJson(code, result);
+      } catch (err) {
+        return sendJson(500, { ok: false, error: err instanceof Error ? err.message : String(err) });
+      }
+    }
+
     return sendJson(404, { ok: false, error: "Not found" });
   });
 
@@ -1523,6 +1617,9 @@ export function startVisualProxy(options = {}) {
           cdpPort: cdpServer.address().port,
           controlPort: controlServer.address().port,
           close: () => {
+            for (const proxy of [...activeProxies]) {
+              proxy.close?.();
+            }
             cdpServer.closeAllConnections?.();
             controlServer.closeAllConnections?.();
             return Promise.all([
