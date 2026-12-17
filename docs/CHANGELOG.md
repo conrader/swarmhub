@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.8.219 (build 253)
+
+- Adds LINE integration (Phase 2) with Messaging API support, per-bot access grants, draft approval workflows, MCP tools, and Mac Integrations Hub management UI.
+- Adds WeChat integration (Phase 3) with Official Account / WeCom support, per-bot access grants, draft approval workflows, MCP tools, and Mac Integrations Hub management UI, completing the Telegram, LINE, and WeChat messaging suite.
+- Makes text file previews selectable and copyable with a dedicated Copy button across chat attachments, reply files, artifacts, and libraries (#49832).
+- Delivers live mid-turn wrap-up steers for queued follow-ups and active-helper turns to reduce turn wait times (#49888).
+- Improves Jarvis mission nudging with quiet-hours enforcement, wake-snapshot objective value guards on mission reports, and `mission_rate` feedback (#10116).
+- Shows live working agent and helper counts beside server load in the sidebar (#33978).
+- Pairs with workspace server 0.2.126.
+
 ## 0.8.218 (build 252)
 
 - Adds Telegram integration (Phase 1) supporting both Bot API and Personal MTProto accounts, with per-bot access grants, draft approval workflows, MCP tools, and Mac Integrations Hub management UI.
