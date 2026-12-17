@@ -43,10 +43,33 @@ enum TranscriptHistory {
         func sequence(_ key: Substring) -> Int? {
             key.hasPrefix(prefix) ? Int(key.dropFirst(prefix.count)) : nil
         }
+        func firstJournal(in saved: ChatMessage) -> Int? {
+            if let ids = saved.metadata["herdrJournal"],
+               let first = ids.split(separator: " ").compactMap(sequence).min() {
+                return first
+            }
+            if let task = saved.metadata[AppStore.herdrTaskIDKey] {
+                return sequence(task[...])
+            }
+            return nil
+        }
+        let orderByJournal = followup || row.role == .user
         var date = receivedAt, index = rows.endIndex, afterEarlierEntry = rows.startIndex
         for (i, saved) in rows.enumerated() {
             if let key = saved.metadata["herdrTeamEntry"], let id = sequence(key[...]) {
-                if followup ? saved.createdAt > row.createdAt : id > entry {
+                let precedes: Bool
+                if followup {
+                    precedes = saved.createdAt > row.createdAt
+                } else if row.role == .user, let journal, let savedJournal = firstJournal(in: saved) {
+                    if saved.role != .user {
+                        precedes = savedJournal >= journal
+                    } else {
+                        precedes = savedJournal > journal || (savedJournal == journal && id > entry)
+                    }
+                } else {
+                    precedes = id > entry
+                }
+                if precedes {
                     index = i
                     // A delayed page can contain genuine older history. Measure its age
                     // against a known server entry, whose placement is on the Mac clock.
@@ -59,9 +82,9 @@ enum TranscriptHistory {
                     break
                 }
                 afterEarlierEntry = i + 1
-            } else if followup, let journal, let ids = saved.metadata["herdrJournal"],
-                      let first = ids.split(separator: " ").compactMap(sequence).min() {
-                if first > journal {
+            } else if orderByJournal, let journal, let first = firstJournal(in: saved) {
+                let precedes = row.role == .user && saved.role != .user ? first >= journal : first > journal
+                if precedes {
                     // Keep the next locally authored question with its reply.
                     let trigger = saved.metadata[TurnKey.forUser]
                     index = rows[afterEarlierEntry..<i].firstIndex {

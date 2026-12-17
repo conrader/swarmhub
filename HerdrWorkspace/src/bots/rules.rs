@@ -2882,6 +2882,143 @@ fn view(db: &Connection, message: Message) -> MessageView {
     }
 }
 
+/// `bot_history.code` for genuine person-authored messages mirrored into the cross-device feed.
+/// Stored under `kind = 'notice'` so SQLite schema 151's CHECK constraint stays untouched, and
+/// projected as JSON `kind = "person"` when clients opt in via `include_person=1`.
+pub(crate) const PERSON_MESSAGE_CODE: &str = "person_message";
+
+fn is_internal_task_text(text: &str) -> bool {
+    let trimmed = text.trim_start();
+    if super::rotation::background_marker(trimmed).is_some() {
+        return true;
+    }
+    if trimmed.starts_with(notes::SERVER_LEAD)
+        || trimmed.starts_with(notes::GIVEN_BACK_LEAD)
+        || trimmed.starts_with(notes::MAIN_LEAD)
+        || trimmed.starts_with("[SwarmHub] Unanswered user message(s):")
+        || trimmed.starts_with("[SwarmHub] Vault request ")
+    {
+        return true;
+    }
+    let first_line = trimmed.lines().next().unwrap_or("");
+    if let Some(rest) = first_line.strip_prefix('[')
+        && let Some(close) = rest.find(']')
+    {
+        let header = &rest[..close];
+        if header.ends_with(", from SwarmHub")
+            || header.ends_with("passed on by SwarmHub")
+            || header.starts_with("Message from the bot")
+            || header.starts_with("Answer from the bot")
+            || header.starts_with("Report from the bot")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn strip_message_tag(s: &str) -> &str {
+    if let Some(rest) = s.strip_prefix("[SwarmHub message #")
+        && let Some((_, after)) = rest.split_once("]\n")
+    {
+        return after.trim();
+    }
+    s
+}
+
+fn strip_attached_files(s: &str) -> &str {
+    const HEADER: &str = "Attached files (name and terminal path):\n";
+    let candidate = if let Some(rest) = s.strip_prefix(HEADER) {
+        Some(("", rest))
+    } else if let Some(at) = s.rfind(&format!("\n\n{HEADER}")) {
+        Some((&s[..at], &s[at + 2 + HEADER.len()..]))
+    } else if let Some(at) = s.rfind(&format!("\n{HEADER}")) {
+        Some((&s[..at], &s[at + 1 + HEADER.len()..]))
+    } else {
+        None
+    };
+    if let Some((before, json_part)) = candidate
+        && serde_json::from_str::<Vec<serde_json::Value>>(json_part.trim()).is_ok()
+    {
+        return before.trim();
+    }
+    s
+}
+
+/// Strips workspace envelopes (message tags, standing instructions, person profile, workspace
+/// notes, dynamic context, attached-file JSON) down to the clean user-authored text while
+/// preserving `"In reply to “...”\n..."` choice-answer quotes and masking secret-shaped tokens.
+pub(crate) fn clean_person_message(raw: &str) -> String {
+    let s = strip_message_tag(raw.trim());
+    let s = strip_attached_files(s);
+    let cleaned = super::rotation::sanitize_task(s, "");
+    let cleaned = strip_message_tag(cleaned.trim());
+    let cleaned = strip_attached_files(cleaned);
+    crate::secret_mask::mask(cleaned.trim())
+}
+
+/// Mirrors a genuine person-authored message for `bot_id` into `bot_history` so other devices
+/// (e.g., Mac desktop syncing mobile iOS sends) see it alongside bot replies. Never increments
+/// `unread` or `notify`, and ignores internal/background/bot-to-bot tasks.
+pub(crate) fn record_person_message(
+    db: &Connection,
+    bot_id: &str,
+    task_id: i64,
+    raw_text: &str,
+    at_ms: i64,
+    has_files: bool,
+) -> rusqlite::Result<Option<i64>> {
+    if super::rotation::background_marker(raw_text).is_some() {
+        return Ok(None);
+    }
+    let cleaned = clean_person_message(raw_text);
+    if is_internal_task_text(&cleaned) || (cleaned.is_empty() && !has_files) {
+        return Ok(None);
+    }
+    db.query_row(
+        "INSERT INTO bot_history (bot,kind,text,at_ms,unread,notify,code,journal)
+         SELECT ?1,'notice',?2,?3,0,0,?4,?5
+         WHERE EXISTS (SELECT 1 FROM bots WHERE id=?1 AND removed_ms IS NULL)
+           AND NOT EXISTS (SELECT 1 FROM bot_history WHERE journal=?5 AND code=?4)
+         RETURNING id",
+        params![bot_id, cleaned, at_ms, PERSON_MESSAGE_CODE, task_id],
+        |row| row.get(0),
+    )
+    .optional()
+}
+
+/// Mirrors a person-authored message sent to a running session identified by `launch_key`.
+/// Skips helpers, unregistered agents, and group-chat member sessions.
+pub(crate) fn record_person_message_for_launch(
+    db: &Connection,
+    launch_key: &str,
+    task_id: i64,
+    raw_text: &str,
+    at_ms: i64,
+    has_files: bool,
+) -> rusqlite::Result<Option<i64>> {
+    let in_group: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM group_members WHERE launch_key=?1)",
+        [launch_key],
+        |row| row.get(0),
+    )?;
+    if in_group {
+        return Ok(None);
+    }
+    let super::Who::Bot(bot) = super::of_launch(db, launch_key)? else {
+        return Ok(None);
+    };
+    record_person_message(db, &bot.id, task_id, raw_text, at_ms, has_files)
+}
+
+/// Removes a mirrored person message if its task was cancelled or failed before delivery.
+pub(crate) fn delete_person_message(db: &Connection, task_id: i64) -> rusqlite::Result<usize> {
+    db.execute(
+        "DELETE FROM bot_history WHERE journal=?1 AND code=?2",
+        params![task_id, PERSON_MESSAGE_CODE],
+    )
+}
+
 /// One line of a bot's history.
 #[derive(Serialize)]
 pub(crate) struct Entry {
@@ -2914,6 +3051,10 @@ pub(crate) struct Entry {
     pub reply_to_id: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reply_to_excerpt: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub client_message_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub files: Option<Vec<String>>,
 }
 
 /// Which lines of the histories to read.
@@ -2925,6 +3066,9 @@ pub(crate) struct Lines<'a> {
     pub after: Option<i64>,
     pub before: Option<i64>,
     pub limit: usize,
+    /// Opt-in flag to include mirrored `person` messages (`code='person_message'`).
+    /// Legacy clients omit it so they never receive `kind='person'` rows.
+    pub include_person: bool,
 }
 
 /// History lines, oldest first: with `after` the first `limit` after it, otherwise the last `limit` (before
@@ -2933,10 +3077,24 @@ pub(crate) fn entries(db: &Connection, lines: &Lines<'_>) -> rusqlite::Result<Ve
     let newest_first = lines.after.is_none() || lines.before.is_some();
     // Avoid scanning the entire workspace history to fill a quiet bot's page.
     let scope = if lines.bot.is_some() { "bot=?3" } else { "?3 IS NULL" };
+    let kind_filter = if lines.include_person {
+        match lines.kind {
+            Some("person") => "code='person_message'",
+            Some("notice") => "kind='notice' AND coalesce(code,'')!='person_message'",
+            Some(_) => "kind=?4",
+            None => "1=1",
+        }
+    } else {
+        match lines.kind {
+            Some("person") => "0=1",
+            Some(_) => "kind=?4 AND coalesce(code,'')!='person_message'",
+            None => "coalesce(code,'')!='person_message'",
+        }
+    };
     let mut rows: Vec<Entry> = db
         .prepare_cached(&format!(
             "SELECT id,bot,kind,text,at_ms,unread,notify,code,journal,checkin,promise,message,final_status_work,final_status_by FROM bot_history
-             WHERE id>?1 AND id<?2 AND {scope} AND (?4 IS NULL OR kind=?4)
+             WHERE id>?1 AND id<?2 AND {scope} AND {kind_filter}
              ORDER BY id {} LIMIT ?5",
             if newest_first { "DESC" } else { "ASC" }
         ))?
@@ -2969,6 +3127,8 @@ pub(crate) fn entries(db: &Connection, lines: &Lines<'_>) -> rusqlite::Result<Ve
                         message: None,
                         reply_to_id: None,
                         reply_to_excerpt: None,
+                        client_message_id: None,
+                        files: None,
                     },
                     row.get::<_, Option<i64>>(11)?,
                 ))
@@ -2977,6 +3137,34 @@ pub(crate) fn entries(db: &Connection, lines: &Lines<'_>) -> rusqlite::Result<Ve
         .collect::<Result<Vec<_>, _>>()?
         .into_iter()
         .map(|(mut entry, about)| {
+            if entry.code.as_deref() == Some(PERSON_MESSAGE_CODE) {
+                entry.kind = "person".to_owned();
+                if let Some(journal_id) = entry.journal {
+                    entry.client_message_id = db
+                        .prepare_cached(
+                            "SELECT coalesce(
+                                NULLIF(j.client_message_id, ''),
+                                (SELECT NULLIF(p.client_id, '') FROM person_pending p WHERE p.task = j.id LIMIT 1),
+                                (SELECT NULLIF(ts.client_id, '') FROM task_status ts WHERE ts.task = j.id LIMIT 1),
+                                (SELECT NULLIF(l.client_id, '') FROM legacy_message_keys l WHERE l.task = j.id LIMIT 1)
+                             )
+                             FROM journal j WHERE j.id = ?1",
+                        )?
+                        .query_row([journal_id], |row| row.get::<_, Option<String>>(0))
+                        .optional()?
+                        .flatten();
+                    let names: Vec<String> = db
+                        .prepare_cached(
+                            "SELECT name FROM direct_task_files WHERE task_id = ?1 ORDER BY id",
+                        )?
+                        .query_map([journal_id], |row| row.get(0))?
+                        .collect::<rusqlite::Result<_>>()?;
+                    if !names.is_empty() {
+                        entry.files = Some(names);
+                    }
+                }
+                return Ok(entry);
+            }
             if entry.code.as_deref() == Some("routine_result") && let Some(result) = entry.journal {
                 entry.page = crate::routines::result_page(db, result)?;
             }

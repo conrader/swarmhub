@@ -58,6 +58,8 @@ extension HerdrClient {
             let message: Exchange?
             var replyToId: Int? = nil
             var replyToExcerpt: String? = nil
+            var clientMessageId: String? = nil
+            var files: [String]? = nil
         }
         let items: [Entry]
         let more: Bool

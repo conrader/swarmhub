@@ -157,6 +157,7 @@ enum NotificationClassifier {
         isWarningTone: Bool,
         isHelper: Bool = false
     ) -> NotificationKind? {
+        if kind == "person" { return nil }
         if isWarningTone { return .failure }
         if kind == "said" {
             let replyKind = classifyReply(text, isHelper: isHelper)
