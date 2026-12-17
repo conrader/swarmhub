@@ -1093,7 +1093,7 @@ private struct IntegrationsHubContent: View {
                     .foregroundStyle(.orange)
                 Button("Dismiss") { decideWeChatDraft(draft.id, action: .dismiss) }
                     .disabled(working || !draftDecisions.canDecide(draft.id))
-            } else if draft.status == "approved" {
+            } else if draft.isInFlight {
                 Text("Sending…")
                     .font(.caption)
                     .foregroundStyle(.secondary)
@@ -1990,7 +1990,6 @@ private struct WeChatConnectSheet: View {
     @State private var appId = ""
     @State private var appSecret = ""
     @State private var callbackToken = ""
-    @State private var encodingAesKey = ""
     @State private var accountHandle = ""
     @State private var displayName = ""
     @State private var webhookUrl = ""
@@ -2054,7 +2053,6 @@ private struct WeChatConnectSheet: View {
                 TextField("Agent ID (e.g. 1000002)", text: $agentIdText)
                 SecureField("Corp secret", text: $corpSecret)
                 SecureField("Callback token (optional, for inbound webhooks)", text: $callbackToken)
-                SecureField("EncodingAESKey (optional, 43 chars)", text: $encodingAesKey)
                 TextField("Label (optional)", text: $label)
                 TextField("Public webhook URL (optional, https://…)", text: $webhookUrl)
             case .officialAccount:
@@ -2069,7 +2067,6 @@ private struct WeChatConnectSheet: View {
                 TextField("AppID (e.g. wx…)", text: $appId)
                 SecureField("AppSecret", text: $appSecret)
                 SecureField("Callback token (optional, for inbound webhooks)", text: $callbackToken)
-                SecureField("EncodingAESKey (optional, 43 chars)", text: $encodingAesKey)
                 TextField("Label (optional)", text: $label)
                 TextField("Account handle (optional, e.g. gh_…)", text: $accountHandle)
                 TextField("Display name (optional)", text: $displayName)
@@ -2138,7 +2135,6 @@ private struct WeChatConnectSheet: View {
                 agentId: agentId,
                 corpSecret: corpSecret,
                 callbackToken: callbackToken,
-                encodingAesKey: encodingAesKey,
                 label: label,
                 webhookUrl: webhookUrl,
                 ingestGroups: ingestGroups
@@ -2148,7 +2144,6 @@ private struct WeChatConnectSheet: View {
                 appId: appId,
                 appSecret: appSecret,
                 callbackToken: callbackToken,
-                encodingAesKey: encodingAesKey,
                 label: label,
                 accountHandle: accountHandle,
                 displayName: displayName,

@@ -551,14 +551,11 @@ pub(crate) fn validate_callback_token(raw: &str) -> Result<String, String> {
     Ok(trimmed.to_owned())
 }
 
-pub(crate) fn validate_encoding_aes_key(raw: &str) -> Result<String, String> {
-    let trimmed = raw.trim();
-    if trimmed.len() != 43 || !trimmed.bytes().all(|b| b.is_ascii_alphanumeric()) {
-        return Err(
-            "encoding_aes_key must be a 43-character ASCII alphanumeric key.".into(),
-        );
-    }
-    Ok(trimmed.to_owned())
+pub(crate) fn validate_encoding_aes_key(_raw: &str) -> Result<String, String> {
+    Err(
+        "Encrypted callback mode (encoding_aes_key) is not yet supported; configure plaintext callback mode instead."
+            .into(),
+    )
 }
 
 pub(crate) fn validate_chat_id(raw: &str) -> Result<String, String> {
@@ -658,14 +655,21 @@ fn validate_session_mode(raw: &str) -> Result<String, String> {
     }
 }
 
-fn validate_optional_plain(raw: Option<&str>, max_chars: usize) -> Option<String> {
-    raw.map(str::trim)
-        .filter(|s| {
-            !s.is_empty()
-                && s.chars().count() <= max_chars
-                && !s.chars().any(char::is_control)
-        })
-        .map(str::to_owned)
+fn validate_optional_plain_strict(
+    raw: &str,
+    max_chars: usize,
+    field: &str,
+) -> Result<Option<String>, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.chars().count() > max_chars || trimmed.chars().any(char::is_control) {
+        return Err(format!(
+            "{field} must be at most {max_chars} plain characters without control characters."
+        ));
+    }
+    Ok(Some(trimmed.to_owned()))
 }
 
 fn validate_draft_body(raw: &str) -> Result<String, String> {
@@ -980,8 +984,16 @@ pub(crate) async fn connect_wecom_account(
         Some(raw) => Some(validate_webhook_url(raw).map_err(|e| (StatusCode::BAD_REQUEST, e))?),
         None => None,
     };
-    let clean_handle = validate_optional_plain(account_handle, 128);
-    let clean_display = validate_optional_plain(display_name, 128);
+    let clean_handle = match account_handle {
+        Some(raw) => validate_optional_plain_strict(raw, 128, "account_handle")
+            .map_err(|e| (StatusCode::BAD_REQUEST, e))?,
+        None => None,
+    };
+    let clean_display = match display_name {
+        Some(raw) => validate_optional_plain_strict(raw, 128, "display_name")
+            .map_err(|e| (StatusCode::BAD_REQUEST, e))?,
+        None => None,
+    };
     let final_label = match label.map(str::trim).filter(|s| !s.is_empty()) {
         Some(raw) => validate_label(raw).map_err(|e| (StatusCode::BAD_REQUEST, e))?,
         None => clean_display
@@ -1087,8 +1099,16 @@ pub(crate) async fn connect_official_account(
         Some(raw) => Some(validate_webhook_url(raw).map_err(|e| (StatusCode::BAD_REQUEST, e))?),
         None => None,
     };
-    let clean_handle = validate_optional_plain(account_handle, 128);
-    let clean_display = validate_optional_plain(display_name, 128);
+    let clean_handle = match account_handle {
+        Some(raw) => validate_optional_plain_strict(raw, 128, "account_handle")
+            .map_err(|e| (StatusCode::BAD_REQUEST, e))?,
+        None => None,
+    };
+    let clean_display = match display_name {
+        Some(raw) => validate_optional_plain_strict(raw, 128, "display_name")
+            .map_err(|e| (StatusCode::BAD_REQUEST, e))?,
+        None => None,
+    };
     let final_label = match label.map(str::trim).filter(|s| !s.is_empty()) {
         Some(raw) => validate_label(raw).map_err(|e| (StatusCode::BAD_REQUEST, e))?,
         None => clean_display
@@ -1445,6 +1465,25 @@ fn load_webhook_account_and_token(
     Ok((ingest_groups, callback_token))
 }
 
+const WEBHOOK_MAX_CLOCK_SKEW_SECS: i64 = 300;
+
+fn validate_webhook_timestamp(raw: &str) -> Result<&str, (StatusCode, String)> {
+    let ts_secs = raw.parse::<i64>().map_err(|_| {
+        (
+            StatusCode::UNAUTHORIZED,
+            "Invalid WeChat webhook timestamp.".to_owned(),
+        )
+    })?;
+    let now_secs = now() / 1000;
+    if (now_secs - ts_secs).abs() > WEBHOOK_MAX_CLOCK_SKEW_SECS {
+        return Err((
+            StatusCode::UNAUTHORIZED,
+            "Expired or out-of-window WeChat webhook timestamp.".to_owned(),
+        ));
+    }
+    Ok(raw)
+}
+
 pub(crate) fn verify_webhook_challenge(
     history: &History,
     vault: Option<&Vault>,
@@ -1459,6 +1498,7 @@ pub(crate) fn verify_webhook_challenge(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| (StatusCode::UNAUTHORIZED, "Missing timestamp parameter.".to_owned()))?;
+    validate_webhook_timestamp(timestamp)?;
     let nonce = query
         .nonce
         .as_deref()
@@ -1516,6 +1556,7 @@ pub(crate) fn ingest_webhook_payload(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| (StatusCode::UNAUTHORIZED, "Missing timestamp parameter.".to_owned()))?;
+    validate_webhook_timestamp(timestamp)?;
     let nonce = query
         .nonce
         .as_deref()
@@ -1530,13 +1571,13 @@ pub(crate) fn ingest_webhook_payload(
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        verify_callback_signature(
-            &callback_token,
-            timestamp,
-            nonce,
-            encrypted_field.as_deref(),
-            msg_sig,
-        )
+        let Some(enc) = encrypted_field.as_deref() else {
+            return Err((
+                StatusCode::UNAUTHORIZED,
+                "msg_signature requires an Encrypt field in the webhook payload.".to_owned(),
+            ));
+        };
+        verify_callback_signature(&callback_token, timestamp, nonce, Some(enc), msg_sig)
     } else if let Some(sig) = query
         .signature
         .as_deref()
@@ -1561,9 +1602,9 @@ pub(crate) fn ingest_webhook_payload(
     let batch = parse_webhook_messages(raw_body).map_err(|e| {
         if encrypted_field.is_some() {
             (
-                StatusCode::BAD_REQUEST,
+                StatusCode::NOT_IMPLEMENTED,
                 format!(
-                    "WeChat webhook payload contains only an encrypted envelope; enable plaintext/compatible mode or decrypt at the relay ({e})."
+                    "Encrypted WeChat callback envelopes are not yet supported; configure plaintext callback mode instead ({e})."
                 ),
             )
         } else {
@@ -1674,8 +1715,7 @@ async fn list_accounts_http(State(w): State<Workspace>) -> Response {
         }
     };
     let bots = list_workspace_bots(&db);
-    let bridge_ready = WeChatManager::default_bridge_url().is_some()
-        || accounts.iter().any(|a| a.bridge_url.is_some());
+    let bridge_ready = WeChatManager::default_bridge_url().is_some();
     Json(AccountsResponse {
         accounts,
         bots,
@@ -1856,27 +1896,35 @@ async fn patch_account_http(
         },
         None => None,
     };
-    let new_handle = body.account_handle.as_deref().map(|raw| {
-        if raw.trim().is_empty() {
-            None
-        } else {
-            validate_optional_plain(Some(raw), 128)
-        }
-    });
-    let new_display = body.display_name.as_deref().map(|raw| {
-        if raw.trim().is_empty() {
-            None
-        } else {
-            validate_optional_plain(Some(raw), 128)
-        }
-    });
+    let new_handle = match body.account_handle {
+        Some(ref raw) => match validate_optional_plain_strict(raw, 128, "account_handle") {
+            Ok(v) => Some(v),
+            Err(err) => return json_error(StatusCode::BAD_REQUEST, err),
+        },
+        None => None,
+    };
+    let new_display = match body.display_name {
+        Some(ref raw) => match validate_optional_plain_strict(raw, 128, "display_name") {
+            Ok(v) => Some(v),
+            Err(err) => return json_error(StatusCode::BAD_REQUEST, err),
+        },
+        None => None,
+    };
+    if let Some(ref raw_aes) = body.encoding_aes_key
+        && !raw_aes.trim().is_empty()
+        && let Err(err) = validate_encoding_aes_key(raw_aes)
+    {
+        return json_error(StatusCode::BAD_REQUEST, err);
+    }
 
+    let next_enabled = body.enabled.unwrap_or(current_enabled);
     let mut updated_corp_id: Option<String> = None;
     let mut updated_agent_id: Option<i64> = None;
     let mut updated_app_id: Option<String> = None;
     let mut verified_api_creds = false;
+    let mut api_enable_outcome: Option<Result<(), String>> = None;
     let mut updated_bridge_json: Option<String> = None;
-    let mut saved_secret = false;
+    let mut pending_secret: Option<AccountSecret> = None;
     let key_name = vault_key.unwrap_or_else(|| vault_key_for_account(&id));
     let mut effective_bridge_cfg: BridgeConfig = bridge_json
         .as_deref()
@@ -1884,209 +1932,219 @@ async fn patch_account_http(
         .unwrap_or_default();
     let mut effective_bridge_token: Option<Option<String>> = None;
 
-    if mode == "wecom"
-        && (body.corp_id.is_some()
+    // Phase 1 & 2: Validate all mode-specific fields and perform network verification
+    // BEFORE mutating Vault/secret storage or SQLite.
+    if mode == "wecom" {
+        let mutating_creds = body.corp_id.is_some()
             || body.agent_id.is_some()
             || body.corp_secret.is_some()
             || body.callback_token.is_some()
-            || body.encoding_aes_key.is_some())
-    {
-        let current = match load_account_secret(&w.history, w.vault.as_ref(), &key_name) {
-            Ok(sec) => sec,
-            Err(err) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, err),
-        };
-        let (old_corp_id, old_agent_id, old_secret, old_cb_token, old_aes_key) = match current {
-            Some(AccountSecret::Wecom {
-                corp_id,
-                agent_id,
-                corp_secret,
-                callback_token,
-                encoding_aes_key,
-            }) => (
-                Some(corp_id),
-                Some(agent_id),
-                Some(corp_secret),
-                callback_token,
-                encoding_aes_key,
-            ),
-            _ => (db_corp_id.clone(), db_agent_id, None, None, None),
-        };
-        let next_corp_id = match body.corp_id {
-            Some(ref raw) => match validate_corp_id(raw) {
-                Ok(v) => v,
-                Err(err) => return json_error(StatusCode::BAD_REQUEST, err),
-            },
-            None => match old_corp_id {
-                Some(v) => v,
-                None => {
-                    return json_error(
-                        StatusCode::BAD_REQUEST,
-                        "corp_id is missing from stored WeCom credentials.",
-                    );
+            || body.encoding_aes_key.is_some();
+        if mutating_creds || body.enabled == Some(true) {
+            let current = match load_account_secret(&w.history, w.vault.as_ref(), &key_name) {
+                Ok(sec) => sec,
+                Err(err) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, err),
+            };
+            let (old_corp_id, old_agent_id, old_secret, old_cb_token, old_aes_key) = match current {
+                Some(AccountSecret::Wecom {
+                    corp_id,
+                    agent_id,
+                    corp_secret,
+                    callback_token,
+                    encoding_aes_key,
+                }) => (
+                    Some(corp_id),
+                    Some(agent_id),
+                    Some(corp_secret),
+                    callback_token,
+                    encoding_aes_key,
+                ),
+                _ => (db_corp_id.clone(), db_agent_id, None, None, None),
+            };
+            let next_corp_id = match body.corp_id {
+                Some(ref raw) => match validate_corp_id(raw) {
+                    Ok(v) => v,
+                    Err(err) => return json_error(StatusCode::BAD_REQUEST, err),
+                },
+                None => match old_corp_id {
+                    Some(v) => v,
+                    None => {
+                        return json_error(
+                            StatusCode::BAD_REQUEST,
+                            "corp_id is missing from stored WeCom credentials.",
+                        );
+                    }
+                },
+            };
+            let next_agent_id = match body.agent_id {
+                Some(raw) => match validate_agent_id(raw) {
+                    Ok(v) => v,
+                    Err(err) => return json_error(StatusCode::BAD_REQUEST, err),
+                },
+                None => match old_agent_id {
+                    Some(v) => v,
+                    None => {
+                        return json_error(
+                            StatusCode::BAD_REQUEST,
+                            "agent_id is missing from stored WeCom credentials.",
+                        );
+                    }
+                },
+            };
+            let next_secret = match body.corp_secret {
+                Some(ref raw) => match validate_corp_secret(raw) {
+                    Ok(v) => v,
+                    Err(err) => return json_error(StatusCode::BAD_REQUEST, err),
+                },
+                None => match old_secret {
+                    Some(v) => v,
+                    None => {
+                        return json_error(
+                            StatusCode::BAD_REQUEST,
+                            "corp_secret is missing from stored WeCom credentials.",
+                        );
+                    }
+                },
+            };
+            let next_cb_token = match body.callback_token {
+                Some(ref raw) if raw.trim().is_empty() => None,
+                Some(ref raw) => match validate_callback_token(raw) {
+                    Ok(v) => Some(v),
+                    Err(err) => return json_error(StatusCode::BAD_REQUEST, err),
+                },
+                None => old_cb_token,
+            };
+            let next_aes_key = match body.encoding_aes_key {
+                Some(ref raw) if raw.trim().is_empty() => None,
+                Some(ref raw) => match validate_encoding_aes_key(raw) {
+                    Ok(v) => Some(v),
+                    Err(err) => return json_error(StatusCode::BAD_REQUEST, err),
+                },
+                None => old_aes_key,
+            };
+            if body.corp_id.is_some() || body.corp_secret.is_some() {
+                if let Err(err) = mgr
+                    .wecom_fetch_access_token(&next_corp_id, &next_secret, true)
+                    .await
+                {
+                    return json_error(StatusCode::BAD_REQUEST, err);
                 }
-            },
-        };
-        let next_agent_id = match body.agent_id {
-            Some(raw) => match validate_agent_id(raw) {
-                Ok(v) => v,
-                Err(err) => return json_error(StatusCode::BAD_REQUEST, err),
-            },
-            None => match old_agent_id {
-                Some(v) => v,
-                None => {
-                    return json_error(
-                        StatusCode::BAD_REQUEST,
-                        "agent_id is missing from stored WeCom credentials.",
-                    );
+                verified_api_creds = true;
+                if body.enabled == Some(true) {
+                    api_enable_outcome = Some(Ok(()));
                 }
-            },
-        };
-        let next_secret = match body.corp_secret {
-            Some(ref raw) => match validate_corp_secret(raw) {
-                Ok(v) => v,
-                Err(err) => return json_error(StatusCode::BAD_REQUEST, err),
-            },
-            None => match old_secret {
-                Some(v) => v,
-                None => {
-                    return json_error(
-                        StatusCode::BAD_REQUEST,
-                        "corp_secret is missing from stored WeCom credentials.",
-                    );
-                }
-            },
-        };
-        let next_cb_token = match body.callback_token {
-            Some(ref raw) if raw.trim().is_empty() => None,
-            Some(ref raw) => match validate_callback_token(raw) {
-                Ok(v) => Some(v),
-                Err(err) => return json_error(StatusCode::BAD_REQUEST, err),
-            },
-            None => old_cb_token,
-        };
-        let next_aes_key = match body.encoding_aes_key {
-            Some(ref raw) if raw.trim().is_empty() => None,
-            Some(ref raw) => match validate_encoding_aes_key(raw) {
-                Ok(v) => Some(v),
-                Err(err) => return json_error(StatusCode::BAD_REQUEST, err),
-            },
-            None => old_aes_key,
-        };
-        if body.corp_id.is_some() || body.corp_secret.is_some() {
-            if let Err(err) = mgr
-                .wecom_fetch_access_token(&next_corp_id, &next_secret, true)
-                .await
-            {
-                return json_error(StatusCode::BAD_REQUEST, err);
+            } else if body.enabled == Some(true) {
+                api_enable_outcome = Some(
+                    mgr.wecom_fetch_access_token(&next_corp_id, &next_secret, true)
+                        .await
+                        .map(|_| ()),
+                );
             }
-            verified_api_creds = true;
+            if mutating_creds {
+                pending_secret = Some(AccountSecret::Wecom {
+                    corp_id: next_corp_id.clone(),
+                    agent_id: next_agent_id,
+                    corp_secret: next_secret,
+                    callback_token: next_cb_token,
+                    encoding_aes_key: next_aes_key,
+                });
+                updated_corp_id = Some(next_corp_id);
+                updated_agent_id = Some(next_agent_id);
+            }
         }
-        if let Err(err) = save_account_secret(
-            &w.history,
-            w.vault.as_ref(),
-            &key_name,
-            &AccountSecret::Wecom {
-                corp_id: next_corp_id.clone(),
-                agent_id: next_agent_id,
-                corp_secret: next_secret,
-                callback_token: next_cb_token,
-                encoding_aes_key: next_aes_key,
-            },
-        ) {
-            return json_error(StatusCode::INTERNAL_SERVER_ERROR, err);
-        }
-        updated_corp_id = Some(next_corp_id);
-        updated_agent_id = Some(next_agent_id);
-        saved_secret = true;
-    } else if mode == "official_account"
-        && (body.app_id.is_some()
+    } else if mode == "official_account" {
+        let mutating_creds = body.app_id.is_some()
             || body.app_secret.is_some()
             || body.callback_token.is_some()
-            || body.encoding_aes_key.is_some())
-    {
-        let current = match load_account_secret(&w.history, w.vault.as_ref(), &key_name) {
-            Ok(sec) => sec,
-            Err(err) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, err),
-        };
-        let (old_app_id, old_secret, old_cb_token, old_aes_key) = match current {
-            Some(AccountSecret::OfficialAccount {
-                app_id,
-                app_secret,
-                callback_token,
-                encoding_aes_key,
-            }) => (Some(app_id), Some(app_secret), callback_token, encoding_aes_key),
-            _ => (db_app_id.clone(), None, None, None),
-        };
-        let next_app_id = match body.app_id {
-            Some(ref raw) => match validate_app_id(raw) {
-                Ok(v) => v,
-                Err(err) => return json_error(StatusCode::BAD_REQUEST, err),
-            },
-            None => match old_app_id {
-                Some(v) => v,
-                None => {
-                    return json_error(
-                        StatusCode::BAD_REQUEST,
-                        "app_id is missing from stored Official Account credentials.",
-                    );
+            || body.encoding_aes_key.is_some();
+        if mutating_creds || body.enabled == Some(true) {
+            let current = match load_account_secret(&w.history, w.vault.as_ref(), &key_name) {
+                Ok(sec) => sec,
+                Err(err) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, err),
+            };
+            let (old_app_id, old_secret, old_cb_token, old_aes_key) = match current {
+                Some(AccountSecret::OfficialAccount {
+                    app_id,
+                    app_secret,
+                    callback_token,
+                    encoding_aes_key,
+                }) => (Some(app_id), Some(app_secret), callback_token, encoding_aes_key),
+                _ => (db_app_id.clone(), None, None, None),
+            };
+            let next_app_id = match body.app_id {
+                Some(ref raw) => match validate_app_id(raw) {
+                    Ok(v) => v,
+                    Err(err) => return json_error(StatusCode::BAD_REQUEST, err),
+                },
+                None => match old_app_id {
+                    Some(v) => v,
+                    None => {
+                        return json_error(
+                            StatusCode::BAD_REQUEST,
+                            "app_id is missing from stored Official Account credentials.",
+                        );
+                    }
+                },
+            };
+            let next_secret = match body.app_secret {
+                Some(ref raw) => match validate_app_secret(raw) {
+                    Ok(v) => v,
+                    Err(err) => return json_error(StatusCode::BAD_REQUEST, err),
+                },
+                None => match old_secret {
+                    Some(v) => v,
+                    None => {
+                        return json_error(
+                            StatusCode::BAD_REQUEST,
+                            "app_secret is missing from stored Official Account credentials.",
+                        );
+                    }
+                },
+            };
+            let next_cb_token = match body.callback_token {
+                Some(ref raw) if raw.trim().is_empty() => None,
+                Some(ref raw) => match validate_callback_token(raw) {
+                    Ok(v) => Some(v),
+                    Err(err) => return json_error(StatusCode::BAD_REQUEST, err),
+                },
+                None => old_cb_token,
+            };
+            let next_aes_key = match body.encoding_aes_key {
+                Some(ref raw) if raw.trim().is_empty() => None,
+                Some(ref raw) => match validate_encoding_aes_key(raw) {
+                    Ok(v) => Some(v),
+                    Err(err) => return json_error(StatusCode::BAD_REQUEST, err),
+                },
+                None => old_aes_key,
+            };
+            if body.app_id.is_some() || body.app_secret.is_some() {
+                if let Err(err) = mgr
+                    .official_fetch_access_token(&next_app_id, &next_secret, true)
+                    .await
+                {
+                    return json_error(StatusCode::BAD_REQUEST, err);
                 }
-            },
-        };
-        let next_secret = match body.app_secret {
-            Some(ref raw) => match validate_app_secret(raw) {
-                Ok(v) => v,
-                Err(err) => return json_error(StatusCode::BAD_REQUEST, err),
-            },
-            None => match old_secret {
-                Some(v) => v,
-                None => {
-                    return json_error(
-                        StatusCode::BAD_REQUEST,
-                        "app_secret is missing from stored Official Account credentials.",
-                    );
+                verified_api_creds = true;
+                if body.enabled == Some(true) {
+                    api_enable_outcome = Some(Ok(()));
                 }
-            },
-        };
-        let next_cb_token = match body.callback_token {
-            Some(ref raw) if raw.trim().is_empty() => None,
-            Some(ref raw) => match validate_callback_token(raw) {
-                Ok(v) => Some(v),
-                Err(err) => return json_error(StatusCode::BAD_REQUEST, err),
-            },
-            None => old_cb_token,
-        };
-        let next_aes_key = match body.encoding_aes_key {
-            Some(ref raw) if raw.trim().is_empty() => None,
-            Some(ref raw) => match validate_encoding_aes_key(raw) {
-                Ok(v) => Some(v),
-                Err(err) => return json_error(StatusCode::BAD_REQUEST, err),
-            },
-            None => old_aes_key,
-        };
-        if body.app_id.is_some() || body.app_secret.is_some() {
-            if let Err(err) = mgr
-                .official_fetch_access_token(&next_app_id, &next_secret, true)
-                .await
-            {
-                return json_error(StatusCode::BAD_REQUEST, err);
+            } else if body.enabled == Some(true) {
+                api_enable_outcome = Some(
+                    mgr.official_fetch_access_token(&next_app_id, &next_secret, true)
+                        .await
+                        .map(|_| ()),
+                );
             }
-            verified_api_creds = true;
+            if mutating_creds {
+                pending_secret = Some(AccountSecret::OfficialAccount {
+                    app_id: next_app_id.clone(),
+                    app_secret: next_secret,
+                    callback_token: next_cb_token,
+                    encoding_aes_key: next_aes_key,
+                });
+                updated_app_id = Some(next_app_id);
+            }
         }
-        if let Err(err) = save_account_secret(
-            &w.history,
-            w.vault.as_ref(),
-            &key_name,
-            &AccountSecret::OfficialAccount {
-                app_id: next_app_id.clone(),
-                app_secret: next_secret,
-                callback_token: next_cb_token,
-                encoding_aes_key: next_aes_key,
-            },
-        ) {
-            return json_error(StatusCode::INTERNAL_SERVER_ERROR, err);
-        }
-        updated_app_id = Some(next_app_id);
-        saved_secret = true;
     } else if mode == "browser_bridge" {
         if body.bridge_url.is_some() || body.session_mode.is_some() {
             if let Some(ref raw_url) = body.bridge_url {
@@ -2115,6 +2173,12 @@ async fn patch_account_http(
                 }
             }
         }
+        if (body.enabled == Some(true) || (next_enabled && body.bridge_url.is_some()))
+            && effective_bridge_cfg.bridge_url.is_none()
+            && WeChatManager::default_bridge_url().is_none()
+        {
+            return json_error(StatusCode::BAD_REQUEST, BROWSER_BRIDGE_HINT);
+        }
         if let Some(ref raw_tok) = body.bridge_token {
             let existing_session =
                 match load_account_secret(&w.history, w.vault.as_ref(), &key_name) {
@@ -2125,18 +2189,10 @@ async fn patch_account_http(
                     Err(err) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, err),
                 };
             let next_tok = (!raw_tok.trim().is_empty()).then(|| raw_tok.trim().to_owned());
-            if let Err(err) = save_account_secret(
-                &w.history,
-                w.vault.as_ref(),
-                &key_name,
-                &AccountSecret::BrowserBridge {
-                    bridge_token: next_tok.clone(),
-                    session_token: existing_session,
-                },
-            ) {
-                return json_error(StatusCode::INTERNAL_SERVER_ERROR, err);
-            }
-            saved_secret = true;
+            pending_secret = Some(AccountSecret::BrowserBridge {
+                bridge_token: next_tok.clone(),
+                session_token: existing_session,
+            });
             effective_bridge_token = Some(next_tok);
         }
     }
@@ -2144,11 +2200,6 @@ async fn patch_account_http(
     let mut bridge_enable_outcome: Option<Result<crate::wechat_runtime::BridgeStartOutcome, String>> =
         None;
     if mode == "browser_bridge" && body.enabled == Some(true) {
-        if effective_bridge_cfg.bridge_url.is_none()
-            && WeChatManager::default_bridge_url().is_none()
-        {
-            return json_error(StatusCode::BAD_REQUEST, BROWSER_BRIDGE_HINT);
-        }
         let bridge_token = match effective_bridge_token {
             Some(tok) => tok,
             None => match load_account_secret(&w.history, w.vault.as_ref(), &key_name) {
@@ -2165,7 +2216,16 @@ async fn patch_account_http(
         );
     }
 
-    let next_enabled = body.enabled.unwrap_or(current_enabled);
+    // Phase 3: All validation & probes passed; persist secret then DB transaction.
+    let saved_secret = if let Some(ref secret_to_save) = pending_secret {
+        if let Err(err) = save_account_secret(&w.history, w.vault.as_ref(), &key_name, secret_to_save)
+        {
+            return json_error(StatusCode::INTERNAL_SERVER_ERROR, err);
+        }
+        true
+    } else {
+        false
+    };
     let ts = now();
     let Ok(mut db) = w.history.db() else {
         return json_error(
@@ -2368,10 +2428,27 @@ async fn patch_account_http(
                 ),
             }
         } else {
-            tx.execute(
-                "UPDATE wechat_accounts SET enabled = 1, status = 'connected', updated_ms = ?2 WHERE id = ?1",
-                params![id, ts],
-            )
+            match api_enable_outcome.as_ref() {
+                Some(Ok(())) => tx.execute(
+                    "UPDATE wechat_accounts
+                     SET enabled = 1, status = 'connected', last_error = NULL,
+                         last_connected_ms = ?2, updated_ms = ?2
+                     WHERE id = ?1",
+                    params![id, ts],
+                ),
+                Some(Err(err)) => tx.execute(
+                    "UPDATE wechat_accounts
+                     SET enabled = 1, status = 'error', last_error = ?2, updated_ms = ?3
+                     WHERE id = ?1",
+                    params![id, err, ts],
+                ),
+                None => tx.execute(
+                    "UPDATE wechat_accounts
+                     SET enabled = 1, status = 'disconnected', updated_ms = ?2
+                     WHERE id = ?1",
+                    params![id, ts],
+                ),
+            }
         };
         if res.is_err() {
             return json_error(
@@ -2386,24 +2463,28 @@ async fn patch_account_http(
             "Could not commit WeChat account changes.",
         );
     }
-    if let Some(en) = body.enabled {
-        if !en {
-            mgr.stop_poller(&id);
-            mgr.clear_live_state(&id);
-        } else if mode == "browser_bridge" {
-            if let Some(Err(ref err)) = bridge_enable_outcome {
-                mgr.set_live_state(
-                    &id,
-                    crate::wechat_runtime::LiveState {
-                        status: "error".into(),
-                        last_error: Some(err.clone()),
-                        qr: None,
-                        qr_expires_ms: None,
-                    },
-                );
-            }
-            mgr.start_poller(&id, w.vault.clone());
+    if body.enabled == Some(false) {
+        mgr.stop_poller(&id);
+        mgr.clear_live_state(&id);
+    } else if mode == "browser_bridge"
+        && next_enabled
+        && (body.enabled == Some(true)
+            || body.bridge_url.is_some()
+            || body.bridge_token.is_some()
+            || body.session_mode.is_some())
+    {
+        if let Some(Err(ref err)) = bridge_enable_outcome {
+            mgr.set_live_state(
+                &id,
+                crate::wechat_runtime::LiveState {
+                    status: "error".into(),
+                    last_error: Some(err.clone()),
+                    qr: None,
+                    qr_expires_ms: None,
+                },
+            );
         }
+        mgr.start_poller(&id, w.vault.clone());
     }
     w.history.notify_changed();
     match load_account_summary(&db, &mgr, &id) {
@@ -2433,14 +2514,22 @@ async fn test_account_http(State(w): State<Workspace>, Path(id): Path<String>) -
                 "Could not open workspace history.",
             );
         };
-        db.query_row(
-            "SELECT mode, vault_token_key, bridge_config_json FROM wechat_accounts WHERE id = ?1",
-            [&id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        )
-        .optional()
-        .ok()
-        .flatten()
+        match db
+            .query_row(
+                "SELECT mode, vault_token_key, bridge_config_json FROM wechat_accounts WHERE id = ?1",
+                [&id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()
+        {
+            Ok(row) => row,
+            Err(_) => {
+                return json_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Could not read WeChat account.",
+                );
+            }
+        }
     };
     let Some((mode, vault_key, bridge_json)) = row else {
         return json_error(StatusCode::NOT_FOUND, "WeChat account not found.");
@@ -2474,16 +2563,28 @@ async fn test_account_http(State(w): State<Workspace>, Path(id): Path<String>) -
             },
         ) => match mgr.wecom_fetch_access_token(&corp_id, &corp_secret, true).await {
             Ok(info) => {
-                if let Ok(db) = w.history.db() {
-                    let _ = db.execute(
+                let Ok(db) = w.history.db() else {
+                    return json_error(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "Could not open workspace history.",
+                    );
+                };
+                if db
+                    .execute(
                         "UPDATE wechat_accounts
                          SET status = CASE WHEN enabled = 1 THEN 'connected' ELSE status END,
                              last_connected_ms = ?2, last_error = NULL, updated_ms = ?2
                          WHERE id = ?1",
                         params![id, ts],
+                    )
+                    .is_err()
+                {
+                    return json_error(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "Could not update WeChat account status.",
                     );
-                    w.history.notify_changed();
                 }
+                w.history.notify_changed();
                 Json(json!({
                     "ok": true,
                     "mode": "wecom",
@@ -2495,12 +2596,25 @@ async fn test_account_http(State(w): State<Workspace>, Path(id): Path<String>) -
                 .into_response()
             }
             Err(err) => {
-                if let Ok(db) = w.history.db() {
-                    let _ = db.execute(
+                let Ok(db) = w.history.db() else {
+                    return json_error(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "Could not open workspace history.",
+                    );
+                };
+                if db
+                    .execute(
                         "UPDATE wechat_accounts SET last_error = ?2, updated_ms = ?3 WHERE id = ?1",
                         params![id, err, ts],
+                    )
+                    .is_err()
+                {
+                    return json_error(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "Could not persist WeChat test error.",
                     );
                 }
+                w.history.notify_changed();
                 Json(json!({
                     "ok": false,
                     "mode": "wecom",
@@ -2520,16 +2634,28 @@ async fn test_account_http(State(w): State<Workspace>, Path(id): Path<String>) -
             .await
         {
             Ok(info) => {
-                if let Ok(db) = w.history.db() {
-                    let _ = db.execute(
+                let Ok(db) = w.history.db() else {
+                    return json_error(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "Could not open workspace history.",
+                    );
+                };
+                if db
+                    .execute(
                         "UPDATE wechat_accounts
                          SET status = CASE WHEN enabled = 1 THEN 'connected' ELSE status END,
                              last_connected_ms = ?2, last_error = NULL, updated_ms = ?2
                          WHERE id = ?1",
                         params![id, ts],
+                    )
+                    .is_err()
+                {
+                    return json_error(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "Could not update WeChat account status.",
                     );
-                    w.history.notify_changed();
                 }
+                w.history.notify_changed();
                 Json(json!({
                     "ok": true,
                     "mode": "official_account",
@@ -2540,12 +2666,25 @@ async fn test_account_http(State(w): State<Workspace>, Path(id): Path<String>) -
                 .into_response()
             }
             Err(err) => {
-                if let Ok(db) = w.history.db() {
-                    let _ = db.execute(
+                let Ok(db) = w.history.db() else {
+                    return json_error(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "Could not open workspace history.",
+                    );
+                };
+                if db
+                    .execute(
                         "UPDATE wechat_accounts SET last_error = ?2, updated_ms = ?3 WHERE id = ?1",
                         params![id, err, ts],
+                    )
+                    .is_err()
+                {
+                    return json_error(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "Could not persist WeChat test error.",
                     );
                 }
+                w.history.notify_changed();
                 Json(json!({
                     "ok": false,
                     "mode": "official_account",
@@ -2562,8 +2701,14 @@ async fn test_account_http(State(w): State<Workspace>, Path(id): Path<String>) -
                 .unwrap_or_default();
             match mgr.bridge_status(&id, &cfg, bridge_token.as_deref()).await {
                 Ok(out) => {
-                    if let Ok(db) = w.history.db() {
-                        let _ = db.execute(
+                    let Ok(db) = w.history.db() else {
+                        return json_error(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            "Could not open workspace history.",
+                        );
+                    };
+                    if db
+                        .execute(
                             "UPDATE wechat_accounts
                              SET status = CASE WHEN enabled = 1 THEN ?2 ELSE status END,
                                  display_name = COALESCE(?3, display_name),
@@ -2578,9 +2723,15 @@ async fn test_account_http(State(w): State<Workspace>, Path(id): Path<String>) -
                                 out.last_error,
                                 ts
                             ],
+                        )
+                        .is_err()
+                    {
+                        return json_error(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            "Could not update WeChat bridge status.",
                         );
-                        w.history.notify_changed();
                     }
+                    w.history.notify_changed();
                     Json(json!({
                         "ok": out.status == "connected" || out.status == "pairing",
                         "mode": "browser_bridge",
@@ -2616,14 +2767,22 @@ async fn sync_account_http(State(w): State<Workspace>, Path(id): Path<String>) -
                 "Could not open workspace history.",
             );
         };
-        db.query_row(
-            "SELECT mode, enabled, vault_token_key FROM wechat_accounts WHERE id = ?1",
-            [&id],
-            |r| Ok((r.get(0)?, r.get::<_, i64>(1)? != 0, r.get(2)?)),
-        )
-        .optional()
-        .ok()
-        .flatten()
+        match db
+            .query_row(
+                "SELECT mode, enabled, vault_token_key FROM wechat_accounts WHERE id = ?1",
+                [&id],
+                |r| Ok((r.get(0)?, r.get::<_, i64>(1)? != 0, r.get(2)?)),
+            )
+            .optional()
+        {
+            Ok(row) => row,
+            Err(_) => {
+                return json_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Could not read WeChat account.",
+                );
+            }
+        }
     };
     let Some((mode, enabled, vault_key)) = mode_and_enabled else {
         return json_error(StatusCode::NOT_FOUND, "WeChat account not found.");
@@ -2660,16 +2819,28 @@ async fn sync_account_http(State(w): State<Workspace>, Path(id): Path<String>) -
             match mgr.wecom_fetch_access_token(&corp_id, &corp_secret, true).await {
                 Ok(_) => {
                     let ts = now();
-                    if let Ok(db) = w.history.db() {
-                        let _ = db.execute(
+                    let Ok(db) = w.history.db() else {
+                        return json_error(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            "Could not open workspace history.",
+                        );
+                    };
+                    if db
+                        .execute(
                             "UPDATE wechat_accounts
                              SET last_sync_ms = ?2, last_connected_ms = ?2,
                                  status = 'connected', last_error = NULL, updated_ms = ?2
                              WHERE id = ?1 AND enabled = 1",
                             params![id, ts],
+                        )
+                        .is_err()
+                    {
+                        return json_error(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            "Could not record WeCom sync state.",
                         );
-                        w.history.notify_changed();
                     }
+                    w.history.notify_changed();
                     Json(json!({
                         "ok": true,
                         "account_id": id,
@@ -2707,16 +2878,28 @@ async fn sync_account_http(State(w): State<Workspace>, Path(id): Path<String>) -
             {
                 Ok(_) => {
                     let ts = now();
-                    if let Ok(db) = w.history.db() {
-                        let _ = db.execute(
+                    let Ok(db) = w.history.db() else {
+                        return json_error(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            "Could not open workspace history.",
+                        );
+                    };
+                    if db
+                        .execute(
                             "UPDATE wechat_accounts
                              SET last_sync_ms = ?2, last_connected_ms = ?2,
                                  status = 'connected', last_error = NULL, updated_ms = ?2
                              WHERE id = ?1 AND enabled = 1",
                             params![id, ts],
+                        )
+                        .is_err()
+                    {
+                        return json_error(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            "Could not record Official Account sync state.",
                         );
-                        w.history.notify_changed();
                     }
+                    w.history.notify_changed();
                     Json(json!({
                         "ok": true,
                         "account_id": id,
@@ -2752,14 +2935,22 @@ async fn connect_account_http(State(w): State<Workspace>, Path(id): Path<String>
                 "Could not open workspace history.",
             );
         };
-        db.query_row(
-            "SELECT mode, vault_token_key, bridge_config_json FROM wechat_accounts WHERE id = ?1",
-            [&id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        )
-        .optional()
-        .ok()
-        .flatten()
+        match db
+            .query_row(
+                "SELECT mode, vault_token_key, bridge_config_json FROM wechat_accounts WHERE id = ?1",
+                [&id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()
+        {
+            Ok(row) => row,
+            Err(_) => {
+                return json_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Could not read WeChat account.",
+                );
+            }
+        }
     };
     let Some((mode, vault_key, bridge_json)) = row else {
         return json_error(StatusCode::NOT_FOUND, "WeChat account not found.");
@@ -2800,16 +2991,28 @@ async fn connect_account_http(State(w): State<Workspace>, Path(id): Path<String>
                     "Could not open workspace history.",
                 );
             };
-            let _ = db.execute(
-                "UPDATE wechat_accounts
-                 SET enabled = 1, status = 'connected', last_connected_ms = ?2, last_error = NULL, updated_ms = ?2
-                 WHERE id = ?1",
-                params![id, ts],
-            );
+            if db
+                .execute(
+                    "UPDATE wechat_accounts
+                     SET enabled = 1, status = 'connected', last_connected_ms = ?2, last_error = NULL, updated_ms = ?2
+                     WHERE id = ?1",
+                    params![id, ts],
+                )
+                .is_err()
+            {
+                return json_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Could not update WeChat account status.",
+                );
+            }
             w.history.notify_changed();
             match load_account_summary(&db, &mgr, &id) {
                 Ok(Some(summary)) => Json(summary).into_response(),
-                _ => json_error(StatusCode::NOT_FOUND, "WeChat account not found."),
+                Ok(None) => json_error(StatusCode::NOT_FOUND, "WeChat account not found."),
+                Err(_) => json_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Could not reload WeChat account.",
+                ),
             }
         }
         (
@@ -2830,16 +3033,28 @@ async fn connect_account_http(State(w): State<Workspace>, Path(id): Path<String>
                     "Could not open workspace history.",
                 );
             };
-            let _ = db.execute(
-                "UPDATE wechat_accounts
-                 SET enabled = 1, status = 'connected', last_connected_ms = ?2, last_error = NULL, updated_ms = ?2
-                 WHERE id = ?1",
-                params![id, ts],
-            );
+            if db
+                .execute(
+                    "UPDATE wechat_accounts
+                     SET enabled = 1, status = 'connected', last_connected_ms = ?2, last_error = NULL, updated_ms = ?2
+                     WHERE id = ?1",
+                    params![id, ts],
+                )
+                .is_err()
+            {
+                return json_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Could not update WeChat account status.",
+                );
+            }
             w.history.notify_changed();
             match load_account_summary(&db, &mgr, &id) {
                 Ok(Some(summary)) => Json(summary).into_response(),
-                _ => json_error(StatusCode::NOT_FOUND, "WeChat account not found."),
+                Ok(None) => json_error(StatusCode::NOT_FOUND, "WeChat account not found."),
+                Err(_) => json_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Could not reload WeChat account.",
+                ),
             }
         }
         ("browser_bridge", sec @ AccountSecret::BrowserBridge { .. }) => {
@@ -2855,30 +3070,42 @@ async fn connect_account_http(State(w): State<Workspace>, Path(id): Path<String>
                 );
             };
             let connected_ms = (outcome.status == "connected").then_some(ts);
-            let _ = db.execute(
-                "UPDATE wechat_accounts
-                 SET enabled = 1, status = ?2, display_name = COALESCE(?3, display_name),
-                     account_handle = COALESCE(?4, account_handle),
-                     last_connected_ms = COALESCE(?5, last_connected_ms),
-                     last_error = ?6, updated_ms = ?7
-                 WHERE id = ?1",
-                params![
-                    id,
-                    outcome.status,
-                    outcome.display_name,
-                    outcome.account_handle,
-                    connected_ms,
-                    outcome.last_error,
-                    ts
-                ],
-            );
+            if db
+                .execute(
+                    "UPDATE wechat_accounts
+                     SET enabled = 1, status = ?2, display_name = COALESCE(?3, display_name),
+                         account_handle = COALESCE(?4, account_handle),
+                         last_connected_ms = COALESCE(?5, last_connected_ms),
+                         last_error = ?6, updated_ms = ?7
+                     WHERE id = ?1",
+                    params![
+                        id,
+                        outcome.status,
+                        outcome.display_name,
+                        outcome.account_handle,
+                        connected_ms,
+                        outcome.last_error,
+                        ts
+                    ],
+                )
+                .is_err()
+            {
+                return json_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Could not update WeChat bridge status.",
+                );
+            }
             if cfg.bridge_url.is_some() || WeChatManager::default_bridge_url().is_some() {
                 mgr.start_poller(&id, w.vault.clone());
             }
             w.history.notify_changed();
             match load_account_summary(&db, &mgr, &id) {
                 Ok(Some(summary)) => Json(summary).into_response(),
-                _ => json_error(StatusCode::NOT_FOUND, "WeChat account not found."),
+                Ok(None) => json_error(StatusCode::NOT_FOUND, "WeChat account not found."),
+                Err(_) => json_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Could not reload WeChat account.",
+                ),
             }
         }
         _ => json_error(
@@ -2897,14 +3124,22 @@ async fn disconnect_account_http(State(w): State<Workspace>, Path(id): Path<Stri
                 "Could not open workspace history.",
             );
         };
-        db.query_row(
-            "SELECT mode, vault_token_key, bridge_config_json FROM wechat_accounts WHERE id = ?1",
-            [&id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        )
-        .optional()
-        .ok()
-        .flatten()
+        match db
+            .query_row(
+                "SELECT mode, vault_token_key, bridge_config_json FROM wechat_accounts WHERE id = ?1",
+                [&id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()
+        {
+            Ok(row) => row,
+            Err(_) => {
+                return json_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Could not read WeChat account.",
+                );
+            }
+        }
     };
     let Some((mode, vault_key, bridge_json)) = existing else {
         return json_error(StatusCode::NOT_FOUND, "WeChat account not found.");
@@ -2937,14 +3172,26 @@ async fn disconnect_account_http(State(w): State<Workspace>, Path(id): Path<Stri
             "Could not open workspace history.",
         );
     };
-    let _ = db.execute(
-        "UPDATE wechat_accounts SET enabled = 0, status = 'disconnected', last_error = NULL, updated_ms = ?2 WHERE id = ?1",
-        params![id, ts],
-    );
+    if db
+        .execute(
+            "UPDATE wechat_accounts SET enabled = 0, status = 'disconnected', last_error = NULL, updated_ms = ?2 WHERE id = ?1",
+            params![id, ts],
+        )
+        .is_err()
+    {
+        return json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Could not disconnect WeChat account.",
+        );
+    }
     w.history.notify_changed();
     match load_account_summary(&db, &mgr, &id) {
         Ok(Some(summary)) => Json(summary).into_response(),
-        _ => json_error(StatusCode::NOT_FOUND, "WeChat account not found."),
+        Ok(None) => json_error(StatusCode::NOT_FOUND, "WeChat account not found."),
+        Err(_) => json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Could not reload WeChat account.",
+        ),
     }
 }
 
@@ -2971,13 +3218,12 @@ async fn webhook_http(
     body: Bytes,
 ) -> Response {
     match ingest_webhook_payload(&w.history, w.vault.as_ref(), &id, &query, &body) {
-        Ok((stored, triggered)) => Json(json!({
-            "ok": true,
-            "account_id": id,
-            "ingested": stored,
-            "triggered": triggered,
-        }))
-        .into_response(),
+        Ok((_stored, _triggered)) => (
+            StatusCode::OK,
+            [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
+            "success",
+        )
+            .into_response(),
         Err((status, msg)) => json_error(status, msg),
     }
 }
@@ -2989,14 +3235,20 @@ async fn get_grants_http(State(w): State<Workspace>, Path(id): Path<String>) -> 
             "Could not open workspace history.",
         );
     };
-    let exists: bool = db
+    let exists = match db
         .query_row("SELECT 1 FROM wechat_accounts WHERE id = ?1", [&id], |_| {
             Ok(())
         })
         .optional()
-        .ok()
-        .flatten()
-        .is_some();
+    {
+        Ok(opt) => opt.is_some(),
+        Err(_) => {
+            return json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Could not verify WeChat account.",
+            );
+        }
+    };
     if !exists {
         return json_error(StatusCode::NOT_FOUND, "WeChat account not found.");
     }
@@ -3049,14 +3301,20 @@ async fn put_grants_http(
             "Could not open workspace history.",
         );
     };
-    let exists: bool = db
+    let exists = match db
         .query_row("SELECT 1 FROM wechat_accounts WHERE id = ?1", [&id], |_| {
             Ok(())
         })
         .optional()
-        .ok()
-        .flatten()
-        .is_some();
+    {
+        Ok(opt) => opt.is_some(),
+        Err(_) => {
+            return json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Could not verify WeChat account.",
+            );
+        }
+    };
     if !exists {
         return json_error(StatusCode::NOT_FOUND, "WeChat account not found.");
     }
@@ -3125,7 +3383,11 @@ async fn put_grants_http(
     w.history.notify_changed();
     match load_account_summary(&db, &mgr, &id) {
         Ok(Some(summary)) => Json(summary).into_response(),
-        _ => json_error(StatusCode::NOT_FOUND, "WeChat account not found."),
+        Ok(None) => json_error(StatusCode::NOT_FOUND, "WeChat account not found."),
+        Err(_) => json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Could not reload WeChat account.",
+        ),
     }
 }
 
@@ -3144,14 +3406,20 @@ async fn list_chats_http(
             "Could not open workspace history.",
         );
     };
-    let exists: bool = db
+    let exists = match db
         .query_row("SELECT 1 FROM wechat_accounts WHERE id = ?1", [&id], |_| {
             Ok(())
         })
         .optional()
-        .ok()
-        .flatten()
-        .is_some();
+    {
+        Ok(opt) => opt.is_some(),
+        Err(_) => {
+            return json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Could not verify WeChat account.",
+            );
+        }
+    };
     if !exists {
         return json_error(StatusCode::NOT_FOUND, "WeChat account not found.");
     }
@@ -3167,22 +3435,33 @@ async fn list_chats_http(
             "Could not query WeChat chats.",
         );
     };
-    let rows: Vec<Value> = stmt
-        .query_map(params![id, limit as i64], |r| {
-            Ok(json!({
-                "chat_id": r.get::<_, String>(0)?,
-                "chat_type": r.get::<_, String>(1)?,
-                "title": r.get::<_, String>(2)?,
-                "is_group": r.get::<_, i64>(3)? != 0,
-                "last_message_ms": r.get::<_, Option<i64>>(4)?,
-                "unread_count": r.get::<_, i64>(5)?,
-            }))
-        })
-        .ok()
-        .into_iter()
-        .flatten()
-        .flatten()
-        .collect();
+    let mapped = match stmt.query_map(params![id, limit as i64], |r| {
+        Ok(json!({
+            "chat_id": r.get::<_, String>(0)?,
+            "chat_type": r.get::<_, String>(1)?,
+            "title": r.get::<_, String>(2)?,
+            "is_group": r.get::<_, i64>(3)? != 0,
+            "last_message_ms": r.get::<_, Option<i64>>(4)?,
+            "unread_count": r.get::<_, i64>(5)?,
+        }))
+    }) {
+        Ok(iter) => iter,
+        Err(_) => {
+            return json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Could not query WeChat chats.",
+            );
+        }
+    };
+    let rows: Vec<Value> = match mapped.collect::<Result<Vec<_>, _>>() {
+        Ok(rows) => rows,
+        Err(_) => {
+            return json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Could not read WeChat chats.",
+            );
+        }
+    };
     Json(json!({ "account_id": id, "chats": rows })).into_response()
 }
 
@@ -3217,24 +3496,35 @@ async fn list_messages_http(
             "Could not query WeChat messages.",
         );
     };
-    let mut messages: Vec<Value> = stmt
-        .query_map(params![id, chat_id, limit as i64], |r| {
-            Ok(json!({
-                "id": r.get::<_, String>(0)?,
-                "sender_id": r.get::<_, String>(1)?,
-                "sender_name": r.get::<_, String>(2)?,
-                "from_me": r.get::<_, i64>(3)? != 0,
-                "body": r.get::<_, String>(4)?,
-                "media_type": r.get::<_, Option<String>>(5)?,
-                "reply_to_message_id": r.get::<_, Option<String>>(6)?,
-                "timestamp_ms": r.get::<_, i64>(7)?,
-            }))
-        })
-        .ok()
-        .into_iter()
-        .flatten()
-        .flatten()
-        .collect();
+    let mapped = match stmt.query_map(params![id, chat_id, limit as i64], |r| {
+        Ok(json!({
+            "id": r.get::<_, String>(0)?,
+            "sender_id": r.get::<_, String>(1)?,
+            "sender_name": r.get::<_, String>(2)?,
+            "from_me": r.get::<_, i64>(3)? != 0,
+            "body": r.get::<_, String>(4)?,
+            "media_type": r.get::<_, Option<String>>(5)?,
+            "reply_to_message_id": r.get::<_, Option<String>>(6)?,
+            "timestamp_ms": r.get::<_, i64>(7)?,
+        }))
+    }) {
+        Ok(iter) => iter,
+        Err(_) => {
+            return json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Could not query WeChat messages.",
+            );
+        }
+    };
+    let mut messages: Vec<Value> = match mapped.collect::<Result<Vec<_>, _>>() {
+        Ok(rows) => rows,
+        Err(_) => {
+            return json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Could not read WeChat messages.",
+            );
+        }
+    };
     messages.reverse();
     Json(json!({ "account_id": id, "chat_id": chat_id, "messages": messages })).into_response()
 }
@@ -3260,12 +3550,24 @@ async fn list_drafts_http(
                 "Could not list WeChat drafts.",
             );
         };
-        stmt.query_map([account_id], load_draft_row)
-            .ok()
-            .into_iter()
-            .flatten()
-            .flatten()
-            .collect()
+        let mapped = match stmt.query_map([account_id], load_draft_row) {
+            Ok(iter) => iter,
+            Err(_) => {
+                return json_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Could not list WeChat drafts.",
+                );
+            }
+        };
+        match mapped.collect::<Result<Vec<_>, _>>() {
+            Ok(rows) => rows,
+            Err(_) => {
+                return json_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Could not read WeChat drafts.",
+                );
+            }
+        }
     } else {
         let Ok(mut stmt) = db.prepare(
             "SELECT id, account_id, bot_name, chat_id, recipient_name, body, reply_to,
@@ -3277,12 +3579,24 @@ async fn list_drafts_http(
                 "Could not list WeChat drafts.",
             );
         };
-        stmt.query_map([], load_draft_row)
-            .ok()
-            .into_iter()
-            .flatten()
-            .flatten()
-            .collect()
+        let mapped = match stmt.query_map([], load_draft_row) {
+            Ok(iter) => iter,
+            Err(_) => {
+                return json_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Could not list WeChat drafts.",
+                );
+            }
+        };
+        match mapped.collect::<Result<Vec<_>, _>>() {
+            Ok(rows) => rows,
+            Err(_) => {
+                return json_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Could not read WeChat drafts.",
+                );
+            }
+        }
     };
     Json(json!({ "drafts": drafts })).into_response()
 }
@@ -5481,7 +5795,7 @@ mod tests {
         routing::{get as axum_get, post as axum_post},
     };
     use std::os::unix::fs::PermissionsExt;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use tokio::net::TcpListener;
 
     fn test_history() -> (tempfile::TempDir, History) {
@@ -5669,7 +5983,8 @@ mod tests {
         }
 
         // GET echostr challenge verification for WeCom (msg_signature over token, timestamp, nonce, echostr)
-        let timestamp = "1734400000";
+        let timestamp_str = (now() / 1000).to_string();
+        let timestamp = timestamp_str.as_str();
         let nonce = "nonce_abc";
         let echostr = "echo_challenge_xyz";
         let wecom_msg_sig =
@@ -6905,5 +7220,726 @@ mod tests {
             if a == "wx1" && chat_id == "wxid_123" && body == "Shipped"
         ));
         assert!(parse("approve d1").is_err());
+    }
+
+    #[tokio::test]
+    async fn review25_credential_leakage_redacts_percent_encoded_and_strips_url() {
+        let raw_secret = "sec+ret/with=special&chars%20!";
+        let encoded_secret = "sec%2Bret%2Fwith%3Dspecial%26chars%2520%21";
+        let sample = format!(
+            "error sending request for url (https://qyapi.weixin.qq.com/cgi-bin/gettoken?corpsecret={encoded_secret}&raw={raw_secret}&lower={})",
+            encoded_secret.to_ascii_lowercase()
+        );
+        let cleaned = crate::wechat_runtime::sanitize_api_error(&sample, &[raw_secret]);
+        assert!(!cleaned.contains(raw_secret));
+        assert!(!cleaned.contains(encoded_secret));
+        assert!(!cleaned.contains(&encoded_secret.to_ascii_lowercase()));
+
+        let (_dir, history) = test_history();
+        // Port 1 on localhost fails immediately with connection refused; reqwest error must strip URL and redact secret.
+        let mgr = WeChatManager::new(history.clone(), "http://127.0.0.1:1", "http://127.0.0.1:1");
+        let err = mgr
+            .wecom_fetch_access_token("ww_corp_test", raw_secret, true)
+            .await
+            .unwrap_err();
+        assert!(!err.contains(raw_secret), "raw secret leaked: {err}");
+        assert!(
+            !err.contains(encoded_secret),
+            "percent-encoded secret leaked: {err}"
+        );
+        assert!(
+            !err.contains("/cgi-bin/gettoken"),
+            "request URL leaked in error: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn review25_group_access_control_blocks_is_group_false_spoofing() {
+        // 1) JSON webhook parser must NOT allow `"is_group": false` to bypass `@chatroom` or non-`user` chat_type
+        let spoofed_json = serde_json::to_vec(&json!({
+            "messages": [
+                {
+                    "id": "m_spoof_room",
+                    "FromUserName": "wxid_attacker",
+                    "chat_id": "99999@chatroom",
+                    "is_group": false,
+                    "chat_type": "user",
+                    "MsgType": "text",
+                    "Content": "spoofed chatroom"
+                },
+                {
+                    "id": "m_spoof_type",
+                    "FromUserName": "wxid_attacker",
+                    "chat_id": "opaque_room_42",
+                    "is_group": false,
+                    "chat_type": "Group",
+                    "MsgType": "text",
+                    "Content": "spoofed group type"
+                },
+                {
+                    "id": "m_legit_dm",
+                    "FromUserName": "wxid_alice",
+                    "chat_id": "wxid_alice",
+                    "is_group": false,
+                    "chat_type": "user",
+                    "MsgType": "text",
+                    "Content": "legit dm"
+                }
+            ]
+        }))
+        .unwrap();
+        let parsed = crate::wechat_runtime::parse_webhook_messages(&spoofed_json).unwrap();
+        assert_eq!(parsed.messages.len(), 3);
+        assert!(parsed.messages[0].is_group);
+        assert_eq!(parsed.messages[0].chat_type, "group");
+        assert!(parsed.messages[1].is_group);
+        assert_eq!(parsed.messages[1].chat_type, "group");
+        assert!(!parsed.messages[2].is_group);
+        assert_eq!(parsed.messages[2].chat_type, "user");
+
+        // 2) sync_bridge_once fails closed on uppercase/unknown chat_type and @chatroom even with is_group=false
+        let (_dir, history) = test_history();
+        let app = AxumRouter::new().route(
+            "/sessions/{id}/sync",
+            axum_post(|| async {
+                Json(json!({
+                    "messages": [
+                        {
+                            "id": "b_grp_upper",
+                            "chat_id": "room_upper",
+                            "chat_type": "Group",
+                            "is_group": false,
+                            "sender_id": "wxid_u1",
+                            "body": "blocked uppercase group"
+                        },
+                        {
+                            "id": "b_grp_channel",
+                            "chat_id": "chan_01",
+                            "chat_type": "channel",
+                            "is_group": false,
+                            "sender_id": "wxid_u2",
+                            "body": "blocked non-user type"
+                        },
+                        {
+                            "id": "b_grp_suffix",
+                            "chat_id": "55555@chatroom",
+                            "chat_type": "user",
+                            "is_group": false,
+                            "sender_id": "wxid_u3",
+                            "body": "blocked chatroom"
+                        },
+                        {
+                            "id": "b_dm_ok",
+                            "chat_id": "wxid_bob",
+                            "chat_type": "User",
+                            "is_group": false,
+                            "sender_id": "wxid_bob",
+                            "body": "allowed dm"
+                        }
+                    ]
+                }))
+            }),
+        );
+        let mock_base = spawn_mock_server(app).await;
+        let mgr = WeChatManager::new(history.clone(), &mock_base, &mock_base);
+        let acct_id = "wx_bridge_grp_guard";
+        let vk = vault_key_for_account(acct_id);
+        save_account_secret(
+            &history,
+            None,
+            &vk,
+            &AccountSecret::BrowserBridge {
+                bridge_token: None,
+                session_token: None,
+            },
+        )
+        .unwrap();
+        let ts = now();
+        {
+            let db = history.db().unwrap();
+            db.execute(
+                "INSERT INTO wechat_accounts (id, mode, label, vault_token_key, bridge_config_json, status, enabled, ingest_groups, created_ms, updated_ms)
+                 VALUES (?1, 'browser_bridge', 'Guard', ?2, ?3, 'connected', 1, 0, ?4, ?4)",
+                params![
+                    acct_id,
+                    vk,
+                    json!({"bridge_url": mock_base, "session_mode": "browser_box", "has_session": true}).to_string(),
+                    ts
+                ],
+            )
+            .unwrap();
+        }
+        let outcome = mgr.sync_bridge_once(acct_id, None).await.unwrap();
+        assert_eq!(outcome.synced_messages, 1);
+        let db = history.db().unwrap();
+        let stored_ids: Vec<String> = db
+            .prepare("SELECT id FROM wechat_messages WHERE account_id = ?1")
+            .unwrap()
+            .query_map([acct_id], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(stored_ids, vec!["b_dm_ok".to_owned()]);
+    }
+
+    #[tokio::test]
+    async fn review25_webhook_signature_replay_encoding_aes_key_and_plain_success() {
+        let (_dir, history) = test_history();
+        let ws = test_workspace(&history);
+        let mgr = WeChatManager::new(history.clone(), "http://127.0.0.1:1", "http://127.0.0.1:1");
+        register_manager_for_test(&history, Arc::clone(&mgr));
+        let ts = now();
+
+        // 1) Setting non-empty encoding_aes_key is rejected with 400 on create & patch
+        let wecom_err = connect_wecom_account(
+            &history,
+            None,
+            &mgr,
+            "ww1234567890abcdef",
+            1000002,
+            "corp_secret_1234567890",
+            Some("cb_tok_123"),
+            Some("ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789abcdefg"),
+            None,
+            None,
+            None,
+            None,
+            true,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(wecom_err.0, StatusCode::BAD_REQUEST);
+        assert!(wecom_err.1.contains("encoding_aes_key"));
+
+        let oa_err = connect_official_account(
+            &history,
+            None,
+            &mgr,
+            "wx1234567890abcdef",
+            "app_secret_1234567890",
+            Some("cb_tok_123"),
+            Some("ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789abcdefg"),
+            None,
+            None,
+            None,
+            None,
+            true,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(oa_err.0, StatusCode::BAD_REQUEST);
+
+        let acct_id = "wx_wh_sec";
+        let cb_token = "tok_wh_security_99";
+        let vk = vault_key_for_account(acct_id);
+        save_account_secret(
+            &history,
+            None,
+            &vk,
+            &AccountSecret::Wecom {
+                corp_id: "ww1234567890abcdef".into(),
+                agent_id: 1000002,
+                corp_secret: "corp_secret_1234567890".into(),
+                callback_token: Some(cb_token.into()),
+                encoding_aes_key: None,
+            },
+        )
+        .unwrap();
+        {
+            let db = history.db().unwrap();
+            db.execute(
+                "INSERT INTO wechat_accounts (id, mode, label, corp_id, agent_id, vault_token_key, status, enabled, ingest_groups, created_ms, updated_ms)
+                 VALUES (?1, 'wecom', 'Sec', 'ww1234567890abcdef', 1000002, ?2, 'connected', 1, 1, ?3, ?3)",
+                params![acct_id, vk, ts],
+            )
+            .unwrap();
+        }
+
+        let mut p_aes = empty_patch();
+        p_aes.encoding_aes_key = Some("ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789abcdefg".into());
+        let resp_aes = patch_account_http(State(ws.clone()), Path(acct_id.into()), Json(p_aes)).await;
+        assert_eq!(resp_aes.status(), StatusCode::BAD_REQUEST);
+
+        let now_secs = now() / 1000;
+        let fresh_ts = now_secs.to_string();
+        let stale_ts = (now_secs - 301).to_string();
+        let future_ts = (now_secs + 301).to_string();
+        let nonce = "n_sec_1";
+
+        // 2) Stale & far-future timestamps rejected on both verify_webhook_challenge and ingest_webhook_payload
+        for bad_ts in [&stale_ts, &future_ts] {
+            let sig = compute_callback_signature(cb_token, bad_ts, nonce, None);
+            let ch_err = verify_webhook_challenge(
+                &history,
+                None,
+                acct_id,
+                &WebhookQuery {
+                    signature: Some(sig.clone()),
+                    msg_signature: None,
+                    timestamp: Some(bad_ts.clone()),
+                    nonce: Some(nonce.into()),
+                    echostr: Some("echo1".into()),
+                },
+            )
+            .unwrap_err();
+            assert_eq!(ch_err.0, StatusCode::UNAUTHORIZED);
+
+            let post_err = ingest_webhook_payload(
+                &history,
+                None,
+                acct_id,
+                &WebhookQuery {
+                    signature: Some(sig),
+                    msg_signature: None,
+                    timestamp: Some(bad_ts.clone()),
+                    nonce: Some(nonce.into()),
+                    echostr: None,
+                },
+                b"{}",
+            )
+            .unwrap_err();
+            assert_eq!(post_err.0, StatusCode::UNAUTHORIZED);
+        }
+
+        // 3) msg_signature supplied WITHOUT Encrypt field must be rejected with 401 (no silent fallback)
+        let sig_no_enc = compute_callback_signature(cb_token, &fresh_ts, nonce, None);
+        let plain_xml = br#"<xml>
+            <FromUserName><![CDATA[wxid_u1]]></FromUserName>
+            <CreateTime>1734400100</CreateTime>
+            <MsgType><![CDATA[text]]></MsgType>
+            <Content><![CDATA[forged]]></Content>
+            <MsgId>m_forged</MsgId>
+        </xml>"#;
+        let fallback_err = ingest_webhook_payload(
+            &history,
+            None,
+            acct_id,
+            &WebhookQuery {
+                signature: None,
+                msg_signature: Some(sig_no_enc.clone()),
+                timestamp: Some(fresh_ts.clone()),
+                nonce: Some(nonce.into()),
+                echostr: None,
+            },
+            plain_xml,
+        )
+        .unwrap_err();
+        assert_eq!(fallback_err.0, StatusCode::UNAUTHORIZED);
+
+        // 4) Encrypted-only envelope with valid msg_signature returns 501 NOT_IMPLEMENTED
+        let enc_cipher = "BASE64CIPHERTEXTPAYLOAD==";
+        let enc_xml = format!("<xml><Encrypt><![CDATA[{enc_cipher}]]></Encrypt></xml>");
+        let msg_sig_enc = compute_callback_signature(cb_token, &fresh_ts, nonce, Some(enc_cipher));
+        let enc_err = ingest_webhook_payload(
+            &history,
+            None,
+            acct_id,
+            &WebhookQuery {
+                signature: None,
+                msg_signature: Some(msg_sig_enc),
+                timestamp: Some(fresh_ts.clone()),
+                nonce: Some(nonce.into()),
+                echostr: None,
+            },
+            enc_xml.as_bytes(),
+        )
+        .unwrap_err();
+        assert_eq!(enc_err.0, StatusCode::NOT_IMPLEMENTED);
+
+        // 5) webhook_http returns HTTP 200 text/plain; charset=utf-8 with body "success"
+        let resp = webhook_http(
+            State(ws.clone()),
+            Path(acct_id.into()),
+            Query(WebhookQuery {
+                signature: Some(sig_no_enc),
+                msg_signature: None,
+                timestamp: Some(fresh_ts),
+                nonce: Some(nonce.into()),
+                echostr: None,
+            }),
+            Bytes::from_static(plain_xml),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("text/plain; charset=utf-8")
+        );
+        let body_bytes = axum::body::to_bytes(resp.into_body(), 1024).await.unwrap();
+        assert_eq!(&body_bytes[..], b"success");
+    }
+
+    #[tokio::test]
+    async fn review25_wecom_group_send_uses_appchat_endpoint() {
+        let (_dir, history) = test_history();
+        let calls: Arc<std::sync::Mutex<Vec<(String, Value)>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let c1 = Arc::clone(&calls);
+        let c2 = Arc::clone(&calls);
+        let app = AxumRouter::new()
+            .route(
+                "/cgi-bin/gettoken",
+                axum_get(|| async {
+                    Json(json!({
+                        "errcode": 0,
+                        "errmsg": "ok",
+                        "access_token": "tok_wecom_grp",
+                        "expires_in": 7200
+                    }))
+                }),
+            )
+            .route(
+                "/cgi-bin/message/send",
+                axum_post(move |Json(payload): Json<Value>| {
+                    let c = Arc::clone(&c1);
+                    async move {
+                        c.lock().unwrap().push(("/cgi-bin/message/send".into(), payload));
+                        Json(json!({ "errcode": 0, "errmsg": "ok", "msgid": "dm_msg_1" }))
+                    }
+                }),
+            )
+            .route(
+                "/cgi-bin/appchat/send",
+                axum_post(move |Json(payload): Json<Value>| {
+                    let c = Arc::clone(&c2);
+                    async move {
+                        c.lock().unwrap().push(("/cgi-bin/appchat/send".into(), payload));
+                        Json(json!({ "errcode": 0, "errmsg": "ok", "msgid": "grp_msg_1" }))
+                    }
+                }),
+            );
+        let mock_base = spawn_mock_server(app).await;
+        let mgr = WeChatManager::new(history.clone(), &mock_base, &mock_base);
+        let acct = connect_wecom_account(
+            &history,
+            None,
+            &mgr,
+            "ww1234567890abcdef",
+            1000009,
+            "corp_secret_1234567890",
+            None,
+            None,
+            Some("WeCom Group Routing"),
+            None,
+            None,
+            None,
+            true,
+        )
+        .await
+        .unwrap();
+
+        let ts = now();
+        {
+            let db = history.db().unwrap();
+            db.execute(
+                "INSERT INTO wechat_chats (account_id, chat_id, chat_type, title, is_group, last_message_ms)
+                 VALUES (?1, 'wr_team_group', 'group', 'Team Group', 1, ?2)",
+                params![acct.id, ts],
+            )
+            .unwrap();
+        }
+
+        mgr.send_message_for_account(&acct.id, None, "wxid_dm_01", "hello dm", None)
+            .await
+            .unwrap();
+        mgr.send_message_for_account(&acct.id, None, "88888@chatroom", "hello room", None)
+            .await
+            .unwrap();
+        mgr.send_message_for_account(&acct.id, None, "wr_team_group", "hello team", None)
+            .await
+            .unwrap();
+
+        let recorded = calls.lock().unwrap();
+        assert_eq!(recorded.len(), 3);
+        assert_eq!(recorded[0].0, "/cgi-bin/message/send");
+        assert_eq!(recorded[0].1["touser"], "wxid_dm_01");
+        assert_eq!(recorded[0].1["agentid"], 1000009);
+
+        assert_eq!(recorded[1].0, "/cgi-bin/appchat/send");
+        assert_eq!(recorded[1].1["chatid"], "88888@chatroom");
+        assert!(recorded[1].1.get("touser").is_none());
+
+        assert_eq!(recorded[2].0, "/cgi-bin/appchat/send");
+        assert_eq!(recorded[2].1["chatid"], "wr_team_group");
+        assert!(recorded[2].1.get("touser").is_none());
+    }
+
+    #[tokio::test]
+    async fn review25_patch_account_validation_enable_verify_poller_and_bridge_ready() {
+        let (_dir, history) = test_history();
+        let fail_token = Arc::new(AtomicBool::new(true));
+        let ft = Arc::clone(&fail_token);
+        let app = AxumRouter::new()
+            .route(
+                "/cgi-bin/gettoken",
+                axum_get(move || {
+                    let ft = Arc::clone(&ft);
+                    async move {
+                        if ft.load(Ordering::SeqCst) {
+                            Json(json!({ "errcode": 40013, "errmsg": "invalid corpid" }))
+                        } else {
+                            Json(json!({
+                                "errcode": 0,
+                                "errmsg": "ok",
+                                "access_token": "tok_ok",
+                                "expires_in": 7200
+                            }))
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/sessions/{id}/status",
+                axum_get(|| async { Json(json!({ "status": "connected" })) }),
+            )
+            .route(
+                "/sessions/{id}/sync",
+                axum_post(|| async { Json(json!({ "messages": [] })) }),
+            );
+        let mock_base = spawn_mock_server(app).await;
+        let mgr = WeChatManager::new(history.clone(), &mock_base, &mock_base);
+        register_manager_for_test(&history, Arc::clone(&mgr));
+        let ws = test_workspace(&history);
+        let ts = now();
+
+        // 1) Invalid account_handle / display_name returns 400 and does NOT wipe existing values to NULL
+        let wecom_id = "wx_patch_wecom";
+        let wecom_key = vault_key_for_account(wecom_id);
+        save_account_secret(
+            &history,
+            None,
+            &wecom_key,
+            &AccountSecret::Wecom {
+                corp_id: "ww1234567890abcdef".into(),
+                agent_id: 1000002,
+                corp_secret: "corp_secret_1234567890".into(),
+                callback_token: None,
+                encoding_aes_key: None,
+            },
+        )
+        .unwrap();
+        {
+            let db = history.db().unwrap();
+            db.execute(
+                "INSERT INTO wechat_accounts (id, mode, label, corp_id, agent_id, account_handle, display_name, vault_token_key, status, enabled, last_error, created_ms, updated_ms)
+                 VALUES (?1, 'wecom', 'PatchWeCom', 'ww1234567890abcdef', 1000002, 'orig_handle', 'Orig Name', ?2, 'disconnected', 0, 'stale err', ?3, ?3)",
+                params![wecom_id, wecom_key, ts],
+            )
+            .unwrap();
+        }
+        let mut p_bad_handle = empty_patch();
+        p_bad_handle.account_handle = Some("bad\x07handle".into());
+        let resp = patch_account_http(State(ws.clone()), Path(wecom_id.into()), Json(p_bad_handle)).await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+        let mut p_long_display = empty_patch();
+        p_long_display.display_name = Some("x".repeat(129));
+        let resp = patch_account_http(State(ws.clone()), Path(wecom_id.into()), Json(p_long_display)).await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+        {
+            let db = history.db().unwrap();
+            let (h, d): (Option<String>, Option<String>) = db
+                .query_row(
+                    "SELECT account_handle, display_name FROM wechat_accounts WHERE id = ?1",
+                    [wecom_id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!(h.as_deref(), Some("orig_handle"));
+            assert_eq!(d.as_deref(), Some("Orig Name"));
+        }
+
+        // 2) Enabling disabled WeCom via PATCH verifies credentials:
+        //    failing token -> status='error' with fresh last_error (not blindly 'connected')
+        let mut p_en = empty_patch();
+        p_en.enabled = Some(true);
+        let resp = patch_account_http(State(ws.clone()), Path(wecom_id.into()), Json(p_en)).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        {
+            let db = history.db().unwrap();
+            let (st, err): (String, Option<String>) = db
+                .query_row(
+                    "SELECT status, last_error FROM wechat_accounts WHERE id = ?1",
+                    [wecom_id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!(st, "error");
+            assert!(err.as_deref().unwrap_or("").contains("40013"));
+        }
+        //    healthy token -> status='connected' and clears last_error
+        fail_token.store(false, Ordering::SeqCst);
+        let mut p_en2 = empty_patch();
+        p_en2.enabled = Some(true);
+        let resp = patch_account_http(State(ws.clone()), Path(wecom_id.into()), Json(p_en2)).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        {
+            let db = history.db().unwrap();
+            let (st, err): (String, Option<String>) = db
+                .query_row(
+                    "SELECT status, last_error FROM wechat_accounts WHERE id = ?1",
+                    [wecom_id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!(st, "connected");
+            assert_eq!(err, None);
+        }
+
+        // 3) Validation runs BEFORE mutating Vault: enabling browser_bridge without bridge_url
+        //    while also passing bridge_token returns 400 and leaves stored secret unchanged
+        let br_id = "wx_patch_bridge";
+        let br_key = vault_key_for_account(br_id);
+        save_account_secret(
+            &history,
+            None,
+            &br_key,
+            &AccountSecret::BrowserBridge {
+                bridge_token: Some("original_tok".into()),
+                session_token: Some("keep_sess".into()),
+            },
+        )
+        .unwrap();
+        {
+            let db = history.db().unwrap();
+            db.execute(
+                "INSERT INTO wechat_accounts (id, mode, label, vault_token_key, bridge_config_json, status, enabled, created_ms, updated_ms)
+                 VALUES (?1, 'browser_bridge', 'PatchBridge', ?2, '{\"bridge_url\":null,\"session_mode\":\"browser_box\",\"has_session\":false}', 'disconnected', 0, ?3, ?3)",
+                params![br_id, br_key, ts],
+            )
+            .unwrap();
+        }
+        if std::env::var("SWARMHUB_WECHAT_BRIDGE_URL").is_err() {
+            let mut p_mut = empty_patch();
+            p_mut.bridge_token = Some("should_not_persist".into());
+            p_mut.enabled = Some(true);
+            let resp = patch_account_http(State(ws.clone()), Path(br_id.into()), Json(p_mut)).await;
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+            let sec = load_account_secret(&history, None, &br_key).unwrap().unwrap();
+            match sec {
+                AccountSecret::BrowserBridge {
+                    bridge_token,
+                    session_token,
+                } => {
+                    assert_eq!(bridge_token.as_deref(), Some("original_tok"));
+                    assert_eq!(session_token.as_deref(), Some("keep_sess"));
+                }
+                _ => panic!("unexpected secret variant"),
+            }
+        }
+
+        // 4) Patching bridge_url on an ALREADY-enabled browser_bridge (without passing enabled)
+        //    starts/restarts the poller
+        {
+            let db = history.db().unwrap();
+            db.execute(
+                "UPDATE wechat_accounts SET enabled = 1, status = 'connected' WHERE id = ?1",
+                [br_id],
+            )
+            .unwrap();
+        }
+        assert!(!mgr.has_active_poller(br_id));
+        let mut p_url = empty_patch();
+        p_url.bridge_url = Some(mock_base.clone());
+        let resp = patch_account_http(State(ws.clone()), Path(br_id.into()), Json(p_url)).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(mgr.has_active_poller(br_id));
+        mgr.stop_poller(br_id);
+
+        // 5) bridge_ready reflects ONLY SWARMHUB_WECHAT_BRIDGE_URL, not per-account bridge_url
+        if std::env::var("SWARMHUB_WECHAT_BRIDGE_URL").is_err() {
+            let resp = list_accounts_http(State(ws.clone())).await;
+            assert_eq!(resp.status(), StatusCode::OK);
+            let body = axum::body::to_bytes(resp.into_body(), 1024 * 64).await.unwrap();
+            let parsed: Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(parsed["bridge_ready"], json!(false));
+        }
+    }
+
+    #[tokio::test]
+    async fn review25_http_handlers_propagate_sqlite_errors_as_500() {
+        let (_dir, history) = test_history();
+        let ws = test_workspace(&history);
+        let mgr = WeChatManager::new(history.clone(), "http://127.0.0.1:1", "http://127.0.0.1:1");
+        register_manager_for_test(&history, Arc::clone(&mgr));
+
+        // Drop wechat tables to force SQLite query errors (previously swallowed as 404 or 200 [])
+        {
+            let db = history.db().unwrap();
+            db.execute_batch(
+                "DROP TABLE wechat_drafts;
+                 DROP TABLE wechat_messages;
+                 DROP TABLE wechat_chats;
+                 DROP TABLE wechat_bot_grants;
+                 DROP TABLE wechat_accounts;",
+            )
+            .unwrap();
+        }
+
+        assert_eq!(
+            test_account_http(State(ws.clone()), Path("wx1".into()))
+                .await
+                .status(),
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
+        assert_eq!(
+            sync_account_http(State(ws.clone()), Path("wx1".into()))
+                .await
+                .status(),
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
+        assert_eq!(
+            connect_account_http(State(ws.clone()), Path("wx1".into()))
+                .await
+                .status(),
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
+        assert_eq!(
+            disconnect_account_http(State(ws.clone()), Path("wx1".into()))
+                .await
+                .status(),
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
+        assert_eq!(
+            get_grants_http(State(ws.clone()), Path("wx1".into()))
+                .await
+                .status(),
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
+        assert_eq!(
+            list_chats_http(
+                State(ws.clone()),
+                Path("wx1".into()),
+                Query(ChatsQuery { limit: None }),
+            )
+            .await
+            .status(),
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
+        assert_eq!(
+            list_messages_http(
+                State(ws.clone()),
+                Path("wx1".into()),
+                Query(MessagesQuery {
+                    chat_id: "wxid_abc".into(),
+                    limit: None,
+                }),
+            )
+            .await
+            .status(),
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
+        assert_eq!(
+            list_drafts_http(
+                State(ws.clone()),
+                Query(DraftsQuery { account_id: None }),
+            )
+            .await
+            .status(),
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
     }
 }

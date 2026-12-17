@@ -143,11 +143,20 @@ enum HerdrWeChat {
         let createdMs: Int64
         let updatedMs: Int64
 
+        static let inFlightErrorPrefix = "Delivery in flight"
+
         var recipientLabel: String { chatId }
         var canApprove: Bool { status == "pending" }
+        var isInFlight: Bool {
+            guard status == "approved" else { return false }
+            guard let trimmed = error?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !trimmed.isEmpty else {
+                return true
+            }
+            return trimmed.hasPrefix(Self.inFlightErrorPrefix)
+        }
         var canDismiss: Bool {
-            status == "approved"
-                && !(error?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+            status == "approved" && !isInFlight
         }
         var createdAt: Date { Date(timeIntervalSince1970: Double(createdMs) / 1_000) }
     }

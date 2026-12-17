@@ -487,17 +487,33 @@ fn parse_single_json_message(val: &Value) -> Option<IngestMessage> {
     let (chat_id, chat_type, is_group) = if let Some(gid) = explicit_group_id {
         (gid, "group".to_owned(), true)
     } else if let Some(cid) = explicit_chat_id {
-        let is_grp = explicit_is_group.unwrap_or_else(|| {
-            explicit_chat_type
+        let is_grp = explicit_is_group.unwrap_or(false)
+            || cid.to_ascii_lowercase().ends_with("@chatroom")
+            || explicit_chat_type
                 .as_deref()
-                .is_some_and(|t| t != "user")
-                || cid.to_ascii_lowercase().ends_with("@chatroom")
-        });
-        let ctype = explicit_chat_type
-            .unwrap_or_else(|| if is_grp { "group".into() } else { "user".into() });
+                .is_some_and(|t| !t.eq_ignore_ascii_case("user"));
+        let ctype = match explicit_chat_type {
+            Some(t) if !(is_grp && t.eq_ignore_ascii_case("user")) => t,
+            _ => {
+                if is_grp {
+                    "group".into()
+                } else {
+                    "user".into()
+                }
+            }
+        };
         (cid, ctype, is_grp)
-    } else if sender_id.to_ascii_lowercase().ends_with("@chatroom") {
-        (sender_id.clone(), "group".to_owned(), true)
+    } else if sender_id.to_ascii_lowercase().ends_with("@chatroom")
+        || explicit_is_group.unwrap_or(false)
+        || explicit_chat_type
+            .as_deref()
+            .is_some_and(|t| !t.eq_ignore_ascii_case("user"))
+    {
+        let ctype = match explicit_chat_type {
+            Some(t) if !t.eq_ignore_ascii_case("user") => t,
+            _ => "group".into(),
+        };
+        (sender_id.clone(), ctype, true)
     } else {
         (sender_id.clone(), "user".to_owned(), false)
     };
@@ -1048,11 +1064,19 @@ fn bot_may_read_trigger(
     Ok(true)
 }
 
-fn sanitize_api_error(raw: &str, secrets: &[&str]) -> String {
+pub(crate) fn sanitize_api_error(raw: &str, secrets: &[&str]) -> String {
     let mut out = raw.to_owned();
     for sec in secrets {
         if !sec.is_empty() {
             out = out.replace(sec, "[redacted]");
+            let encoded = utf8_percent_encode(sec, NON_ALPHANUMERIC).to_string();
+            if !encoded.is_empty() && encoded != *sec {
+                out = out.replace(&encoded, "[redacted]");
+                let encoded_lower = encoded.to_ascii_lowercase();
+                if encoded_lower != encoded {
+                    out = out.replace(&encoded_lower, "[redacted]");
+                }
+            }
         }
     }
     out
@@ -1289,14 +1313,14 @@ impl WeChatManager {
         let resp = self.http.get(url).send().await.map_err(|err| {
             format!(
                 "Could not reach {label} API: {}",
-                sanitize_api_error(&err.to_string(), secrets)
+                sanitize_api_error(&err.without_url().to_string(), secrets)
             )
         })?;
         let status = resp.status();
         let text = resp.text().await.map_err(|err| {
             format!(
                 "Could not read {label} token response: {}",
-                sanitize_api_error(&err.to_string(), secrets)
+                sanitize_api_error(&err.without_url().to_string(), secrets)
             )
         })?;
         if !status.is_success() {
@@ -1340,6 +1364,7 @@ impl WeChatManager {
         agent_id: i64,
         corp_secret: &str,
         chat_id: &str,
+        is_group: bool,
         text: &str,
     ) -> Result<String, SendError> {
         let cache_key = token_cache_key("wecom", corp_id, corp_secret);
@@ -1347,16 +1372,31 @@ impl WeChatManager {
             .wecom_fetch_access_token(corp_id, corp_secret, false)
             .await
             .map_err(SendError::NotSent)?;
-        let payload = json!({
-            "touser": chat_id,
-            "msgtype": "text",
-            "agentid": agent_id,
-            "text": { "content": text },
-        });
+        let send_to_group = is_group || chat_id.to_ascii_lowercase().ends_with("@chatroom");
+        let (path, payload) = if send_to_group {
+            (
+                "/cgi-bin/appchat/send",
+                json!({
+                    "chatid": chat_id,
+                    "msgtype": "text",
+                    "text": { "content": text },
+                }),
+            )
+        } else {
+            (
+                "/cgi-bin/message/send",
+                json!({
+                    "touser": chat_id,
+                    "msgtype": "text",
+                    "agentid": agent_id,
+                    "text": { "content": text },
+                }),
+            )
+        };
         match self
             .post_wechat_api_message(
                 &self.wecom_api_base,
-                "/cgi-bin/message/send",
+                path,
                 "WeCom",
                 &token_info.access_token,
                 &[corp_secret, &token_info.access_token],
@@ -1373,7 +1413,7 @@ impl WeChatManager {
                     .map_err(SendError::NotSent)?;
                 self.post_wechat_api_message(
                     &self.wecom_api_base,
-                    "/cgi-bin/message/send",
+                    path,
                     "WeCom",
                     &fresh.access_token,
                     &[corp_secret, &fresh.access_token],
@@ -1472,8 +1512,9 @@ impl WeChatManager {
         {
             Ok(resp) => resp,
             Err(err) => {
-                let msg = sanitize_api_error(&err.to_string(), secrets);
-                if err.is_connect() {
+                let is_connect = err.is_connect();
+                let msg = sanitize_api_error(&err.without_url().to_string(), secrets);
+                if is_connect {
                     return Err(ApiPostErr::Send(SendError::NotSent(format!(
                         "Could not connect to {label} API: {msg}"
                     ))));
@@ -1489,7 +1530,7 @@ impl WeChatManager {
             Err(err) => {
                 return Err(ApiPostErr::Send(SendError::Unconfirmed(format!(
                     "Could not read {label} API response: {}",
-                    sanitize_api_error(&err.to_string(), secrets)
+                    sanitize_api_error(&err.without_url().to_string(), secrets)
                 ))));
             }
         };
@@ -1819,16 +1860,23 @@ impl WeChatManager {
             if m.id.trim().is_empty() || m.chat_id.trim().is_empty() {
                 continue;
             }
+            let trimmed_chat_type = m.chat_type.trim();
             let is_group = m.is_group
-                || matches!(m.chat_type.as_str(), "group" | "room" | "chatroom")
+                || (!trimmed_chat_type.is_empty() && !trimmed_chat_type.eq_ignore_ascii_case("user"))
                 || m.chat_id.to_ascii_lowercase().ends_with("@chatroom");
             parsed_messages.push(IngestMessage {
                 id: m.id,
                 chat_id: m.chat_id.clone(),
-                chat_type: if is_group && m.chat_type == "user" {
-                    "group".to_owned()
+                chat_type: if is_group {
+                    if trimmed_chat_type.is_empty()
+                        || trimmed_chat_type.eq_ignore_ascii_case("user")
+                    {
+                        "group".to_owned()
+                    } else {
+                        trimmed_chat_type.to_ascii_lowercase()
+                    }
                 } else {
-                    m.chat_type
+                    "user".to_owned()
                 },
                 chat_title: if m.chat_title.trim().is_empty() {
                     m.chat_id.clone()
@@ -2038,7 +2086,7 @@ impl WeChatManager {
         text: &str,
         reply_to: Option<&str>,
     ) -> Result<String, SendError> {
-        let (mode, vault_key, bridge_json) = {
+        let (mode, vault_key, bridge_json, is_group_chat) = {
             let db = self.history.db().map_err(|_| {
                 SendError::NotSent("Could not open workspace history.".to_owned())
             })?;
@@ -2070,7 +2118,18 @@ impl WeChatManager {
             let key = key.ok_or_else(|| {
                 SendError::NotSent("WeChat account has no stored credentials.".to_owned())
             })?;
-            (mode, key, bridge_json)
+            let chat_row: Option<(bool, String)> = db
+                .query_row(
+                    "SELECT is_group, chat_type FROM wechat_chats WHERE account_id = ?1 AND chat_id = ?2",
+                    params![account_id, chat_id],
+                    |r| Ok((r.get::<_, i64>(0)? != 0, r.get(1)?)),
+                )
+                .optional()
+                .map_err(|_| SendError::NotSent("Could not read WeChat chat metadata.".to_owned()))?;
+            let is_group_chat = chat_id.to_ascii_lowercase().ends_with("@chatroom")
+                || chat_row
+                    .is_some_and(|(grp, ctype)| grp || !ctype.eq_ignore_ascii_case("user"));
+            (mode, key, bridge_json, is_group_chat)
         };
 
         let secret = load_account_secret(&self.history, vault, &vault_key)
@@ -2089,8 +2148,15 @@ impl WeChatManager {
                     ..
                 },
             ) => {
-                self.wecom_send_message(&corp_id, agent_id, &corp_secret, chat_id, text)
-                    .await
+                self.wecom_send_message(
+                    &corp_id,
+                    agent_id,
+                    &corp_secret,
+                    chat_id,
+                    is_group_chat,
+                    text,
+                )
+                .await
             }
             (
                 "official_account",
@@ -2345,6 +2411,14 @@ impl WeChatManager {
         {
             let _ = tx.send(true);
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_active_poller(&self, account_id: &str) -> bool {
+        self.pollers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(account_id)
     }
 
     pub(crate) fn start_enabled_accounts(self: &Arc<Self>, vault: Option<Vault>) {

@@ -580,9 +580,19 @@ struct WeChatIntegrationTests {
 
         let inFlight = makeDraft(status: "approved", error: nil)
         #expect(!inFlight.canApprove)
+        #expect(inFlight.isInFlight)
         #expect(!inFlight.canDismiss)
 
+        let inFlightWithMarker = makeDraft(
+            status: "approved",
+            error: "Delivery in flight; verify WeChat before retrying."
+        )
+        #expect(!inFlightWithMarker.canApprove)
+        #expect(inFlightWithMarker.isInFlight)
+        #expect(!inFlightWithMarker.canDismiss)
+
         let whitespaceErr = makeDraft(status: "approved", error: "   \n ")
+        #expect(whitespaceErr.isInFlight)
         #expect(!whitespaceErr.canDismiss)
 
         let unconfirmed = makeDraft(
@@ -590,10 +600,12 @@ struct WeChatIntegrationTests {
             error: "Delivery unconfirmed. Check WeChat before resending."
         )
         #expect(!unconfirmed.canApprove)
+        #expect(!unconfirmed.isInFlight)
         #expect(unconfirmed.canDismiss)
 
         let pending = makeDraft(status: "pending", error: "prior note")
         #expect(pending.canApprove)
+        #expect(!pending.isInFlight)
         #expect(!pending.canDismiss)
     }
 }
