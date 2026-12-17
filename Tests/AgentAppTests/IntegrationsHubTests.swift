@@ -369,11 +369,134 @@ struct IntegrationsHubTests {
         try await client.setIntegrationDefaults(.drive(folderID: nil), id: "fixture")
     }
 
+    @Test func telegramListingMapsGrantsAccessChoicesAndHubActions() async throws {
+        let fixture = MockHTTPProtocol.serve { request in
+            let telegramAccount: [String: Any] = [
+                "id": "tg_ops",
+                "mode": "bot_api",
+                "label": "Ops Bot",
+                "bot_user_id": 555,
+                "username": "ops_bot",
+                "status": "connected",
+                "enabled": true,
+                "ingest_groups": true,
+                "update_offset": 12,
+                "created_ms": 1,
+                "updated_ms": 2,
+                "chat_count": 3,
+                "message_count": 11,
+                "mtproto_has_session": false,
+                "grants": [
+                    ["bot_name": "Chief", "access": "read_only", "allow_groups": false, "chat_allowlist": [], "updated_ms": 1],
+                    ["bot_name": "Comms", "access": "read_draft", "allow_groups": true, "chat_allowlist": ["-1001"], "updated_ms": 1],
+                    ["bot_name": "Exec", "access": "read_send", "allow_groups": true, "chat_allowlist": [], "updated_ms": 1],
+                    ["bot_name": "Notifier", "access": "send_only", "allow_groups": false, "chat_allowlist": [], "updated_ms": 1],
+                ],
+                "pending_drafts": [],
+            ]
+            let path = request.url?.path ?? ""
+            let method = request.httpMethod ?? "GET"
+            let body = request.bodyData.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] } ?? [:]
+            switch (method, path) {
+            case ("GET", "/api/integrations/telegram/accounts"):
+                return (200, [
+                    "accounts": [telegramAccount],
+                    "bots": ["Chief", "Comms", "Exec", "Notifier"],
+                    "vault_configured": true,
+                    "bot_api_ready": true,
+                    "mtproto_ready": false,
+                    "mtproto_hint": "Configure MTProto bridge to link personal accounts.",
+                ])
+            case ("PATCH", "/api/integrations/telegram/accounts/tg_ops"):
+                #expect(body["enabled"] as? Bool == false)
+                return (200, telegramAccount)
+            case ("PUT", "/api/integrations/telegram/accounts/tg_ops/grants"):
+                let grants = body["grants"] as? [[String: Any]] ?? []
+                #expect(grants.count == 1)
+                #expect(grants[0]["bot_name"] as? String == "Comms")
+                #expect(grants[0]["access"] as? String == "read_only")
+                #expect(grants[0]["allow_groups"] as? Bool == true)
+                #expect(grants[0]["chat_allowlist"] as? [String] == ["-1001"])
+                return (200, telegramAccount)
+            case ("POST", "/api/integrations/telegram/accounts/tg_ops/test"):
+                return (200, ["ok": true, "mode": "bot_api", "username": "ops_bot"])
+            case ("POST", "/api/integrations/telegram/accounts/tg_ops/disconnect"):
+                return (200, telegramAccount)
+            default:
+                return (404, [:])
+            }
+        }
+
+        let client = HerdrClient(baseURL: URL(string: "https://\(fixture.host)")!, token: "fixture", session: fixture.session)
+        let listing = try await client.integrationAccounts(.telegram)
+        #expect(listing.ready)
+        #expect(listing.botApiReady)
+        #expect(!listing.mtprotoReady)
+        #expect(listing.mtprotoHint == "Configure MTProto bridge to link personal accounts.")
+        let acct = try #require(listing.accounts.first)
+        #expect(acct.isConnected)
+        #expect(acct.name == "Ops Bot")
+        #expect(acct.telegram?.modeBadge == "Bot")
+        #expect(acct.access(for: "Chief") == .read)
+        #expect(acct.access(for: "Comms") == .readDraft)
+        #expect(acct.access(for: "Exec") == .readSend)
+        #expect(acct.access(for: "Notifier") == .sendOnly)
+        #expect(acct.access(for: "Unknown") == .none)
+        #expect(IntegrationProvider.telegram.accessChoices(for: acct, current: .none) == [.none, .read, .readDraft, .readSend, .sendOnly])
+        #expect(IntegrationAccess.read.title(for: .telegram) == "Read only")
+        #expect(IntegrationAccess.readDraft.title(for: .telegram) == "Read & Draft")
+        #expect(IntegrationAccess.readSend.title(for: .telegram) == "Read & Send")
+        #expect(IntegrationAccess.sendOnly.title(for: .telegram) == "Send only")
+        #expect(IntegrationsHubView.disconnectDialogTitle(for: acct) == "Remove Telegram account?")
+        #expect(IntegrationCardStatus(accounts: listing.accounts, loadIssue: nil) == .connected)
+
+        try await client.setIntegrationEnabled(.telegram, id: "tg_ops", enabled: false)
+        try await client.setIntegrationGrant(
+            .telegram,
+            id: "tg_ops",
+            bot: "Comms",
+            access: .read,
+            allowGroups: true,
+            chatAllowlist: ["-1001"]
+        )
+        let testMsg = try await client.testIntegration(.telegram, id: "tg_ops")
+        #expect(testMsg == "Connected as @ops_bot")
+        try await client.disconnectIntegration(.telegram, id: "tg_ops")
+    }
+
+    @Test(arguments: HerdrTelegram.DraftAction.allCases)
+    func telegramDraftDecisionRefreshesEvenWhenPostResponseIsLost(_ action: HerdrTelegram.DraftAction) async throws {
+        let fixture = MockHTTPProtocol.serve { request in
+            if request.httpMethod == "POST" { return (0, URLError(.networkConnectionLost)) }
+            return (200, [
+                "accounts": [],
+                "bots": [],
+                "vault_configured": true,
+                "bot_api_ready": true,
+                "mtproto_ready": false,
+            ])
+        }
+        let client = HerdrClient(baseURL: URL(string: "https://\(fixture.host)")!, token: "fixture", session: fixture.session)
+        let result = await client.decideTelegramDraft("tg_draft_1", action: action)
+        if case .success = result.decision { Issue.record("Expected a lost response") }
+        let listing = try result.listing.get()
+        #expect(listing.accounts.isEmpty)
+
+        let operation = action == .approve ? "approve" : "reject"
+        let requests = MockHTTPProtocol.recorded(fixture.host)
+        #expect(requests.compactMap(\.httpMethod) == ["POST", "GET"])
+        #expect(requests.compactMap { $0.url?.path } == [
+            "/api/integrations/telegram/drafts/tg_draft_1/\(operation)",
+            "/api/integrations/telegram/accounts",
+        ])
+    }
+
     static func integrationResponse(accounts: [[String: Any]]) -> [String: Any] {
         [
             "accounts": accounts, "bots": [], "oauth_configured": true, "vault_configured": true,
             "oauth_vault_key": "fixture", "redirect_uri": "https://example.test/oauth",
             "bridge_ready": true, "bridge_dir": "/fixture",
+            "bot_api_ready": true, "mtproto_ready": false,
         ]
     }
 

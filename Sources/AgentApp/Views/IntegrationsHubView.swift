@@ -10,6 +10,7 @@ struct IntegrationsHubView: View {
     }
 
     nonisolated static func disconnectDialogTitle(for account: IntegrationAccount?) -> String {
+        if account?.telegram != nil { return "Remove Telegram account?" }
         guard let whatsapp = account?.whatsapp else { return "Disconnect account?" }
         return whatsapp.canPause ? "Disconnect account?" : "Log out WhatsApp account?"
     }
@@ -73,6 +74,7 @@ private struct IntegrationsHubContent: View {
     @State private var busy = false
     @State private var flow: ConnectFlow?
     @State private var showOAuthSetup = false
+    @State private var showTelegramConnect = false
     @State private var disconnectCandidate: IntegrationAccount?
     @State private var defaultsAccount: IntegrationAccount?
     @State private var draftDecisions = IntegrationDraftDecisions()
@@ -142,6 +144,23 @@ private struct IntegrationsHubContent: View {
                 }
             }
         }
+        .sheet(isPresented: $showTelegramConnect) {
+            let listing = listings[.telegram]
+            TelegramConnectSheet(
+                vaultReady: listing?.vaultReady ?? true,
+                mtprotoReady: listing?.mtprotoReady ?? false,
+                mtprotoHint: listing?.mtprotoHint
+            ) { payload in
+                let api = try client()
+                let created = try await api.telegramCreateAccount(payload)
+                let refreshed = try await api.integrationAccounts(.telegram)
+                guard isCurrentServer else { return }
+                record(refreshed, for: .telegram)
+                accountFeedback[created.id] = nil
+                notices[.telegram] = nil
+                selected = .telegram
+            }
+        }
         .confirmationDialog(
             IntegrationsHubView.disconnectDialogTitle(for: disconnectCandidate),
             isPresented: Binding(
@@ -151,7 +170,14 @@ private struct IntegrationsHubContent: View {
             titleVisibility: .visible,
             presenting: disconnectCandidate
         ) { account in
-            if let whatsapp = account.whatsapp {
+            if let telegram = account.telegram {
+                Button("Remove", role: .destructive) {
+                    perform(.telegram) { client in
+                        _ = try await client.telegramDeleteAccount(accountId: telegram.id)
+                        accountFeedback[telegram.id] = nil
+                    }
+                }
+            } else if let whatsapp = account.whatsapp {
                 if whatsapp.canPause {
                     Button("Pause") {
                         perform(.whatsapp) { client in
@@ -173,7 +199,9 @@ private struct IntegrationsHubContent: View {
                 }
             }
         } message: { account in
-            if let whatsapp = account.whatsapp {
+            if account.telegram != nil {
+                Text("Bots will lose access to \(account.name), and its stored credentials and synced messages will be removed from SwarmHub.")
+            } else if let whatsapp = account.whatsapp {
                 if whatsapp.canPause {
                     Text("Pause disconnects temporarily while keeping the linked session so you can reconnect without scanning a QR code. Log Out & Remove unlinks this device, deletes local credentials, and removes the session from SwarmHub.")
                 } else {
@@ -360,8 +388,38 @@ private struct IntegrationsHubContent: View {
         VStack(alignment: .leading, spacing: 14) {
             HStack {
                 VStack(alignment: .leading, spacing: 4) {
-                    Text(account.name).font(.headline).textSelection(.enabled)
-                    if let whatsapp = account.whatsapp {
+                    HStack(spacing: 8) {
+                        Text(account.name).font(.headline).textSelection(.enabled)
+                        if let telegram = account.telegram {
+                            Text(telegram.modeBadge)
+                                .font(.caption2.weight(.semibold))
+                                .padding(.horizontal, 7).padding(.vertical, 2)
+                                .background(.primary.opacity(0.08), in: Capsule())
+                        }
+                    }
+                    if let telegram = account.telegram {
+                        HStack(spacing: 10) {
+                            status(telegram.statusLabel, color: telegramStatusColor(telegram))
+                            if let handle = telegram.handle {
+                                Text(handle)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .textSelection(.enabled)
+                            }
+                            Text(telegram.statsSummary)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        if telegram.isMtproto, let bridge = telegram.mtprotoBridgeUrl, !bridge.isEmpty {
+                            Text("Bridge: \(bridge)")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .textSelection(.enabled)
+                        }
+                        if let error = telegram.lastError, !error.isEmpty {
+                            Text(error).font(.caption).foregroundStyle(.orange)
+                        }
+                    } else if let whatsapp = account.whatsapp {
                         status(whatsapp.statusLabel, color: whatsapp.isConnected ? .green : .secondary)
                         if let error = whatsapp.lastError {
                             Text(error).font(.caption).foregroundStyle(.orange)
@@ -387,6 +445,26 @@ private struct IntegrationsHubContent: View {
 
             if let whatsapp = account.whatsapp, !whatsapp.isLoggedOut {
                 whatsappSettings(whatsapp)
+                    .disabled(working)
+            }
+
+            if let telegram = account.telegram {
+                if telegram.isPairing, let qr = telegram.qr, let image = HerdrTelegram.qrImage(from: qr) {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("Scan with Telegram").font(.subheadline.weight(.semibold))
+                        Text("Open Telegram → Settings → Devices → Link Desktop Device.")
+                            .font(.caption).foregroundStyle(.secondary)
+                        Image(nsImage: image)
+                            .interpolation(.none)
+                            .resizable().scaledToFit()
+                            .frame(width: 164, height: 164)
+                            .padding(12).background(.white, in: RoundedRectangle(cornerRadius: 8))
+                            .accessibilityLabel("Telegram pairing QR code")
+                    }
+                    .padding(12)
+                    .background(.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 10))
+                }
+                telegramSettings(telegram)
                     .disabled(working)
             }
 
@@ -439,11 +517,49 @@ private struct IntegrationsHubContent: View {
                 }
             }
 
+            if let telegram = account.telegram {
+                let pending = telegram.pendingDrafts.filter { !draftDecisions.isCompleted($0.id) }
+                if !pending.isEmpty {
+                    Divider()
+                    Text("Telegram drafts").font(.subheadline.weight(.semibold))
+                    ForEach(pending) { draft in
+                        telegramDraftRow(draft, sender: telegram.handle ?? telegram.displayName)
+                    }
+                }
+            }
+
             if let feedback = accountFeedback[account.id] {
                 Text(feedback).font(.caption).foregroundStyle(.secondary)
             }
             HStack {
-                if let whatsapp = account.whatsapp, whatsapp.isLoggedOut {
+                if let telegram = account.telegram {
+                    Button("Test") {
+                        perform(.telegram) { client in
+                            accountFeedback[account.id] = try await client.testIntegration(.telegram, id: account.id)
+                        }
+                    }
+                    Button("Sync") {
+                        perform(.telegram) { client in
+                            let result = try await client.telegramSyncAccount(accountId: telegram.id)
+                            accountFeedback[account.id] = result.summaryMessage
+                        }
+                    }
+                    if telegram.isConnected {
+                        Button("Disconnect") {
+                            perform(.telegram) { client in
+                                _ = try await client.telegramDisconnect(accountId: telegram.id)
+                                accountFeedback[account.id] = nil
+                            }
+                        }
+                    } else {
+                        Button("Connect") {
+                            perform(.telegram) { client in
+                                _ = try await client.telegramConnect(accountId: telegram.id)
+                                accountFeedback[account.id] = nil
+                            }
+                        }
+                    }
+                } else if let whatsapp = account.whatsapp, whatsapp.isLoggedOut {
                     Text("Local session cleanup failed. Retry logout to remove this session.").font(.caption)
                     if whatsapp.cleanupFailed ?? (whatsapp.lastError != nil) {
                         Button("Retry logout") {
@@ -462,14 +578,16 @@ private struct IntegrationsHubContent: View {
                 if account.defaults != nil {
                     Button("Edit defaults…") { defaultsAccount = account }
                 }
-                if account.whatsapp == nil && !account.elevatedAccess {
+                if account.whatsapp == nil && account.telegram == nil && !account.elevatedAccess {
                     Button(provider == .gmail ? "Authorize sending…" : "Authorize write access…") {
                         connect(provider, upgrading: account.id)
                     }
                     .help("Choose \(account.name) when Google asks which account to authorize.")
                 }
                 Spacer()
-                if let whatsapp = account.whatsapp {
+                if account.telegram != nil {
+                    Button("Remove", role: .destructive) { disconnectCandidate = account }
+                } else if let whatsapp = account.whatsapp {
                     if !whatsapp.isLoggedOut {
                         if whatsapp.isUnlinked {
                             Button("Remove", role: .destructive) {
@@ -491,6 +609,23 @@ private struct IntegrationsHubContent: View {
         .modifier(IntegrationPanel())
     }
 
+    private func telegramStatusColor(_ account: HerdrTelegram.Account) -> Color {
+        if account.isConnected { return .green }
+        if account.isPairing || account.isReconnecting { return .blue }
+        if account.isError || (account.lastError?.isEmpty == false) { return .orange }
+        return .secondary
+    }
+
+    private func telegramSettings(_ account: HerdrTelegram.Account) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Toggle("Ingest group chats", isOn: Binding(get: { account.ingestGroups }, set: { enabled in
+                perform(.telegram) {
+                    _ = try await $0.telegramUpdateAccount(accountId: account.id, .init(ingestGroups: enabled))
+                }
+            }))
+        }
+    }
+
     private func whatsappSettings(_ account: HerdrWhatsApp.Account) -> some View {
         VStack(alignment: .leading, spacing: 6) {
             Toggle("Ingest group chats", isOn: Binding(get: { account.ingestGroups }, set: { enabled in
@@ -509,14 +644,28 @@ private struct IntegrationsHubContent: View {
     private func botRow(_ bot: String, account: IntegrationAccount, provider: IntegrationProvider) -> some View {
         let access = account.access(for: bot)
         let choices = provider.accessChoices(for: account, current: access)
-        let allowGroups = account.whatsapp?.grant(for: bot).allowGroups ?? false
+        let allowGroups = account.whatsapp?.grant(for: bot).allowGroups
+            ?? account.telegram?.grant(for: bot).allowGroups
+            ?? false
+        let existingAllowlist: [String]? = account.telegram.flatMap { tg in
+            let list = tg.grant(for: bot).chatAllowlist
+            return list.isEmpty ? nil : list
+        }
+        let showGroupToggle = (account.whatsapp?.ingestGroups == true || account.telegram?.ingestGroups == true) && access != .none
         return HStack(spacing: 12) {
             Text(bot).font(.callout)
             Spacer()
-            if let whatsapp = account.whatsapp, whatsapp.ingestGroups && access != .none {
+            if showGroupToggle {
                 Toggle("Group chats", isOn: Binding(get: { allowGroups }, set: { allowed in
                     perform(provider) {
-                        try await $0.setIntegrationGrant(provider, id: account.id, bot: bot, access: access, allowGroups: allowed)
+                        try await $0.setIntegrationGrant(
+                            provider,
+                            id: account.id,
+                            bot: bot,
+                            access: access,
+                            allowGroups: allowed,
+                            chatAllowlist: existingAllowlist
+                        )
                     }
                 }))
                 .controlSize(.small)
@@ -525,7 +674,14 @@ private struct IntegrationsHubContent: View {
             Picker("Access for \(bot)", selection: Binding(get: { access }, set: { next in
                 guard next != access else { return }
                 perform(provider) {
-                    try await $0.setIntegrationGrant(provider, id: account.id, bot: bot, access: next, allowGroups: allowGroups)
+                    try await $0.setIntegrationGrant(
+                        provider,
+                        id: account.id,
+                        bot: bot,
+                        access: next,
+                        allowGroups: allowGroups,
+                        chatAllowlist: existingAllowlist
+                    )
                 }
             })) {
                 ForEach(choices) { choice in Text(choice.title(for: provider)).tag(choice) }
@@ -533,6 +689,35 @@ private struct IntegrationsHubContent: View {
             .labelsHidden()
             .fixedSize()
         }
+    }
+
+    private func telegramDraftRow(_ draft: HerdrTelegram.OutboundDraft, sender: String?) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text("From \(sender ?? "Telegram account")").textSelection(.enabled)
+            Text("To \(draft.recipientLabel)").font(.callout.weight(.semibold))
+                .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
+            Text("Draft by \(draft.botName)").font(.caption)
+            if !draft.recipientName.isEmpty && draft.recipientName != draft.chatId {
+                Text("Label \(draft.recipientName)").font(.caption).foregroundStyle(.secondary)
+            }
+            Text(draft.body).font(.callout).textSelection(.enabled)
+            if draft.canApprove {
+                HStack {
+                    Button("Approve & Send") { decideTelegramDraft(draft.id, action: .approve) }
+                        .buttonStyle(.borderedProminent)
+                    Button("Reject", role: .destructive) { decideTelegramDraft(draft.id, action: .reject) }
+                }
+                .disabled(working || !draftDecisions.canDecide(draft.id))
+            } else if draft.canDismiss {
+                Text("Delivery unconfirmed. Check Telegram before sending another message.")
+                    .foregroundStyle(.orange)
+                Button("Dismiss") { decideTelegramDraft(draft.id, action: .dismiss) }
+                    .disabled(working || !draftDecisions.canDecide(draft.id))
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(10)
+        .background(.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 8))
     }
 
     private func draftRow(_ draft: HerdrWhatsApp.OutboundDraft, sender: String?) -> some View {
@@ -632,7 +817,7 @@ private struct IntegrationsHubContent: View {
     private func record(_ listing: IntegrationListing, for provider: IntegrationProvider) {
         listings[provider] = listing
         loadIssues[provider] = nil
-        if provider == .whatsapp { draftDecisions.reconcile() }
+        if provider == .whatsapp || provider == .telegram { draftDecisions.reconcile() }
         if let server, !listing.connectedAccounts.isEmpty {
             store.integrationStatusServer = server
         } else if listings.count == IntegrationProvider.allCases.count,
@@ -643,6 +828,11 @@ private struct IntegrationsHubContent: View {
 
     private func connect(_ provider: IntegrationProvider, reusing: HerdrWhatsApp.Account? = nil, upgrading accountID: String? = nil) {
         guard canConnect(provider) else { return }
+        if provider == .telegram {
+            notices[.telegram] = nil
+            showTelegramConnect = true
+            return
+        }
         busy = true
         starting = provider
         notices[provider] = nil
@@ -841,6 +1031,31 @@ private struct IntegrationsHubContent: View {
         }
     }
 
+    private func decideTelegramDraft(_ draftID: String, action: HerdrTelegram.DraftAction) {
+        guard !working, draftDecisions.canDecide(draftID) else { return }
+        busy = true
+        notices[.telegram] = nil
+        Task {
+            defer { busy = false }
+            guard let client = try? client() else { return }
+            let result = await client.decideTelegramDraft(draftID, action: action)
+            guard isCurrentServer else { return }
+            switch result.decision {
+            case .success:
+                draftDecisions.recordResult(for: draftID, succeeded: true)
+            case .failure(let error):
+                draftDecisions.recordResult(for: draftID, succeeded: false)
+                notices[.telegram] = error.localizedDescription
+            }
+            switch result.listing {
+            case .success(let listing):
+                record(listing, for: .telegram)
+            case .failure:
+                loadIssues[.telegram] = "Couldn’t refresh pending drafts. Choose Refresh to check their status."
+            }
+        }
+    }
+
     private func perform(_ provider: IntegrationProvider, action: @escaping (HerdrClient) async throws -> Void) {
         guard !working else { return }
         busy = true
@@ -1001,6 +1216,162 @@ private struct IntegrationOAuthSetupView: View {
             do {
                 try await save(clientID.trimmingCharacters(in: .whitespacesAndNewlines),
                                clientSecret.trimmingCharacters(in: .whitespacesAndNewlines))
+                dismiss()
+            } catch {
+                self.error = error.localizedDescription
+            }
+        }
+    }
+}
+
+private struct TelegramConnectSheet: View {
+    let vaultReady: Bool
+    let mtprotoReady: Bool
+    let mtprotoHint: String?
+    let connect: (HerdrTelegram.CreateRequest) async throws -> Void
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var mode: HerdrTelegram.Mode = .botApi
+    @State private var label = ""
+    @State private var botToken = ""
+    @State private var phoneNumber = ""
+    @State private var bridgeUrl = ""
+    @State private var bridgeToken = ""
+    @State private var apiIdText = ""
+    @State private var apiHash = ""
+    @State private var authMethod = ""
+    @State private var sessionString = ""
+    @State private var ingestGroups = true
+    @State private var saving = false
+    @State private var error: String?
+
+    private var parsedApiId: Int64? {
+        let trimmed = apiIdText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        return Int64(trimmed)
+    }
+
+    private var apiIdInvalid: Bool {
+        let trimmed = apiIdText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        guard let parsed = Int64(trimmed), parsed > 0 else { return true }
+        return false
+    }
+
+    private var canSubmit: Bool {
+        guard !saving else { return false }
+        switch mode {
+        case .botApi:
+            return !botToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        case .mtproto:
+            return !apiIdInvalid
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("Connect Telegram").font(.title2.weight(.semibold))
+            Picker("Mode", selection: $mode) {
+                ForEach(HerdrTelegram.Mode.allCases) { item in
+                    Text(item.displayName).tag(item)
+                }
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+
+            if !vaultReady {
+                Text("Vault isn’t configured on this workspace; Telegram credentials will be stored encrypted locally on the server.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            switch mode {
+            case .botApi:
+                Text("Create a bot with @BotFather in Telegram and paste its HTTP API token below.")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                SecureField("Bot token (e.g. 123456:ABC-DEF…)", text: $botToken)
+                TextField("Label (optional, defaults to @username)", text: $label)
+            case .mtproto:
+                Text("Connect a personal Telegram account via an MTProto bridge or session configuration.")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                if !mtprotoReady, let hint = mtprotoHint, !hint.isEmpty {
+                    Text(hint)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .padding(10)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 8))
+                        .textSelection(.enabled)
+                }
+                TextField("Label (optional)", text: $label)
+                TextField("Phone number (e.g. +48123456789)", text: $phoneNumber)
+                TextField("MTProto bridge URL (e.g. http://127.0.0.1:8790)", text: $bridgeUrl)
+                SecureField("Bridge token (optional)", text: $bridgeToken)
+                HStack(spacing: 8) {
+                    TextField("API ID (optional)", text: $apiIdText)
+                    SecureField("API hash (optional)", text: $apiHash)
+                }
+                if apiIdInvalid {
+                    Text("API ID must be a positive integer.").font(.caption).foregroundStyle(.orange)
+                }
+                Picker("Auth method", selection: $authMethod) {
+                    Text("Auto").tag("")
+                    Text("QR code").tag("qr")
+                    Text("Phone").tag("phone")
+                    Text("Session string").tag("session")
+                }
+                SecureField("Session string (optional)", text: $sessionString)
+            }
+
+            Toggle("Ingest group chats", isOn: $ingestGroups)
+
+            if let error {
+                Text(error).font(.callout).foregroundStyle(.orange)
+            }
+
+            HStack {
+                Spacer()
+                Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
+                Button("Connect") { submit() }
+                    .buttonStyle(.borderedProminent)
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(!canSubmit)
+            }
+        }
+        .textFieldStyle(.roundedBorder)
+        .disabled(saving)
+        .interactiveDismissDisabled(saving)
+        .padding(24)
+        .frame(width: 480)
+    }
+
+    private func submit() {
+        guard canSubmit else { return }
+        saving = true
+        error = nil
+        let payload: HerdrTelegram.CreateRequest
+        switch mode {
+        case .botApi:
+            payload = .botApi(botToken: botToken, label: label, ingestGroups: ingestGroups)
+        case .mtproto:
+            payload = .mtproto(
+                label: label,
+                phoneNumber: phoneNumber,
+                apiId: parsedApiId,
+                apiHash: apiHash,
+                sessionString: sessionString,
+                authMethod: authMethod,
+                bridgeUrl: bridgeUrl,
+                bridgeToken: bridgeToken,
+                ingestGroups: ingestGroups
+            )
+        }
+        Task {
+            defer { saving = false }
+            do {
+                try await connect(payload)
                 dismiss()
             } catch {
                 self.error = error.localizedDescription
