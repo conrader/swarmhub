@@ -118,6 +118,13 @@ struct HerdrBotRequest: Codable, Equatable, Sendable {
         if let exact = templates.first(where: { $0.name.lowercased() == wanted }) { return exact }
         if let exact = templates.first(where: { $0.runtime?.harness?.lowercased() == wanted || $0.runtime?.displayName?.lowercased() == wanted }) { return exact }
         if let friendly = templates.first(where: { $0.programName?.lowercased() == wanted }) { return friendly }
+        if wanted == "agy" {
+            if let agy = templates.first(where: {
+                ($0.runtime?.harness ?? "").lowercased().contains("antigravity") || $0.name.lowercased().contains("antigravity")
+            }) {
+                return agy
+            }
+        }
         return templates.first { template in
             (template.runtime?.harness ?? "").lowercased().split(whereSeparator: { !$0.isLetter && !$0.isNumber }).contains { $0 == wanted }
         }
@@ -140,7 +147,7 @@ struct HerdrBotRequest: Codable, Equatable, Sendable {
         \(decision) For payments, credentials, access grants or production changes, always add "review_reason" explaining the sensitive responsibility, even when the person requested the role. A flagged bot is only proposed until the person chooses Create. Omit this field for routine roles. \
         Limit the name to \(nameLimit) characters. Address the standing instructions to the new bot. Always add "mission": the lasting direction the bot works on around the clock. For a decided role, add "mission_reason" explaining why this direction is needed. Optional avatar shapes: \(shapes.joined(separator: ", ")). Colours: \(colours.joined(separator: ", ")). \
         For read-only document review, set "document_read_only":true and "runtime":"OpenCode". The workspace limits model tools to reading files. This can be combined with spend_cap_usd.
-        Optional "runtime" names an agent program such as Claude, Codex or OpenCode; default is yours. Set "model" only for an explicitly requested model ID; otherwise use Recommended. For a capped OpenCode role include "spend_cap_usd" in USD. Put multiple proposals in one JSON array. The app hides the block. \
+        Optional "runtime" names an agent program such as Claude, Codex, Antigravity or OpenCode; default is yours. Set "model" only for an explicitly requested model ID; otherwise use Recommended. For a capped OpenCode role include "spend_cap_usd" in USD. Put multiple proposals in one JSON array. The app hides the block. \
         Other bots cannot create bots and ask you instead. Such a request reaches you as a message that starts with \
         "\(HerdrBotRelay.requestLead)". Answer it with a create_bot block, or refuse with \
         {"op":"\(HerdrBotDecline.op)","name":"…","reason":"…"} in the same kind of block; SwarmHub tells the asking bot the outcome. \
