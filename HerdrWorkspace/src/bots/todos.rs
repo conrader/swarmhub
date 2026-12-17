@@ -23,6 +23,9 @@ const HANDOFF_TITLE_MAX_CHARS: usize = 180;
 const HANDOFF_SENDER_MAX_CHARS: usize = 40;
 const ETA_MAX_CHARS: usize = 40;
 const DETAIL_MAX_CHARS: usize = 500;
+const EXTERNAL_REF_MAX_CHARS: usize = 200;
+const SOURCE_URL_MAX_CHARS: usize = 1024;
+const EXTERNAL_BATCH_MAX_ITEMS: usize = 500;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct BotTodo {
@@ -47,6 +50,10 @@ pub(crate) struct BotTodo {
     pub depends_on: Vec<i64>,
     #[serde(default)]
     pub blocked_by: Vec<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_ref: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_url: Option<String>,
 }
 
 impl BotTodo {
@@ -78,6 +85,8 @@ fn read_todo(row: &Row<'_>) -> rusqlite::Result<BotTodo> {
         sort_order: row.get(14)?,
         depends_on: Vec::new(),
         blocked_by: Vec::new(),
+        external_ref: row.get(15)?,
+        source_url: row.get(16)?,
     })
 }
 
@@ -242,7 +251,8 @@ pub(crate) fn one(db: &Connection, bot_id: &str, id: i64) -> rusqlite::Result<Op
         .prepare_cached(
             "SELECT t.id, t.bot, b.name, t.title, t.status, t.source,
                 t.helper_launch, t.helper_name, t.eta, t.detail,
-                t.created_ms, t.updated_ms, t.completed_ms, t.parent_id, t.sort_order
+                t.created_ms, t.updated_ms, t.completed_ms, t.parent_id, t.sort_order,
+                t.external_ref, t.source_url
          FROM bot_todos t
          JOIN bots b ON b.id = t.bot AND b.removed_ms IS NULL
          WHERE t.id = ?1 AND t.bot = ?2",
@@ -645,6 +655,11 @@ pub(crate) fn patch(
         let Some(before) = one(db, bot, id)? else {
             return Ok(Ok(None));
         };
+        if before.source == "external" {
+            return Ok(Err(
+                "External mirrored todos are read-only and managed via external sync.".into(),
+            ));
+        }
         if before.source == "helper"
             && (changes.title.is_some() || changes.parent_id.is_some() || changes.depends_on.is_some())
         {
@@ -832,17 +847,37 @@ pub(crate) fn open_for_bot(db: &Connection, bot_id: &str) -> rusqlite::Result<Ve
 }
 
 /// Public queues exclude helper bookkeeping before applying their row limit, including legacy rows.
+/// Passive external mirrored todos are included so UI / bot todo views can display them.
 pub(super) fn open(
     db: &Connection, bot_id: &str, include_helpers: bool, limit: i64,
+) -> rusqlite::Result<Vec<BotTodo>> {
+    open_filtered(db, bot_id, include_helpers, true, limit)
+}
+
+/// Strictly local (`user` and `bot`) open todos for Turn-1 dynamic prompt context and bot memory,
+/// ensuring passive external mirrors never flood a bot's prompt budget.
+pub(super) fn open_local(
+    db: &Connection, bot_id: &str, limit: i64,
+) -> rusqlite::Result<Vec<BotTodo>> {
+    open_filtered(db, bot_id, false, false, limit)
+}
+
+fn open_filtered(
+    db: &Connection,
+    bot_id: &str,
+    include_helpers: bool,
+    include_external: bool,
+    limit: i64,
 ) -> rusqlite::Result<Vec<BotTodo>> {
     let mut statement = db.prepare_cached(
         "SELECT t.id, t.bot, b.name, t.title, t.status, t.source,
                 t.helper_launch, t.helper_name, t.eta, t.detail,
-                t.created_ms, t.updated_ms, t.completed_ms, t.parent_id, t.sort_order
+                t.created_ms, t.updated_ms, t.completed_ms, t.parent_id, t.sort_order,
+                t.external_ref, t.source_url
          FROM bot_todos t
          JOIN bots b ON b.id = t.bot AND b.removed_ms IS NULL
          WHERE t.bot = ?1
-           AND (?2 OR t.source IN ('user', 'bot'))
+           AND (?2 OR t.source IN ('user', 'bot') OR (?3 AND t.source = 'external'))
            AND t.status IN ('failed', 'in_review', 'in_progress', 'queued')
          ORDER BY
            CASE t.status
@@ -853,9 +888,12 @@ pub(super) fn open(
            END,
            CASE WHEN t.status = 'queued' THEN t.created_ms ELSE -t.updated_ms END,
            t.id
-         LIMIT ?3",
+         LIMIT ?4",
     )?;
-    let rows = statement.query_map(params![bot_id, include_helpers, limit], read_todo)?;
+    let rows = statement.query_map(
+        params![bot_id, include_helpers, include_external, limit],
+        read_todo,
+    )?;
     let mut todos = rows.collect::<rusqlite::Result<Vec<_>>>()?;
     hydrate_many(db, &mut todos)?;
     Ok(todos)
@@ -877,7 +915,7 @@ fn grouped_todos(
         "WITH RECURSIVE open_todos AS (
              SELECT t.id FROM bot_todos t
              JOIN bots b ON b.id = t.bot AND b.removed_ms IS NULL
-             WHERE (?3 IS NULL OR t.bot = ?3) AND t.source IN ('user', 'bot')
+             WHERE (?3 IS NULL OR t.bot = ?3) AND t.source IN ('user', 'bot', 'external')
                AND t.status NOT IN ('done', 'dismissed')
          ),
          visible(id) AS (
@@ -885,14 +923,14 @@ fn grouped_todos(
              UNION
              SELECT t.id FROM visible v JOIN bot_todos child ON child.id = v.id
              JOIN bot_todos t ON t.id = child.parent_id AND t.bot = child.bot
-             WHERE t.status != 'dismissed' AND t.source IN ('user', 'bot')
+             WHERE t.status != 'dismissed' AND t.source IN ('user', 'bot', 'external')
          ),
          descendants(id, bot, depth) AS (
              SELECT t.id, t.bot, 0 FROM visible v JOIN bot_todos t ON t.id = v.id
              UNION
              SELECT t.id, t.bot, d.depth + 1
              FROM descendants d JOIN bot_todos t ON t.parent_id = d.id AND t.bot = d.bot
-             WHERE d.depth < 5 AND t.source IN ('user', 'bot') AND t.status = 'done'
+             WHERE d.depth < 5 AND t.source IN ('user', 'bot', 'external') AND t.status = 'done'
          ),
          plan_rows AS (
              SELECT DISTINCT id FROM descendants
@@ -903,7 +941,7 @@ fn grouped_todos(
              ) AS rn
              FROM bot_todos t
              WHERE (?3 IS NULL OR t.bot = ?3)
-               AND t.source IN ('user', 'bot') AND t.status = 'done'
+               AND t.source IN ('user', 'bot', 'external') AND t.status = 'done'
                AND coalesce(t.completed_ms, t.updated_ms) >= ?1
                AND t.id NOT IN (SELECT id FROM plan_rows)
          ),
@@ -913,7 +951,8 @@ fn grouped_todos(
          )
          SELECT t.id, t.bot, b.name, t.title, t.status, t.source,
                 t.helper_launch, t.helper_name, t.eta, t.detail,
-                t.created_ms, t.updated_ms, t.completed_ms, t.parent_id, t.sort_order
+                t.created_ms, t.updated_ms, t.completed_ms, t.parent_id, t.sort_order,
+                t.external_ref, t.source_url
          FROM included i JOIN bot_todos t ON t.id = i.id
          JOIN bots b ON b.id = t.bot AND b.removed_ms IS NULL
          ORDER BY
@@ -935,7 +974,7 @@ fn grouped_todos(
     Ok(todos)
 }
 
-/// Formats open user and bot tasks for the CLI and MCP.
+/// Formats open user, bot, and passive external mirrored tasks for the CLI and MCP.
 pub(crate) fn list_text(db: &Connection, bot: &Bot) -> rusqlite::Result<String> {
     let mut items = grouped_todos(db, Some(&bot.id), None, LIST_TEXT_LIMIT + 1)?;
     let truncated = items.len() > LIST_TEXT_LIMIT as usize;
@@ -955,7 +994,7 @@ pub(crate) fn list_text(db: &Connection, bot: &Bot) -> rusqlite::Result<String> 
     let mut statement = db.prepare_cached(
         "SELECT parent_id, count(*) FILTER (WHERE status IN ('done', 'dismissed')), count(*)
          FROM bot_todos WHERE bot = ?1 AND parent_id IS NOT NULL
-         AND source IN ('user', 'bot') GROUP BY parent_id",
+         AND source IN ('user', 'bot', 'external') GROUP BY parent_id",
     )?;
     let progress = statement
         .query_map([&bot.id], |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?))))?
@@ -969,6 +1008,7 @@ pub(crate) fn list_text(db: &Connection, bot: &Bot) -> rusqlite::Result<String> 
         lines: &mut Vec<String>,
     ) {
         let status = match todo.status.as_str() {
+            status if todo.source == "external" => format!("external/{status}"),
             "queued" if todo.is_blocked() => format!(
                 "blocked by {}",
                 todo.blocked_by
@@ -986,6 +1026,11 @@ pub(crate) fn list_text(db: &Connection, bot: &Bot) -> rusqlite::Result<String> 
             todo.id,
             todo.title
         );
+        if todo.source == "external"
+            && let Some(ext_ref) = &todo.external_ref
+        {
+            line.push_str(&format!(" [ref {ext_ref}]"));
+        }
         let nested = children
             .get(&Some(todo.id))
             .map(Vec::as_slice)
@@ -999,6 +1044,11 @@ pub(crate) fn list_text(db: &Connection, bot: &Bot) -> rusqlite::Result<String> 
         if let Some(detail) = &todo.detail {
             line.push_str(&format!(" — {detail}"));
         }
+        if todo.source == "external"
+            && let Some(url) = &todo.source_url
+        {
+            line.push_str(&format!(" ({url})"));
+        }
         lines.push(line);
         for child in nested {
             render(child, depth + 1, children, progress, lines);
@@ -1011,6 +1061,410 @@ pub(crate) fn list_text(db: &Connection, bot: &Bot) -> rusqlite::Result<String> 
         lines.push(format!("Todo list truncated to {LIST_TEXT_LIMIT} items."));
     }
     Ok(lines.join("\n"))
+}
+
+// ---- Passive External Mirrored Todos ----
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ExternalTodoItem {
+    pub external_ref: String,
+    pub title: String,
+    #[serde(default)]
+    pub detail: Option<String>,
+    #[serde(default)]
+    pub status: Option<String>,
+    #[serde(default)]
+    pub eta: Option<String>,
+    #[serde(default)]
+    pub source_url: Option<String>,
+    #[serde(default, alias = "priority")]
+    pub sort_order: Option<i64>,
+    #[serde(default)]
+    pub parent_external_ref: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ExternalTodoUpsertRequest {
+    pub items: Vec<ExternalTodoItem>,
+    #[serde(default)]
+    pub prune_missing: bool,
+    #[serde(default)]
+    pub source_prefix: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct ExternalTodosUpsertResult {
+    pub bot_id: String,
+    pub created: usize,
+    pub updated: usize,
+    pub unchanged: usize,
+    pub pruned: usize,
+    pub pruned_ids: Vec<i64>,
+    pub items: Vec<BotTodo>,
+}
+
+fn validate_external_ref(raw: &str, field: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(format!("Give each external todo a non-empty {field}."));
+    }
+    if trimmed.chars().any(char::is_control) {
+        return Err(format!("{field} must not contain control characters."));
+    }
+    if trimmed.chars().count() > EXTERNAL_REF_MAX_CHARS {
+        return Err(format!(
+            "Keep {field} to at most {EXTERNAL_REF_MAX_CHARS} characters."
+        ));
+    }
+    Ok(trimmed.to_owned())
+}
+
+fn validate_optional_external_ref(raw: Option<&str>, field: &str) -> Result<Option<String>, String> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    validate_external_ref(trimmed, field).map(Some)
+}
+
+fn validate_source_prefix(raw: Option<&str>) -> Result<Option<String>, String> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("source_prefix must be non-empty when provided.".into());
+    }
+    if trimmed.chars().any(char::is_control) {
+        return Err("source_prefix must not contain control characters.".into());
+    }
+    if trimmed.chars().count() > EXTERNAL_REF_MAX_CHARS {
+        return Err(format!(
+            "Keep source_prefix to at most {EXTERNAL_REF_MAX_CHARS} characters."
+        ));
+    }
+    Ok(Some(trimmed.to_owned()))
+}
+
+fn validate_source_url(raw: Option<&str>) -> Result<Option<String>, String> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.chars().count() > SOURCE_URL_MAX_CHARS {
+        return Err(format!(
+            "Keep source_url to at most {SOURCE_URL_MAX_CHARS} characters."
+        ));
+    }
+    if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err("source_url must not contain whitespace or control characters.".into());
+    }
+    if !trimmed.starts_with("http://") && !trimmed.starts_with("https://") {
+        return Err("source_url must start with http:// or https://.".into());
+    }
+    Ok(Some(trimmed.to_owned()))
+}
+
+fn normalize_external_status(raw: Option<&str>) -> Result<&'static str, String> {
+    match raw.map(str::trim) {
+        None | Some("") | Some("queued") => Ok("queued"),
+        Some("in_progress") => Ok("in_progress"),
+        Some("in_review") | Some("review") => Ok("in_review"),
+        Some("done") => Ok("done"),
+        Some("failed") => Ok("failed"),
+        Some("dismissed") => Ok("dismissed"),
+        Some(other) => Err(format!(
+            "Invalid external todo status {other:?}. Must be one of: queued, in_progress, in_review (or review), done, failed, dismissed."
+        )),
+    }
+}
+
+struct ValidatedExternalItem {
+    external_ref: String,
+    title: String,
+    detail: Option<String>,
+    status: &'static str,
+    eta: Option<String>,
+    source_url: Option<String>,
+    sort_order: Option<i64>,
+    parent_external_ref: Option<String>,
+}
+
+/// Idempotently upserts passive external mirrored todos (`source = 'external'`) for `bot`.
+///
+/// Guarantees zero bot wakes, zero backoff resets, and zero auto-dispatch side effects.
+pub(crate) fn upsert_external(
+    db: &Connection,
+    bot: &str,
+    request: ExternalTodoUpsertRequest,
+    now: i64,
+) -> Checked<ExternalTodosUpsertResult> {
+    if request.items.len() > EXTERNAL_BATCH_MAX_ITEMS {
+        return Ok(Err(format!(
+            "An external todo sync batch takes at most {EXTERNAL_BATCH_MAX_ITEMS} items."
+        )));
+    }
+    let source_prefix = checked!(validate_source_prefix(request.source_prefix.as_deref()));
+
+    let mut validated = Vec::with_capacity(request.items.len());
+    let mut seen_refs = HashSet::with_capacity(request.items.len());
+    for item in &request.items {
+        let external_ref = checked!(validate_external_ref(&item.external_ref, "external_ref"));
+        if let Some(prefix) = &source_prefix
+            && !external_ref.starts_with(prefix)
+        {
+            return Ok(Err(format!(
+                "external_ref {external_ref:?} does not match source_prefix {prefix:?}."
+            )));
+        }
+        if !seen_refs.insert(external_ref.clone()) {
+            return Ok(Err(format!(
+                "Duplicate external_ref {external_ref:?} in batch."
+            )));
+        }
+        let title = checked!(validate_title(&item.title));
+        let detail = checked!(validate_detail(item.detail.as_deref()));
+        let status = checked!(normalize_external_status(item.status.as_deref()));
+        let eta = checked!(validate_eta(item.eta.as_deref()));
+        let source_url = checked!(validate_source_url(item.source_url.as_deref()));
+        checked!(validate_sort_order(item.sort_order));
+        let parent_external_ref = checked!(validate_optional_external_ref(
+            item.parent_external_ref.as_deref(),
+            "parent_external_ref",
+        ));
+        if parent_external_ref.as_deref() == Some(external_ref.as_str()) {
+            return Ok(Err(format!(
+                "External todo {external_ref:?} cannot be its own parent."
+            )));
+        }
+        validated.push(ValidatedExternalItem {
+            external_ref,
+            title,
+            detail,
+            status,
+            eta,
+            source_url,
+            sort_order: item.sort_order,
+            parent_external_ref,
+        });
+    }
+
+    atomic(db, || {
+        let exists: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM bots WHERE id = ?1 AND removed_ms IS NULL)",
+            [bot],
+            |r| r.get(0),
+        )?;
+        if !exists {
+            return Ok(Err("This bot is no longer registered.".into()));
+        }
+
+        let mut existing_stmt = db.prepare_cached(
+            "SELECT t.id, t.bot, b.name, t.title, t.status, t.source,
+                    t.helper_launch, t.helper_name, t.eta, t.detail,
+                    t.created_ms, t.updated_ms, t.completed_ms, t.parent_id, t.sort_order,
+                    t.external_ref, t.source_url
+             FROM bot_todos t
+             JOIN bots b ON b.id = t.bot AND b.removed_ms IS NULL
+             WHERE t.bot = ?1 AND t.source = 'external' AND t.external_ref IS NOT NULL
+             ORDER BY t.id ASC",
+        )?;
+        let existing_rows = existing_stmt
+            .query_map([bot], read_todo)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        drop(existing_stmt);
+
+        let mut existing_by_ref: HashMap<String, BotTodo> = HashMap::with_capacity(existing_rows.len());
+        let mut ref_to_id: HashMap<String, i64> = HashMap::with_capacity(existing_rows.len() + validated.len());
+        for row in existing_rows {
+            if let Some(ext_ref) = row.external_ref.clone() {
+                ref_to_id.insert(ext_ref.clone(), row.id);
+                existing_by_ref.insert(ext_ref, row);
+            }
+        }
+
+        let previous_max: i64 =
+            db.query_row("SELECT coalesce(max(id), 0) FROM bot_todos", [], |r| r.get(0))?;
+
+        // Pass 1: insert new external todos so every external_ref in the batch has a row id.
+        let mut batch_ids: Vec<(i64, bool)> = Vec::with_capacity(validated.len());
+        for item in &validated {
+            if let Some(existing) = existing_by_ref.get(&item.external_ref) {
+                batch_ids.push((existing.id, false));
+            } else {
+                let completed_ms = (item.status == "done").then_some(now);
+                let id: i64 = db.query_row(
+                    "INSERT INTO bot_todos (
+                        bot, title, status, source, eta, detail,
+                        created_ms, updated_ms, completed_ms, sort_order,
+                        external_ref, source_url
+                     )
+                     VALUES (?1, ?2, ?3, 'external', ?4, ?5, ?6, ?6, ?7, 0, ?8, ?9)
+                     RETURNING id",
+                    params![
+                        bot,
+                        item.title,
+                        item.status,
+                        item.eta,
+                        item.detail,
+                        now,
+                        completed_ms,
+                        item.external_ref,
+                        item.source_url,
+                    ],
+                    |r| r.get(0),
+                )?;
+                ref_to_id.insert(item.external_ref.clone(), id);
+                batch_ids.push((id, true));
+            }
+        }
+
+        // Pass 2: resolve parent_external_ref and apply changes idempotently.
+        let mut created = 0usize;
+        let mut updated = 0usize;
+        let mut unchanged = 0usize;
+        let mut parent_check_ids = Vec::new();
+
+        for (&(id, is_new), item) in batch_ids.iter().zip(&validated) {
+            let desired_parent_id = match &item.parent_external_ref {
+                Some(parent_ref) => match ref_to_id.get(parent_ref).copied() {
+                    Some(parent_id) => Some(parent_id),
+                    None => {
+                        return Ok(Err(format!(
+                            "Unknown parent_external_ref {parent_ref:?} for this bot."
+                        )));
+                    }
+                },
+                None => None,
+            };
+            if desired_parent_id.is_some() {
+                parent_check_ids.push(id);
+            }
+
+            if is_new {
+                let order = match item.sort_order {
+                    Some(order) => order,
+                    None => next_order(db, bot, desired_parent_id, Some(previous_max), Some(id))?,
+                };
+                db.execute(
+                    "UPDATE bot_todos SET parent_id = ?2, sort_order = ?3 WHERE id = ?1",
+                    params![id, desired_parent_id, order],
+                )?;
+                created += 1;
+            } else {
+                let existing = &existing_by_ref[&item.external_ref];
+                let desired_sort_order = match item.sort_order {
+                    Some(order) => order,
+                    None if desired_parent_id != existing.parent_id => {
+                        next_order(db, bot, desired_parent_id, None, None)?
+                    }
+                    None => existing.sort_order,
+                };
+                let changed = existing.title != item.title
+                    || existing.status != item.status
+                    || existing.detail != item.detail
+                    || existing.eta != item.eta
+                    || existing.source_url != item.source_url
+                    || existing.parent_id != desired_parent_id
+                    || existing.sort_order != desired_sort_order;
+                if changed {
+                    let completed_ms = match item.status {
+                        "done" => existing.completed_ms.or(Some(now)),
+                        "dismissed" => existing.completed_ms,
+                        _ => None,
+                    };
+                    db.execute(
+                        "UPDATE bot_todos
+                         SET title = ?2,
+                             status = ?3,
+                             detail = ?4,
+                             eta = ?5,
+                             source_url = ?6,
+                             parent_id = ?7,
+                             sort_order = ?8,
+                             updated_ms = ?9,
+                             completed_ms = ?10
+                         WHERE id = ?1 AND bot = ?11 AND source = 'external'",
+                        params![
+                            id,
+                            item.title,
+                            item.status,
+                            item.detail,
+                            item.eta,
+                            item.source_url,
+                            desired_parent_id,
+                            desired_sort_order,
+                            now,
+                            completed_ms,
+                            bot,
+                        ],
+                    )?;
+                    updated += 1;
+                } else {
+                    unchanged += 1;
+                }
+            }
+        }
+
+        for id in parent_check_ids {
+            checked!(check_graph(db, id, true, false)?);
+        }
+
+        // Optional reconciliation: dismiss open external todos missing from this batch
+        // (scoped to source_prefix when provided).
+        let mut pruned_ids = Vec::new();
+        if request.prune_missing {
+            let mut candidates: Vec<&BotTodo> = existing_by_ref
+                .values()
+                .filter(|todo| todo.is_open())
+                .filter(|todo| {
+                    let Some(ext_ref) = todo.external_ref.as_deref() else {
+                        return false;
+                    };
+                    if seen_refs.contains(ext_ref) {
+                        return false;
+                    }
+                    source_prefix
+                        .as_deref()
+                        .is_none_or(|prefix| ext_ref.starts_with(prefix))
+                })
+                .collect();
+            candidates.sort_by_key(|todo| todo.id);
+            for todo in candidates {
+                db.execute(
+                    "UPDATE bot_todos SET status = 'dismissed', updated_ms = ?2
+                     WHERE id = ?1 AND bot = ?3 AND source = 'external'
+                       AND status NOT IN ('done', 'dismissed')",
+                    params![todo.id, now, bot],
+                )?;
+                pruned_ids.push(todo.id);
+            }
+        }
+
+        let mut items = Vec::with_capacity(batch_ids.len());
+        for (id, _) in batch_ids {
+            let todo = one(db, bot, id)?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+            items.push(todo);
+        }
+
+        Ok(Ok(ExternalTodosUpsertResult {
+            bot_id: bot.to_owned(),
+            created,
+            updated,
+            unchanged,
+            pruned: pruned_ids.len(),
+            pruned_ids,
+            items,
+        }))
+    })
 }
 
 // ---- Zero-Token Helper Lifecycle Sync ----
@@ -1609,7 +2063,8 @@ pub(crate) fn on_handoff_accepted(
     let mut stmt = db.prepare_cached(
         "SELECT t.id, t.bot, b.name, t.title, t.status, t.source,
                 t.helper_launch, t.helper_name, t.eta, t.detail,
-                t.created_ms, t.updated_ms, t.completed_ms, t.parent_id, t.sort_order
+                t.created_ms, t.updated_ms, t.completed_ms, t.parent_id, t.sort_order,
+                t.external_ref, t.source_url
          FROM bot_todos t
          JOIN bots b ON b.id = t.bot AND b.removed_ms IS NULL
          WHERE t.bot = ?1
@@ -1682,7 +2137,8 @@ fn close_handoff_todos(
     let mut stmt = db.prepare_cached(
         "SELECT t.id, t.bot, b.name, t.title, t.status, t.source,
                 t.helper_launch, t.helper_name, t.eta, t.detail,
-                t.created_ms, t.updated_ms, t.completed_ms, t.parent_id, t.sort_order
+                t.created_ms, t.updated_ms, t.completed_ms, t.parent_id, t.sort_order,
+                t.external_ref, t.source_url
          FROM bot_todos t
          JOIN bots b ON b.id = t.bot AND b.removed_ms IS NULL
          WHERE t.bot = ?1
@@ -1810,15 +2266,16 @@ pub(crate) fn reconcile_gone_helpers(
 
 /// Candidate actionable leaf ids in priority order: `in_progress` first, then unblocked `queued`,
 /// each ordered by `sort_order, id`. Open children still own the work.
+/// Only local (`user` / `bot`) todos are dispatchable; `helper` and passive `external` mirrors are excluded.
 fn actionable_candidates(db: &Connection, bot: &str) -> rusqlite::Result<Vec<(i64, String)>> {
     db.prepare_cached(
-        "SELECT t.id, t.status FROM bot_todos t WHERE t.bot=?1 AND t.source!='helper'
+        "SELECT t.id, t.status FROM bot_todos t WHERE t.bot=?1 AND t.source IN ('user','bot')
            AND t.status IN ('in_progress','queued')
            AND (t.status='in_progress' OR NOT EXISTS (
                SELECT 1 FROM bot_todo_deps d JOIN bot_todos p ON p.id=d.depends_on_id
                WHERE d.todo_id=t.id AND p.status NOT IN ('done','dismissed')))
            AND NOT EXISTS (SELECT 1 FROM bot_todos c WHERE c.bot=t.bot AND c.parent_id=t.id
-               AND c.status NOT IN ('done','dismissed'))
+               AND c.source IN ('user','bot') AND c.status NOT IN ('done','dismissed'))
          ORDER BY t.status='queued',t.sort_order,t.id",
     )?
     .query_map([bot], |r| Ok((r.get(0)?, r.get(1)?)))?
@@ -2166,7 +2623,8 @@ pub(super) fn user_wake(ctx: &super::Ctx<'_>, bot: &str) -> rusqlite::Result<()>
 }
 
 pub(super) fn actionable(todo: &BotTodo) -> bool {
-    todo.source != "helper" && (todo.status == "in_progress" || (todo.status == "queued" && !todo.is_blocked()))
+    matches!(todo.source.as_str(), "user" | "bot")
+        && (todo.status == "in_progress" || (todo.status == "queued" && !todo.is_blocked()))
 }
 
 // The session target survives replies. Only an unanswered current dispatch
@@ -2242,7 +2700,7 @@ fn last_cleanup_ms(db: &Connection, bot: &str) -> rusqlite::Result<i64> {
 fn has_open_non_helper_todos(db: &Connection, bot: &str) -> rusqlite::Result<bool> {
     db.prepare_cached(
         "SELECT EXISTS(SELECT 1 FROM bot_todos
-         WHERE bot=?1 AND source!='helper' AND status IN ('queued','in_progress','in_review','failed'))",
+         WHERE bot=?1 AND source IN ('user','bot') AND status IN ('queued','in_progress','in_review','failed'))",
     )?
     .query_row([bot], |r| r.get(0))
 }
@@ -2409,7 +2867,7 @@ fn next_count(
     let progress: i64 = ctx
         .db
         .prepare_cached(
-            "SELECT max(coalesce((SELECT max(updated_ms) FROM bot_todos WHERE bot=b.id),0),
+            "SELECT max(coalesce((SELECT max(updated_ms) FROM bot_todos WHERE bot=b.id AND source!='external'),0),
                     coalesce((SELECT max(j.at_ms) FROM journal p CROSS JOIN helpers h ON h.parent_key=p.launch_key
                         CROSS JOIN journal j ON j.id=h.launch WHERE p.agent=b.agent_name
                         AND p.launch_key IS NOT NULL AND j.state!='not_sent'),0))
@@ -2426,7 +2884,7 @@ fn next_count(
         && ctx
             .db
             .prepare_cached(
-                "SELECT EXISTS(SELECT 1 FROM bot_todos WHERE bot=?1 AND updated_ms=?2 AND updated_ms>created_ms)",
+                "SELECT EXISTS(SELECT 1 FROM bot_todos WHERE bot=?1 AND source!='external' AND updated_ms=?2 AND updated_ms>created_ms)",
             )?
             .query_row(params![todo.bot_id, progress], |r| r.get::<_, bool>(0))?
     {
@@ -2473,7 +2931,7 @@ pub(crate) fn advance(ctx: &super::Ctx<'_>) -> rusqlite::Result<usize> {
          FROM bots b LEFT JOIN bot_todo_wakes w ON w.bot=b.id
          WHERE b.removed_ms IS NULL AND NOT b.sleeping AND b.takes_initiative AND b.takes_messages
            AND (w.bot IS NOT NULL OR EXISTS (SELECT 1 FROM bot_todos WHERE bot=b.id
-                AND status IN ('queued','in_progress','in_review','failed') AND source!='helper'))
+                AND status IN ('queued','in_progress','in_review','failed') AND source IN ('user','bot')))
          ORDER BY requested DESC,activity,b.id",
     )?;
     let mut posted = 0;
@@ -5393,5 +5851,240 @@ mod tests {
             .unwrap();
         assert_eq!(on_handoff_declined(&db, "alpha", 92, 2000).unwrap(), 0);
         assert_eq!(one(&db, "alpha", t2.id).unwrap().unwrap().status, "dismissed");
+    }
+
+    #[test]
+    fn external_upsert_is_idempotent_isolated_per_bot_and_supports_prune_and_nesting() {
+        let (_dir, history) = setup();
+        let db = history.db().unwrap();
+
+        // Initial batch for alpha with parent_external_ref (child listed before parent!),
+        // status alias "review" -> "in_review", priority alias -> sort_order, and source_url.
+        let req1: ExternalTodoUpsertRequest = serde_json::from_value(serde_json::json!({
+            "source_prefix": "dmt:",
+            "items": [
+                {
+                    "external_ref": "dmt:goal-1:step-a",
+                    "title": "Draft Q2 roadmap",
+                    "detail": "Mirrored from DMT Goal Tracker",
+                    "status": "review",
+                    "source_url": "https://dmt.local/goals/1#step-a",
+                    "priority": 10,
+                    "parent_external_ref": "dmt:goal-1"
+                },
+                {
+                    "external_ref": "dmt:goal-1",
+                    "title": "Q2 Growth Goal",
+                    "status": "in_progress",
+                    "source_url": "https://dmt.local/goals/1"
+                },
+                {
+                    "external_ref": "dmt:goal-2",
+                    "title": "Ship onboarding video",
+                    "status": "queued"
+                }
+            ]
+        }))
+        .unwrap();
+        let res1 = upsert_external(&db, "alpha", req1.clone(), 10_000).unwrap().unwrap();
+        assert_eq!((res1.created, res1.updated, res1.unchanged, res1.pruned), (3, 0, 0, 0));
+        assert_eq!(res1.items.len(), 3);
+        let parent = &res1.items[1];
+        let child = &res1.items[0];
+        assert_eq!(parent.source, "external");
+        assert_eq!(parent.external_ref.as_deref(), Some("dmt:goal-1"));
+        assert_eq!(parent.source_url.as_deref(), Some("https://dmt.local/goals/1"));
+        assert_eq!(child.status, "in_review");
+        assert_eq!(child.sort_order, 10);
+        assert_eq!(child.parent_id, Some(parent.id));
+
+        // Repeat exact same PUT later: strict no-op, updated_ms unchanged!
+        let res2 = upsert_external(&db, "alpha", req1, 20_000).unwrap().unwrap();
+        assert_eq!((res2.created, res2.updated, res2.unchanged, res2.pruned), (0, 0, 3, 0));
+        assert_eq!(res2.items[0].updated_ms, 10_000);
+        assert_eq!(res2.items[1].updated_ms, 10_000);
+
+        // Add a second namespace (deastro:) on alpha + same external_ref on beta (cross-bot isolation).
+        let deastro_req: ExternalTodoUpsertRequest = serde_json::from_value(serde_json::json!({
+            "source_prefix": "deastro:boppy:",
+            "items": [
+                {"external_ref": "deastro:boppy:task-9", "title": "Deastro mirror item", "status": "queued"}
+            ]
+        }))
+        .unwrap();
+        let deastro_res = upsert_external(&db, "alpha", deastro_req, 25_000).unwrap().unwrap();
+        assert_eq!(deastro_res.created, 1);
+
+        let beta_req: ExternalTodoUpsertRequest = serde_json::from_value(serde_json::json!({
+            "items": [
+                {"external_ref": "dmt:goal-1", "title": "Beta's own dmt:goal-1", "status": "queued"}
+            ]
+        }))
+        .unwrap();
+        let beta_res = upsert_external(&db, "beta", beta_req, 26_000).unwrap().unwrap();
+        assert_eq!(beta_res.created, 1);
+        assert_ne!(beta_res.items[0].id, parent.id);
+
+        // Update dmt:goal-1 to done and prune missing dmt:* items (dmt:goal-2 & dmt:goal-1:step-a),
+        // verifying deastro:boppy:task-9 on alpha and dmt:goal-1 on beta are UNTOUCHED!
+        let prune_req: ExternalTodoUpsertRequest = serde_json::from_value(serde_json::json!({
+            "source_prefix": "dmt:",
+            "prune_missing": true,
+            "items": [
+                {
+                    "external_ref": "dmt:goal-1",
+                    "title": "Q2 Growth Goal",
+                    "status": "done",
+                    "source_url": "https://dmt.local/goals/1"
+                }
+            ]
+        }))
+        .unwrap();
+        let res3 = upsert_external(&db, "alpha", prune_req.clone(), 30_000).unwrap().unwrap();
+        assert_eq!((res3.created, res3.updated, res3.unchanged, res3.pruned), (0, 1, 0, 2));
+        assert_eq!(res3.items[0].status, "done");
+        assert_eq!(res3.items[0].completed_ms, Some(30_000));
+        assert_eq!(one(&db, "alpha", deastro_res.items[0].id).unwrap().unwrap().status, "queued");
+        assert_eq!(one(&db, "beta", beta_res.items[0].id).unwrap().unwrap().status, "queued");
+
+        // Repeat prune_req: already done and already dismissed -> strict idempotent no-op!
+        let res4 = upsert_external(&db, "alpha", prune_req, 40_000).unwrap().unwrap();
+        assert_eq!((res4.created, res4.updated, res4.unchanged, res4.pruned), (0, 0, 1, 0));
+
+        // Local patch cannot mutate read-only external todos.
+        let patch_err = patch(
+            &db,
+            "alpha",
+            deastro_res.items[0].id,
+            TodoPatch {
+                status: Some("done".into()),
+                ..TodoPatch::default()
+            },
+            41_000,
+        )
+        .unwrap();
+        assert!(patch_err.is_err());
+
+        // Visible in list_text (clearly marked external) and collect_fleet!
+        let bot = super::super::one(&db, "alpha").unwrap().unwrap();
+        let text = list_text(&db, &bot).unwrap();
+        assert!(text.contains("[external/queued] Deastro mirror item [ref deastro:boppy:task-9]"), "{text}");
+        let fleet = collect_fleet(&db, 40_000).unwrap();
+        assert!(fleet.iter().any(|t| t.external_ref.as_deref() == Some("deastro:boppy:task-9")));
+        assert!(fleet.iter().any(|t| t.external_ref.as_deref() == Some("dmt:goal-1") && t.status == "done"));
+    }
+
+    #[test]
+    fn external_todos_never_trigger_user_wake_advance_or_cleanup_even_after_local_done() {
+        let (_dir, history) = setup();
+        let db = history.db().unwrap();
+
+        // Populate alpha with passive external todos in every open status (queued, in_progress, in_review, failed).
+        let req: ExternalTodoUpsertRequest = serde_json::from_value(serde_json::json!({
+            "items": [
+                {"external_ref": "dmt:1", "title": "External active", "status": "in_progress"},
+                {"external_ref": "dmt:2", "title": "External queued", "status": "queued"},
+                {"external_ref": "dmt:3", "title": "External review", "status": "in_review"},
+                {"external_ref": "dmt:4", "title": "External failed", "status": "failed"}
+            ]
+        }))
+        .unwrap();
+        let synced = upsert_external(&db, "alpha", req, 1_000).unwrap().unwrap();
+        assert_eq!(synced.created, 4);
+        assert!(synced.items.iter().all(|t| !actionable(t)));
+        assert_eq!(head(&db, "alpha").unwrap(), None);
+        assert_eq!(head_any(&db, "alpha").unwrap(), None);
+        assert!(!has_open_non_helper_todos(&db, "alpha").unwrap());
+
+        // Calling user_wake when only external todos exist must NOT insert a bot_todo_wakes row.
+        drop(db);
+        let settings = crate::bots::Settings::default();
+        crate::bots::testing::at(&history, 2_000, &settings, |ctx| {
+            user_wake(ctx, "alpha").map(|()| 0usize)
+        });
+        let db = history.db().unwrap();
+        let wakes: i64 = db
+            .query_row("SELECT count(*) FROM bot_todo_wakes WHERE bot='alpha'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(wakes, 0);
+
+        // Even well past CLEANUP_INTERVAL_MS (24h+), advance() must post 0 outbox nudges (neither work nor cleanup!).
+        drop(db);
+        assert_eq!(tick(&history, CLEANUP_INTERVAL_MS + 100_000), 0);
+        let db = history.db().unwrap();
+        let outbox_count: i64 = db
+            .query_row("SELECT count(*) FROM bot_outbox", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(outbox_count, 0);
+
+        // Now add ONE local todo, run advance -> wakes once for the local todo.
+        let local = create(&db, "alpha", "Local work", "queued", "user", None, CLEANUP_INTERVAL_MS + 101_000)
+            .unwrap()
+            .unwrap();
+        assert_eq!(head(&db, "alpha").unwrap(), Some(local.id));
+        drop(db);
+        assert_eq!(tick(&history, CLEANUP_INTERVAL_MS + 200_000), 1);
+
+        // Complete the local todo -> only external todos remain -> advance must post ZERO further wakes!
+        let db = history.db().unwrap();
+        finish_wake(&db);
+        transition(&db, "alpha", local.id, "done", None, None, CLEANUP_INTERVAL_MS + 201_000)
+            .unwrap()
+            .unwrap();
+        assert_eq!(head(&db, "alpha").unwrap(), None);
+        drop(db);
+        assert_eq!(tick(&history, CLEANUP_INTERVAL_MS * 3), 0);
+        let db = history.db().unwrap();
+        let total_outbox: i64 = db
+            .query_row("SELECT count(*) FROM bot_outbox", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(total_outbox, 1);
+    }
+
+    #[test]
+    fn external_upsert_rejects_invalid_inputs_and_rolls_back_atomically() {
+        let (_dir, history) = setup();
+        let db = history.db().unwrap();
+
+        // Duplicate external_ref in batch
+        let dup: ExternalTodoUpsertRequest = serde_json::from_value(serde_json::json!({
+            "items": [
+                {"external_ref": "dmt:1", "title": "First"},
+                {"external_ref": "dmt:1", "title": "Second"}
+            ]
+        }))
+        .unwrap();
+        assert!(upsert_external(&db, "alpha", dup, 1_000).unwrap().is_err());
+
+        // source_prefix mismatch
+        let bad_prefix: ExternalTodoUpsertRequest = serde_json::from_value(serde_json::json!({
+            "source_prefix": "dmt:",
+            "items": [{"external_ref": "deastro:1", "title": "Wrong prefix"}]
+        }))
+        .unwrap();
+        assert!(upsert_external(&db, "alpha", bad_prefix, 1_000).unwrap().is_err());
+
+        // Non-http(s) source_url rejected
+        let bad_url: ExternalTodoUpsertRequest = serde_json::from_value(serde_json::json!({
+            "items": [{"external_ref": "dmt:1", "title": "Bad URL", "source_url": "javascript:alert(1)"}]
+        }))
+        .unwrap();
+        assert!(upsert_external(&db, "alpha", bad_url, 1_000).unwrap().is_err());
+
+        // Parent cycle rolls back entire batch atomically
+        let cycle: ExternalTodoUpsertRequest = serde_json::from_value(serde_json::json!({
+            "items": [
+                {"external_ref": "dmt:a", "title": "A", "parent_external_ref": "dmt:b"},
+                {"external_ref": "dmt:b", "title": "B", "parent_external_ref": "dmt:a"}
+            ]
+        }))
+        .unwrap();
+        assert!(upsert_external(&db, "alpha", cycle, 1_000).unwrap().is_err());
+
+        // Nothing persisted from any rejected batch
+        let count: i64 = db
+            .query_row("SELECT count(*) FROM bot_todos", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 0);
     }
 }

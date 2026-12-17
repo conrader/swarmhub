@@ -12,7 +12,7 @@ use axum::{
         IntoResponse, Response,
         sse::{Event, KeepAlive, Sse},
     },
-    routing::{get, patch, post},
+    routing::{get, patch, post, put},
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -72,6 +72,7 @@ pub(crate) fn routes() -> Router<Workspace> {
         )
         .route("/api/bots/{id}/todos", get(bot_todos).post(create_todo))
         .route("/api/bots/{id}/todos/plan", post(create_todo_plan))
+        .route("/api/bots/{id}/todos/external", put(upsert_external_todos))
         .route("/api/bots/{id}/todos/{todo}", patch(update_todo))
 }
 
@@ -1298,6 +1299,26 @@ async fn create_todo_plan(
         })?
         .map_err(|why| invalid(&why))?;
         Ok((StatusCode::CREATED, Json(created)).into_response())
+    })())
+}
+
+/// Idempotent batch upsert of passive external mirrored todos (`source = 'external'`).
+/// Never wakes the bot (`user_wake` / `desk::kick` are intentionally NOT called).
+async fn upsert_external_todos(
+    State(w): State<Workspace>,
+    Path(id): Path<String>,
+    bytes: Bytes,
+) -> Response {
+    answered((|| {
+        let request: super::todos::ExternalTodoUpsertRequest = body(
+            &bytes,
+            "Send an object with an items array of external todos and optional prune_missing or source_prefix.",
+        )?;
+        let synced = for_bot(&w, &id, |ctx, bot| {
+            super::todos::upsert_external(ctx.db, &bot.id, request, ctx.now)
+        })?
+        .map_err(|why| invalid(&why))?;
+        Ok(Json(synced).into_response())
     })())
 }
 
@@ -2970,6 +2991,247 @@ mod tests {
         assert_eq!(cleared_again.status(), StatusCode::OK);
         let again_json = json_of(cleared_again).await;
         assert!(again_json["mission"].is_null());
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn external_todos_http_endpoint_upserts_idempotently_with_zero_wakes() {
+        let scratch = tempfile::tempdir().unwrap();
+        let (_journal, history) = testing::journal(&["Boppy", "Saldora"]);
+        let boppy = testing::bot(&history, "Boppy");
+        let saldora = testing::bot(&history, "Saldora");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let token = "c".repeat(64);
+        let app = crate::workspace_router(crate::Workspace {
+            core: crate::Core(scratch.path().join("core.sock")),
+            history: history.clone(),
+            worker_core: None,
+            fleet_policy: Ok(None),
+            parks: crate::parks::Service::default(),
+            approvals: Default::default(),
+            drafts: Default::default(),
+            connected_files: None,
+            drive_access: Default::default(),
+            browser_boxes: Default::default(),
+            drive_files: None,
+            github_project: None,
+            vault: None,
+            slack: None,
+            port,
+            token: token.clone(),
+        });
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let base = format!("http://127.0.0.1:{port}");
+        let send_json = |method: reqwest::Method, url: String, payload: Value| {
+            client
+                .request(method, url)
+                .bearer_auth(&token)
+                .header("Origin", &base)
+                .header("Content-Type", "application/json")
+                .body(payload.to_string())
+                .send()
+        };
+        let get_json = |url: String| {
+            client
+                .get(url)
+                .bearer_auth(&token)
+                .header("Origin", &base)
+                .send()
+        };
+        async fn json_of(response: reqwest::Response) -> Value {
+            serde_json::from_slice(&response.bytes().await.unwrap()).unwrap()
+        }
+
+        let boppy_ext = format!("{base}/api/bots/{}/todos/external", boppy.id);
+        let saldora_ext = format!("{base}/api/bots/{}/todos/external", saldora.id);
+
+        // 1. Create batch on Boppy (Deastro mirror)
+        let batch = json!({
+            "source_prefix": "deastro:boppy:",
+            "items": [
+                {
+                    "external_ref": "deastro:boppy:epic-1",
+                    "title": "Launch spring campaign",
+                    "status": "in_progress",
+                    "source_url": "https://deastro.local/boppy/epic-1",
+                    "priority": 1
+                },
+                {
+                    "external_ref": "deastro:boppy:task-1",
+                    "title": "Approve creative brief",
+                    "detail": "Mirrored from Deastro",
+                    "status": "review",
+                    "source_url": "https://deastro.local/boppy/task-1",
+                    "sort_order": 2,
+                    "parent_external_ref": "deastro:boppy:epic-1"
+                }
+            ]
+        });
+        let resp1 = send_json(reqwest::Method::PUT, boppy_ext.clone(), batch.clone())
+            .await
+            .unwrap();
+        assert_eq!(resp1.status(), StatusCode::OK);
+        let body1 = json_of(resp1).await;
+        assert_eq!(body1["bot_id"], boppy.id);
+        assert_eq!(body1["created"], 2);
+        assert_eq!(body1["updated"], 0);
+        assert_eq!(body1["unchanged"], 0);
+        assert_eq!(body1["pruned"], 0);
+        assert_eq!(body1["items"][0]["source"], "external");
+        assert_eq!(body1["items"][0]["external_ref"], "deastro:boppy:epic-1");
+        assert_eq!(body1["items"][0]["source_url"], "https://deastro.local/boppy/epic-1");
+        assert_eq!(body1["items"][1]["status"], "in_review");
+        let epic_id = body1["items"][0]["id"].as_i64().unwrap();
+        let task_id = body1["items"][1]["id"].as_i64().unwrap();
+        assert_eq!(body1["items"][1]["parent_id"], epic_id);
+
+        // 2. Repeat exact same PUT -> strict idempotent no-op
+        let resp2 = send_json(reqwest::Method::PUT, boppy_ext.clone(), batch)
+            .await
+            .unwrap();
+        assert_eq!(resp2.status(), StatusCode::OK);
+        let body2 = json_of(resp2).await;
+        assert_eq!(body2["created"], 0);
+        assert_eq!(body2["updated"], 0);
+        assert_eq!(body2["unchanged"], 2);
+        assert_eq!(body2["pruned"], 0);
+        assert_eq!(body2["items"][0]["id"], epic_id);
+
+        // 3. Same external_ref on Saldora is isolated
+        let resp_saldora = send_json(
+            reqwest::Method::PUT,
+            saldora_ext,
+            json!({
+                "items": [{"external_ref": "deastro:boppy:epic-1", "title": "Saldora copy", "status": "queued"}]
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp_saldora.status(), StatusCode::OK);
+        let body_saldora = json_of(resp_saldora).await;
+        assert_eq!(body_saldora["created"], 1);
+        assert_ne!(body_saldora["items"][0]["id"], epic_id);
+
+        // 4. Add DMT item on Boppy, then prune only deastro:boppy:* missing task-1
+        let dmt_resp = send_json(
+            reqwest::Method::PUT,
+            boppy_ext.clone(),
+            json!({
+                "source_prefix": "dmt:",
+                "items": [{"external_ref": "dmt:goal-7", "title": "DMT goal", "status": "queued"}]
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(dmt_resp.status(), StatusCode::OK);
+
+        let prune_resp = send_json(
+            reqwest::Method::PUT,
+            boppy_ext.clone(),
+            json!({
+                "source_prefix": "deastro:boppy:",
+                "prune_missing": true,
+                "items": [
+                    {
+                        "external_ref": "deastro:boppy:epic-1",
+                        "title": "Launch spring campaign (updated)",
+                        "status": "in_progress",
+                        "source_url": "https://deastro.local/boppy/epic-1",
+                        "sort_order": 1
+                    }
+                ]
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(prune_resp.status(), StatusCode::OK);
+        let prune_body = json_of(prune_resp).await;
+        assert_eq!(prune_body["created"], 0);
+        assert_eq!(prune_body["updated"], 1);
+        assert_eq!(prune_body["unchanged"], 0);
+        assert_eq!(prune_body["pruned"], 1);
+        assert_eq!(prune_body["pruned_ids"], json!([task_id]));
+
+        // 5. Visible in GET /api/bots/{id}/todos and GET /api/fleet/todos
+        let listed = json_of(
+            get_json(format!("{base}/api/bots/{}/todos", boppy.id))
+                .await
+                .unwrap(),
+        )
+        .await;
+        let refs: Vec<&str> = listed["todos"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["external_ref"].as_str())
+            .collect();
+        assert!(refs.contains(&"deastro:boppy:epic-1"));
+        assert!(refs.contains(&"dmt:goal-7"));
+        assert!(!refs.contains(&"deastro:boppy:task-1"));
+
+        let fleet = json_of(get_json(format!("{base}/api/fleet/todos")).await.unwrap()).await;
+        assert!(
+            fleet["todos"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|t| t["external_ref"] == "deastro:boppy:epic-1" && t["source"] == "external")
+        );
+
+        // 6. PATCH refuses mutating read-only external todos
+        let patch_ext = send_json(
+            reqwest::Method::PATCH,
+            format!("{base}/api/bots/{}/todos/{epic_id}", boppy.id),
+            json!({"status": "done"}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(patch_ext.status(), StatusCode::UNPROCESSABLE_ENTITY);
+
+        // 7. Unknown bot -> 404; invalid status / URL -> 422
+        let missing_bot = send_json(
+            reqwest::Method::PUT,
+            format!("{base}/api/bots/does-not-exist/todos/external"),
+            json!({"items": []}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(missing_bot.status(), StatusCode::NOT_FOUND);
+
+        let bad_req = send_json(
+            reqwest::Method::PUT,
+            boppy_ext,
+            json!({"items": [{"external_ref": "dmt:1", "title": "X", "status": "bogus"}]}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(bad_req.status(), StatusCode::UNPROCESSABLE_ENTITY);
+
+        // 8. CRITICAL zero-wake & zero-auto-dispatch invariant:
+        //    - bot_todo_wakes has 0 rows
+        //    - todos::advance posts 0 outbox entries for either bot!
+        let wake_rows: i64 = history
+            .db()
+            .unwrap()
+            .query_row("SELECT count(*) FROM bot_todo_wakes", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(wake_rows, 0);
+        let posted = testing::at(
+            &history,
+            crate::bots::todos::CLEANUP_INTERVAL_MS * 2,
+            &Settings::default(),
+            crate::bots::todos::advance,
+        );
+        assert_eq!(posted, 0);
+        let outbox_rows: i64 = history
+            .db()
+            .unwrap()
+            .query_row("SELECT count(*) FROM bot_outbox", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(outbox_rows, 0);
 
         server.abort();
     }
