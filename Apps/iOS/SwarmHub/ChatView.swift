@@ -801,6 +801,8 @@ struct LineView: View, Equatable {
                                         .background(.black.opacity(0.25), in: RoundedRectangle(cornerRadius: 8))
                                 case .draft(let draft):
                                     ChannelDraftCardView(draft: draft)
+                                case .table(let table):
+                                    MarkdownTableView(table: table)
                                 }
                             }
                         }

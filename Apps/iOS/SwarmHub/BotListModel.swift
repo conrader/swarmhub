@@ -421,6 +421,21 @@ enum BotListModel {
         }
         var text = line.text.isEmpty ? (line.choices?.prompt ?? "") : line.text
         let mine = line.role == .person
+        if !mine && text.contains("|") {
+            let blocks = Transcript.blocks(text)
+            if blocks.contains(where: { if case .table = $0 { return true }; return false }) {
+                text = blocks.compactMap { block -> String? in
+                    switch block {
+                    case .heading(let s): return s
+                    case .item(let s): return s
+                    case .text(let s): return s
+                    case .code(let s): return s
+                    case .draft(let d): return d.subject ?? d.body
+                    case .table(let t): return t.previewText
+                    }
+                }.joined(separator: " ")
+            }
+        }
         text = text.split(whereSeparator: \.isWhitespace).joined(separator: " ")
         guard !text.isEmpty else { return nil }
         return mine ? "You: " + text : text
