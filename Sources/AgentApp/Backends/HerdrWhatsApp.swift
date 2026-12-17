@@ -79,12 +79,16 @@ enum HerdrWhatsApp {
         let qrExpiresMs: Int64?
         let grants: [BotGrant]
         var cleanupFailed: Bool?
+        var remoteUnlinked: Bool?
+        var deleted: Bool?
         let pendingDrafts: [OutboundDraft]
 
         var isLoggedOut: Bool { status == "logged_out" }
         var isPairing: Bool { status == "pairing" }
         var isConnected: Bool { status == "connected" }
         var isReconnecting: Bool { status == "reconnecting" }
+        var isUnlinked: Bool { jid == nil && phoneNumber == nil }
+        var canPause: Bool { isConnected || isReconnecting || isPairing }
 
         var statusLabel: String {
             switch status {
@@ -117,6 +121,14 @@ enum HerdrWhatsApp {
         let status: String
         let qr: String?
         let expiresMs: Int64?
+        let lastError: String?
+    }
+
+    struct DeleteResult: Codable, Equatable, Sendable {
+        let id: String
+        let deleted: Bool
+        var alreadyLinked: Bool? = nil
+        let remoteUnlinked: Bool?
         let lastError: String?
     }
 
@@ -175,6 +187,14 @@ extension HerdrClient {
 
     func whatsappLogout(accountId: String) async throws -> HerdrWhatsApp.Account {
         try await post("/api/integrations/whatsapp/accounts/\(accountId)/logout", [:], timeout: 15)
+    }
+
+    @discardableResult
+    func whatsappDeleteAccount(accountId: String, onlyUnlinked: Bool = false) async throws -> HerdrWhatsApp.DeleteResult {
+        let suffix = onlyUnlinked ? "?only_unlinked=1" : ""
+        return try await send(
+            request("/api/integrations/whatsapp/accounts/\(accountId)\(suffix)", method: "DELETE", body: nil, timeout: 15)
+        )
     }
 
     func whatsappUpdateAccount(

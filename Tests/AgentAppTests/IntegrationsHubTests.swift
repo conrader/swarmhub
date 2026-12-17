@@ -235,6 +235,51 @@ struct IntegrationsHubTests {
         ])
     }
 
+    @Test func whatsappDeleteOnlyUnlinkedSendsQueryAndPreservesLinkedResult() async throws {
+        let fixture = MockHTTPProtocol.serve { _ in
+            (200, [
+                "id": "fixture",
+                "deleted": false,
+                "already_linked": true,
+                "remote_unlinked": false,
+            ])
+        }
+        let client = HerdrClient(baseURL: URL(string: "https://\(fixture.host)")!, token: "fixture", session: fixture.session)
+        let result = try await client.whatsappDeleteAccount(accountId: "fixture", onlyUnlinked: true)
+        #expect(result.deleted == false)
+        #expect(result.alreadyLinked == true)
+        let req = try #require(MockHTTPProtocol.recorded(fixture.host).first)
+        #expect(req.httpMethod == "DELETE")
+        #expect(req.url?.path == "/api/integrations/whatsapp/accounts/fixture")
+        #expect(req.url?.query == "only_unlinked=1")
+    }
+
+    @Test func whatsappConfirmationDialogTitleAndUnlinkedDetectionStayAligned() {
+        func waAccount(status: String, jid: String? = "111@s.whatsapp.net", phone: String? = "+15551112222") -> IntegrationAccount {
+            let wa = HerdrWhatsApp.Account(
+                id: "wa", label: "Personal", phoneNumber: phone, jid: jid, status: status,
+                enabled: status != "disconnected", ingestGroups: true, selfChatDrafts: true,
+                lastConnectedMs: nil, lastError: nil, createdMs: 1, updatedMs: 2,
+                chatCount: 0, messageCount: 0, qr: nil, qrExpiresMs: nil, grants: [],
+                cleanupFailed: nil, remoteUnlinked: nil, deleted: nil, pendingDrafts: []
+            )
+            return IntegrationAccount(
+                id: wa.id, name: wa.label, enabled: wa.enabled, updatedMs: wa.updatedMs,
+                elevatedAccess: false, grants: [:], whatsapp: wa
+            )
+        }
+
+        #expect(waAccount(status: "pairing", jid: nil, phone: nil).whatsapp?.isUnlinked == true)
+        #expect(waAccount(status: "disconnected", jid: nil, phone: "+15551112222").whatsapp?.isUnlinked == false)
+        #expect(waAccount(status: "disconnected", jid: "111@s.whatsapp.net", phone: nil).whatsapp?.isUnlinked == false)
+
+        #expect(IntegrationsHubView.disconnectDialogTitle(for: waAccount(status: "connected")) == "Disconnect account?")
+        #expect(IntegrationsHubView.disconnectDialogTitle(for: waAccount(status: "reconnecting")) == "Disconnect account?")
+        #expect(IntegrationsHubView.disconnectDialogTitle(for: waAccount(status: "pairing")) == "Disconnect account?")
+        #expect(IntegrationsHubView.disconnectDialogTitle(for: waAccount(status: "disconnected")) == "Log out WhatsApp account?")
+        #expect(IntegrationsHubView.disconnectDialogTitle(for: account("google")) == "Disconnect account?")
+    }
+
     @Test(arguments: HerdrWhatsApp.DraftAction.allCases)
     func draftDecisionReadsPendingListEvenWhenThePostResponseIsLost(_ action: HerdrWhatsApp.DraftAction) async throws {
         let fixture = MockHTTPProtocol.serve { request in

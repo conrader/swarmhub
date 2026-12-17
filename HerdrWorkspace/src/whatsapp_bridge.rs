@@ -12,7 +12,7 @@ use crate::{
     triggers,
 };
 use ring::rand::{SecureRandom, SystemRandom};
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -39,7 +39,12 @@ const WORKER_PACKAGE_JSON: &str = include_str!("whatsapp-bridge/package.json");
 
 /// How long an emitted WhatsApp pairing QR remains valid before the UI treats it as expired.
 pub(crate) const QR_TTL_MS: i64 = 60_000;
-const UNLINK_WARNING: &str = "Local access retired. Remote logout was not confirmed. Open WhatsApp on your phone and remove this device under Linked devices.";
+/// How long an unlinked pairing session with no active QR may sit idle before automatic cleanup.
+pub(crate) const ABANDONED_PAIRING_TTL_MS: i64 = 5 * 60 * 1_000;
+/// Minimum grace period after creation/update before an unlinked row without a live task
+/// can be pruned as dead (protects brand-new sessions racing with list/create calls).
+pub(crate) const UNLINKED_PRUNE_GRACE_MS: i64 = 30_000;
+pub(crate) const UNLINK_WARNING: &str = "Local access retired. Remote logout was not confirmed. Open WhatsApp on your phone and remove this device under Linked devices.";
 const CLEANUP_FAILED: &str = "Local session cleanup failed. Retry logout.";
 const SEND_TIMEOUT: Duration = Duration::from_secs(30);
 const AVAILABILITY_CACHE_TTL: Duration = Duration::from_secs(5);
@@ -104,6 +109,19 @@ pub(crate) struct ReplyQuote {
     pub sender_jid: Option<String>,
     pub from_me: Option<bool>,
     pub body: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DeleteUnlinkedOutcome {
+    Deleted,
+    AlreadyLinked,
+    NotFound,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PruneDeadReason {
+    LoggedOut,
+    UnlinkedStale { startup: bool },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -327,11 +345,45 @@ impl BridgeManager {
         avail
     }
 
-    pub(crate) fn auth_dir(&self, account_id: &str) -> PathBuf {
+    pub(crate) fn account_dir(&self, account_id: &str) -> PathBuf {
         self.state_dir
             .join("whatsapp")
             .join(sanitize_account_id(account_id))
-            .join("auth")
+    }
+
+    pub(crate) fn auth_dir(&self, account_id: &str) -> PathBuf {
+        self.account_dir(account_id).join("auth")
+    }
+
+    fn remove_auth_dir_and_empty_parent(&self, account_id: &str) -> std::io::Result<()> {
+        remove_auth_dir_and_empty_parent_paths(&self.auth_dir(account_id), &self.account_dir(account_id))
+    }
+
+    fn cleanup_removed_account_runtime(&self, account_id: &str) {
+        let task = self.detach_supervisor(account_id);
+        {
+            let mut guard = self.accounts.lock().unwrap_or_else(|e| e.into_inner());
+            guard.remove(account_id);
+        }
+        let auth_dir = self.auth_dir(account_id);
+        let account_dir = self.account_dir(account_id);
+        if let Some(handle) = task {
+            if !handle.is_finished() {
+                if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                    let id = account_id.to_owned();
+                    rt.spawn(async move {
+                        finish_removed_account_cleanup_async(&id, auth_dir, account_dir, Some(handle)).await;
+                    });
+                    return;
+                }
+                handle.abort();
+            }
+        }
+        if let Err(err) = remove_auth_dir_and_empty_parent_paths(&auth_dir, &account_dir) {
+            eprintln!(
+                "[whatsapp] warning: failed to remove auth dir for removed account {account_id}: {err}"
+            );
+        }
     }
 
     pub(crate) fn live_state(&self, account_id: &str) -> Option<LiveAccountState> {
@@ -351,8 +403,323 @@ impl BridgeManager {
         None
     }
 
+    /// Prunes dead `logged_out` ghost rows (whose credentials are already gone), abandoned
+    /// unlinked QR sessions, and duplicate rows for the same phone number / JID while never
+    /// disturbing an active `connected` session.
+    pub(crate) fn prune_stale_accounts(&self, now_ms: i64, startup: bool) -> usize {
+        let _lifecycle = self.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
+        let Ok(mut db) = self.history.db() else {
+            return 0;
+        };
+
+        struct RowInfo {
+            id: String,
+            label: String,
+            phone_number: Option<String>,
+            jid: Option<String>,
+            status: String,
+            enabled: bool,
+            last_connected_ms: Option<i64>,
+            last_error: Option<String>,
+            created_ms: i64,
+            updated_ms: i64,
+            has_private_data: bool,
+        }
+
+        let rows: Vec<RowInfo> = {
+            let Ok(mut stmt) = db.prepare(
+                "SELECT a.id, a.label, a.phone_number, a.jid, a.status, a.enabled,
+                        a.last_connected_ms, a.last_error, a.created_ms, a.updated_ms,
+                        (EXISTS(SELECT 1 FROM whatsapp_chats WHERE account_id = a.id)
+                         OR EXISTS(SELECT 1 FROM whatsapp_messages WHERE account_id = a.id)
+                         OR EXISTS(SELECT 1 FROM whatsapp_bot_grants WHERE account_id = a.id)
+                         OR EXISTS(SELECT 1 FROM whatsapp_outbound_drafts WHERE account_id = a.id))
+                 FROM whatsapp_accounts a
+                 ORDER BY a.created_ms ASC",
+            ) else {
+                return 0;
+            };
+            stmt.query_map([], |row| {
+                Ok(RowInfo {
+                    id: row.get(0)?,
+                    label: row.get(1)?,
+                    phone_number: row.get(2)?,
+                    jid: row.get(3)?,
+                    status: row.get(4)?,
+                    enabled: row.get::<_, i64>(5)? != 0,
+                    last_connected_ms: row.get(6)?,
+                    last_error: row.get(7)?,
+                    created_ms: row.get(8)?,
+                    updated_ms: row.get(9)?,
+                    has_private_data: row.get::<_, i64>(10)? != 0,
+                })
+            })
+            .ok()
+            .map(|iter| iter.filter_map(Result::ok).collect())
+            .unwrap_or_default()
+        };
+
+        if rows.is_empty() {
+            return 0;
+        }
+
+        let runtime_snapshot: HashMap<String, (String, bool, bool)> = {
+            let guard = self.accounts.lock().unwrap_or_else(|e| e.into_inner());
+            guard
+                .iter()
+                .map(|(id, rt)| {
+                    let has_live_task = rt.task.as_ref().is_some_and(|t| !t.is_finished());
+                    let has_valid_qr = rt.state.qr.as_ref().is_some_and(|q| q.expires_ms > now_ms);
+                    (id.clone(), (rt.state.status.clone(), has_live_task, has_valid_qr))
+                })
+                .collect()
+        };
+
+        let mut dead_ids: Vec<(String, PruneDeadReason)> = Vec::new();
+        let mut by_identity: HashMap<String, Vec<&RowInfo>> = HashMap::new();
+
+        for row in &rows {
+            if row.status == "logged_out" {
+                // Only prune retired rows once their auth directory is confirmed gone on disk;
+                // rows with leftover credentials stay visible so the operator can retry logout.
+                if matches!(self.auth_dir(&row.id).try_exists(), Ok(false)) {
+                    dead_ids.push((row.id.clone(), PruneDeadReason::LoggedOut));
+                }
+                continue;
+            }
+
+            let is_unlinked = row.jid.is_none() && row.phone_number.is_none();
+            if is_unlinked && !row.has_private_data {
+                if startup {
+                    if matches!(self.auth_dir(&row.id).join("creds.json").try_exists(), Ok(false)) {
+                        dead_ids.push((row.id.clone(), PruneDeadReason::UnlinkedStale { startup: true }));
+                        continue;
+                    }
+                } else {
+                    let (live_status, has_live_task, has_valid_qr) = runtime_snapshot
+                        .get(&row.id)
+                        .map(|(s, t, q)| (s.as_str(), *t, *q))
+                        .unwrap_or((row.status.as_str(), false, false));
+                    let recent_ts = row.updated_ms.max(row.created_ms);
+                    let past_grace = now_ms.saturating_sub(recent_ts) >= UNLINKED_PRUNE_GRACE_MS;
+                    let idle_expired = now_ms.saturating_sub(recent_ts) >= ABANDONED_PAIRING_TTL_MS;
+                    let dead_disconnected =
+                        past_grace && live_status == "disconnected" && row.last_error.is_none() && !has_live_task;
+                    if dead_disconnected || (idle_expired && !has_valid_qr) {
+                        dead_ids.push((row.id.clone(), PruneDeadReason::UnlinkedStale { startup: false }));
+                        continue;
+                    }
+                }
+            }
+
+            if let Some(key) = canonical_identity_key(row.jid.as_deref(), row.phone_number.as_deref()) {
+                by_identity.entry(key).or_default().push(row);
+            }
+        }
+
+        // Consolidate any duplicate rows sharing the same canonical phone number / JID.
+        let mut consolidations: Vec<(String, String)> = Vec::new(); // (keeper_id, dup_id)
+        for (_key, mut group) in by_identity {
+            if group.len() <= 1 {
+                continue;
+            }
+            group.sort_by(|a, b| {
+                let rank = |row: &RowInfo| -> (i8, bool, i64, i64, i64) {
+                    let eff_status = runtime_snapshot
+                        .get(&row.id)
+                        .map(|(s, _, _)| s.as_str())
+                        .unwrap_or(row.status.as_str());
+                    let s_rank = match eff_status {
+                        "connected" => 3,
+                        "reconnecting" => 2,
+                        "pairing" => 1,
+                        "disconnected" => 0,
+                        _ => -1,
+                    };
+                    (
+                        s_rank,
+                        row.enabled,
+                        row.last_connected_ms.unwrap_or(0),
+                        row.updated_ms,
+                        row.created_ms,
+                    )
+                };
+                rank(b).cmp(&rank(a))
+            });
+            let keeper = group[0];
+            for dup in &group[1..] {
+                consolidations.push((keeper.id.clone(), dup.id.clone()));
+            }
+        }
+
+        if dead_ids.is_empty() && consolidations.is_empty() {
+            return 0;
+        }
+
+        let mut removed_ids: Vec<String> = Vec::new();
+        if let Ok(tx) = db.transaction_with_behavior(TransactionBehavior::Immediate) {
+            for (keeper_id, dup_id) in &consolidations {
+                if consolidate_duplicate_if_still_eligible_in_tx(
+                    &tx,
+                    keeper_id,
+                    dup_id,
+                    now_ms,
+                    "Consolidated duplicate WhatsApp session for the same phone number",
+                )
+                .unwrap_or(false)
+                {
+                    removed_ids.push(dup_id.clone());
+                }
+            }
+            for (dead_id, reason) in &dead_ids {
+                if prune_dead_row_if_still_eligible_in_tx(
+                    &tx,
+                    dead_id,
+                    *reason,
+                    &self.auth_dir(dead_id),
+                    now_ms,
+                    "Pruned stale WhatsApp session",
+                )
+                .unwrap_or(false)
+                {
+                    removed_ids.push(dead_id.clone());
+                }
+            }
+            if tx.commit().is_err() {
+                return 0;
+            }
+        } else {
+            return 0;
+        }
+        drop(db);
+
+        for id in &removed_ids {
+            self.cleanup_removed_account_runtime(id);
+        }
+        if !removed_ids.is_empty() {
+            self.history.notify_changed();
+        }
+        removed_ids.len()
+    }
+
+    /// Removes abandoned unlinked (`jid IS NULL AND phone_number IS NULL`, no private data) rows
+    /// before starting a brand-new QR pairing flow so repeated QR attempts never pile up.
+    pub(crate) fn prune_unlinked_pairing_before_create(&self, now_ms: i64) -> usize {
+        let _lifecycle = self.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
+        self.prune_unlinked_pairing_before_create_locked(now_ms)
+    }
+
+    fn prune_unlinked_pairing_before_create_locked(&self, now_ms: i64) -> usize {
+        let Ok(mut db) = self.history.db() else {
+            return 0;
+        };
+        let mut removed = Vec::new();
+        if let Ok(tx) = db.transaction_with_behavior(TransactionBehavior::Immediate) {
+            let candidates: Vec<(String, String)> = {
+                let Ok(mut stmt) = tx.prepare(
+                    "SELECT a.id, a.status
+                     FROM whatsapp_accounts a
+                     WHERE a.jid IS NULL AND a.phone_number IS NULL
+                       AND NOT EXISTS(SELECT 1 FROM whatsapp_chats WHERE account_id = a.id)
+                       AND NOT EXISTS(SELECT 1 FROM whatsapp_messages WHERE account_id = a.id)
+                       AND NOT EXISTS(SELECT 1 FROM whatsapp_bot_grants WHERE account_id = a.id)
+                       AND NOT EXISTS(SELECT 1 FROM whatsapp_outbound_drafts WHERE account_id = a.id)",
+                ) else {
+                    return 0;
+                };
+                stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+                    .ok()
+                    .map(|iter| iter.filter_map(Result::ok).collect())
+                    .unwrap_or_default()
+            };
+            for (id, status) in candidates {
+                if status == "logged_out"
+                    && !matches!(self.auth_dir(&id).try_exists(), Ok(false))
+                {
+                    continue;
+                }
+                if delete_account_rows_in_tx(
+                    &tx,
+                    &id,
+                    now_ms,
+                    "Replaced by new WhatsApp QR pairing session",
+                )
+                .unwrap_or(false)
+                {
+                    removed.push(id);
+                }
+            }
+            if removed.is_empty() {
+                return 0;
+            }
+            if tx.commit().is_err() {
+                return 0;
+            }
+        } else {
+            return 0;
+        }
+        drop(db);
+
+        for id in &removed {
+            self.cleanup_removed_account_runtime(id);
+        }
+        if !removed.is_empty() {
+            self.history.notify_changed();
+        }
+        removed.len()
+    }
+
+    /// Atomically prunes superseded unlinked pairing rows, inserts a new pairing row, and starts
+    /// its supervisor under the lifecycle guard so concurrent `list` or `create` calls cannot
+    /// race the window between DB insert and `connect`.
+    pub(crate) fn create_and_connect_account(
+        self: &Arc<Self>,
+        id: &str,
+        label: &str,
+        ingest_groups: bool,
+        self_chat_drafts: bool,
+        ts: i64,
+    ) -> Result<(), String> {
+        let _lifecycle = self.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = self.prune_unlinked_pairing_before_create_locked(ts);
+        {
+            let db = self.history.db().map_err(|_| "Could not open workspace history.")?;
+            db.execute(
+                "INSERT INTO whatsapp_accounts
+                    (id, label, status, enabled, ingest_groups, self_chat_drafts, created_ms, updated_ms)
+                 VALUES (?1, ?2, 'pairing', 1, ?3, ?4, ?5, ?5)",
+                params![
+                    id,
+                    label,
+                    if ingest_groups { 1 } else { 0 },
+                    if self_chat_drafts { 1 } else { 0 },
+                    ts,
+                ],
+            )
+            .map_err(|_| "Could not create WhatsApp account.")?;
+        }
+        if let Err(err) = self.connect_locked(id) {
+            if let Ok(mut db) = self.history.db()
+                && let Ok(tx) = db.transaction_with_behavior(TransactionBehavior::Immediate)
+            {
+                let _ = tx.execute(
+                    "DELETE FROM whatsapp_accounts WHERE id=?1 AND jid IS NULL AND phone_number IS NULL
+                     AND NOT EXISTS(SELECT 1 FROM whatsapp_messages WHERE account_id=?1)
+                     AND NOT EXISTS(SELECT 1 FROM whatsapp_chats WHERE account_id=?1)
+                     AND NOT EXISTS(SELECT 1 FROM whatsapp_outbound_drafts WHERE account_id=?1)
+                     AND NOT EXISTS(SELECT 1 FROM whatsapp_bot_grants WHERE account_id=?1)",
+                    [id],
+                );
+                let _ = tx.commit();
+            }
+            return Err(err);
+        }
+        Ok(())
+    }
+
     /// Starts enabled accounts that already have persisted session credentials on disk.
     pub(crate) fn start_enabled_accounts(self: &Arc<Self>) {
+        self.prune_stale_accounts(now(), true);
         let Ok(db) = self.history.db() else { return };
         let Ok(mut stmt) = db.prepare(
             "SELECT id, status FROM whatsapp_accounts WHERE enabled = 1 ORDER BY created_ms ASC",
@@ -377,6 +744,10 @@ impl BridgeManager {
 
     pub(crate) fn connect(self: &Arc<Self>, account_id: &str) -> Result<(), String> {
         let _lifecycle = self.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
+        self.connect_locked(account_id)
+    }
+
+    fn connect_locked(self: &Arc<Self>, account_id: &str) -> Result<(), String> {
         if account_id.is_empty() || sanitize_account_id(account_id) != account_id {
             return Err("Invalid WhatsApp account ID.".into());
         }
@@ -430,15 +801,53 @@ impl BridgeManager {
         Ok(())
     }
 
-    pub(crate) fn disconnect(&self, account_id: &str) -> Result<(), String> {
+    /// Disconnects an account. If the account was never linked (`jid IS NULL` and no private data),
+    /// removes the empty pairing row and auth directory cleanly and returns `Ok(true)`.
+    /// For linked accounts, pauses access while preserving credentials so Reconnect works (`Ok(false)`).
+    pub(crate) fn disconnect(&self, account_id: &str) -> Result<bool, String> {
         let _lifecycle = self.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
-        let db = self.history.db().map_err(|_| "Could not open WhatsApp history.")?;
-        if !matches!(db.execute(
+        let mut db = self.history.db().map_err(|_| "Could not open WhatsApp history.")?;
+        let tx = db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|_| "Could not save WhatsApp disconnect.")?;
+        let row: Option<(String, Option<String>, Option<String>, bool)> = tx
+            .query_row(
+                "SELECT a.status, a.jid, a.phone_number,
+                        (EXISTS(SELECT 1 FROM whatsapp_chats WHERE account_id = a.id)
+                         OR EXISTS(SELECT 1 FROM whatsapp_messages WHERE account_id = a.id)
+                         OR EXISTS(SELECT 1 FROM whatsapp_bot_grants WHERE account_id = a.id)
+                         OR EXISTS(SELECT 1 FROM whatsapp_outbound_drafts WHERE account_id = a.id))
+                 FROM whatsapp_accounts a WHERE a.id = ?1",
+                [account_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get::<_, i64>(3)? != 0)),
+            )
+            .optional()
+            .map_err(|_| "Could not save WhatsApp disconnect.")?;
+        let Some((status, jid, phone_number, has_private_data)) = row else {
+            return Err("Could not save WhatsApp disconnect.".into());
+        };
+        if status == "logged_out" {
+            return Err("Could not save WhatsApp disconnect.".into());
+        }
+
+        let ts = now();
+        if jid.is_none() && phone_number.is_none() && !has_private_data {
+            delete_account_rows_in_tx(&tx, account_id, ts, "Unlinked WhatsApp session cancelled")
+                .map_err(|_| "Could not save WhatsApp disconnect.")?;
+            tx.commit().map_err(|_| "Could not save WhatsApp disconnect.")?;
+            drop(db);
+            self.cleanup_removed_account_runtime(account_id);
+            self.history.notify_changed();
+            return Ok(true);
+        }
+
+        if !matches!(tx.execute(
             "UPDATE whatsapp_accounts SET enabled=0, status='disconnected', last_error=NULL,
-             updated_ms=?2 WHERE id=?1 AND status!='logged_out'", params![account_id, now()],
+             updated_ms=?2 WHERE id=?1 AND status!='logged_out'", params![account_id, ts],
         ), Ok(1)) {
             return Err("Could not save WhatsApp disconnect.".into());
         }
+        tx.commit().map_err(|_| "Could not save WhatsApp disconnect.")?;
         drop(db);
         self.stop_supervisor(account_id);
         {
@@ -450,19 +859,80 @@ impl BridgeManager {
             rt.commands = None;
         }
         self.history.notify_changed();
-        Ok(())
+        Ok(false)
+    }
+
+    /// Guarded deletion for cancelling/cleaning up an unlinked pairing session.
+    /// Verifies `jid IS NULL AND phone_number IS NULL` inside an IMMEDIATE write transaction under
+    /// the lifecycle lock before deleting. If the phone already completed linking, leaves the
+    /// account intact and returns `Ok(DeleteUnlinkedOutcome::AlreadyLinked)`.
+    pub(crate) async fn delete_if_unlinked(&self, account_id: &str) -> Result<DeleteUnlinkedOutcome, String> {
+        let auth_dir = self.auth_dir(account_id);
+        let account_dir = self.account_dir(account_id);
+        let task = {
+            let _lifecycle = self.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
+            let mut db = self.history.db().map_err(|_| "Could not open WhatsApp history.")?;
+            let tx = db
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(|_| "Could not cancel WhatsApp pairing.")?;
+            let row: Option<(String, Option<String>, Option<String>)> = tx
+                .query_row(
+                    "SELECT status, jid, phone_number FROM whatsapp_accounts WHERE id = ?1",
+                    [account_id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()
+                .map_err(|_| "Could not verify WhatsApp account.")?;
+            let Some((status, jid, phone_number)) = row else {
+                return Ok(DeleteUnlinkedOutcome::NotFound);
+            };
+            if jid.is_some() || phone_number.is_some() {
+                return Ok(DeleteUnlinkedOutcome::AlreadyLinked);
+            }
+            if status == "logged_out" && !matches!(auth_dir.try_exists(), Ok(false)) {
+                return Err(CLEANUP_FAILED.into());
+            }
+            let ts = now();
+            let deleted = delete_account_rows_in_tx(
+                &tx,
+                account_id,
+                ts,
+                "Unlinked WhatsApp pairing cancelled",
+            )
+            .map_err(|_| "Could not delete WhatsApp pairing session.")?;
+            if !deleted {
+                return Ok(DeleteUnlinkedOutcome::NotFound);
+            }
+            tx.commit()
+                .map_err(|_| "Could not delete WhatsApp pairing session.")?;
+            drop(db);
+
+            let task = self.detach_supervisor(account_id);
+            {
+                let mut guard = self.accounts.lock().unwrap_or_else(|e| e.into_inner());
+                guard.remove(account_id);
+            }
+            task
+        };
+
+        finish_removed_account_cleanup_async(account_id, auth_dir, account_dir, task).await;
+        self.history.notify_changed();
+        Ok(DeleteUnlinkedOutcome::Deleted)
     }
 
     pub(crate) async fn logout(self: &Arc<Self>, id: &str) -> Result<bool, String> {
         let reply = {
             let _lifecycle = self.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
-            let mut accounts = self.accounts.lock().unwrap_or_else(|e| e.into_inner());
-            let rt = accounts.entry(id.to_owned()).or_default();
-            if rt.state.status == "logged_out" && rt.task.is_some() {
-                return Err("WhatsApp logout is already in progress.".into());
+            {
+                let accounts = self.accounts.lock().unwrap_or_else(|e| e.into_inner());
+                if accounts.get(id).is_some_and(|rt| rt.state.status == "logged_out" && rt.task.is_some()) {
+                    return Err("WhatsApp logout is already in progress.".into());
+                }
             }
             // Commit revocation and conservative recovery guidance before requesting unlink.
-            self.persist_identity(id, None, None, Some(UNLINK_WARNING), now())?;
+            let _ = self.persist_identity(id, None, None, Some(UNLINK_WARNING), now())?;
+            let mut accounts = self.accounts.lock().unwrap_or_else(|e| e.into_inner());
+            let rt = accounts.entry(id.to_owned()).or_default();
             let connected = rt.state.status == "connected" && rt.commands.take().is_some();
             rt.state = LiveAccountState {
                 status: "logged_out".into(),
@@ -495,25 +965,50 @@ impl BridgeManager {
 
     fn finish_logout(&self, id: &str, mut error: Option<String>) -> Result<(), String> {
         self.stop_supervisor(id);
-        let cleanup = fs::remove_dir_all(self.auth_dir(id));
-        let failed = matches!(cleanup, Err(ref e) if e.kind() != std::io::ErrorKind::NotFound);
+        let cleanup = self.remove_auth_dir_and_empty_parent(id);
+        let failed = cleanup.is_err();
         if failed {
             error = Some(match error {
                 Some(message) => format!("{message} {CLEANUP_FAILED}"),
                 None => CLEANUP_FAILED.into(),
             });
-        }
-        let mut guard = self.accounts.lock().unwrap_or_else(|e| e.into_inner());
-        let rt = guard.entry(id.to_owned()).or_default();
-        rt.state = LiveAccountState {
-            status: "logged_out".into(),
-            last_error: error.clone(),
-            ..Default::default()
-        };
-        drop(guard);
-        self.persist_status(id, "logged_out", error.as_deref(), now());
-        if failed {
+            let mut guard = self.accounts.lock().unwrap_or_else(|e| e.into_inner());
+            let rt = guard.entry(id.to_owned()).or_default();
+            rt.state = LiveAccountState {
+                status: "logged_out".into(),
+                last_error: error.clone(),
+                ..Default::default()
+            };
+            drop(guard);
+            self.persist_status(id, "logged_out", error.as_deref(), now());
             return Err(error.unwrap());
+        }
+
+        // Credentials are gone from disk; remove the dead session row cleanly so logged-out
+        // sessions never accumulate as clutter in the UI or database.
+        let ts = now();
+        let removed_in_db = self.history.db().ok().is_some_and(|mut db| {
+            db.transaction().ok().is_some_and(|tx| {
+                delete_account_rows_in_tx(&tx, id, ts, "WhatsApp account logged out").is_ok()
+                    && tx.commit().is_ok()
+            })
+        });
+
+        if removed_in_db {
+            let mut guard = self.accounts.lock().unwrap_or_else(|e| e.into_inner());
+            guard.remove(id);
+            drop(guard);
+            self.history.notify_changed();
+        } else {
+            let mut guard = self.accounts.lock().unwrap_or_else(|e| e.into_inner());
+            let rt = guard.entry(id.to_owned()).or_default();
+            rt.state = LiveAccountState {
+                status: "logged_out".into(),
+                last_error: error.clone(),
+                ..Default::default()
+            };
+            drop(guard);
+            self.persist_status(id, "logged_out", error.as_deref(), ts);
         }
         Ok(())
     }
@@ -530,12 +1025,10 @@ impl BridgeManager {
         }
     }
 
-    fn stop_supervisor(&self, account_id: &str) {
+    fn detach_supervisor(&self, account_id: &str) -> Option<JoinHandle<()>> {
         let (cmd_tx, stop_tx, task) = {
             let mut guard = self.accounts.lock().unwrap_or_else(|e| e.into_inner());
-            let Some(rt) = guard.get_mut(account_id) else {
-                return;
-            };
+            let rt = guard.get_mut(account_id)?;
             (rt.commands.take(), rt.stop_tx.take(), rt.task.take())
         };
         if let Some(tx) = cmd_tx {
@@ -544,7 +1037,11 @@ impl BridgeManager {
         if let Some(tx) = stop_tx {
             let _ = tx.send(SupervisorStop::Stop);
         }
-        if let Some(handle) = task {
+        task
+    }
+
+    fn stop_supervisor(&self, account_id: &str) {
+        if let Some(handle) = self.detach_supervisor(account_id) {
             handle.abort();
         }
     }
@@ -787,12 +1284,13 @@ impl BridgeManager {
             let lifecycle = self.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
             {
                 let mut guard = self.accounts.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(rt) = guard.get_mut(&account_id) {
-                    if !rt.commands.as_ref().is_some_and(|tx| tx.same_channel(&commands)) {
-                        return;
-                    }
-                    rt.commands = None;
+                let Some(rt) = guard.get_mut(&account_id) else {
+                    return;
+                };
+                if !rt.commands.as_ref().is_some_and(|tx| tx.same_channel(&commands)) {
+                    return;
                 }
+                rt.commands = None;
             }
 
             if logged_out {
@@ -881,6 +1379,7 @@ impl BridgeManager {
                 error,
             } => {
                 let normalized = normalize_status(&status);
+                let mut deduplicated_ids = Vec::new();
                 if normalized == "connected" || normalized == "logged_out" {
                     let owner = if normalized == "connected" {
                         let Some(owner) = jid.as_deref().filter(|j| crate::whatsapp_integration::normalize_self_jid(j).is_some()) else {
@@ -892,10 +1391,13 @@ impl BridgeManager {
                     } else {
                         None
                     };
-                    if let Err(reason) = self.persist_identity(account_id, owner, phone.as_deref(), error.as_deref(), at_ms) {
-                        self.stop_supervisor(account_id);
-                        self.record_error(account_id, "disconnected", &reason, at_ms);
-                        return;
+                    match self.persist_identity(account_id, owner, phone.as_deref(), error.as_deref(), at_ms) {
+                        Ok(removed) => deduplicated_ids = removed,
+                        Err(reason) => {
+                            self.stop_supervisor(account_id);
+                            self.record_error(account_id, "disconnected", &reason, at_ms);
+                            return;
+                        }
                     }
                     if normalized == "logged_out" {
                         let _ = self.finish_logout(account_id, error);
@@ -919,6 +1421,9 @@ impl BridgeManager {
                     if normalized == "connected" {
                         rt.state.reconnect_attempts = 0;
                     }
+                }
+                for old_id in deduplicated_ids {
+                    self.cleanup_removed_account_runtime(&old_id);
                 }
             }
             WorkerEvent::ChatMetadata {
@@ -995,6 +1500,9 @@ impl BridgeManager {
 
     // A linked device suffix can change without changing the owner. A NULL
     // previous JID may represent a legacy logout with unowned data left behind.
+    // When connecting a known identity, any prior row for the same phone number / JID
+    // is consolidated into `id` (migrating active bot grants) and its ID is returned
+    // so the caller can stop its supervisor and delete its auth directory.
     fn persist_identity(
         &self,
         id: &str,
@@ -1002,19 +1510,21 @@ impl BridgeManager {
         phone: Option<&str>,
         error: Option<&str>,
         ts: i64,
-    ) -> Result<(), String> {
+    ) -> Result<Vec<String>, String> {
         use crate::whatsapp_integration::normalize_self_jid;
         if id.is_empty() || sanitize_account_id(id) != id {
             return Err("Invalid WhatsApp account ID.".into());
         }
         let mut db = self.history.db().map_err(|_| "Could not open WhatsApp history.")?;
         let failure = "Could not save WhatsApp identity and isolate account data.";
-        let tx = db.transaction().map_err(|_| failure)?;
+        let tx = db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|_| failure)?;
         // An account ID belongs to one owner for life. Never overwrite an unknown
         // legacy history or attach a different device owner to existing rows.
-        let (old, retired): (Option<String>, bool) = tx.query_row(
-            "SELECT jid, status='logged_out' FROM whatsapp_accounts WHERE id=?1",
-            [id], |r| Ok((r.get(0)?, r.get(1)?)),
+        let (old, retired, current_label): (Option<String>, bool, String) = tx.query_row(
+            "SELECT jid, status='logged_out', label FROM whatsapp_accounts WHERE id=?1",
+            [id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         ).map_err(|_| failure)?;
         if let Some(jid) = owner {
             let new = normalize_self_jid(jid).ok_or("Invalid WhatsApp owner.")?;
@@ -1032,6 +1542,8 @@ impl BridgeManager {
                 return Err("Cannot verify the original WhatsApp owner. History preserved. Connect a new account.".into());
             }
         } else {
+            close_account_draft_cards_in_tx(&tx, id, ts, "WhatsApp account logged out")
+                .map_err(|_| failure)?;
             tx.execute("DELETE FROM whatsapp_bot_grants WHERE account_id=?1", [id])
                 .map_err(|_| failure)?;
             tx.execute(
@@ -1049,9 +1561,51 @@ impl BridgeManager {
         ), Ok(1)) {
             return Err(failure.into());
         }
+
+        let mut deduplicated_ids = Vec::new();
+        if let Some(new_key) = owner.and_then(|jid| canonical_identity_key(Some(jid), phone)) {
+            let others: Vec<(String, String, Option<String>, Option<String>)> = {
+                let mut stmt = tx
+                    .prepare(
+                        "SELECT id, label, jid, phone_number FROM whatsapp_accounts
+                         WHERE id != ?1
+                         ORDER BY updated_ms DESC, created_ms DESC",
+                    )
+                    .map_err(|_| failure)?;
+                stmt.query_map([id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+                    .map_err(|_| failure)?
+                    .collect::<rusqlite::Result<Vec<_>>>()
+                    .map_err(|_| failure)?
+            };
+            let mut adopted_label = !is_default_account_label(&current_label);
+            for (other_id, other_label, other_jid, other_phone) in others {
+                if canonical_identity_key(other_jid.as_deref(), other_phone.as_deref()).as_deref()
+                    != Some(new_key.as_str())
+                {
+                    continue;
+                }
+                let adopt = if !adopted_label && !is_default_account_label(&other_label) {
+                    adopted_label = true;
+                    Some(other_label.as_str())
+                } else {
+                    None
+                };
+                consolidate_duplicate_in_tx(
+                    &tx,
+                    id,
+                    &other_id,
+                    adopt,
+                    ts,
+                    "Replaced by re-linked WhatsApp session for the same phone number",
+                )
+                .map_err(|_| failure)?;
+                deduplicated_ids.push(other_id);
+            }
+        }
+
         tx.commit().map_err(|_| failure)?;
         self.history.notify_changed();
-        Ok(())
+        Ok(deduplicated_ids)
     }
 
     fn persist_status(
@@ -1625,6 +2179,238 @@ fn sanitize_account_id(id: &str) -> String {
     id.chars()
         .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
         .collect()
+}
+
+/// Canonical numeric WhatsApp phone identity key derived from either a Baileys JID
+/// (stripping `:device` suffix and `@s.whatsapp.net`) or a formatted phone number.
+pub(crate) fn canonical_identity_key(jid: Option<&str>, phone: Option<&str>) -> Option<String> {
+    if let Some(raw_jid) = jid
+        && let Some(norm) = crate::whatsapp_integration::normalize_self_jid(raw_jid.trim())
+        && let Some((digits, _)) = norm.split_once('@')
+        && !digits.is_empty()
+    {
+        return Some(digits.to_owned());
+    }
+    let digits: String = phone
+        .unwrap_or("")
+        .chars()
+        .filter(|c| c.is_ascii_digit())
+        .collect();
+    (!digits.is_empty()).then_some(digits)
+}
+
+fn is_default_account_label(label: &str) -> bool {
+    let trimmed = label.trim();
+    trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("personal")
+        || trimmed.eq_ignore_ascii_case("whatsapp")
+}
+
+fn close_account_draft_cards_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    account_id: &str,
+    ts: i64,
+    note: &str,
+) -> rusqlite::Result<()> {
+    let card_ids: Vec<i64> = {
+        let mut stmt = tx.prepare(
+            "SELECT card_id FROM whatsapp_outbound_drafts
+             WHERE account_id = ?1 AND status IN ('pending', 'approved') AND card_id IS NOT NULL",
+        )?;
+        stmt.query_map([account_id], |r| r.get::<_, String>(0))?
+            .filter_map(Result::ok)
+            .filter_map(|raw| raw.parse::<i64>().ok())
+            .collect()
+    };
+    for card_id in card_ids {
+        let _ = bots::card_life::close_draft_card(tx, ts, card_id, "withdrawn", Some(note));
+    }
+    Ok(())
+}
+
+pub(crate) fn delete_account_rows_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    account_id: &str,
+    ts: i64,
+    note: &str,
+) -> rusqlite::Result<bool> {
+    close_account_draft_cards_in_tx(tx, account_id, ts, note)?;
+    // Explicitly delete messages first so `whatsapp_messages_fts_ad` runs even without
+    // `PRAGMA recursive_triggers = ON`.
+    tx.execute("DELETE FROM whatsapp_messages WHERE account_id = ?1", [account_id])?;
+    tx.execute("DELETE FROM whatsapp_chats WHERE account_id = ?1", [account_id])?;
+    tx.execute("DELETE FROM whatsapp_bot_grants WHERE account_id = ?1", [account_id])?;
+    tx.execute("DELETE FROM whatsapp_outbound_drafts WHERE account_id = ?1", [account_id])?;
+    let deleted = tx.execute("DELETE FROM whatsapp_accounts WHERE id = ?1", [account_id])?;
+    Ok(deleted > 0)
+}
+
+fn remove_auth_dir_and_empty_parent_paths(
+    auth_dir: &Path,
+    account_dir: &Path,
+) -> std::io::Result<()> {
+    match fs::remove_dir_all(auth_dir) {
+        Ok(()) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err),
+    }
+    // Best-effort cleanup of the now-empty `<state_dir>/whatsapp/<id>` wrapper directory.
+    let _ = fs::remove_dir(account_dir);
+    Ok(())
+}
+
+async fn finish_removed_account_cleanup_async(
+    account_id: &str,
+    auth_dir: PathBuf,
+    account_dir: PathBuf,
+    task: Option<JoinHandle<()>>,
+) {
+    if let Some(mut handle) = task {
+        if !handle.is_finished() {
+            if tokio::time::timeout(Duration::from_secs(2), &mut handle)
+                .await
+                .is_err()
+            {
+                handle.abort();
+                let _ = handle.await;
+            }
+        }
+    }
+    if let Err(err) = remove_auth_dir_and_empty_parent_paths(&auth_dir, &account_dir) {
+        eprintln!(
+            "[whatsapp] warning: failed to remove auth dir for removed account {account_id}: {err}"
+        );
+    }
+}
+
+pub(crate) fn prune_dead_row_if_still_eligible_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    account_id: &str,
+    reason: PruneDeadReason,
+    auth_dir: &Path,
+    now_ms: i64,
+    note: &str,
+) -> rusqlite::Result<bool> {
+    let row: Option<(String, Option<String>, Option<String>, i64, i64, bool)> = tx
+        .query_row(
+            "SELECT a.status, a.jid, a.phone_number, a.created_ms, a.updated_ms,
+                    (EXISTS(SELECT 1 FROM whatsapp_chats WHERE account_id = a.id)
+                     OR EXISTS(SELECT 1 FROM whatsapp_messages WHERE account_id = a.id)
+                     OR EXISTS(SELECT 1 FROM whatsapp_bot_grants WHERE account_id = a.id)
+                     OR EXISTS(SELECT 1 FROM whatsapp_outbound_drafts WHERE account_id = a.id))
+             FROM whatsapp_accounts a WHERE a.id = ?1",
+            [account_id],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get::<_, i64>(5)? != 0,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((status, jid, phone_number, created_ms, updated_ms, has_private_data)) = row else {
+        return Ok(false);
+    };
+    let still_eligible = match reason {
+        PruneDeadReason::LoggedOut => {
+            status == "logged_out" && matches!(auth_dir.try_exists(), Ok(false))
+        }
+        PruneDeadReason::UnlinkedStale { startup } => {
+            let unlinked_clean = status != "logged_out"
+                && status != "connected"
+                && jid.is_none()
+                && phone_number.is_none()
+                && !has_private_data;
+            if !unlinked_clean {
+                false
+            } else if startup {
+                matches!(auth_dir.join("creds.json").try_exists(), Ok(false))
+            } else {
+                now_ms.saturating_sub(updated_ms.max(created_ms)) >= UNLINKED_PRUNE_GRACE_MS
+            }
+        }
+    };
+    if !still_eligible {
+        return Ok(false);
+    }
+    delete_account_rows_in_tx(tx, account_id, now_ms, note)
+}
+
+pub(crate) fn consolidate_duplicate_if_still_eligible_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    keeper_id: &str,
+    duplicate_id: &str,
+    ts: i64,
+    note: &str,
+) -> rusqlite::Result<bool> {
+    if keeper_id == duplicate_id {
+        return Ok(false);
+    }
+    let keeper: Option<(String, String, Option<String>, Option<String>)> = tx
+        .query_row(
+            "SELECT label, status, jid, phone_number FROM whatsapp_accounts WHERE id = ?1",
+            [keeper_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .optional()?;
+    let dup: Option<(String, String, Option<String>, Option<String>)> = tx
+        .query_row(
+            "SELECT label, status, jid, phone_number FROM whatsapp_accounts WHERE id = ?1",
+            [duplicate_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .optional()?;
+    let (Some((keeper_label, keeper_status, keeper_jid, keeper_phone)), Some((dup_label, dup_status, dup_jid, dup_phone))) =
+        (keeper, dup)
+    else {
+        return Ok(false);
+    };
+    if keeper_status == "logged_out" {
+        return Ok(false);
+    }
+    if dup_status == "connected" && keeper_status != "connected" {
+        return Ok(false);
+    }
+    let keeper_key = canonical_identity_key(keeper_jid.as_deref(), keeper_phone.as_deref());
+    let dup_key = canonical_identity_key(dup_jid.as_deref(), dup_phone.as_deref());
+    if keeper_key.is_none() || keeper_key != dup_key {
+        return Ok(false);
+    }
+    let adopted_label =
+        (is_default_account_label(&keeper_label) && !is_default_account_label(&dup_label))
+            .then_some(dup_label.as_str());
+    consolidate_duplicate_in_tx(tx, keeper_id, duplicate_id, adopted_label, ts, note)?;
+    Ok(true)
+}
+
+fn consolidate_duplicate_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    keeper_id: &str,
+    duplicate_id: &str,
+    adopted_label: Option<&str>,
+    ts: i64,
+    note: &str,
+) -> rusqlite::Result<()> {
+    tx.execute(
+        "INSERT INTO whatsapp_bot_grants (account_id, bot_name, access, allow_groups, updated_ms)
+         SELECT ?1, bot_name, access, allow_groups, updated_ms
+         FROM whatsapp_bot_grants
+         WHERE account_id = ?2 AND access != 'none'
+         ON CONFLICT(account_id, bot_name) DO NOTHING",
+        params![keeper_id, duplicate_id],
+    )?;
+    if let Some(label) = adopted_label {
+        tx.execute(
+            "UPDATE whatsapp_accounts SET label = ?2, updated_ms = ?3 WHERE id = ?1",
+            params![keeper_id, label, ts],
+        )?;
+    }
+    let _ = delete_account_rows_in_tx(tx, duplicate_id, ts, note)?;
+    Ok(())
 }
 
 pub(crate) fn random_hex_id() -> String {
