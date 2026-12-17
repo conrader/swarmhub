@@ -227,7 +227,7 @@ enum BotListModel {
                 guard line.delivery?.isFailure != true else { return false }
                 return preview(line) != nil || !line.attachments.isEmpty || !line.attachmentNames.isEmpty
             }) {
-                let text = preview(line) ?? (line.role == .person ? "You: Attachment" : nil)
+                let text = preview(line) ?? (line.role == .person ? "You: Attachment" : "Attachment")
                 best = LocalActivity(atMs: line.atMs, preview: text)
             }
             for item in chat.outbox where !item.delivery.isFailure {

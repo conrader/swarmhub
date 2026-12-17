@@ -450,3 +450,35 @@ private final class SortActivityProtocol: URLProtocol, @unchecked Sendable {
     await sendTask?.value
     #expect(store.listSnapshot.sections.first?.bots.map(\.id) == ["a", "r"])
 }
+
+@MainActor @Test func attachmentOnlyBotReplyUsesAttachmentPreviewInSyncWithTimeText() throws {
+    let layout = try PhoneLayout.decode(Data(#"{"pinned":[],"sections":[],"unsectioned_collapsed":false,"bots":{}}"#.utf8))
+    let replyAtMs: Int64 = 1_760_090_000_000
+    let chat = MobileStore.Chat(lines: [
+        ChatLine(id: "r1", role: .bot, text: "", atMs: replyAtMs, attachmentNames: ["screenshot.png"])
+    ])
+
+    let activity = BotListModel.localActivity(chat: chat, heldBurst: nil)
+    #expect(activity?.atMs == replyAtMs)
+    #expect(activity?.preview == "Attachment")
+
+    let snapshot = BotListModel.snapshot(
+        bots: [bot("a", "Apex", at: replyAtMs - 60_000)],
+        mainBot: nil,
+        browserBot: nil,
+        missions: [:],
+        layout: layout,
+        folds: [:],
+        workspace: nil,
+        helperLists: [:],
+        approvals: [],
+        failedSendBots: [],
+        localActivity: activity.map { ["a": $0] } ?? [:],
+        avatarProvider: { BotListModel.avatar(nil, botID: $0.id) },
+        now: Date(timeIntervalSince1970: TimeInterval(replyAtMs) / 1000),
+        calendar: warsaw
+    )
+    let row = snapshot.rowsByBot["a"]
+    #expect(row?.preview == "Attachment")
+    #expect(row?.timeText == BotListModel.listTime(replyAtMs, now: Date(timeIntervalSince1970: TimeInterval(replyAtMs) / 1000), calendar: warsaw))
+}

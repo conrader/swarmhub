@@ -161,6 +161,46 @@ fn agents_by_bot(
     if bots.is_empty() {
         return Ok(map);
     }
+    // Single indexed scan over `journal_parent_bot` for all non-helper rows with an explicit `parent_bot_id`.
+    let mut by_parent_stmt = db.prepare_cached(
+        "SELECT DISTINCT j.parent_bot_id, j.agent FROM journal j
+         WHERE j.parent_bot_id IS NOT NULL
+           AND NOT EXISTS (SELECT 1 FROM helpers h WHERE h.launch = j.id)",
+    )?;
+    let mut non_helper_parents_by_agent: std::collections::HashMap<String, std::collections::HashSet<String>> =
+        std::collections::HashMap::new();
+    let parent_rows = by_parent_stmt.query_map([], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+    })?;
+    for row in parent_rows {
+        let (parent_bot_id, agent) = row?;
+        non_helper_parents_by_agent
+            .entry(agent.clone())
+            .or_default()
+            .insert(parent_bot_id.clone());
+        if bots.iter().any(|b| b.id == parent_bot_id)
+            && !bots.iter().any(|other| other.id != parent_bot_id && other.agent_name == agent)
+        {
+            let list = map.entry(parent_bot_id).or_default();
+            if !list.contains(&agent) {
+                list.push(agent);
+            }
+        }
+    }
+
+    // Track agents that have helper launches so pure-helper agents are excluded before `last_line`.
+    let helper_agents: std::collections::HashSet<String> = db
+        .prepare_cached("SELECT DISTINCT j.agent FROM helpers h JOIN journal j ON j.id = h.launch")?
+        .query_map([], |row| row.get(0))?
+        .collect::<Result<_, _>>()?;
+    let mut has_non_helper_launch_stmt = db.prepare_cached(
+        "SELECT 1 FROM journal l
+         WHERE l.agent = ?1
+           AND l.launch_key IS NOT NULL
+           AND NOT EXISTS (SELECT 1 FROM helpers h WHERE h.launch = l.id)
+         LIMIT 1",
+    )?;
+
     // Index skip-scan over `journal_conversation_by_agent(agent, id) WHERE kind IN ('task', 'reply')`
     // so we collect distinct agent names in O(distinct_agents * log N) without scanning journal rows.
     let mut distinct_stmt = db.prepare_cached(
@@ -196,31 +236,19 @@ fn agents_by_bot(
                     .find(|bot| bot.agent_name.contains('-') && super::suffix(&bot.agent_name) == tail)
             });
         if let Some(bot) = owner {
-            let list = map.entry(bot.id.clone()).or_default();
-            if !list.contains(&agent) {
-                list.push(agent);
-            }
-        }
-    }
-
-    // Also include any non-helper agent names explicitly linked to a bot via `parent_bot_id`.
-    let mut by_parent_stmt = db.prepare_cached(
-        "SELECT DISTINCT j.agent FROM journal j
-         WHERE j.parent_bot_id = ?1
-           AND NOT EXISTS (SELECT 1 FROM helpers h WHERE h.launch = j.id)",
-    )?;
-    for bot in bots {
-        let linked: Vec<String> = by_parent_stmt
-            .query_map([&bot.id], |row| row.get(0))?
-            .collect::<Result<_, _>>()?;
-        let list = map.entry(bot.id.clone()).or_default();
-        for agent in linked {
-            if bots.iter().any(|other| other.id != bot.id && other.agent_name == agent) {
+            if map.get(&bot.id).is_some_and(|list| list.contains(&agent)) {
                 continue;
             }
-            if !list.contains(&agent) {
-                list.push(agent);
+            if non_helper_parents_by_agent
+                .get(&agent)
+                .is_some_and(|parents| !parents.contains(&bot.id))
+            {
+                continue;
             }
+            if helper_agents.contains(&agent) && !has_non_helper_launch_stmt.exists([&agent])? {
+                continue;
+            }
+            map.entry(bot.id.clone()).or_default().push(agent);
         }
     }
 
@@ -1845,6 +1873,13 @@ mod tests {
             json!({"kind":"reply","state":"received","text":"Real bot reply","at_ms":2000}),
             "neither helper sessions nor another bot's rows may pollute parent bot's last line"
         );
+
+        let bots = crate::bots::all(&db).unwrap();
+        let candidates = agents_by_bot(&db, &bots).unwrap();
+        let runstage_candidates = candidates.get(bot_id).unwrap();
+        assert!(!runstage_candidates.contains(&"fix-542eaa".to_string()), "pure-helper agent must be excluded");
+        assert!(!runstage_candidates.contains(&"rogue-542eaa".to_string()), "foreign parent_bot_id agent must be excluded");
+        assert!(candidates.get(other_id).unwrap().contains(&"rogue-542eaa".to_string()), "foreign agent belongs to its parent_bot_id");
     }
 
     #[test]
