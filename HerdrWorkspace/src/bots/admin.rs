@@ -172,6 +172,7 @@ pub(crate) fn rights_show(
     let mut whatsapp = crate::whatsapp_integration::list_rights(ctx.db, filter)?;
     let mut telegram = crate::telegram_integration::list_rights(ctx.db, filter)?;
     let mut line = crate::line_integration::list_rights(ctx.db, filter)?;
+    let mut wechat = crate::wechat_integration::list_rights(ctx.db, filter)?;
     if actor.is_some_and(|caller| !caller.main) {
         let has_grants = |account: &Value| {
             account
@@ -185,6 +186,7 @@ pub(crate) fn rights_show(
         whatsapp.retain(has_grants);
         telegram.retain(has_grants);
         line.retain(has_grants);
+        wechat.retain(has_grants);
     }
     let body = json!({
         "bot": target.as_ref().map(|b| json!({ "id": b.id, "name": b.name })),
@@ -194,6 +196,7 @@ pub(crate) fn rights_show(
         "whatsapp": whatsapp,
         "telegram": telegram,
         "line": line,
+        "wechat": wechat,
     });
     Ok(Ok(serde_json::to_string_pretty(&body)
         .expect("rights view serializes")))
@@ -215,15 +218,15 @@ pub(crate) fn rights_set(
     let provider = provider.trim().to_ascii_lowercase();
     if !matches!(
         provider.as_str(),
-        "gmail" | "gdrive" | "gcal" | "whatsapp" | "telegram" | "line"
+        "gmail" | "gdrive" | "gcal" | "whatsapp" | "telegram" | "line" | "wechat"
     ) {
         return Ok(Err(
-            "Provider must be one of: gmail, gdrive, gcal, whatsapp, telegram, line.".into(),
+            "Provider must be one of: gmail, gdrive, gcal, whatsapp, telegram, line, wechat.".into(),
         ));
     }
-    if !matches!(provider.as_str(), "whatsapp" | "telegram" | "line") && allow_groups.is_some() {
+    if !matches!(provider.as_str(), "whatsapp" | "telegram" | "line" | "wechat") && allow_groups.is_some() {
         return Ok(Err(
-            "`allow_groups` is only supported for the whatsapp, telegram, and line providers."
+            "`allow_groups` is only supported for the whatsapp, telegram, line, and wechat providers."
                 .into(),
         ));
     }
@@ -269,6 +272,14 @@ pub(crate) fn rights_set(
             allow_groups,
             ctx.now,
         )?,
+        "wechat" => crate::wechat_integration::set_bot_grant(
+            ctx.db,
+            &target.name,
+            access,
+            account,
+            allow_groups,
+            ctx.now,
+        )?,
         _ => unreachable!(),
     };
     let updated = match updated {
@@ -283,6 +294,9 @@ pub(crate) fn rights_set(
                 .as_str()
                 .or_else(|| row["username"].as_str())
                 .or_else(|| row["basic_id"].as_str())
+                .or_else(|| row["account_handle"].as_str())
+                .or_else(|| row["corp_id"].as_str())
+                .or_else(|| row["app_id"].as_str())
                 .or_else(|| row["phone_number"].as_str())
                 .or_else(|| row["label"].as_str())
                 .or_else(|| row["account_id"].as_str())
@@ -477,6 +491,12 @@ mod tests {
         db.execute(
             "INSERT INTO line_accounts(id,mode,label,basic_id,display_name,status,enabled,ingest_groups,created_ms,updated_ms)
              VALUES('ln1','messaging_api','Support OA','@swarm_line','Support OA','connected',1,1,100,100)",
+            [],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO wechat_accounts(id,mode,label,corp_id,agent_id,account_handle,display_name,status,enabled,ingest_groups,created_ms,updated_ms)
+             VALUES('wc1','wecom','WeCom Ops','ww_corp_1',1000002,'@swarm_wechat','WeCom Ops','connected',1,1,100,100)",
             [],
         )
         .unwrap();
@@ -922,6 +942,7 @@ mod tests {
         assert!(view["whatsapp"].as_array().unwrap().is_empty());
         assert!(view["telegram"].as_array().unwrap().is_empty());
         assert!(view["line"].as_array().unwrap().is_empty());
+        assert!(view["wechat"].as_array().unwrap().is_empty());
     }
 
     #[test]

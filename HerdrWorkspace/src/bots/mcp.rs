@@ -1097,6 +1097,54 @@ fn parse_tool_call(name: &str, args: &Value) -> Result<Action, String> {
                 reply_to: optional_str(args, "reply_to"),
             },
         },
+        "wechat_chats" => cli::Ask::Wechat {
+            command: crate::wechat_integration::Command::Chats {
+                account_id: optional_str(args, "account_id"),
+                limit: args
+                    .get("limit")
+                    .and_then(Value::as_u64)
+                    .and_then(|n| usize::try_from(n).ok()),
+            },
+        },
+        "wechat_search" => cli::Ask::Wechat {
+            command: crate::wechat_integration::Command::Search {
+                account_id: optional_str(args, "account_id"),
+                query: required_str(args, "query")?.to_owned(),
+                chat_id: optional_str(args, "chat_id"),
+                limit: args
+                    .get("limit")
+                    .and_then(Value::as_u64)
+                    .and_then(|n| usize::try_from(n).ok()),
+            },
+        },
+        "wechat_read" => cli::Ask::Wechat {
+            command: crate::wechat_integration::Command::Read {
+                account_id: optional_str(args, "account_id"),
+                chat_id: required_str(args, "chat_id")?.to_owned(),
+                limit: args
+                    .get("limit")
+                    .and_then(Value::as_u64)
+                    .and_then(|n| usize::try_from(n).ok()),
+            },
+        },
+        "wechat_draft" => cli::Ask::Wechat {
+            command: crate::wechat_integration::Command::Draft {
+                account_id: optional_str(args, "account_id"),
+                chat_id: required_str(args, "chat_id")?.to_owned(),
+                recipient_name: optional_str(args, "recipient_name"),
+                body: required_str(args, "body")?.to_owned(),
+                reply_to: optional_str(args, "reply_to"),
+            },
+        },
+        "wechat_send" => cli::Ask::Wechat {
+            command: crate::wechat_integration::Command::Send {
+                account_id: optional_str(args, "account_id"),
+                chat_id: required_str(args, "chat_id")?.to_owned(),
+                recipient_name: optional_str(args, "recipient_name"),
+                body: required_str(args, "body")?.to_owned(),
+                reply_to: optional_str(args, "reply_to"),
+            },
+        },
         other => return Err(format!("Unknown SwarmHub tool `{other}`.")),
     };
     Ok(Action::Bot(ask))
@@ -1298,27 +1346,27 @@ fn tool_definitions_for(include_gmail_read: bool, include_gmail_send: bool) -> V
         },
         {
             "name": "bot_rights_set",
-            "description": "Main bot only: grant, update, or revoke ('none') a bot's integration access for Gmail, Google Drive, Google Calendar, WhatsApp, Telegram, or LINE.",
+            "description": "Main bot only: grant, update, or revoke ('none') a bot's integration access for Gmail, Google Drive, Google Calendar, WhatsApp, Telegram, LINE, or WeChat.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "provider": {
                         "type": "string",
-                        "enum": ["gmail", "gdrive", "gcal", "whatsapp", "telegram", "line"],
+                        "enum": ["gmail", "gdrive", "gcal", "whatsapp", "telegram", "line", "wechat"],
                         "description": "Integration provider."
                     },
                     "bot": { "type": "string", "description": "Target bot name or id." },
                     "access": {
                         "type": "string",
-                        "description": "Access tier: 'none' to revoke, or a valid provider tier (gmail/whatsapp/telegram/line: 'read'/'read_only', 'read_draft', 'read_send', 'send_only', etc.; gdrive/gcal: 'read', 'read_write')."
+                        "description": "Access tier: 'none' to revoke, or a valid provider tier (gmail/whatsapp/telegram/line/wechat: 'read'/'read_only', 'read_draft', 'read_send', 'send_only', etc.; gdrive/gcal: 'read', 'read_write')."
                     },
                     "account": {
                         "type": "string",
-                        "description": "Optional account id, email (or phone/label/@username/@basic_id for WhatsApp/Telegram/LINE), or 'all'. May be omitted when only one account is connected; pass a specific account or 'all' when multiple accounts are connected."
+                        "description": "Optional account id, email (or phone/label/@username/@basic_id/handle/CorpID/AppID for WhatsApp/Telegram/LINE/WeChat), or 'all'. May be omitted when only one account is connected; pass a specific account or 'all' when multiple accounts are connected."
                     },
                     "allow_groups": {
                         "type": "boolean",
-                        "description": "WhatsApp, Telegram, and LINE only: whether the bot may access group chats."
+                        "description": "WhatsApp, Telegram, LINE, and WeChat only: whether the bot may access group chats."
                     }
                 },
                 "required": ["provider", "bot", "access"],
@@ -1994,6 +2042,7 @@ fn tool_definitions_for(include_gmail_read: bool, include_gmail_send: bool) -> V
     tools.as_array_mut().unwrap().extend(crate::whatsapp_integration::mcp_definitions());
     tools.as_array_mut().unwrap().extend(crate::telegram_integration::mcp_definitions());
     tools.as_array_mut().unwrap().extend(crate::line_integration::mcp_definitions());
+    tools.as_array_mut().unwrap().extend(crate::wechat_integration::mcp_definitions());
     tools
 }
 
@@ -2152,7 +2201,7 @@ mod tests {
         )
         .unwrap();
         let tools = listed["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 99);
+        assert_eq!(tools.len(), 104);
 
         let listed_draft_only = handle_message_with_gmail_caps(
             &json!({"jsonrpc":"2.0","id":22,"method":"tools/list"}),
@@ -2168,7 +2217,7 @@ mod tests {
             .iter()
             .map(|t| t["name"].as_str().unwrap())
             .collect();
-        assert_eq!(draft_names.len(), 94);
+        assert_eq!(draft_names.len(), 99);
         for omitted in ["gmail_search", "gmail_read", "gmail_thread", "gmail_wait_code", "gmail_send"] {
             assert!(!draft_names.contains(&omitted), "expected {omitted} omitted for draft_only");
         }
@@ -2187,7 +2236,7 @@ mod tests {
             .iter()
             .map(|t| t["name"].as_str().unwrap())
             .collect();
-        assert_eq!(send_only_names.len(), 95);
+        assert_eq!(send_only_names.len(), 100);
         assert!(send_only_names.contains(&"gmail_send"));
         for omitted in ["gmail_search", "gmail_read", "gmail_thread", "gmail_wait_code"] {
             assert!(!send_only_names.contains(&omitted), "expected {omitted} omitted for send_only");
@@ -2231,6 +2280,11 @@ mod tests {
             "line_read",
             "line_draft",
             "line_send",
+            "wechat_chats",
+            "wechat_search",
+            "wechat_read",
+            "wechat_draft",
+            "wechat_send",
             "note_search",
             "note_get",
             "note_propose",
@@ -2844,6 +2898,62 @@ mod tests {
             }) if account_id.as_deref() == Some("ln1")
         ));
         assert!(parse_tool_call("line_approve", &json!({"draft_id": "abc"})).is_err());
+    }
+
+    #[test]
+    fn mcp_wechat_tools_parse_and_disallow_direct_approve() {
+        let chats = parse_tool_call("wechat_chats", &json!({"limit": 10})).unwrap();
+        assert!(matches!(
+            chats,
+            Action::Bot(cli::Ask::Wechat {
+                command: crate::wechat_integration::Command::Chats { limit: Some(10), .. }
+            })
+        ));
+        let search = parse_tool_call(
+            "wechat_search",
+            &json!({"query": "invoice", "chat_id": "wxid_alice01", "limit": 5}),
+        )
+        .unwrap();
+        assert!(matches!(
+            search,
+            Action::Bot(cli::Ask::Wechat {
+                command: crate::wechat_integration::Command::Search { ref query, limit: Some(5), .. }
+            }) if query == "invoice"
+        ));
+        let read = parse_tool_call("wechat_read", &json!({"chat_id": "wxid_alice01"})).unwrap();
+        assert!(matches!(
+            read,
+            Action::Bot(cli::Ask::Wechat {
+                command: crate::wechat_integration::Command::Read { ref chat_id, .. }
+            }) if chat_id == "wxid_alice01"
+        ));
+        let draft = parse_tool_call(
+            "wechat_draft",
+            &json!({"chat_id": "wxid_alice01", "body": "Hello", "reply_to": "msg_1", "recipient_name": "Mei"}),
+        )
+        .unwrap();
+        assert!(matches!(
+            draft,
+            Action::Bot(cli::Ask::Wechat {
+                command: crate::wechat_integration::Command::Draft {
+                    ref reply_to,
+                    ref recipient_name,
+                    ..
+                }
+            }) if reply_to.as_deref() == Some("msg_1") && recipient_name.as_deref() == Some("Mei")
+        ));
+        let send = parse_tool_call(
+            "wechat_send",
+            &json!({"chat_id": "wxid_alice01", "body": "Shipped", "account_id": "wc1"}),
+        )
+        .unwrap();
+        assert!(matches!(
+            send,
+            Action::Bot(cli::Ask::Wechat {
+                command: crate::wechat_integration::Command::Send { ref account_id, .. }
+            }) if account_id.as_deref() == Some("wc1")
+        ));
+        assert!(parse_tool_call("wechat_approve", &json!({"draft_id": "abc"})).is_err());
     }
 
     #[test]
