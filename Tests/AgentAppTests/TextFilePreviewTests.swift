@@ -112,6 +112,79 @@ struct TextFilePreviewTests {
         #expect(loaded.truncationNote != nil)
     }
 
+    @Test func decodesSlicedUTF16DataWithNonZeroStartIndex() throws {
+        // UTF-16 LE with non-zero startIndex
+        let lePayload = try #require("\u{FEFF}Hello 🚀".data(using: .utf16LittleEndian))
+        var lePrefixed = Data([0xAA, 0xBB, 0xCC, 0xDD])
+        lePrefixed.append(lePayload)
+        let leSlice = lePrefixed.dropFirst(4)
+        #expect(leSlice.startIndex != 0)
+        let decodedLE = try #require(TextFilePreview.decode(leSlice, filename: "sliced-le.txt"))
+        #expect(decodedLE.text == "Hello 🚀")
+
+        // Truncated UTF-16 LE slice ending on a lone high surrogate
+        let leEmojiPayload = try #require("\u{FEFF}A🚀".data(using: .utf16LittleEndian))
+        var leEmojiPrefixed = Data([0x01, 0x02, 0x03])
+        leEmojiPrefixed.append(leEmojiPayload.dropLast(2)) // BOM (2) + 'A' (2) + high surrogate (2)
+        let leTruncatedSlice = leEmojiPrefixed.dropFirst(3)
+        #expect(leTruncatedSlice.startIndex != 0)
+        let decodedLETruncated = try #require(
+            TextFilePreview.decode(leTruncatedSlice, filename: "sliced-le-trunc.txt", isTruncated: true)
+        )
+        #expect(decodedLETruncated.text == "A")
+        #expect(decodedLETruncated.displayedByteCount == 4)
+
+        // UTF-16 BE with non-zero startIndex
+        let bePayload = try #require("\u{FEFF}Hello 🚀".data(using: .utf16BigEndian))
+        var bePrefixed = Data([0x11, 0x22, 0x33])
+        bePrefixed.append(bePayload)
+        let beSlice = bePrefixed.dropFirst(3)
+        #expect(beSlice.startIndex != 0)
+        let decodedBE = try #require(TextFilePreview.decode(beSlice, filename: "sliced-be.txt"))
+        #expect(decodedBE.text == "Hello 🚀")
+
+        // Truncated UTF-16 BE slice ending on a lone high surrogate
+        let beEmojiPayload = try #require("\u{FEFF}A🚀".data(using: .utf16BigEndian))
+        var beEmojiPrefixed = Data([0x11, 0x22])
+        beEmojiPrefixed.append(beEmojiPayload.dropLast(2))
+        let beTruncatedSlice = beEmojiPrefixed.dropFirst(2)
+        #expect(beTruncatedSlice.startIndex != 0)
+        let decodedBETruncated = try #require(
+            TextFilePreview.decode(beTruncatedSlice, filename: "sliced-be-trunc.txt", isTruncated: true)
+        )
+        #expect(decodedBETruncated.text == "A")
+        #expect(decodedBETruncated.displayedByteCount == 4)
+    }
+
+    @Test func loadWithMaxBytesIntMaxDoesNotOverflow() throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let url = dir.appendingPathComponent("maxbytes.txt")
+        try Data("hello maxBytes".utf8).write(to: url)
+
+        let loaded = try #require(TextFilePreview.load(from: url, filename: "maxbytes.txt", maxBytes: .max))
+        #expect(loaded.text == "hello maxBytes")
+        #expect(!loaded.isTruncated)
+    }
+
+    @Test func unreadableAndDirectoryURLsReturnNil() throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        #expect(TextFilePreview.load(from: dir, filename: "folder.txt") == nil)
+        #expect(TextFilePreview.load(from: dir.appendingPathComponent("missing.txt"), filename: "missing.txt") == nil)
+
+        if geteuid() != 0 {
+            let lockedURL = dir.appendingPathComponent("locked.txt")
+            try Data("secret".utf8).write(to: lockedURL)
+            try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: lockedURL.path)
+            defer { try? FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: lockedURL.path) }
+
+            #expect(TextFilePreview.load(from: lockedURL, filename: "locked.txt") == nil)
+        }
+    }
+
     // MARK: - Native Read-Only NSTextView Configuration & Copy Behavior
 
     @Test @MainActor func previewTextViewIsSelectableReadOnlyAndCopiesSelection() throws {

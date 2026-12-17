@@ -108,12 +108,16 @@ enum TextFilePreview {
         guard let handle = try? FileHandle(forReadingFrom: resolved) else { return nil }
         defer { try? handle.close() }
 
-        let targetCount = maxBytes + 1
+        let targetCount = maxBytes < Int.max ? maxBytes + 1 : Int.max
         var data = Data()
         while data.count < targetCount {
             let remaining = targetCount - data.count
-            guard let chunk = try? handle.read(upToCount: remaining), !chunk.isEmpty else { break }
-            data.append(chunk)
+            do {
+                guard let chunk = try handle.read(upToCount: remaining), !chunk.isEmpty else { break }
+                data.append(chunk)
+            } catch {
+                return nil
+            }
         }
 
         let isTruncated = data.count > maxBytes
@@ -178,18 +182,22 @@ enum TextFilePreview {
 
     private static func decodeUTF16WithBOM(_ data: Data, totalByteCount: Int64, isTruncated: Bool) -> TextFilePreviewContent? {
         guard data.count >= 2 else { return nil }
-        let isLittleEndian = data[0] == 0xFF && data[1] == 0xFE
+        let start = data.startIndex
+        let isLittleEndian = data[start] == 0xFF && data[data.index(after: start)] == 0xFE
         var count = isTruncated ? (data.count - (data.count % 2)) : data.count
         guard count >= 2, count % 2 == 0 else { return nil }
+        var slice = data.prefix(count)
         if isTruncated, count >= 4 {
-            let b0 = data[count - 2]
-            let b1 = data[count - 1]
+            let b0Index = slice.index(slice.endIndex, offsetBy: -2)
+            let b1Index = slice.index(before: slice.endIndex)
+            let b0 = slice[b0Index]
+            let b1 = slice[b1Index]
             let lastUnit: UInt16 = isLittleEndian ? (UInt16(b0) | (UInt16(b1) << 8)) : ((UInt16(b0) << 8) | UInt16(b1))
             if (0xD800...0xDBFF).contains(lastUnit) {
                 count -= 2
+                slice = data.prefix(count)
             }
         }
-        let slice = data.prefix(count)
         guard var text = String(data: slice, encoding: .utf16) else { return nil }
         if text.hasPrefix("\u{FEFF}") { text.removeFirst() }
         guard !containsBinaryControlScalars(text) else { return nil }
@@ -457,6 +465,7 @@ struct LocalTextFilePreviewSheet: View {
     }
 
     private func openExternally() {
+        self.error = nil
         do {
             ExternalLink.open(try PublishedFileOpening.keptCopy(of: item.fileURL, folder: item.folderKey, filename: item.title))
         } catch {
@@ -465,14 +474,20 @@ struct LocalTextFilePreviewSheet: View {
     }
 
     private func save() {
+        self.error = nil
         let panel = NSSavePanel()
         let suggested = (item.title as NSString).lastPathComponent
         panel.nameFieldStringValue = suggested.isEmpty || suggested.hasPrefix(".") || suggested == "/" ? item.fileURL.lastPathComponent : suggested
-        guard panel.runModal() == .OK, let url = panel.url else { return }
-        do {
-            try Data(contentsOf: item.fileURL, options: .mappedIfSafe).write(to: url, options: .atomic)
-        } catch {
-            self.error = error.localizedDescription
+        guard panel.runModal() == .OK, let destinationURL = panel.url else { return }
+        let sourceURL = item.fileURL
+        Task { @MainActor in
+            do {
+                try await Task.detached(priority: .userInitiated) {
+                    try Data(contentsOf: sourceURL, options: .mappedIfSafe).write(to: destinationURL, options: .atomic)
+                }.value
+            } catch {
+                self.error = error.localizedDescription
+            }
         }
     }
 }
