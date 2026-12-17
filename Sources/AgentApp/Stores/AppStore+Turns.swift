@@ -651,7 +651,7 @@ extension AppStore {
 
     // MARK: Herdr reply_to correlation
 
-    static let herdrTaskIDKey = "herdrTaskID"
+    nonisolated static let herdrTaskIDKey = "herdrTaskID"
     static let herdrReplyToExcerptKey = "herdrReplyToExcerpt"
 
     static func herdrTaskIDValue(serverID: String, taskID: Int) -> String {

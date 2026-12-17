@@ -368,7 +368,7 @@ fn load_history_highlights(
     let mut stmt = db.prepare_cached(
         "SELECT kind, coalesce(code, ''), text
          FROM bot_history
-         WHERE bot = ?1 AND length(trim(text)) > 0
+         WHERE bot = ?1 AND length(trim(text)) > 0 AND coalesce(code, '') != 'person_message'
          ORDER BY id DESC
          LIMIT 8",
     )?;

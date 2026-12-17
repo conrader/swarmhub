@@ -334,6 +334,8 @@ fn commit(
                                    bot_message,client_id,requested_template,requested_model)
          VALUES(?1,?2,'',0,?3,?4,?5,?9,1,?6,?7,?8)",
         params![bot.id,expected_core,task,prompt,at,key,body.requested_template,body.requested_model,preempt_after]).map_err(StoreError::from)?;
+    bots::rules::record_person_message(&tx, &bot.id, task, &raw_journal_text, at, !files.is_empty())
+        .map_err(StoreError::from)?;
     let quota_text = if quote.is_some() { body.text.as_str() } else { raw_journal_text.as_str() };
     if files.is_empty() && bots::quota_fallback::answer(
         &tx, at, &bot.id, quota_text, quote.as_ref().map(|(_, q)| q.id),
@@ -398,6 +400,7 @@ pub(crate) fn cancel_pending(history: &History, bot: &str, task: i64) -> Result<
             "UPDATE journal SET state='not_sent',detail='Cancelled before delivery.' WHERE id=?1",
             [task],
         )?;
+        bots::rules::delete_person_message(&tx, task)?;
     }
     tx.commit()?;
     Ok(changed == 1)

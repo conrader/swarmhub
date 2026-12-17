@@ -8,10 +8,21 @@ struct TeamHistoryRows {
         var revision: Int
         /// The first row with each entry, and the first holding each journal id.
         var entries: [String: ChatMessage] = [:], journals: [String: ChatMessage] = [:]
+        /// User rows indexed by server task/journal id (`herdrTaskID` / `herdrJournal`) and lowercase UUID (`clientMessageId`).
+        var userTasks: [String: ChatMessage] = [:], userIDs: [String: ChatMessage] = [:]
 
         mutating func add(_ row: ChatMessage) {
             if let entry = row.metadata["herdrTeamEntry"], entries[entry] == nil { entries[entry] = row }
-            for id in row.metadata["herdrJournal"]?.split(separator: " ") ?? [] where journals[String(id)] == nil { journals[String(id)] = row }
+            for id in row.metadata["herdrJournal"]?.split(separator: " ") ?? [] {
+                let key = String(id)
+                if journals[key] == nil { journals[key] = row }
+                if row.role == .user, userTasks[key] == nil { userTasks[key] = row }
+            }
+            if row.role == .user {
+                if let task = row.metadata[AppStore.herdrTaskIDKey], userTasks[task] == nil { userTasks[task] = row }
+                let id = row.id.uuidString.lowercased()
+                if userIDs[id] == nil { userIDs[id] = row }
+            }
         }
     }
 
@@ -37,6 +48,26 @@ struct TeamHistoryRows {
             return bot.messages.first { $0 === byEntry || $0 === byJournal }
         }
         return byEntry ?? byJournal
+    }
+
+    /// The first row for a mirrored `kind == "person"` entry, matched by `herdrTeamEntry`,
+    /// `herdrTaskID`/`herdrJournal`, or `clientMessageId` (case-insensitive UUID match on `.user` rows).
+    mutating func existingPerson(in bot: Bot, entry: String, journal: String?, clientMessageId: String?) -> ChatMessage? {
+        let rows = rows(of: bot)
+        if let byEntry = rows.entries[entry] { return byEntry }
+        if let journal, let byTask = rows.userTasks[journal] { return byTask }
+        if let clientID = clientMessageId?.trimmingCharacters(in: .whitespacesAndNewlines), !clientID.isEmpty,
+           let byClient = rows.userIDs[clientID.lowercased()] {
+            return byClient
+        }
+        return nil
+    }
+
+    /// Updates the cached index after stamping metadata onto an existing row without changing `bot.historyRevision`.
+    mutating func updated(_ row: ChatMessage, in bot: Bot) {
+        guard var kept = chats[ObjectIdentifier(bot)], kept.bot === bot, kept.rows.revision == bot.historyRevision else { return }
+        kept.rows.add(row)
+        chats[ObjectIdentifier(bot)] = kept
     }
 
     /// The import inserted `row`, found by neither its entry nor its journal id; the chat had `revisionBefore`.

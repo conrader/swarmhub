@@ -1992,7 +1992,7 @@ fn workspace_roster(
     let mut roster = json!({"timezone":timezone,"version":hello.version,"core":hello.core.id,"bridge":update::info(),"agents":agents,"templates":templates,
                "demo":std::env::var("SWARMHUB_DEMO").as_deref() == Ok("1"),
                "runtime_catalog_warning":catalog.warning,
-               "attachments":hello.supports("terminal.put"),"terminal_preview":true,"bot_sleep":true,"bot_workspaces":true,"routine_transfers":true,"launch_attachments":true,"group_workflow_file":true,"codex_turn_steer":true,"terminal_turn_steer":true,"current_turn_steer":true,"helper_results":true,"message_idempotency":true,"bot_message_queue":true,"bot_choice_reply":true,"async_message_ingest":true,"end_if_idle":true,"relaunch_preserves_handoffs":true,"bot_goals":true,"bot_missions":true,"alerts":true,"server_ais":true,
+               "attachments":hello.supports("terminal.put"),"terminal_preview":true,"bot_sleep":true,"bot_workspaces":true,"routine_transfers":true,"launch_attachments":true,"group_workflow_file":true,"codex_turn_steer":true,"terminal_turn_steer":true,"current_turn_steer":true,"helper_results":true,"message_idempotency":true,"bot_message_queue":true,"bot_choice_reply":true,"bot_history_person":true,"async_message_ingest":true,"end_if_idle":true,"relaunch_preserves_handoffs":true,"bot_goals":true,"bot_missions":true,"alerts":true,"server_ais":true,
                "remote_hosts":remote_hosts,
                "reviewed_roles_v1":hello.supports_reviewed_role(),
                "workspace_root":core::bot_workspace_root().ok().flatten(),"terminal_attach":hello.supports("terminal.attach"),
@@ -2444,7 +2444,7 @@ async fn launch_agent(
         // The person asked this agent for something on a cold start (or after rotation): a bot may take its browser back.
         browser_box::person_wrote(&body.name);
     }
-    if let Some(id) = owner {
+    if let Some(id) = owner.as_deref() {
         if let Err(error) = w.history.db().and_then(|db| {
             db.execute("UPDATE journal SET parent_bot_id=?1,launch_auto=?3,launch_tool_review=?4,session_cap_cents=?5,document_read_only=?6 WHERE id=?2", rusqlite::params![id, record, auto_mode, review_every_tool && reviewed.is_none(), settings.session_cap_cents, settings.document_read_only])
                 .map(|_| ()).map_err(StoreError::from)
@@ -2493,6 +2493,26 @@ async fn launch_agent(
     for (directory, _) in staged.into_iter().chain(carry) {
         // The agent will read these paths after launch, including when a reply is disconnected.
         let _ = directory.keep();
+    }
+    if person_launch
+        && bots::rotation::background_marker(&body.task).is_none()
+        && let Some(id) = owner.as_deref()
+        && let Ok(db) = w.history.db()
+    {
+        let skip: bool = db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM group_members WHERE launch_key=?1)
+                     OR EXISTS(SELECT 1 FROM helpers WHERE launch=?2)",
+                rusqlite::params![key, record],
+                |row| row.get(0),
+            )
+            .unwrap_or(false);
+        if !skip {
+            let at_ms: i64 = db
+                .query_row("SELECT at_ms FROM journal WHERE id=?1", [record], |r| r.get(0))
+                .unwrap_or_else(|_| history::now());
+            let _ = bots::rules::record_person_message(&db, id, record, &body.task, at_ms, !files.is_empty());
+        }
     }
     let action = tokio::spawn(async move {
         use opencode_agent::first_task::{Outcome, Prepared};
@@ -3209,6 +3229,10 @@ async fn steer_turn(w: Workspace, (address, created): (String, u64), body: Steer
         };
         if let Ok(db) = w.history.db() {
             let _ = bots::rules::note_person_steer(&db, key);
+            let at_ms: i64 = db
+                .query_row("SELECT at_ms FROM journal WHERE id=?1", [record], |r| r.get(0))
+                .unwrap_or_else(|_| history::now());
+            let _ = bots::rules::record_person_message_for_launch(&db, key, record, &body.text, at_ms, !files.is_empty());
         }
         return Ok(Json(json!({"delivered":delivery.started != Some(false),"task_id":record})).into_response());
     }
@@ -3222,6 +3246,12 @@ async fn steer_turn(w: Workspace, (address, created): (String, u64), body: Steer
                 set_steer_task_state(&w.history, record, "not_sent")?;
                 return Err(ApiError::Storage(error).recorded(record));
             }
+            if let Ok(db) = w.history.db() {
+                let at_ms: i64 = db
+                    .query_row("SELECT at_ms FROM journal WHERE id=?1", [record], |r| r.get(0))
+                    .unwrap_or_else(|_| history::now());
+                let _ = bots::rules::record_person_message_for_launch(&db, key, record, &body.text, at_ms, !files.is_empty());
+            }
             return Ok(Json(json!({"delivered":false,"queued":true,"task_id":record})).into_response());
         }
         transport.task = Some(record);
@@ -3229,7 +3259,13 @@ async fn steer_turn(w: Workspace, (address, created): (String, u64), body: Steer
         let result = transport.steer(&agent, &prompt).await.map(|s| s.delivery);
         finish_steer_task(&w.history, record, result)?;
         fast_desk::steer_accepted(&w.history, record);
-        if let Ok(db) = w.history.db() { let _ = bots::rules::note_person_steer(&db, key); }
+        if let Ok(db) = w.history.db() {
+            let _ = bots::rules::note_person_steer(&db, key);
+            let at_ms: i64 = db
+                .query_row("SELECT at_ms FROM journal WHERE id=?1", [record], |r| r.get(0))
+                .unwrap_or_else(|_| history::now());
+            let _ = bots::rules::record_person_message_for_launch(&db, key, record, &body.text, at_ms, !files.is_empty());
+        }
         return Ok(Json(json!({"delivered":true,"task_id":record})).into_response());
     }
     if is_codex {
@@ -3242,6 +3278,10 @@ async fn steer_turn(w: Workspace, (address, created): (String, u64), body: Steer
         fast_desk::steer_accepted(&w.history, record);
         if let Ok(db) = w.history.db() {
             let _ = bots::rules::note_person_steer(&db, key);
+            let at_ms: i64 = db
+                .query_row("SELECT at_ms FROM journal WHERE id=?1", [record], |r| r.get(0))
+                .unwrap_or_else(|_| history::now());
+            let _ = bots::rules::record_person_message_for_launch(&db, key, record, &body.text, at_ms, !files.is_empty());
         }
         return Ok(Json(json!({"delivered":true,"task_id":record})).into_response());
     }
@@ -3304,6 +3344,10 @@ async fn steer_turn(w: Workspace, (address, created): (String, u64), body: Steer
     };
     if let Ok(db) = w.history.db() {
         let _ = bots::rules::note_person_steer(&db, key);
+        let at_ms: i64 = db
+            .query_row("SELECT at_ms FROM journal WHERE id=?1", [record], |r| r.get(0))
+            .unwrap_or_else(|_| history::now());
+        let _ = bots::rules::record_person_message_for_launch(&db, key, record, &body.text, at_ms, !files.is_empty());
     }
     Ok(Json(json!({"delivered":delivery.started != Some(false),"task_id":record})).into_response())
 }
@@ -3437,6 +3481,7 @@ async fn send_message_inner(
                 return Ok(false);
             }
             ctx.db.execute("UPDATE journal SET state='sent',detail='quota_choice' WHERE id=?1", [record])?;
+            let _ = bots::rules::record_person_message_for_launch(ctx.db, key, record, &body.text, ctx.now, false);
             Ok(true)
         })?
     {
@@ -3471,32 +3516,40 @@ async fn send_message_inner(
     {
         prompt.insert_str(INTRO.len(), &format!("{instruction}{token}"));
     }
-    let bot_id = w.history.reader().ok().and_then(|db| {
+    let (bot_id, bot_launch_key) = w.history.reader().ok().and_then(|db| {
         // A terminal can lose its launch label while the journal still knows its owner.
-        let saved_key: String;
-        let key = if let Some(key) = agent.launch_key() {
-            key
-        } else if body.queue_if_busy || body.async_accept {
-            saved_key = db.query_row(
+        let key: String = if let Some(key) = agent.launch_key() {
+            key.to_owned()
+        } else {
+            db.query_row(
                 "SELECT launch_key FROM journal WHERE agent=?1 AND core_id=?2
                  AND address=?3 AND created_ms=?4 AND launch_key IS NOT NULL AND state!='not_sent'
                  ORDER BY id DESC LIMIT 1",
                 rusqlite::params![agent.display_name(), hello.core.id, agent.address, agent.created_ms],
                 |row| row.get(0),
-            ).ok()?;
-            &saved_key
-        } else {
-            return None;
+            ).ok()?
         };
-        match bots::of_launch(&db, key).ok()? {
+        let bot_id = match bots::of_launch(&db, &key).ok()? {
             bots::Who::Bot(bot) => Some(bot.id),
             _ => None,
+        };
+        if agent.launch_key().is_none() && !(body.queue_if_busy || body.async_accept) {
+            return Some((None, Some(key)));
         }
-    });
-    if let Some(ref bid) = bot_id {
-        if let Ok(db) = w.history.db() {
+        Some((bot_id, Some(key)))
+    }).unwrap_or((None, None));
+    if let Ok(db) = w.history.db() {
+        if let Some(ref bid) = bot_id {
             let _ = bots::missions::reset_backoff(&db, bid, history::now());
         }
+        if let Some(ref key) = bot_launch_key {
+            let at_ms: i64 = db
+                .query_row("SELECT at_ms FROM journal WHERE id=?1", [record], |r| r.get(0))
+                .unwrap_or_else(|_| history::now());
+            let _ = bots::rules::record_person_message_for_launch(&db, key, record, &body.text, at_ms, !files.is_empty());
+        }
+    }
+    if bot_id.is_some() {
         let tag = format!("[SwarmHub message #{record}]\n");
         if prompt.len() + tag.len() <= core::MAX_TASK_BYTES {
             prompt.insert_str(0, &tag);
@@ -3537,6 +3590,9 @@ async fn send_message_inner(
                     Some("The workspace could not queue the message."),
                     None,
                 );
+                if let Ok(db) = w.history.db() {
+                    let _ = bots::rules::delete_person_message(&db, record);
+                }
                 return Err(ApiError::Storage(err).recorded(record));
             }
             // ACK generation never owns preemption or delivery.
@@ -3583,6 +3639,9 @@ async fn send_message_inner(
         // Keep the 202 receipt even after the warm agent becomes ready.
         if let Err(error) = w.history.mark_warm_message_queued(record) {
             let _ = w.history.finish(record, DeliveryState::NotSent, None, None);
+            if let Ok(db) = w.history.db() {
+                let _ = bots::rules::delete_person_message(&db, record);
+            }
             return Err(ApiError::Storage(error).recorded(record));
         }
     }

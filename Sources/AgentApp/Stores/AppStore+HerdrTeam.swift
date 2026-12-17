@@ -433,7 +433,7 @@ extension AppStore {
         var selectedRead = cursor
         repeat {
             let revision = sleepRevision[server.id, default: 0]
-            let page: HerdrClient.TeamPage = try await client.get("/api/bots/history?after=\(cursor)&limit=200")
+            let page: HerdrClient.TeamPage = try await client.get("/api/bots/history?after=\(cursor)&limit=200&include_person=1")
             if revision == sleepRevision[server.id, default: 0] { applySleepingBots(page.sleepingBots, on: server) }
             if let goals = page.goals { applyServerGoals(goals, server: server) }
             if let missions = page.missions { applyServerMissions(missions, server: server) }
@@ -476,6 +476,14 @@ extension AppStore {
                         continue
                     }
                     let journal = item.journal.map { "\(server.id):\($0)" }
+                    if item.kind == "person" {
+                        if applyServerPersonMessage(item, entry: entry, journal: journal, to: bot, server: server, rowIndex: &rowIndex) {
+                            changed = true
+                        }
+                        if showsDirectChat(bot) { selectedRead = max(selectedRead, item.id) }
+                        if !held { cursor = item.id }
+                        continue
+                    }
                     let existing = rowIndex.existing(in: bot, entry: entry, journal: journal)
                     let publication = item.journal.flatMap { id in
                         item.page.map { page in
@@ -590,7 +598,113 @@ extension AppStore {
         herdrHiddenNoticeTexts.contains(text) || herdrHiddenNoticeLeads.contains { text.hasPrefix($0) }
     }
 
+    private func isInFlightLocalUser(_ row: ChatMessage, in bot: Bot) -> Bool {
+        if turns.inFlightSteers.contains(row.id) || turns.submittingDirectFollowUps.contains(row.id) { return true }
+        if turns.nextMessages.contains(where: { $0.bubble === row }) { return true }
+        if turns.steers.values.contains(where: { $0.bubbles.contains { $0 === row } }) { return true }
+        if turn(in: bot)?.assistant?.metadata[TurnKey.forUser] == row.id.uuidString { return true }
+        return false
+    }
+
+    private func matchesPersonText(_ row: ChatMessage, item: HerdrClient.TeamPage.Entry) -> Bool {
+        let itemText = item.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !itemText.isEmpty {
+            return row.content.trimmingCharacters(in: .whitespacesAndNewlines) == itemText
+                || row.modelText.trimmingCharacters(in: .whitespacesAndNewlines) == itemText
+        }
+        return !row.attachments.isEmpty && !(item.files ?? []).isEmpty
+    }
+
+    /// Fallback for desktop-sent `.user` messages that do not yet carry a `herdrTaskID` or `client_message_id`
+    /// (for example cold-launch sends still awaiting response or legacy steers). Never runs when the server
+    /// reports a non-empty `clientMessageId`, because another device's UUID must never match a local bubble.
+    private func matchingInFlightLocalUser(for item: HerdrClient.TeamPage.Entry, in bot: Bot) -> ChatMessage? {
+        guard item.clientMessageId?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true else { return nil }
+        let unstamped = bot.messages.filter { row in
+            row.role == .user
+                && row.metadata["herdrTeamEntry"] == nil
+                && row.metadata[Self.herdrTaskIDKey] == nil
+                && row.metadata["herdrJournal"] == nil
+        }
+        if let active = unstamped.first(where: { isInFlightLocalUser($0, in: bot) && matchesPersonText($0, item: item) }) {
+            return active
+        }
+        let reference = now()
+        return unstamped.first { row in
+            (row.metadata[SteerKey.steer] != nil || abs(reference.timeIntervalSince(row.createdAt)) < 300)
+                && matchesPersonText(row, item: item)
+        }
+    }
+
+    /// Imports a cross-device person-authored message (`kind == "person"`) as a `.user` row, or stamps
+    /// `herdrTeamEntry`/`herdrJournal`/`herdrTaskID` onto an existing locally-authored `.user` bubble without duplicating it.
+    private func applyServerPersonMessage(
+        _ item: HerdrClient.TeamPage.Entry,
+        entry: String,
+        journal: String?,
+        to bot: Bot,
+        server: HerdrServer,
+        rowIndex: inout TeamHistoryRows
+    ) -> Bool {
+        if let existing = rowIndex.existingPerson(in: bot, entry: entry, journal: journal, clientMessageId: item.clientMessageId)
+            ?? matchingInFlightLocalUser(for: item, in: bot) {
+            var updated = false
+            if existing.metadata["herdrTeamEntry"] == nil {
+                existing.metadata["herdrTeamEntry"] = entry
+                updated = true
+            }
+            if let journal {
+                if existing.metadata["herdrJournal"] == nil {
+                    existing.metadata["herdrJournal"] = journal
+                    updated = true
+                }
+                if existing.role == .user, existing.metadata[Self.herdrTaskIDKey] == nil {
+                    existing.metadata[Self.herdrTaskIDKey] = journal
+                    updated = true
+                }
+            }
+            if updated { rowIndex.updated(existing, in: bot) }
+            return updated
+        }
+        let trimmed = item.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let content: String
+        if !trimmed.isEmpty {
+            content = item.text
+        } else if let files = item.files, !files.isEmpty {
+            content = files.count == 1 ? "Attached file: \(files[0])" : "Attached files: \(files.joined(separator: ", "))"
+        } else {
+            return false
+        }
+        var metadata = ["herdrTeamEntry": entry]
+        if let journal {
+            metadata["herdrJournal"] = journal
+            metadata[Self.herdrTaskIDKey] = journal
+        }
+        if let files = item.files, !files.isEmpty {
+            metadata["herdrFiles"] = files.joined(separator: "\n")
+        }
+        let row = ChatMessage(
+            role: .user,
+            content: content,
+            createdAt: Date(timeIntervalSince1970: Double(item.atMs) / 1000),
+            metadata: metadata
+        )
+        let revisionBefore = bot.historyRevision
+        TranscriptHistory.insert(
+            row,
+            into: &bot.messages,
+            server: server.id,
+            entry: item.id,
+            followup: false,
+            journal: item.journal,
+            receivedAt: now()
+        )
+        rowIndex.inserted(row, in: bot, revisionBefore: revisionBefore)
+        return true
+    }
+
     static func isHiddenTeamHistory(kind: String, code: String?, text: String) -> Bool {
+        if kind == "person" { return false }
         if let code, herdrHiddenHistoryCodes.contains(code) { return true }
         return kind != "said" && isHiddenTeamHistoryText(text)
     }
@@ -612,7 +726,7 @@ extension AppStore {
     /// Warning tone for server-emitted team history notices that report a refusal, limit, timeout, or failure
     /// so `MessageView` renders a warning icon instead of a checkmark.
     static func herdrTeamHistoryTone(kind: String, code: String?, text: String) -> String? {
-        guard kind != "said" else { return nil }
+        guard kind != "said", kind != "person" else { return nil }
         if let code, herdrWarningHistoryCodes.contains(code) { return "warning" }
         if text.contains("was not sent:") || text.contains("was not sent.") || text.contains("could not be delivered") || text.contains("was not sent either") {
             return "warning"

@@ -158,7 +158,7 @@ fn last_line(db: &rusqlite::Connection, bot: &Bot) -> rusqlite::Result<Value> {
         .optional()?;
     let noted: Option<(String, String, i64)> = db
         // Only what the phone's chat shows from the bot's history: its notices.
-        .prepare_cached("SELECT kind,text,at_ms FROM bot_history WHERE bot=?1 AND kind='notice' ORDER BY id DESC LIMIT 1")?
+        .prepare_cached("SELECT kind,text,at_ms FROM bot_history WHERE bot=?1 AND kind='notice' AND coalesce(code,'')!='person_message' ORDER BY id DESC LIMIT 1")?
         .query_row([&bot.id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
         .optional()?;
     let (kind, state, text, at) = match (said, noted) {
@@ -614,12 +614,18 @@ struct HistoryQuery {
     after: Option<i64>,
     before: Option<i64>,
     limit: Option<usize>,
+    #[serde(default)]
+    include_person: Option<String>,
 }
 
 async fn history(State(w): State<Workspace>, Query(query): Query<HistoryQuery>) -> Response {
     crate::history_http::read(&w.history, move |db| {
         let limit = query.limit.unwrap_or(PAGE).clamp(1, 500);
         let bot = query.bot.map(|bot| bot.to_ascii_lowercase());
+        let include_person = query
+            .include_person
+            .as_deref()
+            .is_some_and(|v| v != "0" && v != "false");
         let mut items = rules::entries(
             db,
             &rules::Lines {
@@ -628,6 +634,7 @@ async fn history(State(w): State<Workspace>, Query(query): Query<HistoryQuery>) 
                 after: query.after,
                 before: query.before,
                 limit: limit + 1,
+                include_person,
             },
         )?;
         let more = items.len() > limit;
@@ -1362,7 +1369,7 @@ async fn events(State(w): State<Workspace>, Query(resume): Query<Resume>) -> Res
                 .reader()
                 .ok()
                 .and_then(|db| {
-                    db.query_row("SELECT coalesce(max(id),0) FROM bot_history", [], |row| {
+                    db.query_row("SELECT coalesce(max(id),0) FROM bot_history WHERE coalesce(code,'')!='person_message'", [], |row| {
                         row.get(0)
                     })
                     .ok()
@@ -2606,5 +2613,303 @@ mod tests {
         assert!(again_json["mission"].is_null());
 
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn person_message_via_bot_messages_mirrors_clean_history_with_include_person_opt_in() {
+        let scratch = tempfile::tempdir().unwrap();
+        let (_journal, history) = testing::journal(&["Jarvis"]);
+        let bot = testing::bot(&history, "Jarvis");
+        let bot_id = bot.id.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let token = "c".repeat(64);
+        let app = crate::workspace_router(crate::Workspace {
+            core: crate::Core(scratch.path().join("core.sock")),
+            history: history.clone(),
+            worker_core: None,
+            fleet_policy: Ok(None),
+            parks: crate::parks::Service::default(),
+            approvals: Default::default(),
+            drafts: Default::default(),
+            connected_files: None,
+            drive_access: Default::default(),
+            browser_boxes: Default::default(),
+            drive_files: None,
+            github_project: None,
+            vault: None,
+            slack: None,
+            port,
+            token: token.clone(),
+        });
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let base = format!("http://127.0.0.1:{port}");
+        let post_json = |url: String, payload: Value| {
+            client
+                .post(url)
+                .bearer_auth(&token)
+                .header("Origin", &base)
+                .header("Content-Type", "application/json")
+                .body(payload.to_string())
+                .send()
+        };
+        let get_json = |url: String| {
+            client
+                .get(url)
+                .bearer_auth(&token)
+                .header("Origin", &base)
+                .send()
+        };
+        async fn json_of(response: reqwest::Response) -> Value {
+            serde_json::from_slice(&response.bytes().await.unwrap()).unwrap()
+        }
+
+        // Submit a mobile message via POST /api/bots/{id}/messages with a client_message_id.
+        let resp = post_json(
+            format!("{base}/api/bots/{bot_id}/messages"),
+            json!({
+                "text": "Hey Jarvis, deploy staging from my phone",
+                "client_message_id": "ios-msg-1"
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp.status(), StatusCode::ACCEPTED);
+        let accepted = json_of(resp).await;
+        let task1 = accepted["task_id"].as_i64().unwrap();
+
+        // Also submit a choice-card answer and a message with an attachment.
+        let choice_resp = post_json(
+            format!("{base}/api/bots/{bot_id}/messages"),
+            json!({
+                "text": "Deploy now",
+                "client_message_id": "ios-choice-2",
+                "choice_reply": { "quote": "Jarvis: Ready to deploy?" }
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(choice_resp.status(), StatusCode::ACCEPTED);
+        let task2 = json_of(choice_resp).await["task_id"].as_i64().unwrap();
+
+        let task3 = crate::bot_messages::admit(
+            &history,
+            &bot_id,
+            serde_json::from_value(json!({
+                "text": "Check screenshot",
+                "client_message_id": "ios-file-3"
+            }))
+            .unwrap(),
+            &[crate::groups::Upload {
+                name: "screen.png".into(),
+                data: axum::body::Bytes::from_static(b"png"),
+            }],
+        )
+        .unwrap();
+
+        // Add one normal notice so we verify legacy vs opt-in filtering side-by-side.
+        history
+            .db()
+            .unwrap()
+            .execute(
+                "INSERT INTO bot_history (bot,kind,text,at_ms,unread,notify,code) VALUES (?1,'notice','Bot woke up.',9999999999999,0,0,'woke')",
+                [&bot_id],
+            )
+            .unwrap();
+
+        // Legacy GET /api/bots/history (no include_person) must omit person messages completely.
+        let legacy = json_of(get_json(format!("{base}/api/bots/history?after=0&limit=50")).await.unwrap()).await;
+        let legacy_items = legacy["items"].as_array().unwrap();
+        assert_eq!(legacy_items.len(), 1);
+        assert_eq!(legacy_items[0]["kind"], "notice");
+        assert_eq!(legacy_items[0]["text"], "Bot woke up.");
+
+        // Opt-in GET /api/bots/history?include_person=1 returns person entries with clean fields.
+        let opt_in = json_of(
+            get_json(format!("{base}/api/bots/history?after=0&limit=50&include_person=1"))
+                .await
+                .unwrap(),
+        )
+        .await;
+        let items = opt_in["items"].as_array().unwrap();
+        assert_eq!(items.len(), 4);
+        assert_eq!(items[0]["kind"], "person");
+        assert_eq!(items[0]["text"], "Hey Jarvis, deploy staging from my phone");
+        assert_eq!(items[0]["journal"], task1);
+        assert_eq!(items[0]["client_message_id"], "ios-msg-1");
+        assert_eq!(items[0]["unread"], false);
+        assert_eq!(items[0]["notify"], false);
+        assert!(items[0].get("files").is_none());
+
+        assert_eq!(items[1]["kind"], "person");
+        assert_eq!(items[1]["text"], "In reply to “Jarvis: Ready to deploy?”\nDeploy now");
+        assert_eq!(items[1]["journal"], task2);
+        assert_eq!(items[1]["client_message_id"], "ios-choice-2");
+
+        assert_eq!(items[2]["kind"], "person");
+        assert_eq!(items[2]["text"], "Check screenshot");
+        assert_eq!(items[2]["journal"], task3);
+        assert_eq!(items[2]["client_message_id"], "ios-file-3");
+        assert_eq!(items[2]["files"], json!(["screen.png"]));
+
+        assert_eq!(items[3]["kind"], "notice");
+        assert_eq!(items[3]["text"], "Bot woke up.");
+
+        // kind=notice even with include_person=1 must NOT leak person rows; kind=person returns only person rows.
+        let only_notices = json_of(
+            get_json(format!("{base}/api/bots/history?include_person=1&kind=notice"))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(only_notices["items"].as_array().unwrap().len(), 1);
+        let only_person = json_of(
+            get_json(format!("{base}/api/bots/history?include_person=1&kind=person"))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(only_person["items"].as_array().unwrap().len(), 3);
+
+        // Directory unread stays 0 (person messages never increment unread).
+        let dir = json_of(get_json(format!("{base}/api/bots")).await.unwrap()).await;
+        let listed = dir["bots"].as_array().unwrap();
+        assert_eq!(listed[0]["unread"], 0);
+
+        // Bot memory bot_history highlights exclude person_message rows (avoiding journal duplicates).
+        let mem = super::super::memory::build(&history.db().unwrap(), &bot_id).unwrap().unwrap();
+        assert!(
+            !mem.text.contains("[notice/person_message]"),
+            "person_message should not appear in bot_history memory highlights: {}",
+            mem.text
+        );
+
+        // Cancelling a pending bot message removes its mirrored person_message entry.
+        assert!(crate::bot_messages::cancel_pending(&history, &bot_id, task1).unwrap());
+        let after_cancel = json_of(
+            get_json(format!("{base}/api/bots/history?include_person=1&kind=person"))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(after_cancel["items"].as_array().unwrap().len(), 2);
+
+        server.abort();
+    }
+
+    #[test]
+    fn person_message_cleaning_and_launch_scoping_exclude_internal_and_non_bot_tasks() {
+        let (_journal, history) = testing::journal(&["Jarvis"]);
+        let bot = testing::bot(&history, "Jarvis");
+        let db = history.db().unwrap();
+
+        // Clean envelope stripping preserves user text and choice quotes.
+        let wrapped = "Standing instructions for this whole conversation:\nBe helpful.\n\nMy first message:\n[SwarmHub person profile]\nTimezone: Europe/Warsaw\n[/SwarmHub person profile]\n\n[SwarmHub notes for this bot]\n- Rule one\n\nShip the fix\n\nAttached files (name and terminal path):\n[{\"name\":\"a.png\",\"path\":\"/tmp/a.png\"}]";
+        assert_eq!(rules::clean_person_message(wrapped), "Ship the fix");
+        assert_eq!(
+            rules::clean_person_message("[SwarmHub message #7]\nIn reply to “Jarvis: Ship?”\nYes"),
+            "In reply to “Jarvis: Ship?”\nYes"
+        );
+
+        // Internal bot-to-bot, mission, check-in, goal, and routine tasks are never mirrored.
+        for internal in [
+            "[Message from the bot Scout, passed on by SwarmHub] Check logs",
+            "[Mission cycle 3, from SwarmHub] Continue mission",
+            "[Scheduled check-in, from SwarmHub] Report status",
+            "[Goal step 2, from SwarmHub] Run tests",
+            "[Routine run, from SwarmHub] Daily digest",
+        ] {
+            assert_eq!(
+                rules::record_person_message(&db, &bot.id, 900, internal, 1000, false).unwrap(),
+                None,
+                "internal task must not be recorded: {internal}"
+            );
+        }
+
+        // Direct session launch for a registered bot mirrors with journal.client_message_id.
+        db.execute(
+            "INSERT INTO journal (id, launch_key, core_id, address, created_ms, agent, kind, state, text, at_ms, parent_bot_id)
+             VALUES (100, 'launch-jarvis', 'core-1', 't1', 1, ?1, 'task', 'sent', 'Init', 1000, ?2)",
+            rusqlite::params![&bot.agent_name, &bot.id],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO journal (id, core_id, address, created_ms, agent, kind, state, text, at_ms, task_origin, client_message_id)
+             VALUES (101, 'core-1', 't1', 1, ?1, 'task', 'sent', 'From mobile session send', 2000, 'user', 'ios-direct-101')",
+            [&bot.agent_name],
+        )
+        .unwrap();
+        let entry_id = rules::record_person_message_for_launch(
+            &db,
+            "launch-jarvis",
+            101,
+            "From mobile session send",
+            2000,
+            false,
+        )
+        .unwrap();
+        assert!(entry_id.is_some());
+
+        // Helper launch is excluded.
+        db.execute(
+            "INSERT INTO journal (id, launch_key, core_id, address, created_ms, agent, kind, state, text, at_ms)
+             VALUES (200, 'launch-helper', 'core-1', 't2', 2, ?1, 'task', 'sent', 'Help', 3000)",
+            [&bot.agent_name],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO helpers (launch, parent_key, name, difficulty, template, model)
+             VALUES (200, 'launch-jarvis', 'Helper', 'medium', 'fixture', 'default')",
+            [],
+        )
+        .unwrap();
+        assert_eq!(
+            rules::record_person_message_for_launch(&db, "launch-helper", 201, "Helper msg", 3100, false).unwrap(),
+            None
+        );
+
+        // Group chat member launch is excluded.
+        db.execute(
+            "INSERT INTO groups (id, core, name, created_at) VALUES (1, 'core-1', 'Team', 1000)",
+            [],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO journal (id, launch_key, core_id, address, created_ms, agent, kind, state, text, at_ms)
+             VALUES (300, 'launch-group', 'core-1', 't3', 3, ?1, 'task', 'sent', 'Hi group', 4000)",
+            [&bot.agent_name],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO group_members (group_id, address, created_ms, name, launch_key)
+             VALUES (1, 't3', 3, 'Jarvis', 'launch-group')",
+            [],
+        )
+        .unwrap();
+        assert_eq!(
+            rules::record_person_message_for_launch(&db, "launch-group", 301, "Group msg", 4100, false).unwrap(),
+            None
+        );
+
+        // Verify entries() projects client_message_id from journal when include_person=true, and hides when false.
+        let hidden = rules::entries(&db, &rules::Lines { bot: Some(&bot.id), limit: 50, ..Default::default() }).unwrap();
+        assert!(hidden.is_empty());
+        let visible = rules::entries(
+            &db,
+            &rules::Lines {
+                bot: Some(&bot.id),
+                limit: 50,
+                include_person: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(visible.len(), 1);
+        assert_eq!(visible[0].kind, "person");
+        assert_eq!(visible[0].text, "From mobile session send");
+        assert_eq!(visible[0].journal, Some(101));
+        assert_eq!(visible[0].client_message_id.as_deref(), Some("ios-direct-101"));
+        assert!(!visible[0].unread && !visible[0].notify);
     }
 }
