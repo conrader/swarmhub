@@ -185,7 +185,7 @@ struct GmailMountedTests {
             case start:
                 if scenario == .timeout { return (0, URLError(.timedOut)) }
                 return (200, ["url": address, "redirect_uri": callback, "scopes": scenario == .missingSend ? "readonly" : "read_send"])
-            case "/api/integrations/gcal/accounts", "/api/integrations/whatsapp/accounts", "/api/integrations/telegram/accounts":
+            case "/api/integrations/gcal/accounts", "/api/integrations/whatsapp/accounts", "/api/integrations/telegram/accounts", "/api/integrations/line/accounts":
                 return (200, IntegrationsHubTests.integrationResponse(accounts: []))
             default:
                 return (404, [:])
@@ -274,7 +274,7 @@ struct GmailMountedTests {
                 return (200, IntegrationsHubTests.integrationResponse(accounts: [account]))
             case start:
                 return (200, ["url": address, "redirect_uri": callback, "scopes": "read_send"])
-            case "/api/integrations/gdrive/accounts", "/api/integrations/gcal/accounts", "/api/integrations/whatsapp/accounts", "/api/integrations/telegram/accounts":
+            case "/api/integrations/gdrive/accounts", "/api/integrations/gcal/accounts", "/api/integrations/whatsapp/accounts", "/api/integrations/telegram/accounts", "/api/integrations/line/accounts":
                 return (200, IntegrationsHubTests.integrationResponse(accounts: []))
             default:
                 return (404, [:])

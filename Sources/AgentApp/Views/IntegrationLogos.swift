@@ -14,6 +14,7 @@ struct IntegrationLogo: View {
             case .calendar: calendar(in: context)
             case .whatsapp: whatsapp(in: context)
             case .telegram: telegram(in: context)
+            case .line: line(in: context)
             }
         }
         .frame(width: size, height: size)
@@ -118,5 +119,18 @@ struct IntegrationLogo: View {
             (25.3, 29.7),
             (29.8, 33.1),
         ])
+    }
+
+    private func line(in context: GraphicsContext) {
+        let lineGreen = Color(red: 6.0 / 255, green: 199.0 / 255, blue: 85.0 / 255)
+        let bubble = Path(ellipseIn: CGRect(x: 7, y: 9, width: 34, height: 27))
+        context.fill(bubble, with: .color(lineGreen))
+        fill(context, lineGreen, [(21.5, 33), (22, 40), (31, 33)])
+        context.draw(
+            Text("LINE")
+                .font(.system(size: 10, weight: .heavy, design: .rounded))
+                .foregroundStyle(.white),
+            at: CGPoint(x: 24, y: 22.5)
+        )
     }
 }

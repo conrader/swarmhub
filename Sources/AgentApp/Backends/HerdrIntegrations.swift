@@ -1,7 +1,7 @@
 import Foundation
 
 enum IntegrationProvider: String, CaseIterable, Identifiable, Sendable {
-    case gmail, drive, calendar, whatsapp, telegram
+    case gmail, drive, calendar, whatsapp, telegram, line
 
     var id: Self { self }
 
@@ -12,6 +12,7 @@ enum IntegrationProvider: String, CaseIterable, Identifiable, Sendable {
         case .calendar: "Google Calendar"
         case .whatsapp: "WhatsApp"
         case .telegram: "Telegram"
+        case .line: "LINE"
         }
     }
 
@@ -22,6 +23,7 @@ enum IntegrationProvider: String, CaseIterable, Identifiable, Sendable {
         case .calendar: "Check availability and events"
         case .whatsapp: "Read chats and approve replies"
         case .telegram: "Connect bots or personal accounts"
+        case .line: "Connect Official API or personal accounts"
         }
     }
 
@@ -29,7 +31,7 @@ enum IntegrationProvider: String, CaseIterable, Identifiable, Sendable {
         switch self {
         case .gmail, .whatsapp: .readDraft
         case .drive, .calendar: .readWrite
-        case .telegram: .readSend
+        case .telegram, .line: .readSend
         }
     }
 
@@ -46,7 +48,7 @@ enum IntegrationProvider: String, CaseIterable, Identifiable, Sendable {
             return choices
         case .drive, .calendar, .whatsapp:
             return account.elevatedAccess || current == elevatedAccess ? [.none, .read, elevatedAccess] : [.none, .read]
-        case .telegram:
+        case .telegram, .line:
             return [.none, .read, .readDraft, .readSend, .sendOnly]
         }
     }
@@ -81,6 +83,9 @@ enum IntegrationAccess: String, Identifiable, Sendable {
         if provider == .telegram, let telegram = HerdrTelegram.AccessLevel(integrationAccess: self) {
             return telegram.title
         }
+        if provider == .line, let line = HerdrLine.AccessLevel(integrationAccess: self) {
+            return line.title
+        }
         return title
     }
 }
@@ -94,6 +99,7 @@ struct IntegrationAccount: Identifiable, Sendable {
     let grants: [String: IntegrationAccess]
     var whatsapp: HerdrWhatsApp.Account?
     var telegram: HerdrTelegram.Account? = nil
+    var line: HerdrLine.Account? = nil
     var defaults: IntegrationDefaults?
 
     var lastError: String?
@@ -104,7 +110,7 @@ struct IntegrationAccount: Identifiable, Sendable {
         return lastError
     }
 
-    var isConnected: Bool { whatsapp?.isConnected ?? telegram?.isConnected ?? (connectionIssue == nil) }
+    var isConnected: Bool { whatsapp?.isConnected ?? telegram?.isConnected ?? line?.isConnected ?? (connectionIssue == nil) }
 
     func access(for bot: String) -> IntegrationAccess {
         grants.first { $0.key.caseInsensitiveCompare(bot) == .orderedSame }?.value ?? .none
@@ -126,6 +132,14 @@ extension IntegrationAccount {
                   grants: account.grants.reduce(into: [:]) { grants, grant in
             grants[grant.botName] = grant.access.integrationAccess
         }, telegram: account, lastError: account.lastError)
+    }
+
+    init(line account: HerdrLine.Account) {
+        self.init(id: account.id, name: account.resolvedName, enabled: account.enabled,
+                  updatedMs: account.updatedMs, elevatedAccess: true,
+                  grants: account.grants.reduce(into: [:]) { grants, grant in
+            grants[grant.botName] = grant.access.integrationAccess
+        }, line: account, lastError: account.lastError)
     }
 }
 
@@ -203,6 +217,8 @@ struct IntegrationListing: Sendable {
     var botApiReady = true
     var mtprotoReady = false
     var mtprotoHint: String? = nil
+    var lineMessagingApiReady = true
+    var lineBridgeReady = false
 
     var resumableWhatsAppAccount: HerdrWhatsApp.Account? {
         accounts.lazy.compactMap(\.whatsapp).first { !$0.isLoggedOut && !$0.isConnected }
@@ -261,6 +277,15 @@ extension HerdrClient {
                                       botApiReady: listing.botApiReady,
                                       mtprotoReady: listing.mtprotoReady,
                                       mtprotoHint: listing.mtprotoHint)
+        case .line:
+            let listing = try await lineAccounts()
+            return IntegrationListing(ready: listing.messagingApiReady || listing.bridgeReady,
+                                      bridgeHint: listing.bridgeHint,
+                                      vaultReady: listing.vaultConfigured,
+                                      bots: listing.bots,
+                                      accounts: listing.accounts.map(IntegrationAccount.init(line:)),
+                                      lineMessagingApiReady: listing.messagingApiReady,
+                                      lineBridgeReady: listing.bridgeReady)
         }
     }
 
@@ -294,7 +319,7 @@ extension HerdrClient {
             address = try await gdriveOAuthStart(label: "", write: elevated, rootFolderId: driveFolderID).url
         case .calendar:
             address = try await gcalStartOAuth(label: "", write: elevated).url
-        case .whatsapp, .telegram:
+        case .whatsapp, .telegram, .line:
             throw Failure.invalidURL
         }
         guard let url = URL(string: address) else { throw Failure.invalidURL }
@@ -342,6 +367,26 @@ extension HerdrClient {
         catch { return (decision, .failure(error)) }
     }
 
+    func decideLineDraft(_ draftID: String, action: HerdrLine.DraftAction) async -> (
+        decision: Result<HerdrLine.OutboundDraft, Error>,
+        listing: Result<IntegrationListing, Error>
+    ) {
+        let decision: Result<HerdrLine.OutboundDraft, Error>
+        do {
+            switch action {
+            case .approve:
+                decision = .success(try await lineApproveDraft(draftId: draftID))
+            case .reject, .dismiss:
+                decision = .success(try await lineRejectDraft(draftId: draftID, dismissApproved: action == .dismiss))
+            }
+        } catch {
+            decision = .failure(error)
+        }
+
+        do { return (decision, .success(try await integrationAccounts(.line))) }
+        catch { return (decision, .failure(error)) }
+    }
+
     func setIntegrationDefaults(_ defaults: IntegrationDefaults, id: String) async throws {
         switch defaults {
         case .calendar(let calendarID, let timezone):
@@ -358,6 +403,7 @@ extension HerdrClient {
         case .calendar: _ = try await gcalToggleAccount(id: id, enabled: enabled)
         case .whatsapp: _ = try await whatsappUpdateAccount(accountId: id, enabled: enabled)
         case .telegram: _ = try await telegramUpdateAccount(accountId: id, .init(enabled: enabled))
+        case .line: _ = try await lineUpdateAccount(accountId: id, .init(enabled: enabled))
         }
     }
 
@@ -387,6 +433,15 @@ extension HerdrClient {
                 allowGroups: allowGroups,
                 chatAllowlist: chatAllowlist
             )
+        case .line:
+            guard let access = HerdrLine.AccessLevel(integrationAccess: access) else { return }
+            _ = try await lineSetGrant(
+                accountId: id,
+                botName: bot,
+                access: access,
+                allowGroups: allowGroups,
+                chatAllowlist: chatAllowlist
+            )
         }
     }
 
@@ -407,6 +462,9 @@ extension HerdrClient {
         case .telegram:
             let result = try await telegramTestAccount(accountId: id)
             return result.summaryMessage
+        case .line:
+            let result = try await lineTestAccount(accountId: id)
+            return result.summaryMessage
         }
     }
 
@@ -417,6 +475,7 @@ extension HerdrClient {
         case .calendar: _ = try await gcalDeleteAccount(id: id)
         case .whatsapp: _ = try await whatsappDisconnect(accountId: id)
         case .telegram: _ = try await telegramDisconnect(accountId: id)
+        case .line: _ = try await lineDisconnect(accountId: id)
         }
     }
 }

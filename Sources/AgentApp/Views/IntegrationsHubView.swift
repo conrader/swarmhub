@@ -11,6 +11,7 @@ struct IntegrationsHubView: View {
 
     nonisolated static func disconnectDialogTitle(for account: IntegrationAccount?) -> String {
         if account?.telegram != nil { return "Remove Telegram account?" }
+        if account?.line != nil { return "Remove LINE account?" }
         guard let whatsapp = account?.whatsapp else { return "Disconnect account?" }
         return whatsapp.canPause ? "Disconnect account?" : "Log out WhatsApp account?"
     }
@@ -75,6 +76,7 @@ private struct IntegrationsHubContent: View {
     @State private var flow: ConnectFlow?
     @State private var showOAuthSetup = false
     @State private var showTelegramConnect = false
+    @State private var showLineConnect = false
     @State private var disconnectCandidate: IntegrationAccount?
     @State private var defaultsAccount: IntegrationAccount?
     @State private var draftDecisions = IntegrationDraftDecisions()
@@ -161,6 +163,24 @@ private struct IntegrationsHubContent: View {
                 selected = .telegram
             }
         }
+        .sheet(isPresented: $showLineConnect) {
+            let listing = listings[.line]
+            LineConnectSheet(
+                vaultReady: listing?.vaultReady ?? true,
+                messagingApiReady: listing?.lineMessagingApiReady ?? true,
+                bridgeReady: listing?.lineBridgeReady ?? false,
+                bridgeHint: listing?.bridgeHint
+            ) { payload in
+                let api = try client()
+                let created = try await api.lineCreateAccount(payload)
+                let refreshed = try await api.integrationAccounts(.line)
+                guard isCurrentServer else { return }
+                record(refreshed, for: .line)
+                accountFeedback[created.id] = nil
+                notices[.line] = nil
+                selected = .line
+            }
+        }
         .confirmationDialog(
             IntegrationsHubView.disconnectDialogTitle(for: disconnectCandidate),
             isPresented: Binding(
@@ -175,6 +195,13 @@ private struct IntegrationsHubContent: View {
                     perform(.telegram) { client in
                         _ = try await client.telegramDeleteAccount(accountId: telegram.id)
                         accountFeedback[telegram.id] = nil
+                    }
+                }
+            } else if let line = account.line {
+                Button("Remove", role: .destructive) {
+                    perform(.line) { client in
+                        _ = try await client.lineDeleteAccount(accountId: line.id)
+                        accountFeedback[line.id] = nil
                     }
                 }
             } else if let whatsapp = account.whatsapp {
@@ -200,6 +227,8 @@ private struct IntegrationsHubContent: View {
             }
         } message: { account in
             if account.telegram != nil {
+                Text("Bots will lose access to \(account.name), and its stored credentials and synced messages will be removed from SwarmHub.")
+            } else if account.line != nil {
                 Text("Bots will lose access to \(account.name), and its stored credentials and synced messages will be removed from SwarmHub.")
             } else if let whatsapp = account.whatsapp {
                 if whatsapp.canPause {
@@ -395,6 +424,11 @@ private struct IntegrationsHubContent: View {
                                 .font(.caption2.weight(.semibold))
                                 .padding(.horizontal, 7).padding(.vertical, 2)
                                 .background(.primary.opacity(0.08), in: Capsule())
+                        } else if let line = account.line {
+                            Text(line.modeBadge)
+                                .font(.caption2.weight(.semibold))
+                                .padding(.horizontal, 7).padding(.vertical, 2)
+                                .background(.primary.opacity(0.08), in: Capsule())
                         }
                     }
                     if let telegram = account.telegram {
@@ -417,6 +451,46 @@ private struct IntegrationsHubContent: View {
                                 .textSelection(.enabled)
                         }
                         if let error = telegram.lastError, !error.isEmpty {
+                            Text(error).font(.caption).foregroundStyle(.orange)
+                        }
+                    } else if let line = account.line {
+                        HStack(spacing: 10) {
+                            status(line.statusLabel, color: lineStatusColor(line))
+                            if let handle = line.handle {
+                                Text(handle)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .textSelection(.enabled)
+                            }
+                            Text(line.statsSummary)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        if line.isMessagingApi {
+                            Text("Webhook path: \(line.webhookPath)")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .textSelection(.enabled)
+                            if let webhookUrl = line.webhookUrl, !webhookUrl.isEmpty {
+                                Text("Webhook URL: \(webhookUrl)")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .textSelection(.enabled)
+                            }
+                        } else if line.isBrowserBridge {
+                            if let bridge = line.bridgeUrl, !bridge.isEmpty {
+                                Text("Bridge: \(bridge)")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .textSelection(.enabled)
+                            }
+                            if let sessionMode = line.sessionMode, !sessionMode.isEmpty {
+                                Text("Session mode: \(sessionMode)\(line.bridgeHasSession ? " (session active)" : "")")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                        if let error = line.lastError, !error.isEmpty {
                             Text(error).font(.caption).foregroundStyle(.orange)
                         }
                     } else if let whatsapp = account.whatsapp {
@@ -465,6 +539,26 @@ private struct IntegrationsHubContent: View {
                     .background(.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 10))
                 }
                 telegramSettings(telegram)
+                    .disabled(working)
+            }
+
+            if let line = account.line {
+                if line.isPairing, let qr = line.qr, let image = HerdrLine.qrImage(from: qr) {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("Scan with LINE").font(.subheadline.weight(.semibold))
+                        Text("Open LINE on your phone and scan this QR code to pair your Personal Browser Box session.")
+                            .font(.caption).foregroundStyle(.secondary)
+                        Image(nsImage: image)
+                            .interpolation(.none)
+                            .resizable().scaledToFit()
+                            .frame(width: 164, height: 164)
+                            .padding(12).background(.white, in: RoundedRectangle(cornerRadius: 8))
+                            .accessibilityLabel("LINE pairing QR code")
+                    }
+                    .padding(12)
+                    .background(.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 10))
+                }
+                lineSettings(line)
                     .disabled(working)
             }
 
@@ -528,6 +622,17 @@ private struct IntegrationsHubContent: View {
                 }
             }
 
+            if let line = account.line {
+                let pending = line.pendingDrafts.filter { !draftDecisions.isCompleted($0.id) }
+                if !pending.isEmpty {
+                    Divider()
+                    Text("LINE drafts").font(.subheadline.weight(.semibold))
+                    ForEach(pending) { draft in
+                        lineDraftRow(draft, sender: line.handle ?? line.resolvedName)
+                    }
+                }
+            }
+
             if let feedback = accountFeedback[account.id] {
                 Text(feedback).font(.caption).foregroundStyle(.secondary)
             }
@@ -561,6 +666,35 @@ private struct IntegrationsHubContent: View {
                             }
                         }
                     }
+                } else if let line = account.line {
+                    Button("Test") {
+                        perform(.line) { client in
+                            accountFeedback[account.id] = try await client.testIntegration(.line, id: account.id)
+                        }
+                    }
+                    if line.canSync {
+                        Button("Sync") {
+                            perform(.line) { client in
+                                let result = try await client.lineSyncAccount(accountId: line.id)
+                                accountFeedback[account.id] = result.summaryMessage
+                            }
+                        }
+                    }
+                    if line.isConnected {
+                        Button("Disconnect") {
+                            perform(.line) { client in
+                                _ = try await client.lineDisconnect(accountId: line.id)
+                                accountFeedback[account.id] = nil
+                            }
+                        }
+                    } else {
+                        Button("Connect") {
+                            perform(.line) { client in
+                                _ = try await client.lineConnect(accountId: line.id)
+                                accountFeedback[account.id] = nil
+                            }
+                        }
+                    }
                 } else if let whatsapp = account.whatsapp, whatsapp.isLoggedOut {
                     Text("Local session cleanup failed. Retry logout to remove this session.").font(.caption)
                     if whatsapp.cleanupFailed ?? (whatsapp.lastError != nil) {
@@ -580,14 +714,14 @@ private struct IntegrationsHubContent: View {
                 if account.defaults != nil {
                     Button("Edit defaults…") { defaultsAccount = account }
                 }
-                if account.whatsapp == nil && account.telegram == nil && !account.elevatedAccess {
+                if account.whatsapp == nil && account.telegram == nil && account.line == nil && !account.elevatedAccess {
                     Button(provider == .gmail ? "Authorize sending…" : "Authorize write access…") {
                         connect(provider, upgrading: account.id)
                     }
                     .help("Choose \(account.name) when Google asks which account to authorize.")
                 }
                 Spacer()
-                if account.telegram != nil {
+                if account.telegram != nil || account.line != nil {
                     Button("Remove", role: .destructive) { disconnectCandidate = account }
                 } else if let whatsapp = account.whatsapp {
                     if !whatsapp.isLoggedOut {
@@ -628,6 +762,23 @@ private struct IntegrationsHubContent: View {
         }
     }
 
+    private func lineStatusColor(_ account: HerdrLine.Account) -> Color {
+        if account.isConnected { return .green }
+        if account.isPairing || account.isReconnecting { return .blue }
+        if account.isError || (account.lastError?.isEmpty == false) { return .orange }
+        return .secondary
+    }
+
+    private func lineSettings(_ account: HerdrLine.Account) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Toggle("Ingest group chats", isOn: Binding(get: { account.ingestGroups }, set: { enabled in
+                perform(.line) {
+                    _ = try await $0.lineUpdateAccount(accountId: account.id, .init(ingestGroups: enabled))
+                }
+            }))
+        }
+    }
+
     private func whatsappSettings(_ account: HerdrWhatsApp.Account) -> some View {
         VStack(alignment: .leading, spacing: 6) {
             Toggle("Ingest group chats", isOn: Binding(get: { account.ingestGroups }, set: { enabled in
@@ -648,12 +799,20 @@ private struct IntegrationsHubContent: View {
         let choices = provider.accessChoices(for: account, current: access)
         let allowGroups = account.whatsapp?.grant(for: bot).allowGroups
             ?? account.telegram?.grant(for: bot).allowGroups
+            ?? account.line?.grant(for: bot).allowGroups
             ?? false
         let existingAllowlist: [String]? = account.telegram.flatMap { tg in
             let list = tg.grant(for: bot).chatAllowlist
             return list.isEmpty ? nil : list
+        } ?? account.line.flatMap { line in
+            let list = line.grant(for: bot).chatAllowlist
+            return list.isEmpty ? nil : list
         }
-        let showGroupToggle = (account.whatsapp?.ingestGroups == true || account.telegram?.ingestGroups == true) && access != .none
+        let showGroupToggle = (
+            account.whatsapp?.ingestGroups == true
+                || account.telegram?.ingestGroups == true
+                || account.line?.ingestGroups == true
+        ) && access != .none
         return HStack(spacing: 12) {
             Text(bot).font(.callout)
             Spacer()
@@ -714,6 +873,35 @@ private struct IntegrationsHubContent: View {
                 Text("Delivery unconfirmed. Check Telegram before sending another message.")
                     .foregroundStyle(.orange)
                 Button("Dismiss") { decideTelegramDraft(draft.id, action: .dismiss) }
+                    .disabled(working || !draftDecisions.canDecide(draft.id))
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(10)
+        .background(.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 8))
+    }
+
+    private func lineDraftRow(_ draft: HerdrLine.OutboundDraft, sender: String?) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text("From \(sender ?? "LINE account")").textSelection(.enabled)
+            Text("To \(draft.recipientLabel)").font(.callout.weight(.semibold))
+                .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
+            Text("Draft by \(draft.botName)").font(.caption)
+            if !draft.recipientName.isEmpty && draft.recipientName != draft.chatId {
+                Text("Label \(draft.recipientName)").font(.caption).foregroundStyle(.secondary)
+            }
+            Text(draft.body).font(.callout).textSelection(.enabled)
+            if draft.canApprove {
+                HStack {
+                    Button("Approve & Send") { decideLineDraft(draft.id, action: .approve) }
+                        .buttonStyle(.borderedProminent)
+                    Button("Reject", role: .destructive) { decideLineDraft(draft.id, action: .reject) }
+                }
+                .disabled(working || !draftDecisions.canDecide(draft.id))
+            } else if draft.canDismiss {
+                Text("Delivery unconfirmed. Check LINE before sending another message.")
+                    .foregroundStyle(.orange)
+                Button("Dismiss") { decideLineDraft(draft.id, action: .dismiss) }
                     .disabled(working || !draftDecisions.canDecide(draft.id))
             }
         }
@@ -819,7 +1007,7 @@ private struct IntegrationsHubContent: View {
     private func record(_ listing: IntegrationListing, for provider: IntegrationProvider) {
         listings[provider] = listing
         loadIssues[provider] = nil
-        if provider == .whatsapp || provider == .telegram { draftDecisions.reconcile() }
+        if provider == .whatsapp || provider == .telegram || provider == .line { draftDecisions.reconcile() }
         if let server, !listing.connectedAccounts.isEmpty {
             store.integrationStatusServer = server
         } else if listings.count == IntegrationProvider.allCases.count,
@@ -833,6 +1021,11 @@ private struct IntegrationsHubContent: View {
         if provider == .telegram {
             notices[.telegram] = nil
             showTelegramConnect = true
+            return
+        }
+        if provider == .line {
+            notices[.line] = nil
+            showLineConnect = true
             return
         }
         busy = true
@@ -1054,6 +1247,31 @@ private struct IntegrationsHubContent: View {
                 record(listing, for: .telegram)
             case .failure:
                 loadIssues[.telegram] = "Couldn’t refresh pending drafts. Choose Refresh to check their status."
+            }
+        }
+    }
+
+    private func decideLineDraft(_ draftID: String, action: HerdrLine.DraftAction) {
+        guard !working, draftDecisions.canDecide(draftID) else { return }
+        busy = true
+        notices[.line] = nil
+        Task {
+            defer { busy = false }
+            guard let client = try? client() else { return }
+            let result = await client.decideLineDraft(draftID, action: action)
+            guard isCurrentServer else { return }
+            switch result.decision {
+            case .success:
+                draftDecisions.recordResult(for: draftID, succeeded: true)
+            case .failure(let error):
+                draftDecisions.recordResult(for: draftID, succeeded: false)
+                notices[.line] = error.localizedDescription
+            }
+            switch result.listing {
+            case .success(let listing):
+                record(listing, for: .line)
+            case .failure:
+                loadIssues[.line] = "Couldn’t refresh pending drafts. Choose Refresh to check their status."
             }
         }
     }
@@ -1367,6 +1585,155 @@ private struct TelegramConnectSheet: View {
                 authMethod: authMethod,
                 bridgeUrl: bridgeUrl,
                 bridgeToken: bridgeToken,
+                ingestGroups: ingestGroups
+            )
+        }
+        Task {
+            defer { saving = false }
+            do {
+                try await connect(payload)
+                dismiss()
+            } catch {
+                self.error = error.localizedDescription
+            }
+        }
+    }
+}
+
+private struct LineConnectSheet: View {
+    let vaultReady: Bool
+    let messagingApiReady: Bool
+    let bridgeReady: Bool
+    let bridgeHint: String?
+    let connect: (HerdrLine.CreateRequest) async throws -> Void
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var mode: HerdrLine.Mode = .messagingApi
+    @State private var label = ""
+    @State private var channelAccessToken = ""
+    @State private var channelSecret = ""
+    @State private var channelId = ""
+    @State private var webhookUrl = ""
+    @State private var bridgeUrl = ""
+    @State private var bridgeToken = ""
+    @State private var sessionMode = "browser_box"
+    @State private var sessionToken = ""
+    @State private var ingestGroups = true
+    @State private var saving = false
+    @State private var error: String?
+
+    private var canSubmit: Bool {
+        guard !saving else { return false }
+        switch mode {
+        case .messagingApi:
+            return !channelAccessToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                && !channelSecret.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        case .browserBridge:
+            return bridgeReady || !bridgeUrl.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("Connect LINE").font(.title2.weight(.semibold))
+            Picker("Mode", selection: $mode) {
+                ForEach(HerdrLine.Mode.allCases) { item in
+                    Text(item.displayName).tag(item)
+                }
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+
+            if !vaultReady {
+                Text("Vault isn’t configured on this workspace; LINE credentials will be stored encrypted locally on the server.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            switch mode {
+            case .messagingApi:
+                Text("Create a Messaging API channel in LINE Developers Console and paste its Channel Access Token and Channel Secret below.")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                if !messagingApiReady {
+                    Text("Messaging API setup isn’t reported ready on this workspace; check server configuration if connection fails.")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                }
+                SecureField("Channel access token", text: $channelAccessToken)
+                SecureField("Channel secret", text: $channelSecret)
+                TextField("Label (optional, defaults to channel display name)", text: $label)
+                TextField("Channel ID (optional)", text: $channelId)
+                TextField("Public webhook URL (optional, https://…)", text: $webhookUrl)
+            case .browserBridge:
+                Text("Connect a personal LINE account through a Browser Box bridge service.")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                if !bridgeReady, let hint = bridgeHint, !hint.isEmpty {
+                    Text(hint)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .padding(10)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 8))
+                        .textSelection(.enabled)
+                }
+                TextField("Label (optional)", text: $label)
+                TextField("Bridge URL (e.g. http://127.0.0.1:8791)", text: $bridgeUrl)
+                SecureField("Bridge token (optional)", text: $bridgeToken)
+                Picker("Session mode", selection: $sessionMode) {
+                    Text("Browser Box").tag("browser_box")
+                    Text("QR code").tag("qr")
+                    Text("Cookie").tag("cookie")
+                    Text("Auto").tag("auto")
+                }
+                SecureField("Session token (optional)", text: $sessionToken)
+            }
+
+            Toggle("Ingest group chats", isOn: $ingestGroups)
+
+            if let error {
+                Text(error).font(.callout).foregroundStyle(.orange)
+            }
+
+            HStack {
+                Spacer()
+                Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
+                Button("Connect") { submit() }
+                    .buttonStyle(.borderedProminent)
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(!canSubmit)
+            }
+        }
+        .textFieldStyle(.roundedBorder)
+        .disabled(saving)
+        .interactiveDismissDisabled(saving)
+        .padding(24)
+        .frame(width: 480)
+    }
+
+    private func submit() {
+        guard canSubmit else { return }
+        saving = true
+        error = nil
+        let payload: HerdrLine.CreateRequest
+        switch mode {
+        case .messagingApi:
+            payload = .messagingApi(
+                channelAccessToken: channelAccessToken,
+                channelSecret: channelSecret,
+                label: label,
+                channelId: channelId,
+                webhookUrl: webhookUrl,
+                ingestGroups: ingestGroups
+            )
+        case .browserBridge:
+            payload = .browserBridge(
+                label: label,
+                bridgeUrl: bridgeUrl,
+                bridgeToken: bridgeToken,
+                sessionMode: sessionMode,
+                sessionToken: sessionToken,
                 ingestGroups: ingestGroups
             )
         }

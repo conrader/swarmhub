@@ -491,12 +491,140 @@ struct IntegrationsHubTests {
         ])
     }
 
+    @Test func lineListingMapsGrantsAccessChoicesAndHubActions() async throws {
+        let fixture = MockHTTPProtocol.serve { request in
+            let lineAccount: [String: Any] = [
+                "id": "ln_ops",
+                "mode": "messaging_api",
+                "label": "LINE Support",
+                "bot_user_id": "Ubot123456",
+                "basic_id": "@line_ops",
+                "display_name": "SwarmHub Ops",
+                "channel_id": "2000123456",
+                "webhook_url": "https://example.test/hooks/line/ln_ops",
+                "webhook_path": "/api/integrations/line/accounts/ln_ops/webhook",
+                "status": "connected",
+                "enabled": true,
+                "ingest_groups": true,
+                "created_ms": 1,
+                "updated_ms": 2,
+                "chat_count": 4,
+                "message_count": 19,
+                "bridge_has_session": false,
+                "grants": [
+                    ["bot_name": "Chief", "access": "read", "allow_groups": false, "chat_allowlist": [], "updated_ms": 1],
+                    ["bot_name": "Comms", "access": "read_draft", "allow_groups": true, "chat_allowlist": ["Cgroup123"], "updated_ms": 1],
+                    ["bot_name": "Exec", "access": "read_send", "allow_groups": true, "chat_allowlist": [], "updated_ms": 1],
+                    ["bot_name": "Notifier", "access": "send_only", "allow_groups": false, "chat_allowlist": [], "updated_ms": 1],
+                ],
+                "pending_drafts": [],
+            ]
+            let path = request.url?.path ?? ""
+            let method = request.httpMethod ?? "GET"
+            let body = request.bodyData.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] } ?? [:]
+            switch (method, path) {
+            case ("GET", "/api/integrations/line/accounts"):
+                return (200, [
+                    "accounts": [lineAccount],
+                    "bots": ["Chief", "Comms", "Exec", "Notifier"],
+                    "vault_configured": true,
+                    "messaging_api_ready": true,
+                    "bridge_ready": false,
+                    "bridge_hint": "Set SWARMHUB_LINE_BRIDGE_URL to enable personal LINE accounts.",
+                ])
+            case ("PATCH", "/api/integrations/line/accounts/ln_ops"):
+                #expect(body["enabled"] as? Bool == false)
+                return (200, lineAccount)
+            case ("PUT", "/api/integrations/line/accounts/ln_ops/grants"):
+                let grants = body["grants"] as? [[String: Any]] ?? []
+                #expect(grants.count == 1)
+                #expect(grants[0]["bot_name"] as? String == "Comms")
+                #expect(grants[0]["access"] as? String == "read")
+                #expect(grants[0]["allow_groups"] as? Bool == true)
+                #expect(grants[0]["chat_allowlist"] as? [String] == ["Cgroup123"])
+                return (200, lineAccount)
+            case ("POST", "/api/integrations/line/accounts/ln_ops/test"):
+                return (200, ["ok": true, "mode": "messaging_api", "display_name": "SwarmHub Ops", "basic_id": "@line_ops"])
+            case ("POST", "/api/integrations/line/accounts/ln_ops/disconnect"):
+                return (200, lineAccount)
+            default:
+                return (404, [:])
+            }
+        }
+
+        let client = HerdrClient(baseURL: URL(string: "https://\(fixture.host)")!, token: "fixture", session: fixture.session)
+        let listing = try await client.integrationAccounts(.line)
+        #expect(listing.ready)
+        #expect(listing.lineMessagingApiReady)
+        #expect(!listing.lineBridgeReady)
+        #expect(listing.bridgeHint == "Set SWARMHUB_LINE_BRIDGE_URL to enable personal LINE accounts.")
+        let acct = try #require(listing.accounts.first)
+        #expect(acct.isConnected)
+        #expect(acct.name == "LINE Support")
+        #expect(acct.line?.modeBadge == "Official")
+        #expect(acct.line?.canSync == false)
+        #expect(acct.line?.webhookPath == "/api/integrations/line/accounts/ln_ops/webhook")
+        #expect(acct.access(for: "Chief") == .read)
+        #expect(acct.access(for: "Comms") == .readDraft)
+        #expect(acct.access(for: "Exec") == .readSend)
+        #expect(acct.access(for: "Notifier") == .sendOnly)
+        #expect(acct.access(for: "Unknown") == .none)
+        #expect(IntegrationProvider.line.accessChoices(for: acct, current: .none) == [.none, .read, .readDraft, .readSend, .sendOnly])
+        #expect(IntegrationAccess.read.title(for: .line) == "Read only")
+        #expect(IntegrationAccess.readDraft.title(for: .line) == "Read & Draft")
+        #expect(IntegrationAccess.readSend.title(for: .line) == "Read & Send")
+        #expect(IntegrationAccess.sendOnly.title(for: .line) == "Send only")
+        #expect(IntegrationsHubView.disconnectDialogTitle(for: acct) == "Remove LINE account?")
+        #expect(IntegrationCardStatus(accounts: listing.accounts, loadIssue: nil) == .connected)
+
+        try await client.setIntegrationEnabled(.line, id: "ln_ops", enabled: false)
+        try await client.setIntegrationGrant(
+            .line,
+            id: "ln_ops",
+            bot: "Comms",
+            access: .read,
+            allowGroups: true,
+            chatAllowlist: ["Cgroup123"]
+        )
+        let testMsg = try await client.testIntegration(.line, id: "ln_ops")
+        #expect(testMsg == "Connected as SwarmHub Ops (@line_ops)")
+        try await client.disconnectIntegration(.line, id: "ln_ops")
+    }
+
+    @Test(arguments: HerdrLine.DraftAction.allCases)
+    func lineDraftDecisionRefreshesEvenWhenPostResponseIsLost(_ action: HerdrLine.DraftAction) async throws {
+        let fixture = MockHTTPProtocol.serve { request in
+            if request.httpMethod == "POST" { return (0, URLError(.networkConnectionLost)) }
+            return (200, [
+                "accounts": [],
+                "bots": [],
+                "vault_configured": true,
+                "messaging_api_ready": true,
+                "bridge_ready": false,
+            ])
+        }
+        let client = HerdrClient(baseURL: URL(string: "https://\(fixture.host)")!, token: "fixture", session: fixture.session)
+        let result = await client.decideLineDraft("ln_draft_1", action: action)
+        if case .success = result.decision { Issue.record("Expected a lost response") }
+        let listing = try result.listing.get()
+        #expect(listing.accounts.isEmpty)
+
+        let operation = action == .approve ? "approve" : "reject"
+        let requests = MockHTTPProtocol.recorded(fixture.host)
+        #expect(requests.compactMap(\.httpMethod) == ["POST", "GET"])
+        #expect(requests.compactMap { $0.url?.path } == [
+            "/api/integrations/line/drafts/ln_draft_1/\(operation)",
+            "/api/integrations/line/accounts",
+        ])
+    }
+
     static func integrationResponse(accounts: [[String: Any]]) -> [String: Any] {
         [
             "accounts": accounts, "bots": [], "oauth_configured": true, "vault_configured": true,
             "oauth_vault_key": "fixture", "redirect_uri": "https://example.test/oauth",
             "bridge_ready": true, "bridge_dir": "/fixture",
             "bot_api_ready": true, "mtproto_ready": false,
+            "messaging_api_ready": true,
         ]
     }
 

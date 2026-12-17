@@ -30,7 +30,7 @@ use rusqlite::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashSet,
     sync::{Arc, Mutex, OnceLock},
 };
 
@@ -3400,9 +3400,18 @@ pub(crate) async fn bot_command_async(
             .history
             .db()
             .map_err(|_| "Could not open workspace history.".to_owned())?;
-        bots::bot_for_launch(&db, key)
-            .map_err(|_| "Could not identify calling bot.".to_owned())?
-            .ok_or_else(|| "Only registered SwarmHub bots can use LINE tools.".to_owned())?
+        match bots::of_launch(&db, key).map_err(|_| "Could not verify bot identity.".to_owned())? {
+            bots::Who::Bot(bot) => *bot,
+            bots::Who::Helper => {
+                return Err(
+                    "Helpers cannot access LINE tools directly. Report back to your parent bot."
+                        .into(),
+                );
+            }
+            bots::Who::Nobody => {
+                return Err("Only registered SwarmHub bots can use LINE tools.".into());
+            }
+        }
     };
     let mgr = manager_for(&w.history);
     execute_bot_command_for_launch(&w.history, w.vault.as_ref(), &mgr, &bot, Some(key), command)
@@ -3883,8 +3892,12 @@ pub(crate) fn cli() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
     let command = parse_cli(&args).map_err(|e| format!("{e}\n\n{CLI_USAGE}"))?;
-    let reply = road::ask(&Action::Bot(bots::cli::Ask::Line { command }))?;
-    println!("{reply}");
+    let said = road::ask(
+        Action::Bot(bots::cli::Ask::Line { command }),
+        std::time::Duration::from_secs(60),
+    )
+    .map_err(bots::cli::worded)?;
+    println!("{}", said.text);
     Ok(())
 }
 
@@ -4271,8 +4284,7 @@ mod tests {
 
     fn test_history() -> (tempfile::TempDir, History) {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("workspace.db");
-        let history = History::open(path).unwrap();
+        let history = History::open_at(&dir.path().join("workspace")).unwrap();
         (dir, history)
     }
 
@@ -4281,12 +4293,12 @@ mod tests {
         let id = name.to_ascii_lowercase();
         let ts = now();
         db.execute(
-            "INSERT INTO bots (id, name, agent_name, main, instructions, created_ms)
-             VALUES (?1, ?2, ?2, 0, 'test', ?3)",
+            "INSERT INTO bots (id, name, agent_name, main, instructions, created_ms, updated_ms)
+             VALUES (?1, ?2, ?2, 0, 'test', ?3, ?3)",
             params![id, name, ts],
         )
         .unwrap();
-        bots::by_id(&db, &id).unwrap().unwrap()
+        bots::one(&db, &id).unwrap().unwrap()
     }
 
     async fn spawn_mock_server(app: AxumRouter) -> String {
@@ -4407,26 +4419,40 @@ mod tests {
 
         // Create webhook triggers accepting source "line" for both bots
         let (support_trig_id, blocked_trig_id) = bots::write(&history, |ctx| {
-            let t1 = crate::triggers::create(
+            let (t1, _) = crate::triggers::create(
                 ctx.db,
-                &reader_bot.id,
-                "LINE Support",
-                "webhook",
-                &json!({"accept_sources": ["line"]}),
-                "Handle inbound LINE DM",
-                0,
+                &crate::triggers::CreateTrigger {
+                    name: "LINE Support".into(),
+                    owner_bot: reader_bot.id.clone(),
+                    source_kind: "webhook".into(),
+                    config_json: json!({"accept_sources": ["line"]}).to_string(),
+                    remediation_scope: Some("investigate_only".into()),
+                    poll_interval_secs: None,
+                    cooldown_secs: Some(0),
+                    max_consecutive_failures: None,
+                    daily_action_cap: None,
+                    webhook_secret: None,
+                },
                 ctx.now,
-            )?;
-            let t2 = crate::triggers::create(
+            )?
+            .unwrap();
+            let (t2, _) = crate::triggers::create(
                 ctx.db,
-                &denied_bot.id,
-                "LINE Blocked",
-                "webhook",
-                &json!({"accept_sources": ["line"]}),
-                "Should not fire without read grant",
-                0,
+                &crate::triggers::CreateTrigger {
+                    name: "LINE Blocked".into(),
+                    owner_bot: denied_bot.id.clone(),
+                    source_kind: "webhook".into(),
+                    config_json: json!({"accept_sources": ["line"]}).to_string(),
+                    remediation_scope: Some("investigate_only".into()),
+                    poll_interval_secs: None,
+                    cooldown_secs: Some(0),
+                    max_consecutive_failures: None,
+                    daily_action_cap: None,
+                    webhook_secret: None,
+                },
                 ctx.now,
-            )?;
+            )?
+            .unwrap();
             Ok((t1.id, t2.id))
         })
         .unwrap();
@@ -4475,23 +4501,25 @@ mod tests {
         assert_eq!(stored, 2);
         assert_eq!(triggered, 1);
 
-        let db = history.db().unwrap();
-        let support_events: i64 = db
-            .query_row(
-                "SELECT COUNT(*) FROM trigger_events WHERE trigger_id = ?1 AND dedupe_key = ?2",
-                params![support_trig_id, format!("line:{acct_id}:m_dm_1")],
-                |r| r.get(0),
-            )
-            .unwrap();
-        assert_eq!(support_events, 1);
-        let blocked_events: i64 = db
-            .query_row(
-                "SELECT COUNT(*) FROM trigger_events WHERE trigger_id = ?1",
-                [blocked_trig_id],
-                |r| r.get(0),
-            )
-            .unwrap();
-        assert_eq!(blocked_events, 0);
+        {
+            let db = history.db().unwrap();
+            let support_events: i64 = db
+                .query_row(
+                    "SELECT COUNT(*) FROM trigger_events WHERE trigger_id = ?1 AND dedupe_key = ?2",
+                    params![support_trig_id, format!("line:{acct_id}:m_dm_1")],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(support_events, 1);
+            let blocked_events: i64 = db
+                .query_row(
+                    "SELECT COUNT(*) FROM trigger_events WHERE trigger_id = ?1",
+                    [blocked_trig_id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(blocked_events, 0);
+        }
 
         // Redelivering identical webhook does NOT duplicate trigger events
         let (stored_again, triggered_again) =
