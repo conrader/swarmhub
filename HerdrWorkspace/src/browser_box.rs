@@ -1700,8 +1700,9 @@ impl Boxes {
         if !crate::desktop::controlled(&key) && wait.is_expired(crate::history::now()) {
             if cleanup::release(data, bot, &wait)? {
                 self.cancel_page_watch(bot);
+                return Ok(None);
             }
-            return Ok(None);
+            return cleanup::handoff(data, bot);
         }
         Ok(Some(wait))
     }
@@ -2320,7 +2321,13 @@ pub(crate) async fn connect_screen(
     if row.pending || row.deleted || runtime.daemon.as_ref() != Some(&row.daemon) {
         return Err(ended.into());
     }
-    if boxes.active_handoff_or_release(data, bot)?.is_some_and(|wait| wait.door_digest != door) {
+    // Read-only expiry check (already serialized by `lock_lifecycle_and_bot` / `start_lock`):
+    // connecting a screen never mutates SQLite or cancels armed page watches.
+    let key = crate::desktop::Screen::Box { bot: bot.to_string() }.key();
+    if cleanup::handoff(data, bot)?.is_some_and(|wait| {
+        (crate::desktop::controlled(&key) || !wait.is_expired(crate::history::now()))
+            && wait.door_digest != door
+    }) {
         return Err(HELD_UNAVAILABLE.into());
     }
     let stream = knock(port, secrets.of(service)).await?;

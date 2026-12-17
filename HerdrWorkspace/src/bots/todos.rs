@@ -701,6 +701,11 @@ pub(crate) fn patch(
             )?);
         } else if changes.detail.is_some() || changes.eta.is_some() {
             let detail = checked!(validate_detail(changes.detail.as_deref()));
+            let detail = if changes.detail.is_some() {
+                preserve_handoff_markers(before.detail.as_deref(), changes.detail.as_deref(), detail)
+            } else {
+                detail
+            };
             let eta = checked!(validate_eta(changes.eta.as_deref()));
             db.execute(
                 "UPDATE bot_todos SET detail = CASE WHEN ?2 THEN ?3 ELSE detail END,
@@ -771,13 +776,29 @@ pub(crate) fn transition(
             "Status must be one of: queued, in_progress, in_review, done, failed, dismissed.".into(),
         ));
     }
-    let detail = match validate_detail(detail) {
+    let raw_detail = detail;
+    let validated_detail = match validate_detail(raw_detail) {
         Ok(detail) => detail,
         Err(why) => return Ok(Err(why)),
     };
     let eta = match validate_eta(eta) {
         Ok(eta) => eta,
         Err(why) => return Ok(Err(why)),
+    };
+    let prior_detail: Option<Option<String>> = db
+        .query_row(
+            "SELECT detail FROM bot_todos WHERE id = ?1 AND bot = ?2",
+            params![id, bot_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(prior_detail) = prior_detail else {
+        return Ok(Ok(None));
+    };
+    let detail = if raw_detail.is_some() || matches!(status, "queued" | "in_progress") {
+        preserve_handoff_markers(prior_detail.as_deref(), raw_detail, validated_detail)
+    } else {
+        validated_detail
     };
     let completed_ms: Option<i64> = if status == "done" { Some(now_ms) } else { None };
     let changed = db.execute(
@@ -1308,46 +1329,89 @@ pub(crate) fn on_helper_cancelled(
 // ---- Zero-Token Handoff Lifecycle Sync ----
 
 const HANDOFF_HASH_QUALIFIERS: &[&str] = &["handoff", "hand-off"];
-const HANDOFF_NON_MATCH_QUALIFIERS: &[&str] = &[
-    "todo", "pr", "pull", "issue", "checkin", "check-in", "check in", "promise", "goal",
-    "mission", "card", "trigger", "ticket", "bug", "mr", "cl",
-];
 
 fn handoff_marker(handoff_id: i64) -> String {
     format!("handoff_id={handoff_id}")
 }
 
-fn contains_handoff_marker(text: &str, handoff_id: i64) -> bool {
-    if handoff_id <= 0 {
-        return false;
-    }
-    let needle = handoff_marker(handoff_id);
+fn extract_handoff_marker_ids(text: &str) -> Vec<i64> {
+    const PREFIX: &str = "handoff_id=";
     let haystack = text.to_ascii_lowercase();
+    let mut ids = Vec::new();
     let mut offset = 0;
-    while let Some(rel) = haystack[offset..].find(&needle) {
+    while let Some(rel) = haystack[offset..].find(PREFIX) {
         let start = offset + rel;
-        let end = start + needle.len();
-        if has_word_boundary_before(&haystack, start) && has_word_boundary_after(&haystack, end) {
-            return true;
+        let digits_start = start + PREFIX.len();
+        offset = digits_start;
+        if !has_word_boundary_before(&haystack, start) {
+            continue;
         }
-        offset = start + 1;
+        let digits_len = haystack[digits_start..]
+            .bytes()
+            .take_while(|b| b.is_ascii_digit())
+            .count();
+        if digits_len == 0 {
+            continue;
+        }
+        let end = digits_start + digits_len;
+        if !has_word_boundary_after(&haystack, end) {
+            continue;
+        }
+        if let Ok(id) = haystack[digits_start..end].parse::<i64>()
+            && id > 0
+            && !ids.contains(&id)
+        {
+            ids.push(id);
+        }
     }
-    false
+    ids
+}
+
+fn contains_handoff_marker(text: &str, handoff_id: i64) -> bool {
+    handoff_id > 0 && extract_handoff_marker_ids(text).contains(&handoff_id)
+}
+
+fn extract_auto_handoff_title_id(title: &str) -> Option<i64> {
+    const PREFIX: &str = "handoff #";
+    let trimmed = title.trim_start();
+    if !trimmed
+        .get(..PREFIX.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(PREFIX))
+    {
+        return None;
+    }
+    let digits_start = PREFIX.len();
+    let digits_len = trimmed[digits_start..]
+        .bytes()
+        .take_while(|b| b.is_ascii_digit())
+        .count();
+    if digits_len == 0 {
+        return None;
+    }
+    let end = digits_start + digits_len;
+    if !has_word_boundary_after(trimmed, end) {
+        return None;
+    }
+    trimmed[digits_start..end].parse::<i64>().ok().filter(|&id| id > 0)
 }
 
 fn has_auto_handoff_title(title: &str, handoff_id: i64) -> bool {
-    if handoff_id <= 0 {
-        return false;
-    }
-    let trimmed = title.trim_start();
-    let prefix = format!("handoff #{handoff_id}");
-    trimmed
-        .get(..prefix.len())
-        .is_some_and(|head| head.eq_ignore_ascii_case(&prefix))
-        && has_word_boundary_after(trimmed, prefix.len())
+    handoff_id > 0 && extract_auto_handoff_title_id(title) == Some(handoff_id)
 }
 
-fn contains_bare_handoff_hash_id(text: &str, handoff_id: i64) -> bool {
+fn is_linked_to_other_handoff(todo: &BotTodo, handoff_id: i64) -> bool {
+    if extract_auto_handoff_title_id(&todo.title).is_some_and(|id| id != handoff_id) {
+        return true;
+    }
+    todo.detail
+        .as_deref()
+        .is_some_and(|detail| extract_handoff_marker_ids(detail).into_iter().any(|id| id != handoff_id))
+}
+
+/// Requires an explicit handoff qualifier (`handoff #<id>` or `hand-off #<id>`, case-insensitive,
+/// word-bounded before the qualifier and after `<id>`, with at least one separator before `#` so
+/// URL fragments like `.../handoff#1` and bare `#<id>` references never match).
+fn contains_explicit_handoff_hash_id(text: &str, handoff_id: i64) -> bool {
     if handoff_id <= 0 {
         return false;
     }
@@ -1358,30 +1422,34 @@ fn contains_bare_handoff_hash_id(text: &str, handoff_id: i64) -> bool {
         let after_hash = hash_idx + 1;
         offset = after_hash;
 
-        if !has_word_boundary_before(text, hash_idx)
-            || !text[after_hash..].starts_with(&id)
+        if !text[after_hash..].starts_with(&id)
             || !has_word_boundary_after(text, after_hash + id.len())
         {
             continue;
         }
-        let before = text[..hash_idx]
-            .trim_end_matches(|c: char| c.is_whitespace() || matches!(c, ':' | '-'));
+        let prefix = &text[..hash_idx];
+        if preceded_by_todo_word(prefix) {
+            continue;
+        }
+        let before = prefix.trim_end_matches(|c: char| c.is_whitespace() || matches!(c, ':' | '-'));
+        // Require at least one separator (whitespace, `:` or `-`) between the qualifier and `#`.
+        if before.len() == prefix.len() {
+            continue;
+        }
         let before_lower = before.to_lowercase();
-        if HANDOFF_NON_MATCH_QUALIFIERS
+        if HANDOFF_HASH_QUALIFIERS
             .iter()
             .any(|q| ends_with_delimited_qualifier(&before_lower, q))
         {
-            continue;
+            return true;
         }
-        return true;
     }
     false
 }
 
 fn contains_handoff_ref(text: &str, handoff_id: i64) -> bool {
     contains_handoff_marker(text, handoff_id)
-        || contains_qualified_hash_id(text, handoff_id, HANDOFF_HASH_QUALIFIERS, None)
-        || contains_bare_handoff_hash_id(text, handoff_id)
+        || contains_explicit_handoff_hash_id(text, handoff_id)
 }
 
 fn todo_references_handoff(todo: &BotTodo, handoff_id: i64) -> bool {
@@ -1405,7 +1473,10 @@ fn attach_handoff_marker(existing: Option<&str>, handoff_id: i64) -> String {
         return marker;
     };
     if contains_handoff_marker(existing, handoff_id) {
-        return collapse_line(existing, DETAIL_MAX_CHARS);
+        let collapsed = collapse_line(existing, DETAIL_MAX_CHARS);
+        if contains_handoff_marker(&collapsed, handoff_id) {
+            return collapsed;
+        }
     }
     let sep = " · ";
     let budget = DETAIL_MAX_CHARS.saturating_sub(sep.chars().count() + marker.chars().count());
@@ -1415,6 +1486,31 @@ fn attach_handoff_marker(existing: Option<&str>, handoff_id: i64) -> String {
     } else {
         format!("{prefix}{sep}{marker}")
     }
+}
+
+fn preserve_handoff_markers(
+    before_detail: Option<&str>,
+    raw_next: Option<&str>,
+    validated_next: Option<String>,
+) -> Option<String> {
+    let mut marker_ids = before_detail
+        .map(extract_handoff_marker_ids)
+        .unwrap_or_default();
+    if let Some(raw) = raw_next {
+        for id in extract_handoff_marker_ids(raw) {
+            if !marker_ids.contains(&id) {
+                marker_ids.push(id);
+            }
+        }
+    }
+    if marker_ids.is_empty() {
+        return validated_next;
+    }
+    let mut out = validated_next;
+    for id in marker_ids {
+        out = Some(attach_handoff_marker(out.as_deref(), id));
+    }
+    out
 }
 
 fn extract_handoff_summary(task: &str, max_chars: usize) -> String {
@@ -1495,8 +1591,9 @@ fn format_handoff_detail(handoff_id: i64, sender_name: &str, task: &str) -> Stri
 /// Ensures the accepting bot has a persistent `in_progress` todo linked to `handoff_id`.
 ///
 /// If the bot already has an open (`queued`, `in_progress`, or `in_review`) user/bot todo
-/// referencing `#<handoff_id>` or already linked via `handoff_id=<handoff_id>`, promotes it
-/// from `queued` to `in_progress` and attaches the deterministic marker without duplicating.
+/// explicitly referencing `handoff #<handoff_id>` / `hand-off #<handoff_id>` or already linked via
+/// `handoff_id=<handoff_id>` (and not already linked to a different handoff), promotes it from
+/// `queued` to `in_progress` and attaches the deterministic marker without duplicating.
 /// Otherwise creates a new `in_progress` todo with `source = 'bot'`.
 pub(crate) fn on_handoff_accepted(
     db: &Connection,
@@ -1530,8 +1627,13 @@ pub(crate) fn on_handoff_accepted(
 
     let existing = open
         .iter()
+        .filter(|todo| !is_linked_to_other_handoff(todo, handoff_id))
         .find(|todo| is_linked_handoff_todo(todo, handoff_id))
-        .or_else(|| open.iter().find(|todo| todo_references_handoff(todo, handoff_id)))
+        .or_else(|| {
+            open.iter()
+                .filter(|todo| !is_linked_to_other_handoff(todo, handoff_id))
+                .find(|todo| todo_references_handoff(todo, handoff_id))
+        })
         .cloned();
 
     if let Some(existing) = existing {
@@ -1605,6 +1707,7 @@ fn close_handoff_todos(
             TodoPatch {
                 status: Some(target_status.to_owned()),
                 detail: todo.detail.clone(),
+                force: true,
                 ..TodoPatch::default()
             },
             now_ms,
@@ -4959,7 +5062,7 @@ mod tests {
         let (_dir, history) = setup();
         let db = history.db().unwrap();
 
-        // Unrelated todos that happen to contain #42 under non-handoff prefixes or #420.
+        // Unrelated todos that contain bare #42, non-handoff prefixes, URL fragments, user todos, or #420.
         let pr = create(&db, "alpha", "Fix PR #42 build", "queued", "bot", None, 1000)
             .unwrap()
             .unwrap();
@@ -4969,17 +5072,41 @@ mod tests {
         let other_id = create(&db, "alpha", "Handoff #420 (Jarvis): Other work", "queued", "bot", None, 1002)
             .unwrap()
             .unwrap();
+        let priority = create(&db, "alpha", "Priority #42", "queued", "user", None, 1003)
+            .unwrap()
+            .unwrap();
+        let multi_issue = create(&db, "alpha", "Fix issues #42 and #43", "queued", "user", None, 1004)
+            .unwrap()
+            .unwrap();
+        let url_frag = create(&db, "alpha", "Check docs", "queued", "user", None, 1005)
+            .unwrap()
+            .unwrap();
+        patch(
+            &db,
+            "alpha",
+            url_frag.id,
+            TodoPatch {
+                detail: Some("See https://example.com/page#42 and https://example.com/handoff#42".into()),
+                ..TodoPatch::default()
+            },
+            1006,
+        )
+        .unwrap()
+        .unwrap();
+        let bare_handle = create(&db, "alpha", "Handle #42 Browser Box", "queued", "bot", None, 1007)
+            .unwrap()
+            .unwrap();
 
         let auto = on_handoff_accepted(&db, "alpha", 42, "Jarvis", "Verify OAuth flow", 2000)
             .unwrap()
             .unwrap();
-        assert_ne!(auto.id, pr.id);
-        assert_ne!(auto.id, todo_ref.id);
-        assert_ne!(auto.id, other_id.id);
+        for unrelated in [pr.id, todo_ref.id, other_id.id, priority.id, multi_issue.id, url_frag.id, bare_handle.id] {
+            assert_ne!(auto.id, unrelated);
+        }
         assert_eq!(auto.status, "in_progress");
 
-        // Pre-existing queued todo referencing handoff #55 is promoted in-place without duplicating.
-        let existing = create(&db, "alpha", "Handle #55 Browser Box", "queued", "bot", None, 3000)
+        // Pre-existing queued todo explicitly referencing `handoff #55` is promoted in-place without duplicating.
+        let existing = create(&db, "alpha", "Handle handoff #55 Browser Box", "queued", "bot", None, 3000)
             .unwrap()
             .unwrap();
         let linked = on_handoff_accepted(&db, "alpha", 55, "Jarvis", "Browser Box check", 4000)
@@ -4988,6 +5115,17 @@ mod tests {
         assert_eq!(linked.id, existing.id);
         assert_eq!(linked.status, "in_progress");
         assert!(linked.detail.as_deref().is_some_and(|d| d.contains("handoff_id=55")));
+
+        // Explicit `hand-off #56` (case-insensitive) is also adopted cleanly.
+        let hyphenated = create(&db, "alpha", "Track HAND-OFF #56 rollout", "queued", "bot", None, 4100)
+            .unwrap()
+            .unwrap();
+        let linked_56 = on_handoff_accepted(&db, "alpha", 56, "Jarvis", "Rollout", 4200)
+            .unwrap()
+            .unwrap();
+        assert_eq!(linked_56.id, hyphenated.id);
+        assert_eq!(linked_56.status, "in_progress");
+        assert!(linked_56.detail.as_deref().is_some_and(|d| d.contains("handoff_id=56")));
 
         // Calling on_handoff_accepted again for #55 is an idempotent no-op.
         let again = on_handoff_accepted(&db, "alpha", 55, "Jarvis", "Browser Box check", 5000)
@@ -5069,14 +5207,166 @@ mod tests {
         .unwrap()
         .unwrap();
         assert_eq!(failed.status, "failed");
-        assert_eq!(failed.detail.as_deref(), Some("Blocked on Browser Box CAPTCHA"));
+        assert_eq!(
+            failed.detail.as_deref(),
+            Some("Blocked on Browser Box CAPTCHA · handoff_id=88")
+        );
 
-        // Declining the handoff still dismisses the linked todo via its auto title prefix.
+        // Declining the handoff still dismisses the linked todo.
         let closed = on_handoff_declined(&db, "alpha", 88, 2000).unwrap();
         assert_eq!(closed, 1);
         let dismissed = one(&db, "alpha", linked.id).unwrap().unwrap();
         assert_eq!(dismissed.status, "dismissed");
         assert_eq!(dismissed.completed_ms, None);
+    }
+
+    #[test]
+    fn handoff_accept_never_adopts_todo_already_linked_to_different_handoff() {
+        let (_dir, history) = setup();
+        let db = history.db().unwrap();
+
+        // Todo linked to handoff #10 via auto-title AND handoff_id=10, whose text mentions handoff #11.
+        let h10 = on_handoff_accepted(
+            &db,
+            "alpha",
+            10,
+            "Jarvis",
+            "Coordinate follow-up with handoff #11",
+            1000,
+        )
+        .unwrap()
+        .unwrap();
+        // Custom-titled todo already linked to handoff #12 via marker, mentioning handoff #11.
+        let _h12_pre = create(&db, "alpha", "Track handoff #12 and handoff #11", "queued", "bot", None, 1100)
+            .unwrap()
+            .unwrap();
+        let h12 = on_handoff_accepted(&db, "alpha", 12, "Jarvis", "Work #12", 1200)
+            .unwrap()
+            .unwrap();
+        assert!(h12.detail.as_deref().is_some_and(|d| d.contains("handoff_id=12")));
+
+        // Accepting handoff #11 must create a distinct todo, never hijacking #10 or #12.
+        let h11 = on_handoff_accepted(&db, "alpha", 11, "Jarvis", "Separate task", 2000)
+            .unwrap()
+            .unwrap();
+        assert_ne!(h11.id, h10.id);
+        assert_ne!(h11.id, h12.id);
+        assert!(h11.detail.as_deref().is_some_and(|d| d.contains("handoff_id=11")));
+    }
+
+    #[test]
+    fn handoff_marker_preserved_across_fail_review_patch_truncation_and_force_close() {
+        let (_dir, history) = setup();
+        let db = history.db().unwrap();
+
+        // Adopt a custom-titled todo (no `Handoff #<id>` prefix!) so linkage relies solely on `handoff_id=89`.
+        let custom = create(&db, "alpha", "Investigate staging handoff #89", "queued", "bot", None, 1000)
+            .unwrap()
+            .unwrap();
+        let linked = on_handoff_accepted(&db, "alpha", 89, "Beta", "Staging outage", 1100)
+            .unwrap()
+            .unwrap();
+        assert_eq!(linked.id, custom.id);
+        assert!(linked.detail.as_deref().is_some_and(|d| d.contains("handoff_id=89")));
+
+        // Overwriting detail via `in_review`, `failed`, and plain `patch` (including >500-char detail)
+        // must preserve `handoff_id=89` within `DETAIL_MAX_CHARS`.
+        let reviewed = patch(
+            &db,
+            "alpha",
+            linked.id,
+            TodoPatch {
+                status: Some("in_review".into()),
+                detail: Some("Awaiting Konrad verification".into()),
+                ..TodoPatch::default()
+            },
+            1200,
+        )
+        .unwrap()
+        .unwrap()
+        .unwrap()
+        .todo;
+        assert!(reviewed.detail.as_deref().is_some_and(|d| d.contains("handoff_id=89")));
+
+        let long_reason = "x".repeat(DETAIL_MAX_CHARS + 120);
+        let failed = patch(
+            &db,
+            "alpha",
+            linked.id,
+            TodoPatch {
+                status: Some("failed".into()),
+                detail: Some(long_reason),
+                ..TodoPatch::default()
+            },
+            1300,
+        )
+        .unwrap()
+        .unwrap()
+        .unwrap()
+        .todo;
+        let fail_detail = failed.detail.as_deref().unwrap();
+        assert!(fail_detail.chars().count() <= DETAIL_MAX_CHARS);
+        assert!(fail_detail.contains("handoff_id=89"), "detail lost marker: {fail_detail}");
+
+        // Overwriting detail directly via patch without status change also preserves marker even when >500 chars.
+        let patched_detail = format!("{} handoff_id=89", "y".repeat(DETAIL_MAX_CHARS + 50));
+        let updated = patch(
+            &db,
+            "alpha",
+            linked.id,
+            TodoPatch {
+                detail: Some(patched_detail),
+                ..TodoPatch::default()
+            },
+            1350,
+        )
+        .unwrap()
+        .unwrap()
+        .unwrap()
+        .todo;
+        let updated_detail = updated.detail.as_deref().unwrap();
+        assert!(updated_detail.chars().count() <= DETAIL_MAX_CHARS);
+        assert!(updated_detail.contains("handoff_id=89"));
+
+        // Add an open child under `linked` (so `linked` is a parent todo in `failed` state) and reply.
+        let child = create_one(
+            &db,
+            "alpha",
+            PlanItem {
+                title: "Sub-step".into(),
+                status: Some("queued".into()),
+                parent: Some(KeyOrId::Id(linked.id)),
+                ..PlanItem::default()
+            },
+            "bot",
+            1400,
+            None,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(child.parent_id, Some(linked.id));
+
+        assert_eq!(on_handoff_replied(&db, "alpha", 89, 1500).unwrap(), 1);
+        assert_eq!(one(&db, "alpha", linked.id).unwrap().unwrap().status, "done");
+
+        // Queued handoff todo also closes cleanly on decline.
+        let queued_h = on_handoff_accepted(&db, "alpha", 90, "Beta", "Check worker", 1600)
+            .unwrap()
+            .unwrap();
+        transition(&db, "alpha", queued_h.id, "queued", None, None, 1650)
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(
+            one(&db, "alpha", queued_h.id)
+                .unwrap()
+                .unwrap()
+                .detail
+                .as_deref()
+                .is_some_and(|d| d.contains("handoff_id=90"))
+        );
+        assert_eq!(on_handoff_declined(&db, "alpha", 90, 1700).unwrap(), 1);
+        assert_eq!(one(&db, "alpha", queued_h.id).unwrap().unwrap().status, "dismissed");
     }
 
     #[test]

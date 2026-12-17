@@ -84,8 +84,12 @@ fn with_waiting_for_person(w: &Workspace, mut value: serde_json::Value) -> serde
     let bot_id = value.get("bot").and_then(serde_json::Value::as_str).map(str::to_owned);
     let summary = bot_id.and_then(|bot| {
         let wait = super::cleanup::handoff(super::data(w), &bot).ok().flatten()?;
-        let key = desktop::Screen::Box { bot }.key();
-        if !desktop::controlled(&key) && wait.is_expired(crate::history::now()) {
+        let key = desktop::Screen::Box { bot: bot.clone() }.key();
+        if !desktop::controlled(&key)
+            && (wait.is_expired(crate::history::now())
+                || desktop::handback_seq(&key) > wait.handback_seq
+                || w.browser_boxes.asked(&bot, wait.since_ms).1)
+        {
             return None;
         }
         Some(json!({

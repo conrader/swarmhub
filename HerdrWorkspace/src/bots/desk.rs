@@ -1069,7 +1069,7 @@ pub(super) fn latest_turn_replied(db: &rusqlite::Connection, key: &str) -> bool 
                    JOIN journal l ON l.launch_key = ?1
                    WHERE t.kind = 'task'
                      AND t.state != 'not_sent' AND t.detail IS NOT 'fast_desk_direct' AND t.detail IS NOT 'fast_desk_action' AND t.detail IS NOT 'quota_choice'
-                     AND t.id NOT IN (SELECT launch FROM warm_launches WHERE first_task_ms IS NULL)
+                     AND NOT EXISTS (SELECT 1 FROM warm_launches w WHERE w.launch = t.id AND w.first_task_ms IS NULL)
                      AND NOT EXISTS (SELECT 1 FROM person_pending p WHERE p.task = t.id
                          AND p.state != 'delivered'
                          AND (p.state != 'delivering' OR NOT EXISTS (
@@ -1099,18 +1099,16 @@ pub(crate) fn is_effectively_working(
     if !raw_working {
         return false;
     }
+    if has_live_draft {
+        return true;
+    }
     let Some(screen) = screen_text else {
         return true;
     };
-    if crate::antigravity_agent::idle_with_background_tasks(screen)
-        && (!has_live_draft || turn_replied)
-    {
+    if crate::antigravity_agent::idle_with_background_tasks(screen) {
         return false;
     }
-    if turn_replied
-        && !has_live_draft
-        && crate::antigravity_agent::idle_composer_after_reply(screen)
-    {
+    if turn_replied && crate::antigravity_agent::idle_composer_after_reply(screen) {
         return false;
     }
     true
@@ -1155,15 +1153,15 @@ pub(crate) async fn effectively_working(w: &Workspace, agent: &Terminal) -> bool
         return true;
     }
     let key = agent.launch_key();
-    let has_live_draft = key.is_some_and(|k| w.drafts.has_agent_draft(k).unwrap_or(false));
+    let has_live_draft = key.is_some_and(|k| w.drafts.has_agent_draft(k).unwrap_or(true));
+    if has_live_draft {
+        return true;
+    }
     let turn_replied = key.is_some_and(|k| {
         w.history
             .reader()
             .is_ok_and(|db| latest_turn_replied(&db, k))
     });
-    if has_live_draft && !turn_replied {
-        return true;
-    }
     let screen = match tokio::time::timeout(
         std::time::Duration::from_secs(2),
         w.core.output(agent),
@@ -5077,10 +5075,9 @@ Done.\n\
         assert!(!is_effectively_working(false, Some(active_spinner), true, false));
         // Hanging bg task on idle composer with no live draft => NOT effectively working (unblock outbox!).
         assert!(!is_effectively_working(true, Some(hanging_bg), false, false));
-        // Hanging bg task with live draft still streaming and no reply yet => keep working!
+        // Hanging bg task with real agent draft streaming => keep working even if turn_replied is true!
         assert!(is_effectively_working(true, Some(hanging_bg), true, false));
-        // Hanging bg task with stale draft but latest turn already replied => unblock!
-        assert!(!is_effectively_working(true, Some(hanging_bg), true, true));
+        assert!(is_effectively_working(true, Some(hanging_bg), true, true));
         // Genuine active spinner => keep working!
         assert!(is_effectively_working(true, Some(active_spinner), false, true));
         // Unreadable screen => fail-closed (keep working).
@@ -5260,6 +5257,35 @@ Handled #47073.\n\
             .query_row("SELECT detail FROM journal WHERE id=?1", [task3], |r| r.get(0))
             .unwrap();
         assert_eq!(detail.as_deref(), Some("Waiting for the current task to finish."));
+
+        // 4. An unreplied in-flight active turn MUST block person delivery even if the screen
+        //    currently looks idle with a lingering `1 task(s) · /tasks` background footer!
+        terminals.lock().unwrap()[0]["test_screen"] = json!(agy_replied_screen);
+        {
+            let db = history.db().unwrap();
+            db.execute_batch(&format!(
+                "INSERT INTO journal(id,core_id,address,created_ms,agent,kind,state,text,at_ms,task_origin)
+                 VALUES (47090,'core','t67d',42,'{}','task','sent','In-flight turn',3000,'user');
+                 INSERT OR REPLACE INTO session_active_task(launch_key,task_id,is_user,dispatched_ms)
+                 VALUES ('{key}',47090,1,3000);",
+                bot.agent_name
+            ))
+            .unwrap();
+        }
+        assert!(
+            !deliver_person(&w, &head3).await,
+            "must not inject queued person message into unreplied in-flight turn during bg task"
+        );
+        assert_eq!(sends.lock().unwrap().len(), 2);
+
+        // 5. Once #47090 replies, a real agent draft (unlike Fast Front Desk) MUST still block delivery.
+        crate::history::publish_reply_on(&history.db().unwrap(), &key, "antigravity", "Handled #47090.", None).unwrap();
+        w.drafts.set_agent_draft(&key, "ag-1", "Streaming real agent draft...");
+        assert!(
+            !deliver_person(&w, &head3).await,
+            "real agent draft must keep person delivery blocked even after reply"
+        );
+        assert_eq!(sends.lock().unwrap().len(), 2);
 
         server.abort();
     }

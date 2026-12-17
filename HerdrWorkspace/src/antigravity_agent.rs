@@ -267,14 +267,18 @@ pub(crate) fn has_running_tasks_footer(screen: &str) -> bool {
 
 fn line_has_running_tasks(line: &str) -> bool {
     let lower_line = line.to_ascii_lowercase();
-    let has_status_bar_context = line.contains('·')
-        || line.contains('•')
-        || line.contains('|')
-        || lower_line.contains("/tasks")
+    let has_cli_hint = lower_line.contains("/tasks")
         || lower_line.contains("for shortcuts")
         || lower_line.contains("esc to cancel")
         || lower_line.contains("esc to interrupt");
-    if !has_status_bar_context {
+    // Ordinary Markdown bullet prose (`• Completed 2 tasks.`) or table rows (`| Status | 3 tasks |`)
+    // are never CLI running-task footers unless they carry an explicit CLI status hint.
+    if !has_cli_hint && (line.starts_with(['•', '|']) || line.ends_with('|')) {
+        return false;
+    }
+    let has_strong_context = has_cli_hint || crate::core::is_composer_footer(line);
+    let has_sep = line.contains('·') || line.contains('•') || line.contains('|');
+    if !has_strong_context && !has_sep {
         return false;
     }
     let positive_count = |tok: &str| {
@@ -286,19 +290,22 @@ fn line_has_running_tasks(line: &str) -> bool {
     let mut prev: Option<&str> = None;
     for token in line.split_whitespace() {
         let lower = token.to_ascii_lowercase();
-        let is_tasks_word = ["task(s)", "tasks", "task"].iter().any(|word| {
+        let is_task_paren_s = lower
+            .strip_prefix("task(s)")
+            .is_some_and(|rest| rest.chars().all(|c| !c.is_ascii_alphanumeric()));
+        let is_plain_tasks = ["tasks", "task"].iter().any(|word| {
             lower
                 .strip_prefix(word)
                 .is_some_and(|rest| rest.chars().all(|c| !c.is_ascii_alphanumeric()))
         });
-        if is_tasks_word {
-            if prev.is_some_and(positive_count) {
+        if is_task_paren_s || is_plain_tasks {
+            let has_bg_qualifier = prev.is_some_and(|p| {
+                matches!(p.to_ascii_lowercase().as_str(), "background" | "running" | "bg")
+            });
+            if has_bg_qualifier && prev2.is_some_and(positive_count) {
                 return true;
             }
-            if prev.is_some_and(|p| {
-                matches!(p.to_ascii_lowercase().as_str(), "background" | "running" | "bg")
-            }) && prev2.is_some_and(positive_count)
-            {
+            if prev.is_some_and(positive_count) && (has_strong_context || is_task_paren_s) {
                 return true;
             }
         }
@@ -518,24 +525,38 @@ fn find_idle_composer_index(tail: &[&str]) -> Option<usize> {
     let prompt_idx = prompt_idx?;
     // Inspect the nearest content lines right above the composer box (skipping rules and
     // background-task banners) so an active mid-turn spinner/thinking/tool call is never
-    // mistaken for an idle composer.
-    let above: Vec<&str> = tail[..prompt_idx]
-        .iter()
-        .rev()
-        .map(|l| l.trim())
-        .filter(|l| {
-            !l.is_empty()
-                && !crate::core::is_horizontal_rule(l)
-                && !crate::core::is_background_task_banner(l)
-        })
-        .take(16)
-        .collect();
+    // mistaken for an idle composer. Keep raw lines so indented or terminal-wrapped
+    // continuation output lines underneath an active `● Running ...` / `⏳ ...` header keep
+    // `still_immediate = true`, while an unindented reply prose line flips it to `false`.
+    let mut above: Vec<(usize, &str, &str)> = Vec::new();
+    for (idx, raw) in tail[..prompt_idx].iter().enumerate().rev() {
+        let trimmed = raw.trim();
+        if trimmed.is_empty()
+            || crate::core::is_horizontal_rule(trimmed)
+            || crate::core::is_background_task_banner(trimmed)
+        {
+            continue;
+        }
+        above.push((idx, raw, trimmed));
+        if above.len() == 16 {
+            break;
+        }
+    }
     let mut still_immediate = true;
-    for line in above {
-        if is_active_turn_line(line, still_immediate) {
+    for (idx, raw, trimmed) in above {
+        if is_active_turn_line(trimmed, still_immediate) {
             return None;
         }
-        if !is_box_continuation(line) {
+        let indented_or_box = is_box_continuation(trimmed) || raw.starts_with([' ', '\t']);
+        let hard_wrapped_from_active_header = idx > 0
+            && !trimmed.starts_with(['▸', '>', '❯'])
+            && !trimmed.ends_with(['.', '!', '?'])
+            && {
+                let prev_raw = tail[idx - 1];
+                let prev_trimmed = prev_raw.trim();
+                prev_raw.chars().count() >= 72 && is_active_turn_line(prev_trimmed, true)
+            };
+        if !indented_or_box && !hard_wrapped_from_active_header {
             still_immediate = false;
         }
     }
@@ -544,14 +565,17 @@ fn find_idle_composer_index(tail: &[&str]) -> Option<usize> {
 
 /// Detects an Antigravity CLI screen whose LLM turn has finished (idle bare/placeholder composer,
 /// no active spinner/thinking/tool indicator above the composer) while one or more background
-/// shell commands are still running (`1 task(s) · /tasks` footer).
+/// shell commands are still running (`1 task(s) · /tasks` footer below the composer).
 pub(crate) fn idle_with_background_tasks(screen: &str) -> bool {
-    if !has_running_tasks_footer(screen) {
-        return false;
-    }
     let mut tail: Vec<_> = screen.trim_end().lines().rev().take(30).collect();
     tail.reverse();
-    find_idle_composer_index(&tail).is_some()
+    let Some(prompt_idx) = find_idle_composer_index(&tail) else {
+        return false;
+    };
+    tail[prompt_idx + 1..]
+        .iter()
+        .map(|l| l.trim())
+        .any(|l| !l.is_empty() && line_has_running_tasks(l))
 }
 
 /// Detects an idle CLI composer after the latest dispatched turn has ALREADY published its reply,
@@ -572,7 +596,11 @@ pub(crate) fn idle_composer_after_reply(screen: &str) -> bool {
     if !has_cli_footer {
         return false;
     }
-    if !has_running_tasks_footer(screen)
+    let footer_has_running_tasks = footer
+        .iter()
+        .map(|l| l.trim())
+        .any(|l| !l.is_empty() && line_has_running_tasks(l));
+    if !footer_has_running_tasks
         && footer.iter().any(|raw| {
             let lower = raw.trim().to_ascii_lowercase();
             lower.contains("esc to cancel") || lower.contains("esc to interrupt")
@@ -4688,6 +4716,11 @@ mod tests {
             "1 task(s)foo · /tasks",
             "foo1 task(s) · /tasks",
             "auto · 1 task(s) · /tasks\nline1\nline2\nline3\nline4\nline5\nline6\n>",
+            "• Completed 2 tasks.",
+            "| Status | 3 tasks |",
+            "| Status | 2 running tasks |",
+            "• Finished 2 background tasks.",
+            "Summary · 2 tasks completed",
         ] {
             assert!(!has_running_tasks_footer(inactive), "expected no active footer for {inactive:?}");
         }
@@ -4892,6 +4925,64 @@ Run command?\n\
   2. Deny\n\
   ? for shortcuts · 1 task(s) · /tasks\n";
         assert!(!idle_with_background_tasks(approval_below));
+
+        // 18. Active foreground tool call (`● Running ...` / `⏳ ...`) with indented continuation
+        // output lines (no box prefix) above the composer => STILL FALSE.
+        let active_tool_indented = concat!(
+            "● Running cargo test --locked\n",
+            "  Compiling herdr-workspace v0.2.119\n",
+            "    running 142 tests\n",
+            "────────────────────────────────────────────────────────────────────────────────\n",
+            ">\n",
+            "────────────────────────────────────────────────────────────────────────────────\n",
+            "  esc to cancel · 1 task(s) · /tasks              auto · Gemini 4 Neon · high\n",
+        );
+        assert!(!idle_with_background_tasks(active_tool_indented));
+
+        let active_hourglass_indented = concat!(
+            "⏳ Waiting for remote build on mini-m4\n",
+            "  Uploading archive (42%)\n",
+            "  Compiling crates...\n",
+            "────────────────────────────────────────────────────────────────────────────────\n",
+            ">\n",
+            "────────────────────────────────────────────────────────────────────────────────\n",
+            "  esc to cancel · 1 task(s) · /tasks              auto · Gemini 4 Neon · high\n",
+        );
+        assert!(!idle_with_background_tasks(active_hourglass_indented));
+
+        // 19. Active long `● Running ...` command hard-wrapped at column 0 => STILL FALSE.
+        let active_tool_hard_wrapped = concat!(
+            "● Running ssh mini-m4 \"cargo test --manifest-path HerdrWorkspace/Cargo.toml --lib\n",
+            "browser_box\"\n",
+            "────────────────────────────────────────────────────────────────────────────────\n",
+            ">\n",
+            "────────────────────────────────────────────────────────────────────────────────\n",
+            "  esc to cancel · 1 task(s) · /tasks              auto · Gemini 4 Neon · high\n",
+        );
+        assert!(!idle_with_background_tasks(active_tool_hard_wrapped));
+
+        // 20. Completed turn with historical `● Running ...` + unindented reply + indented bullets => TRUE.
+        let completed_with_indented_reply_tail = concat!(
+            "● Running cargo test --locked\n",
+            "  └ Completed (0 failed)\n",
+            "Summary of results:\n",
+            "  - browser_box: 12 passed\n",
+            "  - todos: 18 passed\n",
+            "────────────────────────────────────────────────────────────────────────────────\n",
+            ">\n",
+            "────────────────────────────────────────────────────────────────────────────────\n",
+            "  ? for shortcuts                                 auto · Gemini 4 Neon · high · 1 task(s) · /tasks\n",
+        );
+        assert!(idle_with_background_tasks(completed_with_indented_reply_tail));
+
+        // 21. Running-tasks text appearing ONLY above the composer (in assistant prose) => FALSE.
+        let tasks_only_above_composer = "\
+Footer showed: auto · 1 task(s) · /tasks\n\
+────────────────────────────────────────────────────────────────────────────────\n\
+>\n\
+────────────────────────────────────────────────────────────────────────────────\n\
+  ? for shortcuts                                 auto · Gemini 4 Neon · high\n";
+        assert!(!idle_with_background_tasks(tasks_only_above_composer));
     }
 
     #[test]
@@ -4911,6 +5002,23 @@ Done.\n\
 ────────────────────────────────────────────────────────────────────────────────\n\
   esc to cancel                                   auto · Gemini 4 Neon · high\n";
         assert!(!idle_composer_after_reply(active_cancel_no_bg));
+
+        // Running-tasks mention ABOVE the composer must NOT excuse `esc to cancel` in the footer!
+        let cancel_footer_with_tasks_prose_above = "\
+Previously saw 1 task(s) · /tasks in the output.\n\
+────────────────────────────────────────────────────────────────────────────────\n\
+>\n\
+────────────────────────────────────────────────────────────────────────────────\n\
+  esc to cancel                                   auto · Gemini 4 Neon · high\n";
+        assert!(!idle_composer_after_reply(cancel_footer_with_tasks_prose_above));
+
+        let cancel_footer_with_bg_in_footer = "\
+Done.\n\
+────────────────────────────────────────────────────────────────────────────────\n\
+>\n\
+────────────────────────────────────────────────────────────────────────────────\n\
+  esc to cancel · 1 task(s) · /tasks              auto · Gemini 4 Neon · high\n";
+        assert!(idle_composer_after_reply(cancel_footer_with_bg_in_footer));
 
         let active_spinner = "\
 ⠋ Thinking...\n\

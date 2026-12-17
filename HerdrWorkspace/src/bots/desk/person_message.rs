@@ -278,7 +278,17 @@ impl Request {
                         w.history.reader().is_ok_and(|db| super::latest_turn_replied(&db, key))
                     })
             }
-            Some("working" | "running") => !super::effectively_working(w, agent).await,
+            Some("working" | "running") => {
+                let Some(key) = agent.launch_key() else {
+                    return Err("Waiting for the current task to finish.");
+                };
+                let turn_replied = w
+                    .history
+                    .reader()
+                    .is_ok_and(|db| super::latest_turn_replied(&db, key));
+                let has_agent_draft = w.drafts.has_agent_draft(key).unwrap_or(true);
+                turn_replied && !has_agent_draft && !super::effectively_working(w, agent).await
+            }
             _ => false,
         };
         if !ready {
