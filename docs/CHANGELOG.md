@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.8.215 (build 249)
+
+- Adds passive, read-only external mirrored Todos with an idempotent batch upsert endpoint (`PUT /api/bots/{id}/todos/external`), prefix-scoped pruning, and zero-wake / zero-auto-dispatch guarantees.
+- Cleans up logged-out and duplicate WhatsApp sessions by purging stale credentials on logout, deduplicating re-paired accounts for the same phone number, restricting pairing cancel to unlinked sessions, and updating Integrations Hub logout state.
+- Allows the main bot to create person-requested bots directly (`bot_create` MCP tool and CLI) with automatic Mac app team sync.
+- Adds main-bot administration tools (`bot_settings_show`, `bot_settings_set`, `bot_rights_show`, `bot_rights_set`) to inspect and update per-bot settings and integration grants across Gmail, Google Drive, Google Calendar, and WhatsApp.
+- Displays mobile-sent user messages in desktop Mac bot chat transcripts via opt-in cross-device history (`include_person=1`), stripping internal envelopes while preserving attachments, reply quotes, and clean unread/notification semantics.
+- Pairs with workspace server 0.2.122.
+
 ## 0.8.214 (build 248)
 
 - Fixes a panic in Gmail HTML entity decoding (`decode_html_entities`) when multibyte UTF-8 characters straddle the 12-byte lookahead boundary.
