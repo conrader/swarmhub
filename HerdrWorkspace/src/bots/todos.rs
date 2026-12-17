@@ -19,6 +19,8 @@ const LIST_TEXT_LIMIT: i64 = 200;
 const MAX_SORT_ORDER: i64 = 1_000_000_000;
 const TITLE_MAX_CHARS: usize = 240;
 const HELPER_TITLE_MAX_CHARS: usize = 120;
+const HANDOFF_TITLE_MAX_CHARS: usize = 180;
+const HANDOFF_SENDER_MAX_CHARS: usize = 40;
 const ETA_MAX_CHARS: usize = 40;
 const DETAIL_MAX_CHARS: usize = 500;
 
@@ -1301,6 +1303,338 @@ pub(crate) fn on_helper_cancelled(
         [helper_launch],
     )?;
     Ok(changed > 0)
+}
+
+// ---- Zero-Token Handoff Lifecycle Sync ----
+
+const HANDOFF_HASH_QUALIFIERS: &[&str] = &["handoff", "hand-off"];
+const HANDOFF_NON_MATCH_QUALIFIERS: &[&str] = &[
+    "todo", "pr", "pull", "issue", "checkin", "check-in", "check in", "promise", "goal",
+    "mission", "card", "trigger", "ticket", "bug", "mr", "cl",
+];
+
+fn handoff_marker(handoff_id: i64) -> String {
+    format!("handoff_id={handoff_id}")
+}
+
+fn contains_handoff_marker(text: &str, handoff_id: i64) -> bool {
+    if handoff_id <= 0 {
+        return false;
+    }
+    let needle = handoff_marker(handoff_id);
+    let haystack = text.to_ascii_lowercase();
+    let mut offset = 0;
+    while let Some(rel) = haystack[offset..].find(&needle) {
+        let start = offset + rel;
+        let end = start + needle.len();
+        if has_word_boundary_before(&haystack, start) && has_word_boundary_after(&haystack, end) {
+            return true;
+        }
+        offset = start + 1;
+    }
+    false
+}
+
+fn has_auto_handoff_title(title: &str, handoff_id: i64) -> bool {
+    if handoff_id <= 0 {
+        return false;
+    }
+    let trimmed = title.trim_start();
+    let prefix = format!("handoff #{handoff_id}");
+    trimmed
+        .get(..prefix.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(&prefix))
+        && has_word_boundary_after(trimmed, prefix.len())
+}
+
+fn contains_bare_handoff_hash_id(text: &str, handoff_id: i64) -> bool {
+    if handoff_id <= 0 {
+        return false;
+    }
+    let id = handoff_id.to_string();
+    let mut offset = 0;
+    while let Some(rel) = text[offset..].find('#') {
+        let hash_idx = offset + rel;
+        let after_hash = hash_idx + 1;
+        offset = after_hash;
+
+        if !has_word_boundary_before(text, hash_idx)
+            || !text[after_hash..].starts_with(&id)
+            || !has_word_boundary_after(text, after_hash + id.len())
+        {
+            continue;
+        }
+        let before = text[..hash_idx]
+            .trim_end_matches(|c: char| c.is_whitespace() || matches!(c, ':' | '-'));
+        let before_lower = before.to_lowercase();
+        if HANDOFF_NON_MATCH_QUALIFIERS
+            .iter()
+            .any(|q| ends_with_delimited_qualifier(&before_lower, q))
+        {
+            continue;
+        }
+        return true;
+    }
+    false
+}
+
+fn contains_handoff_ref(text: &str, handoff_id: i64) -> bool {
+    contains_handoff_marker(text, handoff_id)
+        || contains_qualified_hash_id(text, handoff_id, HANDOFF_HASH_QUALIFIERS, None)
+        || contains_bare_handoff_hash_id(text, handoff_id)
+}
+
+fn todo_references_handoff(todo: &BotTodo, handoff_id: i64) -> bool {
+    contains_handoff_ref(&todo.title, handoff_id)
+        || todo
+            .detail
+            .as_deref()
+            .is_some_and(|detail| contains_handoff_ref(detail, handoff_id))
+}
+
+fn is_linked_handoff_todo(todo: &BotTodo, handoff_id: i64) -> bool {
+    todo.detail
+        .as_deref()
+        .is_some_and(|detail| contains_handoff_marker(detail, handoff_id))
+        || has_auto_handoff_title(&todo.title, handoff_id)
+}
+
+fn attach_handoff_marker(existing: Option<&str>, handoff_id: i64) -> String {
+    let marker = handoff_marker(handoff_id);
+    let Some(existing) = existing.map(str::trim).filter(|s| !s.is_empty()) else {
+        return marker;
+    };
+    if contains_handoff_marker(existing, handoff_id) {
+        return collapse_line(existing, DETAIL_MAX_CHARS);
+    }
+    let sep = " · ";
+    let budget = DETAIL_MAX_CHARS.saturating_sub(sep.chars().count() + marker.chars().count());
+    let prefix = collapse_line(existing, budget);
+    if prefix.is_empty() {
+        marker
+    } else {
+        format!("{prefix}{sep}{marker}")
+    }
+}
+
+fn extract_handoff_summary(task: &str, max_chars: usize) -> String {
+    for raw_line in task.lines() {
+        let mut line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        loop {
+            let trimmed = line
+                .trim_start_matches(['#', '>', '-', '*', '•'])
+                .trim_start();
+            if trimmed.len() == line.len() {
+                break;
+            }
+            line = trimmed;
+        }
+        if line
+            .get(..5)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("task:"))
+        {
+            line = line[5..].trim_start();
+        }
+        let masked = crate::secret_mask::mask(line);
+        let cleaned = collapse_line(&masked, max_chars);
+        if !cleaned.is_empty() {
+            return cleaned;
+        }
+    }
+    let masked_fallback = crate::secret_mask::mask(task);
+    collapse_line(&masked_fallback, max_chars)
+}
+
+/// Builds `Handoff #<id> (<sender>): <compact first line>` truncated cleanly to <= 180 chars.
+pub(crate) fn format_handoff_title(handoff_id: i64, sender_name: &str, task: &str) -> String {
+    let sender = collapse_line(&crate::secret_mask::mask(sender_name), HANDOFF_SENDER_MAX_CHARS);
+    let prefix = if sender.is_empty() {
+        format!("Handoff #{handoff_id}")
+    } else {
+        format!("Handoff #{handoff_id} ({sender})")
+    };
+    let summary_budget = HANDOFF_TITLE_MAX_CHARS.saturating_sub(prefix.chars().count() + 2);
+    let summary = if summary_budget >= 8 {
+        extract_handoff_summary(task, summary_budget)
+    } else {
+        String::new()
+    };
+    let full = if summary.is_empty() {
+        prefix
+    } else {
+        format!("{prefix}: {summary}")
+    };
+    collapse_line(&full, HANDOFF_TITLE_MAX_CHARS)
+}
+
+fn format_handoff_detail(handoff_id: i64, sender_name: &str, task: &str) -> String {
+    let marker = handoff_marker(handoff_id);
+    let sender = collapse_line(&crate::secret_mask::mask(sender_name), HANDOFF_SENDER_MAX_CHARS);
+    let lead = if sender.is_empty() {
+        format!("Auto-tracked {marker}")
+    } else {
+        format!("Auto-tracked {marker} from {sender}")
+    };
+    let masked_task = crate::secret_mask::mask(task);
+    let body_budget = DETAIL_MAX_CHARS.saturating_sub(lead.chars().count() + 3);
+    let summary = if body_budget >= 16 {
+        collapse_line(&masked_task, body_budget)
+    } else {
+        String::new()
+    };
+    if summary.is_empty() {
+        collapse_line(&lead, DETAIL_MAX_CHARS)
+    } else {
+        format!("{lead} — {summary}")
+    }
+}
+
+/// Ensures the accepting bot has a persistent `in_progress` todo linked to `handoff_id`.
+///
+/// If the bot already has an open (`queued`, `in_progress`, or `in_review`) user/bot todo
+/// referencing `#<handoff_id>` or already linked via `handoff_id=<handoff_id>`, promotes it
+/// from `queued` to `in_progress` and attaches the deterministic marker without duplicating.
+/// Otherwise creates a new `in_progress` todo with `source = 'bot'`.
+pub(crate) fn on_handoff_accepted(
+    db: &Connection,
+    bot_id: &str,
+    handoff_id: i64,
+    sender_name: &str,
+    task: &str,
+    now_ms: i64,
+) -> rusqlite::Result<Option<BotTodo>> {
+    if handoff_id <= 0 {
+        return Ok(None);
+    }
+    let mut stmt = db.prepare_cached(
+        "SELECT t.id, t.bot, b.name, t.title, t.status, t.source,
+                t.helper_launch, t.helper_name, t.eta, t.detail,
+                t.created_ms, t.updated_ms, t.completed_ms, t.parent_id, t.sort_order
+         FROM bot_todos t
+         JOIN bots b ON b.id = t.bot AND b.removed_ms IS NULL
+         WHERE t.bot = ?1
+           AND t.source IN ('user', 'bot')
+           AND t.status IN ('queued', 'in_progress', 'in_review')
+         ORDER BY
+           CASE t.status WHEN 'in_progress' THEN 0 WHEN 'in_review' THEN 1 ELSE 2 END,
+           t.updated_ms DESC,
+           t.id DESC",
+    )?;
+    let open: Vec<BotTodo> = stmt
+        .query_map([bot_id], read_todo)?
+        .collect::<rusqlite::Result<_>>()?;
+    drop(stmt);
+
+    let existing = open
+        .iter()
+        .find(|todo| is_linked_handoff_todo(todo, handoff_id))
+        .or_else(|| open.iter().find(|todo| todo_references_handoff(todo, handoff_id)))
+        .cloned();
+
+    if let Some(existing) = existing {
+        let next_detail = attach_handoff_marker(existing.detail.as_deref(), handoff_id);
+        let promote = existing.status == "queued";
+        let detail_changed = existing.detail.as_deref() != Some(next_detail.as_str());
+        if promote || detail_changed {
+            if let Ok(Some(changed)) = patch(
+                db,
+                bot_id,
+                existing.id,
+                TodoPatch {
+                    status: promote.then(|| "in_progress".to_owned()),
+                    detail: Some(next_detail),
+                    force: true,
+                    ..TodoPatch::default()
+                },
+                now_ms,
+            )? {
+                return Ok(Some(changed.todo));
+            }
+        }
+        return Ok(Some(existing));
+    }
+
+    let item = PlanItem {
+        title: format_handoff_title(handoff_id, sender_name, task),
+        status: Some("in_progress".to_owned()),
+        active: true,
+        detail: Some(format_handoff_detail(handoff_id, sender_name, task)),
+        ..PlanItem::default()
+    };
+    Ok(create_one(db, bot_id, item, "bot", now_ms, None)?.ok())
+}
+
+fn close_handoff_todos(
+    db: &Connection,
+    bot_id: &str,
+    handoff_id: i64,
+    target_status: &str,
+    now_ms: i64,
+) -> rusqlite::Result<usize> {
+    if handoff_id <= 0 {
+        return Ok(0);
+    }
+    let mut stmt = db.prepare_cached(
+        "SELECT t.id, t.bot, b.name, t.title, t.status, t.source,
+                t.helper_launch, t.helper_name, t.eta, t.detail,
+                t.created_ms, t.updated_ms, t.completed_ms, t.parent_id, t.sort_order
+         FROM bot_todos t
+         JOIN bots b ON b.id = t.bot AND b.removed_ms IS NULL
+         WHERE t.bot = ?1
+           AND t.source IN ('user', 'bot')
+           AND t.status IN ('queued', 'in_progress', 'in_review', 'failed')
+         ORDER BY t.id ASC",
+    )?;
+    let open: Vec<BotTodo> = stmt
+        .query_map([bot_id], read_todo)?
+        .collect::<rusqlite::Result<_>>()?;
+    drop(stmt);
+
+    let mut closed = 0usize;
+    for todo in open {
+        if !is_linked_handoff_todo(&todo, handoff_id) {
+            continue;
+        }
+        if let Ok(Some(_)) = patch(
+            db,
+            bot_id,
+            todo.id,
+            TodoPatch {
+                status: Some(target_status.to_owned()),
+                detail: todo.detail.clone(),
+                ..TodoPatch::default()
+            },
+            now_ms,
+        )? {
+            closed += 1;
+        }
+    }
+    Ok(closed)
+}
+
+/// Marks the bot's open linked hand-off todo(s) `done` when the hand-off is replied to.
+/// Clean idempotent no-op if already closed or never created.
+pub(crate) fn on_handoff_replied(
+    db: &Connection,
+    bot_id: &str,
+    handoff_id: i64,
+    now_ms: i64,
+) -> rusqlite::Result<usize> {
+    close_handoff_todos(db, bot_id, handoff_id, "done", now_ms)
+}
+
+/// Marks the bot's open linked hand-off todo(s) `dismissed` when the hand-off is declined.
+/// Clean idempotent no-op if already closed or never created.
+pub(crate) fn on_handoff_declined(
+    db: &Connection,
+    bot_id: &str,
+    handoff_id: i64,
+    now_ms: i64,
+) -> rusqlite::Result<usize> {
+    close_handoff_todos(db, bot_id, handoff_id, "dismissed", now_ms)
 }
 
 // Keep todos as SQLite's outer loop. Starting at by_session(core_id) reads the full
@@ -4588,5 +4922,186 @@ mod tests {
         let todo = one(&db, "alpha", todo_id).unwrap().unwrap();
         assert_eq!(todo.status, "in_review");
         assert_eq!(todo.detail.as_deref(), Some("Awaiting review"));
+    }
+
+    #[test]
+    fn handoff_accept_auto_creates_in_progress_todo_with_sender_summary_and_truncation() {
+        let (_dir, history) = setup();
+        let db = history.db().unwrap();
+        let secret = concat!("gh", "p_", "123456789012345678901234567890123456");
+        let long_tail = "x".repeat(260);
+        let task = format!(
+            "\n# Task: Fix Browser Box login with {secret} and {long_tail}\nSecond line details."
+        );
+
+        let created = on_handoff_accepted(&db, "alpha", 42, "Jarvis", &task, 10_000)
+            .unwrap()
+            .expect("handoff accept should auto-create a todo");
+        assert_eq!(created.bot_id, "alpha");
+        assert_eq!(created.status, "in_progress");
+        assert_eq!(created.source, "bot");
+        assert!(created.title.starts_with("Handoff #42 (Jarvis): Fix Browser Box login"));
+        assert!(created.title.chars().count() <= HANDOFF_TITLE_MAX_CHARS);
+        assert!(!created.title.contains(secret));
+        let detail = created.detail.as_deref().expect("detail should carry handoff marker");
+        assert!(detail.contains("handoff_id=42"));
+        assert!(!detail.contains(secret));
+
+        let open_items = open(&db, "alpha", false, 50).unwrap();
+        assert_eq!(open_items.len(), 1);
+        assert_eq!(open_items[0].id, created.id);
+        let fleet = collect_fleet(&db, 10_000).unwrap();
+        assert!(fleet.iter().any(|t| t.id == created.id && t.status == "in_progress"));
+    }
+
+    #[test]
+    fn handoff_accept_dedups_and_promotes_existing_open_todo_without_false_matches() {
+        let (_dir, history) = setup();
+        let db = history.db().unwrap();
+
+        // Unrelated todos that happen to contain #42 under non-handoff prefixes or #420.
+        let pr = create(&db, "alpha", "Fix PR #42 build", "queued", "bot", None, 1000)
+            .unwrap()
+            .unwrap();
+        let todo_ref = create(&db, "alpha", "Check #todo-42 status", "queued", "bot", None, 1001)
+            .unwrap()
+            .unwrap();
+        let other_id = create(&db, "alpha", "Handoff #420 (Jarvis): Other work", "queued", "bot", None, 1002)
+            .unwrap()
+            .unwrap();
+
+        let auto = on_handoff_accepted(&db, "alpha", 42, "Jarvis", "Verify OAuth flow", 2000)
+            .unwrap()
+            .unwrap();
+        assert_ne!(auto.id, pr.id);
+        assert_ne!(auto.id, todo_ref.id);
+        assert_ne!(auto.id, other_id.id);
+        assert_eq!(auto.status, "in_progress");
+
+        // Pre-existing queued todo referencing handoff #55 is promoted in-place without duplicating.
+        let existing = create(&db, "alpha", "Handle #55 Browser Box", "queued", "bot", None, 3000)
+            .unwrap()
+            .unwrap();
+        let linked = on_handoff_accepted(&db, "alpha", 55, "Jarvis", "Browser Box check", 4000)
+            .unwrap()
+            .unwrap();
+        assert_eq!(linked.id, existing.id);
+        assert_eq!(linked.status, "in_progress");
+        assert!(linked.detail.as_deref().is_some_and(|d| d.contains("handoff_id=55")));
+
+        // Calling on_handoff_accepted again for #55 is an idempotent no-op.
+        let again = on_handoff_accepted(&db, "alpha", 55, "Jarvis", "Browser Box check", 5000)
+            .unwrap()
+            .unwrap();
+        assert_eq!(again.id, existing.id);
+        let alpha_open = open(&db, "alpha", false, 50).unwrap();
+        assert_eq!(
+            alpha_open.iter().filter(|t| t.id == existing.id || t.title.contains("#55")).count(),
+            1
+        );
+    }
+
+    #[test]
+    fn handoff_reply_closes_only_linked_todo_and_isolates_other_bots_and_unrelated() {
+        let (_dir, history) = setup();
+        let db = history.db().unwrap();
+
+        let linked = on_handoff_accepted(&db, "alpha", 77, "Beta", "Deploy hotfix", 1000)
+            .unwrap()
+            .unwrap();
+        let unrelated_pr = create(&db, "alpha", "Fix PR #77", "in_progress", "bot", None, 1100)
+            .unwrap()
+            .unwrap();
+        let manual_followup = create(
+            &db,
+            "alpha",
+            "Follow up after handoff #77",
+            "queued",
+            "bot",
+            None,
+            1200,
+        )
+        .unwrap()
+        .unwrap();
+        let other_bot_todo = create(
+            &db,
+            "beta",
+            "Handoff #77 (Alpha): Waiting on reply",
+            "in_progress",
+            "bot",
+            None,
+            1300,
+        )
+        .unwrap()
+        .unwrap();
+
+        let closed = on_handoff_replied(&db, "alpha", 77, 2000).unwrap();
+        assert_eq!(closed, 1);
+
+        let linked_after = one(&db, "alpha", linked.id).unwrap().unwrap();
+        assert_eq!(linked_after.status, "done");
+        assert_eq!(linked_after.completed_ms, Some(2000));
+
+        assert_eq!(one(&db, "alpha", unrelated_pr.id).unwrap().unwrap().status, "in_progress");
+        assert_eq!(one(&db, "alpha", manual_followup.id).unwrap().unwrap().status, "queued");
+        assert_eq!(one(&db, "beta", other_bot_todo.id).unwrap().unwrap().status, "in_progress");
+    }
+
+    #[test]
+    fn handoff_decline_dismisses_linked_todo_even_after_manual_fail_overwrites_detail() {
+        let (_dir, history) = setup();
+        let db = history.db().unwrap();
+
+        let linked = on_handoff_accepted(&db, "alpha", 88, "Beta", "Check Browser Box", 1000)
+            .unwrap()
+            .unwrap();
+        // Bot marks the auto-tracked todo failed with a blocker reason (overwrites detail).
+        let failed = transition(
+            &db,
+            "alpha",
+            linked.id,
+            "failed",
+            Some("Blocked on Browser Box CAPTCHA"),
+            None,
+            1500,
+        )
+        .unwrap()
+        .unwrap()
+        .unwrap();
+        assert_eq!(failed.status, "failed");
+        assert_eq!(failed.detail.as_deref(), Some("Blocked on Browser Box CAPTCHA"));
+
+        // Declining the handoff still dismisses the linked todo via its auto title prefix.
+        let closed = on_handoff_declined(&db, "alpha", 88, 2000).unwrap();
+        assert_eq!(closed, 1);
+        let dismissed = one(&db, "alpha", linked.id).unwrap().unwrap();
+        assert_eq!(dismissed.status, "dismissed");
+        assert_eq!(dismissed.completed_ms, None);
+    }
+
+    #[test]
+    fn handoff_reply_and_decline_are_idempotent_after_manual_close() {
+        let (_dir, history) = setup();
+        let db = history.db().unwrap();
+
+        let t1 = on_handoff_accepted(&db, "alpha", 91, "Beta", "Audit DNS", 1000)
+            .unwrap()
+            .unwrap();
+        transition(&db, "alpha", t1.id, "done", None, None, 1500)
+            .unwrap()
+            .unwrap();
+        assert_eq!(on_handoff_replied(&db, "alpha", 91, 2000).unwrap(), 0);
+        let t1_after = one(&db, "alpha", t1.id).unwrap().unwrap();
+        assert_eq!(t1_after.status, "done");
+        assert_eq!(t1_after.completed_ms, Some(1500));
+
+        let t2 = on_handoff_accepted(&db, "alpha", 92, "Beta", "Check SSL", 1000)
+            .unwrap()
+            .unwrap();
+        transition(&db, "alpha", t2.id, "dismissed", None, None, 1600)
+            .unwrap()
+            .unwrap();
+        assert_eq!(on_handoff_declined(&db, "alpha", 92, 2000).unwrap(), 0);
+        assert_eq!(one(&db, "alpha", t2.id).unwrap().unwrap().status, "dismissed");
     }
 }

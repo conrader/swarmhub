@@ -7168,4 +7168,198 @@ Done — finished background check-in.\n\
 
         server.abort();
     }
+
+    #[test]
+    fn handoff_accept_reply_and_decline_auto_track_persistent_todos() {
+        let (_scratch, history) = testing::journal(&["Jarvis", "Infra"]);
+        let (jarvis, infra) = (
+            testing::session(&history, "Jarvis", "t10"),
+            testing::session(&history, "Infra", "t11"),
+        );
+        let jarvis_id = testing::id_of("Jarvis");
+        let infra_id = testing::id_of("Infra");
+        let set = Settings {
+            timezone: "UTC".into(),
+            ..Settings::default()
+        };
+        let run = |now_ms: i64, key: &str, ask: Ask| {
+            testing::at(&history, now_ms, &set, |ctx| perform(ctx, key, ask))
+        };
+        let send_handoff = |now_ms: i64, text: &str| {
+            // Start a fresh person-owned turn for Jarvis so each hand-off starts its own work.
+            history
+                .db()
+                .unwrap()
+                .execute(
+                    "INSERT INTO journal (core_id, address, created_ms, agent, kind, state, text, at_ms)
+                     SELECT core_id, address, created_ms, agent, 'task', 'sent', ?2, ?3
+                     FROM journal WHERE launch_key = ?1",
+                    params![&jarvis, format!("User task: {text}"), now_ms - 10],
+                )
+                .unwrap();
+            run(
+                now_ms,
+                &jarvis,
+                Ask::Send {
+                    options: Default::default(),
+                    kind: "handoff".into(),
+                    to: "Infra".into(),
+                    text: text.into(),
+                },
+            )
+            .unwrap()
+        };
+
+        // 1. Accepting handoff #1 auto-creates an in_progress todo visible in TodoList & Fleet Todos.
+        assert!(send_handoff(1_000, "Fix Browser Box login on mini-m4").contains("#1"));
+        // Jarvis also has its own todo referencing handoff #1; Infra's reply must never touch it.
+        run(
+            1_050,
+            &jarvis,
+            Ask::TodoAdd {
+                title: "Waiting on Infra handoff #1".into(),
+                eta: None,
+                active: true,
+                placement: Default::default(),
+            },
+        )
+        .unwrap();
+        // Infra also has an unrelated manual todo.
+        run(
+            1_060,
+            &infra,
+            Ask::TodoAdd {
+                title: "Audit nightly backups".into(),
+                eta: None,
+                active: false,
+                placement: Default::default(),
+            },
+        )
+        .unwrap();
+
+        assert!(run(1_100, &infra, Ask::Accept { id: 1 }).unwrap().contains("the work is yours now"));
+        let infra_list = run(1_150, &infra, Ask::TodoList).unwrap();
+        assert!(
+            infra_list.contains("Handoff #1 (Jarvis): Fix Browser Box login on mini-m4"),
+            "expected auto-created handoff todo in TodoList, got:\n{infra_list}"
+        );
+        let fleet = super::super::fleet_todos::collect(
+            &history.db().unwrap(),
+            &crate::live_reply::Drafts::default(),
+            1_200,
+        )
+        .unwrap();
+        let h1_todo = fleet
+            .todos
+            .iter()
+            .find(|t| t.bot_id == infra_id && t.title.starts_with("Handoff #1 (Jarvis):"))
+            .expect("auto-created handoff #1 todo must appear in Fleet Todos")
+            .clone();
+        assert_eq!(h1_todo.status, "in_progress");
+        assert_eq!(h1_todo.source, "bot");
+
+        // Re-accepting handoff #1 fails gracefully and does not duplicate the todo.
+        assert!(run(1_250, &infra, Ask::Accept { id: 1 }).is_err());
+        let open_after_reaccept = super::super::todos::open_for_bot(&history.db().unwrap(), &infra_id).unwrap();
+        assert_eq!(
+            open_after_reaccept
+                .iter()
+                .filter(|t| t.title.starts_with("Handoff #1"))
+                .count(),
+            1
+        );
+
+        // Replying to handoff #1 marks Infra's linked todo done and leaves other todos untouched.
+        assert!(
+            run(1_300, &infra, Ask::Reply { id: 1, text: "Browser Box verified.".into() })
+                .unwrap()
+                .contains("Reported the result of hand-off #1")
+        );
+        let h1_after = super::super::todos::one(&history.db().unwrap(), &infra_id, h1_todo.id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(h1_after.status, "done");
+        assert_eq!(h1_after.completed_ms, Some(1_300));
+        let jarvis_open = super::super::todos::open_for_bot(&history.db().unwrap(), &jarvis_id).unwrap();
+        assert_eq!(jarvis_open.len(), 1);
+        assert_eq!(jarvis_open[0].status, "in_progress");
+        let infra_open = super::super::todos::open_for_bot(&history.db().unwrap(), &infra_id).unwrap();
+        assert_eq!(infra_open.len(), 1);
+        assert_eq!(infra_open[0].title, "Audit nightly backups");
+
+        // 2. Pre-existing queued todo referencing handoff #4 is promoted on accept (no duplicate),
+        //    then automatically dismissed on decline.
+        let sent2 = send_handoff(2_000, "Restart staging worker");
+        let h2_id: i64 = sent2
+            .split('#')
+            .nth(1)
+            .unwrap()
+            .chars()
+            .take_while(|c| c.is_ascii_digit())
+            .collect::<String>()
+            .parse()
+            .unwrap();
+        let added_h2 = run(
+            2_050,
+            &infra,
+            Ask::TodoAdd {
+                title: format!("Handle handoff #{h2_id} staging worker"),
+                eta: None,
+                active: false,
+                placement: Default::default(),
+            },
+        )
+        .unwrap();
+        let h2_todo_id: i64 = added_h2.strip_prefix("#todo-").unwrap().parse().unwrap();
+
+        run(2_100, &infra, Ask::Accept { id: h2_id }).unwrap();
+        let open_h2 = super::super::todos::open_for_bot(&history.db().unwrap(), &infra_id).unwrap();
+        assert_eq!(
+            open_h2.iter().filter(|t| t.title.contains(&format!("#{h2_id}"))).count(),
+            1,
+            "accepting with existing open todo for handoff must not duplicate"
+        );
+        let promoted = super::super::todos::one(&history.db().unwrap(), &infra_id, h2_todo_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(promoted.status, "in_progress");
+
+        run(
+            2_200,
+            &infra,
+            Ask::Decline { id: h2_id, reason: "Blocked by maintenance window".into() },
+        )
+        .unwrap();
+        let dismissed = super::super::todos::one(&history.db().unwrap(), &infra_id, h2_todo_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(dismissed.status, "dismissed");
+
+        // 3. Manually closing the auto-tracked todo before replying is a clean idempotent no-op.
+        let sent3 = send_handoff(3_000, "Verify DNS records");
+        let h3_id: i64 = sent3
+            .split('#')
+            .nth(1)
+            .unwrap()
+            .chars()
+            .take_while(|c| c.is_ascii_digit())
+            .collect::<String>()
+            .parse()
+            .unwrap();
+        run(3_100, &infra, Ask::Accept { id: h3_id }).unwrap();
+        let h3_todo = super::super::todos::open_for_bot(&history.db().unwrap(), &infra_id)
+            .unwrap()
+            .into_iter()
+            .find(|t| t.title.starts_with(&format!("Handoff #{h3_id} (Jarvis):")))
+            .expect("handoff #3 todo should exist");
+        run(3_150, &infra, Ask::TodoDone { id: h3_todo.id }).unwrap();
+        assert!(
+            run(3_200, &infra, Ask::Reply { id: h3_id, text: "DNS verified.".into() }).is_ok()
+        );
+        let h3_after = super::super::todos::one(&history.db().unwrap(), &infra_id, h3_todo.id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(h3_after.status, "done");
+        assert_eq!(h3_after.completed_ms, Some(3_150));
+    }
 }
