@@ -439,8 +439,9 @@ final class Bot: ObservableObject, Identifiable, Codable, Hashable {
     private(set) var historyRevision = 0
     let transcriptCache = ChatTranscriptCache()
     let mediaIndex = ChatMediaIndex()
-    init(id: UUID = UUID(), name: String, title: String = "", description: String = "", persona: String = Bot.defaultPersona, backend: BackendKind = .mock, avatarName: BotAvatarName? = nil, unreadCount: Int = 0, isHidden: Bool = false, notificationsEnabled: Bool = true, messages: [ChatMessage] = [], sessionID: String? = nil, isDemo: Bool = false) {
-        herdrAgentName = HerdrBackend.agentName(botName: name, botID: id)
+    init(id: UUID = UUID(), name: String, title: String = "", description: String = "", persona: String = Bot.defaultPersona, backend: BackendKind = .mock, avatarName: BotAvatarName? = nil, unreadCount: Int = 0, isHidden: Bool = false, notificationsEnabled: Bool = true, messages: [ChatMessage] = [], sessionID: String? = nil, isDemo: Bool = false, herdrAgentName: String? = nil) {
+        let explicitAgent = herdrAgentName?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.herdrAgentName = (explicitAgent?.isEmpty == false ? explicitAgent! : HerdrBackend.agentName(botName: name, botID: id))
         self.id = id; self.name = name; self.title = title; botDescription = description; self.persona = persona; self.backend = backend
         self.avatarName = avatarName ?? .faceCoral; self.unreadCount = unreadCount; self.isHidden = isHidden; self.notificationsEnabled = notificationsEnabled
         self.sessionID = sessionID; self.isDemo = isDemo; accentColor = nil; grokSourceID = nil; grokHistoryCount = 0; archivedMembers = nil

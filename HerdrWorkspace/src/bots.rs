@@ -30,6 +30,7 @@ pub(crate) mod helper_followups;
 mod ci;
 pub(crate) mod completions;
 pub(crate) mod cli;
+pub(crate) mod create;
 pub(crate) mod desk;
 pub(crate) mod fleet_todos;
 pub(crate) mod goals;

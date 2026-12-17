@@ -281,6 +281,12 @@ extension AppStore {
             }
         }
         plantMission(request.mission, for: bot, chief: byPerson ? nil : manager.id, reason: byPerson ? nil : request.missionReason)
+        let staleReviews = manager.pendingRoleReviews.filter {
+            $0.id != pending.id && $0.request.name.caseInsensitiveCompare(request.name) == .orderedSame
+        }
+        for stale in staleReviews {
+            dismissHerdrBot(stale, manager: manager)
+        }
         dismissHerdrBot(pending, manager: manager)
         notice(AppOnlyLine.created.render(manager.name, bot.name), in: manager)
         return bot
@@ -474,11 +480,33 @@ extension AppStore {
         request?.metadata[HerdrBotRelay.Key.asker].flatMap(UUID.init(uuidString:)).flatMap { id in bots.first { $0.id == id && $0.backend == .herdr } }
     }
 
+    /// True when `pending` is a `"decision":"decided"` bot creation without `review_reason` emitted in direct
+    /// response to a person's own message (not a bot relay, goal/intro prompt, or unprompted follow-up reply).
+    private func isDirectPersonDecidedCreation(_ pending: PendingHerdrBot, manager: Bot) -> Bool {
+        guard pending.askerID == nil, pending.request.decided, pending.request.reviewReason == nil else { return false }
+        guard let messageID = pending.messageID,
+              let source = manager.messages.last(where: { $0.id == messageID }) else { return false }
+        if herdrRequests(in: source, of: manager).contains(where: { $0.id == pending.id && $0.request.reviewReason != nil }) {
+            return false
+        }
+        if herdrTriggers(of: source, in: manager).contains(where: { !isAppWritten($0) }) { return true }
+        if let replyToID = source.replyToID,
+           let user = manager.messages.last(where: { $0.id == replyToID && $0.role == .user }),
+           !isAppWritten(user) {
+            return true
+        }
+        return false
+    }
+
     private func hasRoleReview(for pending: PendingHerdrBot, manager: Bot) -> Bool {
         // A replayed card can precede persistence of its review. Its source reply is authoritative.
         if pending.request.reviewReason == nil, let source = manager.messages.last(where: { $0.id == pending.messageID }),
            herdrRequests(in: source, of: manager).contains(where: { $0.id == pending.id && $0.request.reviewReason != nil }) {
             return true
+        }
+        // An older stale review card for the same name must not deadlock a fresh direct person-requested creation.
+        if isDirectPersonDecidedCreation(pending, manager: manager) {
+            return false
         }
         return manager.pendingRoleReviews.contains { saved in
             guard saved.request.name.caseInsensitiveCompare(pending.request.name) == .orderedSame else { return false }

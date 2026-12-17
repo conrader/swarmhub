@@ -132,6 +132,9 @@ fn directory(db: &rusqlite::Connection) -> rusqlite::Result<Value> {
         view["last"] = last_line(db, bot)?;
         view["warnings"] = json!(warnings.iter().filter(|w| w.bot == bot.id).collect::<Vec<_>>());
         view["quota_fallback"] = super::quota_fallback::view(db, &bot.id)?.unwrap_or(Value::Null);
+        if crate::bot_agent_settings::for_bot(db, &bot.id)?.document_read_only {
+            view["document_read_only"] = true.into();
+        }
         listed.push(view);
     }
     Ok(json!({
