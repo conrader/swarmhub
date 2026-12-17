@@ -147,6 +147,23 @@ fn directory(db: &rusqlite::Connection) -> rusqlite::Result<Value> {
 /// A conversation line kept for the list is cut to this many characters.
 const LAST_CHARS: usize = 600;
 
+/// Index skip-scan over `journal_conversation_by_agent(agent, id) WHERE kind IN ('task', 'reply')`
+/// so we collect distinct agent names in O(distinct_agents * log N) without scanning journal rows.
+/// `INDEXED BY journal_conversation_by_agent` is required: without it, SQLite prefers `by_kind(kind, id)`
+/// for `kind IN ('task', 'reply')` and rescans every conversation row on each recursive step.
+const DISTINCT_CONVERSATION_AGENTS_SQL: &str = "WITH RECURSIVE agents(agent) AS (
+            SELECT min(agent) FROM journal INDEXED BY journal_conversation_by_agent
+            WHERE kind IN ('task','reply')
+            UNION ALL
+            SELECT (
+                SELECT min(agent) FROM journal INDEXED BY journal_conversation_by_agent
+                WHERE kind IN ('task','reply') AND agent > agents.agent
+            )
+            FROM agents
+            WHERE agents.agent IS NOT NULL
+        )
+        SELECT agent FROM agents WHERE agent IS NOT NULL";
+
 /// Maps each registered bot id to all `journal.agent` names that can carry its conversation:
 /// its current `agent_name`, any earlier name sharing its `-<id-prefix>` suffix after a rename
 /// (matching `bots::of_agent`), and any non-helper launch bound to it via `parent_bot_id`.
@@ -201,21 +218,7 @@ fn agents_by_bot(
          LIMIT 1",
     )?;
 
-    // Index skip-scan over `journal_conversation_by_agent(agent, id) WHERE kind IN ('task', 'reply')`
-    // so we collect distinct agent names in O(distinct_agents * log N) without scanning journal rows.
-    let mut distinct_stmt = db.prepare_cached(
-        "WITH RECURSIVE agents(agent) AS (
-            SELECT min(agent) FROM journal WHERE kind IN ('task','reply')
-            UNION ALL
-            SELECT (
-                SELECT min(agent) FROM journal
-                WHERE kind IN ('task','reply') AND agent > agents.agent
-            )
-            FROM agents
-            WHERE agents.agent IS NOT NULL
-        )
-        SELECT agent FROM agents WHERE agent IS NOT NULL",
-    )?;
+    let mut distinct_stmt = db.prepare_cached(DISTINCT_CONVERSATION_AGENTS_SQL)?;
     let journal_agents: Vec<String> = distinct_stmt
         .query_map([], |row| row.get(0))?
         .collect::<Result<_, _>>()?;
@@ -1880,6 +1883,32 @@ mod tests {
         assert!(!runstage_candidates.contains(&"fix-542eaa".to_string()), "pure-helper agent must be excluded");
         assert!(!runstage_candidates.contains(&"rogue-542eaa".to_string()), "foreign parent_bot_id agent must be excluded");
         assert!(candidates.get(other_id).unwrap().contains(&"rogue-542eaa".to_string()), "foreign agent belongs to its parent_bot_id");
+    }
+
+    #[test]
+    fn distinct_conversation_agents_query_uses_partial_agent_index() {
+        let scratch = tempfile::tempdir().unwrap();
+        let history = crate::history::History::open_at(&scratch.path().join("workspace")).unwrap();
+        let db = history.db().unwrap();
+        let plan: Vec<String> = db
+            .prepare(&format!("EXPLAIN QUERY PLAN {DISTINCT_CONVERSATION_AGENTS_SQL}"))
+            .unwrap()
+            .query_map([], |row| row.get::<_, String>(3))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        let journal_steps: Vec<&String> = plan.iter().filter(|step| step.contains("journal")).collect();
+        assert_eq!(journal_steps.len(), 2, "expected two indexed lookups on journal, got {plan:?}");
+        for step in journal_steps {
+            assert!(
+                step.contains("USING INDEX journal_conversation_by_agent"),
+                "expected skip-scan via journal_conversation_by_agent, got {step:?} (full plan: {plan:?})"
+            );
+            assert!(
+                !step.contains("by_kind"),
+                "must not fall back to by_kind scan, got {step:?}"
+            );
+        }
     }
 
     #[test]
