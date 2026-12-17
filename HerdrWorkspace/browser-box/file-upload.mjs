@@ -90,7 +90,7 @@ export function resolveBoxFilePaths(filesDir, rawPaths) {
 }
 
 export function buildUploadInterceptorScript() {
-  return `(() => {
+  return `;(() => {
     if (window.__swarmhubUpload) return;
 
     const INTERNAL_STAGING = Symbol("swarmhub-upload-staging");
@@ -142,6 +142,51 @@ export function buildUploadInterceptorScript() {
       trackedInput = el;
       trackedInputAt = Date.now();
       trackedInputSource = source || "unknown";
+    }
+
+    function clearLocalTrackedInput() {
+      trackedInput = null;
+      trackedInputAt = 0;
+      trackedInputSource = "";
+    }
+
+    function isClickRelatedToInput(primary, path, input) {
+      if (!input) return false;
+      if (Array.isArray(path) && path.includes(input)) return true;
+      if (Array.isArray(path)) {
+        for (const node of path) {
+          if (!node || node.nodeType !== 1) continue;
+          if ((node.tagName || "").toUpperCase() === "LABEL") {
+            if (node.control === input) return true;
+            const htmlFor = node.getAttribute && node.getAttribute("for");
+            if (htmlFor && input.id && htmlFor === input.id) return true;
+          }
+        }
+      }
+      if (
+        primary &&
+        primary !== document.body &&
+        primary !== document.documentElement &&
+        typeof primary.contains === "function"
+      ) {
+        try {
+          if (primary.contains(input)) return true;
+        } catch {}
+      }
+      return false;
+    }
+
+    function isTrackedInputValid(now = Date.now()) {
+      if (!trackedInput || now - trackedInputAt >= STALE_MS) return false;
+      if (
+        lastClickAt > trackedInputAt &&
+        lastClickTarget &&
+        !isClickRelatedToInput(lastClickTarget, [lastClickTarget], trackedInput)
+      ) {
+        clearLocalTrackedInput();
+        return false;
+      }
+      return true;
     }
 
     function makeAbortError() {
@@ -352,9 +397,42 @@ export function buildUploadInterceptorScript() {
       return null;
     }
 
+    function isDropzoneElement(el) {
+      if (!el || el.nodeType !== 1 || el[INTERNAL_STAGING]) return false;
+      const cls = typeof el.className === "string" ? el.className : "";
+      const aria = (el.getAttribute && el.getAttribute("aria-label")) || "";
+      const testid = (el.getAttribute && el.getAttribute("data-testid")) || "";
+      const role = (el.getAttribute && el.getAttribute("role")) || "";
+      const hasAttr = Boolean(
+        el.hasAttribute &&
+          (el.hasAttribute("data-dropzone") ||
+            el.hasAttribute("aria-dropeffect") ||
+            (el.hasAttribute("data-testid") && /drop|upload/i.test(testid))),
+      );
+      const hasHandler =
+        typeof el.ondrop === "function" ||
+        typeof el.ondragover === "function" ||
+        typeof el.ondragenter === "function" ||
+        Boolean(el.hasAttribute && (el.hasAttribute("ondrop") || el.hasAttribute("ondragover")));
+      return Boolean(
+        hasAttr ||
+          hasHandler ||
+          /drop-?zone/i.test(cls) ||
+          /drop|upload/i.test(aria) ||
+          /drop|upload/i.test(role),
+      );
+    }
+
     function findDropzoneElement() {
       if (lastClickTarget && lastClickTarget.isConnected && Date.now() - lastClickAt < STALE_MS) {
-        return lastClickTarget;
+        let node = lastClickTarget;
+        for (let depth = 0; depth < 6 && node; depth++) {
+          if (node === document.body || node === document.documentElement || node === document) break;
+          if (isDropzoneElement(node)) {
+            return node;
+          }
+          node = node.parentNode || (isShadowRootNode(node) ? node.host : null);
+        }
       }
       const candidates = [];
       function walk(root) {
@@ -362,13 +440,7 @@ export function buildUploadInterceptorScript() {
         const all = root.querySelectorAll ? root.querySelectorAll("*") : [];
         for (const el of all) {
           if (el[INTERNAL_STAGING]) continue;
-          const cls = typeof el.className === "string" ? el.className : "";
-          const aria = (el.getAttribute && el.getAttribute("aria-label")) || "";
-          const hasAttr = Boolean(
-            (el.hasAttribute && (el.hasAttribute("data-dropzone") || el.hasAttribute("data-testid"))) &&
-            /drop|upload/i.test((el.getAttribute("data-testid") || "") + (el.hasAttribute("data-dropzone") ? " dropzone" : "")),
-          );
-          if (hasAttr || /drop-?zone/i.test(cls) || /drop|upload/i.test(aria)) {
+          if (isDropzoneElement(el)) {
             candidates.push(el);
           }
           if (el.shadowRoot) walk(el.shadowRoot);
@@ -378,8 +450,9 @@ export function buildUploadInterceptorScript() {
       return candidates.find(isElementVisible) || candidates[0] || null;
     }
 
-    function buildDataTransfer(files) {
-      const dt = new DataTransfer();
+    function buildDataTransfer(files, targetWin = window) {
+      const DT = targetWin && typeof targetWin.DataTransfer === "function" ? targetWin.DataTransfer : DataTransfer;
+      const dt = new DT();
       for (const f of files) {
         dt.items.add(f);
       }
@@ -470,16 +543,35 @@ export function buildUploadInterceptorScript() {
               lastClickTarget = primary;
               lastClickAt = Date.now();
             }
+            let matchedInput = null;
             for (const node of path) {
               if (!node || node.nodeType !== 1 || node[INTERNAL_STAGING]) continue;
               if (isFileInput(node)) {
-                recordFileInput(node, "dom-click");
+                matchedInput = { el: node, source: "dom-click" };
                 break;
               }
               if ((node.tagName || "").toUpperCase() === "LABEL" && isFileInput(node.control)) {
-                recordFileInput(node.control, "label-click");
+                matchedInput = { el: node.control, source: "label-click" };
                 break;
               }
+            }
+            if (matchedInput) {
+              recordFileInput(matchedInput.el, matchedInput.source);
+            } else if (trackedInput && !isClickRelatedToInput(primary, path, trackedInput)) {
+              clearLocalTrackedInput();
+            }
+          } catch {}
+        },
+        true,
+      );
+      window.addEventListener(
+        "change",
+        (e) => {
+          try {
+            const path = typeof e.composedPath === "function" ? e.composedPath() : [e.target];
+            const primary = path[0] || e.target;
+            if (trackedInput && (primary === trackedInput || path.includes(trackedInput))) {
+              clearLocalTrackedInput();
             }
           } catch {}
         },
@@ -491,24 +583,40 @@ export function buildUploadInterceptorScript() {
       inspect() {
         const now = Date.now();
         let hasPending = Boolean(pendingPicker && now - pendingPicker.createdAt < STALE_MS);
-        if (!hasPending) {
-          for (const child of accessibleChildUploads()) {
+        let trackedFresh = isTrackedInputValid(now);
+        let trackedAgeMs = trackedFresh ? now - trackedInputAt : null;
+        let trackedConnected = trackedFresh ? Boolean(trackedInput.isConnected) : false;
+        let trackedShadow = trackedFresh ? isInShadowDom(trackedInput) : false;
+        let trackedSource = trackedFresh ? trackedInputSource : "";
+        let dropzoneCandidate = Boolean(findDropzoneElement());
+
+        for (const child of accessibleChildUploads()) {
+          try {
             const ci = child.inspect();
-            if (ci.hasPendingPicker) {
+            if (!ci) continue;
+            if (!hasPending && ci.hasPendingPicker) {
               hasPending = true;
-              break;
             }
-          }
+            if (!trackedFresh && ci.hasTrackedInput) {
+              trackedFresh = true;
+              trackedAgeMs = ci.trackedInputAgeMs ?? null;
+              trackedConnected = Boolean(ci.trackedInputConnected);
+              trackedShadow = Boolean(ci.trackedInputInShadowDom);
+              trackedSource = ci.trackedInputSource || "";
+            }
+            if (!dropzoneCandidate && ci.hasDropzoneCandidate) {
+              dropzoneCandidate = true;
+            }
+          } catch {}
         }
-        const trackedFresh = Boolean(trackedInput && now - trackedInputAt < STALE_MS);
-        const dropzoneCandidate = Boolean(findDropzoneElement());
+
         return {
           hasPendingPicker: hasPending,
           hasTrackedInput: trackedFresh,
-          trackedInputAgeMs: trackedFresh ? now - trackedInputAt : null,
-          trackedInputConnected: trackedFresh ? Boolean(trackedInput.isConnected) : false,
-          trackedInputInShadowDom: trackedFresh ? isInShadowDom(trackedInput) : false,
-          trackedInputSource: trackedFresh ? trackedInputSource : "",
+          trackedInputAgeMs: trackedAgeMs,
+          trackedInputConnected: trackedConnected,
+          trackedInputInShadowDom: trackedShadow,
+          trackedInputSource: trackedSource,
           hasDropzoneCandidate: dropzoneCandidate,
         };
       },
@@ -517,21 +625,25 @@ export function buildUploadInterceptorScript() {
         return ensureStagingInput();
       },
 
+      getStagingFiles() {
+        return stagingInput && stagingInput.files ? Array.from(stagingInput.files) : [];
+      },
+
       getTrackedInput() {
-        if (trackedInput && Date.now() - trackedInputAt < STALE_MS) {
+        if (isTrackedInputValid()) {
           return trackedInput;
         }
         for (const child of accessibleChildUploads()) {
-          const found = child.getTrackedInput();
-          if (found) return found;
+          try {
+            const found = child.getTrackedInput();
+            if (found) return found;
+          } catch {}
         }
         return null;
       },
 
       clearTrackedInput() {
-        trackedInput = null;
-        trackedInputAt = 0;
-        trackedInputSource = "";
+        clearLocalTrackedInput();
         for (const child of accessibleChildUploads()) {
           try { child.clearTrackedInput(); } catch {}
         }
@@ -552,14 +664,16 @@ export function buildUploadInterceptorScript() {
           };
         }
         for (const child of accessibleChildUploads()) {
-          const res = child.fulfillPendingPickerWithFiles(rawFiles);
-          if (res && res.ok) return res;
+          try {
+            const res = child.fulfillPendingPickerWithFiles(rawFiles);
+            if (res && res.ok) return res;
+          } catch {}
         }
         return { ok: false, reason: "no_pending_picker" };
       },
 
       fulfillPendingPickerFromStaging() {
-        const rawFiles = stagingInput && stagingInput.files ? Array.from(stagingInput.files) : [];
+        const rawFiles = api.getStagingFiles();
         if (rawFiles.length === 0) {
           return { ok: false, reason: "staging_empty" };
         }
@@ -570,15 +684,29 @@ export function buildUploadInterceptorScript() {
         if (!isFileInput(targetInput)) {
           return { ok: false, reason: "not_file_input" };
         }
-        const rawFiles = stagingInput && stagingInput.files ? Array.from(stagingInput.files) : [];
+        let rawFiles = api.getStagingFiles();
+        if (rawFiles.length === 0) {
+          try {
+            if (
+              window.top &&
+              window.top !== window &&
+              window.top.__swarmhubUpload &&
+              typeof window.top.__swarmhubUpload.getStagingFiles === "function"
+            ) {
+              rawFiles = window.top.__swarmhubUpload.getStagingFiles();
+            }
+          } catch {}
+        }
         if (rawFiles.length === 0) {
           return { ok: false, reason: "staging_empty" };
         }
+        const targetWin = (targetInput.ownerDocument && targetInput.ownerDocument.defaultView) || window;
         const chosen = targetInput.multiple ? rawFiles : rawFiles.slice(0, 1);
-        const dt = buildDataTransfer(chosen);
+        const dt = buildDataTransfer(chosen, targetWin);
         targetInput.files = dt.files;
-        targetInput.dispatchEvent(new Event("input", { bubbles: true, composed: true }));
-        targetInput.dispatchEvent(new Event("change", { bubbles: true, composed: true }));
+        const Ev = targetWin && typeof targetWin.Event === "function" ? targetWin.Event : Event;
+        targetInput.dispatchEvent(new Ev("input", { bubbles: true, composed: true }));
+        targetInput.dispatchEvent(new Ev("change", { bubbles: true, composed: true }));
         return {
           ok: true,
           fileCount: chosen.length,
@@ -596,11 +724,13 @@ export function buildUploadInterceptorScript() {
         }
         if (!candidate) {
           for (const child of accessibleChildUploads()) {
-            const sub = child.selectBestFileInput(fileNames);
-            if (sub && sub.found) {
-              selectedInput = child.getSelectedInput();
-              return sub;
-            }
+            try {
+              const sub = child.selectBestFileInput(fileNames);
+              if (sub && sub.found) {
+                selectedInput = child.getSelectedInput();
+                return sub;
+              }
+            } catch {}
           }
           return { found: false };
         }
@@ -618,6 +748,9 @@ export function buildUploadInterceptorScript() {
 
       clearSelectedInput() {
         selectedInput = null;
+        for (const child of accessibleChildUploads()) {
+          try { child.clearSelectedInput(); } catch {}
+        }
       },
 
       dropFromStaging() {
@@ -737,7 +870,8 @@ async function populateInputObject(client, objectId, resolvedPaths) {
   await loadFilesIntoStaging(client, resolvedPaths);
   const transferRes = await client.send("Runtime.callFunctionOn", {
     objectId,
-    functionDeclaration: "function() { return window.__swarmhubUpload.transferStagingToInput(this); }",
+    functionDeclaration:
+      "function() { var api = null; try { api = window.top && window.top.__swarmhubUpload; } catch {} if (!api) api = window.__swarmhubUpload; return api ? api.transferStagingToInput(this) : { ok: false, reason: 'no_upload_api' }; }",
     returnByValue: true,
   });
   const val = transferRes?.result?.value;
@@ -855,6 +989,8 @@ export async function executeCdpFileUpload(
             fileNames: populated.fileNames,
           };
         }
+      } catch {
+        // Stale or destroyed execution context; fall through to subsequent strategies.
       } finally {
         await releaseRemoteObject(client, objectId);
       }
@@ -916,6 +1052,8 @@ export async function executeCdpFileUpload(
             fileNames: populated.fileNames,
           };
         }
+      } catch {
+        // Stale or destroyed execution context; fall through to subsequent strategies.
       } finally {
         await releaseRemoteObject(client, objectId);
       }

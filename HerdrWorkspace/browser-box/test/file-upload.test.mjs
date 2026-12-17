@@ -11,11 +11,13 @@ import vm from "node:vm";
 
 import {
   buildUploadInterceptorScript,
+  executeCdpFileUpload,
   formatFileUploadFallbackResult,
   resolveBoxFilePaths,
 } from "../file-upload.mjs";
 import {
   WsStreamParser,
+  buildOverlayBootstrapScript,
   encodeWsFrame,
   startVisualProxy,
 } from "../cdp-visual.mjs";
@@ -136,6 +138,11 @@ function createDomSandbox({ withShowOpenFilePicker = true } = {}) {
       child.parentNode = this;
       this.children.push(child);
       return child;
+    }
+    append(...nodes) {
+      for (const node of nodes) {
+        if (node && typeof node === "object") this.appendChild(node);
+      }
     }
     addEventListener(type, fn, capture = false) {
       const key = `${type}:${capture ? "cap" : "bub"}`;
@@ -975,4 +982,378 @@ test("formatFileUploadFallbackResult and Dockerfile wiring are valid", () => {
 
   const dockerfile = fs.readFileSync(path.join(BOX_DIR, "Dockerfile"), "utf8");
   assert.match(dockerfile, /COPY\s+[^\n]*file-upload\.mjs[^\n]*\/opt\/swarmhub\//);
+});
+
+// ---------------------------------------------------------------------------
+// 3. Review-29 regression tests
+// ---------------------------------------------------------------------------
+
+test("clicking an arbitrary non-dropzone button returns no_upload_target instead of false-positive dropzone success", async () => {
+  const { root, filesDir } = makeTempFilesEnv();
+  const mockChrome = await createUploadMockChrome({ withShowOpenFilePicker: false });
+  const visual = await startVisualProxy({
+    upstreamPort: mockChrome.port,
+    listenPort: 0,
+    controlPort: 0,
+    filesDir,
+    glideDelayMs: 0,
+  });
+
+  try {
+    const btn = mockChrome.dom.doc.createElement("button");
+    btn.className = "primary-submit-btn";
+    mockChrome.dom.bodyEl.appendChild(btn);
+    btn.dispatchEvent(new mockChrome.dom.MockEvent("click", { bubbles: true, composed: true }));
+
+    assert.equal(mockChrome.dom.win.__swarmhubUpload.inspect().hasDropzoneCandidate, false);
+
+    const res = await postJson(visual.controlPort, "/file-upload", {
+      paths: ["/files/clip.mp4"],
+    });
+    assert.equal(res.statusCode, 200);
+    assert.equal(res.body.ok, false);
+    assert.equal(res.body.reason, "no_upload_target");
+  } finally {
+    await visual.close();
+    await mockChrome.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("multi-slot uploads: change/unrelated-click clears trackedInput and DOM.setFileInputFiles clears lastFileChooser", async () => {
+  // Part A: trackedInput cleared on change and on unrelated click
+  const { win, doc, bodyEl, MockEvent } = createDomSandbox({ withShowOpenFilePicker: false });
+  const slot1Input = doc.createElement("input");
+  slot1Input.type = "file";
+  const slot2Btn = doc.createElement("button");
+  bodyEl.appendChild(slot1Input);
+  bodyEl.appendChild(slot2Btn);
+
+  slot1Input.click();
+  assert.equal(win.__swarmhubUpload.inspect().hasTrackedInput, true);
+  slot1Input.dispatchEvent(new MockEvent("change", { bubbles: true }));
+  assert.equal(win.__swarmhubUpload.inspect().hasTrackedInput, false);
+
+  slot1Input.click();
+  assert.equal(win.__swarmhubUpload.inspect().hasTrackedInput, true);
+  slot2Btn.dispatchEvent(new MockEvent("click", { bubbles: true }));
+  assert.equal(win.__swarmhubUpload.inspect().hasTrackedInput, false);
+
+  // Part B: CDP DOM.setFileInputFiles by objectId clears state.lastFileChooser
+  const { root, filesDir, clip } = makeTempFilesEnv();
+  const mockChrome = await createUploadMockChrome({ withShowOpenFilePicker: false });
+  const visual = await startVisualProxy({
+    upstreamPort: mockChrome.port,
+    listenPort: 0,
+    controlPort: 0,
+    filesDir,
+    glideDelayMs: 0,
+  });
+
+  const cdpClient = await new Promise((resolve, reject) => {
+    const key = crypto.randomBytes(16).toString("base64");
+    const sock = http.request({
+      host: "127.0.0.1",
+      port: visual.cdpPort,
+      path: "/devtools/browser/B1",
+      headers: {
+        Connection: "Upgrade",
+        Upgrade: "websocket",
+        "Sec-WebSocket-Key": key,
+        "Sec-WebSocket-Version": "13",
+      },
+    });
+    sock.on("upgrade", (_res, socket) => resolve(socket));
+    sock.on("error", reject);
+    sock.end();
+  });
+
+  try {
+    mockChrome.emitBrowserEvent({
+      method: "Target.attachedToTarget",
+      params: { sessionId: "S1", targetInfo: { targetId: "PAGE1", type: "page", url: "https://example.com" } },
+    });
+    await new Promise((r) => setTimeout(r, 30));
+    mockChrome.emitBrowserEvent({
+      sessionId: "S1",
+      method: "Page.fileChooserOpened",
+      params: { frameId: "F1", mode: "selectSingle", backendNodeId: 777 },
+    });
+    await new Promise((r) => setTimeout(r, 30));
+
+    // Standard slot-1 upload uses DOM.setFileInputFiles with objectId (not backendNodeId)
+    const slot1 = mockChrome.dom.doc.createElement("input");
+    slot1.type = "file";
+    mockChrome.dom.bodyEl.appendChild(slot1);
+    const evalObj = await new Promise((resolve) => {
+      const parser = new WsStreamParser(({ opcode, payload }) => {
+        if (opcode === 0x1) {
+          const m = JSON.parse(payload.toString("utf8"));
+          if (m.id === 101) resolve(m.result?.result?.objectId);
+        }
+      });
+      cdpClient.on("data", (d) => parser.push(d));
+      cdpClient.write(
+        encodeWsFrame(
+          JSON.stringify({
+            id: 101,
+            sessionId: "S1",
+            method: "Runtime.evaluate",
+            params: { expression: "document.querySelectorAll('input')[0]", returnByValue: false },
+          }),
+          0x1,
+          true,
+        ),
+      );
+    });
+
+    await new Promise((resolve) => {
+      const parser = new WsStreamParser(({ opcode, payload }) => {
+        if (opcode === 0x1) {
+          const m = JSON.parse(payload.toString("utf8"));
+          if (m.id === 102) resolve();
+        }
+      });
+      cdpClient.on("data", (d) => parser.push(d));
+      cdpClient.write(
+        encodeWsFrame(
+          JSON.stringify({
+            id: 102,
+            sessionId: "S1",
+            method: "DOM.setFileInputFiles",
+            params: { objectId: evalObj, files: [clip] },
+          }),
+          0x1,
+          true,
+        ),
+      );
+    });
+
+    // Remove slot1 so fallback has no DOM input; stale backendNodeId 777 must NOT be reused
+    mockChrome.dom.bodyEl.children = [];
+    const res = await postJson(visual.controlPort, "/file-upload", { paths: ["/files/voice.mp3"] });
+    assert.equal(res.statusCode, 200);
+    assert.equal(res.body.ok, false);
+    assert.equal(res.body.reason, "no_upload_target");
+  } finally {
+    cdpClient.destroy();
+    await visual.close();
+    await mockChrome.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("same-origin iframe input is aggregated in inspect() and receives top-frame staging files", () => {
+  const parent = createDomSandbox();
+  const child = createDomSandbox();
+  parent.win.top = parent.win;
+  child.win.top = parent.win;
+  child.doc.defaultView = child.win;
+
+  const iframe = parent.doc.createElement("iframe");
+  iframe.contentWindow = child.win;
+  parent.bodyEl.appendChild(iframe);
+
+  const throwingIframe = parent.doc.createElement("iframe");
+  throwingIframe.contentWindow = {
+    __swarmhubUpload: {
+      inspect() { throw new Error("cross-origin / detached"); },
+      getTrackedInput() { throw new Error("cross-origin / detached"); },
+    },
+  };
+  parent.bodyEl.appendChild(throwingIframe);
+
+  const childInput = child.doc.createElement("input");
+  childInput.type = "file";
+  childInput.ownerDocument = child.doc;
+  child.bodyEl.appendChild(childInput);
+
+  const events = [];
+  childInput.addEventListener("input", () => events.push("input"));
+  childInput.addEventListener("change", () => events.push("change"));
+
+  childInput.click();
+  const info = parent.win.__swarmhubUpload.inspect();
+  assert.equal(info.hasTrackedInput, true);
+  assert.equal(info.trackedInputSource, "click");
+  assert.equal(parent.win.__swarmhubUpload.getTrackedInput(), childInput);
+
+  const staging = parent.win.__swarmhubUpload.prepareStagingInput();
+  staging.files = [new parent.MockFile(["img"], "avatar.png", { type: "image/png" })];
+
+  // Simulate Runtime.callFunctionOn executing in child frame's context while files are staged in top frame
+  const transferred = child.win.__swarmhubUpload.transferStagingToInput(childInput);
+  assert.equal(transferred.ok, true);
+  assert.deepEqual(Array.from(transferred.fileNames), ["avatar.png"]);
+  assert.equal(childInput.files.length, 1);
+  assert.equal(childInput.files[0].name, "avatar.png");
+  assert.deepEqual(events, ["input", "change"]);
+});
+
+test("concatenated overlay and upload bootstrap scripts parse and execute without ASI TypeError", () => {
+  const dom = createDomSandbox();
+  const noSemicolonPrev = "(() => { window.__prevLoaded = true; })()";
+  const combinedNoSemi = `${noSemicolonPrev}\n${buildUploadInterceptorScript()}`;
+  vm.runInContext(combinedNoSemi, dom.ctx);
+  assert.equal(dom.win.__prevLoaded, true);
+  assert.ok(dom.win.__swarmhubUpload);
+
+  const dom2 = createDomSandbox();
+  const combinedOverlay = `${buildOverlayBootstrapScript({})};\n${buildUploadInterceptorScript()}`;
+  vm.runInContext(combinedOverlay, dom2.ctx);
+  assert.ok(dom2.win.__swarmhubUpload);
+});
+
+test("populateInputObject exception in Strategy 2/4 falls through to subsequent strategies", async () => {
+  const { root, filesDir } = makeTempFilesEnv();
+  try {
+    // Strategy 2 throws -> falls through to Strategy 3 (cdp-file-chooser)
+    const calls = [];
+    const client1 = {
+      async send(method, params) {
+        calls.push({ method, params });
+        if (method === "Runtime.evaluate" && params.expression === "window.__swarmhubUpload.inspect()") {
+          return { result: { value: { hasTrackedInput: true, trackedInputConnected: true } } };
+        }
+        if (method === "Runtime.evaluate" && params.expression === "window.__swarmhubUpload.getTrackedInput()") {
+          return { result: { type: "object", objectId: "stale-tracked-1" } };
+        }
+        if (method === "Runtime.callFunctionOn" && params.objectId === "stale-tracked-1") {
+          throw new Error("Execution context was destroyed");
+        }
+        if (method === "DOM.setFileInputFiles" && params.objectId === "stale-tracked-1") {
+          throw new Error("Execution context was destroyed");
+        }
+        if (method === "Runtime.evaluate" && params.expression === "window.__swarmhubUpload.prepareStagingInput()") {
+          throw new Error("Execution context was destroyed");
+        }
+        return { result: { value: null } };
+      },
+    };
+    const res1 = await executeCdpFileUpload(client1, { id: "PAGE1" }, {
+      filesDir,
+      paths: ["/files/clip.mp4"],
+      lastFileChooser: { backendNodeId: 888, ts: Date.now(), targetId: "PAGE1" },
+    });
+    assert.equal(res1.ok, true);
+    assert.equal(res1.method, "cdp-file-chooser");
+    assert.ok(
+      calls.some((c) => c.method === "Runtime.releaseObject" && c.params?.objectId === "stale-tracked-1"),
+      "stale objectId must be released in finally",
+    );
+
+    // Strategy 4 throws -> falls through to Strategy 5 (dropzone)
+    const client2 = {
+      async send(method, params) {
+        if (method === "Runtime.evaluate" && params.expression === "window.__swarmhubUpload.inspect()") {
+          return { result: { value: { hasTrackedInput: false, hasDropzoneCandidate: true } } };
+        }
+        if (method === "Runtime.evaluate" && params.expression.startsWith("window.__swarmhubUpload.selectBestFileInput")) {
+          return { result: { value: { found: true, inShadowDom: false } } };
+        }
+        if (method === "Runtime.evaluate" && params.expression === "window.__swarmhubUpload.getSelectedInput()") {
+          return { result: { type: "object", objectId: "stale-scan-2" } };
+        }
+        if (method === "DOM.setFileInputFiles" && params.objectId === "stale-scan-2") {
+          throw new Error("Node detached mid-upload");
+        }
+        if (method === "Runtime.evaluate" && params.expression === "window.__swarmhubUpload.prepareStagingInput()") {
+          return { result: { type: "object", objectId: "staging-obj" } };
+        }
+        if (method === "Runtime.callFunctionOn" && params.objectId === "stale-scan-2") {
+          if (params.functionDeclaration.includes("transferStagingToInput")) {
+            throw new Error("Execution context was destroyed");
+          }
+        }
+        if (method === "Runtime.evaluate" && params.expression === "window.__swarmhubUpload.dropFromStaging()") {
+          return { result: { value: { ok: true, fileCount: 1, fileNames: ["clip.mp4"] } } };
+        }
+        return { result: { value: null } };
+      },
+    };
+    const res2 = await executeCdpFileUpload(client2, { id: "PAGE1" }, {
+      filesDir,
+      paths: ["/files/clip.mp4"],
+    });
+    assert.equal(res2.ok, true);
+    assert.equal(res2.method, "dropzone");
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("reused JSON-RPC request IDs in mcp-proxy clear swallowedFileUploadIds and cancel prior timers", async () => {
+  const { root, filesDir } = makeTempFilesEnv();
+  let mockChrome = null;
+  let visual = null;
+  let mcp = null;
+
+  try {
+    mockChrome = await createUploadMockChrome({ withShowOpenFilePicker: false });
+    visual = await startVisualProxy({
+      upstreamPort: mockChrome.port,
+      listenPort: 0,
+      controlPort: 0,
+      filesDir,
+      glideDelayMs: 0,
+    });
+
+    const fakePw = path.join(root, "fake-pw-reused-id.mjs");
+    fs.writeFileSync(
+      fakePw,
+      `
+import readline from "node:readline";
+let callCount = 0;
+const rl = readline.createInterface({ input: process.stdin });
+rl.on("line", (line) => {
+  const msg = JSON.parse(line);
+  if (msg.method === "tools/call" && msg.params?.name === "browser_file_upload") {
+    callCount += 1;
+    if (callCount === 1) {
+      // First call hangs past 40ms timeout -> id 99 gets added to swallowedFileUploadIds
+      return;
+    }
+    // Second call with reused id 99 succeeds quickly before timeout
+    setTimeout(() => {
+      process.stdout.write(JSON.stringify({
+        jsonrpc: "2.0",
+        id: msg.id,
+        result: { content: [{ type: "text", text: "ok-reused-id" }] },
+      }) + "\\n");
+    }, 10);
+  }
+});
+`,
+    );
+
+    mcp = startTestMcpClient({
+      command: process.execPath,
+      args: [fakePw],
+      filesDir,
+      controlPort: visual.controlPort,
+      fileUploadTimeoutMs: 40,
+    });
+
+    // 1. First request with id 99 times out and triggers fallback (which returns error since no target)
+    const firstReply = await mcp.rpc(99, "tools/call", {
+      name: "browser_file_upload",
+      arguments: { paths: ["/files/clip.mp4"] },
+    });
+    assert.equal(firstReply.id, 99);
+    assert.equal(firstReply.result?.isError, true);
+
+    // 2. Reused id 99 must NOT be swallowed by the earlier timeout
+    const secondReply = await mcp.rpc(99, "tools/call", {
+      name: "browser_file_upload",
+      arguments: { paths: ["/files/clip.mp4"] },
+    });
+    assert.equal(secondReply.id, 99);
+    assert.equal(secondReply.result?.isError, undefined);
+    assert.equal(secondReply.result?.content?.[0]?.text, "ok-reused-id");
+  } finally {
+    mcp?.stop();
+    await visual?.close();
+    await mockChrome?.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
 });

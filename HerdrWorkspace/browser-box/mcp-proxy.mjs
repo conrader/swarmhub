@@ -870,6 +870,11 @@ export function startMcpProxy(options = {}) {
         }
         if (msg.id !== undefined && msg.id !== null) {
           const idKey = JSON.stringify(msg.id);
+          swallowedFileUploadIds.delete(idKey);
+          const existing = pendingFileUploads.get(idKey);
+          if (existing?.timer) {
+            clearTimeout(existing.timer);
+          }
           const entry = {
             id: msg.id,
             resolvedPaths,

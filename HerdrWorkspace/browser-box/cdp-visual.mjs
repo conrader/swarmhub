@@ -1302,7 +1302,7 @@ export function startVisualProxy(options = {}) {
     }
 
     function installOverlay(sessionId) {
-      const script = `${buildOverlayBootstrapScript(currentOverlayInit())}\n${buildUploadInterceptorScript()}`;
+      const script = `${buildOverlayBootstrapScript(currentOverlayInit())};\n${buildUploadInterceptorScript()}`;
       sendInternal("Page.addScriptToEvaluateOnNewDocument", { source: script }, sessionId);
       sendInternal("Runtime.evaluate", { expression: script, silent: true }, sessionId);
     }
@@ -1370,10 +1370,16 @@ export function startVisualProxy(options = {}) {
         state.lastActivatedAt = Date.now();
       }
       if (msg.method === "DOM.setFileInputFiles" && state.lastFileChooser) {
-        if (
-          !state.lastFileChooser.backendNodeId ||
-          msg.params?.backendNodeId === state.lastFileChooser.backendNodeId
-        ) {
+        const msgTargetId = sid ? sessionTargetIds.get(sid) : null;
+        const sameSession =
+          !state.lastFileChooser.sessionId ||
+          !sid ||
+          state.lastFileChooser.sessionId === sid;
+        const sameTarget =
+          !state.lastFileChooser.targetId ||
+          !msgTargetId ||
+          state.lastFileChooser.targetId === msgTargetId;
+        if (sameSession || sameTarget) {
           state.lastFileChooser = null;
         }
       }
