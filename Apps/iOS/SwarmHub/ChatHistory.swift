@@ -146,7 +146,7 @@ extension MobileStore {
         // A disjoint tail (e.g. after a long absence) leaves its gap pageable too.
         var before: Int? { ranges.last(where: { $0.lowerBound != Int.min })?.lowerBound }
         var newestID: Int? { ranges.last?.upperBound }
-        private var history: [Int: ChatLine] = [:]
+        private var history: [Int: [ChatLine]] = [:]
         private var rawHistoryItems: [Int: HistoryPage.Item] = [:]
         private var taskStates: [Int: String] = [:]
         private var notices: [ChatLine] = []
@@ -157,10 +157,13 @@ extension MobileStore {
         /// Resolves a server journal row ID to its rendered timeline entry ID, handling both
         /// normal history lines (`h<id>`) and locally-sent bubbles (`local...`).
         func entryID(forJournalID id: Int) -> String? {
-            if let entry = entries.first(where: { $0.line?.journalID == id }) {
+            if let entry = entries.first(where: { $0.line?.journalID == id && $0.line?.role == .person })
+                ?? entries.first(where: { $0.line?.journalID == id }) {
                 return entry.id
             }
-            if let line = history[id], entries.contains(where: { $0.id == line.displayID }) {
+            if let lines = history[id],
+               let line = lines.first(where: { $0.role == .person }) ?? lines.first,
+               entries.contains(where: { $0.id == line.displayID }) {
                 return line.displayID
             }
             if let outgoing = outbox.first(where: { $0.session == session && $0.taskID == id }),
@@ -288,12 +291,15 @@ extension MobileStore {
                 // transcript now hides. Only fill the part we didn't already know.
                 if cursor != nil, previousRanges.contains(where: { $0.contains(item.id) }) { continue }
                 if let known = taskStates[item.id] {
-                    if known == "sent", history[item.id]?.localID != nil, item.state != "sent" { continue }
+                    if known == "sent", history[item.id]?.contains(where: { $0.localID != nil }) == true, item.state != "sent" { continue }
                     if known == "not_sent", item.state != "not_sent", item.state != "sent" { continue }
                 }
-                var line = Transcript.line(item, receiverName: botName)
-                line?.localID = history[item.id]?.localID
-                history[item.id] = line
+                var parsed = Transcript.lines(from: item, receiverName: botName)
+                if let existingLocalID = history[item.id]?.first(where: { $0.localID != nil })?.localID,
+                   let targetIndex = parsed.firstIndex(where: { $0.role == .person }) ?? parsed.indices.first {
+                    parsed[targetIndex].localID = existingLocalID
+                }
+                history[item.id] = parsed.isEmpty ? nil : parsed
                 rawHistoryItems[item.id] = item
                 taskStates[item.id] = item.kind == "task" ? item.state : nil
             }
@@ -308,7 +314,7 @@ extension MobileStore {
                     serverCardClosures[card.journal] = reason.isEmpty ? "Closed" : reason
                 }
             }
-            let since = history.values.map(\.atMs).min() ?? 0
+            let since = history.values.flatMap { $0 }.map(\.atMs).min() ?? 0
             for entry in items where entry.atMs >= since && (entry.kind == "notice" || (entry.kind == "message" && entry.message != nil)) {
                 rawNoticeEntries[entry.id] = entry
             }
@@ -426,9 +432,11 @@ extension MobileStore {
             guard let index = outbox.firstIndex(where: { $0.id == item.id }),
                   outbox[index].tracksReceipt, outbox[index].taskID == row.id, outbox[index].session == item.session else { return false }
             if item.session == session {
-                var line = Transcript.line(row, receiverName: botName)
-                line?.localID = item.id
-                history[row.id] = line
+                var parsed = Transcript.lines(from: row, receiverName: botName)
+                if let targetIndex = parsed.firstIndex(where: { $0.role == .person }) ?? parsed.indices.first {
+                    parsed[targetIndex].localID = item.id
+                }
+                history[row.id] = parsed.isEmpty ? nil : parsed
                 rawHistoryItems[row.id] = row
                 taskStates[row.id] = row.state
             } else if row.state == "sent" {
@@ -477,13 +485,20 @@ extension MobileStore {
                    let baseline = item.baseline {
                     let display = Transcript.task(item.text, id: "", at: 0, state: "sent", fileNames: item.attachments.map(\.name))
                     match = history.keys.filter { id in
-                        guard id > baseline, taskStates[id] == "sent", let row = history[id], row.localID == nil else { return false }
-                        return row.role == .person && row.delivery == nil && row.text == display?.text && row.answering == display?.answering
+                        guard id > baseline, taskStates[id] == "sent", let rows = history[id] else { return false }
+                        return rows.contains { row in
+                            row.localID == nil && row.role == .person && row.delivery == nil
+                                && row.text == display?.text && row.answering == display?.answering
+                        }
                     }.min()
                 }
                 // Bot-scoped receipts follow a globally unique journal ID across launches.
                 if let match, item.session == session || item.session?.core == "", let state = taskStates[match] {
-                    history[match]?.localID = item.id
+                    if var rows = history[match],
+                       let targetIndex = rows.firstIndex(where: { $0.role == .person }) ?? rows.indices.first {
+                        rows[targetIndex].localID = item.id
+                        history[match] = rows
+                    }
                     if item.delivery.isFailure && state != "sent" {
                         // A poll started before the refusal may still describe a pending row.
                         hiddenRefusals.insert(match)
@@ -505,7 +520,9 @@ extension MobileStore {
                         }
                     case "not_sent":
                         var failed = item
-                        if let failure = history[match]?.delivery ?? MessageDelivery(journalState: state) {
+                        let historyFailure = history[match]?.first(where: { $0.role == .person })?.delivery
+                            ?? history[match]?.first?.delivery
+                        if let failure = historyFailure ?? MessageDelivery(journalState: state) {
                             failed.delivery = failure
                         }
                         if let lineID = failed.choiceLineID {
@@ -523,7 +540,7 @@ extension MobileStore {
                             applyChoiceDelivery(tracked.delivery, for: lineID, outboxID: tracked.id, option: option, reviewed: tracked.reviewed)
                         }
                         remaining.append(tracked)
-                        if history[match] != nil { hidden.insert(item.id) }
+                        if let rows = history[match], !rows.isEmpty { hidden.insert(item.id) }
                     }
                 } else {
                     if let lineID = item.choiceLineID {
@@ -553,17 +570,19 @@ extension MobileStore {
             let historyLines: [ChatLine] = history
                 .filter { !hiddenRefusals.contains($0.key) }
                 .sorted { $0.key < $1.key }
-                .map { _, original in
-                    var line = original
-                    if let exchange = line.exchange {
-                        if let matched = exchange.dedupeKeys.compactMap({ noticeExchangesByKey[$0] }).first {
-                            line.exchange = matched.info
-                            consumedNoticeIDs.insert(matched.lineID)
-                        } else if !botName.isEmpty {
-                            line.exchange = exchange.withFallbackReceiver(botName)
+                .flatMap { _, originals in
+                    originals.map { original in
+                        var line = original
+                        if let exchange = line.exchange {
+                            if let matched = exchange.dedupeKeys.compactMap({ noticeExchangesByKey[$0] }).first {
+                                line.exchange = matched.info
+                                consumedNoticeIDs.insert(matched.lineID)
+                            } else if !botName.isEmpty {
+                                line.exchange = exchange.withFallbackReceiver(botName)
+                            }
                         }
+                        return line
                     }
-                    return line
                 }
             let visibleNotices = notices.filter { !consumedNoticeIDs.contains($0.id) }
             var visible = historyLines + visibleNotices

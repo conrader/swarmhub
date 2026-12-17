@@ -45,6 +45,16 @@ struct ChatLine: Identifiable, Equatable, Sendable {
 enum Transcript {
     static let firstTaskMarker = "\n\nMy first message:\n"
     static let instructionsLead = "Standing instructions for this whole conversation:\n"
+    static let deferredBotsLead = "Messages from other bots (no reply needed):"
+    static let deferredNoticesLead = "SwarmHub notices (no reply needed):"
+    static let givenBackLead = "Open hand-offs given back to you after your session ended (they need your report):"
+    static let deferredTaskSeparator = "\n\n---\n\nYour task:\n\n"
+    static let personBackgroundSeparator = "\n\n---\n\nBackground notices (for context; answer the person's message above first):\n\n"
+    static let openTodosLead = "Open persistent Todos (use `todo_list` for the queue):"
+    static let dynamicContextLead = "[SwarmHub current state]"
+    static let matchedPlaybookLead = "[Matched Playbook: "
+    static let carryOverLead = "The chat so far, carried over from your previous session"
+    static let deliveryReadLead = "Read the full task with MCP bot_delivery_read"
 
     /// The first task of a new agent, as the Mac app writes it: the bot's standing instructions, then the message.
     static func firstTask(_ text: String, instructions: String) -> String {
@@ -97,83 +107,569 @@ enum Transcript {
     }
 
     static func lines(from items: [HistoryPage.Item], receiverName: String = "") -> [ChatLine] {
-        items.compactMap { line($0, receiverName: receiverName) }
+        items.flatMap { lines(from: $0, receiverName: receiverName) }
     }
 
-    static func line(_ item: HistoryPage.Item, receiverName: String = "") -> ChatLine? {
+    static func lines(from item: HistoryPage.Item, receiverName: String = "") -> [ChatLine] {
         let id = "h\(item.id)"
         switch item.kind {
         case "task":
             let fileNames = (item.files ?? []).map(\.name)
-            var line = task(item.text, id: id, at: item.atMs, state: item.state, fileNames: fileNames, receiverName: receiverName)
-            line?.journalID = item.id
-            if line?.role == .person {
-                line?.delivery = MessageDelivery(journalState: item.state, detail: item.detail)
-                line?.answerID = item.answerId
+            return tasks(item.text, id: id, at: item.atMs, state: item.state, fileNames: fileNames, receiverName: receiverName).map { original in
+                var line = original
+                line.journalID = item.id
+                if line.role == .person {
+                    line.delivery = MessageDelivery(journalState: item.state, detail: item.detail)
+                    line.answerID = item.answerId
+                }
+                return line
             }
-            return line
         case "reply":
             let (text, choices) = reply(item.text)
-            guard !text.isEmpty || choices != nil else { return nil }
+            guard !text.isEmpty || choices != nil else { return [] }
             let replyToID = item.replyToId ?? item.replyToIds?.first
-            return ChatLine(id: id, role: .bot, text: text, atMs: item.atMs, choices: choices,
-                            journalID: item.id, replyToID: replyToID, replyToExcerpt: item.replyToExcerpt)
+            return [ChatLine(id: id, role: .bot, text: text, atMs: item.atMs, choices: choices,
+                             journalID: item.id, replyToID: replyToID, replyToExcerpt: item.replyToExcerpt)]
         default:
-            return nil
+            return []
         }
     }
 
+    static func line(_ item: HistoryPage.Item, receiverName: String = "") -> ChatLine? {
+        lines(from: item, receiverName: receiverName).first
+    }
+
     static func task(_ raw: String, id: String, at: Int64, state: String, fileNames: [String] = [], receiverName: String = "") -> ChatLine? {
-        var text = raw
-        if text.hasPrefix(instructionsLead), let range = text.range(of: firstTaskMarker) {
-            text = String(text[range.upperBound...])
+        tasks(raw, id: id, at: at, state: state, fileNames: fileNames, receiverName: receiverName).first
+    }
+
+    /// Parses one session journal task row (`kind == "task"`) into one or more `ChatLine`s.
+    /// Batched deferred bot tells/notices (`HerdrWorkspace/src/bots/desk.rs`) and background riders
+    /// expand into individual `.system` bot-exchange cards or compact system lines so they never
+    /// fall through as blue outgoing `.person` chat bubbles.
+    static func tasks(_ raw: String, id: String, at: Int64, state: String, fileNames: [String] = [], receiverName: String = "") -> [ChatLine] {
+        let unwrapped = unwrapTaskEnvelope(raw, id: id, at: at)
+        switch unwrapped {
+        case .standaloneSystem(let line):
+            return [line]
+        case .body(var text):
+            // Person message with trailing background riders (`with_person_deferred`).
+            if let sep = text.range(of: personBackgroundSeparator) {
+                let headRaw = String(text[..<sep.lowerBound])
+                let ridersRaw = stripTrailingWorkspaceFooters(String(text[sep.upperBound...]))
+                let headLines = parseTaskContent(
+                    stripTrailingWorkspaceFooters(headRaw),
+                    id: id,
+                    at: at,
+                    state: state,
+                    fileNames: fileNames,
+                    receiverName: receiverName
+                )
+                let riderLines = parseDeferredGroups(
+                    ridersRaw,
+                    idPrefix: "\(id)#r",
+                    at: at,
+                    receiverName: receiverName
+                )
+                return assignSubIDs(headLines + riderLines, baseID: id)
+            }
+
+            text = stripTrailingWorkspaceFooters(text)
+            return parseTaskContent(text, id: id, at: at, state: state, fileNames: fileNames, receiverName: receiverName)
         }
-        // The workspace's standing notes go before the first thing it types to a new agent: show what follows them.
-        if text.hasPrefix("[SwarmHub notes") {
-            let parts = text.components(separatedBy: "\n\n")
-            if let at = parts.indices.dropFirst().last(where: { !parts[$0].hasPrefix("-") && !parts[$0].hasPrefix(" ") }) {
-                text = parts[at...].joined(separator: "\n\n")
-            } else {
-                return ChatLine(id: id, role: .system, text: "SwarmHub notes for this bot", atMs: at)
+    }
+
+    private enum UnwrappedTask {
+        case standaloneSystem(ChatLine)
+        case body(String)
+    }
+
+    private static func unwrapTaskEnvelope(_ raw: String, id: String, at: Int64) -> UnwrappedTask {
+        var text = raw
+        for _ in 0..<8 {
+            let before = text
+            text = BotExchangeInfo.stripFirstRunPrefix(text)
+
+            if text.hasPrefix(instructionsLead) {
+                if let range = text.range(of: firstTaskMarker) {
+                    text = String(text[range.upperBound...])
+                } else if let next = stripStandingInstructionsToWorkspaceBlock(text) {
+                    text = next
+                }
+            }
+
+            // The workspace's standing notes go before the first thing it types to a new agent: show what follows them.
+            if text.hasPrefix("[SwarmHub notes") {
+                let parts = text.components(separatedBy: "\n\n")
+                if let firstBody = parts.indices.dropFirst().first(where: {
+                    let part = parts[$0]
+                    return !part.isEmpty && !part.hasPrefix("-") && !part.hasPrefix(" ")
+                }) {
+                    text = parts[firstBody...].joined(separator: "\n\n")
+                } else {
+                    return .standaloneSystem(ChatLine(id: id, role: .system, text: "SwarmHub notes for this bot", atMs: at))
+                }
+            }
+
+            // Leading unanswered-user-questions rider injected by `desk.rs:2729` ahead of an outcome.
+            if text.hasPrefix("[SwarmHub] Unanswered user message(s):"),
+               let split = text.range(of: "\n\n") {
+                let remainder = String(text[split.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+                if !remainder.isEmpty {
+                    text = remainder
+                }
+            }
+
+            // Carry-over summary prepended on model switch (`quota_fallback.rs:906`).
+            if text.hasPrefix(carryOverLead), let split = text.range(of: "\n\n---\n\n") {
+                text = String(text[split.upperBound...])
+            }
+
+            // Leading `[Matched Playbook: ...]` metadata blocks (`playbooks.rs:143`).
+            if text.hasPrefix(matchedPlaybookLead) {
+                if let stripped = stripLeadingMatchedPlaybooks(text) {
+                    text = stripped
+                } else {
+                    return .standaloneSystem(ChatLine(id: id, role: .system, text: "Matched playbook", atMs: at))
+                }
+            }
+
+            // Leading `[SwarmHub message #<id>]\n` tag prepended to person turns (`main.rs:3500`).
+            if let stripped = stripSwarmHubMessageTag(text) {
+                text = stripped
+            }
+
+            // The workspace adds the person's time zone to what is typed; it is not part of what they wrote.
+            text = stripProfile(text)
+            if text == before { break }
+        }
+        return .body(text)
+    }
+
+    private static let playbookHeadings = [
+        "## Canonical State",
+        "## Preflight (run before delegating or reporting a block)",
+        "## Steps",
+        "## Known Error Recovery",
+    ]
+
+    private static func stripSwarmHubMessageTag(_ text: String) -> String? {
+        let prefix = "[SwarmHub message #"
+        guard text.hasPrefix(prefix), let close = text.range(of: "]\n") else { return nil }
+        let idSlice = text[text.index(text.startIndex, offsetBy: prefix.count)..<close.lowerBound]
+        guard !idSlice.isEmpty, idSlice.allSatisfy(\.isNumber) else { return nil }
+        return String(text[close.upperBound...])
+    }
+
+    private static func stripStandingInstructionsToWorkspaceBlock(_ text: String) -> String? {
+        guard text.hasPrefix(instructionsLead) else { return nil }
+        let afterLead = String(text.dropFirst(instructionsLead.count))
+        let searchRegion: String
+        let trailingBackground: String
+        if let sep = afterLead.range(of: personBackgroundSeparator) {
+            searchRegion = String(afterLead[..<sep.lowerBound])
+            trailingBackground = String(afterLead[sep.lowerBound...])
+        } else {
+            searchRegion = afterLead
+            trailingBackground = ""
+        }
+        let parts = searchRegion.components(separatedBy: "\n\n")
+        guard parts.count >= 2 else { return nil }
+        for index in 1..<parts.count {
+            let candidate = parts[index]
+            if isWorkspaceBlockStart(candidate) {
+                return parts[index...].joined(separator: "\n\n") + trailingBackground
             }
         }
-        // The workspace adds the person's time zone to what is typed; it is not part of what they wrote.
-        text = stripProfile(text)
+        return nil
+    }
+
+    private static func stripLeadingMatchedPlaybooks(_ text: String) -> String? {
+        // Never scan past a person message into trailing `Background notices` riders.
+        if let sep = text.range(of: personBackgroundSeparator) {
+            let head = String(text[..<sep.lowerBound])
+            let suffix = String(text[sep.lowerBound...])
+            guard let strippedHead = stripLeadingMatchedPlaybooksFromHead(head) else { return nil }
+            return strippedHead + suffix
+        }
+        return stripLeadingMatchedPlaybooksFromHead(text)
+    }
+
+    private static func stripLeadingMatchedPlaybooksFromHead(_ text: String) -> String? {
+        let parts = text.components(separatedBy: "\n\n")
+        guard parts.count >= 2 else { return nil }
+        // Prefer jumping straight to the next unmistakable workspace/exchange block or `[SwarmHub message #...]` tag when present.
+        for index in 1..<parts.count {
+            let candidate = parts[index]
+            if candidate == "---" { break }
+            if stripSwarmHubMessageTag(candidate) != nil
+                || (isWorkspaceBlockStart(candidate)
+                    && !candidate.hasPrefix(matchedPlaybookLead)
+                    && !candidate.hasPrefix("[STALE PLAYBOOK"))
+            {
+                return parts[index...].joined(separator: "\n\n")
+            }
+        }
+        // Otherwise consume leading `[Matched Playbook: ...]` block(s) ahead of a person message,
+        // handling both single-paragraph playbooks and multi-paragraph structured playbooks
+        // (`## Canonical State` .. `## Known Error Recovery`), without swallowing the person's text.
+        var index = 0
+        while index < parts.count && parts[index].hasPrefix(matchedPlaybookLead) {
+            let headerParagraph = parts[index]
+            let isStructured = headerParagraph.contains("\n## Canonical State")
+                || (index + 1 < parts.count && parts[index + 1].hasPrefix("## Canonical State"))
+            index += 1
+
+            // Multiple matched playbooks are always adjacent at the front; consume up to the next header.
+            if let nextPlaybook = parts[index...].firstIndex(where: { $0.hasPrefix(matchedPlaybookLead) }) {
+                index = nextPlaybook
+                continue
+            }
+
+            if index < parts.count && parts[index].hasPrefix("[STALE PLAYBOOK") {
+                index += 1
+            }
+
+            if isStructured {
+                var nextHeadingSlot = headerParagraph.contains("\n## Canonical State") ? 1 : 0
+                while index < parts.count && nextHeadingSlot < playbookHeadings.count {
+                    let remainingHeadings = playbookHeadings[nextHeadingSlot...]
+                    if let matchedOffset = remainingHeadings.indices.first(where: { hIdx in
+                        parts[index].hasPrefix(playbookHeadings[hIdx])
+                    }) {
+                        index += 1
+                        nextHeadingSlot = matchedOffset + 1
+                    } else if let futureHeadingIdx = parts[(index + 1)...].firstIndex(where: { part in
+                        remainingHeadings.contains(where: { part.hasPrefix($0) })
+                    }) {
+                        index = futureHeadingIdx
+                    } else {
+                        break
+                    }
+                }
+            }
+        }
+        guard index < parts.count else { return nil }
+        let remainder = parts[index...].joined(separator: "\n\n").trimmingCharacters(in: .whitespacesAndNewlines)
+        return remainder.isEmpty ? nil : remainder
+    }
+
+    private static func stripTrailingWorkspaceFooters(_ text: String) -> String {
+        var result = text
+        for _ in 0..<4 {
+            let before = result
+            result = stripTrailingTodoBlock(result)
+            result = stripTrailingDynamicContextBlock(result)
+            if result == before { break }
+        }
+        return result
+    }
+
+    private static func stripTrailingTodoBlock(_ text: String) -> String {
+        let marker = "\n\n" + openTodosLead
+        guard let range = text.range(of: marker, options: .backwards) else { return text }
+        let afterHeader = String(text[range.upperBound...])
+        let lines = afterHeader.components(separatedBy: "\n")
+        guard let firstLine = lines.first, firstLine.trimmingCharacters(in: .whitespaces).isEmpty else { return text }
+        // Verify that the lines following the marker belong to the todo footer (bullets / closing agent hint).
+        var idx = 1
+        while idx < lines.count {
+            let trimmed = lines[idx].trimmingCharacters(in: .whitespaces)
+            if trimmed.isEmpty || trimmed.hasPrefix("- ") || trimmed.hasPrefix("Before finishing your turn, ") {
+                idx += 1
+            } else {
+                break
+            }
+        }
+        let head = String(text[..<range.lowerBound])
+        if idx >= lines.count {
+            return head.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        let tail = lines[idx...].joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+        return tail.isEmpty ? head.trimmingCharacters(in: .whitespacesAndNewlines) : head + "\n\n" + tail
+    }
+
+    private static func stripTrailingDynamicContextBlock(_ text: String) -> String {
+        let marker = "\n\n" + dynamicContextLead
+        guard let range = text.range(of: marker, options: .backwards) else { return text }
+        let head = String(text[..<range.lowerBound])
+        let afterMarker = String(text[range.upperBound...])
+        guard afterMarker.isEmpty || afterMarker.hasPrefix("\n") else { return text }
+        if let nextParagraph = afterMarker.range(of: "\n\n") {
+            let tail = String(afterMarker[nextParagraph.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+            if tail.isEmpty || tail.hasPrefix("Before finishing your turn, ") {
+                return head.trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+            return head + "\n\n" + tail
+        }
+        return head.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private static func parseTaskContent(_ raw: String, id: String, at: Int64, state: String, fileNames: [String], receiverName: String) -> [ChatLine] {
+        let unwrapped = unwrapTaskEnvelope(raw, id: id, at: at)
+        let text: String
+        switch unwrapped {
+        case .standaloneSystem(let line):
+            return [line]
+        case .body(let body):
+            text = stripTrailingWorkspaceFooters(body)
+        }
+
+        // Deferred rider batch (standalone OR followed by `\n\n---\n\nYour task:\n\n<primary>`).
+        if startsWithDeferredGroupHeader(text) {
+            if let sep = text.range(of: deferredTaskSeparator) {
+                let deferredPart = String(text[..<sep.lowerBound])
+                let primaryPart = String(text[sep.upperBound...])
+                let riderLines = parseDeferredGroups(deferredPart, idPrefix: "\(id)#", at: at, receiverName: receiverName)
+                let primaryLines = parseTaskContent(primaryPart, id: id, at: at, state: state, fileNames: fileNames, receiverName: receiverName)
+                return assignSubIDs(riderLines + primaryLines, baseID: id)
+            } else {
+                let riderLines = parseDeferredGroups(text, idPrefix: "\(id)#", at: at, receiverName: receiverName)
+                return assignSubIDs(riderLines, baseID: id)
+            }
+        }
+
+        // Merged workspace notices/outcomes joined by `SECTION = "\n\n---\n\n"` (`desk.rs:2803`).
+        if text.contains("\n\n---\n\n") {
+            let sections = text.components(separatedBy: "\n\n---\n\n")
+            if sections.count > 1, sections.allSatisfy({ isWorkspaceTaskSection($0, receiverName: receiverName) }) {
+                let parsed = sections.flatMap { section in
+                    parseSingleTask(
+                        section.trimmingCharacters(in: .whitespacesAndNewlines),
+                        id: id,
+                        at: at,
+                        state: state,
+                        fileNames: [],
+                        receiverName: receiverName
+                    )
+                }
+                if !parsed.isEmpty {
+                    return assignSubIDs(parsed, baseID: id)
+                }
+            }
+        }
+
+        return parseSingleTask(text, id: id, at: at, state: state, fileNames: fileNames, receiverName: receiverName)
+    }
+
+    private static func parseSingleTask(_ text: String, id: String, at: Int64, state: String, fileNames: [String], receiverName: String) -> [ChatLine] {
         let normalized = BotExchangeInfo.stripFirstRunPrefix(text)
         if let exchange = BotExchangeInfo.parseJournalTask(normalized, receiverName: receiverName) {
             let lead = workspaceLead(normalized) ?? exchange.routeTitle
-            return ChatLine(id: id, role: .system, text: lead, atMs: at, exchange: exchange)
+            return [ChatLine(id: id, role: .system, text: lead, atMs: at, exchange: exchange)]
         }
         // A task the workspace typed by itself: a check-in, a goal step, a mission cycle.
         if let lead = workspaceLead(normalized) {
-            return ChatLine(id: id, role: .system, text: lead, atMs: at)
+            return [ChatLine(id: id, role: .system, text: lead, atMs: at)]
+        }
+        if normalized.hasPrefix(deliveryReadLead) {
+            return [ChatLine(id: id, role: .system, text: "SwarmHub task delivery", atMs: at)]
         }
         let pending = ["pending", "not_sent", "start_not_observed", "unconfirmed"].contains(state)
         if let split = splitAnswerQuote(text) {
-            return ChatLine(id: id, role: .person, text: split.body, atMs: at, answering: split.answering, pending: pending)
+            return [ChatLine(id: id, role: .person, text: split.body, atMs: at, answering: split.answering, pending: pending)]
         }
+        var mutableText = text
         var attachmentNames: [String] = []
         let attachedMarker = "\n\nAttached files (name and terminal path):\n"
-        if let range = text.range(of: attachedMarker) {
-            let jsonPart = String(text[range.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+        if let range = mutableText.range(of: attachedMarker) {
+            let jsonPart = String(mutableText[range.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
             if let data = jsonPart.data(using: .utf8),
                let rows = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] {
                 let parsed = rows.compactMap { $0["name"] as? String }
                 if parsed.count == rows.count {
                     attachmentNames = parsed
-                    text = String(text[..<range.lowerBound])
+                    mutableText = String(mutableText[..<range.lowerBound])
                 }
             }
         }
         if !fileNames.isEmpty {
             attachmentNames = fileNames
         }
-        var trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        var trimmed = mutableText.trimmingCharacters(in: .whitespacesAndNewlines)
         if !attachmentNames.isEmpty && trimmed == TaskAttachment.emptyTextFallback {
             trimmed = ""
         }
-        guard !trimmed.isEmpty || !attachmentNames.isEmpty else { return nil }
-        return ChatLine(id: id, role: .person, text: trimmed, atMs: at, pending: pending, attachmentNames: attachmentNames)
+        guard !trimmed.isEmpty || !attachmentNames.isEmpty else { return [] }
+        return [ChatLine(id: id, role: .person, text: trimmed, atMs: at, pending: pending, attachmentNames: attachmentNames)]
+    }
+
+    private enum DeferredGroupKind {
+        case givenBack, botMessages, notices
+
+        var fallbackLabel: String {
+            switch self {
+            case .givenBack: "Open hand-off"
+            case .botMessages: "Message from another bot"
+            case .notices: "SwarmHub notice"
+            }
+        }
+    }
+
+    private static func deferredGroupHeader(_ line: String) -> DeferredGroupKind? {
+        switch line {
+        case deferredBotsLead: .botMessages
+        case deferredNoticesLead: .notices
+        case givenBackLead: .givenBack
+        default: nil
+        }
+    }
+
+    private static func startsWithDeferredGroupHeader(_ text: String) -> Bool {
+        guard let newline = text.firstIndex(of: "\n") else { return false }
+        let firstLine = String(text[..<newline])
+        return deferredGroupHeader(firstLine) != nil
+    }
+
+    private static func isDeferredItemStart(_ text: String) -> Bool {
+        let normalized = BotExchangeInfo.stripFirstRunPrefix(text)
+        let prefixes = [
+            "[Message from the bot ",
+            "[Answer from the bot ",
+            "[Report from the bot ",
+            "[Open hand-off, from SwarmHub]",
+            "[From SwarmHub]",
+            "[Message from ",
+            "[SwarmHub ",
+            "[SwarmHub]",
+            "[Planned check-in",
+            "[Mission cycle ",
+            "[Goal step ",
+            deliveryReadLead,
+        ]
+        return prefixes.contains(where: { normalized.hasPrefix($0) })
+    }
+
+    private static func isWorkspaceBlockStart(_ text: String) -> Bool {
+        if deferredGroupHeader(text) != nil || startsWithDeferredGroupHeader(text) || isDeferredItemStart(text) {
+            return true
+        }
+        let prefixes = [
+            "[SwarmHub notes",
+            matchedPlaybookLead,
+            "FIRST run: ",
+            carryOverLead,
+            deliveryReadLead,
+        ]
+        return prefixes.contains(where: { text.hasPrefix($0) })
+    }
+
+    private static func isWorkspaceTaskSection(_ text: String, receiverName: String) -> Bool {
+        let normalized = BotExchangeInfo.stripFirstRunPrefix(text.trimmingCharacters(in: .whitespacesAndNewlines))
+        return BotExchangeInfo.parseJournalTask(normalized, receiverName: receiverName) != nil
+            || workspaceLead(normalized) != nil
+            || normalized.hasPrefix(deliveryReadLead)
+    }
+
+    private static func parseDeferredGroups(_ raw: String, idPrefix: String, at: Int64, receiverName: String) -> [ChatLine] {
+        let paragraphs = raw.components(separatedBy: "\n\n")
+        var currentGroup: DeferredGroupKind?
+        var currentItem: String?
+        var currentItemGroup: DeferredGroupKind?
+        var items: [(text: String, group: DeferredGroupKind?)] = []
+
+        func flush() {
+            if let existing = currentItem?.trimmingCharacters(in: .whitespacesAndNewlines), !existing.isEmpty {
+                items.append((existing, currentItemGroup))
+            }
+            currentItem = nil
+            currentItemGroup = nil
+        }
+
+        for rawParagraph in paragraphs {
+            var paragraph = rawParagraph.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !paragraph.isEmpty else { continue }
+
+            if let headerGroup = deferredGroupHeader(paragraph) {
+                flush()
+                currentGroup = headerGroup
+                continue
+            }
+
+            // Also handle a single-newline header followed immediately by its first item.
+            if let newline = paragraph.firstIndex(of: "\n"),
+               let headerGroup = deferredGroupHeader(String(paragraph[..<newline])) {
+                flush()
+                currentGroup = headerGroup
+                paragraph = String(paragraph[paragraph.index(after: newline)...]).trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !paragraph.isEmpty else { continue }
+            }
+
+            if isDeferredItemStart(paragraph) {
+                flush()
+                currentItem = paragraph
+                currentItemGroup = currentGroup
+            } else if let existing = currentItem {
+                currentItem = existing + "\n\n" + paragraph
+            } else {
+                currentItem = paragraph
+                currentItemGroup = currentGroup
+            }
+        }
+        flush()
+
+        var out: [ChatLine] = []
+        for (index, item) in items.enumerated() {
+            let subID = "\(idPrefix)\(index)"
+            let normalized = BotExchangeInfo.stripFirstRunPrefix(item.text).trimmingCharacters(in: .whitespacesAndNewlines)
+            if let exchange = BotExchangeInfo.parseJournalTask(normalized, receiverName: receiverName) {
+                let lead = workspaceLead(normalized) ?? exchange.routeTitle
+                out.append(ChatLine(id: subID, role: .system, text: lead, atMs: at, exchange: exchange))
+            } else if let lead = workspaceLead(normalized) {
+                out.append(ChatLine(id: subID, role: .system, text: lead, atMs: at))
+            } else if normalized.hasPrefix(deliveryReadLead) {
+                out.append(ChatLine(id: subID, role: .system, text: "SwarmHub task delivery", atMs: at))
+            } else {
+                let cleaned = BotExchangeInfo.cleanBody(normalized)
+                let summary = cleaned
+                    .components(separatedBy: .newlines)
+                    .map { $0.trimmingCharacters(in: .whitespaces) }
+                    .first(where: { !$0.isEmpty }) ?? item.group?.fallbackLabel ?? "SwarmHub notice"
+                out.append(ChatLine(id: subID, role: .system, text: String(summary.prefix(140)), atMs: at))
+            }
+        }
+        if out.isEmpty, let currentGroup {
+            out.append(ChatLine(id: "\(idPrefix)0", role: .system, text: currentGroup.fallbackLabel, atMs: at))
+        }
+        return out
+    }
+
+    private static func assignSubIDs(_ lines: [ChatLine], baseID: String) -> [ChatLine] {
+        guard lines.count > 1 else {
+            guard var only = lines.first else { return [] }
+            if only.id != baseID {
+                only = ChatLine(
+                    id: baseID, role: only.role, text: only.text, atMs: only.atMs,
+                    answering: only.answering, choices: only.choices, pending: only.pending,
+                    delivery: only.delivery, localID: only.localID, journalID: only.journalID,
+                    replyToID: only.replyToID, replyToExcerpt: only.replyToExcerpt,
+                    answerID: only.answerID, attachments: only.attachments,
+                    attachmentNames: only.attachmentNames, exchange: only.exchange
+                )
+            }
+            return [only]
+        }
+        let hasSinglePerson = lines.filter { $0.role == .person }.count == 1
+        var systemIndex = 0
+        return lines.enumerated().map { idx, line in
+            let newID: String
+            if hasSinglePerson && line.role == .person {
+                newID = baseID
+            } else if hasSinglePerson {
+                newID = "\(baseID)#r\(systemIndex)"
+                systemIndex += 1
+            } else {
+                newID = "\(baseID)#\(idx)"
+            }
+            return ChatLine(
+                id: newID, role: line.role, text: line.text, atMs: line.atMs,
+                answering: line.answering, choices: line.choices, pending: line.pending,
+                delivery: line.delivery, localID: line.localID, journalID: line.journalID,
+                replyToID: line.replyToID, replyToExcerpt: line.replyToExcerpt,
+                answerID: line.answerID, attachments: line.attachments,
+                attachmentNames: line.attachmentNames, exchange: line.exchange
+            )
+        }
     }
 
     static func stripProfile(_ text: String) -> String {
@@ -238,9 +734,14 @@ enum Transcript {
         guard inside.contains("SwarmHub") || inside.hasPrefix("Message from the bot") else { return nil }
         let label = inside.replacingOccurrences(of: ", from SwarmHub", with: "")
             .replacingOccurrences(of: ", passed on by SwarmHub", with: "")
-        if label == "From SwarmHub" {
+        if label == "From SwarmHub" || label == "SwarmHub" {
             let rest = text[text.index(after: close)...].trimmingCharacters(in: .whitespacesAndNewlines)
-            return String(rest.prefix(140))
+            let firstLine = rest.components(separatedBy: .newlines)
+                .map { $0.trimmingCharacters(in: .whitespaces) }
+                .first(where: { !$0.isEmpty }) ?? rest
+            if !firstLine.isEmpty {
+                return String(firstLine.prefix(140))
+            }
         }
         return String(label.prefix(140))
     }

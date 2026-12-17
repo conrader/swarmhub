@@ -469,7 +469,8 @@ enum BotListModel {
         let line: ChatLine?
         switch last.kind {
         case "task", "reply":
-            line = Transcript.line(HistoryPage.Item(id: 0, kind: last.kind, state: last.state, text: last.text, atMs: last.atMs))
+            let parsed = Transcript.lines(from: HistoryPage.Item(id: 0, kind: last.kind, state: last.state, text: last.text, atMs: last.atMs))
+            line = parsed.first(where: { $0.role == .person }) ?? parsed.last
         default:
             line = Transcript.line(BotHistory.Entry(id: 0, kind: last.kind, text: last.text, atMs: last.atMs, unread: false))
         }

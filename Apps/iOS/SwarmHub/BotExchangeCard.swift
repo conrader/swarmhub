@@ -123,12 +123,27 @@ struct BotExchangeInfo: Equatable, Sendable {
         return (routePart, "", kindPart.lowercased())
     }
 
-    /// Strips leading `"FIRST run: ... bot accept <id>\n"` wrapper on hand-off tasks.
+    /// Strips leading `"FIRST run: ... bot accept <id>\n"` wrapper on hand-off tasks, including when
+    /// deferred riders, playbooks, or standing notes immediately follow it (`HerdrWorkspace/src/bots/desk.rs`).
     static func stripFirstRunPrefix(_ text: String) -> String {
         guard text.hasPrefix("FIRST run: "),
               let newline = text.firstIndex(of: "\n") else { return text }
         let rest = String(text[text.index(after: newline)...])
-        if rest.hasPrefix("[Message from the bot ") {
+        let workspaceStarts = [
+            "[Message from the bot ",
+            "[Answer from the bot ",
+            "[Report from the bot ",
+            "[Open hand-off, from SwarmHub]",
+            "[From SwarmHub]",
+            "[Matched Playbook: ",
+            "[SwarmHub ",
+            "Standing instructions for this whole conversation:\n",
+            "Messages from other bots (no reply needed):\n",
+            "SwarmHub notices (no reply needed):\n",
+            "Open hand-offs given back to you after your session ended (they need your report):\n",
+            "Read the full task with MCP bot_delivery_read",
+        ]
+        if workspaceStarts.contains(where: { rest.hasPrefix($0) }) {
             return rest
         }
         return text
@@ -316,7 +331,11 @@ struct BotExchangeInfo: Equatable, Sendable {
         let lines = text.components(separatedBy: "\n")
         for line in lines {
             let trimmed = line.trimmingCharacters(in: .whitespaces)
-            if trimmed == "---" {
+            if trimmed == "---"
+                || trimmed == "Standing instructions for this whole conversation:"
+                || trimmed.hasPrefix("[SwarmHub notes for the bot")
+                || trimmed.hasPrefix("[SwarmHub current state]")
+                || trimmed.hasPrefix("Open persistent Todos (use `todo_list` for the queue):") {
                 break
             }
             if isAgentInstructionLine(trimmed) {
@@ -336,6 +355,7 @@ struct BotExchangeInfo: Equatable, Sendable {
             "(For your information:",
             "(Do not send it ",
             "(Your session ended before ",
+            "Before acting, recover the original user decision",
             "Before finishing your turn,",
             "Background notices (for context;",
             "Other bots here:",
