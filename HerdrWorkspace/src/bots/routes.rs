@@ -114,6 +114,7 @@ fn directory(db: &rusqlite::Connection) -> rusqlite::Result<Value> {
     let bots = super::all(db)?;
     let settings = Settings::load(db)?;
     let warnings = super::stalls::warnings(db, crate::history::now(), &settings, None)?;
+    let bot_agents = agents_by_bot(db, &bots)?;
     let mut listed = Vec::with_capacity(bots.len());
     for bot in &bots {
         let (unread, planned, promised, waiting): (i64, i64, i64, i64) = db.query_row(
@@ -129,7 +130,8 @@ fn directory(db: &rusqlite::Connection) -> rusqlite::Result<Value> {
         view["checkins"] = planned.into();
         view["promises"] = promised.into();
         view["open_exchanges"] = waiting.into();
-        view["last"] = last_line(db, bot)?;
+        let agents = bot_agents.get(&bot.id).map(Vec::as_slice).unwrap_or(&[]);
+        view["last"] = last_line(db, bot, agents)?;
         view["warnings"] = json!(warnings.iter().filter(|w| w.bot == bot.id).collect::<Vec<_>>());
         view["quota_fallback"] = super::quota_fallback::view(db, &bot.id)?.unwrap_or(Value::Null);
         listed.push(view);
@@ -145,17 +147,171 @@ fn directory(db: &rusqlite::Connection) -> rusqlite::Result<Value> {
 /// A conversation line kept for the list is cut to this many characters.
 const LAST_CHARS: usize = 600;
 
+/// Maps each registered bot id to all `journal.agent` names that can carry its conversation:
+/// its current `agent_name`, any earlier name sharing its `-<id-prefix>` suffix after a rename
+/// (matching `bots::of_agent`), and any non-helper launch bound to it via `parent_bot_id`.
+fn agents_by_bot(
+    db: &rusqlite::Connection,
+    bots: &[Bot],
+) -> rusqlite::Result<std::collections::HashMap<String, Vec<String>>> {
+    let mut map: std::collections::HashMap<String, Vec<String>> = bots
+        .iter()
+        .map(|bot| (bot.id.clone(), vec![bot.agent_name.clone()]))
+        .collect();
+    if bots.is_empty() {
+        return Ok(map);
+    }
+    // Single indexed scan over `journal_parent_bot` for all non-helper rows with an explicit `parent_bot_id`.
+    let mut by_parent_stmt = db.prepare_cached(
+        "SELECT DISTINCT j.parent_bot_id, j.agent FROM journal j
+         WHERE j.parent_bot_id IS NOT NULL
+           AND NOT EXISTS (SELECT 1 FROM helpers h WHERE h.launch = j.id)",
+    )?;
+    let mut non_helper_parents_by_agent: std::collections::HashMap<String, std::collections::HashSet<String>> =
+        std::collections::HashMap::new();
+    let parent_rows = by_parent_stmt.query_map([], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+    })?;
+    for row in parent_rows {
+        let (parent_bot_id, agent) = row?;
+        non_helper_parents_by_agent
+            .entry(agent.clone())
+            .or_default()
+            .insert(parent_bot_id.clone());
+        if bots.iter().any(|b| b.id == parent_bot_id)
+            && !bots.iter().any(|other| other.id != parent_bot_id && other.agent_name == agent)
+        {
+            let list = map.entry(parent_bot_id).or_default();
+            if !list.contains(&agent) {
+                list.push(agent);
+            }
+        }
+    }
+
+    // Track agents that have helper launches so pure-helper agents are excluded before `last_line`.
+    let helper_agents: std::collections::HashSet<String> = db
+        .prepare_cached("SELECT DISTINCT j.agent FROM helpers h JOIN journal j ON j.id = h.launch")?
+        .query_map([], |row| row.get(0))?
+        .collect::<Result<_, _>>()?;
+    let mut has_non_helper_launch_stmt = db.prepare_cached(
+        "SELECT 1 FROM journal l
+         WHERE l.agent = ?1
+           AND l.launch_key IS NOT NULL
+           AND NOT EXISTS (SELECT 1 FROM helpers h WHERE h.launch = l.id)
+         LIMIT 1",
+    )?;
+
+    // Index skip-scan over `journal_conversation_by_agent(agent, id) WHERE kind IN ('task', 'reply')`
+    // so we collect distinct agent names in O(distinct_agents * log N) without scanning journal rows.
+    let mut distinct_stmt = db.prepare_cached(
+        "WITH RECURSIVE agents(agent) AS (
+            SELECT min(agent) FROM journal WHERE kind IN ('task','reply')
+            UNION ALL
+            SELECT (
+                SELECT min(agent) FROM journal
+                WHERE kind IN ('task','reply') AND agent > agents.agent
+            )
+            FROM agents
+            WHERE agents.agent IS NOT NULL
+        )
+        SELECT agent FROM agents WHERE agent IS NOT NULL",
+    )?;
+    let journal_agents: Vec<String> = distinct_stmt
+        .query_map([], |row| row.get(0))?
+        .collect::<Result<_, _>>()?;
+
+    for agent in journal_agents {
+        let owner = bots
+            .iter()
+            .find(|bot| bot.agent_name == agent)
+            .or_else(|| {
+                if !agent.contains('-') {
+                    return None;
+                }
+                let tail = super::suffix(&agent);
+                if tail.is_empty() {
+                    return None;
+                }
+                bots.iter()
+                    .find(|bot| bot.agent_name.contains('-') && super::suffix(&bot.agent_name) == tail)
+            });
+        if let Some(bot) = owner {
+            if map.get(&bot.id).is_some_and(|list| list.contains(&agent)) {
+                continue;
+            }
+            if non_helper_parents_by_agent
+                .get(&agent)
+                .is_some_and(|parents| !parents.contains(&bot.id))
+            {
+                continue;
+            }
+            if helper_agents.contains(&agent) && !has_non_helper_launch_stmt.exists([&agent])? {
+                continue;
+            }
+            map.entry(bot.id.clone()).or_default().push(agent);
+        }
+    }
+
+    Ok(map)
+}
+
+/// Newest non-helper conversation line (`task`/`reply`) in `journal` for one candidate `agent` name of `bot`.
+fn newest_said_for_agent(
+    db: &rusqlite::Connection,
+    agent: &str,
+    bot_id: &str,
+) -> rusqlite::Result<Option<(String, String, String, i64, i64)>> {
+    use rusqlite::OptionalExtension;
+    db.prepare_cached(
+        "SELECT j.kind, j.state, j.text, j.at_ms, j.id
+         FROM journal j
+         WHERE j.agent = ?1
+           AND j.kind IN ('task', 'reply')
+           AND (j.parent_bot_id IS NULL OR j.parent_bot_id = ?2)
+           AND NOT EXISTS (SELECT 1 FROM helpers h WHERE h.launch = j.id)
+           AND (j.reply_for IS NULL OR NOT EXISTS (
+               SELECT 1 FROM journal hl
+               WHERE hl.launch_key = j.reply_for
+                 AND (EXISTS (SELECT 1 FROM helpers h WHERE h.launch = hl.id)
+                      OR (hl.parent_bot_id IS NOT NULL AND hl.parent_bot_id != ?2))
+           ))
+           AND (j.address IS NULL OR j.created_ms IS NULL OR NOT EXISTS (
+               SELECT 1 FROM journal hl
+               WHERE hl.agent = j.agent
+                 AND hl.launch_key IS NOT NULL
+                 AND hl.core_id = j.core_id
+                 AND hl.address = j.address
+                 AND hl.created_ms = j.created_ms
+                 AND (EXISTS (SELECT 1 FROM helpers h WHERE h.launch = hl.id)
+                      OR (hl.parent_bot_id IS NOT NULL AND hl.parent_bot_id != ?2))
+           ))
+         ORDER BY j.id DESC
+         LIMIT 1",
+    )?
+    .query_row(rusqlite::params![agent, bot_id], |row| {
+        Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?))
+    })
+    .optional()
+}
+
 /// The newest line of the bot's conversation for the phone's list: what its agent was told or answered, or the
 /// workspace's newest line in its history, whichever is later. A first task loses the standing instructions
 /// before the person's words. Null for a bot with neither.
-fn last_line(db: &rusqlite::Connection, bot: &Bot) -> rusqlite::Result<Value> {
+fn last_line(db: &rusqlite::Connection, bot: &Bot, agents: &[String]) -> rusqlite::Result<Value> {
     use rusqlite::OptionalExtension;
-    let said: Option<(String, String, String, i64)> = db
-        .prepare_cached(
-            "SELECT kind,state,text,at_ms FROM journal WHERE agent=?1 AND kind IN ('task','reply') ORDER BY id DESC LIMIT 1",
-        )?
-        .query_row([&bot.agent_name], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)))
-        .optional()?;
+    let mut said: Option<(String, String, String, i64, i64)> = None;
+    let fallback = std::slice::from_ref(&bot.agent_name);
+    for agent in if agents.is_empty() { fallback } else { agents } {
+        if let Some(row) = newest_said_for_agent(db, agent, &bot.id)? {
+            let newer = match &said {
+                None => true,
+                Some(best) => (row.3, row.4) > (best.3, best.4),
+            };
+            if newer {
+                said = Some(row);
+            }
+        }
+    }
     let noted: Option<(String, String, i64)> = db
         // Only what the phone's chat shows from the bot's history: its notices.
         .prepare_cached("SELECT kind,text,at_ms FROM bot_history WHERE bot=?1 AND kind='notice' ORDER BY id DESC LIMIT 1")?
@@ -163,7 +319,7 @@ fn last_line(db: &rusqlite::Connection, bot: &Bot) -> rusqlite::Result<Value> {
         .optional()?;
     let (kind, state, text, at) = match (said, noted) {
         (Some(said), Some((kind, text, at))) if at > said.3 => (kind, String::new(), text, at),
-        (Some(said), _) => said,
+        (Some((kind, state, text, at, _)), _) => (kind, state, text, at),
         (None, Some((kind, text, at))) => (kind, String::new(), text, at),
         (None, None) => return Ok(Value::Null),
     };
@@ -1543,6 +1699,187 @@ mod tests {
         let only = last("Only")["text"].as_str().unwrap().to_string();
         assert!(!only.contains("Rule number") && only.starts_with("[SwarmHub notes"), "{only}");
         assert_eq!((last("Said")["kind"].as_str(), last("Said")["text"].as_str()), (Some("reply"), Some("Done.")));
+    }
+
+    #[test]
+    fn renamed_bot_returns_newest_conversation_line_from_prior_agent_name() {
+        let scratch = tempfile::tempdir().unwrap();
+        let history = crate::history::History::open_at(&scratch.path().join("workspace")).unwrap();
+        let db = history.db().unwrap();
+        let bot_id = "542eaae3-b6a0-41f3-af1d-e4b223479436";
+        crate::bots::register(
+            &db,
+            &Registration {
+                id: bot_id.into(),
+                name: Some("deAPI Studio".into()),
+                ..Registration::default()
+            },
+            1_000,
+        )
+        .unwrap()
+        .unwrap();
+        // Existing live session and conversation rows still run under the pre-rename agent name.
+        db.execute(
+            "INSERT INTO journal (launch_key,core_id,address,created_ms,agent,kind,state,text,at_ms,parent_bot_id)
+             VALUES ('lk-old','core','t1',100,'deapi-studio-542eaa','task','sent','First task',1000,?1)",
+            [bot_id],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO journal (reply_for,core_id,address,created_ms,agent,kind,state,text,at_ms)
+             VALUES ('lk-old','core','t1',100,'deapi-studio-542eaa','reply','received','Fresh reply from RunStage',5000)",
+            [],
+        )
+        .unwrap();
+        // A stale notice from days ago should NOT beat the newer renamed-agent reply.
+        db.execute(
+            "INSERT INTO bot_history (bot,kind,text,at_ms) VALUES (?1,'notice','Old notice',2000)",
+            [bot_id],
+        )
+        .unwrap();
+
+        // Rename the bot and simulate a legacy rename where `bots.agent_name` changed from
+        // `deapi-studio-542eaa` to `runstage-542eaa`.
+        crate::bots::register(
+            &db,
+            &Registration {
+                id: bot_id.into(),
+                name: Some("RunStage".into()),
+                ..Registration::default()
+            },
+            6_000,
+        )
+        .unwrap()
+        .unwrap();
+        let new_agent = crate::bots::agent_name("RunStage", bot_id);
+        db.execute("UPDATE bots SET agent_name = ?1 WHERE id = ?2", [&new_agent, bot_id])
+            .unwrap();
+        assert_eq!(crate::bots::one(&db, bot_id).unwrap().unwrap().agent_name, "runstage-542eaa");
+
+        let listed = directory(&db).unwrap();
+        let last = &listed["bots"].as_array().unwrap().iter().find(|b| b["id"] == bot_id).unwrap()["last"];
+        assert_eq!(
+            *last,
+            json!({"kind":"reply","state":"received","text":"Fresh reply from RunStage","at_ms":5000}),
+            "renamed bot must surface its live prior-agent reply instead of null or stale notice"
+        );
+
+        // Once a newer message is written under the new agent name, it supersedes the old agent's row.
+        db.execute(
+            "INSERT INTO journal (core_id,agent,kind,state,text,at_ms)
+             VALUES ('core','runstage-542eaa','task','sent','New session message',8000)",
+            [],
+        )
+        .unwrap();
+        let listed = directory(&db).unwrap();
+        let last = &listed["bots"].as_array().unwrap().iter().find(|b| b["id"] == bot_id).unwrap()["last"];
+        assert_eq!(
+            *last,
+            json!({"kind":"task","state":"sent","text":"New session message","at_ms":8000})
+        );
+    }
+
+    #[test]
+    fn helper_sessions_do_not_pollute_parent_bots_last_line() {
+        let scratch = tempfile::tempdir().unwrap();
+        let history = crate::history::History::open_at(&scratch.path().join("workspace")).unwrap();
+        let db = history.db().unwrap();
+        let bot_id = "542eaae3-b6a0-41f3-af1d-e4b223479436";
+        let other_id = "11111111-b6a0-41f3-af1d-e4b223479436";
+        crate::bots::register(
+            &db,
+            &Registration {
+                id: bot_id.into(),
+                name: Some("RunStage".into()),
+                ..Registration::default()
+            },
+            1_000,
+        )
+        .unwrap()
+        .unwrap();
+        crate::bots::register(
+            &db,
+            &Registration {
+                id: other_id.into(),
+                name: Some("Other".into()),
+                ..Registration::default()
+            },
+            1_000,
+        )
+        .unwrap()
+        .unwrap();
+
+        // Parent bot's own conversation (under pre-rename agent name).
+        db.execute(
+            "INSERT INTO journal (launch_key,core_id,address,created_ms,agent,kind,state,text,at_ms,parent_bot_id)
+             VALUES ('bot-lk','core','t1',100,'deapi-studio-542eaa','task','sent','Bot launch',1000,?1)",
+            [bot_id],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO journal (reply_for,core_id,address,created_ms,agent,kind,state,text,at_ms)
+             VALUES ('bot-lk','core','t1',100,'deapi-studio-542eaa','reply','received','Real bot reply',2000)",
+            [],
+        )
+        .unwrap();
+
+        // Helper session whose agent name shares the parent bot's suffix AND sets parent_bot_id.
+        let helper_launch: i64 = db
+            .query_row(
+                "INSERT INTO journal (launch_key,core_id,address,created_ms,agent,kind,state,text,at_ms,parent_bot_id)
+                 VALUES ('helper-lk','core','t9',900,'fix-542eaa','task','sent','Helper task',9000,?1) RETURNING id",
+                [bot_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        db.execute(
+            "INSERT INTO helpers (launch,parent_key,name,difficulty,template,model)
+             VALUES (?1,'bot-lk','fix','easy','codex','gpt-5')",
+            [helper_launch],
+        )
+        .unwrap();
+        // Helper reply (via reply_for) and helper follow-up task (same core/address/created_ms session).
+        db.execute(
+            "INSERT INTO journal (reply_for,core_id,address,created_ms,agent,kind,state,text,at_ms)
+             VALUES ('helper-lk','core','t9',900,'fix-542eaa','reply','received','Helper final answer',9500)",
+            [],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO journal (core_id,address,created_ms,agent,kind,state,text,at_ms)
+             VALUES ('core','t9',900,'fix-542eaa','task','sent','Helper follow-up',9800)",
+            [],
+        )
+        .unwrap();
+
+        // Another bot's session with an explicit parent_bot_id that happens to share the suffix must also be excluded.
+        db.execute(
+            "INSERT INTO journal (launch_key,core_id,address,created_ms,agent,kind,state,text,at_ms,parent_bot_id)
+             VALUES ('other-lk','core','t2',200,'rogue-542eaa','task','sent','Other bot task',9900,?1)",
+            [other_id],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO journal (reply_for,core_id,address,created_ms,agent,kind,state,text,at_ms)
+             VALUES ('other-lk','core','t2',200,'rogue-542eaa','reply','received','Other bot reply',9950)",
+            [],
+        )
+        .unwrap();
+
+        let listed = directory(&db).unwrap();
+        let runstage_last = &listed["bots"].as_array().unwrap().iter().find(|b| b["id"] == bot_id).unwrap()["last"];
+        assert_eq!(
+            *runstage_last,
+            json!({"kind":"reply","state":"received","text":"Real bot reply","at_ms":2000}),
+            "neither helper sessions nor another bot's rows may pollute parent bot's last line"
+        );
+
+        let bots = crate::bots::all(&db).unwrap();
+        let candidates = agents_by_bot(&db, &bots).unwrap();
+        let runstage_candidates = candidates.get(bot_id).unwrap();
+        assert!(!runstage_candidates.contains(&"fix-542eaa".to_string()), "pure-helper agent must be excluded");
+        assert!(!runstage_candidates.contains(&"rogue-542eaa".to_string()), "foreign parent_bot_id agent must be excluded");
+        assert!(candidates.get(other_id).unwrap().contains(&"rogue-542eaa".to_string()), "foreign agent belongs to its parent_bot_id");
     }
 
     #[test]

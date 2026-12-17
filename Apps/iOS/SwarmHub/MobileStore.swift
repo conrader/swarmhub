@@ -71,6 +71,7 @@ import SwiftUI
     @ObservationIgnored private var heldBurstTimers: [String: Task<Void, Never>] = [:]
     @ObservationIgnored private var activeRefresh: (connection: UUID, task: Task<Void, Never>)?
     @ObservationIgnored private var failedSendBots: Set<String> = []
+    @ObservationIgnored private var localActivityByBot: [String: BotListModel.LocalActivity] = [:]
     @ObservationIgnored private var cachedProfiles: [Profile]?
     @ObservationIgnored private var cachedProfilesAt: Date?
     @ObservationIgnored private var profilesTask: (connection: UUID, task: Task<[Profile], Error>)?
@@ -97,6 +98,7 @@ import SwiftUI
         heldBursts.removeAll()
         chats.removeAll()
         failedSendBots.removeAll()
+        localActivityByBot.removeAll()
         cachedProfiles = nil
         cachedProfilesAt = nil
         profilesTask?.task.cancel()
@@ -168,6 +170,7 @@ import SwiftUI
                 chats[id] = chat
             }
         }
+        syncChatListState()
     }
 
     private func saveHistoryCache(_ chat: Chat, for id: String) {
@@ -194,7 +197,7 @@ import SwiftUI
             chat.rebuild()
             chats[id] = chat
         }
-        syncFailedSendBots()
+        syncChatListState()
     }
 
     private static let storageProblem = "Chat storage is unavailable. Keep this app open to preserve unsaved text."
@@ -237,13 +240,23 @@ import SwiftUI
         }
     }
 
-    private func syncFailedSendBots() {
-        var next = Set<String>()
-        for (id, chat) in chats where chat.hasConfirmedSendFailure {
-            next.insert(id)
+    private func syncChatListState() {
+        var nextFailed = Set<String>()
+        var nextActivity: [String: BotListModel.LocalActivity] = [:]
+        var botIDs = Set(chats.keys)
+        botIDs.formUnion(heldBursts.keys)
+        for id in botIDs {
+            let chat = chats[id]
+            if chat?.hasConfirmedSendFailure == true {
+                nextFailed.insert(id)
+            }
+            if let activity = BotListModel.localActivity(chat: chat, heldBurst: heldBursts[id]) {
+                nextActivity[id] = activity
+            }
         }
-        guard next != failedSendBots else { return }
-        failedSendBots = next
+        guard nextFailed != failedSendBots || nextActivity != localActivityByBot else { return }
+        failedSendBots = nextFailed
+        localActivityByBot = nextActivity
         rebuildListSnapshot()
     }
 
@@ -259,6 +272,7 @@ import SwiftUI
             helperLists: helperLists,
             approvals: approvals,
             failedSendBots: failedSendBots,
+            localActivity: localActivityByBot,
             avatarProvider: { [self] in self.avatar(of: $0) },
             now: now
         )
@@ -641,6 +655,7 @@ import SwiftUI
                 chat.outbox.removeAll { $0.delivery == .waiting }
                 chat.rebuild()
                 chats[botID] = chat
+                syncChatListState()
                 save(chat, for: botID, immediately: false)
             }
             if !chat.outbox.contains(where: { $0.delivery == .sending }) {
@@ -801,7 +816,7 @@ import SwiftUI
             }
             if chats[bot.id] != chat {
                 chats[bot.id] = chat
-                syncFailedSendBots()
+                syncChatListState()
                 save(chat, for: bot.id, immediately: false)
                 saveHistoryCache(chat, for: bot.id)
             }
@@ -858,7 +873,7 @@ import SwiftUI
             chat.clearStopProblem()
             chat.problem = nil
             chats[bot.id] = chat
-            syncFailedSendBots()
+            syncChatListState()
             save(chat, for: bot.id, immediately: false)
             saveHistoryCache(chat, for: bot.id)
             if session != nil { await loadChat(bot, in: connection) }
@@ -876,6 +891,7 @@ import SwiftUI
         if let newest = feed.items.last?.id { chat.readTarget = max(chat.readTarget ?? 0, newest) }
         if chats[bot.id] != chat {
             chats[bot.id] = chat
+            syncChatListState()
             saveHistoryCache(chat, for: bot.id)
         }
     }
@@ -953,7 +969,7 @@ import SwiftUI
             chat.clearAcknowledgedDraft(item)
             chat.rebuild()
             chats[botID] = chat
-            syncFailedSendBots()
+            syncChatListState()
             save(chat, for: botID)
             // Admission only identifies the task. It may have settled while we were offline.
         }
@@ -964,7 +980,7 @@ import SwiftUI
                   chat.settle(item, with: row) else { return false }
             if chats[botID] != chat {
                 chats[botID] = chat
-                syncFailedSendBots()
+                syncChatListState()
                 save(chat, for: botID, immediately: Self.isTerminalReceiptState(row.state))
             }
             return !Self.isTerminalReceiptState(row.state)
@@ -986,7 +1002,7 @@ import SwiftUI
             } else {
                 if var chat = chats[botID], chat.clearStaleReceipt(item) {
                     chats[botID] = chat
-                    syncFailedSendBots()
+                    syncChatListState()
                     save(chat, for: botID, immediately: false)
                 }
                 return false
@@ -1001,7 +1017,7 @@ import SwiftUI
             guard !Task.isCancelled || connection != connectionID, var chat = chats[botID], chat.settle(item, with: row) else { return false }
             if chats[botID] != chat {
                 chats[botID] = chat
-                syncFailedSendBots()
+                syncChatListState()
                 save(chat, for: botID, immediately: false)
             }
             return !terminal && chat.outbox.contains(where: { $0.id == item.id && $0.tracksReceipt })
@@ -1027,7 +1043,7 @@ import SwiftUI
         }
         chat.rebuild()
         chats[bot.id] = chat
-        syncFailedSendBots()
+        syncChatListState()
         save(chat, for: bot.id, immediately: false)
     }
 
@@ -1038,7 +1054,7 @@ import SwiftUI
     func dismissSendFailure(_ id: String, for bot: Bot, in connection: UUID) {
         guard connection == connectionID, var chat = chats[bot.id], chat.dismissSendFailure(id) else { return }
         chats[bot.id] = chat
-        syncFailedSendBots()
+        syncChatListState()
         save(chat, for: bot.id, immediately: false)
     }
 
@@ -1117,7 +1133,7 @@ import SwiftUI
             updated.apply(page, before: cursor)
             updated.lastOlderPage = requestID
             chats[bot.id] = updated
-            syncFailedSendBots()
+            syncChatListState()
             save(updated, for: bot.id, immediately: false)
             saveHistoryCache(updated, for: bot.id)
         } catch {
@@ -1211,6 +1227,7 @@ import SwiftUI
             save(chat, for: bot.id, immediately: false)
         }
         scheduleHeldBurstTimer(for: bot.id, delay: burstQuiet)
+        syncChatListState()
     }
 
     private func scheduleHeldBurstTimer(for botID: String, delay: Duration) {
@@ -1270,13 +1287,18 @@ import SwiftUI
         heldBurstTimers.removeValue(forKey: botID)?.cancel()
         guard let burst = heldBursts.removeValue(forKey: botID) else { return nil }
         let merged = burst.mergedText
-        guard !merged.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !burst.attachments.isEmpty else { return nil }
+        guard !merged.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !burst.attachments.isEmpty else {
+            syncChatListState()
+            return nil
+        }
         guard burst.connectionID == connectionID else {
             restoreHeldBurstToDraft(merged, attachments: burst.attachments, for: botID)
+            syncChatListState()
             return nil
         }
         guard let write = dispatchImmediate(merged, attachments: burst.attachments, to: burst.bot, in: burst.connectionID) else {
             restoreHeldBurstToDraft(merged, attachments: burst.attachments, for: botID)
+            syncChatListState()
             return nil
         }
         return write
@@ -1297,6 +1319,7 @@ import SwiftUI
     func cancelHeldBurstWithAttachments(for botID: String) -> (text: String, attachments: [TaskAttachment])? {
         heldBurstTimers.removeValue(forKey: botID)?.cancel()
         guard let burst = heldBursts.removeValue(forKey: botID) else { return nil }
+        syncChatListState()
         return (burst.mergedText, burst.attachments)
     }
 
@@ -1324,10 +1347,11 @@ import SwiftUI
             chat.outbox[chat.outbox.count - 1].delivery = .failed("The iPhone could not save this send.")
             chat.rebuild()
             chats[bot.id] = chat
-            syncFailedSendBots()
+            syncChatListState()
             save(chat, for: bot.id)
             return nil
         }
+        syncChatListState()
         let previous = writes[bot.id]
         let write = Task {
             await previous?.value
@@ -1352,7 +1376,7 @@ import SwiftUI
             latest.rebuild()
             if active {
                 chats[bot.id] = latest
-                syncFailedSendBots()
+                syncChatListState()
                 save(latest, for: bot.id, immediately: false)
                 if connection == connectionID && !latest.sending { writes[bot.id] = nil }
             } else {

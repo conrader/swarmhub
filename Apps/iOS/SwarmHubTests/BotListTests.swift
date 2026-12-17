@@ -267,3 +267,218 @@ private final class SlowHelpers: URLProtocol, @unchecked Sendable {
     #expect(try JSONDecoder().decode(BrowserHolder.self, from: Data(#"{"bot":null}"#.utf8)).bot == nil)
     #expect(BrowserBotBadge.symbol == "globe" && BrowserBotBadge.label == "Browser bot")
 }
+
+@Test func localActivityBumpsBotsNewestFirstInsideSectionsWhileKeepingPinsInPinOrder() throws {
+    let layout = try PhoneLayout.decode(Data(#"""
+    {"pinned":["p1","p2"],
+     "sections":[{"id":"S1","name":"Infra","collapsed":false,"bots":["d","o"]}],
+     "unsectioned_collapsed":false,"bots":{}}
+    """#.utf8))
+    let bots = [
+        bot("p1", "Pin One", at: 10),
+        bot("p2", "Pin Two", at: 90),
+        bot("d", "DMT", at: 30),
+        bot("o", "OVH", at: 50),
+        bot("a", "Apex", at: 15),
+        bot("r", "RunStage", at: 20),
+    ]
+    // Local send/reply on DMT (60 > OVH 50) and Apex (80 > RunStage 20); Pin Two has higher timestamp than Pin One.
+    let local: [String: BotListModel.LocalActivity] = [
+        "d": .init(atMs: 60, preview: "You: Restart nginx"),
+        "a": .init(atMs: 80, preview: "Deploy finished"),
+        "r": .init(atMs: 5, preview: "Older local cache"),
+    ]
+    let snapshot = BotListModel.snapshot(
+        bots: bots,
+        mainBot: nil,
+        browserBot: nil,
+        missions: [:],
+        layout: layout,
+        folds: [:],
+        workspace: nil,
+        helperLists: [:],
+        approvals: [],
+        failedSendBots: [],
+        localActivity: local,
+        avatarProvider: { BotListModel.avatar(nil, botID: $0.id) },
+        now: now,
+        calendar: warsaw
+    )
+    #expect(snapshot.sections.map(\.title) == ["Pinned", "Infra", "Unsectioned"])
+    #expect(snapshot.sections[0].bots.map(\.name) == ["Pin One", "Pin Two"], "pinned stays in pin order")
+    #expect(snapshot.sections[1].bots.map(\.name) == ["DMT", "OVH"], "local activity beats older server last inside section")
+    #expect(snapshot.sections[2].bots.map(\.name) == ["Apex", "RunStage"], "local activity beats older server last in Unsectioned")
+    #expect(snapshot.rowsByBot["d"]?.preview == "You: Restart nginx")
+    #expect(snapshot.rowsByBot["a"]?.preview == "Deploy finished")
+    #expect(snapshot.rowsByBot["r"]?.preview == "Reply of RunStage", "newer server last wins over older local cache")
+    #expect(snapshot.latestAtMsByBot["d"] == 60 && snapshot.latestAtMsByBot["r"] == 20)
+}
+
+/// Mock workspace server for verifying immediate bot-list resorting on local send and reply load.
+private final class SortActivityProtocol: URLProtocol, @unchecked Sendable {
+    struct State {
+        var botsJSON: String
+        var workspaceJSON: String
+        var historyByAddress: [String: String] = [:]
+        var holdEnqueue = false
+        var heldEnqueues: [SortActivityProtocol] = []
+    }
+    static let lock = NSLock()
+    nonisolated(unsafe) static var states: [String: State] = [:]
+
+    static func configure(host: String, state: State) {
+        lock.withLock { states[host] = state }
+    }
+
+    static func setHistory(host: String, address: String, json: String) {
+        lock.withLock { states[host]?.historyByAddress[address] = json }
+    }
+
+    static func releaseEnqueues(host: String) {
+        let waiting: [SortActivityProtocol] = lock.withLock {
+            guard var state = states[host] else { return [] }
+            let all = state.heldEnqueues
+            state.heldEnqueues = []
+            state.holdEnqueue = false
+            states[host] = state
+            return all
+        }
+        for req in waiting {
+            req.answer(200, #"{"task_id":42,"state":"pending"}"#)
+        }
+    }
+
+    override class func canInit(with request: URLRequest) -> Bool {
+        guard let host = request.url?.host else { return false }
+        return lock.withLock { states[host] != nil }
+    }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func stopLoading() {}
+    override func startLoading() {
+        let url = request.url!
+        let host = url.host ?? ""
+        let snapshot = Self.lock.withLock { Self.states[host] }
+        guard let snapshot else { answer(404, #"{"error":"no host"}"#); return }
+        if url.path == "/api/bots" {
+            answer(200, snapshot.botsJSON)
+        } else if url.path == "/api/workspace" {
+            answer(200, snapshot.workspaceJSON)
+        } else if url.path == "/api/approvals" {
+            answer(200, #"{"pending":[]}"#)
+        } else if url.path == "/api/bots/history" {
+            answer(200, #"{"items":[],"more":false}"#)
+        } else if url.path.hasPrefix("/api/history/") {
+            let parts = url.path.split(separator: "/").map(String.init)
+            let address = parts.count >= 4 ? parts[3] : ""
+            answer(200, snapshot.historyByAddress[address] ?? #"{"items":[],"before":null}"#)
+        } else if url.path.hasSuffix("/messages") && request.httpMethod == "POST" {
+            let held = Self.lock.withLock { () -> Bool in
+                guard var state = Self.states[host], state.holdEnqueue else { return false }
+                state.heldEnqueues.append(self)
+                Self.states[host] = state
+                return true
+            }
+            if !held {
+                answer(200, #"{"task_id":42,"state":"pending"}"#)
+            }
+        } else {
+            answer(404, #"{"error":"no route"}"#)
+        }
+    }
+
+    private func answer(_ status: Int, _ body: String) {
+        let response = HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: "HTTP/1.1", headerFields: ["Content-Type": "application/json"])!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: Data(body.utf8))
+        client?.urlProtocolDidFinishLoading(self)
+    }
+}
+
+@MainActor @Test func sendingAMessageAndReceivingAReplyImmediatelyBumpTheBotToTopOfListSnapshot() async throws {
+    let host = "sort-\(UUID().uuidString.lowercased()).test"
+    let baseMs = Int64(Date.now.timeIntervalSince1970 * 1000)
+    let older: Int64 = baseMs - 60_000
+    let newer: Int64 = baseMs - 30_000
+    let replyMs: Int64 = baseMs - 10_000
+    let botsJSON = #"""
+    {"bots":[
+      {"id":"a","name":"Apex","agent_name":"apex-a","main":false,"template":"","model":"","instructions":"","projects":[],"unread":0,"read_through":0,
+       "last":{"kind":"reply","state":"received","text":"Recent on Apex","at_ms":\#(newer)}},
+      {"id":"r","name":"RunStage","agent_name":"runstage-542eaa","main":false,"template":"","model":"","instructions":"","projects":[],"unread":0,"read_through":0,
+       "last":{"kind":"reply","state":"received","text":"Earlier on RunStage","at_ms":\#(older)}}
+    ],"main":null}
+    """#
+    let workspaceJSON = #"""
+    {"core":"c","bot_message_queue":true,
+     "agents":[
+       {"address":"t1","name":"apex-a","state":"live","created_ms":1},
+       {"address":"t2","name":"deapi-studio-542eaa","state":"live","created_ms":2}
+     ],"templates":[]}
+    """#
+    SortActivityProtocol.configure(host: host, state: .init(botsJSON: botsJSON, workspaceJSON: workspaceJSON, holdEnqueue: true))
+    let config = URLSessionConfiguration.ephemeral
+    config.protocolClasses = [SortActivityProtocol.self]
+    var api = WorkspaceAPI(base: URL(string: "https://\(host)")!, token: String(repeating: "c", count: 64))
+    api.session = URLSession(configuration: config)
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    let store = MobileStore(defaults: UserDefaults(suiteName: host)!, api: api, journalDirectory: dir)
+    let connection = store.connectionID
+
+    await store.refresh(in: connection)
+    #expect(store.listSnapshot.sections.first?.bots.map(\.id) == ["a", "r"])
+
+    let runstage = try #require(store.bots.first { $0.id == "r" })
+    // Typing a draft alone must NOT reorder the list.
+    store.setDraft("Unsent draft", for: runstage, in: connection)
+    #expect(store.listSnapshot.sections.first?.bots.map(\.id) == ["a", "r"])
+
+    // Receiving a newer reply in RunStage's chat (before /api/bots refreshes) bumps RunStage to the top immediately.
+    SortActivityProtocol.setHistory(host: host, address: "t2", json: #"""
+    {"items":[{"id":10,"kind":"reply","state":"received","text":"Fresh reply from RunStage","at_ms":\#(replyMs)}],"before":null}
+    """#)
+    await store.loadChat(runstage, in: connection)
+    #expect(store.listSnapshot.sections.first?.bots.map(\.id) == ["r", "a"])
+    #expect(store.listSnapshot.rowsByBot["r"]?.preview == "Fresh reply from RunStage")
+
+    // Sending a message to Apex bumps Apex back above RunStage immediately while the POST is still in flight.
+    let apex = try #require(store.bots.first { $0.id == "a" })
+    let sendTask = store.submit("Check status now", to: apex, in: connection)
+    #expect(store.listSnapshot.sections.first?.bots.map(\.id) == ["a", "r"])
+    #expect(store.listSnapshot.rowsByBot["a"]?.preview == "You: Check status now")
+
+    SortActivityProtocol.releaseEnqueues(host: host)
+    await sendTask?.value
+    #expect(store.listSnapshot.sections.first?.bots.map(\.id) == ["a", "r"])
+}
+
+@MainActor @Test func attachmentOnlyBotReplyUsesAttachmentPreviewInSyncWithTimeText() throws {
+    let layout = try PhoneLayout.decode(Data(#"{"pinned":[],"sections":[],"unsectioned_collapsed":false,"bots":{}}"#.utf8))
+    let replyAtMs: Int64 = 1_760_090_000_000
+    let chat = MobileStore.Chat(lines: [
+        ChatLine(id: "r1", role: .bot, text: "", atMs: replyAtMs, attachmentNames: ["screenshot.png"])
+    ])
+
+    let activity = BotListModel.localActivity(chat: chat, heldBurst: nil)
+    #expect(activity?.atMs == replyAtMs)
+    #expect(activity?.preview == "Attachment")
+
+    let snapshot = BotListModel.snapshot(
+        bots: [bot("a", "Apex", at: replyAtMs - 60_000)],
+        mainBot: nil,
+        browserBot: nil,
+        missions: [:],
+        layout: layout,
+        folds: [:],
+        workspace: nil,
+        helperLists: [:],
+        approvals: [],
+        failedSendBots: [],
+        localActivity: activity.map { ["a": $0] } ?? [:],
+        avatarProvider: { BotListModel.avatar(nil, botID: $0.id) },
+        now: Date(timeIntervalSince1970: TimeInterval(replyAtMs) / 1000),
+        calendar: warsaw
+    )
+    let row = snapshot.rowsByBot["a"]
+    #expect(row?.preview == "Attachment")
+    #expect(row?.timeText == BotListModel.listTime(replyAtMs, now: Date(timeIntervalSince1970: TimeInterval(replyAtMs) / 1000), calendar: warsaw))
+}

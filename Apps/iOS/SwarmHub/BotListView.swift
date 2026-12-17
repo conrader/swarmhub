@@ -26,7 +26,8 @@ struct BotListView: View {
         let query = search.trimmingCharacters(in: .whitespaces)
         guard query.isEmpty else {
             let found = store.bots.filter { $0.name.localizedCaseInsensitiveContains(query) }
-            return [BotListSection(id: "search", title: nil, kind: .rest, collapsed: false, bots: BotListModel.newestFirst(found))]
+            return [BotListSection(id: "search", title: nil, kind: .rest, collapsed: false,
+                                   bots: BotListModel.newestFirst(found, localLatestAtMs: store.listSnapshot.latestAtMsByBot))]
         }
         return store.listSnapshot.sections
     }

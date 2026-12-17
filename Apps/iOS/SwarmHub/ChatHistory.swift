@@ -583,3 +583,10 @@ extension MobileStore {
         }
     }
 }
+
+extension MobileStore.Chat {
+    init(lines: [ChatLine]) {
+        self.init()
+        self.lines = lines
+    }
+}
