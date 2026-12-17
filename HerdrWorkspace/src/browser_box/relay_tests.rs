@@ -2998,7 +2998,8 @@ async fn handoff_published_during_dispatch_blocks_a_warm_mutation() {
     drop(guards);
     let reply = c.recv().await;
     assert_eq!(reply["result"]["isError"], true, "{reply}");
-    assert!(text_of(&reply).contains("waiting on the person"));
+    assert!(text_of(&reply).contains("waiting-for-person hold"), "{reply}");
+    assert!(text_of(&reply).contains("person has not taken control"), "{reply}");
     assert_eq!(r.seen(), before);
 }
 
@@ -3113,6 +3114,11 @@ async fn hand_to_person_locks_mutations_and_tab_switches_while_allowing_tabs_lis
     assert_eq!(body["reason"], "2FA verification");
     assert_eq!(body["tab_index"], 2);
     assert!(body["since_ms"].as_i64().is_some(), "{body}");
+    assert_eq!(
+        body["expires_at_ms"].as_i64(),
+        Some(body["since_ms"].as_i64().unwrap() + crate::browser_box::WAITING_FOR_PERSON_TTL_MS),
+        "{body}"
+    );
     assert!(
         body["message"]
             .as_str()
@@ -3128,7 +3134,7 @@ async fn hand_to_person_locks_mutations_and_tab_switches_while_allowing_tabs_lis
     let mut c2 = r.open().await;
     c2.start().await;
 
-    let expected_err = "Browser Box is waiting on the person for 2FA verification on tab 2; defer other browser tasks until they reply or hand it back.";
+    let expected_err = "Browser Box has a waiting-for-person hold (set <1m ago, expires in 15m; person has not taken control) for 2FA verification on tab 2; defer other browser tasks until they reply, hand it back, or the hold expires.";
     for (id, msg) in [
         (10, tabs_call(10, "select", Some(0))),
         (11, tabs_call(11, "new", None)),
@@ -3173,19 +3179,19 @@ async fn hand_to_person_locks_mutations_and_tab_switches_while_allowing_tabs_lis
             40,
             Some("CAPTCHA"),
             None,
-            "Browser Box is waiting on the person for CAPTCHA; defer other browser tasks until they reply or hand it back.",
+            "Browser Box has a waiting-for-person hold (set <1m ago, expires in 15m; person has not taken control) for CAPTCHA; defer other browser tasks until they reply, hand it back, or the hold expires.",
         ),
         (
             42,
             None,
             Some(3),
-            "Browser Box is waiting on the person on tab 3; defer other browser tasks until they reply or hand it back.",
+            "Browser Box has a waiting-for-person hold (set <1m ago, expires in 15m; person has not taken control) on tab 3; defer other browser tasks until they reply, hand it back, or the hold expires.",
         ),
         (
             44,
             None,
             None,
-            "Browser Box is waiting on the person; defer other browser tasks until they reply or hand it back.",
+            "Browser Box has a waiting-for-person hold (set <1m ago, expires in 15m; person has not taken control); defer other browser tasks until they reply, hand it back, or the hold expires.",
         ),
     ] {
         c1.send(hand_to_person_call(id, reason, tab)).await;
@@ -3279,7 +3285,7 @@ async fn hand_to_person_stays_locked_when_older_queued_chat_is_delivered() {
 
     bots::desk::deliver_test_chat(&history, name).await;
     c.send(call(3, "browser_type", "blocked")).await;
-    assert_eq!(text_of(&c.recv().await), waiting_for_person_error(&hold));
+    assert_eq!(text_of(&c.recv().await), waiting_for_person_error(&hold, crate::history::now()));
     assert_eq!(cleanup::handoff(&r.data(), id).unwrap(), Some(hold));
 }
 
@@ -3316,7 +3322,7 @@ async fn hand_to_person_resumes_only_after_desk_delivers_chat() {
         let task = submit("reply");
         c.send(call(3, tool, "blocked")).await;
         let denied = c.recv().await;
-        assert_eq!(text_of(&denied), waiting_for_person_error(&hold));
+        assert_eq!(text_of(&denied), waiting_for_person_error(&hold, crate::history::now()));
         assert_eq!(cleanup::handoff(&r.data(), id).unwrap().as_ref(), Some(&hold));
 
         bots::desk::deliver_test_chat(&history, name).await;
@@ -3358,7 +3364,7 @@ async fn hand_to_person_cannot_be_bypassed_prematurely_and_clears_on_person_repl
     let ack = c.recv().await;
     assert!(ack["result"].get("isError").is_none(), "{ack}");
 
-    let expected_err = "Browser Box is waiting on the person for login on tab 0; defer other browser tasks until they reply or hand it back.";
+    let expected_err = "Browser Box has a waiting-for-person hold (set <1m ago, expires in 15m; person has not taken control) for login on tab 0; defer other browser tasks until they reply, hand it back, or the hold expires.";
 
     // Premature browser_take_back cannot bypass the lock before the person replies or hands back.
     c.send(json!({
@@ -3466,7 +3472,7 @@ async fn hand_to_person_auto_clears_after_take_control_hand_back_preserving_cdp_
     assert_eq!(blocked["result"]["isError"], true, "{blocked}");
     assert_eq!(
         text_of(&blocked),
-        "Browser Box is waiting on the person for CAPTCHA on tab 1; defer other browser tasks until they reply or hand it back."
+        "Browser Box has a waiting-for-person hold (set <1m ago, expires in 15m; person has not taken control) for CAPTCHA on tab 1; defer other browser tasks until they reply, hand it back, or the hold expires."
     );
 
     c.send(tabs_call(5, "list", None)).await;
@@ -3547,6 +3553,152 @@ async fn hand_to_person_clears_on_box_stop_and_is_refused_in_chrome_mode() {
         tool_error(&json!(6), NO_HAND_TO_PERSON_CHROME)
     );
     assert_eq!(r.chrome_spawns(), 0);
+}
+
+#[test]
+fn waiting_for_person_error_reports_age_remaining_and_soft_hold_state() {
+    let base = 1_700_000_000_000_i64;
+    let wait = crate::browser_box::WaitingForPerson {
+        since_ms: base,
+        handback_seq: 0,
+        reason: Some("Cloudflare check".into()),
+        tab_index: Some(1),
+        door_digest: vec![0; 32],
+    };
+    let fresh = waiting_for_person_error(&wait, base + 10_000);
+    assert_eq!(
+        fresh,
+        "Browser Box has a waiting-for-person hold (set <1m ago, expires in 15m; person has not taken control) for Cloudflare check on tab 1; defer other browser tasks until they reply, hand it back, or the hold expires."
+    );
+    let mid = waiting_for_person_error(&wait, base + 5 * 60_000);
+    assert_eq!(
+        mid,
+        "Browser Box has a waiting-for-person hold (set 5m ago, expires in 10m; person has not taken control) for Cloudflare check on tab 1; defer other browser tasks until they reply, hand it back, or the hold expires."
+    );
+    let almost = waiting_for_person_error(&wait, base + 14 * 60_000 + 30_000);
+    assert_eq!(
+        almost,
+        "Browser Box has a waiting-for-person hold (set 14m ago, expires in <1m; person has not taken control) for Cloudflare check on tab 1; defer other browser tasks until they reply, hand it back, or the hold expires."
+    );
+}
+
+#[tokio::test]
+async fn expired_handoff_auto_releases_on_next_tool_call_when_not_in_take_control() {
+    let bot = "relay-hand-ttl-expire";
+    let r = rig(bot).await;
+    r.boxes
+        .set_asked(Arc::new(|_, _| ("Operator".into(), false)));
+    assert!(r.boxes.page_probe.set(Arc::new(|_, _| {
+        Ok(fake_page_tab("T1", "https://example.org/2fa", "2FA", None, None))
+    })).is_ok());
+
+    let mut c = r.open().await;
+    c.start().await;
+    c.send(call(2, "browser_navigate", "start")).await;
+    assert_eq!(text_of(&c.recv().await), "start");
+
+    // Fresh handoff (< 15m) still blocks mutating tools and premature browser_take_back.
+    c.send(hand_to_person_call(3, Some("Shopify 2FA"), Some(1))).await;
+    let ack: Value = serde_json::from_str(text_of(&c.recv().await)).unwrap();
+    assert_eq!(ack["waiting_for_person"], true);
+    assert_eq!(ack["watching"], true);
+    assert!(r.boxes.has_page_watch(bot));
+
+    c.send(call(4, "browser_navigate", "blocked-fresh")).await;
+    let blocked = c.recv().await;
+    assert_eq!(blocked["result"]["isError"], true, "{blocked}");
+    assert!(text_of(&blocked).contains("person has not taken control"), "{blocked}");
+
+    c.send(call(5, TAKE_BACK, "")).await;
+    let premature = c.recv().await;
+    assert_eq!(premature["result"]["isError"], true, "{premature}");
+
+    // Backdate the stored handoff to >= 15 minutes ago (simulating stale hold without Take Control).
+    let expired_since = crate::history::now() - crate::browser_box::WAITING_FOR_PERSON_TTL_MS - 1_000;
+    rusqlite::Connection::open(r.data().join("workspace.sqlite3"))
+        .unwrap()
+        .execute(
+            "UPDATE browser_box_handoff SET since_ms=?1 WHERE bot=?2",
+            rusqlite::params![expired_since, bot],
+        )
+        .unwrap();
+
+    // Next mutating tool call automatically releases the expired hold, cancels page watch, and succeeds.
+    c.send(call(6, "browser_navigate", "after-ttl")).await;
+    let ok = c.recv().await;
+    assert!(ok["result"].get("isError").is_none(), "{ok}");
+    assert_eq!(text_of(&ok), "after-ttl");
+    assert!(cleanup::handoff(&r.data(), bot).unwrap().is_none());
+    assert!(!r.boxes.has_page_watch(bot));
+
+    // Re-arm and backdate again; browser_take_back also releases the expired hold cleanly.
+    c.send(hand_to_person_call(7, Some("Stale hold"), None)).await;
+    assert!(c.recv().await["result"].get("isError").is_none());
+    assert!(r.boxes.has_page_watch(bot));
+    rusqlite::Connection::open(r.data().join("workspace.sqlite3"))
+        .unwrap()
+        .execute(
+            "UPDATE browser_box_handoff SET since_ms=?1 WHERE bot=?2",
+            rusqlite::params![expired_since, bot],
+        )
+        .unwrap();
+    c.send(call(8, TAKE_BACK, "")).await;
+    let cleared = c.recv().await;
+    assert!(cleared["result"].get("isError").is_none(), "{cleared}");
+    assert_eq!(text_of(&cleared), WAITING_CLEARED);
+    assert!(cleanup::handoff(&r.data(), bot).unwrap().is_none());
+    assert!(!r.boxes.has_page_watch(bot));
+}
+
+#[tokio::test]
+async fn expired_handoff_does_not_release_while_person_holds_take_control() {
+    let bot = "relay-hand-ttl-tc";
+    let r = rig(bot).await;
+    r.boxes
+        .set_asked(Arc::new(|_, _| ("Operator".into(), false)));
+    let key = crate::desktop::Screen::Box { bot: bot.into() }.key();
+
+    let mut c = r.open().await;
+    c.start().await;
+    c.send(call(2, "browser_navigate", "start")).await;
+    assert_eq!(text_of(&c.recv().await), "start");
+
+    c.send(hand_to_person_call(3, Some("Long login"), Some(0))).await;
+    assert!(c.recv().await["result"].get("isError").is_none());
+
+    // Person clicks Take Control and stays in control past the 15-minute soft-hold TTL.
+    let held = crate::desktop::acquire(key.clone()).unwrap();
+    let expired_since = crate::history::now() - crate::browser_box::WAITING_FOR_PERSON_TTL_MS - 60_000;
+    rusqlite::Connection::open(r.data().join("workspace.sqlite3"))
+        .unwrap()
+        .execute(
+            "UPDATE browser_box_handoff SET since_ms=?1 WHERE bot=?2",
+            rusqlite::params![expired_since, bot],
+        )
+        .unwrap();
+
+    // Mutating calls and browser_take_back MUST remain blocked with PAUSED and keep the hold row intact.
+    c.send(call(4, "browser_navigate", "blocked-tc")).await;
+    let nav_reply = c.recv().await;
+    assert_eq!(nav_reply["result"]["isError"], true, "{nav_reply}");
+    assert_eq!(text_of(&nav_reply), PAUSED);
+    assert!(crate::desktop::controlled(&key));
+    assert!(cleanup::handoff(&r.data(), bot).unwrap().is_some());
+
+    c.send(call(5, TAKE_BACK, "")).await;
+    let tb_reply = c.recv().await;
+    assert_eq!(tb_reply["result"]["isError"], true, "{tb_reply}");
+    assert_eq!(text_of(&tb_reply), PAUSED);
+    assert!(crate::desktop::controlled(&key));
+    assert!(cleanup::handoff(&r.data(), bot).unwrap().is_some());
+
+    // Once the person hands back control, the next call releases the hold and proceeds.
+    drop(held);
+    c.send(call(6, "browser_navigate", "after-handback")).await;
+    let resumed = c.recv().await;
+    assert!(resumed["result"].get("isError").is_none(), "{resumed}");
+    assert_eq!(text_of(&resumed), "after-handback");
+    assert!(cleanup::handoff(&r.data(), bot).unwrap().is_none());
 }
 
 fn watch_page_call(id: u64, args: Value) -> Value {

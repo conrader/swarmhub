@@ -97,7 +97,7 @@ fn take_back_tool() -> Value {
 fn hand_to_person_tool() -> Value {
     json!({
         "name": HAND_TO_PERSON,
-        "description": "Hold the Browser Box for the person while waiting for them to act (for example phone 2FA, push approval, 3DS, CAPTCHA, or login), preventing other tasks from switching tabs or mutating the browser before they click Take Control. By default (watch_for_change: true), also arms an automatic page-change watcher so if the person approves on their phone without clicking Take Control, Browser Box wakes you on a page transition. The hold stays until the person replies or hands back. If they click Take Control, auto-wake pauses until they hand back.",
+        "description": "Hold the Browser Box for the person while waiting for them to act (for example phone 2FA, push approval, 3DS, CAPTCHA, or login), preventing other tasks from switching tabs or mutating the browser before they click Take Control. By default (watch_for_change: true), also arms an automatic page-change watcher so if the person approves on their phone without clicking Take Control, Browser Box wakes you on a page transition. The hold auto-expires after 15 minutes if the person has not clicked Take Control, or clears earlier when they reply or hand back. If they click Take Control, auto-wake pauses and the hold stays until they hand back.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -1394,8 +1394,30 @@ fn refuse_owned(text: String) -> Option<Answer> {
     Some(Box::new(move |id: &Value| tool_error(id, &text)))
 }
 
-fn waiting_for_person_error(wait: &super::WaitingForPerson) -> String {
-    let mut text = String::from("Browser Box is waiting on the person");
+fn format_minutes_floor(ms: i64) -> String {
+    if ms < 60_000 {
+        "<1m".into()
+    } else {
+        format!("{}m", ms / 60_000)
+    }
+}
+
+fn format_minutes_ceil(ms: i64) -> String {
+    if ms < 60_000 {
+        "<1m".into()
+    } else {
+        format!("{}m", ms.saturating_add(59_999) / 60_000)
+    }
+}
+
+fn waiting_for_person_error(wait: &super::WaitingForPerson, now_ms: i64) -> String {
+    let elapsed_ms = now_ms.saturating_sub(wait.since_ms).max(0);
+    let remaining_ms = super::WAITING_FOR_PERSON_TTL_MS.saturating_sub(elapsed_ms).max(0);
+    let age = format_minutes_floor(elapsed_ms);
+    let rem = format_minutes_ceil(remaining_ms);
+    let mut text = format!(
+        "Browser Box has a waiting-for-person hold (set {age} ago, expires in {rem}; person has not taken control)"
+    );
     if let Some(reason) = &wait.reason {
         text.push_str(" for ");
         text.push_str(reason);
@@ -1403,7 +1425,7 @@ fn waiting_for_person_error(wait: &super::WaitingForPerson) -> String {
     if let Some(tab_index) = wait.tab_index {
         text.push_str(&format!(" on tab {tab_index}"));
     }
-    text.push_str("; defer other browser tasks until they reply or hand it back.");
+    text.push_str("; defer other browser tasks until they reply, hand it back, or the hold expires.");
     text
 }
 
@@ -1650,14 +1672,17 @@ impl Relay {
         };
         let mut released = false;
         if let Some(hold) = wait.as_ref() {
+            let live_control = controller.is_some() || crate::desktop::controlled(&self.key);
+            let now_ms = crate::history::now();
             let handed_back = crate::desktop::handback_seq(&self.key) > hold.handback_seq;
-            if !handed_back && !self.boxes.asked(&self.bot, hold.since_ms).1 {
-                return if controller.is_some() {
+            let expired = !live_control && hold.is_expired(now_ms);
+            if !handed_back && !self.boxes.asked(&self.bot, hold.since_ms).1 && !expired {
+                return if live_control {
                     refuse_with(PAUSED)
                 } else if allowed_while_waiting_for_person(tool, message) {
                     None
                 } else {
-                    refuse_owned(waiting_for_person_error(hold))
+                    refuse_owned(waiting_for_person_error(hold, now_ms))
                 };
             }
             match super::cleanup::release(&self.data, &self.bot, hold) {
@@ -1665,7 +1690,14 @@ impl Relay {
                     *wait = None;
                     released = true;
                 }
-                Ok(false) => return refuse_owned("Browser handoff changed. Retry the request.".into()),
+                Ok(false) => {
+                    if expired && matches!(super::cleanup::handoff(&self.data, &self.bot), Ok(None)) {
+                        *wait = None;
+                        released = true;
+                    } else {
+                        return refuse_owned("Browser handoff changed. Retry the request.".into());
+                    }
+                }
                 Err(why) => return refuse_owned(why),
             }
         }
@@ -1801,13 +1833,14 @@ impl Relay {
         if let Some(tab_index) = tab_index {
             summary.push_str(&format!(" on tab {tab_index}"));
         }
-        summary.push_str(". Other mutating or focus-changing browser tasks will be deferred until the person replies or completes Take Control and hands it back.");
+        summary.push_str(". Other mutating or focus-changing browser tasks will be deferred until the person replies, completes Take Control and hands it back, or the hold expires after 15 minutes without Take Control.");
         if armed.is_some() {
             summary.push_str(" Auto-watch is armed: if the page transitions (e.g. after phone 2FA approval) while the person is not in Take Control, Browser Box will wake you automatically and keep the hold.");
         }
         let body = json!({
             "waiting_for_person": true,
             "since_ms": since_ms,
+            "expires_at_ms": wait.expires_at_ms(),
             "reason": reason,
             "tab_index": tab_index,
             "watching": armed.is_some(),
@@ -2146,11 +2179,11 @@ impl Relay {
         let mutation = mode == Some(Mode::Box) && !is_tabs_list_call(tool, message);
         let _held = if mutation {
             let guard = self.boxes.start_lock(&self.bot).lock_owned().await;
-            if let Some(wait) = super::cleanup::handoff(&self.data, &self.bot)? {
-                return Err(waiting_for_person_error(&wait));
-            }
             if crate::desktop::controlled(&self.key) {
                 return Err(PAUSED.into());
+            }
+            if let Some(wait) = self.boxes.active_handoff_or_release(&self.data, &self.bot)? {
+                return Err(waiting_for_person_error(&wait, crate::history::now()));
             }
             self.boxes.cancel_page_watch(&self.bot);
             Some(guard)
@@ -2246,7 +2279,8 @@ impl Relay {
         } else {
             None
         };
-        if wait.is_some() && !crate::desktop::controlled(&self.key)
+        if wait.as_ref().is_some_and(|w| !w.is_expired(crate::history::now()))
+            && !crate::desktop::controlled(&self.key)
             && self.boxes.running(&self.bot).is_none()
             && let Err(why) = self.boxes.ensure(&self.data, &self.bot).await
         {

@@ -99,6 +99,32 @@ pub(super) fn release(data: &Path, bot: &str, wait: &super::WaitingForPerson) ->
     Ok(changed != 0)
 }
 
+fn handoff_initialized(conn: &Connection) -> Result<bool, String> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='browser_box_handoff' AND type='table')",
+        [],
+        |row| row.get(0),
+    )
+    .map_err(error)
+}
+
+pub(super) fn handoff_bots(data: &Path) -> Result<Vec<String>, String> {
+    if !initialized(data)? {
+        return Ok(Vec::new());
+    }
+    let conn = db(data)?;
+    if !handoff_initialized(&conn)? {
+        return Ok(Vec::new());
+    }
+    let mut list = conn
+        .prepare("SELECT bot FROM browser_box_handoff ORDER BY bot")
+        .map_err(error)?;
+    list.query_map([], |row| row.get(0))
+        .map_err(error)?
+        .collect::<Result<_, _>>()
+        .map_err(error)
+}
+
 /// Explicit disable/service removal ends holds even if Docker is offline. Keep the
 /// pending stop durable for retry. This also works with a pre-handoff CLI database.
 pub(super) fn recover_active(data: &Path) -> Result<(), String> {
