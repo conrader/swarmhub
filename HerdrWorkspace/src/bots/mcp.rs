@@ -732,6 +732,17 @@ fn parse_tool_call(name: &str, args: &Value) -> Result<Action, String> {
                 .transpose()?
                 .unwrap_or(false),
         },
+        "mission_rate" => {
+            let value = required_str(args, "value")?.to_ascii_lowercase();
+            if !matches!(value.as_str(), "productive" | "blocked" | "no_op") {
+                return Err("Argument `value` must be one of: productive, blocked, no_op.".into());
+            }
+            cli::Ask::MissionRate {
+                bot: required_str(args, "bot")?.to_owned(),
+                value,
+                reason: optional_str(args, "reason"),
+            }
+        }
         "fleet_note_set" => cli::Ask::FleetNoteSet {
             key: required_str(args, "key")?.to_owned(),
             text: required_str(args, "text")?.to_owned(),
@@ -1656,15 +1667,29 @@ fn tool_definitions_for(include_gmail_read: bool, include_gmail_send: bool) -> V
         },
         {
             "name": "mission_wake",
-            "description": "Main bot only: start one tracked mission cycle on a worker bot with an optional targeted focus. Only wake bots with genuine unblocked Todos, `cleanup_due` stalling Todos (pass `cleanup: true`), or high-leverage work; never wake skip_recommended bots without an explicit cross-bot priority.",
+            "description": "Main bot only: start one tracked mission cycle on a worker bot with an optional targeted focus. Only wake bots with genuine unblocked Todos, `cleanup_due` stalling Todos (pass `cleanup: true`), actionable `new:` arrivals, or high-leverage work; never wake skip_recommended bots without an explicit cross-bot priority.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "bot": { "type": "string", "description": "Name of the worker bot to wake." },
                     "focus": { "type": "string", "description": "Optional targeted focus for this cycle (up to 800 characters)." },
-                    "cleanup": { "type": "boolean", "description": "Set true when nudging a `cleanup_due` bot to audit stalling Todos (stamps the 24h `last_cleanup_nudge_ms` cooldown and directs the bot to verify/close via `todo_done`, drop obsolete items via `todo_dismiss`, or escalate blockers)." }
+                    "cleanup": { "type": "boolean", "description": "Set true when nudging a `cleanup_due` bot to audit stalling or orphaned `in_review` Todos (stamps the 24h `last_cleanup_nudge_ms` cooldown and directs the bot to verify/close via `todo_done`, drop obsolete items via `todo_dismiss`, or escalate blockers)." }
                 },
                 "required": ["bot"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "mission_rate",
+            "description": "Main bot only: rate a worker bot's previous mission cycle (`productive`, `blocked`, or `no_op`) without waking the bot (0 worker tokens). Downgrading to `no_op` or `blocked` immediately increments `consecutive_low_value`, sets backoff (12h -> 24h -> 72h), and logs a `rate` entry.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "bot": { "type": "string", "description": "Name of the worker bot to rate." },
+                    "value": { "type": "string", "enum": ["productive", "blocked", "no_op"], "description": "Evaluated cycle value: `productive` clears backoff; `blocked` or `no_op` increments consecutive_low_value and sets 12h -> 24h -> 72h backoff." },
+                    "reason": { "type": "string", "description": "Optional brief explanation recorded in the mission journal (up to 800 characters)." }
+                },
+                "required": ["bot", "value"],
                 "additionalProperties": false
             }
         },
@@ -2201,7 +2226,7 @@ mod tests {
         )
         .unwrap();
         let tools = listed["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 104);
+        assert_eq!(tools.len(), 105);
 
         let listed_draft_only = handle_message_with_gmail_caps(
             &json!({"jsonrpc":"2.0","id":22,"method":"tools/list"}),
@@ -2217,7 +2242,7 @@ mod tests {
             .iter()
             .map(|t| t["name"].as_str().unwrap())
             .collect();
-        assert_eq!(draft_names.len(), 99);
+        assert_eq!(draft_names.len(), 100);
         for omitted in ["gmail_search", "gmail_read", "gmail_thread", "gmail_wait_code", "gmail_send"] {
             assert!(!draft_names.contains(&omitted), "expected {omitted} omitted for draft_only");
         }
@@ -2236,7 +2261,7 @@ mod tests {
             .iter()
             .map(|t| t["name"].as_str().unwrap())
             .collect();
-        assert_eq!(send_only_names.len(), 100);
+        assert_eq!(send_only_names.len(), 101);
         assert!(send_only_names.contains(&"gmail_send"));
         for omitted in ["gmail_search", "gmail_read", "gmail_thread", "gmail_wait_code"] {
             assert!(!send_only_names.contains(&omitted), "expected {omitted} omitted for send_only");
@@ -2319,6 +2344,7 @@ mod tests {
             "mission_note",
             "mission_set",
             "mission_wake",
+            "mission_rate",
             "fleet_note_set",
             "fleet_note_clear",
             "fleet_note_list",
@@ -3008,6 +3034,17 @@ mod tests {
         assert!(
             parse_tool_call("mission_set", &json!({"objective": "", "reason": "   "})).is_err()
         );
+        let rate = parse_tool_call(
+            "mission_rate",
+            &json!({"bot": "NetROAS", "value": "no_op", "reason": "Busywork check"}),
+        )
+        .unwrap();
+        assert!(matches!(
+            rate,
+            Action::Bot(cli::Ask::MissionRate { ref bot, ref value, ref reason })
+                if bot == "NetROAS" && value == "no_op" && reason.as_deref() == Some("Busywork check")
+        ));
+        assert!(parse_tool_call("mission_rate", &json!({"bot": "NetROAS", "value": "bogus"})).is_err());
     }
 
     #[test]

@@ -382,6 +382,9 @@ fn perform(ctx: &super::Ctx<'_>, key: &str, ask: Ask) -> rusqlite::Result<Result
         Ask::MissionWake { bot: target, focus, cleanup } => {
             super::missions::wake_by_chief(ctx, &bot, &target, focus.as_deref(), cleanup)?
         }
+        Ask::MissionRate { bot: target, value, reason } => {
+            super::missions::rate_by_chief(ctx, &bot, &target, &value, reason.as_deref())?
+        }
         Ask::FleetNoteList => Ok(crate::fleet_notes::list_text(ctx.db)?),
         Ask::TriggerQuiet { seconds, max_seconds } => crate::triggers::set_quiet_by_bot(ctx, &bot, seconds, max_seconds)?,
         Ask::CardList => Ok(super::card_life::list_text(ctx, &bot)?),
