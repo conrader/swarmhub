@@ -230,6 +230,14 @@ pub(crate) enum Ask {
         #[serde(default)]
         cleanup: bool,
     },
+    MissionRate {
+        /// Worker bot name (or ID): only the chief of staff rates its previous cycle.
+        bot: String,
+        /// `productive`, `blocked`, or `no_op`.
+        value: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
     FleetNoteSet { key: String, text: String },
     FleetNoteClear { key: String },
     FleetNoteList,
@@ -768,7 +776,7 @@ fn parse(
             _ => return Err("Use bot fleet-note set KEY TEXT, clear KEY or list.".into()),
         },
         ("bot", "mission") => {
-            const MISSION_USAGE: &str = "Use bot mission status, board, note TEXT, report [--value productive|blocked|no_op] JSON_OR_-, or wake NAME [--focus TEXT] [--cleanup].";
+            const MISSION_USAGE: &str = "Use bot mission status, board, note TEXT, report [--value productive|blocked|no_op] JSON_OR_-, wake NAME [--focus TEXT] [--cleanup], or rate NAME productive|blocked|no_op [--reason TEXT].";
             match rest {
                 ["status"] => Ask::MissionStatus,
                 ["board"] => Ask::MissionBoard,
@@ -816,6 +824,24 @@ fn parse(
                         bot: (*name).into(),
                         focus,
                         cleanup,
+                    }
+                }
+                ["rate", name, value, flags @ ..] => {
+                    let value = value.trim().to_ascii_lowercase();
+                    if !matches!(value.as_str(), "productive" | "blocked" | "no_op") {
+                        return Err("Rating value must be one of: productive, blocked, no_op.".into());
+                    }
+                    let reason = match flags {
+                        [] => None,
+                        ["--reason", words @ ..] => {
+                            Some(text(words, "Write the reason text after --reason.")?)
+                        }
+                        _ => return Err(MISSION_USAGE.into()),
+                    };
+                    Ask::MissionRate {
+                        bot: (*name).into(),
+                        value,
+                        reason,
                     }
                 }
                 ["report", "--value", value, words @ ..] => {
@@ -1813,6 +1839,20 @@ mod tests {
         assert!(parsed("bot", "mission wake").is_err());
         assert!(parsed("bot", "mission wake NetROAS --focus").is_err());
         assert!(parsed("bot", "mission wake NetROAS --focus --cleanup").is_err());
+
+        let Ask::MissionRate { bot, value, reason } =
+            ask("bot", "mission rate NetROAS no_op --reason Redundant re-check")
+        else {
+            panic!("expected MissionRate with --reason");
+        };
+        assert_eq!((bot.as_str(), value.as_str(), reason.as_deref()), ("NetROAS", "no_op", Some("Redundant re-check")));
+
+        let Ask::MissionRate { bot, value, reason } = ask("bot", "mission rate Growth productive") else {
+            panic!("expected MissionRate without reason");
+        };
+        assert_eq!((bot.as_str(), value.as_str(), reason.as_deref()), ("Growth", "productive", None));
+        assert!(parsed("bot", "mission rate Growth bogus").is_err());
+        assert!(parsed("bot", "mission rate Growth no_op --reason").is_err());
     }
 
     #[test]
