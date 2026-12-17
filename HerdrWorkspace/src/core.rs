@@ -1189,6 +1189,7 @@ impl Core {
         .await
     }
 
+    #[cfg(test)]
     pub(crate) async fn send(&self, agent: &Terminal, task: &str) -> Result<TerminalSend, Failure> {
         self.send_terminal(agent, task, None).await
     }
@@ -1226,7 +1227,54 @@ impl Core {
         crate::person_profile::validate_prompt(task)?;
         agent.require_live()?;
         let params = json!({"terminal":agent.address,"text":task,"if":"working"});
-        self.rpc("terminal.send", params, 15, true).await
+        let sent: TerminalSend = self.rpc("terminal.send", params, 15, true).await?;
+        if sent.delivery.started != Some(false) && crate::antigravity_agent::working(agent) {
+            self.flush_antigravity_queued_steer(agent, sent.turn).await;
+        }
+        Ok(sent)
+    }
+
+    /// Antigravity queues mid-turn text+Enter behind the active turn until `alt+m` flushes it.
+    /// Best-effort: never fail an already-succeeded `send_if_working` if screen/keys probing fails.
+    async fn flush_antigravity_queued_steer(&self, agent: &Terminal, sent_turn: Option<u64>) {
+        if !matches!(
+            timeout(Duration::from_millis(400), self.identify()).await,
+            Ok(Ok(hello)) if hello.supports("terminal.keys")
+        ) {
+            return;
+        }
+        sleep(Duration::from_millis(150)).await;
+        let expected_turn = sent_turn.unwrap_or_else(|| agent.turn());
+        let Some(current) = self.live_same_launch(agent).await else {
+            return;
+        };
+        if !crate::antigravity_agent::working(&current) || current.turn() != expected_turn {
+            return;
+        }
+        let Ok(Ok(screen)) = timeout(Duration::from_millis(800), self.read_screen(&current)).await
+        else {
+            return;
+        };
+        if !crate::antigravity_agent::has_queued_steer(&screen.text) {
+            return;
+        }
+        // Recheck after reading the screen so a turn that finished meanwhile never gets alt+m.
+        let Some(latest) = self.live_same_launch(&current).await else {
+            return;
+        };
+        if !crate::antigravity_agent::working(&latest) || latest.turn() != expected_turn {
+            return;
+        }
+        let _ = timeout(
+            Duration::from_secs(2),
+            self.rpc::<serde::de::IgnoredAny>(
+                "terminal.keys",
+                json!({"terminal":latest.address,"keys":["alt+m"]}),
+                5,
+                true,
+            ),
+        )
+        .await;
     }
 
     pub(crate) async fn send_terminal(
@@ -2362,6 +2410,64 @@ mod tests {
                 core.clear_interrupted_antigravity_steer(&agent, steer).await;
                 let other = serde_json::from_value(terminal("working", 7)).unwrap();
                 assert!(core.escape_antigravity(&other).await.is_err());
+            }).await;
+            assert_eq!(server.await.unwrap(), expected_keys);
+        }
+    }
+
+    #[tokio::test]
+    async fn send_if_working_flushes_antigravity_queued_steer_with_alt_m() {
+        let make_agent = |app: Option<&str>, turn: u64| {
+            let mut agent = terminal("working", turn);
+            if let Some(app) = app {
+                agent["status"]["app"] = json!(app);
+            }
+            agent["labels"][LAUNCH_LABEL] = json!("same-launch");
+            agent
+        };
+        let cases = [
+            // Queued indicator variants on a working Antigravity terminal -> flush with alt+m.
+            (Some("antigravity"), 7, "Queued: wrap up (alt+m to send immediately)", vec!["alt+m"]),
+            (Some("antigravity"), 7, "Press Up to edit queued messages", vec!["alt+m"]),
+            // Working Antigravity terminal without queued indicator -> no alt+m.
+            (Some("antigravity"), 7, "Running tool...", vec![]),
+            // Turn moved on before recheck -> no alt+m.
+            (Some("antigravity"), 8, "Queued (alt+m to send immediately)", vec![]),
+            // Non-Antigravity terminal -> never probes or sends alt+m.
+            (None, 7, "Queued (alt+m to send immediately)", vec![]),
+        ];
+        for (app, get_turn, screen_text, expected_keys) in cases {
+            let (connect, mut connections) = mpsc::unbounded_channel::<UnixStream>();
+            let fetched = make_agent(app, get_turn);
+            let screen_text = screen_text.to_owned();
+            let server = tokio::spawn(async move {
+                let mut keys = Vec::new();
+                while let Some(stream) = connections.recv().await {
+                    let mut stream = BufReader::new(stream);
+                    let mut line = String::new();
+                    stream.read_line(&mut line).await.unwrap();
+                    let call: Value = serde_json::from_str(&line).unwrap();
+                    let result = match call["method"].as_str().unwrap() {
+                        "terminal.send" => json!({"status":"working","started":true,"turn":7}),
+                        "hello" => hello(true),
+                        "terminal.get" => fetched.clone(),
+                        "terminal.read" => json!({"text": screen_text, "complete": true}),
+                        "terminal.keys" => {
+                            keys.push(call["params"]["keys"][0].as_str().unwrap().to_owned());
+                            Value::Null
+                        }
+                        other => panic!("unexpected Core method: {other}"),
+                    };
+                    let reply = json!({"jsonrpc":"2.0","id":1,"result":result});
+                    stream.get_mut().write_all(format!("{reply}\n").as_bytes()).await.unwrap();
+                }
+                keys
+            });
+            let core = Core(PathBuf::new());
+            CONNECTIONS.scope(connect, async {
+                let agent: Terminal = serde_json::from_value(make_agent(app, 7)).unwrap();
+                let sent = core.send_if_working(&agent, "Wrap up now.").await.unwrap();
+                assert_eq!(sent.delivery.started, Some(true));
             }).await;
             assert_eq!(server.await.unwrap(), expected_keys);
         }

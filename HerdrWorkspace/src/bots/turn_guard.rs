@@ -1995,7 +1995,7 @@ mod tests {
         assert_eq!(obs[0].turn_tool_calls, 26);
         assert_eq!(obs[0].context_tokens, 182_000);
         assert!(obs[0].large_window);
-        assert_eq!(obs[0].transcript_running, Some(false));
+        assert_eq!(obs[0].transcript_running, Some(true));
         let append = |step: serde_json::Value| {
             use std::io::Write;
             let mut file = std::fs::OpenOptions::new().append(true)
@@ -2019,7 +2019,10 @@ mod tests {
         let current = observe();
         assert_eq!(current[0].turn_tool_calls, 1);
         assert_eq!(current[0].transcript_running, Some(true));
+        // After a tool completes DONE, the model is still thinking until a final PLANNER_RESPONSE.
         append(json!({"type":"RUN_COMMAND","step_index":5,"status":"DONE","content":"ls"}));
+        assert_eq!(observe()[0].transcript_running, Some(true));
+        append(json!({"type":"PLANNER_RESPONSE","step_index":6,"source":"MODEL","status":"DONE","content":"Done."}));
         assert_eq!(observe()[0].transcript_running, Some(false));
 
         // Without an exact step boundary, a second-precision follow-up still counts.
@@ -2028,9 +2031,9 @@ mod tests {
              VALUES(12,'core','t1',100,?1,'task','sent','another follow up',2999)",
             [&infra.agent_name],
         ).unwrap();
-        append(json!({"type":"USER_INPUT","step_index":6,"created_at":"1970-01-01T00:00:02Z",
+        append(json!({"type":"USER_INPUT","step_index":7,"created_at":"1970-01-01T00:00:02Z",
             "content":"another follow up"}));
-        append(json!({"type":"RUN_COMMAND","step_index":7,"status":"RUNNING","content":"pwd"}));
+        append(json!({"type":"RUN_COMMAND","step_index":8,"status":"RUNNING","content":"pwd"}));
         assert_eq!(observe()[0].transcript_running, Some(true));
         db.execute("UPDATE journal SET at_ms=3000 WHERE id=12", []).unwrap();
         assert_eq!(observe()[0].turn_tool_calls, 0);

@@ -279,6 +279,14 @@ pub(crate) fn composer_contains_only(screen: &str, message: &str) -> bool {
     false
 }
 
+/// Detects Antigravity CLI's queued-message indicator while a turn is active,
+/// which means a mid-turn steer is waiting for `alt+m` to fire immediately.
+pub(crate) fn has_queued_steer(screen: &str) -> bool {
+    let lower = screen.to_ascii_lowercase();
+    lower.contains("(alt+m to send immediately)")
+        || lower.contains("press up to edit queued messages")
+}
+
 pub(crate) fn artifact_footer(agent: &crate::core::Terminal) -> bool {
     agent.require_live().is_ok() && agent.status.as_ref().is_some_and(|s|
         s.state == "blocked" && s.app == "antigravity" && s.kind.as_deref() == Some("permission")
@@ -3134,6 +3142,8 @@ fn is_mid_turn_guard_steer(content: Option<&str>) -> bool {
     text.starts_with(crate::bots::turn_guard::MARATHON_STEER_PREFIX)
         || text.starts_with("[From SwarmHub] Your main session has been running inline tools")
         || text.starts_with("[From SwarmHub] A message from the person is waiting while this background turn runs")
+        || text.starts_with("[From SwarmHub] Human waiting.")
+        || text.starts_with("[From SwarmHub] URGENT — A human message")
 }
 
 fn parse_main_turn_metrics(log: &Transcript, session_usage_ctx: Option<i64>) -> MainTurnMetrics {
@@ -3145,6 +3155,7 @@ fn parse_main_turn_metrics(log: &Transcript, session_usage_ctx: Option<i64>) -> 
     let mut turn_context_tokens: i64 = 0;
     let mut consecutive_polls: u32 = 0;
     let mut pending_planner_calls: usize = 0;
+    let mut mid_tool_loop = false;
     let mut seen_planner_indices = std::collections::HashSet::new();
     let mut seen_planner_tool_indices = std::collections::HashSet::new();
     let mut seen_exec_indices = std::collections::HashSet::new();
@@ -3170,6 +3181,7 @@ fn parse_main_turn_metrics(log: &Transcript, session_usage_ctx: Option<i64>) -> 
                     llm_calls = 0;
                     turn_context_tokens = 0;
                     consecutive_polls = 0;
+                    mid_tool_loop = false;
                     seen_planner_indices.clear();
                     seen_planner_tool_indices.clear();
                     seen_exec_indices.clear();
@@ -3201,6 +3213,7 @@ fn parse_main_turn_metrics(log: &Transcript, session_usage_ctx: Option<i64>) -> 
                     }
                 }
                 if let Some(calls) = step["tool_calls"].as_array().filter(|c| !c.is_empty()) {
+                    mid_tool_loop = true;
                     let tools_unseen = match step["step_index"].as_u64() {
                         Some(idx) => seen_planner_tool_indices.insert(idx),
                         None => true,
@@ -3222,6 +3235,11 @@ fn parse_main_turn_metrics(log: &Transcript, session_usage_ctx: Option<i64>) -> 
                     }
                 } else {
                     pending_planner_calls = 0;
+                    // A non-running PLANNER_RESPONSE without tool_calls is the final answer:
+                    // clear mid_tool_loop so we never wake a finished turn waiting for Stop.
+                    if step["status"] != "RUNNING" {
+                        mid_tool_loop = false;
+                    }
                 }
             }
             "TOOL_CALL" | "RUN_COMMAND" | "GENERIC" => {
@@ -3232,6 +3250,9 @@ fn parse_main_turn_metrics(log: &Transcript, session_usage_ctx: Option<i64>) -> 
                     } else {
                         running.remove(&idx);
                     }
+                }
+                if !matches!(step["status"].as_str(), Some("ERROR" | "CANCELLED" | "CANCELED")) {
+                    mid_tool_loop = true;
                 }
                 let unseen = match step["step_index"].as_u64() {
                     Some(idx) => seen_exec_indices.insert(idx),
@@ -3271,7 +3292,7 @@ fn parse_main_turn_metrics(log: &Transcript, session_usage_ctx: Option<i64>) -> 
     MainTurnMetrics {
         input_index,
         input_ms,
-        tool_running: !running.is_empty(),
+        tool_running: !running.is_empty() || pending_planner_calls > 0 || mid_tool_loop,
         tool_calls,
         llm_calls,
         context_tokens: turn_context_tokens.max(session_usage_ctx.unwrap_or(0).max(0)),
@@ -6090,6 +6111,89 @@ Done.\n\
         // session_usage_ctx wins when higher than current-turn transcript tokens.
         let metrics_with_higher_usage = main_turn_metrics(tmp.path(), conv, Some(185_000)).unwrap();
         assert_eq!(metrics_with_higher_usage.context_tokens, 185_000);
+    }
+
+    #[test]
+    fn parse_main_turn_metrics_tracks_thinking_between_tools_and_clears_on_final_reply() {
+        let parse = |steps: &[Value]| {
+            let body = steps
+                .iter()
+                .map(|v| serde_json::to_string(v).unwrap())
+                .collect::<Vec<_>>()
+                .join("\n")
+                + "\n";
+            parse_main_turn_metrics(&Transcript { bytes: body.into_bytes(), partial: false }, None)
+        };
+
+        let mut steps = vec![json!({
+            "step_index": 1, "type": "USER_INPUT", "source": "USER_EXPLICIT", "status": "DONE",
+            "content": "Investigate delay"
+        })];
+        assert!(!parse(&steps).tool_running);
+
+        // PLANNER_RESPONSE with tool_calls puts the turn mid-tool-loop before execution rows arrive.
+        steps.push(json!({
+            "step_index": 2, "type": "PLANNER_RESPONSE", "source": "MODEL", "status": "DONE",
+            "tool_calls": [{"name": "read_file", "args": {"Path": "src/core.rs"}}]
+        }));
+        assert!(parse(&steps).tool_running);
+
+        // Tool runs and completes DONE: model is now thinking over the result, still mid-turn.
+        steps.push(json!({
+            "step_index": 3, "type": "TOOL_CALL", "source": "MODEL", "status": "RUNNING",
+            "name": "read_file"
+        }));
+        assert!(parse(&steps).tool_running);
+        steps.push(json!({
+            "step_index": 3, "type": "TOOL_CALL", "source": "MODEL", "status": "DONE",
+            "name": "read_file"
+        }));
+        assert!(parse(&steps).tool_running);
+
+        // Streaming PLANNER_RESPONSE (RUNNING, no tool_calls yet) stays active while thinking.
+        steps.push(json!({
+            "step_index": 4, "type": "PLANNER_RESPONSE", "source": "MODEL", "status": "RUNNING"
+        }));
+        assert!(parse(&steps).tool_running);
+
+        // Final PLANNER_RESPONSE (DONE, no tool_calls) clears tool_running so we never wake Stop.
+        steps.push(json!({
+            "step_index": 4, "type": "PLANNER_RESPONSE", "source": "MODEL", "status": "DONE",
+            "content": "Done."
+        }));
+        assert!(!parse(&steps).tool_running);
+    }
+
+    #[test]
+    fn is_mid_turn_guard_steer_preserves_counts_across_human_preemption_steers() {
+        let steps = [
+            json!({"step_index": 1, "type": "USER_INPUT", "source": "USER_EXPLICIT", "status": "DONE", "content": "Background work"}),
+            json!({"step_index": 2, "type": "PLANNER_RESPONSE", "source": "MODEL", "status": "DONE", "tool_calls": [
+                {"name": "read_file", "args": {"Path": "a.rs"}}
+            ]}),
+            json!({"step_index": 3, "type": "TOOL_CALL", "source": "MODEL", "status": "DONE", "name": "read_file"}),
+            json!({"step_index": 4, "type": "USER_INPUT", "source": "USER_EXPLICIT", "status": "DONE",
+                "content": "<USER_REQUEST>\n[From SwarmHub] Human waiting. Wrap up this turn now.\n</USER_REQUEST>"}),
+            json!({"step_index": 5, "type": "USER_INPUT", "source": "USER_EXPLICIT", "status": "DONE",
+                "content": "[From SwarmHub] URGENT — A human message just arrived while you are handling a background helper wakeup."}),
+            json!({"step_index": 6, "type": "PLANNER_RESPONSE", "source": "MODEL", "status": "DONE", "tool_calls": [
+                {"name": "read_file", "args": {"Path": "b.rs"}}
+            ]}),
+        ];
+        let body = steps
+            .iter()
+            .map(|v| serde_json::to_string(v).unwrap())
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n";
+        let metrics = parse_main_turn_metrics(&Transcript { bytes: body.into_bytes(), partial: false }, None);
+        assert_eq!(metrics.input_index, Some(1));
+        assert_eq!(metrics.tool_calls, 2);
+        assert_eq!(metrics.llm_calls, 2);
+        assert!(metrics.tool_running);
+        assert!(is_mid_turn_guard_steer(Some("[From SwarmHub] Human waiting. Wrap up this turn now.")));
+        assert!(is_mid_turn_guard_steer(Some("[From SwarmHub] URGENT — A human message just arrived.")));
+        assert!(!is_mid_turn_guard_steer(Some("Normal human message")));
     }
 
     #[test]

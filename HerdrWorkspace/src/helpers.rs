@@ -547,7 +547,7 @@ async fn enforce_antigravity_budgets(
         match action {
             BudgetAction::None => {}
             BudgetAction::SoftWarn(steer) => {
-                let _ = w.core.send(item.terminal, &steer).await;
+                let _ = w.core.send_if_working(item.terminal, &steer).await;
             }
             BudgetAction::HardStop(reason) => {
                 let (draft, screen, saved, edited) =
