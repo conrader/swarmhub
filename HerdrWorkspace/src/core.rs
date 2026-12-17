@@ -2427,14 +2427,15 @@ mod tests {
         };
         let cases = [
             // Queued indicator variants on a working Antigravity terminal -> flush with alt+m.
-            (Some("antigravity"), 7, "Queued: wrap up (alt+m to send immediately)", vec!["alt+m"]),
+            (Some("antigravity"), 7, "▸ Queued: wrap up (alt+m to send immediately)", vec!["alt+m"]),
             (Some("antigravity"), 7, "Press Up to edit queued messages", vec!["alt+m"]),
-            // Working Antigravity terminal without queued indicator -> no alt+m.
+            // Working Antigravity terminal without queued indicator (or without ▸ prefix) -> no alt+m.
             (Some("antigravity"), 7, "Running tool...", vec![]),
+            (Some("antigravity"), 7, "Queued: wrap up (alt+m to send immediately)", vec![]),
             // Turn moved on before recheck -> no alt+m.
-            (Some("antigravity"), 8, "Queued (alt+m to send immediately)", vec![]),
+            (Some("antigravity"), 8, "▸ Queued (alt+m to send immediately)", vec![]),
             // Non-Antigravity terminal -> never probes or sends alt+m.
-            (None, 7, "Queued (alt+m to send immediately)", vec![]),
+            (None, 7, "▸ Queued (alt+m to send immediately)", vec![]),
         ];
         for (app, get_turn, screen_text, expected_keys) in cases {
             let (connect, mut connections) = mpsc::unbounded_channel::<UnixStream>();
