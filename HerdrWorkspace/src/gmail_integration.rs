@@ -39,12 +39,17 @@ const MAX_WAIT_TIMEOUT_SECS: u64 = 90;
 const DEFAULT_WAIT_POLL_SECS: u64 = 3;
 const MAX_WAIT_POLL_SECS: u64 = 15;
 const MAX_REGEX_STEPS: usize = 50_000;
+const MAX_DIRECT_SENDS_PER_HOUR: i64 = 20;
+const DIRECT_SEND_RATE_WINDOW_MS: i64 = 3_600_000;
+const DIRECT_SEND_DEDUP_BUCKET_MS: i64 = 3_600_000;
+const MAX_DIRECT_BODY_BYTES: usize = 24 * 1024;
 
 pub(crate) const CLI_USAGE: &str = "Gmail (accounts granted to your bot in Settings → Integrations):
   swarmhub-herdr gmail search QUERY [--account ACCOUNT] [--limit N]
   swarmhub-herdr gmail read MESSAGE_ID [--account ACCOUNT]
   swarmhub-herdr gmail thread THREAD_ID [--account ACCOUNT]
-  swarmhub-herdr gmail wait-code [--from SENDER] [--account ACCOUNT] [--since SECS] [--match REGEX] [--timeout SECS] [--poll SECS]";
+  swarmhub-herdr gmail wait-code [--from SENDER] [--account ACCOUNT] [--since SECS] [--match REGEX] [--timeout SECS] [--poll SECS]
+  swarmhub-herdr gmail send --to ADDR[,ADDR] --subject TEXT --body TEXT [--cc ADDR] [--bcc ADDR] [--in-reply-to MSG_ID] [--thread-id ID] [--account ACCOUNT] [--idempotency-key KEY]";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, tag = "op", rename_all = "snake_case")]
@@ -79,6 +84,23 @@ pub(crate) enum Ask {
         timeout_secs: Option<u64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         poll_secs: Option<u64>,
+    },
+    Send {
+        to: String,
+        subject: String,
+        body: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cc: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        bcc: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        in_reply_to: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        thread_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        account: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        idempotency_key: Option<String>,
     },
 }
 
@@ -216,8 +238,59 @@ fn valid_gmail_id(id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum GrantAccess {
+    None,
+    Read,
+    DraftOnly,
+    SendOnly,
+    ReadDraft,
+    ReadSend,
+}
+
+impl GrantAccess {
+    pub(crate) fn parse(access: &str) -> Option<Self> {
+        match access {
+            "none" => Some(Self::None),
+            "read" => Some(Self::Read),
+            "draft_only" => Some(Self::DraftOnly),
+            "send_only" => Some(Self::SendOnly),
+            "read_draft" => Some(Self::ReadDraft),
+            "read_send" => Some(Self::ReadSend),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Read => "read",
+            Self::DraftOnly => "draft_only",
+            Self::SendOnly => "send_only",
+            Self::ReadDraft => "read_draft",
+            Self::ReadSend => "read_send",
+        }
+    }
+
+    pub(crate) fn can_read(self) -> bool {
+        matches!(self, Self::Read | Self::ReadDraft | Self::ReadSend)
+    }
+
+    pub(crate) fn can_draft(self) -> bool {
+        matches!(
+            self,
+            Self::DraftOnly | Self::SendOnly | Self::ReadDraft | Self::ReadSend
+        )
+    }
+
+    pub(crate) fn can_send_direct(self) -> bool {
+        matches!(self, Self::SendOnly | Self::ReadSend)
+    }
+}
+
 fn valid_access(access: &str) -> bool {
-    matches!(access, "none" | "read" | "read_draft")
+    GrantAccess::parse(access).is_some()
 }
 
 fn valid_bot_name(name: &str) -> bool {
@@ -315,53 +388,99 @@ fn list_account_views(db: &Connection) -> Result<Vec<AccountView>, ApiError> {
     Ok(out)
 }
 
+fn bot_enabled_grants(
+    db: &Connection,
+    bot_name: &str,
+    bot_id: Option<&str>,
+) -> Result<Vec<(AccountRecord, GrantAccess)>, rusqlite::Error> {
+    let mut stmt = db.prepare(
+        "SELECT a.id, a.email, a.label, a.scopes, a.enabled, a.vault_token_key,
+                a.last_history_id, a.last_sync_ms, a.last_error, a.created_ms, a.updated_ms,
+                g.access
+         FROM gmail_accounts a
+         JOIN gmail_bot_grants g ON g.account_id = a.id
+         WHERE a.enabled = 1
+           AND (lower(g.bot_name) = lower(?1) OR (?2 IS NOT NULL AND lower(g.bot_name) = lower(?2)))
+         ORDER BY a.created_ms ASC, a.email COLLATE NOCASE",
+    )?;
+    let rows = stmt
+        .query_map(params![bot_name, bot_id], |row| {
+            let account = read_account_row(row)?;
+            let raw_access: String = row.get(11)?;
+            Ok((account, raw_access))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut out = Vec::new();
+    for (account, raw_access) in rows {
+        if let Some(access) = GrantAccess::parse(&raw_access) {
+            out.push((account, access));
+        }
+    }
+    Ok(out)
+}
+
+fn account_matches_requested(acc: &AccountRecord, req: &str) -> bool {
+    acc.id == req
+        || acc.email.eq_ignore_ascii_case(req)
+        || (!acc.label.is_empty() && acc.label.eq_ignore_ascii_case(req))
+}
+
 fn resolve_granted_account(
     db: &Connection,
     bot_name: &str,
     bot_id: Option<&str>,
     requested: Option<&str>,
 ) -> Result<AccountRecord, String> {
-    let mut stmt = db
-        .prepare(
-            "SELECT a.id, a.email, a.label, a.scopes, a.enabled, a.vault_token_key,
-                    a.last_history_id, a.last_sync_ms, a.last_error, a.created_ms, a.updated_ms
-             FROM gmail_accounts a
-             JOIN gmail_bot_grants g ON g.account_id = a.id
-             WHERE a.enabled = 1
-               AND g.access IN ('read', 'read_draft')
-               AND (lower(g.bot_name) = lower(?1) OR (?2 IS NOT NULL AND lower(g.bot_name) = lower(?2)))
-             ORDER BY a.created_ms ASC, a.email COLLATE NOCASE",
-        )
+    let all_grants = bot_enabled_grants(db, bot_name, bot_id)
         .map_err(|_| "Could not check Gmail permissions.".to_owned())?;
-    let granted: Vec<AccountRecord> = stmt
-        .query_map(params![bot_name, bot_id], read_account_row)
-        .and_then(|rows| rows.collect::<Result<Vec<_>, _>>())
-        .map_err(|_| "Could not check Gmail permissions.".to_owned())?;
-
-    if granted.is_empty() {
-        return Err(format!(
-            "Gmail access denied for bot `{bot_name}`. Ask the operator to enable a Gmail account and grant access in Settings → Integrations."
-        ));
-    }
+    let readable: Vec<AccountRecord> = all_grants
+        .iter()
+        .filter(|(_, access)| access.can_read())
+        .map(|(acc, _)| acc.clone())
+        .collect();
+    let non_read_send_tier = all_grants
+        .iter()
+        .find(|(_, access)| matches!(access, GrantAccess::DraftOnly | GrantAccess::SendOnly))
+        .map(|(_, access)| *access);
 
     if let Some(req) = requested.map(str::trim).filter(|s| !s.is_empty()) {
-        if let Some(matched) = granted.into_iter().find(|acc| {
-            acc.id == req
-                || acc.email.eq_ignore_ascii_case(req)
-                || (!acc.label.is_empty() && acc.label.eq_ignore_ascii_case(req))
-        }) {
+        if let Some(matched) = readable
+            .into_iter()
+            .find(|acc| account_matches_requested(acc, req))
+        {
             return Ok(matched);
+        }
+        if let Some((_, access)) = all_grants.iter().find(|(acc, access)| {
+            matches!(access, GrantAccess::DraftOnly | GrantAccess::SendOnly)
+                && account_matches_requested(acc, req)
+        }) {
+            return Err(format!(
+                "Gmail read access denied for bot `{bot_name}` on account `{req}`: grant is `{}` (cannot read or search Gmail).",
+                access.as_str()
+            ));
         }
         return Err(format!(
             "Gmail access denied: account `{req}` is not connected, is disabled, or is not granted to `{bot_name}`."
         ));
     }
 
-    if granted.len() == 1 {
-        return Ok(granted.into_iter().next().unwrap());
+    if readable.is_empty() {
+        if let Some(access) = non_read_send_tier {
+            return Err(format!(
+                "Gmail read access denied for bot `{bot_name}`: grant is `{}` (cannot read or search Gmail).",
+                access.as_str()
+            ));
+        }
+        return Err(format!(
+            "Gmail access denied for bot `{bot_name}`. Ask the operator to enable a Gmail account and grant access in Settings → Integrations."
+        ));
     }
 
-    let names: Vec<String> = granted
+    if readable.len() == 1 {
+        return Ok(readable.into_iter().next().unwrap());
+    }
+
+    let names: Vec<String> = readable
         .iter()
         .map(|a| {
             if a.label.is_empty() {
@@ -375,6 +494,211 @@ fn resolve_granted_account(
         "Multiple Gmail accounts are granted to `{bot_name}`: {}. Specify `account`.",
         names.join(", ")
     ))
+}
+
+fn resolve_direct_send_account(
+    db: &Connection,
+    bot_name: &str,
+    bot_id: Option<&str>,
+    requested: Option<&str>,
+) -> Result<AccountRecord, String> {
+    let all_grants = bot_enabled_grants(db, bot_name, bot_id)
+        .map_err(|_| "Could not check Gmail permissions.".to_owned())?;
+    let sendable: Vec<AccountRecord> = all_grants
+        .iter()
+        .filter(|(_, access)| access.can_send_direct())
+        .map(|(acc, _)| acc.clone())
+        .collect();
+
+    let selected = if let Some(req) = requested.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(matched) = sendable
+            .into_iter()
+            .find(|acc| account_matches_requested(acc, req))
+        {
+            matched
+        } else if let Some((_, access)) = all_grants
+            .iter()
+            .find(|(acc, _)| account_matches_requested(acc, req))
+        {
+            return Err(format!(
+                "Gmail direct send denied for bot `{bot_name}` on account `{req}`: grant is `{}` (requires `send_only` or `read_send` in Settings → Integrations).",
+                access.as_str()
+            ));
+        } else {
+            return Err(format!(
+                "Gmail direct send denied: account `{req}` is not connected, is disabled, or is not granted `send_only`/`read_send` to `{bot_name}`."
+            ));
+        }
+    } else if sendable.is_empty() {
+        if let Some((_, access)) = all_grants.first() {
+            return Err(format!(
+                "Gmail direct send denied for bot `{bot_name}`: grant is `{}` (requires `send_only` or `read_send` in Settings → Integrations).",
+                access.as_str()
+            ));
+        }
+        return Err(format!(
+            "Gmail direct send denied for bot `{bot_name}`. Ask the operator to grant `send_only` or `read_send` in Settings → Integrations."
+        ));
+    } else if sendable.len() == 1 {
+        sendable.into_iter().next().unwrap()
+    } else {
+        let names: Vec<String> = sendable
+            .iter()
+            .map(|a| {
+                if a.label.is_empty() {
+                    a.email.clone()
+                } else {
+                    format!("{} ({})", a.email, a.label)
+                }
+            })
+            .collect();
+        return Err(format!(
+            "Multiple Gmail accounts grant direct send to `{bot_name}`: {}. Specify `account`.",
+            names.join(", ")
+        ));
+    };
+
+    if !gmail_oauth::scopes_allow_send(&selected.scopes) {
+        return Err(format!(
+            "Gmail direct send denied on `{}`: this Gmail account is read-only (missing gmail.send OAuth scope). Reconnect with send scope enabled.",
+            selected.email
+        ));
+    }
+    Ok(selected)
+}
+
+pub(crate) fn has_enabled_gmail_accounts(db: &Connection) -> Result<bool, rusqlite::Error> {
+    db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM gmail_accounts WHERE enabled = 1)",
+        [],
+        |row| row.get(0),
+    )
+}
+
+pub(crate) fn ensure_bot_can_propose_email(
+    db: &Connection,
+    bot_name: &str,
+    bot_id: Option<&str>,
+) -> Result<(), String> {
+    let has_accounts = has_enabled_gmail_accounts(db)
+        .map_err(|_| "Could not check Gmail permissions.".to_owned())?;
+    if !has_accounts {
+        return Ok(());
+    }
+    let grants = bot_enabled_grants(db, bot_name, bot_id)
+        .map_err(|_| "Could not check Gmail permissions.".to_owned())?;
+    if grants.iter().any(|(_, access)| access.can_draft()) {
+        return Ok(());
+    }
+    if grants.iter().any(|(_, access)| *access == GrantAccess::Read) {
+        return Err(format!(
+            "Gmail draft permission denied for bot `{bot_name}`: grant is `read` (requires `draft_only`, `send_only`, `read_draft`, or `read_send` in Settings → Integrations to propose emails)."
+        ));
+    }
+    Err(format!(
+        "Gmail draft permission denied for bot `{bot_name}`: ask the operator to grant `draft_only`, `send_only`, `read_draft`, or `read_send` access in Settings → Integrations."
+    ))
+}
+
+fn bot_can_draft_account(
+    db: &Connection,
+    account_id: &str,
+    bot_name: &str,
+    bot_id: &str,
+) -> Result<bool, rusqlite::Error> {
+    let mut stmt = db.prepare(
+        "SELECT access FROM gmail_bot_grants
+         WHERE account_id = ?1
+           AND (lower(bot_name) = lower(?2) OR lower(bot_name) = lower(?3))",
+    )?;
+    let rows = stmt
+        .query_map(params![account_id, bot_name, bot_id], |row| {
+            row.get::<_, String>(0)
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows
+        .into_iter()
+        .filter_map(|raw| GrantAccess::parse(&raw))
+        .any(GrantAccess::can_draft))
+}
+
+pub(crate) fn gmail_mcp_caps_for_launch(db: &Connection, launch: &str) -> (bool, bool) {
+    match bots::of_launch(db, launch) {
+        Ok(bots::Who::Bot(bot)) => {
+            let Ok(grants) = bot_enabled_grants(db, &bot.name, Some(&bot.id)) else {
+                return (false, false);
+            };
+            let can_read = grants.iter().any(|(_, access)| access.can_read());
+            let can_send = grants
+                .iter()
+                .any(|(acc, access)| access.can_send_direct() && gmail_oauth::scopes_allow_send(&acc.scopes));
+            (can_read, can_send)
+        }
+        Ok(bots::Who::Helper) | Ok(bots::Who::Nobody) | Err(_) => (false, false),
+    }
+}
+
+pub(crate) fn prompt_hint_for_bot(
+    db: &Connection,
+    bot_name: &str,
+    bot_id: Option<&str>,
+    cmd: &str,
+) -> Result<Option<String>, rusqlite::Error> {
+    let grants = bot_enabled_grants(db, bot_name, bot_id)?;
+    let format_acc = |a: &AccountRecord| {
+        if a.label.is_empty() {
+            a.email.clone()
+        } else {
+            format!("{} ({})", a.email, a.label)
+        }
+    };
+    let read_accounts: Vec<String> = grants
+        .iter()
+        .filter(|(_, access)| access.can_read())
+        .map(|(a, _)| format_acc(a))
+        .collect();
+    let direct_send_accounts: Vec<String> = grants
+        .iter()
+        .filter(|(a, access)| access.can_send_direct() && gmail_oauth::scopes_allow_send(&a.scopes))
+        .map(|(a, _)| format_acc(a))
+        .collect();
+    let draft_accounts: Vec<String> = grants
+        .iter()
+        .filter(|(_, access)| access.can_draft())
+        .map(|(a, _)| format_acc(a))
+        .collect();
+    if read_accounts.is_empty() && draft_accounts.is_empty() && direct_send_accounts.is_empty() {
+        return Ok(None);
+    }
+    let mut parts = Vec::new();
+    if !read_accounts.is_empty() {
+        parts.push(format!(
+            "read/search ({}) via `gmail_search`/`gmail_read`/`gmail_thread`/`gmail_wait_code`",
+            read_accounts.join(", ")
+        ));
+    }
+    if !direct_send_accounts.is_empty() {
+        parts.push(format!(
+            "send directly ({}) via `gmail_send` or `{cmd} gmail send` (rate-limited, deduplicated, audited)",
+            direct_send_accounts.join(", ")
+        ));
+    }
+    if !draft_accounts.is_empty() {
+        parts.push(format!(
+            "propose 1-click human-approved emails ({}) via `{cmd} propose-email < draft.json`",
+            draft_accounts.join(", ")
+        ));
+    }
+    let mut hint = format!("- Gmail: {}.", parts.join("; "));
+    if read_accounts.is_empty() {
+        hint.push_str(" You cannot read or search Gmail.");
+    }
+    if direct_send_accounts.is_empty() && draft_accounts.is_empty() {
+        hint.push_str(" You cannot send or propose outgoing emails.");
+    } else if direct_send_accounts.is_empty() {
+        hint.push_str(" Direct autonomous send is disabled; emails require human click approval.");
+    }
+    Ok(Some(hint))
 }
 
 pub(crate) fn disconnect_account_record(
@@ -875,6 +1199,26 @@ pub(crate) async fn send_approved_email_with_api(
             return Err(ApiError::Conflict(
                 "This Gmail account is read-only. Reconnect with send scope enabled to dispatch approved drafts.",
             ));
+        }
+        let owner_bot: Option<(String, String)> = db
+            .query_row(
+                "SELECT b.id, b.name
+                 FROM outbound_drafts d
+                 JOIN bots b ON b.id = d.owner
+                 WHERE d.id = ?1",
+                [&version.draft_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(StoreError::from)?;
+        if let Some((bot_id, bot_name)) = owner_bot {
+            let allowed = bot_can_draft_account(&db, &account.id, &bot_name, &bot_id)
+                .map_err(StoreError::from)?;
+            if !allowed {
+                return Err(ApiError::Conflict(
+                    "This bot does not have draft permission on this Gmail account (requires draft_only or read_draft).",
+                ));
+            }
         }
         (email, account)
     };
@@ -1822,6 +2166,27 @@ struct BotWaitCodeHttp {
     poll_secs: Option<u64>,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BotSendHttp {
+    bot_name: String,
+    to: String,
+    subject: String,
+    body: String,
+    #[serde(default)]
+    cc: Option<String>,
+    #[serde(default)]
+    bcc: Option<String>,
+    #[serde(default)]
+    in_reply_to: Option<String>,
+    #[serde(default)]
+    thread_id: Option<String>,
+    #[serde(default)]
+    account: Option<String>,
+    #[serde(default)]
+    idempotency_key: Option<String>,
+}
+
 pub(crate) fn routes() -> Router<Workspace> {
     Router::new()
         .route("/api/integrations/gmail/accounts", get(list_accounts_route))
@@ -1845,6 +2210,7 @@ pub(crate) fn routes() -> Router<Workspace> {
         .route("/api/integrations/gmail/read", post(bot_read_route))
         .route("/api/integrations/gmail/thread", post(bot_thread_route))
         .route("/api/integrations/gmail/wait-code", post(bot_wait_code_route))
+        .route("/api/integrations/gmail/send", post(bot_send_route))
 }
 
 async fn list_accounts_route(State(w): State<Workspace>) -> Result<impl IntoResponse, ApiError> {
@@ -1914,9 +2280,10 @@ async fn update_grants_route(
             return Err(Failure::Input("Invalid bot_name in Gmail grants.").into());
         }
         if !valid_access(&entry.access) {
-            return Err(
-                Failure::Input("Grant access must be one of: none, read, read_draft.").into(),
-            );
+            return Err(Failure::Input(
+                "Grant access must be one of: none, read, draft_only, send_only, read_draft, read_send.",
+            )
+            .into());
         }
     }
     let mut db = w.history.db()?;
@@ -2001,6 +2368,274 @@ fn api_error_summary(err: &ApiError) -> String {
     }
 }
 
+fn parse_email_list(raw: Option<&str>, allow_empty: bool) -> Result<Vec<String>, String> {
+    let Some(raw) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return if allow_empty {
+            Ok(Vec::new())
+        } else {
+            Err("At least one valid recipient email address is required in `to`.".to_owned())
+        };
+    };
+    if raw.len() > 1024 || raw.chars().any(crate::email_drafts::control) {
+        return Err("Recipient list must be plain email addresses separated by commas.".to_owned());
+    }
+    let addresses: Vec<String> = raw
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .collect();
+    if addresses.is_empty() && !allow_empty {
+        return Err("At least one valid recipient email address is required in `to`.".to_owned());
+    }
+    if !addresses.iter().all(|addr| crate::email_drafts::mailbox(addr)) {
+        return Err("Use simple email addresses separated by commas, without names or brackets.".to_owned());
+    }
+    Ok(addresses)
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    let d = ring::digest::digest(&ring::digest::SHA256, bytes);
+    let mut out = String::with_capacity(64);
+    for b in d.as_ref() {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_direct_send(
+    history: &History,
+    vault: &Vault,
+    api: &GmailApi,
+    bot_name: &str,
+    bot_id: Option<&str>,
+    to: String,
+    subject: String,
+    body: String,
+    cc: Option<String>,
+    bcc: Option<String>,
+    in_reply_to: Option<String>,
+    thread_id: Option<String>,
+    account_req: Option<String>,
+    idempotency_key: Option<String>,
+) -> Result<Value, String> {
+    let account = {
+        let db = history
+            .db()
+            .map_err(|_| "Could not open workspace database.".to_owned())?;
+        resolve_direct_send_account(&db, bot_name, bot_id, account_req.as_deref())?
+    };
+
+    let to_vec = parse_email_list(Some(&to), false)?;
+    let cc_vec = parse_email_list(cc.as_deref(), true)?;
+    let bcc_vec = parse_email_list(bcc.as_deref(), true)?;
+    let total_recipients = to_vec.len() + cc_vec.len() + bcc_vec.len();
+    if total_recipients == 0 || total_recipients > 10 {
+        return Err("Direct send supports between 1 and 10 total recipients.".to_owned());
+    }
+    let subject = subject.trim().to_owned();
+    if subject.len() > 240 || subject.chars().any(crate::email_drafts::control) {
+        return Err("Subject must be one line of plain text up to 240 bytes.".to_owned());
+    }
+    let body = body.replace("\r\n", "\n");
+    if body.trim().is_empty()
+        || body.len() > MAX_DIRECT_BODY_BYTES
+        || body
+            .chars()
+            .any(|c| crate::email_drafts::control(c) && !matches!(c, '\n' | '\t'))
+    {
+        return Err("Body must be non-empty plain text up to 24 KiB.".to_owned());
+    }
+    let in_reply_to = in_reply_to
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty());
+    if let Some(ref reply_id) = in_reply_to {
+        if !outbound::message_id(reply_id) {
+            return Err("Invalid `in_reply_to` RFC-2822 Message-ID.".to_owned());
+        }
+    }
+    let thread_id = thread_id
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty());
+    if let Some(ref tid) = thread_id {
+        if !valid_gmail_id(tid) {
+            return Err("Invalid `thread_id`.".to_owned());
+        }
+    }
+
+    let ts = now();
+    let dedup_key = if let Some(key) = idempotency_key
+        .map(|k| k.trim().to_owned())
+        .filter(|k| !k.is_empty())
+    {
+        if key.len() > 128 || key.chars().any(crate::email_drafts::control) {
+            return Err("`idempotency_key` must be plain text up to 128 bytes.".to_owned());
+        }
+        format!("key:{}", sha256_hex(key.as_bytes()))
+    } else {
+        let bucket = ts / DIRECT_SEND_DEDUP_BUCKET_MS;
+        let canonical = format!(
+            "{}\0{}\0{}\0{}\0{}\0{}",
+            to_vec.join(",").to_ascii_lowercase(),
+            cc_vec.join(",").to_ascii_lowercase(),
+            bcc_vec.join(",").to_ascii_lowercase(),
+            subject,
+            body,
+            bucket
+        );
+        format!("hash:{}", sha256_hex(canonical.as_bytes()))
+    };
+
+    let recipients_summary = to_vec.join(", ");
+    let bot_key = bot_name.trim().to_ascii_lowercase();
+    let bot_id_str = bot_id.unwrap_or("").to_owned();
+
+    // Reserve audit row atomically with dedup + per-bot/per-mailbox rate cap.
+    let audit_id: i64 = {
+        let mut db = history
+            .db()
+            .map_err(|_| "Could not open workspace database.".to_owned())?;
+        let tx = db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|_| "Could not begin Gmail send audit transaction.".to_owned())?;
+        let existing: Option<(i64, String, Option<String>, i64)> = tx
+            .query_row(
+                "SELECT id, status, provider_message_id, updated_ms
+                 FROM gmail_direct_sends
+                 WHERE account_id = ?1 AND lower(bot_name) = ?2 AND dedup_key = ?3",
+                params![account.id, bot_key, dedup_key],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .optional()
+            .map_err(|_| "Could not check Gmail send deduplication state.".to_owned())?;
+        if let Some((existing_id, status, provider_id, updated_ms)) = existing {
+            match status.as_str() {
+                "sent" => {
+                    return Ok(json!({
+                        "sent": true,
+                        "deduplicated": true,
+                        "audit_id": existing_id,
+                        "account": account.email,
+                        "bot_name": bot_name,
+                        "to": to_vec,
+                        "subject": subject,
+                        "provider_message_id": provider_id,
+                        "sent_at_ms": updated_ms,
+                    }));
+                }
+                "pending" => {
+                    return Err("Duplicate Gmail direct send is already in progress.".to_owned());
+                }
+                _ => {
+                    tx.execute("DELETE FROM gmail_direct_sends WHERE id = ?1", [existing_id])
+                        .map_err(|_| "Could not clear prior failed send record.".to_owned())?;
+                }
+            }
+        }
+        let window_start = ts - DIRECT_SEND_RATE_WINDOW_MS;
+        let recent_count: i64 = tx
+            .query_row(
+                "SELECT COUNT(*) FROM gmail_direct_sends
+                 WHERE account_id = ?1 AND lower(bot_name) = ?2
+                   AND status IN ('pending', 'sent')
+                   AND created_ms >= ?3",
+                params![account.id, bot_key, window_start],
+                |row| row.get(0),
+            )
+            .map_err(|_| "Could not check Gmail direct send rate limit.".to_owned())?;
+        if recent_count >= MAX_DIRECT_SENDS_PER_HOUR {
+            return Err(format!(
+                "Gmail direct send rate limit reached for bot `{bot_name}` on `{}` (max {MAX_DIRECT_SENDS_PER_HOUR}/hour). Wait before sending more.",
+                account.email
+            ));
+        }
+        let row_id: i64 = tx
+            .query_row(
+                "INSERT INTO gmail_direct_sends
+                 (account_id, sender_email, bot_name, bot_id, recipients, subject, dedup_key, status, created_ms, updated_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'pending', ?8, ?8)
+                 RETURNING id",
+                params![
+                    account.id,
+                    account.email,
+                    bot_name.trim(),
+                    bot_id_str,
+                    recipients_summary,
+                    subject,
+                    dedup_key,
+                    ts
+                ],
+                |row| row.get(0),
+            )
+            .map_err(|_| "Could not record Gmail direct send audit entry.".to_owned())?;
+        tx.commit()
+            .map_err(|_| "Could not commit Gmail direct send reservation.".to_owned())?;
+        row_id
+    };
+
+    let email = outbound::Email {
+        sender: account.email.clone(),
+        to: to_vec.clone(),
+        cc: cc_vec,
+        bcc: bcc_vec,
+        subject: subject.clone(),
+        in_reply_to,
+        thread_id,
+        body,
+    };
+    let rfc_message_id = format!("<direct-{audit_id}-{ts}@outbound.swarmhub.invalid>");
+    let Some(gmail_msg) = outbound_gmail::Message::from_snapshot(&email, &rfc_message_id, ts) else {
+        if let Ok(db) = history.db() {
+            let _ = db.execute(
+                "UPDATE gmail_direct_sends SET status = 'failed', error = ?2, updated_ms = ?3 WHERE id = ?1",
+                params![audit_id, "Could not encode email to RFC-2822.", now()],
+            );
+        }
+        return Err("Could not encode email to RFC-2822.".to_owned());
+    };
+
+    let reply = api
+        .send_raw(history, vault, &account.vault_token_key, &gmail_msg)
+        .await;
+    let done_ts = now();
+    match reply {
+        outbound_gmail::SendReply::Response { status, id } if (200..300).contains(&status) => {
+            if let Ok(db) = history.db() {
+                let _ = db.execute(
+                    "UPDATE gmail_direct_sends
+                     SET status = 'sent', provider_message_id = ?2, error = NULL, updated_ms = ?3
+                     WHERE id = ?1",
+                    params![audit_id, id, done_ts],
+                );
+            }
+            record_account_sync(history, &account.id, None, None);
+            Ok(json!({
+                "sent": true,
+                "deduplicated": false,
+                "audit_id": audit_id,
+                "account": account.email,
+                "bot_name": bot_name,
+                "to": to_vec,
+                "subject": subject,
+                "provider_message_id": id,
+                "sent_at_ms": done_ts,
+            }))
+        }
+        other => {
+            let err_msg = format!("Gmail API rejected direct send ({other:?}).");
+            if let Ok(db) = history.db() {
+                let _ = db.execute(
+                    "UPDATE gmail_direct_sends SET status = 'failed', error = ?2, updated_ms = ?3 WHERE id = ?1",
+                    params![audit_id, &err_msg, done_ts],
+                );
+            }
+            Err(err_msg)
+        }
+    }
+}
+
 async fn execute_bot_ask(
     history: &History,
     vault: Option<&Vault>,
@@ -2010,11 +2645,42 @@ async fn execute_bot_ask(
     ask: Ask,
 ) -> Result<Value, String> {
     let vault = vault.ok_or_else(|| "SwarmHub Vault is not configured.".to_owned())?;
+    if let Ask::Send {
+        to,
+        subject,
+        body,
+        cc,
+        bcc,
+        in_reply_to,
+        thread_id,
+        account,
+        idempotency_key,
+    } = ask
+    {
+        return execute_direct_send(
+            history,
+            vault,
+            api,
+            bot_name,
+            bot_id,
+            to,
+            subject,
+            body,
+            cc,
+            bcc,
+            in_reply_to,
+            thread_id,
+            account,
+            idempotency_key,
+        )
+        .await;
+    }
     let requested_account = match &ask {
         Ask::Search { account, .. }
         | Ask::Read { account, .. }
         | Ask::Thread { account, .. }
         | Ask::WaitCode { account, .. } => account.as_deref(),
+        Ask::Send { .. } => unreachable!(),
     };
     let account = {
         let db = history
@@ -2087,6 +2753,7 @@ async fn execute_bot_ask(
             serde_json::to_value(found)
                 .map_err(|_| "Failed to serialize wait-code response.".to_owned())?
         }
+        Ask::Send { .. } => unreachable!(),
     };
     record_account_sync(history, &account.id, None, None);
     Ok(result)
@@ -2155,6 +2822,57 @@ async fn bot_wait_code_route(
         },
     )
     .await
+}
+
+async fn bot_send_route(
+    State(w): State<Workspace>,
+    Json(body): Json<BotSendHttp>,
+) -> impl IntoResponse {
+    if !valid_bot_name(&body.bot_name) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "invalid_input", "detail": "Invalid bot_name." })),
+        )
+            .into_response();
+    }
+    let bot_id = w
+        .history
+        .db()
+        .ok()
+        .and_then(|db| bots::of_agent(&db, &body.bot_name).ok().flatten())
+        .map(|b| b.id);
+    match execute_bot_ask(
+        &w.history,
+        w.vault.as_ref(),
+        &GmailApi::default(),
+        body.bot_name.trim(),
+        bot_id.as_deref(),
+        Ask::Send {
+            to: body.to,
+            subject: body.subject,
+            body: body.body,
+            cc: body.cc,
+            bcc: body.bcc,
+            in_reply_to: body.in_reply_to,
+            thread_id: body.thread_id,
+            account: body.account,
+            idempotency_key: body.idempotency_key,
+        },
+    )
+    .await
+    {
+        Ok(value) => (StatusCode::OK, Json(value)).into_response(),
+        Err(msg) => {
+            let status = if msg.contains("rate limit") {
+                StatusCode::TOO_MANY_REQUESTS
+            } else if msg.contains("denied") {
+                StatusCode::FORBIDDEN
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            (status, Json(json!({ "error": "gmail_send_rejected", "detail": msg }))).into_response()
+        }
+    }
 }
 
 async fn run_bot_http(
@@ -2241,6 +2959,40 @@ pub(crate) async fn answer(
 // =============================================================================
 // MCP Tool Definitions & Parser
 // =============================================================================
+
+pub(crate) fn mcp_send_definition() -> Value {
+    json!({
+        "name": "gmail_send",
+        "description": "Send a plain-text email directly from a connected Gmail account granted `send_only` or `read_send` to this bot (rate-limited, deduplicated, and durably audited). Requires gmail.send OAuth scope.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "to": { "type": "string", "description": "Comma-separated recipient email address(es)." },
+                "subject": { "type": "string", "description": "Single-line plain-text subject (max 240 bytes)." },
+                "body": { "type": "string", "description": "Plain-text email body (max 24 KiB)." },
+                "cc": { "type": "string", "description": "Optional comma-separated CC address(es)." },
+                "bcc": { "type": "string", "description": "Optional comma-separated BCC address(es)." },
+                "in_reply_to": { "type": "string", "description": "Optional RFC-2822 Message-ID (<id@domain>) to reply to." },
+                "thread_id": { "type": "string", "description": "Optional Gmail thread ID to attach this message to." },
+                "account": { "type": "string", "description": "Optional Gmail email, label, or account ID (required when multiple send accounts are granted)." },
+                "idempotency_key": { "type": "string", "description": "Optional unique key to deduplicate retries safely." }
+            },
+            "required": ["to", "subject", "body"],
+            "additionalProperties": false
+        }
+    })
+}
+
+pub(crate) fn mcp_definitions_for_caps(can_read: bool, can_send_direct: bool) -> Vec<Value> {
+    let mut out = Vec::new();
+    if can_read {
+        out.extend(mcp_definitions());
+    }
+    if can_send_direct {
+        out.push(mcp_send_definition());
+    }
+    out
+}
 
 pub(crate) fn mcp_definitions() -> Vec<Value> {
     vec![
@@ -2345,6 +3097,17 @@ pub(crate) fn parse_mcp_call(name: &str, args: &Value) -> Result<Option<Ask>, St
             timeout_secs: opt_u64("timeout_secs")?,
             poll_secs: opt_u64("poll_secs")?,
         },
+        "gmail_send" => Ask::Send {
+            to: req_str("to")?,
+            subject: req_str("subject")?,
+            body: req_str("body")?,
+            cc: opt_str("cc"),
+            bcc: opt_str("bcc"),
+            in_reply_to: opt_str("in_reply_to"),
+            thread_id: opt_str("thread_id"),
+            account: opt_str("account"),
+            idempotency_key: opt_str("idempotency_key"),
+        },
         _ => return Ok(None),
     };
     Ok(Some(ask))
@@ -2369,6 +3132,14 @@ fn parse_cli_args(args: &[String]) -> Result<Option<Ask>, String> {
     let mut pattern = None;
     let mut timeout_secs = None;
     let mut poll_secs = None;
+    let mut to = None;
+    let mut subject = None;
+    let mut body = None;
+    let mut cc = None;
+    let mut bcc = None;
+    let mut in_reply_to = None;
+    let mut thread_id = None;
+    let mut idempotency_key = None;
     let mut iter = rest.iter();
     while let Some(arg) = iter.next() {
         match arg.as_str() {
@@ -2379,6 +3150,31 @@ fn parse_cli_args(args: &[String]) -> Result<Option<Ask>, String> {
                         .ok_or("Missing value after --account.")?
                         .clone(),
                 );
+            }
+            "--to" => {
+                to = Some(iter.next().ok_or("Missing value after --to.")?.clone());
+            }
+            "--subject" => {
+                subject = Some(iter.next().ok_or("Missing value after --subject.")?.clone());
+            }
+            "--body" => {
+                body = Some(iter.next().ok_or("Missing value after --body.")?.clone());
+            }
+            "--cc" => {
+                cc = Some(iter.next().ok_or("Missing value after --cc.")?.clone());
+            }
+            "--bcc" => {
+                bcc = Some(iter.next().ok_or("Missing value after --bcc.")?.clone());
+            }
+            "--in-reply-to" => {
+                in_reply_to = Some(iter.next().ok_or("Missing value after --in-reply-to.")?.clone());
+            }
+            "--thread-id" => {
+                thread_id = Some(iter.next().ok_or("Missing value after --thread-id.")?.clone());
+            }
+            "--idempotency-key" => {
+                idempotency_key =
+                    Some(iter.next().ok_or("Missing value after --idempotency-key.")?.clone());
             }
             "--limit" => {
                 let raw = iter.next().ok_or("Missing value after --limit.")?;
@@ -2449,6 +3245,22 @@ fn parse_cli_args(args: &[String]) -> Result<Option<Ask>, String> {
                 pattern,
                 timeout_secs,
                 poll_secs,
+            }
+        }
+        "send" => {
+            if !positional.is_empty() {
+                return Err("Usage: swarmhub-herdr gmail send --to ADDR --subject TEXT --body TEXT [--cc ADDR] [--bcc ADDR] [--account ACCOUNT] [--idempotency-key KEY]".into());
+            }
+            Ask::Send {
+                to: to.ok_or("Missing required --to flag for `gmail send`.")?,
+                subject: subject.ok_or("Missing required --subject flag for `gmail send`.")?,
+                body: body.ok_or("Missing required --body flag for `gmail send`.")?,
+                cc,
+                bcc,
+                in_reply_to,
+                thread_id,
+                account,
+                idempotency_key,
             }
         }
         other => {
@@ -3062,6 +3874,7 @@ mod tests {
         server.abort();
     }
 
+
     #[test]
     fn gmail_session_errors_preserve_spool_guidance_and_other_refusals() {
         let missing = crate::helpers::UNREGISTERED;
@@ -3266,6 +4079,7 @@ mod tests {
         server.abort();
     }
 
+
     #[tokio::test]
     async fn update_grants_route_preserves_read_draft_and_account_view_exposes_can_send() {
         let temp = tempfile::tempdir().unwrap();
@@ -3319,7 +4133,893 @@ mod tests {
         assert_eq!(account["can_send"], true);
         assert_eq!(account["grants"][0]["access"], "read_draft");
 
+        // Bulk-set multiple bots to draft_only while keeping Chief at read_draft.
+        let bulk_bytes = http
+            .put(format!("{base}/api/integrations/gmail/accounts/acc_send/grants"))
+            .bearer_auth(&token)
+            .header("Origin", &base)
+            .header("Content-Type", "application/json")
+            .body(
+                json!({
+                    "grants": [
+                        { "bot_name": "Ops", "access": "draft_only" },
+                        { "bot_name": "Reactor", "access": "draft_only" }
+                    ]
+                })
+                .to_string(),
+            )
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap();
+        let bulk_res: Value = serde_json::from_slice(&bulk_bytes).unwrap();
+        let grants = bulk_res["grants"].as_array().unwrap();
+        assert_eq!(grants.len(), 3);
+        assert_eq!(grants[0], json!({ "bot_name": "Chief", "access": "read_draft" }));
+        assert_eq!(grants[1], json!({ "bot_name": "Ops", "access": "draft_only" }));
+        assert_eq!(grants[2], json!({ "bot_name": "Reactor", "access": "draft_only" }));
+
         server.abort();
+    }
+
+
+    #[test]
+    fn migration_v159_preserves_existing_grants_and_allows_draft_only() {
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        let scripts = crate::history::migrations();
+        for script in scripts
+            .iter()
+            .take_while(|s| crate::history::declared_version(s).unwrap() <= 158)
+        {
+            db.execute_batch(script).unwrap();
+        }
+        let pre_version: usize = db
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(pre_version, 158);
+
+        db.execute(
+            "INSERT INTO gmail_accounts (id, email, label, scopes, enabled, vault_token_key, created_ms, updated_ms)
+             VALUES ('acc_mig', 'konrad@example.com', 'Primary', 'read_send', 1, 'gmail token acc_mig', 1, 1)",
+            [],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO gmail_bot_grants (account_id, bot_name, access, updated_ms) VALUES
+             ('acc_mig', 'Comms', 'read_draft', 10),
+             ('acc_mig', 'Scout', 'read', 20),
+             ('acc_mig', 'Muted', 'none', 30)",
+            [],
+        )
+        .unwrap();
+        // Before v159, 'draft_only' is rejected by the old CHECK constraint.
+        assert!(
+            db.execute(
+                "INSERT INTO gmail_bot_grants (account_id, bot_name, access, updated_ms)
+                 VALUES ('acc_mig', 'Reactor', 'draft_only', 40)",
+                [],
+            )
+            .is_err()
+        );
+
+        crate::history::migrate(&db, None).unwrap();
+        let post_version: usize = db
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(post_version, crate::history::latest_version());
+        assert!(post_version >= 159);
+
+        // Existing grants are preserved verbatim.
+        let preserved = account_grants(&db, "acc_mig").unwrap();
+        assert_eq!(
+            preserved,
+            vec![
+                BotGrantView { bot_name: "Comms".into(), access: "read_draft".into() },
+                BotGrantView { bot_name: "Muted".into(), access: "none".into() },
+                BotGrantView { bot_name: "Scout".into(), access: "read".into() },
+            ]
+        );
+
+        // 'draft_only', 'send_only', and 'read_send' are now accepted, while unknown values remain rejected.
+        for (bot, access) in [
+            ("Reactor", "draft_only"),
+            ("Sender", "send_only"),
+            ("Executive", "read_send"),
+        ] {
+            db.execute(
+                "INSERT INTO gmail_bot_grants (account_id, bot_name, access, updated_ms)
+                 VALUES ('acc_mig', ?1, ?2, 40)",
+                params![bot, access],
+            )
+            .unwrap();
+        }
+        assert!(
+            db.execute(
+                "INSERT INTO gmail_bot_grants (account_id, bot_name, access, updated_ms)
+                 VALUES ('acc_mig', 'BadBot', 'admin', 50)",
+                [],
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn grant_access_capabilities_mcp_exposure_and_prompt_hints() {
+        assert!(!GrantAccess::None.can_read() && !GrantAccess::None.can_draft() && !GrantAccess::None.can_send_direct());
+        assert!(GrantAccess::Read.can_read() && !GrantAccess::Read.can_draft() && !GrantAccess::Read.can_send_direct());
+        assert!(!GrantAccess::DraftOnly.can_read() && GrantAccess::DraftOnly.can_draft() && !GrantAccess::DraftOnly.can_send_direct());
+        assert!(!GrantAccess::SendOnly.can_read() && GrantAccess::SendOnly.can_draft() && GrantAccess::SendOnly.can_send_direct());
+        assert!(GrantAccess::ReadDraft.can_read() && GrantAccess::ReadDraft.can_draft() && !GrantAccess::ReadDraft.can_send_direct());
+        assert!(GrantAccess::ReadSend.can_read() && GrantAccess::ReadSend.can_draft() && GrantAccess::ReadSend.can_send_direct());
+        assert_eq!(GrantAccess::parse("draft_only"), Some(GrantAccess::DraftOnly));
+        assert_eq!(GrantAccess::parse("send_only"), Some(GrantAccess::SendOnly));
+        assert_eq!(GrantAccess::parse("read_send"), Some(GrantAccess::ReadSend));
+        assert!(mcp_definitions_for_caps(false, false).is_empty());
+        assert_eq!(mcp_definitions_for_caps(true, false).len(), 4);
+        assert_eq!(mcp_definitions_for_caps(false, true).len(), 1);
+        assert_eq!(mcp_definitions_for_caps(false, true)[0]["name"], "gmail_send");
+        assert_eq!(mcp_definitions_for_caps(true, true).len(), 5);
+
+        let temp = tempfile::tempdir().unwrap();
+        let history = History::open_at(&temp.path().join("workspace")).unwrap();
+        let vault = Vault::fixture();
+        seed_account(&history, &vault, "acc_main", "konrad@example.com", "Personal", "read_send", true);
+
+        seed_grant(&history, "acc_main", "Drafter", "draft_only");
+        seed_grant(&history, "acc_main", "Sender", "send_only");
+        seed_grant(&history, "acc_main", "Reader", "read");
+        seed_grant(&history, "acc_main", "Comms", "read_draft");
+        seed_grant(&history, "acc_main", "Exec", "read_send");
+        seed_grant(&history, "acc_main", "Blocked", "none");
+
+        let db = history.db().unwrap();
+        for (id, name, launch) in [
+            ("b-draft", "Drafter", "launch-drafter-0001"),
+            ("b-send", "Sender", "launch-sender-0001"),
+            ("b-read", "Reader", "launch-reader-0001"),
+            ("b-comms", "Comms", "launch-comms-0001"),
+            ("b-exec", "Exec", "launch-exec-0001"),
+            ("b-none", "Blocked", "launch-blocked-0001"),
+        ] {
+            db.execute(
+                "INSERT INTO bots(id, name, agent_name, main, template, instructions, noted_launch, created_ms, updated_ms)
+                 VALUES (?1, ?2, ?2, 0, 'claude', '', ?3, 1000, 1000)",
+                params![id, name, launch],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO journal (core_id, address, created_ms, agent, kind, state, text, detail, at_ms, launch_key)
+                 VALUES ('c1', ?1, 1, ?2, 'task', 'sent', 'task', 'd', 1, ?3)",
+                params![id, name, launch],
+            )
+            .unwrap();
+        }
+
+        // MCP capability exposure across all 6 tiers.
+        assert_eq!(gmail_mcp_caps_for_launch(&db, "launch-blocked-0001"), (false, false));
+        assert_eq!(gmail_mcp_caps_for_launch(&db, "launch-drafter-0001"), (false, false));
+        assert_eq!(gmail_mcp_caps_for_launch(&db, "launch-sender-0001"), (false, true));
+        assert_eq!(gmail_mcp_caps_for_launch(&db, "launch-reader-0001"), (true, false));
+        assert_eq!(gmail_mcp_caps_for_launch(&db, "launch-comms-0001"), (true, false));
+        assert_eq!(gmail_mcp_caps_for_launch(&db, "launch-exec-0001"), (true, true));
+
+        // Prompt hints accurately describe capabilities.
+        let draft_hint = prompt_hint_for_bot(&db, "Drafter", Some("b-draft"), "swarmhub-herdr")
+            .unwrap()
+            .unwrap();
+        assert!(draft_hint.contains("propose-email"), "{draft_hint}");
+        assert!(draft_hint.contains("cannot read or search Gmail"), "{draft_hint}");
+        assert!(!draft_hint.contains("`gmail_send`"), "{draft_hint}");
+
+        let send_hint = prompt_hint_for_bot(&db, "Sender", Some("b-send"), "swarmhub-herdr")
+            .unwrap()
+            .unwrap();
+        assert!(send_hint.contains("`gmail_send`"), "{send_hint}");
+        assert!(send_hint.contains("cannot read or search Gmail"), "{send_hint}");
+
+        let read_hint = prompt_hint_for_bot(&db, "Reader", Some("b-read"), "swarmhub-herdr")
+            .unwrap()
+            .unwrap();
+        assert!(read_hint.contains("gmail_search"), "{read_hint}");
+        assert!(read_hint.contains("cannot send or propose outgoing emails"), "{read_hint}");
+
+        let exec_hint = prompt_hint_for_bot(&db, "Exec", Some("b-exec"), "swarmhub-herdr")
+            .unwrap()
+            .unwrap();
+        assert!(exec_hint.contains("gmail_search"), "{exec_hint}");
+        assert!(exec_hint.contains("`gmail_send`"), "{exec_hint}");
+
+        assert!(
+            prompt_hint_for_bot(&db, "Blocked", Some("b-none"), "swarmhub-herdr")
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn draft_only_allows_propose_and_signed_send_while_strictly_denying_all_reads() {
+        const WORKSPACE: &str = "ws-draft-only-matrix";
+
+        let _dir = tempfile::tempdir().unwrap();
+        let history = History::open_at(&_dir.path().join("workspace")).unwrap();
+        let vault = Vault::fixture();
+        vault
+            .put_connector(
+                &history,
+                gmail_oauth::OAUTH_CLIENT_VAULT_KEY,
+                r#"{"client_id":"cid","client_secret":"csec"}"#.into(),
+            )
+            .unwrap();
+
+        let api_hits = Arc::new(AtomicUsize::new(0));
+        let read_hits = api_hits.clone();
+        let sent_payloads: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let sent_capture = sent_payloads.clone();
+
+        let mock_app = Router::new()
+            .route(
+                "/gmail/v1/users/me/messages",
+                get(move || {
+                    let read_hits = read_hits.clone();
+                    async move {
+                        read_hits.fetch_add(1, Ordering::SeqCst);
+                        Json(json!({ "messages": [{ "id": "m1", "threadId": "t1" }] }))
+                    }
+                }),
+            )
+            .route(
+                "/gmail/v1/users/me/messages/{id}",
+                get({
+                    let read_hits = api_hits.clone();
+                    move || {
+                        let read_hits = read_hits.clone();
+                        async move {
+                            read_hits.fetch_add(1, Ordering::SeqCst);
+                            Json(json!({
+                                "id": "m1",
+                                "threadId": "t1",
+                                "snippet": "Code is 123456",
+                                "payload": {
+                                    "mimeType": "text/plain",
+                                    "headers": [
+                                        { "name": "From", "value": "alerts@example.com" },
+                                        { "name": "To", "value": "konrad@example.com" },
+                                        { "name": "Subject", "value": "Secret" },
+                                        { "name": "Date", "value": "Mon, 1 Jan 2026 10:00:00 +0000" }
+                                    ],
+                                    "body": { "size": 14, "data": URL_SAFE_NO_PAD.encode(b"Code is 123456") }
+                                }
+                            }))
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/gmail/v1/users/me/threads/{id}",
+                get({
+                    let read_hits = api_hits.clone();
+                    move || {
+                        let read_hits = read_hits.clone();
+                        async move {
+                            read_hits.fetch_add(1, Ordering::SeqCst);
+                            Json(json!({ "id": "t1", "messages": [] }))
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/gmail/v1/users/me/messages/send",
+                post(move |Json(body): Json<Value>| {
+                    let sent_capture = sent_capture.clone();
+                    async move {
+                        sent_capture.lock().unwrap().push(body);
+                        Json(json!({ "id": "gmail-draftonly-sent-01", "threadId": "t_do" }))
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, mock_app).await.unwrap() });
+        let api = GmailApi {
+            api_base: format!("http://{addr}"),
+            oauth: OAuthEndpoints {
+                auth_url: format!("http://{addr}/auth"),
+                token_url: format!("http://{addr}/token"),
+                profile_url: format!("http://{addr}/profile"),
+                userinfo_url: format!("http://{addr}/userinfo"),
+                https_only: false,
+            },
+        };
+
+        seed_account(&history, &vault, "acc_k", "konrad@example.com", "Konrad", "read_send", true);
+        seed_grant(&history, "acc_k", "DraftBot", "draft_only");
+        seed_grant(&history, "acc_k", "ReadBot", "read");
+        seed_grant(&history, "acc_k", "FullBot", "read_draft");
+        seed_grant(&history, "acc_k", "NoneBot", "none");
+
+        // Register bots and journal launches for propose-email tests.
+        {
+            let db = history.db().unwrap();
+            for (id, name, launch) in [
+                ("id-draft", "DraftBot", "launch-draftbot"),
+                ("id-read", "ReadBot", "launch-readbot"),
+                ("id-full", "FullBot", "launch-fullbot"),
+                ("id-none", "NoneBot", "launch-nonebot"),
+            ] {
+                db.execute(
+                    "INSERT INTO bots(id, name, agent_name, main, template, instructions, noted_launch, created_ms, updated_ms)
+                     VALUES (?1, ?2, ?2, 0, 'claude', '', ?3, 1000, 1000)",
+                    params![id, name, launch],
+                )
+                .unwrap();
+                db.execute(
+                    "INSERT INTO journal (core_id,address,created_ms,agent,kind,state,text,detail,at_ms,launch_key)
+                     VALUES ('c1', ?1, 1, ?2, 'task', 'sent', 'task', 'd', 1, ?3)",
+                    params![id, name, launch],
+                )
+                .unwrap();
+            }
+        }
+
+        // 1) DraftBot (draft_only) is STRICTLY DENIED on all four read operations with ZERO Gmail API hits!
+        for ask in [
+            Ask::Search { query: "invoice".into(), account: None, limit: Some(5) },
+            Ask::Read { message_id: "m1".into(), account: None },
+            Ask::Thread { thread_id: "t1".into(), account: None },
+            Ask::WaitCode {
+                from: None,
+                account: None,
+                since_secs: Some(60),
+                pattern: None,
+                timeout_secs: Some(1),
+                poll_secs: Some(1),
+            },
+        ] {
+            let err = execute_bot_ask(&history, Some(&vault), &api, "DraftBot", Some("id-draft"), ask)
+                .await
+                .unwrap_err();
+            assert!(err.contains("draft_only"), "expected draft_only error, got: {err}");
+        }
+        // Also denied when explicitly targeting the account by email or label.
+        let explicit_err = execute_bot_ask(
+            &history,
+            Some(&vault),
+            &api,
+            "DraftBot",
+            Some("id-draft"),
+            Ask::Search { query: "invoice".into(), account: Some("konrad@example.com".into()), limit: None },
+        )
+        .await
+        .unwrap_err();
+        assert!(explicit_err.contains("draft_only"), "{explicit_err}");
+        // NoneBot is also strictly denied on reads.
+        assert!(
+            execute_bot_ask(
+                &history,
+                Some(&vault),
+                &api,
+                "NoneBot",
+                Some("id-none"),
+                Ask::Search { query: "invoice".into(), account: None, limit: None },
+            )
+            .await
+            .is_err()
+        );
+        assert_eq!(api_hits.load(Ordering::SeqCst), 0, "denied bots must never hit Gmail API");
+
+        // 2) ReadBot (read) and FullBot (read_draft) CAN read.
+        let read_res = execute_bot_ask(
+            &history,
+            Some(&vault),
+            &api,
+            "ReadBot",
+            Some("id-read"),
+            Ask::Search { query: "invoice".into(), account: None, limit: Some(5) },
+        )
+        .await
+        .unwrap();
+        assert_eq!(read_res["account"], "konrad@example.com");
+        let full_res = execute_bot_ask(
+            &history,
+            Some(&vault),
+            &api,
+            "FullBot",
+            Some("id-full"),
+            Ask::Read { message_id: "m1".into(), account: None },
+        )
+        .await
+        .unwrap();
+        assert_eq!(full_res["account"], "konrad@example.com");
+
+        // 3) propose-email matrix:
+        //    - DraftBot (draft_only) -> ALLOWED
+        //    - FullBot (read_draft)  -> ALLOWED
+        //    - ReadBot (read)        -> DENIED
+        //    - NoneBot (none)        -> DENIED
+        let draft_json = json!({
+            "to": "vendor@example.com",
+            "subject": "Quote request",
+            "body": "Please send an updated quote."
+        })
+        .to_string();
+        {
+            let mut db = history.db().unwrap();
+            assert_eq!(
+                crate::email_drafts::publish_for_launch(&mut db, "launch-draftbot", &draft_json)
+                    .unwrap(),
+                true
+            );
+            assert_eq!(
+                crate::email_drafts::publish_for_launch(&mut db, "launch-fullbot", &draft_json)
+                    .unwrap(),
+                true
+            );
+            let read_propose_err =
+                crate::email_drafts::publish_for_launch(&mut db, "launch-readbot", &draft_json)
+                    .unwrap_err();
+            assert!(read_propose_err.contains("read"), "{read_propose_err}");
+            assert!(read_propose_err.contains("draft_only"), "{read_propose_err}");
+
+            let none_propose_err =
+                crate::email_drafts::publish_for_launch(&mut db, "launch-nonebot", &draft_json)
+                    .unwrap_err();
+            assert!(none_propose_err.contains("draft_only"), "{none_propose_err}");
+        }
+
+        // 4) DraftBot's proposed email: ZERO autonomous send without human signed approval;
+        //    WITH human signed approval it sends cleanly via Gmail API!
+        let (draft_msg_id, draft_version) = {
+            let mut db = history.db().unwrap();
+            let msg_id: i64 = db
+                .query_row(
+                    "SELECT message FROM email_drafts WHERE launch = 'launch-draftbot'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate).unwrap();
+            let version = outbound::stage_legacy(
+                &tx,
+                msg_id,
+                "id-draft",
+                0,
+                Payload::Email(Email {
+                    sender: "konrad@example.com".into(),
+                    to: vec!["vendor@example.com".into()],
+                    cc: vec![],
+                    bcc: vec![],
+                    subject: "Quote request".into(),
+                    in_reply_to: None,
+                    thread_id: None,
+                    body: "Please send an updated quote.".into(),
+                }),
+            )
+            .unwrap();
+            tx.commit().unwrap();
+            (msg_id, version)
+        };
+        assert!(draft_msg_id > 0);
+
+        // Unapproved send MUST fail (zero autonomous send!).
+        assert!(
+            send_approved_email_with_api(
+                &history,
+                &vault,
+                &api,
+                &draft_version.park.id,
+                "<draftonly-unapproved@outbound.swarmhub.invalid>",
+                1_700_000_000_000,
+            )
+            .await
+            .is_err()
+        );
+        assert!(sent_payloads.lock().unwrap().is_empty());
+
+        // Sign operator approval -> send succeeds for DraftBot (draft_only)!
+        let fp_dir = tempfile::tempdir().unwrap();
+        let fixture = crate::fleet_policy::tests::Fixture::new(fp_dir.path(), WORKSPACE, false);
+        let signed = fixture.sign_decision(envelope(
+            WORKSPACE,
+            Principal::Operator,
+            Purpose::AuthorizeOutbound,
+            Target::Park {
+                park: ParkPin {
+                    id: draft_version.park.id.clone(),
+                    revision: format!("{}-{}", draft_version.draft_id, draft_version.version),
+                    manifest_digest: draft_version.park.manifest_digest.clone(),
+                },
+                policy: policy(1, vec![]).reference().unwrap(),
+            },
+            "nonce-draftonly-1",
+        ));
+        let signed_json = serde_json::to_string(&signed).unwrap();
+        {
+            let db = history.db().unwrap();
+            db.execute(
+                "INSERT INTO outbound_approvals(park_id,workspace,nonce,signed,recorded_ms)
+                 VALUES(?1,?2,?3,?4,?5)",
+                params![draft_version.park.id, WORKSPACE, "nonce-draftonly-1", signed_json, now()],
+            )
+            .unwrap();
+        }
+
+        let reply = send_approved_email_with_api(
+            &history,
+            &vault,
+            &api,
+            &draft_version.park.id,
+            "<draftonly-approved@outbound.swarmhub.invalid>",
+            1_700_000_000_000,
+        )
+        .await
+        .unwrap();
+        match reply {
+            outbound_gmail::SendReply::Response { status: 200, id } => {
+                assert_eq!(id.as_deref(), Some("gmail-draftonly-sent-01"));
+            }
+            other => panic!("expected 200 Accepted, got {other:?}"),
+        }
+        assert_eq!(sent_payloads.lock().unwrap().len(), 1);
+
+        // 5) If ReadBot (read only) somehow had a staged draft, send_approved_email_with_api rejects it too!
+        let read_version = {
+            let mut db = history.db().unwrap();
+            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate).unwrap();
+            let msg_row: i64 = tx
+                .query_row(
+                    "INSERT INTO journal (core_id,address,created_ms,agent,kind,state,text,detail,at_ms,launch_key)
+                     VALUES ('c1','id-read',2,'ReadBot','reply','received','draft','Email draft',2,NULL) RETURNING id",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            tx.execute(
+                "INSERT INTO email_drafts(message,launch,recipients,subject,body,fingerprint)
+                 VALUES(?1,'launch-readbot','vendor@example.com','Blocked','Should not send.',X'02')",
+                [msg_row],
+            )
+            .unwrap();
+            let v = outbound::stage_legacy(
+                &tx,
+                msg_row,
+                "id-read",
+                0,
+                Payload::Email(Email {
+                    sender: "konrad@example.com".into(),
+                    to: vec!["vendor@example.com".into()],
+                    cc: vec![],
+                    bcc: vec![],
+                    subject: "Blocked".into(),
+                    in_reply_to: None,
+                    thread_id: None,
+                    body: "Should not send.".into(),
+                }),
+            )
+            .unwrap();
+            let signed_read = fixture.sign_decision(envelope(
+                WORKSPACE,
+                Principal::Operator,
+                Purpose::AuthorizeOutbound,
+                Target::Park {
+                    park: ParkPin {
+                        id: v.park.id.clone(),
+                        revision: format!("{}-{}", v.draft_id, v.version),
+                        manifest_digest: v.park.manifest_digest.clone(),
+                    },
+                    policy: policy(1, vec![]).reference().unwrap(),
+                },
+                "nonce-readbot-blocked",
+            ));
+            tx.execute(
+                "INSERT INTO outbound_approvals(park_id,workspace,nonce,signed,recorded_ms)
+                 VALUES(?1,?2,?3,?4,?5)",
+                params![
+                    v.park.id,
+                    WORKSPACE,
+                    "nonce-readbot-blocked",
+                    serde_json::to_string(&signed_read).unwrap(),
+                    now()
+                ],
+            )
+            .unwrap();
+            tx.commit().unwrap();
+            v
+        };
+        assert!(
+            send_approved_email_with_api(
+                &history,
+                &vault,
+                &api,
+                &read_version.park.id,
+                "<readbot-blocked@outbound.swarmhub.invalid>",
+                1_700_000_000_000,
+            )
+            .await
+            .is_err()
+        );
+        assert_eq!(sent_payloads.lock().unwrap().len(), 1);
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn direct_send_six_tier_enforcement_idempotency_rate_limit_audit_and_http_403() {
+        let _dir = tempfile::tempdir().unwrap();
+        let history = History::open_at(&_dir.path().join("workspace")).unwrap();
+        let vault = Vault::fixture();
+        vault
+            .put_connector(
+                &history,
+                gmail_oauth::OAUTH_CLIENT_VAULT_KEY,
+                r#"{"client_id":"cid","client_secret":"csec"}"#.into(),
+            )
+            .unwrap();
+
+        let read_hits = Arc::new(AtomicUsize::new(0));
+        let send_hits = Arc::new(AtomicUsize::new(0));
+        let send_hits_c = send_hits.clone();
+        let read_hits_c = read_hits.clone();
+
+        let mock_app = Router::new()
+            .route(
+                "/gmail/v1/users/me/messages",
+                get(move || {
+                    let read_hits_c = read_hits_c.clone();
+                    async move {
+                        read_hits_c.fetch_add(1, Ordering::SeqCst);
+                        Json(json!({ "messages": [{ "id": "m1", "threadId": "t1" }] }))
+                    }
+                }),
+            )
+            .route(
+                "/gmail/v1/users/me/messages/send",
+                post(move |Json(_body): Json<Value>| {
+                    let send_hits_c = send_hits_c.clone();
+                    async move {
+                        let n = send_hits_c.fetch_add(1, Ordering::SeqCst) + 1;
+                        Json(json!({ "id": format!("gmail-direct-{n}"), "threadId": "t_dir" }))
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mock_server = tokio::spawn(async move { axum::serve(listener, mock_app).await.unwrap() });
+        let api = GmailApi {
+            api_base: format!("http://{addr}"),
+            oauth: OAuthEndpoints {
+                auth_url: format!("http://{addr}/auth"),
+                token_url: format!("http://{addr}/token"),
+                profile_url: format!("http://{addr}/profile"),
+                userinfo_url: format!("http://{addr}/userinfo"),
+                https_only: false,
+            },
+        };
+
+        seed_account(&history, &vault, "acc_live", "konrad@example.com", "Konrad", "read_send", true);
+        seed_account(&history, &vault, "acc_ro", "ro@example.com", "RO", "readonly", true);
+
+        seed_grant(&history, "acc_live", "NoneBot", "none");
+        seed_grant(&history, "acc_live", "ReadBot", "read");
+        seed_grant(&history, "acc_live", "DraftBot", "draft_only");
+        seed_grant(&history, "acc_live", "SendOnlyBot", "send_only");
+        seed_grant(&history, "acc_live", "ReadDraftBot", "read_draft");
+        seed_grant(&history, "acc_live", "ReadSendBot", "read_send");
+        seed_grant(&history, "acc_ro", "ScopeBlockedBot", "send_only");
+
+        let make_send = |key: &str| Ask::Send {
+            to: "partner@example.com".into(),
+            subject: format!("Update {key}"),
+            body: format!("Automated update {key}."),
+            cc: None,
+            bcc: None,
+            in_reply_to: None,
+            thread_id: None,
+            account: Some("konrad@example.com".into()),
+            idempotency_key: Some(key.into()),
+        };
+
+        // 1) none, read, draft_only, read_draft MUST ALL be denied direct gmail_send!
+        for bot in ["NoneBot", "ReadBot", "DraftBot", "ReadDraftBot", "StrangerBot"] {
+            let err = execute_bot_ask(&history, Some(&vault), &api, bot, None, make_send("k-denied"))
+                .await
+                .unwrap_err();
+            assert!(err.contains("denied"), "expected denial for {bot}, got: {err}");
+        }
+        // Account without gmail.send OAuth scope MUST fail closed even with send_only grant!
+        let ro_err = execute_bot_ask(
+            &history,
+            Some(&vault),
+            &api,
+            "ScopeBlockedBot",
+            None,
+            Ask::Send {
+                to: "partner@example.com".into(),
+                subject: "Blocked".into(),
+                body: "Body".into(),
+                cc: None,
+                bcc: None,
+                in_reply_to: None,
+                thread_id: None,
+                account: Some("ro@example.com".into()),
+                idempotency_key: Some("k-ro".into()),
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(ro_err.contains("read-only"), "{ro_err}");
+        assert_eq!(send_hits.load(Ordering::SeqCst), 0);
+
+        // 2) send_only MUST strictly deny ALL 4 read operations!
+        for ask in [
+            Ask::Search { query: "invoice".into(), account: None, limit: Some(5) },
+            Ask::Read { message_id: "m1".into(), account: None },
+            Ask::Thread { thread_id: "t1".into(), account: None },
+            Ask::WaitCode {
+                from: None,
+                account: None,
+                since_secs: Some(60),
+                pattern: None,
+                timeout_secs: Some(1),
+                poll_secs: Some(1),
+            },
+        ] {
+            let err = execute_bot_ask(&history, Some(&vault), &api, "SendOnlyBot", None, ask)
+                .await
+                .unwrap_err();
+            assert!(err.contains("send_only"), "expected send_only denial, got: {err}");
+        }
+        assert_eq!(read_hits.load(Ordering::SeqCst), 0);
+
+        // 3) send_only succeeds on direct send, persists durable SQLite audit receipt, and deduplicates retries!
+        let first = execute_bot_ask(&history, Some(&vault), &api, "SendOnlyBot", Some("bot-so"), make_send("idem-1"))
+            .await
+            .unwrap();
+        assert_eq!(first["sent"], true);
+        assert_eq!(first["deduplicated"], false);
+        assert_eq!(first["provider_message_id"], "gmail-direct-1");
+        assert_eq!(send_hits.load(Ordering::SeqCst), 1);
+
+        // Retry with same idempotency key returns existing receipt with ZERO extra Gmail API calls!
+        let retry = execute_bot_ask(&history, Some(&vault), &api, "SendOnlyBot", Some("bot-so"), make_send("idem-1"))
+            .await
+            .unwrap();
+        assert_eq!(retry["sent"], true);
+        assert_eq!(retry["deduplicated"], true);
+        assert_eq!(retry["audit_id"], first["audit_id"]);
+        assert_eq!(retry["provider_message_id"], "gmail-direct-1");
+        assert_eq!(send_hits.load(Ordering::SeqCst), 1);
+
+        // Verify durable audit row in gmail_direct_sends.
+        {
+            let db = history.db().unwrap();
+            let (sender_email, bot_name, recipients, subject, provider_id, status): (
+                String, String, String, String, String, String,
+            ) = db
+                .query_row(
+                    "SELECT sender_email, bot_name, recipients, subject, provider_message_id, status
+                     FROM gmail_direct_sends WHERE id = ?1",
+                    [first["audit_id"].as_i64().unwrap()],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+                )
+                .unwrap();
+            assert_eq!(sender_email, "konrad@example.com");
+            assert_eq!(bot_name, "SendOnlyBot");
+            assert_eq!(recipients, "partner@example.com");
+            assert_eq!(subject, "Update idem-1");
+            assert_eq!(provider_id, "gmail-direct-1");
+            assert_eq!(status, "sent");
+        }
+
+        // 4) Per-bot/per-mailbox rate cap (20/hour): 19 more unique sends succeed, 21st fails closed!
+        for i in 2..=MAX_DIRECT_SENDS_PER_HOUR {
+            let res = execute_bot_ask(
+                &history,
+                Some(&vault),
+                &api,
+                "SendOnlyBot",
+                Some("bot-so"),
+                make_send(&format!("idem-{i}")),
+            )
+            .await
+            .unwrap();
+            assert_eq!(res["sent"], true);
+        }
+        assert_eq!(send_hits.load(Ordering::SeqCst), MAX_DIRECT_SENDS_PER_HOUR as usize);
+        let rate_err = execute_bot_ask(
+            &history,
+            Some(&vault),
+            &api,
+            "SendOnlyBot",
+            Some("bot-so"),
+            make_send("idem-overflow"),
+        )
+        .await
+        .unwrap_err();
+        assert!(rate_err.contains("rate limit"), "{rate_err}");
+        assert_eq!(send_hits.load(Ordering::SeqCst), MAX_DIRECT_SENDS_PER_HOUR as usize);
+
+        // 5) read_send bot has its own separate rate cap AND can BOTH read AND send directly!
+        let rs_read = execute_bot_ask(
+            &history,
+            Some(&vault),
+            &api,
+            "ReadSendBot",
+            None,
+            Ask::Search { query: "status".into(), account: None, limit: Some(3) },
+        )
+        .await
+        .unwrap();
+        assert_eq!(rs_read["account"], "konrad@example.com");
+        assert_eq!(read_hits.load(Ordering::SeqCst), 1);
+
+        let rs_send = execute_bot_ask(
+            &history,
+            Some(&vault),
+            &api,
+            "ReadSendBot",
+            None,
+            make_send("rs-1"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(rs_send["sent"], true);
+        assert_eq!(send_hits.load(Ordering::SeqCst), (MAX_DIRECT_SENDS_PER_HOUR + 1) as usize);
+
+        // 6) HTTP POST /api/integrations/gmail/send fails closed with 403 Forbidden for ungranted/draft_only bots!
+        let mut w = crate::steer_turn_tests::test_workspace(_dir.path().join("core.sock"), history);
+        w.vault = Some(vault);
+        let ws_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        w.port = ws_listener.local_addr().unwrap().port();
+        let base = format!("http://127.0.0.1:{}", w.port);
+        let token = w.token.clone();
+        let app = crate::workspace_router(w);
+        let ws_server = tokio::spawn(async move { axum::serve(ws_listener, app).await.unwrap() });
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        for bot in ["NoneBot", "ReadBot", "DraftBot", "ReadDraftBot"] {
+            let resp = http
+                .post(format!("{base}/api/integrations/gmail/send"))
+                .bearer_auth(&token)
+                .header("Origin", &base)
+                .header("Content-Type", "application/json")
+                .body(
+                    json!({
+                        "bot_name": bot,
+                        "to": "partner@example.com",
+                        "subject": "Blocked",
+                        "body": "Must 403"
+                    })
+                    .to_string(),
+                )
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::FORBIDDEN, "expected 403 for {bot}");
+        }
+
+        // CLI & MCP parsers support `gmail send` / `gmail_send`.
+        assert!(matches!(
+            parse_mcp_call(
+                "gmail_send",
+                &json!({"to": "a@b.com", "subject": "Hi", "body": "Hello", "idempotency_key": "k1"})
+            )
+            .unwrap(),
+            Some(Ask::Send { .. })
+        ));
+        let cli_args: Vec<String> = [
+            "send", "--to", "a@b.com", "--subject", "Hi", "--body", "Hello", "--idempotency-key", "k1",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        assert!(matches!(parse_cli_args(&cli_args).unwrap(), Some(Ask::Send { .. })));
+
+        ws_server.abort();
+        mock_server.abort();
     }
 
     #[allow(dead_code)]

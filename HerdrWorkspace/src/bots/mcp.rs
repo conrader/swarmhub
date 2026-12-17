@@ -43,7 +43,17 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
             continue;
         }
         let response = match serde_json::from_str::<Value>(line) {
-            Ok(message) => handle_message(&message, tools_enabled, &dispatch),
+            Ok(message) => {
+                let (include_gmail_read, include_gmail_send) =
+                    session_gmail_caps(launch_key.as_deref());
+                handle_message_with_gmail_caps(
+                    &message,
+                    tools_enabled,
+                    include_gmail_read,
+                    include_gmail_send,
+                    &dispatch,
+                )
+            }
             Err(_) => Some(rpc_error(Value::Null, -32700, "Parse error: expected a JSON-RPC 2.0 object.")),
         };
         if let Some(reply) = response {
@@ -158,10 +168,34 @@ fn has_launch_key(key: Option<&str>) -> bool {
     key.is_some_and(|key| !key.is_empty())
 }
 
+fn session_gmail_caps(launch_key: Option<&str>) -> (bool, bool) {
+    let Some(launch) = launch_key.filter(|k| !k.is_empty()) else {
+        return (false, false);
+    };
+    let Some(path) = std::env::var_os("SWARMHUB_JOURNAL").filter(|p| !p.is_empty()) else {
+        // Remote spool sessions without local DB access rely on server-side grant enforcement.
+        return (true, true);
+    };
+    let Ok(db) = crate::history::connection(std::path::Path::new(&path)) else {
+        return (true, true);
+    };
+    crate::gmail_integration::gmail_mcp_caps_for_launch(&db, launch)
+}
+
 /// Handles one parsed JSON-RPC 2.0 message. Returns `None` for notifications (no `id`).
 pub(super) fn handle_message(
     message: &Value,
     tools_enabled: bool,
+    exec: &dyn Fn(Action) -> Result<String, String>,
+) -> Option<Value> {
+    handle_message_with_gmail_caps(message, tools_enabled, true, true, exec)
+}
+
+pub(super) fn handle_message_with_gmail_caps(
+    message: &Value,
+    tools_enabled: bool,
+    include_gmail_read: bool,
+    include_gmail_send: bool,
     exec: &dyn Fn(Action) -> Result<String, String>,
 ) -> Option<Value> {
     let id = message.get("id").cloned();
@@ -198,7 +232,10 @@ pub(super) fn handle_message(
         "tools/call" if !tools_enabled => {
             rpc_result(id, tool_err("SwarmHub MCP tools require an enabled SwarmHub launch.".into()))
         }
-        "tools/list" => rpc_result(id, json!({ "tools": tool_definitions() })),
+        "tools/list" => rpc_result(
+            id,
+            json!({ "tools": tool_definitions_for(include_gmail_read, include_gmail_send) }),
+        ),
         "tools/call" => {
             let name = params
                 .and_then(|p| p.get("name"))
@@ -864,7 +901,7 @@ fn parse_tool_call(name: &str, args: &Value) -> Result<Action, String> {
     Ok(Action::Bot(ask))
 }
 
-fn tool_definitions() -> Value {
+fn tool_definitions_for(include_gmail_read: bool, include_gmail_send: bool) -> Value {
     let todo_reference =
         json!({"oneOf": [{"type": "string", "minLength": 1}, {"type": "integer", "minimum": 1}]});
     let mut tools = json!([
@@ -1648,9 +1685,16 @@ fn tool_definitions() -> Value {
     tools.as_array_mut().unwrap().extend(crate::project_notes::definitions());
     tools.as_array_mut().unwrap().extend(crate::gcal_integration::mcp_definitions());
     tools.as_array_mut().unwrap().extend(crate::gdrive_integration::tool_definitions());
-    tools.as_array_mut().unwrap().extend(crate::gmail_integration::mcp_definitions());
+    tools.as_array_mut().unwrap().extend(crate::gmail_integration::mcp_definitions_for_caps(
+        include_gmail_read,
+        include_gmail_send,
+    ));
     tools.as_array_mut().unwrap().extend(crate::whatsapp_integration::mcp_definitions());
     tools
+}
+
+fn tool_definitions() -> Value {
+    tool_definitions_for(true, true)
 }
 
 #[cfg(test)]
@@ -1803,7 +1847,46 @@ mod tests {
         )
         .unwrap();
         let tools = listed["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 83);
+        assert_eq!(tools.len(), 84);
+
+        let listed_draft_only = handle_message_with_gmail_caps(
+            &json!({"jsonrpc":"2.0","id":22,"method":"tools/list"}),
+            true,
+            false,
+            false,
+            &noop,
+        )
+        .unwrap();
+        let draft_names: Vec<&str> = listed_draft_only["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(draft_names.len(), 79);
+        for omitted in ["gmail_search", "gmail_read", "gmail_thread", "gmail_wait_code", "gmail_send"] {
+            assert!(!draft_names.contains(&omitted), "expected {omitted} omitted for draft_only");
+        }
+
+        let listed_send_only = handle_message_with_gmail_caps(
+            &json!({"jsonrpc":"2.0","id":23,"method":"tools/list"}),
+            true,
+            false,
+            true,
+            &noop,
+        )
+        .unwrap();
+        let send_only_names: Vec<&str> = listed_send_only["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(send_only_names.len(), 80);
+        assert!(send_only_names.contains(&"gmail_send"));
+        for omitted in ["gmail_search", "gmail_read", "gmail_thread", "gmail_wait_code"] {
+            assert!(!send_only_names.contains(&omitted), "expected {omitted} omitted for send_only");
+        }
         let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
         for expected in [
             "mission_board",

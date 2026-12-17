@@ -4,16 +4,44 @@ enum HerdrGmail {
     enum Access: String, CaseIterable, Codable, Identifiable, Sendable {
         case none
         case read
+        case draftOnly = "draft_only"
+        case sendOnly = "send_only"
         case readDraft = "read_draft"
+        case readSend = "read_send"
 
         var id: String { rawValue }
 
         var label: String {
             switch self {
             case .none: "Off"
-            case .read: "Read & Search"
+            case .read: "Read"
+            case .draftOnly: "Draft only"
+            case .sendOnly: "Send only"
             case .readDraft: "Read & Draft"
+            case .readSend: "Read & Send"
             }
+        }
+    }
+
+    /// Sets all bots currently at `.none` to `.draftOnly`, preserving existing higher grants.
+    static func bulkDraftOnlyUpdates(
+        bots: [String],
+        currentAccess: (String) -> IntegrationAccess
+    ) -> [(botName: String, access: Access)] {
+        bots.compactMap { bot in
+            currentAccess(bot) == .none ? (botName: bot, access: .draftOnly) : nil
+        }
+    }
+
+    /// Sets all bots without inbox read access (`.none` or `.draftOnly`) to `.sendOnly`,
+    /// preserving bots that already have `.read`, `.sendOnly`, `.readDraft`, or `.readSend`.
+    static func bulkSendOnlyUpdates(
+        bots: [String],
+        currentAccess: (String) -> IntegrationAccess
+    ) -> [(botName: String, access: Access)] {
+        bots.compactMap { bot in
+            let current = currentAccess(bot)
+            return (current == .none || current == .draftOnly) ? (botName: bot, access: .sendOnly) : nil
         }
     }
 
@@ -199,7 +227,7 @@ struct GoogleOAuthCallback {
             }
             return
         }
-        try await HerdrGmail.validateCallback(redirectUri, localPort: port)
+        try HerdrGmail.validateCallback(redirectUri, localPort: port)
     }
 }
 

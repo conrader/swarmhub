@@ -16,6 +16,9 @@ struct IntegrationsHubTests {
             sendAccount["scopes"] = "read_send"
             sendAccount["grants"] = [
                 ["bot_name": "Chief", "access": "read_draft"],
+                ["bot_name": "Exec", "access": "read_send"],
+                ["bot_name": "Sender", "access": "send_only"],
+                ["bot_name": "Reactor", "access": "draft_only"],
                 ["bot_name": "Scout", "access": "read"],
                 ["bot_name": "Watcher", "access": "none"],
             ]
@@ -28,6 +31,9 @@ struct IntegrationsHubTests {
         #expect(sendAccount.elevatedAccess)
         #expect(sendAccount.scopeBadge == "Read & Send")
         #expect(sendAccount.access(for: "Chief") == .readDraft)
+        #expect(sendAccount.access(for: "Exec") == .readSend)
+        #expect(sendAccount.access(for: "Sender") == .sendOnly)
+        #expect(sendAccount.access(for: "Reactor") == .draftOnly)
         #expect(sendAccount.access(for: "Scout") == .read)
         #expect(sendAccount.access(for: "Watcher") == .none)
 
@@ -37,9 +43,98 @@ struct IntegrationsHubTests {
 
         #expect(IntegrationProvider.gmail.elevatedAccess == .readDraft)
         #expect(IntegrationAccess.none.title(for: .gmail) == "Off")
-        #expect(IntegrationAccess.read.title(for: .gmail) == "Read & Search")
+        #expect(IntegrationAccess.read.title(for: .gmail) == "Read")
+        #expect(IntegrationAccess.draftOnly.title(for: .gmail) == "Draft only")
+        #expect(IntegrationAccess.sendOnly.title(for: .gmail) == "Send only")
         #expect(IntegrationAccess.readDraft.title(for: .gmail) == "Read & Draft")
+        #expect(IntegrationAccess.readSend.title(for: .gmail) == "Read & Send")
         #expect(IntegrationAccess.read.title(for: .drive) == "Read")
+
+        #expect(
+            IntegrationProvider.gmail.accessChoices(for: sendAccount, current: .none)
+                == [.none, .read, .draftOnly, .sendOnly, .readDraft, .readSend]
+        )
+        #expect(IntegrationProvider.gmail.accessChoices(for: readOnlyAccount, current: .none) == [.none, .read])
+        #expect(IntegrationProvider.gmail.accessChoices(for: readOnlyAccount, current: .draftOnly) == [.none, .read, .draftOnly])
+        #expect(IntegrationProvider.gmail.accessChoices(for: readOnlyAccount, current: .sendOnly) == [.none, .read, .sendOnly])
+    }
+
+    @Test func gmailSixTierCodecAndBulkGrantHelpers() async throws {
+        for (tier, raw, label): (HerdrGmail.Access, String, String) in [
+            (.none, "none", "Off"),
+            (.read, "read", "Read"),
+            (.draftOnly, "draft_only", "Draft only"),
+            (.sendOnly, "send_only", "Send only"),
+            (.readDraft, "read_draft", "Read & Draft"),
+            (.readSend, "read_send", "Read & Send"),
+        ] {
+            let encoded = try JSONEncoder().encode(tier)
+            #expect(String(decoding: encoded, as: UTF8.self) == "\"\(raw)\"")
+            let decoded = try JSONDecoder().decode(HerdrGmail.Access.self, from: encoded)
+            #expect(decoded == tier)
+            #expect(tier.label == label)
+        }
+
+        let acct = IntegrationAccount(
+            id: "acc-bulk",
+            name: "konrad@example.com",
+            enabled: true,
+            updatedMs: 1,
+            elevatedAccess: true,
+            grants: [
+                "Comms": .readDraft,
+                "Exec": .readSend,
+                "Scout": .read,
+                "AlreadyDraft": .draftOnly,
+                "AlreadySend": .sendOnly,
+                "Ops": .none,
+            ]
+        )
+        let allBots = ["AlreadyDraft", "AlreadySend", "Comms", "Exec", "Ops", "Reactor", "Scout"]
+
+        let draftUpdates = HerdrGmail.bulkDraftOnlyUpdates(bots: allBots) { acct.access(for: $0) }
+        #expect(draftUpdates.map(\.botName) == ["Ops", "Reactor"])
+        #expect(draftUpdates.allSatisfy { $0.access == .draftOnly })
+
+        let sendUpdates = HerdrGmail.bulkSendOnlyUpdates(bots: allBots) { acct.access(for: $0) }
+        #expect(sendUpdates.map(\.botName) == ["AlreadyDraft", "Ops", "Reactor"])
+        #expect(sendUpdates.allSatisfy { $0.access == .sendOnly })
+
+        let allGranted = IntegrationAccount(
+            id: "acc-done",
+            name: "konrad@example.com",
+            enabled: true,
+            updatedMs: 1,
+            elevatedAccess: true,
+            grants: ["Comms": .readDraft, "Ops": .sendOnly]
+        )
+        #expect(HerdrGmail.bulkDraftOnlyUpdates(bots: ["Comms", "Ops"], currentAccess: { allGranted.access(for: $0) }).isEmpty)
+        #expect(HerdrGmail.bulkSendOnlyUpdates(bots: ["Comms", "Ops"], currentAccess: { allGranted.access(for: $0) }).isEmpty)
+
+        let fixture = MockHTTPProtocol.serve { request in
+            #expect(request.httpMethod == "PUT")
+            #expect(request.url?.path == "/api/integrations/gmail/accounts/acc-bulk/grants")
+            let body = request.bodyData ?? Data()
+            let json = (try? JSONSerialization.jsonObject(with: body) as? [String: Any]) ?? [:]
+            let grants = json["grants"] as? [[String: String]] ?? []
+            #expect(grants.count == 3)
+            #expect(grants.allSatisfy { $0["access"] == "send_only" })
+            return (200, [
+                "account_id": "acc-bulk",
+                "grants": [
+                    ["bot_name": "AlreadyDraft", "access": "send_only"],
+                    ["bot_name": "Comms", "access": "read_draft"],
+                    ["bot_name": "Ops", "access": "send_only"],
+                    ["bot_name": "Reactor", "access": "send_only"],
+                ],
+            ])
+        }
+        let client = HerdrClient(baseURL: URL(string: "https://\(fixture.host)")!, token: "fixture", session: fixture.session)
+        let result = try await client.gmailUpdateGrants(accountId: "acc-bulk", grants: sendUpdates)
+        #expect(result.accountId == "acc-bulk")
+        #expect(result.grants.first { $0.botName == "Ops" }?.access == .sendOnly)
+        #expect(result.grants.first { $0.botName == "Reactor" }?.access == .sendOnly)
+        #expect(result.grants.first { $0.botName == "Comms" }?.access == .readDraft)
     }
 
     @Test(arguments: [IntegrationProvider.gmail, .drive, .calendar])

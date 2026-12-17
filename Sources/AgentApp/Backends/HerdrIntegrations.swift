@@ -29,11 +29,30 @@ enum IntegrationProvider: String, CaseIterable, Identifiable, Sendable {
         case .drive, .calendar: .readWrite
         }
     }
+
+    func accessChoices(for account: IntegrationAccount, current: IntegrationAccess) -> [IntegrationAccess] {
+        switch self {
+        case .gmail:
+            if account.elevatedAccess {
+                return [.none, .read, .draftOnly, .sendOnly, .readDraft, .readSend]
+            }
+            var choices: [IntegrationAccess] = [.none, .read]
+            if [.draftOnly, .sendOnly, .readDraft, .readSend].contains(current) {
+                choices.append(current)
+            }
+            return choices
+        case .drive, .calendar, .whatsapp:
+            return account.elevatedAccess || current == elevatedAccess ? [.none, .read, elevatedAccess] : [.none, .read]
+        }
+    }
 }
 
 enum IntegrationAccess: String, Identifiable, Sendable {
     case none, read
+    case draftOnly = "draft_only"
+    case sendOnly = "send_only"
     case readDraft = "read_draft"
+    case readSend = "read_send"
     case readWrite = "read_write"
 
     var id: Self { self }
@@ -42,7 +61,10 @@ enum IntegrationAccess: String, Identifiable, Sendable {
         switch self {
         case .none: "Off"
         case .read: "Read"
+        case .draftOnly: "Draft only"
+        case .sendOnly: "Send only"
         case .readDraft: "Read & Draft"
+        case .readSend: "Read & Send"
         case .readWrite: "Read & Write"
         }
     }
