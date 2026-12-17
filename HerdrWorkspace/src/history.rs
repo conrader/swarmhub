@@ -1789,6 +1789,7 @@ pub(crate) fn migrations() -> &'static [&'static str] {
         include_str!("migrate-whatsapp-direct-drafts.sql"),
         include_str!("migrate-mission-no-pause.sql"),
         include_str!("migrate-gmail-draft-only.sql"),
+        include_str!("migrate-bot-todos-external.sql"),
     ]
 }
 
@@ -4114,6 +4115,90 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn bot_todos_external_migration_v160_preserves_data_fks_and_unique_external_ref() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch("PRAGMA foreign_keys = ON").unwrap();
+        for script in migrations().iter().take(159) {
+            db.execute_batch(script).unwrap();
+        }
+        // Seed existing local rows including child id < parent id and dependency edges.
+        db.execute_batch(
+            "INSERT INTO bot_todos (id, bot, title, status, source, created_ms, updated_ms, sort_order)
+             VALUES (10, 'alpha', 'Parent', 'queued', 'user', 100, 100, 1),
+                    (5,  'alpha', 'Child',  'in_progress', 'bot', 101, 102, 2),
+                    (20, 'alpha', 'Dep',    'queued', 'user', 103, 103, 3);
+             UPDATE bot_todos SET parent_id = 10 WHERE id = 5;
+             INSERT INTO bot_todo_deps (todo_id, depends_on_id) VALUES (20, 5);",
+        )
+        .unwrap();
+
+        migrate(&db, None).unwrap();
+
+        let version: usize = db.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+        assert_eq!(version, latest_version());
+        assert!(version >= 160);
+
+        let fk_violations: i64 = db
+            .query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(fk_violations, 0);
+
+        // Existing rows preserved with NULL external_ref and source_url.
+        let (parent_id, ext_ref, src_url): (Option<i64>, Option<String>, Option<String>) = db
+            .query_row(
+                "SELECT parent_id, external_ref, source_url FROM bot_todos WHERE id = 5",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!((parent_id, ext_ref, src_url), (Some(10), None, None));
+
+        // External source is allowed; bogus source is still rejected.
+        db.execute(
+            "INSERT INTO bot_todos (bot, title, status, source, external_ref, source_url, created_ms, updated_ms)
+             VALUES ('alpha', 'DMT Goal 1', 'queued', 'external', 'dmt:goal-1', 'https://dmt.local/goals/1', 200, 200)",
+            [],
+        )
+        .unwrap();
+        assert!(
+            db.execute(
+                "INSERT INTO bot_todos (bot, title, status, source, created_ms, updated_ms)
+                 VALUES ('alpha', 'Bad', 'queued', 'bogus', 200, 200)",
+                [],
+            )
+            .is_err()
+        );
+
+        // Unique (bot, external_ref) enforced per bot, isolated across bots.
+        assert!(
+            db.execute(
+                "INSERT INTO bot_todos (bot, title, status, source, external_ref, created_ms, updated_ms)
+                 VALUES ('alpha', 'Dup', 'queued', 'external', 'dmt:goal-1', 201, 201)",
+                [],
+            )
+            .is_err()
+        );
+        db.execute(
+            "INSERT INTO bot_todos (bot, title, status, source, external_ref, created_ms, updated_ms)
+             VALUES ('beta', 'Same ref other bot', 'queued', 'external', 'dmt:goal-1', 202, 202)",
+            [],
+        )
+        .unwrap();
+
+        // Foreign keys remain enforced after rebuild.
+        db.execute("DELETE FROM bot_todos WHERE id = 10", []).unwrap();
+        let child_parent: Option<i64> = db
+            .query_row("SELECT parent_id FROM bot_todos WHERE id = 5", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(child_parent, None);
+        db.execute("DELETE FROM bot_todos WHERE id = 5", []).unwrap();
+        let dep_count: i64 = db
+            .query_row("SELECT count(*) FROM bot_todo_deps", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(dep_count, 0);
     }
 
     #[test]

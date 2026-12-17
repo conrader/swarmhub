@@ -379,7 +379,7 @@ pub(crate) const TODO_LEAD: &str = "Open persistent Todos";
 
 pub(crate) fn todo_context(db: &rusqlite::Connection, bot: &str) -> rusqlite::Result<String> {
     const SHOWN: usize = 6;
-    let items = super::todos::open(db, bot, false, 200)?;
+    let items = super::todos::open_local(db, bot, 200)?;
     if items.is_empty() {
         return Ok(String::new());
     }
@@ -805,6 +805,16 @@ mod tests {
         super::super::todos::transition(&db, "infra-id", done.id, "done", None, None, 1001)
             .unwrap().unwrap().unwrap();
         create("infra-id", "Old helper task", "in_progress", "helper");
+        super::super::todos::upsert_external(
+            &db,
+            "infra-id",
+            serde_json::from_value(serde_json::json!({
+                "items": [{"external_ref": "deastro:1", "title": "Passive mirrored item", "status": "in_progress"}]
+            })).unwrap(),
+            1002,
+        )
+        .unwrap()
+        .unwrap();
         let long_title = "🚀".repeat(90);
         for _ in 0..8 {
             create("infra-id", &long_title, "queued", "user");
@@ -815,6 +825,7 @@ mod tests {
         assert!(!text.contains("Other bot task"));
         assert!(!text.contains("Already completed"));
         assert!(!text.contains("Old helper task"));
+        assert!(!text.contains("Passive mirrored item"));
         assert!(text.len() < 1200);
         let memory = super::super::memory::compact_for_launch(&db, "infra-id").unwrap().unwrap();
         assert!(memory.contains(&text));
