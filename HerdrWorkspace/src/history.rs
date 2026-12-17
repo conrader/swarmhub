@@ -1806,6 +1806,7 @@ pub(crate) fn migrations() -> &'static [&'static str] {
         include_str!("migrate-gmail-draft-only.sql"),
         include_str!("migrate-bot-todos-external.sql"),
         include_str!("migrate-telegram-integration.sql"),
+        include_str!("migrate-line-integration.sql"),
     ]
 }
 

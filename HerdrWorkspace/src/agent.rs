@@ -133,6 +133,7 @@ pub fn run(command: &OsStr) -> Result<(), Box<dyn std::error::Error>> {
         Some("gcal") => crate::gcal_integration::cli(),
         Some("whatsapp") => crate::whatsapp_integration::cli(),
         Some("telegram") => crate::telegram_integration::cli(),
+        Some("line") => crate::line_integration::cli(),
         Some(family @ ("bot" | "checkin" | "promise")) => crate::bots::cli::run(family),
         Some("mcp") => crate::bots::mcp::run(),
         Some("--help" | "-h") => {
@@ -169,6 +170,7 @@ pub fn run(command: &OsStr) -> Result<(), Box<dyn std::error::Error>> {
             println!("{}", crate::gdrive_integration::CLI_USAGE);
             println!("{}", crate::whatsapp_integration::CLI_USAGE);
             println!("{}", crate::telegram_integration::CLI_USAGE);
+            println!("{}", crate::line_integration::CLI_USAGE);
             println!("{}", crate::bots::cli::USAGE);
             println!("MCP server (stdio JSON-RPC 2.0): mcp");
             Ok(())
