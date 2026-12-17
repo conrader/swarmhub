@@ -170,6 +170,7 @@ pub(crate) fn rights_show(
     let mut gdrive = crate::gdrive_integration::list_rights(ctx.db, filter)?;
     let mut gcal = crate::gcal_integration::list_rights(ctx.db, filter)?;
     let mut whatsapp = crate::whatsapp_integration::list_rights(ctx.db, filter)?;
+    let mut telegram = crate::telegram_integration::list_rights(ctx.db, filter)?;
     if actor.is_some_and(|caller| !caller.main) {
         let has_grants = |account: &Value| {
             account
@@ -181,6 +182,7 @@ pub(crate) fn rights_show(
         gdrive.retain(has_grants);
         gcal.retain(has_grants);
         whatsapp.retain(has_grants);
+        telegram.retain(has_grants);
     }
     let body = json!({
         "bot": target.as_ref().map(|b| json!({ "id": b.id, "name": b.name })),
@@ -188,6 +190,7 @@ pub(crate) fn rights_show(
         "gdrive": gdrive,
         "gcal": gcal,
         "whatsapp": whatsapp,
+        "telegram": telegram,
     });
     Ok(Ok(serde_json::to_string_pretty(&body)
         .expect("rights view serializes")))
@@ -207,14 +210,17 @@ pub(crate) fn rights_set(
         return Ok(Err(RIGHTS_MAIN_ONLY.into()));
     }
     let provider = provider.trim().to_ascii_lowercase();
-    if !matches!(provider.as_str(), "gmail" | "gdrive" | "gcal" | "whatsapp") {
+    if !matches!(
+        provider.as_str(),
+        "gmail" | "gdrive" | "gcal" | "whatsapp" | "telegram"
+    ) {
         return Ok(Err(
-            "Provider must be one of: gmail, gdrive, gcal, whatsapp.".into(),
+            "Provider must be one of: gmail, gdrive, gcal, whatsapp, telegram.".into(),
         ));
     }
-    if provider != "whatsapp" && allow_groups.is_some() {
+    if !matches!(provider.as_str(), "whatsapp" | "telegram") && allow_groups.is_some() {
         return Ok(Err(
-            "`allow_groups` is only supported for the whatsapp provider.".into(),
+            "`allow_groups` is only supported for the whatsapp and telegram providers.".into(),
         ));
     }
     let target = match resolve_bot(ctx.db, bot)? {
@@ -243,6 +249,14 @@ pub(crate) fn rights_set(
             allow_groups,
             ctx.now,
         )?,
+        "telegram" => crate::telegram_integration::set_bot_grant(
+            ctx.db,
+            &target.name,
+            access,
+            account,
+            allow_groups,
+            ctx.now,
+        )?,
         _ => unreachable!(),
     };
     let updated = match updated {
@@ -255,6 +269,7 @@ pub(crate) fn rights_set(
         .map(|row| {
             let ident = row["email"]
                 .as_str()
+                .or_else(|| row["username"].as_str())
                 .or_else(|| row["phone_number"].as_str())
                 .or_else(|| row["label"].as_str())
                 .or_else(|| row["account_id"].as_str())
@@ -440,6 +455,12 @@ mod tests {
             [],
         )
         .unwrap();
+        db.execute(
+            "INSERT INTO telegram_accounts(id,mode,label,username,status,enabled,ingest_groups,created_ms,updated_ms)
+             VALUES('tg1','bot_api','Ops Bot','swarm_ops_bot','connected',1,1,100,100)",
+            [],
+        )
+        .unwrap();
     }
 
     #[test]
@@ -526,6 +547,19 @@ mod tests {
         })
         .unwrap()
         .unwrap();
+        write(&history, |ctx| {
+            rights_set(
+                ctx,
+                Some(&jarvis),
+                "telegram",
+                "Shop",
+                "read_draft",
+                None,
+                Some(true),
+            )
+        })
+        .unwrap()
+        .unwrap();
 
         // Inspect filtered to Shop.
         let shown = write(&history, |ctx| rights_show(ctx, Some(&jarvis), Some("shop")))
@@ -539,9 +573,11 @@ mod tests {
         assert_eq!(view["gcal"][0]["grants"][0]["access"], "read_write");
         assert_eq!(view["whatsapp"][0]["grants"][0]["access"], "read_draft");
         assert_eq!(view["whatsapp"][0]["grants"][0]["allow_groups"], true);
+        assert_eq!(view["telegram"][0]["grants"][0]["access"], "read_draft");
+        assert_eq!(view["telegram"][0]["grants"][0]["allow_groups"], true);
 
-        // Revoke Drive, Calendar, WhatsApp -> rows deleted cleanly.
-        for provider in ["gdrive", "gcal", "whatsapp"] {
+        // Revoke Drive, Calendar, WhatsApp, Telegram -> rows deleted cleanly.
+        for provider in ["gdrive", "gcal", "whatsapp", "telegram"] {
             write(&history, |ctx| {
                 rights_set(ctx, Some(&jarvis), provider, "Shop", "none", None, None)
             })
@@ -555,6 +591,7 @@ mod tests {
         assert!(after["gdrive"][0]["grants"].as_array().unwrap().is_empty());
         assert!(after["gcal"][0]["grants"].as_array().unwrap().is_empty());
         assert!(after["whatsapp"][0]["grants"].as_array().unwrap().is_empty());
+        assert!(after["telegram"][0]["grants"].as_array().unwrap().is_empty());
 
         // Non-notifying audit rows recorded in bot_history.
         let audits: i64 = history
@@ -850,5 +887,56 @@ mod tests {
         assert!(view["gdrive"].as_array().unwrap().is_empty());
         assert!(view["gcal"].as_array().unwrap().is_empty());
         assert!(view["whatsapp"].as_array().unwrap().is_empty());
+        assert!(view["telegram"].as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    fn telegram_multi_account_rights_require_disambiguation_and_filter_non_main() {
+        let (_scratch, history) = testing::journal(&["Jarvis", "Shop"]);
+        seed_integrations(&history);
+        history
+            .db()
+            .unwrap()
+            .execute(
+                "INSERT INTO telegram_accounts(id,mode,label,username,status,enabled,ingest_groups,created_ms,updated_ms)
+                 VALUES('tg2','bot_api','Alerts Bot','swarm_alerts_bot','connected',1,0,200,200)",
+                [],
+            )
+            .unwrap();
+        let jarvis = testing::bot(&history, "Jarvis");
+        let shop = testing::bot(&history, "Shop");
+
+        let err = write(&history, |ctx| {
+            rights_set(ctx, Some(&jarvis), "telegram", "Shop", "read_only", None, None)
+        })
+        .unwrap()
+        .unwrap_err();
+        assert!(err.contains("Multiple Telegram accounts"), "{err}");
+
+        let ok = write(&history, |ctx| {
+            rights_set(
+                ctx,
+                Some(&jarvis),
+                "telegram",
+                "Shop",
+                "read_send",
+                Some("@SWARM_ALERTS_BOT"),
+                Some(false),
+            )
+        })
+        .unwrap()
+        .unwrap();
+        let parsed: Value = serde_json::from_str(&ok).unwrap();
+        assert_eq!(parsed["updated"][0]["account_id"], "tg2");
+        assert_eq!(parsed["updated"][0]["access"], "read_send");
+
+        // Non-main bot sees only the granted tg2 account, never ungranted tg1.
+        let shown = write(&history, |ctx| rights_show(ctx, Some(&shop), None))
+            .unwrap()
+            .unwrap();
+        let view: Value = serde_json::from_str(&shown).unwrap();
+        let tg = view["telegram"].as_array().unwrap();
+        assert_eq!(tg.len(), 1);
+        assert_eq!(tg[0]["id"], "tg2");
     }
 }

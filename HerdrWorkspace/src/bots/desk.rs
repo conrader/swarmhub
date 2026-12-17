@@ -186,6 +186,9 @@ pub(crate) async fn answer(
         Ask::Whatsapp { command } => {
             crate::whatsapp_integration::bot_command_async(w, key, command).await
         }
+        Ask::Telegram { command } => {
+            crate::telegram_integration::bot_command_async(w, key, command).await
+        }
         Ask::Park { command } => {
             let w = w.clone();
             let key = key.to_owned();
@@ -304,7 +307,7 @@ fn perform(ctx: &super::Ctx<'_>, key: &str, ask: Ask) -> rusqlite::Result<Result
              WHERE l.launch_key=?1 AND o.bot=?2 AND o.id=?3",
             params![key, bot.id, id], |r| r.get(0),
         ).optional()?.ok_or_else(|| "No such delivery for this launch.".into()),
-        Ask::FinalStatus { .. } | Ask::CompletionInbox { .. } | Ask::CompletionAck { .. } | Ask::Park { .. } | Ask::Job { .. } | Ask::JobReview { .. } | Ask::Gcal { .. } | Ask::Gdrive { .. } | Ask::Whatsapp { .. } => Err(UNKNOWN_BOT.into()),
+        Ask::FinalStatus { .. } | Ask::CompletionInbox { .. } | Ask::CompletionAck { .. } | Ask::Park { .. } | Ask::Job { .. } | Ask::JobReview { .. } | Ask::Gcal { .. } | Ask::Gdrive { .. } | Ask::Whatsapp { .. } | Ask::Telegram { .. } => Err(UNKNOWN_BOT.into()),
         Ask::Send { kind, to, text, options } => match rules::Kind::parse(&kind) {
             Some(kind) => {
                 let task = rules::newest_task(ctx.db, key, None)?;
@@ -768,21 +771,37 @@ async fn tick(
             rules::given_back_waiting(ctx)?;
             plans::note_main(ctx)?;
             super::todos::advance(ctx)?;
-            crate::whatsapp_integration::ready_approved_draft_ids(ctx.db)
+            let wa_drafts = crate::whatsapp_integration::ready_approved_draft_ids(ctx.db)?;
+            let tg_drafts = crate::telegram_integration::ready_approved_draft_ids(ctx.db)?;
+            Ok((wa_drafts, tg_drafts))
         });
-        if let Ok(approved_wa_drafts) = approved_wa_drafts
-            && !approved_wa_drafts.is_empty()
-        {
-            let history = w.history.clone();
-            let bridge = crate::whatsapp_bridge::manager_for(&w.history);
-            tokio::spawn(async move {
-                crate::whatsapp_integration::dispatch_card_approved_drafts(
-                    &history,
-                    &bridge,
-                    approved_wa_drafts,
-                )
-                .await;
-            });
+        if let Ok((approved_wa_drafts, approved_tg_drafts)) = approved_wa_drafts {
+            if !approved_wa_drafts.is_empty() {
+                let history = w.history.clone();
+                let bridge = crate::whatsapp_bridge::manager_for(&w.history);
+                tokio::spawn(async move {
+                    crate::whatsapp_integration::dispatch_card_approved_drafts(
+                        &history,
+                        &bridge,
+                        approved_wa_drafts,
+                    )
+                    .await;
+                });
+            }
+            if !approved_tg_drafts.is_empty() {
+                let history = w.history.clone();
+                let vault = w.vault.clone();
+                let mgr = crate::telegram_runtime::manager_for(&w.history);
+                tokio::spawn(async move {
+                    crate::telegram_integration::dispatch_card_approved_drafts(
+                        &history,
+                        vault,
+                        &mgr,
+                        approved_tg_drafts,
+                    )
+                    .await;
+                });
+            }
         }
     }
     drain_background(w);
@@ -1040,7 +1059,7 @@ pub(crate) fn maybe_nudge_unanswered(
     let finished_wakeup: bool = ctx.db.query_row(
         "SELECT EXISTS(
              SELECT 1 FROM journal r
-             WHERE r.reply_for = ?1 AND r.kind = 'reply' AND r.detail IS NOT 'fast_desk' AND r.detail IS NOT 'quota_choice' AND r.detail IS NOT 'whatsapp_draft'
+             WHERE r.reply_for = ?1 AND r.kind = 'reply' AND r.detail IS NOT 'fast_desk' AND r.detail IS NOT 'quota_choice' AND r.detail IS NOT 'whatsapp_draft' AND r.detail IS NOT 'telegram_draft'
                AND r.id > ?2 AND r.reply_to_id IS NULL AND r.answers_task IS NULL
          )",
         params![key, active_task_id],
@@ -1091,7 +1110,7 @@ pub(super) fn latest_turn_replied(db: &rusqlite::Connection, key: &str) -> bool 
     db.query_row(
         "SELECT EXISTS(
              SELECT 1 FROM journal r
-             WHERE r.reply_for = ?1 AND r.kind = 'reply' AND r.detail IS NOT 'fast_desk' AND r.detail IS NOT 'quota_choice' AND r.detail IS NOT 'whatsapp_draft'
+             WHERE r.reply_for = ?1 AND r.kind = 'reply' AND r.detail IS NOT 'fast_desk' AND r.detail IS NOT 'quota_choice' AND r.detail IS NOT 'whatsapp_draft' AND r.detail IS NOT 'telegram_draft'
                AND r.id > coalesce((
                    SELECT max(t.id) FROM journal t
                    JOIN journal l ON l.launch_key = ?1
@@ -1348,7 +1367,7 @@ pub(crate) fn read_replies(w: &Workspace) -> Result<(), crate::history::StoreErr
             .prepare_cached(
                 "SELECT id,reply_for,text FROM journal
                  WHERE id>?1 AND kind='reply' AND reply_for IS NOT NULL AND answers_task IS NULL
-                   AND detail IS NOT 'fast_desk' AND detail IS NOT 'quota_choice' AND detail IS NOT 'whatsapp_draft'
+                   AND detail IS NOT 'fast_desk' AND detail IS NOT 'quota_choice' AND detail IS NOT 'whatsapp_draft' AND detail IS NOT 'telegram_draft'
                    AND NOT EXISTS(SELECT 1 FROM bot_history h WHERE h.journal=journal.id AND h.code='routine_result')
                  ORDER BY id LIMIT 50",
             )?
