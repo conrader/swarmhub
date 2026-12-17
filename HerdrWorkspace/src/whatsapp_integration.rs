@@ -14,11 +14,11 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, patch, post, put},
 };
-use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params, params_from_iter};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
-    collections::HashSet,
+    collections::{BTreeMap, HashMap, HashSet},
     fs::File,
     io::{self, Read},
     sync::{Arc, Mutex, OnceLock},
@@ -902,6 +902,8 @@ async fn patch_account_http(
         if let Err(reason) = bridge.disconnect(&id) {
             return json_error(StatusCode::INTERNAL_SERVER_ERROR, reason);
         }
+    } else if let Some(ingest_groups) = body.ingest_groups {
+        bridge.set_ingest_groups(&id, ingest_groups);
     }
 
     let Ok(db) = w.history.db() else {
@@ -1851,6 +1853,249 @@ fn build_fts_query(raw: &str) -> Result<String, String> {
     Ok(tokens.join(" "))
 }
 
+const MAX_MATCHED_CHATS_FOR_SEARCH: usize = 100;
+
+struct SearchHit {
+    id: String,
+    chat_jid: String,
+    chat_name: String,
+    is_group: bool,
+    sender_jid: String,
+    sender_name: String,
+    from_me: bool,
+    body: String,
+    media_type: Option<String>,
+    timestamp_ms: i64,
+}
+
+impl SearchHit {
+    fn from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
+        Ok(Self {
+            id: row.get(0)?,
+            chat_jid: row.get(1)?,
+            chat_name: row.get(2)?,
+            is_group: row.get::<_, i64>(3)? != 0,
+            sender_jid: row.get(4)?,
+            sender_name: row.get(5)?,
+            from_me: row.get::<_, i64>(6)? != 0,
+            body: row.get(7)?,
+            media_type: row.get(8)?,
+            timestamp_ms: row.get(9)?,
+        })
+    }
+
+    fn to_json(&self) -> Value {
+        json!({
+            "id": self.id,
+            "chat_jid": self.chat_jid,
+            "chat_name": self.chat_name,
+            "is_group": self.is_group,
+            "sender_jid": self.sender_jid,
+            "sender_name": self.sender_name,
+            "from_me": self.from_me,
+            "body": self.body,
+            "media_type": self.media_type,
+            "timestamp_ms": self.timestamp_ms,
+        })
+    }
+}
+
+fn search_whatsapp_messages(
+    db: &Connection,
+    account_id: &str,
+    allow_groups: bool,
+    chat_filter: Option<&str>,
+    raw_query: &str,
+    fts_query: &str,
+    limit: usize,
+) -> Result<Vec<Value>, String> {
+    let allow_groups_i: i64 = if allow_groups { 1 } else { 0 };
+    let mut hits_by_id: HashMap<String, SearchHit> = HashMap::new();
+
+    // 1. Standard FTS5 search over message body and sender_name.
+    {
+        let mut stmt = db
+            .prepare(
+                "SELECT m.id, m.chat_jid, COALESCE(c.name, m.chat_jid), COALESCE(c.is_group, 0),
+                        m.sender_jid, m.sender_name, m.from_me, m.body, m.media_type, m.timestamp_ms
+                 FROM whatsapp_messages_fts f
+                 JOIN whatsapp_messages m ON m.rowid = f.rowid
+                 LEFT JOIN whatsapp_chats c ON c.account_id = m.account_id AND c.jid = m.chat_jid
+                 WHERE whatsapp_messages_fts MATCH ?1
+                   AND m.account_id = ?2
+                   AND (?3 IS NULL OR m.chat_jid = ?3)
+                   AND (?4 = 1 OR (COALESCE(c.is_group, 0) = 0 AND m.chat_jid NOT LIKE '%@g.us'))
+                 ORDER BY m.timestamp_ms DESC
+                 LIMIT ?5",
+            )
+            .map_err(|e| format!("Could not prepare WhatsApp search: {e}"))?;
+        let rows = stmt
+            .query_map(
+                params![fts_query, account_id, chat_filter, allow_groups_i, limit as i64],
+                SearchHit::from_row,
+            )
+            .map_err(|e| format!("WhatsApp search failed: {e}"))?;
+        for row in rows {
+            let hit = row.map_err(|e| format!("Could not decode WhatsApp search results: {e}"))?;
+            hits_by_id.entry(hit.id.clone()).or_insert(hit);
+        }
+    }
+
+    // 2. Match accessible chats by chat/group name (case-insensitive substring / tokenized match).
+    let query_tokens: Vec<String> = raw_query
+        .split_whitespace()
+        .map(|tok| tok.to_lowercase())
+        .filter(|tok| !tok.is_empty())
+        .collect();
+    if !query_tokens.is_empty() {
+        let mut full_match_jids: Vec<String> = Vec::new();
+        let mut hybrid_groups: BTreeMap<String, Vec<String>> = BTreeMap::new();
+
+        {
+            let mut chat_stmt = db
+                .prepare(
+                    "SELECT jid, name
+                     FROM whatsapp_chats
+                     WHERE account_id = ?1
+                       AND (?2 IS NULL OR jid = ?2)
+                       AND (?3 = 1 OR (is_group = 0 AND jid NOT LIKE '%@g.us'))
+                     ORDER BY COALESCE(last_message_ms, 0) DESC",
+                )
+                .map_err(|e| format!("Could not prepare WhatsApp chat-name search: {e}"))?;
+            let chat_rows = chat_stmt
+                .query_map(params![account_id, chat_filter, allow_groups_i], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })
+                .map_err(|e| format!("WhatsApp chat-name search failed: {e}"))?;
+
+            for row in chat_rows {
+                let (jid, name) =
+                    row.map_err(|e| format!("Could not decode WhatsApp chats for search: {e}"))?;
+                let lower_name = name.trim().to_lowercase();
+                if lower_name.is_empty() {
+                    continue;
+                }
+                if query_tokens.iter().all(|tok| lower_name.contains(tok.as_str())) {
+                    if full_match_jids.len() < MAX_MATCHED_CHATS_FOR_SEARCH {
+                        full_match_jids.push(jid);
+                    }
+                } else if query_tokens.len() > 1 {
+                    let mut matched_any = false;
+                    let mut remaining: Vec<&str> = Vec::new();
+                    for tok in &query_tokens {
+                        if tok.chars().count() >= 2 && lower_name.contains(tok.as_str()) {
+                            matched_any = true;
+                        } else {
+                            remaining.push(tok.as_str());
+                        }
+                    }
+                    if matched_any && !remaining.is_empty() {
+                        let key = remaining.join(" ");
+                        let entry = hybrid_groups.entry(key).or_default();
+                        if entry.len() < MAX_MATCHED_CHATS_FOR_SEARCH {
+                            entry.push(jid);
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2a. Recent messages in chats whose name matches all query tokens.
+        if !full_match_jids.is_empty() {
+            let placeholders = (0..full_match_jids.len())
+                .map(|idx| format!("?{}", idx + 3))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let limit_param = full_match_jids.len() + 3;
+            let sql = format!(
+                "SELECT m.id, m.chat_jid, COALESCE(c.name, m.chat_jid), COALESCE(c.is_group, 0),
+                        m.sender_jid, m.sender_name, m.from_me, m.body, m.media_type, m.timestamp_ms
+                 FROM whatsapp_messages m
+                 LEFT JOIN whatsapp_chats c ON c.account_id = m.account_id AND c.jid = m.chat_jid
+                 WHERE m.account_id = ?1
+                   AND (?2 = 1 OR (COALESCE(c.is_group, 0) = 0 AND m.chat_jid NOT LIKE '%@g.us'))
+                   AND m.chat_jid IN ({placeholders})
+                 ORDER BY m.timestamp_ms DESC
+                 LIMIT ?{limit_param}"
+            );
+            let mut sql_params: Vec<rusqlite::types::Value> =
+                Vec::with_capacity(full_match_jids.len() + 3);
+            sql_params.push(rusqlite::types::Value::Text(account_id.to_owned()));
+            sql_params.push(rusqlite::types::Value::Integer(allow_groups_i));
+            for jid in &full_match_jids {
+                sql_params.push(rusqlite::types::Value::Text(jid.clone()));
+            }
+            sql_params.push(rusqlite::types::Value::Integer(limit as i64));
+
+            let mut stmt = db
+                .prepare(&sql)
+                .map_err(|e| format!("Could not prepare WhatsApp chat-name message query: {e}"))?;
+            let rows = stmt
+                .query_map(params_from_iter(sql_params), SearchHit::from_row)
+                .map_err(|e| format!("WhatsApp chat-name message query failed: {e}"))?;
+            for row in rows {
+                let hit =
+                    row.map_err(|e| format!("Could not decode WhatsApp chat-name results: {e}"))?;
+                hits_by_id.entry(hit.id.clone()).or_insert(hit);
+            }
+        }
+
+        // 2b. Hybrid matches: some query tokens match chat name, remaining tokens match FTS5 inside those chats.
+        for (remaining_raw, jids) in hybrid_groups {
+            let Ok(rem_fts) = build_fts_query(&remaining_raw) else {
+                continue;
+            };
+            let placeholders = (0..jids.len())
+                .map(|idx| format!("?{}", idx + 4))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let limit_param = jids.len() + 4;
+            let sql = format!(
+                "SELECT m.id, m.chat_jid, COALESCE(c.name, m.chat_jid), COALESCE(c.is_group, 0),
+                        m.sender_jid, m.sender_name, m.from_me, m.body, m.media_type, m.timestamp_ms
+                 FROM whatsapp_messages_fts f
+                 JOIN whatsapp_messages m ON m.rowid = f.rowid
+                 LEFT JOIN whatsapp_chats c ON c.account_id = m.account_id AND c.jid = m.chat_jid
+                 WHERE whatsapp_messages_fts MATCH ?1
+                   AND m.account_id = ?2
+                   AND (?3 = 1 OR (COALESCE(c.is_group, 0) = 0 AND m.chat_jid NOT LIKE '%@g.us'))
+                   AND m.chat_jid IN ({placeholders})
+                 ORDER BY m.timestamp_ms DESC
+                 LIMIT ?{limit_param}"
+            );
+            let mut sql_params: Vec<rusqlite::types::Value> = Vec::with_capacity(jids.len() + 4);
+            sql_params.push(rusqlite::types::Value::Text(rem_fts));
+            sql_params.push(rusqlite::types::Value::Text(account_id.to_owned()));
+            sql_params.push(rusqlite::types::Value::Integer(allow_groups_i));
+            for jid in &jids {
+                sql_params.push(rusqlite::types::Value::Text(jid.clone()));
+            }
+            sql_params.push(rusqlite::types::Value::Integer(limit as i64));
+
+            let mut stmt = db
+                .prepare(&sql)
+                .map_err(|e| format!("Could not prepare WhatsApp hybrid search: {e}"))?;
+            let rows = stmt
+                .query_map(params_from_iter(sql_params), SearchHit::from_row)
+                .map_err(|e| format!("WhatsApp hybrid search failed: {e}"))?;
+            for row in rows {
+                let hit =
+                    row.map_err(|e| format!("Could not decode WhatsApp hybrid results: {e}"))?;
+                hits_by_id.entry(hit.id.clone()).or_insert(hit);
+            }
+        }
+    }
+
+    let mut merged: Vec<SearchHit> = hits_by_id.into_values().collect();
+    merged.sort_by(|a, b| {
+        b.timestamp_ms
+            .cmp(&a.timestamp_ms)
+            .then_with(|| b.id.cmp(&a.id))
+    });
+    merged.truncate(limit);
+    Ok(merged.iter().map(SearchHit::to_json).collect())
+}
+
 /// Normalizes a Baileys user JID such as `15551234567:4@s.whatsapp.net` to `15551234567@s.whatsapp.net`
 /// for owner self-chat delivery.
 pub(crate) fn normalize_self_jid(raw_jid: &str) -> Option<String> {
@@ -1907,11 +2152,11 @@ pub(crate) fn mcp_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "whatsapp_search",
-            "description": "Full-text search (FTS5) across WhatsApp messages in chats accessible to this bot.",
+            "description": "Search WhatsApp messages in chats accessible to this bot by message body, sender name, or chat/group name.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "query": { "type": "string", "description": "Search terms to match against message body and sender name." },
+                    "query": { "type": "string", "description": "Search terms to match against message body, sender name, or chat/group name." },
                     "account_id": { "type": "string", "description": "Optional WhatsApp account ID or label." },
                     "chat_jid": { "type": "string", "description": "Optional chat JID to scope the search to one conversation." },
                     "limit": { "type": "integer", "minimum": 1, "maximum": 30, "description": "Maximum matching messages to return (default 15, max 30)." }
@@ -2158,48 +2403,15 @@ pub(crate) async fn execute_bot_command_for_launch(
                 return Err("Permission denied: group chat access is disabled for this bot.".into());
             }
 
-            let mut stmt = db
-                .prepare(
-                    "SELECT m.id, m.chat_jid, COALESCE(c.name, m.chat_jid), COALESCE(c.is_group, 0),
-                            m.sender_jid, m.sender_name, m.from_me, m.body, m.media_type, m.timestamp_ms
-                     FROM whatsapp_messages_fts f
-                     JOIN whatsapp_messages m ON m.rowid = f.rowid
-                     LEFT JOIN whatsapp_chats c ON c.account_id = m.account_id AND c.jid = m.chat_jid
-                     WHERE whatsapp_messages_fts MATCH ?1
-                       AND m.account_id = ?2
-                       AND (?3 IS NULL OR m.chat_jid = ?3)
-                       AND (?4 = 1 OR (COALESCE(c.is_group, 0) = 0 AND m.chat_jid NOT LIKE '%@g.us'))
-                     ORDER BY m.timestamp_ms DESC
-                     LIMIT ?5",
-                )
-                .map_err(|e| format!("Could not prepare WhatsApp search: {e}"))?;
-            let hits: Vec<Value> = stmt
-                .query_map(
-                    params![
-                        fts_query,
-                        grant.account_id,
-                        chat_filter,
-                        if grant.allow_groups { 1 } else { 0 },
-                        limit as i64,
-                    ],
-                    |row| {
-                        Ok(json!({
-                            "id": row.get::<_, String>(0)?,
-                            "chat_jid": row.get::<_, String>(1)?,
-                            "chat_name": row.get::<_, String>(2)?,
-                            "is_group": row.get::<_, i64>(3)? != 0,
-                            "sender_jid": row.get::<_, String>(4)?,
-                            "sender_name": row.get::<_, String>(5)?,
-                            "from_me": row.get::<_, i64>(6)? != 0,
-                            "body": row.get::<_, String>(7)?,
-                            "media_type": row.get::<_, Option<String>>(8)?,
-                            "timestamp_ms": row.get::<_, i64>(9)?,
-                        }))
-                    },
-                )
-                .map_err(|e| format!("WhatsApp search failed: {e}"))?
-                .collect::<rusqlite::Result<Vec<_>>>()
-                .map_err(|e| format!("Could not decode WhatsApp search results: {e}"))?;
+            let hits = search_whatsapp_messages(
+                &db,
+                &grant.account_id,
+                grant.allow_groups,
+                chat_filter.as_deref(),
+                &query,
+                &fts_query,
+                limit,
+            )?;
 
             Ok(json!({
                 "account_id": grant.account_id,
@@ -3549,6 +3761,7 @@ mod tests {
                 _state_dir: &std::path::Path,
                 _account_id: &str,
                 _auth_dir: &std::path::Path,
+                _ingest_groups: bool,
             ) -> Result<WorkerSession, SpawnError> {
                 Err(SpawnError {
                     message: "not used".into(),
@@ -4906,5 +5119,394 @@ mod tests {
         assert_eq!(card_launch, "launch-real-latest");
         assert_eq!(reply_for.as_deref(), Some("launch-real-latest"));
         assert_eq!(core_id, "core-1");
+    }
+
+    #[tokio::test]
+    async fn group_subject_upsert_replaces_raw_jid_and_never_reverts_on_later_messages() {
+        let (_dir, history, _factory, bridge) =
+            setup_connected_fixture("acct-groups", "48111222333:1@s.whatsapp.net", "+48111222333").await;
+        let alpha = make_bot("AlphaBot");
+        {
+            let db = history.db().unwrap();
+            insert_bot_row(&db, &alpha);
+            set_grant(&db, "acct-groups", "AlphaBot", "read", true);
+        }
+
+        let group_jid = "120363431844113705@g.us";
+        // Initial message arrives without a resolved group subject -> raw JID stored.
+        bridge.handle_event(
+            "acct-groups",
+            WorkerEvent::Message {
+                id: "m-init".into(),
+                chat_jid: group_jid.into(),
+                chat_name: Some(group_jid.into()),
+                is_group: true,
+                sender_jid: "48500111222@s.whatsapp.net".into(),
+                sender_name: "Konrad".into(),
+                from_me: false,
+                body: "KRS\n0001285704".into(),
+                media_type: None,
+                timestamp_ms: 1_700_000_001_000,
+                raw_json: None,
+            },
+            1_700_000_001_000,
+        );
+
+        let before: String = history
+            .db()
+            .unwrap()
+            .query_row(
+                "SELECT name FROM whatsapp_chats WHERE account_id = 'acct-groups' AND jid = ?1",
+                [group_jid],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(before, group_jid);
+
+        // Group subject sync upgrades raw-JID name to real subject.
+        bridge.handle_event(
+            "acct-groups",
+            WorkerEvent::ChatMetadata {
+                jid: group_jid.into(),
+                name: "saldora.pl".into(),
+                is_group: true,
+            },
+            1_700_000_002_000,
+        );
+
+        // Empty-name chat row is also upgraded when real subject arrives.
+        let empty_group = "120363999000111222@g.us";
+        {
+            let db = history.db().unwrap();
+            db.execute(
+                "INSERT INTO whatsapp_chats(account_id, jid, name, is_group) VALUES ('acct-groups', ?1, '', 1)",
+                [empty_group],
+            )
+            .unwrap();
+        }
+        bridge.handle_event(
+            "acct-groups",
+            WorkerEvent::ChatMetadata {
+                jid: empty_group.into(),
+                name: "Ops Empty Upgrade".into(),
+                is_group: true,
+            },
+            1_700_000_002_500,
+        );
+
+        // Subsequent messages without a subject or with raw JID NEVER revert name back to raw JID.
+        for (id, chat_name, ts) in [
+            ("m-none", None, 1_700_000_003_000),
+            ("m-raw", Some(group_jid.to_owned()), 1_700_000_004_000),
+            ("m-blank", Some("   ".to_owned()), 1_700_000_005_000),
+        ] {
+            bridge.handle_event(
+                "acct-groups",
+                WorkerEvent::Message {
+                    id: id.into(),
+                    chat_jid: group_jid.into(),
+                    chat_name,
+                    is_group: true,
+                    sender_jid: "48500111222@s.whatsapp.net".into(),
+                    sender_name: "Konrad".into(),
+                    from_me: false,
+                    body: format!("follow up {id}"),
+                    media_type: None,
+                    timestamp_ms: ts,
+                    raw_json: None,
+                },
+                ts,
+            );
+        }
+        // Raw-JID metadata event is also ignored.
+        bridge.handle_event(
+            "acct-groups",
+            WorkerEvent::ChatMetadata {
+                jid: group_jid.into(),
+                name: group_jid.into(),
+                is_group: true,
+            },
+            1_700_000_006_000,
+        );
+
+        let chats_out: Value = serde_json::from_str(
+            &execute_bot_command(
+                &history,
+                &bridge,
+                &alpha,
+                Command::Chats {
+                    account_id: None,
+                    limit: Some(10),
+                },
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        let chats = chats_out["chats"].as_array().unwrap();
+        let saldora = chats.iter().find(|c| c["jid"] == group_jid).unwrap();
+        assert_eq!(saldora["name"], "saldora.pl");
+        let upgraded_empty = chats.iter().find(|c| c["jid"] == empty_group).unwrap();
+        assert_eq!(upgraded_empty["name"], "Ops Empty Upgrade");
+    }
+
+    #[tokio::test]
+    async fn whatsapp_search_matches_group_name_respects_allow_groups_and_grants() {
+        let (_dir, history, _factory, bridge) =
+            setup_connected_fixture("acct-search", "48111222333:1@s.whatsapp.net", "+48111222333").await;
+        let full_bot = make_bot("LeonBot");
+        let dm_only_bot = make_bot("DmOnlyBot");
+        let denied_bot = make_bot("DeniedBot");
+        {
+            let db = history.db().unwrap();
+            insert_bot_row(&db, &full_bot);
+            insert_bot_row(&db, &dm_only_bot);
+            insert_bot_row(&db, &denied_bot);
+            set_grant(&db, "acct-search", "LeonBot", "read", true);
+            set_grant(&db, "acct-search", "DmOnlyBot", "read", false);
+            // Separate account to verify isolation.
+            insert_account(&db, "acct-other", true, true);
+        }
+        bridge.handle_event(
+            "acct-other",
+            connected("48999888777:1@s.whatsapp.net"),
+            1_700_000_000_100,
+        );
+
+        let saldora_jid = "120363431844113705@g.us";
+        let other_group_jid = "120363431844999999@g.us";
+        let dm_jid = "48500111222@s.whatsapp.net";
+
+        // Sync group subject and ingest messages.
+        bridge.handle_event(
+            "acct-search",
+            WorkerEvent::ChatMetadata {
+                jid: saldora_jid.into(),
+                name: "saldora.pl".into(),
+                is_group: true,
+            },
+            1_700_000_001_000,
+        );
+        bridge.handle_event(
+            "acct-search",
+            WorkerEvent::Message {
+                id: "m-krs".into(),
+                chat_jid: saldora_jid.into(),
+                chat_name: None,
+                is_group: true,
+                sender_jid: "48500111222@s.whatsapp.net".into(),
+                sender_name: "Konrad".into(),
+                from_me: false,
+                body: "KRS\n0001285704".into(),
+                media_type: None,
+                timestamp_ms: 1_700_000_010_000,
+                raw_json: None,
+            },
+            1_700_000_010_000,
+        );
+        // Message that matches BOTH FTS5 (body) and chat name -> must be deduplicated!
+        bridge.handle_event(
+            "acct-search",
+            WorkerEvent::Message {
+                id: "m-both".into(),
+                chat_jid: saldora_jid.into(),
+                chat_name: None,
+                is_group: true,
+                sender_jid: "48500111222@s.whatsapp.net".into(),
+                sender_name: "Konrad".into(),
+                from_me: false,
+                body: "saldora invoice sent".into(),
+                media_type: None,
+                timestamp_ms: 1_700_000_020_000,
+                raw_json: None,
+            },
+            1_700_000_020_000,
+        );
+        // Unrelated group must not match "saldora".
+        bridge.handle_event(
+            "acct-search",
+            WorkerEvent::Message {
+                id: "m-other".into(),
+                chat_jid: other_group_jid.into(),
+                chat_name: Some("family".into()),
+                is_group: true,
+                sender_jid: "48500111222@s.whatsapp.net".into(),
+                sender_name: "Konrad".into(),
+                from_me: false,
+                body: "dinner at 7".into(),
+                media_type: None,
+                timestamp_ms: 1_700_000_030_000,
+                raw_json: None,
+            },
+            1_700_000_030_000,
+        );
+        // DM with matching chat name.
+        bridge.handle_event(
+            "acct-search",
+            WorkerEvent::Message {
+                id: "m-dm".into(),
+                chat_jid: dm_jid.into(),
+                chat_name: Some("Saldora Contact".into()),
+                is_group: false,
+                sender_jid: dm_jid.into(),
+                sender_name: "Anna".into(),
+                from_me: false,
+                body: "call me".into(),
+                media_type: None,
+                timestamp_ms: 1_700_000_015_000,
+                raw_json: None,
+            },
+            1_700_000_015_000,
+        );
+        // Other account with matching group name must never leak.
+        bridge.handle_event(
+            "acct-other",
+            WorkerEvent::Message {
+                id: "m-foreign".into(),
+                chat_jid: saldora_jid.into(),
+                chat_name: Some("saldora.pl".into()),
+                is_group: true,
+                sender_jid: "48500111222@s.whatsapp.net".into(),
+                sender_name: "Other".into(),
+                from_me: false,
+                body: "secret foreign".into(),
+                media_type: None,
+                timestamp_ms: 1_700_000_040_000,
+                raw_json: None,
+            },
+            1_700_000_040_000,
+        );
+
+        // 1. Bot with allow_groups=true finds KRS message via group name, deduplicated & newest-first.
+        let out: Value = serde_json::from_str(
+            &execute_bot_command(
+                &history,
+                &bridge,
+                &full_bot,
+                Command::Search {
+                    account_id: None,
+                    query: "saldora".into(),
+                    chat_jid: None,
+                    limit: Some(15),
+                },
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        let matches = out["matches"].as_array().unwrap();
+        let ids: Vec<&str> = matches.iter().map(|m| m["id"].as_str().unwrap()).collect();
+        assert_eq!(ids, vec!["m-both", "m-dm", "m-krs"]);
+        let krs = matches.iter().find(|m| m["id"] == "m-krs").unwrap();
+        assert_eq!(krs["body"], "KRS\n0001285704");
+        assert_eq!(krs["chat_name"], "saldora.pl");
+        assert_eq!(krs["is_group"], true);
+
+        // 2. Hybrid query ("saldora KRS") narrows to the specific matching message inside saldora.pl.
+        let hybrid: Value = serde_json::from_str(
+            &execute_bot_command(
+                &history,
+                &bridge,
+                &full_bot,
+                Command::Search {
+                    account_id: None,
+                    query: "saldora KRS".into(),
+                    chat_jid: None,
+                    limit: Some(15),
+                },
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        let hybrid_ids: Vec<&str> = hybrid["matches"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(hybrid_ids, vec!["m-krs"]);
+
+        // 3. Respects chat_jid filter and limit.
+        let scoped: Value = serde_json::from_str(
+            &execute_bot_command(
+                &history,
+                &bridge,
+                &full_bot,
+                Command::Search {
+                    account_id: None,
+                    query: "saldora".into(),
+                    chat_jid: Some(saldora_jid.into()),
+                    limit: Some(1),
+                },
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        let scoped_ids: Vec<&str> = scoped["matches"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(scoped_ids, vec!["m-both"]);
+
+        // 4. Bot with allow_groups=false gets ONLY the DM match and never group messages.
+        let dm_out: Value = serde_json::from_str(
+            &execute_bot_command(
+                &history,
+                &bridge,
+                &dm_only_bot,
+                Command::Search {
+                    account_id: None,
+                    query: "saldora".into(),
+                    chat_jid: None,
+                    limit: Some(15),
+                },
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        let dm_ids: Vec<&str> = dm_out["matches"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(dm_ids, vec!["m-dm"]);
+
+        // Explicit group chat_jid search is denied when allow_groups=false.
+        let dm_err = execute_bot_command(
+            &history,
+            &bridge,
+            &dm_only_bot,
+            Command::Search {
+                account_id: None,
+                query: "saldora".into(),
+                chat_jid: Some(saldora_jid.into()),
+                limit: Some(15),
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(dm_err.contains("group chat access is disabled"));
+
+        // 5. Bot without grant is denied.
+        let denied_err = execute_bot_command(
+            &history,
+            &bridge,
+            &denied_bot,
+            Command::Search {
+                account_id: None,
+                query: "saldora".into(),
+                chat_jid: None,
+                limit: Some(15),
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(!denied_err.is_empty());
     }
 }
