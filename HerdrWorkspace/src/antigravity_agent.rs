@@ -624,8 +624,8 @@ fn has_active_turn_above(tail: &[&str], prompt_idx: usize, shortcuts_idle_footer
             if still_immediate {
                 let lower = stripped.to_ascii_lowercase();
                 if stripped.chars().take(3).any(|ch| ch == '⏳')
-                    || lower.ends_with("esc to interrupt")
-                    || lower.ends_with("esc to cancel")
+                    || lower.contains("esc to interrupt")
+                    || lower.contains("esc to cancel")
                 {
                     return true;
                 }
@@ -5480,6 +5480,15 @@ Done.\n\
 ────────────────────────────────────────────────────────────────────────────────────────────────────\n\
 ? for shortcuts                                     auto · Gemini 4 Neon · high · 1 task(s) · /tasks\n";
         assert!(!idle_composer_after_reply(jetclerk_still_spinning));
+
+        // Inline cancel/interrupt hint right above the composer must also fail closed even with `? for shortcuts`.
+        let inline_cancel_above = "\
+  esc to interrupt · waiting for tool output\n\
+────────────────────────────────────────────────────────────────────────────────\n\
+>\n\
+────────────────────────────────────────────────────────────────────────────────\n\
+  ? for shortcuts                                 auto · Gemini 4 Neon · high\n";
+        assert!(!idle_composer_after_reply(inline_cancel_above));
     }
 
     #[test]

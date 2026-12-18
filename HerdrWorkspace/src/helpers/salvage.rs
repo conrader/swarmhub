@@ -5,7 +5,7 @@
 //! writing, or else the end of its screen, and the files it saved or edited.
 
 use crate::history::{History, StoreError, now};
-use rusqlite::params;
+use rusqlite::{OptionalExtension, params};
 
 /// The saved reply's source (`journal.detail`), so readers can tell it from an answer the helper gave.
 pub(crate) const SOURCE: &str = "SwarmHub: helper stopped";
@@ -152,18 +152,23 @@ pub(crate) fn save_with_source(
 ) -> Result<bool, StoreError> {
     let prefix = if source == SOURCE_CLOSED { "closed" } else { "stopped" };
     let db = history.db()?;
-    let changed = db.execute(
-        "INSERT INTO journal (reply_for, core_id, address, created_ms, agent, kind, state, text, detail, at_ms, event_key)
-         SELECT launch_key, core_id, address, created_ms, agent, 'reply', 'received', ?3, ?4, ?5, ?6
-         FROM journal WHERE launch_key = ?1
-           AND NOT EXISTS (SELECT 1 FROM helper_replies WHERE reply_for=?1 AND id>?2 AND boundary>=?2)
-         ON CONFLICT(reply_for, event_key) WHERE event_key IS NOT NULL DO NOTHING",
-        params![key, task, text, source, now(), format!("{prefix}:{task}")],
-    )?;
-    if changed == 1 {
+    let reply_id: Option<i64> = db
+        .query_row(
+            "INSERT INTO journal (reply_for, core_id, address, created_ms, agent, kind, state, text, detail, at_ms, event_key)
+             SELECT launch_key, core_id, address, created_ms, agent, 'reply', 'received', ?3, ?4, ?5, ?6
+             FROM journal WHERE launch_key = ?1
+               AND NOT EXISTS (SELECT 1 FROM helper_replies WHERE reply_for=?1 AND id>?2 AND boundary>=?2)
+             ON CONFLICT(reply_for, event_key) WHERE event_key IS NOT NULL DO NOTHING
+             RETURNING id",
+            params![key, task, text, source, now(), format!("{prefix}:{task}")],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if let Some(reply_id) = reply_id {
+        let _ = crate::history::record_reply_boundary_on(&db, reply_id, task);
         let _ = crate::history::clear_active_task_up_to_on(&db, key, task);
     }
-    Ok(changed == 1)
+    Ok(reply_id.is_some())
 }
 
 #[cfg(test)]
@@ -309,6 +314,52 @@ mod tests {
         assert_eq!(
             budget_text("   ", None, None, &[], &[]),
             "Stopped for exceeding helper budget without a final answer — last output:\n\nNothing it wrote could be read."
+        );
+    }
+
+    #[test]
+    fn late_salvaged_reply_records_boundary_and_does_not_clear_newer_active_task() {
+        let scratch = tempfile::tempdir().unwrap();
+        let history = History::open_at(&scratch.path().join("workspace")).unwrap();
+        {
+            let db = history.db().unwrap();
+            db.execute_batch(
+                "INSERT INTO journal(id,launch_key,core_id,address,created_ms,agent,kind,state,text,at_ms) VALUES
+                  (1,'helper-key','core','t2',2,'helper','task','sent','older task',1);
+                 INSERT INTO journal(id,core_id,address,created_ms,agent,kind,state,text,at_ms) VALUES
+                  (2,'core','t2',2,'helper','task','sent','newer task',2);",
+            )
+            .unwrap();
+            crate::history::set_active_task_on(&db, "helper-key", 2, false).unwrap();
+        }
+
+        assert!(save_with_source(&history, "helper-key", 1, "Stopped after 30 min", SOURCE).unwrap());
+
+        let db = history.db().unwrap();
+        let boundary: Option<i64> = db
+            .query_row(
+                "SELECT b.after_id FROM journal j
+                 JOIN journal_reply_boundaries b ON b.reply_id = j.id
+                 WHERE j.reply_for = 'helper-key' AND j.kind = 'reply'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()
+            .unwrap();
+        assert_eq!(boundary, Some(1));
+        assert_eq!(crate::history::reconcile_stale_active_tasks(&db).unwrap(), 0);
+        let active: Option<i64> = db
+            .query_row(
+                "SELECT task_id FROM session_active_task WHERE launch_key = 'helper-key'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()
+            .unwrap();
+        assert_eq!(
+            active,
+            Some(2),
+            "late salvaged reply for older task must not clear newer active task on save or reconcile"
         );
     }
 }

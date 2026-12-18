@@ -79,7 +79,7 @@ pub(crate) fn reconcile_active_tasks_with_live(
     now_ms: i64,
 ) -> rusqlite::Result<usize> {
     let mut removed = cleanup_stale_active_tasks(db, live_working_keys, now_ms)?;
-    let dead_cutoff = snapshot_ms.saturating_sub(DEAD_LAUNCH_GRACE_MS);
+    let dead_cutoff = snapshot_ms.min(now_ms).saturating_sub(DEAD_LAUNCH_GRACE_MS);
     let mut stmt = db.prepare_cached(
         "SELECT launch_key, dispatched_ms FROM session_active_task",
     )?;
