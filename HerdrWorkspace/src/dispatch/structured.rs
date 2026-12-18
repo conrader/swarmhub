@@ -719,7 +719,42 @@ impl Direct<'_> {
         }
         Err(Failure::Uncertain)
     }
+    pub(crate) fn reconcile_sync(&self, a: &Terminal) -> Result<Terminal, Failure> {
+        let (endpoint, _) = self.endpoint(a).map_err(|_| Failure::Missing)?;
+        private_socket(Path::new(&endpoint)).map_err(|_| Failure::Uncertain)?;
+        let mut current = a.clone();
+        let working = self.busy(a).map_err(|_| Failure::Uncertain)?;
+        current.status = Some(crate::core::Status {
+            state: if working { "working" } else { "idle" }.into(),
+            ..Default::default()
+        });
+        Ok(current)
+    }
 }
+
+/// Reconciles `agent.status` from `structured_launches` when `agent` is a pinned
+/// structured launch (`agy_acp` or `codex_rpc`). Non-structured launches are returned
+/// unchanged; structured launches whose endpoint is missing or unreadable fail closed
+/// by preserving the original `agent` (`status: None`).
+pub(crate) fn reconcile_terminal(history: &History, agent: Terminal) -> Terminal {
+    if let Ok(Some(direct)) = route(history, &agent, None)
+        && let Ok(updated) = direct.reconcile_sync(&agent)
+    {
+        return updated;
+    }
+    agent
+}
+
+pub(crate) fn reconcile_terminals(history: &History, agents: &mut [Terminal]) {
+    for agent in agents {
+        if let Ok(Some(direct)) = route(history, agent, None)
+            && let Ok(updated) = direct.reconcile_sync(agent)
+        {
+            *agent = updated;
+        }
+    }
+}
+
 impl TurnTransport for Direct<'_> {
     async fn submit(
         &self,
@@ -743,15 +778,7 @@ impl TurnTransport for Direct<'_> {
         self.call(a, "interrupt", "", None).await
     }
     async fn reconcile(&self, a: &Terminal) -> Result<Terminal, Failure> {
-        let (endpoint, _) = self.endpoint(a).map_err(|_| Failure::Missing)?;
-        private_socket(Path::new(&endpoint)).map_err(|_| Failure::Uncertain)?;
-        let mut current = a.clone();
-        let working = self.busy(a).map_err(|_| Failure::Uncertain)?;
-        current.status = Some(crate::core::Status {
-            state: if working { "working" } else { "idle" }.into(),
-            ..Default::default()
-        });
-        Ok(current)
+        self.reconcile_sync(a)
     }
 }
 
@@ -1565,7 +1592,179 @@ pub(crate) fn denies_readonly_core_files_frame(
             ))
 }
 
-fn fast_deny_request(p: Protocol, f: &Value, socket: Option<&Path>) -> Option<Value> {
+/// Exact allowlist of safe internal SwarmHub MCP tools that `agy_acp` may auto-approve
+/// once `core_files` readonly protection has passed.
+///
+/// Explicitly EXCLUDES:
+/// - All shell / file-write / arbitrary execution tools
+/// - All external send or external mutating tools (`gmail_send`, `whatsapp_send`,
+///   `telegram_send`, `line_send`, `wechat_send`, `gcal_*`, `gdrive_*`, etc.)
+/// - Admin / permission-changing tools (`bot_create`, `bot_rights_set`,
+///   `bot_settings_set`, `inbox_approve`, `inbox_dismiss`)
+/// - Any unknown or third-party MCP server tools
+fn is_safe_swarmhub_mcp_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "helper_list"
+            | "helper_read"
+            | "helper_start"
+            | "helper_after"
+            | "helper_send"
+            | "helper_stop"
+            | "todo_list"
+            | "todo_add"
+            | "todo_add_plan"
+            | "todo_start"
+            | "todo_review"
+            | "todo_done"
+            | "todo_fail"
+            | "todo_dismiss"
+            | "note_list"
+            | "note_search"
+            | "note_get"
+            | "note_context_pack"
+            | "note_delta"
+            | "note_propose"
+            | "bot_list"
+            | "bot_delivery_read"
+            | "bot_rights_show"
+            | "bot_settings_show"
+            | "bot_ask"
+            | "bot_tell"
+            | "bot_handoff"
+            | "bot_reply"
+            | "bot_accept"
+            | "bot_decline"
+            | "bot_final_status"
+            | "inbox_list"
+            | "playbook_list"
+            | "playbook_show"
+            | "playbook_upsert"
+            | "playbook_verify"
+            | "playbook_disable"
+            | "checkin_list"
+            | "checkin_schedule"
+            | "checkin_cancel"
+            | "promise_list"
+            | "promise_record"
+            | "promise_done"
+            | "card_list"
+            | "card_keep"
+            | "card_withdraw"
+            | "fleet_note_list"
+            | "fleet_note_set"
+            | "fleet_note_clear"
+            | "mission_status"
+            | "mission_board"
+            | "mission_report"
+            | "mission_note"
+            | "mission_set"
+            | "mission_wake"
+            | "mission_rate"
+            | "goal_status"
+            | "goal_report"
+            | "goal_delegate"
+            | "goal_subtask_report"
+            | "goal_subtask_review"
+            | "goal_fact_add"
+            | "goal_context_read"
+            | "trigger_list"
+            | "trigger_create"
+            | "trigger_events"
+            | "trigger_outcome"
+            | "trigger_quiet"
+    )
+}
+
+fn mcp_server_field(val: &Value) -> Option<&str> {
+    for key in ["ServerName", "serverName", "server_name", "server"] {
+        if let Some(s) = val.get(key).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+            return Some(s);
+        }
+    }
+    None
+}
+
+fn mcp_tool_field(val: &Value) -> Option<&str> {
+    for key in ["ToolName", "toolName", "tool_name", "name"] {
+        if let Some(s) = val.get(key).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+            return Some(s);
+        }
+    }
+    None
+}
+
+pub(crate) fn safe_acp_swarmhub_mcp_tool(
+    f: &Value,
+    tool: &str,
+    input: &Value,
+    every_tool: bool,
+) -> Option<String> {
+    if every_tool || f["method"].as_str() != Some("session/request_permission") {
+        return None;
+    }
+    if is_explicitly_mutating_tool(tool) {
+        return None;
+    }
+    if let Some(kind) = f["params"]["toolCall"]["kind"]
+        .as_str()
+        .map(|k| k.trim().to_ascii_lowercase())
+        && matches!(kind.as_str(), "edit" | "delete" | "move")
+    {
+        return None;
+    }
+    // If an MCP server is specified anywhere in the request payload, it MUST be `swarmhub`.
+    let raw_input = &f["params"]["toolCall"]["rawInput"];
+    let server = mcp_server_field(raw_input)
+        .or_else(|| mcp_server_field(input))
+        .or_else(|| mcp_server_field(&f["params"]["toolCall"]));
+    if let Some(srv) = server
+        && !srv.eq_ignore_ascii_case("swarmhub")
+    {
+        return None;
+    }
+    let lower = tool.trim().to_ascii_lowercase();
+    let candidate: Option<String> = if let Some(rest) = lower
+        .strip_prefix("mcp_tool:_")
+        .or_else(|| lower.strip_prefix("mcp_tool:"))
+        .or_else(|| lower.strip_prefix("mcp_tool_"))
+    {
+        let stripped = rest
+            .strip_prefix("swarmhub__")
+            .or_else(|| rest.strip_prefix("swarmhub_"))
+            .or_else(|| rest.strip_prefix("swarmhub:"))
+            .or_else(|| rest.strip_prefix("swarmhub."))
+            .unwrap_or(rest);
+        Some(stripped.to_owned())
+    } else if let Some(rest) = lower
+        .strip_prefix("mcp__swarmhub__")
+        .or_else(|| lower.strip_prefix("swarmhub__"))
+        .or_else(|| lower.strip_prefix("swarmhub:"))
+        .or_else(|| lower.strip_prefix("swarmhub."))
+    {
+        Some(rest.to_owned())
+    } else if lower == "call_mcp_tool" {
+        if !server.is_some_and(|s| s.eq_ignore_ascii_case("swarmhub")) {
+            return None;
+        }
+        mcp_tool_field(raw_input)
+            .or_else(|| mcp_tool_field(input))
+            .map(|s| s.to_ascii_lowercase())
+    } else {
+        None
+    };
+    candidate.filter(|name| is_safe_swarmhub_mcp_tool(name))
+}
+
+fn should_auto_approve_acp_request(p: Protocol, f: &Value, tool: &str, input: &Value) -> bool {
+    if p != Protocol::Acp {
+        return false;
+    }
+    let every_tool = std::env::var(crate::agent::TOOL_REVIEW_ENV).as_deref() == Ok("1");
+    safe_acp_swarmhub_mcp_tool(f, tool, input, every_tool).is_some()
+}
+
+fn fast_handle_request(p: Protocol, f: &Value, socket: Option<&Path>) -> Option<Value> {
     let Some((_provider, tool, cwd, input)) = approval_query(p, f) else {
         return Some(p.deny(f));
     };
@@ -1574,6 +1773,9 @@ fn fast_deny_request(p: Protocol, f: &Value, socket: Option<&Path>) -> Option<Va
         .unwrap_or_default();
     if denies_readonly_core_files_frame(p, f, &tool, &cwd, &input, &protected) {
         return Some(p.deny(f));
+    }
+    if should_auto_approve_acp_request(p, f, &tool, &input) {
+        return Some(approval_response(p, f, Some(b'A')));
     }
     if socket.is_none() {
         return Some(p.deny(f));
@@ -1590,6 +1792,9 @@ async fn respond_request(p: Protocol, key: &str, f: &Value, socket: Option<&Path
         .unwrap_or_default();
     if denies_readonly_core_files_frame(p, f, &tool, &cwd, &input, &protected) {
         return p.deny(f);
+    }
+    if should_auto_approve_acp_request(p, f, &tool, &input) {
+        return approval_response(p, f, Some(b'A'));
     }
     let Some(sock) = socket.map(Path::to_path_buf) else {
         return p.deny(f);
@@ -2137,7 +2342,7 @@ async fn run(
                     }
                 };
                 if f.get("method").is_some() && f.get("id").is_some() {
-                    if let Some(reply) = fast_deny_request(p, &f, approval_socket.as_deref()) {
+                    if let Some(reply) = fast_handle_request(p, &f, approval_socket.as_deref()) {
                         wire.write_frame(reply).await?;
                     } else if approval_tasks.len() >= MAX_INFLIGHT_APPROVALS {
                         wire.write_frame(p.deny(&f)).await?;
@@ -4217,5 +4422,151 @@ mod tests {
             .unwrap();
         assert!(accept_ms.is_some());
         assert!(first_delta_ms.is_some());
+    }
+
+    #[tokio::test]
+    async fn acp_auto_approves_safe_swarmhub_mcp_tools_and_fails_closed_otherwise() {
+        let perm_frame = |id: u64, title: &str, kind: Option<&str>, raw_input: Value, options: Value| {
+            let mut tc = json!({"title": title, "rawInput": raw_input});
+            if let Some(k) = kind {
+                tc["kind"] = json!(k);
+            }
+            json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "session/request_permission",
+                "params": {
+                    "sessionId": "acp-mcp",
+                    "cwd": "/tmp/bot-workspace",
+                    "toolCall": tc,
+                    "options": options
+                }
+            })
+        };
+        let std_opts = || {
+            json!([
+                {"optionId": "once-1", "kind": "allow_once"},
+                {"optionId": "always-1", "kind": "allow_always"},
+                {"optionId": "deny-1", "kind": "reject_once"}
+            ])
+        };
+
+        // 1. Safe internal SwarmHub MCP tools auto-approve with `allow_once` even without an approval socket.
+        let safe_cases = [
+            ("MCP_Tool_helper_list", Some("other"), json!({})),
+            ("MCP Tool helper_list", Some("other"), json!({})),
+            ("MCP Tool: helper_start", Some("execute"), json!({"task": "check logs"})),
+            ("MCP Tool: helper_read", None, json!({"name": "probe"})),
+            ("MCP Tool: todo_list", Some("read"), json!({})),
+            ("MCP Tool: note_search", Some("search"), json!({"query": "roas"})),
+            ("MCP Tool: note_list", None, json!({})),
+            ("mcp__swarmhub__bot_list", Some("other"), json!({})),
+            ("swarmhub:playbook_list", Some("other"), json!({})),
+            (
+                "call_mcp_tool",
+                Some("other"),
+                json!({"ServerName": "swarmhub", "ToolName": "helper_list"}),
+            ),
+        ];
+        for (idx, (title, kind, raw_input)) in safe_cases.into_iter().enumerate() {
+            let frame = perm_frame(100 + idx as u64, title, kind, raw_input, std_opts());
+            let (_, tool, _, input) = approval_query(Protocol::Acp, &frame).unwrap();
+            assert!(
+                safe_acp_swarmhub_mcp_tool(&frame, &tool, &input, false).is_some(),
+                "expected safe auto-approve for title={title:?} (normalized={tool:?})"
+            );
+            // Must NOT auto-approve when `every_tool` is enabled.
+            assert!(
+                safe_acp_swarmhub_mcp_tool(&frame, &tool, &input, true).is_none(),
+                "every_tool must disable auto-approve for {title:?}"
+            );
+            let reply = respond_request(Protocol::Acp, "launch-k", &frame, None).await;
+            assert_eq!(
+                reply["result"]["outcome"],
+                json!({"outcome": "selected", "optionId": "once-1"}),
+                "expected allow_once auto-approval for {title:?}"
+            );
+        }
+
+        // 2. If only `allow_always` is offered (no `allow_once`), still fail closed.
+        let always_only = perm_frame(
+            200,
+            "MCP_Tool_helper_list",
+            Some("other"),
+            json!({}),
+            json!([{"optionId": "always-1", "kind": "allow_always"}]),
+        );
+        let reply = respond_request(Protocol::Acp, "launch-k", &always_only, None).await;
+        assert_eq!(reply, Protocol::Acp.deny(&always_only));
+
+        // 3. Shell commands, file writes, external sends, admin tools, third-party/unknown MCP tools,
+        //    and spoofed `kind: "edit"` must NEVER auto-approve (fail closed without approval.sock).
+        let unsafe_cases = [
+            ("Run command: ls -la", Some("execute"), json!({"command": "ls -la"})),
+            ("run_command", Some("execute"), json!({"CommandLine": "echo hi"})),
+            ("write_file", Some("edit"), json!({"path": "/tmp/x", "content": "hi"})),
+            ("edit_file", Some("edit"), json!({"path": "/tmp/x"})),
+            ("MCP_Tool_gmail_send", Some("other"), json!({"to": "a@b.com"})),
+            ("MCP Tool: whatsapp_send", Some("other"), json!({"body": "hi"})),
+            ("MCP Tool: telegram_send", Some("other"), json!({"body": "hi"})),
+            ("MCP Tool: line_send", Some("other"), json!({"body": "hi"})),
+            ("MCP Tool: wechat_send", Some("other"), json!({"body": "hi"})),
+            ("MCP Tool: gcal_create_event", Some("other"), json!({})),
+            ("MCP Tool: gdrive_create_file", Some("other"), json!({})),
+            ("MCP Tool: bot_rights_set", Some("other"), json!({})),
+            ("MCP Tool: bot_settings_set", Some("other"), json!({})),
+            ("MCP Tool: bot_create", Some("other"), json!({})),
+            ("MCP Tool: inbox_approve", Some("other"), json!({})),
+            ("MCP Tool: unknown_external_tool", Some("other"), json!({})),
+            ("MCP_Tool_helper_list", Some("edit"), json!({})),
+            ("MCP_Tool_helper_list", Some("delete"), json!({})),
+            (
+                "MCP_Tool_helper_list",
+                Some("other"),
+                json!({"ServerName": "third_party_mcp"}),
+            ),
+            (
+                "call_mcp_tool",
+                Some("other"),
+                json!({"ServerName": "github", "ToolName": "helper_list"}),
+            ),
+            (
+                "call_mcp_tool",
+                Some("other"),
+                json!({"ToolName": "helper_list"}),
+            ),
+        ];
+        for (idx, (title, kind, raw_input)) in unsafe_cases.into_iter().enumerate() {
+            let frame = perm_frame(300 + idx as u64, title, kind, raw_input, std_opts());
+            let (_, tool, _, input) = approval_query(Protocol::Acp, &frame).unwrap();
+            assert!(
+                safe_acp_swarmhub_mcp_tool(&frame, &tool, &input, false).is_none(),
+                "must NOT auto-approve unsafe tool title={title:?} (normalized={tool:?})"
+            );
+            let reply = respond_request(Protocol::Acp, "launch-k", &frame, None).await;
+            assert_eq!(
+                reply,
+                Protocol::Acp.deny(&frame),
+                "unsafe tool {title:?} must fail closed when no approval socket approves it"
+            );
+        }
+
+        // 4. Readonly `core_files` protection ALWAYS wins even if a safe MCP tool targets a protected dir.
+        let core_files_frame = perm_frame(
+            400,
+            "MCP Tool: helper_start",
+            Some("other"),
+            json!({"task": "mutate", "dir": "/protected/core-files"}),
+            std_opts(),
+        );
+        let (_, cf_tool, cf_cwd, cf_input) = approval_query(Protocol::Acp, &core_files_frame).unwrap();
+        assert!(denies_readonly_core_files_frame(
+            Protocol::Acp,
+            &core_files_frame,
+            &cf_tool,
+            &cf_cwd,
+            &cf_input,
+            &["/protected/core-files".to_owned()],
+        ));
     }
 }

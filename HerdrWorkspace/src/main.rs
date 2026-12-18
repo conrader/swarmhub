@@ -3135,7 +3135,10 @@ async fn fallback_steerable_agent(
     created: u64,
     key: &str,
 ) -> Option<core::Terminal> {
-    let current = w.core.agent(address, created).await.ok()?;
+    let current = dispatch::structured::reconcile_terminal(
+        &w.history,
+        w.core.agent(address, created).await.ok()?,
+    );
     current.require_live().ok()?;
     if current.launch_key() != Some(key) || current.uses_opencode_api() {
         return None;
@@ -4261,7 +4264,8 @@ async fn end_if_idle(
     let _turn = task_turn(&w, &id, created).await;
     let hello = w.core.identify().await?;
     if hello.core.id != request.expected_core { return Err(ApiError::Conflict("The workspace changed.")); }
-    let agents = w.core.agents().await?;
+    let mut agents = w.core.agents().await?;
+    dispatch::structured::reconcile_terminals(&w.history, &mut agents);
     let agent = agents.iter().find(|a| a.address == id && a.created_ms == created).ok_or(ApiError::NotFound)?;
     agent.require_live()?;
     let key = agent.launch_key().ok_or(ApiError::Conflict("Unknown launch."))?;
@@ -4278,10 +4282,11 @@ async fn end_if_idle(
 
 async fn rollover_idle(w: &Workspace, agent: &core::Terminal) -> bool {
     if agent.require_live().is_err() { return false; }
+    let agent = dispatch::structured::reconcile_terminal(&w.history, agent.clone());
     match agent.status.as_ref().map(|s| s.state.as_str()) {
         Some("idle" | "done") => true,
-        None => warm::Start::of(&w.history, agent).warm,
-        Some("working" | "running") => bots::desk::completed_background_only(w, agent).await,
+        None => warm::Start::of(&w.history, &agent).warm,
+        Some("working" | "running") => bots::desk::completed_background_only(w, &agent).await,
         _ => false,
     }
 }
