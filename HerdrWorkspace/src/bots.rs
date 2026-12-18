@@ -29,6 +29,7 @@ mod stalls;
 pub(crate) mod rotation;
 pub(crate) mod helper_followups;
 mod ci;
+pub(crate) mod coalesce;
 pub(crate) mod completions;
 pub(crate) mod cli;
 pub(crate) mod create;

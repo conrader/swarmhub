@@ -1243,7 +1243,16 @@ pub(crate) fn close(
             } else {
                 notes::answer(&bot.name, id, &text)
             };
-            outcome(typed, reply)?;
+            let outbox = outcome(typed, reply)?;
+            let urgent = super::coalesce::is_urgent_outcome_text(&text);
+            super::coalesce::apply_for_outcomes(
+                ctx,
+                &about.sender,
+                &[outbox],
+                urgent,
+                None,
+                super::coalesce::window_ms(),
+            )?;
             super::circuit_breaker::replied(ctx.db, about.work, ctx.now, reply, &text, false);
             Ok(Ok(if handoff {
                 format!("Reported the result of hand-off #{id} to {asker}.")
@@ -1268,7 +1277,15 @@ pub(crate) fn close(
             if about.kind == "handoff" {
                 super::todos::on_handoff_declined(ctx.db, &bot.id, id, ctx.now)?;
             }
-            outcome(notes::declined(&bot.name, id, &kind, &reason), decline)?;
+            let outbox = outcome(notes::declined(&bot.name, id, &kind, &reason), decline)?;
+            super::coalesce::apply_for_outcomes(
+                ctx,
+                &about.sender,
+                &[outbox],
+                true,
+                None,
+                super::coalesce::window_ms(),
+            )?;
             super::circuit_breaker::replied(ctx.db, about.work, ctx.now, decline, &reason, true);
             Ok(Ok(format!(
                 "Declined {kind} #{id}: {asker} is told your reason."
@@ -1478,7 +1495,7 @@ fn end_unanswered(ctx: &Ctx<'_>, about: &Message, why: Option<&str>) -> rusqlite
         };
         entry(ctx, bot, "notice", &line, about, false, false)?;
     }
-    post(
+    let outbox = post(
         ctx,
         Post {
             bot: &about.sender,
@@ -1488,6 +1505,14 @@ fn end_unanswered(ctx: &Ctx<'_>, about: &Message, why: Option<&str>) -> rusqlite
             work: Some(about.work),
             ..Post::default()
         },
+    )?;
+    super::coalesce::apply_for_outcomes(
+        ctx,
+        &about.sender,
+        &[outbox],
+        true,
+        None,
+        super::coalesce::window_ms(),
     )?;
     if about.kind == "handoff" {
         plans::flag(
@@ -1626,6 +1651,7 @@ pub(crate) fn reconcile_delivery(ctx: &Ctx<'_>, id: i64) -> rusqlite::Result<boo
 
 /// The text of an outbox row went into the agent: an ask's or a hand-off's time starts now.
 pub(crate) fn typed(ctx: &Ctx<'_>, outbox: i64) -> rusqlite::Result<()> {
+    super::coalesce::finalize_row(ctx.db, outbox, ctx.now)?;
     ctx.db.execute(
         "UPDATE bot_outbox SET state='typed',typed_ms=coalesce(typed_ms,?2),detail=NULL,delivery_receipt=CASE WHEN cause IN ('message','outcome','checkin') THEN 'acknowledged' END WHERE id=?1",
         params![outbox, ctx.now],
@@ -1682,6 +1708,7 @@ pub(super) fn reserve_section(
         params![id, carrier, task, text, ctx.now],
     )?;
     if saved != 1 { return Err(rusqlite::Error::QueryReturnedNoRows); }
+    super::coalesce::finalize_row(ctx.db, id, ctx.now)?;
     ctx.db.execute(
         "UPDATE bot_outbox SET state='typing',delivery_receipt='uncertain',give_up_ms=?2 WHERE id=?1",
         params![id, ctx.now.saturating_add(CONFIRM_MS)],
@@ -2187,7 +2214,7 @@ fn end_stopped(ctx: &Ctx<'_>, bot: &Bot, about: &Message, name: &str, ended_why:
     }
     // The bot that waited for the answer must act on this: its agent is told. Nobody else's is.
     if about.sender != bot.id {
-        post(
+        let outbox = post(
             ctx,
             Post {
                 bot: &about.sender,
@@ -2198,6 +2225,16 @@ fn end_stopped(ctx: &Ctx<'_>, bot: &Bot, about: &Message, name: &str, ended_why:
                 ..Post::default()
             },
         )?;
+        super::coalesce::apply_for_outcomes(
+            ctx,
+            &about.sender,
+            &[outbox],
+            true,
+            None,
+            super::coalesce::window_ms(),
+        )?;
+    } else {
+        super::coalesce::on_sibling_closed(ctx, &about.sender, None)?;
     }
     Ok(())
 }
@@ -2407,7 +2444,7 @@ pub(crate) fn cancel(ctx: &Ctx<'_>, id: i64) -> rusqlite::Result<Result<String, 
         };
         entry(ctx, party, "notice", &line, line_about, false, false)?;
     }
-    post(
+    let outbox = post(
         ctx,
         Post {
             bot: &about.sender,
@@ -2417,6 +2454,14 @@ pub(crate) fn cancel(ctx: &Ctx<'_>, id: i64) -> rusqlite::Result<Result<String, 
             work: Some(about.work),
             ..Post::default()
         },
+    )?;
+    super::coalesce::apply_for_outcomes(
+        ctx,
+        &about.sender,
+        &[outbox],
+        true,
+        None,
+        super::coalesce::window_ms(),
     )?;
     post(
         ctx,

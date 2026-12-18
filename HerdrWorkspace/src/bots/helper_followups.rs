@@ -33,8 +33,9 @@ pub(crate) fn first_assignment_reply(
         |r| r.get(0),
     )
 }
-/// Per-parent coalescing window when sibling helpers are still active: burst outcomes batch into one wake.
-const COALESCE_MS: i64 = 20_000;
+/// Per-parent coalescing window when sibling helpers/exchanges are still active: burst outcomes batch into one wake.
+#[cfg(test)]
+const COALESCE_MS: i64 = super::coalesce::DEFAULT_COALESCE_MS;
 
 pub(crate) fn validate_step(step: &str) -> Result<(), String> {
     if step.len() > 2_048 || core::validate_task(step).is_err() {
@@ -337,6 +338,14 @@ pub(crate) fn fallback_chain_review_wakeup(
          ) AND launch=?1 AND bot=?3 AND outbox IS NULL",
         params![source_launch, outbox, bot],
     )?;
+    super::coalesce::apply_for_outcomes(
+        ctx,
+        &bot,
+        &[outbox],
+        true,
+        None,
+        super::coalesce::window_ms(),
+    )?;
     Ok(true)
 }
 
@@ -367,6 +376,7 @@ fn is_review(db: &rusqlite::Connection, launch: i64) -> bool {
 // The follow-up sweep holds a write transaction. Only live terminals can
 // affect the batching decision. Start with their keys even for a parent with
 // thousands of historical helpers, and stop at the first unfinished sibling.
+#[cfg(test)]
 const LIVE_SIBLING: &str = "SELECT EXISTS (
          SELECT 1 FROM json_each(?3) live
          CROSS JOIN journal j ON j.launch_key=live.value
@@ -389,6 +399,7 @@ const LIVE_SIBLING: &str = "SELECT EXISTS (
                  ), j.id)
            ))";
 
+#[cfg(test)]
 pub(crate) fn has_active_sibling_helpers(
     db: &rusqlite::Connection,
     core: &str,
@@ -449,7 +460,7 @@ fn stage_with_live(
             },
         )?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    let mut staged_by_bot: BTreeMap<String, Vec<i64>> = BTreeMap::new();
+    let mut staged_by_bot: BTreeMap<String, (Vec<i64>, bool)> = BTreeMap::new();
     let mut wake_now = false;
     for item in ready {
         let name = &item.name;
@@ -532,7 +543,18 @@ fn stage_with_live(
                 "UPDATE helper_followups SET outbox=?2 WHERE task=?1",
                 params![item.task, outbox],
             )?;
-            staged_by_bot.entry(item.bot).or_default().push(outbox);
+            let review_urgent = item.answer.is_none()
+                || matches!(
+                    item.source.as_deref(),
+                    Some(crate::helpers::STOPPED_SOURCE | crate::helpers::CLOSED_SOURCE)
+                )
+                || item
+                    .answer
+                    .as_deref()
+                    .is_some_and(super::coalesce::is_urgent_outcome_text);
+            let entry = staged_by_bot.entry(item.bot).or_default();
+            entry.0.push(outbox);
+            entry.1 |= review_urgent;
             continue;
         }
 
@@ -651,43 +673,30 @@ fn stage_with_live(
             "UPDATE helper_followups SET outbox=?2 WHERE task=?1",
             params![item.task, outbox],
         )?;
-        staged_by_bot.entry(item.bot).or_default().push(outbox);
+        let item_urgent = item.answer.is_none()
+            || matches!(
+                item.source.as_deref(),
+                Some(crate::helpers::STOPPED_SOURCE | crate::helpers::CLOSED_SOURCE)
+            )
+            || item
+                .answer
+                .as_deref()
+                .is_some_and(super::coalesce::is_urgent_outcome_text);
+        let entry = staged_by_bot.entry(item.bot).or_default();
+        entry.0.push(outbox);
+        entry.1 |= item_urgent;
     }
-    for (bot, outbox_ids) in staged_by_bot {
-        if has_active_sibling_helpers(ctx.db, core, &bot, live)? {
-            let earliest: Option<i64> = ctx.db.query_row(
-                "SELECT min(o.created_ms)
-                 FROM bot_outbox o
-                 JOIN helper_followups f ON f.outbox=o.id
-                 WHERE o.bot=?1 AND o.state='pending' AND f.cancelled=0",
-                [&bot],
-                |row| row.get(0),
-            )?;
-            let anchor = earliest.unwrap_or(ctx.now);
-            let release_at = anchor
-                .saturating_add(COALESCE_MS)
-                .min(ctx.now.saturating_add(COALESCE_MS));
-            if release_at > ctx.now {
-                for id in outbox_ids {
-                    ctx.db.execute(
-                        "UPDATE bot_outbox SET retry_after_ms=max(retry_after_ms,?2)
-                         WHERE id=?1 AND state='pending'",
-                        params![id, release_at],
-                    )?;
-                }
-            } else {
-                wake_now = true;
-            }
-        } else {
-            ctx.db.execute(
-                "UPDATE bot_outbox SET retry_after_ms=0
-                 WHERE bot=?1 AND state='pending' AND retry_after_ms>0
-                   AND id IN (SELECT outbox FROM helper_followups WHERE bot=?1 AND outbox IS NOT NULL AND cancelled=0)
-                   AND id NOT IN (SELECT outbox FROM bot_outbox_busy WHERE reason!='ready')",
-                [&bot],
-            )?;
-            wake_now = true;
-        }
+    let live_ctx = live.map(|keys| (core, keys));
+    let window = super::coalesce::window_ms();
+    for (bot, (outbox_ids, urgent)) in staged_by_bot {
+        wake_now |= super::coalesce::apply_for_outcomes(
+            ctx,
+            &bot,
+            &outbox_ids,
+            urgent,
+            live_ctx,
+            window,
+        )?;
     }
     Ok(wake_now)
 }
@@ -1114,8 +1123,10 @@ mod tests {
                 [],
             )
             .unwrap();
-        let wake1 = super::super::testing::at(&history, t0, &set, |ctx| {
-            stage_with_live(ctx, "core", "[]", Some(&live))
+        let wake1 = super::super::coalesce::with_window_ms(COALESCE_MS, || {
+            super::super::testing::at(&history, t0, &set, |ctx| {
+                stage_with_live(ctx, "core", "[]", Some(&live))
+            })
         });
         assert!(!wake1);
 
@@ -1129,8 +1140,10 @@ mod tests {
                 [],
             )
             .unwrap();
-        let wake2 = super::super::testing::at(&history, t0 + 5_000, &set, |ctx| {
-            stage_with_live(ctx, "core", "[]", Some(&live))
+        let wake2 = super::super::coalesce::with_window_ms(COALESCE_MS, || {
+            super::super::testing::at(&history, t0 + 5_000, &set, |ctx| {
+                stage_with_live(ctx, "core", "[]", Some(&live))
+            })
         });
         assert!(!wake2);
 

@@ -1810,6 +1810,7 @@ pub(crate) fn migrations() -> &'static [&'static str] {
         include_str!("migrate-wechat-integration.sql"),
         include_str!("migrate-mission-gaps.sql"),
         include_str!("migrate-whatsapp-direct-send.sql"),
+        include_str!("migrate-sibling-outcome-coalescing.sql"),
     ]
 }
 

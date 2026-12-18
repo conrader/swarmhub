@@ -2985,4 +2985,5 @@ mod secret_messages;
 mod session_metrics;
 mod quiet_tells;
 mod merged_notices;
+mod sibling_coalescing;
 mod quota_replies;
