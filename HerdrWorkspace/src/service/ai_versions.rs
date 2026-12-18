@@ -89,6 +89,11 @@ impl SemVer {
         }
         // Strip `+build` metadata.
         let without_build = trimmed.split('+').next()?;
+        // OpenCode requires stable 2.3+ (matching legacy `supported_ai_version`, which did not
+        // split `-` suffixes for OpenCode so prereleases like `2.3.0-alpha.1` are rejected).
+        if id == "opencode" && without_build.contains('-') {
+            return None;
+        }
         let (core, raw_pre) = match without_build.split_once('-') {
             Some((core, pre)) if !pre.is_empty() => (core, Some(pre)),
             Some((core, _)) => (core, None),
@@ -101,19 +106,6 @@ impl SemVer {
         if parts.next().is_some() {
             return None;
         }
-        // Validate prerelease identifiers (alphanumeric, dots, hyphens).
-        if let Some(pre) = raw_pre {
-            if !pre
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
-            {
-                return None;
-            }
-        }
-        // OpenCode requires 2.3+.
-        if id == "opencode" && (major, minor) < (2, 3) {
-            return None;
-        }
         // Antigravity CLI appends a purely numeric build stamp (e.g. `1.5.25-4542227695927296`),
         // which is build metadata rather than a prerelease.
         let pre = match raw_pre {
@@ -121,12 +113,24 @@ impl SemVer {
             Some(pre) => Some(pre.to_owned()),
             None => None,
         };
-        Some(Self {
+        let parsed = Self {
             major,
             minor,
             patch,
             pre,
-        })
+        };
+        if id == "opencode"
+            && parsed
+                < (Self {
+                    major: 2,
+                    minor: 3,
+                    patch: 0,
+                    pre: None,
+                })
+        {
+            return None;
+        }
+        Some(parsed)
     }
 }
 
@@ -225,45 +229,92 @@ struct InstalledEntry {
 #[derive(Default)]
 struct InstalledVersionCache {
     entries: HashMap<(String, PathBuf), InstalledEntry>,
+    generations: HashMap<String, u64>,
 }
 
 impl InstalledVersionCache {
-    fn get_or_probe<F>(
+    fn generation(&self, id: &str) -> u64 {
+        self.generations.get(id).copied().unwrap_or(0)
+    }
+
+    fn fresh_value(
+        &self,
+        id: &str,
+        executable: &Path,
+        stamp: FileStamp,
+        now: Instant,
+        ttl: Duration,
+    ) -> Option<Option<String>> {
+        let key = (id.to_owned(), executable.to_path_buf());
+        let entry = self.entries.get(&key)?;
+        if entry.stamp == stamp && now.saturating_duration_since(entry.checked_at) < ttl {
+            Some(entry.version.clone())
+        } else {
+            None
+        }
+    }
+
+    fn store(
         &mut self,
         id: &str,
         executable: &Path,
-        use_cache: bool,
-        now: Instant,
-        ttl: Duration,
-        probe: F,
-    ) -> Option<String>
-    where
-        F: FnOnce() -> Option<String>,
-    {
-        let stamp = FileStamp::of(executable)?;
+        stamp: FileStamp,
+        version: Option<String>,
+        checked_at: Instant,
+    ) {
         let key = (id.to_owned(), executable.to_path_buf());
-        if use_cache
-            && let Some(entry) = self.entries.get(&key)
-            && entry.stamp == stamp
-            && now.saturating_duration_since(entry.checked_at) < ttl
-        {
-            return entry.version.clone();
-        }
-        let version = probe();
         self.entries.insert(
             key,
             InstalledEntry {
                 stamp,
-                version: version.clone(),
-                checked_at: now,
+                version,
+                checked_at,
             },
         );
-        version
     }
 
     fn invalidate(&mut self, id: &str) {
         self.entries.retain(|(entry_id, _), _| entry_id != id);
+        let entry = self.generations.entry(id.to_owned()).or_insert(0);
+        *entry = entry.wrapping_add(1);
     }
+}
+
+fn probe_with_cache<F>(
+    cache: &Mutex<InstalledVersionCache>,
+    id: &str,
+    executable: &Path,
+    use_cache: bool,
+    now: Instant,
+    ttl: Duration,
+    probe: F,
+) -> Option<String>
+where
+    F: FnOnce() -> Option<String>,
+{
+    let stamp = FileStamp::of(executable)?;
+    let generation_before = {
+        let guard = cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if use_cache
+            && let Some(cached) = guard.fresh_value(id, executable, stamp, now, ttl)
+        {
+            return cached;
+        }
+        guard.generation(id)
+    };
+    // Mutex guard is dropped before running the blocking subprocess probe.
+    let version = probe();
+    if FileStamp::of(executable) == Some(stamp) {
+        let mut guard = cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if guard.generation(id) == generation_before {
+            guard.store(id, executable, stamp, version.clone(), now);
+        }
+    }
+    version
 }
 
 static INSTALLED_CACHE: LazyLock<Mutex<InstalledVersionCache>> =
@@ -284,17 +335,16 @@ pub(super) fn probe_version_direct(
     parse_version_output(&ran.out, id).or_else(|| parse_version_output(&ran.err, id))
 }
 
-/// Probe installed CLI version, reusing the TTL + binary-metadata cache when `use_cache` is true.
+/// Probe installed CLI version, reusing the TTL + binary-metadata cache when `use_cache` is true
+/// and refreshing the cache entry when `use_cache` is false.
 pub(super) fn probe_installed_version(
     program: &Program,
     executable: &Path,
     folders: &[PathBuf],
     use_cache: bool,
 ) -> Option<String> {
-    let mut cache = INSTALLED_CACHE
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    cache.get_or_probe(
+    probe_with_cache(
+        &INSTALLED_CACHE,
         program.id,
         executable,
         use_cache,
@@ -305,9 +355,10 @@ pub(super) fn probe_installed_version(
 }
 
 pub(super) fn invalidate_installed_cache(id: &str) {
-    if let Ok(mut cache) = INSTALLED_CACHE.lock() {
-        cache.invalidate(id);
-    }
+    let mut cache = INSTALLED_CACHE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    cache.invalidate(id);
 }
 
 // MARK: Latest version check & TTL cache
@@ -396,11 +447,17 @@ async fn read_capped_text(mut response: reqwest::Response) -> Option<String> {
         return None;
     }
     let mut bytes = Vec::new();
-    while let Ok(Some(chunk)) = response.chunk().await {
-        if bytes.len().saturating_add(chunk.len()) > MAX_LATEST_BODY_BYTES {
-            return None;
+    loop {
+        match response.chunk().await {
+            Ok(Some(chunk)) => {
+                if bytes.len().saturating_add(chunk.len()) > MAX_LATEST_BODY_BYTES {
+                    return None;
+                }
+                bytes.extend_from_slice(&chunk);
+            }
+            Ok(None) => break,
+            Err(_) => return None,
         }
-        bytes.extend_from_slice(&chunk);
     }
     String::from_utf8(bytes).ok()
 }
@@ -588,8 +645,58 @@ impl UpdateReceipt {
     }
 }
 
-/// Update one allowlisted AI CLI (`antigravity`, `codex`, `claude`) in-place via its own native
-/// `update` subcommand. Never invokes a shell, never injects paid API keys, preserves
+/// Exact non-interactive update command (`program`, `args`) for an allowlisted AI CLI.
+///
+/// Verified against the real installed CLIs (`--help` / `update --help`):
+/// - `antigravity` (`agy`): `agy update` (`agy update --help` -> `Usage of update:`).
+/// - `codex` (`codex`): `codex update` (`codex update --help` -> `Update Codex to the latest version`;
+///   the `codex` entrypoint sets `CODEX_MANAGED_BY_*` and natively dispatches to npm, bun, pnpm,
+///   vite+, Homebrew, or the standalone updater as appropriate).
+/// - `claude` (`claude`): `claude update` (`claude update --help` -> `Check for updates and install
+///   if available`, updating both native and package-manager installs).
+///
+/// All commands run via `run_program` with zero shell and `stdin` bound to `/dev/null`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct UpdateCommand {
+    pub(super) program: PathBuf,
+    pub(super) args: Vec<String>,
+}
+
+impl UpdateCommand {
+    fn display_command(&self, fallback_bin: &str) -> String {
+        let bin = self
+            .program
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or(fallback_bin);
+        if self.args.is_empty() {
+            bin.to_owned()
+        } else {
+            format!("{bin} {}", self.args.join(" "))
+        }
+    }
+}
+
+pub(super) fn update_command_for(id: &str, executable: &Path) -> Option<UpdateCommand> {
+    match id {
+        "antigravity" | "codex" | "claude" => Some(UpdateCommand {
+            program: executable.to_path_buf(),
+            args: words(&["update"]),
+        }),
+        _ => None,
+    }
+}
+
+struct InstalledCacheInvalidator<'a>(&'a str);
+
+impl Drop for InstalledCacheInvalidator<'_> {
+    fn drop(&mut self) {
+        invalidate_installed_cache(self.0);
+    }
+}
+
+/// Update one allowlisted AI CLI (`antigravity`, `codex`, `claude`) in-place via its verified
+/// non-interactive update command. Never invokes a shell, never injects paid API keys, preserves
 /// `BROWSER=/usr/bin/true` and `AGY_RAW=1`, and never kills or restarts active bot sessions.
 pub(super) fn update_cli_at(
     places: &Places,
@@ -614,6 +721,12 @@ fn update_cli_locked(
             format!("{} is not installed yet. {}", program.full, program.how),
         )
     })?;
+    let command = update_command_for(program.id, &executable).ok_or_else(|| {
+        Stop::new(
+            "unsupported_update",
+            "Automatic CLI updates are only supported for Antigravity CLI, Codex, and Claude Code.",
+        )
+    })?;
     let previous_version = probe_version_direct(program.id, &executable, folders).ok_or_else(|| {
         Stop::new(
             "unusable_ai",
@@ -624,16 +737,22 @@ fn update_cli_locked(
         )
     })?;
 
+    // Unconditionally invalidate the installed-version cache on every exit path (success,
+    // non-zero exit, spawn failure, timeout, or post-update probe failure) so partially modified
+    // binaries never remain stale in cache.
+    let _invalidate = InstalledCacheInvalidator(program.id);
+
     let path = joined(folders);
     let env = cli_env(&path);
-    let ran = match run_program(&executable, &words(&["update"]), &env, timeout) {
+    let manual_cmd = command.display_command(program.bin);
+    let ran = match run_program(&command.program, &command.args, &env, timeout) {
         Ok(ran) => ran,
         Err(Trouble::Slow(_)) => {
             return Err(Stop::new(
                 "ai_update_timeout",
                 format!(
-                    "Updating {} timed out. Active bot sessions were not affected. Try again later or run `{} update` on the host.",
-                    program.full, program.bin
+                    "Updating {} timed out. Active bot sessions were not affected. Try again later or run `{manual_cmd}` on the host.",
+                    program.full
                 ),
             ));
         }
@@ -651,7 +770,7 @@ fn update_cli_locked(
     if !ran.ok {
         let detail = summarize_command_error(&ran.err, &ran.out);
         let suffix = if detail.is_empty() {
-            format!("Try running `{} update` on the host.", program.bin)
+            format!("Try running `{manual_cmd}` on the host.")
         } else {
             detail
         };
@@ -664,7 +783,6 @@ fn update_cli_locked(
         ));
     }
 
-    invalidate_installed_cache(program.id);
     let updated_executable = ai_path(places, program, folders).unwrap_or(executable);
     let installed_version = probe_version_direct(program.id, &updated_executable, folders)
         .ok_or_else(|| {
@@ -777,9 +895,68 @@ mod tests {
             Some("2.1.353")
         );
         assert_eq!(parse_version_output("opencode 2.3.0\n", "opencode").as_deref(), Some("2.3.0"));
+        assert_eq!(
+            parse_version_output("opencode 2.3.0+build.1\n", "opencode").as_deref(),
+            Some("2.3.0")
+        );
+        assert_eq!(parse_version_output("opencode 2.3.0-alpha.1\n", "opencode"), None);
         assert_eq!(parse_version_output("opencode 2.2.9\n", "opencode"), None);
+        assert_eq!(
+            parse_version_output("1.2.3-dev_1\n", "antigravity").as_deref(),
+            Some("1.2.3-dev_1")
+        );
+        assert_eq!(
+            parse_version_output("codex-cli 1.2.3-dev_1\n", "codex").as_deref(),
+            Some("1.2.3-dev_1")
+        );
+        assert_eq!(
+            parse_version_output("1.2.3-dev_1 (Claude Code)\n", "claude").as_deref(),
+            Some("1.2.3-dev_1")
+        );
+        assert!(is_update_available(
+            Some("1.2.3-dev_1"),
+            Some("1.2.3"),
+            "codex"
+        ));
+        assert!(is_update_available(
+            Some("1.2.3-dev_1"),
+            Some("1.2.3"),
+            "antigravity"
+        ));
         assert_eq!(parse_version_output("not a version", "claude"), None);
         assert_eq!(parse_version_output("", "codex"), None);
+    }
+
+    #[test]
+    fn update_command_resolves_verified_argv_for_each_allowlisted_cli() {
+        let agy = Path::new("/Users/example/.local/bin/agy");
+        let codex = Path::new("/Users/example/.local/bin/codex");
+        let claude = Path::new("/Users/example/.local/bin/claude");
+
+        assert_eq!(
+            update_command_for("antigravity", agy),
+            Some(UpdateCommand {
+                program: agy.to_path_buf(),
+                args: words(&["update"]),
+            })
+        );
+        assert_eq!(
+            update_command_for("codex", codex),
+            Some(UpdateCommand {
+                program: codex.to_path_buf(),
+                args: words(&["update"]),
+            })
+        );
+        assert_eq!(
+            update_command_for("claude", claude),
+            Some(UpdateCommand {
+                program: claude.to_path_buf(),
+                args: words(&["update"]),
+            })
+        );
+        for rejected in ["opencode", "gemini", "", "bash"] {
+            assert_eq!(update_command_for(rejected, Path::new("/bin/true")), None);
+        }
     }
 
     #[test]
@@ -860,96 +1037,155 @@ mod tests {
         fs::write(&bin, "#!/bin/sh\necho codex-cli 0.177.3\n").unwrap();
         fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
 
-        let mut cache = InstalledVersionCache::default();
+        let cache = Mutex::new(InstalledVersionCache::default());
         let calls = AtomicUsize::new(0);
         let now = Instant::now();
-        let probe = || {
-            calls.fetch_add(1, AtomicOrdering::SeqCst);
-            Some("0.177.3".to_owned())
-        };
 
         assert_eq!(
-            cache.get_or_probe("codex", &bin, true, now, Duration::from_secs(60), probe).as_deref(),
+            probe_with_cache(&cache, "codex", &bin, true, now, Duration::from_secs(60), || {
+                // Mutex must be dropped before running the blocking subprocess probe.
+                assert!(cache.try_lock().is_ok());
+                calls.fetch_add(1, AtomicOrdering::SeqCst);
+                Some("0.177.3".to_owned())
+            })
+            .as_deref(),
             Some("0.177.3")
         );
         assert_eq!(calls.load(AtomicOrdering::SeqCst), 1);
 
         // Second poll within TTL hits cache without calling probe.
         assert_eq!(
-            cache
-                .get_or_probe(
-                    "codex",
-                    &bin,
-                    true,
-                    now + Duration::from_secs(10),
-                    Duration::from_secs(60),
-                    || {
-                        calls.fetch_add(1, AtomicOrdering::SeqCst);
-                        Some("0.999.0".to_owned())
-                    }
-                )
-                .as_deref(),
+            probe_with_cache(
+                &cache,
+                "codex",
+                &bin,
+                true,
+                now + Duration::from_secs(10),
+                Duration::from_secs(60),
+                || {
+                    calls.fetch_add(1, AtomicOrdering::SeqCst);
+                    Some("0.999.0".to_owned())
+                }
+            )
+            .as_deref(),
             Some("0.177.3")
         );
         assert_eq!(calls.load(AtomicOrdering::SeqCst), 1);
 
-        // Explicit refresh bypasses cache.
+        // Explicit refresh bypasses cache and updates the cached value cleanly.
         assert_eq!(
-            cache
-                .get_or_probe(
-                    "codex",
-                    &bin,
-                    false,
-                    now + Duration::from_secs(15),
-                    Duration::from_secs(60),
-                    || {
-                        calls.fetch_add(1, AtomicOrdering::SeqCst);
-                        Some("0.178.0".to_owned())
-                    }
-                )
-                .as_deref(),
+            probe_with_cache(
+                &cache,
+                "codex",
+                &bin,
+                false,
+                now + Duration::from_secs(15),
+                Duration::from_secs(60),
+                || {
+                    assert!(cache.try_lock().is_ok());
+                    calls.fetch_add(1, AtomicOrdering::SeqCst);
+                    Some("0.178.0".to_owned())
+                }
+            )
+            .as_deref(),
             Some("0.178.0")
         );
         assert_eq!(calls.load(AtomicOrdering::SeqCst), 2);
 
+        // Subsequent cached poll keeps the refreshed value (no stale revert on shim executables).
+        assert_eq!(
+            probe_with_cache(
+                &cache,
+                "codex",
+                &bin,
+                true,
+                now + Duration::from_secs(16),
+                Duration::from_secs(60),
+                || {
+                    calls.fetch_add(1, AtomicOrdering::SeqCst);
+                    Some("0.999.0".to_owned())
+                }
+            )
+            .as_deref(),
+            Some("0.178.0")
+        );
+        assert_eq!(calls.load(AtomicOrdering::SeqCst), 2);
+
+        // Invalidation occurring while a probe is in flight prevents storing the stale result.
+        assert_eq!(
+            probe_with_cache(
+                &cache,
+                "codex",
+                &bin,
+                false,
+                now + Duration::from_secs(17),
+                Duration::from_secs(60),
+                || {
+                    cache.lock().unwrap().invalidate("codex");
+                    calls.fetch_add(1, AtomicOrdering::SeqCst);
+                    Some("0.178.0".to_owned())
+                }
+            )
+            .as_deref(),
+            Some("0.178.0")
+        );
+        assert_eq!(calls.load(AtomicOrdering::SeqCst), 3);
+        assert_eq!(
+            probe_with_cache(
+                &cache,
+                "codex",
+                &bin,
+                true,
+                now + Duration::from_secs(18),
+                Duration::from_secs(60),
+                || {
+                    calls.fetch_add(1, AtomicOrdering::SeqCst);
+                    Some("0.178.5".to_owned())
+                }
+            )
+            .as_deref(),
+            Some("0.178.5")
+        );
+        assert_eq!(calls.load(AtomicOrdering::SeqCst), 4);
+
         // Changing the binary file invalidates the cached stamp even within TTL.
         fs::write(&bin, "#!/bin/sh\n# updated binary\necho codex-cli 0.179.0\n").unwrap();
         assert_eq!(
-            cache
-                .get_or_probe(
-                    "codex",
-                    &bin,
-                    true,
-                    now + Duration::from_secs(20),
-                    Duration::from_secs(60),
-                    || {
-                        calls.fetch_add(1, AtomicOrdering::SeqCst);
-                        Some("0.179.0".to_owned())
-                    }
-                )
-                .as_deref(),
+            probe_with_cache(
+                &cache,
+                "codex",
+                &bin,
+                true,
+                now + Duration::from_secs(20),
+                Duration::from_secs(60),
+                || {
+                    calls.fetch_add(1, AtomicOrdering::SeqCst);
+                    Some("0.179.0".to_owned())
+                }
+            )
+            .as_deref(),
             Some("0.179.0")
         );
-        assert_eq!(calls.load(AtomicOrdering::SeqCst), 3);
+        assert_eq!(calls.load(AtomicOrdering::SeqCst), 5);
 
         // TTL expiry re-probes.
         assert_eq!(
-            cache
-                .get_or_probe(
-                    "codex",
-                    &bin,
-                    true,
-                    now + Duration::from_secs(120),
-                    Duration::from_secs(60),
-                    || {
-                        calls.fetch_add(1, AtomicOrdering::SeqCst);
-                        Some("0.180.0".to_owned())
-                    }
-                )
-                .as_deref(),
+            probe_with_cache(
+                &cache,
+                "codex",
+                &bin,
+                true,
+                now + Duration::from_secs(120),
+                Duration::from_secs(60),
+                || {
+                    calls.fetch_add(1, AtomicOrdering::SeqCst);
+                    Some("0.180.0".to_owned())
+                }
+            )
+            .as_deref(),
             Some("0.180.0")
         );
-        assert_eq!(calls.load(AtomicOrdering::SeqCst), 4);
+        assert_eq!(calls.load(AtomicOrdering::SeqCst), 6);
     }
 
     #[tokio::test]
@@ -1096,5 +1332,72 @@ mod tests {
 
         let rejected = update_cli_at(&places, "opencode", &[bin_dir]).unwrap_err();
         assert_eq!(rejected.kind, "unsupported_update");
+    }
+
+    #[test]
+    fn update_cli_invalidates_installed_cache_on_error_and_timeout() {
+        let scratch = tempfile::tempdir().unwrap();
+        let places = Places {
+            home: scratch.path().join("home"),
+            exe: scratch.path().join("swarmhub-herdr"),
+            token: scratch.path().join("token"),
+            templates: scratch.path().join("templates"),
+            data: scratch.path().join("data"),
+            agents: scratch.path().join("agents"),
+        };
+        let bin_dir = scratch.path().join("bin");
+        fs::create_dir_all(&bin_dir).unwrap();
+        let version_file = scratch.path().join("codex-version");
+        let mode_file = scratch.path().join("codex-mode");
+        fs::write(&version_file, "codex-cli 0.177.3\n").unwrap();
+        fs::write(&mode_file, "fail\n").unwrap();
+
+        let codex = bin_dir.join("codex");
+        let script = format!(
+            "#!/bin/sh\n\
+             if [ \"$1\" = \"--version\" ]; then /bin/cat \"{}\"; exit 0; fi\n\
+             mode=$(/bin/cat \"{}\")\n\
+             if [ \"$mode\" = \"fail\" ]; then\n\
+               printf 'codex-cli 0.178.0\\n' > \"{}\"\n\
+               echo 'partial update failed' >&2\n\
+               exit 1\n\
+             fi\n\
+             printf 'codex-cli 0.179.0\\n' > \"{}\"\n\
+             /bin/sleep 5\n",
+            version_file.display(),
+            mode_file.display(),
+            version_file.display(),
+            version_file.display(),
+        );
+        fs::write(&codex, script).unwrap();
+        fs::set_permissions(&codex, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let program = ai_program("codex").unwrap();
+        let folders = [bin_dir];
+
+        // Prime cache with 0.177.3.
+        assert_eq!(
+            probe_installed_version(program, &codex, &folders, true).as_deref(),
+            Some("0.177.3")
+        );
+
+        // Failing update mutates reported version without changing shim FileStamp;
+        // cache must be invalidated so the next cached probe sees 0.178.0.
+        let err = update_cli_locked(&places, program, &folders, Duration::from_secs(5)).unwrap_err();
+        assert_eq!(err.kind, "ai_update");
+        assert_eq!(
+            probe_installed_version(program, &codex, &folders, true).as_deref(),
+            Some("0.178.0")
+        );
+
+        // Timing-out update also invalidates the cache.
+        fs::write(&mode_file, "timeout\n").unwrap();
+        let timeout_err =
+            update_cli_locked(&places, program, &folders, Duration::from_millis(150)).unwrap_err();
+        assert_eq!(timeout_err.kind, "ai_update_timeout");
+        assert_eq!(
+            probe_installed_version(program, &codex, &folders, true).as_deref(),
+            Some("0.179.0")
+        );
     }
 }

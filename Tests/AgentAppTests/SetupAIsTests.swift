@@ -705,3 +705,94 @@ func savedWizardValidatesTheExplicitProviderAndAdditionalChoices(state: HerdrAIR
         #expect(message.contains("network unreachable"))
     }
 }
+
+@Test @MainActor func setupAIRowDoesNotDuplicateUpdatingTextWhileUpdating() async throws {
+    var prog = program("codex", "Codex", installed: true, template: codex.template, written: true)
+    prog.installedVersion = "0.177.3"
+    prog.latestVersion = "0.179.0"
+    prog.updateAvailable = true
+    prog.canUpdate = true
+    var row = try #require(HerdrAIRow.rows(
+        programs: [prog],
+        offer: HerdrOffer(programs: [codex]),
+        accounts: [codex.template: account(.signedIn)],
+        verifiedInstall: true,
+        canAdd: true,
+        canUpdateAi: true
+    ).first)
+    row.beginUpdate()
+
+    var flow = SetupFlow()
+    flow.apply(.pickHerdr(.address))
+    flow.herdr.address = box.address
+    flow.herdr.key = "k"
+    flow.apply(.herdrTest(.connected(server: box, key: "k", offer: HerdrOffer(programs: [codex]))))
+    flow.apply(.advance)
+    flow.apply(.aiRows([row]))
+
+    let fixture = ServerFixture { _ in (404, [:]) }
+    let step = SetupAIsStep(flow: .constant(flow), install: { _ in }, add: { _ in }, signIn: { _ in }, again: {})
+    try await withMountedBlock(step, fixture: fixture) { host in
+        let text = try await mountedText(host)
+        let updatingCount = text.components(separatedBy: "Updating").count - 1
+        #expect(updatingCount == 1, "expected a single Updating label, got \(updatingCount) in: \(text)")
+    }
+}
+
+@Test @MainActor func herdrServerAIsBlockSurfacesSoftwareUpdateOnMissingUpdateRouteAndRequiresExplicitCanUpdate() async throws {
+    let calls = LockedTrace()
+    let fixture = ServerFixture { request in
+        switch request.url?.path {
+        case "/api/ais":
+            return (200, [
+                "can_add_ai": true,
+                "verified_install": true,
+                "can_update_ai": true,
+                "programs": [
+                    [
+                        "id": "codex",
+                        "name": "Codex",
+                        "installed": true,
+                        "installed_version": "0.177.3",
+                        "latest_version": "0.179.0",
+                        "update_available": true,
+                        "can_update": true,
+                        "template": "swarmhub-codex",
+                        "template_written": true,
+                        "preparation_needed": false,
+                        "how": "",
+                    ],
+                    [
+                        "id": "claude",
+                        "name": "Claude",
+                        "installed": true,
+                        "installed_version": "2.1.239",
+                        "latest_version": "2.1.353",
+                        "update_available": true,
+                        "template": "swarmhub-claude",
+                        "template_written": true,
+                        "how": "",
+                    ],
+                ],
+            ] as [String: Any])
+        case "/api/ais/codex/update":
+            calls.add("update-codex")
+            return (404, ["error": "not found"])
+        case "/api/workspace":
+            return (200, ["agents": [], "templates": [["name": "swarmhub-codex"], ["name": "swarmhub-claude"]]] as [String: Any])
+        case "/api/runtime-account/swarmhub-codex", "/api/runtime-account/swarmhub-claude":
+            return (200, ["state": "signed_in", "sign_in": true] as [String: Any])
+        default:
+            return (404, [:])
+        }
+    }
+    try await withMountedBlock(HerdrServerAIsBlock(server: fixture.server), fixture: fixture, size: CGSize(width: 640, height: 640)) { host in
+        try await waitUntil { (try? await mountedText(host))?.contains("Update available") == true }
+        let before = try await mountedText(host)
+        #expect(!before.contains("Software Update"))
+        try clickMountedButton("Update", in: host)
+        try await waitUntil { (try? await mountedText(host))?.contains("Software Update") == true }
+        #expect(calls.read() == ["update-codex"])
+        #expect(!fixture.store.serversChangingAIs.contains(fixture.server.id))
+    }
+}

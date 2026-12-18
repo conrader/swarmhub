@@ -108,8 +108,8 @@ struct SetupAIRowView: View {
     }
 
     @ViewBuilder private var updateBadge: some View {
-        if case .updating = row.updateStatus {
-            Text(WizardCopy.aiUpdating).font(.caption).foregroundStyle(.secondary)
+        if row.isUpdating {
+            EmptyView()
         } else if case .updated(let message) = row.updateStatus {
             Label(message, systemImage: "checkmark.circle.fill")
                 .font(.caption).foregroundStyle(AppColor.good)

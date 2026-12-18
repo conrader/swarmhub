@@ -1808,11 +1808,7 @@ fn ai_programs_with_cache(places: &Places, folders: &[PathBuf], use_cache: bool)
         .map(|program| {
             let candidate = ai_path(places, program, folders);
             let installed_version = candidate.as_deref().and_then(|path| {
-                if use_cache {
-                    ai_versions::probe_installed_version(program, path, folders, true)
-                } else {
-                    ai_versions::probe_version_direct(program.id, path, folders)
-                }
+                ai_versions::probe_installed_version(program, path, folders, use_cache)
             });
             let path = candidate.as_deref().filter(|_| installed_version.is_some());
             // The local inventory lists both executables, even before either has a template.
@@ -1962,20 +1958,22 @@ async fn ai_update_route(
     if let Err(stop) = ai_versions::reject_non_updatable(&id) {
         return ai_answer(Err(stop)).into_response();
     }
-    let _guard = crate::ai_accounts::MUTATION.lock().await;
-    let id_for_block = id.clone();
-    let mut result = tokio::task::spawn_blocking(move || {
-        let places = Places::from_env()?;
-        let folders = launch_folders(&places.home);
-        let receipt = ai_versions::update_cli_at(&places, &id_for_block, &folders)?;
-        let mut inventory = ai_inventory_at(&places, &folders);
-        crate::ai_accounts::add_inventory(w.history.file(), &mut inventory)
-            .map_err(|error| Stop::failed(error.to_string()))?;
-        inventory["update"] = receipt.to_json();
-        Ok(inventory)
-    })
-    .await
-    .unwrap_or_else(|_| Err(Stop::failed("The server could not update it.")));
+    let mut result = {
+        let _guard = crate::ai_accounts::MUTATION.lock().await;
+        let id_for_block = id.clone();
+        tokio::task::spawn_blocking(move || {
+            let places = Places::from_env()?;
+            let folders = launch_folders(&places.home);
+            let receipt = ai_versions::update_cli_at(&places, &id_for_block, &folders)?;
+            let mut inventory = ai_inventory_at(&places, &folders);
+            crate::ai_accounts::add_inventory(w.history.file(), &mut inventory)
+                .map_err(|error| Stop::failed(error.to_string()))?;
+            inventory["update"] = receipt.to_json();
+            Ok(inventory)
+        })
+        .await
+        .unwrap_or_else(|_| Err(Stop::failed("The server could not update it.")))
+    };
     if let Ok(inventory) = &mut result {
         ai_versions::invalidate_latest_cache(&id).await;
         ai_versions::enrich_inventory(inventory, false).await;
@@ -2981,5 +2979,41 @@ mod tests {
 
         let resp = ai_answer(Err(ai_versions::reject_non_updatable("opencode").unwrap_err()));
         assert_eq!(resp.status(), axum::http::StatusCode::BAD_REQUEST);
+    }
+
+    #[test]
+    fn refresh_inventory_updates_installed_cache_for_shim_executables() {
+        let scratch = tempfile::tempdir().unwrap();
+        let places = places(scratch.path());
+        let bin = scratch.path().join("shim-tools");
+        fs::create_dir_all(&bin).unwrap();
+        let state = scratch.path().join("codex-ver");
+        fs::write(&state, "codex-cli 0.177.3\n").unwrap();
+        let codex = bin.join("codex");
+        fs::write(
+            &codex,
+            format!("#!/bin/sh\n/bin/cat \"{}\"\n", state.display()),
+        )
+        .unwrap();
+        fs::set_permissions(&codex, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let version_of = |use_cache: bool| {
+            let inv = ai_inventory_at_with_cache(&places, std::slice::from_ref(&bin), use_cache);
+            inv["programs"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|p| p["id"] == "codex")
+                .unwrap()["installed_version"]
+                .as_str()
+                .map(str::to_owned)
+        };
+
+        assert_eq!(version_of(true).as_deref(), Some("0.177.3"));
+        fs::write(&state, "codex-cli 0.179.0\n").unwrap();
+        // Refresh (`use_cache = false`) re-probes and updates the cache entry.
+        assert_eq!(version_of(false).as_deref(), Some("0.179.0"));
+        // Next cached read must NOT revert to stale 0.177.3.
+        assert_eq!(version_of(true).as_deref(), Some("0.179.0"));
     }
 }
