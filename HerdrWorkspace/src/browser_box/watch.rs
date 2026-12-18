@@ -34,7 +34,8 @@ const MAX_REASON_CHARS: usize = 300;
 const MAX_TITLE_CHARS: usize = 120;
 const MAX_URL_FALLBACK_CHARS: usize = 200;
 
-const SAFE_FALLBACK_WAKE: &str = "[From SwarmHub] Browser Box page change detected. If held for the person, wait for their reply or handback. Otherwise inspect the page before continuing.";
+const SAFE_FALLBACK_WAKE_RELEASED: &str = "[From SwarmHub] Browser Box page change detected and the waiting-for-person hold has been released. Immediately inspect the page with browser_snapshot and continue your task without waiting for the person to reply.";
+const SAFE_FALLBACK_WAKE_HELD: &str = "[From SwarmHub] Browser Box page change detected. The waiting-for-person hold (if active) was NOT released; inspect read-only with browser_tabs(action=\"list\") or browser_snapshot, or wait for the person's reply or handback.";
 const SAFE_FALLBACK_TIMEOUT: &str = "[From SwarmHub] Browser Box page watch timed out without detecting the expected change. Check in with the person or inspect the page (browser_snapshot) before proceeding.";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -62,6 +63,8 @@ pub(crate) struct WatchSpec {
     pub(crate) text_appears: Option<String>,
     pub(crate) text_gone: Option<String>,
     pub(crate) on_reload: Option<bool>,
+    pub(crate) on_dom_change: Option<bool>,
+    pub(crate) clear_waiting: Option<super::WaitingForPerson>,
     pub(crate) timeout: Duration,
     pub(crate) notify_on_timeout: bool,
     pub(crate) tab_index: Option<u64>,
@@ -81,6 +84,13 @@ impl WatchSpec {
         self.on_reload.unwrap_or_else(|| !self.has_explicit_predicates())
     }
 
+    /// Whether same-URL SPA content-hash or iframe signature changes should wake the bot.
+    /// Defaults to `true` when no narrower explicit URL/text predicate overrides it.
+    pub(crate) fn watch_dom_change(&self) -> bool {
+        self.on_dom_change
+            .unwrap_or_else(|| !self.has_explicit_predicates())
+    }
+
     pub(crate) fn probe_query(&self, target_id: Option<String>) -> PageProbeQuery {
         PageProbeQuery {
             target_id,
@@ -93,6 +103,7 @@ impl WatchSpec {
                 .text_gone
                 .as_deref()
                 .map(str::to_ascii_lowercase),
+            include_content_hash: self.watch_dom_change(),
         }
     }
 }
@@ -103,6 +114,8 @@ pub(crate) struct Baseline {
     pub(crate) url: String,
     pub(crate) title: String,
     pub(crate) time_origin: Option<String>,
+    pub(crate) content_hash: Option<String>,
+    pub(crate) iframe_sig: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -113,12 +126,14 @@ pub(crate) struct WatchArmed {
     pub(crate) timeout_seconds: u64,
     pub(crate) notify_on_timeout: bool,
     pub(crate) on_reload: bool,
+    pub(crate) on_dom_change: bool,
     pub(crate) mode: &'static str,
 }
 
 /// Active watcher handle stored per bot in `Boxes::page_watches`. Dropping it immediately cancels the task.
 pub(crate) struct WatchHandle {
     pub(crate) id: u64,
+    pub(crate) armed_since_ms: i64,
     cancel: Option<oneshot::Sender<()>>,
 }
 
@@ -140,7 +155,10 @@ impl Drop for WatchHandle {
 pub(crate) enum EvalAction {
     Continue,
     Settling(Duration),
-    Fire(String),
+    Fire {
+        summary: String,
+        positive_transition: bool,
+    },
 }
 
 struct SettlingState {
@@ -153,6 +171,7 @@ struct MatchSnapshot {
     summary: String,
     stability_key: String,
     still_loading: bool,
+    positive_transition: bool,
 }
 
 /// Pure, deterministic trigger + debounce evaluator for page changes.
@@ -193,7 +212,10 @@ impl WatchEvaluator {
 
         if self.timings.settle_debounce.is_zero() {
             self.settling = None;
-            return EvalAction::Fire(matched.summary);
+            return EvalAction::Fire {
+                summary: matched.summary,
+                positive_transition: matched.positive_transition,
+            };
         }
 
         match &mut self.settling {
@@ -209,7 +231,10 @@ impl WatchEvaluator {
                 let total_elapsed = now.saturating_duration_since(state.first_detected);
                 if total_elapsed >= self.timings.max_settle_wait {
                     self.settling = None;
-                    return EvalAction::Fire(matched.summary);
+                    return EvalAction::Fire {
+                        summary: matched.summary,
+                        positive_transition: matched.positive_transition,
+                    };
                 }
                 let max_remaining = self.timings.max_settle_wait.saturating_sub(total_elapsed);
                 if state.stability_key != matched.stability_key {
@@ -227,7 +252,10 @@ impl WatchEvaluator {
                 let stable_for = now.saturating_duration_since(state.last_change);
                 if stable_for >= self.timings.settle_debounce {
                     self.settling = None;
-                    EvalAction::Fire(matched.summary)
+                    EvalAction::Fire {
+                        summary: matched.summary,
+                        positive_transition: matched.positive_transition,
+                    }
                 } else {
                     let remaining = self.timings.settle_debounce.saturating_sub(stable_for);
                     EvalAction::Settling(remaining.min(max_remaining))
@@ -243,12 +271,27 @@ impl WatchEvaluator {
         }
     }
 
+    fn content_hash_changed(&self, tab: &keys::PageTabSnapshot) -> bool {
+        match (&self.baseline.content_hash, &tab.content_hash) {
+            (Some(base), Some(cur)) => !base.is_empty() && !cur.is_empty() && base != cur,
+            _ => false,
+        }
+    }
+
+    fn iframe_sig_changed(&self, tab: &keys::PageTabSnapshot) -> bool {
+        match (&self.baseline.iframe_sig, &tab.iframe_sig) {
+            (Some(base), Some(cur)) => !base.is_empty() && !cur.is_empty() && base != cur,
+            _ => false,
+        }
+    }
+
     fn check_match(&self, outcome: &PageProbeOutcome) -> Option<MatchSnapshot> {
         match outcome {
             PageProbeOutcome::TargetClosed => Some(MatchSnapshot {
                 summary: "watched tab/popup closed".to_string(),
                 stability_key: "<closed>".to_string(),
                 still_loading: false,
+                positive_transition: false,
             }),
             PageProbeOutcome::Tab(tab) => {
                 if is_transient_url(&tab.url) {
@@ -256,11 +299,14 @@ impl WatchEvaluator {
                 }
                 let still_loading =
                     !tab.ready_state.is_empty() && tab.ready_state != "complete";
+                let positive_transition = is_http_url(&tab.url);
                 let stability_key = format!(
-                    "{}|{}|{}",
+                    "{}|{}|{}|{}|{}",
                     strip_fragment(&tab.url),
                     clean_inline(&tab.title, MAX_TITLE_CHARS),
-                    tab.time_origin.as_deref().unwrap_or("")
+                    tab.time_origin.as_deref().unwrap_or(""),
+                    tab.content_hash.as_deref().unwrap_or(""),
+                    tab.iframe_sig.as_deref().unwrap_or(""),
                 );
                 let safe_url = sanitize_url_for_notice(&tab.url);
 
@@ -314,6 +360,7 @@ impl WatchEvaluator {
                             summary: reasons.join("; "),
                             stability_key,
                             still_loading,
+                            positive_transition,
                         });
                     }
                     if self.spec.watch_reload() && self.reload_changed(tab) {
@@ -321,13 +368,33 @@ impl WatchEvaluator {
                             summary: format!("page reloaded on {safe_url}"),
                             stability_key,
                             still_loading,
+                            positive_transition,
                         });
+                    }
+                    if self.spec.watch_dom_change() && !still_loading {
+                        if self.iframe_sig_changed(tab) {
+                            return Some(MatchSnapshot {
+                                summary: format!("embedded verification frame changed on {safe_url}"),
+                                stability_key,
+                                still_loading: false,
+                                positive_transition,
+                            });
+                        }
+                        if self.content_hash_changed(tab) {
+                            return Some(MatchSnapshot {
+                                summary: format!("page content changed on {safe_url}"),
+                                stability_key,
+                                still_loading: false,
+                                positive_transition,
+                            });
+                        }
                     }
                     return None;
                 }
 
                 // Default mode: wake on URL change (origin/path/query, ignoring fragment),
-                // settled title change, or full-page reload (when `watch_reload()` is true).
+                // settled title change, full-page reload (when `watch_reload()` is true),
+                // or settled iframe/SPA content-hash change (when `watch_dom_change()` is true).
                 if strip_fragment(&tab.url) != strip_fragment(&self.baseline.url) {
                     let old_safe = sanitize_url_for_notice(&self.baseline.url);
                     let summary = if old_safe == safe_url {
@@ -339,6 +406,7 @@ impl WatchEvaluator {
                         summary,
                         stability_key,
                         still_loading,
+                        positive_transition,
                     });
                 }
 
@@ -356,6 +424,7 @@ impl WatchEvaluator {
                         summary,
                         stability_key,
                         still_loading: false,
+                        positive_transition,
                     });
                 }
 
@@ -364,7 +433,27 @@ impl WatchEvaluator {
                         summary: format!("page reloaded on {safe_url}"),
                         stability_key,
                         still_loading,
+                        positive_transition,
                     });
+                }
+
+                if self.spec.watch_dom_change() && !still_loading {
+                    if self.iframe_sig_changed(tab) {
+                        return Some(MatchSnapshot {
+                            summary: format!("embedded verification frame changed on {safe_url}"),
+                            stability_key,
+                            still_loading: false,
+                            positive_transition,
+                        });
+                    }
+                    if self.content_hash_changed(tab) {
+                        return Some(MatchSnapshot {
+                            summary: format!("page content changed on {safe_url}"),
+                            stability_key,
+                            still_loading: false,
+                            positive_transition,
+                        });
+                    }
                 }
 
                 None
@@ -376,6 +465,16 @@ impl WatchEvaluator {
 pub(crate) fn is_transient_url(url: &str) -> bool {
     let trimmed = url.trim();
     trimmed.is_empty() || trimmed.eq_ignore_ascii_case("about:blank")
+}
+
+pub(crate) fn is_http_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    trimmed
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case("http://"))
+        || trimmed
+            .get(..8)
+            .is_some_and(|p| p.eq_ignore_ascii_case("https://"))
 }
 
 /// Strips URL `#fragment` while preserving scheme, host, path, and query for change comparison.
@@ -472,7 +571,8 @@ pub(crate) fn clean_inline(raw: &str, max_chars: usize) -> String {
     out.trim().to_string()
 }
 
-/// Runs `text` through `secrets::redact` with both imported passwords and WebAuthn/TOTP secrets.
+/// Runs `text` through `secrets::redact` (imported passwords + WebAuthn/TOTP secrets)
+/// AND `crate::secret_mask::mask` (secret-shaped tokens/keys/JWTs).
 /// Fails closed to `fallback` if redaction cannot inspect the string.
 pub(crate) fn redact_notice_text(
     data: &Path,
@@ -482,19 +582,21 @@ pub(crate) fn redact_notice_text(
 ) -> String {
     let mut redact_secrets = secrets::load(data, bot);
     redact_secrets.extend(keys::sensitive_strings(data, bot));
-    if redact_secrets.is_empty() {
-        return text;
-    }
-    let Ok(bytes) = serde_json::to_vec(&serde_json::Value::String(text.clone())) else {
-        return fallback.to_string();
-    };
-    match secrets::redact(&bytes, &redact_secrets) {
-        secrets::Redacted::Clean => text,
-        secrets::Redacted::Masked(masked) => {
-            serde_json::from_slice::<String>(&masked).unwrap_or_else(|_| fallback.to_string())
+    let redacted = if redact_secrets.is_empty() {
+        text
+    } else {
+        let Ok(bytes) = serde_json::to_vec(&serde_json::Value::String(text.clone())) else {
+            return crate::secret_mask::mask(fallback);
+        };
+        match secrets::redact(&bytes, &redact_secrets) {
+            secrets::Redacted::Clean => text,
+            secrets::Redacted::Masked(masked) => {
+                serde_json::from_slice::<String>(&masked).unwrap_or_else(|_| fallback.to_string())
+            }
+            secrets::Redacted::Unreadable => fallback.to_string(),
         }
-        secrets::Redacted::Unreadable => fallback.to_string(),
-    }
+    };
+    crate::secret_mask::mask(&redacted)
 }
 
 pub(crate) fn format_wake_notice(
@@ -502,8 +604,15 @@ pub(crate) fn format_wake_notice(
     bot: &str,
     trigger: &str,
     reason: Option<&str>,
+    hold_released: bool,
 ) -> String {
-    let mut text = format!("[From SwarmHub] Browser Box page change detected: {trigger}.");
+    let mut text = if hold_released {
+        format!(
+            "[From SwarmHub] Browser Box page change detected: {trigger}. The waiting-for-person hold has been released."
+        )
+    } else {
+        format!("[From SwarmHub] Browser Box page change detected: {trigger}.")
+    };
     if let Some(reason) = reason.map(|r| clean_inline(r, MAX_REASON_CHARS)).filter(|r| !r.is_empty()) {
         text.push_str(" Reason: ");
         text.push_str(&reason);
@@ -511,8 +620,14 @@ pub(crate) fn format_wake_notice(
             text.push('.');
         }
     }
-    text.push_str(" If held for the person, wait for their reply or handback. Otherwise inspect the page before continuing.");
-    redact_notice_text(data, bot, text, SAFE_FALLBACK_WAKE)
+    let fallback = if hold_released {
+        text.push_str(" Immediately inspect the page with browser_snapshot and continue your task without waiting for the person to reply.");
+        SAFE_FALLBACK_WAKE_RELEASED
+    } else {
+        text.push_str(" The waiting-for-person hold (if active) was NOT released; inspect read-only with browser_tabs(action=\"list\") or browser_snapshot, or wait for the person's reply or handback.");
+        SAFE_FALLBACK_WAKE_HELD
+    };
+    redact_notice_text(data, bot, text, fallback)
 }
 
 pub(crate) fn format_timeout_notice(
@@ -543,6 +658,7 @@ pub(crate) fn spawn_watch(
     bot: String,
     watch_id: u64,
     armed_handback_seq: u64,
+    armed_since_ms: i64,
     evaluator: WatchEvaluator,
     timings: WatchTimings,
 ) -> WatchHandle {
@@ -564,6 +680,7 @@ pub(crate) fn spawn_watch(
                     && evaluator.spec().notify_on_timeout
                     && !crate::desktop::controlled(&screen_key)
                     && crate::desktop::handback_seq(&screen_key) == armed_handback_seq
+                    && !boxes.asked(&bot, armed_since_ms).1
                 {
                     let notice = format_timeout_notice(
                         &data,
@@ -600,9 +717,11 @@ pub(crate) fn spawn_watch(
                 continue;
             }
 
-            // If the person completed a manual Take Control -> Hand Back, cancel silently
-            // (manual Hand Back already sends BOX_HANDBACK_NOTICE).
-            if crate::desktop::handback_seq(&screen_key) > armed_handback_seq {
+            // If the person completed a manual Take Control -> Hand Back, or replied directly in chat,
+            // cancel silently (manual Hand Back / chat reply already wakes the bot).
+            if crate::desktop::handback_seq(&screen_key) > armed_handback_seq
+                || boxes.asked(&bot, armed_since_ms).1
+            {
                 boxes.take_page_watch_if(&bot, watch_id);
                 return;
             }
@@ -623,8 +742,10 @@ pub(crate) fn spawn_watch(
                 res = boxes.probe_page(&bot, query) => res,
             };
 
-            // Re-check manual control / handback after awaiting CDP probe to prevent races.
-            if crate::desktop::handback_seq(&screen_key) > armed_handback_seq {
+            // Re-check manual control / handback / human reply after awaiting CDP probe to prevent races.
+            if crate::desktop::handback_seq(&screen_key) > armed_handback_seq
+                || boxes.asked(&bot, armed_since_ms).1
+            {
                 boxes.take_page_watch_if(&bot, watch_id);
                 return;
             }
@@ -650,23 +771,46 @@ pub(crate) fn spawn_watch(
                 EvalAction::Settling(wait) => {
                     next_wait = wait;
                 }
-                EvalAction::Fire(trigger) => {
+                EvalAction::Fire {
+                    summary: trigger,
+                    positive_transition,
+                } => {
                     // Strictly one-shot: claim removal atomically; if cancelled/replaced concurrently, abort.
                     if !boxes.take_page_watch_if(&bot, watch_id) {
                         return;
                     }
-                    // Final safety check before clearing lock or waking bot.
+                    // Final safety check before releasing scoped hold or waking bot.
                     if crate::desktop::controlled(&screen_key)
                         || crate::desktop::handback_seq(&screen_key) > armed_handback_seq
+                        || boxes.asked(&bot, armed_since_ms).1
                     {
                         return;
                     }
-                    // A reload or a lost CDP target (including a Chrome crash) is not a handback.
+                    // Release scoped WaitingForPerson hold ONLY on a positive settled non-blank http(s)
+                    // page transition — NEVER on TargetClosed, Chrome crash, about:blank, or Take Control.
+                    let hold_released = if positive_transition
+                        && let Some(wait) = evaluator.spec().clear_waiting.as_ref()
+                    {
+                        boxes
+                            .clear_waiting_for_person_if(&data, &bot, wait)
+                            .await
+                            .unwrap_or(false)
+                    } else {
+                        false
+                    };
+                    // Re-check after awaiting lock in case Take Control, handback, or human reply raced in.
+                    if crate::desktop::controlled(&screen_key)
+                        || crate::desktop::handback_seq(&screen_key) > armed_handback_seq
+                        || boxes.asked(&bot, armed_since_ms).1
+                    {
+                        return;
+                    }
                     let notice = format_wake_notice(
                         &data,
                         &bot,
                         &trigger,
                         evaluator.spec().reason.as_deref(),
+                        hold_released,
                     );
                     boxes.notify_holder_async(&bot, notice).await;
                     return;
@@ -677,6 +821,7 @@ pub(crate) fn spawn_watch(
 
     WatchHandle {
         id: watch_id,
+        armed_since_ms,
         cancel: Some(cancel_tx),
     }
 }

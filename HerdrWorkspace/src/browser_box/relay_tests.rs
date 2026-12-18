@@ -3151,8 +3151,6 @@ async fn hand_to_person_locks_mutations_and_tab_switches_while_allowing_tabs_lis
         (22, call(22, "browser_handle_dialog", "ok")),
         (23, call(23, "browser_evaluate", "1+1")),
         (24, call(24, "browser_resize", "800")),
-        (25, call(25, "browser_take_screenshot", "s")),
-        (26, call(26, "browser_snapshot", "s")),
     ] {
         c2.send(msg).await;
         let reply = c2.recv().await;
@@ -3166,12 +3164,50 @@ async fn hand_to_person_locks_mutations_and_tab_switches_while_allowing_tabs_lis
         "refused calls must never reach the box"
     );
 
-    // Read-only browser_tabs(action="list") is still allowed.
+    // Read-only inspection tools (tabs list, snapshot, screenshot, find) remain allowed while
+    // WaitingForPerson is unowned (NOT in Take Control).
     c2.send(tabs_call(30, "list", None)).await;
     let listed_tabs = c2.recv().await;
     assert_eq!(listed_tabs["id"], 30);
     assert!(listed_tabs["result"].get("isError").is_none(), "{listed_tabs}");
     assert_eq!(text_of(&listed_tabs), "tabs:list");
+
+    for (id, tool, arg) in [
+        (31, "browser_snapshot", "snap-ok"),
+        (32, "browser_take_screenshot", "shot-ok"),
+        (33, "browser_find", "find-ok"),
+    ] {
+        c2.send(call(id, tool, arg)).await;
+        let reply = c2.recv().await;
+        assert_eq!(reply["id"], id);
+        assert!(reply["result"].get("isError").is_none(), "id={id} {tool}: {reply}");
+        assert_eq!(text_of(&reply), arg);
+    }
+
+    // While live Take Control IS active, BOTH read-only inspection (browser_snapshot / screenshot / find)
+    // and mutating tools (browser_click) MUST be strictly refused with PAUSED!
+    let tc_key = crate::desktop::Screen::Box {
+        bot: "relay-hand-lock".into(),
+    }
+    .key();
+    let held_tc = crate::desktop::acquire(tc_key).unwrap();
+    for (id, tool, arg) in [
+        (34, "browser_snapshot", "blocked-tc"),
+        (35, "browser_take_screenshot", "blocked-tc"),
+        (36, "browser_find", "blocked-tc"),
+        (37, "browser_click", "blocked-tc"),
+    ] {
+        c2.send(call(id, tool, arg)).await;
+        let reply = c2.recv().await;
+        assert_eq!(reply["id"], id);
+        assert_eq!(reply["result"]["isError"], true, "tc id={id} {tool}: {reply}");
+        assert_eq!(text_of(&reply), PAUSED);
+    }
+    drop(held_tc);
+    // Re-set the waiting hold after releasing Take Control (handback cleared the previous hold).
+    c1.send(hand_to_person_call(38, Some("2FA verification"), Some(2)))
+        .await;
+    assert!(c1.recv().await["result"].get("isError").is_none());
 
     // Graceful error formatting when reason and/or tab_index are omitted (and re-calling updates the lock).
     for (id, reason, tab, expected) in [
@@ -3294,7 +3330,7 @@ async fn hand_to_person_resumes_only_after_desk_delivers_chat() {
     use crate::{bot_messages, bots, browser_box};
 
     for (name, id, tool) in [
-        ("ChatSnap", "chatsnap-id", "browser_snapshot"),
+        ("ChatClick", "chatclick-id", "browser_click"),
         ("ChatType", "chattype-id", "browser_type"),
     ] {
         let (_scratch, history) = bots::testing::journal(&[name]);
@@ -3782,6 +3818,8 @@ fn fake_page_tab(
         time_origin: Some("1000".into()),
         text_appears_match,
         text_gone_present,
+        content_hash: None,
+        iframe_sig: None,
     })
 }
 
@@ -3811,6 +3849,10 @@ async fn watch_page_tools_advertised_cold_and_warm_and_refused_in_chrome_mode() 
     let watch_tool = cold_tools.iter().find(|t| t["name"] == WATCH_PAGE).unwrap();
     assert_eq!(
         watch_tool["inputSchema"]["properties"]["on_reload"]["type"],
+        "boolean"
+    );
+    assert_eq!(
+        watch_tool["inputSchema"]["properties"]["on_dom_change"]["type"],
         "boolean"
     );
     assert_eq!(
@@ -3903,6 +3945,7 @@ async fn watch_page_wakes_once_with_redacted_url_and_cancels_on_subsequent_brows
     assert_eq!(body["watching"], true);
     assert_eq!(body["mode"], "explicit");
     assert_eq!(body["on_reload"], false);
+    assert_eq!(body["on_dom_change"], false);
     assert_eq!(body["timeout_seconds"], 15, "timeout clamped to minimum 15s");
     assert_eq!(body["baseline_url"], "https://accounts.example.com/challenge");
     assert!(!text_of(&armed).contains("secret_code_1"));
@@ -3933,8 +3976,9 @@ async fn watch_page_wakes_once_with_redacted_url_and_cancels_on_subsequent_brows
     assert!(got[0].contains("https://dashboard.stripe.com/payments"), "{got:?}");
     assert!(!got[0].contains("tok_super_secret"), "{got:?}");
     assert!(!got[0].contains("TopSecretPwd42"), "{got:?}");
-    assert!(got[0].contains("wait for their reply or handback"), "{got:?}");
-    assert!(got[0].contains("inspect the page before continuing"), "{got:?}");
+    assert!(got[0].contains("was NOT released"), "{got:?}");
+    assert!(got[0].contains("browser_snapshot"), "{got:?}");
+    assert!(got[0].contains("wait for the person's reply or handback"), "{got:?}");
     assert!(!r.boxes.has_page_watch("relay-watch-e2e"));
 
     // Arm another watch (timeout clamped to max 1800s), then cancel via normal browser_navigate call!
@@ -3942,6 +3986,7 @@ async fn watch_page_wakes_once_with_redacted_url_and_cancels_on_subsequent_brows
     let armed2: Value = serde_json::from_str(text_of(&c.recv().await)).unwrap();
     assert_eq!(armed2["timeout_seconds"], 1800);
     assert_eq!(armed2["on_reload"], true);
+    assert_eq!(armed2["on_dom_change"], true);
     assert!(r.boxes.has_page_watch("relay-watch-e2e"));
 
     c.send(call(5, "browser_navigate", "https://next.example")).await;
@@ -3967,6 +4012,8 @@ async fn watch_page_wakes_once_with_redacted_url_and_cancels_on_subsequent_brows
     c.send(watch_page_call(10, json!({"notify_on_timeout": "yes"}))).await;
     assert_eq!(c.recv().await["result"]["isError"], true);
     c.send(watch_page_call(11, json!({"on_reload": "yes"}))).await;
+    assert_eq!(c.recv().await["result"]["isError"], true);
+    c.send(watch_page_call(12, json!({"on_dom_change": "yes"}))).await;
     assert_eq!(c.recv().await["result"]["isError"], true);
 }
 
@@ -4005,12 +4052,14 @@ async fn hand_to_person_auto_watch_wakes_without_releasing_hold_and_pauses_durin
     let mut c = r.open().await;
     c.start().await;
 
-    // 1. Hand to person with default watch_for_change=true: phone approval transitions page -> wakes bot while preserving the hold.
+    // 1. Hand to person with default watch_for_change=true: phone approval transitions page ->
+    //    automatically releases the matching WaitingForPerson hold and wakes bot to continue immediately.
     c.send(hand_to_person_call(2, Some("Approve Google prompt on phone"), Some(0)))
         .await;
     let handed: Value = serde_json::from_str(text_of(&c.recv().await)).unwrap();
     assert_eq!(handed["waiting_for_person"], true);
     assert_eq!(handed["watching"], true);
+    assert!(handed["watch_error"].is_null(), "{handed}");
     assert_eq!(
         handed["baseline_url"],
         "https://accounts.google.com/signin/v2/challenge/dp"
@@ -4019,6 +4068,13 @@ async fn hand_to_person_auto_watch_wakes_without_releasing_hold_and_pauses_durin
     // Refused browser_navigate from another task while waiting MUST NOT cancel the active watch!
     c.send(call(3, "browser_navigate", "hijack")).await;
     assert_eq!(c.recv().await["result"]["isError"], true);
+    assert!(r.boxes.has_page_watch(bot));
+
+    // Read-only browser_snapshot works while waiting (without Take Control) and keeps the watch armed!
+    c.send(call(31, "browser_snapshot", "peek-while-waiting")).await;
+    let peek = c.recv().await;
+    assert!(peek["result"].get("isError").is_none(), "{peek}");
+    assert_eq!(text_of(&peek), "peek-while-waiting");
     assert!(r.boxes.has_page_watch(bot));
 
     // Konrad taps "Yes, it's me" on his phone (no Take Control clicked!) -> page redirects.
@@ -4034,17 +4090,27 @@ async fn hand_to_person_auto_watch_wakes_without_releasing_hold_and_pauses_durin
         assert!(tokio::time::Instant::now() < deadline, "auto-watch never woke bot");
         tokio::time::sleep(Duration::from_millis(15)).await;
     }
-    assert!(cleanup::handoff(&r.data(), bot).unwrap().is_some());
+    assert!(
+        cleanup::handoff(&r.data(), bot).unwrap().is_none(),
+        "positive transition must release scoped WaitingForPerson hold"
+    );
     assert!(!r.boxes.has_page_watch(bot));
     let wake = notices.lock().unwrap().remove(0);
     assert!(wake.contains("https://myaccount.google.com/"), "{wake}");
     assert!(!wake.contains("pli=1"), "{wake}");
     assert!(wake.contains("Approve Google prompt on phone"), "{wake}");
+    assert!(wake.contains("waiting-for-person hold has been released"), "{wake}");
+    assert!(wake.contains("browser_snapshot"), "{wake}");
 
-    // A redirect alone cannot authorize an unrelated mission to take over.
+    // Hold was released, so both browser_snapshot and mutating calls succeed immediately!
     c.send(call(4, "browser_snapshot", "after-2fa")).await;
     let snap = c.recv().await;
-    assert_eq!(snap["result"]["isError"], true, "{snap}");
+    assert!(snap["result"].get("isError").is_none(), "{snap}");
+    assert_eq!(text_of(&snap), "after-2fa");
+    c.send(call(41, "browser_click", "continue-btn")).await;
+    let clicked = c.recv().await;
+    assert!(clicked["result"].get("isError").is_none(), "{clicked}");
+    assert_eq!(text_of(&clicked), "continue-btn");
 
     // 2. Opt-out via watch_for_change: false arms no watcher.
     c.send(json!({
@@ -4088,6 +4154,10 @@ async fn hand_to_person_auto_watch_wakes_without_releasing_hold_and_pauses_durin
         notices.lock().unwrap().is_empty(),
         "auto-watch MUST NOT wake bot while person holds Take Control"
     );
+    assert!(
+        cleanup::handoff(&r.data(), bot).unwrap().is_some(),
+        "Take Control must preserve WaitingForPerson hold"
+    );
 
     // Person finishes and hands back -> watch cancels cleanly without duplicate notice.
     drop(held);
@@ -4107,4 +4177,179 @@ async fn hand_to_person_auto_watch_wakes_without_releasing_hold_and_pauses_durin
         !r.boxes.has_page_watch(bot),
         "box stop must cancel active page watch"
     );
+}
+
+#[tokio::test]
+async fn hand_to_person_retry_abort_clears_watch_error_and_never_clobbers_newer_handoff() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    let bot = "relay-hand-retry-guard";
+    let r = rig(bot).await;
+    let _ = r.boxes.watch_timings.set(fast_watch_timings());
+    let key = crate::desktop::Screen::Box { bot: bot.into() }.key();
+
+    let human_replied = Arc::new(AtomicBool::new(false));
+    {
+        let human_replied = human_replied.clone();
+        r.boxes.set_asked(Arc::new(move |_, _| {
+            ("Operator".into(), human_replied.load(Ordering::SeqCst))
+        }));
+    }
+
+    #[derive(Clone, Copy)]
+    enum ProbeMode {
+        FailOnceThenOk,
+        AbortOnReplyDuringRetry,
+        AbortOnTakeControlDuringRetry,
+        SupersedeHandoffDuringRetry,
+    }
+
+    let mode = Arc::new(StdMutex::new(ProbeMode::FailOnceThenOk));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let held_control: Arc<StdMutex<Option<crate::desktop::Control>>> =
+        Arc::new(StdMutex::new(None));
+    let newer_handoff_slot: Arc<StdMutex<Option<crate::browser_box::WaitingForPerson>>> =
+        Arc::new(StdMutex::new(None));
+    {
+        let mode = mode.clone();
+        let calls = calls.clone();
+        let human_replied = human_replied.clone();
+        let held_control = held_control.clone();
+        let key = key.clone();
+        let data = r.data();
+        let newer_handoff_slot = newer_handoff_slot.clone();
+        let _ = r.boxes.page_probe.set(Arc::new(move |_, _| {
+            let n = calls.fetch_add(1, Ordering::SeqCst) + 1;
+            let cur_mode = *mode.lock().unwrap();
+            match cur_mode {
+                ProbeMode::FailOnceThenOk => {
+                    if n == 1 {
+                        Err("transient CDP hiccup".into())
+                    } else {
+                        Ok(fake_page_tab(
+                            "T1",
+                            "https://bank.example/2fa",
+                            "2FA",
+                            None,
+                            None,
+                        ))
+                    }
+                }
+                ProbeMode::AbortOnReplyDuringRetry => {
+                    if n == 1 {
+                        let human_replied = human_replied.clone();
+                        tokio::spawn(async move {
+                            tokio::time::sleep(Duration::from_millis(2)).await;
+                            human_replied.store(true, Ordering::SeqCst);
+                        });
+                    }
+                    Err("transient CDP hiccup".into())
+                }
+                ProbeMode::AbortOnTakeControlDuringRetry => {
+                    if n == 1 {
+                        let guard = crate::desktop::acquire(key.clone()).unwrap();
+                        *held_control.lock().unwrap() = Some(guard);
+                    }
+                    Err("transient CDP hiccup".into())
+                }
+                ProbeMode::SupersedeHandoffDuringRetry => {
+                    if n == 1 {
+                        let cur = cleanup::handoff(&data, bot).unwrap().unwrap();
+                        let newer = crate::browser_box::WaitingForPerson {
+                            since_ms: cur.since_ms + 5_000,
+                            handback_seq: cur.handback_seq,
+                            reason: Some("Newer handoff".into()),
+                            tab_index: cur.tab_index,
+                            door_digest: cur.door_digest,
+                        };
+                        cleanup::hold(&data, bot, &newer).unwrap();
+                        *newer_handoff_slot.lock().unwrap() = Some(newer);
+                        Err("transient CDP hiccup".into())
+                    } else {
+                        Ok(fake_page_tab(
+                            "T1",
+                            "https://bank.example/2fa",
+                            "2FA",
+                            None,
+                            None,
+                        ))
+                    }
+                }
+            }
+        }));
+    }
+
+    let mut c = r.open().await;
+    c.start().await;
+
+    // 1. Normal transient failure retries after ARM_WATCH_RETRY_DELAY and arms cleanly.
+    c.send(hand_to_person_call(1, Some("Retry succeeds"), None)).await;
+    let ok_retry: Value = serde_json::from_str(text_of(&c.recv().await)).unwrap();
+    assert_eq!(ok_retry["watching"], true, "{ok_retry}");
+    assert!(ok_retry["watch_error"].is_null(), "{ok_retry}");
+    assert!(calls.load(Ordering::SeqCst) >= 2);
+    assert!(r.boxes.has_page_watch(bot));
+    r.boxes.release_handoff(&r.data(), bot).await.unwrap();
+
+    // 2. Human reply arriving during retry sleep aborts retry AND clears watch_error (no false warning).
+    calls.store(0, Ordering::SeqCst);
+    *mode.lock().unwrap() = ProbeMode::AbortOnReplyDuringRetry;
+    c.send(hand_to_person_call(2, Some("Reply during retry"), None)).await;
+    let reply_abort: Value = serde_json::from_str(text_of(&c.recv().await)).unwrap();
+    assert_eq!(reply_abort["watching"], false, "{reply_abort}");
+    assert!(
+        reply_abort["watch_error"].is_null(),
+        "retry abort on human reply must clear watch_error: {reply_abort}"
+    );
+    assert!(
+        !reply_abort["message"]
+            .as_str()
+            .unwrap()
+            .contains("Warning: auto-watch could not be armed"),
+        "must not emit false watch_error warning: {reply_abort}"
+    );
+    assert!(!r.boxes.has_page_watch(bot));
+    human_replied.store(false, Ordering::SeqCst);
+    r.boxes.release_handoff(&r.data(), bot).await.unwrap();
+
+    // 3. Take Control during retry aborts retry AND clears watch_error.
+    calls.store(0, Ordering::SeqCst);
+    *mode.lock().unwrap() = ProbeMode::AbortOnTakeControlDuringRetry;
+    c.send(hand_to_person_call(3, Some("Take Control during retry"), None)).await;
+    let tc_abort: Value = serde_json::from_str(text_of(&c.recv().await)).unwrap();
+    assert_eq!(tc_abort["watching"], false, "{tc_abort}");
+    assert!(
+        tc_abort["watch_error"].is_null(),
+        "retry abort on Take Control must clear watch_error: {tc_abort}"
+    );
+    assert!(
+        !tc_abort["message"]
+            .as_str()
+            .unwrap()
+            .contains("Warning: auto-watch could not be armed"),
+        "must not emit false watch_error warning: {tc_abort}"
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert!(!r.boxes.has_page_watch(bot));
+    held_control.lock().unwrap().take();
+    r.boxes.release_handoff(&r.data(), bot).await.unwrap();
+
+    // 4. Newer handoff replacing WaitingForPerson during retry aborts cleanly without clobbering.
+    calls.store(0, Ordering::SeqCst);
+    *mode.lock().unwrap() = ProbeMode::SupersedeHandoffDuringRetry;
+    c.send(hand_to_person_call(4, Some("Old handoff"), None)).await;
+    let superseded: Value = serde_json::from_str(text_of(&c.recv().await)).unwrap();
+    assert_eq!(superseded["watching"], false, "{superseded}");
+    assert!(
+        superseded["watch_error"].is_null(),
+        "superseded handoff retry must clear watch_error: {superseded}"
+    );
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        1,
+        "stale retry must not probe again after handoff was superseded"
+    );
+    assert!(!r.boxes.has_page_watch(bot));
+    let expected_newer = newer_handoff_slot.lock().unwrap().clone();
+    assert_eq!(cleanup::handoff(&r.data(), bot).unwrap(), expected_newer);
 }
