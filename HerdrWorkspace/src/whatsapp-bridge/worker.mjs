@@ -32,7 +32,6 @@ export const IMAGE_MIMETYPES = new Set([
   "image/jpeg",
   "image/png",
   "image/webp",
-  "image/gif",
 ]);
 
 export function parseBoolFlag(raw, defaultValue = true) {

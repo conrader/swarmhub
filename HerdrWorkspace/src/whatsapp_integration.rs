@@ -23,11 +23,12 @@ use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     fs::{self, File, OpenOptions},
-    io::{self, Read},
-    os::unix::fs::OpenOptionsExt,
-    path::Path as FsPath,
+    io::{self, Read, Write},
+    path::{Path as FsPath, PathBuf},
     sync::{Arc, Mutex, OnceLock},
 };
+#[cfg(unix)]
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 
 const MAX_CHATS_LIMIT: usize = 50;
 const DEFAULT_CHATS_LIMIT: usize = 20;
@@ -82,7 +83,7 @@ pub(crate) const SEND_CLI_USAGE: &str = "Usage:
 Send a WhatsApp message or file attachment directly (requires 'read_send' or 'send_only' grant):
   CHAT_JID          Destination JID (e.g. 15551234567@s.whatsapp.net, 123456789012345@lid, or 120363...@g.us)
   BODY              Message text, or optional caption when --file PATH is provided
-  --file PATH       Attach a local image, PDF, or document (max 25 MiB)
+  --file PATH       Attach a local image, PDF, or document (max 25 MiB; relative CLI paths resolve against cwd; MCP/API requires an absolute path)
   --filename NAME   Override the display filename for --file PATH
   --account ID      WhatsApp account ID or label when multiple accounts are granted
   --recipient NAME  Optional human-readable recipient or group name
@@ -460,8 +461,40 @@ fn sanitize_attachment_filename(raw: &str) -> String {
     }
 }
 
+fn lexically_normalize_path(raw: &str) -> String {
+    let replaced = raw.trim().replace('\\', "/");
+    let is_abs = replaced.starts_with('/');
+    let mut stack: Vec<&str> = Vec::new();
+    for segment in replaced.split('/') {
+        if segment.is_empty() || segment == "." {
+            continue;
+        }
+        if segment == ".." {
+            if is_abs {
+                stack.pop();
+            } else if let Some(&last) = stack.last()
+                && last != ".."
+                && last != "~"
+            {
+                stack.pop();
+            } else {
+                stack.push("..");
+            }
+        } else {
+            stack.push(segment);
+        }
+    }
+    if is_abs {
+        format!("/{}", stack.join("/"))
+    } else if stack.is_empty() {
+        ".".to_owned()
+    } else {
+        stack.join("/")
+    }
+}
+
 fn is_blocked_attachment_path(raw: &str) -> bool {
-    let normalized = raw.trim().replace('\\', "/");
+    let normalized = lexically_normalize_path(raw);
     let lower = normalized.to_ascii_lowercase();
     let without_tilde = lower
         .strip_prefix("~/")
@@ -651,11 +684,60 @@ fn infer_mime_type(path: &FsPath, file_name: &str, head: &[u8]) -> &'static str 
     }
 }
 
+struct SpoolFileGuard {
+    path: PathBuf,
+}
+
+impl Drop for SpoolFileGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+struct StagedAttachment {
+    attachment: OutboundAttachment,
+    _spool_guard: SpoolFileGuard,
+}
+
+fn read_head_bytes(file: &mut File, buf: &mut [u8]) -> io::Result<usize> {
+    let mut total = 0;
+    while total < buf.len() {
+        match file.read(&mut buf[total..]) {
+            Ok(0) => break,
+            Ok(n) => total += n,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(total)
+}
+
+fn is_protected_state_subpath(path: &FsPath, state_dir: &FsPath) -> bool {
+    let sd_norm = state_dir.to_str().map(lexically_normalize_path);
+    let canon_sd = fs::canonicalize(state_dir).ok();
+    for protected in ["whatsapp", "vault", "browser_box"] {
+        if path.starts_with(state_dir.join(protected)) {
+            return true;
+        }
+        if let Some(ref sd_n) = sd_norm
+            && path.starts_with(FsPath::new(sd_n).join(protected))
+        {
+            return true;
+        }
+        if let Some(ref csd) = canon_sd
+            && path.starts_with(csd.join(protected))
+        {
+            return true;
+        }
+    }
+    false
+}
+
 fn validate_attachment_file(
     raw_path: &str,
     raw_filename: Option<&str>,
     state_dir: Option<&FsPath>,
-) -> Result<OutboundAttachment, String> {
+) -> Result<StagedAttachment, String> {
     if raw_path.trim().is_empty() {
         return Err("Attachment file_path must not be empty.".into());
     }
@@ -663,7 +745,19 @@ fn validate_attachment_file(
         return Err("Attachment file_path contains invalid control characters.".into());
     }
     let trimmed = raw_path.trim();
-    if is_blocked_attachment_path(trimmed) {
+    let lexical_normalized = lexically_normalize_path(trimmed);
+    if is_blocked_attachment_path(&lexical_normalized) {
+        return Err("Attachment path is blocked for security reasons.".into());
+    }
+    if !FsPath::new(trimmed).is_absolute() {
+        return Err(
+            "Attachment file_path must be an absolute path (for CLI usage, relative --file paths are resolved automatically against your current directory)."
+                .into(),
+        );
+    }
+    if let Some(sd) = state_dir
+        && is_protected_state_subpath(FsPath::new(&lexical_normalized), sd)
+    {
         return Err("Attachment path is blocked for security reasons.".into());
     }
 
@@ -696,19 +790,19 @@ fn validate_attachment_file(
         return Err("Attachment path is blocked for security reasons.".into());
     }
     if let Some(sd) = state_dir
-        && let Ok(canon_sd) = fs::canonicalize(sd)
+        && is_protected_state_subpath(&canonical, sd)
     {
-        for protected in ["whatsapp", "vault", "browser_box"] {
-            if canonical.starts_with(canon_sd.join(protected)) {
-                return Err("Attachment path is blocked for security reasons.".into());
-            }
-        }
+        return Err("Attachment path is blocked for security reasons.".into());
     }
 
-    // Open with O_NOFOLLOW | O_NONBLOCK to prevent symlink races and FIFO blocking.
-    let mut file = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+    // On Unix, open with O_NOFOLLOW | O_NONBLOCK to prevent symlink races and FIFO blocking.
+    let mut open_opts = OpenOptions::new();
+    open_opts.read(true);
+    #[cfg(unix)]
+    {
+        open_opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let mut file = open_opts
         .open(&canonical)
         .map_err(|err| match err.kind() {
             io::ErrorKind::NotFound => "Attachment file not found.".to_owned(),
@@ -724,7 +818,61 @@ fn validate_attachment_file(
                 .into(),
         );
     }
-    let size_bytes = meta.len();
+    let initial_size = meta.len();
+    if initial_size == 0 {
+        return Err("Attachment file is empty (0 bytes).".into());
+    }
+    if initial_size > MAX_ATTACHMENT_BYTES {
+        return Err(format!(
+            "Attachment file exceeds the 25 MiB limit ({initial_size} bytes)."
+        ));
+    }
+
+    // Read magic-byte header and copy bounded bytes from THIS exact open handle into a private
+    // 0600 spool file so worker.mjs never reopens the caller-controlled path (closes TOCTOU gap).
+    let mut head = [0u8; 64];
+    let head_len = read_head_bytes(&mut file, &mut head)
+        .map_err(|_| "Could not read attachment file.".to_owned())?;
+    if head_len == 0 {
+        return Err("Attachment file is empty (0 bytes).".into());
+    }
+
+    let spool_dir = match state_dir {
+        Some(sd) => {
+            let dir = sd.join("whatsapp").join("outbound-spool");
+            fs::create_dir_all(&dir)
+                .map_err(|_| "Could not create private attachment spool directory.".to_owned())?;
+            #[cfg(unix)]
+            {
+                let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
+            }
+            dir
+        }
+        None => std::env::temp_dir(),
+    };
+    let spool_path = spool_dir.join(format!("wa-spool-{}.tmp", random_hex_id()));
+    let spool_path_str = spool_path
+        .to_str()
+        .ok_or_else(|| "Attachment spool path must be valid UTF-8.".to_owned())?
+        .to_owned();
+    let mut spool_opts = OpenOptions::new();
+    spool_opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        spool_opts.mode(0o600);
+    }
+    let mut spool_file = spool_opts
+        .open(&spool_path)
+        .map_err(|_| "Could not create private attachment spool file.".to_owned())?;
+    let spool_guard = SpoolFileGuard { path: spool_path };
+
+    spool_file
+        .write_all(&head[..head_len])
+        .map_err(|_| "Could not write attachment spool file.".to_owned())?;
+    let remaining_limit = (MAX_ATTACHMENT_BYTES + 1).saturating_sub(head_len as u64);
+    let copied_rest = io::copy(&mut file.take(remaining_limit), &mut spool_file)
+        .map_err(|_| "Could not copy attachment into private spool file.".to_owned())?;
+    let size_bytes = (head_len as u64).saturating_add(copied_rest);
     if size_bytes == 0 {
         return Err("Attachment file is empty (0 bytes).".into());
     }
@@ -733,11 +881,10 @@ fn validate_attachment_file(
             "Attachment file exceeds the 25 MiB limit ({size_bytes} bytes)."
         ));
     }
-
-    let mut head = [0u8; 64];
-    let n = file
-        .read(&mut head)
-        .map_err(|_| "Could not read attachment file.".to_owned())?;
+    spool_file
+        .flush()
+        .map_err(|_| "Could not flush attachment spool file.".to_owned())?;
+    drop(spool_file);
 
     let file_name = match explicit_name {
         Some(name) => name,
@@ -750,22 +897,22 @@ fn validate_attachment_file(
         }
     };
 
-    let mimetype = infer_mime_type(&canonical, &file_name, &head[..n]);
-    let media_type = if matches!(
-        mimetype,
-        "image/jpeg" | "image/png" | "image/webp" | "image/gif"
-    ) {
+    let mimetype = infer_mime_type(&canonical, &file_name, &head[..head_len]);
+    let media_type = if matches!(mimetype, "image/jpeg" | "image/png" | "image/webp") {
         "image"
     } else {
         "document"
     };
 
-    Ok(OutboundAttachment {
-        file_path: canonical_str.to_owned(),
-        mimetype: mimetype.to_owned(),
-        file_name,
-        media_type: media_type.to_owned(),
-        size_bytes,
+    Ok(StagedAttachment {
+        attachment: OutboundAttachment {
+            file_path: spool_path_str,
+            mimetype: mimetype.to_owned(),
+            file_name,
+            media_type: media_type.to_owned(),
+            size_bytes,
+        },
+        _spool_guard: spool_guard,
     })
 }
 
@@ -1583,7 +1730,7 @@ fn check_send_guards(
             if normalize_dedup_body(&prior) == target_norm {
                 return Err((
                     StatusCode::CONFLICT,
-                    "Duplicate WhatsApp message blocked: identical text was sent to this chat within the last 10 minutes."
+                    "Duplicate WhatsApp message blocked: identical message or attachment was sent to this chat within the last 10 minutes."
                         .to_owned(),
                 ));
             }
@@ -2945,7 +3092,7 @@ pub(crate) fn mcp_definitions() -> Vec<Value> {
                 "properties": {
                     "chat_jid": { "type": "string", "description": "Destination WhatsApp chat JID (e.g. 15551234567@s.whatsapp.net, 123456789012345@lid, or 120363...@g.us)." },
                     "body": { "type": "string", "description": "Optional plain-text message body or media caption (required when file_path is omitted)." },
-                    "file_path": { "type": "string", "description": "Optional local file path to an image, PDF, or document to attach (max 25 MiB)." },
+                    "file_path": { "type": "string", "description": "Optional absolute local file path to an image, PDF, or document to attach (max 25 MiB)." },
                     "filename": { "type": "string", "description": "Optional display filename override for the attached file (defaults to the file's basename)." },
                     "recipient_name": { "type": "string", "description": "Optional human-readable recipient or group name." },
                     "reply_to": { "type": "string", "description": "Optional WhatsApp message ID to quote-reply to." },
@@ -3503,7 +3650,7 @@ pub(crate) async fn execute_bot_command_for_launch(
             account_id,
             chat_jid,
             recipient_name,
-            body,
+            body: raw_body,
             reply_to,
             file_path,
             filename,
@@ -3517,14 +3664,15 @@ pub(crate) async fn execute_bot_command_for_launch(
             if !has_file && filename.is_some() {
                 return Err("`filename` requires `file_path`.".into());
             }
-            if !has_file && body.trim().is_empty() {
+            if !has_file && raw_body.trim().is_empty() {
                 return Err("Provide a non-empty `body` or `file_path` to send.".into());
             }
             let validated_body = if has_file {
-                validate_optional_caption(&body)?
+                validate_optional_caption(&raw_body)?
             } else {
-                validate_draft_body(&body)?
+                validate_draft_body(&raw_body)?
             };
+            drop(raw_body);
 
             // Verify direct-send authorization before touching the filesystem (no file-existence oracle).
             {
@@ -3544,7 +3692,7 @@ pub(crate) async fn execute_bot_command_for_launch(
                 }
             }
 
-            let attachment = match file_path.as_deref() {
+            let staged_attachment = match file_path.as_deref() {
                 Some(raw_path) => Some(validate_attachment_file(
                     raw_path,
                     filename.as_deref(),
@@ -3552,8 +3700,8 @@ pub(crate) async fn execute_bot_command_for_launch(
                 )?),
                 None => None,
             };
-            let audit_body = match attachment.as_ref() {
-                Some(att) => format_attachment_audit_body(&validated_body, att),
+            let audit_body = match staged_attachment.as_ref() {
+                Some(staged) => format_attachment_audit_body(&validated_body, &staged.attachment),
                 None => validated_body.clone(),
             };
 
@@ -3578,6 +3726,8 @@ pub(crate) async fn execute_bot_command_for_launch(
                         "Permission denied: group chat sending is disabled for this bot.".into(),
                     );
                 }
+                check_send_guards(&tx, &grant.account_id, &chat_jid, &draft_id, &audit_body, ts)
+                    .map_err(|(_status, reason)| reason)?;
                 let recipient = if access_allows_read(&grant.access) {
                     tx.query_row(
                         "SELECT name FROM whatsapp_chats WHERE account_id = ?1 AND jid = ?2",
@@ -3619,7 +3769,9 @@ pub(crate) async fn execute_bot_command_for_launch(
                 (grant, recipient)
             };
 
-            let attachment_arg = attachment.as_ref().map(|att| (att, validated_body.as_str()));
+            let attachment_arg = staged_attachment
+                .as_ref()
+                .map(|staged| (&staged.attachment, validated_body.as_str()));
             match execute_claimed_draft(
                 history,
                 bridge,
@@ -3645,16 +3797,16 @@ pub(crate) async fn execute_bot_command_for_launch(
                         "decided_by": sent.decided_by,
                         "sent_ms": sent.sent_ms,
                     });
-                    if let Some(att) = attachment.as_ref()
+                    if let Some(staged) = staged_attachment.as_ref()
                         && let Some(obj) = out.as_object_mut()
                     {
                         obj.insert(
                             "attachment".to_owned(),
                             json!({
-                                "file_name": att.file_name,
-                                "mimetype": att.mimetype,
-                                "media_type": att.media_type,
-                                "size_bytes": att.size_bytes,
+                                "file_name": staged.attachment.file_name,
+                                "mimetype": staged.attachment.mimetype,
+                                "media_type": staged.attachment.media_type,
+                                "size_bytes": staged.attachment.size_bytes,
                             }),
                         );
                     }
@@ -3699,13 +3851,67 @@ pub(crate) fn cli_help_text(args: &[String]) -> Option<&'static str> {
     None
 }
 
+fn resolve_cli_command_paths_with_cwd(command: &mut Command, cwd: &FsPath) -> Result<(), String> {
+    if let Command::Send {
+        file_path: Some(raw_path),
+        ..
+    } = command
+    {
+        let trimmed = raw_path.trim();
+        if trimmed.is_empty() {
+            return Err("Missing value after --file.".into());
+        }
+        let updated = if !FsPath::new(trimmed).is_absolute() {
+            let resolved = cwd.join(trimmed);
+            resolved
+                .to_str()
+                .ok_or_else(|| "Resolved --file path must be valid UTF-8.".to_owned())?
+                .to_owned()
+        } else {
+            trimmed.to_owned()
+        };
+        *raw_path = updated;
+    }
+    Ok(())
+}
+
+fn resolve_cli_command_paths(command: &mut Command) -> Result<(), String> {
+    let needs_cwd = matches!(
+        command,
+        Command::Send {
+            file_path: Some(raw_path),
+            ..
+        } if !FsPath::new(raw_path.trim()).is_absolute()
+    );
+    if needs_cwd {
+        let cwd = std::env::current_dir().map_err(|_| {
+            "Could not determine current working directory to resolve --file path.".to_owned()
+        })?;
+        resolve_cli_command_paths_with_cwd(command, &cwd)
+    } else if let Command::Send {
+        file_path: Some(raw_path),
+        ..
+    } = command
+    {
+        let trimmed = raw_path.trim().to_owned();
+        if trimmed.is_empty() {
+            return Err("Missing value after --file.".into());
+        }
+        *raw_path = trimmed;
+        Ok(())
+    } else {
+        Ok(())
+    }
+}
+
 pub(crate) fn cli() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().skip(2).collect();
     if let Some(help) = cli_help_text(&args) {
         println!("{help}");
         return Ok(());
     }
-    let command = parse_cli(&args)?;
+    let mut command = parse_cli(&args)?;
+    resolve_cli_command_paths(&mut command)?;
     let timeout = match &command {
         Command::Send { file_path: Some(_), .. } => std::time::Duration::from_secs(150),
         _ => std::time::Duration::from_secs(60),
@@ -7763,21 +7969,24 @@ mod tests {
         let files_dir = tempfile::tempdir().unwrap();
         let pdf_path = files_dir.path().join("synthetic-report.pdf");
         let png_path = files_dir.path().join("synthetic-chart.png");
+        let gif_path = files_dir.path().join("synthetic-anim.gif");
         let empty_path = files_dir.path().join("empty.pdf");
         let huge_path = files_dir.path().join("oversize.bin");
+        #[cfg(unix)]
         let link_path = files_dir.path().join("symlink.pdf");
 
-        fs::write(&pdf_path, b"%PDF-1.4\n%synthetic test pdf\n").unwrap();
-        fs::write(
-            &png_path,
-            b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01",
-        )
-        .unwrap();
+        let pdf_bytes = b"%PDF-1.4\n%synthetic test pdf\n";
+        let png_bytes = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01";
+        let gif_bytes = b"GIF89a\x01\x00\x01\x00\x00\x00\x00;";
+        fs::write(&pdf_path, pdf_bytes).unwrap();
+        fs::write(&png_path, png_bytes).unwrap();
+        fs::write(&gif_path, gif_bytes).unwrap();
         fs::write(&empty_path, b"").unwrap();
         {
             let f = File::create(&huge_path).unwrap();
             f.set_len(MAX_ATTACHMENT_BYTES + 1).unwrap();
         }
+        #[cfg(unix)]
         std::os::unix::fs::symlink(&pdf_path, &link_path).unwrap();
 
         let factory = MockTransportFactory::new();
@@ -7812,12 +8021,23 @@ mod tests {
             now(),
         );
 
-        // 1. CLI parsing & help tests
+        // 1. CLI parsing, help, MCP schema, and relative --file resolution
         assert!(CLI_USAGE.contains("--file PATH"));
         assert!(CLI_USAGE.contains("--filename NAME"));
         let send_help = cli_help_text(&["send".into(), "--help".into()]).unwrap();
         assert!(send_help.contains("--file PATH"));
         assert!(send_help.contains("--filename NAME"));
+        assert!(send_help.contains("absolute path"));
+        let send_tool = mcp_definitions()
+            .into_iter()
+            .find(|t| t["name"] == "whatsapp_send")
+            .unwrap();
+        assert!(
+            send_tool["inputSchema"]["properties"]["file_path"]["description"]
+                .as_str()
+                .unwrap()
+                .contains("absolute")
+        );
         assert_eq!(
             parse_cli(&[
                 "send".into(),
@@ -7861,6 +8081,34 @@ mod tests {
         );
         assert!(parse_cli(&["send".into(), "15550001234@s.whatsapp.net".into()]).is_err());
 
+        let mut rel_cmd = parse_cli(&[
+            "send".into(),
+            "--file".into(),
+            "./synthetic-report.pdf".into(),
+            "123456789012345@lid".into(),
+        ])
+        .unwrap();
+        resolve_cli_command_paths_with_cwd(&mut rel_cmd, files_dir.path()).unwrap();
+        assert_eq!(
+            rel_cmd,
+            Command::Send {
+                account_id: None,
+                chat_jid: "123456789012345@lid".into(),
+                recipient_name: None,
+                body: String::new(),
+                reply_to: None,
+                file_path: Some(
+                    files_dir
+                        .path()
+                        .join("./synthetic-report.pdf")
+                        .to_str()
+                        .unwrap()
+                        .into()
+                ),
+                filename: None,
+            }
+        );
+
         // 2. Grant rejection (`read_draft` and `read`)
         for denied_bot in [&drafter, &reader] {
             let err = execute_bot_command(
@@ -7882,7 +8130,7 @@ mod tests {
             assert!(err.contains("requires 'read_send' or 'send_only'"), "{err}");
         }
 
-        // 3. Validation failures
+        // 3. Validation failures, relative-path rejection, and lexical blocked-path non-oracle
         let missing_both = execute_bot_command(
             &history,
             &bridge,
@@ -7901,18 +8149,46 @@ mod tests {
         .unwrap_err();
         assert!(missing_both.contains("body") && missing_both.contains("file_path"), "{missing_both}");
 
-        for (label, bad_path, expected) in [
+        assert_eq!(lexically_normalize_path("/tmp/../etc/hosts"), "/etc/hosts");
+        assert_eq!(lexically_normalize_path("//etc/hosts"), "/etc/hosts");
+        assert_eq!(
+            lexically_normalize_path("///private//etc/./does-not-exist"),
+            "/private/etc/does-not-exist"
+        );
+
+        let mut bad_cases: Vec<(&str, String, &str)> = vec![
+            ("relative path", "relative/synthetic-report.pdf".to_owned(), "absolute path"),
             ("missing file", files_dir.path().join("does-not-exist.pdf").to_str().unwrap().to_owned(), "not found"),
             ("directory", files_dir.path().to_str().unwrap().to_owned(), "regular file"),
-            ("symlink", link_path.to_str().unwrap().to_owned(), "symbolic link"),
             ("empty", empty_path.to_str().unwrap().to_owned(), "empty"),
-            ("oversize", huge_path.to_str().unwrap().to_owned(), "25 MiB"),
+            ("oversize", huge_path.to_str().unwrap().to_owned(), "25 mib"),
             ("ssh key", "~/.ssh/id_rsa".to_owned(), "blocked"),
             ("vault key", "~/.config/swarmhub-herdr/vault.key".to_owned(), "blocked"),
             ("etc shadow", "/etc/shadow".to_owned(), "blocked"),
             ("private etc", "/private/etc/passwd".to_owned(), "blocked"),
+            ("dotdot etc hosts", "/tmp/../etc/hosts".to_owned(), "blocked"),
+            ("double slash etc hosts", "//etc/hosts".to_owned(), "blocked"),
+            ("dotdot nonexistent etc", "/tmp/../etc/nonexistent-oracle-probe".to_owned(), "blocked"),
+            ("double slash nonexistent etc", "//etc/nonexistent-oracle-probe".to_owned(), "blocked"),
             ("sqlite db", history.file().to_str().unwrap().to_owned(), "blocked"),
-        ] {
+            (
+                "state whatsapp nonexistent",
+                history
+                    .file()
+                    .parent()
+                    .unwrap()
+                    .join("whatsapp")
+                    .join("does-not-exist")
+                    .to_str()
+                    .unwrap()
+                    .to_owned(),
+                "blocked",
+            ),
+        ];
+        #[cfg(unix)]
+        bad_cases.push(("symlink", link_path.to_str().unwrap().to_owned(), "symbolic link"));
+
+        for (label, bad_path, expected) in bad_cases {
             let err = execute_bot_command(
                 &history,
                 &bridge,
@@ -7935,11 +8211,45 @@ mod tests {
             );
         }
 
-        // 4. Successful PDF (no caption, custom filename, @lid JID) + PNG (with caption, default filename)
+        // 4. Direct TOCTOU safety & RAII spool cleanup verification
+        {
+            let toctou_src = files_dir.path().join("toctou-target.pdf");
+            let original_bytes = b"%PDF-1.4\n%original immutable snapshot\n";
+            fs::write(&toctou_src, original_bytes).unwrap();
+            let staged = validate_attachment_file(
+                toctou_src.to_str().unwrap(),
+                None,
+                history.file().parent(),
+            )
+            .unwrap();
+            let spool_path = PathBuf::from(&staged.attachment.file_path);
+            assert_ne!(spool_path, toctou_src);
+            assert!(spool_path.exists());
+            #[cfg(unix)]
+            {
+                let mode = fs::metadata(&spool_path).unwrap().permissions().mode() & 0o777;
+                assert_eq!(mode, 0o600, "spool file must be 0600, got {mode:o}");
+            }
+            // Mutate and delete original file after staging: spool copy stays untouched.
+            fs::write(&toctou_src, b"MUTATED AFTER VALIDATION").unwrap();
+            fs::remove_file(&toctou_src).unwrap();
+            assert_eq!(
+                fs::read(&spool_path).unwrap().as_slice(),
+                original_bytes.as_slice()
+            );
+            drop(staged);
+            assert!(
+                !spool_path.exists(),
+                "RAII SpoolFileGuard must delete spool file on drop"
+            );
+        }
+
+        // 5. End-to-end sends: PDF (dedup tested), plain-text + captioned PNG (non-collision & dedup),
+        //    and GIF classified as document.
         let factory_reply = factory.clone();
         let responder = tokio::spawn(async move {
             let mut captured = Vec::new();
-            for idx in 1..=2 {
+            for idx in 1..=4 {
                 let cmd = factory_reply
                     .next_command(account_id)
                     .await
@@ -7955,7 +8265,23 @@ mod tests {
                         media_kind,
                         ..
                     } => {
-                        captured.push((chat_jid, body, file_path, mimetype, file_name, media_kind));
+                        let spool_bytes = file_path.as_deref().map(|p| {
+                            #[cfg(unix)]
+                            {
+                                let mode = fs::metadata(p).unwrap().permissions().mode() & 0o777;
+                                assert_eq!(mode, 0o600, "spool file must be 0600");
+                            }
+                            fs::read(p).expect("spool file must exist while worker sends")
+                        });
+                        captured.push((
+                            chat_jid,
+                            body,
+                            file_path,
+                            mimetype,
+                            file_name,
+                            media_kind,
+                            spool_bytes,
+                        ));
                         factory_reply.emit(
                             account_id,
                             WorkerEvent::SendResult {
@@ -7995,6 +8321,45 @@ mod tests {
         assert_eq!(pdf_res["attachment"]["file_name"], "custom-report.pdf");
         assert_eq!(pdf_res["attachment"]["media_type"], "document");
 
+        // Duplicate attachment send within DEDUP_WINDOW_MS must be blocked (against audit_body).
+        let dup_pdf_err = execute_bot_command(
+            &history,
+            &bridge,
+            &sender,
+            Command::Send {
+                account_id: Some(account_id.into()),
+                chat_jid: "123456789012345@lid".into(),
+                recipient_name: Some("Synthetic Contact".into()),
+                body: String::new(),
+                reply_to: None,
+                file_path: Some(pdf_path.to_str().unwrap().into()),
+                filename: Some("custom-report.pdf".into()),
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(dup_pdf_err.contains("Duplicate"), "{dup_pdf_err}");
+
+        // Plain-text message followed by an attachment with the SAME caption must NOT collide.
+        let plain_res_json = execute_bot_command(
+            &history,
+            &bridge,
+            &sender,
+            Command::Send {
+                account_id: Some(account_id.into()),
+                chat_jid: "15550001234@s.whatsapp.net".into(),
+                recipient_name: None,
+                body: "Chart caption".into(),
+                reply_to: None,
+                file_path: None,
+                filename: None,
+            },
+        )
+        .await
+        .unwrap();
+        let plain_res: Value = serde_json::from_str(&plain_res_json).unwrap();
+        assert_eq!(plain_res["status"], "sent");
+
         let png_res_json = execute_bot_command(
             &history,
             &bridge,
@@ -8017,18 +8382,94 @@ mod tests {
         assert_eq!(png_res["attachment"]["file_name"], "synthetic-chart.png");
         assert_eq!(png_res["attachment"]["media_type"], "image");
 
+        // Duplicate captioned attachment to the same chat IS blocked.
+        let dup_png_err = execute_bot_command(
+            &history,
+            &bridge,
+            &sender,
+            Command::Send {
+                account_id: Some(account_id.into()),
+                chat_jid: "15550001234@s.whatsapp.net".into(),
+                recipient_name: None,
+                body: "Chart caption".into(),
+                reply_to: None,
+                file_path: Some(png_path.to_str().unwrap().into()),
+                filename: None,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(dup_png_err.contains("Duplicate"), "{dup_png_err}");
+
+        // GIF attachment must be classified as "document" (not "image").
+        let gif_res_json = execute_bot_command(
+            &history,
+            &bridge,
+            &sender,
+            Command::Send {
+                account_id: Some(account_id.into()),
+                chat_jid: "15550005678@s.whatsapp.net".into(),
+                recipient_name: None,
+                body: String::new(),
+                reply_to: None,
+                file_path: Some(gif_path.to_str().unwrap().into()),
+                filename: None,
+            },
+        )
+        .await
+        .unwrap();
+        let gif_res: Value = serde_json::from_str(&gif_res_json).unwrap();
+        assert_eq!(gif_res["status"], "sent");
+        assert_eq!(gif_res["attachment"]["mimetype"], "image/gif");
+        assert_eq!(gif_res["attachment"]["file_name"], "synthetic-anim.gif");
+        assert_eq!(gif_res["attachment"]["media_type"], "document");
+
         let sent = responder.await.unwrap();
         assert_eq!(sent[0].0, "123456789012345@lid");
         assert_eq!(sent[0].1, "");
+        let pdf_spool = sent[0].2.as_deref().unwrap();
+        assert_ne!(pdf_spool, pdf_path.to_str().unwrap());
+        assert!(pdf_spool.contains("outbound-spool"), "{pdf_spool}");
+        assert!(!FsPath::new(pdf_spool).exists(), "PDF spool file must be cleaned up");
         assert_eq!(sent[0].3.as_deref(), Some("application/pdf"));
         assert_eq!(sent[0].4.as_deref(), Some("custom-report.pdf"));
         assert_eq!(sent[0].5.as_deref(), Some("document"));
+        assert_eq!(sent[0].6.as_deref(), Some(pdf_bytes.as_slice()));
 
         assert_eq!(sent[1].0, "15550001234@s.whatsapp.net");
         assert_eq!(sent[1].1, "Chart caption");
-        assert_eq!(sent[1].3.as_deref(), Some("image/png"));
-        assert_eq!(sent[1].4.as_deref(), Some("synthetic-chart.png"));
-        assert_eq!(sent[1].5.as_deref(), Some("image"));
+        assert!(sent[1].2.is_none());
+
+        assert_eq!(sent[2].0, "15550001234@s.whatsapp.net");
+        assert_eq!(sent[2].1, "Chart caption");
+        let png_spool = sent[2].2.as_deref().unwrap();
+        assert!(!FsPath::new(png_spool).exists(), "PNG spool file must be cleaned up");
+        assert_eq!(sent[2].3.as_deref(), Some("image/png"));
+        assert_eq!(sent[2].4.as_deref(), Some("synthetic-chart.png"));
+        assert_eq!(sent[2].5.as_deref(), Some("image"));
+        assert_eq!(sent[2].6.as_deref(), Some(png_bytes.as_slice()));
+
+        assert_eq!(sent[3].0, "15550005678@s.whatsapp.net");
+        assert_eq!(sent[3].1, "");
+        let gif_spool = sent[3].2.as_deref().unwrap();
+        assert!(!FsPath::new(gif_spool).exists(), "GIF spool file must be cleaned up");
+        assert_eq!(sent[3].3.as_deref(), Some("image/gif"));
+        assert_eq!(sent[3].4.as_deref(), Some("synthetic-anim.gif"));
+        assert_eq!(sent[3].5.as_deref(), Some("document"));
+        assert_eq!(sent[3].6.as_deref(), Some(gif_bytes.as_slice()));
+
+        // Confirm outbound-spool directory has zero leftover files after sends & rejected duplicates.
+        let spool_dir = history
+            .file()
+            .parent()
+            .unwrap()
+            .join("whatsapp")
+            .join("outbound-spool");
+        let remaining: Vec<_> = fs::read_dir(&spool_dir).unwrap().collect();
+        assert!(
+            remaining.is_empty(),
+            "expected empty outbound-spool after sends, found {remaining:?}"
+        );
 
         // Verify persisted whatsapp_messages metadata
         let db = history.db().unwrap();

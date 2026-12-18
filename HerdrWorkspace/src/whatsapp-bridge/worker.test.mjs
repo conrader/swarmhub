@@ -432,10 +432,12 @@ test("executeSendCommand sends PDF documents, images, captions, and @lid/@g.us J
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "wa-worker-send-"));
   const pdfPath = path.join(tmpDir, "quarterly-summary.pdf");
   const pngPath = path.join(tmpDir, "chart.png");
+  const gifPath = path.join(tmpDir, "animation.gif");
   const emptyPath = path.join(tmpDir, "empty.pdf");
   const linkPath = path.join(tmpDir, "link.pdf");
   fs.writeFileSync(pdfPath, Buffer.from("%PDF-1.4\n%synthetic\n"));
   fs.writeFileSync(pngPath, Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00]));
+  fs.writeFileSync(gifPath, Buffer.from("GIF89a\x01\x00\x01\x00\x00\x00\x00;"));
   fs.writeFileSync(emptyPath, Buffer.alloc(0));
   fs.symlinkSync(pdfPath, linkPath);
 
@@ -546,7 +548,32 @@ test("executeSendCommand sends PDF documents, images, captions, and @lid/@g.us J
       },
     });
 
-    // 4. Reject empty file, symlink, directory, and missing body+file
+    // 4. GIF is sent as a document (not imageMessage) even without explicit media_kind
+    await executeSendCommand(
+      {
+        cmd: "send",
+        owner_jid: ownerJid,
+        req_id: "req-gif",
+        chat_jid: "15550001111@s.whatsapp.net",
+        body: "Animated GIF",
+        file_path: gifPath,
+        mimetype: "image/gif",
+        file_name: "animation.gif",
+      },
+      { sock, emit: (e) => emitted.push(e) },
+    );
+    assert.deepEqual(sentCalls[3], {
+      jid: "15550001111@s.whatsapp.net",
+      content: {
+        document: { url: gifPath },
+        mimetype: "image/gif",
+        fileName: "animation.gif",
+        caption: "Animated GIF",
+      },
+      options: {},
+    });
+
+    // 5. Reject empty file, symlink, directory, and missing body+file
     assert.throws(() => buildSendMessageContent({ file_path: emptyPath }), /empty/i);
     assert.throws(() => buildSendMessageContent({ file_path: linkPath }), /regular file/i);
     assert.throws(() => buildSendMessageContent({ file_path: tmpDir }), /regular file/i);
