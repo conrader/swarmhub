@@ -2582,6 +2582,9 @@ async fn launch_agent(
             vault.bot_session(&key, &body.name, vault_owner.as_deref()).map(|token| (token, vault.session_key_id()))
         });
         let first = (transport.is_some() && !body.warm).then(|| message.clone());
+        if !body.warm && transport.is_none() {
+            antigravity_agent::record_launch_dispatch(&w.history, &key, record, &message);
+        }
         gemini_agent::startup::watch(&w.core, w.history.file(), &key, &template);
         match w
             .core
