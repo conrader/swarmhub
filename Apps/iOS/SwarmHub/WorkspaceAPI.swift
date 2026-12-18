@@ -114,6 +114,10 @@ struct WorkspaceAPI: Sendable {
         text.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed.subtracting(CharacterSet(charactersIn: "/"))) ?? text
     }
 
+    static func queryValue(_ text: String) -> String {
+        text.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed.subtracting(CharacterSet(charactersIn: "&=+#?"))) ?? text
+    }
+
     // MARK: Reading
 
     /// `codejobs`: with the code jobs on the server's hosts, which the list counts as work like the Mac.
@@ -174,6 +178,73 @@ struct WorkspaceAPI: Sendable {
     func browserBot() async throws -> BrowserHolder { try await get("/api/browser-box/bot") }
     func approvals() async throws -> Approvals { try await get("/api/approvals?pending_only=true") }
     func fleetTodos() async throws -> FleetTodosSnapshot { try await get("/api/fleet/todos") }
+
+    // MARK: Email Drafts
+
+    private struct PendingEmailDraftsEnvelope: Decodable { let drafts: [PendingEmailDraft] }
+    private struct DismissEmailDraftAck: Decodable { let dismissed: Bool }
+
+    private static func emailDraftPath(session: SessionRef, message: Int64, suffix: String = "") -> String {
+        "/api/history/\(Self.segment(session.core))/\(Self.segment(session.address))/\(session.createdMs)/email-drafts/\(message)\(suffix)"
+    }
+
+    func emailDraft(session: SessionRef, message: Int64) async throws -> EmailDraftSuggestion {
+        try await get(Self.emailDraftPath(session: session, message: message))
+    }
+
+    func sendEmailDraft(
+        session: SessionRef,
+        message: Int64,
+        revision: Int64,
+        accountID: String? = nil,
+        to: [String]? = nil,
+        subject: String? = nil,
+        body: String? = nil
+    ) async throws -> EmailDraftSuggestion {
+        let payload = EmailDraftSendRequest(
+            revision: revision,
+            accountId: accountID,
+            to: to,
+            subject: subject,
+            body: body
+        )
+        let encoded = try JSONEncoder().encode(payload)
+        return try await send(
+            request(Self.emailDraftPath(session: session, message: message, suffix: "/send"), method: "POST", body: encoded, timeout: 60)
+        )
+    }
+
+    func dismissEmailDraft(
+        session: SessionRef,
+        message: Int64,
+        revision: Int64
+    ) async throws -> EmailDraftSuggestion {
+        let payload = EmailDraftDismissRequest(revision: revision)
+        let encoded = try JSONEncoder().encode(payload)
+        let (data, _) = try await response(
+            for: request(Self.emailDraftPath(session: session, message: message, suffix: "/dismiss"), method: "POST", body: encoded, timeout: 20)
+        )
+        if let suggestion = try? Self.decoder.decode(EmailDraftSuggestion.self, from: data) {
+            return suggestion
+        }
+        if let ack = try? Self.decoder.decode(DismissEmailDraftAck.self, from: data), ack.dismissed {
+            return EmailDraftSuggestion(state: EmailDraftState.dismissed.rawValue, revision: revision + 1)
+        }
+        throw Failure.undecodable
+    }
+
+    func pendingEmailDrafts(bot: String? = nil) async throws -> [PendingEmailDraft] {
+        var path = "/api/email-drafts/pending"
+        if let bot = bot?.trimmingCharacters(in: .whitespacesAndNewlines), !bot.isEmpty {
+            path += "?bot=\(Self.queryValue(bot))"
+        }
+        do {
+            let envelope: PendingEmailDraftsEnvelope = try await get(path)
+            return envelope.drafts
+        } catch Failure.http(404, _) {
+            return []
+        }
+    }
 
     // MARK: Standing Rules & Playbooks
 
@@ -422,6 +493,7 @@ struct HistoryPage: Codable, Sendable, Equatable {
         var replyToIds: [Int]? = nil
         var answerId: Int? = nil
         var files: [HistoryTaskFile]? = nil
+        var emailDraft: String? = nil
     }
     let items: [Item]
     let before: Int?
@@ -825,4 +897,336 @@ struct BotPlaybookDraft: Encodable, Sendable, Equatable {
             .joined(separator: "-")
         return String(slug.prefix(64)).trimmingCharacters(in: CharacterSet(charactersIn: "-"))
     }
+}
+
+// MARK: - Email Draft Cards
+
+enum EmailDraftState: String, Codable, Sendable, Equatable, CaseIterable {
+    case suggested
+    case reviewed
+    case sending
+    case sent
+    case uncertain
+    case dismissed
+
+    static func parse(_ raw: String) -> EmailDraftState? {
+        EmailDraftState(rawValue: raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
+    }
+
+    static func displayLabel(for raw: String) -> String {
+        if let parsed = parse(raw) {
+            return parsed.badgeLabel
+        }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            return "Unknown"
+        }
+        return trimmed.replacingOccurrences(of: "_", with: " ").capitalized
+    }
+
+    var badgeLabel: String {
+        switch self {
+        case .suggested, .reviewed: "Suggested"
+        case .sending: "Sending…"
+        case .sent: "Sent"
+        case .uncertain: "Check Gmail Sent"
+        case .dismissed: "Dismissed"
+        }
+    }
+
+    var isActionable: Bool {
+        self == .suggested || self == .reviewed
+    }
+}
+
+enum EmailDraftActionKind: Sendable, Equatable {
+    case sending
+    case dismissing
+}
+
+struct EmailDraftAccount: Codable, Sendable, Equatable, Identifiable, Hashable {
+    let id: String
+    let email: String
+    let label: String
+
+    var displayName: String {
+        let trimmedLabel = label.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmedLabel.isEmpty || trimmedLabel.caseInsensitiveCompare(email) == .orderedSame {
+            return email
+        }
+        return "\(trimmedLabel) (\(email))"
+    }
+}
+
+struct EmailDraftPayload: Codable, Sendable, Equatable {
+    let to: String
+    let subject: String
+    let body: String
+
+    /// Splits comma-, semicolon-, or newline-separated addresses into trimmed recipients.
+    static func parseRecipients(_ text: String) -> [String] {
+        text
+            .components(separatedBy: CharacterSet(charactersIn: ",;\n\r"))
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+    }
+}
+
+struct EmailDraftStagedVersion: Decodable, Sendable, Equatable {
+    var version: Int64? = nil
+    var state: String? = nil
+
+    static let unknownPlaceholder = EmailDraftStagedVersion(version: nil, state: nil)
+
+    private enum CodingKeys: String, CodingKey {
+        case version, state
+    }
+
+    init(version: Int64? = nil, state: String? = nil) {
+        self.version = version
+        self.state = state
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        version = try? c.decodeIfPresent(Int64.self, forKey: .version)
+        state = try? c.decodeIfPresent(String.self, forKey: .state)
+    }
+}
+
+struct EmailDraftSuggestion: Decodable, Sendable, Equatable {
+    let state: String
+    let revision: Int64
+    var draft: EmailDraftPayload? = nil
+    var canStage: Bool? = nil
+    var staged: EmailDraftStagedVersion? = nil
+    var comms: Bool? = nil
+    var verifiedFrom: String? = nil
+    var sentAccount: String? = nil
+    var sentAtMs: Int64? = nil
+    var sentMessageId: String? = nil
+    var gmailAccounts: [EmailDraftAccount] = []
+
+    var hasStaged: Bool {
+        staged != nil
+    }
+
+    var draftState: EmailDraftState? {
+        EmailDraftState.parse(state)
+    }
+
+    var isActionable: Bool {
+        (draftState?.isActionable ?? false) && !hasStaged
+    }
+
+    var badgeLabel: String {
+        EmailDraftState.displayLabel(for: state)
+    }
+
+    func withState(_ nextState: String) -> EmailDraftSuggestion {
+        EmailDraftSuggestion(
+            state: nextState,
+            revision: revision,
+            draft: draft,
+            canStage: canStage,
+            staged: staged,
+            comms: comms,
+            verifiedFrom: verifiedFrom,
+            sentAccount: sentAccount,
+            sentAtMs: sentAtMs,
+            sentMessageId: sentMessageId,
+            gmailAccounts: gmailAccounts
+        )
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case state, revision, draft, canStage, staged, comms, verifiedFrom, sentAccount, sentAtMs, sentMessageId, gmailAccounts
+    }
+
+    init(
+        state: String,
+        revision: Int64,
+        draft: EmailDraftPayload? = nil,
+        canStage: Bool? = nil,
+        staged: EmailDraftStagedVersion? = nil,
+        comms: Bool? = nil,
+        verifiedFrom: String? = nil,
+        sentAccount: String? = nil,
+        sentAtMs: Int64? = nil,
+        sentMessageId: String? = nil,
+        gmailAccounts: [EmailDraftAccount] = []
+    ) {
+        self.state = state
+        self.revision = revision
+        self.draft = draft
+        self.canStage = canStage
+        self.staged = staged
+        self.comms = comms
+        self.verifiedFrom = verifiedFrom
+        self.sentAccount = sentAccount
+        self.sentAtMs = sentAtMs
+        self.sentMessageId = sentMessageId
+        self.gmailAccounts = gmailAccounts
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        state = try c.decode(String.self, forKey: .state)
+        revision = try c.decode(Int64.self, forKey: .revision)
+        draft = try c.decodeIfPresent(EmailDraftPayload.self, forKey: .draft)
+        canStage = try c.decodeIfPresent(Bool.self, forKey: .canStage)
+        if c.contains(.staged), (try? c.decodeNil(forKey: .staged)) != true {
+            staged = (try? c.decode(EmailDraftStagedVersion.self, forKey: .staged)) ?? .unknownPlaceholder
+        } else {
+            staged = nil
+        }
+        comms = try c.decodeIfPresent(Bool.self, forKey: .comms)
+        verifiedFrom = try c.decodeIfPresent(String.self, forKey: .verifiedFrom)
+        sentAccount = try c.decodeIfPresent(String.self, forKey: .sentAccount)
+        sentAtMs = try c.decodeIfPresent(Int64.self, forKey: .sentAtMs)
+        sentMessageId = try c.decodeIfPresent(String.self, forKey: .sentMessageId)
+        gmailAccounts = try c.decodeIfPresent([EmailDraftAccount].self, forKey: .gmailAccounts) ?? []
+    }
+}
+
+struct PendingEmailDraft: Decodable, Sendable, Equatable, Identifiable {
+    let message: Int64
+    let botId: String
+    let botName: String
+    let session: SessionRef
+    let state: String
+    let revision: Int64
+    let createdMs: Int64
+    let to: [String]
+    let subject: String
+    let bodyPreview: String
+    let body: String
+    var gmailAccounts: [EmailDraftAccount] = []
+
+    var id: String {
+        "\(session.core):\(session.address):\(session.createdMs):\(message)"
+    }
+
+    var draftState: EmailDraftState? {
+        EmailDraftState.parse(state)
+    }
+
+    var toDisplay: String {
+        to.joined(separator: ", ")
+    }
+
+    func updating(from suggestion: EmailDraftSuggestion) -> PendingEmailDraft {
+        let nextTo = suggestion.draft.map { EmailDraftPayload.parseRecipients($0.to) } ?? to
+        let nextSubject = suggestion.draft?.subject ?? subject
+        let nextBody = suggestion.draft?.body ?? body
+        let nextAccounts = suggestion.gmailAccounts.isEmpty ? gmailAccounts : suggestion.gmailAccounts
+        return PendingEmailDraft(
+            message: message,
+            botId: botId,
+            botName: botName,
+            session: session,
+            state: suggestion.state,
+            revision: suggestion.revision,
+            createdMs: createdMs,
+            to: nextTo,
+            subject: nextSubject,
+            bodyPreview: bodyPreview,
+            body: nextBody,
+            gmailAccounts: nextAccounts
+        )
+    }
+
+    func withState(_ nextState: String) -> PendingEmailDraft {
+        PendingEmailDraft(
+            message: message,
+            botId: botId,
+            botName: botName,
+            session: session,
+            state: nextState,
+            revision: revision,
+            createdMs: createdMs,
+            to: to,
+            subject: subject,
+            bodyPreview: bodyPreview,
+            body: body,
+            gmailAccounts: gmailAccounts
+        )
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case message, botId, botName, session, state, revision, createdMs, to, subject, bodyPreview, body, gmailAccounts
+    }
+
+    init(
+        message: Int64,
+        botId: String,
+        botName: String,
+        session: SessionRef,
+        state: String,
+        revision: Int64,
+        createdMs: Int64,
+        to: [String],
+        subject: String,
+        bodyPreview: String,
+        body: String,
+        gmailAccounts: [EmailDraftAccount] = []
+    ) {
+        self.message = message
+        self.botId = botId
+        self.botName = botName
+        self.session = session
+        self.state = state
+        self.revision = revision
+        self.createdMs = createdMs
+        self.to = to
+        self.subject = subject
+        self.bodyPreview = bodyPreview
+        self.body = body
+        self.gmailAccounts = gmailAccounts
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        message = try c.decode(Int64.self, forKey: .message)
+        botId = try c.decode(String.self, forKey: .botId)
+        botName = try c.decode(String.self, forKey: .botName)
+        session = try c.decode(SessionRef.self, forKey: .session)
+        state = try c.decode(String.self, forKey: .state)
+        revision = try c.decode(Int64.self, forKey: .revision)
+        createdMs = try c.decode(Int64.self, forKey: .createdMs)
+        to = try c.decodeIfPresent([String].self, forKey: .to) ?? []
+        subject = try c.decodeIfPresent(String.self, forKey: .subject) ?? ""
+        bodyPreview = try c.decodeIfPresent(String.self, forKey: .bodyPreview) ?? ""
+        body = try c.decodeIfPresent(String.self, forKey: .body) ?? ""
+        gmailAccounts = try c.decodeIfPresent([EmailDraftAccount].self, forKey: .gmailAccounts) ?? []
+    }
+}
+
+struct EmailDraftSendRequest: Encodable, Sendable, Equatable {
+    let revision: Int64
+    var accountId: String? = nil
+    var to: [String]? = nil
+    var subject: String? = nil
+    var body: String? = nil
+
+    private enum CodingKeys: String, CodingKey {
+        case revision
+        case accountId = "account_id"
+        case to
+        case subject
+        case body
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(revision, forKey: .revision)
+        if let accountId { try c.encode(accountId, forKey: .accountId) }
+        if let to { try c.encode(to, forKey: .to) }
+        if let subject { try c.encode(subject, forKey: .subject) }
+        if let body { try c.encode(body, forKey: .body) }
+    }
+}
+
+struct EmailDraftDismissRequest: Encodable, Sendable, Equatable {
+    let revision: Int64
 }

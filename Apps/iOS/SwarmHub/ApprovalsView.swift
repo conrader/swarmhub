@@ -12,18 +12,38 @@ struct ApprovalsView: View {
                 if let problem = store.approvalsProblem {
                     Label(problem, systemImage: "exclamationmark.triangle").font(.footnote).foregroundStyle(.orange)
                 }
-                ForEach(store.approvals) { approval in
-                    ApprovalRowView(
-                        approval: approval,
-                        formattedArguments: ApprovalText.arguments(approval.arguments),
-                        decide: { decision in Task { await store.decide(approval, decision, in: connection) } }
-                    )
-                    .equatable()
+                if !store.pendingEmailDrafts.isEmpty {
+                    Section("Email Drafts") {
+                        ForEach(store.pendingEmailDrafts) { draft in
+                            PendingEmailDraftCardView(
+                                draft: draft,
+                                connection: connection,
+                                onHideUncertain: {
+                                    store.clearUncertainPendingEmailDraft(session: draft.session, message: draft.message)
+                                }
+                            )
+                            .listRowInsets(EdgeInsets(top: 6, leading: 12, bottom: 6, trailing: 12))
+                            .listRowSeparator(.hidden)
+                            .listRowBackground(Color.clear)
+                        }
+                    }
+                }
+                if !store.approvals.isEmpty {
+                    Section("Tool Approvals") {
+                        ForEach(store.approvals) { approval in
+                            ApprovalRowView(
+                                approval: approval,
+                                formattedArguments: ApprovalText.arguments(approval.arguments),
+                                decide: { decision in Task { await store.decide(approval, decision, in: connection) } }
+                            )
+                            .equatable()
+                        }
+                    }
                 }
             }
             .overlay {
-                if store.approvals.isEmpty && store.approvalsProblem == nil {
-                    EmptyDestination(title: "Nothing waiting", symbol: "checkmark.shield", description: "When an agent asks to run something that needs your yes, it shows here.")
+                if store.approvals.isEmpty && store.pendingEmailDrafts.isEmpty && store.approvalsProblem == nil {
+                    EmptyDestination(title: "Nothing waiting", symbol: "checkmark.shield", description: "Tool approvals and email drafts waiting for your review show here.")
                 }
             }
             .refreshable { await store.refreshApprovals(in: connection) }

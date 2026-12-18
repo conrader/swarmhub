@@ -12,6 +12,17 @@ import SwiftUI
     var browserBot: String?
     var missions: [String: Mission] = [:]
     var approvals: [Approvals.Pending] = []
+    var pendingEmailDrafts: [PendingEmailDraft] = []
+    var pendingApprovalsBadgeCount: Int { approvals.count + pendingEmailDrafts.count }
+    struct EmailDraftKey: Hashable, Sendable {
+        let session: SessionRef
+        let message: Int64
+    }
+    private(set) var emailDraftSuggestions: [EmailDraftKey: EmailDraftSuggestion] = [:]
+    private(set) var emailDraftErrors: [EmailDraftKey: String] = [:]
+    private(set) var emailDraftLoading: Set<EmailDraftKey> = []
+    private(set) var emailDraftActing: [EmailDraftKey: EmailDraftActionKind] = [:]
+    @ObservationIgnored private var emailDraftLoadGeneration: [EmailDraftKey: Int] = [:]
     private(set) var liveSteps: [String: [TodoStep]] = [:]
     private(set) var fleetTodos = FleetTodosSnapshot()
     var problem: String?
@@ -118,6 +129,12 @@ import SwiftUI
         browserBot = nil
         missions = [:]
         approvals = []
+        pendingEmailDrafts = []
+        emailDraftSuggestions = [:]
+        emailDraftErrors = [:]
+        emailDraftLoading = []
+        emailDraftActing = [:]
+        emailDraftLoadGeneration.removeAll()
         liveSteps = [:]
         fleetTodos = FleetTodosSnapshot()
         problem = nil
@@ -479,6 +496,7 @@ import SwiftUI
 
             async let directory = api.bots()
             async let pending = api.approvals()
+            async let pendingDrafts = api.pendingEmailDrafts()
             async let feed = api.botHistory(bot: "", after: nil, limit: 1, compact: false)
             let wsGeneration = workspaceGeneration
             async let agents = api.workspace(codejobs: true)
@@ -512,6 +530,7 @@ import SwiftUI
             } catch {
                 nextApprovalsProblem = error.localizedDescription
             }
+            let nextPendingEmailDrafts = try? await pendingDrafts
 
             let nextMissions: [String: Mission]? = (try? await feed)?.missions.map {
                 Dictionary($0.map { ($0.bot, $0) }, uniquingKeysWith: { $1 })
@@ -548,6 +567,12 @@ import SwiftUI
             } else if let nextApprovalsProblem {
                 if approvalsProblem != nextApprovalsProblem { approvalsProblem = nextApprovalsProblem }
             }
+            if let nextPendingEmailDrafts {
+                let mergedDrafts = mergePendingEmailDrafts(nextPendingEmailDrafts)
+                if pendingEmailDrafts != mergedDrafts {
+                    pendingEmailDrafts = mergedDrafts
+                }
+            }
             if let nextMissions, missions != nextMissions { missions = nextMissions }
             if layoutUpdated, layout != nextLayout { layout = nextLayout }
             if browserBot != nextBrowserBot { browserBot = nextBrowserBot }
@@ -582,18 +607,40 @@ import SwiftUI
     /// Lightweight approvals-only poll for the Approvals tab, avoiding duplicate full refresh storms.
     func refreshApprovals(in connection: UUID) async {
         guard !Task.isCancelled, let api = api(for: connection) else { return }
+        async let approvalsTask = api.approvals()
+        async let draftsTask = api.pendingEmailDrafts()
+        var nextApprovals: [Approvals.Pending]?
+        var nextApprovalsProblem: String?
         do {
-            let list = try await api.approvals().pending
-            guard !Task.isCancelled, connection == connectionID else { return }
-            var changed = false
-            if approvals != list { approvals = list; changed = true }
-            if approvalsProblem != nil { approvalsProblem = nil }
-            if changed { rebuildListSnapshot(now: .now) }
+            nextApprovals = try await approvalsTask.pending
         } catch {
-            guard !Task.isCancelled, connection == connectionID else { return }
-            let message = error.localizedDescription
-            if approvalsProblem != message { approvalsProblem = message }
+            nextApprovalsProblem = error.localizedDescription
         }
+        var nextDrafts: [PendingEmailDraft]?
+        var nextDraftsProblem: String?
+        do {
+            nextDrafts = try await draftsTask
+        } catch WorkspaceAPI.Failure.http(404, _) {
+            nextDrafts = []
+        } catch {
+            nextDraftsProblem = error.localizedDescription
+        }
+        guard !Task.isCancelled, connection == connectionID else { return }
+        var changed = false
+        if let nextApprovals {
+            if approvals != nextApprovals { approvals = nextApprovals; changed = true }
+        }
+        if let nextDrafts {
+            let mergedDrafts = mergePendingEmailDrafts(nextDrafts)
+            if pendingEmailDrafts != mergedDrafts {
+                pendingEmailDrafts = mergedDrafts
+            }
+        }
+        let combinedProblem = nextApprovalsProblem ?? nextDraftsProblem
+        if approvalsProblem != combinedProblem {
+            approvalsProblem = combinedProblem
+        }
+        if changed { rebuildListSnapshot(now: .now) }
     }
 
     /// Each running bot's helpers, read side by side. A bot whose list can't be read shows none this time.
@@ -1815,6 +1862,202 @@ import SwiftUI
     }
 
     // MARK: Approvals and missions
+
+    // MARK: Email drafts
+
+    func loadEmailDraft(session: SessionRef, message: Int64, in connection: UUID, force: Bool = false) async {
+        guard !Task.isCancelled, let api = api(for: connection) else { return }
+        let key = EmailDraftKey(session: session, message: message)
+        if !force && (emailDraftLoading.contains(key) || emailDraftSuggestions[key] != nil) { return }
+        let generation = (emailDraftLoadGeneration[key] ?? 0) &+ 1
+        emailDraftLoadGeneration[key] = generation
+        emailDraftLoading.insert(key)
+        if force { emailDraftErrors.removeValue(forKey: key) }
+        defer {
+            if connection == connectionID, emailDraftLoadGeneration[key] == generation {
+                emailDraftLoading.remove(key)
+            }
+        }
+        do {
+            let suggestion = try await api.emailDraft(session: session, message: message)
+            guard !Task.isCancelled, connection == connectionID, emailDraftLoadGeneration[key] == generation else { return }
+            emailDraftSuggestions[key] = suggestion
+            emailDraftErrors.removeValue(forKey: key)
+            syncChatEmailDraftState(session: session, message: message, state: suggestion.state)
+        } catch is CancellationError {
+            return
+        } catch {
+            guard !Task.isCancelled, connection == connectionID, emailDraftLoadGeneration[key] == generation else { return }
+            emailDraftErrors[key] = error.localizedDescription
+        }
+    }
+
+    @discardableResult
+    func sendEmailDraft(
+        session: SessionRef,
+        message: Int64,
+        revision: Int64,
+        accountID: String? = nil,
+        to: [String]? = nil,
+        subject: String? = nil,
+        body: String? = nil,
+        in connection: UUID
+    ) async -> Result<EmailDraftSuggestion, Error> {
+        guard let api = api(for: connection) else {
+            return .failure(WorkspaceAPI.Failure.unreachable("Not connected to the workspace server."))
+        }
+        let key = EmailDraftKey(session: session, message: message)
+        guard emailDraftActing[key] == nil else {
+            return .failure(WorkspaceAPI.Failure.http(409, "This email draft is already being processed."))
+        }
+        emailDraftActing[key] = .sending
+        emailDraftErrors.removeValue(forKey: key)
+        defer {
+            if connection == connectionID {
+                emailDraftActing.removeValue(forKey: key)
+            }
+        }
+        do {
+            let updated = try await api.sendEmailDraft(
+                session: session,
+                message: message,
+                revision: revision,
+                accountID: accountID,
+                to: to,
+                subject: subject,
+                body: body
+            )
+            guard connection == connectionID else { return .success(updated) }
+            invalidateEmailDraftLoads(for: key)
+            emailDraftSuggestions[key] = updated
+            emailDraftErrors.removeValue(forKey: key)
+            reconcilePendingEmailDraft(session: session, message: message, with: updated)
+            syncChatEmailDraftState(session: session, message: message, state: updated.state)
+            return .success(updated)
+        } catch {
+            guard connection == connectionID else { return .failure(error) }
+            emailDraftErrors[key] = error.localizedDescription
+            if case WorkspaceAPI.Failure.http(let status, _) = error, status == 409 || status == 502 {
+                if let refreshed = try? await api.emailDraft(session: session, message: message),
+                   connection == connectionID {
+                    invalidateEmailDraftLoads(for: key)
+                    emailDraftSuggestions[key] = refreshed
+                    syncChatEmailDraftState(session: session, message: message, state: refreshed.state)
+                    reconcilePendingEmailDraft(session: session, message: message, with: refreshed)
+                } else if status == 502, connection == connectionID {
+                    invalidateEmailDraftLoads(for: key)
+                    markEmailDraftUncertainLocally(session: session, message: message, revision: revision)
+                }
+            }
+            return .failure(error)
+        }
+    }
+
+    @discardableResult
+    func dismissEmailDraft(
+        session: SessionRef,
+        message: Int64,
+        revision: Int64,
+        in connection: UUID
+    ) async -> Result<EmailDraftSuggestion, Error> {
+        guard let api = api(for: connection) else {
+            return .failure(WorkspaceAPI.Failure.unreachable("Not connected to the workspace server."))
+        }
+        let key = EmailDraftKey(session: session, message: message)
+        guard emailDraftActing[key] == nil else {
+            return .failure(WorkspaceAPI.Failure.http(409, "This email draft is already being processed."))
+        }
+        emailDraftActing[key] = .dismissing
+        emailDraftErrors.removeValue(forKey: key)
+        defer {
+            if connection == connectionID {
+                emailDraftActing.removeValue(forKey: key)
+            }
+        }
+        do {
+            let updated = try await api.dismissEmailDraft(session: session, message: message, revision: revision)
+            guard connection == connectionID else { return .success(updated) }
+            invalidateEmailDraftLoads(for: key)
+            emailDraftSuggestions[key] = updated
+            emailDraftErrors.removeValue(forKey: key)
+            reconcilePendingEmailDraft(session: session, message: message, with: updated)
+            syncChatEmailDraftState(session: session, message: message, state: updated.state)
+            return .success(updated)
+        } catch {
+            guard connection == connectionID else { return .failure(error) }
+            emailDraftErrors[key] = error.localizedDescription
+            if case WorkspaceAPI.Failure.http(409, _) = error,
+               let refreshed = try? await api.emailDraft(session: session, message: message),
+               connection == connectionID {
+                invalidateEmailDraftLoads(for: key)
+                emailDraftSuggestions[key] = refreshed
+                syncChatEmailDraftState(session: session, message: message, state: refreshed.state)
+                reconcilePendingEmailDraft(session: session, message: message, with: refreshed)
+            }
+            return .failure(error)
+        }
+    }
+
+    /// Removes a locally-retained `uncertain` warning card from Approvals after the user checks Gmail Sent.
+    func clearUncertainPendingEmailDraft(session: SessionRef, message: Int64) {
+        pendingEmailDrafts.removeAll {
+            $0.session == session && $0.message == message && $0.draftState == .uncertain
+        }
+        let key = EmailDraftKey(session: session, message: message)
+        if emailDraftSuggestions[key]?.draftState == .uncertain {
+            emailDraftErrors.removeValue(forKey: key)
+        }
+    }
+
+    private func invalidateEmailDraftLoads(for key: EmailDraftKey) {
+        emailDraftLoadGeneration[key] = (emailDraftLoadGeneration[key] ?? 0) &+ 1
+        emailDraftLoading.remove(key)
+    }
+
+    private func reconcilePendingEmailDraft(session: SessionRef, message: Int64, with refreshed: EmailDraftSuggestion) {
+        if refreshed.draftState?.isActionable != true && refreshed.draftState != .uncertain {
+            pendingEmailDrafts.removeAll { $0.session == session && $0.message == message }
+            return
+        }
+        if let index = pendingEmailDrafts.firstIndex(where: { $0.session == session && $0.message == message }) {
+            pendingEmailDrafts[index] = pendingEmailDrafts[index].updating(from: refreshed)
+        }
+    }
+
+    private func markEmailDraftUncertainLocally(session: SessionRef, message: Int64, revision: Int64) {
+        let key = EmailDraftKey(session: session, message: message)
+        let uncertain = EmailDraftState.uncertain.rawValue
+        if let existing = emailDraftSuggestions[key] {
+            emailDraftSuggestions[key] = existing.withState(uncertain)
+        } else {
+            emailDraftSuggestions[key] = EmailDraftSuggestion(state: uncertain, revision: revision)
+        }
+        if let index = pendingEmailDrafts.firstIndex(where: { $0.session == session && $0.message == message }) {
+            pendingEmailDrafts[index] = pendingEmailDrafts[index].withState(uncertain)
+        }
+        syncChatEmailDraftState(session: session, message: message, state: uncertain)
+    }
+
+    private func mergePendingEmailDrafts(_ incoming: [PendingEmailDraft]) -> [PendingEmailDraft] {
+        let incomingKeys = Set(incoming.map { EmailDraftKey(session: $0.session, message: $0.message) })
+        let preservedUncertain = pendingEmailDrafts.filter { draft in
+            draft.draftState == .uncertain
+                && !incomingKeys.contains(EmailDraftKey(session: draft.session, message: draft.message))
+        }
+        if preservedUncertain.isEmpty { return incoming }
+        return preservedUncertain + incoming
+    }
+
+    private func syncChatEmailDraftState(session: SessionRef, message: Int64, state: String) {
+        let messageInt = Int(message)
+        for (botID, existing) in chats where existing.session == session {
+            var updated = existing
+            updated.updateEmailDraftState(messageID: messageInt, state: state)
+            if updated != existing {
+                chats[botID] = updated
+            }
+        }
+    }
 
     func decide(_ approval: Approvals.Pending, _ decision: String, in connection: UUID) async {
         guard let api = api(for: connection) else { return }

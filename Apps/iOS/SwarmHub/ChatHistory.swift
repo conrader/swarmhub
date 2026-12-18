@@ -223,6 +223,15 @@ extension MobileStore {
             clearStopProblemWhenIdle = clearWhenIdle
         }
 
+        mutating func updateEmailDraftState(messageID: Int, state: String) {
+            guard var item = rawHistoryItems[messageID], item.emailDraft != state else { return }
+            item.emailDraft = state
+            rawHistoryItems[messageID] = item
+            let parsed = Transcript.lines(from: item, receiverName: botName)
+            history[messageID] = parsed.isEmpty ? nil : parsed
+            rebuild()
+        }
+
         mutating func clearStopProblem() {
             guard hasStopProblem else { return }
             problem = nil
