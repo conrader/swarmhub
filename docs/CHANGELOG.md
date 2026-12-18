@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.8.223 (build 257)
+
+- Adds sibling-outcome coalescing in the bot outbox so parallel helper completions and follow-ups batch cleanly instead of waking a bot repeatedly.
+- Clears stale `session_active_task` rows on reply receipt, reconciles stale active tasks on startup and in the watchdog, and unblocks idle Antigravity terminals showing a background-task footer.
+- Adds Antigravity live draft streaming during active turns with tighter mid-turn nudges and a fast-answer benchmark script.
+- Adds bulk "Set all" permission controls across Integrations Hub and fleet management views.
+- Pairs with workspace server 0.2.130.
+
 ## 0.8.222 (build 256)
 
 - Adds native WhatsApp file, document, and image attachment sending up to 25 MB with automatic MIME detection and private spool TOCTOU path hardening.
