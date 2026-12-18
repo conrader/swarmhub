@@ -4887,6 +4887,7 @@ mod tests {
                  cancelled INTEGER NOT NULL DEFAULT 0
              );
              INSERT INTO journal(id,launch_key,core_id,address,created_ms,agent,kind,state,text,at_ms) VALUES
+                 (200,'parent-lk','core','t10',1,'parent','task','sent','parent',1),
                  (201,'h1-lk','core','t11',1,'helper','task','sent','sub1',1),
                  (202,'h2-lk','core','t12',2,'helper','task','sent','sub2',2);
              INSERT INTO helpers(launch,parent_key,name,difficulty,template,model) VALUES
@@ -5150,7 +5151,9 @@ mod tests {
         let db = history.db().unwrap();
         db.execute(
             "INSERT INTO journal(id,core_id,address,created_ms,agent,kind,state,text,at_ms,task_origin)
-             VALUES (100,'core','t-nudge',42,?1,'task','sent','user question',1000,'user')",
+             VALUES (50,'core','t-nudge',42,?1,'task','sent','older system task',500,'system'),
+                    (100,'core','t-nudge',42,?1,'task','sent','user question',1000,'user'),
+                    (200,'core','t-nudge',42,?1,'task','sent','newer system task',2000,'system')",
             [&bot.agent_name],
         )
         .unwrap();
@@ -7292,6 +7295,16 @@ Started the background server.\n\
         terminals.lock().unwrap()[0]["status"]["state"] = json!("working");
         history.db().unwrap().execute("UPDATE journal SET task_origin='user' WHERE launch_key=?1", [&key]).unwrap();
         assert!(!deliver_person(&w, &head()).await);
+        // Active human turn gets a single immediate wrap-up nudge for a due non-queue_only message,
+        // without delivering the queued message itself or repeating on subsequent ticks.
+        {
+            let mut sent = sends.lock().unwrap();
+            assert_eq!(sent.len(), 1);
+            assert_eq!(sent[0]["if"], "working");
+            assert_eq!(sent[0]["text"], crate::bots::turn_guard::HUMAN_WAITING_ON_HUMAN_TURN_STEER);
+            sent.clear();
+        }
+        assert!(!deliver_person(&w, &head()).await);
         assert!(sends.lock().unwrap().is_empty());
         history.db().unwrap().execute("UPDATE journal SET task_origin='system' WHERE launch_key=?1", [&key]).unwrap();
         terminals.lock().unwrap()[0]["test_lost_reply"] = json!(true);
@@ -7370,7 +7383,14 @@ Started the background server.\n\
         let original = head();
         assert_eq!(original.task,first);
         assert!(!deliver_person(&w,&original).await);
-        assert!(sends.lock().unwrap().is_empty() && killed.lock().unwrap().is_empty());
+        assert!(killed.lock().unwrap().is_empty());
+        {
+            let mut sent = sends.lock().unwrap();
+            assert_eq!(sent.len(), 1);
+            assert_eq!(sent[0]["if"], "working");
+            assert_eq!(sent[0]["text"], crate::bots::turn_guard::HUMAN_WAITING_ON_HUMAN_TURN_STEER);
+            sent.clear();
+        }
         // The footer alone is insufficient proof even after a long wait.
         terminals.lock().unwrap()[0]["test_screen"] = serde_json::json!(
             "Finished.\n────────────────────────────────────────────────────────────────────────────────\n>\n────────────────────────────────────────────────────────────────────────────────\n● [18:29:09] npm run dev ... running\n  esc to cancel · 1 task(s) · /tasks              auto · Gemini 4 Neon · high\n");

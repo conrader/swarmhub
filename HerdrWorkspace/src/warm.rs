@@ -1531,7 +1531,7 @@ mod tests {
     fn turn_one_cap_preserves_standing_rules_over_dynamic_note() {
         let instructions = format!("Bot standing instructions. {}", "i".repeat(3_500));
         let standing_notes = format!("{NOTE_LEAD} for the bot \"Operator\"] {}", "n".repeat(6_500));
-        let dynamic = format!("{} {}", crate::bots::notes::DYNAMIC_LEAD, "d".repeat(4_000));
+        let dynamic = format!("{} {}", crate::bots::notes::DYNAMIC_LEAD, "d".repeat(4_800));
         let standing_rules = format!(
             "{}\n### 2FA routing (two-factor)\n{}\n{}\n\n",
             crate::bots::playbooks::STANDING_RULES_LEAD,
@@ -1574,7 +1574,7 @@ mod tests {
         // conditional playbook is dropped while Standing Rules survive.
         let big_conditional = format!(
             "[Matched Playbook: big-cond | verified 2026-04-01]\n{}\n\n",
-            "c".repeat(3_000),
+            "c".repeat(4_500),
         );
         let combined_prefix = format!("{standing_rules}{big_conditional}");
         let composed_standing_only = first_message_with_playbook(
@@ -1597,7 +1597,7 @@ mod tests {
     fn turn_one_outbox_drops_large_dynamic_before_standing_rules() {
         let instructions = format!("Bot standing instructions. {}", "i".repeat(3_500));
         let standing_notes = format!("{NOTE_LEAD} for the bot \"Operator\"] {}", "n".repeat(6_500));
-        let dynamic = format!("{} {}", crate::bots::notes::DYNAMIC_LEAD, "d".repeat(4_000));
+        let dynamic = format!("{} {}", crate::bots::notes::DYNAMIC_LEAD, "d".repeat(4_800));
         let standing_rules = format!(
             "{}\n### 2FA routing (two-factor)\n{}\n{}\n\n",
             crate::bots::playbooks::STANDING_RULES_LEAD,
@@ -1640,7 +1640,7 @@ mod tests {
 
         // Also when instructions are empty and outbox=true with a large dynamic block,
         // dynamic is still dropped before Standing Rules while keeping NOTE_LEAD.
-        let big_notes = format!("{NOTE_LEAD} for the bot \"Operator\"] {}", "n".repeat(9_500));
+        let big_notes = format!("{NOTE_LEAD} for the bot \"Operator\"] {}", "n".repeat(9_800));
         let no_inst = first_message_with_playbook(
             outbox_task,
             &standing_rules,
