@@ -139,6 +139,15 @@ pub fn launch() -> Result<(), Box<dyn std::error::Error>> {
             server_configs.push(browser_mcp_config(path));
         }
     }
+    if role != LaunchRole::ReviewHelper {
+        let spool = env::var(crate::helpers::SPOOL_ENV).ok();
+        let results = env::var("SWARMHUB_RESULTS").ok();
+        if let Some(env_cfg) =
+            shell_env_policy_config(&journal, &key, spool.as_deref(), results.as_deref())
+        {
+            server_configs.push(env_cfg);
+        }
+    }
     if let Some(trusted_dir) = trusted_dir {
         server_configs.push(trusted_dir);
     }
@@ -161,6 +170,7 @@ pub fn launch() -> Result<(), Box<dyn std::error::Error>> {
         if !plain || protocol != crate::dispatch::structured::Protocol::Codex {
             return Err("Incompatible Codex RPC launch.".into());
         }
+        apply_codex_rpc_security_configs(&mut server_configs, role, core_files.as_deref(), &writable);
         return stream::direct(&journal, &key, path, &server_configs, env_model.as_deref());
     }
     match plain
@@ -181,6 +191,65 @@ pub fn launch() -> Result<(), Box<dyn std::error::Error>> {
 // Codex filters the environment of stdio MCP servers. Forward the session identity by name
 // for both servers, and the optional spool directory for the helper transport fallback.
 const MCP_SESSION_ENV: [&str; 2] = ["SWARMHUB_JOURNAL", "SWARMHUB_LAUNCH_KEY"];
+
+/// Explicitly propagates SwarmHub's session identity into Codex shell commands so Codex's
+/// default `*KEY*` environment filter never strips `SWARMHUB_LAUNCH_KEY` (required by
+/// `swarmhub-herdr helper start` and other SwarmHub session CLIs).
+pub(crate) fn shell_env_policy_config(
+    journal: &Path,
+    key: &str,
+    spool: Option<&str>,
+    results: Option<&str>,
+) -> Option<String> {
+    let journal_str = journal
+        .to_str()
+        .filter(|p| !p.is_empty() && !p.chars().any(char::is_control))?;
+    if key.is_empty() || key.chars().any(char::is_control) {
+        return None;
+    }
+    let mut pairs = vec![
+        format!("SWARMHUB_JOURNAL={}", json!(journal_str)),
+        format!("SWARMHUB_LAUNCH_KEY={}", json!(key)),
+    ];
+    if let Some(spool) = spool.filter(|s| !s.is_empty() && !s.chars().any(char::is_control)) {
+        pairs.push(format!("{}={}", crate::helpers::SPOOL_ENV, json!(spool)));
+    }
+    if let Some(results) = results.filter(|s| !s.is_empty() && !s.chars().any(char::is_control)) {
+        pairs.push(format!("SWARMHUB_RESULTS={}", json!(results)));
+    }
+    Some(format!("shell_environment_policy.set={{{}}}", pairs.join(",")))
+}
+
+/// Enforces fail-closed sandbox, approval policy, user-routed approvals, and read-only
+/// `core_files` protection on `codex_rpc` bot launches regardless of auto mode or user
+/// `~/.codex/config.toml` defaults so out-of-workspace writes must pass through
+/// `dispatch::structured::respond_request` (`denies_readonly_core_files_frame`).
+pub(crate) fn apply_codex_rpc_security_configs(
+    configs: &mut Vec<String>,
+    role: LaunchRole,
+    core_files: Option<&Path>,
+    writable: &[std::path::PathBuf],
+) {
+    if role != LaunchRole::NotHelper {
+        return;
+    }
+    configs.retain(|cfg| {
+        !cfg.starts_with("sandbox_mode=")
+            && !cfg.starts_with("approval_policy=")
+            && !cfg.starts_with("approvals_reviewer=")
+            && !cfg.starts_with("default_permissions=")
+            && !cfg.starts_with("permissions.swarmhub.")
+            && !cfg.starts_with("sandbox_workspace_write.writable_roots=")
+    });
+    let safe_writable = filter_writable_roots(writable, core_files);
+    configs.push(r#"sandbox_mode="workspace-write""#.to_owned());
+    configs.push(r#"approval_policy="on-request""#.to_owned());
+    configs.push(r#"approvals_reviewer="user""#.to_owned());
+    let roots: Vec<&str> = safe_writable.iter().filter_map(|p| p.to_str()).collect();
+    let encoded = serde_json::to_string(&roots).unwrap_or_else(|_| "[]".to_owned());
+    configs.push(format!("sandbox_workspace_write.writable_roots={encoded}"));
+    configs.extend(core_files_readonly_configs(core_files, &safe_writable));
+}
 
 pub(crate) fn mcp_config(path: &str) -> String {
     let [journal, launch_key] = MCP_SESSION_ENV;
@@ -1046,5 +1115,116 @@ mod tests {
         // Unsafe glob / relative paths are ignored.
         assert!(super::core_files_readonly_configs(Some(std::path::Path::new("/tmp/bad*dir")), &[]).is_empty());
         assert!(super::core_files_readonly_configs(Some(std::path::Path::new("relative/files")), &[]).is_empty());
+    }
+
+    #[test]
+    fn shell_env_policy_config_exports_swarmhub_session_identity() {
+        let journal = std::path::Path::new("/tmp/workspace/journal.sqlite");
+        let cfg = super::shell_env_policy_config(
+            journal,
+            "launch-key-42",
+            Some("/tmp/spool"),
+            Some("/tmp/results"),
+        )
+        .unwrap();
+        assert_eq!(
+            cfg,
+            r#"shell_environment_policy.set={SWARMHUB_JOURNAL="/tmp/workspace/journal.sqlite",SWARMHUB_LAUNCH_KEY="launch-key-42",SWARMHUB_HELPER_SPOOL="/tmp/spool",SWARMHUB_RESULTS="/tmp/results"}"#
+        );
+
+        let minimal = super::shell_env_policy_config(journal, "launch-key-42", Some(""), Some("bad\nval"))
+            .unwrap();
+        assert_eq!(
+            minimal,
+            r#"shell_environment_policy.set={SWARMHUB_JOURNAL="/tmp/workspace/journal.sqlite",SWARMHUB_LAUNCH_KEY="launch-key-42"}"#
+        );
+
+        assert!(super::shell_env_policy_config(journal, "", None, None).is_none());
+        assert!(super::shell_env_policy_config(journal, "bad\nkey", None, None).is_none());
+        assert!(super::shell_env_policy_config(std::path::Path::new(""), "k", None, None).is_none());
+    }
+
+    #[test]
+    fn apply_codex_rpc_security_configs_enforces_fail_closed_sandbox_and_readonly_core_files() {
+        let scratch = tempfile::tempdir().unwrap();
+        let core_files = scratch.path().join("herdr-core/files");
+        let safe_spool = scratch.path().join("spool");
+        std::fs::create_dir_all(&core_files).unwrap();
+        std::fs::create_dir_all(&safe_spool).unwrap();
+
+        let mut configs = vec![
+            r#"mcp_servers.swarmhub={command="/bin/x"}"#.to_owned(),
+            r#"sandbox_mode="danger-full-access""#.to_owned(),
+            r#"approval_policy="never""#.to_owned(),
+            r#"approvals_reviewer="auto_review""#.to_owned(),
+            r#"default_permissions="user_custom""#.to_owned(),
+            r#"permissions.swarmhub.extends=":full""#.to_owned(),
+            r#"sandbox_workspace_write.writable_roots=["/should-be-stripped"]"#.to_owned(),
+        ];
+
+        super::apply_codex_rpc_security_configs(
+            &mut configs,
+            LaunchRole::NotHelper,
+            Some(&core_files),
+            &[safe_spool.clone(), core_files.clone()],
+        );
+
+        assert!(configs.iter().any(|c| c == r#"mcp_servers.swarmhub={command="/bin/x"}"#));
+        assert!(configs.iter().any(|c| c == r#"sandbox_mode="workspace-write""#));
+        assert!(configs.iter().any(|c| c == r#"approval_policy="on-request""#));
+        assert!(configs.iter().any(|c| c == r#"approvals_reviewer="user""#));
+        assert!(!configs.iter().any(|c| c.contains("danger-full-access")));
+        assert!(!configs.iter().any(|c| c.contains("auto_review")));
+        assert!(!configs.iter().any(|c| c.contains("/should-be-stripped")));
+
+        let roots_cfg = configs
+            .iter()
+            .find(|c| c.starts_with("sandbox_workspace_write.writable_roots="))
+            .unwrap();
+        assert!(roots_cfg.contains(safe_spool.to_str().unwrap()), "{roots_cfg}");
+        assert!(!roots_cfg.contains(core_files.to_str().unwrap()), "{roots_cfg}");
+
+        let fs_cfg = configs
+            .iter()
+            .find(|c| c.starts_with("permissions.swarmhub.filesystem={"))
+            .unwrap();
+        assert!(
+            fs_cfg.contains(&format!("\"{}\"=\"read\"", core_files.to_str().unwrap())),
+            "{fs_cfg}"
+        );
+        assert!(configs.iter().any(|c| c == r#"default_permissions="swarmhub""#));
+        assert!(configs.iter().any(|c| c == r#"permissions.swarmhub.extends=":workspace""#));
+
+        // When safe_writable is empty (no configured roots, or all configured roots overlap core_files),
+        // explicitly push `sandbox_workspace_write.writable_roots=[]` so `~/.codex/config.toml` cannot
+        // inject `core_files` or broader writable roots.
+        for empty_case in [&[][..], &[core_files.clone()][..]] {
+            let mut empty_configs = vec![
+                r#"sandbox_workspace_write.writable_roots=["/stale-root"]"#.to_owned(),
+            ];
+            super::apply_codex_rpc_security_configs(
+                &mut empty_configs,
+                LaunchRole::NotHelper,
+                Some(&core_files),
+                empty_case,
+            );
+            assert!(
+                empty_configs
+                    .iter()
+                    .any(|c| c == "sandbox_workspace_write.writable_roots=[]"),
+                "expected explicit empty writable_roots override, got {empty_configs:?}"
+            );
+            assert!(!empty_configs.iter().any(|c| c.contains("/stale-root")));
+        }
+
+        // Helpers are not rewritten by bot RPC security overrides.
+        let mut review = super::review_configs();
+        super::apply_codex_rpc_security_configs(
+            &mut review,
+            LaunchRole::ReviewHelper,
+            Some(&core_files),
+            &[safe_spool],
+        );
+        assert_eq!(review, super::review_configs());
     }
 }

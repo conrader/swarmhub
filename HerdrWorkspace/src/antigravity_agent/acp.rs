@@ -29,6 +29,7 @@ mod tests {
             core_files: Some(&files),
             auto_mode: true,
             workspace_approvals: true,
+            ..Policy::default()
         };
         let cmd = command(std::process::Command::new("agy"), policy);
         let args: Vec<_> = cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
@@ -44,6 +45,63 @@ mod tests {
             .collect();
         assert_eq!(envs.get(AUTO_MODE_ENV).map(String::as_str), Some("1"));
         assert_eq!(envs.get(WORKSPACE_APPROVALS_ENV).map(String::as_str), Some("1"));
+    }
+
+    #[test]
+    fn acp_wires_swarmhub_mcp_servers_and_session_env_while_preserving_oauth_guards() {
+        let journal = Path::new("/tmp/workspace/journal.sqlite");
+        let servers = mcp_servers(
+            "/opt/bin/swarmhub-herdr",
+            journal,
+            "launch-key-1",
+            Some("/tmp/spool"),
+            true,
+        );
+        assert_eq!(servers.len(), 2);
+        assert_eq!(servers[0]["name"], "swarmhub");
+        assert_eq!(servers[0]["command"], "/opt/bin/swarmhub-herdr");
+        assert_eq!(servers[0]["args"], json!(["mcp"]));
+        assert_eq!(
+            servers[0]["env"],
+            json!([
+                {"name": "SWARMHUB_JOURNAL", "value": "/tmp/workspace/journal.sqlite"},
+                {"name": "SWARMHUB_LAUNCH_KEY", "value": "launch-key-1"},
+                {"name": crate::helpers::SPOOL_ENV, "value": "/tmp/spool"},
+            ])
+        );
+        assert_eq!(servers[1]["name"], crate::browser_box::SERVER);
+        assert_eq!(servers[1]["args"], json!(["mcp-browser"]));
+        assert!(mcp_servers("", journal, "k", None, false).is_empty());
+        assert!(mcp_servers("/bin/x", journal, "", None, false).is_empty());
+
+        let open_frame = Protocol::Acp.open_with_mcp(2, "/tmp/work", None, &servers);
+        assert_eq!(open_frame["method"], "session/new");
+        assert_eq!(open_frame["params"]["mcpServers"], Value::Array(servers.clone()));
+
+        let policy = Policy {
+            mcp_servers: &servers,
+            session_env: Some((journal, "launch-key-1")),
+            helper_spool: Some("/tmp/spool"),
+            ..Policy::default()
+        };
+        let cmd = command(std::process::Command::new("agy"), policy);
+        let envs: std::collections::HashMap<_, _> = cmd
+            .get_envs()
+            .filter_map(|(k, v)| Some((k.to_string_lossy().into_owned(), v?.to_string_lossy().into_owned())))
+            .collect();
+        assert_eq!(envs.get("BROWSER").map(String::as_str), Some("/usr/bin/true"));
+        assert_eq!(
+            envs.get("SWARMHUB_JOURNAL").map(String::as_str),
+            Some("/tmp/workspace/journal.sqlite")
+        );
+        assert_eq!(
+            envs.get("SWARMHUB_LAUNCH_KEY").map(String::as_str),
+            Some("launch-key-1")
+        );
+        assert_eq!(
+            envs.get(crate::helpers::SPOOL_ENV).map(String::as_str),
+            Some("/tmp/spool")
+        );
     }
 
     struct Fixture(Vec<Value>, std::collections::VecDeque<Value>);
@@ -172,14 +230,57 @@ impl Wire for StdioWire {
 pub(super) const AUTO_MODE_ENV: &str = "SWARMHUB_ACP_AUTO_MODE";
 pub(super) const WORKSPACE_APPROVALS_ENV: &str = "SWARMHUB_ACP_WORKSPACE_APPROVALS";
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(super) struct Policy<'a> {
     pub core_files: Option<&'a Path>,
     pub auto_mode: bool,
     pub workspace_approvals: bool,
+    pub mcp_servers: &'a [Value],
+    pub session_env: Option<(&'a Path, &'a str)>,
+    pub helper_spool: Option<&'a str>,
 }
 
-fn command(mut cmd: std::process::Command, policy: Policy<'_>) -> std::process::Command {
+pub(super) fn mcp_servers(
+    exe: &str,
+    journal: &Path,
+    key: &str,
+    spool: Option<&str>,
+    browser: bool,
+) -> Vec<Value> {
+    let Some(journal_str) = journal.to_str().filter(|s| !s.is_empty()) else {
+        return Vec::new();
+    };
+    if exe.is_empty() || key.is_empty() {
+        return Vec::new();
+    }
+    let mut swarmhub_env = vec![
+        json!({"name": "SWARMHUB_JOURNAL", "value": journal_str}),
+        json!({"name": "SWARMHUB_LAUNCH_KEY", "value": key}),
+    ];
+    if let Some(spool) = spool.filter(|s| !s.is_empty()) {
+        swarmhub_env.push(json!({"name": crate::helpers::SPOOL_ENV, "value": spool}));
+    }
+    let mut servers = vec![json!({
+        "name": "swarmhub",
+        "command": exe,
+        "args": ["mcp"],
+        "env": swarmhub_env,
+    })];
+    if browser {
+        servers.push(json!({
+            "name": crate::browser_box::SERVER,
+            "command": exe,
+            "args": ["mcp-browser"],
+            "env": [
+                {"name": "SWARMHUB_JOURNAL", "value": journal_str},
+                {"name": "SWARMHUB_LAUNCH_KEY", "value": key},
+            ],
+        }));
+    }
+    servers
+}
+
+pub(super) fn command(mut cmd: std::process::Command, policy: Policy<'_>) -> std::process::Command {
     cmd.args(["acp", "--stdio"]).env("BROWSER", "/usr/bin/true");
     // Expose SwarmHub's core_files_directory read-only via --add-dir; writes under it are
     // fail-closed denied in dispatch::structured::respond_request. Never pass
@@ -188,6 +289,18 @@ fn command(mut cmd: std::process::Command, policy: Policy<'_>) -> std::process::
         for path in crate::service::safe_core_files_paths(dir) {
             cmd.args(["--add-dir", &path]);
         }
+    }
+    if let Some((journal, key)) = policy.session_env {
+        cmd.env("SWARMHUB_JOURNAL", journal)
+            .env("SWARMHUB_LAUNCH_KEY", key);
+    } else {
+        cmd.env_remove("SWARMHUB_JOURNAL")
+            .env_remove("SWARMHUB_LAUNCH_KEY");
+    }
+    if let Some(spool) = policy.helper_spool.filter(|s| !s.is_empty()) {
+        cmd.env(crate::helpers::SPOOL_ENV, spool);
+    } else {
+        cmd.env_remove(crate::helpers::SPOOL_ENV);
     }
     cmd.env(AUTO_MODE_ENV, if policy.auto_mode { "1" } else { "0" })
         .env(
@@ -286,11 +399,12 @@ pub(super) fn launch(
             };
             let p = Protocol::Acp;
             let cwd = std::env::current_dir()?;
-            let result = structured::open_session(
+            let result = structured::open_session_with_mcp(
                 &mut wire,
                 p,
                 cwd.to_str().ok_or("Invalid folder")?,
                 None,
+                policy.mcp_servers,
                 deadline,
             )
             .await?;
