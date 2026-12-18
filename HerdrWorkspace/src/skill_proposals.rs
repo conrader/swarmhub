@@ -57,6 +57,87 @@ async fn read(
     Ok(Json(proposal(&db, &target)?))
 }
 
+pub(crate) fn approve_by_message(
+    tx: &Connection,
+    message: i64,
+) -> Result<serde_json::Value, ApiError> {
+    let current = tx
+        .query_row(
+            "SELECT name, summary, instructions, state, skill FROM skill_proposals WHERE message=?1",
+            [message],
+            |row| {
+                Ok(Proposal {
+                    name: row.get(0)?,
+                    summary: row.get(1)?,
+                    instructions: row.get(2)?,
+                    state: row.get(3)?,
+                    skill: row.get(4)?,
+                })
+            },
+        )
+        .optional()
+        .map_err(StoreError::from)?
+        .ok_or(ApiError::NotFound)?;
+    if current.state == "saved" {
+        return Ok(serde_json::json!({
+            "id": current.skill,
+            "name": current.name,
+            "state": "saved",
+            "already_saved": true,
+        }));
+    }
+    if current.state != "pending" {
+        return Err(ApiError::Conflict("This skill proposal was dismissed."));
+    }
+    let draft = Draft::from_proposal(current.name, current.summary, current.instructions);
+    validate(&draft)?;
+    let id = crate::skills::create_skill(tx, &draft)?;
+    tx.execute(
+        "UPDATE skill_proposals SET state='saved',skill=?2 WHERE message=?1",
+        params![message, id],
+    )
+    .map_err(StoreError::from)?;
+    Ok(serde_json::json!({
+        "id": id,
+        "name": draft.name.trim(),
+        "state": "saved",
+        "already_saved": false,
+    }))
+}
+
+pub(crate) fn dismiss_by_message(
+    tx: &Connection,
+    message: i64,
+) -> Result<serde_json::Value, ApiError> {
+    let state: String = tx
+        .query_row(
+            "SELECT state FROM skill_proposals WHERE message=?1",
+            [message],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(StoreError::from)?
+        .ok_or(ApiError::NotFound)?;
+    if state == "saved" {
+        return Err(ApiError::Conflict(
+            "This proposal has already been saved as a skill.",
+        ));
+    }
+    let already_dismissed = state == "dismissed";
+    if !already_dismissed {
+        tx.execute(
+            "UPDATE skill_proposals SET state='dismissed' WHERE message=?1",
+            [message],
+        )
+        .map_err(StoreError::from)?;
+    }
+    Ok(serde_json::json!({
+        "dismissed": true,
+        "already_dismissed": already_dismissed,
+        "message": message,
+    }))
+}
+
 async fn save(
     State(w): State<Workspace>,
     Path(target): Path<Target>,

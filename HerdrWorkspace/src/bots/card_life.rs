@@ -1129,6 +1129,58 @@ fn cutoff(posted_ms: i64, kept: bool) -> i64 {
     posted_ms + if kept { KEPT_MS } else { MAX_AGE_MS }
 }
 
+/// Main-bot inbox dismissal for any bot's open card. Uses `close_at` so linked defaults,
+/// queued outbox items, and channel drafts are cancelled consistently.
+pub(crate) fn dismiss_by_main(
+    db: &rusqlite::Connection,
+    now: i64,
+    id: i64,
+    actor_name: &str,
+    reason: Option<&str>,
+) -> rusqlite::Result<Result<Value, String>> {
+    let row: Option<(String, String)> = db
+        .query_row(
+            "SELECT state, bot FROM bot_cards WHERE id=?1",
+            [id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    let Some((state, bot_id)) = row else {
+        return Ok(Err(format!("No bot card #{id} was found.")));
+    };
+    if state == "withdrawn" {
+        return Ok(Ok(json!({
+            "dismissed": true,
+            "already_dismissed": true,
+            "id": id,
+            "bot_id": bot_id,
+            "state": state,
+        })));
+    }
+    if state != "open" {
+        return Ok(Err(format!(
+            "Bot card #{id} is already closed (state: {state})."
+        )));
+    }
+    let trimmed = reason.map(str::trim).filter(|s| !s.is_empty());
+    let note = match trimmed {
+        Some(why) => format!("Dismissed by {actor_name}: {why}"),
+        None => format!("Dismissed by {actor_name}"),
+    };
+    let closed = close_at(db, now, id, "withdrawn", Some(&note))?;
+    if !closed {
+        return Ok(Err(format!("Bot card #{id} could not be dismissed.")));
+    }
+    Ok(Ok(json!({
+        "dismissed": true,
+        "already_dismissed": false,
+        "id": id,
+        "bot_id": bot_id,
+        "state": "withdrawn",
+        "note": note,
+    })))
+}
+
 /// `bot card withdraw ID WHY`: the bot closes its own open card.
 pub(crate) fn withdraw(ctx: &Ctx<'_>, bot: &Bot, id: i64, why: &str) -> rusqlite::Result<Result<String, String>> {
     let why = why.trim();

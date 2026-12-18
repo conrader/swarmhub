@@ -537,6 +537,44 @@ fn parse_tool_call(name: &str, args: &Value) -> Result<Action, String> {
             cli::Ask::Playbook { scope, command }
         }
         "bot_list" => cli::Ask::List,
+        "inbox_list" => {
+            let max_age_hours = match args.get("max_age_hours") {
+                None | Some(Value::Null) => None,
+                Some(v) => Some(
+                    v.as_u64()
+                        .ok_or_else(|| "Argument `max_age_hours` must be a non-negative integer.".to_owned())?,
+                ),
+            };
+            cli::Ask::InboxList {
+                max_age_hours,
+                bot: optional_str(args, "bot"),
+            }
+        }
+        "inbox_approve" => {
+            let revision = match args.get("revision") {
+                None | Some(Value::Null) => None,
+                Some(_) => Some(required_id(args, "revision")?),
+            };
+            cli::Ask::InboxApprove {
+                kind: required_str(args, "kind")?.to_owned(),
+                id: required_id(args, "id")?,
+                revision,
+                account_id: optional_str(args, "account_id"),
+                reason: optional_str(args, "reason"),
+            }
+        }
+        "inbox_dismiss" => {
+            let revision = match args.get("revision") {
+                None | Some(Value::Null) => None,
+                Some(_) => Some(required_id(args, "revision")?),
+            };
+            cli::Ask::InboxDismiss {
+                kind: required_str(args, "kind")?.to_owned(),
+                id: required_id(args, "id")?,
+                revision,
+                reason: optional_str(args, "reason"),
+            }
+        }
         "bot_create" => cli::Ask::Create {
             request: Box::new(super::create::parse_mcp(
                 args.as_object().ok_or("Provide a bot_create arguments object.")?,
@@ -1404,6 +1442,90 @@ fn tool_definitions_for(include_gmail_read: bool, include_gmail_send: bool) -> V
             "inputSchema": {
                 "type": "object",
                 "properties": {},
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "inbox_list",
+            "description": "Main bot only: inspect pending SwarmHub Inbox / Needs Attention items (email drafts, skill proposals, memory proposals, note proposals, and open bot cards) with counts and details.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "max_age_hours": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": 720,
+                        "description": "Optional recency window in hours for pending email drafts (default 48, clamped 1..=720; pass 0 to disable cutoff)."
+                    },
+                    "bot": {
+                        "type": "string",
+                        "description": "Optional bot name or id to filter Inbox items."
+                    }
+                },
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "inbox_approve",
+            "description": "Main bot only: approve/execute a specific pending SwarmHub Inbox item (sends a validated email draft via Gmail or approves a skill, memory, or project note proposal) and records an audit entry.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "kind": {
+                        "type": "string",
+                        "enum": ["email_draft", "skill_proposal", "memory_proposal", "note_proposal"],
+                        "description": "Inbox item kind to approve."
+                    },
+                    "id": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "Item id (message id for email_draft/skill_proposal/memory_proposal; proposal id for note_proposal)."
+                    },
+                    "revision": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "Optional optimistic-concurrency revision for email_draft (strongly recommended)."
+                    },
+                    "account_id": {
+                        "type": "string",
+                        "description": "Optional Gmail account id or email for email_draft when multiple sendable accounts exist."
+                    },
+                    "reason": {
+                        "type": "string",
+                        "description": "Optional audit reason describing why the item was approved."
+                    }
+                },
+                "required": ["kind", "id"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "inbox_dismiss",
+            "description": "Main bot only: dismiss/reject/withdraw a specific pending SwarmHub Inbox item (email draft, skill proposal, memory proposal, note proposal, or open bot card) and record an audit entry.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "kind": {
+                        "type": "string",
+                        "enum": ["email_draft", "skill_proposal", "memory_proposal", "note_proposal", "bot_card"],
+                        "description": "Inbox item kind to dismiss."
+                    },
+                    "id": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "Item id from inbox_list."
+                    },
+                    "revision": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "Optional optimistic-concurrency revision guard for email_draft."
+                    },
+                    "reason": {
+                        "type": "string",
+                        "description": "Optional audit reason for dismissing this item."
+                    }
+                },
+                "required": ["kind", "id"],
                 "additionalProperties": false
             }
         },
@@ -2308,7 +2430,7 @@ mod tests {
         )
         .unwrap();
         let tools = listed["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 106);
+        assert_eq!(tools.len(), 109);
 
         let listed_draft_only = handle_message_with_gmail_caps(
             &json!({"jsonrpc":"2.0","id":22,"method":"tools/list"}),
@@ -2324,7 +2446,7 @@ mod tests {
             .iter()
             .map(|t| t["name"].as_str().unwrap())
             .collect();
-        assert_eq!(draft_names.len(), 101);
+        assert_eq!(draft_names.len(), 104);
         for omitted in ["gmail_search", "gmail_read", "gmail_thread", "gmail_wait_code", "gmail_send"] {
             assert!(!draft_names.contains(&omitted), "expected {omitted} omitted for draft_only");
         }
@@ -2343,7 +2465,7 @@ mod tests {
             .iter()
             .map(|t| t["name"].as_str().unwrap())
             .collect();
-        assert_eq!(send_only_names.len(), 102);
+        assert_eq!(send_only_names.len(), 105);
         assert!(send_only_names.contains(&"gmail_send"));
         for omitted in ["gmail_search", "gmail_read", "gmail_thread", "gmail_wait_code"] {
             assert!(!send_only_names.contains(&omitted), "expected {omitted} omitted for send_only");
@@ -2400,6 +2522,9 @@ mod tests {
             "note_delta",
             "note_context_pack",
             "bot_list",
+            "inbox_list",
+            "inbox_approve",
+            "inbox_dismiss",
             "bot_create",
             "bot_rights_show",
             "bot_rights_set",
@@ -3439,5 +3564,60 @@ mod tests {
         assert_eq!(shown_json["bot"]["instructions"], "Always route 2FA codes via Vault.");
         assert_eq!(shown_json["bot"]["sleeping"], true);
         assert_eq!(shown_json["agent_settings"]["autonomy"], "careful");
+    }
+
+    #[test]
+    fn inbox_mcp_tools_parse_and_validate() {
+        assert_eq!(
+            parse_tool_call("inbox_list", &json!({"max_age_hours": 24, "bot": "Shop"})).unwrap(),
+            Action::Bot(cli::Ask::InboxList {
+                max_age_hours: Some(24),
+                bot: Some("Shop".into()),
+            })
+        );
+        assert!(parse_tool_call("inbox_list", &json!({"max_age_hours": -1})).is_err());
+
+        assert_eq!(
+            parse_tool_call(
+                "inbox_approve",
+                &json!({
+                    "kind": "email_draft",
+                    "id": 42,
+                    "revision": 2,
+                    "account_id": "acc_1",
+                    "reason": "Approved per person request"
+                })
+            )
+            .unwrap(),
+            Action::Bot(cli::Ask::InboxApprove {
+                kind: "email_draft".into(),
+                id: 42,
+                revision: Some(2),
+                account_id: Some("acc_1".into()),
+                reason: Some("Approved per person request".into()),
+            })
+        );
+        assert!(parse_tool_call("inbox_approve", &json!({"kind": "email_draft", "id": 0})).is_err());
+        assert!(
+            parse_tool_call(
+                "inbox_approve",
+                &json!({"kind": "email_draft", "id": 1, "revision": 0})
+            )
+            .is_err()
+        );
+
+        assert_eq!(
+            parse_tool_call(
+                "inbox_dismiss",
+                &json!({"kind": "bot_card", "id": 7, "reason": "Stale"})
+            )
+            .unwrap(),
+            Action::Bot(cli::Ask::InboxDismiss {
+                kind: "bot_card".into(),
+                id: 7,
+                revision: None,
+                reason: Some("Stale".into()),
+            })
+        );
     }
 }

@@ -1399,10 +1399,43 @@ fn proposal_receipt(db: &Connection, project: i64, id: i64) -> rusqlite::Result<
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub(super) enum ReviewError {
+pub(crate) enum ReviewError {
     Missing,
     Conflict(&'static str),
     SecretRejected(String),
+}
+
+impl ReviewError {
+    pub(crate) fn message(&self) -> String {
+        match self {
+            Self::Missing => "No matching project note proposal was found.".to_owned(),
+            Self::Conflict(msg) => (*msg).to_owned(),
+            Self::SecretRejected(msg) => msg.clone(),
+        }
+    }
+}
+
+pub(crate) fn review_proposal_by_id(
+    db: &Connection,
+    id: i64,
+    approve: bool,
+    now: i64,
+    actor_name: &str,
+) -> rusqlite::Result<Result<(i64, Value), ReviewError>> {
+    let project: Option<i64> = db
+        .query_row("SELECT project FROM note_proposals WHERE id=?1", [id], |r| r.get(0))
+        .optional()?;
+    let Some(project) = project else {
+        return Ok(Err(ReviewError::Missing));
+    };
+    match review_as(db, project, id, approve, now, actor_name)? {
+        Ok(receipt) => Ok(Ok((project, receipt))),
+        Err(err) => Ok(Err(err)),
+    }
+}
+
+pub(crate) fn trigger_background_embed(history: history::History, project: i64, proposal: i64) {
+    spawn_background_embed(history, project, vec![proposal]);
 }
 
 #[cfg_attr(not(test), allow(dead_code))]

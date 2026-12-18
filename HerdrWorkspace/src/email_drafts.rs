@@ -24,6 +24,10 @@ use std::sync::Arc;
 const BODY_LIMIT: usize = 24 * 1024;
 const REQUEST_LIMIT: usize = 160 * 1024;
 const PENDING_LIMIT: usize = 50;
+pub(crate) const DEFAULT_PENDING_MAX_AGE_HOURS: u64 = 48;
+pub(crate) const MIN_PENDING_MAX_AGE_HOURS: u64 = 1;
+pub(crate) const MAX_PENDING_MAX_AGE_HOURS: u64 = 720;
+const HOUR_MS: i64 = 3_600_000;
 const PREVIEW_CHARS: usize = 200;
 const FILENAME: &str = "swarmhub-email-draft.eml";
 const CHANGED: ApiError = ApiError::Conflict(
@@ -43,10 +47,10 @@ struct Location {
 
 #[derive(Deserialize, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
-struct Draft {
-    to: String,
-    subject: String,
-    body: String,
+pub(crate) struct Draft {
+    pub(crate) to: String,
+    pub(crate) subject: String,
+    pub(crate) body: String,
 }
 
 #[derive(Deserialize)]
@@ -80,6 +84,8 @@ struct SendDraft {
 struct PendingQuery {
     #[serde(default)]
     bot: Option<String>,
+    #[serde(default)]
+    max_age_hours: Option<u64>,
 }
 
 #[derive(Serialize)]
@@ -88,46 +94,46 @@ struct PendingResponse {
 }
 
 #[derive(Serialize)]
-struct DraftSession {
-    core: String,
-    address: String,
-    created_ms: u64,
+pub(crate) struct DraftSession {
+    pub(crate) core: String,
+    pub(crate) address: String,
+    pub(crate) created_ms: u64,
 }
 
 #[derive(Serialize)]
-struct PendingEmailDraft {
-    message: i64,
-    bot_id: String,
-    bot_name: String,
-    session: DraftSession,
-    state: String,
-    revision: i64,
-    created_ms: i64,
-    to: Vec<String>,
-    subject: String,
-    body_preview: String,
-    body: String,
-    gmail_accounts: Vec<SendableAccount>,
+pub(crate) struct PendingEmailDraft {
+    pub(crate) message: i64,
+    pub(crate) bot_id: String,
+    pub(crate) bot_name: String,
+    pub(crate) session: DraftSession,
+    pub(crate) state: String,
+    pub(crate) revision: i64,
+    pub(crate) created_ms: i64,
+    pub(crate) to: Vec<String>,
+    pub(crate) subject: String,
+    pub(crate) body_preview: String,
+    pub(crate) body: String,
+    pub(crate) gmail_accounts: Vec<SendableAccount>,
 }
 
 #[derive(Serialize)]
-struct Suggestion {
-    state: String,
-    revision: i64,
-    draft: Option<Draft>,
+pub(crate) struct Suggestion {
+    pub(crate) state: String,
+    pub(crate) revision: i64,
+    pub(crate) draft: Option<Draft>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
-    can_stage: bool,
+    pub(crate) can_stage: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
-    staged: Option<Version>,
-    comms: bool,
-    verified_from: Option<String>,
+    pub(crate) staged: Option<Version>,
+    pub(crate) comms: bool,
+    pub(crate) verified_from: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    sent_account: Option<String>,
+    pub(crate) sent_account: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    sent_at_ms: Option<i64>,
+    pub(crate) sent_at_ms: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    sent_message_id: Option<String>,
-    gmail_accounts: Vec<SendableAccount>,
+    pub(crate) sent_message_id: Option<String>,
+    pub(crate) gmail_accounts: Vec<SendableAccount>,
 }
 
 pub fn routes() -> Router<Workspace> {
@@ -481,6 +487,90 @@ async fn staged_download(
     Ok(eml_download(staged_eml(&email)))
 }
 
+fn dismiss_loaded_in_tx(
+    tx: &Connection,
+    message: i64,
+    current: &Suggestion,
+    expected_revision: Option<i64>,
+) -> Result<(bool, i64), ApiError> {
+    if outbound::latest_legacy(tx, message)
+        .map_err(|_| StoreError)?
+        .is_some()
+    {
+        return Err(ApiError::Conflict("Manage the staged draft from Approvals."));
+    }
+    match current.state.as_str() {
+        "sent" => Err(ApiError::Conflict("This email draft was already sent.")),
+        "sending" => Err(ApiError::Conflict(SENDING_CONFLICT)),
+        "uncertain" => Err(ApiError::Conflict(UNCERTAIN_CONFLICT)),
+        "dismissed" => Ok((true, current.revision)),
+        "suggested" | "reviewed" => {
+            if let Some(rev) = expected_revision
+                && current.revision != rev
+            {
+                return Err(CHANGED);
+            }
+            let updated: Option<i64> = tx
+                .query_row(
+                    "UPDATE email_drafts SET recipients=NULL,subject=NULL,body=NULL,state='dismissed',revision=revision+1
+                     WHERE message=?1 AND revision=?2 AND state IN ('suggested','reviewed')
+                     RETURNING revision",
+                    params![message, current.revision],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(StoreError::from)?;
+            let next_rev = updated.ok_or(CHANGED)?;
+            Ok((false, next_rev))
+        }
+        _ => Err(CHANGED),
+    }
+}
+
+fn location_for_message(db: &Connection, message: i64) -> Result<Location, ApiError> {
+    db.query_row(
+        "SELECT j.core_id, j.address, j.created_ms
+         FROM email_drafts d
+         JOIN journal j ON j.id = d.message
+         WHERE d.message = ?1",
+        [message],
+        |row| {
+            Ok(Location {
+                core: row.get(0)?,
+                id: row.get(1)?,
+                created: row.get(2)?,
+                message,
+            })
+        },
+    )
+    .optional()
+    .map_err(StoreError::from)?
+    .ok_or(ApiError::NotFound)
+}
+
+pub(crate) fn dismiss_by_message(
+    db: &mut Connection,
+    message: i64,
+    expected_revision: Option<i64>,
+) -> Result<Value, ApiError> {
+    let tx = db
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(StoreError::from)?;
+    let at = location_for_message(&tx, message)?;
+    let current = suggestion(&tx, &at)?;
+    let (already_dismissed, revision) =
+        dismiss_loaded_in_tx(&tx, message, &current, expected_revision)?;
+    if !already_dismissed {
+        tx.commit().map_err(StoreError::from)?;
+    }
+    Ok(json!({
+        "dismissed": true,
+        "already_dismissed": already_dismissed,
+        "message": message,
+        "revision": revision,
+    }))
+}
+
 async fn dismiss(
     State(w): State<Workspace>,
     Path(at): Path<Location>,
@@ -491,25 +581,10 @@ async fn dismiss(
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(StoreError::from)?;
     let current = suggestion(&tx, &at)?;
-    if outbound::latest_legacy(&tx, at.message).map_err(|_| StoreError)?.is_some() {
-        return Err(ApiError::Conflict("Manage the staged draft from Approvals."));
-    }
-    match current.state.as_str() {
-        "sent" => return Err(ApiError::Conflict("This email draft was already sent.")),
-        "sending" => return Err(ApiError::Conflict(SENDING_CONFLICT)),
-        "uncertain" => return Err(ApiError::Conflict(UNCERTAIN_CONFLICT)),
-        "dismissed" => {}
-        "suggested" | "reviewed" => {
-            if current.revision != review.revision {
-                return Err(CHANGED);
-            }
-            tx.execute(
-                "UPDATE email_drafts SET recipients=NULL,subject=NULL,body=NULL,state='dismissed',revision=revision+1 WHERE message=?1",
-                [at.message],
-            ).map_err(StoreError::from)?;
-            tx.commit().map_err(StoreError::from)?;
-        }
-        _ => return Err(CHANGED),
+    let (already_dismissed, _) =
+        dismiss_loaded_in_tx(&tx, at.message, &current, Some(review.revision))?;
+    if !already_dismissed {
+        tx.commit().map_err(StoreError::from)?;
     }
     Ok(Json(json!({"dismissed":true})))
 }
@@ -620,9 +695,37 @@ fn parse_recipients_csv(raw: &str) -> Vec<String> {
 }
 
 #[derive(Debug)]
-enum SendError {
+pub(crate) enum SendError {
     BadRequest(&'static str),
     Api(ApiError),
+}
+
+pub(crate) fn api_error_message(err: &ApiError) -> String {
+    match err {
+        ApiError::Recorded(inner, _) => api_error_message(inner),
+        ApiError::Core(Failure::Input(msg)) => (*msg).to_owned(),
+        ApiError::Core(Failure::Rejected(_, msg)) => msg.clone(),
+        ApiError::Core(Failure::Missing) => "Requested item was not found.".to_owned(),
+        ApiError::Core(Failure::Unreachable) => "Workspace core is unreachable.".to_owned(),
+        ApiError::Core(Failure::Protocol) => "Unexpected workspace protocol error.".to_owned(),
+        ApiError::Core(Failure::Uncertain) => "Action outcome could not be confirmed.".to_owned(),
+        ApiError::Storage(_) => "The workspace could not use its saved history.".to_owned(),
+        ApiError::Journal(_) => "The workspace journal could not be accessed.".to_owned(),
+        ApiError::NotFound => "The requested item was not found.".to_owned(),
+        ApiError::Conflict(msg)
+        | ApiError::PayloadTooLarge(msg)
+        | ApiError::ConnectedFiles(msg)
+        | ApiError::TooMany(msg) => (*msg).to_owned(),
+    }
+}
+
+impl SendError {
+    pub(crate) fn message(&self) -> String {
+        match self {
+            Self::BadRequest(msg) => (*msg).to_owned(),
+            Self::Api(err) => api_error_message(err),
+        }
+    }
 }
 
 impl From<ApiError> for SendError {
@@ -749,20 +852,59 @@ async fn send_with_api(
     Json(input): Json<SendDraft>,
     api: Arc<GmailApi>,
 ) -> Result<Json<Suggestion>, SendError> {
-    if let Some(ref account_id) = input.account_id
+    let result = send_location_with_api(
+        w,
+        at,
+        Some(input.revision),
+        input.account_id,
+        input.to,
+        input.subject,
+        input.body,
+        api,
+    )
+    .await?;
+    Ok(Json(result))
+}
+
+pub(crate) async fn send_by_message_with_api(
+    w: Workspace,
+    message: i64,
+    expected_revision: Option<i64>,
+    account_id: Option<String>,
+    api: Arc<GmailApi>,
+) -> Result<Suggestion, SendError> {
+    let at = {
+        let db = w.history.db()?;
+        location_for_message(&db, message)?
+    };
+    send_location_with_api(w, at, expected_revision, account_id, None, None, None, api).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn send_location_with_api(
+    w: Workspace,
+    at: Location,
+    expected_revision: Option<i64>,
+    account_id: Option<String>,
+    to_override: Option<Vec<String>>,
+    subject_override: Option<String>,
+    body_override: Option<String>,
+    api: Arc<GmailApi>,
+) -> Result<Suggestion, SendError> {
+    if let Some(ref account_id) = account_id
         && (account_id.len() > 254 || account_id.chars().any(control))
     {
         return Err(SendError::BadRequest("Invalid Gmail account identifier."));
     }
-    let override_to = match input.to.as_deref() {
+    let override_to = match to_override.as_deref() {
         Some(list) => Some(normalize_send_recipients_list(list)?),
         None => None,
     };
-    let override_subject = match input.subject.as_deref() {
+    let override_subject = match subject_override.as_deref() {
         Some(subject) => Some(normalize_send_subject(subject)?),
         None => None,
     };
-    let override_body = match input.body.as_deref() {
+    let override_body = match body_override.as_deref() {
         Some(body) => Some(normalize_send_body(body)?),
         None => None,
     };
@@ -775,7 +917,7 @@ async fn send_with_api(
         ))?
         .clone();
 
-    let (recipients, subject, body, account, previous_state, sending_revision) = {
+    let (recipients, subject, body, account, previous_state, source_revision, sending_revision) = {
         let mut db = w.history.db()?;
         let tx = db
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -795,9 +937,15 @@ async fn send_with_api(
             "suggested" | "reviewed" => {}
             _ => return Err(CHANGED.into()),
         }
-        if current.revision != input.revision {
-            return Err(CHANGED.into());
-        }
+        let source_revision = match expected_revision {
+            Some(rev) => {
+                if current.revision != rev {
+                    return Err(CHANGED.into());
+                }
+                rev
+            }
+            None => current.revision,
+        };
         let stored = current
             .draft
             .ok_or(ApiError::Conflict("This email draft has no content."))?;
@@ -822,7 +970,7 @@ async fn send_with_api(
             .and_then(|executor| executor.resolve_sender(None));
         let account = gmail_integration::resolve_person_send_account(
             &tx,
-            input.account_id.as_deref(),
+            account_id.as_deref(),
             preferred_from.as_deref(),
         )?;
 
@@ -838,7 +986,7 @@ async fn send_with_api(
                      revision=revision+1
                  WHERE message=?1 AND revision=?5 AND state IN ('suggested','reviewed')
                  RETURNING revision",
-                params![at.message, recipients_csv, subject, body, input.revision],
+                params![at.message, recipients_csv, subject, body, source_revision],
                 |row| row.get(0),
             )
             .optional()
@@ -851,6 +999,7 @@ async fn send_with_api(
             body,
             account,
             previous_state,
+            source_revision,
             sending_revision,
         )
     };
@@ -858,7 +1007,7 @@ async fn send_with_api(
     let send_ts = now();
     let rfc_message_id = format!(
         "<draft-{}-r{}-{}@outbound.swarmhub.invalid>",
-        at.message, input.revision, send_ts
+        at.message, source_revision, send_ts
     );
     let email = Email {
         sender: account.email.clone(),
@@ -960,13 +1109,16 @@ async fn send_with_api(
     });
 
     match handle.await {
-        Ok(Ok(result)) => Ok(Json(result)),
+        Ok(Ok(result)) => Ok(result),
         Ok(Err(err)) => Err(err),
         Err(_) => Err(ApiError::ConnectedFiles(UNCERTAIN_CONFLICT).into()),
     }
 }
 
-fn resolve_bot_for_agent<'a>(active_bots: &'a [bots::Bot], agent: &str) -> Option<&'a bots::Bot> {
+pub(crate) fn resolve_bot_for_agent<'a>(
+    active_bots: &'a [bots::Bot],
+    agent: &str,
+) -> Option<&'a bots::Bot> {
     active_bots
         .iter()
         .find(|bot| bot.agent_name == agent)
@@ -977,23 +1129,37 @@ fn resolve_bot_for_agent<'a>(active_bots: &'a [bots::Bot], agent: &str) -> Optio
         })
 }
 
-async fn pending(
-    State(w): State<Workspace>,
-    Query(query): Query<PendingQuery>,
-) -> Result<Json<PendingResponse>, ApiError> {
-    let bot_filter = query
-        .bot
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty());
-    let db = w.history.db()?;
-    let active_bots = bots::all(&db).map_err(StoreError::from)?;
+pub(crate) fn effective_pending_max_age_hours(max_age_hours: Option<u64>) -> u64 {
+    match max_age_hours {
+        None => DEFAULT_PENDING_MAX_AGE_HOURS,
+        Some(0) => 0,
+        Some(hours) => hours.clamp(MIN_PENDING_MAX_AGE_HOURS, MAX_PENDING_MAX_AGE_HOURS),
+    }
+}
+
+pub(crate) fn pending_cutoff_ms(max_age_hours: Option<u64>, now_ms: i64) -> Option<i64> {
+    let hours = effective_pending_max_age_hours(max_age_hours);
+    if hours == 0 {
+        None
+    } else {
+        Some(now_ms.saturating_sub((hours as i64).saturating_mul(HOUR_MS)))
+    }
+}
+
+pub(crate) fn list_pending_drafts(
+    db: &Connection,
+    bot_filter: Option<&str>,
+    max_age_hours: Option<u64>,
+    now_ms: i64,
+) -> Result<Vec<PendingEmailDraft>, StoreError> {
+    let active_bots = bots::all(db).map_err(StoreError::from)?;
     if active_bots.is_empty()
         || bot_filter.is_some_and(|filter| !active_bots.iter().any(|bot| bot.id == filter))
     {
-        return Ok(Json(PendingResponse { drafts: Vec::new() }));
+        return Ok(Vec::new());
     }
-    let gmail_accounts = gmail_integration::list_sendable_accounts(&db)?;
+    let cutoff_ms = pending_cutoff_ms(max_age_hours, now_ms);
+    let gmail_accounts = gmail_integration::list_sendable_accounts(db)?;
     let mut stmt = db
         .prepare(
             "SELECT d.message, l.agent, j.core_id, j.address, j.created_ms,
@@ -1002,12 +1168,13 @@ async fn pending(
              JOIN journal j ON j.id = d.message
              JOIN journal l ON l.launch_key = d.launch
              WHERE d.state = 'suggested'
+               AND (?1 IS NULL OR j.at_ms >= ?1)
                AND NOT EXISTS (SELECT 1 FROM outbound_drafts o WHERE o.legacy_message = d.message)
                AND NOT EXISTS (SELECT 1 FROM helpers h WHERE h.launch = l.id)
              ORDER BY d.message DESC",
         )
         .map_err(StoreError::from)?;
-    let mut rows = stmt.query([]).map_err(StoreError::from)?;
+    let mut rows = stmt.query([cutoff_ms]).map_err(StoreError::from)?;
 
     let mut drafts = Vec::new();
     while let Some(row) = rows.next().map_err(StoreError::from)? {
@@ -1060,6 +1227,20 @@ async fn pending(
         }
     }
 
+    Ok(drafts)
+}
+
+async fn pending(
+    State(w): State<Workspace>,
+    Query(query): Query<PendingQuery>,
+) -> Result<Json<PendingResponse>, ApiError> {
+    let bot_filter = query
+        .bot
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let db = w.history.db()?;
+    let drafts = list_pending_drafts(&db, bot_filter, query.max_age_hours, now())?;
     Ok(Json(PendingResponse { drafts }))
 }
 
@@ -2465,5 +2646,125 @@ mod tests {
         assert_eq!(sent_payloads.lock().unwrap().len(), 1);
 
         mock_task.abort();
+    }
+
+    #[tokio::test]
+    async fn pending_excludes_stale_drafts_by_default_and_honors_max_age_hours_override() {
+        let temp = tempfile::tempdir().unwrap();
+        let history = History::open_at(&temp.path().join("workspace")).unwrap();
+
+        let (fresh_id, stale_72h_id, ancient_800h_id) = {
+            let db = history.db().unwrap();
+            seed_bot_launch(
+                &db,
+                "bot-alpha",
+                "Alpha",
+                "alpha-agent",
+                "launch-a",
+                "t1",
+                101,
+                None,
+            );
+            let fresh = seed_draft(
+                &db,
+                "launch-a",
+                "t1",
+                101,
+                "alpha-agent",
+                "fresh@example.com",
+                "Fresh draft",
+                "Fresh body",
+                "suggested",
+                1,
+            );
+            let stale_72h = seed_draft(
+                &db,
+                "launch-a",
+                "t1",
+                101,
+                "alpha-agent",
+                "stale@example.com",
+                "Stale 72h draft",
+                "Stale body",
+                "suggested",
+                2,
+            );
+            let ancient_800h = seed_draft(
+                &db,
+                "launch-a",
+                "t1",
+                101,
+                "alpha-agent",
+                "ancient@example.com",
+                "Ancient 800h draft",
+                "Ancient body",
+                "suggested",
+                3,
+            );
+            let current_ms = now();
+            db.execute(
+                "UPDATE journal SET at_ms = ?1 WHERE id = ?2",
+                params![current_ms - 72 * HOUR_MS, stale_72h],
+            )
+            .unwrap();
+            db.execute(
+                "UPDATE journal SET at_ms = ?1 WHERE id = ?2",
+                params![current_ms - 800 * HOUR_MS, ancient_800h],
+            )
+            .unwrap();
+            (fresh, stale_72h, ancient_800h)
+        };
+
+        let server = start_workspace_server(temp.path(), history, None, GmailApi::default()).await;
+
+        // Default 48h TTL: only the fresh draft is returned.
+        let (status, default_json) = server.get_auth("/api/email-drafts/pending").await;
+        assert_eq!(status, StatusCode::OK);
+        let default_ids: Vec<i64> = default_json["drafts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|d| d["message"].as_i64().unwrap())
+            .collect();
+        assert_eq!(default_ids, vec![fresh_id]);
+
+        // Explicit max_age_hours=96 includes both fresh and 72h drafts, excluding 800h.
+        let (status, override_json) = server
+            .get_auth("/api/email-drafts/pending?max_age_hours=96")
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        let override_ids: Vec<i64> = override_json["drafts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|d| d["message"].as_i64().unwrap())
+            .collect();
+        assert_eq!(override_ids, vec![stale_72h_id, fresh_id]);
+
+        // Clamping: max_age_hours=9999 clamps to 720h, still excluding the 800h draft.
+        let (status, clamped_json) = server
+            .get_auth("/api/email-drafts/pending?max_age_hours=9999")
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        let clamped_ids: Vec<i64> = clamped_json["drafts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|d| d["message"].as_i64().unwrap())
+            .collect();
+        assert_eq!(clamped_ids, vec![stale_72h_id, fresh_id]);
+
+        // max_age_hours=0 disables cutoff and returns all suggested drafts.
+        let (status, all_json) = server
+            .get_auth("/api/email-drafts/pending?max_age_hours=0")
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        let all_ids: Vec<i64> = all_json["drafts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|d| d["message"].as_i64().unwrap())
+            .collect();
+        assert_eq!(all_ids, vec![ancient_800h_id, stale_72h_id, fresh_id]);
     }
 }

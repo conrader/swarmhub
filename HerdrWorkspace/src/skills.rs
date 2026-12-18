@@ -57,6 +57,15 @@ impl Draft {
             version: None,
         }
     }
+
+    pub(crate) fn from_proposal(name: String, summary: String, instructions: String) -> Self {
+        Self {
+            name,
+            summary,
+            instructions,
+            version: None,
+        }
+    }
 }
 
 pub fn routes() -> Router<Workspace> {

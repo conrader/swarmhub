@@ -1,0 +1,1265 @@
+//! Sanctioned main-bot-only SwarmHub Inbox tools (`inbox_list`, `inbox_approve`, `inbox_dismiss`).
+//!
+//! Strict security invariant: every operation here is gated exclusively to the registered main bot
+//! (`bot.main == true`). Non-main worker bots, helpers (including helpers spawned by the main bot),
+//! and unregistered sessions fail closed with a clear 403/permission error so worker bots can never
+//! self-approve their own drafts or proposals.
+
+use super::{Bot, Who, admin, card_life, notes};
+use crate::{
+    Workspace, email_drafts,
+    gmail_integration::GmailApi,
+    history::now,
+    memory_proposals, project_notes, skill_proposals,
+};
+use rusqlite::{Connection, TransactionBehavior, params};
+use serde_json::{Value, json};
+use std::sync::Arc;
+
+pub(crate) const INBOX_MAIN_ONLY: &str =
+    "Forbidden (403): Only the main bot can inspect, approve, or dismiss SwarmHub Inbox items.";
+pub(crate) const INBOX_HELPER_DENIED: &str =
+    "Forbidden (403): Helpers are not permitted to inspect, approve, or dismiss SwarmHub Inbox items.";
+const LIST_LIMIT: usize = 100;
+const STORAGE_ERR: &str = "The workspace could not use its saved history. Nothing was changed.";
+
+fn require_main_bot(db: &Connection, launch_key: &str) -> rusqlite::Result<Result<Bot, String>> {
+    match super::of_launch(db, launch_key)? {
+        Who::Bot(bot) if bot.main => Ok(Ok(*bot)),
+        Who::Bot(_) => Ok(Err(INBOX_MAIN_ONLY.to_owned())),
+        Who::Helper => Ok(Err(INBOX_HELPER_DENIED.to_owned())),
+        Who::Nobody => Ok(Err(INBOX_MAIN_ONLY.to_owned())),
+    }
+}
+
+fn actor_label(bot: &Bot) -> String {
+    format!("{} ({})", notes::line(&bot.name), bot.id)
+}
+
+fn clean_reason(reason: Option<&str>) -> Option<String> {
+    reason
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| notes::line(s).chars().take(400).collect())
+}
+
+fn record_audit(
+    db: &Connection,
+    actor: &Bot,
+    action: &str,
+    kind: &str,
+    id: i64,
+    reason: Option<&str>,
+    at_ms: i64,
+) -> rusqlite::Result<()> {
+    let code = format!("inbox_{action}");
+    let verb = if action == "approve" {
+        "approved"
+    } else {
+        "dismissed"
+    };
+    let text = match reason {
+        Some(why) => format!("{} {verb} {kind} #{id} — reason: {why}", actor_label(actor)),
+        None => format!("{} {verb} {kind} #{id}", actor_label(actor)),
+    };
+    db.execute(
+        "INSERT INTO bot_history(bot,kind,code,text,at_ms,unread,notify)
+         VALUES (?1,'notice',?2,?3,?4,0,0)",
+        params![actor.id, code, text, at_ms],
+    )?;
+    Ok(())
+}
+
+fn normalize_kind(raw: &str) -> String {
+    raw.trim().to_ascii_lowercase().replace('-', "_")
+}
+
+pub(crate) async fn handle(
+    w: &Workspace,
+    launch_key: &str,
+    ask: super::cli::Ask,
+) -> Result<String, String> {
+    handle_with_gmail_api(w, launch_key, ask, Arc::new(GmailApi::default())).await
+}
+
+pub(crate) async fn handle_with_gmail_api(
+    w: &Workspace,
+    launch_key: &str,
+    ask: super::cli::Ask,
+    gmail_api: Arc<GmailApi>,
+) -> Result<String, String> {
+    match ask {
+        super::cli::Ask::InboxList { max_age_hours, bot } => {
+            let db = w.history.db().map_err(|_| STORAGE_ERR.to_owned())?;
+            let _actor = require_main_bot(&db, launch_key)
+                .map_err(|_| STORAGE_ERR.to_owned())??;
+            let body = list_inbox(&db, bot.as_deref(), max_age_hours, now())
+                .map_err(|_| STORAGE_ERR.to_owned())??;
+            Ok(serde_json::to_string_pretty(&body).expect("inbox_list serializes"))
+        }
+        super::cli::Ask::InboxApprove {
+            kind,
+            id,
+            revision,
+            account_id,
+            reason,
+        } => {
+            let result = approve_item(
+                w,
+                launch_key,
+                &kind,
+                id,
+                revision,
+                account_id,
+                reason.as_deref(),
+                gmail_api,
+            )
+            .await?;
+            w.history.notify_changed();
+            Ok(serde_json::to_string_pretty(&result).expect("inbox_approve serializes"))
+        }
+        super::cli::Ask::InboxDismiss {
+            kind,
+            id,
+            revision,
+            reason,
+        } => {
+            let result = dismiss_item(w, launch_key, &kind, id, revision, reason.as_deref())?;
+            w.history.notify_changed();
+            Ok(serde_json::to_string_pretty(&result).expect("inbox_dismiss serializes"))
+        }
+        _ => Err("Expected an inbox command.".to_owned()),
+    }
+}
+
+fn list_inbox(
+    db: &Connection,
+    bot_query: Option<&str>,
+    max_age_hours: Option<u64>,
+    now_ms: i64,
+) -> rusqlite::Result<Result<Value, String>> {
+    let active_bots = super::all(db)?;
+    let filter_bot: Option<Bot> = match bot_query.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(name) => match admin::resolve_bot(db, name)? {
+            Ok(bot) => Some(bot),
+            Err(err) => return Ok(Err(err)),
+        },
+        None => None,
+    };
+    let bot_filter_id = filter_bot.as_ref().map(|b| b.id.as_str());
+
+    let effective_hours = email_drafts::effective_pending_max_age_hours(max_age_hours);
+    let pending_drafts = email_drafts::list_pending_drafts(db, bot_filter_id, max_age_hours, now_ms)
+        .map_err(|_| rusqlite::Error::InvalidQuery)?;
+    let email_drafts_json: Vec<Value> = pending_drafts
+        .into_iter()
+        .map(|draft| {
+            json!({
+                "id": draft.message,
+                "message": draft.message,
+                "bot_id": draft.bot_id,
+                "bot_name": draft.bot_name,
+                "to": draft.to,
+                "subject": draft.subject,
+                "body_preview": draft.body_preview,
+                "body": draft.body,
+                "revision": draft.revision,
+                "created_ms": draft.created_ms,
+                "state": draft.state,
+                "gmail_accounts": draft.gmail_accounts,
+            })
+        })
+        .collect();
+
+    let mut skill_stmt = db.prepare(
+        "SELECT p.message, l.agent, p.name, p.summary, p.instructions, p.state, j.at_ms
+         FROM skill_proposals p
+         JOIN journal j ON j.id = p.message
+         JOIN journal l ON l.launch_key = p.launch
+         WHERE p.state = 'pending'
+         ORDER BY p.message DESC",
+    )?;
+    let mut skill_rows = skill_stmt.query([])?;
+    let mut skill_proposals_json = Vec::new();
+    while let Some(row) = skill_rows.next()? {
+        let agent: String = row.get(1)?;
+        let bot = email_drafts::resolve_bot_for_agent(&active_bots, &agent);
+        if let Some(filter) = bot_filter_id
+            && bot.map(|b| b.id.as_str()) != Some(filter)
+        {
+            continue;
+        }
+        let message: i64 = row.get(0)?;
+        skill_proposals_json.push(json!({
+            "id": message,
+            "message": message,
+            "bot_id": bot.map(|b| b.id.as_str()),
+            "bot_name": bot.map(|b| b.name.as_str()),
+            "agent": agent,
+            "name": row.get::<_, String>(2)?,
+            "summary": row.get::<_, String>(3)?,
+            "instructions": row.get::<_, String>(4)?,
+            "state": row.get::<_, String>(5)?,
+            "created_ms": row.get::<_, i64>(6)?,
+        }));
+        if skill_proposals_json.len() >= LIST_LIMIT {
+            break;
+        }
+    }
+
+    let mut mem_stmt = db.prepare(
+        "SELECT m.message, l.agent, m.text, m.state, j.at_ms, p.id, p.name, p.instructions
+         FROM memory_proposals m
+         JOIN journal j ON j.id = m.message
+         JOIN journal l ON l.launch_key = m.launch
+         LEFT JOIN profiles p ON p.id = l.profile_id
+         WHERE m.state = 'pending'
+         ORDER BY m.message DESC",
+    )?;
+    let mut mem_rows = mem_stmt.query([])?;
+    let mut memory_proposals_json = Vec::new();
+    while let Some(row) = mem_rows.next()? {
+        let agent: String = row.get(1)?;
+        let bot = email_drafts::resolve_bot_for_agent(&active_bots, &agent);
+        if let Some(filter) = bot_filter_id
+            && bot.map(|b| b.id.as_str()) != Some(filter)
+        {
+            continue;
+        }
+        let message: i64 = row.get(0)?;
+        let profile_id: Option<i64> = row.get(5)?;
+        let profile_name: Option<String> = row.get(6)?;
+        let instructions: Option<String> = row.get(7)?;
+        let remaining_bytes = profile_id.map(|_| {
+            let size = instructions.as_deref().unwrap_or("").trim().len();
+            (6 * 1024_usize).saturating_sub(if size == 0 { 0 } else { size + 2 })
+        });
+        memory_proposals_json.push(json!({
+            "id": message,
+            "message": message,
+            "bot_id": bot.map(|b| b.id.as_str()),
+            "bot_name": bot.map(|b| b.name.as_str()),
+            "agent": agent,
+            "text": row.get::<_, Option<String>>(2)?,
+            "state": row.get::<_, String>(3)?,
+            "created_ms": row.get::<_, i64>(4)?,
+            "profile_id": profile_id,
+            "profile_name": profile_name,
+            "remaining_bytes": remaining_bytes,
+        }));
+        if memory_proposals_json.len() >= LIST_LIMIT {
+            break;
+        }
+    }
+
+    let mut note_stmt = db.prepare(
+        "SELECT np.id, np.project, pr.name, np.note, np.base, np.author, np.author_name,
+                np.title, np.body, np.source, np.state, np.proposed_ms
+         FROM note_proposals np
+         JOIN projects pr ON pr.id = np.project
+         WHERE np.state = 'pending'
+         ORDER BY np.id DESC",
+    )?;
+    let mut note_rows = note_stmt.query([])?;
+    let mut note_proposals_json = Vec::new();
+    while let Some(row) = note_rows.next()? {
+        let author: String = row.get(5)?;
+        if let Some(filter) = bot_filter_id
+            && author != filter
+        {
+            continue;
+        }
+        note_proposals_json.push(json!({
+            "id": row.get::<_, i64>(0)?,
+            "project_id": row.get::<_, i64>(1)?,
+            "project_name": row.get::<_, String>(2)?,
+            "note_id": row.get::<_, Option<i64>>(3)?,
+            "base": row.get::<_, Option<i64>>(4)?,
+            "author": author,
+            "author_name": row.get::<_, String>(6)?,
+            "title": row.get::<_, String>(7)?,
+            "body": row.get::<_, String>(8)?,
+            "source": row.get::<_, String>(9)?,
+            "state": row.get::<_, String>(10)?,
+            "proposed_ms": row.get::<_, i64>(11)?,
+        }));
+        if note_proposals_json.len() >= LIST_LIMIT {
+            break;
+        }
+    }
+
+    let mut card_stmt = db.prepare(
+        "SELECT c.id, c.bot, b.name, c.kind, c.question, c.options, c.posted_ms, c.kept, c.state
+         FROM bot_cards c
+         JOIN bots b ON b.id = c.bot
+         WHERE c.state = 'open' AND b.removed_ms IS NULL
+         ORDER BY c.id DESC",
+    )?;
+    let mut card_rows = card_stmt.query([])?;
+    let mut bot_cards_json = Vec::new();
+    while let Some(row) = card_rows.next()? {
+        let bot_id: String = row.get(1)?;
+        if let Some(filter) = bot_filter_id
+            && bot_id != filter
+        {
+            continue;
+        }
+        let kind: String = row.get(3)?;
+        let raw_options: Option<String> = row.get(5)?;
+        let options_value = if kind == "draft" {
+            raw_options
+                .as_deref()
+                .and_then(|s| serde_json::from_str::<Value>(s).ok())
+                .unwrap_or_else(|| json!(raw_options))
+        } else {
+            json!(
+                raw_options
+                    .as_deref()
+                    .unwrap_or_default()
+                    .lines()
+                    .filter(|l| !l.is_empty())
+                    .collect::<Vec<_>>()
+            )
+        };
+        bot_cards_json.push(json!({
+            "id": row.get::<_, i64>(0)?,
+            "bot_id": bot_id,
+            "bot_name": row.get::<_, String>(2)?,
+            "kind": kind,
+            "question": row.get::<_, String>(4)?,
+            "options": options_value,
+            "posted_ms": row.get::<_, i64>(6)?,
+            "kept": row.get::<_, bool>(7)?,
+            "state": row.get::<_, String>(8)?,
+        }));
+        if bot_cards_json.len() >= LIST_LIMIT {
+            break;
+        }
+    }
+
+    let total = email_drafts_json.len()
+        + skill_proposals_json.len()
+        + memory_proposals_json.len()
+        + note_proposals_json.len()
+        + bot_cards_json.len();
+
+    Ok(Ok(json!({
+        "bot": filter_bot.as_ref().map(|b| json!({ "id": b.id, "name": b.name })),
+        "email_drafts_max_age_hours": effective_hours,
+        "counts": {
+            "total": total,
+            "email_drafts": email_drafts_json.len(),
+            "skill_proposals": skill_proposals_json.len(),
+            "memory_proposals": memory_proposals_json.len(),
+            "note_proposals": note_proposals_json.len(),
+            "bot_cards": bot_cards_json.len(),
+        },
+        "email_drafts": email_drafts_json,
+        "skill_proposals": skill_proposals_json,
+        "memory_proposals": memory_proposals_json,
+        "note_proposals": note_proposals_json,
+        "bot_cards": bot_cards_json,
+    })))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn approve_item(
+    w: &Workspace,
+    launch_key: &str,
+    raw_kind: &str,
+    id: i64,
+    revision: Option<i64>,
+    account_id: Option<String>,
+    reason: Option<&str>,
+    gmail_api: Arc<GmailApi>,
+) -> Result<Value, String> {
+    if id <= 0 {
+        return Err("Item `id` must be a positive integer.".to_owned());
+    }
+    if let Some(rev) = revision
+        && rev <= 0
+    {
+        return Err("Argument `revision` must be a positive integer.".to_owned());
+    }
+    let actor = {
+        let db = w.history.db().map_err(|_| STORAGE_ERR.to_owned())?;
+        require_main_bot(&db, launch_key).map_err(|_| STORAGE_ERR.to_owned())??
+    };
+    let kind = normalize_kind(raw_kind);
+    let reason = clean_reason(reason);
+    let at_ms = now();
+
+    match kind.as_str() {
+        "email_draft" => {
+            let suggestion = email_drafts::send_by_message_with_api(
+                w.clone(),
+                id,
+                revision,
+                account_id,
+                gmail_api,
+            )
+            .await
+            .map_err(|err| err.message())?;
+
+            let db = w.history.db().map_err(|_| STORAGE_ERR.to_owned())?;
+            let _ = record_audit(
+                &db,
+                &actor,
+                "approve",
+                "email_draft",
+                id,
+                reason.as_deref(),
+                at_ms,
+            );
+            Ok(json!({
+                "action": "approve",
+                "kind": "email_draft",
+                "id": id,
+                "result": suggestion,
+                "audit": {
+                    "actor_id": actor.id,
+                    "actor_name": actor.name,
+                    "reason": reason,
+                    "at_ms": at_ms,
+                }
+            }))
+        }
+        "skill_proposal" => {
+            let mut db = w.history.db().map_err(|_| STORAGE_ERR.to_owned())?;
+            let tx = db
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(|_| STORAGE_ERR.to_owned())?;
+            let result = skill_proposals::approve_by_message(&tx, id)
+                .map_err(|err| email_drafts::api_error_message(&err))?;
+            record_audit(
+                &tx,
+                &actor,
+                "approve",
+                "skill_proposal",
+                id,
+                reason.as_deref(),
+                at_ms,
+            )
+            .map_err(|_| STORAGE_ERR.to_owned())?;
+            tx.commit().map_err(|_| STORAGE_ERR.to_owned())?;
+            Ok(json!({
+                "action": "approve",
+                "kind": "skill_proposal",
+                "id": id,
+                "result": result,
+                "audit": {
+                    "actor_id": actor.id,
+                    "actor_name": actor.name,
+                    "reason": reason,
+                    "at_ms": at_ms,
+                }
+            }))
+        }
+        "memory_proposal" => {
+            let mut db = w.history.db().map_err(|_| STORAGE_ERR.to_owned())?;
+            let tx = db
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(|_| STORAGE_ERR.to_owned())?;
+            let result = memory_proposals::approve_by_message(&tx, id)
+                .map_err(|err| email_drafts::api_error_message(&err))?;
+            record_audit(
+                &tx,
+                &actor,
+                "approve",
+                "memory_proposal",
+                id,
+                reason.as_deref(),
+                at_ms,
+            )
+            .map_err(|_| STORAGE_ERR.to_owned())?;
+            tx.commit().map_err(|_| STORAGE_ERR.to_owned())?;
+            Ok(json!({
+                "action": "approve",
+                "kind": "memory_proposal",
+                "id": id,
+                "result": result,
+                "audit": {
+                    "actor_id": actor.id,
+                    "actor_name": actor.name,
+                    "reason": reason,
+                    "at_ms": at_ms,
+                }
+            }))
+        }
+        "note_proposal" => {
+            let mut db = w.history.db().map_err(|_| STORAGE_ERR.to_owned())?;
+            let tx = db
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(|_| STORAGE_ERR.to_owned())?;
+            let actor_str = actor_label(&actor);
+            let (project_id, receipt) = project_notes::review_proposal_by_id(&tx, id, true, at_ms, &actor_str)
+                .map_err(|_| STORAGE_ERR.to_owned())?
+                .map_err(|err| err.message())?;
+            record_audit(
+                &tx,
+                &actor,
+                "approve",
+                "note_proposal",
+                id,
+                reason.as_deref(),
+                at_ms,
+            )
+            .map_err(|_| STORAGE_ERR.to_owned())?;
+            tx.commit().map_err(|_| STORAGE_ERR.to_owned())?;
+            project_notes::trigger_background_embed(w.history.clone(), project_id, id);
+            Ok(json!({
+                "action": "approve",
+                "kind": "note_proposal",
+                "id": id,
+                "project_id": project_id,
+                "result": receipt,
+                "audit": {
+                    "actor_id": actor.id,
+                    "actor_name": actor.name,
+                    "reason": reason,
+                    "at_ms": at_ms,
+                }
+            }))
+        }
+        "bot_card" => Err(
+            "Open bot cards cannot be approved via inbox_approve; reply to the card in chat or dismiss it with inbox_dismiss."
+                .to_owned(),
+        ),
+        _ => Err(
+            "Argument `kind` must be one of: email_draft, skill_proposal, memory_proposal, note_proposal."
+                .to_owned(),
+        ),
+    }
+}
+
+fn dismiss_item(
+    w: &Workspace,
+    launch_key: &str,
+    raw_kind: &str,
+    id: i64,
+    revision: Option<i64>,
+    reason: Option<&str>,
+) -> Result<Value, String> {
+    if id <= 0 {
+        return Err("Item `id` must be a positive integer.".to_owned());
+    }
+    if let Some(rev) = revision
+        && rev <= 0
+    {
+        return Err("Argument `revision` must be a positive integer.".to_owned());
+    }
+    let mut db = w.history.db().map_err(|_| STORAGE_ERR.to_owned())?;
+    let actor = require_main_bot(&db, launch_key).map_err(|_| STORAGE_ERR.to_owned())??;
+    let kind = normalize_kind(raw_kind);
+    let reason = clean_reason(reason);
+    let at_ms = now();
+
+    let result = match kind.as_str() {
+        "email_draft" => {
+            let res = email_drafts::dismiss_by_message(&mut db, id, revision)
+                .map_err(|err| email_drafts::api_error_message(&err))?;
+            let _ = record_audit(
+                &db,
+                &actor,
+                "dismiss",
+                "email_draft",
+                id,
+                reason.as_deref(),
+                at_ms,
+            );
+            res
+        }
+        "skill_proposal" => {
+            let tx = db
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(|_| STORAGE_ERR.to_owned())?;
+            let res = skill_proposals::dismiss_by_message(&tx, id)
+                .map_err(|err| email_drafts::api_error_message(&err))?;
+            record_audit(
+                &tx,
+                &actor,
+                "dismiss",
+                "skill_proposal",
+                id,
+                reason.as_deref(),
+                at_ms,
+            )
+            .map_err(|_| STORAGE_ERR.to_owned())?;
+            tx.commit().map_err(|_| STORAGE_ERR.to_owned())?;
+            res
+        }
+        "memory_proposal" => {
+            let tx = db
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(|_| STORAGE_ERR.to_owned())?;
+            let res = memory_proposals::dismiss_by_message(&tx, id)
+                .map_err(|err| email_drafts::api_error_message(&err))?;
+            record_audit(
+                &tx,
+                &actor,
+                "dismiss",
+                "memory_proposal",
+                id,
+                reason.as_deref(),
+                at_ms,
+            )
+            .map_err(|_| STORAGE_ERR.to_owned())?;
+            tx.commit().map_err(|_| STORAGE_ERR.to_owned())?;
+            res
+        }
+        "note_proposal" => {
+            let tx = db
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(|_| STORAGE_ERR.to_owned())?;
+            let actor_str = actor_label(&actor);
+            let (_project_id, receipt) =
+                project_notes::review_proposal_by_id(&tx, id, false, at_ms, &actor_str)
+                    .map_err(|_| STORAGE_ERR.to_owned())?
+                    .map_err(|err| err.message())?;
+            record_audit(
+                &tx,
+                &actor,
+                "dismiss",
+                "note_proposal",
+                id,
+                reason.as_deref(),
+                at_ms,
+            )
+            .map_err(|_| STORAGE_ERR.to_owned())?;
+            tx.commit().map_err(|_| STORAGE_ERR.to_owned())?;
+            receipt
+        }
+        "bot_card" => {
+            let tx = db
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(|_| STORAGE_ERR.to_owned())?;
+            let res = card_life::dismiss_by_main(
+                &tx,
+                at_ms,
+                id,
+                &notes::line(&actor.name),
+                reason.as_deref(),
+            )
+            .map_err(|_| STORAGE_ERR.to_owned())??;
+            record_audit(
+                &tx,
+                &actor,
+                "dismiss",
+                "bot_card",
+                id,
+                reason.as_deref(),
+                at_ms,
+            )
+            .map_err(|_| STORAGE_ERR.to_owned())?;
+            tx.commit().map_err(|_| STORAGE_ERR.to_owned())?;
+            res
+        }
+        _ => {
+            return Err(
+                "Argument `kind` must be one of: email_draft, skill_proposal, memory_proposal, note_proposal, bot_card."
+                    .to_owned(),
+            );
+        }
+    };
+
+    Ok(json!({
+        "action": "dismiss",
+        "kind": kind,
+        "id": id,
+        "result": result,
+        "audit": {
+            "actor_id": actor.id,
+            "actor_name": actor.name,
+            "reason": reason,
+            "at_ms": at_ms,
+        }
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        bots::{cli::Ask, testing},
+        core::Core,
+        gmail_oauth::{self, OAuthEndpoints, TokenBundle},
+        history::History,
+        vault::Vault,
+    };
+    use axum::{Json, Router, routing::post as axum_post};
+    use std::sync::Mutex as StdMutex;
+    use tokio::task::JoinHandle;
+
+    fn test_workspace(root: &std::path::Path, history: History, vault: Option<Vault>) -> Workspace {
+        Workspace {
+            core: Core(root.join("core.sock")),
+            history,
+            worker_core: None,
+            fleet_policy: Ok(None),
+            parks: crate::parks::Service::default(),
+            approvals: Default::default(),
+            drafts: Default::default(),
+            connected_files: None,
+            drive_access: Default::default(),
+            drive_files: None,
+            github_project: None,
+            vault,
+            slack: None,
+            browser_boxes: Default::default(),
+            port: 0,
+            token: "inbox-test-token".to_owned(),
+        }
+    }
+
+    async fn start_mock_gmail() -> (GmailApi, Arc<StdMutex<Vec<Value>>>, JoinHandle<()>) {
+        let sent: Arc<StdMutex<Vec<Value>>> = Arc::new(StdMutex::new(Vec::new()));
+        let capture = sent.clone();
+        let app = Router::new().route(
+            "/gmail/v1/users/me/messages/send",
+            axum_post(move |Json(body): Json<Value>| {
+                let capture = capture.clone();
+                async move {
+                    let mut list = capture.lock().unwrap();
+                    let idx = list.len() + 1;
+                    list.push(body);
+                    Json(json!({ "id": format!("inbox-gmail-{idx}"), "threadId": "t-1" }))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let api = GmailApi {
+            api_base: format!("http://{addr}"),
+            oauth: OAuthEndpoints {
+                auth_url: format!("http://{addr}/auth"),
+                token_url: format!("http://{addr}/token"),
+                profile_url: format!("http://{addr}/profile"),
+                userinfo_url: format!("http://{addr}/userinfo"),
+                https_only: false,
+            },
+        };
+        (api, sent, task)
+    }
+
+    fn seed_gmail_account(
+        history: &History,
+        vault: &Vault,
+        id: &str,
+        email: &str,
+        send: bool,
+        enabled: bool,
+    ) {
+        let token_key = format!("gmail token {id}");
+        let ts = now();
+        let scopes = gmail_oauth::scope_string(send);
+        history
+            .db()
+            .unwrap()
+            .execute(
+                "INSERT INTO gmail_accounts
+                 (id, email, label, scopes, enabled, vault_token_key, created_ms, updated_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7)",
+                params![id, email, "Ops", scopes, i32::from(enabled), token_key, ts],
+            )
+            .unwrap();
+        gmail_oauth::save_token_bundle(
+            vault,
+            history,
+            &token_key,
+            &TokenBundle {
+                issuer: Default::default(),
+                refresh_token: "super-secret-refresh-token".to_owned(),
+                access_token: Some("super-secret-oauth-token".to_owned()),
+                expires_at_ms: ts + 3_600_000,
+            },
+        )
+        .unwrap();
+    }
+
+    fn seed_launch(history: &History, bot_name: &str, launch_key: &str) -> String {
+        let bot = testing::bot(history, bot_name);
+        let ts = now();
+        let db = history.db().unwrap();
+        db.execute(
+            "INSERT INTO journal (core_id, address, created_ms, agent, kind, state, text, at_ms, launch_key)
+             VALUES ('local', ?1, 100, ?2, 'task', 'sent', 'start', ?3, ?4)",
+            params![format!("term-{launch_key}"), bot.agent_name, ts, launch_key],
+        )
+        .unwrap();
+        db.execute(
+            "UPDATE bots SET noted_launch = ?1 WHERE id = ?2",
+            params![launch_key, bot.id],
+        )
+        .unwrap();
+        launch_key.to_owned()
+    }
+
+    fn seed_helper_launch(db: &Connection, parent_launch_key: &str, helper_key: &str) {
+        let ts = now();
+        let helper_launch_id: i64 = db
+            .query_row(
+                "INSERT INTO journal (core_id, address, created_ms, agent, kind, state, text, at_ms, launch_key)
+                 VALUES ('local', 'helper-term', 999, 'jarvis-helper', 'task', 'sent', 'helper', ?1, ?2)
+                 RETURNING id",
+                params![ts, helper_key],
+                |row| row.get(0),
+            )
+            .unwrap();
+        db.execute(
+            "INSERT INTO helpers (launch, parent_key, name, difficulty, template, model)
+             VALUES (?1, ?2, 'sub', 'medium', 'codex', 'gpt-5')",
+            params![helper_launch_id, parent_launch_key],
+        )
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn non_main_bot_and_helper_strictly_denied_on_all_inbox_tools() {
+        let (scratch, history) = testing::journal(&["Jarvis", "Shop"]);
+        let main_key = seed_launch(&history, "Jarvis", "main-launch-1");
+        let worker_key = seed_launch(&history, "Shop", "shop-launch-1");
+        let helper_key = "helper-launch-1";
+        {
+            let db = history.db().unwrap();
+            seed_helper_launch(&db, &main_key, helper_key);
+        }
+        let w = test_workspace(scratch.path(), history, None);
+
+        for (label, key) in [
+            ("non-main worker", worker_key.as_str()),
+            ("main bot helper", helper_key),
+            ("unknown launch", "does-not-exist"),
+        ] {
+            let list_err = handle(&w, key, Ask::InboxList { max_age_hours: None, bot: None })
+                .await
+                .unwrap_err();
+            assert!(
+                list_err.contains("403"),
+                "{label} inbox_list should return 403, got: {list_err}"
+            );
+
+            let approve_err = handle(
+                &w,
+                key,
+                Ask::InboxApprove {
+                    kind: "email_draft".into(),
+                    id: 1,
+                    revision: Some(1),
+                    account_id: None,
+                    reason: None,
+                },
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                approve_err.contains("403"),
+                "{label} inbox_approve should return 403, got: {approve_err}"
+            );
+
+            let dismiss_err = handle(
+                &w,
+                key,
+                Ask::InboxDismiss {
+                    kind: "email_draft".into(),
+                    id: 1,
+                    revision: Some(1),
+                    reason: None,
+                },
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                dismiss_err.contains("403"),
+                "{label} inbox_dismiss should return 403, got: {dismiss_err}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn main_bot_inbox_list_dismiss_and_approve_end_to_end() {
+        let (scratch, history) = testing::journal(&["Jarvis", "Shop"]);
+        let main_key = seed_launch(&history, "Jarvis", "main-launch-1");
+        let shop_key = seed_launch(&history, "Shop", "shop-launch-1");
+        let shop = testing::bot(&history, "Shop");
+        let vault = Vault::fixture();
+        seed_gmail_account(&history, &vault, "acc_send", "ops@example.com", true, true);
+
+        let (fresh_draft_id, stale_draft_id, skill_msg_id, mem_msg_id, note_prop_id, card_id) = {
+            let db = history.db().unwrap();
+            let ts = now();
+
+            // Create a profile and link Shop's launch to it so memory_proposal approval works.
+            let profile_id: i64 = db
+                .query_row(
+                    "INSERT INTO profiles (runtime_name, name, instructions)
+                     VALUES ('shop-runtime', 'Shop Profile', 'Base instructions.') RETURNING id",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            db.execute(
+                "UPDATE journal SET profile_id = ?1 WHERE launch_key = ?2",
+                params![profile_id, shop_key],
+            )
+            .unwrap();
+
+            // Seed fresh + stale email drafts.
+            let fresh_draft: i64 = db
+                .query_row(
+                    "INSERT INTO journal (reply_for, core_id, address, created_ms, agent, kind, state, text, detail, at_ms)
+                     SELECT launch_key, core_id, address, created_ms, agent, 'reply', 'received', 'An email draft was suggested.', 'Email draft', ?2
+                     FROM journal WHERE launch_key = ?1 RETURNING id",
+                    params![shop_key, ts],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            db.execute(
+                "INSERT INTO email_drafts (message, launch, recipients, subject, body, fingerprint, state)
+                 VALUES (?1, ?2, 'alice@example.com', 'Fresh Update', 'Hello Alice', X'01', 'suggested')",
+                params![fresh_draft, shop_key],
+            )
+            .unwrap();
+
+            let stale_draft: i64 = db
+                .query_row(
+                    "INSERT INTO journal (reply_for, core_id, address, created_ms, agent, kind, state, text, detail, at_ms)
+                     SELECT launch_key, core_id, address, created_ms, agent, 'reply', 'received', 'An email draft was suggested.', 'Email draft', ?2
+                     FROM journal WHERE launch_key = ?1 RETURNING id",
+                    params![shop_key, ts - 72 * 3_600_000],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            db.execute(
+                "INSERT INTO email_drafts (message, launch, recipients, subject, body, fingerprint, state)
+                 VALUES (?1, ?2, 'old@example.com', 'Old Update', 'Old body', X'02', 'suggested')",
+                params![stale_draft, shop_key],
+            )
+            .unwrap();
+
+            // Seed skill proposal.
+            let skill_msg: i64 = db
+                .query_row(
+                    "INSERT INTO journal (reply_for, core_id, address, created_ms, agent, kind, state, text, detail, at_ms)
+                     SELECT launch_key, core_id, address, created_ms, agent, 'reply', 'received', 'refund-helper', 'Skill proposal', ?2
+                     FROM journal WHERE launch_key = ?1 RETURNING id",
+                    params![shop_key, ts],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            db.execute(
+                "INSERT INTO skill_proposals (message, launch, name, summary, instructions, fingerprint, state)
+                 VALUES (?1, ?2, 'refund-helper', 'Process order refunds', 'Verify receipt before issuing a refund.', X'03', 'pending')",
+                params![skill_msg, shop_key],
+            )
+            .unwrap();
+
+            // Seed memory proposal.
+            let mem_msg: i64 = db
+                .query_row(
+                    "INSERT INTO journal (reply_for, core_id, address, created_ms, agent, kind, state, text, detail, at_ms)
+                     SELECT launch_key, core_id, address, created_ms, agent, 'reply', 'received', 'A memory was suggested.', 'Memory suggestion', ?2
+                     FROM journal WHERE launch_key = ?1 RETURNING id",
+                    params![shop_key, ts],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            db.execute(
+                "INSERT INTO memory_proposals (message, launch, text, fingerprint, state)
+                 VALUES (?1, ?2, 'Always include the order number in status replies.', X'04', 'pending')",
+                params![mem_msg, shop_key],
+            )
+            .unwrap();
+
+            // Seed project + note proposal.
+            let project_id: i64 = db
+                .query_row(
+                    "INSERT INTO projects (name, machine, folder, created_ms) VALUES ('Ops', 'local', '/tmp/ops', ?1) RETURNING id",
+                    [ts],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            let shop_launch_id: i64 = db
+                .query_row(
+                    "SELECT id FROM journal WHERE launch_key = ?1",
+                    [&shop_key],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            db.execute(
+                "INSERT INTO agent_projects (launch_key, project) VALUES (?1, ?2)",
+                params![shop_key, project_id],
+            )
+            .unwrap();
+            db.execute(
+                "UPDATE bots SET projects = ?1 WHERE id = ?2",
+                params![serde_json::to_string(&vec![project_id]).unwrap(), shop.id],
+            )
+            .unwrap();
+            let note_prop: i64 = db
+                .query_row(
+                    "INSERT INTO note_proposals (project, author, author_name, launch, request_key, title, body, source, proposed_ms, state)
+                     VALUES (?1, ?2, 'Shop', ?3, 'req-1', 'Shipping SLA', 'Ship within 24 hours.', 'docs/sla.md', ?4, 'pending')
+                     RETURNING id",
+                    params![project_id, shop.id, shop_launch_id, ts],
+                    |row| row.get(0),
+                )
+                .unwrap();
+
+            // Seed open bot card.
+            let card_reply: i64 = db
+                .query_row(
+                    "INSERT INTO journal (reply_for, core_id, address, created_ms, agent, kind, state, text, at_ms)
+                     SELECT launch_key, core_id, address, created_ms, agent, 'reply', 'received', 'Which courier?', ?2
+                     FROM journal WHERE launch_key = ?1 RETURNING id",
+                    params![shop_key, ts],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            let card: i64 = db
+                .query_row(
+                    "INSERT INTO bot_cards (bot, launch_key, reply, card, kind, question, options, posted_ms, state, created_ms)
+                     VALUES (?1, ?2, ?3, 1, 'choice', 'Which courier?', 'DHL\nUPS', ?4, 'open', ?4)
+                     RETURNING id",
+                    params![shop.id, shop_key, card_reply, ts],
+                    |row| row.get(0),
+                )
+                .unwrap();
+
+            (fresh_draft, stale_draft, skill_msg, mem_msg, note_prop, card)
+        };
+
+        let w = test_workspace(scratch.path(), history, Some(vault));
+        let (mock_api, sent_payloads, mock_task) = start_mock_gmail().await;
+
+        // 1. Main bot inbox_list returns all 5 kinds accurately, excludes stale >48h email draft,
+        // and NEVER leaks vault OAuth tokens.
+        let list_raw = handle(&w, &main_key, Ask::InboxList { max_age_hours: None, bot: None })
+            .await
+            .unwrap();
+        assert!(!list_raw.contains("super-secret-oauth-token"));
+        assert!(!list_raw.contains("super-secret-refresh-token"));
+        assert!(!list_raw.contains("vault_token_key"));
+        let list: Value = serde_json::from_str(&list_raw).unwrap();
+        assert_eq!(list["counts"]["email_drafts"], 1);
+        assert_eq!(list["counts"]["skill_proposals"], 1);
+        assert_eq!(list["counts"]["memory_proposals"], 1);
+        assert_eq!(list["counts"]["note_proposals"], 1);
+        assert_eq!(list["counts"]["bot_cards"], 1);
+        assert_eq!(list["counts"]["total"], 5);
+        assert_eq!(list["email_drafts"][0]["message"], fresh_draft_id);
+        assert_eq!(list["email_drafts"][0]["revision"], 1);
+        assert_eq!(list["email_drafts"][0]["bot_name"], "Shop");
+        assert_eq!(list["skill_proposals"][0]["id"], skill_msg_id);
+        assert_eq!(list["memory_proposals"][0]["id"], mem_msg_id);
+        assert_eq!(list["note_proposals"][0]["id"], note_prop_id);
+        assert_eq!(list["bot_cards"][0]["id"], card_id);
+
+        // 2. Stale revision is rejected fail-closed on email_draft approve AND dismiss.
+        let stale_rev_approve = handle_with_gmail_api(
+            &w,
+            &main_key,
+            Ask::InboxApprove {
+                kind: "email_draft".into(),
+                id: fresh_draft_id,
+                revision: Some(99),
+                account_id: None,
+                reason: Some("Wrong rev".into()),
+            },
+            Arc::new(mock_api.clone()),
+        )
+        .await
+        .unwrap_err();
+        assert!(stale_rev_approve.contains("changed"), "{stale_rev_approve}");
+
+        let bad_account_approve = handle_with_gmail_api(
+            &w,
+            &main_key,
+            Ask::InboxApprove {
+                kind: "email_draft".into(),
+                id: fresh_draft_id,
+                revision: Some(1),
+                account_id: Some("nonexistent-account".into()),
+                reason: None,
+            },
+            Arc::new(mock_api.clone()),
+        )
+        .await
+        .unwrap_err();
+        assert!(bad_account_approve.contains("not found"), "{bad_account_approve}");
+        assert_eq!(sent_payloads.lock().unwrap().len(), 0);
+
+        let stale_rev_dismiss = handle(
+            &w,
+            &main_key,
+            Ask::InboxDismiss {
+                kind: "email_draft".into(),
+                id: fresh_draft_id,
+                revision: Some(99),
+                reason: Some("Wrong rev".into()),
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(stale_rev_dismiss.contains("changed"), "{stale_rev_dismiss}");
+
+        // 3. Main bot dismisses fresh_draft_id cleanly (and idempotently), removing it from inbox_list & pending.
+        let dismissed_raw = handle(
+            &w,
+            &main_key,
+            Ask::InboxDismiss {
+                kind: "email_draft".into(),
+                id: fresh_draft_id,
+                revision: Some(1),
+                reason: Some("Outdated draft".into()),
+            },
+        )
+        .await
+        .unwrap();
+        let dismissed: Value = serde_json::from_str(&dismissed_raw).unwrap();
+        assert_eq!(dismissed["result"]["dismissed"], true);
+        assert_eq!(dismissed["result"]["already_dismissed"], false);
+        assert_eq!(dismissed["result"]["revision"], 2);
+        assert_eq!(dismissed["audit"]["reason"], "Outdated draft");
+
+        // Idempotent second dismiss succeeds.
+        let dismissed_again_raw = handle(
+            &w,
+            &main_key,
+            Ask::InboxDismiss {
+                kind: "email_draft".into(),
+                id: fresh_draft_id,
+                revision: Some(1),
+                reason: None,
+            },
+        )
+        .await
+        .unwrap();
+        let dismissed_again: Value = serde_json::from_str(&dismissed_again_raw).unwrap();
+        assert_eq!(dismissed_again["result"]["already_dismissed"], true);
+
+        // Verify removed from both inbox_list and email_drafts::list_pending_drafts.
+        {
+            let db = w.history.db().unwrap();
+            let pending = email_drafts::list_pending_drafts(&db, None, None, now()).unwrap();
+            assert!(pending.is_empty());
+        }
+
+        // 4. Main bot approves stale_draft_id with valid revision & account -> sent via mock Gmail!
+        let sent_raw = handle_with_gmail_api(
+            &w,
+            &main_key,
+            Ask::InboxApprove {
+                kind: "email_draft".into(),
+                id: stale_draft_id,
+                revision: Some(1),
+                account_id: Some("acc_send".into()),
+                reason: Some("Person asked to send".into()),
+            },
+            Arc::new(mock_api),
+        )
+        .await
+        .unwrap();
+        let sent: Value = serde_json::from_str(&sent_raw).unwrap();
+        assert_eq!(sent["result"]["state"], "sent");
+        assert_eq!(sent["result"]["sent_message_id"], "inbox-gmail-1");
+        assert_eq!(sent_payloads.lock().unwrap().len(), 1);
+
+        // 5. Main bot approves skill_proposal, memory_proposal, and note_proposal, and dismisses bot_card.
+        let skill_ok: Value = serde_json::from_str(
+            &handle(
+                &w,
+                &main_key,
+                Ask::InboxApprove {
+                    kind: "skill_proposal".into(),
+                    id: skill_msg_id,
+                    revision: None,
+                    account_id: None,
+                    reason: Some("Looks useful".into()),
+                },
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(skill_ok["result"]["state"], "saved");
+
+        let mem_ok: Value = serde_json::from_str(
+            &handle(
+                &w,
+                &main_key,
+                Ask::InboxApprove {
+                    kind: "memory_proposal".into(),
+                    id: mem_msg_id,
+                    revision: None,
+                    account_id: None,
+                    reason: Some("Good standing habit".into()),
+                },
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(mem_ok["result"]["revision"].as_i64().unwrap() >= 2);
+
+        let note_ok: Value = serde_json::from_str(
+            &handle(
+                &w,
+                &main_key,
+                Ask::InboxApprove {
+                    kind: "note_proposal".into(),
+                    id: note_prop_id,
+                    revision: None,
+                    account_id: None,
+                    reason: Some("Verified SLA".into()),
+                },
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(note_ok["result"]["state"], "approved");
+
+        let card_ok: Value = serde_json::from_str(
+            &handle(
+                &w,
+                &main_key,
+                Ask::InboxDismiss {
+                    kind: "bot_card".into(),
+                    id: card_id,
+                    revision: None,
+                    reason: Some("Handled directly".into()),
+                },
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(card_ok["result"]["dismissed"], true);
+
+        // 6. Verify inbox is now completely empty and audit entries were durably recorded.
+        let empty: Value = serde_json::from_str(
+            &handle(&w, &main_key, Ask::InboxList { max_age_hours: Some(0), bot: None })
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(empty["counts"]["total"], 0);
+
+        let audit_count: i64 = w
+            .history
+            .db()
+            .unwrap()
+            .query_row(
+                "SELECT count(*) FROM bot_history WHERE code IN ('inbox_approve', 'inbox_dismiss')",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(audit_count >= 6, "expected durable audit entries, got {audit_count}");
+
+        mock_task.abort();
+    }
+}
