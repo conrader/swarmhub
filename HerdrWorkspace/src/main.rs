@@ -2480,6 +2480,7 @@ async fn launch_agent(
         }
         // The person asked this agent for something on a cold start (or after rotation): a bot may take its browser back.
         browser_box::person_wrote(&body.name);
+        browser_box::cancel_page_watch_for_agent(&w, owner.as_deref(), &body.name);
     }
     if let Some(id) = owner.as_deref() {
         if let Err(error) = w.history.db().and_then(|db| {
@@ -3135,6 +3136,7 @@ async fn deliver_steer_fallback(
     prompt: String,
 ) -> Result<core::Delivery, Failure> {
     browser_box::person_wrote(&agent.display_name());
+    browser_box::cancel_page_watch_for_agent(w, None, &agent.display_name());
     if let Some(key) = agent.launch_key() {
         let _ = w.history.set_active_task_from_journal(key, record);
     }
@@ -3555,6 +3557,7 @@ async fn send_message_inner(
     };
     // The person asked this agent for something: a bot may take its browser back from a take-over.
     browser_box::person_wrote(&agent.display_name());
+    browser_box::cancel_page_watch_for_agent(&w, None, &agent.display_name());
     if let (Some(instruction), Some(token)) = (instruction, token)
         && prompt.len() + instruction.len() + token.len() <= core::MAX_TASK_BYTES
     {

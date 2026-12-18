@@ -98,7 +98,7 @@ fn take_back_tool() -> Value {
 fn hand_to_person_tool() -> Value {
     json!({
         "name": HAND_TO_PERSON,
-        "description": "Hold the Browser Box for the person while waiting for them to act (for example phone 2FA, push approval, 3DS, CAPTCHA, or login), preventing other tasks from switching tabs or mutating the browser before they click Take Control. By default (watch_for_change: true), also arms an automatic page-change watcher so if the person approves on their phone without clicking Take Control, Browser Box wakes you on a page transition. The hold auto-expires after 15 minutes if the person has not clicked Take Control, or clears earlier when they reply or hand back. If they click Take Control, auto-wake pauses and the hold stays until they hand back.",
+        "description": "Hold the Browser Box for the person while waiting for them to act (for example phone 2FA, push approval, 3DS, CAPTCHA, or login), preventing other tasks from switching tabs or mutating the browser before they click Take Control (read-only browser_snapshot, browser_take_screenshot, browser_find, and browser_tabs list remain allowed while Take Control is not active). By default (watch_for_change: true), also arms an automatic page-change watcher so if the person approves on their phone without clicking Take Control, Browser Box automatically releases this waiting hold on a positive settled page transition (URL, title, reload, SPA content, or iframe change) and wakes you to continue immediately. The hold auto-expires after 15 minutes if the person has not clicked Take Control, or clears earlier when they reply or hand back. If they click Take Control, auto-wake pauses and all browser tools are blocked until they hand back.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -114,7 +114,7 @@ fn hand_to_person_tool() -> Value {
                 "watch_for_change": {
                     "type": "boolean",
                     "default": true,
-                    "description": "Optional boolean (default true): automatically watch the tab for a URL/page transition (such as phone 2FA/push approval) and wake you if the person does not click Take Control. Set false to disable auto-watching."
+                    "description": "Optional boolean (default true): automatically watch the tab for a URL/page/SPA/iframe transition (such as phone 2FA/push approval) and release the hold + wake you if the person does not click Take Control. Set false to disable auto-watching."
                 }
             },
             "additionalProperties": false
@@ -200,7 +200,7 @@ fn passkeys_list_tool() -> Value {
 fn watch_page_tool() -> Value {
     json!({
         "name": WATCH_PAGE,
-        "description": "Non-blocking: arm a one-shot page-change watcher on the active Browser Box tab (e.g. while waiting for the person to approve 2FA, push notification, passkey, or 3DS on their phone) and return immediately so you can end your turn. Browser Box will automatically wake you once the condition triggers and settles. With no explicit URL/text conditions, wakes on URL change, settled title change, full-page reload (on_reload defaults to true), or watched popup close. Pauses automatically if the person clicks Take Control, and cancels automatically on manual Hand Back, box stop, or any normal browser action.",
+        "description": "Non-blocking: arm a one-shot page-change watcher on the active Browser Box tab (e.g. while waiting for the person to approve 2FA, push notification, passkey, or 3DS on their phone) and return immediately so you can end your turn. Browser Box will automatically wake you once the condition triggers and settles. With no explicit URL/text conditions, wakes on URL change, settled title change, full-page reload (on_reload defaults to true), settled SPA content/iframe change (on_dom_change defaults to true), or watched popup close. Pauses automatically if the person clicks Take Control, and cancels automatically on manual Hand Back, human reply, box stop, or any mutating browser action.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -227,6 +227,10 @@ fn watch_page_tool() -> Value {
                 "on_reload": {
                     "type": "boolean",
                     "description": "Optional boolean: wake on same-URL full-page reload / document navigation. Defaults to true when no narrower explicit filter (url_contains, url_not_contains, text_appears, text_gone) is set, and false when an explicit filter is set unless explicitly overridden."
+                },
+                "on_dom_change": {
+                    "type": "boolean",
+                    "description": "Optional boolean: wake on same-URL settled SPA content-hash or visible iframe changes (countdown timers and form input values are ignored). Defaults to true when no narrower explicit filter (url_contains, url_not_contains, text_appears, text_gone) is set, and false when an explicit filter is set unless explicitly overridden."
                 },
                 "timeout_seconds": {
                     "type": "integer",
@@ -1430,12 +1434,23 @@ fn waiting_for_person_error(wait: &super::WaitingForPerson, now_ms: i64) -> Stri
     text
 }
 
-/// Only read-only tab listing, `browser_hand_to_person`, and page-watch controls are allowed while waiting on the person.
+/// Read-only inspection tools allowed while `WaitingForPerson` is active AND Take Control is NOT active.
+/// All tools remain strictly blocked during live Take Control (`desktop::controlled`).
+fn is_read_only_box_inspection(tool: &str, message: &Value) -> bool {
+    is_tabs_list_call(tool, message)
+        || matches!(
+            tool,
+            "browser_snapshot" | "browser_take_screenshot" | "browser_find"
+        )
+}
+
+/// Only read-only page/tab inspection, `browser_hand_to_person`, and page-watch controls are allowed
+/// while waiting on the person (and only when live Take Control is NOT active).
 fn allowed_while_waiting_for_person(tool: &str, message: &Value) -> bool {
     if matches!(tool, HAND_TO_PERSON | WATCH_PAGE | WATCH_CANCEL) {
         return true;
     }
-    is_tabs_list_call(tool, message)
+    is_read_only_box_inspection(tool, message)
 }
 
 fn is_tabs_list_call(tool: &str, message: &Value) -> bool {
@@ -1812,7 +1827,12 @@ impl Relay {
         self.boxes.touch(&self.bot);
         // Replace or clear any prior watch cleanly.
         self.boxes.cancel_page_watch(&self.bot);
-        let armed = if watch_for_change {
+        #[cfg(test)]
+        const ARM_WATCH_RETRY_DELAY: Duration = Duration::from_millis(15);
+        #[cfg(not(test))]
+        const ARM_WATCH_RETRY_DELAY: Duration = Duration::from_secs(1);
+
+        let (armed, watch_error) = if watch_for_change {
             let spec = super::watch::WatchSpec {
                 reason: reason.clone(),
                 url_contains: None,
@@ -1820,13 +1840,48 @@ impl Relay {
                 text_appears: None,
                 text_gone: None,
                 on_reload: None,
+                on_dom_change: None,
+                clear_waiting: Some(wait.clone()),
                 timeout: Duration::from_secs(super::watch::DEFAULT_TIMEOUT_SECS),
                 notify_on_timeout: false,
                 tab_index,
             };
-            self.boxes.arm_page_watch(&self.data, &self.bot, spec).await.ok()
+            let mut armed_ok = None;
+            let mut last_err = None;
+            for attempt in 0..3 {
+                if attempt > 0 {
+                    if crate::desktop::controlled(&self.key)
+                        || crate::desktop::handback_seq(&self.key) > handback_seq
+                        || self.boxes.asked(&self.bot, since_ms).1
+                    {
+                        break;
+                    }
+                    tokio::time::sleep(ARM_WATCH_RETRY_DELAY).await;
+                    if crate::desktop::controlled(&self.key)
+                        || crate::desktop::handback_seq(&self.key) > handback_seq
+                        || self.boxes.asked(&self.bot, since_ms).1
+                    {
+                        break;
+                    }
+                }
+                match self
+                    .boxes
+                    .arm_page_watch(&self.data, &self.bot, spec.clone())
+                    .await
+                {
+                    Ok(a) => {
+                        armed_ok = Some(a);
+                        last_err = None;
+                        break;
+                    }
+                    Err(why) => {
+                        last_err = Some(why);
+                    }
+                }
+            }
+            (armed_ok, last_err)
         } else {
-            None
+            (None, None)
         };
         let mut summary = String::from("Browser Box is now held for the person");
         if let Some(reason) = &reason {
@@ -1838,7 +1893,11 @@ impl Relay {
         }
         summary.push_str(". Other mutating or focus-changing browser tasks will be deferred until the person replies, completes Take Control and hands it back, or the hold expires after 15 minutes without Take Control.");
         if armed.is_some() {
-            summary.push_str(" Auto-watch is armed: if the page transitions (e.g. after phone 2FA approval) while the person is not in Take Control, Browser Box will wake you automatically and keep the hold.");
+            summary.push_str(" Auto-watch is armed: if the page transitions (e.g. after phone 2FA approval) while the person is not in Take Control, Browser Box will automatically release this hold and wake you so you can continue immediately.");
+        } else if let Some(err) = &watch_error {
+            summary.push_str(&format!(
+                " Warning: auto-watch could not be armed ({err}); wait for the person's reply or retry browser_watch_page once a page is open."
+            ));
         }
         let body = json!({
             "waiting_for_person": true,
@@ -1847,6 +1906,7 @@ impl Relay {
             "reason": reason,
             "tab_index": tab_index,
             "watching": armed.is_some(),
+            "watch_error": watch_error,
             "baseline_url": armed.as_ref().map(|a| &a.baseline_url),
             "timeout_seconds": armed.as_ref().map(|a| a.timeout_seconds),
             "message": summary,
@@ -1913,6 +1973,16 @@ impl Relay {
                 );
             }
         };
+        let on_dom_change = match args.and_then(|a| a.get("on_dom_change")) {
+            None | Some(Value::Null) => None,
+            Some(Value::Bool(b)) => Some(*b),
+            Some(_) => {
+                return tool_error(
+                    id,
+                    "Cannot arm page watch: 'on_dom_change' must be a boolean.",
+                );
+            }
+        };
         let timeout_seconds = match args.and_then(|a| a.get("timeout_seconds")) {
             None | Some(Value::Null) => super::watch::DEFAULT_TIMEOUT_SECS,
             Some(Value::Number(n)) => match n.as_u64() {
@@ -1969,6 +2039,8 @@ impl Relay {
             text_appears,
             text_gone,
             on_reload,
+            on_dom_change,
+            clear_waiting: None,
             timeout: Duration::from_secs(timeout_seconds),
             notify_on_timeout,
             tab_index,
@@ -1984,6 +2056,7 @@ impl Relay {
                     "watching": true,
                     "mode": armed.mode,
                     "on_reload": armed.on_reload,
+                    "on_dom_change": armed.on_dom_change,
                     "target_id": armed.target_id,
                     "baseline_url": armed.baseline_url,
                     "baseline_title": armed.baseline_title,
@@ -2179,24 +2252,27 @@ impl Relay {
     // Never hold the bot lock while connecting (which can acquire it again).
     async fn forward(&mut self, mode: Option<Mode>, message: &Value) -> Result<bool, String> {
         let tool = message["params"]["name"].as_str().unwrap_or_default();
-        let mutation = mode == Some(Mode::Box) && !is_tabs_list_call(tool, message);
-        let _held = if mutation {
+        let read_only = mode == Some(Mode::Box) && is_read_only_box_inspection(tool, message);
+        let mutation = mode == Some(Mode::Box) && !read_only;
+        let _held = if mode == Some(Mode::Box) {
             let guard = self.boxes.start_lock(&self.bot).lock_owned().await;
             if crate::desktop::controlled(&self.key) {
                 return Err(PAUSED.into());
             }
-            if let Some(wait) = self.boxes.active_handoff_or_release(&self.data, &self.bot)? {
-                return Err(waiting_for_person_error(&wait, crate::history::now()));
+            if mutation {
+                if let Some(wait) = self.boxes.active_handoff_or_release(&self.data, &self.bot)? {
+                    return Err(waiting_for_person_error(&wait, crate::history::now()));
+                }
+                self.boxes.cancel_page_watch(&self.bot);
             }
-            self.boxes.cancel_page_watch(&self.bot);
             Some(guard)
         } else {
             None
         };
         let Some(up) = self.upstream.as_mut() else { return Ok(false) };
         let write = send(&mut up.write, message);
-        // A stalled door must not block a handoff indefinitely.
-        Ok(if mutation {
+        // A stalled door must not block a handoff indefinitely while holding the per-bot lock.
+        Ok(if _held.is_some() {
             matches!(timeout(REPLAY_WAIT, write).await, Ok(Ok(())))
         } else {
             write.await.is_ok()

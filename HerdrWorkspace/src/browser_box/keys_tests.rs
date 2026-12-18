@@ -896,6 +896,7 @@ fn cdp_coordinator_probe_page_selection_predicates_and_target_closed() {
         query: PageProbeQuery {
             text_appears_lower: Some("welcome \"friend\"".into()),
             text_gone_lower: Some("check your phone".into()),
+            include_content_hash: true,
             ..Default::default()
         },
         reply: tx1,
@@ -905,8 +906,11 @@ fn cdp_coordinator_probe_page_selection_predicates_and_target_closed() {
     assert!(expr.contains("textAppears: _t.includes(\"welcome \\\"friend\\\"\")"), "{expr}");
     assert!(expr.contains("textGonePresent: _t.includes(\"check your phone\")"), "{expr}");
     assert!(expr.contains("timeOrigin:"), "{expr}");
-    // Strictly read-only boolean checks: never returns raw innerText!
+    assert!(expr.contains("contentHash: _contentHash"), "{expr}");
+    assert!(expr.contains("iframeSig: _iframeSig"), "{expr}");
+    // Strictly read-only: never returns raw innerText and never reads form control `.value`!
     assert!(!expr.contains("innerText:"), "{expr}");
+    assert!(!expr.contains(".value"), "{expr}");
 
     coord.on_cdp_message(&json!({
         "id": cmds[0]["id"],
@@ -914,7 +918,8 @@ fn cdp_coordinator_probe_page_selection_predicates_and_target_closed() {
             "visible": false, "focused": false,
             "url": "https://one.example", "title": "One", "readyState": "complete",
             "timeOrigin": "1733750000100.5",
-            "textAppears": false, "textGonePresent": false
+            "textAppears": false, "textGonePresent": false,
+            "contentHash": "aaaaaaaaaaaaaaaa", "iframeSig": "0:"
         }}}
     }));
     coord.on_cdp_message(&json!({
@@ -923,7 +928,8 @@ fn cdp_coordinator_probe_page_selection_predicates_and_target_closed() {
             "visible": true, "focused": true,
             "url": "https://two.example/2fa", "title": "Approve", "readyState": "complete",
             "timeOrigin": "1733750000200.25",
-            "textAppears": false, "textGonePresent": true
+            "textAppears": false, "textGonePresent": true,
+            "contentHash": "0123456789abcdef", "iframeSig": "1:https://3ds.bank.example/auth"
         }}}
     }));
     let PageProbeOutcome::Tab(snap) = rx1.try_recv().unwrap().unwrap() else {
@@ -934,6 +940,11 @@ fn cdp_coordinator_probe_page_selection_predicates_and_target_closed() {
     assert_eq!(snap.time_origin.as_deref(), Some("1733750000200.25"));
     assert_eq!(snap.text_appears_match, Some(false));
     assert_eq!(snap.text_gone_present, Some(true));
+    assert_eq!(snap.content_hash.as_deref(), Some("0123456789abcdef"));
+    assert_eq!(
+        snap.iframe_sig.as_deref(),
+        Some("1:https://3ds.bank.example/auth")
+    );
 
     // tab_index=0 targets only S1 (single evaluate).
     let (tx_idx, mut rx_idx) = tokio::sync::oneshot::channel();
@@ -1057,5 +1068,131 @@ fn cookie_dismissal_registers_in_pages_and_nested_iframe_targets() {
             messages.iter().any(|msg| msg["method"] == "WebAuthn.enable"),
             target_type == "page"
         );
+    }
+}
+
+#[test]
+fn page_probe_content_hash_ignores_timers_and_inputs_and_sanitizes_iframes() {
+    let expr = page_probe_expression(&PageProbeQuery {
+        include_content_hash: true,
+        ..Default::default()
+    });
+    assert!(expr.contains("0xcbf29ce484222325n"), "{expr}");
+    assert!(expr.contains("0x100000001b3n"), "{expr}");
+    assert!(expr.contains("input,textarea,select,[contenteditable],script,style,noscript,svg"), "{expr}");
+    assert!(!expr.contains(".value"), "must never read form input .value: {expr}");
+
+    // When Node.js is available, execute the exact generated JS probe expression against a
+    // synthetic DOM to prove countdown ticks and input typing keep contentHash unchanged
+    // while visible text / iframe changes update contentHash / iframeSig safely.
+    let harness = r#"
+const expr = process.env.PROBE_EXPR;
+function runCase(c) {
+  const mkEl = (tag, opts = {}) => ({
+    nodeType: 1,
+    tagName: tag.toUpperCase(),
+    hidden: !!opts.hidden,
+    attrs: opts.attrs || {},
+    style: opts.style || {},
+    parentElement: opts.parent || null,
+    value: opts.value || '',
+    getAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attrs, k) ? this.attrs[k] : null; },
+    closest(sel) {
+      const parts = sel.split(',').map(s => s.trim());
+      for (let cur = this; cur; cur = cur.parentElement) {
+        for (const p of parts) {
+          if (p === '[contenteditable]' && cur.getAttribute('contenteditable') !== null) return cur;
+          if (p === '[aria-hidden="true"]' && cur.getAttribute('aria-hidden') === 'true') return cur;
+          if (p === '[hidden]' && cur.hidden) return cur;
+          if (cur.tagName.toLowerCase() === p) return cur;
+        }
+      }
+      return null;
+    },
+  });
+  const body = mkEl('body');
+  const nodes = [];
+  for (const t of c.texts) {
+    const el = mkEl(t.tag || 'div', { hidden: t.hidden, attrs: t.attrs, style: t.style, parent: body, value: t.value });
+    nodes.push({ nodeType: 3, nodeValue: t.text, parentElement: el });
+  }
+  const iframes = (c.iframes || []).map(f => mkEl('iframe', { hidden: f.hidden, attrs: { src: f.src, ...(f.attrs || {}) }, style: f.style, parent: body }));
+  global.location = { href: 'https://bank.example/verify?secret=tok123#frag' };
+  global.performance = { timeOrigin: 1000 };
+  global.getComputedStyle = (el) => el.style || {};
+  global.document = {
+    visibilityState: 'visible',
+    hasFocus: () => true,
+    title: 'Verify',
+    readyState: 'complete',
+    body,
+    createTreeWalker: () => { let i = 0; return { nextNode: () => i < nodes.length ? nodes[i++] : null }; },
+    querySelectorAll: (sel) => sel === 'iframe' ? iframes : [],
+  };
+  return eval(expr);
+}
+const base = runCase({
+  texts: [
+    { tag: 'p', text: 'Approve sign-in on your phone. Expires in 01:59 (45 seconds / 45s).' },
+    { tag: 'input', attrs: { type: 'password' }, value: 'SuperSecretPwd1', text: 'SuperSecretPwd1' },
+    { tag: 'textarea', value: 'SecretNote', text: 'SecretNote' },
+    { tag: 'div', attrs: { contenteditable: 'true' }, text: 'EditableSecret' },
+    { tag: 'span', attrs: { 'aria-hidden': 'true' }, text: 'hidden-a' },
+    { tag: 'span', style: { display: 'none' }, text: 'hidden-b' },
+  ],
+  iframes: [{ src: 'https://user:pass@3ds.bank.example/challenge?token=SECRET_Q#frag' }],
+});
+const tick = runCase({
+  texts: [
+    { tag: 'p', text: 'Approve sign-in on your phone. Expires in 01:58 (44 seconds / 44s).' },
+    { tag: 'input', attrs: { type: 'password' }, value: 'DifferentPwd2', text: 'DifferentPwd2' },
+    { tag: 'textarea', value: 'ChangedNote', text: 'ChangedNote' },
+    { tag: 'div', attrs: { contenteditable: 'true' }, text: 'ChangedEditable' },
+    { tag: 'span', attrs: { 'aria-hidden': 'true' }, text: 'hidden-c' },
+    { tag: 'span', style: { display: 'none' }, text: 'hidden-d' },
+  ],
+  iframes: [{ src: 'https://other:pw@3ds.bank.example/challenge?token=OTHER_Q#frag2' }],
+});
+const approved = runCase({
+  texts: [{ tag: 'p', text: 'Payment approved! Redirecting...' }],
+  iframes: [],
+});
+console.log(JSON.stringify({ base, tick, approved }));
+"#;
+    if let Ok(output) = std::process::Command::new("node")
+        .arg("-e")
+        .arg(harness)
+        .env("PROBE_EXPR", &expr)
+        .output()
+    {
+        assert!(
+            output.status.success(),
+            "node probe harness failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let parsed: Value = serde_json::from_slice(&output.stdout).unwrap();
+        let base_hash = parsed["base"]["contentHash"].as_str().unwrap();
+        let tick_hash = parsed["tick"]["contentHash"].as_str().unwrap();
+        let approved_hash = parsed["approved"]["contentHash"].as_str().unwrap();
+        assert_eq!(base_hash.len(), 16, "{parsed}");
+        assert_eq!(
+            base_hash, tick_hash,
+            "countdown tick + typing in inputs must NOT change contentHash: {parsed}"
+        );
+        assert_ne!(
+            base_hash, approved_hash,
+            "real visible text change MUST change contentHash: {parsed}"
+        );
+        let base_iframe = parsed["base"]["iframeSig"].as_str().unwrap();
+        let tick_iframe = parsed["tick"]["iframeSig"].as_str().unwrap();
+        let approved_iframe = parsed["approved"]["iframeSig"].as_str().unwrap();
+        assert_eq!(base_iframe, "1:https://3ds.bank.example/challenge");
+        assert_eq!(base_iframe, tick_iframe);
+        assert!(!base_iframe.contains("SECRET_Q") && !base_iframe.contains("user:pass"));
+        assert_eq!(approved_iframe, "0:");
+        let raw_json = parsed.to_string();
+        assert!(!raw_json.contains("SuperSecretPwd1"));
+        assert!(!raw_json.contains("DifferentPwd2"));
+        assert!(!raw_json.contains("EditableSecret"));
     }
 }

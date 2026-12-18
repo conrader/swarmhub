@@ -6,8 +6,9 @@
 
 ## Steps
 1. Open the expected site in Browser Box and check whether its existing profile is already signed in.
-2. Use the site's normal sign-in flow if needed. Let the account owner complete consent, MFA or interactive identity checks.
-3. Verify access with a read-only probe and report the observed account and result without credential values.
+2. Use the site's normal sign-in flow if needed. Before asking the account owner to approve a phone 2FA, push notification, 3DS, or passkey prompt, call `browser_hand_to_person` (or `browser_watch_page`) with the exact next-step context in `reason`, tell them you will continue automatically once approved on their phone, and end your turn.
+3. When woken by a hold-released page-change notice, immediately inspect with `browser_snapshot` and resume the task without waiting for a chat reply. If a wake notice says the hold was not released (for example tab closed or error), inspect read-only or check in with the account owner first.
+4. Verify access with a read-only probe and report the observed account and result without credential values.
 
 ## Known Error Recovery
 - For a 401 or expired session, verify the host and account and check the existing profile before asking for a fresh sign-in.

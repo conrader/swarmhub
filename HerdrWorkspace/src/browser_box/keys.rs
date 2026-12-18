@@ -1084,6 +1084,7 @@ pub(crate) struct PageProbeQuery {
     pub(crate) tab_index: Option<u64>,
     pub(crate) text_appears_lower: Option<String>,
     pub(crate) text_gone_lower: Option<String>,
+    pub(crate) include_content_hash: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1095,6 +1096,8 @@ pub(crate) struct PageTabSnapshot {
     pub(crate) time_origin: Option<String>,
     pub(crate) text_appears_match: Option<bool>,
     pub(crate) text_gone_present: Option<bool>,
+    pub(crate) content_hash: Option<String>,
+    pub(crate) iframe_sig: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1119,15 +1122,50 @@ fn page_probe_expression(query: &PageProbeQuery) -> String {
         None => "null".to_string(),
     };
     let time_origin_expr = "(typeof performance === 'object' && performance ? (typeof performance.timeOrigin === 'number' && Number.isFinite(performance.timeOrigin) ? String(performance.timeOrigin) : (performance.timing && typeof performance.timing.navigationStart === 'number' ? String(performance.timing.navigationStart) : null)) : null)";
-    if query.text_appears_lower.is_some() || query.text_gone_lower.is_some() {
-        format!(
-            "(() => {{ const _t = (document.body && typeof document.body.innerText === 'string' ? document.body.innerText : '').toLowerCase(); return {{visible: document.visibilityState === 'visible', focused: typeof document.hasFocus === 'function' ? document.hasFocus() : false, url: String(location.href || ''), title: String(document.title || ''), readyState: String(document.readyState || ''), timeOrigin: {time_origin_expr}, textAppears: {appears_expr}, textGonePresent: {gone_expr}}}; }})()"
-        )
+    let need_text = query.text_appears_lower.is_some() || query.text_gone_lower.is_some();
+    let text_decl = if need_text {
+        "const _t = (document.body && typeof document.body.innerText === 'string' ? document.body.innerText : '').toLowerCase();"
     } else {
-        format!(
-            "(() => ({{visible: document.visibilityState === 'visible', focused: typeof document.hasFocus === 'function' ? document.hasFocus() : false, url: String(location.href || ''), title: String(document.title || ''), readyState: String(document.readyState || ''), timeOrigin: {time_origin_expr}, textAppears: null, textGonePresent: null}}))()"
-        )
-    }
+        ""
+    };
+    let hash_block = if query.include_content_hash {
+        // Strictly read-only, in-page 64-bit FNV-1a hash of visible non-input text + sanitized iframe signature.
+        // Never reads `.value` of form controls or contenteditable elements and never returns raw page text.
+        "const _skipSel = 'input,textarea,select,[contenteditable],script,style,noscript,svg,[aria-hidden=\"true\"],[hidden]';\
+         const _isHidden = (el) => { for (let c = el; c && c.nodeType === 1; c = c.parentElement) { if (c.hidden) return true; if (c.getAttribute && c.getAttribute('aria-hidden') === 'true') return true; if (typeof getComputedStyle === 'function') { const st = getComputedStyle(c); if (st && (st.display === 'none' || st.visibility === 'hidden')) return true; } } return false; };\
+         let _contentHash = null;\
+         if (document.body) {\
+           let _vis = '';\
+           const _w = document.createTreeWalker(document.body, 4);\
+           let _n;\
+           while ((_n = _w.nextNode())) {\
+             const _p = _n.parentElement;\
+             if (!_p) continue;\
+             if (typeof _p.closest === 'function' && _p.closest(_skipSel)) continue;\
+             if (_isHidden(_p)) continue;\
+             const _v = _n.nodeValue;\
+             if (_v) _vis += ' ' + _v;\
+           }\
+           const _norm = _vis.replace(/\\b\\d{1,2}:\\d{2}(?::\\d{2})?\\b/g, ' ').replace(/\\b\\d+\\s*(?:seconds?|secs?|s|minutes?|mins?|m)\\b/gi, ' ').replace(/\\s+/g, ' ').trim().toLowerCase();\
+           let _h = 0xcbf29ce484222325n;\
+           const _p64 = 0x100000001b3n;\
+           const _m64 = 0xffffffffffffffffn;\
+           const _bytes = typeof TextEncoder === 'function' ? new TextEncoder().encode(_norm) : Array.from(_norm, (ch) => ch.charCodeAt(0) & 0xff);\
+           for (let _i = 0; _i < _bytes.length; _i++) { _h ^= BigInt(_bytes[_i]); _h = (_h * _p64) & _m64; }\
+           _contentHash = _h.toString(16).padStart(16, '0');\
+         }\
+         const _frames = Array.from(document.querySelectorAll('iframe')).filter((f) => !_isHidden(f)).map((f) => {\
+           const _raw = f.getAttribute('src') || '';\
+           if (!_raw) return '(empty)';\
+           try { const _u = new URL(_raw, location.href); return (_u.protocol === 'http:' || _u.protocol === 'https:') ? (_u.origin + _u.pathname) : _u.protocol; } catch { return '(invalid)'; }\
+         }).sort();\
+         const _iframeSig = _frames.length + ':' + _frames.join(',');"
+    } else {
+        "const _contentHash = null; const _iframeSig = null;"
+    };
+    format!(
+        "(() => {{ {text_decl} {hash_block} return {{visible: document.visibilityState === 'visible', focused: typeof document.hasFocus === 'function' ? document.hasFocus() : false, url: String(location.href || ''), title: String(document.title || ''), readyState: String(document.readyState || ''), timeOrigin: {time_origin_expr}, textAppears: {appears_expr}, textGonePresent: {gone_expr}, contentHash: _contentHash, iframeSig: _iframeSig}}; }})()"
+    )
 }
 
 #[derive(Debug, Clone)]
@@ -1535,6 +1573,18 @@ impl WebAuthnCoordinator {
                                 val.get("textAppears").and_then(Value::as_bool);
                             let text_gone_present =
                                 val.get("textGonePresent").and_then(Value::as_bool);
+                            let content_hash = val
+                                .get("contentHash")
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_string);
+                            let iframe_sig = val
+                                .get("iframeSig")
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_string);
                             batch.candidates.push(PageProbeCandidate {
                                 session_id,
                                 visible,
@@ -1547,6 +1597,8 @@ impl WebAuthnCoordinator {
                                     time_origin,
                                     text_appears_match,
                                     text_gone_present,
+                                    content_hash,
+                                    iframe_sig,
                                 },
                             });
                         }

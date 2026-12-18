@@ -952,6 +952,8 @@ async fn release_handoff_endpoint_requires_auth_and_status_exposes_active_handof
                 time_origin: Some("1000".into()),
                 text_appears_match: None,
                 text_gone_present: None,
+                content_hash: None,
+                iframe_sig: None,
             },
         ))
     })).is_ok());
@@ -966,6 +968,8 @@ async fn release_handoff_endpoint_requires_auth_and_status_exposes_active_handof
                 text_appears: None,
                 text_gone: None,
                 on_reload: None,
+                on_dom_change: None,
+                clear_waiting: None,
                 timeout: Duration::from_secs(600),
                 notify_on_timeout: false,
                 tab_index: Some(2),
@@ -1104,6 +1108,8 @@ async fn release_handoff_endpoint_requires_auth_and_status_exposes_active_handof
                 text_appears: None,
                 text_gone: None,
                 on_reload: None,
+                on_dom_change: None,
+                clear_waiting: None,
                 timeout: Duration::from_secs(600),
                 notify_on_timeout: false,
                 tab_index: Some(1),

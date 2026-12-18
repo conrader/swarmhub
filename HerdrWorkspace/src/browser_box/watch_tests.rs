@@ -24,6 +24,8 @@ fn default_spec(reason: Option<&str>) -> WatchSpec {
         text_appears: None,
         text_gone: None,
         on_reload: None,
+        on_dom_change: None,
+        clear_waiting: None,
         timeout: Duration::from_secs(60),
         notify_on_timeout: false,
         tab_index: None,
@@ -41,6 +43,18 @@ fn tab_with_origin(
     ready_state: &str,
     time_origin: Option<&str>,
 ) -> PageProbeOutcome {
+    tab_full(target_id, url, title, ready_state, time_origin, None, None)
+}
+
+fn tab_full(
+    target_id: &str,
+    url: &str,
+    title: &str,
+    ready_state: &str,
+    time_origin: Option<&str>,
+    content_hash: Option<&str>,
+    iframe_sig: Option<&str>,
+) -> PageProbeOutcome {
     PageProbeOutcome::Tab(PageTabSnapshot {
         target_id: target_id.into(),
         url: url.into(),
@@ -49,6 +63,8 @@ fn tab_with_origin(
         time_origin: time_origin.map(str::to_string),
         text_appears_match: None,
         text_gone_present: None,
+        content_hash: content_hash.map(str::to_string),
+        iframe_sig: iframe_sig.map(str::to_string),
     })
 }
 
@@ -59,6 +75,8 @@ fn evaluator_default_url_change_debounce_multihop_and_blank_guard() {
         url: "https://accounts.example.com/challenge?flow=123#step1".into(),
         title: "Approve sign-in".into(),
         time_origin: Some("1000".into()),
+        content_hash: None,
+        iframe_sig: None,
     };
     let timings = WatchTimings {
         poll_interval: Duration::from_millis(1500),
@@ -131,9 +149,10 @@ fn evaluator_default_url_change_debounce_multihop_and_blank_guard() {
     ));
 
     // Once stable for settle_debounce, fires with sanitized host+path URLs (no query tokens!).
-    let EvalAction::Fire(summary) = ev.evaluate(start + Duration::from_millis(3100), &hop2) else {
+    let EvalAction::Fire { summary, positive_transition } = ev.evaluate(start + Duration::from_millis(3100), &hop2) else {
         panic!("expected Fire after debounce settled");
     };
+    assert!(positive_transition);
     assert_eq!(
         summary,
         "URL changed from https://accounts.example.com/challenge to https://dashboard.stripe.com/payments"
@@ -149,6 +168,8 @@ fn evaluator_title_change_and_popup_closed() {
         url: "https://bank.example/3ds".into(),
         title: "Verify payment".into(),
         time_origin: Some("1000".into()),
+        content_hash: None,
+        iframe_sig: None,
     };
     let timings = WatchTimings {
         poll_interval: Duration::from_millis(100),
@@ -170,15 +191,16 @@ fn evaluator_title_change_and_popup_closed() {
     // Settled title change on same URL triggers after debounce.
     let done = tab("T1", "https://bank.example/3ds", "Payment approved", "complete");
     assert!(matches!(ev.evaluate(t0 + Duration::from_millis(50), &done), EvalAction::Settling(_)));
-    let EvalAction::Fire(summary) = ev.evaluate(t0 + Duration::from_millis(200), &done) else {
+    let EvalAction::Fire { summary, positive_transition } = ev.evaluate(t0 + Duration::from_millis(200), &done) else {
         panic!("expected Fire on settled title change");
     };
+    assert!(positive_transition);
     assert!(
         summary.contains("page title changed from \"Verify payment\" to \"Payment approved\""),
         "{summary}"
     );
 
-    // Watched popup tab closed also triggers cleanly after settle.
+    // Watched popup tab closed also triggers cleanly after settle, with positive_transition=false.
     let mut ev2 = WatchEvaluator::new(default_spec(None), base, timings);
     assert!(matches!(
         ev2.evaluate(t0, &PageProbeOutcome::TargetClosed),
@@ -186,7 +208,10 @@ fn evaluator_title_change_and_popup_closed() {
     ));
     assert_eq!(
         ev2.evaluate(t0 + Duration::from_millis(150), &PageProbeOutcome::TargetClosed),
-        EvalAction::Fire("watched tab/popup closed".into())
+        EvalAction::Fire {
+            summary: "watched tab/popup closed".into(),
+            positive_transition: false,
+        }
     );
 }
 
@@ -197,6 +222,8 @@ fn evaluator_explicit_predicates_and_semantics() {
         url: "https://accounts.example.com/two-factor".into(),
         title: "2FA".into(),
         time_origin: Some("1000".into()),
+        content_hash: None,
+        iframe_sig: None,
     };
     let timings = WatchTimings {
         poll_interval: Duration::from_millis(10),
@@ -210,6 +237,8 @@ fn evaluator_explicit_predicates_and_semantics() {
         text_appears: Some("Welcome back".into()),
         text_gone: Some("Check your phone".into()),
         on_reload: None,
+        on_dom_change: None,
+        clear_waiting: None,
         timeout: Duration::from_secs(60),
         notify_on_timeout: false,
         tab_index: None,
@@ -229,6 +258,8 @@ fn evaluator_explicit_predicates_and_semantics() {
                 time_origin: Some("1000".into()),
                 text_appears_match: Some(false),
                 text_gone_present: Some(false),
+                content_hash: None,
+                iframe_sig: None,
             })
         ),
         EvalAction::Continue
@@ -246,13 +277,15 @@ fn evaluator_explicit_predicates_and_semantics() {
                 time_origin: Some("1000".into()),
                 text_appears_match: Some(true),
                 text_gone_present: Some(true),
+                content_hash: None,
+                iframe_sig: None,
             })
         ),
         EvalAction::Continue
     );
 
     // All predicates satisfied -> Fire!
-    let EvalAction::Fire(summary) = ev.evaluate(
+    let EvalAction::Fire { summary, positive_transition } = ev.evaluate(
         now,
         &PageProbeOutcome::Tab(PageTabSnapshot {
             target_id: "T1".into(),
@@ -262,10 +295,13 @@ fn evaluator_explicit_predicates_and_semantics() {
             time_origin: Some("1000".into()),
             text_appears_match: Some(true),
             text_gone_present: Some(false),
+            content_hash: None,
+            iframe_sig: None,
         }),
     ) else {
         panic!("expected Fire when all explicit predicates match");
     };
+    assert!(positive_transition);
     assert!(summary.contains("URL matched \"/DASHBOARD\""), "{summary}");
     assert!(summary.contains("URL no longer contains \"two-factor\""), "{summary}");
     assert!(summary.contains("page text appeared: \"Welcome back\""), "{summary}");
@@ -334,17 +370,33 @@ fn url_sanitization_and_secret_redaction_never_leak_tokens_or_passwords() {
     )
     .unwrap();
 
+    let gh_tok = format!("{}{}", "gh", "p_1234567890abcdef1234567890abcdef1234");
     let notice = format_wake_notice(
         data,
         "op",
         "URL changed from https://a.test/SuperSecretPass99 to https://b.test/ok",
-        Some("seed JBSWY3DPEHPK3PXP pk PRIVATEKEYMATERIAL123456"),
+        Some(&format!(
+            "seed JBSWY3DPEHPK3PXP pk PRIVATEKEYMATERIAL123456 tok {gh_tok}"
+        )),
+        true,
     );
     assert!(notice.starts_with("[From SwarmHub]"), "{notice}");
     assert!(!notice.contains("SuperSecretPass99"), "{notice}");
     assert!(!notice.contains("JBSWY3DPEHPK3PXP"), "{notice}");
     assert!(!notice.contains("PRIVATEKEYMATERIAL123456"), "{notice}");
+    assert!(!notice.contains(&gh_tok), "{notice}");
+    assert!(notice.contains("waiting-for-person hold has been released"), "{notice}");
+    assert!(notice.contains("browser_snapshot"), "{notice}");
     assert!(notice.contains(secrets::MASK), "{notice}");
+
+    let held_notice = format_wake_notice(
+        data,
+        "op",
+        "watched tab/popup closed",
+        Some("Approve 3DS"),
+        false,
+    );
+    assert!(held_notice.contains("was NOT released"), "{held_notice}");
 }
 
 #[tokio::test]
@@ -623,6 +675,8 @@ fn evaluator_on_reload_default_multihop_suppress_and_explicit_override() {
         url: "https://app.example.com/session?token=secret_1".into(),
         title: "Verify account".into(),
         time_origin: Some("1000.5".into()),
+        content_hash: None,
+        iframe_sig: None,
     };
     let timings = WatchTimings {
         poll_interval: Duration::from_millis(1500),
@@ -689,11 +743,12 @@ fn evaluator_on_reload_default_multihop_suppress_and_explicit_override() {
         "complete",
         Some("3000.0"),
     );
-    let EvalAction::Fire(summary) =
+    let EvalAction::Fire { summary, positive_transition } =
         ev_default.evaluate(t0 + Duration::from_millis(3100), &hop2_complete)
     else {
         panic!("expected Fire after multi-hop reload settled");
     };
+    assert!(positive_transition);
     assert_eq!(summary, "page reloaded on https://app.example.com/session");
     assert!(!summary.contains("secret_1"));
 
@@ -731,11 +786,316 @@ fn evaluator_on_reload_default_multihop_suppress_and_explicit_override() {
             max_settle_wait: Duration::from_millis(50),
         },
     );
-    let EvalAction::Fire(summary_explicit) = ev_explicit_true.evaluate(t0, &hop2_complete) else {
+    let EvalAction::Fire { summary: summary_explicit, positive_transition } =
+        ev_explicit_true.evaluate(t0, &hop2_complete)
+    else {
         panic!("expected Fire when on_reload is explicitly true");
     };
+    assert!(positive_transition);
     assert_eq!(
         summary_explicit,
         "page reloaded on https://app.example.com/session"
     );
+}
+
+#[tokio::test]
+async fn positive_spa_and_iframe_transitions_release_scoped_waiting_hold() {
+    use crate::browser_box::{WaitingForPerson, cleanup, lifecycle_tests};
+
+    for (bot, case_name, next_hash, next_iframe, expected_substr) in [
+        (
+            "watch-spa-release",
+            "spa_content_hash",
+            Some("fedcba9876543210"),
+            Some("1:https://3ds.bank.example/challenge"),
+            "page content changed",
+        ),
+        (
+            "watch-iframe-release",
+            "iframe_sig",
+            Some("0123456789abcdef"),
+            Some("0:"),
+            "embedded verification frame changed",
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        lifecycle_tests::fake_cleanup_db(dir.path());
+        cleanup::begin(dir.path(), bot, "fixture", false, false).unwrap();
+        cleanup::started(dir.path(), bot).unwrap();
+        let wait = WaitingForPerson {
+            since_ms: crate::history::now(),
+            handback_seq: crate::desktop::handback_seq(
+                &crate::desktop::Screen::Box { bot: bot.into() }.key(),
+            ),
+            reason: Some("Approve 3DS on phone — finish payment".into()),
+            tab_index: Some(0),
+            door_digest: vec![7; 32],
+        };
+        cleanup::hold(dir.path(), bot, &wait).unwrap();
+
+        let boxes = Arc::new(Boxes::default());
+        let _ = boxes.watch_timings.set(fast_timings());
+        boxes.set_asked(Arc::new(|_, _| ("Operator".into(), false)));
+
+        let current = Arc::new(Mutex::new(tab_full(
+            "T1",
+            "https://checkout.example.com/pay",
+            "Checkout",
+            "complete",
+            Some("1000"),
+            Some("0123456789abcdef"),
+            Some("1:https://3ds.bank.example/challenge"),
+        )));
+        {
+            let current = current.clone();
+            let _ = boxes
+                .page_probe
+                .set(Arc::new(move |_, _| Ok(current.lock().unwrap().clone())));
+        }
+        let notices = Arc::new(Mutex::new(Vec::<String>::new()));
+        {
+            let notices = notices.clone();
+            boxes.set_notify(Arc::new(move |_, text| {
+                notices.lock().unwrap().push(text.to_string());
+                true
+            }));
+        }
+
+        let mut spec = default_spec(Some("Approve 3DS on phone — finish payment"));
+        spec.clear_waiting = Some(wait.clone());
+        let armed = boxes.arm_page_watch(dir.path(), bot, spec).await.unwrap();
+        assert!(armed.on_dom_change, "{case_name}");
+
+        // Same-URL SPA or iframe transition settles and releases the matching WaitingForPerson hold!
+        *current.lock().unwrap() = tab_full(
+            "T1",
+            "https://checkout.example.com/pay",
+            "Checkout",
+            "complete",
+            Some("1000"),
+            next_hash,
+            next_iframe,
+        );
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while notices.lock().unwrap().is_empty() {
+            assert!(Instant::now() < deadline, "{case_name}: watcher never fired");
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        assert!(
+            cleanup::handoff(dir.path(), bot).unwrap().is_none(),
+            "{case_name}: positive transition must release matching WaitingForPerson hold"
+        );
+        let wake = notices.lock().unwrap().remove(0);
+        assert!(wake.contains(expected_substr), "{case_name}: {wake}");
+        assert!(
+            wake.contains("waiting-for-person hold has been released"),
+            "{case_name}: {wake}"
+        );
+        assert!(wake.contains("browser_snapshot"), "{case_name}: {wake}");
+        assert!(
+            wake.contains("without waiting for the person to reply"),
+            "{case_name}: {wake}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn target_closed_and_about_blank_never_release_waiting_hold() {
+    use crate::browser_box::{WaitingForPerson, cleanup, lifecycle_tests};
+
+    let dir = tempfile::tempdir().unwrap();
+    let bot = "watch-no-release-closed";
+    lifecycle_tests::fake_cleanup_db(dir.path());
+    cleanup::begin(dir.path(), bot, "fixture", false, false).unwrap();
+    cleanup::started(dir.path(), bot).unwrap();
+    let wait = WaitingForPerson {
+        since_ms: crate::history::now(),
+        handback_seq: crate::desktop::handback_seq(
+            &crate::desktop::Screen::Box { bot: bot.into() }.key(),
+        ),
+        reason: Some("Approve bank prompt".into()),
+        tab_index: Some(0),
+        door_digest: vec![3; 32],
+    };
+    cleanup::hold(dir.path(), bot, &wait).unwrap();
+
+    let boxes = Arc::new(Boxes::default());
+    let _ = boxes.watch_timings.set(fast_timings());
+    boxes.set_asked(Arc::new(|_, _| ("Operator".into(), false)));
+
+    let current = Arc::new(Mutex::new(tab(
+        "T1",
+        "https://bank.example/2fa",
+        "Approve",
+        "complete",
+    )));
+    {
+        let current = current.clone();
+        let _ = boxes
+            .page_probe
+            .set(Arc::new(move |_, _| Ok(current.lock().unwrap().clone())));
+    }
+    let notices = Arc::new(Mutex::new(Vec::<String>::new()));
+    {
+        let notices = notices.clone();
+        boxes.set_notify(Arc::new(move |_, text| {
+            notices.lock().unwrap().push(text.to_string());
+            true
+        }));
+    }
+
+    let mut spec = default_spec(Some("Approve bank prompt"));
+    spec.clear_waiting = Some(wait.clone());
+    boxes.arm_page_watch(dir.path(), bot, spec).await.unwrap();
+
+    // Transient about:blank must neither wake nor release the hold.
+    *current.lock().unwrap() = tab("T1", "about:blank", "", "complete");
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert!(notices.lock().unwrap().is_empty());
+    assert_eq!(cleanup::handoff(dir.path(), bot).unwrap(), Some(wait.clone()));
+
+    // TargetClosed (e.g. Chrome crash or popup close) wakes with hold-retained notice and NEVER releases hold.
+    *current.lock().unwrap() = PageProbeOutcome::TargetClosed;
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while notices.lock().unwrap().is_empty() {
+        assert!(Instant::now() < deadline, "expected TargetClosed wake");
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    assert_eq!(
+        cleanup::handoff(dir.path(), bot).unwrap(),
+        Some(wait),
+        "TargetClosed must NEVER release WaitingForPerson hold"
+    );
+    let wake = notices.lock().unwrap().remove(0);
+    assert!(wake.contains("watched tab/popup closed"), "{wake}");
+    assert!(wake.contains("was NOT released"), "{wake}");
+}
+
+#[tokio::test]
+async fn human_reply_cancels_active_watch_silently_without_duplicate_wake() {
+    use crate::browser_box::{WaitingForPerson, cleanup, lifecycle_tests};
+    use std::sync::atomic::AtomicBool;
+
+    let dir = tempfile::tempdir().unwrap();
+    let bot = "watch-human-reply";
+    lifecycle_tests::fake_cleanup_db(dir.path());
+    cleanup::begin(dir.path(), bot, "fixture", false, false).unwrap();
+    cleanup::started(dir.path(), bot).unwrap();
+    let wait = WaitingForPerson {
+        since_ms: crate::history::now(),
+        handback_seq: 0,
+        reason: Some("Phone 2FA".into()),
+        tab_index: None,
+        door_digest: vec![5; 32],
+    };
+    cleanup::hold(dir.path(), bot, &wait).unwrap();
+
+    let boxes = Arc::new(Boxes::default());
+    let _ = boxes.watch_timings.set(fast_timings());
+    let human_replied = Arc::new(AtomicBool::new(false));
+    {
+        let human_replied = human_replied.clone();
+        boxes.set_asked(Arc::new(move |_, _| {
+            ("Operator".into(), human_replied.load(Ordering::SeqCst))
+        }));
+    }
+
+    let current = Arc::new(Mutex::new(tab(
+        "T1",
+        "https://accounts.example.com/2fa",
+        "2FA",
+        "complete",
+    )));
+    {
+        let current = current.clone();
+        let _ = boxes
+            .page_probe
+            .set(Arc::new(move |_, _| Ok(current.lock().unwrap().clone())));
+    }
+    let notices = Arc::new(Mutex::new(Vec::<String>::new()));
+    {
+        let notices = notices.clone();
+        boxes.set_notify(Arc::new(move |_, text| {
+            notices.lock().unwrap().push(text.to_string());
+            true
+        }));
+    }
+
+    let mut spec = default_spec(Some("Phone 2FA"));
+    spec.clear_waiting = Some(wait);
+    boxes.arm_page_watch(dir.path(), bot, spec).await.unwrap();
+    assert!(boxes.has_page_watch(bot));
+
+    // Human replies AND page changes simultaneously -> watch cancels silently with zero duplicate wake!
+    human_replied.store(true, Ordering::SeqCst);
+    *current.lock().unwrap() = tab(
+        "T1",
+        "https://accounts.example.com/dashboard",
+        "Dashboard",
+        "complete",
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while boxes.has_page_watch(bot) {
+        assert!(Instant::now() < deadline, "watch did not cancel on human reply");
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(
+        notices.lock().unwrap().is_empty(),
+        "human reply must suppress duplicate page-change wake"
+    );
+}
+
+#[test]
+fn evaluator_on_dom_change_default_and_explicit_override() {
+    let base = Baseline {
+        target_id: "T1".into(),
+        url: "https://app.example.com/2fa".into(),
+        title: "Verify".into(),
+        time_origin: Some("1000".into()),
+        content_hash: Some("1111111111111111".into()),
+        iframe_sig: Some("1:https://auth.example/frame".into()),
+    };
+    let instant_timings = WatchTimings {
+        poll_interval: Duration::from_millis(10),
+        settle_debounce: Duration::ZERO,
+        max_settle_wait: Duration::from_millis(50),
+    };
+    let t0 = Instant::now();
+    let changed = tab_full(
+        "T1",
+        "https://app.example.com/2fa",
+        "Verify",
+        "complete",
+        Some("1000"),
+        Some("2222222222222222"),
+        Some("1:https://auth.example/frame"),
+    );
+
+    // Default (no explicit predicates): on_dom_change defaults to true.
+    let spec_default = default_spec(None);
+    assert!(spec_default.watch_dom_change());
+    assert!(spec_default.probe_query(None).include_content_hash);
+    let mut ev_default = WatchEvaluator::new(spec_default, base.clone(), instant_timings);
+    assert!(matches!(
+        ev_default.evaluate(t0, &changed),
+        EvalAction::Fire { positive_transition: true, .. }
+    ));
+
+    // Explicit on_dom_change: false suppresses DOM hash wakes.
+    let mut spec_off = default_spec(None);
+    spec_off.on_dom_change = Some(false);
+    assert!(!spec_off.watch_dom_change());
+    assert!(!spec_off.probe_query(None).include_content_hash);
+    let mut ev_off = WatchEvaluator::new(spec_off, base.clone(), instant_timings);
+    assert_eq!(ev_off.evaluate(t0, &changed), EvalAction::Continue);
+
+    // Explicit URL/text predicate sets on_dom_change default to false unless explicitly enabled.
+    let mut spec_pred = default_spec(None);
+    spec_pred.url_contains = Some("/done".into());
+    assert!(!spec_pred.watch_dom_change());
+    let mut ev_pred = WatchEvaluator::new(spec_pred, base, instant_timings);
+    assert_eq!(ev_pred.evaluate(t0, &changed), EvalAction::Continue);
 }

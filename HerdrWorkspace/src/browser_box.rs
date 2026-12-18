@@ -807,7 +807,7 @@ impl Boxes {
     }
 
     /// The bot's name and whether the person wrote to it since `since_ms` (unset: no).
-    fn asked(&self, bot: &str, since_ms: i64) -> (String, bool) {
+    pub(crate) fn asked(&self, bot: &str, since_ms: i64) -> (String, bool) {
         self.asked.get().map_or_else(|| ("The bot".into(), false), |asked| asked(bot, since_ms))
     }
 
@@ -1155,9 +1155,12 @@ impl Boxes {
             url: baseline_tab.url.clone(),
             title: baseline_tab.title.clone(),
             time_origin: baseline_tab.time_origin.clone(),
+            content_hash: baseline_tab.content_hash.clone(),
+            iframe_sig: baseline_tab.iframe_sig.clone(),
         };
         let timings = self.watch_timings();
         let on_reload = spec.watch_reload();
+        let on_dom_change = spec.watch_dom_change();
         let mode = if spec.has_explicit_predicates() {
             "explicit"
         } else {
@@ -1183,6 +1186,10 @@ impl Boxes {
         }
         .key();
         let armed_handback_seq = crate::desktop::handback_seq(&screen_key);
+        let armed_since_ms = spec
+            .clear_waiting
+            .as_ref()
+            .map_or_else(crate::history::now, |w| w.since_ms);
         let watch_id = self.watch_ids.fetch_add(1, Ordering::Relaxed) + 1;
         let evaluator = watch::WatchEvaluator::new(spec, baseline.clone(), timings);
         let handle = watch::spawn_watch(
@@ -1191,6 +1198,7 @@ impl Boxes {
             bot.to_string(),
             watch_id,
             armed_handback_seq,
+            armed_since_ms,
             evaluator,
             timings,
         );
@@ -1207,6 +1215,7 @@ impl Boxes {
             timeout_seconds,
             notify_on_timeout,
             on_reload,
+            on_dom_change,
             mode,
         })
     }
@@ -1735,6 +1744,30 @@ impl Boxes {
         let released = cleanup::release(data, bot, &wait)?;
         if released {
             self.cancel_page_watch(bot);
+            self.touch(bot);
+        }
+        Ok(released)
+    }
+
+    /// Releases a specific `WaitingForPerson` hold (matching exact `since_ms`, `handback_seq`, `door_digest`)
+    /// serialized under the per-bot `start_lock`, ONLY while `!desktop::controlled`, `handback_seq` is unchanged,
+    /// and the person has not replied since `wait.since_ms`.
+    pub(crate) async fn clear_waiting_for_person_if(
+        &self,
+        data: &Path,
+        bot: &str,
+        wait: &WaitingForPerson,
+    ) -> Result<bool, String> {
+        let _held = self.start_lock(bot).lock_owned().await;
+        let key = crate::desktop::Screen::Box { bot: bot.to_string() }.key();
+        if crate::desktop::controlled(&key)
+            || crate::desktop::handback_seq(&key) != wait.handback_seq
+            || self.asked(bot, wait.since_ms).1
+        {
+            return Ok(false);
+        }
+        let released = cleanup::release(data, bot, wait)?;
+        if released {
             self.touch(bot);
         }
         Ok(released)
@@ -2436,6 +2469,29 @@ pub(crate) fn person_wrote_at(agent: &str, created_at_ms: i64) {
     if let Ok(mut wrote) = PERSON_WROTE.lock() {
         let latest = wrote.entry(agent.to_owned()).or_insert(created_at_ms);
         *latest = (*latest).max(created_at_ms);
+    }
+}
+
+/// Cancels any active Browser Box page watch for the bot matching `bot_id` (if known) or `agent_name`.
+/// Called immediately when a human message is delivered to avoid duplicate page-change wakes.
+pub(crate) fn cancel_page_watch_for_agent(
+    w: &Workspace,
+    bot_id: Option<&str>,
+    agent_name: &str,
+) {
+    if let Some(id) = bot_id {
+        w.browser_boxes.cancel_page_watch(id);
+        return;
+    }
+    let Ok(db) = w.history.reader() else {
+        return;
+    };
+    if let Ok(bots) = crate::bots::all(&db)
+        && let Some(bot) = bots
+            .iter()
+            .find(|b| b.agent_name == agent_name || b.name == agent_name)
+    {
+        w.browser_boxes.cancel_page_watch(&bot.id);
     }
 }
 
