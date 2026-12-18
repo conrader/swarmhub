@@ -53,6 +53,8 @@ pub(crate) const LOGIN_FILES: [&str; 2] = [
     ".gemini/antigravity-cli/antigravity-oauth-token",
 ];
 
+pub(crate) const UNIFIED_SESSION_MARKER: &str = ".gemini/antigravity-unified-session";
+
 /// Older CLIs only offer the interactive UI. Never try an unsupported login
 /// option as a status probe: its usage error can also exit with code 1.
 pub(crate) async fn supports_login_flag(home: Option<&Path>, flag: &str) -> Option<bool> {
