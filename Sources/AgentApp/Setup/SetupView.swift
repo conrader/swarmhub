@@ -161,13 +161,15 @@ struct SetupView: View {
                         .keyboardShortcut(store.setupForGrok ? nil : .defaultAction)
                 case .mainBot:
                     if !flow.isLastWizardStep && flow.herdrOffer != nil {
-                        Button("More options") { flow.apply(.advance) }.disabled(!flow.mainBotReady)
+                        Button("More options") { failure = nil; flow.apply(.advance) }.disabled(!flow.mainBotReady)
                     }
                     Button(failure == nil ? finishTitle : "Retry saving bot", action: leaveMainBot).buttonStyle(.appleProminent)
                         .disabled(!flow.mainBotReady).keyboardShortcut(.defaultAction)
                 case .moreBots:
-                    Button(flow.isLastWizardStep ? finishTitle : WizardCopy.next) { if flow.isLastWizardStep { finishWizard() } else { failure = nil; flow.apply(.advance) } }
-                        .buttonStyle(.appleProminent).keyboardShortcut(.defaultAction)
+                    Button(flow.isLastWizardStep ? (failure == nil ? finishTitle : "Retry saving bot") : WizardCopy.next) {
+                        if flow.isLastWizardStep { finishWizard() } else { failure = nil; flow.apply(.advance) }
+                    }
+                    .buttonStyle(.appleProminent).keyboardShortcut(.defaultAction)
                 case .projects:
                     Button(failure == nil ? (flow.mainProjects.isEmpty ? "Finish without projects" : finishTitle) : "Retry saving bot", action: finishWizard).buttonStyle(.appleProminent).keyboardShortcut(.defaultAction)
                 }
@@ -448,14 +450,29 @@ struct SetupView: View {
               let server = flow.herdrServer, let template = row.template,
               let client = try? store.herdrClient(for: server, token: flow.herdrKey) else { return }
         let key = flow.herdrKey
+        let draft = flow.herdr
+        let generation = UUID()
+        aiGeneration = generation
+        var working = row; working.state = .working
+        flow.apply(.aiRow(working))
         failure = nil
         Task {
             do {
                 let start = try await client.startSignIn(template: template)
-                guard !closed, !flow.aiMutationWorking, !readingAIs, !flow.aiOfferNeedsRefresh,
-                      flow.step == .ais, flow.herdrServer == server else { return }
-                aiSignIn = SetupAISignIn(server: server, key: key, start: start)
-            } catch { if !closed { failure = error.localizedDescription } }
+                guard !closed, aiGeneration == generation,
+                      flow.herdrServer == server, flow.herdr == draft else { return }
+                flow.apply(.aiRow(row))
+                if flow.step == .ais, !readingAIs, !flow.aiOfferNeedsRefresh {
+                    aiSignIn = SetupAISignIn(server: server, key: key, start: start)
+                }
+            } catch {
+                guard !closed, aiGeneration == generation,
+                      flow.herdrServer == server, flow.herdr == draft else { return }
+                flow.apply(.aiRow(row))
+                if flow.step == .ais {
+                    failure = error.localizedDescription
+                }
+            }
         }
     }
 
@@ -470,6 +487,7 @@ struct SetupView: View {
     /// bot's chat with the keyboard in its composer.
     private func finishWizard() {
         guard flow.step == .mainBot || flow.isLastWizardStep, flow.mainBotReady, !finished else { return }
+        failure = nil
         do {
             let main = try store.commitSetupWizard(server: flow.herdrServer, key: flow.herdrKey, main: flow.mainBot,
                                                    more: flow.moreChosen, offer: flow.herdrOffer, aiRows: flow.assignmentAIRows,
