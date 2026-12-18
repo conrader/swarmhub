@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.8.225 (build 259)
+
+- Fixes premature helper silent-stop false positives and stale session-metric closures on live Antigravity helpers so long-running helpers finish cleanly without false stop notifications.
+- Adds a short grace window for transient `blocked/auth` startup blips during review and Codex helper delivery on Antigravity CLI 1.6.0 so helpers do not fail prematurely on startup.
+- Pairs with workspace server 0.2.132.
+
 ## 0.8.224 (build 258)
 
 - Makes opening a bot on iOS near-instant by adding `latest_session` to `/api/bots`, switching `/api/profiles` to a WAL-mode reader, adding `limit`, `after`, and `markup=0` support to `/api/history` plus `compact=1` and `after` delta loading to `/api/bots/history`, moving cache decoding off the main actor, and removing the cold-open delay.
