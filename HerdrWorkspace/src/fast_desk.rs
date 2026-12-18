@@ -3116,6 +3116,7 @@ mod tests {
 
 // Task receipts are independent of delivery. The initial committed line is also
 // the fallback, so even a saturated executor or a restart needs no deadline write.
+#[cfg(test)]
 const ACK_LIMIT: Duration = Duration::from_millis(3500);
 use tokio::time::Instant;
 
@@ -3313,16 +3314,13 @@ impl TaskStatus {
         F: FnOnce(
             std::path::PathBuf,
             QuickAnswerPrompt,
-            Instant,
-            Instant,
+            QuickAnswerBudget,
             Box<dyn FnMut(&str) + Send>,
         ) -> Fut,
         Fut: std::future::Future<Output = Option<String>>,
     {
-        let first_token_deadline = arrival + ACK_LIMIT;
-        let stream_deadline = arrival + FAST_DESK_STREAM_LIMIT;
         if !self.busy {
-            tokio::time::sleep_until(arrival + Duration::from_secs(1)).await;
+            tokio::time::sleep_until(arrival + FAST_DESK_IDLE_DELAY).await;
         }
         let Some((prompt, observed_launch)) = history.reader().ok().and_then(|db| {
             if project(&db, Some(self.task), Some(drafts), None)
@@ -3340,14 +3338,20 @@ impl TaskStatus {
                     |r| Ok((r.get(0)?, r.get(1)?)),
                 )
                 .ok()?;
+            let launch = self.launch.clone().or(saved_launch);
+            if !self.busy
+                && launch
+                    .as_deref()
+                    .is_some_and(|key| drafts.has_agent_draft(key).unwrap_or(false))
+            {
+                return None;
+            }
             let ctx = build_quick_answer_prompt(&db, &self.bot, &raw_text, self.busy)?;
-            Some((ctx, self.launch.clone().or(saved_launch)))
+            Some((ctx, launch))
         }) else {
             return;
         };
-        if Instant::now() >= first_token_deadline {
-            return;
-        }
+        let budget = QuickAnswerBudget::for_turn(self.busy);
         let draft_id = format!("fast-desk-{}-r{}", self.task, self.revision);
         let history_cb = history.clone();
         let drafts_cb = drafts.clone();
@@ -3391,8 +3395,7 @@ impl TaskStatus {
         let result = streamer(
             history.file().to_path_buf(),
             prompt,
-            first_token_deadline,
-            stream_deadline,
+            budget,
             on_delta,
         )
         .await;
@@ -3699,11 +3702,41 @@ async fn subscription_ack(path: &Path, message: &str) -> Option<&'static str> {
     receipt_line(&result)
 }
 
-const FAST_DESK_STREAM_LIMIT: Duration = Duration::from_secs(6);
+const FAST_DESK_IDLE_DELAY: Duration = Duration::from_millis(2000);
+const FAST_DESK_COLD_FIRST_TOKEN_BUDGET: Duration = Duration::from_millis(6000);
+const FAST_DESK_WARM_FIRST_TOKEN_BUDGET: Duration = Duration::from_millis(4500);
+const FAST_DESK_STREAM_LIMIT: Duration = Duration::from_secs(12);
+const FAST_DESK_BUSY_LOCK_WAIT: Duration = Duration::from_millis(6500);
+const WARM_ACP_CANCEL_DRAIN_TIMEOUT: Duration = Duration::from_millis(400);
 const FAST_DESK_MAX_ANSWER_BYTES: usize = 480;
 #[cfg(not(test))]
 const WARM_ACP_IDLE_TTL: Duration = Duration::from_secs(5 * 60);
 const WARM_ACP_REAP_INTERVAL: Duration = Duration::from_secs(60);
+
+#[derive(Clone, Copy, Debug)]
+struct QuickAnswerBudget {
+    cold_first_token: Duration,
+    warm_first_token: Duration,
+    stream_limit: Duration,
+    /// Maximum time to wait for the warm worker mutex. `Duration::ZERO` uses `try_lock()`
+    /// so speculative idle calls never queue behind or block urgent busy follow-ups.
+    lock_wait: Duration,
+}
+
+impl QuickAnswerBudget {
+    fn for_turn(busy: bool) -> Self {
+        Self {
+            cold_first_token: FAST_DESK_COLD_FIRST_TOKEN_BUDGET,
+            warm_first_token: FAST_DESK_WARM_FIRST_TOKEN_BUDGET,
+            stream_limit: FAST_DESK_STREAM_LIMIT,
+            lock_wait: if busy {
+                FAST_DESK_BUSY_LOCK_WAIT
+            } else {
+                Duration::ZERO
+            },
+        }
+    }
+}
 
 struct QuickAnswerPrompt {
     system: String,
@@ -3990,6 +4023,16 @@ enum AcpRequestError {
     RpcError(String),
 }
 
+enum StreamTurnError {
+    /// Turn timed out, `session/cancel` was sent, and the matching `session/prompt` response
+    /// frame was cleanly drained while the worker stayed alive. Stdout remains synchronized,
+    /// so the pool can keep the warm worker alive for the next turn.
+    CancelledClean(String),
+    /// Transport failure, desynchronized timeout, RPC error, or exited child: caller must
+    /// drop the worker from the pool.
+    Fatal(std::io::Error),
+}
+
 struct WarmAcpWorker {
     // Drop handles and kill child BEFORE removing `_private_home` (OAuth token files) and `_workspace`.
     stdin: tokio::process::ChildStdin,
@@ -4221,6 +4264,31 @@ impl WarmAcpWorker {
         matches!(self.child.try_wait(), Ok(None))
     }
 
+    async fn drain_cancelled_prompt(&mut self, prompt_id: u64, drain_timeout: Duration) -> bool {
+        let drain_deadline = Instant::now() + drain_timeout;
+        loop {
+            let frame = match tokio::time::timeout_at(drain_deadline, self.recv_frame()).await {
+                Ok(Ok(f)) => f,
+                Ok(Err(_)) | Err(_) => return false,
+            };
+            if frame.get("method").is_some() {
+                if frame.get("id").is_some() {
+                    let deny = crate::dispatch::structured::Protocol::Acp.deny(&frame);
+                    match tokio::time::timeout_at(drain_deadline, self.send_frame(&deny)).await {
+                        Ok(Ok(())) => {}
+                        _ => return false,
+                    }
+                }
+                continue;
+            }
+            if frame["id"] == prompt_id {
+                return self.is_alive();
+            }
+            // Unexpected response ID means stdout is out of sync.
+            return false;
+        }
+    }
+
     async fn stream_turn(
         &mut self,
         prompt: &QuickAnswerPrompt,
@@ -4229,7 +4297,7 @@ impl WarmAcpWorker {
         first_token_deadline: Instant,
         stream_deadline: Instant,
         on_delta: &mut (dyn FnMut(&str) + Send),
-    ) -> std::io::Result<String> {
+    ) -> Result<String, StreamTurnError> {
         let new_id = self.next_id;
         self.next_id += 1;
         let session_result = tokio::time::timeout_at(
@@ -4242,13 +4310,23 @@ impl WarmAcpWorker {
             })),
         )
         .await
-        .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "session/new timed out"))?
-        .map_err(|e| std::io::Error::new(e.kind(), format!("session/new: {e}")))?;
+        .map_err(|_| {
+            StreamTurnError::Fatal(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "session/new timed out",
+            ))
+        })?
+        .map_err(|e| {
+            StreamTurnError::Fatal(std::io::Error::new(e.kind(), format!("session/new: {e}")))
+        })?;
         let session = session_result["sessionId"]
             .as_str()
             .filter(|s| !s.is_empty())
             .ok_or_else(|| {
-                std::io::Error::new(std::io::ErrorKind::InvalidData, "session/new: missing sessionId")
+                StreamTurnError::Fatal(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "session/new: missing sessionId",
+                ))
             })?
             .to_owned();
 
@@ -4271,16 +4349,16 @@ impl WarmAcpWorker {
                 {
                     Ok(Ok(_)) | Ok(Err(AcpRequestError::RpcError(_))) => {}
                     Ok(Err(AcpRequestError::Io(e))) => {
-                        return Err(std::io::Error::new(
+                        return Err(StreamTurnError::Fatal(std::io::Error::new(
                             e.kind(),
                             format!("session/set_config_option({config_id}): {e}"),
-                        ));
+                        )));
                     }
                     Err(_) => {
-                        return Err(std::io::Error::new(
+                        return Err(StreamTurnError::Fatal(std::io::Error::new(
                             std::io::ErrorKind::TimedOut,
                             format!("session/set_config_option({config_id}) timed out"),
-                        ));
+                        )));
                     }
                 }
             }
@@ -4289,14 +4367,28 @@ impl WarmAcpWorker {
         let prompt_id = self.next_id;
         self.next_id += 1;
         let full_prompt = format!("{}\n\n{}", prompt.system, prompt.user);
-        self.send_frame(&json!({
-            "jsonrpc": "2.0",
-            "id": prompt_id,
-            "method": "session/prompt",
-            "params": {"sessionId": session, "prompt": [{"type": "text", "text": full_prompt}]}
-        }))
+        tokio::time::timeout_at(
+            first_token_deadline,
+            self.send_frame(&json!({
+                "jsonrpc": "2.0",
+                "id": prompt_id,
+                "method": "session/prompt",
+                "params": {"sessionId": session, "prompt": [{"type": "text", "text": full_prompt}]}
+            })),
+        )
         .await
-        .map_err(|e| std::io::Error::new(e.kind(), format!("session/prompt send: {e}")))?;
+        .map_err(|_| {
+            StreamTurnError::Fatal(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "session/prompt send timed out",
+            ))
+        })?
+        .map_err(|e| {
+            StreamTurnError::Fatal(std::io::Error::new(
+                e.kind(),
+                format!("session/prompt send: {e}"),
+            ))
+        })?;
 
         let mut accumulated = String::new();
         let mut got_token = false;
@@ -4310,13 +4402,14 @@ impl WarmAcpWorker {
             let frame = match tokio::time::timeout_at(active_deadline, self.recv_frame()).await {
                 Ok(Ok(f)) => f,
                 Ok(Err(e)) => {
-                    return Err(std::io::Error::new(
+                    return Err(StreamTurnError::Fatal(std::io::Error::new(
                         e.kind(),
                         format!("session/prompt recv: {e}"),
-                    ));
+                    )));
                 }
                 Err(_) => {
-                    let _ = tokio::time::timeout(
+                    let phase = if got_token { "stream" } else { "first-token" };
+                    let cancel_sent = tokio::time::timeout(
                         Duration::from_millis(100),
                         self.send_frame(&json!({
                             "jsonrpc": "2.0",
@@ -4324,17 +4417,29 @@ impl WarmAcpWorker {
                             "params": {"sessionId": session}
                         })),
                     )
-                    .await;
-                    let phase = if got_token { "stream" } else { "first-token" };
-                    return Err(std::io::Error::new(
+                    .await
+                    .is_ok_and(|res| res.is_ok());
+                    if cancel_sent
+                        && self
+                            .drain_cancelled_prompt(prompt_id, WARM_ACP_CANCEL_DRAIN_TIMEOUT)
+                            .await
+                    {
+                        self.last_used = Instant::now();
+                        return Err(StreamTurnError::CancelledClean(format!(
+                            "session/prompt {phase} timed out"
+                        )));
+                    }
+                    return Err(StreamTurnError::Fatal(std::io::Error::new(
                         std::io::ErrorKind::TimedOut,
                         format!("session/prompt {phase} timed out"),
-                    ));
+                    )));
                 }
             };
             if frame.get("method").is_some() && frame.get("id").is_some() {
                 let deny = crate::dispatch::structured::Protocol::Acp.deny(&frame);
-                self.send_frame(&deny).await?;
+                self.send_frame(&deny)
+                    .await
+                    .map_err(StreamTurnError::Fatal)?;
                 continue;
             }
             if let Some(chunk) = extract_acp_message_chunk(&frame, &session) {
@@ -4368,10 +4473,10 @@ impl WarmAcpWorker {
             }
             if frame.get("method").is_none() && frame["id"] == prompt_id {
                 if let Some(err) = frame.get("error") {
-                    return Err(std::io::Error::other(format!(
+                    return Err(StreamTurnError::Fatal(std::io::Error::other(format!(
                         "session/prompt: ACP RPC error ({})",
                         format_acp_rpc_error(err)
-                    )));
+                    ))));
                 }
                 self.last_used = Instant::now();
                 return Ok(sanitize_quick_answer(&accumulated));
@@ -4433,8 +4538,7 @@ impl WarmAcpPool {
         explicit_model: Option<&str>,
         default_model: Option<&str>,
         prompt: &QuickAnswerPrompt,
-        first_token_deadline: Instant,
-        stream_deadline: Instant,
+        budget: QuickAnswerBudget,
         on_delta: &mut (dyn FnMut(&str) + Send),
         spawn: F,
     ) -> Option<String>
@@ -4443,9 +4547,13 @@ impl WarmAcpPool {
         Fut: std::future::Future<Output = Option<WarmAcpWorker>>,
     {
         self.ensure_reaper();
-        let mut slot = tokio::time::timeout_at(first_token_deadline, self.worker.lock())
-            .await
-            .ok()?;
+        let mut slot = if budget.lock_wait.is_zero() {
+            self.worker.try_lock().ok()?
+        } else {
+            tokio::time::timeout(budget.lock_wait, self.worker.lock())
+                .await
+                .ok()?
+        };
         let need_spawn = match slot.as_mut() {
             Some(w) if w.binary == binary && w.last_used.elapsed() < self.idle_ttl => {
                 if w.is_alive() {
@@ -4460,6 +4568,14 @@ impl WarmAcpPool {
                 true
             }
         };
+        let turn_start = Instant::now();
+        let first_token_deadline = turn_start
+            + if need_spawn {
+                budget.cold_first_token
+            } else {
+                budget.warm_first_token
+            };
+        let stream_deadline = turn_start + budget.stream_limit;
         if need_spawn {
             let worker = spawn(first_token_deadline).await?;
             *slot = Some(worker);
@@ -4477,7 +4593,13 @@ impl WarmAcpPool {
             .await
         {
             Ok(text) => Some(text),
-            Err(err) => {
+            Err(StreamTurnError::CancelledClean(reason)) => {
+                eprintln!(
+                    "[fast-desk] warm ACP stream_turn cancelled cleanly ({reason}); keeping warm worker"
+                );
+                None
+            }
+            Err(StreamTurnError::Fatal(err)) => {
                 eprintln!("[fast-desk] warm ACP stream_turn failed: {err}");
                 // Drop unhealthy or out-of-sync worker so the next call spawns cleanly.
                 *slot = None;
@@ -4497,8 +4619,7 @@ fn shared_warm_acp() -> &'static std::sync::Arc<WarmAcpPool> {
 async fn warm_subscription_quick_answer(
     path: std::path::PathBuf,
     prompt: QuickAnswerPrompt,
-    first_token_deadline: Instant,
-    stream_deadline: Instant,
+    budget: QuickAnswerBudget,
     mut on_delta: Box<dyn FnMut(&str) + Send>,
 ) -> Option<String> {
     let env = |k: &str| std::env::var_os(k).map(|s| s.to_string_lossy().into_owned());
@@ -4522,8 +4643,7 @@ async fn warm_subscription_quick_answer(
             explicit_model.as_deref(),
             default_model.as_deref(),
             &prompt,
-            first_token_deadline,
-            stream_deadline,
+            budget,
             on_delta.as_mut(),
             |deadline| async move {
                 WarmAcpWorker::spawn_subscription(&binary_for_spawn, &home, deadline).await
@@ -5021,9 +5141,14 @@ for raw in sys.stdin:
             system: "sys".into(),
             user: "hello".into(),
         };
+        let test_budget = QuickAnswerBudget {
+            cold_first_token: Duration::from_secs(3),
+            warm_first_token: Duration::from_secs(3),
+            stream_limit: Duration::from_secs(5),
+            lock_wait: Duration::from_secs(3),
+        };
         let mut deltas = Vec::new();
         for _ in 0..2 {
-            let now = Instant::now();
             let bin = script.clone();
             let ans = pool
                 .stream_with_spawn(
@@ -5031,8 +5156,7 @@ for raw in sys.stdin:
                     None,
                     None,
                     &prompt,
-                    now + Duration::from_secs(3),
-                    now + Duration::from_secs(5),
+                    test_budget,
                     &mut |d| deltas.push(d.to_owned()),
                     |deadline| async move {
                         let mut cmd = tokio::process::Command::new("python3");
@@ -5067,7 +5191,7 @@ for raw in sys.stdin:
         let expected_id = format!("fast-desk-{}-r{}", s.task, s.revision);
         let drafts = Drafts::default();
         let start = Instant::now();
-        s.run_live(&h, &drafts, start, |_path, prompt, _first, _stream, mut on_delta| async move {
+        s.run_live(&h, &drafts, start, |_path, prompt, _budget, mut on_delta| async move {
             assert!(prompt.user.contains("yes"));
             on_delta("Working ");
             on_delta("Working on it now.");
@@ -5240,7 +5364,6 @@ for raw in sys.stdin:
         };
 
         // Turn 1: JSON-RPC error on session/set_config_option is ignored and stream stays synchronized.
-        let now = Instant::now();
         let bin = script.clone();
         let ans1 = pool
             .stream_with_spawn(
@@ -5248,8 +5371,12 @@ for raw in sys.stdin:
                 None,
                 None,
                 &prompt,
-                now + Duration::from_secs(3),
-                now + Duration::from_secs(5),
+                QuickAnswerBudget {
+                    cold_first_token: Duration::from_secs(3),
+                    warm_first_token: Duration::from_secs(3),
+                    stream_limit: Duration::from_secs(5),
+                    lock_wait: Duration::from_secs(3),
+                },
                 &mut |_| {},
                 |deadline| async move {
                     let mut cmd = tokio::process::Command::new("python3");
@@ -5262,7 +5389,6 @@ for raw in sys.stdin:
         assert!(pool.worker.lock().await.is_some(), "worker should remain pooled after RPC error");
 
         // Turn 2: timeout during session/set_config_option must fail and drop the desynchronized worker.
-        let now = Instant::now();
         let bin = script.clone();
         let ans2 = pool
             .stream_with_spawn(
@@ -5270,8 +5396,12 @@ for raw in sys.stdin:
                 None,
                 None,
                 &prompt,
-                now + Duration::from_millis(200),
-                now + Duration::from_secs(2),
+                QuickAnswerBudget {
+                    cold_first_token: Duration::from_millis(200),
+                    warm_first_token: Duration::from_millis(200),
+                    stream_limit: Duration::from_secs(2),
+                    lock_wait: Duration::from_secs(2),
+                },
                 &mut |_| {},
                 |deadline| async move {
                     let mut cmd = tokio::process::Command::new("python3");
@@ -5284,7 +5414,6 @@ for raw in sys.stdin:
         assert!(pool.worker.lock().await.is_none(), "timed-out worker must be dropped");
 
         // Turn 3: pool spawns a fresh worker cleanly.
-        let now = Instant::now();
         let bin = script.clone();
         let ans3 = pool
             .stream_with_spawn(
@@ -5292,8 +5421,12 @@ for raw in sys.stdin:
                 None,
                 None,
                 &prompt,
-                now + Duration::from_secs(3),
-                now + Duration::from_secs(5),
+                QuickAnswerBudget {
+                    cold_first_token: Duration::from_secs(3),
+                    warm_first_token: Duration::from_secs(3),
+                    stream_limit: Duration::from_secs(5),
+                    lock_wait: Duration::from_secs(3),
+                },
                 &mut |_| {},
                 |deadline| async move {
                     let mut cmd = tokio::process::Command::new("python3");
@@ -5341,9 +5474,15 @@ for raw in sys.stdin:
 
         let pool = std::sync::Arc::new(WarmAcpPool::new(Duration::from_secs(30)));
 
+        let test_budget = QuickAnswerBudget {
+            cold_first_token: Duration::from_secs(3),
+            warm_first_token: Duration::from_secs(3),
+            stream_limit: Duration::from_secs(5),
+            lock_wait: Duration::from_secs(3),
+        };
+
         // 1) Split secret across chunks: emits initial safe prefix, then immediately emits "" to clear.
         let mut secret_deltas = Vec::new();
-        let now = Instant::now();
         let bin = script.clone();
         let ans = pool
             .stream_with_spawn(
@@ -5354,8 +5493,7 @@ for raw in sys.stdin:
                     system: "sys".into(),
                     user: "SPLIT_SECRET".into(),
                 },
-                now + Duration::from_secs(3),
-                now + Duration::from_secs(5),
+                test_budget,
                 &mut |d| secret_deltas.push(d.to_owned()),
                 |deadline| async move {
                     let mut cmd = tokio::process::Command::new("python3");
@@ -5369,7 +5507,6 @@ for raw in sys.stdin:
 
         // 2) Capped answer: chunks after FAST_DESK_MAX_ANSWER_BYTES must not re-invoke on_delta.
         let mut cap_deltas = Vec::new();
-        let now = Instant::now();
         let bin = script.clone();
         let ans = pool
             .stream_with_spawn(
@@ -5380,8 +5517,7 @@ for raw in sys.stdin:
                     system: "sys".into(),
                     user: "CAP_TEST".into(),
                 },
-                now + Duration::from_secs(3),
-                now + Duration::from_secs(5),
+                test_budget,
                 &mut |d| cap_deltas.push(d.len()),
                 |deadline| async move {
                     let mut cmd = tokio::process::Command::new("python3");
@@ -5405,7 +5541,7 @@ for raw in sys.stdin:
             let drafts = Drafts::default();
             let drafts_check = drafts.clone();
             let key_check = key.clone();
-            s.run_live(&h, &drafts, Instant::now(), move |_path, _prompt, _first, _stream, mut on_delta| {
+            s.run_live(&h, &drafts, Instant::now(), move |_path, _prompt, _budget, mut on_delta| {
                 let drafts_check = drafts_check.clone();
                 let key_check = key_check.clone();
                 async move {
@@ -5432,7 +5568,7 @@ for raw in sys.stdin:
             let drafts = Drafts::default();
             let drafts_check = drafts.clone();
             let key_check = key.clone();
-            s.run_live(&h, &drafts, Instant::now(), move |_path, _prompt, _first, _stream, mut on_delta| {
+            s.run_live(&h, &drafts, Instant::now(), move |_path, _prompt, _budget, mut on_delta| {
                 let drafts_check = drafts_check.clone();
                 let key_check = key_check.clone();
                 async move {
@@ -5462,7 +5598,7 @@ for raw in sys.stdin:
             let drafts_edit = drafts.clone();
             let key_edit = key.clone();
             let newer_id_cb = newer_id.clone();
-            s.run_live(&h, &drafts, Instant::now(), move |_path, _prompt, _first, _stream, mut on_delta| {
+            s.run_live(&h, &drafts, Instant::now(), move |_path, _prompt, _budget, mut on_delta| {
                 let h_edit = h_edit.clone();
                 let drafts_edit = drafts_edit.clone();
                 let key_edit = key_edit.clone();
@@ -5483,5 +5619,489 @@ for raw in sys.stdin:
             assert_eq!(preview.id, newer_id);
             assert_eq!(preview.text, "New revision answer");
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn run_live_idle_wait_does_not_starve_cold_spawn_budget() {
+        // (a) Idle turn waits FAST_DESK_IDLE_DELAY, then receives full cold/warm budgets
+        // computed after the sleep (not reduced by the idle wait) and non-blocking try_lock.
+        {
+            let (_dir, h, mut s) = fixture(false);
+            let key = crate::bots::testing::session(&h, "Alpha", "t1");
+            s.launch = Some(key.clone());
+            let drafts = Drafts::default();
+            let arrival = Instant::now();
+            let invoked = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let invoked_cb = invoked.clone();
+            s.run_live(&h, &drafts, arrival, move |_path, _prompt, budget, mut on_delta| {
+                let invoked_cb = invoked_cb.clone();
+                async move {
+                    invoked_cb.store(true, std::sync::atomic::Ordering::Release);
+                    assert_eq!(arrival.elapsed(), FAST_DESK_IDLE_DELAY);
+                    assert_eq!(budget.cold_first_token, FAST_DESK_COLD_FIRST_TOKEN_BUDGET);
+                    assert_eq!(budget.warm_first_token, FAST_DESK_WARM_FIRST_TOKEN_BUDGET);
+                    assert_eq!(budget.stream_limit, FAST_DESK_STREAM_LIMIT);
+                    assert_eq!(budget.lock_wait, Duration::ZERO);
+                    on_delta("Idle quick answer.");
+                    Some("Idle quick answer.".to_owned())
+                }
+            })
+            .await;
+            assert!(invoked.load(std::sync::atomic::Ordering::Acquire));
+            assert_eq!(
+                drafts.preview(&key).unwrap().draft.unwrap().text,
+                "Idle quick answer."
+            );
+        }
+
+        // (b) Idle turn skips the pool entirely if a live agent draft already appeared during the delay.
+        {
+            let (_dir, h, mut s) = fixture(false);
+            let key = crate::bots::testing::session(&h, "Alpha", "t1");
+            s.launch = Some(key.clone());
+            let drafts = Drafts::default();
+            drafts.set_agent_draft(&key, "agent-draft-1", "Main bot already streaming");
+            let arrival = Instant::now();
+            s.run_live(&h, &drafts, arrival, |_path, _prompt, _budget, _on_delta| async move {
+                panic!("idle run_live must not invoke pool when live agent draft exists");
+            })
+            .await;
+            assert_eq!(arrival.elapsed(), FAST_DESK_IDLE_DELAY);
+        }
+
+        // (c) Busy turn invokes immediately (0 ms delay) and waits on the mutex normally.
+        {
+            let (_dir, h, mut s) = fixture(true);
+            let key = crate::bots::testing::session(&h, "Alpha", "t1");
+            s.launch = Some(key);
+            let drafts = Drafts::default();
+            let arrival = Instant::now();
+            let invoked = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let invoked_cb = invoked.clone();
+            s.run_live(&h, &drafts, arrival, move |_path, _prompt, budget, _on_delta| {
+                let invoked_cb = invoked_cb.clone();
+                async move {
+                    invoked_cb.store(true, std::sync::atomic::Ordering::Release);
+                    assert_eq!(arrival.elapsed(), Duration::ZERO);
+                    assert_eq!(budget.cold_first_token, FAST_DESK_COLD_FIRST_TOKEN_BUDGET);
+                    assert_eq!(budget.warm_first_token, FAST_DESK_WARM_FIRST_TOKEN_BUDGET);
+                    assert_eq!(budget.stream_limit, FAST_DESK_STREAM_LIMIT);
+                    assert!(budget.lock_wait > Duration::ZERO);
+                    Some("Busy quick answer.".to_owned())
+                }
+            })
+            .await;
+            assert!(invoked.load(std::sync::atomic::Ordering::Acquire));
+        }
+    }
+
+    #[tokio::test]
+    async fn warm_acp_pool_gives_cold_spawn_full_budget_separate_from_warm() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("fake-acp-cold-warm.py");
+        let spawn_log = dir.path().join("spawns.log");
+        std::fs::write(
+            &script,
+            format!(
+                r#"import json, os, sys, time
+with open({spawn_log:?}, "a") as f:
+    f.write(f"{{os.getpid()}}\n")
+for raw in sys.stdin:
+    msg = json.loads(raw)
+    m = msg.get("method")
+    mid = msg.get("id")
+    if m == "initialize":
+        time.sleep(0.18)
+        print(json.dumps({{"jsonrpc":"2.0","id":mid,"result":{{"protocolVersion":1}}}}), flush=True)
+    elif m == "session/new":
+        print(json.dumps({{"jsonrpc":"2.0","id":mid,"result":{{"sessionId":"s-1"}}}}), flush=True)
+    elif m == "session/prompt":
+        text = msg["params"]["prompt"][0]["text"]
+        if "SLOW_WARM" in text:
+            time.sleep(0.35)
+        else:
+            time.sleep(0.15)
+        print(json.dumps({{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"s-1","update":{{"sessionUpdate":"agent_message_chunk","content":{{"text":"Cold-or-warm ok."}}}}}}}}), flush=True)
+        print(json.dumps({{"jsonrpc":"2.0","id":mid,"result":{{"stopReason":"end_turn"}}}}), flush=True)
+"#,
+                spawn_log = spawn_log.display().to_string(),
+            ),
+        )
+        .unwrap();
+
+        let pool = std::sync::Arc::new(WarmAcpPool::new(Duration::from_secs(30)));
+        // Cold budget (900ms) covers 180ms initialize + 150ms first token easily,
+        // while warm budget (220ms) is deliberately tighter than 350ms.
+        let budget = QuickAnswerBudget {
+            cold_first_token: Duration::from_millis(900),
+            warm_first_token: Duration::from_millis(220),
+            stream_limit: Duration::from_secs(3),
+            lock_wait: Duration::ZERO,
+        };
+        let prompt_ok = QuickAnswerPrompt {
+            system: "sys".into(),
+            user: "COLD_TURN".into(),
+        };
+
+        // Simulate a prior idle sleep before calling the pool: deadline MUST be computed
+        // when the turn actually starts, not from before the sleep.
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        let spawn_budget_seen = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let seen_cb = spawn_budget_seen.clone();
+        let bin = script.clone();
+        let ans1 = pool
+            .stream_with_spawn(
+                &script,
+                None,
+                None,
+                &prompt_ok,
+                budget,
+                &mut |_| {},
+                move |deadline| {
+                    let seen_cb = seen_cb.clone();
+                    async move {
+                        let remaining = deadline.saturating_duration_since(Instant::now());
+                        *seen_cb.lock().unwrap() = Some(remaining);
+                        let mut cmd = tokio::process::Command::new("python3");
+                        cmd.arg(&bin);
+                        WarmAcpWorker::spawn_custom(cmd, bin, deadline).await.ok()
+                    }
+                },
+            )
+            .await;
+        assert_eq!(ans1.as_deref(), Some("Cold-or-warm ok."));
+        let remaining = spawn_budget_seen.lock().unwrap().expect("cold spawn ran");
+        assert!(
+            remaining > Duration::from_millis(700),
+            "cold spawn should receive full cold_first_token budget, got {remaining:?}"
+        );
+
+        // Warm turn exceeding warm_first_token (220ms) times out even though < cold_first_token (900ms).
+        let bin = script.clone();
+        let ans2 = pool
+            .stream_with_spawn(
+                &script,
+                None,
+                None,
+                &QuickAnswerPrompt {
+                    system: "sys".into(),
+                    user: "SLOW_WARM".into(),
+                },
+                budget,
+                &mut |_| {},
+                |deadline| async move {
+                    let mut cmd = tokio::process::Command::new("python3");
+                    cmd.arg(&bin);
+                    WarmAcpWorker::spawn_custom(cmd, bin, deadline).await.ok()
+                },
+            )
+            .await;
+        assert_eq!(ans2, None);
+        let spawns: Vec<String> = std::fs::read_to_string(&spawn_log)
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(spawns.len(), 1, "warm turn must reuse the already-spawned worker");
+    }
+
+    #[tokio::test]
+    async fn warm_acp_clean_cancel_reuses_worker_while_unresponsive_cancel_drops_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("fake-acp-cancel.py");
+        let spawn_log = dir.path().join("spawns.log");
+        std::fs::write(
+            &script,
+            format!(
+                r#"import json, os, select, sys, time
+with open({spawn_log:?}, "a") as f:
+    f.write(f"{{os.getpid()}}\n")
+for raw in sys.stdin:
+    msg = json.loads(raw)
+    m = msg.get("method")
+    mid = msg.get("id")
+    if m == "initialize":
+        print(json.dumps({{"jsonrpc":"2.0","id":mid,"result":{{"protocolVersion":1}}}}), flush=True)
+    elif m == "session/new":
+        print(json.dumps({{"jsonrpc":"2.0","id":mid,"result":{{"sessionId":"s-1"}}}}), flush=True)
+    elif m == "session/prompt":
+        text = msg["params"]["prompt"][0]["text"]
+        if "CLEAN_CANCEL" in text:
+            # Wait for session/cancel, emit a late update that must be drained/ignored,
+            # then promptly reply to prompt_id so stdout stays synchronized.
+            ready, _, _ = select.select([sys.stdin], [], [], 3.0)
+            if ready:
+                cancel_line = sys.stdin.readline()
+                cancel_msg = json.loads(cancel_line)
+                if cancel_msg.get("method") == "session/cancel":
+                    print(json.dumps({{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"s-1","update":{{"sessionUpdate":"agent_message_chunk","content":{{"text":"LATE_AFTER_CANCEL"}}}}}}}}), flush=True)
+                    print(json.dumps({{"jsonrpc":"2.0","id":mid,"result":{{"stopReason":"cancelled"}}}}), flush=True)
+        elif "HUNG_CANCEL" in text:
+            # Ignore cancel and stall past WARM_ACP_CANCEL_DRAIN_TIMEOUT so pool must drop us.
+            time.sleep(5.0)
+        else:
+            print(json.dumps({{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"s-1","update":{{"sessionUpdate":"agent_message_chunk","content":{{"text":"Warm reply."}}}}}}}}), flush=True)
+            print(json.dumps({{"jsonrpc":"2.0","id":mid,"result":{{"stopReason":"end_turn"}}}}), flush=True)
+"#,
+                spawn_log = spawn_log.display().to_string(),
+            ),
+        )
+        .unwrap();
+
+        let pool = std::sync::Arc::new(WarmAcpPool::new(Duration::from_secs(30)));
+        let normal_budget = QuickAnswerBudget {
+            cold_first_token: Duration::from_secs(3),
+            warm_first_token: Duration::from_secs(3),
+            stream_limit: Duration::from_secs(5),
+            lock_wait: Duration::from_secs(3),
+        };
+        let short_budget = QuickAnswerBudget {
+            cold_first_token: Duration::from_secs(3),
+            warm_first_token: Duration::from_millis(150),
+            stream_limit: Duration::from_secs(2),
+            lock_wait: Duration::from_secs(3),
+        };
+
+        // 1) Initial turn warms the worker.
+        let bin = script.clone();
+        let ans1 = pool
+            .stream_with_spawn(
+                &script,
+                None,
+                None,
+                &QuickAnswerPrompt { system: "sys".into(), user: "NORMAL".into() },
+                normal_budget,
+                &mut |_| {},
+                |deadline| async move {
+                    let mut cmd = tokio::process::Command::new("python3");
+                    cmd.arg(&bin);
+                    WarmAcpWorker::spawn_custom(cmd, bin, deadline).await.ok()
+                },
+            )
+            .await;
+        assert_eq!(ans1.as_deref(), Some("Warm reply."));
+
+        // 2) Clean cancel on first-token timeout: drains late update + response -> keeps warm worker!
+        let mut cancel_deltas = Vec::new();
+        let bin = script.clone();
+        let ans2 = pool
+            .stream_with_spawn(
+                &script,
+                None,
+                None,
+                &QuickAnswerPrompt { system: "sys".into(), user: "CLEAN_CANCEL".into() },
+                short_budget,
+                &mut |d| cancel_deltas.push(d.to_owned()),
+                |deadline| async move {
+                    let mut cmd = tokio::process::Command::new("python3");
+                    cmd.arg(&bin);
+                    WarmAcpWorker::spawn_custom(cmd, bin, deadline).await.ok()
+                },
+            )
+            .await;
+        assert_eq!(ans2, None);
+        assert!(cancel_deltas.is_empty(), "late chunk during cancel drain must not reach on_delta");
+        assert!(
+            pool.worker.lock().await.is_some(),
+            "healthy worker must remain pooled after clean session/cancel drain"
+        );
+
+        // 3) Next call reuses the exact same worker with 0 re-spawns and synchronized stdout.
+        let bin = script.clone();
+        let ans3 = pool
+            .stream_with_spawn(
+                &script,
+                None,
+                None,
+                &QuickAnswerPrompt { system: "sys".into(), user: "NORMAL".into() },
+                normal_budget,
+                &mut |_| {},
+                |deadline| async move {
+                    let mut cmd = tokio::process::Command::new("python3");
+                    cmd.arg(&bin);
+                    WarmAcpWorker::spawn_custom(cmd, bin, deadline).await.ok()
+                },
+            )
+            .await;
+        assert_eq!(ans3.as_deref(), Some("Warm reply."));
+        let spawns_after_reuse: Vec<String> = std::fs::read_to_string(&spawn_log)
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(spawns_after_reuse.len(), 1, "expected 0 re-spawns after clean cancel");
+
+        // 4) Unresponsive cancel times out drain -> must drop desynchronized worker (*slot = None).
+        let bin = script.clone();
+        let ans4 = pool
+            .stream_with_spawn(
+                &script,
+                None,
+                None,
+                &QuickAnswerPrompt { system: "sys".into(), user: "HUNG_CANCEL".into() },
+                short_budget,
+                &mut |_| {},
+                |deadline| async move {
+                    let mut cmd = tokio::process::Command::new("python3");
+                    cmd.arg(&bin);
+                    WarmAcpWorker::spawn_custom(cmd, bin, deadline).await.ok()
+                },
+            )
+            .await;
+        assert_eq!(ans4, None);
+        assert!(
+            pool.worker.lock().await.is_none(),
+            "unresponsive/desynchronized worker must be dropped after cancel drain timeout"
+        );
+
+        // 5) Recovery turn spawns a fresh worker cleanly.
+        let bin = script.clone();
+        let ans5 = pool
+            .stream_with_spawn(
+                &script,
+                None,
+                None,
+                &QuickAnswerPrompt { system: "sys".into(), user: "NORMAL".into() },
+                normal_budget,
+                &mut |_| {},
+                |deadline| async move {
+                    let mut cmd = tokio::process::Command::new("python3");
+                    cmd.arg(&bin);
+                    WarmAcpWorker::spawn_custom(cmd, bin, deadline).await.ok()
+                },
+            )
+            .await;
+        assert_eq!(ans5.as_deref(), Some("Warm reply."));
+        let spawns_final: Vec<String> = std::fs::read_to_string(&spawn_log)
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(spawns_final.len(), 2, "expected fresh spawn after unresponsive cancel drop");
+    }
+
+    #[tokio::test]
+    async fn warm_acp_idle_call_does_not_block_or_queue_behind_busy_call() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("fake-acp-lock.py");
+        let spawn_log = dir.path().join("spawns.log");
+        std::fs::write(
+            &script,
+            format!(
+                r#"import json, os, sys, time
+with open({spawn_log:?}, "a") as f:
+    f.write(f"{{os.getpid()}}\n")
+for raw in sys.stdin:
+    msg = json.loads(raw)
+    m = msg.get("method")
+    mid = msg.get("id")
+    if m == "initialize":
+        print(json.dumps({{"jsonrpc":"2.0","id":mid,"result":{{"protocolVersion":1}}}}), flush=True)
+    elif m == "session/new":
+        print(json.dumps({{"jsonrpc":"2.0","id":mid,"result":{{"sessionId":"s-1"}}}}), flush=True)
+    elif m == "session/prompt":
+        text = msg["params"]["prompt"][0]["text"]
+        if "HOLD_LOCK" in text:
+            time.sleep(0.30)
+            reply = "Busy first."
+        else:
+            reply = "Busy second."
+        print(json.dumps({{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"s-1","update":{{"sessionUpdate":"agent_message_chunk","content":{{"text":reply}}}}}}}}), flush=True)
+        print(json.dumps({{"jsonrpc":"2.0","id":mid,"result":{{"stopReason":"end_turn"}}}}), flush=True)
+"#,
+                spawn_log = spawn_log.display().to_string(),
+            ),
+        )
+        .unwrap();
+
+        let pool = std::sync::Arc::new(WarmAcpPool::new(Duration::from_secs(30)));
+        let busy_budget = QuickAnswerBudget::for_turn(true);
+        let idle_budget = QuickAnswerBudget::for_turn(false);
+        assert_eq!(idle_budget.lock_wait, Duration::ZERO);
+        assert!(busy_budget.lock_wait > Duration::ZERO);
+
+        // Start a busy turn that holds the worker mutex for ~300ms.
+        let pool1 = pool.clone();
+        let script1 = script.clone();
+        let busy_handle = tokio::spawn(async move {
+            let bin = script1.clone();
+            pool1
+                .stream_with_spawn(
+                    &script1,
+                    None,
+                    None,
+                    &QuickAnswerPrompt { system: "sys".into(), user: "HOLD_LOCK".into() },
+                    busy_budget,
+                    &mut |_| {},
+                    |deadline| async move {
+                        let mut cmd = tokio::process::Command::new("python3");
+                        cmd.arg(&bin);
+                        WarmAcpWorker::spawn_custom(cmd, bin, deadline).await.ok()
+                    },
+                )
+                .await
+        });
+
+        // Wait until the busy turn has acquired the worker mutex.
+        let wait_start = Instant::now();
+        while pool.worker.try_lock().is_ok() {
+            assert!(
+                wait_start.elapsed() < Duration::from_secs(2),
+                "busy turn should acquire worker lock promptly"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        // An idle speculative call must bail out immediately via try_lock() without queueing.
+        let idle_start = Instant::now();
+        let bin = script.clone();
+        let idle_res = pool
+            .stream_with_spawn(
+                &script,
+                None,
+                None,
+                &QuickAnswerPrompt { system: "sys".into(), user: "IDLE_SPECULATIVE".into() },
+                idle_budget,
+                &mut |_| {},
+                |deadline| async move {
+                    let mut cmd = tokio::process::Command::new("python3");
+                    cmd.arg(&bin);
+                    WarmAcpWorker::spawn_custom(cmd, bin, deadline).await.ok()
+                },
+            )
+            .await;
+        assert_eq!(idle_res, None);
+        assert!(
+            idle_start.elapsed() < Duration::from_millis(80),
+            "idle call must not wait on locked pool, took {:?}",
+            idle_start.elapsed()
+        );
+
+        // Meanwhile, a second urgent busy call waits for the lock, reuses the warm worker,
+        // and gets a full post-lock deadline so it succeeds cleanly.
+        let bin = script.clone();
+        let busy2_res = pool
+            .stream_with_spawn(
+                &script,
+                None,
+                None,
+                &QuickAnswerPrompt { system: "sys".into(), user: "URGENT_FOLLOWUP".into() },
+                busy_budget,
+                &mut |_| {},
+                |deadline| async move {
+                    let mut cmd = tokio::process::Command::new("python3");
+                    cmd.arg(&bin);
+                    WarmAcpWorker::spawn_custom(cmd, bin, deadline).await.ok()
+                },
+            )
+            .await;
+        assert_eq!(busy_handle.await.unwrap().as_deref(), Some("Busy first."));
+        assert_eq!(busy2_res.as_deref(), Some("Busy second."));
+        let spawns: Vec<String> = std::fs::read_to_string(&spawn_log)
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(spawns.len(), 1, "busy follow-up must reuse the warm worker with 0 re-spawns");
     }
 }
