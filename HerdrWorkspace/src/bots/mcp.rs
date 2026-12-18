@@ -469,38 +469,58 @@ fn parse_tool_call(name: &str, args: &Value) -> Result<Action, String> {
         "playbook_list" | "playbook_show" | "playbook_upsert" | "playbook_verify" | "playbook_disable" => {
             use super::playbooks::Command;
             let fields = args.as_object().ok_or("Provide a playbook arguments object.")?;
-            if name == "playbook_list" && !fields.is_empty() {
-                return Err("playbook_list takes no arguments.".into());
+            let parse_bot_scope = |val: Option<&Value>| -> Result<Option<String>, String> {
+                match val {
+                    None | Some(Value::Null) => Ok(None),
+                    Some(Value::String(s)) if !s.trim().is_empty() => Ok(Some(s.trim().to_owned())),
+                    Some(_) => Err("Argument `bot` must be a non-empty string.".into()),
+                }
+            };
+            if name == "playbook_list" && fields.keys().any(|key| key != "bot") {
+                return Err("playbook_list only accepts an optional bot argument.".into());
             }
-            if name == "playbook_show" && fields.keys().any(|key| key != "slug") {
-                return Err("Only a slug is accepted.".into());
+            if name == "playbook_show" && fields.keys().any(|key| key != "slug" && key != "bot") {
+                return Err("Only slug and optional bot are accepted.".into());
             }
             if matches!(name, "playbook_verify" | "playbook_disable")
-                && fields.keys().any(|key| key != "slug" && key != "fleet")
+                && fields.keys().any(|key| key != "slug" && key != "fleet" && key != "bot")
             {
-                return Err("Only slug and fleet are accepted.".into());
+                return Err("Only slug, fleet, and bot are accepted.".into());
             }
             let fleet_flag = |fields: &serde_json::Map<String, Value>| -> Result<bool, String> {
                 fields.get("fleet").cloned().map(serde_json::from_value).transpose()
                     .map_err(|_| "Argument `fleet` must be a boolean.".into())
                     .map(|value| value.unwrap_or(false))
             };
-            let mut scope = None;
+            let resolve_scope = |fleet: bool, bot: Option<String>| -> Result<Option<String>, String> {
+                if fleet && bot.is_some() {
+                    return Err("Supply either `fleet` or `bot`, not both.".into());
+                }
+                Ok(if fleet { Some("*".to_owned()) } else { bot })
+            };
+            let scope;
             let command = match name {
-                "playbook_list" => Command::List,
-                "playbook_show" => Command::Show(required_str(args, "slug")?.to_owned()),
+                "playbook_list" => {
+                    scope = parse_bot_scope(fields.get("bot"))?;
+                    Command::List
+                }
+                "playbook_show" => {
+                    scope = parse_bot_scope(fields.get("bot"))?;
+                    Command::Show(required_str(args, "slug")?.to_owned())
+                }
                 "playbook_verify" => {
-                    scope = fleet_flag(fields)?.then(|| "*".to_owned());
+                    scope = resolve_scope(fleet_flag(fields)?, parse_bot_scope(fields.get("bot"))?)?;
                     Command::Verify(required_str(args, "slug")?.to_owned())
                 }
                 "playbook_disable" => {
-                    scope = fleet_flag(fields)?.then(|| "*".to_owned());
+                    scope = resolve_scope(fleet_flag(fields)?, parse_bot_scope(fields.get("bot"))?)?;
                     Command::Disable(required_str(args, "slug")?.to_owned())
                 }
                 _ => {
                     let mut fields = fields.clone();
                     let fleet = fields.remove("fleet").map(serde_json::from_value).transpose()
                         .map_err(|_| "Argument `fleet` must be a boolean.")?.unwrap_or(false);
+                    let target_bot = parse_bot_scope(fields.remove("bot").as_ref())?;
                     if fields.contains_key("triggers") {
                         return Err("Supply keywords, regex, error_codes and always as top-level arguments.".into());
                     }
@@ -510,7 +530,7 @@ fn parse_tool_call(name: &str, args: &Value) -> Result<Action, String> {
                     fields.insert("triggers".into(), Value::Object(triggers));
                     let draft = serde_json::from_value(Value::Object(fields))
                         .map_err(|_| "Provide slug, title and body_md as strings, trigger arrays as strings, always as a boolean, and priority and stale_after_d as integers.")?;
-                    scope = fleet.then(|| "*".to_owned());
+                    scope = resolve_scope(fleet, target_bot)?;
                     Command::Upsert(draft)
                 }
             };
@@ -591,6 +611,7 @@ fn parse_tool_call(name: &str, args: &Value) -> Result<Action, String> {
             let edit = super::admin::BotSettingsEdit {
                 template: opt_text("template")?,
                 model: opt_text("model")?,
+                instructions: opt_text("instructions")?,
                 autonomy,
                 auto_mode: opt_bool("auto_mode")?,
                 review_every_tool: opt_bool("review_every_tool")?,
@@ -1208,20 +1229,28 @@ fn tool_definitions_for(include_gmail_read: bool, include_gmail_send: bool) -> V
     let mut tools = json!([
         {
             "name": "playbook_list",
-            "description": "List your bot's playbooks and fleet playbooks.",
-            "inputSchema": {"type": "object", "properties": {}, "additionalProperties": false}
+            "description": "List your bot's playbooks and fleet playbooks (or another bot's when `bot` is provided).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {"bot": {"type": "string", "description": "Optional target bot name or id."}},
+                "additionalProperties": false
+            }
         },
         {
             "name": "playbook_show",
-            "description": "Show a runbook by slug, using your bot's copy first.",
+            "description": "Show a runbook by slug, using your bot's copy first (or another bot's when `bot` is provided).",
             "inputSchema": {
-                "type": "object", "properties": {"slug": {"type": "string"}},
+                "type": "object",
+                "properties": {
+                    "slug": {"type": "string"},
+                    "bot": {"type": "string", "description": "Optional target bot name or id."}
+                },
                 "required": ["slug"], "additionalProperties": false
             }
         },
         {
             "name": "playbook_upsert",
-            "description": "Save a secret-free Markdown playbook for your bot. Only the main bot may set fleet. Set always: true to inject this playbook on every turn regardless of keyword triggers (at most 2 playbooks / 6 KiB are injected per turn; at most 1 always: true playbook is injected unconditionally so keyword/regex/error-code matches keep a slot and budget). Use these H2 sections in order: Canonical State, Preflight (run before delegating or reporting a block), Steps, Known Error Recovery. Begin Preflight and Steps with numbered lists.",
+            "description": "Save a secret-free Markdown playbook or Standing Rule for your bot (main bot may also set `fleet: true` or target another bot via `bot`). Set `always: true` for a Standing Rule injected on every turn in a dedicated budget (up to 3 rules / 3 KiB total, never evicted by keyword matches; freeform Markdown allowed). Conditional playbooks (`always: false`) inject up to 2 matches in the remaining 6 KiB budget and must use these H2 sections in order: Canonical State, Preflight (run before delegating or reporting a block), Steps, Known Error Recovery (begin Preflight and Steps with numbered lists).",
             "inputSchema": {
                 "type": "object", "additionalProperties": false,
                 "properties": {
@@ -1234,24 +1263,35 @@ fn tool_definitions_for(include_gmail_read: bool, include_gmail_send: bool) -> V
                     "priority": {"type": "integer"},
                     "stale_after_d": {"type": "integer"},
                     "body_md": {"type": "string"},
-                    "fleet": {"type": "boolean"}
+                    "fleet": {"type": "boolean"},
+                    "bot": {"type": "string", "description": "Main bot only: target another bot by name or id (mutually exclusive with fleet)."}
                 },
                 "required": ["slug", "title", "body_md"]
             }
         },
         {
             "name": "playbook_verify",
-            "description": "Mark your bot's playbook as verified after a successful run.",
+            "description": "Mark a playbook as verified after a successful run (main bot may target `fleet: true` or another bot via `bot`).",
             "inputSchema": {
-                "type": "object", "properties": {"slug": {"type": "string"}, "fleet": {"type": "boolean"}},
+                "type": "object",
+                "properties": {
+                    "slug": {"type": "string"},
+                    "fleet": {"type": "boolean"},
+                    "bot": {"type": "string", "description": "Main bot only: target another bot by name or id."}
+                },
                 "required": ["slug"], "additionalProperties": false
             }
         },
         {
             "name": "playbook_disable",
-            "description": "Disable your bot's playbook by slug.",
+            "description": "Disable a playbook by slug (main bot may target `fleet: true` or another bot via `bot`).",
             "inputSchema": {
-                "type": "object", "properties": {"slug": {"type": "string"}, "fleet": {"type": "boolean"}},
+                "type": "object",
+                "properties": {
+                    "slug": {"type": "string"},
+                    "fleet": {"type": "boolean"},
+                    "bot": {"type": "string", "description": "Main bot only: target another bot by name or id."}
+                },
                 "required": ["slug"], "additionalProperties": false
             }
         },
@@ -1445,6 +1485,7 @@ fn tool_definitions_for(include_gmail_read: bool, include_gmail_send: bool) -> V
                     "bot": { "type": "string", "description": "Target bot name or id." },
                     "template": { "type": "string", "description": "Runtime template name." },
                     "model": { "type": "string", "description": "Model identifier (or empty string to inherit workspace default)." },
+                    "instructions": { "type": "string", "description": "Standing instructions for this bot (or empty string to clear)." },
                     "autonomy": {
                         "type": ["string", "null"],
                         "enum": ["careful", "balanced", "full", "inherit", null],
@@ -2430,7 +2471,23 @@ mod tests {
                         panic!("expected playbook action")
                     };
                     write(&history, |ctx| {
-                        playbooks::command(ctx, Some(actor), scope.as_deref().unwrap_or(&actor.id), command)
+                        let resolved = match scope.as_deref() {
+                            None => actor.id.clone(),
+                            Some("*") => "*".to_owned(),
+                            Some(name) => {
+                                if let Some(target) = super::super::one(ctx.db, name)? {
+                                    target.id
+                                } else if let Some(target) = super::super::all(ctx.db)?
+                                    .into_iter()
+                                    .find(|b| b.name.eq_ignore_ascii_case(name))
+                                {
+                                    target.id
+                                } else {
+                                    return Ok(Err("Unknown bot.".into()));
+                                }
+                            }
+                        };
+                        playbooks::command(ctx, Some(actor), &resolved, command)
                     }).unwrap()
                 },
             ).unwrap()["result"].clone()
@@ -2469,6 +2526,22 @@ mod tests {
         let mut bad_always = draft.clone();
         bad_always["always"] = json!("yes");
         assert_eq!(call(&bot, "playbook_upsert", bad_always)["isError"], true);
+        // Main bot can upsert, verify, and disable another bot's playbook via `bot`, while non-main is rejected.
+        let mut target_rule = json!({
+            "slug": "main-managed-rule",
+            "title": "Main managed rule",
+            "always": true,
+            "body_md": "Always double-check billing credentials in Vault.",
+            "bot": "RunStage"
+        });
+        assert_eq!(call(&main, "playbook_upsert", target_rule.clone())["isError"], false);
+        assert_eq!(call(&main, "playbook_verify", json!({"slug": "main-managed-rule", "bot": "RunStage"}))["isError"], false);
+        assert_eq!(call(&main, "playbook_disable", json!({"slug": "main-managed-rule", "bot": "RunStage"}))["isError"], false);
+        target_rule["bot"] = json!("Jarvis");
+        assert_eq!(call(&bot, "playbook_upsert", target_rule)["isError"], true);
+        assert_eq!(call(&bot, "playbook_verify", json!({"slug": "sign-in", "bot": "Jarvis"}))["isError"], true);
+        assert_eq!(call(&bot, "playbook_disable", json!({"slug": "sign-in", "bot": "Jarvis"}))["isError"], true);
+        assert_eq!(call(&main, "playbook_disable", json!({"slug": "sign-in", "fleet": true, "bot": "RunStage"}))["isError"], true);
         let mut invalid = draft;
         invalid["regex"] = json!(["["]);
         assert!(call(&bot, "playbook_upsert", invalid.clone())["content"][0]["text"].as_str().unwrap().contains("regular expression"));
@@ -3348,7 +3421,13 @@ mod tests {
         let updated = call(
             &jarvis,
             "bot_settings_set",
-            json!({"bot": "Shop", "model": "dynamic-mcp-model", "autonomy": "careful", "sleeping": true}),
+            json!({
+                "bot": "Shop",
+                "model": "dynamic-mcp-model",
+                "instructions": "Always route 2FA codes via Vault.",
+                "autonomy": "careful",
+                "sleeping": true
+            }),
         );
         assert_eq!(updated["isError"], false);
 
@@ -3357,6 +3436,7 @@ mod tests {
         let shown_json: Value =
             serde_json::from_str(shown["content"][0]["text"].as_str().unwrap()).unwrap();
         assert_eq!(shown_json["bot"]["model"], "dynamic-mcp-model");
+        assert_eq!(shown_json["bot"]["instructions"], "Always route 2FA codes via Vault.");
         assert_eq!(shown_json["bot"]["sleeping"], true);
         assert_eq!(shown_json["agent_settings"]["autonomy"], "careful");
     }

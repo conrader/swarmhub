@@ -16,7 +16,7 @@ pub(crate) const USAGE: &str = "Bots (messages to the other bots of this server;
   swarmhub-herdr bot rights show [BOT]        show connected integration accounts and bot grants
   swarmhub-herdr bot rights set <gmail|gdrive|gcal|whatsapp|telegram|line|wechat> BOT ACCESS [--account EMAIL_OR_ID_OR_ALL] [--allow-groups BOOL]   main bot only: grant, update or revoke ('none') integration access
   swarmhub-herdr bot settings show [BOT]      show a bot's row settings, agent settings and effective policy
-  swarmhub-herdr bot settings set BOT [--template T] [--model M] [--autonomy careful|balanced|full|inherit] [--auto-mode BOOL] [--review-every-tool BOOL] [--document-read-only BOOL] [--context-rotation-tokens N|inherit] [--sleeping BOOL] [--takes-messages BOOL] [--may-message BOOL] [--takes-initiative BOOL] [--notifications BOOL] [--fallback BOOL]   main bot only: patch per-bot settings
+  swarmhub-herdr bot settings set BOT [--template T] [--model M] [--instructions TEXT|-] [--autonomy careful|balanced|full|inherit] [--auto-mode BOOL] [--review-every-tool BOOL] [--document-read-only BOOL] [--context-rotation-tokens N|inherit] [--sleeping BOOL] [--takes-messages BOOL] [--may-message BOOL] [--takes-initiative BOOL] [--notifications BOOL] [--fallback BOOL]   main bot only: patch per-bot settings
   swarmhub-herdr bot playbook [--bot BOT|*] list|show SLUG|upsert JSON_OR_-|verify SLUG|disable SLUG|enable SLUG|seed
       Upsert JSON: slug, title, triggers (keywords, regex, error_codes, always), body_md, optional priority and stale_after_d.
       Playbooks default to your bot. Use --bot '*' for fleet-wide playbooks.
@@ -509,10 +509,16 @@ fn parse(
             request: Box::new(super::create::parse_cli(rest, stdin)?),
         }));
     }
-    let text = |words: &[&str], what: &str| -> Result<String, String> {
+    let mut stdin = Some(stdin);
+    let mut read_stdin = || -> Result<String, String> {
+        stdin
+            .take()
+            .ok_or_else(|| "Standard input was already read.".to_owned())?()
+    };
+    let mut text = |words: &[&str], what: &str| -> Result<String, String> {
         match words {
             [] => Err(format!("{what}\n{USAGE}")),
-            ["-"] => stdin(),
+            ["-"] => read_stdin(),
             words => Ok(words.join(" ")),
         }
     };
@@ -652,6 +658,14 @@ fn parse(
                     match flag {
                         "--template" if edit.template.is_none() => edit.template = Some(value.to_owned()),
                         "--model" if edit.model.is_none() => edit.model = Some(value.to_owned()),
+                        "--instructions" if edit.instructions.is_none() => {
+                            let content = if value == "-" {
+                                text(&["-"], "Provide instructions text.")?
+                            } else {
+                                value.to_owned()
+                            };
+                            edit.instructions = Some(content);
+                        }
                         "--autonomy" if edit.autonomy.is_none() => edit.autonomy = Some(value.to_owned()),
                         "--auto-mode" if edit.auto_mode.is_none() => {
                             edit.auto_mode = Some(parse_bool(value, flag)?);
@@ -1927,6 +1941,7 @@ mod tests {
                 edit: super::super::admin::BotSettingsEdit {
                     template: Some("swarmhub-codex".into()),
                     model: Some("custom-model".into()),
+                    instructions: None,
                     autonomy: Some("full".into()),
                     auto_mode: Some(true),
                     review_every_tool: Some(false),
@@ -1951,6 +1966,33 @@ mod tests {
                     context_rotation_tokens: Some(
                         crate::bot_agent_settings::ContextRotationValue::Inherit
                     ),
+                    ..Default::default()
+                },
+            }
+        );
+        assert_eq!(
+            ask("bot", "settings set Shop --instructions=Be-concise"),
+            Ask::SettingsSet {
+                bot: "Shop".into(),
+                edit: super::super::admin::BotSettingsEdit {
+                    instructions: Some("Be-concise".into()),
+                    ..Default::default()
+                },
+            }
+        );
+        let stdin_args: Vec<String> = ["settings", "set", "Shop", "--instructions", "-"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let Command::Ask(stdin_ask) = parse("bot", &stdin_args, || Ok("Line 1\nLine 2".into())).unwrap() else {
+            panic!("expected Ask");
+        };
+        assert_eq!(
+            stdin_ask,
+            Ask::SettingsSet {
+                bot: "Shop".into(),
+                edit: super::super::admin::BotSettingsEdit {
+                    instructions: Some("Line 1\nLine 2".into()),
                     ..Default::default()
                 },
             }

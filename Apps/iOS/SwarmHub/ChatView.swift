@@ -10,6 +10,7 @@ struct ChatView: View {
     let bot: Bot
     let connection: UUID
     @State private var showsMission = false
+    @State private var showsRulesPlaybooks = false
     @State private var draft = ""
     @State private var lastSyncedDraft = ""
     @State private var draftSyncTask: Task<Void, Never>?
@@ -287,12 +288,15 @@ struct ChatView: View {
         .navigationTitle(bot.name)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
-            ToolbarItem(placement: .primaryAction) {
+            ToolbarItemGroup(placement: .primaryAction) {
+                Button { showsRulesPlaybooks = true } label: { Image(systemName: "pin") }
+                    .accessibilityLabel("Rules & Playbooks")
                 Button { showsMission = true } label: { Image(systemName: "flag") }
                     .accessibilityLabel("Mission")
             }
         }
         .sheet(isPresented: $showsMission) { MissionView(bot: bot, connection: connection) }
+        .sheet(isPresented: $showsRulesPlaybooks) { BotRulesPlaybooksSheet(bot: bot, connection: connection) }
         .task(id: chat.loaded) {
             guard chat.loaded else { return }
             while !Task.isCancelled {

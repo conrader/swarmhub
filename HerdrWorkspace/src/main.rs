@@ -2394,25 +2394,18 @@ async fn launch_agent(
     } else {
         String::new()
     };
-    let matched = format!("{playbook}{turn}");
-    let build_message = |turn: &str| warm::first_message_with_dynamic(
-        if body.warm {
-            "A first message."
-        } else {
-            turn
-        },
-        &instructions,
-        &hints,
-        dynamic_note.as_deref(),
-        false,
-    );
-    let base = build_message(turn)?;
-    let message = if playbook.is_empty() {
-        base
+    let message = if body.warm {
+        warm::first_message_with_dynamic("A first message.", &instructions, &hints, None, false)?
     } else {
-        build_message(&matched).ok().filter(|message| {
-            !base.contains(bots::notes::STANDING_LEAD) || message.contains(bots::notes::STANDING_LEAD)
-        }).unwrap_or(base)
+        warm::first_message_with_playbook(
+            turn,
+            &playbook,
+            &instructions,
+            &hints,
+            dynamic_note.as_deref(),
+            false,
+            bots::notes::STANDING_LEAD,
+        )?
     };
     let (message, shown) = if body.warm {
         (message, person_profile::Shown::default())
@@ -3251,7 +3244,7 @@ async fn steer_turn(w: Workspace, (address, created): (String, u64), body: Steer
                                 .is_some_and(|s| matches!(s.state.as_str(), "idle" | "done"))
                             && !w.approvals.waits_on(key).unwrap_or(false) =>
                     {
-                        w.core.send_reviewed(&role, &current, &text, None).await
+                        w.core.send_reviewed(&role, &current, &prompt, None).await
                     }
                     _ => Err(Failure::Rejected(
                         kind,
@@ -3278,6 +3271,8 @@ async fn steer_turn(w: Workspace, (address, created): (String, u64), body: Steer
         let record = record_steer_task(&w, arrival, client_id, &hello.core.id, &agent, &masked, &files)?;
         if transport.protocol == dispatch::structured::Protocol::Acp {
             // No ACP steer. Queue against the exact session, never a successor bot.
+            // Store raw `&text` (not playbook-prefixed `&prompt`) because `deliver_person`
+            // injects Standing Rules / matched playbooks at dequeue time via `warm::send`.
             if let Err(error) = w.history.enqueue_person_pending_with_triage(
                 None, &hello.core.id, &agent, record, &text, false,
             ) {

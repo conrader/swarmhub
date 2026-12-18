@@ -27,7 +27,7 @@ struct PlaybookModelsTests {
     @Test func decodesFullPlaybookAndEncodesExactKeys() throws {
         let json = Data("""
         {
-            "slug":"s24","title":"S24 Document Signing","triggers":{"keywords":["Profil Zaufany"],"regex":["T[0-9]"],"error_codes":["E123"]},
+            "slug":"s24","title":"S24 Document Signing","triggers":{"keywords":["Profil Zaufany"],"regex":["T[0-9]"],"error_codes":["E123"],"always":false},
             "priority":83,"body_md":"## Steps","verified_at_ms":1765000000000,"stale_after_d":28,
             "stale":true,"enabled":false,"version":3,"bot_id":"*","is_fleet":true
         }
@@ -92,7 +92,7 @@ struct PlaybookModelsTests {
                 #expect(body == [
                     "slug": "s24", "title": "S24 Document Signing", "body_md": draft.bodyMd, "priority": 83,
                     "stale_after_d": 28, "fleet": true,
-                    "triggers": ["keywords": ["Profil Zaufany"], "regex": ["[0-9]{1,3}"], "error_codes": ["E123"]]
+                    "triggers": ["keywords": ["Profil Zaufany"], "regex": ["[0-9]{1,3}"], "error_codes": ["E123"], "always": false]
                 ] as NSDictionary)
                 return (201, ["playbook": row.merging(["version": 2]) { _, new in new }])
             case ("POST", base + "/s24/verify"):
@@ -140,5 +140,157 @@ struct PlaybookModelsTests {
         #expect(BotPlaybooksPanel.isUnavailableResponse(plainText404))
         #expect(!BotPlaybooksPanel.isUnavailableResponse(botUnknown404))
         #expect(!BotPlaybooksPanel.isUnavailableResponse(serverError500))
+    }
+
+    @Test func decodesAndEncodesAlwaysStandingRuleTriggers() throws {
+        let legacyJSON = Data("""
+        {"slug":"legacy","title":"Legacy","triggers":{"keywords":["bank"]},"body_md":"## Steps","bot_id":"bot-1"}
+        """.utf8)
+        let legacy = try JSONDecoder().decode(BotPlaybook.self, from: legacyJSON)
+        #expect(!legacy.triggers.always)
+        #expect(!legacy.isStandingRule)
+        #expect(legacy.triggerSummary == "bank")
+
+        let standingJSON = Data("""
+        {"slug":"route-2fa","title":"2FA Routing","triggers":{"always":true},"body_md":"Use Vault key Work 2FA.","bot_id":"bot-1","stale":true,"verified_at_ms":0}
+        """.utf8)
+        let standing = try JSONDecoder().decode(BotPlaybook.self, from: standingJSON)
+        #expect(standing.triggers.always)
+        #expect(standing.isStandingRule)
+        #expect(standing.triggerSummary == "Always included")
+        #expect(standing.statusLabel == "Always on")
+        let encoded = try JSONSerialization.jsonObject(with: JSONEncoder().encode(standing.triggers)) as? NSDictionary
+        #expect(encoded?["always"] as? Bool == true)
+
+        let stripped = HerdrPassedOn.strippingInjectedGuidance("""
+        [Standing Rules — follow on every turn]
+        ### 2FA Routing (route-2fa)
+        Use Vault key Work 2FA.
+        [/Standing Rules]
+
+        Actual message body
+        """)
+        #expect(stripped == "Actual message body")
+    }
+
+    @Test func stripsMultiParagraphMatchedPlaybooksAndUnclosedStandingRules() throws {
+        // Explicit [/Matched Playbook] envelope with multi-paragraph freeform body + Standing Rules
+        let delimited = """
+        [Standing Rules — follow on every turn]
+        ### 2FA Routing (route-2fa)
+        Check Vault first.
+
+        Second paragraph of standing rule.
+        [/Standing Rules]
+
+        [Matched Playbook: custom-freeform | verified 2026-04-01]
+        First freeform paragraph.
+
+        Second freeform paragraph without headings.
+        [/Matched Playbook]
+
+        [Message from the bot Jarvis, passed on by SwarmHub] ask #42
+        Please confirm the invoice total.
+        """
+        let passed = HerdrPassedOn(delimited)
+        #expect(passed.body == "Please confirm the invoice total.")
+
+        // Legacy unclosed multi-paragraph structured [Matched Playbook: ...] with blank lines between sections
+        let legacyStructured = """
+        [Standing Rules — follow on every turn]
+        ### Login Rule (login-rule)
+        Use Chrome Work profile.
+        [/Standing Rules]
+
+        [Matched Playbook: runstage-render-clip | verified 2026-04-01]
+        [STALE PLAYBOOK — last verified 2026-04-01; verify paths/accounts before running]
+        ## Canonical State
+        - Account: runstage_prod.
+
+        ## Preflight
+        1. Confirm balance.
+
+        ## Steps
+        1. Run CLI runner.
+
+        Extra step note.
+
+        ## Known Error Recovery
+        - Re-auth on 401.
+
+        Render clip 9 now.
+        """
+        #expect(HerdrPassedOn.strippingInjectedGuidance(legacyStructured) == "Render clip 9 now.")
+
+        // Standalone [Matched Playbook: ...] (single-paragraph, multi-paragraph legacy, and closed)
+        #expect(HerdrPassedOn.strippingInjectedGuidance("""
+        [Matched Playbook: solo | verified 2026-04-01]
+        Use the CLI runner.
+        """) == "")
+        #expect(HerdrPassedOn.strippingInjectedGuidance("""
+        [Matched Playbook: solo-multi | verified 2026-04-01]
+        ## Canonical State
+        - Account: prod
+
+        ## Steps
+        1. Run deploy
+        """) == "")
+        #expect(HerdrPassedOn.strippingInjectedGuidance("""
+        [Matched Playbook: solo-closed | verified 2026-04-01]
+        Paragraph 1.
+
+        Paragraph 2.
+        [/Matched Playbook]
+        """) == "")
+
+        // Unclosed [Standing Rules ...] must not leak trailing paragraphs
+        #expect(HerdrPassedOn.strippingInjectedGuidance("""
+        [Standing Rules — follow on every turn]
+        ### Rule One (r1)
+        Never leak rule one.
+
+        ### Rule Two (r2)
+        Never leak rule two.
+        """) == "")
+
+        // Unclosed [Standing Rules ...] followed by an unmistakable exchange header jumps to the exchange
+        let unclosedBeforeExchange = """
+        [Standing Rules — follow on every turn]
+        ### Rule One (r1)
+        Truncated rule without closing tag.
+
+        [Message from the bot Jarvis, passed on by SwarmHub] tell #99
+        Build is green.
+        """
+        #expect(HerdrPassedOn(unclosedBeforeExchange).body == "Build is green.")
+
+        // BotExchangeInfo strips injected guidance from message.content
+        let exchangeMessage = ChatMessage(
+            role: .system,
+            content: """
+            [Standing Rules — follow on every turn]
+            ### Rule One (r1)
+            Check Vault.
+            [/Standing Rules]
+
+            [Matched Playbook: billing | verified 2026-04-01]
+            ## Canonical State
+            - Billing portal
+
+            ## Steps
+            1. Open invoices
+            [/Matched Playbook]
+
+            Please pay invoice #108.
+            """,
+            metadata: [
+                "herdrExchangeFrom": "Jarvis",
+                "herdrExchangeTo": "Operator",
+                "herdrExchangeKind": "ask",
+                "herdrExchangeID": "108",
+            ]
+        )
+        let exchangeInfo = try #require(BotExchangeInfo(message: exchangeMessage))
+        #expect(exchangeInfo.body == "Please pay invoice #108.")
     }
 }

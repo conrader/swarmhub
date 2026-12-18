@@ -4,16 +4,18 @@ struct BotPlaybookTriggers: Codable, Sendable, Equatable {
     var keywords: [String] = []
     var regex: [String] = []
     var errorCodes: [String] = []
+    var always: Bool = false
 
     private enum CodingKeys: String, CodingKey {
-        case keywords, regex
+        case keywords, regex, always
         case errorCodes = "error_codes"
     }
 
-    init(keywords: [String] = [], regex: [String] = [], errorCodes: [String] = []) {
+    init(keywords: [String] = [], regex: [String] = [], errorCodes: [String] = [], always: Bool = false) {
         self.keywords = keywords
         self.regex = regex
         self.errorCodes = errorCodes
+        self.always = always
     }
 
     init(from decoder: Decoder) throws {
@@ -21,6 +23,7 @@ struct BotPlaybookTriggers: Codable, Sendable, Equatable {
         keywords = try values.decodeIfPresent([String].self, forKey: .keywords) ?? []
         regex = try values.decodeIfPresent([String].self, forKey: .regex) ?? []
         errorCodes = try values.decodeIfPresent([String].self, forKey: .errorCodes) ?? []
+        always = try values.decodeIfPresent(Bool.self, forKey: .always) ?? false
     }
 
     static func parseKeywords(_ text: String) -> [String] {
@@ -54,14 +57,18 @@ struct BotPlaybook: Codable, Sendable, Equatable, Identifiable {
 
     var id: String { "\(isFleet ? "fleet" : botID):\(slug)" }
     var isUnverified: Bool { verifiedAtMs == 0 }
+    var isStandingRule: Bool { triggers.always }
+    var bodyByteCount: Int { bodyMd.utf8.count }
 
     var statusLabel: String {
         if !enabled { return "Disabled" }
+        if triggers.always { return "Always on" }
         if isUnverified { return "Unverified" }
         return stale ? "Stale" : "Verified"
     }
 
     var triggerSummary: String {
+        if triggers.always { return "Always included" }
         let terms = triggers.keywords + triggers.errorCodes + triggers.regex.map { "/\($0)/" }
         return terms.isEmpty ? "No triggers" : terms.joined(separator: ", ")
     }
@@ -118,6 +125,16 @@ struct BotPlaybookDraft: Codable, Sendable, Equatable {
             .joined(separator: "-")
         return String(slug.prefix(64)).trimmingCharacters(in: CharacterSet(charactersIn: "-"))
     }
+
+    static let standingRuleBudgetBytes = 3072
+    static let standingRuleMaxCount = 3
+
+    static let standingRulePlaceholder = """
+    Write concise rules this bot must follow on every turn.
+
+    - Route 2FA or login prompts to the right Chrome profile or Vault key.
+    - Keep rules short — up to 3 active Standing Rules / 3.0 KiB total are always injected.
+    """
 
     static let template = """
     ## Canonical State

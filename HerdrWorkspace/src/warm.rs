@@ -241,11 +241,63 @@ pub(crate) fn first_message_with_dynamic(
             base
         });
     }
+    let base = build(task)?;
     let tailed = crate::bots::notes::append_dynamic(task, dynamic);
     match build(&tailed) {
-        Ok(message) => Ok(message),
-        Err(_) => build(task),
+        Ok(message) if !base.contains(NOTE_LEAD) || message.contains(NOTE_LEAD) => Ok(message),
+        _ => Ok(base),
     }
+}
+
+/// Composes a Turn-1 prompt with a matched playbook / Standing Rules prefix, dropping `dynamic`
+/// (and if still needed, conditional playbooks) before ever dropping Standing Rules or `preserve_lead`.
+pub(crate) fn first_message_with_playbook(
+    task: &str,
+    playbook: &str,
+    instructions: &str,
+    hints: &[&str],
+    dynamic: Option<&str>,
+    outbox: bool,
+    preserve_lead: &str,
+) -> Result<String, Failure> {
+    let base = first_message_with_dynamic(task, instructions, hints, dynamic, outbox)?;
+    if playbook.is_empty() {
+        return Ok(base);
+    }
+    let keep_lead = |msg: &str| !base.contains(preserve_lead) || msg.contains(preserve_lead);
+    let try_prefix = |prefix: &str| -> Option<String> {
+        let matched = if outbox {
+            if let Some((accept, body)) =
+                task.split_once('\n').filter(|(line, _)| line.starts_with("FIRST run: "))
+            {
+                format!("{accept}\n{prefix}{body}")
+            } else {
+                format!("{prefix}{task}")
+            }
+        } else {
+            format!("{prefix}{task}")
+        };
+        first_message_with_dynamic(&matched, instructions, hints, dynamic, outbox)
+            .ok()
+            .filter(|msg| keep_lead(msg))
+            .or_else(|| {
+                dynamic.filter(|d| !d.is_empty()).and_then(|_| {
+                    first_message_with_dynamic(&matched, instructions, hints, None, outbox)
+                        .ok()
+                        .filter(|msg| keep_lead(msg))
+                })
+            })
+    };
+    if let Some(msg) = try_prefix(playbook) {
+        return Ok(msg);
+    }
+    if let Some(standing) = crate::bots::playbooks::standing_rules_only(playbook)
+        && standing.len() < playbook.len()
+        && let Some(msg) = try_prefix(standing)
+    {
+        return Ok(msg);
+    }
+    Ok(base)
 }
 
 fn with_hints(task: &str, instructions: &str, hints: &[&str]) -> Result<String, Failure> {
@@ -533,7 +585,7 @@ fn person_playbook(history: &History, key: &str, record: Option<i64>) -> Option<
     let db = history.db().ok()?;
     let crate::bots::Who::Bot(bot) = crate::bots::of_launch(&db, key).ok()? else { return None };
     let task: String = db.query_row(
-        "SELECT text FROM journal WHERE id=?1 AND task_origin='user' AND kind='task'",
+        "SELECT text FROM journal WHERE id=?1 AND kind='task' AND (task_origin='user' OR detail='steer')",
         [record], |row| row.get(0),
     ).ok()?;
     crate::bots::playbooks::match_turn(&db, &bot.id, &task, &[]).ok().filter(|text| !text.is_empty())
@@ -575,17 +627,15 @@ pub(crate) async fn send(
     let dynamic = (!prompt.contains(crate::bots::notes::DYNAMIC_LEAD))
         .then(|| crate::bots::launch_dynamic_note(w, agent.display_name()).ok().flatten())
         .flatten();
-    let build = |text: &str| first_message_with_dynamic(
-        text, &waiting.instructions, &hints, dynamic.as_deref(), matches!(wait, Wait::Outbox { .. }),
-    );
-    let base = build(&prompt)?;
-    let prompt = if let Some(playbook) = playbook {
-        build(&format!("{playbook}{prompt}")).ok().filter(|message| {
-            !base.contains(NOTE_LEAD) || message.contains(NOTE_LEAD)
-        }).unwrap_or(base)
-    } else {
-        base
-    };
+    let prompt = first_message_with_playbook(
+        &prompt,
+        playbook.as_deref().unwrap_or(""),
+        &waiting.instructions,
+        &hints,
+        dynamic.as_deref(),
+        matches!(wait, Wait::Outbox { .. }),
+        NOTE_LEAD,
+    )?;
     let agent = ready(w, agent, wait).await?;
     // From here on the agent may have been written to, so it is never ended for being idle.
     mark(&w.history, waiting.launch, "tried_ms").map_err(lookup)?;
@@ -1475,5 +1525,173 @@ mod tests {
                 && elapsed_unchanged < Duration::from_secs(2),
             "expected prompt release after tools/list with unchanged cache, got {elapsed_unchanged:?}",
         );
+    }
+
+    #[test]
+    fn turn_one_cap_preserves_standing_rules_over_dynamic_note() {
+        let instructions = format!("Bot standing instructions. {}", "i".repeat(3_500));
+        let standing_notes = format!("{NOTE_LEAD} for the bot \"Operator\"] {}", "n".repeat(6_500));
+        let dynamic = format!("{} {}", crate::bots::notes::DYNAMIC_LEAD, "d".repeat(4_000));
+        let standing_rules = format!(
+            "{}\n### 2FA routing (two-factor)\n{}\n{}\n\n",
+            crate::bots::playbooks::STANDING_RULES_LEAD,
+            "Always route 2FA codes via Vault. ".repeat(60),
+            crate::bots::playbooks::STANDING_RULES_END,
+        );
+        let task = "Check the invoice portal.";
+
+        // Without Standing Rules, instructions + standing_notes + dynamic fits within 16 KiB.
+        let base = first_message_with_dynamic(
+            task,
+            &instructions,
+            &[standing_notes.as_str()],
+            Some(dynamic.as_str()),
+            false,
+        )
+        .unwrap();
+        assert!(base.contains(NOTE_LEAD));
+        assert!(base.contains(crate::bots::notes::DYNAMIC_LEAD));
+
+        // With Standing Rules + dynamic, total would exceed 16 KiB. Turn-1 composition must
+        // drop dynamic_note first so Standing Rules and NOTE_LEAD both survive!
+        let composed = first_message_with_playbook(
+            task,
+            &standing_rules,
+            &instructions,
+            &[standing_notes.as_str()],
+            Some(dynamic.as_str()),
+            false,
+            NOTE_LEAD,
+        )
+        .unwrap();
+        assert!(core::validate_task(&composed).is_ok());
+        assert!(composed.contains(crate::bots::playbooks::STANDING_RULES_LEAD), "{composed}");
+        assert!(composed.contains("Always route 2FA codes via Vault."), "{composed}");
+        assert!(composed.contains(NOTE_LEAD), "{composed}");
+        assert!(!composed.contains(crate::bots::notes::DYNAMIC_LEAD), "dynamic_note should be dropped first");
+
+        // Also when Standing Rules + conditional playbook exceeds 16 KiB even without dynamic_note,
+        // conditional playbook is dropped while Standing Rules survive.
+        let big_conditional = format!(
+            "[Matched Playbook: big-cond | verified 2026-04-01]\n{}\n\n",
+            "c".repeat(3_000),
+        );
+        let combined_prefix = format!("{standing_rules}{big_conditional}");
+        let composed_standing_only = first_message_with_playbook(
+            task,
+            &combined_prefix,
+            &instructions,
+            &[standing_notes.as_str()],
+            Some(dynamic.as_str()),
+            false,
+            NOTE_LEAD,
+        )
+        .unwrap();
+        assert!(core::validate_task(&composed_standing_only).is_ok());
+        assert!(composed_standing_only.contains(crate::bots::playbooks::STANDING_RULES_LEAD));
+        assert!(composed_standing_only.contains(NOTE_LEAD));
+        assert!(!composed_standing_only.contains("[Matched Playbook: big-cond"));
+    }
+
+    #[test]
+    fn turn_one_outbox_drops_large_dynamic_before_standing_rules() {
+        let instructions = format!("Bot standing instructions. {}", "i".repeat(3_500));
+        let standing_notes = format!("{NOTE_LEAD} for the bot \"Operator\"] {}", "n".repeat(6_500));
+        let dynamic = format!("{} {}", crate::bots::notes::DYNAMIC_LEAD, "d".repeat(4_000));
+        let standing_rules = format!(
+            "{}\n### 2FA routing (two-factor)\n{}\n{}\n\n",
+            crate::bots::playbooks::STANDING_RULES_LEAD,
+            "Always route 2FA codes via Vault. ".repeat(60),
+            crate::bots::playbooks::STANDING_RULES_END,
+        );
+        let outbox_task = "FIRST run: swarmhub-herdr bot accept 77\n[Message from the bot Jarvis, passed on by SwarmHub] handoff #77\nInspect the billing portal.";
+
+        let base = first_message_with_dynamic(
+            outbox_task,
+            &instructions,
+            &[standing_notes.as_str()],
+            Some(dynamic.as_str()),
+            true,
+        )
+        .unwrap();
+        assert!(base.starts_with("FIRST run: swarmhub-herdr bot accept 77\n"));
+        assert!(base.contains(NOTE_LEAD));
+        assert!(base.contains(crate::bots::notes::DYNAMIC_LEAD));
+
+        let composed = first_message_with_playbook(
+            outbox_task,
+            &standing_rules,
+            &instructions,
+            &[standing_notes.as_str()],
+            Some(dynamic.as_str()),
+            true,
+            NOTE_LEAD,
+        )
+        .unwrap();
+        assert!(core::validate_task(&composed).is_ok());
+        assert!(composed.starts_with("FIRST run: swarmhub-herdr bot accept 77\n"), "{composed}");
+        assert!(composed.contains(crate::bots::playbooks::STANDING_RULES_LEAD), "{composed}");
+        assert!(composed.contains("Always route 2FA codes via Vault."), "{composed}");
+        assert!(composed.contains(NOTE_LEAD), "{composed}");
+        assert!(
+            !composed.contains(crate::bots::notes::DYNAMIC_LEAD),
+            "dynamic_note must be dropped before Standing Rules on outbox=true",
+        );
+
+        // Also when instructions are empty and outbox=true with a large dynamic block,
+        // dynamic is still dropped before Standing Rules while keeping NOTE_LEAD.
+        let big_notes = format!("{NOTE_LEAD} for the bot \"Operator\"] {}", "n".repeat(9_500));
+        let no_inst = first_message_with_playbook(
+            outbox_task,
+            &standing_rules,
+            "",
+            &[big_notes.as_str()],
+            Some(dynamic.as_str()),
+            true,
+            NOTE_LEAD,
+        )
+        .unwrap();
+        assert!(core::validate_task(&no_inst).is_ok());
+        assert!(no_inst.starts_with("FIRST run: swarmhub-herdr bot accept 77\n"), "{no_inst}");
+        assert!(no_inst.contains(crate::bots::playbooks::STANDING_RULES_LEAD), "{no_inst}");
+        assert!(no_inst.contains(NOTE_LEAD), "{no_inst}");
+        assert!(
+            !no_inst.contains(crate::bots::notes::DYNAMIC_LEAD),
+            "dynamic_note must be dropped before Standing Rules when instructions are empty",
+        );
+    }
+
+    #[test]
+    fn person_playbook_matches_queued_steer_rows_at_dequeue_time() {
+        let (_scratch, history) = crate::bots::testing::journal(&["Operator"]);
+        let bot = crate::bots::testing::bot(&history, "Operator");
+        let launch_key = "steer-launch-key";
+        let steer_id: i64 = {
+            let db = history.db().unwrap();
+            db.execute(
+                "INSERT INTO journal (launch_key, core_id, address, created_ms, agent, kind, state, text, at_ms)
+                 VALUES (?1, 'core-1', 't-1', 100, ?2, 'task', 'sent', 'initial', 100)",
+                params![launch_key, bot.agent_name],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO bot_playbooks (bot_id, slug, title, triggers_json, priority, body_md, verified_at_ms, stale_after_d, enabled, version)
+                 VALUES (?1, 'always-vault', 'Always Vault', '{\"always\":true}', 80, 'Check Vault first.', 0, 14, 1, 1)",
+                [&bot.id],
+            )
+            .unwrap();
+            db.query_row(
+                "INSERT INTO journal (core_id, address, created_ms, agent, kind, state, text, detail, at_ms)
+                 VALUES ('core-1', 't-1', 100, ?1, 'task', 'pending', 'Please check status.', 'steer', 200)
+                 RETURNING id",
+                [&bot.agent_name],
+                |row| row.get(0),
+            )
+            .unwrap()
+        };
+
+        let injected = person_playbook(&history, launch_key, Some(steer_id)).unwrap();
+        assert!(injected.contains(crate::bots::playbooks::STANDING_RULES_LEAD), "{injected}");
+        assert!(injected.contains("Check Vault first."), "{injected}");
     }
 }

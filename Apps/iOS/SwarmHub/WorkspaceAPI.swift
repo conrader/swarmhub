@@ -161,6 +161,33 @@ struct WorkspaceAPI: Sendable {
     func approvals() async throws -> Approvals { try await get("/api/approvals?pending_only=true") }
     func fleetTodos() async throws -> FleetTodosSnapshot { try await get("/api/fleet/todos") }
 
+    // MARK: Standing Rules & Playbooks
+
+    private struct PlaybooksEnvelope: Decodable { let playbooks: [BotPlaybook] }
+    private struct PlaybookEnvelope: Decodable { let playbook: BotPlaybook }
+
+    func listPlaybooks(botID: String) async throws -> [BotPlaybook] {
+        let envelope: PlaybooksEnvelope = try await get("/api/bots/\(Self.segment(botID))/playbooks")
+        return envelope.playbooks
+    }
+
+    func upsertPlaybook(botID: String, draft: BotPlaybookDraft) async throws -> BotPlaybook {
+        let body = try JSONEncoder().encode(draft)
+        let envelope: PlaybookEnvelope = try await send(
+            request("/api/bots/\(Self.segment(botID))/playbooks", method: "POST", body: body)
+        )
+        return envelope.playbook
+    }
+
+    func setPlaybookEnabled(botID: String, slug: String, enabled: Bool, isFleet: Bool = false) async throws -> BotPlaybook {
+        let payload: [String: Any] = ["enabled": enabled, "fleet": isFleet]
+        let body = try JSONSerialization.data(withJSONObject: payload)
+        let envelope: PlaybookEnvelope = try await send(
+            request("/api/bots/\(Self.segment(botID))/playbooks/\(Self.segment(slug))", method: "PATCH", body: body)
+        )
+        return envelope.playbook
+    }
+
     // MARK: Acting
 
     func markRead(bot: String, through: Int) async throws {
@@ -631,4 +658,140 @@ struct Launched: Decodable, Sendable {
     let address: String
     let createdMs: Int64
     var firstMessage: FirstMessage? = nil
+}
+
+struct BotPlaybookTriggers: Codable, Sendable, Equatable {
+    var keywords: [String] = []
+    var regex: [String] = []
+    var errorCodes: [String] = []
+    var always: Bool = false
+
+    init(keywords: [String] = [], regex: [String] = [], errorCodes: [String] = [], always: Bool = false) {
+        self.keywords = keywords
+        self.regex = regex
+        self.errorCodes = errorCodes
+        self.always = always
+    }
+
+    /// Note: decoded with `WorkspaceAPI.decoder` (`.convertFromSnakeCase`), so CodingKeys use camelCase on decode
+    /// while `encode(to:)` writes exact snake_case keys expected by HerdrWorkspace.
+    private enum DecodeKeys: String, CodingKey {
+        case keywords, regex, errorCodes, always
+    }
+
+    private enum EncodeKeys: String, CodingKey {
+        case keywords, regex, always
+        case errorCodes = "error_codes"
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: DecodeKeys.self)
+        keywords = try c.decodeIfPresent([String].self, forKey: .keywords) ?? []
+        regex = try c.decodeIfPresent([String].self, forKey: .regex) ?? []
+        errorCodes = try c.decodeIfPresent([String].self, forKey: .errorCodes) ?? []
+        always = try c.decodeIfPresent(Bool.self, forKey: .always) ?? false
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: EncodeKeys.self)
+        try c.encode(keywords, forKey: .keywords)
+        try c.encode(regex, forKey: .regex)
+        try c.encode(errorCodes, forKey: .errorCodes)
+        try c.encode(always, forKey: .always)
+    }
+
+    static func parseKeywords(_ text: String) -> [String] {
+        text.components(separatedBy: CharacterSet.newlines.union(CharacterSet(charactersIn: ",")))
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
+    }
+
+    static func parseLines(_ text: String) -> [String] {
+        text.components(separatedBy: .newlines)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
+    }
+}
+
+struct BotPlaybook: Decodable, Sendable, Equatable, Identifiable {
+    let slug: String
+    let title: String
+    let triggers: BotPlaybookTriggers
+    let priority: Int
+    let bodyMd: String
+    let verifiedAtMs: Int64
+    let staleAfterD: Int
+    let stale: Bool
+    let enabled: Bool
+    let version: Int
+    let botId: String
+    let isFleet: Bool
+
+    var id: String { "\(isFleet ? "fleet" : botId):\(slug)" }
+    var isStandingRule: Bool { triggers.always }
+    var bodyByteCount: Int { bodyMd.utf8.count }
+
+    var triggerSummary: String {
+        if triggers.always { return "Always included" }
+        let terms = triggers.keywords + triggers.errorCodes + triggers.regex.map { "/\($0)/" }
+        return terms.isEmpty ? "No triggers" : terms.joined(separator: ", ")
+    }
+
+    var statusLabel: String {
+        if !enabled { return "Disabled" }
+        if triggers.always { return "Always on" }
+        if verifiedAtMs == 0 { return "Unverified" }
+        return stale ? "Stale" : "Verified"
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case slug, title, triggers, priority, bodyMd, verifiedAtMs, staleAfterD, stale, enabled, version, botId, isFleet
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        slug = try c.decode(String.self, forKey: .slug)
+        title = try c.decode(String.self, forKey: .title)
+        triggers = try c.decodeIfPresent(BotPlaybookTriggers.self, forKey: .triggers) ?? .init()
+        priority = try c.decodeIfPresent(Int.self, forKey: .priority) ?? 50
+        bodyMd = try c.decode(String.self, forKey: .bodyMd)
+        verifiedAtMs = try c.decodeIfPresent(Int64.self, forKey: .verifiedAtMs) ?? 0
+        staleAfterD = try c.decodeIfPresent(Int.self, forKey: .staleAfterD) ?? 14
+        stale = try c.decodeIfPresent(Bool.self, forKey: .stale) ?? false
+        enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? true
+        version = try c.decodeIfPresent(Int.self, forKey: .version) ?? 1
+        botId = try c.decode(String.self, forKey: .botId)
+        isFleet = try c.decodeIfPresent(Bool.self, forKey: .isFleet) ?? false
+    }
+}
+
+struct BotPlaybookDraft: Encodable, Sendable, Equatable {
+    var slug = ""
+    var title = ""
+    var triggers = BotPlaybookTriggers()
+    var priority = 50
+    var bodyMd = ""
+    var staleAfterD = 14
+    var fleet = false
+
+    private enum CodingKeys: String, CodingKey {
+        case slug, title, triggers, priority, fleet
+        case bodyMd = "body_md"
+        case staleAfterD = "stale_after_d"
+    }
+
+    static let standingRuleBudgetBytes = 3072
+    static let standingRuleMaxCount = 3
+
+    static func slugify(_ title: String) -> String {
+        let locale = Locale(identifier: "en_US_POSIX")
+        let latin = title.applyingTransform(StringTransform("Latin-ASCII"), reverse: false) ?? title
+        let folded = latin.folding(options: [.diacriticInsensitive, .widthInsensitive], locale: locale)
+            .lowercased(with: locale)
+        let allowed = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyz0123456789")
+        let slug = folded.components(separatedBy: allowed.inverted)
+            .filter { !$0.isEmpty }
+            .joined(separator: "-")
+        return String(slug.prefix(64)).trimmingCharacters(in: CharacterSet(charactersIn: "-"))
+    }
 }

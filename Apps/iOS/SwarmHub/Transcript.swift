@@ -52,7 +52,10 @@ enum Transcript {
     static let personBackgroundSeparator = "\n\n---\n\nBackground notices (for context; answer the person's message above first):\n\n"
     static let openTodosLead = "Open persistent Todos (use `todo_list` for the queue):"
     static let dynamicContextLead = "[SwarmHub current state]"
+    static let standingRulesLead = "[Standing Rules"
+    static let standingRulesEnd = "[/Standing Rules]"
     static let matchedPlaybookLead = "[Matched Playbook: "
+    static let matchedPlaybookEnd = "[/Matched Playbook]"
     static let carryOverLead = "The chat so far, carried over from your previous session"
     static let deliveryReadLead = "Read the full task with MCP bot_delivery_read"
 
@@ -225,6 +228,15 @@ enum Transcript {
                 text = String(text[split.upperBound...])
             }
 
+            // Leading `[Standing Rules — follow on every turn] ... [/Standing Rules]` block (`playbooks.rs`).
+            if text.hasPrefix(standingRulesLead) {
+                if let stripped = stripLeadingStandingRules(text) {
+                    text = stripped
+                } else {
+                    return .standaloneSystem(ChatLine(id: id, role: .system, text: "Standing rules", atMs: at))
+                }
+            }
+
             // Leading `[Matched Playbook: ...]` metadata blocks (`playbooks.rs:143`).
             if text.hasPrefix(matchedPlaybookLead) {
                 if let stripped = stripLeadingMatchedPlaybooks(text) {
@@ -248,7 +260,7 @@ enum Transcript {
 
     private static let playbookHeadings = [
         "## Canonical State",
-        "## Preflight (run before delegating or reporting a block)",
+        "## Preflight",
         "## Steps",
         "## Known Error Recovery",
     ]
@@ -284,6 +296,28 @@ enum Transcript {
         return nil
     }
 
+    private static func stripLeadingStandingRules(_ text: String) -> String? {
+        guard text.hasPrefix(standingRulesLead) else { return nil }
+        if let close = text.range(of: standingRulesEnd) {
+            let remainder = String(text[close.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+            return remainder.isEmpty ? nil : remainder
+        }
+        // Fallback for unclosed `[Standing Rules ...]` blocks: jump only to the next workspace/message block,
+        // never leaking trailing rule paragraphs into visible chat text.
+        let parts = text.components(separatedBy: "\n\n")
+        guard parts.count >= 2 else { return nil }
+        for index in 1..<parts.count {
+            let candidate = parts[index]
+            if stripSwarmHubMessageTag(candidate) != nil
+                || (isWorkspaceBlockStart(candidate) && !candidate.hasPrefix(standingRulesLead))
+            {
+                let remainder = parts[index...].joined(separator: "\n\n").trimmingCharacters(in: .whitespacesAndNewlines)
+                return remainder.isEmpty ? nil : remainder
+            }
+        }
+        return nil
+    }
+
     private static func stripLeadingMatchedPlaybooks(_ text: String) -> String? {
         // Never scan past a person message into trailing `Background notices` riders.
         if let sep = text.range(of: personBackgroundSeparator) {
@@ -296,6 +330,15 @@ enum Transcript {
     }
 
     private static func stripLeadingMatchedPlaybooksFromHead(_ text: String) -> String? {
+        let searchStart = text.index(text.startIndex, offsetBy: matchedPlaybookLead.count)
+        let nextLead = text.range(of: matchedPlaybookLead, range: searchStart..<text.endIndex)
+        if let close = text.range(of: matchedPlaybookEnd),
+           nextLead == nil || close.lowerBound < nextLead!.lowerBound
+        {
+            let remainder = String(text[close.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+            return remainder.isEmpty ? nil : remainder
+        }
+
         let parts = text.components(separatedBy: "\n\n")
         guard parts.count >= 2 else { return nil }
         // Prefer jumping straight to the next unmistakable workspace/exchange block or `[SwarmHub message #...]` tag when present.
@@ -318,6 +361,9 @@ enum Transcript {
             let headerParagraph = parts[index]
             let isStructured = headerParagraph.contains("\n## Canonical State")
                 || (index + 1 < parts.count && parts[index + 1].hasPrefix("## Canonical State"))
+                || (index + 2 < parts.count
+                    && parts[index + 1].hasPrefix("[STALE PLAYBOOK")
+                    && parts[index + 2].hasPrefix("## Canonical State"))
             index += 1
 
             // Multiple matched playbooks are always adjacent at the front; consume up to the next header.
@@ -546,6 +592,7 @@ enum Transcript {
         }
         let prefixes = [
             "[SwarmHub notes",
+            standingRulesLead,
             matchedPlaybookLead,
             "FIRST run: ",
             carryOverLead,
