@@ -106,9 +106,14 @@ extension AppStore {
     }
 
     func setHerdrToken(_ token: String, for server: HerdrServer) {
-        keyStore.setKey(token.trimmingCharacters(in: .whitespacesAndNewlines), for: server.keyAccount)
+        let trimmed = token.trimmingCharacters(in: .whitespacesAndNewlines)
+        let previous = keyStore.key(for: server.keyAccount)
+        keyStore.setKey(trimmed, for: server.keyAccount)
         teamSynced[server.id] = nil
         herdrWorkspaceCaches[server.id] = nil
+        if previous != trimmed {
+            herdrTransportRouter.reset(server.id)
+        }
     }
 
     func herdrWorkspaceCache(for server: HerdrServer, token: String) -> HerdrWorkspaceCache {

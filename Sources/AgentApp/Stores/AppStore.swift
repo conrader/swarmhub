@@ -246,11 +246,12 @@ import AppKit
     /// Routes `.ssh` servers over direct Tailscale HTTPS with automatic SSH fallback and periodic re-probing.
     lazy var herdrTransportRouter: HerdrTransportRouter = {
         let router = HerdrTransportRouter(tunnels: herdrTunnels)
-        router.onStateChange = { [weak self] serverID, state in
+        router.onStateChange = { [weak self] serverID, _ in
             Task { @MainActor [weak self] in
                 guard let self else { return }
-                if self.herdrActiveTransports[serverID] != state {
-                    self.herdrActiveTransports[serverID] = state
+                let liveState = self.herdrTransportRouter.activeTransport(for: serverID)
+                if self.herdrActiveTransports[serverID] != liveState {
+                    self.herdrActiveTransports[serverID] = liveState
                 }
             }
         }

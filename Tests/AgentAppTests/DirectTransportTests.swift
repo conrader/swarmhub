@@ -13,6 +13,34 @@ private final class LockedState<Value>: @unchecked Sendable {
     }
 }
 
+private final class AsyncSignal: @unchecked Sendable {
+    private let lock = NSLock()
+    private var signalled = false
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+
+    func signal() {
+        let toResume: [CheckedContinuation<Void, Never>] = lock.withLock {
+            guard !signalled else { return [] }
+            signalled = true
+            let list = waiters
+            waiters.removeAll()
+            return list
+        }
+        for waiter in toResume { waiter.resume() }
+    }
+
+    func wait() async {
+        await withCheckedContinuation { continuation in
+            let alreadySignalled: Bool = lock.withLock {
+                if signalled { return true }
+                waiters.append(continuation)
+                return false
+            }
+            if alreadySignalled { continuation.resume() }
+        }
+    }
+}
+
 @Suite struct DirectTransportTests {
     private let tsServer = HerdrServer(
         id: "ts-box",
@@ -104,8 +132,16 @@ private final class LockedState<Value>: @unchecked Sendable {
         #expect(roundTripped == [edited])
         #expect(roundTripped[0].effectiveDirectURL?.absoluteString == "https://custom.tail.ts.net:8444")
 
-        // Derived URL prefers remoteHosts[0], falls back to .ts.net :8444, nil otherwise.
+        // Derived URL iterates remoteHosts for the first valid HTTPS entry, falls back to .ts.net :8444, nil otherwise.
         #expect(HerdrServer.derivedDirectHTTPSURL(remoteHosts: ["custom.ts.net:9444"], sshHost: "box.local")?.absoluteString == "https://custom.ts.net:9444")
+        #expect(HerdrServer.derivedDirectHTTPSURL(
+            remoteHosts: ["  ", "http://insecure.ts.net:8444", "127.0.0.1:8444", "localhost:8444", "valid.tail.ts.net:8444", "later.ts.net:8444"],
+            sshHost: "box.local"
+        )?.absoluteString == "https://valid.tail.ts.net:8444")
+        #expect(HerdrServer.derivedDirectHTTPSURL(
+            remoteHosts: ["http://insecure.ts.net:8444", "127.0.0.1:8444"],
+            sshHost: "sb.tail9861ea.ts.net:2222"
+        )?.absoluteString == "https://sb.tail9861ea.ts.net:8444")
         #expect(HerdrServer.derivedDirectHTTPSURL(remoteHosts: nil, sshHost: "sb.tail9861ea.ts.net:2222")?.absoluteString == "https://sb.tail9861ea.ts.net:8444")
         #expect(HerdrServer.derivedDirectHTTPSURL(remoteHosts: nil, sshHost: "box.example.com") == nil)
 
@@ -264,5 +300,277 @@ private final class LockedState<Value>: @unchecked Sendable {
         #expect(BrowserBox.screenReachable(try #require(URL(string: "http://localhost:49152"))))
         #expect(!BrowserBox.screenReachable(try #require(URL(string: "http://sb.tail9861ea.ts.net:8787"))))
         #expect(!BrowserBox.screenReachable(try #require(URL(string: "http://10.0.0.5:8787"))))
+    }
+
+    @Test func transportRouterTokenRotationUnsticksFallback() async throws {
+        let probedTokens = LockedState<[String]>([])
+        let closedIDs = LockedState<[String]>([])
+        let router = HerdrTransportRouter(
+            probe: { _, token in
+                probedTokens.withLock { $0.append(token) }
+                return token == "good-token"
+            },
+            openTunnel: { _, _ in 49170 },
+            recoverTunnel: { _, _, _ in 49171 },
+            closeTunnel: { id in closedIDs.withLock { $0.append(id) } },
+            reprobeInterval: .seconds(60)
+        )
+
+        // Bad token fails direct probe and enters SSH tunnel fallback.
+        let fallbackRoute = try await router.resolve(for: tsServer, token: "bad-token", avoiding: [])
+        #expect(!fallbackRoute.isDirectHTTPS)
+        #expect(router.activeTransport(for: tsServer.id) == .sshTunnelFallback(port: 49170))
+
+        // Rotating to a valid token unsticks fallback immediately and closes the SSH tunnel.
+        let recoveredRoute = try await router.resolve(for: tsServer, token: "good-token", avoiding: [])
+        #expect(recoveredRoute.isDirectHTTPS)
+        #expect(router.isDirectHTTPS(tsServer.id))
+        #expect(closedIDs.withLock { $0 } == [tsServer.id])
+        #expect(probedTokens.withLock { $0 } == ["bad-token", "good-token"])
+        router.closeAll()
+    }
+
+    @Test func transportRouterReprobeTaskUsesUpdatedTokenAfterFallback() async throws {
+        let probeAllowsGood = LockedState(false)
+        let probedTokens = LockedState<[String]>([])
+        let closedIDs = LockedState<[String]>([])
+        let router = HerdrTransportRouter(
+            probe: { _, token in
+                probedTokens.withLock { $0.append(token) }
+                return token == "good-token" && probeAllowsGood.withLock { $0 }
+            },
+            openTunnel: { _, _ in 49172 },
+            recoverTunnel: { _, _, _ in 49173 },
+            closeTunnel: { id in closedIDs.withLock { $0.append(id) } },
+            reprobeInterval: .milliseconds(25)
+        )
+
+        // Enter fallback on direct failure with old token, then rotate token while probe still temporarily fails.
+        let initial = HerdrClient.ResolvedTransport(baseURL: try #require(tsServer.effectiveDirectURL), forwardedHost: nil)
+        _ = try await router.handleFailure(
+            for: tsServer,
+            token: "old-token",
+            avoiding: [],
+            failedRoute: initial,
+            error: URLError(.networkConnectionLost)
+        )
+        #expect(router.activeTransport(for: tsServer.id) == .sshTunnelFallback(port: 49172))
+
+        // Resolve with rotated token while direct HTTPS is still down -> stays on fallback with updated token.
+        let stillFallback = try await router.resolve(for: tsServer, token: "good-token", avoiding: [])
+        #expect(!stillFallback.isDirectHTTPS)
+
+        // Direct HTTPS recovers: background reprobeTask reads the updated token and transitions to direct HTTPS.
+        probeAllowsGood.withLock { $0 = true }
+        let deadline = ContinuousClock.now + .seconds(2)
+        while ContinuousClock.now < deadline {
+            if router.isDirectHTTPS(tsServer.id) { break }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        #expect(router.isDirectHTTPS(tsServer.id))
+        #expect(closedIDs.withLock { $0 } == [tsServer.id])
+        #expect(probedTokens.withLock { $0.contains("good-token") })
+        router.closeAll()
+    }
+
+    @MainActor @Test func saveHerdrServerResetsRouterWhenKeychainTokenChanges() async throws {
+        let keys = InMemoryKeyStore()
+        let store = AppStore(storeURL: temporaryStore(), autoStart: false, keyStore: keys, defaults: isolatedDefaults())
+        var server = tsServer
+        server.transportMode = .directHTTPS
+        store.saveHerdrServer(server, token: "old-token")
+
+        // Seed an active transport entry in the router.
+        _ = try await store.herdrTransportRouter.resolve(for: server, token: "old-token", avoiding: [])
+        #expect(store.herdrTransportRouter.activeTransport(for: server.id) != nil)
+
+        // Saving the identical server record with the same token keeps the entry.
+        store.saveHerdrServer(server, token: "old-token")
+        #expect(store.herdrTransportRouter.activeTransport(for: server.id) != nil)
+
+        // Saving the identical server record with a rotated Keychain token resets the router.
+        store.saveHerdrServer(server, token: "new-token")
+        #expect(store.herdrTransportRouter.activeTransport(for: server.id) == nil)
+    }
+
+    @Test func transportRouterForegroundResolveUsesFallbackWithoutCompetingProbeWhenReprobeActive() async throws {
+        let probeCount = LockedState(0)
+        let currentNow = LockedState(ContinuousClock.now)
+        let reprobeGate = AsyncSignal()
+        let router = HerdrTransportRouter(
+            probe: { _, _ in
+                probeCount.withLock { $0 += 1 }
+                return false
+            },
+            openTunnel: { _, _ in 49180 },
+            recoverTunnel: { _, _, _ in 49181 },
+            closeTunnel: { _ in },
+            reprobeInterval: .seconds(60),
+            sleep: { _ in await reprobeGate.wait() },
+            now: { currentNow.withLock { $0 } }
+        )
+
+        // Initial resolve probes once, fails, enters SSH fallback, and starts background reprobeTask.
+        let first = try await router.resolve(for: tsServer, token: "secret", avoiding: [])
+        #expect(!first.isDirectHTTPS)
+        #expect(probeCount.withLock { $0 } == 1)
+        #expect(router.activeTransport(for: tsServer.id) == .sshTunnelFallback(port: 49180))
+
+        // Advance logical clock past the 60s reprobeInterval while reprobeTask is active.
+        currentNow.withLock { $0 += .seconds(120) }
+
+        // Foreground resolve must return SSH fallback directly without launching a competing probe.
+        let second = try await router.resolve(for: tsServer, token: "secret", avoiding: [])
+        #expect(!second.isDirectHTTPS)
+        #expect(second.baseURL.port == 49180)
+        #expect(probeCount.withLock { $0 } == 1)
+
+        reprobeGate.signal()
+        router.closeAll()
+    }
+
+    @Test func transportRouterClosesSSHTunnelAfterSSHTunnelOnlyToDirectHTTPS() async throws {
+        let closedIDs = LockedState<[String]>([])
+        let router = HerdrTransportRouter(
+            probe: { _, _ in true },
+            openTunnel: { _, _ in 49190 },
+            recoverTunnel: { _, _, _ in 49191 },
+            closeTunnel: { id in closedIDs.withLock { $0.append(id) } },
+            reprobeInterval: .seconds(60)
+        )
+
+        // Start with a non-.ts.net server that has no directAddress yet -> resolves to .sshTunnelOnly.
+        var server = HerdrServer(
+            id: "auto-pop",
+            name: "Remote",
+            kind: .ssh,
+            address: HerdrServer.loopback(port: 8787),
+            sshHost: "box.example.com",
+            sshUser: "deploy"
+        )
+        let sshRoute = try await router.resolve(for: server, token: "secret", avoiding: [])
+        #expect(!sshRoute.isDirectHTTPS)
+        #expect(router.activeTransport(for: server.id) == .sshTunnelOnly(port: 49190))
+        #expect(closedIDs.withLock { $0 }.isEmpty)
+
+        // Simulate autoPopulateDirectAddress discovering a direct HTTPS address.
+        server.directAddress = "https://sb.tail9861ea.ts.net:8444"
+        let directRoute = try await router.resolve(for: server, token: "secret", avoiding: [])
+        #expect(directRoute.isDirectHTTPS)
+        #expect(router.activeTransport(for: server.id) == .directHTTPS(try #require(URL(string: "https://sb.tail9861ea.ts.net:8444"))))
+        #expect(closedIDs.withLock { $0 } == [server.id])
+        router.closeAll()
+    }
+
+    @Test func transportRouterGenerationGuardBlocksStaleProbeAndOpenTunnelAfterResetOrCloseAll() async throws {
+        // Part 1: reset() while resolve() is awaiting probe does not mutate entries or open a tunnel.
+        let probeStarted = AsyncSignal()
+        let probeRelease = AsyncSignal()
+        let openCount1 = LockedState(0)
+        let router1 = HerdrTransportRouter(
+            probe: { _, _ in
+                probeStarted.signal()
+                await probeRelease.wait()
+                return false
+            },
+            openTunnel: { _, _ in
+                openCount1.withLock { $0 += 1 }
+                return 49200
+            },
+            recoverTunnel: { _, _, _ in 49201 },
+            closeTunnel: { _ in },
+            reprobeInterval: .milliseconds(25)
+        )
+
+        let resolveProbeTask = Task { try await router1.resolve(for: tsServer, token: "secret", avoiding: []) }
+        await probeStarted.wait()
+        router1.reset(tsServer.id)
+        probeRelease.signal()
+
+        await #expect(throws: CancellationError.self) {
+            _ = try await resolveProbeTask.value
+        }
+        #expect(openCount1.withLock { $0 } == 0)
+        #expect(router1.activeTransport(for: tsServer.id) == nil)
+        router1.closeAll()
+
+        // Part 2: closeAll() while resolve() is awaiting openTunnel does not mutate entries,
+        // does not spawn reprobeTask, and closes the newly opened tunnel.
+        let openStarted = AsyncSignal()
+        let openRelease = AsyncSignal()
+        let closedIDs2 = LockedState<[String]>([])
+        let probeCount2 = LockedState(0)
+        let router2 = HerdrTransportRouter(
+            probe: { _, _ in
+                probeCount2.withLock { $0 += 1 }
+                return false
+            },
+            openTunnel: { _, _ in
+                openStarted.signal()
+                await openRelease.wait()
+                return 49210
+            },
+            recoverTunnel: { _, _, _ in 49211 },
+            closeTunnel: { id in closedIDs2.withLock { $0.append(id) } },
+            reprobeInterval: .milliseconds(20)
+        )
+
+        let resolveOpenTask = Task { try await router2.resolve(for: tsServer, token: "secret", avoiding: []) }
+        await openStarted.wait()
+        router2.closeAll()
+        openRelease.signal()
+
+        await #expect(throws: CancellationError.self) {
+            _ = try await resolveOpenTask.value
+        }
+        #expect(router2.activeTransport(for: tsServer.id) == nil)
+        #expect(closedIDs2.withLock { $0 } == [tsServer.id])
+        // Wait briefly to confirm no zombie reprobeTask was spawned.
+        try await Task.sleep(for: .milliseconds(60))
+        #expect(probeCount2.withLock { $0 } == 1)
+
+        // Part 3: reset() while handleFailure() is awaiting openTunnel returns nil,
+        // leaves entries empty, does not spawn reprobeTask, and closes the newly opened tunnel.
+        let failOpenStarted = AsyncSignal()
+        let failOpenRelease = AsyncSignal()
+        let closedIDs3 = LockedState<[String]>([])
+        let reprobeCount3 = LockedState(0)
+        let router3 = HerdrTransportRouter(
+            probe: { _, _ in
+                reprobeCount3.withLock { $0 += 1 }
+                return true
+            },
+            openTunnel: { _, _ in
+                failOpenStarted.signal()
+                await failOpenRelease.wait()
+                return 49220
+            },
+            recoverTunnel: { _, _, _ in 49221 },
+            closeTunnel: { id in closedIDs3.withLock { $0.append(id) } },
+            reprobeInterval: .milliseconds(20)
+        )
+
+        let direct = try await router3.resolve(for: tsServer, token: "secret", avoiding: [])
+        #expect(direct.isDirectHTTPS)
+        let handleFailTask = Task {
+            try await router3.handleFailure(
+                for: tsServer,
+                token: "secret",
+                avoiding: [],
+                failedRoute: direct,
+                error: URLError(.networkConnectionLost)
+            )
+        }
+        await failOpenStarted.wait()
+        router3.reset(tsServer.id)
+        failOpenRelease.signal()
+
+        let replacement = try await handleFailTask.value
+        #expect(replacement == nil)
+        #expect(router3.activeTransport(for: tsServer.id) == nil)
+        #expect(closedIDs3.withLock { $0 } == [tsServer.id])
+        try await Task.sleep(for: .milliseconds(60))
+        #expect(reprobeCount3.withLock { $0 } == 1)
+        router3.closeAll()
     }
 }

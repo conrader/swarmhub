@@ -1934,15 +1934,17 @@ struct HerdrClient: Sendable {
         request.setValue("bytes=\(start)-\(end.map(String.init) ?? "")", forHTTPHeaderField: "Range")
         request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
         let (preparedRequest, route) = try await preparedWithRoute(request)
+        var activeRoute = route
         request = preparedRequest
         try Task.checkCancellation()
         let transfer: (URLSession.AsyncBytes, URLResponse)
         do {
             transfer = try await effectiveMediaSession.bytes(for: request)
-        } catch where route != nil && transportFailed != nil {
+        } catch where activeRoute != nil && transportFailed != nil {
             try Task.checkCancellation()
-            guard let route, let transportFailed,
-                  let replacementRoute = try await transportFailed(route, error) else { throw error }
+            guard let failedRoute = activeRoute, let transportFailed,
+                  let replacementRoute = try await transportFailed(failedRoute, error) else { throw error }
+            activeRoute = replacementRoute
             request = try retargeted(request, to: replacementRoute)
             request.setValue("close", forHTTPHeaderField: "Connection")
             try Task.checkCancellation()
@@ -1951,6 +1953,7 @@ struct HerdrClient: Sendable {
             try Task.checkCancellation()
             guard let recover else { throw error }
             let port = try await recover()
+            activeRoute = nil
             request = try retargeted(request, toPort: port)
             request.setValue("close", forHTTPHeaderField: "Connection")
             try Task.checkCancellation()
@@ -1961,7 +1964,7 @@ struct HerdrClient: Sendable {
             bytes.task.cancel()
             throw Self.failure(status: (response as? HTTPURLResponse)?.statusCode ?? 0, body: Data())
         }
-        if let route { transportAnswered?(route) }
+        if let activeRoute { transportAnswered?(activeRoute) }
         return (bytes, http)
     }
 

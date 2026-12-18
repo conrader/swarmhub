@@ -62,10 +62,11 @@ struct HerdrServer: Codable, Hashable, Identifiable, Sendable {
         return url
     }
 
-    /// Derives a direct HTTPS URL from `/api/workspace` `remoteHosts[0]` or a `.ts.net` SSH host (`:8444`).
+    /// Derives a direct HTTPS URL from `/api/workspace` `remoteHosts` or a `.ts.net` SSH host (`:8444`).
     static func derivedDirectHTTPSURL(remoteHosts: [String]? = nil, sshHost: String) -> URL? {
-        if let first = remoteHosts?.first(where: { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }) {
-            let trimmed = first.trimmingCharacters(in: .whitespacesAndNewlines)
+        for raw in remoteHosts ?? [] {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { continue }
             let candidate = trimmed.contains("://") ? trimmed : "https://\(trimmed)"
             if let url = validatedDirectHTTPSURL(candidate) { return url }
         }
@@ -871,6 +872,13 @@ enum HerdrActiveTransport: Equatable, Sendable {
         case .sshTunnelOnly: "SSH tunnel"
         }
     }
+
+    var isSSHTunnel: Bool {
+        switch self {
+        case .directHTTPS: false
+        case .sshTunnelFallback, .sshTunnelOnly: true
+        }
+    }
 }
 
 /// Routes `.ssh` servers over direct Tailscale HTTPS (`GET /api/health` 3s probe) with zero `ssh -L`,
@@ -888,9 +896,15 @@ final class HerdrTransportRouter: @unchecked Sendable {
     static let defaultProbeTimeout: TimeInterval = 3
     static let defaultReprobeInterval: Duration = .seconds(60)
 
+    private struct Generation: Equatable {
+        let router: UInt64
+        let server: UInt64
+    }
+
     private struct Entry {
         var directURL: URL?
         var mode: HerdrServer.TransportMode
+        var token: String
         var state: HerdrActiveTransport?
         var lastProbeAt: ContinuousClock.Instant?
         var probing: Task<Bool, Never>?
@@ -900,6 +914,8 @@ final class HerdrTransportRouter: @unchecked Sendable {
     private let lock = NSLock()
     private var entries: [String: Entry] = [:]
     private var sshHoldUntil: [String: ContinuousClock.Instant] = [:]
+    private var routerGeneration: UInt64 = 0
+    private var serverGenerations: [String: UInt64] = [:]
     private let probe: HealthProbe
     private let openTunnel: TunnelOpener
     private let recoverTunnel: TunnelRecoverer
@@ -908,7 +924,11 @@ final class HerdrTransportRouter: @unchecked Sendable {
     private let reprobeInterval: Duration
     private let sleep: Sleeper
     private let now: Now
-    var onStateChange: (@Sendable (String, HerdrActiveTransport?) -> Void)?
+    private var _onStateChange: (@Sendable (String, HerdrActiveTransport?) -> Void)?
+    var onStateChange: (@Sendable (String, HerdrActiveTransport?) -> Void)? {
+        get { lock.withLock { _onStateChange } }
+        set { lock.withLock { _onStateChange = newValue } }
+    }
 
     private static let directProbeSession: URLSession = {
         let config = URLSessionConfiguration.ephemeral
@@ -987,19 +1007,30 @@ final class HerdrTransportRouter: @unchecked Sendable {
         }
     }
 
+    private func generationLocked(for serverID: String) -> Generation {
+        Generation(router: routerGeneration, server: serverGenerations[serverID] ?? 0)
+    }
+
+    private func notifyStateChange(_ serverID: String, _ state: HerdrActiveTransport?) {
+        let handler = lock.withLock { _onStateChange }
+        handler?(serverID, state)
+    }
+
     func reset(_ serverID: String) {
-        let tasks: [Task<Void, Never>] = lock.withLock {
+        let (probing, reprobe): (Task<Bool, Never>?, Task<Void, Never>?) = lock.withLock {
+            serverGenerations[serverID, default: 0] &+= 1
             sshHoldUntil[serverID] = nil
-            guard let old = entries.removeValue(forKey: serverID) else { return [] }
-            old.probing?.cancel()
-            return old.reprobeTask.map { [$0] } ?? []
+            guard let old = entries.removeValue(forKey: serverID) else { return (nil, nil) }
+            return (old.probing, old.reprobeTask)
         }
-        for task in tasks { task.cancel() }
-        onStateChange?(serverID, nil)
+        probing?.cancel()
+        reprobe?.cancel()
+        notifyStateChange(serverID, nil)
     }
 
     func closeAll() {
         let removed: [Entry] = lock.withLock {
+            routerGeneration &+= 1
             sshHoldUntil.removeAll()
             let all = Array(entries.values)
             entries.removeAll()
@@ -1021,78 +1052,167 @@ final class HerdrTransportRouter: @unchecked Sendable {
 
     /// Resolves the active route for an `.ssh` server (direct HTTPS or SSH loopback fallback).
     func resolve(for server: HerdrServer, token: String, avoiding reserved: Set<Int>) async throws -> HerdrClient.ResolvedTransport {
+        let gen = lock.withLock { generationLocked(for: server.id) }
         switch server.transportMode {
         case .sshTunnel:
             let port = try await openTunnel(server, reserved)
-            updateState(for: server, directURL: nil, to: .sshTunnelOnly(port: port), cancelReprobe: true)
+            guard updateState(for: server, directURL: nil, token: token, to: .sshTunnelOnly(port: port),
+                              cancelReprobe: true, expectedGeneration: gen) else {
+                closeTunnelIfStale(server.id)
+                throw CancellationError()
+            }
             return try sshRoute(port: port, server: server)
 
         case .directHTTPS:
             guard let directURL = server.effectiveDirectURL else { throw HerdrClient.Failure.invalidURL }
-            updateState(for: server, directURL: directURL, to: .directHTTPS(directURL), cancelReprobe: true)
+            guard updateState(for: server, directURL: directURL, token: token, to: .directHTTPS(directURL),
+                              cancelReprobe: true, expectedGeneration: gen) else {
+                throw CancellationError()
+            }
             return HerdrClient.ResolvedTransport(baseURL: directURL, forwardedHost: nil)
 
         case .auto:
             guard let directURL = server.effectiveDirectURL, !token.isEmpty else {
                 let port = try await openTunnel(server, reserved)
-                updateState(for: server, directURL: nil, to: .sshTunnelOnly(port: port), cancelReprobe: true)
+                guard updateState(for: server, directURL: nil, token: token, to: .sshTunnelOnly(port: port),
+                                  cancelReprobe: true, expectedGeneration: gen) else {
+                    closeTunnelIfStale(server.id)
+                    throw CancellationError()
+                }
                 return try sshRoute(port: port, server: server)
             }
 
-            let decision: (route: HerdrClient.ResolvedTransport?, needsFallback: Bool, probeTask: Task<Bool, Never>?) = lock.withLock {
-                var entry = entries[server.id] ?? Entry(directURL: directURL, mode: .auto)
-                if entry.directURL != directURL || entry.mode != .auto {
-                    entry.probing?.cancel()
-                    entry.reprobeTask?.cancel()
-                    entry = Entry(directURL: directURL, mode: .auto)
+            enum Decision {
+                case direct(HerdrClient.ResolvedTransport)
+                case fallback
+                case probe(Task<Bool, Never>)
+            }
+
+            let (decision, cancelledProbes, cancelledReprobes): (Decision, [Task<Bool, Never>], [Task<Void, Never>]) = lock.withLock {
+                var probesToCancel: [Task<Bool, Never>] = []
+                var reprobesToCancel: [Task<Void, Never>] = []
+                var entry = entries[server.id] ?? Entry(directURL: directURL, mode: .auto, token: token)
+                let configChanged = entry.directURL != directURL || entry.mode != .auto
+                let tokenChanged = entry.token != token
+
+                if configChanged {
+                    if let p = entry.probing { probesToCancel.append(p) }
+                    if let r = entry.reprobeTask { reprobesToCancel.append(r) }
+                    entry.directURL = directURL
+                    entry.mode = .auto
+                    entry.token = token
+                    entry.lastProbeAt = nil
+                    entry.probing = nil
+                    entry.reprobeTask = nil
+                } else if tokenChanged {
+                    entry.token = token
+                    if let p = entry.probing {
+                        probesToCancel.append(p)
+                        entry.probing = nil
+                    }
+                    if case .sshTunnelFallback = entry.state {
+                        if let r = entry.reprobeTask { reprobesToCancel.append(r) }
+                        entry.reprobeTask = nil
+                        entry.lastProbeAt = nil
+                    }
                 }
+
                 if case .directHTTPS(let active) = entry.state, active == directURL {
                     entries[server.id] = entry
-                    return (HerdrClient.ResolvedTransport(baseURL: directURL, forwardedHost: nil), false, nil)
+                    return (.direct(HerdrClient.ResolvedTransport(baseURL: directURL, forwardedHost: nil)), probesToCancel, reprobesToCancel)
                 }
                 if case .sshTunnelFallback = entry.state,
-                   let lastProbe = entry.lastProbeAt,
-                   now() - lastProbe < reprobeInterval {
+                   entry.reprobeTask != nil {
                     entries[server.id] = entry
-                    return (nil, true, nil)
+                    return (.fallback, probesToCancel, reprobesToCancel)
                 }
                 if let existing = entry.probing {
                     entries[server.id] = entry
-                    return (nil, false, existing)
+                    return (.probe(existing), probesToCancel, reprobesToCancel)
                 }
                 let probeFn = self.probe
                 let task = Task<Bool, Never> { await probeFn(directURL, token) }
                 entry.probing = task
                 entries[server.id] = entry
-                return (nil, false, task)
+                return (.probe(task), probesToCancel, reprobesToCancel)
             }
+            for task in cancelledProbes { task.cancel() }
+            for task in cancelledReprobes { task.cancel() }
 
-            if let direct = decision.route { return direct }
-            if decision.needsFallback {
-                let port = try await openTunnel(server, reserved)
-                updateState(for: server, directURL: directURL, to: .sshTunnelFallback(port: port), cancelReprobe: false)
-                ensureReprobeTask(for: server, directURL: directURL, token: token)
-                return try sshRoute(port: port, server: server)
-            }
+            switch decision {
+            case .direct(let route):
+                return route
 
-            let ok = await (decision.probeTask?.value ?? false)
-            lock.withLock {
-                if entries[server.id]?.probing == decision.probeTask {
-                    entries[server.id]?.probing = nil
-                }
-            }
-            if ok {
-                let wasFallback = lock.withLock { () -> Bool in
-                    if case .sshTunnelFallback = entries[server.id]?.state { return true }
-                    return false
-                }
-                updateState(for: server, directURL: directURL, to: .directHTTPS(directURL), cancelReprobe: true)
-                if wasFallback { closeTunnelIfUnused(server.id) }
-                return HerdrClient.ResolvedTransport(baseURL: directURL, forwardedHost: nil)
-            } else {
+            case .fallback:
                 let port = try await openTunnel(server, reserved)
-                enterFallback(for: server, directURL: directURL, token: token, port: port)
-                return try sshRoute(port: port, server: server)
+                enum FallbackApply { case applied(Bool), alreadyDirect(URL), stale }
+                let outcome: FallbackApply = lock.withLock {
+                    guard generationLocked(for: server.id) == gen else { return .stale }
+                    if case .directHTTPS(let active) = entries[server.id]?.state, active == directURL {
+                        return .alreadyDirect(active)
+                    }
+                    var entry = entries[server.id] ?? Entry(directURL: directURL, mode: .auto, token: token)
+                    let newState = HerdrActiveTransport.sshTunnelFallback(port: port)
+                    let changed = entry.state != newState
+                    entry.directURL = directURL
+                    entry.mode = .auto
+                    entry.token = token
+                    entry.state = newState
+                    if entry.reprobeTask == nil {
+                        entry.reprobeTask = makeReprobeTask(serverID: server.id, directURL: directURL, generation: gen)
+                    }
+                    entries[server.id] = entry
+                    return .applied(changed)
+                }
+                switch outcome {
+                case .stale:
+                    closeTunnelIfStale(server.id)
+                    throw CancellationError()
+                case .alreadyDirect(let activeURL):
+                    closeTunnelIfUnused(server.id)
+                    return HerdrClient.ResolvedTransport(baseURL: activeURL, forwardedHost: nil)
+                case .applied(let changed):
+                    if changed { notifyStateChange(server.id, .sshTunnelFallback(port: port)) }
+                    return try sshRoute(port: port, server: server)
+                }
+
+            case .probe(let probeTask):
+                let ok = await probeTask.value
+                let isCurrent: Bool = lock.withLock {
+                    guard generationLocked(for: server.id) == gen,
+                          !probeTask.isCancelled,
+                          let current = entries[server.id],
+                          current.directURL == directURL,
+                          current.mode == .auto,
+                          current.token == token else { return false }
+                    if current.probing == probeTask {
+                        entries[server.id]?.probing = nil
+                    }
+                    return true
+                }
+                guard isCurrent else { throw CancellationError() }
+
+                if ok {
+                    guard updateState(for: server, directURL: directURL, token: token, to: .directHTTPS(directURL),
+                                      cancelReprobe: true, expectedGeneration: gen) else {
+                        throw CancellationError()
+                    }
+                    return HerdrClient.ResolvedTransport(baseURL: directURL, forwardedHost: nil)
+                } else {
+                    let port = try await openTunnel(server, reserved)
+                    let outcome = enterFallback(for: server, directURL: directURL, token: token, port: port,
+                                                expectedGeneration: gen, allowFromDirect: false)
+                    switch outcome {
+                    case .applied:
+                        return try sshRoute(port: port, server: server)
+                    case .alreadyDirect(let activeURL):
+                        closeTunnelIfUnused(server.id)
+                        return HerdrClient.ResolvedTransport(baseURL: activeURL, forwardedHost: nil)
+                    case .stale:
+                        closeTunnelIfStale(server.id)
+                        throw CancellationError()
+                    }
+                }
             }
         }
     }
@@ -1107,18 +1227,26 @@ final class HerdrTransportRouter: @unchecked Sendable {
     /// periodic 60s re-probing; SSH tunnel attempts standard tunnel recovery.
     func handleFailure(for server: HerdrServer, token: String, avoiding reserved: Set<Int>,
                        failedRoute: HerdrClient.ResolvedTransport, error: Error) async throws -> HerdrClient.ResolvedTransport? {
+        let gen = lock.withLock { generationLocked(for: server.id) }
         if failedRoute.isDirectHTTPS {
             guard server.transportMode == .auto, Self.isDirectTransportError(error) else { return nil }
             let port = try await openTunnel(server, reserved)
-            enterFallback(for: server, directURL: failedRoute.baseURL, token: token, port: port)
+            let outcome = enterFallback(for: server, directURL: failedRoute.baseURL, token: token, port: port,
+                                        expectedGeneration: gen, allowFromDirect: true)
+            guard case .applied = outcome else {
+                closeTunnelIfStale(server.id)
+                return nil
+            }
             return try sshRoute(port: port, server: server)
         }
         guard let failedPort = failedRoute.baseURL.port,
               !Task.isCancelled,
               Self.isRetryableSSHDrop(error) else { return nil }
         let replacementPort = try await recoverTunnel(server, reserved, failedPort)
-        lock.withLock {
+        let applied: Bool = lock.withLock {
+            guard generationLocked(for: server.id) == gen else { return false }
             if var entry = entries[server.id] {
+                if !token.isEmpty { entry.token = token }
                 switch entry.state {
                 case .sshTunnelFallback: entry.state = .sshTunnelFallback(port: replacementPort)
                 case .sshTunnelOnly: entry.state = .sshTunnelOnly(port: replacementPort)
@@ -1126,6 +1254,11 @@ final class HerdrTransportRouter: @unchecked Sendable {
                 }
                 entries[server.id] = entry
             }
+            return true
+        }
+        guard applied else {
+            closeTunnelIfStale(server.id)
+            return nil
         }
         return try sshRoute(port: replacementPort, server: server)
     }
@@ -1146,12 +1279,23 @@ final class HerdrTransportRouter: @unchecked Sendable {
         return HerdrClient.ResolvedTransport(baseURL: url, forwardedHost: "127.0.0.1:\(server.port)")
     }
 
-    private func updateState(for server: HerdrServer, directURL: URL?, to state: HerdrActiveTransport, cancelReprobe: Bool) {
-        let (changed, toCancel): (Bool, Task<Void, Never>?) = lock.withLock {
-            var entry = entries[server.id] ?? Entry(directURL: directURL, mode: server.transportMode)
+    private enum FallbackOutcome {
+        case applied
+        case alreadyDirect(URL)
+        case stale
+    }
+
+    private func updateState(for server: HerdrServer, directURL: URL?, token: String, to state: HerdrActiveTransport,
+                             cancelReprobe: Bool, expectedGeneration: Generation) -> Bool {
+        let result: (applied: Bool, changed: Bool, shouldCloseTunnel: Bool, toCancel: Task<Void, Never>?) = lock.withLock {
+            guard generationLocked(for: server.id) == expectedGeneration else {
+                return (false, false, false, nil)
+            }
+            var entry = entries[server.id] ?? Entry(directURL: directURL, mode: server.transportMode, token: token)
             let previous = entry.state
             entry.directURL = directURL
             entry.mode = server.transportMode
+            if !token.isEmpty { entry.token = token }
             entry.state = state
             var cancelled: Task<Void, Never>?
             if cancelReprobe {
@@ -1160,76 +1304,99 @@ final class HerdrTransportRouter: @unchecked Sendable {
                 entry.reprobeTask = nil
             }
             entries[server.id] = entry
-            return (previous != state, cancelled)
+            let shouldClose = previous?.isSSHTunnel == true && state.isDirectHTTPS
+            return (true, previous != state, shouldClose, cancelled)
         }
-        toCancel?.cancel()
-        if changed { onStateChange?(server.id, state) }
+        guard result.applied else { return false }
+        result.toCancel?.cancel()
+        if result.shouldCloseTunnel { closeTunnelIfUnused(server.id) }
+        if result.changed { notifyStateChange(server.id, state) }
+        return true
     }
 
-    private func enterFallback(for server: HerdrServer, directURL: URL, token: String, port: Int) {
+    private func enterFallback(for server: HerdrServer, directURL: URL, token: String, port: Int,
+                               expectedGeneration: Generation, allowFromDirect: Bool) -> FallbackOutcome {
         let newState = HerdrActiveTransport.sshTunnelFallback(port: port)
-        let changed: Bool = lock.withLock {
-            var entry = entries[server.id] ?? Entry(directURL: directURL, mode: .auto)
+        let result: (outcome: FallbackOutcome, changed: Bool) = lock.withLock {
+            guard generationLocked(for: server.id) == expectedGeneration else { return (.stale, false) }
+            if !allowFromDirect, case .directHTTPS(let active) = entries[server.id]?.state, active == directURL {
+                return (.alreadyDirect(active), false)
+            }
+            var entry = entries[server.id] ?? Entry(directURL: directURL, mode: .auto, token: token)
             let previous = entry.state
             entry.directURL = directURL
             entry.mode = .auto
+            if !token.isEmpty { entry.token = token }
             entry.state = newState
             entry.lastProbeAt = now()
+            if entry.reprobeTask == nil {
+                entry.reprobeTask = makeReprobeTask(serverID: server.id, directURL: directURL, generation: expectedGeneration)
+            }
             entries[server.id] = entry
-            return previous != newState
+            return (.applied, previous != newState)
         }
-        if changed { onStateChange?(server.id, newState) }
-        ensureReprobeTask(for: server, directURL: directURL, token: token)
+        if case .applied = result.outcome, result.changed {
+            notifyStateChange(server.id, newState)
+        }
+        return result.outcome
     }
 
-    private func ensureReprobeTask(for server: HerdrServer, directURL: URL, token: String) {
-        let serverID = server.id
-        lock.withLock {
-            guard var entry = entries[serverID],
-                  entry.directURL == directURL,
-                  case .sshTunnelFallback = entry.state,
-                  entry.reprobeTask == nil else { return }
-            let task = Task { [weak self] in
-                guard let self else { return }
-                while !Task.isCancelled {
-                    do { try await self.sleep(self.reprobeInterval) }
-                    catch { return }
-                    guard !Task.isCancelled else { return }
-                    let stillOnFallback: Bool = self.lock.withLock {
-                        guard let current = self.entries[serverID],
-                              current.directURL == directURL,
-                              case .sshTunnelFallback = current.state else { return false }
-                        return true
-                    }
-                    guard stillOnFallback else { return }
-                    let ok = await self.probe(directURL, token)
-                    guard !Task.isCancelled else { return }
-                    let recovered: Bool = self.lock.withLock {
-                        guard var current = self.entries[serverID],
-                              current.directURL == directURL,
-                              case .sshTunnelFallback = current.state else { return false }
-                        if ok {
-                            current.state = .directHTTPS(directURL)
-                            current.lastProbeAt = nil
-                            current.reprobeTask = nil
-                            self.entries[serverID] = current
-                            return true
-                        } else {
-                            current.lastProbeAt = self.now()
-                            self.entries[serverID] = current
-                            return false
-                        }
-                    }
-                    if recovered {
-                        self.closeTunnelIfUnused(serverID)
-                        self.onStateChange?(serverID, .directHTTPS(directURL))
-                        return
+    private func makeReprobeTask(serverID: String, directURL: URL, generation expectedGen: Generation) -> Task<Void, Never> {
+        Task { [weak self] in
+            guard let self else { return }
+            while !Task.isCancelled {
+                do { try await self.sleep(self.reprobeInterval) }
+                catch { return }
+                guard !Task.isCancelled else { return }
+                let probeToken: String? = self.lock.withLock {
+                    guard self.generationLocked(for: serverID) == expectedGen,
+                          let current = self.entries[serverID],
+                          current.directURL == directURL,
+                          case .sshTunnelFallback = current.state,
+                          !current.token.isEmpty else { return nil }
+                    return current.token
+                }
+                guard let probeToken else { return }
+                let ok = await self.probe(directURL, probeToken)
+                guard !Task.isCancelled else { return }
+                enum ReprobeOutcome { case recovered, keepProbing, stop }
+                let outcome: ReprobeOutcome = self.lock.withLock {
+                    guard self.generationLocked(for: serverID) == expectedGen,
+                          var current = self.entries[serverID],
+                          current.directURL == directURL,
+                          case .sshTunnelFallback = current.state else { return .stop }
+                    if ok {
+                        current.state = .directHTTPS(directURL)
+                        current.lastProbeAt = nil
+                        current.reprobeTask = nil
+                        self.entries[serverID] = current
+                        return .recovered
+                    } else {
+                        current.lastProbeAt = self.now()
+                        self.entries[serverID] = current
+                        return .keepProbing
                     }
                 }
+                switch outcome {
+                case .recovered:
+                    self.closeTunnelIfUnused(serverID)
+                    self.notifyStateChange(serverID, .directHTTPS(directURL))
+                    return
+                case .keepProbing:
+                    continue
+                case .stop:
+                    return
+                }
             }
-            entry.reprobeTask = task
-            entries[serverID] = entry
         }
+    }
+
+    private func closeTunnelIfStale(_ serverID: String) {
+        let shouldClose: Bool = lock.withLock {
+            guard let state = entries[serverID]?.state else { return true }
+            return !state.isSSHTunnel
+        }
+        if shouldClose { closeTunnelIfUnused(serverID) }
     }
 
     private func closeTunnelIfUnused(_ serverID: String) {
