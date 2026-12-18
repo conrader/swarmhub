@@ -891,6 +891,15 @@ import SwiftUI
         guard let conversation,
               let target = request,
               target.conversation == conversation else { return }
+        let startNonce = store.scrollTargetNonce
+        let jumpToken = model?.pendingJumpToken(for: conversation)
+        func cleanupCancelledJump() {
+            guard let jumpToken else { return }
+            model?.clearPendingJump(conversation, matchingToken: jumpToken)
+            if self.conversation == conversation, (!settled || needsOpen), model?.hasPendingJump(conversation) != true {
+                latest()
+            }
+        }
         switch target.row {
         case .walkthrough(let id):
             if let start = order.firstIndex(of: id) {
@@ -898,13 +907,29 @@ import SwiftUI
                 move(to: .latest, range: page(around: start))
             }
         case .live(let id):
+            if Task.isCancelled {
+                cleanupCancelledJump()
+                return
+            }
             let identity = target.identity ?? ChatMessageIdentity(messageID: id)
             var resolved = resolveTargetMessageID(identity, in: store)
             if resolved == nil, let loader = loadOlderPage ?? store.olderHistoryPageLoader {
                 for pageIndex in 0..<Self.maxTargetPaginationPages {
-                    guard !Task.isCancelled, request == store.scrollTarget, target.conversation == self.conversation else { return }
+                    guard !Task.isCancelled,
+                          request == store.scrollTarget,
+                          startNonce == store.scrollTargetNonce,
+                          target.conversation == self.conversation else {
+                        cleanupCancelledJump()
+                        return
+                    }
                     let hasMore = await loader(conversation, pageIndex)
-                    guard !Task.isCancelled, request == store.scrollTarget, target.conversation == self.conversation else { return }
+                    guard !Task.isCancelled,
+                          request == store.scrollTarget,
+                          startNonce == store.scrollTargetNonce,
+                          target.conversation == self.conversation else {
+                        cleanupCancelledJump()
+                        return
+                    }
                     resolved = resolveTargetMessageID(identity, in: store)
                     if resolved != nil || !hasMore { break }
                 }
@@ -916,19 +941,25 @@ import SwiftUI
                     store.messageHighlight.highlight(resolved, in: conversation)
                 }
             } else {
-                model?.clearPendingJump(conversation)
+                model?.clearPendingJump(conversation, matchingToken: jumpToken)
+                if !settled || needsOpen, model?.hasPendingJump(conversation) != true {
+                    latest()
+                }
             }
         case .imported(let key):
             let archive = store.grokHistory
             let page = await GrokHistoryPage.containing(key, cached: archive.loaded[target.conversation], url: archive.fileURL(for: target.conversation))
-            guard !Task.isCancelled, request == store.scrollTarget, target.conversation == self.conversation else { return }
+            guard !Task.isCancelled,
+                  request == store.scrollTarget,
+                  startNonce == store.scrollTargetNonce,
+                  target.conversation == self.conversation else { return }
             if let page { showArchive(page) }
             else {
                 latest()
                 store.errorMessage = "This message is no longer in the imported history."
             }
         }
-        if store.scrollTarget == request {
+        if store.scrollTarget == request && store.scrollTargetNonce == startNonce {
             store.scrollTarget = nil
         }
     }
@@ -1038,19 +1069,57 @@ import SwiftUI
         settle()
     }
 
+    private func isViewportAtBottom(
+        registryGeometry: (clipView: NSClipView, height: CGFloat, bottom: CGFloat)?,
+        focusedRow: (id: UUID, anchor: UnitPoint)?
+    ) -> Bool {
+        let hasUnmountedTail = scrollObserver != nil ? mountedRange.upperBound < order.count : hasLater
+        guard !hasUnmountedTail else { return false }
+        if let geom = registryGeometry {
+            return geom.bottom <= geom.height + Self.bottomTolerance && geom.bottom >= 0
+        }
+        guard visible.height > 0 else { return false }
+        let measuredBottom = visible.bottom ?? (visible.rows.count == range.count ? visible.rows.values.map(\.maxY).max() : nil)
+        guard let bottom = measuredBottom, bottom <= visible.height + Self.bottomTolerance, bottom >= 0 else {
+            return false
+        }
+        if let start = visible.start, bottom - start <= visible.height + Self.bottomTolerance {
+            return true
+        }
+        if let focused = focusedRow, let frame = visible.rows[focused.id] {
+            let projectedBottom: CGFloat = switch focused.anchor {
+            case .top: bottom - frame.minY
+            case .bottom: visible.height + (bottom - frame.maxY)
+            default: visible.height / 2 + (bottom - frame.midY)
+            }
+            return projectedBottom <= visible.height + Self.bottomTolerance
+        }
+        return true
+    }
+
     /// The opening scroll has been applied: what the view shows from here is the person's position.
     private func settle() {
         settled = true
-        let focusedRow: UUID? = if case .row(let id, _) = destination { id } else { nil }
-        if let conversation { model?.opened(conversation, top: focusedRow, atBottom: destination == .latest) }
+        let focusedRow: (id: UUID, anchor: UnitPoint)? = if case .row(let id, let anchor) = destination { (id, anchor) } else { nil }
+        let registryGeometry: (clipView: NSClipView, height: CGFloat, bottom: CGFloat)? =
+            if let observer = scrollObserver, let clipView = observedScrollView?.contentView, clipView.bounds.height > 0 {
+                {
+                    let rectInClip = observer.convert(observer.bounds, to: clipView)
+                    let vis = clipView.bounds
+                    let bottom = clipView.isFlipped ? (rectInClip.maxY - vis.minY) : (vis.maxY - rectInClip.minY)
+                    return (clipView, vis.height, bottom)
+                }()
+            } else {
+                nil
+            }
+        let atBottom = destination == .latest || isViewportAtBottom(registryGeometry: registryGeometry, focusedRow: focusedRow)
+        if atBottom, destination != .latest { destination = .latest }
+        if let conversation { model?.opened(conversation, top: atBottom ? nil : focusedRow?.id, atBottom: atBottom) }
         // scrollTo takes effect in a subsequent layout. The old frames describe the previous position. At the newest,
         // rows that grew between the scroll and now (their frames were taken while unsettled) go back to the bottom.
-        if let observer = scrollObserver, let clipView = observedScrollView?.contentView, clipView.bounds.height > 0 {
-            let rectInClip = observer.convert(observer.bounds, to: clipView)
-            let vis = clipView.bounds
-            let bottom = clipView.isFlipped ? (rectInClip.maxY - vis.minY) : (vis.maxY - rectInClip.minY)
-            reportFromRegistry(clipView: clipView, height: vis.height, bottom: bottom, source: .settle)
-        } else {
+        if let geom = registryGeometry {
+            reportFromRegistry(clipView: geom.clipView, height: geom.height, bottom: geom.bottom, source: .settle)
+        } else if focusedRow == nil || atBottom {
             report()
         }
         if isPoolActive, !isActivelyScrolling {
@@ -2044,7 +2113,7 @@ import SwiftUI
                 // Once the user scrolls up away from the tail, yield control to on-demand
                 // `slideMountedEarlier()` instead of clobbering scroll position with background batches.
                 if let conv = targetConversation,
-                   self.model?.scrolledUp(conv) == true || self.model?.away[conv] != nil {
+                   self.model?.scrolledUp(conv) == true || self.model?.away[conv] != nil || self.model?.hasPendingJump(conv) == true {
                     break
                 }
                 if self.isActivelyScrolling || self.inLiveScroll {
@@ -2055,7 +2124,7 @@ import SwiftUI
                 try? await Task.sleep(for: .milliseconds(16))
                 guard !Task.isCancelled, self.isPoolActive, self.conversation == targetConversation else { break }
                 if let conv = targetConversation,
-                   self.model?.scrolledUp(conv) == true || self.model?.away[conv] != nil {
+                   self.model?.scrolledUp(conv) == true || self.model?.away[conv] != nil || self.model?.hasPendingJump(conv) == true {
                     break
                 }
                 if self.isActivelyScrolling || self.inLiveScroll || self.shouldDeferForOpeningAnchor() { continue }

@@ -71,7 +71,9 @@ import Testing
         store.open(turnItem, in: .bot(botB))
         #expect(!store.showOnlyAttention)
         #expect(store.selectedBot === botB)
-        #expect(failedReply.turnState == .notSent)
+        #expect(botB.messages.count == 2)
+        let storedReply = try #require(botB.messages.first { $0.id == failedReply.id })
+        #expect(storedReply.turnState == .notSent)
         #expect(store.chatScroll.hasPendingJump(botB.id))
 
         let viewport = ChatViewport()
@@ -153,8 +155,11 @@ import Testing
         #expect(viewport.destination == .row(f2.id, .center))
         #expect(store.messageHighlight.isHighlighted(f2.id, in: bot.id))
         #expect(!store.messageHighlight.isHighlighted(f1.id, in: bot.id))
-        #expect(f1.turnState == .notSent)
-        #expect(f2.failedSteerRecipient == bot.id)
+        #expect(bot.messages.count == 5)
+        let storedF1 = try #require(bot.messages.first { $0.id == f1.id })
+        let storedF2 = try #require(bot.messages.first { $0.id == f2.id })
+        #expect(storedF1.turnState == .notSent)
+        #expect(storedF2.failedSteerRecipient == bot.id)
     }
 
     @Test func bottomAutoScrollIsSuppressedWhileJumpingAndSettlingOnTargetMessage() async throws {
@@ -228,7 +233,7 @@ import Testing
 
     @Test func olderHistoryLongChatTargetLoadingBoundedPaginationAndHighlightLifecycle() async throws {
         let store = makeStore()
-        store.messageHighlight.duration = .milliseconds(60)
+        store.messageHighlight.duration = .milliseconds(30)
 
         // 1. Long chat where target is far above the initial bottom window (index 10 of 500).
         var longMessages: [ChatMessage] = (0..<500).map { i in
@@ -254,8 +259,13 @@ import Testing
         #expect(viewport.destination == .row(oldFailure.id, .center))
         #expect(store.messageHighlight.isHighlighted(oldFailure.id, in: longBot.id))
 
-        // Highlight auto-clears after duration.
-        try await Task.sleep(for: .milliseconds(120))
+        // Highlight auto-clears after duration. Wait past the 30ms timer first so clearTask queues on
+        // @MainActor ahead of this test even under heavy parallel MainActor contention, then poll generously.
+        try await Task.sleep(for: .milliseconds(45))
+        let deadline = ContinuousClock.now + .seconds(3)
+        while store.messageHighlight.current != nil && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
         #expect(!store.messageHighlight.isHighlighted(oldFailure.id, in: longBot.id))
         #expect(store.messageHighlight.current == nil)
 
@@ -306,5 +316,242 @@ import Testing
         #expect(store.scrollTarget == nil)
         #expect(!store.chatScroll.hasPendingJump(pagedBot.id))
         #expect(!store.messageHighlight.isHighlighted(missingID, in: pagedBot.id))
+    }
+
+    @Test func missingTargetJumpRestoresFollowsAndSettlesNewlyOpenedChatWithoutCorruptingPriorAwayState() async throws {
+        let store = makeStore()
+        let msg1 = ChatMessage(role: .user, content: "Hello")
+        let msg2 = ChatMessage(role: .assistant, content: "World", turnState: .finished)
+        let newlyOpenedBot = Bot(name: "Fresh", backend: .mock, messages: [msg1, msg2])
+        let scrolledUpBot = Bot(name: "ScrolledUp", backend: .mock, messages: [msg1, msg2])
+        store.bots = [newlyOpenedBot, scrolledUpBot]
+
+        // 1. Newly opened chat targeting a missing message: stays unsettled while pending,
+        // then falls back cleanly to .latest / follows == true and settles once reveal fails.
+        let freshViewport = ChatViewport()
+        let freshProxy = RecordingProxy()
+        freshViewport.attach(freshProxy)
+        let missingID = UUID()
+        store.open(.bot(newlyOpenedBot), focusing: ChatMessageIdentity(messageID: missingID), highlight: true)
+        #expect(store.chatScroll.hasPendingJump(newlyOpenedBot.id))
+        #expect(!store.chatScroll.follows(newlyOpenedBot.id))
+        #expect(store.chatScroll.away[newlyOpenedBot.id] == nil)
+
+        let freshQueue = newlyOpenedBot.transcriptCache.projection(newlyOpenedBot.messages, revision: newlyOpenedBot.historyRevision)
+        freshViewport.show(newlyOpenedBot.id, order: freshQueue.order, model: store.chatScroll, rows: freshQueue.transcript, revision: newlyOpenedBot.historyRevision)
+        await freshViewport.position(proxy: freshProxy)
+        #expect(!freshViewport.settled)
+        #expect(freshProxy.calls.isEmpty)
+
+        await freshViewport.reveal(store.scrollTarget, in: store) { _, _ in false }
+        #expect(!store.chatScroll.hasPendingJump(newlyOpenedBot.id))
+        #expect(store.chatScroll.follows(newlyOpenedBot.id))
+        #expect(store.chatScroll.away[newlyOpenedBot.id] == nil)
+        #expect(store.scrollTarget == nil)
+        #expect(freshViewport.destination == .latest)
+
+        await freshViewport.position(proxy: freshProxy)
+        #expect(freshViewport.settled)
+        #expect(freshProxy.calls.contains(RecordingProxy.Call(id: ChatScrollAnchor.bottom, anchor: .bottom)))
+        #expect(store.chatScroll.follows(newlyOpenedBot.id))
+
+        // 2. Already-settled chat scrolled up (away == 2): failed jump clears pending jump
+        // without clobbering the user's prior away count or yanking them to bottom.
+        let scrolledViewport = ChatViewport()
+        let scrolledProxy = RecordingProxy()
+        scrolledViewport.attach(scrolledProxy)
+        let scrolledQueue = scrolledUpBot.transcriptCache.projection(scrolledUpBot.messages, revision: scrolledUpBot.historyRevision)
+        scrolledViewport.show(scrolledUpBot.id, order: scrolledQueue.order, model: store.chatScroll, rows: scrolledQueue.transcript, revision: scrolledUpBot.historyRevision)
+        await scrolledViewport.position(proxy: scrolledProxy)
+        #expect(scrolledViewport.settled)
+        store.chatScroll.saw(scrolledUpBot.id, top: msg1.id, atBottom: false)
+        _ = store.chatScroll.arrived(scrolledUpBot.id, count: 2)
+        #expect(store.chatScroll.away[scrolledUpBot.id] == 2)
+
+        store.requestScrollTarget(ChatMessageLocation(conversation: scrolledUpBot.id, identity: ChatMessageIdentity(messageID: UUID()), highlight: true))
+        #expect(store.chatScroll.hasPendingJump(scrolledUpBot.id))
+        await scrolledViewport.reveal(store.scrollTarget, in: store) { _, _ in false }
+        #expect(!store.chatScroll.hasPendingJump(scrolledUpBot.id))
+        #expect(store.chatScroll.away[scrolledUpBot.id] == 2)
+        #expect(scrolledViewport.settled)
+    }
+
+    @Test func supersededAndCancelledJumpsCleanUpPendingStateWithoutClobberingNewerJump() async throws {
+        let store = makeStore()
+        let msgA1 = ChatMessage(role: .user, content: "A1")
+        let msgA2 = ChatMessage(role: .assistant, content: "A2", turnState: .finished)
+        let botA = Bot(name: "BotA", backend: .mock, messages: [msgA1, msgA2])
+        let botB = Bot(name: "BotB", backend: .mock, messages: [ChatMessage(role: .user, content: "B1")])
+        let group = GroupChat(name: "GroupA", memberIDs: [botA.id, botB.id])
+        store.bots = [botA, botB]
+        store.groups = [group]
+
+        // 1. Switching away via open(botB) clears botA's pending jump and leaves follows(botA) clean.
+        store.open(.bot(botA), focusing: msgA1, highlight: true)
+        #expect(store.chatScroll.hasPendingJump(botA.id))
+        store.open(botB, remember: false)
+        #expect(!store.chatScroll.hasPendingJump(botA.id))
+        #expect(store.chatScroll.away[botA.id] == nil)
+        #expect(store.chatScroll.follows(botA.id))
+        #expect(store.scrollTarget == nil)
+
+        // 2. Re-opening the already-selected bot with preserveScrollTarget == false clears its pending jump.
+        store.open(.bot(botA), focusing: msgA1, highlight: true)
+        #expect(store.selectedBot === botA)
+        #expect(store.chatScroll.hasPendingJump(botA.id))
+        store.open(botA, remember: false)
+        #expect(!store.chatScroll.hasPendingJump(botA.id))
+        #expect(store.chatScroll.away[botA.id] == nil)
+        #expect(store.chatScroll.follows(botA.id))
+        #expect(store.scrollTarget == nil)
+
+        // 3. Overwriting scrollTarget for another conversation via requestScrollTarget clears the prior conversation's pending jump.
+        store.open(.bot(botA), focusing: msgA1, highlight: true)
+        #expect(store.chatScroll.hasPendingJump(botA.id))
+        store.requestScrollTarget(ChatMessageLocation(conversation: botB.id, message: botB.messages[0].id))
+        #expect(!store.chatScroll.hasPendingJump(botA.id))
+        #expect(store.chatScroll.away[botA.id] == nil)
+        #expect(store.chatScroll.follows(botA.id))
+        #expect(store.chatScroll.hasPendingJump(botB.id))
+
+        // 4. Switching to a group clears the prior bot's pending jump.
+        store.open(group, remember: false)
+        #expect(!store.chatScroll.hasPendingJump(botB.id))
+        #expect(store.chatScroll.away[botB.id] == nil)
+        #expect(store.chatScroll.follows(botB.id))
+        #expect(store.scrollTarget == nil)
+
+        // 5. Early exit of an older reveal due to a newer jump on the SAME conversation must NOT clobber the newer pending jump.
+        let viewport = ChatViewport()
+        let queueA = botA.transcriptCache.projection(botA.messages, revision: botA.historyRevision)
+        viewport.show(botA.id, order: queueA.order, model: store.chatScroll, rows: queueA.transcript, revision: botA.historyRevision)
+        store.open(.bot(botA), focusing: ChatMessageIdentity(messageID: UUID()), highlight: true)
+        let firstTarget = try #require(store.scrollTarget)
+        let newerLocation = ChatMessageLocation(conversation: botA.id, identity: ChatMessageIdentity(msgA2), highlight: true)
+
+        await viewport.reveal(firstTarget, in: store) { _, _ in
+            store.requestScrollTarget(newerLocation)
+            return true
+        }
+        #expect(store.scrollTarget == newerLocation)
+        #expect(store.chatScroll.hasPendingJump(botA.id))
+        #expect(!store.chatScroll.follows(botA.id))
+
+        // Newer jump then resolves cleanly.
+        await viewport.reveal(store.scrollTarget, in: store)
+        #expect(viewport.destination == .row(msgA2.id, .center))
+        #expect(store.messageHighlight.isHighlighted(msgA2.id, in: botA.id))
+
+        // 6. Cancelling a reveal task cleans up its pending jump and restores follows.
+        store.chatScroll.toBottom(botA.id)
+        store.open(.bot(botA), focusing: ChatMessageIdentity(messageID: UUID()), highlight: true)
+        let cancelledTarget = try #require(store.scrollTarget)
+        var loaderStarted: CheckedContinuation<Void, Never>?
+        var releaseLoader: CheckedContinuation<Void, Never>?
+        let revealTask = Task { @MainActor in
+            await viewport.reveal(cancelledTarget, in: store) { _, _ in
+                await withCheckedContinuation { cont in
+                    releaseLoader = cont
+                    loaderStarted?.resume()
+                    loaderStarted = nil
+                }
+                return true
+            }
+        }
+        await withCheckedContinuation { cont in
+            if releaseLoader != nil {
+                cont.resume()
+            } else {
+                loaderStarted = cont
+            }
+        }
+        revealTask.cancel()
+        releaseLoader?.resume()
+        releaseLoader = nil
+        await revealTask.value
+        #expect(!store.chatScroll.hasPendingJump(botA.id))
+        #expect(store.chatScroll.away[botA.id] == nil)
+        #expect(store.chatScroll.follows(botA.id))
+    }
+
+    @Test func jumpingToBottomOfShortOrScrollableChatRestoresFollowsAfterSettle() async throws {
+        let store = makeStore()
+
+        // 1. Short/non-scrollable chat: jumping to a message at the bottom restores follows == true after settle().
+        let shortUser = ChatMessage(role: .user, content: "Short question")
+        let shortFailure = failedAssistant(for: shortUser)
+        let shortBot = Bot(name: "Short", backend: .mock, messages: [shortUser, shortFailure])
+        store.bots = [shortBot]
+
+        let shortViewport = ChatViewport()
+        let shortProxy = RecordingProxy()
+        shortViewport.attach(shortProxy)
+        let shortQueue = shortBot.transcriptCache.projection(shortBot.messages, revision: shortBot.historyRevision)
+        shortViewport.show(shortBot.id, order: shortQueue.order, model: store.chatScroll, rows: shortQueue.transcript, revision: shortBot.historyRevision)
+
+        let shortItem = try #require(store.attentionCache.snapshot([:]).attention.first { $0.chat.id == shortBot.id }?.primaryTurnItem)
+        store.open(shortItem, in: .bot(shortBot))
+        await shortViewport.reveal(store.scrollTarget, in: store)
+        #expect(shortViewport.destination == .row(shortFailure.id, .center))
+
+        let shortFrames = ChatVisibleRows(
+            rows: [
+                shortUser.id: CGRect(x: 0, y: 0, width: 500, height: 40),
+                shortFailure.id: CGRect(x: 0, y: 44, width: 500, height: 36),
+            ],
+            start: 0,
+            bottom: 80,
+            height: 600
+        )
+        shortViewport.measured(shortFrames)
+        await shortViewport.position(proxy: shortProxy)
+        #expect(shortViewport.settled)
+        #expect(store.chatScroll.follows(shortBot.id))
+        #expect(store.chatScroll.away[shortBot.id] == nil)
+        #expect(store.chatScroll.jumpLabel(shortBot.id) == nil)
+        #expect(shortViewport.destination == .latest)
+        #expect(store.messageHighlight.isHighlighted(shortFailure.id, in: shortBot.id))
+
+        // 2. Scrollable chat fitting in one page: jumping to the newest message at the bottom restores follows == true,
+        // while jumping to an older message far above keeps follows == false even before post-scroll frames arrive.
+        var messages: [ChatMessage] = (0..<48).map { i in
+            ChatMessage(role: i.isMultiple(of: 2) ? .user : .assistant, content: "Row \(i)", turnState: .finished)
+        }
+        let newestUser = ChatMessage(role: .user, content: "Latest failed")
+        let newestFailure = failedAssistant(for: newestUser)
+        messages.append(contentsOf: [newestUser, newestFailure])
+        let tallBot = Bot(name: "Tall", backend: .mock, messages: messages)
+        store.bots.append(tallBot)
+
+        let tallViewport = ChatViewport()
+        let tallProxy = RecordingProxy()
+        tallViewport.attach(tallProxy)
+        let tallQueue = tallBot.transcriptCache.projection(tallBot.messages, revision: tallBot.historyRevision)
+        tallViewport.show(tallBot.id, order: tallQueue.order, model: store.chatScroll, rows: tallQueue.transcript, revision: tallBot.historyRevision)
+
+        // Jump to the newest row (at bottom of viewport).
+        store.open(.bot(tallBot), focusing: newestFailure, highlight: true)
+        await tallViewport.reveal(store.scrollTarget, in: store)
+        tallViewport.measured(ChatVisibleRows(
+            rows: [
+                messages[10].id: CGRect(x: 0, y: -1760, width: 500, height: 40),
+                newestFailure.id: CGRect(x: 0, y: 550, width: 500, height: 40),
+            ],
+            start: -2400,
+            bottom: 600,
+            height: 600
+        ))
+        await tallViewport.position(proxy: tallProxy)
+        #expect(tallViewport.settled)
+        #expect(store.chatScroll.follows(tallBot.id))
+        #expect(tallViewport.destination == .latest)
+
+        // Jump to an older row (messages[10] far above viewport) while stale visible.bottom is still 600.
+        store.open(.bot(tallBot), focusing: messages[10], highlight: true)
+        await tallViewport.reveal(store.scrollTarget, in: store)
+        await tallViewport.position(proxy: tallProxy)
+        #expect(tallViewport.settled)
+        #expect(!store.chatScroll.follows(tallBot.id))
+        #expect(tallViewport.destination == .row(messages[10].id, .center))
     }
 }

@@ -178,8 +178,10 @@ struct ChatMessageLocation: Equatable, Sendable {
     private var pins: [UUID: ChatPin] = [:]
     /// Conversations whose opening scroll is still settling; what the view shows meanwhile is not the user's position.
     private var opening: Set<UUID> = []
-    /// Conversations opening with an explicit jump target so bottom auto-scroll cannot clobber the jump.
-    private var pendingJumps: Set<UUID> = []
+    /// Conversations opening with an explicit jump target → monotonic generation token,
+    /// suppressing bottom auto-scroll until that specific jump lands or is cancelled.
+    private var pendingJumps: [UUID: UInt64] = [:]
+    private var nextJumpToken: UInt64 = 0
     /// Conversations the person sent into whose view has yet to go to the newest (personSent).
     private var sent: Set<UUID> = []
     /// Conversation id → its earliest unread message, noted as the chat is selected (before its count is cleared)
@@ -244,20 +246,28 @@ struct ChatMessageLocation: Equatable, Sendable {
     func hasPendingSend(_ id: UUID) -> Bool { sent.contains(id) }
 
     /// Marks `id` as opening toward a specific target message, suppressing bottom auto-scroll until the jump lands.
-    func prepareForJump(_ id: UUID) {
-        pendingJumps.insert(id)
+    @discardableResult
+    func prepareForJump(_ id: UUID) -> UInt64 {
+        nextJumpToken &+= 1
+        let token = nextJumpToken
+        pendingJumps[id] = token
         opening.remove(id)
         sent.remove(id)
-        if away[id] == nil { setAway(id, 0) }
+        return token
     }
 
-    func hasPendingJump(_ id: UUID) -> Bool { pendingJumps.contains(id) }
+    func hasPendingJump(_ id: UUID) -> Bool { pendingJumps[id] != nil }
 
-    func clearPendingJump(_ id: UUID) { pendingJumps.remove(id) }
+    func pendingJumpToken(for id: UUID) -> UInt64? { pendingJumps[id] }
+
+    func clearPendingJump(_ id: UUID, matchingToken: UInt64? = nil) {
+        if let matchingToken, pendingJumps[id] != matchingToken { return }
+        pendingJumps.removeValue(forKey: id)
+    }
 
     /// Records that `id` explicitly jumped to `message` so incoming turns/layout stay off bottom auto-scroll.
     func focusedMessage(_ id: UUID, message: UUID) {
-        pendingJumps.remove(id)
+        pendingJumps.removeValue(forKey: id)
         opening.remove(id)
         sent.remove(id)
         archivePositions[id] = nil
@@ -267,7 +277,7 @@ struct ChatMessageLocation: Equatable, Sendable {
 
     /// Chats always open at the newest message: clear any stale mid-chat position, archive anchor, unread anchor, or away count.
     func open(_ id: UUID, shown: [UUID], unread: UUID? = nil) -> Opening {
-        if pendingJumps.contains(id) { return .newest }
+        if pendingJumps[id] != nil { return .newest }
         opening.insert(id)
         sent.remove(id)
         toBottom(id)
@@ -282,7 +292,7 @@ struct ChatMessageLocation: Equatable, Sendable {
 
     /// The view's top visible message and whether its bottom is in view.
     func saw(_ id: UUID, top: UUID?, atBottom: Bool) {
-        guard !opening.contains(id) else { return }
+        guard !opening.contains(id), pendingJumps[id] == nil else { return }
         if atBottom { toBottom(id); return }
         guard let top else { return }
         archivePositions[id] = nil
@@ -292,6 +302,10 @@ struct ChatMessageLocation: Equatable, Sendable {
 
     /// `count` messages arrived in `id`; true = follow them (the view was at the bottom). Otherwise they count as new.
     @discardableResult func arrived(_ id: UUID, count: Int) -> Bool {
+        if pendingJumps[id] != nil {
+            if let existing = away[id], count > 0 { setAway(id, existing + count) }
+            return false
+        }
         // The person is scrolling up as they arrive: they count as new, and the view is left where the person takes it.
         guard let new = away[id] ?? (scrolledUp(id) ? 0 : nil) else { return true }
         if count > 0 { setAway(id, new + count) }
@@ -299,7 +313,7 @@ struct ChatMessageLocation: Equatable, Sendable {
     }
 
     /// Streaming text follows only at the bottom, and not while the person scrolls up or jumps to a target.
-    func follows(_ id: UUID) -> Bool { !pendingJumps.contains(id) && away[id] == nil && !scrolledUp(id) }
+    func follows(_ id: UUID) -> Bool { pendingJumps[id] == nil && away[id] == nil && !scrolledUp(id) }
 
     /// The person scrolled `id`'s transcript; `delta` > 0 is towards older messages.
     func personScrolled(_ id: UUID, delta: CGFloat) { pins[id, default: ChatPin()].scrolled(delta: delta) }
@@ -323,7 +337,7 @@ struct ChatMessageLocation: Equatable, Sendable {
 
     /// Sending a message, opening a chat, or Jump to latest: back at the newest.
     func toBottom(_ id: UUID) {
-        pendingJumps.remove(id)
+        pendingJumps.removeValue(forKey: id)
         positions[id] = nil
         archivePositions[id] = nil
         unreadOpenings[id] = nil

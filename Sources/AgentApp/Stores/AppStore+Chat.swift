@@ -91,8 +91,8 @@ extension AppStore {
         if openHerdrHelper != helper { openHerdrHelper = helper }
         if !preserveScrollTarget {
             messageHighlight.clear()
+            clearScrollTarget()
             chatScroll.clearPendingJump(bot.id)
-            if scrollTarget != nil { scrollTarget = nil }
             // Switching to a bot chat always opens at the newest message.
             if helper == nil, switching { chatScroll.toBottom(bot.id) }
         }

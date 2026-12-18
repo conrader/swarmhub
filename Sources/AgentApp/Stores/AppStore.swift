@@ -476,11 +476,23 @@ import AppKit
     var olderHistoryPageLoader: ChatViewport.OlderHistoryPageLoader?
 
     func requestScrollTarget(_ location: ChatMessageLocation) {
+        if let previous = scrollTarget, previous.conversation != location.conversation {
+            chatScroll.clearPendingJump(previous.conversation)
+        }
         if case .live = location.row {
             chatScroll.prepareForJump(location.conversation)
+        } else {
+            chatScroll.clearPendingJump(location.conversation)
         }
         scrollTargetNonce &+= 1
         scrollTarget = location
+    }
+
+    func clearScrollTarget() {
+        if let previous = scrollTarget {
+            chatScroll.clearPendingJump(previous.conversation)
+            scrollTarget = nil
+        }
     }
     /// A saved document on its way from the Media tab into a chat's composer.
     @Published var pendingComposerAttachment: PendingComposerAttachment?

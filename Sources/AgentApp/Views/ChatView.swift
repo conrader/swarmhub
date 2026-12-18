@@ -86,6 +86,7 @@ struct PooledChatView: View {
     @StateObject private var viewportBox = ChatViewportBox()
     private var viewport: ChatViewport { viewportBox.viewport }
     private struct ScrollRevealKey: Equatable {
+        let botID: UUID
         let target: ChatMessageLocation?
         let nonce: UInt64
         let active: Bool
@@ -235,7 +236,7 @@ struct PooledChatView: View {
                 }
                 .onChange(of: commands) { _, _ in if activeBotID == bot.id, isHostActive, !selection.characters.holdsScroll { viewport.grew(proxy: proxy) } }
                 .onChange(of: shown.count) { _, new in viewport.observeShownCount(new, for: bot.id, follow: !selection.characters.holdsScroll) }
-                .task(id: ScrollRevealKey(target: store.scrollTarget, nonce: store.scrollTargetNonce, active: isHostActive)) {
+                .task(id: ScrollRevealKey(botID: bot.id, target: store.scrollTarget, nonce: store.scrollTargetNonce, active: isHostActive)) {
                     guard isHostActive else { return }
                     await viewport.reveal(store.scrollTarget, in: store)
                 }

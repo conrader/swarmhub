@@ -8,6 +8,7 @@ struct GroupChatView: View {
     @StateObject private var viewportBox = ChatViewportBox()
     private var viewport: ChatViewport { viewportBox.viewport }
     private struct ScrollRevealKey: Equatable {
+        let groupID: UUID
         let target: ChatMessageLocation?
         let nonce: UInt64
     }
@@ -83,7 +84,7 @@ struct GroupChatView: View {
                 }.frame(maxWidth: .infinity, maxHeight: .infinity).id(group.id).background(AppColor.chat)
                 // ⌘/⇧-click picks rows, ⌘C copies them; another group starts with none picked.
                 .messageSelection(selection, viewport: viewport).onChange(of: group.id) { _, _ in selection.clear() }
-                .task(id: ScrollRevealKey(target: store.scrollTarget, nonce: store.scrollTargetNonce)) {
+                .task(id: ScrollRevealKey(groupID: group.id, target: store.scrollTarget, nonce: store.scrollTargetNonce)) {
                     await viewport.reveal(store.scrollTarget, in: store)
                 }
                 .onChange(of: shown.last?.content) { _, _ in if !selection.characters.holdsScroll { viewport.grew(proxy: proxy) } }

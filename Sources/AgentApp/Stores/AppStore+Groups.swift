@@ -87,8 +87,8 @@ extension AppStore {
         let switching = wasAway || selectedGroup?.id != group.id
         if !preserveScrollTarget {
             messageHighlight.clear()
+            clearScrollTarget()
             chatScroll.clearPendingJump(group.id)
-            if scrollTarget != nil { scrollTarget = nil }
             if switching {
                 chatScroll.toBottom(group.id)
             }
