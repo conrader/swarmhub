@@ -2308,7 +2308,7 @@ async fn deliver_person(w: &Workspace, item: &crate::history::PersonPending) -> 
         && let Ok(Some(bot)) = super::one(&db, id)
     {
         crate::browser_box::person_wrote_at(&bot.agent_name, request.created_at_ms);
-        w.browser_boxes.cancel_page_watch(&bot.id);
+        w.browser_boxes.cancel_page_watch_at(&bot.id, request.created_at_ms);
     }
     true
 }

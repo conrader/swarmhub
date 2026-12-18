@@ -1079,47 +1079,88 @@ fn page_probe_content_hash_ignores_timers_and_inputs_and_sanitizes_iframes() {
     });
     assert!(expr.contains("0xcbf29ce484222325n"), "{expr}");
     assert!(expr.contains("0x100000001b3n"), "{expr}");
-    assert!(expr.contains("input,textarea,select,[contenteditable],script,style,noscript,svg"), "{expr}");
+    assert!(
+        expr.contains(
+            "input,textarea,select,[contenteditable=\"\"],[contenteditable=\"true\"],[contenteditable=\"plaintext-only\"],script,style,noscript,svg"
+        ),
+        "{expr}"
+    );
+    assert!(
+        !expr.contains("[contenteditable],"),
+        "must not skip bare [contenteditable] (which would skip contenteditable=\"false\"): {expr}"
+    );
+    assert!(expr.contains(".isContentEditable"), "{expr}");
     assert!(!expr.contains(".value"), "must never read form input .value: {expr}");
 
     // When Node.js is available, execute the exact generated JS probe expression against a
     // synthetic DOM to prove countdown ticks and input typing keep contentHash unchanged
-    // while visible text / iframe changes update contentHash / iframeSig safely.
+    // while visible text (including contenteditable="false" wrappers) / iframe changes update
+    // contentHash / iframeSig safely, and verify memoization + whitespace fast-path + node cap.
     let harness = r#"
 const expr = process.env.PROBE_EXPR;
 function runCase(c) {
-  const mkEl = (tag, opts = {}) => ({
-    nodeType: 1,
-    tagName: tag.toUpperCase(),
-    hidden: !!opts.hidden,
-    attrs: opts.attrs || {},
-    style: opts.style || {},
-    parentElement: opts.parent || null,
-    value: opts.value || '',
-    getAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attrs, k) ? this.attrs[k] : null; },
-    closest(sel) {
-      const parts = sel.split(',').map(s => s.trim());
-      for (let cur = this; cur; cur = cur.parentElement) {
-        for (const p of parts) {
-          if (p === '[contenteditable]' && cur.getAttribute('contenteditable') !== null) return cur;
-          if (p === '[aria-hidden="true"]' && cur.getAttribute('aria-hidden') === 'true') return cur;
-          if (p === '[hidden]' && cur.hidden) return cur;
-          if (cur.tagName.toLowerCase() === p) return cur;
-        }
+  let closestCalls = 0;
+  let styleCalls = 0;
+  const computeEditable = (el) => {
+    for (let cur = el; cur; cur = cur.parentElement) {
+      const ce = cur.getAttribute('contenteditable');
+      if (ce !== null) {
+        const low = String(ce).toLowerCase();
+        if (low === '' || low === 'true' || low === 'plaintext-only') return true;
+        if (low === 'false') return false;
       }
-      return null;
-    },
-  });
+    }
+    return false;
+  };
+  const mkEl = (tag, opts = {}) => {
+    const el = {
+      nodeType: 1,
+      tagName: tag.toUpperCase(),
+      hidden: !!opts.hidden,
+      attrs: opts.attrs || {},
+      style: opts.style || {},
+      parentElement: opts.parent || null,
+      value: opts.value || '',
+      getAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attrs, k) ? this.attrs[k] : null; },
+      closest(sel) {
+        closestCalls++;
+        const parts = sel.split(',').map(s => s.trim());
+        for (let cur = this; cur; cur = cur.parentElement) {
+          for (const p of parts) {
+            if (p === '[contenteditable=""]' && cur.getAttribute('contenteditable') === '') return cur;
+            if (p === '[contenteditable="true"]' && cur.getAttribute('contenteditable') === 'true') return cur;
+            if (p === '[contenteditable="plaintext-only"]' && cur.getAttribute('contenteditable') === 'plaintext-only') return cur;
+            if (p === '[aria-hidden="true"]' && cur.getAttribute('aria-hidden') === 'true') return cur;
+            if (p === '[hidden]' && cur.hidden) return cur;
+            if (cur.tagName.toLowerCase() === p) return cur;
+          }
+        }
+        return null;
+      },
+    };
+    el.isContentEditable = Object.prototype.hasOwnProperty.call(opts, 'isContentEditable')
+      ? !!opts.isContentEditable
+      : computeEditable(el);
+    return el;
+  };
   const body = mkEl('body');
   const nodes = [];
-  for (const t of c.texts) {
-    const el = mkEl(t.tag || 'div', { hidden: t.hidden, attrs: t.attrs, style: t.style, parent: body, value: t.value });
-    nodes.push({ nodeType: 3, nodeValue: t.text, parentElement: el });
+  if (c.customNodes) {
+    c.customNodes(mkEl, body, nodes);
+  } else {
+    for (const t of c.texts) {
+      let parent = body;
+      if (t.wrapper) {
+        parent = mkEl(t.wrapper.tag || 'div', { hidden: t.wrapper.hidden, attrs: t.wrapper.attrs, style: t.wrapper.style, parent: body });
+      }
+      const el = mkEl(t.tag || 'div', { hidden: t.hidden, attrs: t.attrs, style: t.style, parent, value: t.value });
+      nodes.push({ nodeType: 3, nodeValue: t.text, parentElement: el });
+    }
   }
   const iframes = (c.iframes || []).map(f => mkEl('iframe', { hidden: f.hidden, attrs: { src: f.src, ...(f.attrs || {}) }, style: f.style, parent: body }));
   global.location = { href: 'https://bank.example/verify?secret=tok123#frag' };
   global.performance = { timeOrigin: 1000 };
-  global.getComputedStyle = (el) => el.style || {};
+  global.getComputedStyle = (el) => { styleCalls++; return el.style || {}; };
   global.document = {
     visibilityState: 'visible',
     hasFocus: () => true,
@@ -1129,14 +1170,18 @@ function runCase(c) {
     createTreeWalker: () => { let i = 0; return { nextNode: () => i < nodes.length ? nodes[i++] : null }; },
     querySelectorAll: (sel) => sel === 'iframe' ? iframes : [],
   };
-  return eval(expr);
+  const result = eval(expr);
+  return { result, closestCalls, styleCalls };
 }
 const base = runCase({
   texts: [
-    { tag: 'p', text: 'Approve sign-in on your phone. Expires in 01:59 (45 seconds / 45s).' },
+    { tag: 'p', wrapper: { tag: 'div', attrs: { contenteditable: 'false' } }, text: 'Approve sign-in on your phone. Expires in 01:59 (45 seconds / 45s).' },
     { tag: 'input', attrs: { type: 'password' }, value: 'SuperSecretPwd1', text: 'SuperSecretPwd1' },
     { tag: 'textarea', value: 'SecretNote', text: 'SecretNote' },
-    { tag: 'div', attrs: { contenteditable: 'true' }, text: 'EditableSecret' },
+    { tag: 'div', attrs: { contenteditable: 'true' }, text: 'EditableTrueSecret' },
+    { tag: 'div', attrs: { contenteditable: '' }, text: 'EditableEmptySecret' },
+    { tag: 'div', attrs: { contenteditable: 'plaintext-only' }, text: 'EditablePlainSecret' },
+    { tag: 'span', wrapper: { tag: 'div', attrs: { contenteditable: 'TRUE' } }, text: 'EditableInheritedSecret' },
     { tag: 'span', attrs: { 'aria-hidden': 'true' }, text: 'hidden-a' },
     { tag: 'span', style: { display: 'none' }, text: 'hidden-b' },
   ],
@@ -1144,20 +1189,68 @@ const base = runCase({
 });
 const tick = runCase({
   texts: [
-    { tag: 'p', text: 'Approve sign-in on your phone. Expires in 01:58 (44 seconds / 44s).' },
+    { tag: 'p', wrapper: { tag: 'div', attrs: { contenteditable: 'false' } }, text: 'Approve sign-in on your phone. Expires in 01:58 (44 seconds / 44s).' },
     { tag: 'input', attrs: { type: 'password' }, value: 'DifferentPwd2', text: 'DifferentPwd2' },
     { tag: 'textarea', value: 'ChangedNote', text: 'ChangedNote' },
-    { tag: 'div', attrs: { contenteditable: 'true' }, text: 'ChangedEditable' },
+    { tag: 'div', attrs: { contenteditable: 'true' }, text: 'ChangedEditableTrue' },
+    { tag: 'div', attrs: { contenteditable: '' }, text: 'ChangedEditableEmpty' },
+    { tag: 'div', attrs: { contenteditable: 'plaintext-only' }, text: 'ChangedEditablePlain' },
+    { tag: 'span', wrapper: { tag: 'div', attrs: { contenteditable: 'TRUE' } }, text: 'ChangedInherited' },
     { tag: 'span', attrs: { 'aria-hidden': 'true' }, text: 'hidden-c' },
     { tag: 'span', style: { display: 'none' }, text: 'hidden-d' },
   ],
   iframes: [{ src: 'https://other:pw@3ds.bank.example/challenge?token=OTHER_Q#frag2' }],
 });
+const ceFalseChanged = runCase({
+  texts: [
+    { tag: 'p', wrapper: { tag: 'div', attrs: { contenteditable: 'false' } }, text: 'Payment approved inside non-editable modal!' },
+  ],
+  iframes: [{ src: 'https://user:pass@3ds.bank.example/challenge?token=SECRET_Q#frag' }],
+});
 const approved = runCase({
   texts: [{ tag: 'p', text: 'Payment approved! Redirecting...' }],
   iframes: [],
 });
-console.log(JSON.stringify({ base, tick, approved }));
+const perf = runCase({
+  customNodes: (mkEl, body, nodes) => {
+    let cur = body;
+    for (let d = 0; d < 5; d++) cur = mkEl('div', { parent: cur });
+    const shared = cur;
+    for (let i = 0; i < 40; i++) {
+      nodes.push({ nodeType: 3, nodeValue: '   \n\t  ', parentElement: shared });
+    }
+    for (let i = 0; i < 50; i++) {
+      nodes.push({ nodeType: 3, nodeValue: 'item ' + i, parentElement: shared });
+    }
+  },
+});
+const cappedA = runCase({
+  customNodes: (mkEl, body, nodes) => {
+    const p = mkEl('p', { parent: body });
+    for (let i = 0; i < 4005; i++) {
+      nodes.push({ nodeType: 3, nodeValue: i < 4000 ? 'x' : 'tail-A', parentElement: p });
+    }
+  },
+});
+const cappedB = runCase({
+  customNodes: (mkEl, body, nodes) => {
+    const p = mkEl('p', { parent: body });
+    for (let i = 0; i < 4005; i++) {
+      nodes.push({ nodeType: 3, nodeValue: i < 4000 ? 'x' : 'tail-B', parentElement: p });
+    }
+  },
+});
+console.log(JSON.stringify({
+  base: base.result,
+  tick: tick.result,
+  ceFalseChanged: ceFalseChanged.result,
+  approved: approved.result,
+  perfClosest: perf.closestCalls,
+  perfStyle: perf.styleCalls,
+  cappedA: cappedA.result.contentHash,
+  cappedB: cappedB.result.contentHash,
+  cappedClosest: cappedA.closestCalls,
+}));
 "#;
     if let Ok(output) = std::process::Command::new("node")
         .arg("-e")
@@ -1173,16 +1266,29 @@ console.log(JSON.stringify({ base, tick, approved }));
         let parsed: Value = serde_json::from_slice(&output.stdout).unwrap();
         let base_hash = parsed["base"]["contentHash"].as_str().unwrap();
         let tick_hash = parsed["tick"]["contentHash"].as_str().unwrap();
+        let ce_false_hash = parsed["ceFalseChanged"]["contentHash"].as_str().unwrap();
         let approved_hash = parsed["approved"]["contentHash"].as_str().unwrap();
         assert_eq!(base_hash.len(), 16, "{parsed}");
         assert_eq!(
             base_hash, tick_hash,
-            "countdown tick + typing in inputs must NOT change contentHash: {parsed}"
+            "countdown tick + typing in inputs/contenteditable must NOT change contentHash: {parsed}"
+        );
+        assert_ne!(
+            base_hash, ce_false_hash,
+            "text inside contenteditable=\"false\" wrapper MUST be hashed: {parsed}"
         );
         assert_ne!(
             base_hash, approved_hash,
             "real visible text change MUST change contentHash: {parsed}"
         );
+        // Whitespace-only text nodes skip closest() completely; memoized _isHidden calls
+        // getComputedStyle at most once per unique element (body + 5 nested divs = 6).
+        assert_eq!(parsed["perfClosest"].as_u64(), Some(50), "{parsed}");
+        assert_eq!(parsed["perfStyle"].as_u64(), Some(6), "{parsed}");
+        // Non-empty scanned text nodes are capped at 4000.
+        assert_eq!(parsed["cappedA"], parsed["cappedB"], "{parsed}");
+        assert_eq!(parsed["cappedClosest"].as_u64(), Some(4000), "{parsed}");
+
         let base_iframe = parsed["base"]["iframeSig"].as_str().unwrap();
         let tick_iframe = parsed["tick"]["iframeSig"].as_str().unwrap();
         let approved_iframe = parsed["approved"]["iframeSig"].as_str().unwrap();
@@ -1193,6 +1299,9 @@ console.log(JSON.stringify({ base, tick, approved }));
         let raw_json = parsed.to_string();
         assert!(!raw_json.contains("SuperSecretPwd1"));
         assert!(!raw_json.contains("DifferentPwd2"));
-        assert!(!raw_json.contains("EditableSecret"));
+        assert!(!raw_json.contains("EditableTrueSecret"));
+        assert!(!raw_json.contains("EditableEmptySecret"));
+        assert!(!raw_json.contains("EditablePlainSecret"));
+        assert!(!raw_json.contains("EditableInheritedSecret"));
     }
 }

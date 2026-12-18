@@ -133,6 +133,7 @@ pub(crate) struct WatchArmed {
 /// Active watcher handle stored per bot in `Boxes::page_watches`. Dropping it immediately cancels the task.
 pub(crate) struct WatchHandle {
     pub(crate) id: u64,
+    pub(crate) armed_since_ms: i64,
     cancel: Option<oneshot::Sender<()>>,
 }
 
@@ -820,6 +821,7 @@ pub(crate) fn spawn_watch(
 
     WatchHandle {
         id: watch_id,
+        armed_since_ms,
         cancel: Some(cancel_tx),
     }
 }

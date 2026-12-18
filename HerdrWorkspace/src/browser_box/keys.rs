@@ -1131,20 +1131,30 @@ fn page_probe_expression(query: &PageProbeQuery) -> String {
     let hash_block = if query.include_content_hash {
         // Strictly read-only, in-page 64-bit FNV-1a hash of visible non-input text + sanitized iframe signature.
         // Never reads `.value` of form controls or contenteditable elements and never returns raw page text.
-        "const _skipSel = 'input,textarea,select,[contenteditable],script,style,noscript,svg,[aria-hidden=\"true\"],[hidden]';\
-         const _isHidden = (el) => { for (let c = el; c && c.nodeType === 1; c = c.parentElement) { if (c.hidden) return true; if (c.getAttribute && c.getAttribute('aria-hidden') === 'true') return true; if (typeof getComputedStyle === 'function') { const st = getComputedStyle(c); if (st && (st.display === 'none' || st.visibility === 'hidden')) return true; } } return false; };\
+        "const _skipSel = 'input,textarea,select,[contenteditable=\"\"],[contenteditable=\"true\"],[contenteditable=\"plaintext-only\"],script,style,noscript,svg,[aria-hidden=\"true\"],[hidden]';\
+         const _hid = new Map();\
+         const _isHidden = (el) => { const _chain = []; let _res = false; for (let c = el; c && c.nodeType === 1; c = c.parentElement) { if (_hid.has(c)) { _res = _hid.get(c); break; } _chain.push(c); if (c.hidden || (c.getAttribute && c.getAttribute('aria-hidden') === 'true')) { _res = true; break; } if (typeof getComputedStyle === 'function') { const st = getComputedStyle(c); if (st && (st.display === 'none' || st.visibility === 'hidden')) { _res = true; break; } } } for (let _k = 0; _k < _chain.length; _k++) _hid.set(_chain[_k], _res); return _res; };\
          let _contentHash = null;\
          if (document.body) {\
            let _vis = '';\
+           let _scanned = 0;\
+           const _maxNodes = 4000;\
+           const _maxChars = 131072;\
            const _w = document.createTreeWalker(document.body, 4);\
            let _n;\
            while ((_n = _w.nextNode())) {\
+             const _v = _n.nodeValue;\
+             if (!_v) continue;\
+             const _vt = _v.trim();\
+             if (!_vt) continue;\
+             if (++_scanned > _maxNodes) break;\
              const _p = _n.parentElement;\
              if (!_p) continue;\
+             if (_p.isContentEditable) continue;\
              if (typeof _p.closest === 'function' && _p.closest(_skipSel)) continue;\
              if (_isHidden(_p)) continue;\
-             const _v = _n.nodeValue;\
-             if (_v) _vis += ' ' + _v;\
+             _vis += ' ' + _vt;\
+             if (_vis.length >= _maxChars) { _vis = _vis.slice(0, _maxChars); break; }\
            }\
            const _norm = _vis.replace(/\\b\\d{1,2}:\\d{2}(?::\\d{2})?\\b/g, ' ').replace(/\\b\\d+\\s*(?:seconds?|secs?|s|minutes?|mins?|m)\\b/gi, ' ').replace(/\\s+/g, ' ').trim().toLowerCase();\
            let _h = 0xcbf29ce484222325n;\

@@ -1823,10 +1823,10 @@ impl Relay {
         if let Err(why) = super::cleanup::hold(&self.data, &self.bot, &wait) {
             return tool_error(id, &why);
         }
+        // Replace or clear any prior watch cleanly while serialized with the new hold.
+        self.boxes.cancel_page_watch(&self.bot);
         drop(guards);
         self.boxes.touch(&self.bot);
-        // Replace or clear any prior watch cleanly.
-        self.boxes.cancel_page_watch(&self.bot);
         #[cfg(test)]
         const ARM_WATCH_RETRY_DELAY: Duration = Duration::from_millis(15);
         #[cfg(not(test))]
@@ -1850,31 +1850,36 @@ impl Relay {
             let mut last_err = None;
             for attempt in 0..3 {
                 if attempt > 0 {
-                    if crate::desktop::controlled(&self.key)
-                        || crate::desktop::handback_seq(&self.key) > handback_seq
-                        || self.boxes.asked(&self.bot, since_ms).1
-                    {
+                    if !self.boxes.handoff_watch_still_valid(&self.data, &self.bot, &wait) {
+                        last_err = None;
                         break;
                     }
                     tokio::time::sleep(ARM_WATCH_RETRY_DELAY).await;
-                    if crate::desktop::controlled(&self.key)
-                        || crate::desktop::handback_seq(&self.key) > handback_seq
-                        || self.boxes.asked(&self.bot, since_ms).1
-                    {
+                    if !self.boxes.handoff_watch_still_valid(&self.data, &self.bot, &wait) {
+                        last_err = None;
                         break;
                     }
                 }
                 match self
                     .boxes
-                    .arm_page_watch(&self.data, &self.bot, spec.clone())
+                    .arm_page_watch_for_handoff(&self.data, &self.bot, &wait, spec.clone())
                     .await
                 {
-                    Ok(a) => {
+                    Ok(Some(a)) => {
                         armed_ok = Some(a);
                         last_err = None;
                         break;
                     }
+                    Ok(None) => {
+                        // Superseded by Take Control, handback, human reply, newer handoff, or newer watch.
+                        last_err = None;
+                        break;
+                    }
                     Err(why) => {
+                        if !self.boxes.handoff_watch_still_valid(&self.data, &self.bot, &wait) {
+                            last_err = None;
+                            break;
+                        }
                         last_err = Some(why);
                     }
                 }

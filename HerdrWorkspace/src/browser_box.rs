@@ -359,6 +359,12 @@ impl WaitingForPerson {
     pub(crate) fn is_expired(&self, now_ms: i64) -> bool {
         now_ms.saturating_sub(self.since_ms) >= WAITING_FOR_PERSON_TTL_MS
     }
+
+    pub(crate) fn matches_hold(&self, other: &Self) -> bool {
+        self.since_ms == other.since_ms
+            && self.handback_seq == other.handback_seq
+            && self.door_digest == other.door_digest
+    }
 }
 
 struct Running {
@@ -1107,12 +1113,62 @@ impl Boxes {
             .contains_key(bot)
     }
 
+    pub(crate) fn has_page_watch_since(&self, bot: &str, since_ms: i64) -> bool {
+        self.page_watches
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(bot)
+            .is_some_and(|h| h.armed_since_ms >= since_ms)
+    }
+
     pub(crate) fn cancel_page_watch(&self, bot: &str) -> bool {
         self.page_watches
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(bot)
             .is_some()
+    }
+
+    /// Cancels the active page watch for `bot` only if it was armed at or before `written_at_ms`
+    /// (`armed_since_ms <= written_at_ms`), matching `person_wrote_at` / `asked`.
+    /// Prevents a delayed pre-handoff queued message from cancelling a newer handoff's watch.
+    pub(crate) fn cancel_page_watch_at(&self, bot: &str, written_at_ms: i64) -> bool {
+        let mut map = self.page_watches.lock().unwrap_or_else(|e| e.into_inner());
+        if map
+            .get(bot)
+            .is_some_and(|h| h.armed_since_ms <= written_at_ms)
+        {
+            map.remove(bot).is_some()
+        } else {
+            false
+        }
+    }
+
+    /// Whether a `WaitingForPerson` handoff is still eligible for auto-watch arming/retry:
+    /// no active Take Control, no handback since `wait.handback_seq`, no human reply since
+    /// `wait.since_ms`, no newer watch already armed (`armed_since_ms >= wait.since_ms`),
+    /// and the stored handoff still matches `wait` (exact `since_ms`, `handback_seq`, `door_digest`).
+    pub(crate) fn handoff_watch_still_valid(
+        &self,
+        data: &Path,
+        bot: &str,
+        wait: &WaitingForPerson,
+    ) -> bool {
+        let screen_key = crate::desktop::Screen::Box {
+            bot: bot.to_string(),
+        }
+        .key();
+        if crate::desktop::controlled(&screen_key)
+            || crate::desktop::handback_seq(&screen_key) != wait.handback_seq
+            || self.asked(bot, wait.since_ms).1
+            || self.has_page_watch_since(bot, wait.since_ms)
+        {
+            return false;
+        }
+        cleanup::handoff(data, bot)
+            .ok()
+            .flatten()
+            .is_some_and(|current| current.matches_hold(wait))
     }
 
     pub(crate) fn take_page_watch_if(&self, bot: &str, watch_id: u64) -> bool {
@@ -1135,14 +1191,11 @@ impl Boxes {
         watch::WatchTimings::default()
     }
 
-    /// Arms a one-shot page-change watcher for `bot`, replacing any prior watch.
-    /// Takes a baseline snapshot over the existing read-only CDP session before returning.
-    pub(crate) async fn arm_page_watch(
-        self: &Arc<Self>,
-        data: &Path,
+    async fn probe_watch_baseline(
+        &self,
         bot: &str,
-        spec: watch::WatchSpec,
-    ) -> Result<watch::WatchArmed, String> {
+        spec: &watch::WatchSpec,
+    ) -> Result<watch::Baseline, String> {
         let initial_query = spec.probe_query(None);
         let baseline_tab = match self.probe_page(bot, initial_query).await? {
             keys::PageProbeOutcome::Tab(tab) => tab,
@@ -1150,15 +1203,22 @@ impl Boxes {
                 return Err("No active browser tab is available to watch.".into());
             }
         };
-        let baseline = watch::Baseline {
-            target_id: baseline_tab.target_id.clone(),
-            url: baseline_tab.url.clone(),
-            title: baseline_tab.title.clone(),
-            time_origin: baseline_tab.time_origin.clone(),
-            content_hash: baseline_tab.content_hash.clone(),
-            iframe_sig: baseline_tab.iframe_sig.clone(),
-        };
-        let timings = self.watch_timings();
+        Ok(watch::Baseline {
+            target_id: baseline_tab.target_id,
+            url: baseline_tab.url,
+            title: baseline_tab.title,
+            time_origin: baseline_tab.time_origin,
+            content_hash: baseline_tab.content_hash,
+            iframe_sig: baseline_tab.iframe_sig,
+        })
+    }
+
+    fn build_watch_armed(
+        data: &Path,
+        bot: &str,
+        spec: &watch::WatchSpec,
+        baseline: &watch::Baseline,
+    ) -> watch::WatchArmed {
         let on_reload = spec.watch_reload();
         let on_dom_change = spec.watch_dom_change();
         let mode = if spec.has_explicit_predicates() {
@@ -1180,6 +1240,29 @@ impl Boxes {
             watch::clean_inline(&baseline.title, 120),
             "(redacted)",
         );
+        watch::WatchArmed {
+            target_id: baseline.target_id.clone(),
+            baseline_url,
+            baseline_title,
+            timeout_seconds,
+            notify_on_timeout,
+            on_reload,
+            on_dom_change,
+            mode,
+        }
+    }
+
+    /// Arms a one-shot page-change watcher for `bot`, replacing any prior watch.
+    /// Takes a baseline snapshot over the existing read-only CDP session before returning.
+    pub(crate) async fn arm_page_watch(
+        self: &Arc<Self>,
+        data: &Path,
+        bot: &str,
+        spec: watch::WatchSpec,
+    ) -> Result<watch::WatchArmed, String> {
+        let baseline = self.probe_watch_baseline(bot, &spec).await?;
+        let timings = self.watch_timings();
+        let armed = Self::build_watch_armed(data, bot, &spec, &baseline);
 
         let screen_key = crate::desktop::Screen::Box {
             bot: bot.to_string(),
@@ -1191,7 +1274,7 @@ impl Boxes {
             .as_ref()
             .map_or_else(crate::history::now, |w| w.since_ms);
         let watch_id = self.watch_ids.fetch_add(1, Ordering::Relaxed) + 1;
-        let evaluator = watch::WatchEvaluator::new(spec, baseline.clone(), timings);
+        let evaluator = watch::WatchEvaluator::new(spec, baseline, timings);
         let handle = watch::spawn_watch(
             self.clone(),
             data.to_path_buf(),
@@ -1208,16 +1291,65 @@ impl Boxes {
             .unwrap_or_else(|e| e.into_inner())
             .insert(bot.to_string(), handle);
 
-        Ok(watch::WatchArmed {
-            target_id: baseline.target_id,
-            baseline_url,
-            baseline_title,
-            timeout_seconds,
-            notify_on_timeout,
-            on_reload,
-            on_dom_change,
-            mode,
-        })
+        Ok(armed)
+    }
+
+    /// Arms a one-shot page-change watcher for a specific `WaitingForPerson` handoff ONLY if
+    /// the handoff is still current (exact `since_ms`, `handback_seq`, `door_digest`), the person
+    /// has not taken control / handed back / replied, and no watch with `armed_since_ms >= wait.since_ms`
+    /// has already been armed concurrently.
+    /// Returns `Ok(None)` when superseded/aborted so callers never clobber a newer handoff's watch.
+    pub(crate) async fn arm_page_watch_for_handoff(
+        self: &Arc<Self>,
+        data: &Path,
+        bot: &str,
+        wait: &WaitingForPerson,
+        spec: watch::WatchSpec,
+    ) -> Result<Option<watch::WatchArmed>, String> {
+        if !self.handoff_watch_still_valid(data, bot, wait) {
+            return Ok(None);
+        }
+        let baseline = self.probe_watch_baseline(bot, &spec).await?;
+        let timings = self.watch_timings();
+        let armed = Self::build_watch_armed(data, bot, &spec, &baseline);
+
+        // Serialize final validation and insertion with cleanup::hold / release_handoff.
+        let _held = self.start_lock(bot).lock_owned().await;
+        let screen_key = crate::desktop::Screen::Box {
+            bot: bot.to_string(),
+        }
+        .key();
+        if crate::desktop::controlled(&screen_key)
+            || crate::desktop::handback_seq(&screen_key) != wait.handback_seq
+            || self.asked(bot, wait.since_ms).1
+            || !cleanup::handoff(data, bot)
+                .ok()
+                .flatten()
+                .is_some_and(|current| current.matches_hold(wait))
+        {
+            return Ok(None);
+        }
+        let mut map = self.page_watches.lock().unwrap_or_else(|e| e.into_inner());
+        if map
+            .get(bot)
+            .is_some_and(|h| h.armed_since_ms >= wait.since_ms)
+        {
+            return Ok(None);
+        }
+        let watch_id = self.watch_ids.fetch_add(1, Ordering::Relaxed) + 1;
+        let evaluator = watch::WatchEvaluator::new(spec, baseline, timings);
+        let handle = watch::spawn_watch(
+            self.clone(),
+            data.to_path_buf(),
+            bot.to_string(),
+            watch_id,
+            wait.handback_seq,
+            wait.since_ms,
+            evaluator,
+            timings,
+        );
+        map.insert(bot.to_string(), handle);
+        Ok(Some(armed))
     }
 
     async fn image_ready(&self, runtime: &Runtime) -> Result<(), String> {
@@ -2460,8 +2592,10 @@ static PERSON_WROTE: std::sync::LazyLock<std::sync::Mutex<std::collections::Hash
 
 /// The person sent `agent` a message. Nothing else marks this: a routine's run, a launch,
 /// a bot's own message, a goal or plan step all write tasks too, and none of them is the person asking.
-pub(crate) fn person_wrote(agent: &str) {
-    person_wrote_at(agent, crate::history::now());
+pub(crate) fn person_wrote(agent: &str) -> i64 {
+    let at = crate::history::now();
+    person_wrote_at(agent, at);
+    at
 }
 
 /// A delayed delivery must not overwrite a newer send.
@@ -2472,15 +2606,17 @@ pub(crate) fn person_wrote_at(agent: &str, created_at_ms: i64) {
     }
 }
 
-/// Cancels any active Browser Box page watch for the bot matching `bot_id` (if known) or `agent_name`.
-/// Called immediately when a human message is delivered to avoid duplicate page-change wakes.
+/// Cancels any active Browser Box page watch armed at or before `written_at_ms` for the bot matching
+/// `bot_id` (if known) or `agent_name`. Called when a human message is delivered to avoid duplicate
+/// page-change wakes without cancelling a newer watch armed after the message was created.
 pub(crate) fn cancel_page_watch_for_agent(
     w: &Workspace,
     bot_id: Option<&str>,
     agent_name: &str,
+    written_at_ms: i64,
 ) {
     if let Some(id) = bot_id {
-        w.browser_boxes.cancel_page_watch(id);
+        w.browser_boxes.cancel_page_watch_at(id, written_at_ms);
         return;
     }
     let Ok(db) = w.history.reader() else {
@@ -2491,7 +2627,7 @@ pub(crate) fn cancel_page_watch_for_agent(
             .iter()
             .find(|b| b.agent_name == agent_name || b.name == agent_name)
     {
-        w.browser_boxes.cancel_page_watch(&bot.id);
+        w.browser_boxes.cancel_page_watch_at(&bot.id, written_at_ms);
     }
 }
 

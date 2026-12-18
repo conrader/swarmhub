@@ -4178,3 +4178,178 @@ async fn hand_to_person_auto_watch_wakes_without_releasing_hold_and_pauses_durin
         "box stop must cancel active page watch"
     );
 }
+
+#[tokio::test]
+async fn hand_to_person_retry_abort_clears_watch_error_and_never_clobbers_newer_handoff() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    let bot = "relay-hand-retry-guard";
+    let r = rig(bot).await;
+    let _ = r.boxes.watch_timings.set(fast_watch_timings());
+    let key = crate::desktop::Screen::Box { bot: bot.into() }.key();
+
+    let human_replied = Arc::new(AtomicBool::new(false));
+    {
+        let human_replied = human_replied.clone();
+        r.boxes.set_asked(Arc::new(move |_, _| {
+            ("Operator".into(), human_replied.load(Ordering::SeqCst))
+        }));
+    }
+
+    #[derive(Clone, Copy)]
+    enum ProbeMode {
+        FailOnceThenOk,
+        AbortOnReplyDuringRetry,
+        AbortOnTakeControlDuringRetry,
+        SupersedeHandoffDuringRetry,
+    }
+
+    let mode = Arc::new(StdMutex::new(ProbeMode::FailOnceThenOk));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let held_control: Arc<StdMutex<Option<crate::desktop::Control>>> =
+        Arc::new(StdMutex::new(None));
+    let newer_handoff_slot: Arc<StdMutex<Option<crate::browser_box::WaitingForPerson>>> =
+        Arc::new(StdMutex::new(None));
+    {
+        let mode = mode.clone();
+        let calls = calls.clone();
+        let human_replied = human_replied.clone();
+        let held_control = held_control.clone();
+        let key = key.clone();
+        let data = r.data();
+        let newer_handoff_slot = newer_handoff_slot.clone();
+        let _ = r.boxes.page_probe.set(Arc::new(move |_, _| {
+            let n = calls.fetch_add(1, Ordering::SeqCst) + 1;
+            let cur_mode = *mode.lock().unwrap();
+            match cur_mode {
+                ProbeMode::FailOnceThenOk => {
+                    if n == 1 {
+                        Err("transient CDP hiccup".into())
+                    } else {
+                        Ok(fake_page_tab(
+                            "T1",
+                            "https://bank.example/2fa",
+                            "2FA",
+                            None,
+                            None,
+                        ))
+                    }
+                }
+                ProbeMode::AbortOnReplyDuringRetry => {
+                    if n == 1 {
+                        let human_replied = human_replied.clone();
+                        tokio::spawn(async move {
+                            tokio::time::sleep(Duration::from_millis(2)).await;
+                            human_replied.store(true, Ordering::SeqCst);
+                        });
+                    }
+                    Err("transient CDP hiccup".into())
+                }
+                ProbeMode::AbortOnTakeControlDuringRetry => {
+                    if n == 1 {
+                        let guard = crate::desktop::acquire(key.clone()).unwrap();
+                        *held_control.lock().unwrap() = Some(guard);
+                    }
+                    Err("transient CDP hiccup".into())
+                }
+                ProbeMode::SupersedeHandoffDuringRetry => {
+                    if n == 1 {
+                        let cur = cleanup::handoff(&data, bot).unwrap().unwrap();
+                        let newer = crate::browser_box::WaitingForPerson {
+                            since_ms: cur.since_ms + 5_000,
+                            handback_seq: cur.handback_seq,
+                            reason: Some("Newer handoff".into()),
+                            tab_index: cur.tab_index,
+                            door_digest: cur.door_digest,
+                        };
+                        cleanup::hold(&data, bot, &newer).unwrap();
+                        *newer_handoff_slot.lock().unwrap() = Some(newer);
+                        Err("transient CDP hiccup".into())
+                    } else {
+                        Ok(fake_page_tab(
+                            "T1",
+                            "https://bank.example/2fa",
+                            "2FA",
+                            None,
+                            None,
+                        ))
+                    }
+                }
+            }
+        }));
+    }
+
+    let mut c = r.open().await;
+    c.start().await;
+
+    // 1. Normal transient failure retries after ARM_WATCH_RETRY_DELAY and arms cleanly.
+    c.send(hand_to_person_call(1, Some("Retry succeeds"), None)).await;
+    let ok_retry: Value = serde_json::from_str(text_of(&c.recv().await)).unwrap();
+    assert_eq!(ok_retry["watching"], true, "{ok_retry}");
+    assert!(ok_retry["watch_error"].is_null(), "{ok_retry}");
+    assert!(calls.load(Ordering::SeqCst) >= 2);
+    assert!(r.boxes.has_page_watch(bot));
+    r.boxes.release_handoff(&r.data(), bot).await.unwrap();
+
+    // 2. Human reply arriving during retry sleep aborts retry AND clears watch_error (no false warning).
+    calls.store(0, Ordering::SeqCst);
+    *mode.lock().unwrap() = ProbeMode::AbortOnReplyDuringRetry;
+    c.send(hand_to_person_call(2, Some("Reply during retry"), None)).await;
+    let reply_abort: Value = serde_json::from_str(text_of(&c.recv().await)).unwrap();
+    assert_eq!(reply_abort["watching"], false, "{reply_abort}");
+    assert!(
+        reply_abort["watch_error"].is_null(),
+        "retry abort on human reply must clear watch_error: {reply_abort}"
+    );
+    assert!(
+        !reply_abort["message"]
+            .as_str()
+            .unwrap()
+            .contains("Warning: auto-watch could not be armed"),
+        "must not emit false watch_error warning: {reply_abort}"
+    );
+    assert!(!r.boxes.has_page_watch(bot));
+    human_replied.store(false, Ordering::SeqCst);
+    r.boxes.release_handoff(&r.data(), bot).await.unwrap();
+
+    // 3. Take Control during retry aborts retry AND clears watch_error.
+    calls.store(0, Ordering::SeqCst);
+    *mode.lock().unwrap() = ProbeMode::AbortOnTakeControlDuringRetry;
+    c.send(hand_to_person_call(3, Some("Take Control during retry"), None)).await;
+    let tc_abort: Value = serde_json::from_str(text_of(&c.recv().await)).unwrap();
+    assert_eq!(tc_abort["watching"], false, "{tc_abort}");
+    assert!(
+        tc_abort["watch_error"].is_null(),
+        "retry abort on Take Control must clear watch_error: {tc_abort}"
+    );
+    assert!(
+        !tc_abort["message"]
+            .as_str()
+            .unwrap()
+            .contains("Warning: auto-watch could not be armed"),
+        "must not emit false watch_error warning: {tc_abort}"
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert!(!r.boxes.has_page_watch(bot));
+    held_control.lock().unwrap().take();
+    r.boxes.release_handoff(&r.data(), bot).await.unwrap();
+
+    // 4. Newer handoff replacing WaitingForPerson during retry aborts cleanly without clobbering.
+    calls.store(0, Ordering::SeqCst);
+    *mode.lock().unwrap() = ProbeMode::SupersedeHandoffDuringRetry;
+    c.send(hand_to_person_call(4, Some("Old handoff"), None)).await;
+    let superseded: Value = serde_json::from_str(text_of(&c.recv().await)).unwrap();
+    assert_eq!(superseded["watching"], false, "{superseded}");
+    assert!(
+        superseded["watch_error"].is_null(),
+        "superseded handoff retry must clear watch_error: {superseded}"
+    );
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        1,
+        "stale retry must not probe again after handoff was superseded"
+    );
+    assert!(!r.boxes.has_page_watch(bot));
+    let expected_newer = newer_handoff_slot.lock().unwrap().clone();
+    assert_eq!(cleanup::handoff(&r.data(), bot).unwrap(), expected_newer);
+}

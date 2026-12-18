@@ -1099,3 +1099,143 @@ fn evaluator_on_dom_change_default_and_explicit_override() {
     let mut ev_pred = WatchEvaluator::new(spec_pred, base, instant_timings);
     assert_eq!(ev_pred.evaluate(t0, &changed), EvalAction::Continue);
 }
+
+#[tokio::test]
+async fn cancel_page_watch_at_ignores_pre_arm_and_cancels_at_or_after_arm() {
+    use crate::browser_box::{WaitingForPerson, cleanup, lifecycle_tests};
+
+    let dir = tempfile::tempdir().unwrap();
+    let bot = "watch-cancel-at";
+    lifecycle_tests::fake_cleanup_db(dir.path());
+    cleanup::begin(dir.path(), bot, "fixture", false, false).unwrap();
+    cleanup::started(dir.path(), bot).unwrap();
+
+    let armed_at: i64 = 1_700_000_000_000;
+    let wait = WaitingForPerson {
+        since_ms: armed_at,
+        handback_seq: 0,
+        reason: Some("Phone 2FA".into()),
+        tab_index: None,
+        door_digest: vec![9; 32],
+    };
+    cleanup::hold(dir.path(), bot, &wait).unwrap();
+
+    let boxes = Arc::new(Boxes::default());
+    let _ = boxes.watch_timings.set(fast_timings());
+    boxes.set_asked(Arc::new(|_, _| ("Operator".into(), false)));
+    let _ = boxes.page_probe.set(Arc::new(|_, _| {
+        Ok(tab(
+            "T1",
+            "https://accounts.example.com/2fa",
+            "2FA",
+            "complete",
+        ))
+    }));
+
+    let mut spec = default_spec(Some("Phone 2FA"));
+    spec.clear_waiting = Some(wait.clone());
+    boxes.arm_page_watch(dir.path(), bot, spec.clone()).await.unwrap();
+    assert!(boxes.has_page_watch(bot));
+    assert!(boxes.has_page_watch_since(bot, armed_at));
+    assert!(boxes.has_page_watch_since(bot, armed_at - 1));
+    assert!(!boxes.has_page_watch_since(bot, armed_at + 1));
+
+    // A delayed pre-handoff message (created before the watch was armed) MUST NOT cancel it.
+    assert!(!boxes.cancel_page_watch_at(bot, armed_at - 1));
+    assert!(!boxes.cancel_page_watch_at(bot, armed_at - 5_000));
+    assert!(boxes.has_page_watch(bot));
+
+    // A message created at the exact arm timestamp cancels it (matching `person_wrote_at` / `asked`).
+    assert!(boxes.cancel_page_watch_at(bot, armed_at));
+    assert!(!boxes.has_page_watch(bot));
+    assert!(!boxes.cancel_page_watch_at(bot, armed_at + 1));
+
+    // Re-arm and verify a post-arm message timestamp cancels it cleanly.
+    boxes.arm_page_watch(dir.path(), bot, spec).await.unwrap();
+    assert!(boxes.has_page_watch(bot));
+    assert!(boxes.cancel_page_watch_at(bot, armed_at + 42));
+    assert!(!boxes.has_page_watch(bot));
+}
+
+#[tokio::test]
+async fn arm_page_watch_for_handoff_refuses_to_clobber_newer_handoff_or_watch() {
+    use crate::browser_box::{WaitingForPerson, cleanup, lifecycle_tests};
+
+    let dir = tempfile::tempdir().unwrap();
+    let bot = "watch-no-clobber";
+    lifecycle_tests::fake_cleanup_db(dir.path());
+    cleanup::begin(dir.path(), bot, "fixture", false, false).unwrap();
+    cleanup::started(dir.path(), bot).unwrap();
+
+    let wait_old = WaitingForPerson {
+        since_ms: 1_700_000_000_000,
+        handback_seq: 0,
+        reason: Some("Old 2FA".into()),
+        tab_index: None,
+        door_digest: vec![1; 32],
+    };
+    let wait_new = WaitingForPerson {
+        since_ms: 1_700_000_005_000,
+        handback_seq: 0,
+        reason: Some("New 2FA".into()),
+        tab_index: None,
+        door_digest: vec![1; 32],
+    };
+    cleanup::hold(dir.path(), bot, &wait_old).unwrap();
+
+    let boxes = Arc::new(Boxes::default());
+    let _ = boxes.watch_timings.set(fast_timings());
+    boxes.set_asked(Arc::new(|_, _| ("Operator".into(), false)));
+
+    let supersede_mid_probe = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    {
+        let flag = supersede_mid_probe.clone();
+        let data = dir.path().to_path_buf();
+        let wait_new_clone = wait_new.clone();
+        let _ = boxes.page_probe.set(Arc::new(move |_, _| {
+            if flag.swap(false, Ordering::SeqCst) {
+                cleanup::hold(&data, bot, &wait_new_clone).unwrap();
+            }
+            Ok(tab("T1", "https://bank.example/2fa", "2FA", "complete"))
+        }));
+    }
+
+    // 1. Mid-probe handoff replacement: stale handoff must return Ok(None) and arm nothing.
+    supersede_mid_probe.store(true, Ordering::SeqCst);
+    let mut old_spec = default_spec(Some("Old 2FA"));
+    old_spec.clear_waiting = Some(wait_old.clone());
+    let res = boxes
+        .arm_page_watch_for_handoff(dir.path(), bot, &wait_old, old_spec.clone())
+        .await
+        .unwrap();
+    assert!(res.is_none(), "superseded handoff must not arm a watch");
+    assert!(!boxes.has_page_watch(bot));
+    assert_eq!(cleanup::handoff(dir.path(), bot).unwrap(), Some(wait_new.clone()));
+
+    // 2. Arm the newer handoff's watch cleanly, then prove old handoff cannot clobber it.
+    let mut new_spec = default_spec(Some("New 2FA"));
+    new_spec.clear_waiting = Some(wait_new.clone());
+    let armed_new = boxes
+        .arm_page_watch_for_handoff(dir.path(), bot, &wait_new, new_spec)
+        .await
+        .unwrap();
+    assert!(armed_new.is_some());
+    assert!(boxes.has_page_watch_since(bot, wait_new.since_ms));
+
+    let stale_retry = boxes
+        .arm_page_watch_for_handoff(dir.path(), bot, &wait_old, old_spec)
+        .await
+        .unwrap();
+    assert!(stale_retry.is_none());
+    assert!(boxes.has_page_watch_since(bot, wait_new.since_ms));
+
+    // 3. Even if the same handoff is still stored, an already-armed watch at >= since_ms is preserved.
+    let mut dup_spec = default_spec(Some("New 2FA"));
+    dup_spec.clear_waiting = Some(wait_new.clone());
+    let dup = boxes
+        .arm_page_watch_for_handoff(dir.path(), bot, &wait_new, dup_spec)
+        .await
+        .unwrap();
+    assert!(dup.is_none());
+    assert!(boxes.has_page_watch_since(bot, wait_new.since_ms));
+}
