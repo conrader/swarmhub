@@ -1006,23 +1006,6 @@ fn lock_ai(places: &Places, program: &Program) -> Result<AiOperation, Stop> {
     Ok(AiOperation(lock))
 }
 
-fn supported_ai_version(output: &str, id: &str) -> bool {
-    output.split_whitespace().any(|word| {
-        let version = word.trim_start_matches('v');
-        let core = if id == "opencode" {
-            version.split('+').next().unwrap_or(version)
-        } else {
-            version.split(['-', '+']).next().unwrap_or(version)
-        };
-        let mut parts = core.split('.').map(str::parse::<u64>);
-        match (parts.next(), parts.next(), parts.next(), parts.next()) {
-            (Some(Ok(major)), Some(Ok(minor)), Some(Ok(_)), None) =>
-                id != "opencode" || (major, minor) >= (2, 3),
-            _ => false,
-        }
-    })
-}
-
 fn override_name(program: &Program) -> &'static str {
     match program.id {
         "claude" => "SWARMHUB_CLAUDE_BIN",
@@ -1077,14 +1060,7 @@ fn ai_path(places: &Places, program: &Program, folders: &[PathBuf]) -> Option<Pa
 }
 
 fn valid_ai(program: &Program, executable: &Path, folders: &[PathBuf]) -> bool {
-    let path = joined(folders);
-    run_program(
-        executable,
-        &words(&["--version"]),
-        &[("PATH", &path), ("AGY_RAW", "1"), ("BROWSER", "/usr/bin/true")],
-        Duration::from_secs(3),
-    )
-        .is_ok_and(|ran| ran.ok && (supported_ai_version(&ran.out, program.id) || supported_ai_version(&ran.err, program.id)))
+    ai_versions::probe_version_direct(program.id, executable, folders).is_some()
 }
 
 fn add_ai(places: &Places, id: &str, folders: &[PathBuf]) -> Result<Vec<Value>, Stop> {
@@ -1814,18 +1790,31 @@ fn did_lines(said: &Value) -> Vec<String> {
 
 #[path = "service/ai_installer.rs"]
 mod ai_installer;
+#[path = "service/ai_versions.rs"]
+mod ai_versions;
 
 // MARK: The AI programs, for an app on another machine
 
 /// The same inventory for CLI and HTTP, without checking the service job or access key.
 fn ai_programs(places: &Places, folders: &[PathBuf]) -> Vec<Value> {
+    ai_programs_with_cache(places, folders, false)
+}
+
+fn ai_programs_with_cache(places: &Places, folders: &[PathBuf], use_cache: bool) -> Vec<Value> {
     PROGRAMS
         .iter()
         // An installed Gemini CLI can opt in through managed accounts only.
         .filter(|program| !retired(program) || ai_path(places, program, folders).is_some())
         .map(|program| {
             let candidate = ai_path(places, program, folders);
-            let path = candidate.as_deref().filter(|path| valid_ai(program, path, folders));
+            let installed_version = candidate.as_deref().and_then(|path| {
+                if use_cache {
+                    ai_versions::probe_installed_version(program, path, folders, true)
+                } else {
+                    ai_versions::probe_version_direct(program.id, path, folders)
+                }
+            });
+            let path = candidate.as_deref().filter(|_| installed_version.is_some());
             // The local inventory lists both executables, even before either has a template.
             let name = if retired(program) || PROGRAMS.iter().any(|p| p.id != program.id && !retired(p) && p.name == program.name) {
                 program.full
@@ -1835,6 +1824,10 @@ fn ai_programs(places: &Places, folders: &[PathBuf]) -> Vec<Value> {
             json!({
                 "id": program.id, "name": name, "full_name": program.full,
                 "installed": path.is_some(), "path": path,
+                "installed_version": installed_version,
+                "latest_version": Value::Null,
+                "update_available": false,
+                "can_update": path.is_some() && ai_versions::is_updatable_ai(program.id),
                 "template": program.template,
                 "template_written": places.templates.join(format!("{}.md", program.template)).is_file(),
                 "preparation_needed": (program.id == "codex" && path.is_some())
@@ -1850,15 +1843,24 @@ fn ai_programs(places: &Places, folders: &[PathBuf]) -> Vec<Value> {
 }
 
 /// The server's AI programs as `service status` lists them, with whether this server can install each.
-fn ai_inventory() -> Result<Value, Stop> {
+fn ai_inventory(use_cache: bool) -> Result<Value, Stop> {
     let places = Places::from_env()?;
     let folders = launch_folders(&places.home);
-    Ok(ai_inventory_at(&places, &folders))
+    Ok(ai_inventory_at_with_cache(&places, &folders, use_cache))
 }
 
 fn ai_inventory_at(places: &Places, folders: &[PathBuf]) -> Value {
-    let programs = ai_programs(places, folders);
-    json!({"programs": programs, "can_add_ai": true, "verified_install": true})
+    ai_inventory_at_with_cache(places, folders, false)
+}
+
+fn ai_inventory_at_with_cache(places: &Places, folders: &[PathBuf], use_cache: bool) -> Value {
+    let programs = ai_programs_with_cache(places, folders, use_cache);
+    json!({
+        "programs": programs,
+        "can_add_ai": true,
+        "verified_install": true,
+        "can_update_ai": true,
+    })
 }
 
 fn add_ai_with_receipt(places: &Places, id: &str) -> Result<Value, Stop> {
@@ -1882,6 +1884,7 @@ fn install_ai_at(places: &Places, program: &Program, folders: &[PathBuf]) -> Res
         let plan = ai_installer::plan(places, program, folders, candidate.as_deref())
             .ok_or_else(|| Stop::new("manual_install", program.how))?;
         ai_installer::install(plan, program, folders)?;
+        ai_versions::invalidate_installed_cache(program.id);
     }
     let preparation = register_ai(places, program, folders)?;
     let mut inventory = ai_inventory_at(places, folders);
@@ -1903,30 +1906,86 @@ fn ai_answer(result: Result<Value, Stop>) -> axum::response::Response {
     use axum::response::IntoResponse;
     match result {
         Ok(view) => axum::Json(view).into_response(),
-        Err(stop) => (
-            axum::http::StatusCode::CONFLICT,
-            axum::Json(json!({"error": stop.message, "kind": stop.kind})),
-        )
-            .into_response(),
+        Err(stop) => {
+            let status = if stop.kind == "unsupported_update" {
+                axum::http::StatusCode::BAD_REQUEST
+            } else {
+                axum::http::StatusCode::CONFLICT
+            };
+            (
+                status,
+                axum::Json(json!({"error": stop.message, "kind": stop.kind})),
+            )
+                .into_response()
+        }
     }
 }
 
-async fn ai_inventory_route(axum::extract::State(w): axum::extract::State<crate::Workspace>) -> axum::response::Response {
+#[derive(Deserialize, Default)]
+struct AiInventoryQuery {
+    #[serde(default)]
+    refresh: Option<String>,
+}
+
+impl AiInventoryQuery {
+    fn wants_refresh(&self) -> bool {
+        self.refresh
+            .as_deref()
+            .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes"))
+    }
+}
+
+async fn ai_inventory_route(
+    axum::extract::State(w): axum::extract::State<crate::Workspace>,
+    axum::extract::Query(query): axum::extract::Query<AiInventoryQuery>,
+) -> axum::response::Response {
     use axum::response::IntoResponse;
+    let refresh = query.wants_refresh();
     let mut result = tokio::task::spawn_blocking(move || {
-        let mut inventory = ai_inventory()?;
+        let mut inventory = ai_inventory(!refresh)?;
         crate::ai_accounts::add_inventory(w.history.file(), &mut inventory)
             .map_err(|error| Stop::failed(error.to_string()))?;
         Ok(inventory)
     }).await.unwrap_or_else(|_| Err(Stop::failed("The server could not look.")));
     if let Ok(inventory) = &mut result {
+        ai_versions::enrich_inventory(inventory, refresh).await;
+        crate::ai_accounts::add_account_support(inventory).await;
+    }
+    ai_answer(result).into_response()
+}
+
+async fn ai_update_route(
+    axum::extract::State(w): axum::extract::State<crate::Workspace>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    if let Err(stop) = ai_versions::reject_non_updatable(&id) {
+        return ai_answer(Err(stop)).into_response();
+    }
+    let _guard = crate::ai_accounts::MUTATION.lock().await;
+    let id_for_block = id.clone();
+    let mut result = tokio::task::spawn_blocking(move || {
+        let places = Places::from_env()?;
+        let folders = launch_folders(&places.home);
+        let receipt = ai_versions::update_cli_at(&places, &id_for_block, &folders)?;
+        let mut inventory = ai_inventory_at(&places, &folders);
+        crate::ai_accounts::add_inventory(w.history.file(), &mut inventory)
+            .map_err(|error| Stop::failed(error.to_string()))?;
+        inventory["update"] = receipt.to_json();
+        Ok(inventory)
+    })
+    .await
+    .unwrap_or_else(|_| Err(Stop::failed("The server could not update it.")));
+    if let Ok(inventory) = &mut result {
+        ai_versions::invalidate_latest_cache(&id).await;
+        ai_versions::enrich_inventory(inventory, false).await;
         crate::ai_accounts::add_account_support(inventory).await;
     }
     ai_answer(result).into_response()
 }
 
 /// `GET /api/ais`: what `service status` says about the AI programs here. `POST /api/ais/{id}` registers one
-/// that is installed (`service add-ai`). `POST /api/ais/{id}/install` installs a verified artifact when supported and registers the program. Signing in is `ai_sign_in.rs`: the server runs the program's own login, and the app shows it.
+/// that is installed (`service add-ai`). `POST /api/ais/{id}/install` installs a verified artifact when supported and registers the program. `POST /api/ais/{id}/update` safely updates an allowlisted CLI (`antigravity`, `codex`, `claude`) without interrupting active bot sessions. Signing in is `ai_sign_in.rs`: the server runs the program's own login, and the app shows it.
 pub(crate) fn routes() -> axum::Router<crate::Workspace> {
     use axum::routing::{get, post};
     axum::Router::new()
@@ -1945,6 +2004,7 @@ pub(crate) fn routes() -> axum::Router<crate::Workspace> {
                 install_ai(&places, &id)
             }).await.unwrap_or_else(|_| Err(Stop::failed("The server could not install it."))))
         }))
+        .route("/api/ais/{id}/update", post(ai_update_route))
 }
 
 /// `swarmhub-herdr service status|install|remove`. (`run` is taken before this: it becomes the server.)
@@ -2881,5 +2941,45 @@ mod tests {
             safe_core_files_paths(Path::new(&format!("{}/", canon.display()))),
             vec![canon.to_str().unwrap().to_owned()]
         );
+    }
+
+    #[test]
+    fn ai_inventory_reports_installed_versions_and_rejects_disallowed_update_with_400() {
+        let scratch = tempfile::tempdir().unwrap();
+        let places = places(scratch.path());
+        let bin = scratch.path().join("tools");
+        fs::create_dir_all(&bin).unwrap();
+        for (file, out) in [
+            ("agy", "1.6.1"),
+            ("codex", "codex-cli 0.177.3"),
+            ("claude", "2.1.239 (Claude Code)"),
+            ("opencode2", "opencode 2.3.2"),
+        ] {
+            let path = bin.join(file);
+            fs::write(&path, format!("#!/bin/sh\necho '{out}'\n")).unwrap();
+            fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let inv = ai_inventory_at(&places, &[bin]);
+        assert_eq!(inv["can_update_ai"], true);
+        let find_prog = |id: &str| {
+            inv["programs"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|p| p["id"] == id)
+                .unwrap()
+                .clone()
+        };
+        assert_eq!(find_prog("antigravity")["installed_version"], "1.6.1");
+        assert_eq!(find_prog("antigravity")["can_update"], true);
+        assert_eq!(find_prog("codex")["installed_version"], "0.177.3");
+        assert_eq!(find_prog("codex")["can_update"], true);
+        assert_eq!(find_prog("claude")["installed_version"], "2.1.239");
+        assert_eq!(find_prog("claude")["can_update"], true);
+        assert_eq!(find_prog("opencode")["installed_version"], "2.3.2");
+        assert_eq!(find_prog("opencode")["can_update"], false);
+
+        let resp = ai_answer(Err(ai_versions::reject_non_updatable("opencode").unwrap_err()));
+        assert_eq!(resp.status(), axum::http::StatusCode::BAD_REQUEST);
     }
 }

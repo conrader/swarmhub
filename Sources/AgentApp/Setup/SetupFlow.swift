@@ -164,7 +164,7 @@ struct SetupFlow: Equatable {
         return usable.filter { $0.state == .signedIn } + usable.filter { $0.state != .signedIn }
     }
     /// "Your AIs" can be left: at least one AI is installed and signed in (or added where nothing can tell).
-    var aiMutationWorking: Bool { aiRows?.contains { $0.state == .working } == true }
+    var aiMutationWorking: Bool { aiRows?.contains { $0.state == .working || $0.isUpdating } == true }
     var assignmentAIRows: [HerdrAIRow] {
         guard herdrReady, !aiOfferNeedsRefresh, !aiMutationWorking else { return [] }
         return usableAIs

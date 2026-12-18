@@ -112,6 +112,13 @@ enum WizardCopy {
     static let aiAdd = "Add"
     static let aiRetryPreparation = "Retry preparation"
     static let aiSignIn = "Sign in"
+    static let aiUpdate = "Update"
+    static let aiUpdating = "Updating…"
+    static let aiCheckUpdates = "Check for Updates"
+    static func aiVersion(_ version: String) -> String { "v\(version)" }
+    static func aiUpdateAvailable(from: String, to: String) -> String { "Update available: \(from) → \(to)" }
+    static func aiUpdateAccessibility(_ name: String, to version: String) -> String { "Update \(name) to \(version)" }
+    static func aiUpdated(_ name: String) -> String { "Updated \(name)." }
     static func aiDetected(_ name: String) -> String { "\(name) is signed in. Continue to choose your bot’s AI." }
     static let aiUnverified = "Sign-in couldn’t be verified. You can continue, but your first message may require sign-in."
     static let aiRefreshFailed = "Couldn’t confirm the connection. Check again before continuing."
@@ -203,7 +210,9 @@ enum WizardCopy {
                  localHeader, sshHeader, addressHeader, localIntro, localSetupIntro, sshIntro, addressIntro, details, connected("This Mac"), canRun("One", count: 1), canRun("One and Two", count: 2),
                  nothingHere(port: 8787), nothingElse, setUpTitle, serviceItem, serviceDetail, coreItem, coreDetail, coreThere, folderItem, folderDetail, answersItem, answersDetail, whatWasDone, setUpNote,
                  setUp, settingUp, fetching, fetchingDetail, installing, installingDetail, setUpFailed, portBusy(8787), portMoved(from: 8787, to: 8788), aiTitle, aiIntro("This Mac"), aiChecking,
-                 aiAgain, aiInstall, aiAdd, aiRetryPreparation, aiSignIn, aiReadyNote, aiNeedOne, noAIsYet, noAIsTitle, noAIsDetail, aiState(.notInstalled(canInstall: false, how: "Install One.")),
+                 aiAgain, aiInstall, aiAdd, aiRetryPreparation, aiSignIn, aiUpdate, aiUpdating, aiCheckUpdates,
+                 aiVersion("1.6.1"), aiUpdateAvailable(from: "1.5.25", to: "1.6.1"), aiUpdateAccessibility("One", to: "1.6.1"), aiUpdated("One"),
+                 aiReadyNote, aiNeedOne, noAIsYet, noAIsTitle, noAIsDetail, aiState(.notInstalled(canInstall: false, how: "Install One.")),
                  aiState(.notAdded), aiState(.signedOut(canSignIn: false)), aiState(.signedIn), aiState(.unknown(canSignIn: false)), mainTitle, mainIntro, reading("This Mac"), mainChoice, mainNew, mainExisting("Ada", isMain: true),
                  mainExisting("Ada", isMain: false), name, instructions, instructionsPrompt, avatar, avatarHelp, program, model, defaultModel("One"), runsOn("This Mac"),
                  keeps("Ada", server: "This Mac", isMain: true), keeps("Ada", server: "This Mac", isMain: false), nameMissing, nameTaken("Ada"), programMissing, suggestedName,

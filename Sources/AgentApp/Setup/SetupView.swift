@@ -56,7 +56,7 @@ struct SetupView: View {
                             }
                             SetupHerdrStep(flow: $flow, testing: testing, remoteProgress: remoteProgress, test: testHerdr)
                         }
-                    case .ais: SetupAIsStep(flow: $flow, reading: readingAIs, install: installAI, add: addAI, signIn: signInAI, again: { failure = nil; readAIs(refreshOffer: true, retryRoutes: true) }, unavailableMutations: unavailableAIMutations)
+                    case .ais: SetupAIsStep(flow: $flow, reading: readingAIs, install: installAI, add: addAI, signIn: signInAI, again: { failure = nil; readAIs(refreshOffer: true, retryRoutes: true, refreshVersions: true) }, update: updateAI, checkUpdates: { failure = nil; readAIs(refreshOffer: false, retryRoutes: true, refreshVersions: true) }, unavailableMutations: unavailableAIMutations)
                             .disabled(readingAIs)
                     case .mainBot: SetupMainBotStep(flow: $flow, submit: leaveMainBot)
                     case .moreBots: SetupMoreBotsStep(flow: $flow)
@@ -357,7 +357,7 @@ struct SetupView: View {
 
     /// "Your AIs": reads each AI of the server again, and with `refreshOffer` first what the server offers (an AI
     /// installed or added since has a template now). An offer failure leaves Check again available.
-    private func readAIs(refreshOffer: Bool = false, retryRoutes: Bool = false) {
+    private func readAIs(refreshOffer: Bool = false, retryRoutes: Bool = false, refreshVersions: Bool = false) {
         guard flow.step == .ais, refreshOffer || !flow.aiMutationWorking,
               let server = flow.herdrServer else { return }
         let generation = UUID(), draft = flow.herdr
@@ -382,7 +382,7 @@ struct SetupView: View {
                     return
                 }
             }
-            let rows = await store.readServerAIs(on: server, key: flow.herdrKey, offer: flow.herdrOffer)
+            let rows = await store.readServerAIs(on: server, key: flow.herdrKey, offer: flow.herdrOffer, refresh: refreshVersions)
             guard !closed, aiGeneration == generation, flow.step == .ais, flow.herdrServer == server else { return }
             if retryRoutes { unavailableAIMutations = [] }
             flow.apply(.aiRows(rows))
@@ -391,6 +391,46 @@ struct SetupView: View {
 
     private func installAI(_ row: HerdrAIRow) { changeAI(row, mutation: .install) }
     private func addAI(_ row: HerdrAIRow) { changeAI(row, mutation: .add) }
+
+    /// Updates one allowlisted AI CLI on the server in-place without interrupting active bot sessions.
+    private func updateAI(_ row: HerdrAIRow) {
+        guard flow.step == .ais, !readingAIs, !flow.aiOfferNeedsRefresh, !flow.aiMutationWorking,
+              !unavailableAIMutations.contains(.update), row.canStartUpdate,
+              let server = flow.herdrServer,
+              var client = try? store.herdrClient(for: server, token: flow.herdrKey) else { return }
+        let draft = flow.herdr
+        let generation = UUID()
+        client.beforeMutation = {
+            guard !closed, aiGeneration == generation, flow.step == .ais, flow.herdrServer == server, flow.herdr == draft else {
+                throw CancellationError()
+            }
+        }
+        aiGeneration = generation
+        var working = row
+        working.beginUpdate()
+        flow.apply(.aiRow(working))
+        failure = nil
+        Task {
+            do {
+                let answer = try await client.updateServerAI(row.id)
+                if server.kind == .local { store.serverAIRevision += 1 }
+                guard !closed, aiGeneration == generation, flow.step == .ais, flow.herdrServer == server, flow.herdr == draft else { return }
+                working.applyUpdateResult(answer)
+                flow.apply(.aiRow(working))
+            } catch {
+                guard !closed, aiGeneration == generation, flow.step == .ais, flow.herdrServer == server, flow.herdr == draft else { return }
+                var failed = row
+                if (error as? HerdrClient.Failure)?.isMissingAIMutationRoute == true {
+                    unavailableAIMutations.insert(.update)
+                    failed.updateStatus = nil
+                    failure = nil
+                } else {
+                    failed.failUpdate(error.localizedDescription)
+                }
+                flow.apply(.aiRow(failed))
+            }
+        }
+    }
 
     /// Installs or adds one AI on the server, then reads them all again.
     private func changeAI(_ row: HerdrAIRow, mutation: HerdrAIRow.Mutation) {
@@ -403,6 +443,8 @@ struct SetupView: View {
             guard row.canAdd, row.state == .notAdded || row.needsPreparationRetry else { return }
         case .install:
             guard case .notInstalled(canInstall: true, _) = row.state else { return }
+        case .update:
+            return
         }
         let draft = flow.herdr
         let generation = UUID()
@@ -419,6 +461,7 @@ struct SetupView: View {
                 let answer = switch mutation {
                 case .add: try await client.addServerAI(row.id)
                 case .install: try await client.installServerAI(row.id)
+                case .update: try await client.updateServerAI(row.id)
                 }
                 if server.kind == .local { store.serverAIRevision += 1 }
                 guard !closed, aiGeneration == generation, flow.step == .ais, flow.herdrServer == server, flow.herdr == draft else { return }

@@ -17,11 +17,13 @@ struct SetupAIsStep: View {
         return rows.isEmpty ? WizardCopy.aiMissing : WizardCopy.aiUnverified
     }
 
-    /// What the buttons do (`SetupView`): install, add and sign in one AI, and read them all again.
+    /// What the buttons do (`SetupView`): install, add, sign in and update one AI, and read them all again.
     let install: (HerdrAIRow) -> Void
     let add: (HerdrAIRow) -> Void
     let signIn: (HerdrAIRow) -> Void
     let again: () -> Void
+    var update: (HerdrAIRow) -> Void = { _ in }
+    var checkUpdates: (() -> Void)? = nil
     var unavailableMutations: Set<HerdrAIRow.Mutation> = []
 
     var body: some View {
@@ -45,13 +47,17 @@ struct SetupAIsStep: View {
                         SettingsPaneButton(title: "Software Update…", pane: .updates)
                     }
                     ForEach(rows) { row in
-                        SetupAIRowView(row: row, install: install, add: add, signIn: signIn)
+                        SetupAIRowView(row: row, install: install, add: add, signIn: signIn, update: update)
                             .disabled(flow.aiOfferNeedsRefresh || flow.aiMutationWorking)
                     }
-                    HStack {
+                    HStack(spacing: 8) {
                         Spacer()
+                        if let checkUpdates, rows.contains(where: { $0.canUpdate || $0.installedVersion != nil }) {
+                            Button(WizardCopy.aiCheckUpdates, action: checkUpdates).controlSize(.small)
+                                .disabled(rows.contains { $0.state == .working || $0.state == .checking || $0.isUpdating })
+                        }
                         Button(WizardCopy.aiAgain, action: again).controlSize(.small)
-                            .disabled(rows.contains { $0.state == .working || $0.state == .checking })
+                            .disabled(rows.contains { $0.state == .working || $0.state == .checking || $0.isUpdating })
                     }.padding(.top, 4)
                 } else {
                     StatusCard(kind: .working, title: WizardCopy.aiChecking)
@@ -67,19 +73,33 @@ struct SetupAIRowView: View {
     let install: (HerdrAIRow) -> Void
     let add: (HerdrAIRow) -> Void
     let signIn: (HerdrAIRow) -> Void
+    var update: (HerdrAIRow) -> Void = { _ in }
 
     var body: some View {
         HStack(alignment: .center, spacing: 10) {
             mark.frame(width: 22)
             VStack(alignment: .leading, spacing: 2) {
-                Text(row.name).font(.body.weight(.semibold))
+                HStack(spacing: 6) {
+                    Text(row.name).font(.body.weight(.semibold))
+                    if let version = row.installedVersion {
+                        Text(WizardCopy.aiVersion(version))
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
+                }
                 Text(status).font(.callout).foregroundStyle(.secondary).textSelection(.enabled)
                     .fixedSize(horizontal: false, vertical: true)
+                updateBadge
                 AIPreparationDetails(steps: row.preparation)
             }
             Spacer(minLength: 8)
             if row.canAdd && row.needsPreparationRetry && row.state != .notAdded && row.state != .working {
                 Button(WizardCopy.aiRetryPreparation) { add(row) }
+            }
+            if row.updateAvailable, row.canStartUpdate {
+                let target = row.latestVersion ?? ""
+                Button(WizardCopy.aiUpdate) { update(row) }
+                    .accessibilityLabel(WizardCopy.aiUpdateAccessibility(row.name, to: target))
             }
             action
         }
@@ -87,7 +107,26 @@ struct SetupAIRowView: View {
         .accessibilityElement(children: .contain).accessibilityLabel(row.name + ": " + status)
     }
 
+    @ViewBuilder private var updateBadge: some View {
+        if case .updating = row.updateStatus {
+            Text(WizardCopy.aiUpdating).font(.caption).foregroundStyle(.secondary)
+        } else if case .updated(let message) = row.updateStatus {
+            Label(message, systemImage: "checkmark.circle.fill")
+                .font(.caption).foregroundStyle(AppColor.good)
+                .fixedSize(horizontal: false, vertical: true)
+        } else if case .failed(let message) = row.updateStatus {
+            Label(message, systemImage: "exclamationmark.triangle.fill")
+                .font(.caption).foregroundStyle(AppColor.caution)
+                .fixedSize(horizontal: false, vertical: true)
+        } else if row.updateAvailable, let installed = row.installedVersion, let latest = row.latestVersion {
+            Label(WizardCopy.aiUpdateAvailable(from: installed, to: latest), systemImage: "arrow.down.circle")
+                .font(.caption.weight(.medium)).foregroundStyle(AppColor.plum)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
     private var status: String {
+        if row.isUpdating { return WizardCopy.aiUpdating }
         switch row.state {
         case .working, .checking, .notInstalled: return WizardCopy.aiState(row.state)
         default:
@@ -98,14 +137,18 @@ struct SetupAIRowView: View {
     }
 
     @ViewBuilder private var mark: some View {
-        switch row.state {
-        case .checking, .working: ProgressView().controlSize(.small)
-        case _ where row.needsPreparationRetry || row.preparationUnverified: symbol("exclamationmark.triangle.fill", AppColor.caution)
-        case .signedIn: symbol("checkmark.circle.fill", AppColor.good)
-        case .unknown: symbol("questionmark.circle", .secondary)
-        case .signedOut: symbol("key", AppColor.caution)
-        case .failed: symbol("exclamationmark.triangle.fill", AppColor.caution)
-        case .notInstalled, .notAdded: symbol("minus.circle", .secondary)
+        if row.isUpdating {
+            ProgressView().controlSize(.small)
+        } else {
+            switch row.state {
+            case .checking, .working: ProgressView().controlSize(.small)
+            case _ where row.needsPreparationRetry || row.preparationUnverified: symbol("exclamationmark.triangle.fill", AppColor.caution)
+            case .signedIn: symbol("checkmark.circle.fill", AppColor.good)
+            case .unknown: symbol("questionmark.circle", .secondary)
+            case .signedOut: symbol("key", AppColor.caution)
+            case .failed: symbol("exclamationmark.triangle.fill", AppColor.caution)
+            case .notInstalled, .notAdded: symbol("minus.circle", .secondary)
+            }
         }
     }
 
