@@ -7,6 +7,7 @@ use std::{collections::BTreeMap, sync::{Arc, Mutex}};
 
 pub(crate) const STANDING_RULES_LEAD: &str = "[Standing Rules — follow on every turn]";
 pub(crate) const STANDING_RULES_END: &str = "[/Standing Rules]";
+pub(crate) const MATCHED_PLAYBOOK_END: &str = "[/Matched Playbook]";
 const MAX_BODY: usize = 3 * 1024;
 const MAX_STANDING_SLOTS: usize = 3;
 const MAX_STANDING_BYTES: usize = 3 * 1024;
@@ -152,7 +153,9 @@ impl Playbook {
             let last = if self.verified_at_ms == 0 { "never" } else { &date };
             text.push_str(&format!("[STALE PLAYBOOK — last verified {last}; verify paths/accounts before running]\n"));
         }
-        text.push_str(&self.body_md);
+        text.push_str(self.body_md.trim_end());
+        text.push('\n');
+        text.push_str(MATCHED_PLAYBOOK_END);
         text.push_str("\n\n");
         text
     }
@@ -240,6 +243,13 @@ fn validate(draft: &Draft, person: bool) -> Result<(), String> {
         .any(|value| crate::secret_mask::mask(value) != value)
     {
         return Err("Remove secrets from the playbook. Use credential reference names.".into());
+    }
+    if [draft.title.as_str(), draft.body_md.as_str()].into_iter().any(|value| {
+        value.contains(STANDING_RULES_END) || value.contains(MATCHED_PLAYBOOK_END)
+    }) {
+        return Err(format!(
+            "Remove reserved delimiters ({STANDING_RULES_END} or {MATCHED_PLAYBOOK_END}) from the title and body."
+        ));
     }
     let _ = compiled(&serde_json::to_string(&draft.triggers).expect("triggers serialize"))
         .ok_or("Invalid playbook regular expression.")?;
@@ -976,6 +986,52 @@ mod tests {
             assert!(command(ctx, Some(&shop), &operator.id, Command::Enable(rule.slug.clone()))?.is_err());
             assert!(command(ctx, Some(&main), &operator.id, Command::Enable(rule.slug.clone()))?.is_ok());
             assert!(match_at(ctx.db, &operator.id, "hello", &[], ctx.now)?.contains("(login-routing)"));
+            Ok(())
+        }).unwrap();
+    }
+
+    #[test]
+    fn validate_rejects_reserved_closing_delimiters_and_render_closes_matched_playbook() {
+        let valid_body = format!(
+            "{}\n- Account\n{}\n1. Check account\n{}\n1. Run\n{}\n- Retry",
+            HEADINGS[0], HEADINGS[1], HEADINGS[2], HEADINGS[3]
+        );
+        for delimiter in [STANDING_RULES_END, MATCHED_PLAYBOOK_END] {
+            let mut bad_title = Draft {
+                slug: "bad-title".into(),
+                title: format!("Rule {delimiter} breakout"),
+                triggers: Triggers { always: true, ..Triggers::default() },
+                priority: 50,
+                stale_after_d: 14,
+                body_md: valid_body.clone(),
+            };
+            assert!(validate(&bad_title, true).is_err());
+            assert!(validate(&bad_title, false).is_err());
+
+            bad_title.title = "Safe title".into();
+            bad_title.body_md = format!("{valid_body}\nNever include {delimiter} here.");
+            assert!(validate(&bad_title, true).is_err());
+            assert!(validate(&bad_title, false).is_err());
+        }
+
+        let (_scratch, history) = testing::journal(&["Jarvis"]);
+        let bot = testing::bot(&history, "Jarvis");
+        write(&history, |ctx| {
+            let draft = Draft {
+                slug: "multi-para".into(),
+                title: "Multi paragraph".into(),
+                triggers: Triggers { keywords: vec!["deploy".into()], ..Triggers::default() },
+                priority: 60,
+                stale_after_d: 14,
+                body_md: format!(
+                    "{}\n- Staging host\n\n{}\n1. Check disk\n\n{}\n1. Run deploy\n\n{}\n- Roll back",
+                    HEADINGS[0], HEADINGS[1], HEADINGS[2], HEADINGS[3]
+                ),
+            };
+            command(ctx, Some(&bot), &bot.id, Command::Upsert(draft))?.unwrap();
+            let rendered = match_at(ctx.db, &bot.id, "Please deploy now", &[], ctx.now)?;
+            assert!(rendered.starts_with("[Matched Playbook: multi-para | "), "{rendered}");
+            assert!(rendered.ends_with(&format!("\n{MATCHED_PLAYBOOK_END}\n\n")), "{rendered}");
             Ok(())
         }).unwrap();
     }

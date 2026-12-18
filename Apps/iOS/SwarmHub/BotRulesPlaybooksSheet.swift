@@ -14,6 +14,20 @@ struct BotRulesPlaybooksSheet: View {
     @State private var error: String?
     @State private var editor: EditorTarget?
 
+    private enum SaveError: LocalizedError {
+        case disconnected
+        case connectionChanged
+
+        var errorDescription: String? {
+            switch self {
+            case .disconnected:
+                "Not connected to the workspace server. Reconnect and try again."
+            case .connectionChanged:
+                "The workspace connection changed. Close and reopen Rules & Playbooks to continue."
+            }
+        }
+    }
+
     private struct EditorTarget: Identifiable {
         let id = UUID()
         var playbook: BotPlaybook?
@@ -56,7 +70,7 @@ struct BotRulesPlaybooksSheet: View {
     var body: some View {
         NavigationStack {
             List {
-                if let error {
+                if let error, playbooks != nil {
                     Section {
                         Label(error, systemImage: "exclamationmark.triangle")
                             .foregroundStyle(.red)
@@ -72,6 +86,20 @@ struct BotRulesPlaybooksSheet: View {
                             Spacer()
                         }
                         .padding(.vertical, 12)
+                    }
+                } else if playbooks == nil {
+                    Section {
+                        ContentUnavailableView {
+                            Label("Unable to Load Rules & Playbooks", systemImage: "exclamationmark.triangle")
+                        } description: {
+                            Text(error ?? SaveError.disconnected.errorDescription ?? "Unable to reach the workspace server.")
+                        } actions: {
+                            Button("Retry") {
+                                Task { await reload() }
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .disabled(loading || store.api == nil)
+                        }
                     }
                 } else if let playbooks, playbooks.isEmpty {
                     Section {
@@ -216,7 +244,14 @@ struct BotRulesPlaybooksSheet: View {
     }
 
     private func reload() async {
-        guard connection == store.connectionID, let api = store.api else { return }
+        guard connection == store.connectionID else {
+            error = SaveError.connectionChanged.errorDescription
+            return
+        }
+        guard let api = store.api else {
+            error = SaveError.disconnected.errorDescription
+            return
+        }
         loading = true
         error = nil
         defer { loading = false }
@@ -228,11 +263,17 @@ struct BotRulesPlaybooksSheet: View {
     }
 
     private func save(_ draft: BotPlaybookDraft, replacing original: BotPlaybook?) async throws {
-        guard connection == store.connectionID, let api = store.api else { return }
+        guard connection == store.connectionID else {
+            throw SaveError.connectionChanged
+        }
+        guard let api = store.api else {
+            throw SaveError.disconnected
+        }
         saving = true
         error = nil
         defer { saving = false }
         var saved = try await api.upsertPlaybook(botID: bot.id, draft: draft)
+        apply(saved)
         if original?.enabled == false && saved.enabled {
             saved = try await api.setPlaybookEnabled(
                 botID: bot.id,
@@ -240,12 +281,19 @@ struct BotRulesPlaybooksSheet: View {
                 enabled: false,
                 isFleet: saved.isFleet
             )
+            apply(saved)
         }
-        apply(saved)
     }
 
     private func toggle(_ item: BotPlaybook, enabled: Bool) async {
-        guard connection == store.connectionID, let api = store.api else { return }
+        guard connection == store.connectionID else {
+            error = SaveError.connectionChanged.errorDescription
+            return
+        }
+        guard let api = store.api else {
+            error = SaveError.disconnected.errorDescription
+            return
+        }
         saving = true
         error = nil
         defer { saving = false }

@@ -172,4 +172,125 @@ struct PlaybookModelsTests {
         """)
         #expect(stripped == "Actual message body")
     }
+
+    @Test func stripsMultiParagraphMatchedPlaybooksAndUnclosedStandingRules() throws {
+        // Explicit [/Matched Playbook] envelope with multi-paragraph freeform body + Standing Rules
+        let delimited = """
+        [Standing Rules — follow on every turn]
+        ### 2FA Routing (route-2fa)
+        Check Vault first.
+
+        Second paragraph of standing rule.
+        [/Standing Rules]
+
+        [Matched Playbook: custom-freeform | verified 2026-04-01]
+        First freeform paragraph.
+
+        Second freeform paragraph without headings.
+        [/Matched Playbook]
+
+        [Message from the bot Jarvis, passed on by SwarmHub] ask #42
+        Please confirm the invoice total.
+        """
+        let passed = HerdrPassedOn(delimited)
+        #expect(passed.body == "Please confirm the invoice total.")
+
+        // Legacy unclosed multi-paragraph structured [Matched Playbook: ...] with blank lines between sections
+        let legacyStructured = """
+        [Standing Rules — follow on every turn]
+        ### Login Rule (login-rule)
+        Use Chrome Work profile.
+        [/Standing Rules]
+
+        [Matched Playbook: runstage-render-clip | verified 2026-04-01]
+        [STALE PLAYBOOK — last verified 2026-04-01; verify paths/accounts before running]
+        ## Canonical State
+        - Account: runstage_prod.
+
+        ## Preflight
+        1. Confirm balance.
+
+        ## Steps
+        1. Run CLI runner.
+
+        Extra step note.
+
+        ## Known Error Recovery
+        - Re-auth on 401.
+
+        Render clip 9 now.
+        """
+        #expect(HerdrPassedOn.strippingInjectedGuidance(legacyStructured) == "Render clip 9 now.")
+
+        // Standalone [Matched Playbook: ...] (single-paragraph, multi-paragraph legacy, and closed)
+        #expect(HerdrPassedOn.strippingInjectedGuidance("""
+        [Matched Playbook: solo | verified 2026-04-01]
+        Use the CLI runner.
+        """) == "")
+        #expect(HerdrPassedOn.strippingInjectedGuidance("""
+        [Matched Playbook: solo-multi | verified 2026-04-01]
+        ## Canonical State
+        - Account: prod
+
+        ## Steps
+        1. Run deploy
+        """) == "")
+        #expect(HerdrPassedOn.strippingInjectedGuidance("""
+        [Matched Playbook: solo-closed | verified 2026-04-01]
+        Paragraph 1.
+
+        Paragraph 2.
+        [/Matched Playbook]
+        """) == "")
+
+        // Unclosed [Standing Rules ...] must not leak trailing paragraphs
+        #expect(HerdrPassedOn.strippingInjectedGuidance("""
+        [Standing Rules — follow on every turn]
+        ### Rule One (r1)
+        Never leak rule one.
+
+        ### Rule Two (r2)
+        Never leak rule two.
+        """) == "")
+
+        // Unclosed [Standing Rules ...] followed by an unmistakable exchange header jumps to the exchange
+        let unclosedBeforeExchange = """
+        [Standing Rules — follow on every turn]
+        ### Rule One (r1)
+        Truncated rule without closing tag.
+
+        [Message from the bot Jarvis, passed on by SwarmHub] tell #99
+        Build is green.
+        """
+        #expect(HerdrPassedOn(unclosedBeforeExchange).body == "Build is green.")
+
+        // BotExchangeInfo strips injected guidance from message.content
+        let exchangeMessage = ChatMessage(
+            role: .system,
+            content: """
+            [Standing Rules — follow on every turn]
+            ### Rule One (r1)
+            Check Vault.
+            [/Standing Rules]
+
+            [Matched Playbook: billing | verified 2026-04-01]
+            ## Canonical State
+            - Billing portal
+
+            ## Steps
+            1. Open invoices
+            [/Matched Playbook]
+
+            Please pay invoice #108.
+            """,
+            metadata: [
+                "herdrExchangeFrom": "Jarvis",
+                "herdrExchangeTo": "Operator",
+                "herdrExchangeKind": "ask",
+                "herdrExchangeID": "108",
+            ]
+        )
+        let exchangeInfo = try #require(BotExchangeInfo(message: exchangeMessage))
+        #expect(exchangeInfo.body == "Please pay invoice #108.")
+    }
 }

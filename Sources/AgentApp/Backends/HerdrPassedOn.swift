@@ -17,25 +17,136 @@ struct HerdrPassedOn: Equatable, Sendable {
     /// Words that are shown as they are (the app's own line about a message a bot sent).
     init(words: String) { body = words.trimmingCharacters(in: .whitespacesAndNewlines) }
 
+    private static let standingRulesLead = "[Standing Rules"
+    private static let standingRulesEnd = "[/Standing Rules]"
+    private static let matchedPlaybookLead = "[Matched Playbook: "
+    private static let matchedPlaybookEnd = "[/Matched Playbook]"
+    private static let playbookHeadings = [
+        "## Canonical State",
+        "## Preflight",
+        "## Steps",
+        "## Known Error Recovery",
+    ]
+
+    private static func isUnmistakableBlockStart(_ paragraph: String) -> Bool {
+        let prefixes = [
+            "[SwarmHub message #",
+            "[Message from ",
+            "[Answer from ",
+            "[Report from ",
+            "[Request from ",
+            "[Open hand-off, from SwarmHub]",
+            "[From SwarmHub]",
+            "[SwarmHub ",
+            "[SwarmHub]",
+            "[Planned check-in",
+            "[Mission cycle ",
+            "[Goal step ",
+            "FIRST run: ",
+            "Messages from other bots (no reply needed):",
+            "SwarmHub notices (no reply needed):",
+            "Open hand-offs given back to you after your session ended (they need your report):",
+            "Read the full task with MCP bot_delivery_read",
+            standingRulesLead,
+            matchedPlaybookLead,
+        ]
+        return prefixes.contains { paragraph.hasPrefix($0) }
+    }
+
+    private static func stripLeadingMatchedPlaybook(_ trimmed: String) -> String {
+        guard trimmed.hasPrefix(matchedPlaybookLead) else { return trimmed }
+        let searchStart = trimmed.index(trimmed.startIndex, offsetBy: matchedPlaybookLead.count)
+        let nextLead = trimmed.range(of: matchedPlaybookLead, range: searchStart..<trimmed.endIndex)
+        if let close = trimmed.range(of: matchedPlaybookEnd),
+           nextLead == nil || close.lowerBound < nextLead!.lowerBound
+        {
+            return String(trimmed[close.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+
+        // Legacy unclosed `[Matched Playbook: ...]` fallback (pre-delimiter rows).
+        let parts = trimmed.components(separatedBy: "\n\n")
+        guard parts.count >= 2 else { return "" }
+
+        for index in 1..<parts.count {
+            let candidate = parts[index]
+            if candidate == "---" { break }
+            if isUnmistakableBlockStart(candidate)
+                && !candidate.hasPrefix(matchedPlaybookLead)
+                && !candidate.hasPrefix("[STALE PLAYBOOK")
+            {
+                return parts[index...].joined(separator: "\n\n").trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+        }
+
+        var index = 0
+        while index < parts.count && parts[index].hasPrefix(matchedPlaybookLead) {
+            let headerParagraph = parts[index]
+            let isStructured = headerParagraph.contains("\n## Canonical State")
+                || (index + 1 < parts.count && parts[index + 1].hasPrefix("## Canonical State"))
+                || (index + 2 < parts.count
+                    && parts[index + 1].hasPrefix("[STALE PLAYBOOK")
+                    && parts[index + 2].hasPrefix("## Canonical State"))
+            index += 1
+
+            if let nextPlaybook = parts[index...].firstIndex(where: { $0.hasPrefix(matchedPlaybookLead) }) {
+                index = nextPlaybook
+                continue
+            }
+
+            if index < parts.count && parts[index].hasPrefix("[STALE PLAYBOOK") {
+                index += 1
+            }
+
+            if isStructured {
+                var nextHeadingSlot = headerParagraph.contains("\n## Canonical State") ? 1 : 0
+                while index < parts.count && nextHeadingSlot < playbookHeadings.count {
+                    let remainingHeadings = playbookHeadings[nextHeadingSlot...]
+                    if let matchedOffset = remainingHeadings.indices.first(where: { hIdx in
+                        parts[index].hasPrefix(playbookHeadings[hIdx])
+                    }) {
+                        index += 1
+                        nextHeadingSlot = matchedOffset + 1
+                    } else if let futureHeadingIdx = parts[(index + 1)...].firstIndex(where: { part in
+                        remainingHeadings.contains(where: { part.hasPrefix($0) })
+                    }) {
+                        index = futureHeadingIdx
+                    } else {
+                        break
+                    }
+                }
+            }
+        }
+        guard index < parts.count else { return "" }
+        return parts[index...].joined(separator: "\n\n").trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
     /// Strips leading `[Standing Rules — follow on every turn] ... [/Standing Rules]` and
     /// `[Matched Playbook: ...]` blocks if workspace prompt prefixes ever appear in displayed text.
     static func strippingInjectedGuidance(_ text: String) -> String {
         var result = text
         while true {
             let trimmed = result.trimmingCharacters(in: .whitespacesAndNewlines)
-            if trimmed.hasPrefix("[Standing Rules") {
-                if let end = trimmed.range(of: "[/Standing Rules]") {
+            if trimmed.hasPrefix(standingRulesLead) {
+                if let end = trimmed.range(of: standingRulesEnd) {
                     result = String(trimmed[end.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
                     continue
                 }
-                if let split = trimmed.range(of: "\n\n") {
-                    result = String(trimmed[split.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+                // Unclosed `[Standing Rules ...]` block: jump only to the next unmistakable block start,
+                // never leaking trailing rule paragraphs.
+                let parts = trimmed.components(separatedBy: "\n\n")
+                if let nextBlock = parts.indices.dropFirst().first(where: { index in
+                    let candidate = parts[index]
+                    return isUnmistakableBlockStart(candidate) && !candidate.hasPrefix(standingRulesLead)
+                }) {
+                    result = parts[nextBlock...].joined(separator: "\n\n").trimmingCharacters(in: .whitespacesAndNewlines)
                     continue
                 }
                 return ""
             }
-            if trimmed.hasPrefix("[Matched Playbook: "), let split = trimmed.range(of: "\n\n") {
-                result = String(trimmed[split.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.hasPrefix(matchedPlaybookLead) {
+                let next = stripLeadingMatchedPlaybook(trimmed)
+                if next == result { return result }
+                result = next
                 continue
             }
             return result

@@ -266,10 +266,27 @@ pub(crate) fn first_message_with_playbook(
     }
     let keep_lead = |msg: &str| !base.contains(preserve_lead) || msg.contains(preserve_lead);
     let try_prefix = |prefix: &str| -> Option<String> {
-        let matched = format!("{prefix}{task}");
+        let matched = if outbox {
+            if let Some((accept, body)) =
+                task.split_once('\n').filter(|(line, _)| line.starts_with("FIRST run: "))
+            {
+                format!("{accept}\n{prefix}{body}")
+            } else {
+                format!("{prefix}{task}")
+            }
+        } else {
+            format!("{prefix}{task}")
+        };
         first_message_with_dynamic(&matched, instructions, hints, dynamic, outbox)
             .ok()
             .filter(|msg| keep_lead(msg))
+            .or_else(|| {
+                dynamic.filter(|d| !d.is_empty()).and_then(|_| {
+                    first_message_with_dynamic(&matched, instructions, hints, None, outbox)
+                        .ok()
+                        .filter(|msg| keep_lead(msg))
+                })
+            })
     };
     if let Some(msg) = try_prefix(playbook) {
         return Ok(msg);
@@ -568,7 +585,7 @@ fn person_playbook(history: &History, key: &str, record: Option<i64>) -> Option<
     let db = history.db().ok()?;
     let crate::bots::Who::Bot(bot) = crate::bots::of_launch(&db, key).ok()? else { return None };
     let task: String = db.query_row(
-        "SELECT text FROM journal WHERE id=?1 AND task_origin='user' AND kind='task'",
+        "SELECT text FROM journal WHERE id=?1 AND kind='task' AND (task_origin='user' OR detail='steer')",
         [record], |row| row.get(0),
     ).ok()?;
     crate::bots::playbooks::match_turn(&db, &bot.id, &task, &[]).ok().filter(|text| !text.is_empty())
@@ -1574,5 +1591,107 @@ mod tests {
         assert!(composed_standing_only.contains(crate::bots::playbooks::STANDING_RULES_LEAD));
         assert!(composed_standing_only.contains(NOTE_LEAD));
         assert!(!composed_standing_only.contains("[Matched Playbook: big-cond"));
+    }
+
+    #[test]
+    fn turn_one_outbox_drops_large_dynamic_before_standing_rules() {
+        let instructions = format!("Bot standing instructions. {}", "i".repeat(3_500));
+        let standing_notes = format!("{NOTE_LEAD} for the bot \"Operator\"] {}", "n".repeat(6_500));
+        let dynamic = format!("{} {}", crate::bots::notes::DYNAMIC_LEAD, "d".repeat(4_000));
+        let standing_rules = format!(
+            "{}\n### 2FA routing (two-factor)\n{}\n{}\n\n",
+            crate::bots::playbooks::STANDING_RULES_LEAD,
+            "Always route 2FA codes via Vault. ".repeat(60),
+            crate::bots::playbooks::STANDING_RULES_END,
+        );
+        let outbox_task = "FIRST run: swarmhub-herdr bot accept 77\n[Message from the bot Jarvis, passed on by SwarmHub] handoff #77\nInspect the billing portal.";
+
+        let base = first_message_with_dynamic(
+            outbox_task,
+            &instructions,
+            &[standing_notes.as_str()],
+            Some(dynamic.as_str()),
+            true,
+        )
+        .unwrap();
+        assert!(base.starts_with("FIRST run: swarmhub-herdr bot accept 77\n"));
+        assert!(base.contains(NOTE_LEAD));
+        assert!(base.contains(crate::bots::notes::DYNAMIC_LEAD));
+
+        let composed = first_message_with_playbook(
+            outbox_task,
+            &standing_rules,
+            &instructions,
+            &[standing_notes.as_str()],
+            Some(dynamic.as_str()),
+            true,
+            NOTE_LEAD,
+        )
+        .unwrap();
+        assert!(core::validate_task(&composed).is_ok());
+        assert!(composed.starts_with("FIRST run: swarmhub-herdr bot accept 77\n"), "{composed}");
+        assert!(composed.contains(crate::bots::playbooks::STANDING_RULES_LEAD), "{composed}");
+        assert!(composed.contains("Always route 2FA codes via Vault."), "{composed}");
+        assert!(composed.contains(NOTE_LEAD), "{composed}");
+        assert!(
+            !composed.contains(crate::bots::notes::DYNAMIC_LEAD),
+            "dynamic_note must be dropped before Standing Rules on outbox=true",
+        );
+
+        // Also when instructions are empty and outbox=true with a large dynamic block,
+        // dynamic is still dropped before Standing Rules while keeping NOTE_LEAD.
+        let big_notes = format!("{NOTE_LEAD} for the bot \"Operator\"] {}", "n".repeat(9_500));
+        let no_inst = first_message_with_playbook(
+            outbox_task,
+            &standing_rules,
+            "",
+            &[big_notes.as_str()],
+            Some(dynamic.as_str()),
+            true,
+            NOTE_LEAD,
+        )
+        .unwrap();
+        assert!(core::validate_task(&no_inst).is_ok());
+        assert!(no_inst.starts_with("FIRST run: swarmhub-herdr bot accept 77\n"), "{no_inst}");
+        assert!(no_inst.contains(crate::bots::playbooks::STANDING_RULES_LEAD), "{no_inst}");
+        assert!(no_inst.contains(NOTE_LEAD), "{no_inst}");
+        assert!(
+            !no_inst.contains(crate::bots::notes::DYNAMIC_LEAD),
+            "dynamic_note must be dropped before Standing Rules when instructions are empty",
+        );
+    }
+
+    #[test]
+    fn person_playbook_matches_queued_steer_rows_at_dequeue_time() {
+        let (_scratch, history) = crate::bots::testing::journal(&["Operator"]);
+        let bot = crate::bots::testing::bot(&history, "Operator");
+        let launch_key = "steer-launch-key";
+        let steer_id: i64 = {
+            let db = history.db().unwrap();
+            db.execute(
+                "INSERT INTO journal (launch_key, core_id, address, created_ms, agent, kind, state, text, at_ms)
+                 VALUES (?1, 'core-1', 't-1', 100, ?2, 'task', 'sent', 'initial', 100)",
+                params![launch_key, bot.agent_name],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO bot_playbooks (bot_id, slug, title, triggers_json, priority, body_md, verified_at_ms, stale_after_d, enabled, version)
+                 VALUES (?1, 'always-vault', 'Always Vault', '{\"always\":true}', 80, 'Check Vault first.', 0, 14, 1, 1)",
+                [&bot.id],
+            )
+            .unwrap();
+            db.query_row(
+                "INSERT INTO journal (core_id, address, created_ms, agent, kind, state, text, detail, at_ms)
+                 VALUES ('core-1', 't-1', 100, ?1, 'task', 'pending', 'Please check status.', 'steer', 200)
+                 RETURNING id",
+                [&bot.agent_name],
+                |row| row.get(0),
+            )
+            .unwrap()
+        };
+
+        let injected = person_playbook(&history, launch_key, Some(steer_id)).unwrap();
+        assert!(injected.contains(crate::bots::playbooks::STANDING_RULES_LEAD), "{injected}");
+        assert!(injected.contains("Check Vault first."), "{injected}");
     }
 }

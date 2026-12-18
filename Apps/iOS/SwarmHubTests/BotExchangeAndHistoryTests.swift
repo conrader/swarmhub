@@ -1091,4 +1091,60 @@ private final class FastHistoryProtocol: URLProtocol, @unchecked Sendable {
     #expect(exchangeLines.count == 1)
     #expect(exchangeLines[0].exchange?.from == "Jarvis")
     #expect(exchangeLines[0].exchange?.body == "Please inspect the billing page.")
+
+    // Multi-paragraph freeform [Matched Playbook: ... [/Matched Playbook] + [Standing Rules] ahead of plain person text
+    let closedMultiParagraphRaw = """
+    [Standing Rules — follow on every turn]
+    ### 2FA Routing (two-factor)
+    Always check Vault first.
+    [/Standing Rules]
+
+    [Matched Playbook: custom-freeform | verified 2026-04-01]
+    First custom paragraph.
+
+    Second custom paragraph without headings.
+    [/Matched Playbook]
+
+    Please file the Q2 VAT return.
+    """
+    let closedLines = Transcript.lines(
+        from: HistoryPage.Item(id: 203, kind: "task", state: "sent", text: closedMultiParagraphRaw, atMs: 2200),
+        receiverName: "Operator"
+    )
+    #expect(closedLines.count == 1)
+    #expect(closedLines[0].role == .person)
+    #expect(closedLines[0].text == "Please file the Q2 VAT return.")
+
+    // Standalone closed [Matched Playbook] becomes a compact system line rather than a person bubble
+    let standaloneClosedPlaybook = """
+    [Matched Playbook: solo | verified 2026-04-01]
+    Paragraph 1.
+
+    Paragraph 2.
+    [/Matched Playbook]
+    """
+    let standalonePlaybookLines = Transcript.lines(
+        from: HistoryPage.Item(id: 204, kind: "task", state: "sent", text: standaloneClosedPlaybook, atMs: 2300),
+        receiverName: "Operator"
+    )
+    #expect(standalonePlaybookLines.count == 1)
+    #expect(standalonePlaybookLines[0].role == .system)
+    #expect(standalonePlaybookLines[0].text == "Matched playbook")
+
+    // Unclosed multi-paragraph [Standing Rules] must never leak trailing rule paragraphs as a person bubble
+    let unclosedStandingRules = """
+    [Standing Rules — follow on every turn]
+    ### Rule One (r1)
+    Never leak rule one.
+
+    ### Rule Two (r2)
+    Never leak rule two.
+    """
+    let unclosedLines = Transcript.lines(
+        from: HistoryPage.Item(id: 205, kind: "task", state: "sent", text: unclosedStandingRules, atMs: 2400),
+        receiverName: "Operator"
+    )
+    #expect(unclosedLines.count == 1)
+    #expect(unclosedLines[0].role == .system)
+    #expect(unclosedLines[0].text == "Standing rules")
 }

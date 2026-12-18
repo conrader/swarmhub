@@ -3271,8 +3271,10 @@ async fn steer_turn(w: Workspace, (address, created): (String, u64), body: Steer
         let record = record_steer_task(&w, arrival, client_id, &hello.core.id, &agent, &masked, &files)?;
         if transport.protocol == dispatch::structured::Protocol::Acp {
             // No ACP steer. Queue against the exact session, never a successor bot.
+            // Store raw `&text` (not playbook-prefixed `&prompt`) because `deliver_person`
+            // injects Standing Rules / matched playbooks at dequeue time via `warm::send`.
             if let Err(error) = w.history.enqueue_person_pending_with_triage(
-                None, &hello.core.id, &agent, record, &prompt, false,
+                None, &hello.core.id, &agent, record, &text, false,
             ) {
                 set_steer_task_state(&w.history, record, "not_sent")?;
                 return Err(ApiError::Storage(error).recorded(record));
