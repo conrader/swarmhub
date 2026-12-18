@@ -1340,7 +1340,7 @@ private func awaitSemaphore(_ semaphore: DispatchSemaphore, timeoutSeconds: Time
         case "/api/history/c1/s3/300":
             return (200, #"{"items":[{"id":3,"kind":"reply","state":"sent","text":"Session 3 msg","at_ms":300}],"before":null}"#)
         case "/api/bots":
-            return (200, #"{"bots":[{"id":"b1","name":"Jarvis","agent_name":"jarvis-1","main":true,"template":"codex","model":"","instructions":"","latest_session":{"core":"c1","address":"s3","created_ms":300}}],"main":"b1"}"#)
+            return (200, #"{"bots":[{"id":"b1","name":"Jarvis","agent_name":"jarvis-1","main":true,"template":"codex","model":"","instructions":"","projects":[],"unread":0,"read_through":0,"latest_session":{"core":"c1","address":"s3","created_ms":300}}],"main":"b1"}"#)
         case "/api/workspace":
             return (200, #"{"core":"c1","agents":[],"templates":[]}"#)
         default:

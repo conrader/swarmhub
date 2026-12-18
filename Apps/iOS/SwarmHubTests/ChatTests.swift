@@ -441,7 +441,7 @@ private struct TranscriptFixtureView: View {
 
     let lookup = Task { await f.store.refreshReceipt(item, for: "a", in: f.connection) }
     let history = try await f.next("/api/history/c/t1/1")
-    #expect(history.request.url?.query == "before=18")
+    #expect(history.request.url?.query == "before=18&markup=0")
     history.finish(#"{"items":[{"id":17,"kind":"task","state":"start_not_observed","text":"Keep this draft.","at_ms":17}],"before":null}"#)
     await lookup.value
     let api = try #require(f.store.api)
@@ -462,7 +462,7 @@ private struct TranscriptFixtureView: View {
     let item = try #require(f.store.chats["a"]?.outbox.first)
     let read = Task { await f.store.refreshReceipt(item, for: chatBot.id, in: f.connection) }
     let pending = try await f.next("/api/history/c/t1/1")
-    #expect(pending.request.url?.query == "before=12")
+    #expect(pending.request.url?.query == "before=12&markup=0")
     let next = Task { await f.store.refreshChatIdentity(chatBot, in: f.connection) }
     try await f.next("/api/workspace").finish(f.workspace.replacingOccurrences(of: "t1", with: "t2"))
     try await f.next("/api/history/c/t2/1").finish(#"{"items":[{"id":90,"kind":"reply","text":"current session","state":"sent","at_ms":90}],"before":90}"#)
@@ -583,7 +583,7 @@ private struct TranscriptFixtureView: View {
     #expect(receipt.taskID == 42 && receipt.session == chatSession && receipt.delivery == .queued)
     let check = Task { await restored.refreshReceipt(receipt, for: "a", in: restored.connectionID) }
     let lookup = try await f.next("/api/history/c/t1/1")
-    #expect(lookup.request.url?.query == "before=43")
+    #expect(lookup.request.url?.query == "before=43&markup=0")
     lookup.finish(#"{"items":[{"id":42,"kind":"task","state":"sent","text":"queued","at_ms":42}],"before":null}"#)
     await check.value
     #expect(MobileStore(api: api, journalDirectory: f.directory).chats["a"]?.outbox.isEmpty == true)
@@ -931,11 +931,11 @@ private struct TranscriptFixtureView: View {
 
     let track = Task { await f.store.trackReceipts(in: f.connection) }
     let firstCheck = try await f.next("/api/history/c/t1/1")
-    #expect(firstCheck.request.url?.query == "before=22")
+    #expect(firstCheck.request.url?.query == "before=22&markup=0")
     firstCheck.finish(#"{"items":[{"id":21,"kind":"task","state":"pending","text":"queued on old core","at_ms":21}],"before":null}"#)
 
     let finalCheck = try await f.next("/api/history/c/t1/1")
-    #expect(finalCheck.request.url?.query == "before=22")
+    #expect(finalCheck.request.url?.query == "before=22&markup=0")
     finalCheck.finish(#"{"items":[{"id":21,"kind":"task","state":"pending","text":"queued on old core","at_ms":21}],"before":null}"#)
 
     await track.value
