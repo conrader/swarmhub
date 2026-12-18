@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.8.231 (build 265)
+
+- Jumps directly to and highlights the exact unsent or pending message when opening an item from Needs Attention, loading older history pages when needed.
+- Fixes `OSStatus -50` errors when opening relative Markdown links by resolving workspace, skill, and library file and media links inside the app instead of handing them off to the system URL handler.
+- Speeds up visible bot replies with immediate human-message dispatch, a warm idle-reaped Antigravity ACP fast-answer pool, and flicker-free live draft handoff when final replies commit.
+- Fixes structured Antigravity ACP and Codex RPC live turn blockers including unconditional active-task cleanup on completion or error, review-helper credential/MCP isolation, and fail-closed Codex `writable_roots` enforcement.
+- Pairs with workspace server 0.2.138.
+
 ## 0.8.230 (build 264)
 
 - Fixes bot renames losing integration permissions by atomically migrating all seven per-bot grant tables (Gmail, Google Drive, Google Calendar, WhatsApp, Telegram, LINE, and WeChat) and active messaging drafts to the renamed bot ID.
