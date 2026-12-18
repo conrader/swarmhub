@@ -191,6 +191,8 @@ pub struct Archive {
 pub struct Page {
     pub items: Vec<Item>,
     pub before: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub more: Option<bool>,
 }
 
 impl Item {
@@ -792,8 +794,20 @@ impl History {
         created: u64,
         before: Option<i64>,
     ) -> rusqlite::Result<Page> {
-        let mut statement = db.prepare(&format!(
-            "SELECT journal.id, CASE WHEN kind='artifact' AND page_id IS NOT NULL THEN 'page' ELSE kind END, state,
+        Self::page_from_with_options(db, core_id, address, created, before, None, 30)
+    }
+
+    pub(crate) fn page_from_with_options(
+        db: &Connection,
+        core_id: &str,
+        address: &str,
+        created: u64,
+        before: Option<i64>,
+        after: Option<i64>,
+        limit: usize,
+    ) -> rusqlite::Result<Page> {
+        let limit = limit.clamp(1, 100);
+        let select_cols = "SELECT journal.id, CASE WHEN kind='artifact' AND page_id IS NOT NULL THEN 'page' ELSE kind END, state,
                     CASE kind WHEN 'snapshot' THEN '' ELSE text END,
                     CASE WHEN kind='artifact' AND page_id IS NOT NULL THEN workspace_pages.title ELSE detail END,
                     at_ms, launch_instructions, page_id,
@@ -807,21 +821,66 @@ impl History {
                     answers_task, (SELECT substr(text,1,180) FROM journal task WHERE task.id=journal.answers_task),
                     telemetry.model, telemetry.rerouted, coalesce(journal.client_message_id,(SELECT client_id FROM person_pending WHERE task=journal.id))
              FROM journal LEFT JOIN workspace_pages ON workspace_pages.id=journal.page_id
-             LEFT JOIN codex_turn_models telemetry ON telemetry.launch=journal.reply_for AND telemetry.event=journal.event_key
+             LEFT JOIN codex_turn_models telemetry ON telemetry.launch=journal.reply_for AND telemetry.event=journal.event_key";
+        if let Some(after_id) = after
+            && before.is_none()
+        {
+            // Fetch up to `limit + 1` newest rows strictly after `after_id` (DESC), then reverse to ASC.
+            // When `<= limit` rows exist, returns every newer row contiguously (`more: Some(false)`, `before: None`).
+            // When `> limit` rows exist (large offline gap), returns the newest `limit` tail immediately with
+            // `more: Some(true)` and `before: Some(oldest_returned_id)` so clients jump straight to the latest
+            // messages without crawling `limit` rows at a time.
+            let mut statement = db.prepare(&format!(
+                "{select_cols}
+                 WHERE core_id=?1 AND address=?2 AND created_ms=?3 AND journal.id>?4 AND {}
+                 ORDER BY journal.id DESC LIMIT ?5",
+                crate::warm::SHOWN
+            ))?;
+            let mut items = statement
+                .query_map(
+                    params![core_id, address, created, after_id, (limit + 1) as i64],
+                    item,
+                )?
+                .collect::<Result<Vec<_>, _>>()?;
+            let more = items.len() > limit;
+            if more {
+                items.pop();
+            }
+            items.reverse();
+            let gap_before = if more {
+                items.first().map(|item| item.id)
+            } else {
+                None
+            };
+            if !items.is_empty() {
+                populate_task_files(db, &mut items)?;
+                populate_proposals(db, &mut items)?;
+                populate_reply_links(db, &mut items)?;
+            }
+            return Ok(Page {
+                items,
+                before: gap_before,
+                more: Some(more),
+            });
+        }
+        let mut statement = db.prepare(&format!(
+            "{select_cols}
              WHERE core_id=?1 AND address=?2 AND created_ms=?3 AND journal.id<?4 AND {}
-             ORDER BY journal.id DESC LIMIT 31",
+             ORDER BY journal.id DESC LIMIT ?5",
             crate::warm::SHOWN
         ))?;
         let mut items = statement
             .query_map(
-                params![core_id, address, created, before.unwrap_or(i64::MAX)],
+                params![core_id, address, created, before.unwrap_or(i64::MAX), (limit + 1) as i64],
                 item,
             )?
             .collect::<Result<Vec<_>, _>>()?;
-        populate_task_files(db, &mut items)?;
-        populate_proposals(db, &mut items)?;
-        populate_reply_links(db, &mut items)?;
-        Ok(chronological_page(items))
+        if !items.is_empty() {
+            populate_task_files(db, &mut items)?;
+            populate_proposals(db, &mut items)?;
+            populate_reply_links(db, &mut items)?;
+        }
+        Ok(chronological_page_with_limit(items, limit))
     }
 
     pub fn direct_thread(
@@ -1812,6 +1871,7 @@ pub(crate) fn migrations() -> &'static [&'static str] {
         include_str!("migrate-mission-gaps.sql"),
         include_str!("migrate-whatsapp-direct-send.sql"),
         include_str!("migrate-sibling-outcome-coalescing.sql"),
+        include_str!("migrate-warm-launches-pending-index.sql"),
     ]
 }
 
@@ -3019,15 +3079,23 @@ fn populate_proposals(db: &Connection, items: &mut [Item]) -> rusqlite::Result<(
     Ok(())
 }
 
-fn chronological_page(mut items: Vec<Item>) -> Page {
-    let before = if items.len() > 30 {
+fn chronological_page(items: Vec<Item>) -> Page {
+    chronological_page_with_limit(items, 30)
+}
+
+fn chronological_page_with_limit(mut items: Vec<Item>, limit: usize) -> Page {
+    let before = if items.len() > limit {
         items.pop();
         items.last().map(|item| item.id)
     } else {
         None
     };
     items.reverse();
-    Page { items, before }
+    Page {
+        items,
+        before,
+        more: None,
+    }
 }
 
 pub(crate) fn private_directory() -> Result<PathBuf, Box<dyn std::error::Error>> {
@@ -4587,5 +4655,119 @@ mod tests {
             assert!(exists, "{kind} {name} must exist after migration");
         }
         migrate(&db, None).unwrap();
+    }
+
+    #[test]
+    fn history_page_supports_limit_after_markup_skip_and_warm_pending_index() {
+        let scratch = tempfile::tempdir().unwrap();
+        let history = History::open_at(&scratch.path().join("db")).unwrap();
+        let db = history.db().unwrap();
+
+        // Partial index warm_launches_pending exists from migration.
+        let idx_exists: bool = db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'index' AND name = 'warm_launches_pending')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(idx_exists, "warm_launches_pending partial index must exist");
+
+        for i in 1..=50_i64 {
+            let kind = if i % 2 == 0 { "reply" } else { "task" };
+            let text = if kind == "reply" {
+                format!("**Bold** reply {i}")
+            } else {
+                format!("Task {i}")
+            };
+            db.execute(
+                "INSERT INTO journal (id, core_id, address, created_ms, agent, kind, state, text, at_ms)
+                 VALUES (?1, 'core-1', 't1', 100, 'jarvis', ?2, 'sent', ?3, ?4)",
+                params![i, kind, text, i * 100],
+            )
+            .unwrap();
+        }
+
+        // Custom limit=40 fetches 40 newest rows in 1 query with before cursor set to oldest returned (11).
+        let page = History::page_from_with_options(&db, "core-1", "t1", 100, None, None, 40).unwrap();
+        assert_eq!(page.items.len(), 40);
+        assert_eq!(page.items.first().unwrap().id, 11);
+        assert_eq!(page.items.last().unwrap().id, 50);
+        assert_eq!(page.before, Some(11));
+
+        // Without with_markup() (markup=0), replies have no server-rendered HTML; with_markup() populates it.
+        let reply_raw = page.items.iter().find(|item| item.kind == "reply").unwrap();
+        assert!(reply_raw.rendered.is_none());
+        let with_html = page.with_markup();
+        let reply_html = with_html.items.iter().find(|item| item.kind == "reply").unwrap();
+        assert!(reply_html.rendered.is_some());
+
+        // Limit >= total rows returns everything with before=None.
+        let all = History::page_from_with_options(&db, "core-1", "t1", 100, None, None, 60).unwrap();
+        assert_eq!(all.items.len(), 50);
+        assert_eq!(all.before, None);
+
+        // Delta `after=47` returns strictly newer rows (48, 49, 50) in ascending order.
+        let delta = History::page_from_with_options(&db, "core-1", "t1", 100, None, Some(47), 60).unwrap();
+        let ids: Vec<i64> = delta.items.iter().map(|i| i.id).collect();
+        assert_eq!(ids, vec![48, 49, 50]);
+        assert_eq!(delta.before, None);
+        assert_eq!(delta.more, Some(false));
+
+        // Delta `after=50` when unchanged returns an empty array.
+        let empty = History::page_from_with_options(&db, "core-1", "t1", 100, None, Some(50), 60).unwrap();
+        assert!(empty.items.is_empty());
+        assert_eq!(empty.before, None);
+        assert_eq!(empty.more, Some(false));
+    }
+
+    #[test]
+    fn history_delta_after_large_offline_gap_returns_newest_tail_with_more_and_gap_cursor() {
+        let scratch = tempfile::tempdir().unwrap();
+        let history = History::open_at(&scratch.path().join("db")).unwrap();
+        let db = history.db().unwrap();
+
+        for i in 1..=150_i64 {
+            db.execute(
+                "INSERT INTO journal (id, core_id, address, created_ms, agent, kind, state, text, at_ms)
+                 VALUES (?1, 'core-1', 't1', 100, 'jarvis', 'reply', 'sent', ?2, ?3)",
+                params![i, format!("Msg {i}"), i * 100],
+            )
+            .unwrap();
+        }
+
+        // Large offline gap (>60 newer rows): returns the newest 60 rows (91..=150) in ASC order,
+        // sets `more: Some(true)` and `before: Some(91)` so the client jumps straight to the tail.
+        let gap = History::page_from_with_options(&db, "core-1", "t1", 100, None, Some(10), 60).unwrap();
+        assert_eq!(gap.items.len(), 60);
+        assert_eq!(gap.items.first().unwrap().id, 91);
+        assert_eq!(gap.items.last().unwrap().id, 150);
+        assert_eq!(gap.before, Some(91));
+        assert_eq!(gap.more, Some(true));
+        let gap_json = serde_json::to_value(&gap).unwrap();
+        assert_eq!(gap_json["more"], true);
+        assert_eq!(gap_json["before"], 91);
+
+        // Exact boundary: 60 newer rows (91..=150) after 90 -> no gap (`more: Some(false)`, `before: None`).
+        let exact = History::page_from_with_options(&db, "core-1", "t1", 100, None, Some(90), 60).unwrap();
+        assert_eq!(exact.items.len(), 60);
+        assert_eq!(exact.items.first().unwrap().id, 91);
+        assert_eq!(exact.items.last().unwrap().id, 150);
+        assert_eq!(exact.before, None);
+        assert_eq!(exact.more, Some(false));
+
+        // Just over boundary: 61 newer rows (90..=150) after 89 -> newest 60 (91..=150) with `more: Some(true)`.
+        let overflow = History::page_from_with_options(&db, "core-1", "t1", 100, None, Some(89), 60).unwrap();
+        assert_eq!(overflow.items.len(), 60);
+        assert_eq!(overflow.items.first().unwrap().id, 91);
+        assert_eq!(overflow.items.last().unwrap().id, 150);
+        assert_eq!(overflow.before, Some(91));
+        assert_eq!(overflow.more, Some(true));
+
+        // Non-delta page omits `more` from JSON serialization.
+        let normal = History::page_from_with_options(&db, "core-1", "t1", 100, None, None, 60).unwrap();
+        assert_eq!(normal.more, None);
+        let normal_json = serde_json::to_value(&normal).unwrap();
+        assert!(normal_json.get("more").is_none());
     }
 }

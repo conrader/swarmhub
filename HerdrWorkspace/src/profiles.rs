@@ -123,70 +123,71 @@ pub fn routes() -> Router<Workspace> {
 }
 
 async fn list(State(w): State<Workspace>) -> Result<Json<Vec<Profile>>, ApiError> {
-    let db = w.history.db()?;
-    let mut statement = db
-        .prepare(&format!(
+    let history = w.history.clone();
+    let profiles = crate::history_http::read(&w.history, move |db| {
+        let mut statement = db.prepare(&format!(
             "SELECT {PROFILE_FIELDS} FROM profiles ORDER BY pinned DESC,id DESC"
-        ))
-        .map_err(StoreError::from)?;
-    let mut profiles = statement
-        .query_map([], profile_row)
-        .and_then(|rows| rows.collect::<Result<Vec<_>, _>>())
-        .map_err(StoreError::from)?;
-    let mut sessions = db
-        .prepare(
+        ))?;
+        let mut profiles = statement
+            .query_map([], profile_row)?
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut sessions = db.prepare(
             "SELECT core_id,address,created_ms,launch_template,launch_runtime,
                     (SELECT launch FROM result_folders WHERE launch=journal.id) FROM journal
                   WHERE profile_id=?1 AND launch_key IS NOT NULL AND launch_template IS NOT NULL
                   ORDER BY id DESC LIMIT 40",
-        )
-        .map_err(StoreError::from)?;
-    let mut imported = crate::grok_import::for_profiles(&db)?;
-    for profile in &mut profiles {
-        profile.imported_archive = imported.remove(&profile.id);
-        profile.copied_setup = copy_setup(&db, profile.id)?;
-        profile.sessions = sessions
-            .query_map([profile.id], |row| {
-                Ok(Session {
-                    core: row.get(0)?,
-                    address: row.get(1)?,
-                    created_ms: row.get(2)?,
-                    template: row.get(3)?,
-                    runtime: row
-                        .get::<_, Option<String>>(4)?
-                        .and_then(|runtime| serde_json::from_str(&runtime).ok()),
-                    results_folder: row.get::<_, Option<i64>>(5)?.and_then(|record| {
-                        crate::results::path(&w.history, record)
-                            .to_str()
-                            .map(str::to_owned)
-                    }),
-                })
-            })
-            .and_then(|rows| rows.collect::<Result<_, _>>())
-            .map_err(StoreError::from)?;
-    }
+        )?;
+        let mut imported = match crate::grok_import::for_profiles(db) {
+            Ok(map) => map,
+            Err(_) => return Ok(Err(StoreError)),
+        };
+        for profile in &mut profiles {
+            profile.imported_archive = imported.remove(&profile.id);
+            profile.copied_setup = copy_setup(db, profile.id)?;
+            profile.sessions = sessions
+                .query_map([profile.id], |row| {
+                    Ok(Session {
+                        core: row.get(0)?,
+                        address: row.get(1)?,
+                        created_ms: row.get(2)?,
+                        template: row.get(3)?,
+                        runtime: row
+                            .get::<_, Option<String>>(4)?
+                            .and_then(|runtime| serde_json::from_str(&runtime).ok()),
+                        results_folder: row.get::<_, Option<i64>>(5)?.and_then(|record| {
+                            crate::results::path(&history, record)
+                                .to_str()
+                                .map(str::to_owned)
+                        }),
+                    })
+                })?
+                .collect::<Result<_, _>>()?;
+        }
+        Ok(Ok(profiles))
+    })
+    .await
+    .map_err(ApiError::Journal)??;
     Ok(Json(profiles))
 }
 
-fn copy_setup(db: &Connection, profile: i64) -> Result<Option<CopySetup>, StoreError> {
-    Ok(db
-        .query_row(
-            "SELECT template,runtime,collect_results,
-           (SELECT count(*) FROM profile_copy_routines WHERE profile=?1)
-         FROM profile_copy_setup WHERE profile=?1",
-            [profile],
-            |row| {
-                Ok(CopySetup {
-                    template: row.get(0)?,
-                    runtime: row
-                        .get::<_, Option<String>>(1)?
-                        .and_then(|text| serde_json::from_str(&text).ok()),
-                    collect_results: row.get(2)?,
-                    routines: row.get(3)?,
-                })
-            },
-        )
-        .optional()?)
+fn copy_setup(db: &Connection, profile: i64) -> rusqlite::Result<Option<CopySetup>> {
+    db.query_row(
+        "SELECT template,runtime,collect_results,
+       (SELECT count(*) FROM profile_copy_routines WHERE profile=?1)
+     FROM profile_copy_setup WHERE profile=?1",
+        [profile],
+        |row| {
+            Ok(CopySetup {
+                template: row.get(0)?,
+                runtime: row
+                    .get::<_, Option<String>>(1)?
+                    .and_then(|text| serde_json::from_str(&text).ok()),
+                collect_results: row.get(2)?,
+                routines: row.get(3)?,
+            })
+        },
+    )
+    .optional()
 }
 
 async fn duplicate(

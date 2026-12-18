@@ -3877,6 +3877,17 @@ async fn deliver_completion(
 #[derive(Deserialize)]
 struct HistoryQuery {
     before: Option<i64>,
+    after: Option<i64>,
+    limit: Option<usize>,
+    markup: Option<String>,
+}
+
+impl HistoryQuery {
+    fn want_markup(&self) -> bool {
+        self.markup
+            .as_deref()
+            .is_none_or(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
+    }
 }
 
 async fn conversation(
@@ -3890,10 +3901,13 @@ async fn conversation(
         }).await?;
         return Ok(Json(page).into_response());
     }
+    let want_markup = query.want_markup();
+    let limit = query.limit.unwrap_or(30).clamp(1, 100);
     let page = history_http::read(&w.history, move |db| {
-        History::page_from(db, &core, &id, created, query.before)
+        History::page_from_with_options(db, &core, &id, created, query.before, query.after, limit)
     }).await?;
-    Ok(Json(page.with_markup()).into_response())
+    let page = if want_markup { page.with_markup() } else { page };
+    Ok(Json(page).into_response())
 }
 
 async fn direct_thread(

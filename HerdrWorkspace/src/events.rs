@@ -382,7 +382,14 @@ impl Stream {
             }
             items.drain(..known);
         }
-        Ok((Page { items, before }, rows))
+        Ok((
+            Page {
+                items,
+                before,
+                more: None,
+            },
+            rows,
+        ))
     }
 
     async fn snapshot(&mut self, after: Option<i64>, agent: &core::Terminal) -> Result<(), Over> {

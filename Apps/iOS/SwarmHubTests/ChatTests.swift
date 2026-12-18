@@ -114,7 +114,7 @@ private final class ChatRequests: URLProtocol, @unchecked Sendable {
     try await f.open()
     let older = Task { await f.store.loadOlder(chatBot, in: f.connection) }
     let old = try await f.next("/api/history/c/t1/1")
-    #expect(old.request.url?.query == "before=10")
+    #expect(old.request.url?.query == "before=10&markup=0")
     let refresh = Task { await f.store.loadChat(chatBot, in: f.connection) }
     let held = try await f.next("/api/history/c/t1/1")
 

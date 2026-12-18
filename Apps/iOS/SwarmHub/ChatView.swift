@@ -230,6 +230,8 @@ struct ChatView: View {
             composer
         }
         .onAppear {
+            store.chatDidAppear(bot.id)
+            store.reconcileSessionIfNeeded(for: bot, in: connection)
             draft = chat.draft
             lastSyncedDraft = chat.draft
             pendingPhotos = chat.draftAttachments.map { PendingPhoto(id: $0.id, state: .ready($0)) }
@@ -237,6 +239,7 @@ struct ChatView: View {
             refreshPhotoProblem()
         }
         .onDisappear {
+            store.chatDidDisappear(bot.id)
             photoLoadTask?.cancel()
             syncDraftToStore(immediately: false)
             store.flushHeldBurst(for: bot.id)
@@ -305,18 +308,22 @@ struct ChatView: View {
             }
         }
         .task(id: BackfillKey(botID: bot.id, session: chat.session, loaded: chat.loaded)) {
-            guard chat.loaded, chat.session != nil else { return }
+            guard chat.loaded, chat.session != nil, chat.before != nil,
+                  chat.lines.count < MobileStore.initialVisibleMessageTarget else { return }
             await store.backfillInitialHistory(bot, in: connection)
         }
         .task(id: chat.readTarget) {
             if let target = chat.readTarget { await store.acknowledgeWhileOpen(bot, through: target, in: connection) }
         }
         .task(id: bot.id) {
-            // Defer initial identity recheck so opening a chat never races loadChat with /api/workspace + /api/profiles.
-            try? await Task.sleep(for: .seconds(4))
+            // Reconcile immediately at T=0s against liveSession / bot.latestSession, then poll identity lightly
+            // without hitting /api/profiles once a session is known.
+            store.reconcileSessionIfNeeded(for: bot, in: connection)
             while !Task.isCancelled {
-                await store.refreshChatIdentity(bot, in: connection)
                 try? await Task.sleep(for: .seconds(12))
+                guard !Task.isCancelled else { break }
+                let sessionUnknown = store.chats[bot.id]?.session == nil
+                await store.refreshChatIdentity(bot, in: connection, allowProfilesFallback: sessionUnknown)
             }
         }
         .task(id: chat.lastCompletedWrite) {

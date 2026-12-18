@@ -121,9 +121,20 @@ struct WorkspaceAPI: Sendable {
     func bots() async throws -> Directory { try await get("/api/bots") }
     func profiles() async throws -> [Profile] { try await get("/api/profiles") }
 
-    func history(_ session: SessionRef, before: Int? = nil) async throws -> HistoryPage {
+    func history(
+        _ session: SessionRef,
+        before: Int? = nil,
+        after: Int64? = nil,
+        limit: Int? = nil,
+        markup: Bool = false
+    ) async throws -> HistoryPage {
         var path = "/api/history/\(Self.segment(session.core))/\(Self.segment(session.address))/\(session.createdMs)"
-        if let before { path += "?before=\(before)" }
+        var queryItems: [String] = []
+        if let before { queryItems.append("before=\(before)") }
+        if let after, before == nil { queryItems.append("after=\(after)") }
+        if let limit { queryItems.append("limit=\(limit)") }
+        if !markup { queryItems.append("markup=0") }
+        if !queryItems.isEmpty { path += "?" + queryItems.joined(separator: "&") }
         return try await get(path)
     }
 
@@ -131,9 +142,12 @@ struct WorkspaceAPI: Sendable {
         try await get("/api/history/\(Self.segment(session.core))/\(Self.segment(session.address))/\(session.createdMs)/draft", timeout: 8)
     }
 
-    func botHistory(bot: String, after: Int? = nil, limit: Int = 200) async throws -> BotHistory {
+    func botHistory(bot: String, after: Int64? = nil, limit: Int = 200, compact: Bool = true) async throws -> BotHistory {
         var path = "/api/bots/history?limit=\(limit)"
-        if !bot.isEmpty { path += "&bot=\(Self.segment(bot))" }
+        if !bot.isEmpty {
+            path += "&bot=\(Self.segment(bot))"
+            if compact { path += "&compact=1" }
+        }
         if let after { path += "&after=\(after)" }
         return try await get(path)
     }
@@ -355,6 +369,8 @@ struct Bot: Decodable, Sendable, Identifiable, Equatable {
     var readThrough: Int = 0
     /// The newest line of the bot's conversation, from a workspace that sends it.
     var last: Last? = nil
+    /// The bot's newest non-helper session, from a workspace that sends it.
+    var latestSession: SessionRef? = nil
 
     struct Last: Decodable, Sendable, Equatable {
         let kind: String
@@ -409,6 +425,7 @@ struct HistoryPage: Codable, Sendable, Equatable {
     }
     let items: [Item]
     let before: Int?
+    var more: Bool? = nil
 }
 
 struct BotHistory: Decodable, Sendable {

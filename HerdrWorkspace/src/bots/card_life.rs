@@ -1188,6 +1188,29 @@ pub(crate) fn list_text(ctx: &Ctx<'_>, bot: &Bot) -> rusqlite::Result<String> {
     Ok(lines.join("\n"))
 }
 
+fn map_feed_row(row: &rusqlite::Row<'_>, now: i64) -> rusqlite::Result<Value> {
+    let (kind, state, note, posted_ms): (String, String, Option<String>, i64) =
+        (row.get(4)?, row.get(5)?, row.get(6)?, row.get(7)?);
+    let mut item = json!({
+        "id": row.get::<_, i64>(0)?,
+        "bot": row.get::<_, String>(1)?,
+        "journal": row.get::<_, i64>(2)?,
+        "card": row.get::<_, i64>(3)?,
+        "kind": kind,
+        "reason": reason(&state, note.as_deref(), posted_ms, now),
+        "state": state,
+        "note": note,
+        "asked_ms": posted_ms,
+        "kept": row.get::<_, bool>(8)?,
+        "question": row.get::<_, String>(9)?,
+        "options": row.get::<_, Option<String>>(10)?.unwrap_or_default().lines().map(str::to_owned).collect::<Vec<_>>(),
+    });
+    if kind == "choice" && let Some(obj) = item.as_object_mut() {
+        obj.remove("kind");
+    }
+    Ok(item)
+}
+
 /// The cards for the app's history feed: every open card and every card asked in the last `FEED_MS`.
 pub(crate) fn feed(db: &rusqlite::Connection, now: i64) -> rusqlite::Result<Vec<Value>> {
     db.prepare_cached(
@@ -1200,28 +1223,23 @@ pub(crate) fn feed(db: &rusqlite::Connection, now: i64) -> rusqlite::Result<Vec<
          )
          ORDER BY CASE WHEN kind='draft' THEN 1 ELSE 0 END, id DESC",
     )?
-    .query_map([now - FEED_MS], |row| {
-        let (kind, state, note, posted_ms): (String, String, Option<String>, i64) =
-            (row.get(4)?, row.get(5)?, row.get(6)?, row.get(7)?);
-        let mut item = json!({
-            "id": row.get::<_, i64>(0)?,
-            "bot": row.get::<_, String>(1)?,
-            "journal": row.get::<_, i64>(2)?,
-            "card": row.get::<_, i64>(3)?,
-            "kind": kind,
-            "reason": reason(&state, note.as_deref(), posted_ms, now),
-            "state": state,
-            "note": note,
-            "asked_ms": posted_ms,
-            "kept": row.get::<_, bool>(8)?,
-            "question": row.get::<_, String>(9)?,
-            "options": row.get::<_, Option<String>>(10)?.unwrap_or_default().lines().map(str::to_owned).collect::<Vec<_>>(),
-        });
-        if kind == "choice" && let Some(obj) = item.as_object_mut() {
-            obj.remove("kind");
-        }
-        Ok(item)
-    })?
+    .query_map([now - FEED_MS], |row| map_feed_row(row, now))?
+    .collect()
+}
+
+/// Per-bot cards for `GET /api/bots/history?bot=X&compact=1`: avoids scanning the whole fleet's cards.
+pub(crate) fn feed_for_bot(db: &rusqlite::Connection, bot: &str, now: i64) -> rusqlite::Result<Vec<Value>> {
+    db.prepare_cached(
+        "SELECT id,bot,reply,card,kind,state,note,posted_ms,kept,question,options FROM (
+             SELECT id,bot,reply,card,kind,state,note,posted_ms,kept,question,options
+             FROM bot_cards
+             WHERE bot=?1 AND (state='open' OR posted_ms>=?2 OR closed_ms>=?2)
+             ORDER BY CASE WHEN state='open' THEN 0 ELSE 1 END, id DESC
+             LIMIT 500
+         )
+         ORDER BY CASE WHEN kind='draft' THEN 1 ELSE 0 END, id DESC",
+    )?
+    .query_map(params![bot, now - FEED_MS], |row| map_feed_row(row, now))?
     .collect()
 }
 
