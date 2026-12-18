@@ -1156,6 +1156,8 @@ pub(crate) async fn stream_triage(
 
 // Copy both formats when present so each agy version can use its own login
 // without loading the real home's hooks, plugins, MCP servers, or instructions.
+// Also copy the 0-byte unified session marker required by agy 1.6+ to recognize
+// antigravity-oauth-token-unified.
 fn subscription_home(home: &Path) -> Option<tempfile::TempDir> {
     let private_home = tempfile::tempdir().ok()?;
     let mut copied = false;
@@ -1171,7 +1173,20 @@ fn subscription_home(home: &Path) -> Option<tempfile::TempDir> {
         std::fs::copy(source, token).ok()?;
         copied = true;
     }
-    copied.then_some(private_home)
+    if !copied {
+        return None;
+    }
+    let marker = crate::antigravity_agent::UNIFIED_SESSION_MARKER;
+    let marker_source = home.join(marker);
+    if marker_source
+        .symlink_metadata()
+        .is_ok_and(|meta| meta.is_file() && meta.len() <= 64 * 1024)
+    {
+        let marker_dest = private_home.path().join(marker);
+        std::fs::create_dir_all(marker_dest.parent()?).ok()?;
+        std::fs::copy(marker_source, marker_dest).ok()?;
+    }
+    Some(private_home)
 }
 
 #[cfg(test)]
@@ -2777,31 +2792,44 @@ mod tests {
     }
 
     #[test]
-    fn antigravity_subscription_copies_both_login_formats() {
+    fn antigravity_subscription_copies_both_login_formats_and_zero_byte_unified_marker() {
         let home = tempfile::tempdir().unwrap();
         let [unified, legacy] = crate::antigravity_agent::LOGIN_FILES;
+        let marker = crate::antigravity_agent::UNIFIED_SESSION_MARKER;
         std::fs::create_dir_all(home.path().join(unified).parent().unwrap()).unwrap();
         std::fs::write(home.path().join(unified), b"new").unwrap();
         std::fs::write(home.path().join(legacy), b"old").unwrap();
+        std::fs::write(home.path().join(marker), b"").unwrap();
 
         let isolated = subscription_home(home.path()).unwrap();
         assert_eq!(std::fs::read(isolated.path().join(unified)).unwrap(), b"new");
         assert_eq!(std::fs::read(isolated.path().join(legacy)).unwrap(), b"old");
+        let marker_meta = std::fs::symlink_metadata(isolated.path().join(marker)).unwrap();
+        assert!(marker_meta.is_file());
+        assert_eq!(marker_meta.len(), 0);
     }
 
     #[test]
     fn antigravity_subscription_skips_unsafe_files() {
         let home = tempfile::tempdir().unwrap();
         let [unified, legacy] = crate::antigravity_agent::LOGIN_FILES;
+        let marker = crate::antigravity_agent::UNIFIED_SESSION_MARKER;
         let path = home.path().join(unified);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(&path, b"").unwrap();
+        // A 0-byte marker alone (with empty token) must NOT pass as signed in.
+        std::fs::write(home.path().join(marker), b"").unwrap();
         assert!(subscription_home(home.path()).is_none());
         std::fs::write(home.path().join(legacy), b"x").unwrap();
         std::fs::remove_file(&path).unwrap();
         std::os::unix::fs::symlink(home.path().join(legacy), &path).unwrap();
+        // A symlinked unified-session marker must also be skipped safely.
+        let marker_path = home.path().join(marker);
+        std::fs::remove_file(&marker_path).unwrap();
+        std::os::unix::fs::symlink(home.path().join(legacy), &marker_path).unwrap();
         let isolated = subscription_home(home.path()).unwrap();
         assert!(!isolated.path().join(unified).exists());
+        assert!(!isolated.path().join(marker).exists());
         assert_eq!(std::fs::read(isolated.path().join(legacy)).unwrap(), b"x");
     }
 
@@ -3560,7 +3588,7 @@ fn settings_or_catalog_antigravity_model(path: &Path) -> Option<String> {
     Catalog::load(path).first_model_for_agent(ModelAgent::Antigravity)
 }
 
-fn resolve_subscription_model(path: &Path, env: impl Fn(&str) -> Option<String>) -> Option<String> {
+fn explicit_fast_desk_model(path: &Path, env: impl Fn(&str) -> Option<String>) -> Option<String> {
     let file_model = read_file_config(&path.with_file_name(CONFIG_FILE))
         .and_then(|c| c.model)
         .map(|m| m.trim().to_owned())
@@ -3568,9 +3596,12 @@ fn resolve_subscription_model(path: &Path, env: impl Fn(&str) -> Option<String>)
     let env_model = env("SWARMHUB_FAST_DESK_MODEL")
         .map(|m| m.trim().to_owned())
         .filter(|m| !m.is_empty() && ModelAgent::Antigravity.accepts(m));
-    file_model
-        .or(env_model)
-        .or_else(|| settings_or_catalog_antigravity_model(path))
+    file_model.or(env_model)
+}
+
+#[cfg(test)]
+fn resolve_subscription_model(path: &Path, env: impl Fn(&str) -> Option<String>) -> Option<String> {
+    explicit_fast_desk_model(path, env).or_else(|| settings_or_catalog_antigravity_model(path))
 }
 
 fn subscription_enabled(path: &Path, env: impl Fn(&str) -> Option<String>) -> bool {
@@ -3800,8 +3831,11 @@ fn warm_acp_command(
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
         .kill_on_drop(true);
-    // Preserve fix-p0-agy-oauth guards: isolated HOME with copied OAuth token files,
-    // forced file token storage, and BROWSER=/usr/bin/true so OAuth never pops a browser.
+    // Preserve fix-p0-agy-oauth guards: isolated HOME with copied OAuth token files
+    // and BROWSER=/usr/bin/true so OAuth never pops a browser. On macOS, agy 1.6+
+    // fails `session/new` with -32000 Authentication required when
+    // AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 is set, so only force file storage on
+    // non-macOS hosts (e.g. headless Linux) and clear any inherited value on macOS.
     command
         .env_clear()
         .envs(crate::quick_ack::environment(
@@ -3814,14 +3848,30 @@ fn warm_acp_command(
         ))
         .env("HOME", private_home)
         .env("AGY_RAW", "1")
-        .env("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "1")
         .env("BROWSER", "/usr/bin/true");
+    #[cfg(not(target_os = "macos"))]
+    command.env("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "1");
+    #[cfg(target_os = "macos")]
+    command.env_remove("AGY_CLI_FORCE_FILE_TOKEN_STORAGE");
     command
+}
+
+fn parse_model_and_tier(model: &str) -> (Option<&str>, Option<&str>) {
+    let trimmed = model.trim();
+    if trimmed.is_empty() {
+        return (None, None);
+    }
+    if let Some((base, tier @ ("low" | "medium" | "high" | "xhigh"))) = trimmed.rsplit_once('-') {
+        (Some(base), Some(tier))
+    } else {
+        (Some(trimmed), None)
+    }
 }
 
 fn select_fast_acp_options(
     session_result: &Value,
-    preferred_model: &str,
+    explicit_model: Option<&str>,
+    default_model: Option<&str>,
 ) -> (Option<String>, Option<String>) {
     let options = match session_result["configOptions"].as_array() {
         Some(opts) => opts,
@@ -3842,34 +3892,43 @@ fn select_fast_acp_options(
     let models = find_values("model");
     let efforts = find_values("thought_level");
 
-    let (pref_base, pref_tier) = if !preferred_model.is_empty() {
-        if let Some((base, tier @ ("low" | "medium" | "high" | "xhigh"))) =
-            preferred_model.rsplit_once('-')
-        {
-            (Some(base), Some(tier))
-        } else {
-            (Some(preferred_model), None)
-        }
-    } else {
-        (None, None)
+    let match_model = |raw: &str| -> Option<String> {
+        let trimmed = raw.trim();
+        let (base, _) = parse_model_and_tier(trimmed);
+        models
+            .iter()
+            .find(|m| m.as_str() == trimmed)
+            .or_else(|| base.and_then(|b| models.iter().find(|m| m.as_str() == b)))
+            .cloned()
     };
 
-    let chosen_model = pref_base
-        .and_then(|b| models.iter().find(|m| m.as_str() == b).cloned())
+    let (_, explicit_tier) = explicit_model
+        .map(parse_model_and_tier)
+        .unwrap_or((None, None));
+    let (_, default_tier) = default_model
+        .map(parse_model_and_tier)
+        .unwrap_or((None, None));
+
+    let chosen_model = explicit_model
+        .and_then(match_model)
         .or_else(|| {
-            // Prefer the fastest flat-rate Antigravity model (hydrogen / flash) when available.
+            // Prefer the fastest flat-rate Antigravity model (hydrogen / flash) over heavy
+            // bot defaults (e.g. gemini-4-neon-high) unless explicitly overridden in fast-desk.json.
             models
                 .iter()
                 .find(|m| m.eq_ignore_ascii_case("gemini-4-hydrogen"))
                 .or_else(|| models.iter().find(|m| m.to_ascii_lowercase().contains("hydrogen")))
                 .or_else(|| models.iter().find(|m| m.to_ascii_lowercase().contains("flash")))
                 .cloned()
-        });
+        })
+        .or_else(|| default_model.and_then(match_model));
 
     let chosen_effort = if efforts.iter().any(|e| e == "low") {
         Some("low".to_owned())
     } else {
-        pref_tier.and_then(|t| efforts.iter().find(|e| e.as_str() == t).cloned())
+        explicit_tier
+            .or(default_tier)
+            .and_then(|t| efforts.iter().find(|e| e.as_str() == t).cloned())
     };
     (chosen_model, chosen_effort)
 }
@@ -3904,11 +3963,31 @@ fn extract_acp_message_chunk(frame: &Value, session: &str) -> Option<String> {
     None
 }
 
+fn format_acp_rpc_error(err: &Value) -> String {
+    let code = err.get("code").and_then(Value::as_i64);
+    let raw_msg = err.get("message").and_then(Value::as_str).unwrap_or("");
+    let cleaned = memory::one_line(&redact_output(raw_msg, ""), 120);
+    let msg = if cleaned.is_empty()
+        || crate::quick_ack::leaks_secret(raw_msg, &[])
+        || crate::quick_ack::leaks_secret(&cleaned, &[])
+    {
+        ""
+    } else {
+        cleaned.as_str()
+    };
+    match (code, msg.is_empty()) {
+        (Some(c), false) => format!("code={c} {msg}"),
+        (Some(c), true) => format!("code={c}"),
+        (None, false) => msg.to_owned(),
+        (None, true) => "unknown RPC error".to_owned(),
+    }
+}
+
 enum AcpRequestError {
     /// Transport, framing, or I/O failure: the JSON-RPC stream may be broken or out of sync.
     Io(std::io::Error),
     /// Server replied to our request ID with a JSON-RPC `error` object: the stream stayed synchronized.
-    RpcError,
+    RpcError(String),
 }
 
 struct WarmAcpWorker {
@@ -3965,8 +4044,8 @@ impl WarmAcpWorker {
                         .map_err(AcpRequestError::Io)?;
                 }
             } else if f["id"] == id {
-                if f.get("error").is_some() {
-                    return Err(AcpRequestError::RpcError);
+                if let Some(err) = f.get("error") {
+                    return Err(AcpRequestError::RpcError(format_acp_rpc_error(err)));
                 }
                 return f.get("result").cloned().ok_or_else(|| {
                     AcpRequestError::Io(std::io::Error::from(std::io::ErrorKind::InvalidData))
@@ -3978,8 +4057,8 @@ impl WarmAcpWorker {
     async fn request(&mut self, frame: Value) -> std::io::Result<Value> {
         self.request_rpc(frame).await.map_err(|err| match err {
             AcpRequestError::Io(e) => e,
-            AcpRequestError::RpcError => {
-                std::io::Error::other("ACP request returned error")
+            AcpRequestError::RpcError(detail) => {
+                std::io::Error::other(format!("ACP RPC error ({detail})"))
             }
         })
     }
@@ -4012,32 +4091,59 @@ impl WarmAcpWorker {
     ) -> Option<Self> {
         use tokio::io::AsyncBufReadExt;
         if !crate::ai_accounts::agy_signed_in(home) {
+            eprintln!("[fast-desk] warm ACP spawn skipped: antigravity account not signed in");
             return None;
         }
-        let private_home = subscription_home(home)?;
+        let Some(private_home) = subscription_home(home) else {
+            eprintln!("[fast-desk] warm ACP spawn failed: could not prepare isolated subscription home");
+            return None;
+        };
         let hooks = private_home.path().join(".gemini/config/hooks.json");
-        std::fs::create_dir_all(hooks.parent()?).ok()?;
-        std::fs::write(
-            hooks,
-            json!({
-                "fast-desk": {
-                    "enabled": true,
-                    "PreToolUse": [{
-                        "matcher": "*",
-                        "hooks": [{
-                            "type": "command",
-                            "command": "/usr/bin/printf '%s' '{\"decision\":\"deny\",\"reason\":\"Fast Front Desk only uses the supplied context.\"}'",
-                            "timeout": 1
-                        }]
-                    }]
-                }
+        if let Err(err) = hooks
+            .parent()
+            .ok_or_else(|| std::io::Error::other("missing hooks parent"))
+            .and_then(std::fs::create_dir_all)
+            .and_then(|()| {
+                std::fs::write(
+                    hooks,
+                    json!({
+                        "fast-desk": {
+                            "enabled": true,
+                            "PreToolUse": [{
+                                "matcher": "*",
+                                "hooks": [{
+                                    "type": "command",
+                                    "command": "/usr/bin/printf '%s' '{\"decision\":\"deny\",\"reason\":\"Fast Front Desk only uses the supplied context.\"}'",
+                                    "timeout": 1
+                                }]
+                            }]
+                        }
+                    })
+                    .to_string(),
+                )
             })
-            .to_string(),
-        )
-        .ok()?;
-        let workspace = tempfile::tempdir().ok()?;
-        let workspace_canon = workspace.path().canonicalize().ok()?;
-        let workspace_path = workspace_canon.to_str()?.to_owned();
+        {
+            eprintln!("[fast-desk] warm ACP spawn failed: could not write deny hooks ({err})");
+            return None;
+        }
+        let workspace = match tempfile::tempdir() {
+            Ok(dir) => dir,
+            Err(err) => {
+                eprintln!("[fast-desk] warm ACP spawn failed: workspace tempdir ({err})");
+                return None;
+            }
+        };
+        let workspace_canon = match workspace.path().canonicalize() {
+            Ok(path) => path,
+            Err(err) => {
+                eprintln!("[fast-desk] warm ACP spawn failed: workspace canonicalize ({err})");
+                return None;
+            }
+        };
+        let Some(workspace_path) = workspace_canon.to_str().map(str::to_owned) else {
+            eprintln!("[fast-desk] warm ACP spawn failed: non-UTF-8 workspace path");
+            return None;
+        };
         let mut cmd = warm_acp_command(
             binary,
             &workspace_canon,
@@ -4045,9 +4151,18 @@ impl WarmAcpWorker {
             workspace.path(),
             std::env::vars_os(),
         );
-        let mut child = cmd.spawn().ok()?;
-        let stdin = child.stdin.take()?;
-        let stdout = tokio::io::BufReader::new(child.stdout.take()?).lines();
+        let mut child = match cmd.spawn() {
+            Ok(child) => child,
+            Err(err) => {
+                eprintln!("[fast-desk] warm ACP spawn failed: process spawn ({err})");
+                return None;
+            }
+        };
+        let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
+            eprintln!("[fast-desk] warm ACP spawn failed: missing stdio pipes");
+            return None;
+        };
+        let stdout = tokio::io::BufReader::new(stdout).lines();
         let mut worker = Self {
             _private_home: Some(private_home),
             _workspace: workspace,
@@ -4059,7 +4174,10 @@ impl WarmAcpWorker {
             next_id: 1,
             last_used: Instant::now(),
         };
-        worker.initialize(deadline).await.ok()?;
+        if let Err(err) = worker.initialize(deadline).await {
+            eprintln!("[fast-desk] warm ACP initialize failed: {err}");
+            return None;
+        }
         worker.last_used = Instant::now();
         Some(worker)
     }
@@ -4106,7 +4224,8 @@ impl WarmAcpWorker {
     async fn stream_turn(
         &mut self,
         prompt: &QuickAnswerPrompt,
-        preferred_model: &str,
+        explicit_model: Option<&str>,
+        default_model: Option<&str>,
         first_token_deadline: Instant,
         stream_deadline: Instant,
         on_delta: &mut (dyn FnMut(&str) + Send),
@@ -4123,15 +4242,18 @@ impl WarmAcpWorker {
             })),
         )
         .await
-        .map_err(|_| std::io::Error::from(std::io::ErrorKind::TimedOut))??;
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "session/new timed out"))?
+        .map_err(|e| std::io::Error::new(e.kind(), format!("session/new: {e}")))?;
         let session = session_result["sessionId"]
             .as_str()
             .filter(|s| !s.is_empty())
-            .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::InvalidData))?
+            .ok_or_else(|| {
+                std::io::Error::new(std::io::ErrorKind::InvalidData, "session/new: missing sessionId")
+            })?
             .to_owned();
 
         let (chosen_model, chosen_effort) =
-            select_fast_acp_options(&session_result, preferred_model);
+            select_fast_acp_options(&session_result, explicit_model, default_model);
         for (config_id, value) in [("model", chosen_model), ("thought_level", chosen_effort)] {
             if let Some(val) = value {
                 let cfg_id = self.next_id;
@@ -4147,9 +4269,19 @@ impl WarmAcpWorker {
                 )
                 .await
                 {
-                    Ok(Ok(_)) | Ok(Err(AcpRequestError::RpcError)) => {}
-                    Ok(Err(AcpRequestError::Io(e))) => return Err(e),
-                    Err(_) => return Err(std::io::Error::from(std::io::ErrorKind::TimedOut)),
+                    Ok(Ok(_)) | Ok(Err(AcpRequestError::RpcError(_))) => {}
+                    Ok(Err(AcpRequestError::Io(e))) => {
+                        return Err(std::io::Error::new(
+                            e.kind(),
+                            format!("session/set_config_option({config_id}): {e}"),
+                        ));
+                    }
+                    Err(_) => {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            format!("session/set_config_option({config_id}) timed out"),
+                        ));
+                    }
                 }
             }
         }
@@ -4163,7 +4295,8 @@ impl WarmAcpWorker {
             "method": "session/prompt",
             "params": {"sessionId": session, "prompt": [{"type": "text", "text": full_prompt}]}
         }))
-        .await?;
+        .await
+        .map_err(|e| std::io::Error::new(e.kind(), format!("session/prompt send: {e}")))?;
 
         let mut accumulated = String::new();
         let mut got_token = false;
@@ -4176,7 +4309,12 @@ impl WarmAcpWorker {
             };
             let frame = match tokio::time::timeout_at(active_deadline, self.recv_frame()).await {
                 Ok(Ok(f)) => f,
-                Ok(Err(e)) => return Err(e),
+                Ok(Err(e)) => {
+                    return Err(std::io::Error::new(
+                        e.kind(),
+                        format!("session/prompt recv: {e}"),
+                    ));
+                }
                 Err(_) => {
                     let _ = tokio::time::timeout(
                         Duration::from_millis(100),
@@ -4187,7 +4325,11 @@ impl WarmAcpWorker {
                         })),
                     )
                     .await;
-                    return Err(std::io::Error::from(std::io::ErrorKind::TimedOut));
+                    let phase = if got_token { "stream" } else { "first-token" };
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        format!("session/prompt {phase} timed out"),
+                    ));
                 }
             };
             if frame.get("method").is_some() && frame.get("id").is_some() {
@@ -4225,11 +4367,11 @@ impl WarmAcpWorker {
                 continue;
             }
             if frame.get("method").is_none() && frame["id"] == prompt_id {
-                if frame.get("error").is_some() {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::Other,
-                        "ACP prompt error",
-                    ));
+                if let Some(err) = frame.get("error") {
+                    return Err(std::io::Error::other(format!(
+                        "session/prompt: ACP RPC error ({})",
+                        format_acp_rpc_error(err)
+                    )));
                 }
                 self.last_used = Instant::now();
                 return Ok(sanitize_quick_answer(&accumulated));
@@ -4288,7 +4430,8 @@ impl WarmAcpPool {
     async fn stream_with_spawn<F, Fut>(
         self: &std::sync::Arc<Self>,
         binary: &Path,
-        preferred_model: &str,
+        explicit_model: Option<&str>,
+        default_model: Option<&str>,
         prompt: &QuickAnswerPrompt,
         first_token_deadline: Instant,
         stream_deadline: Instant,
@@ -4325,7 +4468,8 @@ impl WarmAcpPool {
         match worker
             .stream_turn(
                 prompt,
-                preferred_model,
+                explicit_model,
+                default_model,
                 first_token_deadline,
                 stream_deadline,
                 on_delta,
@@ -4333,7 +4477,8 @@ impl WarmAcpPool {
             .await
         {
             Ok(text) => Some(text),
-            Err(_) => {
+            Err(err) => {
+                eprintln!("[fast-desk] warm ACP stream_turn failed: {err}");
                 // Drop unhealthy or out-of-sync worker so the next call spawns cleanly.
                 *slot = None;
                 None
@@ -4367,15 +4512,15 @@ async fn warm_subscription_quick_answer(
     let configured = std::env::var_os("SWARMHUB_ANTIGRAVITY_BIN");
     let binary =
         crate::service::subscription_antigravity(&home, configured.as_deref().map(Path::new))?;
-    let preferred_model = resolve_subscription_model(&path, env).unwrap_or_default();
-    if !preferred_model.is_empty() && !ModelAgent::Antigravity.accepts(&preferred_model) {
-        return None;
-    }
+    let explicit_model = explicit_fast_desk_model(&path, env);
+    let default_model = settings_or_catalog_antigravity_model(&path)
+        .filter(|m| ModelAgent::Antigravity.accepts(m));
     let binary_for_spawn = binary.clone();
     shared_warm_acp()
         .stream_with_spawn(
             &binary,
-            &preferred_model,
+            explicit_model.as_deref(),
+            default_model.as_deref(),
             &prompt,
             first_token_deadline,
             stream_deadline,
@@ -4681,6 +4826,7 @@ mod status_tests {
         let inherited = [
             ("PATH", "/usr/bin:/bin"),
             ("BROWSER", "/usr/bin/open"),
+            ("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "1"),
             ("GEMINI_API_KEY", "secret-gemini"),
             ("OPENAI_API_KEY", "secret-openai"),
             ("ANTHROPIC_API_KEY", "secret-anthropic"),
@@ -4706,6 +4852,14 @@ mod status_tests {
             })
             .collect();
         assert_eq!(envs.get("BROWSER").and_then(|v| v.as_deref()), Some("/usr/bin/true"));
+        #[cfg(target_os = "macos")]
+        assert_eq!(
+            envs.get("AGY_CLI_FORCE_FILE_TOKEN_STORAGE")
+                .and_then(|v| v.as_deref()),
+            None,
+            "macOS agy 1.6+ fails session/new (-32000) when AGY_CLI_FORCE_FILE_TOKEN_STORAGE is set"
+        );
+        #[cfg(not(target_os = "macos"))]
         assert_eq!(
             envs.get("AGY_CLI_FORCE_FILE_TOKEN_STORAGE")
                 .and_then(|v| v.as_deref()),
@@ -4738,14 +4892,72 @@ mod status_tests {
                 {"id": "thought_level", "options": [{"value": "low"}, {"value": "high"}]}
             ]
         });
+        // No explicit override: prefers fast gemini-4-hydrogen + low over heavy default_models.
         assert_eq!(
-            select_fast_acp_options(&session, ""),
+            select_fast_acp_options(&session, None, None),
             (Some("gemini-4-hydrogen".into()), Some("low".into()))
         );
         assert_eq!(
-            select_fast_acp_options(&session, "gemini-4-neon-high"),
+            select_fast_acp_options(&session, None, Some("gemini-4-neon-high")),
+            (Some("gemini-4-hydrogen".into()), Some("low".into()))
+        );
+        // Explicit override (e.g. from fast-desk.json) IS honored.
+        assert_eq!(
+            select_fast_acp_options(&session, Some("gemini-4-neon-high"), Some("gemini-4-neon-high")),
             (Some("gemini-4-neon".into()), Some("low".into()))
         );
+        // Fallback to default model only when no fast (hydrogen/flash) model is offered.
+        let heavy_only = json!({
+            "sessionId": "s2",
+            "configOptions": [
+                {"id": "model", "options": [{"value": "gemini-4-neon"}, {"value": "gemini-4-carbon"}]},
+                {"id": "thought_level", "options": [{"value": "high"}]}
+            ]
+        });
+        assert_eq!(
+            select_fast_acp_options(&heavy_only, None, Some("gemini-4-neon-high")),
+            (Some("gemini-4-neon".into()), Some("high".into()))
+        );
+
+        // End-to-end check with Settings default_models vs explicit fast-desk.json override.
+        let (_dir, history) = crate::bots::testing::journal(&["Alpha"]);
+        let path = history.file().to_path_buf();
+        let dir = path.parent().unwrap();
+        let mut settings = bots::Settings::load(&history.db().unwrap()).unwrap();
+        settings
+            .default_models
+            .insert("antigravity".into(), "gemini-4-neon-high".into());
+        settings.save(&history.db().unwrap()).unwrap();
+        let explicit_none = explicit_fast_desk_model(&path, |_| None);
+        let default_heavy = settings_or_catalog_antigravity_model(&path);
+        assert_eq!(explicit_none, None);
+        assert_eq!(default_heavy.as_deref(), Some("gemini-4-neon-high"));
+        assert_eq!(
+            select_fast_acp_options(&session, explicit_none.as_deref(), default_heavy.as_deref()),
+            (Some("gemini-4-hydrogen".into()), Some("low".into()))
+        );
+        std::fs::write(
+            dir.join(CONFIG_FILE),
+            json!({"model": "gemini-4-neon-high"}).to_string(),
+        )
+        .unwrap();
+        let explicit_file = explicit_fast_desk_model(&path, |_| None);
+        assert_eq!(explicit_file.as_deref(), Some("gemini-4-neon-high"));
+        assert_eq!(
+            select_fast_acp_options(&session, explicit_file.as_deref(), default_heavy.as_deref()),
+            (Some("gemini-4-neon".into()), Some("low".into()))
+        );
+
+        // RPC error formatter keeps diagnostic code/message while redacting secrets.
+        assert_eq!(
+            format_acp_rpc_error(&json!({"code": -32000, "message": "Authentication required"})),
+            "code=-32000 Authentication required"
+        );
+        assert_eq!(
+            format_acp_rpc_error(&json!({"code": -32000, "message": "bad token ghp_abcdefgh12345678"})),
+            "code=-32000"
+        );
+
         let str_frame = json!({
             "jsonrpc": "2.0",
             "method": "session/update",
@@ -4816,7 +5028,8 @@ for raw in sys.stdin:
             let ans = pool
                 .stream_with_spawn(
                     &script,
-                    "",
+                    None,
+                    None,
                     &prompt,
                     now + Duration::from_secs(3),
                     now + Duration::from_secs(5),
@@ -5032,7 +5245,8 @@ for raw in sys.stdin:
         let ans1 = pool
             .stream_with_spawn(
                 &script,
-                "",
+                None,
+                None,
                 &prompt,
                 now + Duration::from_secs(3),
                 now + Duration::from_secs(5),
@@ -5053,7 +5267,8 @@ for raw in sys.stdin:
         let ans2 = pool
             .stream_with_spawn(
                 &script,
-                "",
+                None,
+                None,
                 &prompt,
                 now + Duration::from_millis(200),
                 now + Duration::from_secs(2),
@@ -5074,7 +5289,8 @@ for raw in sys.stdin:
         let ans3 = pool
             .stream_with_spawn(
                 &script,
-                "",
+                None,
+                None,
                 &prompt,
                 now + Duration::from_secs(3),
                 now + Duration::from_secs(5),
@@ -5132,7 +5348,8 @@ for raw in sys.stdin:
         let ans = pool
             .stream_with_spawn(
                 &script,
-                "",
+                None,
+                None,
                 &QuickAnswerPrompt {
                     system: "sys".into(),
                     user: "SPLIT_SECRET".into(),
@@ -5157,7 +5374,8 @@ for raw in sys.stdin:
         let ans = pool
             .stream_with_spawn(
                 &script,
-                "",
+                None,
+                None,
                 &QuickAnswerPrompt {
                     system: "sys".into(),
                     user: "CAP_TEST".into(),
