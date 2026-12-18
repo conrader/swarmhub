@@ -328,6 +328,8 @@ struct WorkspaceAttentionSnapshot {
         hasher.combine(store.applyingSleepOffers.count)
         for key in store.applyingSleepOffers.keys.sorted() { hasher.combine(key) }
         hasher.combine(store.herdrSettling.count)
+        hasher.combine(store.resolvedEmailDraftKeys.count)
+        for key in store.resolvedEmailDraftKeys.sorted() { hasher.combine(key) }
         return hasher.finalize()
     }
 

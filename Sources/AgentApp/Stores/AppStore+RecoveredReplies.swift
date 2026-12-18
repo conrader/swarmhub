@@ -42,7 +42,7 @@ struct HerdrDeliveryReceipt: Codable, Equatable, Sendable {
             case "not_sent": return .notSent(task.detail)
             case "sent", "start_not_observed":
                 if let reply = rows.first(where: {
-                    $0.id > taskID && $0.kind == "reply" && !$0.isMemoryProposal && !$0.text.isEmpty
+                    $0.id > taskID && $0.kind == "reply" && !$0.isMemoryProposal && !$0.isEmailDraft && !$0.text.isEmpty
                         && ($0.replyToId == taskID || $0.replyToIds?.contains(taskID) == true || $0.answerTo?.id == taskID)
                 }) { return .answered(reply, []) }
                 return task.startNotObserved ? .waiting : .sent
@@ -55,13 +55,15 @@ struct HerdrDeliveryReceipt: Codable, Equatable, Sendable {
         // Two writers may have sent identical text after the same cursor.
         guard !following.contains(where: { $0.reachedAgent && Self.digest($0.text) == taskDigest }) else { return .unresolved }
         var results: [HerdrPublishedResult] = []
+        let session = HerdrEmailDraft.Session(core: core, address: address, createdMs: createdMs)
         for item in following {
             if item.reachedAgent { return .unresolved }
-            if item.kind == "reply", item.replyTo == nil, item.answerTo.map({ $0.id == rows[task].id }) ?? true,
+            if item.kind == "reply", !item.isMemoryProposal, !item.isEmailDraft,
+               item.replyTo == nil, item.answerTo.map({ $0.id == rows[task].id }) ?? true,
                !item.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 return .answered(item, results)
             }
-            if let result = HerdrPublishedResult(item) { results.append(result) }
+            if let result = HerdrPublishedResult.from(item, session: session) { results.append(result) }
         }
         return .waiting
     }

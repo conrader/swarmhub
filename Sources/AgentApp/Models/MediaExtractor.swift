@@ -32,7 +32,7 @@ enum MediaExtractor {
                 found.append((kind, attachment.name, nil, attachment))
             }
             if let published = message.publishedResults?.items {
-                for item in published where item.kind != .memory {
+                for item in published where item.kind != .memory && item.kind != .emailDraft {
                     let kind: MediaItem.Kind = switch item.kind == .file ? ChatMediaKind(filename: item.title) : nil {
                     case .image: .image
                     case .video: .video

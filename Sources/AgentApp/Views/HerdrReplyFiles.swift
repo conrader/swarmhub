@@ -19,9 +19,17 @@ struct HerdrReplyFiles: View {
                 }
             }
             ForEach(results.items.filter { $0.kind != .file }) { item in
-                if item.kind == .memory {
+                switch item.kind {
+                case .memory:
                     HerdrMemoryProposalCard(serverID: results.serverID, journalID: item.id)
-                } else {
+                case .emailDraft:
+                    HerdrEmailDraftCardView(
+                        serverID: results.serverID,
+                        journalID: Int64(item.id),
+                        session: item.emailSession,
+                        initialState: item.emailState.flatMap(HerdrEmailDraft.State.init(rawValue:))
+                    )
+                case .page, .file:
                     PublishedPageRow(serverID: results.serverID, item: item)
                 }
             }

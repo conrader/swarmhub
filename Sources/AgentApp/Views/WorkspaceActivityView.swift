@@ -199,13 +199,17 @@ struct WorkspaceActivityView: View {
         store.pendingCI(on: server, readings: serverReadings)
     }
 
+    private func emailDrafts(on server: HerdrServer) -> [HerdrEmailDraft.Pending] {
+        store.pendingEmailDrafts(on: server, readings: serverReadings)
+    }
+
     private func completions(on server: HerdrServer) -> [HerdrClient.JobCompletion] {
         guard !attentionOnly else { return [] }
         return store.visibleCompletions(on: server, readings: serverReadings)
     }
 
     private var hasItems: Bool {
-        !items.isEmpty || servers.contains { !ciFailures(on: $0).isEmpty }
+        !items.isEmpty || servers.contains { !ciFailures(on: $0).isEmpty || !emailDrafts(on: $0).isEmpty }
     }
 
     /// Something Clear All would dismiss or hide: everything but the approvals a server waits on.
@@ -365,7 +369,9 @@ struct WorkspaceActivityView: View {
         // Keep Undo reachable after applying the last pending suggestion removes its activity row.
         let confirmed = attentionOnly ? snapshot.restoreManagers : []
         let samples = attentionOnly ? snapshot.samples : []
-        let cleared = coverage == .complete && items.isEmpty && servers.allSatisfy { ciFailures(on: $0).isEmpty && completions(on: $0).isEmpty }
+        let cleared = coverage == .complete && items.isEmpty && servers.allSatisfy {
+            ciFailures(on: $0).isEmpty && emailDrafts(on: $0).isEmpty && completions(on: $0).isEmpty
+        }
         VStack(alignment: .leading, spacing: 0) {
             if attentionOnly {
                 HStack(spacing: 11) {
@@ -448,6 +454,18 @@ struct WorkspaceActivityView: View {
                             coverageStatus
                             if cleared {
                                 Label("No pending items", systemImage: "checkmark.circle").padding(.vertical, 8)
+                            }
+                            if servers.contains(where: { !emailDrafts(on: $0).isEmpty }) {
+                                Text("Email drafts").font(WorkspaceType.heading).accessibilityAddTraits(.isHeader).padding(.top, 10)
+                                ForEach(servers) { server in
+                                    ForEach(emailDrafts(on: server)) { draft in
+                                        WorkspacePendingEmailDraftCard(server: server, draft: draft) { bot in
+                                            store.open(bot)
+                                            if !attentionOnly { dismiss() }
+                                        }
+                                        .attentionAction(.emailDraft(draft, on: server), store: store)
+                                    }
+                                }
                             }
                             if servers.contains(where: { !ciFailures(on: $0).isEmpty }) {
                                 Text("Failed pull request checks").font(WorkspaceType.heading).accessibilityAddTraits(.isHeader).padding(.top, 10)

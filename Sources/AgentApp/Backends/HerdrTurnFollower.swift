@@ -38,6 +38,7 @@ struct HerdrTurnFollower: Sendable {
     /// The agent's status as last heard; nil until it was.
     var priorSpendRefusals = 0
     var codexReference: String?
+    var session: HerdrEmailDraft.Session? = nil
     private var providerStatus: HerdrTurnStatus?
     private var spendFailure: HerdrClient.Failure?
     private var agentState: String?
@@ -72,7 +73,7 @@ struct HerdrTurnFollower: Sendable {
     /// Saved rows, in any order and as often as they come: a row replaces the one with its id.
     mutating func take(rows new: [HerdrClient.Item]) {
         for row in new where row.id > after {
-            if rows[row.id] == nil, let result = HerdrPublishedResult(row) { steps.append(.published(result)) }
+            if rows[row.id] == nil, let result = HerdrPublishedResult.from(row, session: session) { steps.append(.published(result)) }
             rows[row.id] = row
         }
     }
@@ -162,7 +163,7 @@ struct HerdrTurnFollower: Sendable {
 
     // MARK: What it means
 
-    var replyIDs: [Int] { (replies + memoryProposals).map(\.id).sorted() }
+    var replyIDs: [Int] { (replies + memoryProposals + emailDrafts).map(\.id).sorted() }
     var replyModel: (String, RunSummary.ModelSource)? {
         let items = replies
         guard items.contains(where: { $0.codexModel != nil }) else { return nil }
@@ -183,7 +184,7 @@ struct HerdrTurnFollower: Sendable {
     private var replies: [HerdrClient.Item] {
         let others = independentTasks
         return rows.values.filter { row in
-            guard row.kind == "reply", !row.isMemoryProposal else { return false }
+            guard row.kind == "reply", !row.isMemoryProposal, !row.isEmailDraft else { return false }
             guard let submittedTaskID else { return true }
             let links = (row.replyToIds ?? []) + [row.replyToId, row.answerTo?.id].compactMap { $0 }
             if links.contains(submittedTaskID) || links.contains(where: { id in
@@ -195,6 +196,7 @@ struct HerdrTurnFollower: Sendable {
         }.sorted { $0.id < $1.id }
     }
     private var memoryProposals: [HerdrClient.Item] { rows.values.filter(\.isMemoryProposal).sorted { $0.id < $1.id } }
+    private var emailDrafts: [HerdrClient.Item] { rows.values.filter(\.isEmailDraft).sorted { $0.id < $1.id } }
     private var answered: String { replies.map(\.text).joined(separator: "\n\n") }
 
     /// The saved rows and the reply so far. A message steered into the turn is one more task: the agent may answer
@@ -255,14 +257,14 @@ struct HerdrTurnFollower: Sendable {
                     else if starting && !began { max(quietLimit, startQuietLimit) }
                     else { quietLimit }
         guard now - since >= limit else { return .waiting }
-        if !memoryProposals.isEmpty { return .reply(answered) }
+        if !memoryProposals.isEmpty || !emailDrafts.isEmpty { return .reply(answered) }
         return .failed(startNotObserved ? .startNotObserved : .silent)
     }
 
     /// The session is over: the turn's replies if its hook saved any as it closed, else the turn ended unanswered.
     func ended() throws -> String {
         if let spendFailure { throw spendFailure }
-        if replies.isEmpty, !memoryProposals.isEmpty { return "" }
+        if replies.isEmpty, !memoryProposals.isEmpty || !emailDrafts.isEmpty { return "" }
         if replies.isEmpty, let failure = providerStatus?.providerFailure { throw failure }
         if replies.isEmpty, let lastErrorDetail { throw HerdrClient.Failure.agentError(lastErrorDetail) }
         guard !replies.isEmpty else { throw HerdrClient.Failure.ended }
