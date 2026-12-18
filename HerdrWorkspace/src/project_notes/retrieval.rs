@@ -1,6 +1,7 @@
 use super::{
     chunker,
     embedder::{ProjectMatrix, QueryVector, VectorCache, configured_model_name},
+    frontmatter,
     links::{self, ProjectGraph, hub_weight},
 };
 use rusqlite::{Connection, OptionalExtension, params};
@@ -14,13 +15,15 @@ const VEC_WEIGHT: f64 = 1.0;
 const BM25_WEIGHT: f64 = 1.15;
 const HIGH_VECTOR_COSINE_THRESHOLD: f32 = 0.80;
 const MODERATE_VECTOR_COSINE_THRESHOLD: f32 = 0.55;
+const QUORUM_VECTOR_AGREE_COSINE_THRESHOLD: f32 = 0.40;
 const GRAPH_LINK_MIN_COSINE: f32 = 0.40;
 const SNIPPET_WINDOW_CHARS: usize = 400;
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub(crate) struct SearchOptions {
     pub(crate) limit: usize,
     pub(crate) expand_links: bool,
+    pub(crate) filters: frontmatter::MetadataFilter,
 }
 
 impl Default for SearchOptions {
@@ -28,6 +31,7 @@ impl Default for SearchOptions {
         Self {
             limit: DEFAULT_SEARCH_LIMIT,
             expand_links: true,
+            filters: frontmatter::MetadataFilter::default(),
         }
     }
 }
@@ -37,6 +41,7 @@ impl SearchOptions {
         Self {
             limit: self.limit.clamp(1, MAX_SEARCH_LIMIT),
             expand_links: self.expand_links,
+            filters: self.filters,
         }
     }
 }
@@ -103,14 +108,28 @@ pub(crate) struct SearchMeta {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub(crate) struct SearchedProject {
+    pub(crate) project_id: i64,
+    pub(crate) project_name: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub(crate) struct SearchResponse {
     pub(crate) hits: Vec<Hit>,
     pub(crate) meta: SearchMeta,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) projects: Option<Vec<SearchedProject>>,
+    /// Elapsed milliseconds spent in local vector matrix load + cosine scan (omitted from JSON).
+    #[serde(skip)]
+    pub(crate) vector_scan_ms: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize)]
 pub(crate) struct Hit {
     pub(crate) project: i64,
+    pub(crate) project_id: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) project_name: Option<String>,
     pub(crate) note: i64,
     pub(crate) revision: i64,
     pub(crate) title: String,
@@ -158,8 +177,8 @@ impl Default for Ranking {
     }
 }
 
-/// Checks whether the Phase 1 external-content FTS5 index (`unicode61 remove_diacritics 2`)
-/// and its four lifecycle triggers are installed without the legacy content-duplicating schema.
+/// Checks whether the Phase 2 contentless FTS5 index (`unicode61 remove_diacritics 2`,
+/// `content=''`, `contentless_delete=1`, `meta` column) and its four lifecycle triggers are installed.
 pub(crate) fn has_fts(db: &Connection) -> rusqlite::Result<bool> {
     let triggers_ok: bool = db.query_row(
         "SELECT count(*) = 4 FROM sqlite_schema
@@ -187,10 +206,58 @@ pub(crate) fn has_fts(db: &Connection) -> rusqlite::Result<bool> {
         )
         .optional()?;
     Ok(fts_sql.is_some_and(|sql| {
-        sql.contains("content='note_revisions'")
-            && sql.contains("content_rowid='proposal'")
+        sql.contains("content=''")
+            && sql.contains("contentless_delete=1")
+            && sql.contains("meta")
             && sql.contains("remove_diacritics 2")
     }))
+}
+
+fn populate_fts_all(db: &Connection) -> rusqlite::Result<()> {
+    let mut stmt = db.prepare(
+        "SELECT proposal, project, title, body, json_extract(provenance, '$.record_id')
+         FROM current_project_notes",
+    )?;
+    let rows: Vec<(i64, i64, String, String, Option<String>)> = stmt
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?
+        .collect::<Result<_, _>>()?;
+    let mut ins = db.prepare(
+        "INSERT INTO note_fts(rowid, project, title, body, meta) VALUES (?1, ?2, ?3, ?4, ?5)",
+    )?;
+    for (proposal, project, title, body, source_id) in rows {
+        let (fts_title, fts_body, fts_meta) =
+            frontmatter::fts_fields(&title, &body, source_id.as_deref());
+        ins.execute(params![proposal, project, fts_title, fts_body, fts_meta])?;
+    }
+    Ok(())
+}
+
+/// Refreshes one proposal's FTS5 entry with cleanly parsed frontmatter metadata (`tags`, `aliases`,
+/// `domain`, `type`, `truth_layer`, `access_tier`, `owner`, `description`, `source_id`),
+/// frontmatter-stripped body text, and Polish `ł`/`Ł` -> `l` folding.
+pub(crate) fn sync_fts_row(db: &Connection, proposal: i64) -> rusqlite::Result<()> {
+    if !has_fts(db)? {
+        return Ok(());
+    }
+    let row: Option<(i64, String, String, Option<String>)> = db
+        .query_row(
+            "SELECT project, title, body, json_extract(provenance, '$.record_id')
+             FROM current_project_notes
+             WHERE proposal = ?1",
+            [proposal],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .optional()?;
+    db.execute("DELETE FROM note_fts WHERE rowid = ?1", [proposal])?;
+    if let Some((project, title, body, source_id)) = row {
+        let (fts_title, fts_body, fts_meta) =
+            frontmatter::fts_fields(&title, &body, source_id.as_deref());
+        db.execute(
+            "INSERT INTO note_fts(rowid, project, title, body, meta) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![proposal, project, fts_title, fts_body, fts_meta],
+        )?;
+    }
+    Ok(())
 }
 
 pub(crate) fn prepare_search(db: &Connection) -> rusqlite::Result<()> {
@@ -202,6 +269,7 @@ pub(crate) fn prepare_search(db: &Connection) -> rusqlite::Result<()> {
     if supported && !has_fts(db)? {
         let tx = db.unchecked_transaction()?;
         tx.execute_batch(include_str!("fts.sql"))?;
+        populate_fts_all(&tx)?;
         tx.commit()?;
     } else if !supported {
         let tx = db.unchecked_transaction()?;
@@ -234,9 +302,9 @@ struct ParsedTerm {
 // Forced FTS5-first evaluation: materialize the top BM25 hits from `note_fts` first,
 // then join directly against `note_revisions` by INTEGER PRIMARY KEY (`CROSS JOIN`)
 // without evaluating the correlated `current_project_notes` view.
-// `note_fts` columns: 0=project (UNINDEXED), 1=title (4x), 2=body (1x).
+// `note_fts` columns: 0=project (UNINDEXED), 1=title (4x), 2=body (1x), 3=meta (2.5x).
 pub(super) const FTS_QUERY_SQL: &str = "WITH fts_hits AS MATERIALIZED (
-       SELECT rowid AS proposal, bm25(note_fts, 0.0, 4.0, 1.0) AS rank
+       SELECT rowid AS proposal, bm25(note_fts, 0.0, 4.0, 1.0, 2.5) AS rank
        FROM note_fts
        WHERE note_fts MATCH ?1
        ORDER BY rank
@@ -248,6 +316,20 @@ pub(super) const FTS_QUERY_SQL: &str = "WITH fts_hits AS MATERIALIZED (
      WHERE r.project = ?2 AND r.archived_ms IS NULL
      ORDER BY fts_hits.rank ASC, r.note ASC
      LIMIT 40";
+
+const FTS_QUERY_SQL_FILTERED: &str = "WITH fts_hits AS MATERIALIZED (
+       SELECT rowid AS proposal, bm25(note_fts, 0.0, 4.0, 1.0, 2.5) AS rank
+       FROM note_fts
+       WHERE note_fts MATCH ?1
+       ORDER BY rank
+       LIMIT ?3
+     )
+     SELECT r.proposal, r.note, r.revision
+     FROM fts_hits
+     CROSS JOIN note_revisions r ON r.proposal = fts_hits.proposal
+     WHERE r.project = ?2 AND r.archived_ms IS NULL
+     ORDER BY fts_hits.rank ASC, r.note ASC
+     LIMIT 200";
 
 pub(crate) fn is_stopword(word: &str) -> bool {
     matches!(
@@ -518,54 +600,56 @@ fn fts_quote(token: &str) -> String {
 }
 
 fn fts_term_expr(token: &str) -> String {
-    let chars: Vec<char> = token.chars().collect();
-    let positions: Vec<usize> = chars
-        .iter()
-        .enumerate()
-        .filter_map(|(i, &c)| matches!(c, 'l' | 'L' | 'ł' | 'Ł').then_some(i))
-        .collect();
-    if positions.is_empty() {
-        return fts_quote(token);
+    let folded = frontmatter::fold_polish_l(token);
+    fts_quote(&folded)
+}
+
+/// Lightweight Polish/inflectional stemmer for unquoted pure-alphabetic content tokens (`>= 5` chars).
+/// Returns an ASCII diacritic-folded stem (`>= 4` chars) suitable for FTS5 prefix queries (`stem*`).
+pub(crate) fn polish_stem(token: &str) -> Option<String> {
+    if token.chars().count() < 5 || !token.chars().all(char::is_alphabetic) {
+        return None;
     }
-    let mut variants = Vec::new();
-    let mut seen = HashSet::new();
-    if positions.len() <= 3 {
-        let combos = 1usize << positions.len();
-        for mask in 0..combos {
-            let mut buf = chars.clone();
-            for (bit, &pos) in positions.iter().enumerate() {
-                buf[pos] = if (mask & (1 << bit)) != 0 { 'ł' } else { 'l' };
-            }
-            let s: String = buf.into_iter().collect();
-            if seen.insert(s.to_lowercase()) {
-                variants.push(fts_quote(&s));
-            }
-        }
-    } else {
-        let orig = token.to_owned();
-        if seen.insert(orig.to_lowercase()) {
-            variants.push(fts_quote(&orig));
-        }
-        let folded: String = chars
-            .into_iter()
-            .map(|c| match c {
-                'ł' | 'Ł' => 'l',
-                other => other,
-            })
-            .collect();
-        if seen.insert(folded.to_lowercase()) {
-            variants.push(fts_quote(&folded));
+    let folded = fold_text(token);
+    if is_stopword(&folded) || !folded.bytes().all(|b| b.is_ascii_lowercase()) {
+        return None;
+    }
+    const SUFFIXES: &[&str] = &[
+        "osciach", "osciami", "osciom", "iami", "iach", "ami", "ach", "owi", "ego", "emu", "ych",
+        "imi", "osci", "osc", "enia", "enie", "eniu", "ow", "om", "em", "ie", "ia", "ej", "a",
+        "e", "i", "o", "u", "y",
+    ];
+    for suffix in SUFFIXES {
+        if let Some(stem) = folded.strip_suffix(suffix)
+            && stem.len() >= 4
+        {
+            return Some(stem.to_owned());
         }
     }
-    if variants.len() == 1 {
-        variants.pop().unwrap()
+    (folded.len() >= 4).then_some(folded)
+}
+
+fn fts_stem_expr(token: &str) -> String {
+    if let Some(stem) = polish_stem(token) {
+        format!("{stem}*")
     } else {
-        format!("({})", variants.join(" OR "))
+        fts_term_expr(token)
     }
 }
 
-fn run_fts(db: &Connection, project: i64, query: &str) -> rusqlite::Result<Vec<FtsRow>> {
-    let mut statement = db.prepare_cached(FTS_QUERY_SQL)?;
+fn run_fts(
+    db: &Connection,
+    project: i64,
+    query: &str,
+    expanded_cap: bool,
+) -> rusqlite::Result<Vec<FtsRow>> {
+    let sql = if expanded_cap {
+        FTS_QUERY_SQL_FILTERED
+    } else {
+        FTS_QUERY_SQL
+    };
+    let row_cap = if expanded_cap { 200 } else { 40 };
+    let mut statement = db.prepare_cached(sql)?;
     for fts_limit in [200_i64, 2_000, 20_000] {
         let rows: Vec<FtsRow> = statement
             .query_map(params![query, project, fts_limit], |r| {
@@ -576,7 +660,7 @@ fn run_fts(db: &Connection, project: i64, query: &str) -> rusqlite::Result<Vec<F
                 })
             })?
             .collect::<Result<_, _>>()?;
-        if rows.len() >= 40 || fts_limit >= 20_000 {
+        if rows.len() >= row_cap || fts_limit >= 20_000 {
             return Ok(rows);
         }
         let saturated: bool = db.query_row(
@@ -595,12 +679,14 @@ fn run_fts(db: &Connection, project: i64, query: &str) -> rusqlite::Result<Vec<F
 struct LexicalHit {
     proposal: i64,
     strict_and: bool,
+    quorum_and: bool,
 }
 
 #[derive(Debug, Default)]
 struct LexicalOutput {
     hits: Vec<LexicalHit>,
     strict_and_count: usize,
+    quorum_and_count: usize,
     used_or_fallback: bool,
 }
 
@@ -609,6 +695,8 @@ fn merge_fts_rows(
     seen_notes: &mut HashMap<i64, (i64, usize)>,
     rows: Vec<FtsRow>,
     strict_and: bool,
+    quorum_and: bool,
+    max_hits: usize,
 ) {
     for row in rows {
         if let Some((prev_rev, idx)) = seen_notes.get_mut(&row.note) {
@@ -619,9 +707,12 @@ fn merge_fts_rows(
             if strict_and {
                 hits[*idx].strict_and = true;
             }
+            if quorum_and {
+                hits[*idx].quorum_and = true;
+            }
             continue;
         }
-        if hits.len() >= 40 {
+        if hits.len() >= max_hits {
             break;
         }
         let idx = hits.len();
@@ -629,17 +720,24 @@ fn merge_fts_rows(
         hits.push(LexicalHit {
             proposal: row.proposal,
             strict_and,
+            quorum_and,
         });
     }
 }
 
-fn lexical_detailed(db: &Connection, project: i64, term: &str) -> rusqlite::Result<LexicalOutput> {
+fn lexical_detailed(
+    db: &Connection,
+    project: i64,
+    term: &str,
+    expanded_cap: bool,
+) -> rusqlite::Result<LexicalOutput> {
+    let effective_cap: usize = if expanded_cap { 200 } else { 40 };
     if term.is_empty() {
         let rows: Vec<i64> = db
             .prepare(
-                "SELECT proposal FROM current_project_notes WHERE project=?1 ORDER BY proposal DESC LIMIT 40",
+                "SELECT proposal FROM current_project_notes WHERE project=?1 ORDER BY proposal DESC LIMIT ?2",
             )?
-            .query_map([project], |r| r.get(0))?
+            .query_map(params![project, effective_cap as i64], |r| r.get(0))?
             .collect::<Result<_, _>>()?;
         return Ok(LexicalOutput {
             hits: rows
@@ -647,9 +745,11 @@ fn lexical_detailed(db: &Connection, project: i64, term: &str) -> rusqlite::Resu
                 .map(|proposal| LexicalHit {
                     proposal,
                     strict_and: false,
+                    quorum_and: false,
                 })
                 .collect(),
             strict_and_count: 0,
+            quorum_and_count: 0,
             used_or_fallback: false,
         });
     }
@@ -658,24 +758,51 @@ fn lexical_detailed(db: &Connection, project: i64, term: &str) -> rusqlite::Resu
         return Ok(LexicalOutput::default());
     }
     if has_fts(db)? {
-        let quoted: Vec<String> = parsed.iter().map(|t| fts_term_expr(&t.text)).collect();
-        let and_query = quoted.join(" AND ");
+        let exact_exprs: Vec<String> = parsed.iter().map(|t| fts_term_expr(&t.text)).collect();
+        let stem_exprs: Vec<String> = parsed
+            .iter()
+            .map(|t| {
+                if t.quoted {
+                    fts_term_expr(&t.text)
+                } else {
+                    fts_stem_expr(&t.text)
+                }
+            })
+            .collect();
+        let and_query = exact_exprs.join(" AND ");
         let mut hits = Vec::new();
         let mut seen_notes = HashMap::new();
+        let arm_threshold = if expanded_cap { effective_cap } else { 10 };
+        // 1. Exact strict AND (Polish ł->l folded).
         merge_fts_rows(
             &mut hits,
             &mut seen_notes,
-            run_fts(db, project, &and_query)?,
+            run_fts(db, project, &and_query, expanded_cap)?,
             true,
+            false,
+            effective_cap,
         );
+
+        // 2. Polish/inflectional prefix stem strict AND (`>= 5` char content tokens).
+        let stem_and_query = stem_exprs.join(" AND ");
+        if stem_and_query != and_query && hits.len() < arm_threshold {
+            merge_fts_rows(
+                &mut hits,
+                &mut seen_notes,
+                run_fts(db, project, &stem_and_query, expanded_cap)?,
+                true,
+                false,
+                effective_cap,
+            );
+        }
 
         let mut expanded_and = Vec::new();
         let mut or_terms = Vec::new();
         let mut seen_or = HashSet::new();
         let mut has_compound = false;
-        for t in &parsed {
-            if seen_or.insert(t.text.to_lowercase()) {
-                or_terms.push(fts_term_expr(&t.text));
+        for (t, stem_q) in parsed.iter().zip(stem_exprs.iter()) {
+            if seen_or.insert(stem_q.to_lowercase()) {
+                or_terms.push(stem_q.clone());
             }
             let subparts = if t.quoted {
                 vec![]
@@ -691,33 +818,102 @@ fn lexical_detailed(db: &Connection, project: i64, term: &str) -> rusqlite::Resu
                 expanded_and.push(fts_term_expr(&t.text));
             }
             for sub in subparts {
-                if seen_or.insert(sub.to_lowercase()) {
-                    or_terms.push(fts_term_expr(&sub));
+                let sub_expr = fts_term_expr(&sub);
+                if seen_or.insert(sub_expr.to_lowercase()) {
+                    or_terms.push(sub_expr);
                 }
             }
         }
 
-        if has_compound && hits.len() < 10 {
+        // 3. Compound subpart AND (e.g. `vps-98fe3bb4` -> `vps AND 98fe3bb4`).
+        if has_compound && hits.len() < arm_threshold {
             let sub_and_query = expanded_and.join(" AND ");
             if sub_and_query != and_query {
                 merge_fts_rows(
                     &mut hits,
                     &mut seen_notes,
-                    run_fts(db, project, &sub_and_query)?,
+                    run_fts(db, project, &sub_and_query, expanded_cap)?,
                     true,
+                    false,
+                    effective_cap,
                 );
             }
         }
+
+        // 4. Quorum-AND (`>= ceil(0.6 * n)` distinct content tokens matched) for multi-word queries (`>= 5` tokens).
+        let mut unique_stem_exprs: Vec<&str> = Vec::with_capacity(stem_exprs.len());
+        let mut seen_quorum_terms: HashSet<String> = HashSet::new();
+        for expr in &stem_exprs {
+            if seen_quorum_terms.insert(expr.to_lowercase()) {
+                unique_stem_exprs.push(expr.as_str());
+            }
+        }
+        if unique_stem_exprs.len() >= 5 && hits.len() < arm_threshold {
+            let quorum_needed = (unique_stem_exprs.len() * 3).div_ceil(5);
+            // note -> (proposal, revision, matched_term_count, rank_sum)
+            let mut quorum_counts: HashMap<i64, (i64, i64, usize, usize)> = HashMap::new();
+            for &term_q in &unique_stem_exprs {
+                let rows = run_fts(db, project, term_q, expanded_cap)?;
+                let mut seen_in_term = HashSet::new();
+                for (rank_idx, row) in rows.into_iter().enumerate() {
+                    if !seen_in_term.insert(row.note) {
+                        continue;
+                    }
+                    let entry = quorum_counts
+                        .entry(row.note)
+                        .or_insert((row.proposal, row.revision, 0, 0));
+                    if row.revision > entry.1 {
+                        entry.0 = row.proposal;
+                        entry.1 = row.revision;
+                    }
+                    entry.2 += 1;
+                    entry.3 += rank_idx;
+                }
+            }
+            let mut qualified: Vec<(FtsRow, usize, usize)> = quorum_counts
+                .into_iter()
+                .filter(|(_, (_, _, count, _))| *count >= quorum_needed)
+                .map(|(note, (proposal, revision, count, rank_sum))| {
+                    (
+                        FtsRow {
+                            proposal,
+                            note,
+                            revision,
+                        },
+                        count,
+                        rank_sum,
+                    )
+                })
+                .collect();
+            qualified.sort_by(|a, b| {
+                b.1.cmp(&a.1)
+                    .then_with(|| a.2.cmp(&b.2))
+                    .then_with(|| a.0.note.cmp(&b.0.note))
+            });
+            let quorum_rows: Vec<FtsRow> = qualified.into_iter().map(|(r, _, _)| r).collect();
+            merge_fts_rows(
+                &mut hits,
+                &mut seen_notes,
+                quorum_rows,
+                false,
+                true,
+                effective_cap,
+            );
+        }
+
         let strict_and_count = hits.iter().filter(|h| h.strict_and).count();
+        let quorum_and_count = hits.iter().filter(|h| h.quorum_and).count();
         let mut used_or_fallback = false;
-        if or_terms.len() > 1 && hits.len() < 10 {
+        if or_terms.len() > 1 && hits.len() < arm_threshold {
             let before = hits.len();
             let or_query = or_terms.join(" OR ");
             merge_fts_rows(
                 &mut hits,
                 &mut seen_notes,
-                run_fts(db, project, &or_query)?,
+                run_fts(db, project, &or_query, expanded_cap)?,
                 false,
+                false,
+                effective_cap,
             );
             if hits.len() > before {
                 used_or_fallback = true;
@@ -726,6 +922,7 @@ fn lexical_detailed(db: &Connection, project: i64, term: &str) -> rusqlite::Resu
         return Ok(LexicalOutput {
             hits,
             strict_and_count,
+            quorum_and_count,
             used_or_fallback,
         });
     }
@@ -747,8 +944,9 @@ fn lexical_detailed(db: &Connection, project: i64, term: &str) -> rusqlite::Resu
     }
     let clauses =
         vec!["instr(lower(title||' '||body),lower(?))>0"; fallback_terms.len()].join(" OR ");
+    let fallback_limit = if expanded_cap { 200 } else { 40 };
     let sql = format!(
-        "SELECT proposal FROM current_project_notes WHERE project=? AND ({clauses}) ORDER BY proposal DESC LIMIT 40"
+        "SELECT proposal FROM current_project_notes WHERE project=? AND ({clauses}) ORDER BY proposal DESC LIMIT {fallback_limit}"
     );
     let values = std::iter::once(rusqlite::types::Value::Integer(project))
         .chain(fallback_terms.into_iter().map(rusqlite::types::Value::Text));
@@ -764,16 +962,18 @@ fn lexical_detailed(db: &Connection, project: i64, term: &str) -> rusqlite::Resu
             .map(|proposal| LexicalHit {
                 proposal,
                 strict_and,
+                quorum_and: false,
             })
             .collect(),
         strict_and_count,
+        quorum_and_count: 0,
         used_or_fallback: !strict_and,
     })
 }
 
 #[cfg(test)]
 pub(super) fn lexical(db: &Connection, project: i64, term: &str) -> rusqlite::Result<Vec<i64>> {
-    Ok(lexical_detailed(db, project, term)?
+    Ok(lexical_detailed(db, project, term, false)?
         .hits
         .into_iter()
         .map(|h| h.proposal)
@@ -1089,9 +1289,9 @@ fn identifier_probe(
             }
             groups.join(" AND ")
         } else {
-            fts_quote(&ident.raw)
+            fts_term_expr(&ident.raw)
         };
-        run_fts(db, project, &fts_q)?
+        run_fts(db, project, &fts_q, false)?
             .into_iter()
             .map(|r| r.proposal)
             .collect()
@@ -1203,12 +1403,20 @@ fn is_single_non_stopword_token(query: &str) -> Option<String> {
     Some(no_md.to_owned())
 }
 
-fn is_canonical_hub(source_id: Option<&str>) -> bool {
+pub(super) fn is_canonical_hub(source_id: Option<&str>) -> bool {
     let Some(src) = source_id else {
         return false;
     };
-    let lower = src.trim().trim_start_matches("./").to_lowercase();
-    lower.starts_with("wiki/cases/")
+    let lower = src
+        .trim()
+        .trim_start_matches("./")
+        .trim_start_matches('/')
+        .to_lowercase();
+    lower == "context.md"
+        || lower.ends_with("/context.md")
+        || lower.starts_with("00-exec/")
+        || lower.starts_with("06-sops/")
+        || lower.starts_with("wiki/cases/")
         || lower.starts_with("wiki/projects/")
         || lower.starts_with("wiki/synthesis/")
         || lower.starts_with("cases/")
@@ -1541,7 +1749,11 @@ fn relaxed_top_corroborated(raw_query: &str, title: &str, body: &str) -> bool {
     let mut missing_count = 0usize;
     for t in &terms {
         let folded = fold_text(&t.text);
-        let found = hay_tokens.contains(&folded) || hay_folded.contains(&folded);
+        let stem_hit = (!t.quoted)
+            .then(|| polish_stem(&t.text))
+            .flatten()
+            .is_some_and(|stem| hay_tokens.iter().any(|ht| ht.starts_with(&stem)));
+        let found = hay_tokens.contains(&folded) || hay_folded.contains(&folded) || stem_hit;
         if found {
             matched += 1;
         } else {
@@ -1733,6 +1945,11 @@ fn snippet_terms_for(term: &str) -> Vec<String> {
             snippet_terms.push(t.text.clone());
         }
         if !t.quoted {
+            if let Some(stem) = polish_stem(&t.text)
+                && seen.insert(stem.clone())
+            {
+                snippet_terms.push(stem);
+            }
             for sub in compound_subparts(&t.text) {
                 if seen.insert(sub.to_lowercase()) {
                     snippet_terms.push(sub);
@@ -1911,9 +2128,21 @@ fn vector_coverage_from(
     })
 }
 
+fn fetch_project_name(db: &Connection, project: i64) -> Option<String> {
+    db.query_row(
+        "SELECT name FROM projects WHERE id = ?1",
+        [project],
+        |r| r.get::<_, String>(0),
+    )
+    .optional()
+    .ok()
+    .flatten()
+}
+
 /// Phase 2 hybrid search: structural exact-lookup + identifier probe + FTS5 BM25 +
 /// in-memory `Vec<f32>` chunk cosine RRF + vector-only boost gate + hub-dampened 1-hop
-/// `[[wikilink]]` graph expansion + evidence/create_safety/confidence/degraded metadata.
+/// `[[wikilink]]` graph expansion + structured YAML frontmatter filtering +
+/// evidence/create_safety/confidence/degraded metadata.
 pub(crate) fn search_with_vector(
     db: &Connection,
     project: i64,
@@ -1923,21 +2152,27 @@ pub(crate) fn search_with_vector(
     cache: Option<&VectorCache>,
 ) -> rusqlite::Result<SearchResponse> {
     let options = options.normalized();
+    let has_filters = !options.filters.is_empty();
+    let project_name = fetch_project_name(db, project);
     let term = term.trim();
     let snippet_terms = snippet_terms_for(term);
     let mut degraded: Vec<String> = Vec::new();
     let mut active_model: Option<String> = None;
 
     // Resolve matrix & vector coverage (O(1) when cached).
+    let mut vector_scan_ms: Option<i64> = None;
     let (matrix_arc, owned_matrix): (Option<std::sync::Arc<ProjectMatrix>>, Option<ProjectMatrix>) =
         match query_vec {
             QueryVector::Vector { model, .. } => {
                 active_model = Some(model.clone());
-                if let Some(cache) = cache {
+                let t0 = std::time::Instant::now();
+                let loaded = if let Some(cache) = cache {
                     (Some(cache.get_or_load(db, project, model)?), None)
                 } else {
                     (None, Some(ProjectMatrix::load(db, project, model)?))
-                }
+                };
+                vector_scan_ms = Some(t0.elapsed().as_millis().min(i64::MAX as u128) as i64);
+                loaded
             }
             QueryVector::Degraded { model, code } => {
                 active_model = Some(model.clone());
@@ -1968,8 +2203,22 @@ pub(crate) fn search_with_vector(
     if let Ok(note_id) = raw_id.parse::<i64>() {
         if let Some(proposal) = fetch_current_proposal_by_note(db, project, note_id)? {
             if let Some(rec) = fetch_note_record(db, project, proposal)? {
+                if !options.filters.matches_body(&rec.body) {
+                    return Ok(SearchResponse {
+                        hits: vec![],
+                        meta: SearchMeta {
+                            confidence: Confidence::Weak,
+                            degraded,
+                            vector_coverage,
+                        },
+                        projects: None,
+                        vector_scan_ms,
+                    });
+                }
                 let hit = Hit {
                     project,
+                    project_id: project,
+                    project_name: project_name.clone(),
                     note: rec.note,
                     revision: rec.revision,
                     title: rec.title,
@@ -2002,6 +2251,8 @@ pub(crate) fn search_with_vector(
                         degraded,
                         vector_coverage,
                     },
+                    projects: None,
+                    vector_scan_ms,
                 });
             }
         }
@@ -2013,6 +2264,8 @@ pub(crate) fn search_with_vector(
                     degraded,
                     vector_coverage,
                 },
+                projects: None,
+                vector_scan_ms,
             });
         }
     }
@@ -2024,42 +2277,95 @@ pub(crate) fn search_with_vector(
                 degraded,
                 vector_coverage,
             },
+            projects: None,
+            vector_scan_ms,
         });
     }
 
     // 2. Empty query: browse recent notes.
     if term.is_empty() {
-        let lex = lexical_detailed(db, project, "")?;
         let mut hits = Vec::new();
-        for (idx, item) in lex.hits.into_iter().take(options.limit).enumerate() {
-            if let Some(rec) = fetch_note_record(db, project, item.proposal)? {
-                hits.push(Hit {
-                    project,
-                    note: rec.note,
-                    revision: rec.revision,
-                    title: rec.title,
-                    snippet: query_snippet(&rec.body, &[]),
-                    source: rec.source,
-                    source_system: rec.source_system,
-                    source_project: rec.source_project,
-                    source_id: rec.source_id,
-                    source_revision: rec.source_revision,
-                    approved_ms: rec.approved_ms,
-                    ranking: Ranking {
-                        exact_id: false,
-                        lexical_rank: Some(idx + 1),
-                        semantic_rank: None,
-                        reciprocal_rank_score: BM25_WEIGHT / (RRF_K + idx as f64),
-                        cosine: None,
-                        evidence: Evidence::WeakSemantic,
-                        create_safety: CreateSafety::Unknown,
-                    },
-                    links: graph.top_links(rec.note, 4),
-                    via_link: None,
-                    vector_profile: active_model.clone(),
-                    proposal: rec.proposal,
-                    best_chunk_span: None,
-                });
+        if has_filters {
+            let mut stmt = db.prepare(
+                "SELECT proposal FROM current_project_notes WHERE project = ?1 ORDER BY proposal DESC",
+            )?;
+            let proposals: Vec<i64> = stmt
+                .query_map([project], |r| r.get(0))?
+                .collect::<Result<_, _>>()?;
+            for proposal in proposals {
+                if hits.len() >= options.limit {
+                    break;
+                }
+                if let Some(rec) = fetch_note_record(db, project, proposal)? {
+                    if !options.filters.matches_body(&rec.body) {
+                        continue;
+                    }
+                    let idx = hits.len();
+                    hits.push(Hit {
+                        project,
+                        project_id: project,
+                        project_name: project_name.clone(),
+                        note: rec.note,
+                        revision: rec.revision,
+                        title: rec.title,
+                        snippet: query_snippet(&rec.body, &[]),
+                        source: rec.source,
+                        source_system: rec.source_system,
+                        source_project: rec.source_project,
+                        source_id: rec.source_id,
+                        source_revision: rec.source_revision,
+                        approved_ms: rec.approved_ms,
+                        ranking: Ranking {
+                            exact_id: false,
+                            lexical_rank: Some(idx + 1),
+                            semantic_rank: None,
+                            reciprocal_rank_score: BM25_WEIGHT / (RRF_K + idx as f64),
+                            cosine: None,
+                            evidence: Evidence::WeakSemantic,
+                            create_safety: CreateSafety::Unknown,
+                        },
+                        links: graph.top_links(rec.note, 4),
+                        via_link: None,
+                        vector_profile: active_model.clone(),
+                        proposal: rec.proposal,
+                        best_chunk_span: None,
+                    });
+                }
+            }
+        } else {
+            let lex = lexical_detailed(db, project, "", false)?;
+            for (idx, item) in lex.hits.into_iter().take(options.limit).enumerate() {
+                if let Some(rec) = fetch_note_record(db, project, item.proposal)? {
+                    hits.push(Hit {
+                        project,
+                        project_id: project,
+                        project_name: project_name.clone(),
+                        note: rec.note,
+                        revision: rec.revision,
+                        title: rec.title,
+                        snippet: query_snippet(&rec.body, &[]),
+                        source: rec.source,
+                        source_system: rec.source_system,
+                        source_project: rec.source_project,
+                        source_id: rec.source_id,
+                        source_revision: rec.source_revision,
+                        approved_ms: rec.approved_ms,
+                        ranking: Ranking {
+                            exact_id: false,
+                            lexical_rank: Some(idx + 1),
+                            semantic_rank: None,
+                            reciprocal_rank_score: BM25_WEIGHT / (RRF_K + idx as f64),
+                            cosine: None,
+                            evidence: Evidence::WeakSemantic,
+                            create_safety: CreateSafety::Unknown,
+                        },
+                        links: graph.top_links(rec.note, 4),
+                        via_link: None,
+                        vector_profile: active_model.clone(),
+                        proposal: rec.proposal,
+                        best_chunk_span: None,
+                    });
+                }
             }
         }
         return Ok(SearchResponse {
@@ -2069,6 +2375,8 @@ pub(crate) fn search_with_vector(
                 degraded,
                 vector_coverage,
             },
+            projects: None,
+            vector_scan_ms,
         });
     }
 
@@ -2087,12 +2395,15 @@ pub(crate) fn search_with_vector(
         .is_some_and(|id| id.is_whole_query && !ident_matches.is_empty());
 
     // 4. Lexical FTS5 BM25 arm (strict AND first, then compound sub-AND, then OR-fallback).
-    let lex = lexical_detailed(db, project, term)?;
+    let lex = lexical_detailed(db, project, term, has_filters)?;
 
     // 5. Vector cosine scan across full in-memory project matrix (no LIMIT 128).
     let mut vec_best: HashMap<i64, (f32, usize, usize)> = HashMap::new(); // proposal -> (cosine, best_chunk_idx, vec_rank)
     if let (QueryVector::Vector { values, .. }, Some(matrix)) = (query_vec, matrix_ref) {
+        let t0 = std::time::Instant::now();
         let scanned = matrix.cosine_scan(values);
+        let scan_ms = t0.elapsed().as_millis().min(i64::MAX as u128) as i64;
+        vector_scan_ms = Some(vector_scan_ms.unwrap_or(0).saturating_add(scan_ms));
         for (v_rank, hit) in scanned.into_iter().take(200).enumerate() {
             vec_best.insert(hit.proposal, (hit.cosine, hit.best_chunk_idx, v_rank));
         }
@@ -2103,6 +2414,7 @@ pub(crate) fn search_with_vector(
     struct Cand {
         lexical_rank: Option<usize>, // 0-based
         strict_and: bool,
+        quorum_and: bool,
         semantic_rank: Option<usize>, // 0-based
         cosine: Option<f32>,
         best_chunk_idx: Option<usize>,
@@ -2138,6 +2450,7 @@ pub(crate) fn search_with_vector(
         let c = cands.entry(lhit.proposal).or_default();
         c.lexical_rank = Some(idx);
         c.strict_and = c.strict_and || lhit.strict_and;
+        c.quorum_and = c.quorum_and || lhit.quorum_and;
     }
     for (&proposal, &(cos, chunk_idx, v_rank)) in &vec_best {
         let c = cands.entry(proposal).or_default();
@@ -2147,10 +2460,19 @@ pub(crate) fn search_with_vector(
     }
 
     // Fetch lightweight NoteMeta (without full body blobs) for candidate ranking;
-    // bodies are only fetched for the final top-K returned hits.
+    // when structured metadata filters are active, pre-filter candidates against parsed YAML
+    // frontmatter and cache matched bodies so `build_hit` avoids redundant reads.
     let mut records: HashMap<i64, NoteMeta> = HashMap::with_capacity(cands.len());
+    let mut cached_bodies: HashMap<i64, String> = HashMap::new();
     for &proposal in cands.keys() {
         if let Some(rec) = fetch_note_meta(db, project, proposal)? {
+            if has_filters {
+                let body = fetch_note_body(db, project, proposal)?.unwrap_or_default();
+                if !options.filters.matches_body(&body) {
+                    continue;
+                }
+                cached_bodies.insert(proposal, body);
+            }
             records.insert(proposal, rec);
         }
     }
@@ -2194,12 +2516,15 @@ pub(crate) fn search_with_vector(
     }
 
     // Track `strict_lexical_voted` (#3621 item 4):
-    // True iff strict AND FTS5, exact-lookup, verified identifier, structural prefix, or exact-title/title-phrase arm returned hits.
-    // OR-fallback does NOT count!
-    let strict_lexical_voted = lex.strict_and_count > 0
-        || slug_match.is_some()
-        || !structural_matches.is_empty()
-        || !ident_match_set.is_empty()
+    // True iff strict AND FTS5, quorum-AND FTS5, exact-lookup, verified identifier, structural prefix,
+    // or exact-title/title-phrase arm returned hits (post-filter when metadata filters are active).
+    let surviving_strict_and = cands.values().any(|c| c.strict_and);
+    let surviving_quorum_and = cands.values().any(|c| c.quorum_and);
+    let strict_lexical_voted = surviving_strict_and
+        || surviving_quorum_and
+        || slug_match.is_some_and(|p| cands.contains_key(&p))
+        || structural_matches.iter().any(|p| cands.contains_key(p))
+        || ident_match_set.iter().any(|p| cands.contains_key(p))
         || any_exact_title_or_phrase
         || any_structural_prefix;
 
@@ -2230,7 +2555,8 @@ pub(crate) fn search_with_vector(
             // For multi-word queries with strict-AND lexical matches, cap the combined hub boost
             // at 0.015 / RRF_K, below the first RRF rank step of (1/61) / RRF_K, so hub
             // promotion cannot displace the top exact match.
-            let full_hub_boost = is_single_token_query || lex.strict_and_count == 0;
+            let full_hub_boost = is_single_token_query
+                || (lex.strict_and_count == 0 && lex.quorum_and_count == 0);
             let hub_scale = if full_hub_boost { 1.0 } else { 0.015 };
             let canonical_hub_weight = if cand.canonical_hub { 0.25 } else { 0.0 };
             rrf += (canonical_hub_weight * hub_scale) / RRF_K;
@@ -2288,8 +2614,14 @@ pub(crate) fn search_with_vector(
     });
 
     // Helper to build a Hit from a NoteMeta + Cand, fetching body lazily only for returned hits.
-    let build_hit = |rec: &NoteMeta, cand: &Cand, via_link: Option<i64>| -> rusqlite::Result<Hit> {
-        let body = fetch_note_body(db, project, rec.proposal)?.unwrap_or_default();
+    let build_hit = |rec: &NoteMeta, cand: &Cand, via_link: Option<i64>, bodies: &HashMap<i64, String>| -> rusqlite::Result<Hit> {
+        let owned_body;
+        let body: &str = if let Some(cached) = bodies.get(&rec.proposal) {
+            cached.as_str()
+        } else {
+            owned_body = fetch_note_body(db, project, rec.proposal)?.unwrap_or_default();
+            owned_body.as_str()
+        };
         let evidence = if cand.exact_lookup {
             Evidence::ExactLookup
         } else if cand.exact_title {
@@ -2310,21 +2642,23 @@ pub(crate) fn search_with_vector(
             if let (Some(cidx), Some(matrix)) = (cand.best_chunk_idx, matrix_ref) {
                 if let Some(chunk) = matrix.chunks.get(cidx)
                     && let Some(chunk_slice) =
-                        slice_body_span(&body, chunk.byte_start, chunk.byte_end)
+                        slice_body_span(body, chunk.byte_start, chunk.byte_end)
                 {
                     (
                         chunk_snippet(&chunk.heading, chunk_slice, &snippet_terms),
                         Some((chunk.byte_start, chunk.byte_end)),
                     )
                 } else {
-                    (query_snippet(&body, &snippet_terms), None)
+                    (query_snippet(body, &snippet_terms), None)
                 }
             } else {
-                (query_snippet(&body, &snippet_terms), None)
+                (query_snippet(body, &snippet_terms), None)
             };
 
         Ok(Hit {
             project,
+            project_id: project,
+            project_name: project_name.clone(),
             note: rec.note,
             revision: rec.revision,
             title: rec.title.clone(),
@@ -2368,6 +2702,7 @@ pub(crate) fn search_with_vector(
 
     // Track metadata of top primary hit for zero-LLM CRAG confidence grading.
     let mut top_primary_strict_and = false;
+    let mut top_primary_quorum_and = false;
     let mut top_primary_title_phrase = false;
     let mut top_primary_proposal: Option<i64> = None;
 
@@ -2379,9 +2714,10 @@ pub(crate) fn search_with_vector(
             continue;
         }
         if out.len() < primary_cap {
-            let hit = build_hit(rec, &cand, None)?;
+            let hit = build_hit(rec, &cand, None, &cached_bodies)?;
             if out.is_empty() {
                 top_primary_strict_and = cand.strict_and;
+                top_primary_quorum_and = cand.quorum_and;
                 top_primary_title_phrase = cand.title_phrase;
                 top_primary_proposal = Some(proposal);
             }
@@ -2417,6 +2753,13 @@ pub(crate) fn search_with_vector(
             let Some(nb_proposal) = fetch_current_proposal_by_note(db, project, nb_note)? else {
                 continue;
             };
+            if has_filters && !cached_bodies.contains_key(&nb_proposal) {
+                let nb_body = fetch_note_body(db, project, nb_proposal)?.unwrap_or_default();
+                if !options.filters.matches_body(&nb_body) {
+                    continue;
+                }
+                cached_bodies.insert(nb_proposal, nb_body);
+            }
             let (nb_cos, nb_chunk) = vec_best
                 .get(&nb_proposal)
                 .map_or((None, None), |&(c, ci, _)| (Some(c), Some(ci)));
@@ -2456,6 +2799,7 @@ pub(crate) fn search_with_vector(
             let graph_cand = Cand {
                 lexical_rank: None,
                 strict_and: false,
+                quorum_and: false,
                 semantic_rank: vec_best.get(&nb_proposal).map(|&(_, _, r)| r),
                 cosine: nb_cos,
                 best_chunk_idx: nb_chunk,
@@ -2470,7 +2814,7 @@ pub(crate) fn search_with_vector(
                 rrf: last_rrf * 0.9,
             };
             if let Some(rec) = records.get(&nb_proposal) {
-                let hit = build_hit(rec, &graph_cand, Some(srcs[0]))?;
+                let hit = build_hit(rec, &graph_cand, Some(srcs[0]), &cached_bodies)?;
                 seen_notes.insert(nb_note);
                 out.push(hit);
             }
@@ -2488,12 +2832,12 @@ pub(crate) fn search_with_vector(
         if seen_notes.contains(&rec.note) {
             continue;
         }
-        let hit = build_hit(rec, &cand, None)?;
+        let hit = build_hit(rec, &cand, None, &cached_bodies)?;
         seen_notes.insert(hit.note);
         out.push(hit);
     }
 
-    // 8. Zero-LLM response-level CRAG confidence grade (#3621 item 3).
+    // 8. Zero-LLM response-level CRAG confidence grade (#3621 item 3 + Phase 2 item 5).
     let confidence = grade_confidence(
         db,
         project,
@@ -2501,6 +2845,7 @@ pub(crate) fn search_with_vector(
         &out,
         top_primary_proposal.and_then(|p| records.get(&p)),
         top_primary_strict_and,
+        top_primary_quorum_and,
         top_primary_title_phrase,
         lex.used_or_fallback,
     )?;
@@ -2512,7 +2857,165 @@ pub(crate) fn search_with_vector(
             degraded,
             vector_coverage,
         },
+        projects: None,
+        vector_scan_ms,
     })
+}
+
+pub(crate) struct PerProjectSearchTelemetry {
+    pub(crate) project: i64,
+    pub(crate) confidence: Confidence,
+    pub(crate) hit_count: usize,
+    pub(crate) degraded: Vec<String>,
+    pub(crate) vector_scan_ms: Option<i64>,
+}
+
+fn evidence_rank(evidence: Evidence) -> u8 {
+    match evidence {
+        Evidence::ExactLookup => 5,
+        Evidence::ExactTitleMatch => 4,
+        Evidence::HighVectorMatch => 3,
+        Evidence::KeywordExact => 2,
+        Evidence::WeakSemantic => 1,
+    }
+}
+
+fn confidence_rank(confidence: Confidence) -> u8 {
+    match confidence {
+        Confidence::Strong => 3,
+        Confidence::Moderate => 2,
+        Confidence::Weak => 1,
+    }
+}
+
+/// Runs hybrid search across 1 or more explicitly authorized `(project_id, project_name)` targets,
+/// stamping `project_id` and `project_name` on every hit and merging/ranking cross-project results
+/// deterministically.
+pub(crate) fn search_projects_with_vector(
+    db: &Connection,
+    targets: &[(i64, String)],
+    term: &str,
+    options: SearchOptions,
+    query_vec: &QueryVector,
+    cache: Option<&VectorCache>,
+) -> rusqlite::Result<(SearchResponse, Vec<PerProjectSearchTelemetry>)> {
+    let options = options.normalized();
+    if targets.len() == 1 {
+        let (project_id, ref project_name) = targets[0];
+        let mut res = search_with_vector(db, project_id, term, options, query_vec, cache)?;
+        for hit in &mut res.hits {
+            hit.project_id = project_id;
+            hit.project_name = Some(project_name.clone());
+        }
+        let tel = vec![PerProjectSearchTelemetry {
+            project: project_id,
+            confidence: res.meta.confidence,
+            hit_count: res.hits.len(),
+            degraded: res.meta.degraded.clone(),
+            vector_scan_ms: res.vector_scan_ms,
+        }];
+        return Ok((res, tel));
+    }
+
+    let mut all_hits: Vec<Hit> = Vec::new();
+    let mut degraded: Vec<String> = Vec::new();
+    let mut seen_degraded: HashSet<String> = HashSet::new();
+    let mut total_indexed: usize = 0;
+    let mut total_notes: usize = 0;
+    let mut total_scan_ms: Option<i64> = None;
+    let mut project_confidences: HashMap<i64, Confidence> = HashMap::with_capacity(targets.len());
+    let mut telemetry: Vec<PerProjectSearchTelemetry> = Vec::with_capacity(targets.len());
+
+    for (project_id, project_name) in targets {
+        let mut res = search_with_vector(db, *project_id, term, options.clone(), query_vec, cache)?;
+        total_indexed = total_indexed.saturating_add(res.meta.vector_coverage.indexed);
+        total_notes = total_notes.saturating_add(res.meta.vector_coverage.total);
+        if let Some(ms) = res.vector_scan_ms {
+            total_scan_ms = Some(total_scan_ms.unwrap_or(0).saturating_add(ms));
+        }
+        for flag in &res.meta.degraded {
+            if seen_degraded.insert(flag.clone()) {
+                degraded.push(flag.clone());
+            }
+        }
+        project_confidences.insert(*project_id, res.meta.confidence);
+        telemetry.push(PerProjectSearchTelemetry {
+            project: *project_id,
+            confidence: res.meta.confidence,
+            hit_count: res.hits.len(),
+            degraded: res.meta.degraded,
+            vector_scan_ms: res.vector_scan_ms,
+        });
+        for hit in &mut res.hits {
+            hit.project_id = *project_id;
+            hit.project_name = Some(project_name.clone());
+        }
+        all_hits.extend(res.hits);
+    }
+
+    all_hits.sort_by(|a, b| {
+        b.ranking
+            .exact_id
+            .cmp(&a.ranking.exact_id)
+            .then_with(|| evidence_rank(b.ranking.evidence).cmp(&evidence_rank(a.ranking.evidence)))
+            .then_with(|| a.via_link.is_some().cmp(&b.via_link.is_some()))
+            .then_with(|| {
+                b.ranking
+                    .reciprocal_rank_score
+                    .total_cmp(&a.ranking.reciprocal_rank_score)
+            })
+            .then_with(|| {
+                b.ranking
+                    .cosine
+                    .unwrap_or(-1.0)
+                    .total_cmp(&a.ranking.cosine.unwrap_or(-1.0))
+            })
+            .then_with(|| {
+                a.ranking
+                    .lexical_rank
+                    .unwrap_or(usize::MAX)
+                    .cmp(&b.ranking.lexical_rank.unwrap_or(usize::MAX))
+            })
+            .then_with(|| b.approved_ms.cmp(&a.approved_ms))
+            .then_with(|| a.project_id.cmp(&b.project_id))
+            .then_with(|| a.note.cmp(&b.note))
+    });
+    all_hits.truncate(options.limit);
+
+    let confidence = if all_hits.is_empty() {
+        Confidence::Weak
+    } else {
+        all_hits
+            .iter()
+            .filter_map(|h| project_confidences.get(&h.project_id).copied())
+            .max_by_key(|c| confidence_rank(*c))
+            .unwrap_or(Confidence::Weak)
+    };
+
+    let searched_projects: Vec<SearchedProject> = targets
+        .iter()
+        .map(|(id, name)| SearchedProject {
+            project_id: *id,
+            project_name: name.clone(),
+        })
+        .collect();
+
+    Ok((
+        SearchResponse {
+            hits: all_hits,
+            meta: SearchMeta {
+                confidence,
+                degraded,
+                vector_coverage: VectorCoverage {
+                    indexed: total_indexed,
+                    total: total_notes,
+                },
+            },
+            projects: Some(searched_projects),
+            vector_scan_ms: total_scan_ms,
+        },
+        telemetry,
+    ))
 }
 
 fn grade_confidence(
@@ -2522,6 +3025,7 @@ fn grade_confidence(
     hits: &[Hit],
     top_rec: Option<&NoteMeta>,
     top_strict_and: bool,
+    top_quorum_and: bool,
     top_title_phrase: bool,
     used_or_fallback: bool,
 ) -> rusqlite::Result<Confidence> {
@@ -2545,14 +3049,18 @@ fn grade_confidence(
             }
         }
         Evidence::WeakSemantic => {
-            if let Some(cos) = top.ranking.cosine
-                && cos >= MODERATE_VECTOR_COSINE_THRESHOLD
-            {
-                return Ok(Confidence::Moderate);
+            if let Some(cos) = top.ranking.cosine {
+                if cos >= MODERATE_VECTOR_COSINE_THRESHOLD {
+                    return Ok(Confidence::Moderate);
+                }
+                // Avoid immediate `confidence = weak` cap when semantic + quorum-AND lexical agree.
+                if top_quorum_and && cos >= QUORUM_VECTOR_AGREE_COSINE_THRESHOLD {
+                    return Ok(Confidence::Moderate);
+                }
             }
-            // OR-fallback top hit is AT MOST `moderate` and ONLY if <=1 non-name term is missing
-            // on a single corroborated hit (#3621 item 3).
-            if used_or_fallback
+            // OR-fallback or quorum-AND top hit is AT MOST `moderate` and ONLY if <=1 non-name term
+            // is missing on a single corroborated hit (#3621 item 3).
+            if (used_or_fallback || top_quorum_and)
                 && !top_strict_and
                 && let Some(rec) = top_rec
             {
@@ -3028,5 +3536,216 @@ mod tests {
             .collect::<Vec<_>>()
             .join(" ");
         assert_eq!(parse_terms(&many).len(), 16);
+    }
+
+    #[test]
+    fn polish_stem_handles_core_inflections_and_ignores_short_tokens() {
+        assert_eq!(polish_stem("faktura").as_deref(), Some("faktur"));
+        assert_eq!(polish_stem("faktury").as_deref(), Some("faktur"));
+        assert_eq!(polish_stem("faktur").as_deref(), Some("faktur"));
+        assert_eq!(polish_stem("wypłata").as_deref(), Some("wyplat"));
+        assert_eq!(polish_stem("wypłaty").as_deref(), Some("wyplat"));
+        assert_eq!(polish_stem("zaległości").as_deref(), Some("zalegl"));
+        assert_eq!(polish_stem("zaległość").as_deref(), Some("zalegl"));
+        assert_eq!(polish_stem("zaległościach").as_deref(), Some("zalegl"));
+        assert_eq!(polish_stem("umowa").as_deref(), Some("umow"));
+        assert_eq!(polish_stem("umowy").as_deref(), Some("umow"));
+        assert_eq!(polish_stem("umowie").as_deref(), Some("umow"));
+        // Short (<5 chars) or non-alphabetic tokens do not stem.
+        assert_eq!(polish_stem("dom"), None);
+        assert_eq!(polish_stem("vat7"), None);
+        assert_eq!(polish_stem("D-KELM"), None);
+    }
+
+    #[test]
+    fn polish_inflections_and_l_folding_match_via_stem_arm() {
+        let db = test_db();
+        insert_note(
+            &db,
+            1,
+            1,
+            10,
+            1,
+            "Rozliczenie faktur VAT",
+            "Wypłata wynagrodzeń oraz kontrola zaległości i aneks umowy najmu.",
+        );
+        sync_fts_row(&db, 1).unwrap();
+
+        for query in [
+            "faktura",
+            "faktury",
+            "faktur",
+            "wyplata",
+            "wypłaty",
+            "wyplaty",
+            "zaleglosc",
+            "zaległości",
+            "umowa najmu",
+            "umowy najmu",
+            "faktura wypłaty zaległość",
+        ] {
+            let res = search(&db, 1, query, SearchOptions::default()).unwrap();
+            assert!(
+                !res.hits.is_empty() && res.hits[0].note == 10,
+                "Polish stem/l-fold query '{query}' expected note 10, got: {:?}",
+                res.hits.iter().map(|h| h.note).collect::<Vec<_>>()
+            );
+            assert_eq!(
+                res.hits[0].ranking.evidence,
+                Evidence::KeywordExact,
+                "stem-AND match for '{query}' should earn KeywordExact evidence"
+            );
+        }
+    }
+
+    #[test]
+    fn quorum_and_ranks_sixty_percent_matches_and_avoids_weak_cap_with_semantic_agreement() {
+        let db = test_db();
+        // 5-token query: "faktura zaleglosc wyplata umowa termin" (quorum >= 3 of 5).
+        // Note 1 matches 4/5 via inflections ("faktur", "zaległości", "wypłaty", "umowy").
+        // Note 2 matches 3/5 ("faktury", "wypłata", "termin").
+        // Note 3 matches only 1/5 ("termin").
+        insert_note(
+            &db,
+            1,
+            1,
+            1,
+            1,
+            "Zestawienie rozliczeń",
+            "Kontrola faktur oraz zaległości po wypłaty i podpisaniu umowy.",
+        );
+        insert_note(
+            &db,
+            2,
+            1,
+            2,
+            1,
+            "Harmonogram",
+            "Wystawienie faktury i wypłata mają stały termin.",
+        );
+        insert_note(
+            &db,
+            3,
+            1,
+            3,
+            1,
+            "Notatka poboczna",
+            "Ustalono termin spotkania w przyszłym tygodniu.",
+        );
+        for p in 1..=3 {
+            sync_fts_row(&db, p).unwrap();
+        }
+
+        let lex =
+            lexical_detailed(&db, 1, "faktura zaleglosc wyplata umowa termin", false).unwrap();
+        assert_eq!(lex.strict_and_count, 0);
+        assert_eq!(lex.quorum_and_count, 2);
+        let quorum_proposals: Vec<i64> = lex
+            .hits
+            .iter()
+            .filter(|h| h.quorum_and)
+            .map(|h| h.proposal)
+            .collect();
+        assert_eq!(quorum_proposals, vec![1, 2]);
+        assert_eq!(lex.hits[0].proposal, 1, "4/5 match must rank above 3/5");
+        assert_eq!(lex.hits[1].proposal, 2, "3/5 quorum match must rank above 1/5 OR");
+
+        // Duplicate tokens in a query must not inflate quorum count on Note 3.
+        let dup_lex =
+            lexical_detailed(&db, 1, "termin termin termin alpha beta", false).unwrap();
+        assert_eq!(dup_lex.quorum_and_count, 0);
+
+        // Seed chunk vector for proposal 2 (3/5 quorum match -> missing 2 terms so lexical-only
+        // would be capped at Weak) with cosine = 0.48 against query vector [1, 0].
+        // Unit vector [0.48, sqrt(1 - 0.48^2)] gives cosine 0.48 (below 0.55, above 0.40).
+        let cos_48 = vec![0.48_f32, (1.0_f32 - 0.48_f32 * 0.48_f32).sqrt()];
+        let vec_blob = crate::project_notes::embedder::encode_f16_le(&cos_48);
+        db.execute(
+            "INSERT INTO note_chunk_vectors(proposal,chunk_index,heading,text,byte_start,byte_end,input_hash,model,dim,vector)
+             VALUES(2,0,'','Wystawienie faktury i wypłata mają stały termin.',0,48,'h2','bge-m3',2,?1)",
+            params![vec_blob],
+        )
+        .unwrap();
+
+        // Query where ONLY proposal 2 matches 3/5 tokens ("faktura wyplata termin kontrola audyt"):
+        // proposal 1 matches only 2/5 ("faktur", "wypłaty"), proposal 2 matches 3/5 ("faktury", "wypłata", "termin").
+        let query_5 = "faktura wyplata termin kontrola audyt";
+        let qv = QueryVector::Vector {
+            model: "bge-m3".into(),
+            values: vec![1.0, 0.0],
+        };
+        let res_sem = search_with_vector(&db, 1, query_5, SearchOptions::default(), &qv, None)
+            .unwrap();
+        assert_eq!(res_sem.hits[0].note, 2);
+        assert_eq!(
+            res_sem.meta.confidence,
+            Confidence::Moderate,
+            "semantic (cos=0.48) + quorum-AND agreement must avoid immediate confidence=weak cap"
+        );
+
+        // When semantic disagrees (orthogonal vector, cos ~ 0.0) on the same 3/5 match, confidence stays Weak.
+        let qv_orth = QueryVector::Vector {
+            model: "bge-m3".into(),
+            values: vec![-(1.0_f32 - 0.48_f32 * 0.48_f32).sqrt(), 0.48],
+        };
+        let res_disagree =
+            search_with_vector(&db, 1, query_5, SearchOptions::default(), &qv_orth, None)
+                .unwrap();
+        assert_eq!(res_disagree.hits[0].note, 2);
+        assert_eq!(res_disagree.meta.confidence, Confidence::Weak);
+    }
+
+    #[test]
+    fn frontmatter_metadata_and_source_id_are_indexed_in_note_fts_without_yaml_key_noise() {
+        let db = test_db();
+        let body = "---\n\
+domain: księgowość\n\
+type: runbook\n\
+truth_layer: canonical\n\
+access_tier: executive\n\
+owner: [\"Łukasz Nowak\"]\n\
+tags: [rozliczenia, ksef]\n\
+aliases: [\"e-faktury\", \"bramka MF\"]\n\
+---\n\
+## Instrukcja\n\
+Wysłanie dokumentu do systemu.\n";
+        db.execute(
+            "INSERT INTO note_revisions(proposal,project,note,revision,title,body,source,provenance,author,author_name,proposed_ms,approved_by,approved_ms)
+             VALUES(1,1,77,1,'Bramka podatkowa',?1,'vault',?2,'bot','Bot',1,'operator',2)",
+            params![
+                body,
+                r#"{"system":"vault","record_id":"06-sops/ksef-bramka.md"}"#
+            ],
+        )
+        .unwrap();
+        sync_fts_row(&db, 1).unwrap();
+
+        for query in [
+            "ksef",
+            "rozliczenia",
+            "e-faktury",
+            "ksiegowosc",
+            "runbook",
+            "canonical",
+            "executive",
+            "lukasz",
+            "Łukasz",
+            "06-sops/ksef-bramka.md",
+        ] {
+            let res = search(&db, 1, query, SearchOptions::default()).unwrap();
+            assert!(
+                !res.hits.is_empty() && res.hits[0].note == 77,
+                "frontmatter/source_id query '{query}' expected note 77, got: {:?}",
+                res.hits.iter().map(|h| h.note).collect::<Vec<_>>()
+            );
+        }
+
+        // Raw YAML key names stripped from fts_body must not produce spurious matches.
+        let noise = search(&db, 1, "truth_layer", SearchOptions::default()).unwrap();
+        assert!(
+            noise.hits.is_empty(),
+            "YAML key name 'truth_layer' must not pollute note_fts: {:?}",
+            noise.hits.iter().map(|h| h.note).collect::<Vec<_>>()
+        );
     }
 }

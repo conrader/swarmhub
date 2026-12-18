@@ -254,15 +254,35 @@ pub(crate) fn standing_with_playbooks(
     note
 }
 
-/// Volatile per-launch state (active peers, sleeping peers, standing mission, Browser Box holder).
-/// Kept out of [`standing_with_playbooks`] so the leading prompt prefix stays byte-identical across rotated
-/// sessions of the same bot; appended cleanly at the tail of Turn 1.
+/// Compact summary of one Project Notes project granted to a bot, rendered into [`dynamic_context_with_brains`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct GrantedBrain {
+    pub(crate) id: i64,
+    pub(crate) name: String,
+    pub(crate) auto_approve: bool,
+}
+
+/// Volatile per-launch state (active peers, sleeping peers, standing mission, Browser Box holder,
+/// granted Project Notes brains). Kept out of [`standing_with_playbooks`] so the leading prompt
+/// prefix stays byte-identical across rotated sessions of the same bot; appended cleanly at the tail of Turn 1.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn dynamic_context(
     bot: &Bot,
     all: &[Bot],
     cmd: &str,
     browser_holder: Option<&Bot>,
     mission: &str,
+) -> String {
+    dynamic_context_with_brains(bot, all, cmd, browser_holder, mission, &[])
+}
+
+pub(crate) fn dynamic_context_with_brains(
+    bot: &Bot,
+    all: &[Bot],
+    cmd: &str,
+    browser_holder: Option<&Bot>,
+    mission: &str,
+    granted_brains: &[GrantedBrain],
 ) -> String {
     let mut lines = Vec::new();
     if bot.may_message {
@@ -299,6 +319,20 @@ pub(crate) fn dynamic_context(
             row.push('.');
             lines.push(row);
         }
+    }
+    let brains: Vec<String> = granted_brains
+        .iter()
+        .filter(|brain| bot.projects.contains(&brain.id))
+        .map(|brain| {
+            let scope = if brain.auto_approve { "rw" } else { "propose" };
+            format!("{} {} [{scope}]", brain.id, line(&brain.name))
+        })
+        .collect();
+    if !brains.is_empty() {
+        lines.push(format!(
+            "- Granted Brains (use `note_context_pack` first): {}.",
+            brains.join(", ")
+        ));
     }
     let mission = mission.trim();
     if !mission.is_empty() {
@@ -1622,5 +1656,76 @@ mod tests {
         assert!(main_note.contains("bot_rights_show") && main_note.contains("bot_rights_set"));
         assert!(!peer_note.contains("bot_settings_set"));
         assert!(!peer_note.contains("bot_rights_set"));
+    }
+
+    #[test]
+    fn dynamic_context_injects_only_granted_brains_and_isolates_exec_projects() {
+        let (_dir, history) = testing::journal(&["Dekreta", "Leon", "Observer"]);
+        {
+            let db = history.db().unwrap();
+            db.execute_batch(
+                "INSERT INTO projects(id,name,machine,folder,created_ms,auto_approve_trusted_bots) VALUES
+                 (4294967297,'second-brain','local','/second-brain',0,1),
+                 (4294967298,'dmt-brain-ops','local','/dmt-ops',0,0),
+                 (4294967299,'dmt-brain-exec','local','/dmt-exec',0,1),
+                 (4294967300,'reactor-brain-exec','local','/reactor-exec',0,0);
+                 UPDATE bots SET projects='[4294967297,4294967298]' WHERE id='dekreta-id';
+                 UPDATE bots SET projects='[4294967298,4294967299]' WHERE id='leon-id';
+                 UPDATE bots SET projects='[]' WHERE id='observer-id';",
+            )
+            .unwrap();
+        }
+
+        let db = history.db().unwrap();
+        let all = super::super::all(&db).unwrap();
+        let dekreta = all.iter().find(|b| b.name == "Dekreta").unwrap();
+        let leon = all.iter().find(|b| b.name == "Leon").unwrap();
+        let observer = all.iter().find(|b| b.name == "Observer").unwrap();
+
+        let dekreta_brains = crate::projects::granted_brains_for_ids(&db, &dekreta.projects).unwrap();
+        let dekreta_ctx =
+            dynamic_context_with_brains(dekreta, &all, "swarmhub-herdr", None, "", &dekreta_brains);
+        assert!(
+            dekreta_ctx.contains(
+                "- Granted Brains (use `note_context_pack` first): 4294967298 dmt-brain-ops [propose], 4294967297 second-brain [rw]."
+            ),
+            "unexpected Dekreta context:\n{dekreta_ctx}"
+        );
+        assert!(!dekreta_ctx.contains("dmt-brain-exec"));
+        assert!(!dekreta_ctx.contains("reactor-brain-exec"));
+
+        // Defensive isolation: even if all workspace brains are passed, ungranted *-exec brains are never leaked.
+        let all_brains = crate::projects::granted_brains_for_ids(
+            &db,
+            &[4294967297, 4294967298, 4294967299, 4294967300],
+        )
+        .unwrap();
+        let dekreta_defensive =
+            dynamic_context_with_brains(dekreta, &all, "swarmhub-herdr", None, "", &all_brains);
+        assert!(!dekreta_defensive.contains("dmt-brain-exec"));
+        assert!(!dekreta_defensive.contains("reactor-brain-exec"));
+
+        // Leon (exec-authorized for DMT only) sees dmt-brain-exec + dmt-brain-ops, never reactor-brain-exec.
+        let leon_brains = crate::projects::granted_brains_for_ids(&db, &leon.projects).unwrap();
+        let leon_ctx =
+            dynamic_context_with_brains(leon, &all, "swarmhub-herdr", None, "", &leon_brains);
+        assert!(leon_ctx.contains("4294967299 dmt-brain-exec [rw]"), "{leon_ctx}");
+        assert!(leon_ctx.contains("4294967298 dmt-brain-ops [propose]"), "{leon_ctx}");
+        assert!(!leon_ctx.contains("reactor-brain-exec"));
+        assert!(!leon_ctx.contains("second-brain"));
+
+        // Bot with no granted projects omits the Granted Brains line altogether.
+        let observer_brains =
+            crate::projects::granted_brains_for_ids(&db, &observer.projects).unwrap();
+        assert!(observer_brains.is_empty());
+        let observer_ctx = dynamic_context_with_brains(
+            observer,
+            &all,
+            "swarmhub-herdr",
+            None,
+            "",
+            &observer_brains,
+        );
+        assert!(!observer_ctx.contains("Granted Brains"));
     }
 }

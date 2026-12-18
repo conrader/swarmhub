@@ -391,10 +391,12 @@ fn foreign_notes_leave_lexical_candidates_and_fused_ranks_identical() {
     let opts = retrieval::SearchOptions {
         limit: 20,
         expand_links: false,
+        ..Default::default()
     };
     let snapshot = || {
         let lexical = retrieval::lexical(&db, 1, "gear valve").unwrap();
-        let fused = json!(retrieval::search_with_vector(&db, 1, "gear valve", opts, &qv, None).unwrap());
+        let fused =
+            json!(retrieval::search_with_vector(&db, 1, "gear valve", opts.clone(), &qv, None).unwrap());
         assert_eq!(lexical.len(), 40);
         assert_eq!(fused["hits"].as_array().unwrap().len(), 20);
         (lexical, fused)
@@ -1462,6 +1464,7 @@ fn hub_dampening_wikilink_expansion_and_vector_only_boost_gate() {
         retrieval::SearchOptions {
             limit: 4,
             expand_links: true,
+            ..Default::default()
         },
     )
     .unwrap();
@@ -1482,6 +1485,7 @@ fn hub_dampening_wikilink_expansion_and_vector_only_boost_gate() {
         retrieval::SearchOptions {
             limit: 4,
             expand_links: false,
+            ..Default::default()
         },
     )
     .unwrap();
@@ -1507,6 +1511,7 @@ fn hub_dampening_wikilink_expansion_and_vector_only_boost_gate() {
         retrieval::SearchOptions {
             limit: 4,
             expand_links: true,
+            ..Default::default()
         },
         &q_paraphrase,
         None,
@@ -2365,6 +2370,8 @@ fn note_events_pruning_30d_and_row_cap_and_compact() {
                 confidence: Some("weak".into()),
                 hit_count: Some(0),
                 latency_ms: Some(5),
+                degraded: None,
+                vector_ms: None,
                 created_ms: old_ms + i,
             },
         )
@@ -2382,6 +2389,8 @@ fn note_events_pruning_30d_and_row_cap_and_compact() {
                 confidence: None,
                 hit_count: None,
                 latency_ms: Some(2),
+                degraded: None,
+                vector_ms: None,
                 created_ms: now_ms - 10_000 + i * 100,
             },
         )
@@ -2398,6 +2407,8 @@ fn note_events_pruning_30d_and_row_cap_and_compact() {
             confidence: None,
             hit_count: None,
             latency_ms: Some(1),
+            degraded: None,
+            vector_ms: None,
             created_ms: old_ms,
         },
     )
@@ -2518,6 +2529,8 @@ fn note_stats_kpis_activity_weak_queries_hubs_graph_and_project_isolation() {
                 confidence: conf.map(str::to_owned),
                 hit_count: hits,
                 latency_ms: Some(lat),
+                degraded: None,
+                vector_ms: None,
                 created_ms: ts,
             },
         )
@@ -2550,6 +2563,8 @@ fn note_stats_kpis_activity_weak_queries_hubs_graph_and_project_isolation() {
             confidence: Some("weak".into()),
             hit_count: Some(0),
             latency_ms: Some(7),
+            degraded: None,
+            vector_ms: None,
             created_ms: now_ms - 500,
         },
     )
@@ -2565,6 +2580,8 @@ fn note_stats_kpis_activity_weak_queries_hubs_graph_and_project_isolation() {
             confidence: None,
             hit_count: None,
             latency_ms: Some(2),
+            degraded: None,
+            vector_ms: None,
             created_ms: now_ms - 400,
         },
     )
@@ -2641,4 +2658,2200 @@ fn note_stats_kpis_activity_weak_queries_hubs_graph_and_project_isolation() {
     // Days clamping (1..=90).
     assert_eq!(stats::project_stats(&db, 1, 0, now_ms).unwrap()["days"], 1);
     assert_eq!(stats::project_stats(&db, 1, 999, now_ms).unwrap()["days"], 90);
+}
+
+fn attach_helper(history: &History, parent_key: &str, helper_key: &str) {
+    let db = history.db().unwrap();
+    db.execute(
+        "INSERT INTO journal (launch_key,core_id,agent,kind,state,text,at_ms)
+         VALUES (?1,'core','helper-1-writer','task','sent','Read notes',1)",
+        [helper_key],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO helpers (launch,parent_key,name,difficulty,template,model)
+         SELECT id,?1,'helper-1','easy','fixture','small' FROM journal WHERE launch_key=?2",
+        params![parent_key, helper_key],
+    )
+    .unwrap();
+    assert_eq!(bots::of_launch(&db, helper_key).unwrap(), bots::Who::Helper);
+}
+
+#[tokio::test]
+async fn helper_read_only_notes_inherit_parent_grants_and_deny_writes() {
+    let p = Notes::new();
+    // Seed a third ungranted project (`exec`) that neither the bot nor its launch has access to.
+    {
+        let db = p.history.db().unwrap();
+        db.execute(
+            "INSERT INTO projects(id,name,machine,folder,created_ms) VALUES(3,'dmt-brain-exec','local','/exec',0)",
+            [],
+        )
+        .unwrap();
+    }
+    let prop_id = p.draft_body(
+        "helper-note-1",
+        "Operations Runbook",
+        "## Escalation\nFollow the standard escalation path for billing outages.",
+        None,
+    );
+    p.approve_at(1, prop_id, 100).unwrap();
+
+    // Also seed a note in project 3 (ungranted exec) so we verify denial is authorization, not empty project.
+    {
+        let db = p.history.db().unwrap();
+        bulk_import(
+            &db,
+            3,
+            &[BulkImportItem {
+                key: "exec-secret".into(),
+                title: "Executive Compensation".into(),
+                body: "Confidential executive plan.".into(),
+                source: "00-exec/comp.md".into(),
+                provenance: Some(test_prov("00-exec/comp.md")),
+            }],
+            100,
+        )
+        .unwrap()
+        .unwrap();
+    }
+
+    let helper_key = "helper-ro-key-1";
+    attach_helper(&p.history, &p.key, helper_key);
+
+    // 1. Helper succeeds on ALL 5 read-only commands on parent's granted project 1.
+    let search_raw = bot_command_async_with_embedder(
+        &p.history,
+        helper_key,
+        Command::parse(
+            "note_search",
+            &json!({"project": 1, "query": "billing outages", "limit": 5, "expand_links": true}),
+        )
+        .unwrap(),
+        None,
+    )
+    .await
+    .unwrap();
+    let search_json: Value = serde_json::from_str(&search_raw).unwrap();
+    assert_eq!(search_json["hits"].as_array().unwrap().len(), 1);
+
+    let get_raw = bot_command_async_with_embedder(
+        &p.history,
+        helper_key,
+        Command::NoteGet {
+            project: 1,
+            note: prop_id,
+            revision: None,
+        },
+        None,
+    )
+    .await
+    .unwrap();
+    let get_json: Value = serde_json::from_str(&get_raw).unwrap();
+    assert_eq!(get_json["title"], "Operations Runbook");
+
+    let list_raw = bot_command_async_with_embedder(
+        &p.history,
+        helper_key,
+        Command::parse("note_list", &json!({"project": 1, "limit": 10, "offset": 0})).unwrap(),
+        None,
+    )
+    .await
+    .unwrap();
+    let list_json: Value = serde_json::from_str(&list_raw).unwrap();
+    assert_eq!(list_json["total"], 1);
+
+    let delta_raw = bot_command_async_with_embedder(
+        &p.history,
+        helper_key,
+        Command::NoteDelta {
+            project: 1,
+            since_ms: Some(0),
+            since_revision: None,
+            limit: Some(10),
+        },
+        None,
+    )
+    .await
+    .unwrap();
+    let delta_json: Value = serde_json::from_str(&delta_raw).unwrap();
+    assert_eq!(delta_json["count"], 1);
+
+    let pack_raw = bot_command_async_with_embedder(
+        &p.history,
+        helper_key,
+        Command::parse(
+            "note_context_pack",
+            &json!({"project": 1, "query": "escalation path", "max_chars": 2000, "limit": 4, "expand_links": true}),
+        )
+        .unwrap(),
+        None,
+    )
+    .await
+    .unwrap();
+    let pack_json: Value = serde_json::from_str(&pack_raw).unwrap();
+    assert_eq!(pack_json["items"].as_array().unwrap().len(), 1);
+
+    // 2. Helper is denied on project 2 (not in parent's agent_projects) AND project 3 (exec).
+    for denied_project in [2, 3] {
+        let err = bot_command_async_with_embedder(
+            &p.history,
+            helper_key,
+            Command::parse(
+                "note_search",
+                &json!({"project": denied_project, "query": "plan", "limit": 5}),
+            )
+            .unwrap(),
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err, MISSING, "project {denied_project} must be denied to helper");
+
+        let err_list = bot_command_async_with_embedder(
+            &p.history,
+            helper_key,
+            Command::parse("note_list", &json!({"project": denied_project})).unwrap(),
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err_list, MISSING);
+    }
+
+    // 3. Helper is STRICTLY DENIED on NotePropose even on parent's granted project 1.
+    let write_err = bot_command_async_with_embedder(
+        &p.history,
+        helper_key,
+        Command::NotePropose {
+            project: 1,
+            note: None,
+            base: None,
+            key: "helper-write-attempt".into(),
+            title: "Should Not Persist".into(),
+            body: "Helpers may not propose notes.".into(),
+            source: "test".into(),
+            provenance: None,
+        },
+        None,
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        write_err.contains("helper may not"),
+        "expected helper write denial, got: {write_err}"
+    );
+    let db = p.history.db().unwrap();
+    let proposal_count: i64 = db
+        .query_row(
+            "SELECT count(*) FROM note_proposals WHERE request_key = 'helper-write-attempt'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(proposal_count, 0, "denied helper propose must never write rows");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bot_read_only_commands_use_read_snapshot_without_write_lock_and_degrade_telemetry() {
+    let p = Notes::new();
+    let prop_id = p.draft_body(
+        "nonblock-1",
+        "Warehouse Dispatch Guide",
+        "## Picking\nScan barcodes before sealing outbound parcels.",
+        None,
+    );
+    p.approve_at(1, prop_id, 500).unwrap();
+
+    // Hold the workspace's single writer mutex AND an active BEGIN IMMEDIATE SQLite write lock.
+    // Any code path attempting `bots::write` or `history.db()` synchronously would deadlock!
+    {
+        let writer_guard = p.history.db().unwrap();
+        writer_guard.execute_batch("BEGIN IMMEDIATE;").unwrap();
+
+        let search_raw = tokio::time::timeout(
+            Duration::from_secs(3),
+            bot_command_async_with_embedder(
+                &p.history,
+                &p.key,
+                Command::parse(
+                    "note_search",
+                    &json!({"project": 1, "query": "outbound parcels", "limit": 5, "expand_links": true}),
+                )
+                .unwrap(),
+                None,
+            ),
+        )
+        .await
+        .expect("NoteSearch must not block on writer lock")
+        .unwrap();
+        let search_json: Value = serde_json::from_str(&search_raw).unwrap();
+        assert_eq!(search_json["hits"].as_array().unwrap().len(), 1);
+
+        let pack_raw = tokio::time::timeout(
+            Duration::from_secs(3),
+            bot_command_async_with_embedder(
+                &p.history,
+                &p.key,
+                Command::parse(
+                    "note_context_pack",
+                    &json!({"project": 1, "query": "Scan barcodes", "max_chars": 2000, "limit": 4, "expand_links": true}),
+                )
+                .unwrap(),
+                None,
+            ),
+        )
+        .await
+        .expect("NoteContextPack must not block on writer lock")
+        .unwrap();
+        let pack_json: Value = serde_json::from_str(&pack_raw).unwrap();
+        assert_eq!(pack_json["items"].as_array().unwrap().len(), 1);
+
+        let get_raw = tokio::time::timeout(
+            Duration::from_secs(3),
+            bot_command_async_with_embedder(
+                &p.history,
+                &p.key,
+                Command::NoteGet {
+                    project: 1,
+                    note: prop_id,
+                    revision: None,
+                },
+                None,
+            ),
+        )
+        .await
+        .expect("NoteGet must not block on writer lock")
+        .unwrap();
+        assert!(get_raw.contains("Warehouse Dispatch Guide"));
+
+        let list_raw = tokio::time::timeout(
+            Duration::from_secs(3),
+            bot_command_async_with_embedder(
+                &p.history,
+                &p.key,
+                Command::parse("note_list", &json!({"project": 1, "limit": 10, "offset": 0}))
+                    .unwrap(),
+                None,
+            ),
+        )
+        .await
+        .expect("NoteList must not block on writer lock")
+        .unwrap();
+        assert!(list_raw.contains("Warehouse Dispatch Guide"));
+
+        let delta_raw = tokio::time::timeout(
+            Duration::from_secs(3),
+            bot_command_async_with_embedder(
+                &p.history,
+                &p.key,
+                Command::NoteDelta {
+                    project: 1,
+                    since_ms: Some(0),
+                    since_revision: None,
+                    limit: Some(10),
+                },
+                None,
+            ),
+        )
+        .await
+        .expect("NoteDelta must not block on writer lock")
+        .unwrap();
+        assert!(delta_raw.contains("Warehouse Dispatch Guide"));
+
+        writer_guard.execute_batch("ROLLBACK;").unwrap();
+    }
+
+    // Once the writer lock is released, subsequent searches record telemetry cleanly.
+    bot_command_async_with_embedder(
+        &p.history,
+        &p.key,
+        Command::parse(
+            "note_search",
+            &json!({"project": 1, "query": "post-unlock-telemetry", "limit": 5}),
+        )
+        .unwrap(),
+        None,
+    )
+    .await
+    .unwrap();
+    let db = p.history.db().unwrap();
+    let recorded: i64 = db
+        .query_row(
+            "SELECT count(*) FROM note_events WHERE project = 1 AND query_text = 'post-unlock-telemetry'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(recorded, 1);
+}
+
+#[test]
+fn markdown_relative_links_frontmatter_and_icm_hubs() {
+    let body = r#"---
+title: "Q4 Finance Budget"
+domain: "02-finance"
+consumes: ["01-people/roles.md", "../00-exec/CONTEXT.md#goals"]
+produces:
+  - ./summary.md#totals
+  - 06-sops/invoicing.md
+  - "[[billing-policy]]"
+---
+# Budget
+
+See [Sibling Ledger](ledger.md), [Nested](./sub/rates.md#eur),
+[Exec Hub](../00-exec/CONTEXT.md#strategy), and [[legacy-wiki]].
+
+External links must be ignored:
+[Site](https://example.com/docs/a.md)
+[Http](http://internal.test/b.md)
+[Email](mailto:finance@example.com)
+[AnchorOnly](#budget)
+![Logo](assets/logo.png)
+[Script](../_tools/index.py)
+
+Inline code `[Ignored](ignored-inline.md)` and fenced blocks must be ignored:
+```markdown
+[IgnoredFence](../00-exec/fenced.md)
+```
+"#;
+
+    let extracted = links::extract_links(body, Some("02-finance/budget.md"));
+    for expected in [
+        "01-people/roles",
+        "00-exec/context",
+        "02-finance/summary",
+        "06-sops/invoicing",
+        "billing-policy",
+        "02-finance/ledger",
+        "02-finance/sub/rates",
+        "legacy-wiki",
+    ] {
+        assert!(
+            extracted.iter().any(|s| s == expected),
+            "missing expected slug `{expected}` in {extracted:?}"
+        );
+    }
+    for forbidden in [
+        "ignored-inline",
+        "02-finance/ignored-inline",
+        "00-exec/fenced",
+        "https://example.com/docs/a",
+        "http://internal.test/b",
+        "mailto:finance@example.com",
+        "assets/logo",
+        "_tools/index",
+    ] {
+        assert!(
+            !extracted.iter().any(|s| s.contains(forbidden)),
+            "unexpected slug `{forbidden}` in {extracted:?}"
+        );
+    }
+
+    // End-to-end DB graph resolution: nested CONTEXT.md files resolve by full path without stem collision.
+    let p = Notes::new();
+    let db = p.history.db().unwrap();
+    let (_, props) = bulk_import(
+        &db,
+        1,
+        &[
+            BulkImportItem {
+                key: "exec-ctx".into(),
+                title: "Exec Context".into(),
+                body: "# Exec Context\nTop hub.".into(),
+                source: "00-exec/CONTEXT.md".into(),
+                provenance: Some(test_prov("00-exec/CONTEXT.md")),
+            },
+            BulkImportItem {
+                key: "people-ctx".into(),
+                title: "People Context".into(),
+                body: "# People Context\nTeam hub.".into(),
+                source: "01-people/CONTEXT.md".into(),
+                provenance: Some(test_prov("01-people/CONTEXT.md")),
+            },
+            BulkImportItem {
+                key: "budget".into(),
+                title: "Budget".into(),
+                body: "---\nconsumes: [\"01-people/CONTEXT.md\"]\n---\nSee [Exec](../00-exec/CONTEXT.md#q4) and [Missing](../99-missing/CONTEXT.md).".into(),
+                source: "02-finance/budget.md".into(),
+                provenance: Some(test_prov("02-finance/budget.md")),
+            },
+        ],
+        100,
+    )
+    .unwrap()
+    .unwrap();
+    links::rebuild_project_links(&db, 1).unwrap();
+    let exec_id = props[0];
+    let people_id = props[1];
+    let budget_id = props[2];
+
+    let graph = links::ProjectGraph::load(&db, 1).unwrap();
+    let neighbors = graph.neighbors_of(budget_id);
+    assert!(neighbors.contains(&exec_id), "expected link to 00-exec/CONTEXT.md: {neighbors:?}");
+    assert!(neighbors.contains(&people_id), "expected frontmatter consumes link to 01-people/CONTEXT.md: {neighbors:?}");
+
+    // Dangling `99-missing/context` must remain unresolved (NULL) instead of colliding on stem `context`.
+    let dangling_target: Option<i64> = db
+        .query_row(
+            "SELECT to_note FROM note_links WHERE project = 1 AND from_note = ?1 AND to_slug = '99-missing/context'",
+            [budget_id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(dangling_target, None);
+
+    // ICM canonical hubs in retrieval::is_canonical_hub.
+    for hub in [
+        "CONTEXT.md",
+        "context.md",
+        "./CONTEXT.md",
+        "00-exec/CONTEXT.md",
+        "02-finance/context.md",
+        "00-exec/charter.md",
+        "06-sops/invoicing.md",
+        "wiki/projects/alpha.md",
+    ] {
+        assert!(
+            retrieval::is_canonical_hub(Some(hub)),
+            "expected canonical hub: {hub}"
+        );
+    }
+    for non_hub in [
+        "02-finance/invoicing.md",
+        "02-finance/my-context.md",
+        "01-people/roles.md",
+    ] {
+        assert!(
+            !retrieval::is_canonical_hub(Some(non_hub)),
+            "did not expect canonical hub: {non_hub}"
+        );
+    }
+    assert!(!retrieval::is_canonical_hub(None));
+}
+
+struct MockEmbedder {
+    model: &'static str,
+    outcome: MockEmbedOutcome,
+}
+
+enum MockEmbedOutcome {
+    Timeout,
+    Unavailable,
+    Vector(Vec<f32>),
+}
+
+impl embedder::Embedder for MockEmbedder {
+    fn model(&self) -> &str {
+        self.model
+    }
+    fn embed_batch<'a>(
+        &'a self,
+        texts: &'a [String],
+        _is_query: bool,
+    ) -> embedder::EmbedFuture<'a> {
+        let count = texts.len();
+        Box::pin(async move {
+            match &self.outcome {
+                MockEmbedOutcome::Timeout => Err(embedder::EmbedError::Timeout),
+                MockEmbedOutcome::Unavailable => {
+                    Err(embedder::EmbedError::Unavailable("connection refused".into()))
+                }
+                MockEmbedOutcome::Vector(v) => Ok((0..count).map(|_| v.clone()).collect()),
+            }
+        })
+    }
+}
+
+#[tokio::test]
+async fn note_events_records_degraded_flags_and_vector_ms_and_mcp_guides_context_pack_first() {
+    let p = Notes::new();
+    let prop1 = p.draft_body(
+        "tel-1",
+        "Stripe Billing Policy",
+        "## Overview\nHandling monthly invoicing and Stripe payouts.",
+        None,
+    );
+    p.approve_at(1, prop1, 100).unwrap();
+    let prop2 = p.draft_body(
+        "tel-2",
+        "Apilo Sync Guide",
+        "## Overview\nInventory sync schedule.",
+        None,
+    );
+    p.approve_at(1, prop2, 110).unwrap();
+
+    // Seed vector for only 1 of 2 notes to trigger `vectors_backfilling` on healthy vector queries.
+    {
+        let db = p.history.db().unwrap();
+        seed_chunk_vectors(&db, 1, prop1, "mock-bge", |_| vec![1.0, 0.0, 0.0, 0.0]);
+    }
+
+    let timeout_emb = MockEmbedder {
+        model: "mock-bge",
+        outcome: MockEmbedOutcome::Timeout,
+    };
+    bot_command_async_with_embedder(
+        &p.history,
+        &p.key,
+        Command::parse("note_search", &json!({"project": 1, "query": "Stripe payouts", "limit": 5}))
+            .unwrap(),
+        Some(&timeout_emb),
+    )
+    .await
+    .unwrap();
+
+    let unavail_emb = MockEmbedder {
+        model: "mock-bge",
+        outcome: MockEmbedOutcome::Unavailable,
+    };
+    bot_command_async_with_embedder(
+        &p.history,
+        &p.key,
+        Command::parse(
+            "note_context_pack",
+            &json!({"project": 1, "query": "monthly invoicing", "max_chars": 2000, "limit": 4}),
+        )
+        .unwrap(),
+        Some(&unavail_emb),
+    )
+    .await
+    .unwrap();
+
+    let ok_emb = MockEmbedder {
+        model: "mock-bge",
+        outcome: MockEmbedOutcome::Vector(vec![1.0, 0.0, 0.0, 0.0]),
+    };
+    bot_command_async_with_embedder(
+        &p.history,
+        &p.key,
+        Command::parse("note_search", &json!({"project": 1, "query": "payouts vector", "limit": 5}))
+            .unwrap(),
+        Some(&ok_emb),
+    )
+    .await
+    .unwrap();
+
+    let db = p.history.db().unwrap();
+    let rows: Vec<(String, Option<String>, Option<String>, Option<i64>)> = {
+        let mut stmt = db
+            .prepare(
+                "SELECT event_type, query_text, degraded, vector_ms
+                 FROM note_events
+                 WHERE project = 1 AND event_type IN ('search', 'context_pack')
+                 ORDER BY id ASC",
+            )
+            .unwrap();
+        stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap()
+    };
+    assert_eq!(rows.len(), 3, "rows: {rows:?}");
+    assert_eq!(rows[0].0, "search");
+    assert_eq!(rows[0].2.as_deref(), Some("[\"embed_timeout\"]"));
+    assert!(rows[0].3.is_some(), "expected vector_ms on timed-out embed search");
+
+    assert_eq!(rows[1].0, "context_pack");
+    assert_eq!(rows[1].2.as_deref(), Some("[\"embed_unavailable\"]"));
+    assert!(rows[1].3.is_some(), "expected vector_ms on unavailable embed context_pack");
+
+    assert_eq!(rows[2].0, "search");
+    assert_eq!(rows[2].2.as_deref(), Some("[\"vectors_backfilling\"]"));
+    assert!(rows[2].3.is_some(), "expected vector_ms on vector search");
+
+    // Verify stats endpoint surfaces degraded flags + vector_ms cleanly.
+    let stats_json = stats::project_stats(&db, 1, 7, history::now() + 1000).unwrap();
+    let recent = stats_json["recent_events"].as_array().unwrap();
+    let latest_search = recent
+        .iter()
+        .find(|ev| ev["query_text"] == "Stripe payouts")
+        .expect("Stripe payouts event in stats");
+    assert_eq!(latest_search["degraded"], json!(["embed_timeout"]));
+    assert!(latest_search["vector_ms"].is_i64());
+
+    // Item 8: MCP tool descriptions guide `note_context_pack` first.
+    let defs = definitions();
+    for tool_name in ["note_context_pack", "note_search", "note_get", "note_list"] {
+        let desc = defs
+            .iter()
+            .find(|d| d["name"] == tool_name)
+            .and_then(|d| d["description"].as_str())
+            .unwrap_or("");
+        assert!(
+            desc.contains("note_context_pack") || desc.contains("PREFERRED FIRST CALL"),
+            "tool {tool_name} description should guide note_context_pack first: {desc}"
+        );
+    }
+}
+
+#[test]
+fn phase2_item5_polish_fts_frontmatter_and_archive_sync_end_to_end() {
+    let p = Notes::new();
+    let body = "---\n\
+domain: księgowość\n\
+type: procedura\n\
+truth_layer: canonical\n\
+access_tier: internal\n\
+owner: [\"Małgorzata\"]\n\
+tags: [faktury, wypłaty]\n\
+aliases: [\"rozliczenie płac\"]\n\
+---\n\
+## Obsługa zaległości\n\
+Sprawdzenie umowy oraz terminu wypłaty w Łodzi.\n";
+    let provenance = json!({
+        "system": "vault",
+        "record_id": "06-sops/placowka-lodz.md"
+    });
+    let proposal = p
+        .call(
+            "note_propose",
+            json!({
+                "project": 1,
+                "key": "item5-pl",
+                "title": "Wypłata i faktura",
+                "body": body,
+                "source": "vault",
+                "provenance": provenance,
+            }),
+        )
+        .unwrap()["proposal"]
+        .as_i64()
+        .unwrap();
+    p.approve(1, proposal).unwrap();
+
+    // Polish ł->l, inflections, frontmatter metadata, and source_id all match via bot note_search.
+    for query in [
+        "lodz",
+        "Łodzi",
+        "faktur",
+        "zaleglosc",
+        "umowa",
+        "malgorzata",
+        "rozliczenie plac",
+        "06-sops/placowka-lodz.md",
+    ] {
+        let res = p
+            .call("note_search", json!({"project": 1, "query": query}))
+            .unwrap();
+        let hits = res["hits"].as_array().unwrap();
+        assert!(
+            !hits.is_empty() && hits[0]["note"] == proposal,
+            "note_search '{query}' expected note {proposal}, got: {res}"
+        );
+    }
+
+    // Raw YAML key noise stripped by sync_fts_row on approve.
+    let key_noise = p
+        .call("note_search", json!({"project": 1, "query": "access_tier"}))
+        .unwrap();
+    assert!(key_noise["hits"].as_array().unwrap().is_empty());
+
+    // Archive removes from FTS; unarchive re-syncs clean frontmatter FTS row.
+    {
+        let db = p.history.db().unwrap();
+        archive_note(&db, 1, proposal, true, 5000).unwrap();
+        assert!(
+            retrieval::search(&db, 1, "malgorzata", retrieval::SearchOptions::default())
+                .unwrap()
+                .hits
+                .is_empty()
+        );
+        archive_note(&db, 1, proposal, false, 6000).unwrap();
+        let unarchived =
+            retrieval::search(&db, 1, "malgorzata", retrieval::SearchOptions::default()).unwrap();
+        assert_eq!(unarchived.hits.len(), 1);
+        assert_eq!(unarchived.hits[0].note, proposal);
+        assert!(
+            retrieval::search(&db, 1, "truth_layer", retrieval::SearchOptions::default())
+                .unwrap()
+                .hits
+                .is_empty()
+        );
+    }
+}
+
+#[tokio::test]
+async fn phase2_item6_cross_project_search_enforces_ops_exec_isolation_for_bots_and_helpers() {
+    let p = Notes::new();
+    // Create 4 realistic Company Brain projects:
+    // 101: dmt-brain-ops (granted)
+    // 102: reactor-brain-ops (granted)
+    // 103: dmt-brain-exec (UNGRANTED — strictly isolated)
+    // 104: reactor-brain-exec (in bot.projects ONLY, NOT in launch agent_projects — must still be denied!)
+    {
+        let db = p.history.db().unwrap();
+        db.execute_batch(
+            "INSERT INTO projects(id,name,machine,folder,created_ms) VALUES
+                (101,'dmt-brain-ops','local','/dmt-ops',0),
+                (102,'reactor-brain-ops','local','/reactor-ops',0),
+                (103,'dmt-brain-exec','local','/dmt-exec',0),
+                (104,'reactor-brain-exec','local','/reactor-exec',0);
+             UPDATE bots SET projects='[1,101,102,104]' WHERE id='writer-id';",
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO agent_projects(launch_key,project) VALUES(?1,101),(?1,102)",
+            [&p.key],
+        )
+        .unwrap();
+
+        let seed_one = |proj: i64, key: &str, title: &str, body: &str, path: &str, ts: i64| {
+            bulk_import(
+                &db,
+                proj,
+                &[BulkImportItem {
+                    key: key.into(),
+                    title: title.into(),
+                    body: body.into(),
+                    source: path.into(),
+                    provenance: Some(test_prov(path)),
+                }],
+                ts,
+            )
+            .unwrap()
+            .unwrap();
+        };
+
+        seed_one(
+            101,
+            "dmt-ops-inv",
+            "DMT Invoicing Workflow",
+            "---\ndomain: 02-finance\ntype: sop\nstatus: active\nowner: leon\naccess_tier: internal-ops\nupdated: \"2026-12-18\"\ntags: [\"billing\", \"ksef\"]\n---\n## Settlement\nQuarterly settlement reconciliation for DMT ops.",
+            "06-sops/invoicing.md",
+            1000,
+        );
+        seed_one(
+            102,
+            "reactor-ops-inv",
+            "Reactor Settlement Guide",
+            "---\ndomain: 03-finance-collections\ntype: sop\nstatus: active\nowner: oskar\naccess_tier: internal-ops\nupdated: \"2026-12-17\"\ntags: [\"billing\", \"stripe\"]\n---\n## Settlement\nQuarterly settlement reconciliation for Reactor fleet ops.",
+            "06-sops/settlement.md",
+            1100,
+        );
+        seed_one(
+            103,
+            "dmt-exec-secret",
+            "DMT Exec Settlement Compensation",
+            "---\ndomain: 00-exec\ntype: policy\nstatus: active\nowner: konrad\naccess_tier: konrad-only\nupdated: \"2026-12-18\"\ntags: [\"billing\", \"exec\"]\n---\n## Settlement\nQuarterly settlement reconciliation confidential executive bonus pool.",
+            "00-exec/settlement-comp.md",
+            1200,
+        );
+        seed_one(
+            104,
+            "reactor-exec-secret",
+            "Reactor Exec Settlement Bonus",
+            "---\ndomain: 00-exec\ntype: policy\nstatus: active\nowner: konrad\naccess_tier: konrad-only\nupdated: \"2026-12-18\"\ntags: [\"billing\", \"exec\"]\n---\n## Settlement\nQuarterly settlement reconciliation confidential founder payout.",
+            "00-exec/founder-payout.md",
+            1300,
+        );
+    }
+
+    let helper_key = "helper-cross-project-1";
+    attach_helper(&p.history, &p.key, helper_key);
+
+    // Verify for BOTH parent bot AND Who::Helper:
+    for (label, caller_key) in [("parent_bot", p.key.as_str()), ("helper", helper_key)] {
+        // 1. project: "all" searches ONLY granted projects (1, 101, 102) and NEVER leaks 103 or 104!
+        let search_all: Value = serde_json::from_str(
+            &bot_command_async_with_embedder(
+                &p.history,
+                caller_key,
+                Command::parse(
+                    "note_search",
+                    &json!({"project": "all", "query": "Quarterly settlement reconciliation"}),
+                )
+                .unwrap(),
+                None,
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        let hits = search_all["hits"].as_array().unwrap();
+        assert_eq!(hits.len(), 2, "{label}: expected 2 granted ops hits, got {search_all}");
+        let hit_projects: HashSet<i64> = hits
+            .iter()
+            .map(|h| h["project_id"].as_i64().unwrap())
+            .collect();
+        assert_eq!(hit_projects, HashSet::from([101, 102]), "{label}: leaked ungranted exec project!");
+        assert!(!hit_projects.contains(&103) && !hit_projects.contains(&104));
+        for hit in hits {
+            let pid = hit["project_id"].as_i64().unwrap();
+            let pname = hit["project_name"].as_str().unwrap();
+            assert_eq!(hit["project"].as_i64().unwrap(), pid);
+            assert!(
+                (pid == 101 && pname == "dmt-brain-ops")
+                    || (pid == 102 && pname == "reactor-brain-ops"),
+                "{label}: unexpected project_id/project_name: {pid}/{pname}"
+            );
+        }
+
+        // note_context_pack with project: "all" carries project_id + project_name and excludes exec.
+        let pack_all: Value = serde_json::from_str(
+            &bot_command_async_with_embedder(
+                &p.history,
+                caller_key,
+                Command::parse(
+                    "note_context_pack",
+                    &json!({"project": "all", "query": "Quarterly settlement reconciliation", "max_chars": 4000}),
+                )
+                .unwrap(),
+                None,
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        let pack_items = pack_all["items"].as_array().unwrap();
+        assert_eq!(pack_items.len(), 2, "{label}: pack_all={pack_all}");
+        let pack_projects: HashSet<i64> = pack_items
+            .iter()
+            .map(|i| i["project_id"].as_i64().unwrap())
+            .collect();
+        assert_eq!(pack_projects, HashSet::from([101, 102]));
+        assert!(pack_items.iter().all(|i| i["project_name"].is_string()));
+
+        // note_list with project: "all" lists ONLY granted projects and carries project_id + project_name.
+        let list_all: Value = serde_json::from_str(
+            &bot_command_async_with_embedder(
+                &p.history,
+                caller_key,
+                Command::parse("note_list", &json!({"project": "all"})).unwrap(),
+                None,
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(list_all["total"], 2, "{label}: list_all={list_all}");
+        let list_items = list_all["items"].as_array().unwrap();
+        assert_eq!(list_items[0]["project_id"], 102);
+        assert_eq!(list_items[0]["project_name"], "reactor-brain-ops");
+        assert_eq!(list_items[1]["project_id"], 101);
+        assert_eq!(list_items[1]["project_name"], "dmt-brain-ops");
+
+        // 2. Explicit projects: [101, 102] succeeds across granted projects on search, pack, and list.
+        let explicit_ok: Value = serde_json::from_str(
+            &bot_command_async_with_embedder(
+                &p.history,
+                caller_key,
+                Command::parse(
+                    "note_search",
+                    &json!({"projects": [101, 102], "query": "Quarterly settlement reconciliation"}),
+                )
+                .unwrap(),
+                None,
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(explicit_ok["hits"].as_array().unwrap().len(), 2);
+
+        let explicit_pack: Value = serde_json::from_str(
+            &bot_command_async_with_embedder(
+                &p.history,
+                caller_key,
+                Command::parse(
+                    "note_context_pack",
+                    &json!({"projects": [101, 102], "query": "Quarterly settlement reconciliation", "max_chars": 4000}),
+                )
+                .unwrap(),
+                None,
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(explicit_pack["items"].as_array().unwrap().len(), 2);
+
+        let explicit_list: Value = serde_json::from_str(
+            &bot_command_async_with_embedder(
+                &p.history,
+                caller_key,
+                Command::parse("note_list", &json!({"projects": [101, 102]})).unwrap(),
+                None,
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(explicit_list["total"], 2);
+
+        // 3. Explicit projects: [granted, ungranted] MUST FAIL CLOSED on search, context_pack, and list!
+        for forbidden in [103, 104, 999] {
+            for (tool, args) in [
+                (
+                    "note_search",
+                    json!({"projects": [101, forbidden], "query": "settlement"}),
+                ),
+                (
+                    "note_context_pack",
+                    json!({"projects": [101, forbidden], "query": "settlement"}),
+                ),
+                ("note_list", json!({"projects": [101, forbidden]})),
+            ] {
+                let err = bot_command_async_with_embedder(
+                    &p.history,
+                    caller_key,
+                    Command::parse(tool, &args).unwrap(),
+                    None,
+                )
+                .await
+                .unwrap_err();
+                assert_eq!(
+                    err, MISSING,
+                    "{label}: {tool} with ungranted project {forbidden} must fail closed"
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn phase2_item6_metadata_filters_and_mcp_schemas_work_across_search_pack_and_list() {
+    let p = Notes::new();
+    {
+        let db = p.history.db().unwrap();
+        bulk_import(
+            &db,
+            1,
+            &[
+                BulkImportItem {
+                    key: "f-active-policy".into(),
+                    title: "Invoice Policy Active".into(),
+                    body: "---\ndomain: 02-finance\ntype: policy\nstatus: active\nowner: [\"leon\", \"magda\"]\naccess_tier: internal-ops\nupdated: \"2026-12-18\"\ntags: [\"vat\", \"ksef\", \"billing\"]\n---\n## Rules\nInvoice workflow rules referencing [[Invoice Draft Archived]] and standard VAT handling.".into(),
+                    source: "02-finance/invoice-policy.md".into(),
+                    provenance: Some(test_prov("02-finance/invoice-policy.md")),
+                },
+                BulkImportItem {
+                    key: "f-draft-sop".into(),
+                    title: "Invoice Draft Archived".into(),
+                    body: "---\ndomain: 02-finance\ntype: sop\nstatus: draft\nowner: igor\naccess_tier: konrad-only\nupdated: \"2026-10-01\"\ntags: [\"vat\"]\n---\n## Draft\nInvoice workflow draft restricted note.".into(),
+                    source: "02-finance/invoice-draft.md".into(),
+                    provenance: Some(test_prov("02-finance/invoice-draft.md")),
+                },
+                BulkImportItem {
+                    key: "f-ops-sop".into(),
+                    title: "Invoice Ops Checklist".into(),
+                    body: "---\ndomain: 06-sops\ntype: sop\nstatus: active\nowner: oskar\naccess_tier: internal-ops\nupdated: \"2026-12-10\"\ntags: [\"billing\", \"ops\"]\n---\n## Steps\nInvoice workflow checklist for daily ops.".into(),
+                    source: "06-sops/invoice-ops.md".into(),
+                    provenance: Some(test_prov("06-sops/invoice-ops.md")),
+                },
+            ],
+            1000,
+        )
+        .unwrap()
+        .unwrap();
+        links::rebuild_project_links(&db, 1).unwrap();
+    }
+
+    // Backward-compatible single integer project returns all 3 matching notes unfiltered.
+    let all_hits = p
+        .call("note_search", json!({"project": 1, "query": "Invoice workflow"}))
+        .unwrap();
+    assert_eq!(all_hits["hits"].as_array().unwrap().len(), 3);
+    assert_eq!(all_hits["hits"][0]["project"], 1);
+    assert_eq!(all_hits["hits"][0]["project_id"], 1);
+    assert_eq!(all_hits["hits"][0]["project_name"], "One");
+
+    // Test every single metadata filter across note_search, note_context_pack, and note_list!
+    let cases: Vec<(&str, Value, Vec<&str>)> = vec![
+        ("domain", json!({"domain": "06-sops"}), vec!["Invoice Ops Checklist"]),
+        ("type", json!({"type": "policy"}), vec!["Invoice Policy Active"]),
+        ("status", json!({"status": "draft"}), vec!["Invoice Draft Archived"]),
+        ("owner_list_member", json!({"owner": "MAGDA"}), vec!["Invoice Policy Active"]),
+        ("tags_single", json!({"tags": "ksef"}), vec!["Invoice Policy Active"]),
+        (
+            "tags_array_all_required",
+            json!({"tags": ["vat", "billing"]}),
+            vec!["Invoice Policy Active"],
+        ),
+        (
+            "updated_after",
+            json!({"updated_after": "2026-12-01"}),
+            vec!["Invoice Policy Active", "Invoice Ops Checklist"],
+        ),
+        (
+            "access_tier_internal_ops_excludes_konrad_only_even_with_wikilink",
+            json!({"access_tier": "internal-ops"}),
+            vec!["Invoice Policy Active", "Invoice Ops Checklist"],
+        ),
+        (
+            "combined_filters",
+            json!({
+                "domain": "02-finance",
+                "type": "policy",
+                "status": "active",
+                "owner": "leon",
+                "tags": ["VAT", "KSEF"],
+                "updated_after": "2026-12-15",
+                "access_tier": "internal-ops"
+            }),
+            vec!["Invoice Policy Active"],
+        ),
+    ];
+
+    for (case_name, filter_obj, expected_titles) in cases {
+        let expected_set: HashSet<&str> = expected_titles.into_iter().collect();
+
+        // 1. note_search (with expand_links=true to ensure wikilinks never bypass filters!)
+        let mut s_args = filter_obj.as_object().unwrap().clone();
+        s_args.insert("project".into(), json!(1));
+        s_args.insert("query".into(), json!("Invoice workflow"));
+        s_args.insert("limit".into(), json!(10));
+        s_args.insert("expand_links".into(), json!(true));
+        let s_res = p.call("note_search", Value::Object(s_args)).unwrap();
+        let s_titles: HashSet<&str> = s_res["hits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|h| h["title"].as_str().unwrap())
+            .collect();
+        assert_eq!(s_titles, expected_set, "note_search filter `{case_name}` failed: {s_res}");
+
+        // 2. note_context_pack
+        let mut p_args = filter_obj.as_object().unwrap().clone();
+        p_args.insert("project".into(), json!(1));
+        p_args.insert("query".into(), json!("Invoice workflow"));
+        p_args.insert("max_chars".into(), json!(4000));
+        let p_res = p.call("note_context_pack", Value::Object(p_args)).unwrap();
+        let p_titles: HashSet<&str> = p_res["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|h| h["title"].as_str().unwrap())
+            .collect();
+        assert_eq!(p_titles, expected_set, "note_context_pack filter `{case_name}` failed: {p_res}");
+
+        // 3. note_list
+        let mut l_args = filter_obj.as_object().unwrap().clone();
+        l_args.insert("project".into(), json!(1));
+        let l_res = p.call("note_list", Value::Object(l_args)).unwrap();
+        let l_titles: HashSet<&str> = l_res["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|h| h["title"].as_str().unwrap())
+            .collect();
+        assert_eq!(l_titles, expected_set, "note_list filter `{case_name}` failed: {l_res}");
+        assert_eq!(l_res["total"].as_u64().unwrap() as usize, expected_set.len());
+    }
+
+    // Verify MCP tool schemas expose project (int | "all"), projects ([int]), and all 7 filters.
+    let defs = definitions();
+    for tool_name in ["note_search", "note_list", "note_context_pack"] {
+        let def = defs.iter().find(|d| d["name"] == tool_name).unwrap();
+        let props = &def["inputSchema"]["properties"];
+        assert!(props["project"]["anyOf"].is_array(), "{tool_name} project anyOf");
+        assert_eq!(props["projects"]["type"], "array", "{tool_name} projects array");
+        for filter_key in [
+            "domain",
+            "type",
+            "status",
+            "owner",
+            "tags",
+            "updated_after",
+            "access_tier",
+        ] {
+            assert!(
+                !props[filter_key].is_null(),
+                "{tool_name} missing schema property `{filter_key}`"
+            );
+        }
+        let req = def["inputSchema"]["required"].as_array().unwrap();
+        assert!(
+            !req.iter().any(|r| r == "project"),
+            "{tool_name} must not require `project` when `projects` is allowed"
+        );
+    }
+
+    // Reject ambiguous or malformed selectors cleanly.
+    assert!(Command::parse("note_search", &json!({"project": 1, "projects": [1], "query": "x"})).is_err());
+    assert!(Command::parse("note_search", &json!({"query": "x"})).is_err());
+    assert!(Command::parse("note_search", &json!({"project": "other", "query": "x"})).is_err());
+    assert!(Command::parse("note_search", &json!({"projects": [], "query": "x"})).is_err());
+    assert!(Command::parse("note_search", &json!({"project": 1, "query": "x", "updated_after": "nope"})).is_err());
+}
+
+fn write_md(root: &Path, rel: &str, content: &str) {
+    let path = root.join(rel);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).unwrap();
+    }
+    std::fs::write(path, content).unwrap();
+}
+
+#[test]
+fn git_sync_first_pass_filters_ignored_dirs_index_exclude_prefix_and_symlinks() {
+    let p = Notes::new();
+    let repo = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    write_md(outside.path(), "escape.md", "# Outside\nMust never be synced.");
+
+    // Ignored directories & files
+    write_md(repo.path(), ".git/HEAD.md", "# Git internal");
+    write_md(repo.path(), ".hidden/secret.md", "# Hidden dir");
+    write_md(repo.path(), ".dotfile.md", "# Hidden file");
+    write_md(repo.path(), "_tools/index.md", "# Tool doc");
+    write_md(repo.path(), "_templates/domain-note.md", "# Template doc");
+    write_md(repo.path(), "_meta/schema.md", "# Meta schema");
+    write_md(repo.path(), "01-people/_index.md", "# Auto-generated index");
+    write_md(repo.path(), "01-people/notes.txt", "Not markdown");
+    write_md(repo.path(), "snapshots/2026-12/old.md", "# Excluded snapshot");
+
+    // Symlink escaping root must be skipped
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(
+        outside.path().join("escape.md"),
+        repo.path().join("01-people/escape-link.md"),
+    )
+    .unwrap();
+
+    // Valid notes (frontmatter title, H1 fallback, and relative markdown link)
+    write_md(
+        repo.path(),
+        "01-people/team.md",
+        "---\ntitle: \"Zespół operacyjny\"\ndomain: \"01-people\"\naccess_tier: \"internal-ops\"\ntags: [\"team\"]\n---\nSee [SOP](../06-sops/dispatch.md).\n",
+    );
+    write_md(
+        repo.path(),
+        "06-sops/dispatch.md",
+        "# Dispatch Procedure\nStep 1: confirm vehicle readiness.\n",
+    );
+
+    let opts = sync::SyncOptions {
+        dir: repo.path().to_path_buf(),
+        access_tier: None,
+        exclude_prefixes: vec!["snapshots/".into()],
+        include_index: false,
+        dry_run: false,
+    };
+
+    let outcome = {
+        let mut db = p.history.db().unwrap();
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).unwrap();
+        let out = sync::sync_directory(&tx, 1, &opts, 1_000).unwrap();
+        tx.commit().unwrap();
+        out
+    };
+
+    assert!(outcome.mutated);
+    assert_eq!(outcome.report.inserted, 2);
+    assert_eq!(outcome.report.updated, 0);
+    assert_eq!(outcome.report.unchanged, 0);
+    assert_eq!(outcome.report.archived, 0);
+    assert_eq!(outcome.report.skipped_tier, 0);
+    assert_eq!(outcome.report.rejected_secret, 0);
+    assert_eq!(
+        outcome.report.inserted_paths,
+        vec!["01-people/team.md", "06-sops/dispatch.md"]
+    );
+    assert_eq!(outcome.changed_proposals.len(), 2);
+
+    // Verify Provenance deserializes cleanly via note_get and FTS + links are indexed.
+    {
+        let db = p.history.db().unwrap();
+        let team_note_id: i64 = db
+            .query_row(
+                "SELECT note FROM current_project_notes WHERE project = 1 AND json_extract(provenance, '$.record_id') = '01-people/team.md'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let got = get(&db, 1, team_note_id, None, false).unwrap().unwrap();
+        assert_eq!(got["title"], "Zespół operacyjny");
+        assert_eq!(got["source"], "git-sync");
+        assert_eq!(got["provenance"]["system"], "git_sync");
+        assert_eq!(got["provenance"]["record_id"], "01-people/team.md");
+        assert_eq!(got["provenance"]["revision"].as_str().unwrap().len(), 64);
+
+        let link_count: i64 = db
+            .query_row(
+                "SELECT count(*) FROM note_links WHERE project = 1 AND from_note = ?1 AND to_note IS NOT NULL",
+                [team_note_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(link_count, 1, "relative markdown link should resolve during sync");
+    }
+
+    // Opting in with --include-index picks up _index.md while keeping the first two unchanged.
+    let opts_with_index = sync::SyncOptions {
+        include_index: true,
+        ..opts
+    };
+    let out2 = {
+        let mut db = p.history.db().unwrap();
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).unwrap();
+        let out = sync::sync_directory(&tx, 1, &opts_with_index, 2_000).unwrap();
+        tx.commit().unwrap();
+        out
+    };
+    assert_eq!(out2.report.inserted, 1);
+    assert_eq!(out2.report.unchanged, 2);
+    assert_eq!(out2.report.inserted_paths, vec!["01-people/_index.md"]);
+}
+
+#[test]
+fn git_sync_second_identical_pass_is_strictly_idempotent() {
+    let p = Notes::new();
+    let repo = tempfile::tempdir().unwrap();
+    write_md(
+        repo.path(),
+        "01-people/roster.md",
+        "---\ntitle: \"Roster\"\naccess_tier: \"internal-ops\"\n---\nTeam roster details.\n",
+    );
+    write_md(
+        repo.path(),
+        "06-sops/closing.md",
+        "---\ntitle: \"Closing SOP\"\naccess_tier: \"internal-ops\"\n---\nEnd of day checklist.\n",
+    );
+
+    let opts = sync::SyncOptions {
+        dir: repo.path().to_path_buf(),
+        access_tier: Some("internal-ops".into()),
+        exclude_prefixes: vec![],
+        include_index: false,
+        dry_run: false,
+    };
+
+    let first = {
+        let mut db = p.history.db().unwrap();
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).unwrap();
+        let out = sync::sync_directory(&tx, 1, &opts, 1_000).unwrap();
+        tx.commit().unwrap();
+        out
+    };
+    assert_eq!(first.report.inserted, 2);
+    assert_eq!(first.changed_proposals.len(), 2);
+
+    let second = {
+        let mut db = p.history.db().unwrap();
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).unwrap();
+        let out = sync::sync_directory(&tx, 1, &opts, 2_000).unwrap();
+        tx.commit().unwrap();
+        out
+    };
+    assert!(!second.mutated);
+    assert_eq!(second.report.inserted, 0);
+    assert_eq!(second.report.updated, 0);
+    assert_eq!(second.report.unchanged, 2);
+    assert_eq!(second.report.archived, 0);
+    assert!(second.changed_proposals.is_empty());
+
+    let db = p.history.db().unwrap();
+    let max_rev: i64 = db
+        .query_row("SELECT max(revision) FROM note_revisions WHERE project = 1", [], |r| r.get(0))
+        .unwrap();
+    let total_revs: i64 = db
+        .query_row("SELECT count(*) FROM note_revisions WHERE project = 1", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(max_rev, 1);
+    assert_eq!(total_revs, 2);
+}
+
+#[test]
+fn git_sync_updates_archives_restores_and_preserves_manual_notes() {
+    let p = Notes::new();
+    // Create a manual (non-sync) note in project 1; sync must NEVER archive or alter it.
+    let manual_prop = p.draft_body("manual-1", "Manual Ops Note", "Handwritten note body.", None);
+    p.approve(1, manual_prop).unwrap();
+
+    let repo = tempfile::tempdir().unwrap();
+    write_md(
+        repo.path(),
+        "06-sops/alpha.md",
+        "---\ntitle: \"Alpha SOP\"\naccess_tier: \"internal-ops\"\n---\nVersion 1.\n",
+    );
+    write_md(
+        repo.path(),
+        "06-sops/beta.md",
+        "---\ntitle: \"Beta SOP\"\naccess_tier: \"internal-ops\"\n---\nBeta body.\n",
+    );
+
+    let opts = sync::SyncOptions {
+        dir: repo.path().to_path_buf(),
+        access_tier: Some("internal-ops".into()),
+        exclude_prefixes: vec![],
+        include_index: false,
+        dry_run: false,
+    };
+
+    let run = |ts: i64| {
+        let mut db = p.history.db().unwrap();
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).unwrap();
+        let out = sync::sync_directory(&tx, 1, &opts, ts).unwrap();
+        tx.commit().unwrap();
+        out
+    };
+
+    let r1 = run(1_000);
+    assert_eq!(r1.report.inserted, 2);
+
+    // Edit alpha.md and delete beta.md
+    write_md(
+        repo.path(),
+        "06-sops/alpha.md",
+        "---\ntitle: \"Alpha SOP\"\naccess_tier: \"internal-ops\"\n---\nVersion 2 updated.\n",
+    );
+    std::fs::remove_file(repo.path().join("06-sops/beta.md")).unwrap();
+
+    let r2 = run(2_000);
+    assert!(r2.mutated);
+    assert_eq!(r2.report.inserted, 0);
+    assert_eq!(r2.report.updated, 1);
+    assert_eq!(r2.report.updated_paths, vec!["06-sops/alpha.md"]);
+    assert_eq!(r2.report.archived, 1);
+    assert_eq!(r2.report.archived_paths, vec!["06-sops/beta.md"]);
+    assert_eq!(r2.changed_proposals.len(), 1);
+
+    {
+        let db = p.history.db().unwrap();
+        let alpha_rev: i64 = db
+            .query_row(
+                "SELECT revision FROM current_project_notes WHERE project = 1 AND json_extract(provenance, '$.record_id') = '06-sops/alpha.md'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(alpha_rev, 2);
+
+        let beta_active: i64 = db
+            .query_row(
+                "SELECT count(*) FROM current_project_notes WHERE project = 1 AND json_extract(provenance, '$.record_id') = '06-sops/beta.md'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(beta_active, 0);
+
+        let manual_active: i64 = db
+            .query_row(
+                "SELECT count(*) FROM current_project_notes WHERE project = 1 AND note = ?1",
+                [manual_prop],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(manual_active, 1, "manual non-sync note must remain active and untouched");
+    }
+
+    // Bring beta.md back on disk -> should create Revision 2 and restore it to current_project_notes!
+    write_md(
+        repo.path(),
+        "06-sops/beta.md",
+        "---\ntitle: \"Beta SOP\"\naccess_tier: \"internal-ops\"\n---\nBeta body restored.\n",
+    );
+    let r3 = run(3_000);
+    assert_eq!(r3.report.inserted, 0);
+    assert_eq!(r3.report.updated, 1);
+    assert_eq!(r3.report.unchanged, 1);
+    assert_eq!(r3.report.archived, 0);
+    assert_eq!(r3.report.updated_paths, vec!["06-sops/beta.md"]);
+
+    let db = p.history.db().unwrap();
+    let beta_rev: i64 = db
+        .query_row(
+            "SELECT revision FROM current_project_notes WHERE project = 1 AND json_extract(provenance, '$.record_id') = '06-sops/beta.md'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(beta_rev, 2);
+}
+
+#[test]
+fn git_sync_enforces_strict_access_tier_isolation_and_fail_closed_untiered() {
+    let p = Notes::new();
+    let repo = tempfile::tempdir().unwrap();
+
+    write_md(
+        repo.path(),
+        "00-exec/CONTEXT.md",
+        "# Exec Hub\nUntiered exec hub must fail closed for internal-ops!\n",
+    );
+    write_md(
+        repo.path(),
+        "00-exec/compensation.md",
+        "---\ntitle: \"Compensation\"\naccess_tier: \"konrad-only\"\n---\nConfidential payroll.\n",
+    );
+    write_md(
+        repo.path(),
+        "01-people/CONTEXT.md",
+        "---\ntitle: \"People Hub\"\naccess_tier: \"internal-ops\"\n---\nTeam operational hub.\n",
+    );
+    write_md(
+        repo.path(),
+        "06-sops/shipping.md",
+        "---\ntitle: \"Shipping SOP\"\naccess_tier: \"internal-ops\"\n---\nOperational shipping steps.\n",
+    );
+    write_md(
+        repo.path(),
+        "04-commerce/untiered.md",
+        "---\ntitle: \"Untiered Doc\"\ndomain: \"04-commerce\"\n---\nMissing access_tier must fail closed.\n",
+    );
+
+    let ops_opts = sync::SyncOptions {
+        dir: repo.path().to_path_buf(),
+        access_tier: Some("internal-ops".into()),
+        exclude_prefixes: vec![],
+        include_index: false,
+        dry_run: false,
+    };
+    let exec_opts = sync::SyncOptions {
+        dir: repo.path().to_path_buf(),
+        access_tier: Some("konrad-only".into()),
+        exclude_prefixes: vec![],
+        include_index: false,
+        dry_run: false,
+    };
+
+    // Sync internal-ops into project 1, konrad-only into project 2
+    let (ops_out, exec_out) = {
+        let mut db = p.history.db().unwrap();
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).unwrap();
+        let o = sync::sync_directory(&tx, 1, &ops_opts, 1_000).unwrap();
+        let e = sync::sync_directory(&tx, 2, &exec_opts, 1_000).unwrap();
+        tx.commit().unwrap();
+        (o, e)
+    };
+
+    assert_eq!(ops_out.report.inserted, 2);
+    assert_eq!(
+        ops_out.report.inserted_paths,
+        vec!["01-people/CONTEXT.md", "06-sops/shipping.md"]
+    );
+    assert_eq!(ops_out.report.skipped_tier, 3);
+    assert_eq!(
+        ops_out.report.skipped_tier_paths,
+        vec![
+            "00-exec/CONTEXT.md",
+            "00-exec/compensation.md",
+            "04-commerce/untiered.md"
+        ]
+    );
+
+    assert_eq!(exec_out.report.inserted, 1);
+    assert_eq!(exec_out.report.inserted_paths, vec!["00-exec/compensation.md"]);
+    assert_eq!(exec_out.report.skipped_tier, 4);
+
+    // Reclassify 06-sops/shipping.md from internal-ops -> konrad-only:
+    // Next internal-ops sync MUST archive it from project 1, and exec sync inserts it into project 2.
+    write_md(
+        repo.path(),
+        "06-sops/shipping.md",
+        "---\ntitle: \"Shipping SOP\"\naccess_tier: \"konrad-only\"\n---\nNow restricted.\n",
+    );
+    let (ops_out2, exec_out2) = {
+        let mut db = p.history.db().unwrap();
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).unwrap();
+        let o = sync::sync_directory(&tx, 1, &ops_opts, 2_000).unwrap();
+        let e = sync::sync_directory(&tx, 2, &exec_opts, 2_000).unwrap();
+        tx.commit().unwrap();
+        (o, e)
+    };
+
+    assert_eq!(ops_out2.report.archived, 1);
+    assert_eq!(ops_out2.report.archived_paths, vec!["06-sops/shipping.md"]);
+    assert_eq!(ops_out2.report.unchanged, 1);
+    assert_eq!(exec_out2.report.inserted, 1);
+    assert_eq!(exec_out2.report.inserted_paths, vec!["06-sops/shipping.md"]);
+}
+
+#[test]
+fn git_sync_rejects_secrets_without_writing_or_archiving_clean_head() {
+    let p = Notes::new();
+    let repo = tempfile::tempdir().unwrap();
+    let fake_secret = "ghp_AbCdEfGhIjKlMnOpQrStUvWxYz0123456789";
+
+    write_md(
+        repo.path(),
+        "06-sops/clean.md",
+        "---\ntitle: \"Clean SOP\"\naccess_tier: \"internal-ops\"\n---\nSafe instructions.\n",
+    );
+    write_md(
+        repo.path(),
+        "06-sops/leaked.md",
+        &format!("---\ntitle: \"Leaked\"\naccess_tier: \"internal-ops\"\n---\nToken: {fake_secret}\n"),
+    );
+
+    let opts = sync::SyncOptions {
+        dir: repo.path().to_path_buf(),
+        access_tier: Some("internal-ops".into()),
+        exclude_prefixes: vec![],
+        include_index: false,
+        dry_run: false,
+    };
+
+    let out1 = {
+        let mut db = p.history.db().unwrap();
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).unwrap();
+        let out = sync::sync_directory(&tx, 1, &opts, 1_000).unwrap();
+        tx.commit().unwrap();
+        out
+    };
+
+    assert_eq!(out1.report.inserted, 1);
+    assert_eq!(out1.report.inserted_paths, vec!["06-sops/clean.md"]);
+    assert_eq!(out1.report.rejected_secret, 1);
+    assert_eq!(out1.report.rejected_secrets.len(), 1);
+    assert_eq!(out1.report.rejected_secrets[0].path, "06-sops/leaked.md");
+    assert!(
+        !out1.report.rejected_secrets[0].reason.contains(fake_secret),
+        "secret rejection message must never echo the secret value"
+    );
+
+    {
+        let db = p.history.db().unwrap();
+        let leaked_rows: i64 = db
+            .query_row(
+                "SELECT count(*) FROM note_proposals WHERE project = 1 AND json_extract(provenance, '$.record_id') = '06-sops/leaked.md'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(leaked_rows, 0, "rejected secret file must never be written to SQLite");
+    }
+
+    // Accidentally add a secret to clean.md: sync rejects the dirty edit and keeps Revision 1 active.
+    write_md(
+        repo.path(),
+        "06-sops/clean.md",
+        &format!("---\ntitle: \"Clean SOP\"\naccess_tier: \"internal-ops\"\n---\napi_key = {fake_secret}\n"),
+    );
+    let out2 = {
+        let mut db = p.history.db().unwrap();
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).unwrap();
+        let out = sync::sync_directory(&tx, 1, &opts, 2_000).unwrap();
+        tx.commit().unwrap();
+        out
+    };
+    assert!(!out2.mutated);
+    assert_eq!(out2.report.rejected_secret, 2);
+    assert_eq!(out2.report.archived, 0);
+
+    let db = p.history.db().unwrap();
+    let (rev, body): (i64, String) = db
+        .query_row(
+            "SELECT revision, body FROM current_project_notes WHERE project = 1 AND json_extract(provenance, '$.record_id') = '06-sops/clean.md'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(rev, 1);
+    assert!(!body.contains(fake_secret));
+}
+
+#[test]
+fn git_sync_dry_run_reports_exact_counts_with_zero_db_mutations_and_cli_parses_flags() {
+    let p = Notes::new();
+    let repo = tempfile::tempdir().unwrap();
+    write_md(
+        repo.path(),
+        "01-people/a.md",
+        "---\ntitle: \"A\"\naccess_tier: \"internal-ops\"\n---\nBody A.\n",
+    );
+    write_md(
+        repo.path(),
+        "01-people/b.md",
+        "---\ntitle: \"B\"\naccess_tier: \"internal-ops\"\n---\nBody B.\n",
+    );
+
+    // 1. Dry run on empty DB: reports 2 inserts, writes 0 rows.
+    let dry_opts = sync::SyncOptions {
+        dir: repo.path().to_path_buf(),
+        access_tier: Some("internal-ops".into()),
+        exclude_prefixes: vec![],
+        include_index: false,
+        dry_run: true,
+    };
+    let dry1 = {
+        let db = p.history.db().unwrap();
+        sync::sync_directory(&db, 1, &dry_opts, 1_000).unwrap()
+    };
+    assert!(!dry1.mutated);
+    assert!(dry1.report.dry_run);
+    assert_eq!(dry1.report.inserted, 2);
+    assert!(dry1.changed_proposals.is_empty());
+    {
+        let db = p.history.db().unwrap();
+        let rows: i64 = db
+            .query_row("SELECT count(*) FROM note_proposals WHERE project = 1", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(rows, 0, "dry-run must perform zero writes");
+    }
+
+    // Real sync seeds A and B.
+    let live_opts = sync::SyncOptions { dry_run: false, ..dry_opts.clone() };
+    {
+        let mut db = p.history.db().unwrap();
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).unwrap();
+        let out = sync::sync_directory(&tx, 1, &live_opts, 2_000).unwrap();
+        tx.commit().unwrap();
+        assert_eq!(out.report.inserted, 2);
+    }
+
+    // Mutate workspace: update A, delete B, add C -> dry-run reports 1 insert, 1 update, 1 archive with zero DB changes.
+    write_md(
+        repo.path(),
+        "01-people/a.md",
+        "---\ntitle: \"A\"\naccess_tier: \"internal-ops\"\n---\nBody A v2.\n",
+    );
+    std::fs::remove_file(repo.path().join("01-people/b.md")).unwrap();
+    write_md(
+        repo.path(),
+        "01-people/c.md",
+        "---\ntitle: \"C\"\naccess_tier: \"internal-ops\"\n---\nBody C.\n",
+    );
+    let dry2 = {
+        let db = p.history.db().unwrap();
+        sync::sync_directory(&db, 1, &dry_opts, 3_000).unwrap()
+    };
+    assert!(!dry2.mutated);
+    assert_eq!(dry2.report.inserted, 1);
+    assert_eq!(dry2.report.updated, 1);
+    assert_eq!(dry2.report.unchanged, 0);
+    assert_eq!(dry2.report.archived, 1);
+    assert_eq!(dry2.report.inserted_paths, vec!["01-people/c.md"]);
+    assert_eq!(dry2.report.updated_paths, vec!["01-people/a.md"]);
+    assert_eq!(dry2.report.archived_paths, vec!["01-people/b.md"]);
+    {
+        let db = p.history.db().unwrap();
+        let active: i64 = db
+            .query_row("SELECT count(*) FROM current_project_notes WHERE project = 1", [], |r| r.get(0))
+            .unwrap();
+        let max_rev: i64 = db
+            .query_row("SELECT max(revision) FROM note_revisions WHERE project = 1", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(active, 2);
+        assert_eq!(max_rev, 1);
+    }
+
+    // 2. CLI parser verification
+    let parsed = sync::parse_cli_args(
+        [
+            "--project",
+            "dmt-brain-ops",
+            "--dir",
+            "/tmp/brain",
+            "--access-tier",
+            "internal-ops",
+            "--exclude-prefix",
+            "snapshots/",
+            "--exclude-prefix",
+            "drafts/",
+            "--include-index",
+            "--dry-run",
+            "--json",
+            "--db",
+            "/tmp/test.sqlite",
+        ]
+        .into_iter()
+        .map(std::ffi::OsString::from),
+    )
+    .unwrap();
+    assert_eq!(parsed.project, "dmt-brain-ops");
+    assert_eq!(parsed.dir, PathBuf::from("/tmp/brain"));
+    assert_eq!(parsed.access_tier.as_deref(), Some("internal-ops"));
+    assert_eq!(parsed.exclude_prefixes, vec!["snapshots/", "drafts/"]);
+    assert!(parsed.include_index);
+    assert!(parsed.dry_run);
+    assert!(parsed.json);
+    assert_eq!(parsed.db_path, Some(PathBuf::from("/tmp/test.sqlite")));
+
+    assert!(sync::parse_cli_args(["--dir", "/tmp/brain"].into_iter().map(std::ffi::OsString::from)).is_err());
+    assert!(sync::parse_cli_args(["--project", "1"].into_iter().map(std::ffi::OsString::from)).is_err());
+    assert!(sync::parse_cli_args(["--project", "1", "--dir", "/tmp", "--bogus"].into_iter().map(std::ffi::OsString::from)).is_err());
+}
+
+#[test]
+fn filtered_fts_search_finds_candidate_ranked_past_40() {
+    let p = Notes::new();
+    // Seed 50 high-BM25 notes in domain 02-finance that mention "widget" repeatedly.
+    for i in 1..=50 {
+        let title = format!("Widget widget report {i}");
+        let body = format!(
+            "---\ntitle: \"{title}\"\ndomain: \"02-finance\"\n---\nwidget widget widget widget finance note {i}."
+        );
+        let prop = p.draft_body(&format!("fin-{i}"), &title, &body, None);
+        p.approve(1, prop).unwrap();
+    }
+    // Seed note 51 in domain 06-sops with a single mention of "widget" in a long body so it ranks > 40 in FTS.
+    let filler = "operational logistics warehouse dispatch checklist ".repeat(30);
+    let target_prop = p.draft_body(
+        "sops-target",
+        "Warehouse Dispatch SOP",
+        &format!(
+            "---\ntitle: \"Warehouse Dispatch SOP\"\ndomain: \"06-sops\"\n---\n{filler} widget end."
+        ),
+        None,
+    );
+    p.approve(1, target_prop).unwrap();
+
+    // Seed note 52 in domain 06-sops matching only the second OR term "sprocket" (not "widget"),
+    // to verify `arm_threshold` is raised to 200 when metadata filters are active so later lexical
+    // arms still run even when exact-AND already has > 40 raw matches.
+    let or_target_prop = p.draft_body(
+        "sops-sprocket",
+        "Sprocket Calibration SOP",
+        "---\ntitle: \"Sprocket Calibration SOP\"\ndomain: \"06-sops\"\n---\nCalibrate the sprocket assembly weekly.",
+        None,
+    );
+    p.approve(1, or_target_prop).unwrap();
+
+    let db = p.history.db().unwrap();
+    let unfiltered_lex = retrieval::lexical(&db, 1, "widget").unwrap();
+    assert_eq!(unfiltered_lex.len(), 40);
+    assert!(
+        !unfiltered_lex.contains(&target_prop),
+        "target note should rank past 40 in unfiltered FTS"
+    );
+
+    let mut filters = frontmatter::MetadataFilter::default();
+    filters.domain = Some("06-sops".into());
+    let (res, _) = retrieval::search_projects_with_vector(
+        &db,
+        &[(1, "One".into())],
+        "widget",
+        retrieval::SearchOptions {
+            limit: 10,
+            expand_links: false,
+            filters: filters.clone(),
+        },
+        &embedder::QueryVector::Disabled,
+        None,
+    )
+    .unwrap();
+    assert!(
+        res.hits.iter().any(|h| h.note == target_prop),
+        "filtered search must retain FTS candidates 41..=200; got {:?}",
+        res.hits.iter().map(|h| h.note).collect::<Vec<_>>()
+    );
+
+    // Query with 50 exact hits on "widget" (all in 02-finance) + "sprocket" (only in 06-sops).
+    // With arm_threshold raised to 200 when filtered, OR fallback runs and finds `or_target_prop`.
+    let (or_res, _) = retrieval::search_projects_with_vector(
+        &db,
+        &[(1, "One".into())],
+        "widget sprocket",
+        retrieval::SearchOptions {
+            limit: 10,
+            expand_links: false,
+            filters,
+        },
+        &embedder::QueryVector::Disabled,
+        None,
+    )
+    .unwrap();
+    assert!(
+        or_res.hits.iter().any(|h| h.note == or_target_prop),
+        "filtered multi-term search must run later lexical arms when raw matches < 200; got {:?}",
+        or_res.hits.iter().map(|h| h.note).collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn git_sync_survives_manual_bot_edit_without_duplicates_or_unique_conflict() {
+    let p = Notes::new();
+    let repo = tempfile::tempdir().unwrap();
+    let v1_body = "---\ntitle: \"Alpha SOP\"\naccess_tier: \"internal-ops\"\n---\nDisk version 1.\n";
+    write_md(repo.path(), "06-sops/alpha.md", v1_body);
+
+    let opts = sync::SyncOptions {
+        dir: repo.path().to_path_buf(),
+        access_tier: Some("internal-ops".into()),
+        exclude_prefixes: vec![],
+        include_index: false,
+        dry_run: false,
+    };
+
+    let run_sync = |ts: i64| {
+        let mut db = p.history.db().unwrap();
+        let tx = db
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .unwrap();
+        let out = sync::sync_directory(&tx, 1, &opts, ts).unwrap();
+        tx.commit().unwrap();
+        out
+    };
+
+    let r1 = run_sync(1_000);
+    assert_eq!(r1.report.inserted, 1);
+    let note_id = r1.changed_proposals[0];
+
+    // Bot edits the synced note via `note_propose` (creating revision 2 with NO git_sync provenance).
+    let bot_rev2_prop = p.draft_body(
+        "bot-edit-r2",
+        "Alpha SOP",
+        "---\ntitle: \"Alpha SOP\"\naccess_tier: \"internal-ops\"\n---\nManual bot edit rev 2.\n",
+        Some((note_id, 1)),
+    );
+    p.approve_at(1, bot_rev2_prop, 2_000).unwrap();
+
+    // Case A: Disk still has v1 (differs from manual rev 2).
+    // Next sync MUST NOT fail with UNIQUE(project, author, request_key) or create a duplicate note;
+    // it must advance the existing note cleanly to Revision 3.
+    let r2 = run_sync(3_000);
+    assert!(r2.mutated);
+    assert_eq!(r2.report.inserted, 0);
+    assert_eq!(r2.report.updated, 1);
+    assert_eq!(r2.report.updated_paths, vec!["06-sops/alpha.md"]);
+    {
+        let db = p.history.db().unwrap();
+        let distinct_notes: i64 = db
+            .query_row(
+                "SELECT count(DISTINCT note) FROM note_revisions WHERE project = 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let head_rev: i64 = db
+            .query_row(
+                "SELECT revision FROM current_project_notes WHERE project = 1 AND note = ?1",
+                [note_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(distinct_notes, 1, "sync must never create a duplicate note");
+        assert_eq!(head_rev, 3, "sync must advance existing note to revision 3");
+    }
+
+    // Case B: Bot edits to rev 4, and disk is ALSO updated to exact matching content.
+    // Next sync MUST recognize head matches disk and skip cleanly (unchanged == 1, stays at rev 4).
+    let v4_body = "---\ntitle: \"Alpha SOP\"\naccess_tier: \"internal-ops\"\n---\nSynced & bot-aligned version 4.\n";
+    let bot_rev4_prop = p.draft_body("bot-edit-r4", "Alpha SOP", v4_body, Some((note_id, 3)));
+    p.approve_at(1, bot_rev4_prop, 4_000).unwrap();
+    write_md(repo.path(), "06-sops/alpha.md", v4_body);
+
+    let r3 = run_sync(5_000);
+    assert!(!r3.mutated);
+    assert_eq!(r3.report.inserted, 0);
+    assert_eq!(r3.report.updated, 0);
+    assert_eq!(r3.report.unchanged, 1);
+    {
+        let db = p.history.db().unwrap();
+        let head_rev: i64 = db
+            .query_row(
+                "SELECT revision FROM current_project_notes WHERE project = 1 AND note = ?1",
+                [note_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(head_rev, 4, "matching head content must skip without bumping revision");
+    }
+
+    // Case C: File removed from disk while current head is a non-git_sync revision -> still archived.
+    std::fs::remove_file(repo.path().join("06-sops/alpha.md")).unwrap();
+    let r4 = run_sync(6_000);
+    assert!(r4.mutated);
+    assert_eq!(r4.report.archived, 1);
+    assert_eq!(r4.report.archived_paths, vec!["06-sops/alpha.md"]);
+}
+
+struct CountingEmbedder {
+    calls: AtomicUsize,
+}
+
+impl embedder::Embedder for CountingEmbedder {
+    fn model(&self) -> &str {
+        "counting-test"
+    }
+    fn embed_batch<'a>(
+        &'a self,
+        texts: &'a [String],
+        _is_query: bool,
+    ) -> embedder::EmbedFuture<'a> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        let count = texts.len();
+        Box::pin(async move { Ok((0..count).map(|_| vec![1.0, 0.0, 0.0, 0.0]).collect()) })
+    }
+}
+
+#[tokio::test]
+async fn filtered_http_search_skips_embedder_for_empty_queries() {
+    let p = Notes::new();
+    let prop = p.draft_body(
+        "filter-only-1",
+        "Ops Runbook",
+        "---\ntitle: \"Ops Runbook\"\ndomain: \"06-sops\"\n---\nRunbook content.",
+        None,
+    );
+    p.approve(1, prop).unwrap();
+
+    let emb = CountingEmbedder {
+        calls: AtomicUsize::new(0),
+    };
+    let mut filters = frontmatter::MetadataFilter::default();
+    filters.domain = Some("06-sops".into());
+
+    // Empty and whitespace-only queries with non-empty filters MUST NOT invoke the embedder.
+    let (res_empty, embed_ms_empty) = web::run_http_search_with_embedder(
+        &p.history,
+        1,
+        "".into(),
+        Some(10),
+        Some(false),
+        filters.clone(),
+        Some(&emb),
+    )
+    .await
+    .unwrap();
+    assert_eq!(res_empty.hits.len(), 1);
+    assert_eq!(embed_ms_empty, None);
+    assert_eq!(emb.calls.load(Ordering::SeqCst), 0);
+
+    let (res_ws, embed_ms_ws) = web::run_http_search_with_embedder(
+        &p.history,
+        1,
+        "   \t ".into(),
+        Some(10),
+        Some(false),
+        filters.clone(),
+        Some(&emb),
+    )
+    .await
+    .unwrap();
+    assert_eq!(res_ws.hits.len(), 1);
+    assert_eq!(embed_ms_ws, None);
+    assert_eq!(emb.calls.load(Ordering::SeqCst), 0);
+
+    // Non-empty query with filters still invokes the embedder normally.
+    let (res_q, _) = web::run_http_search_with_embedder(
+        &p.history,
+        1,
+        "Runbook".into(),
+        Some(10),
+        Some(false),
+        filters,
+        Some(&emb),
+    )
+    .await
+    .unwrap();
+    assert_eq!(res_q.hits.len(), 1);
+    assert_eq!(emb.calls.load(Ordering::SeqCst), 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn git_sync_blocks_in_repo_symlinks_to_ignored_and_excluded_targets() {
+    use std::os::unix::fs::symlink;
+
+    let p = Notes::new();
+    let repo = tempfile::tempdir().unwrap();
+
+    write_md(
+        repo.path(),
+        ".git/leak.md",
+        "---\ntitle: \"Git Leak\"\n---\nShould never be synced.\n",
+    );
+    write_md(
+        repo.path(),
+        "_tools/helper.md",
+        "---\ntitle: \"Tool Doc\"\n---\nShould never be synced.\n",
+    );
+    write_md(
+        repo.path(),
+        "snapshots/archive.md",
+        "---\ntitle: \"Snapshot\"\n---\nExcluded prefix doc.\n",
+    );
+    write_md(
+        repo.path(),
+        "_index.md",
+        "---\ntitle: \"Index\"\n---\nIgnored index.\n",
+    );
+    write_md(
+        repo.path(),
+        "06-sops/valid.md",
+        "---\ntitle: \"Valid SOP\"\n---\nAllowed note.\n",
+    );
+
+    let people_dir = repo.path().join("01-people");
+    std::fs::create_dir_all(&people_dir).unwrap();
+    symlink(repo.path().join(".git"), people_dir.join("git-dir-link")).unwrap();
+    symlink(repo.path().join("_tools"), people_dir.join("tools-dir-link")).unwrap();
+    symlink(repo.path().join("snapshots"), people_dir.join("snap-dir-link")).unwrap();
+    symlink(
+        repo.path().join("snapshots/archive.md"),
+        people_dir.join("snap-file-link.md"),
+    )
+    .unwrap();
+    symlink(
+        repo.path().join(".git/leak.md"),
+        people_dir.join("git-file-link.md"),
+    )
+    .unwrap();
+    symlink(
+        repo.path().join("_index.md"),
+        people_dir.join("index-file-link.md"),
+    )
+    .unwrap();
+    symlink(
+        repo.path().join("06-sops/valid.md"),
+        people_dir.join("good-link.md"),
+    )
+    .unwrap();
+
+    let opts = sync::SyncOptions {
+        dir: repo.path().to_path_buf(),
+        access_tier: None,
+        exclude_prefixes: vec!["snapshots/".into()],
+        include_index: false,
+        dry_run: false,
+    };
+
+    let mut db = p.history.db().unwrap();
+    let tx = db
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .unwrap();
+    let out = sync::sync_directory(&tx, 1, &opts, 1_000).unwrap();
+    tx.commit().unwrap();
+
+    assert_eq!(
+        out.report.inserted_paths,
+        vec!["01-people/good-link.md", "06-sops/valid.md"],
+        "symlinks pointing to .git/, _tools/, snapshots/, or _index.md must be ignored"
+    );
+}
+
+#[test]
+fn git_sync_enforces_bounded_depth_file_count_and_byte_caps() {
+    // 1. Depth cap
+    let depth_repo = tempfile::tempdir().unwrap();
+    let mut nested = depth_repo.path().to_path_buf();
+    for i in 0..4 {
+        nested = nested.join(format!("d{i}"));
+    }
+    std::fs::create_dir_all(&nested).unwrap();
+    std::fs::write(nested.join("deep.md"), "# Deep\nBody.\n").unwrap();
+    let depth_opts = sync::SyncOptions {
+        dir: depth_repo.path().to_path_buf(),
+        ..Default::default()
+    };
+    let err = sync::scan_directory_with_limits(
+        &depth_opts,
+        sync::ScanLimits {
+            max_depth: 2,
+            ..sync::ScanLimits::DEFAULT
+        },
+    )
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("maximum nesting depth"),
+        "expected depth cap error, got: {err}"
+    );
+
+    // 2. File count cap
+    let count_repo = tempfile::tempdir().unwrap();
+    for i in 0..4 {
+        write_md(count_repo.path(), &format!("f{i}.md"), "# Note\nBody.\n");
+    }
+    let count_opts = sync::SyncOptions {
+        dir: count_repo.path().to_path_buf(),
+        ..Default::default()
+    };
+    let err = sync::scan_directory_with_limits(
+        &count_opts,
+        sync::ScanLimits {
+            max_files: 3,
+            ..sync::ScanLimits::DEFAULT
+        },
+    )
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("maximum markdown file count"),
+        "expected file count cap error, got: {err}"
+    );
+
+    // 3. Total scanned bytes cap
+    let bytes_repo = tempfile::tempdir().unwrap();
+    write_md(bytes_repo.path(), "a.md", &"x".repeat(600));
+    write_md(bytes_repo.path(), "b.md", &"y".repeat(600));
+    let bytes_opts = sync::SyncOptions {
+        dir: bytes_repo.path().to_path_buf(),
+        ..Default::default()
+    };
+    let err = sync::scan_directory_with_limits(
+        &bytes_opts,
+        sync::ScanLimits {
+            max_total_bytes: 1_000,
+            ..sync::ScanLimits::DEFAULT
+        },
+    )
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("maximum total scanned size"),
+        "expected byte cap error, got: {err}"
+    );
+}
+
+#[tokio::test]
+async fn cross_project_telemetry_batches_in_single_tx_and_bounded_under_writer_lock() {
+    let p = Notes::new();
+    {
+        let db = p.history.db().unwrap();
+        db.execute_batch(
+            "INSERT INTO projects(id,name,machine,folder,created_ms)
+             VALUES(3,'Three','local','/three',0),(4,'Four','local','/four',0),(5,'Five','local','/five',0);
+             UPDATE bots SET projects='[1,2,3,4,5]' WHERE id='writer-id';",
+        )
+        .unwrap();
+        for pid in 2..=5 {
+            db.execute("INSERT INTO agent_projects VALUES(?1,?2)", params![&p.key, pid])
+                .unwrap();
+        }
+    }
+
+    // 1. Batched telemetry writes all 5 projects in a single call.
+    bot_command_async_with_embedder(
+        &p.history,
+        &p.key,
+        Command::parse(
+            "note_search",
+            &json!({"projects": [1, 2, 3, 4, 5], "query": "batched-telemetry", "limit": 5}),
+        )
+        .unwrap(),
+        None,
+    )
+    .await
+    .unwrap();
+    {
+        let db = p.history.db().unwrap();
+        let count: i64 = db
+            .query_row(
+                "SELECT count(DISTINCT project) FROM note_events WHERE query_text = 'batched-telemetry'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 5, "all 5 project events must be persisted in one batch");
+    }
+
+    // 2. While the SQLite writer lock is held, a 5-project search incurs at most ONE 100ms
+    // best-effort telemetry timeout (NOT 5 sequential 100ms timeouts = >= 500ms).
+    {
+        let writer_guard = p.history.db().unwrap();
+        writer_guard.execute_batch("BEGIN IMMEDIATE;").unwrap();
+
+        let started = std::time::Instant::now();
+        bot_command_async_with_embedder(
+            &p.history,
+            &p.key,
+            Command::parse(
+                "note_search",
+                &json!({"projects": [1, 2, 3, 4, 5], "query": "locked-batch", "limit": 5}),
+            )
+            .unwrap(),
+            None,
+        )
+        .await
+        .unwrap();
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(400),
+            "5-project search under writer lock must not wait sequentially per project (elapsed {elapsed:?})"
+        );
+
+        writer_guard.execute_batch("ROLLBACK;").unwrap();
+    }
 }

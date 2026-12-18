@@ -8,20 +8,30 @@ CREATE VIRTUAL TABLE note_fts USING fts5(
   project UNINDEXED,
   title,
   body,
-  content='note_revisions',
-  content_rowid='proposal',
+  meta,
+  content='',
+  contentless_delete=1,
   tokenize='unicode61 remove_diacritics 2'
 );
-INSERT INTO note_fts(rowid, project, title, body)
-  SELECT proposal, project, title, body FROM current_project_notes;
 CREATE TRIGGER note_fts_insert AFTER INSERT ON note_revisions BEGIN
-  INSERT INTO note_fts(note_fts, rowid, project, title, body)
-    SELECT 'delete', proposal, project, title, body
-    FROM note_revisions
+  DELETE FROM note_fts WHERE rowid IN (
+    SELECT proposal FROM note_revisions
     WHERE project = NEW.project AND note = NEW.note AND revision = NEW.revision - 1
-      AND archived_ms IS NULL;
-  INSERT INTO note_fts(rowid, project, title, body)
-    SELECT NEW.proposal, NEW.project, NEW.title, NEW.body
+      AND archived_ms IS NULL
+  );
+  INSERT INTO note_fts(rowid, project, title, body, meta)
+    SELECT NEW.proposal,
+           NEW.project,
+           replace(replace(NEW.title, 'ł', 'l'), 'Ł', 'l'),
+           replace(replace(NEW.body, 'ł', 'l'), 'Ł', 'l'),
+           replace(replace(
+             coalesce(json_extract(NEW.provenance, '$.record_id'), '') || ' ' ||
+             CASE
+               WHEN NEW.body LIKE '---%' AND instr(substr(NEW.body, 4), char(10) || '---') > 0
+               THEN substr(NEW.body, 4, instr(substr(NEW.body, 4), char(10) || '---') - 1)
+               ELSE ''
+             END,
+             'ł', 'l'), 'Ł', 'l')
     WHERE NEW.archived_ms IS NULL;
 END;
 CREATE TRIGGER note_fts_archive AFTER UPDATE OF archived_ms ON note_revisions
@@ -31,24 +41,36 @@ WHEN OLD.archived_ms IS NULL AND NEW.archived_ms IS NOT NULL
     WHERE newer.project = OLD.project AND newer.note = OLD.note AND newer.revision > OLD.revision
   )
 BEGIN
-  INSERT INTO note_fts(note_fts, rowid, project, title, body)
-    VALUES ('delete', OLD.proposal, OLD.project, OLD.title, OLD.body);
+  DELETE FROM note_fts WHERE rowid = OLD.proposal;
   DELETE FROM note_vectors WHERE proposal = OLD.proposal;
 END;
 CREATE TRIGGER note_fts_unarchive AFTER UPDATE OF archived_ms ON note_revisions
 WHEN OLD.archived_ms IS NOT NULL AND NEW.archived_ms IS NULL
   AND NOT EXISTS (
     SELECT 1 FROM note_revisions newer
-    WHERE newer.project = NEW.project AND newer.note = NEW.note AND newer.revision > NEW.revision
+    WHERE newer.project = OLD.project AND newer.note = OLD.note AND newer.revision > OLD.revision
   )
 BEGIN
-  INSERT INTO note_fts(rowid, project, title, body)
-    VALUES (NEW.proposal, NEW.project, NEW.title, NEW.body);
+  DELETE FROM note_fts WHERE rowid = NEW.proposal;
+  INSERT INTO note_fts(rowid, project, title, body, meta)
+    VALUES (
+      NEW.proposal,
+      NEW.project,
+      replace(replace(NEW.title, 'ł', 'l'), 'Ł', 'l'),
+      replace(replace(NEW.body, 'ł', 'l'), 'Ł', 'l'),
+      replace(replace(
+        coalesce(json_extract(NEW.provenance, '$.record_id'), '') || ' ' ||
+        CASE
+          WHEN NEW.body LIKE '---%' AND instr(substr(NEW.body, 4), char(10) || '---') > 0
+          THEN substr(NEW.body, 4, instr(substr(NEW.body, 4), char(10) || '---') - 1)
+          ELSE ''
+        END,
+        'ł', 'l'), 'Ł', 'l')
+    );
 END;
 CREATE TRIGGER note_fts_project_delete BEFORE DELETE ON projects BEGIN
-  INSERT INTO note_fts(note_fts, rowid, project, title, body)
-    SELECT 'delete', proposal, project, title, body
-    FROM current_project_notes
-    WHERE project = OLD.id;
+  DELETE FROM note_fts WHERE rowid IN (
+    SELECT proposal FROM current_project_notes WHERE project = OLD.id
+  );
 END;
 ANALYZE note_revisions;

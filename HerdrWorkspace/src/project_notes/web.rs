@@ -34,6 +34,9 @@ pub(crate) fn routes() -> Router<Workspace> {
             }),
         )
         .route("/api/library/note-projects", get(project_list))
+        .route("/api/library/notes/search", get(library_search))
+        .route("/api/library/notes/list", get(library_list))
+        .route("/api/library/notes/context-pack", get(library_context_pack))
         .route("/api/projects/{id}/notes", get(search))
         .route("/api/projects/{id}/notes/search", get(search_with_meta))
         .route("/api/projects/{id}/notes/list", get(list))
@@ -51,6 +54,7 @@ pub(crate) fn routes() -> Router<Workspace> {
             "/api/projects/{id}/notes/import",
             post(import_notes).layer(DefaultBodyLimit::max(BULK_IMPORT_BODY_LIMIT)),
         )
+        .route("/api/projects/{id}/notes/sync", post(sync_notes))
         .route("/api/projects/{id}/notes/{note}", get(read))
         .route("/api/projects/{id}/notes/{note}/archive", post(archive))
         .route("/api/projects/{id}/note-proposals", get(drafts))
@@ -116,6 +120,56 @@ struct SearchParams {
     expand_links: Option<bool>,
     #[serde(default)]
     include_meta: bool,
+    #[serde(default)]
+    domain: Option<String>,
+    #[serde(rename = "type", default)]
+    note_type: Option<String>,
+    #[serde(default)]
+    status: Option<String>,
+    #[serde(default)]
+    owner: Option<String>,
+    #[serde(default)]
+    tags: Option<String>,
+    #[serde(default)]
+    updated_after: Option<String>,
+    #[serde(default)]
+    access_tier: Option<String>,
+}
+
+impl SearchParams {
+    fn metadata_filter(&self) -> Result<frontmatter::MetadataFilter, ApiError> {
+        let f = frontmatter::MetadataFilter::from_http_params(
+            self.domain.clone(),
+            self.note_type.clone(),
+            self.status.clone(),
+            self.owner.clone(),
+            self.tags.clone(),
+            self.updated_after.clone(),
+            self.access_tier.clone(),
+        );
+        f.validate()
+            .map_err(|msg| Failure::Rejected("invalid_params".into(), msg))?;
+        Ok(f)
+    }
+}
+
+async fn embed_non_empty_query(
+    emb: Option<&dyn embedder::Embedder>,
+    query: &str,
+) -> (embedder::QueryVector, Option<i64>) {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return (embedder::QueryVector::Disabled, None);
+    }
+    let started = std::time::Instant::now();
+    let qv = embedder::embed_query(emb, trimmed).await;
+    let ms = match &qv {
+        embedder::QueryVector::Disabled => None,
+        embedder::QueryVector::Vector { .. } | embedder::QueryVector::Degraded { .. } => {
+            Some(started.elapsed().as_millis().min(i64::MAX as u128) as i64)
+        }
+    };
+    (qv, ms)
 }
 
 async fn run_http_search(
@@ -124,34 +178,54 @@ async fn run_http_search(
     q: String,
     limit: Option<usize>,
     expand_links: Option<bool>,
-) -> Result<retrieval::SearchResponse, ApiError> {
+    filters: frontmatter::MetadataFilter,
+) -> Result<(retrieval::SearchResponse, Option<i64>), ApiError> {
+    let emb: Option<&dyn embedder::Embedder> = embedder::configured_embedder().map(|e| e as _);
+    run_http_search_with_embedder(&w.history, project, q, limit, expand_links, filters, emb).await
+}
+
+pub(super) async fn run_http_search_with_embedder(
+    history_ref: &crate::history::History,
+    project: i64,
+    q: String,
+    limit: Option<usize>,
+    expand_links: Option<bool>,
+    filters: frontmatter::MetadataFilter,
+    emb: Option<&dyn embedder::Embedder>,
+) -> Result<(retrieval::SearchResponse, Option<i64>), ApiError> {
     if q.chars().count() > 256 {
         return Err(Failure::Input("Use at most 256 search characters.").into());
     }
     // Pre-embed query asynchronously OUTSIDE SQLite locks (1500 ms fail-safe timeout),
-    // skipping Ollama when the query is a pure exact-ID lookup with an authoritative match.
-    let query_vec = super::maybe_embed_query_http(&w.history, project, &q)
-        .await
-        .ok_or(ApiError::Journal(crate::history_http::Error::ReadersFull))?;
+    // skipping Ollama when the query is empty or is a pure exact-ID lookup with an authoritative match.
+    let (query_vec, embed_ms) = if q.trim().is_empty() {
+        (embedder::QueryVector::Disabled, None)
+    } else if filters.is_empty() {
+        super::maybe_embed_query_http_with(history_ref, project, &q, emb)
+            .await
+            .ok_or(ApiError::Journal(crate::history_http::Error::ReadersFull))?
+    } else {
+        embed_non_empty_query(emb, &q).await
+    };
 
-    let permit = w
-        .history
+    let permit = history_ref
         .reader_slot()
         .ok_or(ApiError::Journal(crate::history_http::Error::ReadersFull))?;
-    let history = w.history.clone();
+    let history = history_ref.clone();
     let opts = retrieval::SearchOptions {
         limit: limit.unwrap_or(retrieval::DEFAULT_SEARCH_LIMIT),
         expand_links: expand_links.unwrap_or(true),
+        filters,
     };
     let outcome = tokio::task::spawn_blocking(move || {
         let _permit = permit;
         history.read_snapshot(|db| {
-            if projects::one(db, project)?.is_none() {
+            let Some(proj) = projects::one(db, project)? else {
                 return Ok(None);
-            }
-            let res = retrieval::search_with_vector(
+            };
+            let (res, _) = retrieval::search_projects_with_vector(
                 db,
-                project,
+                &[(project, proj.name().to_owned())],
                 &q,
                 opts,
                 &query_vec,
@@ -163,7 +237,10 @@ async fn run_http_search(
     .await
     .map_err(|_| ApiError::Storage(StoreError))?;
     match outcome {
-        Ok(Some(res)) => Ok(res),
+        Ok(Some(res)) => {
+            let vector_ms = combine_vector_ms(embed_ms, res.vector_scan_ms);
+            Ok((res, vector_ms))
+        }
         Ok(None) => Err(ApiError::NotFound),
         Err(error) if error.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy) => {
             Err(ApiError::Journal(crate::history_http::Error::ReadBusy))
@@ -179,11 +256,13 @@ async fn search(
     Query(input): Query<SearchParams>,
 ) -> Result<Json<Value>, ApiError> {
     let started = std::time::Instant::now();
+    let filters = input.metadata_filter()?;
     let include_meta = input.include_meta;
     let query_for_log = input.q.clone();
     let actor = actor_from_headers(&headers);
     let history = w.history.clone();
-    let res = run_http_search(w, project, input.q, input.limit, input.expand_links).await?;
+    let (res, vector_ms) =
+        run_http_search(w, project, input.q, input.limit, input.expand_links, filters).await?;
     let latency_ms = started.elapsed().as_millis().min(i64::MAX as u128) as i64;
     stats::record_event_best_effort(
         history,
@@ -196,6 +275,8 @@ async fn search(
             confidence: Some(res.meta.confidence.as_str().to_owned()),
             hit_count: Some(res.hits.len() as i64),
             latency_ms: Some(latency_ms),
+            degraded: stats::encode_degraded(&res.meta.degraded),
+            vector_ms,
             created_ms: now(),
         },
     )
@@ -216,10 +297,12 @@ async fn search_with_meta(
     Query(input): Query<SearchParams>,
 ) -> Result<Json<Value>, ApiError> {
     let started = std::time::Instant::now();
+    let filters = input.metadata_filter()?;
     let query_for_log = input.q.clone();
     let actor = actor_from_headers(&headers);
     let history = w.history.clone();
-    let res = run_http_search(w, project, input.q, input.limit, input.expand_links).await?;
+    let (res, vector_ms) =
+        run_http_search(w, project, input.q, input.limit, input.expand_links, filters).await?;
     let latency_ms = started.elapsed().as_millis().min(i64::MAX as u128) as i64;
     stats::record_event_best_effort(
         history,
@@ -232,6 +315,8 @@ async fn search_with_meta(
             confidence: Some(res.meta.confidence.as_str().to_owned()),
             hit_count: Some(res.hits.len() as i64),
             latency_ms: Some(latency_ms),
+            degraded: stats::encode_degraded(&res.meta.degraded),
+            vector_ms,
             created_ms: now(),
         },
     )
@@ -247,6 +332,37 @@ struct ListParams {
     limit: Option<usize>,
     #[serde(default)]
     offset: Option<usize>,
+    #[serde(default)]
+    domain: Option<String>,
+    #[serde(rename = "type", default)]
+    note_type: Option<String>,
+    #[serde(default)]
+    status: Option<String>,
+    #[serde(default)]
+    owner: Option<String>,
+    #[serde(default)]
+    tags: Option<String>,
+    #[serde(default)]
+    updated_after: Option<String>,
+    #[serde(default)]
+    access_tier: Option<String>,
+}
+
+impl ListParams {
+    fn metadata_filter(&self) -> Result<frontmatter::MetadataFilter, ApiError> {
+        let f = frontmatter::MetadataFilter::from_http_params(
+            self.domain.clone(),
+            self.note_type.clone(),
+            self.status.clone(),
+            self.owner.clone(),
+            self.tags.clone(),
+            self.updated_after.clone(),
+            self.access_tier.clone(),
+        );
+        f.validate()
+            .map_err(|msg| Failure::Rejected("invalid_params".into(), msg))?;
+        Ok(f)
+    }
 }
 
 async fn list(
@@ -259,11 +375,13 @@ async fn list(
     {
         return Err(Failure::Input("Use at most 256 prefix characters.").into());
     }
+    let filters = input.metadata_filter()?;
     in_project(&w, project, false, |db| {
         list_notes(
             db,
             project,
             input.prefix.as_deref(),
+            &filters,
             input.limit.unwrap_or(DEFAULT_LIST_LIMIT),
             input.offset.unwrap_or(0),
         )
@@ -311,6 +429,37 @@ struct ContextPackParams {
     limit: Option<usize>,
     #[serde(default)]
     expand_links: Option<bool>,
+    #[serde(default)]
+    domain: Option<String>,
+    #[serde(rename = "type", default)]
+    note_type: Option<String>,
+    #[serde(default)]
+    status: Option<String>,
+    #[serde(default)]
+    owner: Option<String>,
+    #[serde(default)]
+    tags: Option<String>,
+    #[serde(default)]
+    updated_after: Option<String>,
+    #[serde(default)]
+    access_tier: Option<String>,
+}
+
+impl ContextPackParams {
+    fn metadata_filter(&self) -> Result<frontmatter::MetadataFilter, ApiError> {
+        let f = frontmatter::MetadataFilter::from_http_params(
+            self.domain.clone(),
+            self.note_type.clone(),
+            self.status.clone(),
+            self.owner.clone(),
+            self.tags.clone(),
+            self.updated_after.clone(),
+            self.access_tier.clone(),
+        );
+        f.validate()
+            .map_err(|msg| Failure::Rejected("invalid_params".into(), msg))?;
+        Ok(f)
+    }
 }
 
 async fn context_pack(
@@ -323,11 +472,25 @@ async fn context_pack(
     if !bounded(&input.q, 256) {
         return Err(Failure::Input("Use a query of 1–256 characters.").into());
     }
+    let filters = input.metadata_filter()?;
     let actor = actor_from_headers(&headers);
     let query_for_log = input.q.clone();
-    let query_vec = super::maybe_embed_query_http(&w.history, project, &input.q)
-        .await
-        .ok_or(ApiError::Journal(crate::history_http::Error::ReadersFull))?;
+    let (query_vec, embed_ms) = if filters.is_empty() {
+        super::maybe_embed_query_http(&w.history, project, &input.q)
+            .await
+            .ok_or(ApiError::Journal(crate::history_http::Error::ReadersFull))?
+    } else {
+        let emb: Option<&dyn embedder::Embedder> = embedder::configured_embedder().map(|e| e as _);
+        let t0 = std::time::Instant::now();
+        let qv = embedder::embed_query(emb, input.q.trim()).await;
+        let ms = match &qv {
+            embedder::QueryVector::Disabled => None,
+            embedder::QueryVector::Vector { .. } | embedder::QueryVector::Degraded { .. } => {
+                Some(t0.elapsed().as_millis().min(i64::MAX as u128) as i64)
+            }
+        };
+        (qv, ms)
+    };
     let permit = w
         .history
         .reader_slot()
@@ -349,13 +512,14 @@ async fn context_pack(
             if projects::one(db, project)?.is_none() {
                 return Ok(None);
             }
-            let pack = context_pack_with_vector(
+            let pack = context_pack_with_telemetry(
                 db,
                 project,
                 &q,
                 max_chars,
                 limit,
                 expand,
+                &filters,
                 &query_vec,
                 Some(history.note_vectors()),
             )?;
@@ -365,10 +529,11 @@ async fn context_pack(
     .await
     .map_err(|_| ApiError::Storage(StoreError))?;
     match outcome {
-        Ok(Some(pack)) => {
+        Ok(Some((pack, degraded_flags, scan_ms))) => {
             let latency_ms = started.elapsed().as_millis().min(i64::MAX as u128) as i64;
             let hit_count = pack["items"].as_array().map(|items| items.len() as i64);
             let confidence = pack["meta"]["confidence"].as_str().map(str::to_owned);
+            let vector_ms = combine_vector_ms(embed_ms, scan_ms);
             stats::record_event_best_effort(
                 w.history.clone(),
                 stats::OwnedNoteEvent {
@@ -380,6 +545,8 @@ async fn context_pack(
                     confidence,
                     hit_count,
                     latency_ms: Some(latency_ms),
+                    degraded: stats::encode_degraded(&degraded_flags),
+                    vector_ms,
                     created_ms: now(),
                 },
             )
@@ -392,6 +559,388 @@ async fn context_pack(
         }
         Err(error) => Err(StoreError::from(error).into()),
     }
+}
+
+fn resolve_operator_http_projects(
+    db: &Connection,
+    spec: Option<&str>,
+) -> rusqlite::Result<Result<Vec<(i64, String)>, ApiError>> {
+    let mut stmt = db.prepare("SELECT id, name FROM projects ORDER BY name, id")?;
+    let all: Vec<(i64, String)> = stmt
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<Result<Vec<_>, _>>()?;
+    let trimmed = spec.map(str::trim).filter(|s| !s.is_empty());
+    match trimmed {
+        None | Some("all") => Ok(Ok(all)),
+        Some(csv) => {
+            let mut resolved = Vec::new();
+            let mut seen = HashSet::new();
+            for part in csv.split(',') {
+                let Ok(id) = part.trim().parse::<i64>() else {
+                    return Ok(Err(Failure::Input("Invalid projects parameter.").into()));
+                };
+                if id <= 0 {
+                    return Ok(Err(Failure::Input("Invalid projects parameter.").into()));
+                }
+                if seen.insert(id) {
+                    if let Some(found) = all.iter().find(|(aid, _)| *aid == id) {
+                        resolved.push(found.clone());
+                    } else {
+                        return Ok(Err(ApiError::NotFound));
+                    }
+                }
+            }
+            if resolved.is_empty() || resolved.len() > MAX_CROSS_PROJECT_TARGETS {
+                return Ok(Err(Failure::Input("Invalid projects parameter.").into()));
+            }
+            Ok(Ok(resolved))
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct LibrarySearchParams {
+    #[serde(default)]
+    projects: Option<String>,
+    #[serde(default)]
+    q: String,
+    #[serde(default)]
+    limit: Option<usize>,
+    #[serde(default)]
+    expand_links: Option<bool>,
+    #[serde(default)]
+    domain: Option<String>,
+    #[serde(rename = "type", default)]
+    note_type: Option<String>,
+    #[serde(default)]
+    status: Option<String>,
+    #[serde(default)]
+    owner: Option<String>,
+    #[serde(default)]
+    tags: Option<String>,
+    #[serde(default)]
+    updated_after: Option<String>,
+    #[serde(default)]
+    access_tier: Option<String>,
+}
+
+async fn library_search(
+    State(w): State<Workspace>,
+    headers: HeaderMap,
+    Query(input): Query<LibrarySearchParams>,
+) -> Result<Json<Value>, ApiError> {
+    let started = std::time::Instant::now();
+    if input.q.chars().count() > 256 {
+        return Err(Failure::Input("Use at most 256 search characters.").into());
+    }
+    let filters = frontmatter::MetadataFilter::from_http_params(
+        input.domain,
+        input.note_type,
+        input.status,
+        input.owner,
+        input.tags,
+        input.updated_after,
+        input.access_tier,
+    );
+    filters
+        .validate()
+        .map_err(|msg| Failure::Rejected("invalid_params".into(), msg))?;
+    let actor = actor_from_headers(&headers);
+    let query_for_log = input.q.clone();
+    let (query_vec, embed_ms) = if input.q.trim().is_empty() {
+        (embedder::QueryVector::Disabled, None)
+    } else {
+        let emb: Option<&dyn embedder::Embedder> = embedder::configured_embedder().map(|e| e as _);
+        let t0 = std::time::Instant::now();
+        let qv = embedder::embed_query(emb, input.q.trim()).await;
+        let ms = match &qv {
+            embedder::QueryVector::Disabled => None,
+            embedder::QueryVector::Vector { .. } | embedder::QueryVector::Degraded { .. } => {
+                Some(t0.elapsed().as_millis().min(i64::MAX as u128) as i64)
+            }
+        };
+        (qv, ms)
+    };
+    let permit = w
+        .history
+        .reader_slot()
+        .ok_or(ApiError::Journal(crate::history_http::Error::ReadersFull))?;
+    let history = w.history.clone();
+    let opts = retrieval::SearchOptions {
+        limit: input.limit.unwrap_or(retrieval::DEFAULT_SEARCH_LIMIT),
+        expand_links: input.expand_links.unwrap_or(true),
+        filters,
+    };
+    let q = input.q;
+    let projects_spec = input.projects;
+    let outcome = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        history.read_snapshot(|db| {
+            let targets = match resolve_operator_http_projects(db, projects_spec.as_deref())? {
+                Ok(t) => t,
+                Err(err) => return Ok(Err(err)),
+            };
+            if targets.is_empty() {
+                return Ok(Ok((
+                    json!({"hits": [], "projects": [], "meta": {"confidence": "weak", "degraded": [], "vector_coverage": {"indexed": 0, "total": 0}}}),
+                    Vec::new(),
+                )));
+            }
+            let (res, tel) = retrieval::search_projects_with_vector(
+                db,
+                &targets,
+                &q,
+                opts,
+                &query_vec,
+                Some(history.note_vectors()),
+            )?;
+            Ok(Ok((json!(res), tel)))
+        })
+    })
+    .await
+    .map_err(|_| ApiError::Storage(StoreError))?;
+    let (payload, per_project) = match outcome {
+        Ok(Ok(pair)) => pair,
+        Ok(Err(err)) => return Err(err),
+        Err(error) if error.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy) => {
+            return Err(ApiError::Journal(crate::history_http::Error::ReadBusy));
+        }
+        Err(error) => return Err(StoreError::from(error).into()),
+    };
+    let latency_ms = started.elapsed().as_millis().min(i64::MAX as u128) as i64;
+    let ts = now();
+    let events: Vec<stats::OwnedNoteEvent> = per_project
+        .into_iter()
+        .map(|tel| stats::OwnedNoteEvent {
+            project: tel.project,
+            event_type: "search",
+            actor_name: actor.clone(),
+            note_id: None,
+            query_text: Some(query_for_log.clone()),
+            confidence: Some(tel.confidence.as_str().to_owned()),
+            hit_count: Some(tel.hit_count as i64),
+            latency_ms: Some(latency_ms),
+            degraded: stats::encode_degraded(&tel.degraded),
+            vector_ms: combine_vector_ms(embed_ms, tel.vector_scan_ms),
+            created_ms: ts,
+        })
+        .collect();
+    stats::record_events_best_effort(w.history.clone(), events).await;
+    Ok(Json(payload))
+}
+
+#[derive(Deserialize)]
+struct LibraryListParams {
+    #[serde(default)]
+    projects: Option<String>,
+    #[serde(default)]
+    prefix: Option<String>,
+    #[serde(default)]
+    limit: Option<usize>,
+    #[serde(default)]
+    offset: Option<usize>,
+    #[serde(default)]
+    domain: Option<String>,
+    #[serde(rename = "type", default)]
+    note_type: Option<String>,
+    #[serde(default)]
+    status: Option<String>,
+    #[serde(default)]
+    owner: Option<String>,
+    #[serde(default)]
+    tags: Option<String>,
+    #[serde(default)]
+    updated_after: Option<String>,
+    #[serde(default)]
+    access_tier: Option<String>,
+}
+
+async fn library_list(
+    State(w): State<Workspace>,
+    Query(input): Query<LibraryListParams>,
+) -> Result<Json<Value>, ApiError> {
+    if let Some(ref p) = input.prefix
+        && (p.chars().count() > 256 || p.contains('\0'))
+    {
+        return Err(Failure::Input("Use at most 256 prefix characters.").into());
+    }
+    let filters = frontmatter::MetadataFilter::from_http_params(
+        input.domain,
+        input.note_type,
+        input.status,
+        input.owner,
+        input.tags,
+        input.updated_after,
+        input.access_tier,
+    );
+    filters
+        .validate()
+        .map_err(|msg| Failure::Rejected("invalid_params".into(), msg))?;
+    let permit = w
+        .history
+        .reader_slot()
+        .ok_or(ApiError::Journal(crate::history_http::Error::ReadersFull))?;
+    let history = w.history.clone();
+    let projects_spec = input.projects;
+    let prefix = input.prefix;
+    let limit = input.limit.unwrap_or(DEFAULT_LIST_LIMIT);
+    let offset = input.offset.unwrap_or(0);
+    let outcome = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        history.read_snapshot(|db| {
+            let targets = match resolve_operator_http_projects(db, projects_spec.as_deref())? {
+                Ok(t) => t,
+                Err(err) => return Ok(Err(err)),
+            };
+            let res = list_notes_multi(db, &targets, prefix.as_deref(), &filters, limit, offset)?;
+            Ok(Ok(res))
+        })
+    })
+    .await
+    .map_err(|_| ApiError::Storage(StoreError))?;
+    match outcome {
+        Ok(Ok(res)) => Ok(Json(res)),
+        Ok(Err(err)) => Err(err),
+        Err(error) if error.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy) => {
+            Err(ApiError::Journal(crate::history_http::Error::ReadBusy))
+        }
+        Err(error) => Err(StoreError::from(error).into()),
+    }
+}
+
+#[derive(Deserialize)]
+struct LibraryContextPackParams {
+    #[serde(default)]
+    projects: Option<String>,
+    #[serde(default)]
+    q: String,
+    #[serde(default)]
+    max_chars: Option<usize>,
+    #[serde(default)]
+    limit: Option<usize>,
+    #[serde(default)]
+    expand_links: Option<bool>,
+    #[serde(default)]
+    domain: Option<String>,
+    #[serde(rename = "type", default)]
+    note_type: Option<String>,
+    #[serde(default)]
+    status: Option<String>,
+    #[serde(default)]
+    owner: Option<String>,
+    #[serde(default)]
+    tags: Option<String>,
+    #[serde(default)]
+    updated_after: Option<String>,
+    #[serde(default)]
+    access_tier: Option<String>,
+}
+
+async fn library_context_pack(
+    State(w): State<Workspace>,
+    headers: HeaderMap,
+    Query(input): Query<LibraryContextPackParams>,
+) -> Result<Json<Value>, ApiError> {
+    let started = std::time::Instant::now();
+    if !bounded(&input.q, 256) {
+        return Err(Failure::Input("Use a query of 1–256 characters.").into());
+    }
+    let filters = frontmatter::MetadataFilter::from_http_params(
+        input.domain,
+        input.note_type,
+        input.status,
+        input.owner,
+        input.tags,
+        input.updated_after,
+        input.access_tier,
+    );
+    filters
+        .validate()
+        .map_err(|msg| Failure::Rejected("invalid_params".into(), msg))?;
+    let actor = actor_from_headers(&headers);
+    let query_for_log = input.q.clone();
+    let emb: Option<&dyn embedder::Embedder> = embedder::configured_embedder().map(|e| e as _);
+    let t0 = std::time::Instant::now();
+    let query_vec = embedder::embed_query(emb, input.q.trim()).await;
+    let embed_ms = match &query_vec {
+        embedder::QueryVector::Disabled => None,
+        embedder::QueryVector::Vector { .. } | embedder::QueryVector::Degraded { .. } => {
+            Some(t0.elapsed().as_millis().min(i64::MAX as u128) as i64)
+        }
+    };
+    let permit = w
+        .history
+        .reader_slot()
+        .ok_or(ApiError::Journal(crate::history_http::Error::ReadersFull))?;
+    let history = w.history.clone();
+    let q = input.q;
+    let projects_spec = input.projects;
+    let max_chars = input
+        .max_chars
+        .unwrap_or(DEFAULT_CONTEXT_PACK_CHARS)
+        .clamp(MIN_CONTEXT_PACK_CHARS, MAX_CONTEXT_PACK_CHARS);
+    let limit = input
+        .limit
+        .unwrap_or(DEFAULT_CONTEXT_PACK_LIMIT)
+        .clamp(1, MAX_CONTEXT_PACK_LIMIT);
+    let expand = input.expand_links.unwrap_or(true);
+    let outcome = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        history.read_snapshot(|db| {
+            let targets = match resolve_operator_http_projects(db, projects_spec.as_deref())? {
+                Ok(t) => t,
+                Err(err) => return Ok(Err(err)),
+            };
+            if targets.is_empty() {
+                return Ok(Ok((
+                    json!({"projects": [], "query": q, "max_chars": max_chars, "total_chars": 0, "items": [], "meta": {"confidence": "weak", "degraded": [], "vector_coverage": {"indexed": 0, "total": 0}}}),
+                    Vec::new(),
+                )));
+            }
+            let pack = context_pack_multi_with_telemetry(
+                db,
+                &targets,
+                &q,
+                max_chars,
+                limit,
+                expand,
+                &filters,
+                &query_vec,
+                Some(history.note_vectors()),
+            )?;
+            Ok(Ok(pack))
+        })
+    })
+    .await
+    .map_err(|_| ApiError::Storage(StoreError))?;
+    let (pack, per_project) = match outcome {
+        Ok(Ok(pair)) => pair,
+        Ok(Err(err)) => return Err(err),
+        Err(error) if error.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy) => {
+            return Err(ApiError::Journal(crate::history_http::Error::ReadBusy));
+        }
+        Err(error) => return Err(StoreError::from(error).into()),
+    };
+    let latency_ms = started.elapsed().as_millis().min(i64::MAX as u128) as i64;
+    let ts = now();
+    let events: Vec<stats::OwnedNoteEvent> = per_project
+        .into_iter()
+        .map(|tel| stats::OwnedNoteEvent {
+            project: tel.project,
+            event_type: "context_pack",
+            actor_name: actor.clone(),
+            note_id: None,
+            query_text: Some(query_for_log.clone()),
+            confidence: Some(tel.confidence.as_str().to_owned()),
+            hit_count: Some(tel.hit_count as i64),
+            latency_ms: Some(latency_ms),
+            degraded: stats::encode_degraded(&tel.degraded),
+            vector_ms: combine_vector_ms(embed_ms, tel.vector_scan_ms),
+            created_ms: ts,
+        })
+        .collect();
+    stats::record_events_best_effort(w.history.clone(), events).await;
+    Ok(Json(pack))
 }
 
 #[derive(Default, Deserialize)]
@@ -580,6 +1129,8 @@ async fn read(
             confidence: None,
             hit_count: None,
             latency_ms: Some(latency_ms),
+            degraded: None,
+            vector_ms: None,
             created_ms: now(),
         },
     )
@@ -633,6 +1184,8 @@ async fn archive(
                 confidence: None,
                 hit_count: None,
                 latency_ms: Some(started.elapsed().as_millis().min(i64::MAX as u128) as i64),
+                degraded: None,
+                vector_ms: None,
                 created_ms: ts,
             },
         );
@@ -685,6 +1238,8 @@ async fn import_notes(
                             confidence: None,
                             hit_count: Some(1),
                             latency_ms: Some(elapsed_ms),
+                            degraded: None,
+                            vector_ms: None,
                             created_ms: ts,
                         },
                     );
@@ -701,6 +1256,8 @@ async fn import_notes(
                         confidence: None,
                         hit_count: Some(proposals.len() as i64),
                         latency_ms: Some(elapsed_ms),
+                        degraded: None,
+                        vector_ms: None,
                         created_ms: ts,
                     },
                 );
@@ -712,6 +1269,112 @@ async fn import_notes(
     if !imported_proposals.is_empty() {
         w.history.note_vectors().invalidate_project(project);
         spawn_background_embed(w.history.clone(), project, imported_proposals);
+    }
+    Ok(res)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SyncRequest {
+    dir: String,
+    #[serde(default)]
+    access_tier: Option<String>,
+    #[serde(default)]
+    exclude_prefixes: Vec<String>,
+    #[serde(default)]
+    include_index: bool,
+    #[serde(default)]
+    dry_run: bool,
+}
+
+async fn sync_notes(
+    State(w): State<Workspace>,
+    Path(project): Path<i64>,
+    headers: HeaderMap,
+    Json(input): Json<SyncRequest>,
+) -> Result<Json<Value>, ApiError> {
+    let started = std::time::Instant::now();
+    // Verify project existence BEFORE probing disk so unknown projects return 404 immediately.
+    let permit = w
+        .history
+        .reader_slot()
+        .ok_or(ApiError::Journal(crate::history_http::Error::ReadersFull))?;
+    let history = w.history.clone();
+    let project_exists = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        history.read_snapshot(|db| Ok(projects::one(db, project)?.is_some()))
+    })
+    .await
+    .map_err(|_| ApiError::Storage(StoreError))?;
+    match project_exists {
+        Ok(true) => {}
+        Ok(false) => return Err(ApiError::NotFound),
+        Err(error) if error.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy) => {
+            return Err(ApiError::Journal(crate::history_http::Error::ReadBusy));
+        }
+        Err(error) => return Err(StoreError::from(error).into()),
+    }
+
+    let actor = actor_from_headers(&headers);
+    let dry_run = input.dry_run;
+    let opts = sync::SyncOptions {
+        dir: PathBuf::from(input.dir),
+        access_tier: input.access_tier,
+        exclude_prefixes: input.exclude_prefixes,
+        include_index: input.include_index,
+        dry_run,
+    };
+    let scanned = tokio::task::spawn_blocking(move || sync::scan_directory(&opts))
+        .await
+        .map_err(|_| ApiError::Storage(StoreError))?
+        .map_err(|err| match err {
+            sync::SyncError::InvalidInput(msg) | sync::SyncError::Io(msg) => {
+                ApiError::from(Failure::Rejected("invalid_params".into(), msg))
+            }
+            sync::SyncError::Db(db_err) => StoreError::from(db_err).into(),
+        })?;
+
+    let mut changed_proposals = Vec::new();
+    let mut mutated = false;
+    let res = in_project(&w, project, !dry_run, |db| {
+        let ts = now();
+        let outcome =
+            sync::apply_scanned_sync(db, project, &scanned, ts).map_err(|err| match err {
+                sync::SyncError::InvalidInput(msg) | sync::SyncError::Io(msg) => {
+                    ApiError::from(Failure::Rejected("invalid_params".into(), msg))
+                }
+                sync::SyncError::Db(db_err) => StoreError::from(db_err).into(),
+            })?;
+        let elapsed_ms = started.elapsed().as_millis().min(i64::MAX as u128) as i64;
+        if outcome.mutated {
+            let changed_count =
+                (outcome.report.inserted + outcome.report.updated + outcome.report.archived) as i64;
+            let _ = stats::record_event(
+                db,
+                &stats::OwnedNoteEvent {
+                    project,
+                    event_type: "import",
+                    actor_name: actor.clone(),
+                    note_id: None,
+                    query_text: None,
+                    confidence: None,
+                    hit_count: Some(changed_count),
+                    latency_ms: Some(elapsed_ms),
+                    degraded: None,
+                    vector_ms: None,
+                    created_ms: ts,
+                },
+            );
+        }
+        mutated = outcome.mutated;
+        changed_proposals = outcome.changed_proposals;
+        Ok(json!(outcome.report))
+    })?;
+    if mutated {
+        w.history.note_vectors().invalidate_project(project);
+        if !changed_proposals.is_empty() {
+            spawn_background_embed(w.history.clone(), project, changed_proposals);
+        }
     }
     Ok(res)
 }

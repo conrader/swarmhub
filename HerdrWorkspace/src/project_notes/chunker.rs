@@ -1,7 +1,10 @@
 //! Heading-aware Markdown chunker, content hashing, and H4 enclosing-section expansion
 //! for Phase 2 (`2A` + `#3621` items 1 & 5).
 
-use super::secret_scan;
+use super::{
+    frontmatter::{self, Frontmatter},
+    secret_scan,
+};
 use sha2::{Digest, Sha256};
 
 pub(crate) const TARGET_CHARS: usize = 1200;
@@ -50,11 +53,13 @@ pub(crate) fn chunk_input_hash(model: &str, wrapped_chunk_text: &str) -> String 
 }
 
 /// Formats the wrapped chunk text passed to the embedder (`bge-m3` is symmetric — no query/passage prefix).
+/// Includes parsed frontmatter `domain`, `tags`, and `aliases` when present.
 pub(crate) fn format_embed_text(
     title: &str,
     slug_or_source_id: Option<&str>,
     heading: &str,
     chunk_body: &str,
+    meta: Option<&Frontmatter>,
 ) -> String {
     let slug = slug_or_source_id
         .map(str::trim)
@@ -65,7 +70,32 @@ pub(crate) fn format_embed_text(
     } else {
         heading.trim()
     };
-    format!("{} ({}) > {}\n\n{}", title.trim(), slug, head, chunk_body.trim())
+    let mut meta_parts: Vec<String> = Vec::new();
+    if let Some(fm) = meta {
+        if let Some(ref domain) = fm.domain {
+            if !domain.trim().is_empty() {
+                meta_parts.push(format!("Domain: {}", domain.trim()));
+            }
+        }
+        if !fm.tags.is_empty() {
+            meta_parts.push(format!("Tags: {}", fm.tags.join(", ")));
+        }
+        if !fm.aliases.is_empty() {
+            meta_parts.push(format!("Aliases: {}", fm.aliases.join(", ")));
+        }
+    }
+    if meta_parts.is_empty() {
+        format!("{} ({}) > {}\n\n{}", title.trim(), slug, head, chunk_body.trim())
+    } else {
+        format!(
+            "{} ({}) > {}\n{}\n\n{}",
+            title.trim(),
+            slug,
+            head,
+            meta_parts.join(" | "),
+            chunk_body.trim()
+        )
+    }
 }
 
 fn is_fence_line(line: &str) -> bool {
@@ -113,11 +143,15 @@ fn lines_with_offsets(text: &str) -> Vec<(usize, usize, &str)> {
     out
 }
 
-/// Returns all ATX headings outside fenced code blocks with their exact byte starts.
+/// Returns all ATX headings outside fenced code blocks and YAML frontmatter with their exact byte starts.
 pub(crate) fn parse_headings(text: &str) -> Vec<HeadingLine> {
+    let (_, fm_end) = frontmatter::split_frontmatter_offset(text);
     let mut out = Vec::new();
     let mut fence = false;
     for (start, _end, line) in lines_with_offsets(text) {
+        if start < fm_end {
+            continue;
+        }
         if is_fence_line(line) {
             fence = !fence;
             continue;
@@ -136,15 +170,25 @@ pub(crate) fn parse_headings(text: &str) -> Vec<HeadingLine> {
 }
 
 /// Splits `body` into Markdown sections by ATX headings outside fenced code blocks,
-/// maintaining a heading breadcrumb (`Parent > Child`) for nested headings.
+/// maintaining a heading breadcrumb (`Parent > Child`) for nested headings and skipping
+/// leading YAML frontmatter when non-empty prose follows.
 fn sections(body: &str) -> Vec<(String, usize, usize)> {
+    let (_, fm_end) = frontmatter::split_frontmatter_offset(body);
+    let body_start = if fm_end > 0 && !body[fm_end..].trim().is_empty() {
+        fm_end
+    } else {
+        0
+    };
     let mut out = Vec::new();
     let mut stack: Vec<(usize, String)> = Vec::new();
     let mut current_heading = String::new();
-    let mut start = 0usize;
+    let mut start = body_start;
     let mut fence = false;
 
     for (line_start, _line_end, line) in lines_with_offsets(body) {
+        if line_start < body_start {
+            continue;
+        }
         if is_fence_line(line) {
             fence = !fence;
             continue;
@@ -274,6 +318,7 @@ pub(crate) fn build_note_chunks(
     body: &str,
     model: &str,
 ) -> (Vec<NoteChunk>, usize) {
+    let fm = frontmatter::parse(body);
     let page_hits = secret_scan::find(body);
     let mut safe = Vec::new();
     let mut skipped = 0usize;
@@ -291,7 +336,7 @@ pub(crate) fn build_note_chunks(
         if trimmed.is_empty() {
             continue;
         }
-        let embed_text = format_embed_text(title, slug_or_source_id, &raw.heading, trimmed);
+        let embed_text = format_embed_text(title, slug_or_source_id, &raw.heading, trimmed, Some(&fm));
         let input_hash = chunk_input_hash(model, &embed_text);
         let chunk_index = safe.len();
         safe.push(NoteChunk {
@@ -469,4 +514,48 @@ fn clamp_char_boundary(s: &str, mut idx: usize) -> usize {
         idx -= 1;
     }
     idx
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn build_note_chunks_strips_yaml_frontmatter_and_injects_meta_into_embed_text() {
+        let body = "---\n\
+# comment inside frontmatter\n\
+domain: finanse\n\
+type: sop\n\
+truth_layer: canonical\n\
+tags: [wypłaty, ksef]\n\
+aliases: [\"lista płac\", \"kadry\"]\n\
+---\n\
+## Procedura\n\
+Krok pierwszy obsługi wypłat.\n";
+
+        let (chunks, skipped) = build_note_chunks(
+            "Obsługa wypłat",
+            Some("06-sops/wyplaty.md"),
+            body,
+            "bge-m3",
+        );
+        assert_eq!(skipped, 0);
+        assert_eq!(chunks.len(), 1);
+        let c = &chunks[0];
+        assert_eq!(c.heading, "Procedura");
+        assert!(!c.text.contains("truth_layer"));
+        assert!(!c.text.contains("---"));
+        assert!(c.text.contains("Krok pierwszy obsługi wypłat."));
+        assert_eq!(&body[c.byte_start..c.byte_end].trim(), &c.text);
+
+        assert!(c.embed_text.contains("Domain: finanse"));
+        assert!(c.embed_text.contains("Tags: wypłaty, ksef"));
+        assert!(c.embed_text.contains("Aliases: lista płac, kadry"));
+        assert!(!c.embed_text.contains("truth_layer"));
+        assert!(!c.embed_text.contains("# comment inside frontmatter"));
+
+        // Notes without frontmatter keep the exact original embed text format.
+        let plain = format_embed_text("Title", Some("slug.md"), "Head", "Body", None);
+        assert_eq!(plain, "Title (slug.md) > Head\n\nBody");
+    }
 }
