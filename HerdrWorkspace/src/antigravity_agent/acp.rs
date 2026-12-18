@@ -280,7 +280,7 @@ pub(super) fn mcp_servers(
     servers
 }
 
-fn command(mut cmd: std::process::Command, policy: Policy<'_>) -> std::process::Command {
+pub(super) fn command(mut cmd: std::process::Command, policy: Policy<'_>) -> std::process::Command {
     cmd.args(["acp", "--stdio"]).env("BROWSER", "/usr/bin/true");
     // Expose SwarmHub's core_files_directory read-only via --add-dir; writes under it are
     // fail-closed denied in dispatch::structured::respond_request. Never pass
@@ -293,9 +293,14 @@ fn command(mut cmd: std::process::Command, policy: Policy<'_>) -> std::process::
     if let Some((journal, key)) = policy.session_env {
         cmd.env("SWARMHUB_JOURNAL", journal)
             .env("SWARMHUB_LAUNCH_KEY", key);
+    } else {
+        cmd.env_remove("SWARMHUB_JOURNAL")
+            .env_remove("SWARMHUB_LAUNCH_KEY");
     }
     if let Some(spool) = policy.helper_spool.filter(|s| !s.is_empty()) {
         cmd.env(crate::helpers::SPOOL_ENV, spool);
+    } else {
+        cmd.env_remove(crate::helpers::SPOOL_ENV);
     }
     cmd.env(AUTO_MODE_ENV, if policy.auto_mode { "1" } else { "0" })
         .env(

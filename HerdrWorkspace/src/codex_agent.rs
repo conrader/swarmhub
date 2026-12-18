@@ -246,11 +246,8 @@ pub(crate) fn apply_codex_rpc_security_configs(
     configs.push(r#"approval_policy="on-request""#.to_owned());
     configs.push(r#"approvals_reviewer="user""#.to_owned());
     let roots: Vec<&str> = safe_writable.iter().filter_map(|p| p.to_str()).collect();
-    if !roots.is_empty()
-        && let Ok(encoded) = serde_json::to_string(&roots)
-    {
-        configs.push(format!("sandbox_workspace_write.writable_roots={encoded}"));
-    }
+    let encoded = serde_json::to_string(&roots).unwrap_or_else(|_| "[]".to_owned());
+    configs.push(format!("sandbox_workspace_write.writable_roots={encoded}"));
     configs.extend(core_files_readonly_configs(core_files, &safe_writable));
 }
 
@@ -1197,6 +1194,28 @@ mod tests {
         );
         assert!(configs.iter().any(|c| c == r#"default_permissions="swarmhub""#));
         assert!(configs.iter().any(|c| c == r#"permissions.swarmhub.extends=":workspace""#));
+
+        // When safe_writable is empty (no configured roots, or all configured roots overlap core_files),
+        // explicitly push `sandbox_workspace_write.writable_roots=[]` so `~/.codex/config.toml` cannot
+        // inject `core_files` or broader writable roots.
+        for empty_case in [&[][..], &[core_files.clone()][..]] {
+            let mut empty_configs = vec![
+                r#"sandbox_workspace_write.writable_roots=["/stale-root"]"#.to_owned(),
+            ];
+            super::apply_codex_rpc_security_configs(
+                &mut empty_configs,
+                LaunchRole::NotHelper,
+                Some(&core_files),
+                empty_case,
+            );
+            assert!(
+                empty_configs
+                    .iter()
+                    .any(|c| c == "sandbox_workspace_write.writable_roots=[]"),
+                "expected explicit empty writable_roots override, got {empty_configs:?}"
+            );
+            assert!(!empty_configs.iter().any(|c| c.contains("/stale-root")));
+        }
 
         // Helpers are not rewritten by bot RPC security overrides.
         let mut review = super::review_configs();

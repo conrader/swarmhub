@@ -817,7 +817,27 @@ impl Pending {
             && current.attempt == self.receipt.attempt
         {
             if current.phase == "acknowledged" {
-                self.receipt = current;
+                let mut refreshed = current;
+                let synthetic_or_none = refreshed
+                    .turn
+                    .as_deref()
+                    .is_none_or(|id| id.is_empty() || id.starts_with("reply:"));
+                if synthetic_or_none {
+                    if matches!(kind, EvidenceKind::Acceptance | EvidenceKind::TurnStarted)
+                        && !turn.is_empty()
+                        && !turn.starts_with("reply:")
+                    {
+                        refreshed.turn = Some(turn.to_owned());
+                    } else if let Some(real_turn) = self
+                        .receipt
+                        .turn
+                        .as_deref()
+                        .filter(|id| !id.is_empty() && !id.starts_with("reply:"))
+                    {
+                        refreshed.turn = Some(real_turn.to_owned());
+                    }
+                }
+                self.receipt = refreshed;
                 return Ok(());
             }
             if matches!(current.phase.as_str(), "uncertain" | "unconfirmed")
@@ -3932,5 +3952,234 @@ mod tests {
             .unwrap();
         assert_eq!(remaining_task, None);
         assert_eq!(remaining_logical, None);
+    }
+
+    #[tokio::test]
+    async fn late_ack_synthetic_reply_turn_preserves_real_provider_turn_on_acceptance_and_completes() {
+        let dir = tempfile::tempdir().unwrap();
+        let history = History::open_at(&dir.path().join("workspace")).unwrap();
+        let (launch_task, key) = history
+            .start_launch("core", "bot", "first", None, "{}", "")
+            .unwrap()
+            .unwrap();
+        let a: Terminal = serde_json::from_value(json!({
+            "address": "t1", "created_ms": 12, "state": "live", "name": "bot",
+            "template": "codex", "labels": {"swarmhub.launch": key}
+        }))
+        .unwrap();
+        history.finish(launch_task, history::State::Sent, None, Some(&a)).unwrap();
+        let (t_unit, _) = history.start_task("core", &a, "Unit prompt", None, false, &[]).unwrap();
+        let (t1, _) = history.start_task("core", &a, "Prompt one", None, false, &[]).unwrap();
+        let (t2, _) = history.start_task("core", &a, "Prompt two", None, false, &[]).unwrap();
+        Protocol::Codex.pin(&history.db().unwrap(), &key).unwrap();
+
+        // 1. Direct Pending::evidence check: late-ACK records synthetic `reply:<id>`, and
+        //    subsequent Acceptance (and TurnStarted) preserves the real provider turn in memory.
+        {
+            let logical = format!("task:{t_unit}");
+            let mut db = history.db().unwrap();
+            let epoch = current_epoch(&db).unwrap();
+            let req = Request {
+                logical: &logical,
+                client_id: None,
+                launch: &key,
+                address: "t1",
+                created_ms: 12,
+                backend: "codex",
+                epoch,
+                session: "cdx-s1",
+                payload: b"unit-payload",
+                sections: &[Section { task: t_unit, outbox: None }],
+                deadline_ms: now() + 60_000,
+            };
+            let mut tx = db.transaction().unwrap();
+            assert_eq!(enqueue(&mut tx, &req, now()).unwrap(), Admission::Created);
+            let r = latest(&tx, &logical).unwrap().unwrap();
+            assert!(advance(&mut tx, &r, Change::Reserve, now()).unwrap());
+            let r = latest(&tx, &logical).unwrap().unwrap();
+            assert!(advance(&mut tx, &r, Change::Intent, now()).unwrap());
+            let receipt = latest(&tx, &logical).unwrap().unwrap();
+            tx.commit().unwrap();
+
+            let mut tx = db.transaction().unwrap();
+            assert!(advance(&mut tx, &receipt, Change::Lost, now()).unwrap());
+            tx.commit().unwrap();
+            let reply_id: i64 = db
+                .query_row(
+                    "INSERT INTO journal(core_id,address,created_ms,agent,kind,state,text,at_ms)
+                     VALUES('core','t1',12,'bot','reply','received','late ok',9999999) RETURNING id",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            db.execute(
+                "INSERT INTO task_reply_receipts(task, reply) VALUES(?1, ?2)",
+                params![t_unit, reply_id],
+            )
+            .unwrap();
+            let rep = crate::dispatch::reconcile_once(&history, now()).unwrap();
+            assert_eq!(rep.late_acks, 1);
+            let stored = latest(&db, &logical).unwrap().unwrap();
+            assert_eq!(stored.phase, "acknowledged");
+            assert_eq!(stored.turn.as_deref(), Some(format!("reply:{reply_id}").as_str()));
+
+            let digest = receipt.digest.clone();
+            let mut pending = Pending {
+                id: 10,
+                receipt,
+                digest,
+                backend: "codex".to_owned(),
+                claimed_at: Instant::now(),
+                first_delta_recorded: false,
+                client: None,
+                started: None,
+                early_completions: HashMap::new(),
+                marker: String::new(),
+            };
+            pending
+                .evidence(&mut db, "real-turn-unit", EvidenceKind::Acceptance, "accepted")
+                .unwrap();
+            assert_eq!(pending.receipt.phase, "acknowledged");
+            assert_eq!(pending.receipt.turn.as_deref(), Some("real-turn-unit"));
+
+            // A follow-up TurnStarted (e.g. from `t.ack` when `turn/started` arrived before `turn/start`)
+            // must also preserve the real turn instead of reverting to `reply:<id>`.
+            pending
+                .evidence(&mut db, "real-turn-unit", EvidenceKind::TurnStarted, "started")
+                .unwrap();
+            assert_eq!(pending.receipt.turn.as_deref(), Some("real-turn-unit"));
+        }
+
+        // 2. End-to-end `serve` loop: late-ACK synthetic `reply:` happens while `turn/start` is
+        //    in-flight, followed by `Event::Accepted(real_turn)`, delta, and `turn/completed`.
+        //    The turn must match and clear `active_logical` so subsequent turns proceed cleanly.
+        let (out, mut frames) = mpsc::channel(8);
+        let (replies, input) = mpsc::channel(8);
+        let server = serve(Fixture(out, input), Protocol::Codex, history.file(), &key, "cdx-s1");
+        let client = async {
+            bind(&history, &a, &key).await.unwrap();
+
+            history.set_active_task(&key, t1, false).unwrap();
+            let d1 = route(&history, &a, Some(t1)).unwrap().unwrap();
+            let r1 = async {
+                let frame = frames.recv().await.unwrap();
+                assert_eq!(frame["method"], "turn/start");
+                let id = frame["id"].as_u64().unwrap();
+
+                // Simulate client-timeout `uncertain` + late-ACK synthetic `reply:<id>` before
+                // provider's `turn/start` response arrives.
+                {
+                    let logical = format!("task:{t1}");
+                    let mut db = history.db().unwrap();
+                    let cur = latest(&db, &logical).unwrap().unwrap();
+                    let mut tx = db.transaction().unwrap();
+                    assert!(advance(&mut tx, &cur, Change::Lost, now()).unwrap());
+                    tx.commit().unwrap();
+                    let reply_id: i64 = db
+                        .query_row(
+                            "INSERT INTO journal(core_id,address,created_ms,agent,kind,state,text,at_ms)
+                             VALUES('core','t1',12,'bot','reply','received','late ok 2',9999999) RETURNING id",
+                            [],
+                            |row| row.get(0),
+                        )
+                        .unwrap();
+                    db.execute(
+                        "INSERT INTO task_reply_receipts(task, reply) VALUES(?1, ?2)",
+                        params![t1, reply_id],
+                    )
+                    .unwrap();
+                    drop(db);
+                    let rep = crate::dispatch::reconcile_once(&history, now()).unwrap();
+                    assert_eq!(rep.late_acks, 1);
+                    let db = history.db().unwrap();
+                    let acked = latest(&db, &logical).unwrap().unwrap();
+                    assert_eq!(acked.phase, "acknowledged");
+                    assert!(acked.turn.as_deref().is_some_and(|t| t.starts_with("reply:")));
+                }
+
+                // Now provider answers `turn/start` with real turn ID, emits delta, and completes.
+                replies
+                    .send(json!({"id": id, "result": {"turn": {"id": "real-turn-1"}}}))
+                    .await
+                    .unwrap();
+                replies
+                    .send(json!({
+                        "method": "item/agentMessage/delta",
+                        "params": {"threadId": "cdx-s1", "turnId": "real-turn-1", "delta": "hello"}
+                    }))
+                    .await
+                    .unwrap();
+                replies
+                    .send(json!({
+                        "method": "turn/completed",
+                        "params": {"threadId": "cdx-s1", "turn": {"id": "real-turn-1", "status": "completed"}}
+                    }))
+                    .await
+                    .unwrap();
+            };
+            tokio::join!(d1.submit(&a, "Prompt one", None), r1).0.unwrap();
+            let probe1 = json!({"id": 901, "method": "probe"});
+            replies.send(probe1.clone()).await.unwrap();
+            assert_eq!(frames.recv().await.unwrap(), Protocol::Codex.deny(&probe1));
+
+            // Prove `active_logical` was cleared by running a follow-up turn on the same server.
+            history.set_active_task(&key, t2, false).unwrap();
+            let d2 = route(&history, &a, Some(t2)).unwrap().unwrap();
+            let r2 = async {
+                let frame = frames.recv().await.unwrap();
+                assert_eq!(frame["method"], "turn/start");
+                let id = frame["id"].as_u64().unwrap();
+                replies
+                    .send(json!({"id": id, "result": {"turn": {"id": "real-turn-2"}}}))
+                    .await
+                    .unwrap();
+                replies
+                    .send(json!({
+                        "method": "turn/completed",
+                        "params": {"threadId": "cdx-s1", "turn": {"id": "real-turn-2", "status": "completed"}}
+                    }))
+                    .await
+                    .unwrap();
+            };
+            tokio::join!(d2.submit(&a, "Prompt two", None), r2).0.unwrap();
+            let probe2 = json!({"id": 902, "method": "probe"});
+            replies.send(probe2.clone()).await.unwrap();
+            assert_eq!(frames.recv().await.unwrap(), Protocol::Codex.deny(&probe2));
+            drop(replies);
+        };
+        let (exit, ()) = timeout(Duration::from_secs(10), async { tokio::join!(server, client) })
+            .await
+            .unwrap();
+        assert!(exit.is_err());
+
+        let db = history.db().unwrap();
+        let remaining_task: Option<i64> = db
+            .query_row(
+                "SELECT task_id FROM session_active_task WHERE launch_key=?1",
+                [&key],
+                |r| r.get(0),
+            )
+            .optional()
+            .unwrap();
+        let remaining_logical: Option<String> = db
+            .query_row(
+                "SELECT active_logical FROM structured_launches WHERE launch_key=?1",
+                [&key],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(remaining_task, None);
+        assert_eq!(remaining_logical, None);
+        let logical1 = format!("task:{t1}");
+        let r1 = latest(&db, &logical1).unwrap().unwrap();
+        let (accept_ms, first_delta_ms): (Option<i64>, Option<i64>) = db
+            .query_row(
+                "SELECT claim_to_accept_ms, time_to_first_delta_ms FROM dispatch_telemetry WHERE logical_delivery=?1 AND attempt=?2",
+                params![logical1, r1.attempt],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert!(accept_ms.is_some());
+        assert!(first_delta_ms.is_some());
     }
 }

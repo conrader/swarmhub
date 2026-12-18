@@ -245,30 +245,31 @@ pub fn launch() -> Result<(), Error> {
         let spool = env::var(crate::helpers::SPOOL_ENV)
             .ok()
             .filter(|s| !s.is_empty());
-        let acp_mcp = if !review_helper && env::var("SWARMHUB_DISABLE_MCP").as_deref() != Ok("1") {
-            acp::mcp_servers(
-                path,
-                &journal,
-                &key,
-                spool.as_deref(),
-                crate::browser_box::browser_for(&journal, &key),
-            )
-        } else {
-            Vec::new()
-        };
+        let acp_mcp = acp_mcp_servers(
+            review_helper,
+            env::var("SWARMHUB_DISABLE_MCP").as_deref() == Ok("1"),
+            path,
+            &journal,
+            &key,
+            spool.as_deref(),
+            crate::browser_box::browser_for(&journal, &key),
+        );
+        let policy = acp_policy(
+            review_helper,
+            core_files.as_deref(),
+            auto_mode,
+            workspace_approvals,
+            &acp_mcp,
+            &journal,
+            &key,
+            spool.as_deref(),
+        );
         return acp::launch(
             cmd,
             &journal,
             &key,
             agent.env_model()?.as_deref(),
-            acp::Policy {
-                core_files: core_files.as_deref(),
-                auto_mode,
-                workspace_approvals,
-                mcp_servers: &acp_mcp,
-                session_env: Some((&journal, &key)),
-                helper_spool: spool.as_deref(),
-            },
+            policy,
         );
     }
     if !review_helper {
@@ -310,6 +311,43 @@ fn parse_launch_flags(
         return Err(crate::helpers::REVIEW_UNVERIFIED.into());
     }
     Ok((approvals, plain))
+}
+
+fn acp_mcp_servers(
+    review_helper: bool,
+    disable_mcp: bool,
+    exe: &str,
+    journal: &Path,
+    key: &str,
+    spool: Option<&str>,
+    browser: bool,
+) -> Vec<Value> {
+    if !review_helper && !disable_mcp {
+        acp::mcp_servers(exe, journal, key, spool, browser)
+    } else {
+        Vec::new()
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn acp_policy<'a>(
+    review_helper: bool,
+    core_files: Option<&'a Path>,
+    auto_mode: bool,
+    workspace_approvals: bool,
+    mcp_servers: &'a [Value],
+    journal: &'a Path,
+    key: &'a str,
+    spool: Option<&'a str>,
+) -> acp::Policy<'a> {
+    acp::Policy {
+        core_files,
+        auto_mode,
+        workspace_approvals,
+        mcp_servers,
+        session_env: (!review_helper).then_some((journal, key)),
+        helper_spool: (!review_helper).then_some(spool).flatten(),
+    }
 }
 
 fn validate_acp_launch(
@@ -6913,6 +6951,92 @@ Done.\n\
         assert!(super::validate_acp_launch(true, false, true, Protocol::Acp).is_err());
         assert!(super::validate_acp_launch(true, true, false, Protocol::Acp).is_err());
         assert!(super::validate_acp_launch(false, false, false, Protocol::Acp).is_err());
+    }
+
+    #[test]
+    fn acp_review_helper_omits_session_credentials_spool_and_mcp_servers() {
+        let journal = Path::new("/tmp/workspace/journal.sqlite");
+        let review_mcp = super::acp_mcp_servers(
+            true,
+            false,
+            "/opt/bin/swarmhub-herdr",
+            journal,
+            "launch-key-review",
+            Some("/tmp/spool"),
+            true,
+        );
+        assert!(review_mcp.is_empty());
+
+        let review_policy = super::acp_policy(
+            true,
+            None,
+            false,
+            false,
+            &review_mcp,
+            journal,
+            "launch-key-review",
+            Some("/tmp/spool"),
+        );
+        assert_eq!(review_policy.session_env, None);
+        assert_eq!(review_policy.helper_spool, None);
+        assert!(review_policy.mcp_servers.is_empty());
+
+        let review_cmd = super::acp::command(std::process::Command::new("agy"), review_policy);
+        let review_env_map: std::collections::HashMap<_, _> = review_cmd
+            .get_envs()
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().into_owned(),
+                    v.map(|val| val.to_string_lossy().into_owned()),
+                )
+            })
+            .collect();
+        for forbidden in ["SWARMHUB_JOURNAL", "SWARMHUB_LAUNCH_KEY", crate::helpers::SPOOL_ENV] {
+            assert_eq!(
+                review_env_map.get(forbidden),
+                Some(&None),
+                "review helper must strip {forbidden} and never set a value"
+            );
+        }
+
+        // Contrast: normal (non-review) ACP launches still wire MCP servers, session env, and spool.
+        let normal_mcp = super::acp_mcp_servers(
+            false,
+            false,
+            "/opt/bin/swarmhub-herdr",
+            journal,
+            "launch-key-bot",
+            Some("/tmp/spool"),
+            true,
+        );
+        assert_eq!(normal_mcp.len(), 2);
+        let normal_policy = super::acp_policy(
+            false,
+            None,
+            false,
+            false,
+            &normal_mcp,
+            journal,
+            "launch-key-bot",
+            Some("/tmp/spool"),
+        );
+        let normal_cmd = super::acp::command(std::process::Command::new("agy"), normal_policy);
+        let normal_envs: std::collections::HashMap<_, _> = normal_cmd
+            .get_envs()
+            .filter_map(|(k, v)| Some((k.to_string_lossy().into_owned(), v?.to_string_lossy().into_owned())))
+            .collect();
+        assert_eq!(
+            normal_envs.get("SWARMHUB_JOURNAL").map(String::as_str),
+            Some("/tmp/workspace/journal.sqlite")
+        );
+        assert_eq!(
+            normal_envs.get("SWARMHUB_LAUNCH_KEY").map(String::as_str),
+            Some("launch-key-bot")
+        );
+        assert_eq!(
+            normal_envs.get(crate::helpers::SPOOL_ENV).map(String::as_str),
+            Some("/tmp/spool")
+        );
     }
 
     #[test]
