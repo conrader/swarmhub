@@ -2919,7 +2919,12 @@ fn latest_transcript_draft(log: &Transcript) -> Option<crate::live_reply::Draft>
             Some("PLANNER_RESPONSE") => {
                 let is_model = step["source"].as_str().is_none_or(|s| s == "MODEL");
                 let cancelled = matches!(step["status"].as_str(), Some("CANCELLED" | "CANCELED"));
-                if is_model && !cancelled {
+                if cancelled {
+                    if let Some(step_idx) = step["step_index"].as_u64() {
+                        parts.retain(|(i, _)| *i != Some(step_idx));
+                    }
+                    turn_live = false;
+                } else if is_model {
                     if let Some(text) = step["content"]
                         .as_str()
                         .map(str::trim)
@@ -2938,13 +2943,15 @@ fn latest_transcript_draft(log: &Transcript) -> Option<crate::live_reply::Draft>
                     let has_tools = step["tool_calls"]
                         .as_array()
                         .is_some_and(|calls| !calls.is_empty());
-                    let running = step["status"] == "RUNNING";
+                    let running = step["status"].as_str().is_some_and(is_running_step_status);
                     turn_live = running || has_tools;
                 }
             }
             Some("TOOL_CALL" | "RUN_COMMAND" | "GENERIC") => {
-                let cancelled = matches!(step["status"].as_str(), Some("CANCELLED" | "CANCELED"));
-                if !cancelled {
+                let status = step["status"].as_str();
+                if matches!(status, Some("CANCELLED" | "CANCELED")) {
+                    turn_live = false;
+                } else if status.is_some_and(is_running_step_status) {
                     turn_live = true;
                 }
             }
@@ -3687,6 +3694,86 @@ mod tests {
             json!({"type":"USER_INPUT","step_index":20,"content":"Next question"}),
         ]);
         assert!(latest_transcript_draft(&next_turn).is_none());
+
+        // 5. A cancelled PLANNER_RESPONSE removes its step_index from parts and clears turn_live,
+        //    so a later retry does not retain the cancelled text.
+        let cancelled_planner = make(&[
+            json!({"type":"USER_INPUT","step_index":10,"content":"Check server health"}),
+            json!({
+                "type":"PLANNER_RESPONSE","step_index":11,"source":"MODEL","status":"DONE",
+                "content":"Checking server health now.",
+                "tool_calls":[{"name":"run_command","args":{"CommandLine":"uptime"}}]
+            }),
+            json!({
+                "type":"PLANNER_RESPONSE","step_index":14,"source":"MODEL","status":"RUNNING",
+                "content":"Aborted draft fragment"
+            }),
+            json!({
+                "type":"PLANNER_RESPONSE","step_index":14,"source":"MODEL","status":"CANCELLED",
+                "content":"Aborted draft fragment"
+            }),
+        ]);
+        assert!(latest_transcript_draft(&cancelled_planner).is_none());
+
+        let retried_after_cancel = make(&[
+            json!({"type":"USER_INPUT","step_index":10,"content":"Check server health"}),
+            json!({
+                "type":"PLANNER_RESPONSE","step_index":11,"source":"MODEL","status":"DONE",
+                "content":"Checking server health now.",
+                "tool_calls":[{"name":"run_command","args":{"CommandLine":"uptime"}}]
+            }),
+            json!({
+                "type":"PLANNER_RESPONSE","step_index":14,"source":"MODEL","status":"RUNNING",
+                "content":"Aborted draft fragment"
+            }),
+            json!({
+                "type":"PLANNER_RESPONSE","step_index":14,"source":"MODEL","status":"CANCELED"
+            }),
+            json!({
+                "type":"PLANNER_RESPONSE","step_index":15,"source":"MODEL","status":"RUNNING",
+                "content":"Fresh summary."
+            }),
+        ]);
+        let retried = latest_transcript_draft(&retried_after_cancel).expect("retried draft");
+        assert_eq!(retried.text, "Checking server health now.\n\nFresh summary.");
+
+        // 6. A cancelled TOOL_CALL / RUN_COMMAND / GENERIC step clears turn_live.
+        let cancelled_cmd = make(&[
+            json!({"type":"USER_INPUT","step_index":10,"content":"Check server health"}),
+            json!({
+                "type":"PLANNER_RESPONSE","step_index":11,"source":"MODEL","status":"DONE",
+                "content":"Running command.",
+                "tool_calls":[{"name":"run_command","args":{"CommandLine":"sleep 30"}}]
+            }),
+            json!({"type":"RUN_COMMAND","step_index":12,"status":"RUNNING","content":"sleep 30"}),
+            json!({"type":"RUN_COMMAND","step_index":12,"status":"CANCELLED","content":"sleep 30"}),
+        ]);
+        assert!(latest_transcript_draft(&cancelled_cmd).is_none());
+
+        // 7. A completed GENERIC (DONE) step after a finished non-tool PLANNER_RESPONSE must NOT
+        //    flip turn_live back to true and re-emit the completed reply as a live draft;
+        //    an in-progress GENERIC (RUNNING) or a GENERIC (DONE) mid-tool-loop keeps it live.
+        let post_completion_generic = make(&[
+            json!({"type":"USER_INPUT","step_index":10,"content":"Check server health"}),
+            json!({
+                "type":"PLANNER_RESPONSE","step_index":11,"source":"MODEL","status":"DONE",
+                "content":"Everything looks healthy."
+            }),
+            json!({"type":"GENERIC","step_index":12,"status":"DONE","content":"background metadata"}),
+        ]);
+        assert!(latest_transcript_draft(&post_completion_generic).is_none());
+
+        let mid_tool_generic_done = make(&[
+            json!({"type":"USER_INPUT","step_index":10,"content":"Check server health"}),
+            json!({
+                "type":"PLANNER_RESPONSE","step_index":11,"source":"MODEL","status":"DONE",
+                "content":"Reading status.",
+                "tool_calls":[{"name":"read_file","args":{"Path":"status.txt"}}]
+            }),
+            json!({"type":"GENERIC","step_index":12,"status":"DONE","content":"ok"}),
+        ]);
+        let live_mid_tool = latest_transcript_draft(&mid_tool_generic_done).expect("mid-tool draft");
+        assert_eq!(live_mid_tool.text, "Reading status.");
     }
 
     #[test]

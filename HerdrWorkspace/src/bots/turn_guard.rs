@@ -1122,11 +1122,9 @@ pub(super) fn due_waiter(
     due_waiter_for_launch(db, core, bot, agent, key)
 }
 
-/// Like `due_waiter`, but permits an active human turn (`session_active_task.is_user = 1`)
-/// so a newly arrived non-`queue_only` human message can nudge an active human turn at 0s.
-pub(super) fn due_human_waiter(
+fn due_human_waiter_turn(
     db: &Connection, core: &str, bot: &str, agent: &Terminal,
-) -> rusqlite::Result<Option<(i64, i64)>> {
+) -> rusqlite::Result<Option<(i64, i64, i64)>> {
     let Some(key) = agent.launch_key() else { return Ok(None) };
     let head = db.query_row(
         "SELECT p.task,p.created_at_ms,p.bot_message FROM person_pending p
@@ -1139,15 +1137,32 @@ pub(super) fn due_human_waiter(
         |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, bool>(2)?)),
     ).optional()?;
     let Some((task, at, durable)) = head else { return Ok(None) };
-    if durable && (agent.launch_key() != Some(key)
-        || super::completions::owner_launch(db, core, key, bot)?.is_none()
+    if durable && (super::completions::owner_launch(db, core, key, bot)?.is_none()
         || !db.query_row(
             "SELECT EXISTS(SELECT 1 FROM journal WHERE launch_key=?1 AND address=?2 AND created_ms=?3)",
             params![key, agent.address, agent.created_ms], |r| r.get::<_, bool>(0))?)
     {
         return Ok(None);
     }
-    Ok(Some((task, at)))
+    let (turn_id, started_ms, kind) =
+        active_turn_kind(db, core, &agent.address, agent.created_ms, Some(key))?;
+    if turn_id <= 0
+        || kind.is_background_outbox()
+        || is_human_turn_already_nudged(db, turn_id)
+        || active_turn_replied(db, key, turn_id, started_ms)?
+    {
+        return Ok(None);
+    }
+    Ok(Some((task, at, turn_id)))
+}
+
+/// Like `due_waiter`, but matches only when the active turn is an un-nudged, non-background human
+/// turn so a newly arrived non-`queue_only` human message can nudge an active human turn at 0s
+/// without churning on background turns or already-nudged turns.
+pub(super) fn due_human_waiter(
+    db: &Connection, core: &str, bot: &str, agent: &Terminal,
+) -> rusqlite::Result<Option<(i64, i64)>> {
+    Ok(due_human_waiter_turn(db, core, bot, agent)?.map(|(task, at, _)| (task, at)))
 }
 
 fn due_waiter_for_launch(
@@ -1465,7 +1480,6 @@ pub(crate) async fn nudge_human_turn_if_working(
     }
     let _turn = crate::task_turn(w, &agent.address, agent.created_ms).await;
     let Ok(current) = w.core.agent(&agent.address, agent.created_ms).await else { return false };
-    let Some(key) = current.launch_key() else { return false };
     if current.launch_key() != agent.launch_key()
         || current.turn() != agent.turn()
         || !approval_clear(w, &current)
@@ -1474,30 +1488,20 @@ pub(crate) async fn nudge_human_turn_if_working(
     {
         return false;
     }
-    let claimed = {
-        let Ok(db) = w.history.db() else { return false };
-        if !matches!(due_human_waiter(&db, core_id, bot_id, &current), Ok(Some(_))) {
-            return false;
-        }
-        let Ok((turn_id, started_ms, kind)) = active_turn_kind(
-            &db, core_id, &current.address, current.created_ms, Some(key),
-        ) else { return false };
-        if turn_id <= 0 || kind.is_background_outbox() {
-            return false;
-        }
-        if !matches!(active_turn_replied(&db, key, turn_id, started_ms), Ok(false)) {
-            return false;
-        }
-        db.execute(
-            "INSERT OR IGNORE INTO bot_state(key,value) VALUES (?1,'1')",
-            [human_nudge_state_key(turn_id)],
-        ).ok() == Some(1)
-    };
-    if !claimed {
+    let Some(turn_id) = w.history.reader().ok().and_then(|db| {
+        due_human_waiter_turn(&db, core_id, bot_id, &current)
+            .ok()
+            .flatten()
+            .map(|(_, _, turn_id)| turn_id)
+    }) else {
         return false;
+    };
+    let sent = w.core.send_if_working(&current, HUMAN_WAITING_ON_HUMAN_TURN_STEER).await
+        .is_ok_and(|sent| sent.delivery.started != Some(false));
+    if sent && let Ok(db) = w.history.db() {
+        mark_human_turn_nudged(&db, turn_id);
     }
-    w.core.send_if_working(&current, HUMAN_WAITING_ON_HUMAN_TURN_STEER).await
-        .is_ok_and(|sent| sent.delivery.started != Some(false))
+    sent
 }
 
 #[cfg(test)]
@@ -3141,8 +3145,175 @@ Done — finished background report.\n\
             Some(queued),
         );
 
+        // Once nudged, due_human_waiter returns None so subsequent desk ticks don't churn.
         assert!(!is_human_turn_already_nudged(&db, active_task));
         mark_human_turn_nudged(&db, active_task);
         assert!(is_human_turn_already_nudged(&db, active_task));
+        assert!(due_human_waiter(&db, "core", &bot.id, &agent).unwrap().is_none());
+
+        // Background outbox active turns are also rejected by due_human_waiter.
+        let bg_task = queued + 10;
+        db.execute(
+            "INSERT INTO journal(id,core_id,address,created_ms,agent,kind,state,text,at_ms)
+             VALUES (?1,'core','t1',42,?2,'task','sent','Check-in',3000)",
+            params![bg_task, &bot.agent_name],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO bot_outbox(bot,cause,text,state,task,created_ms,give_up_ms)
+             VALUES (?1,'checkin','Check-in','typed',?2,3000,9999999)",
+            params![&bot.id, bg_task],
+        )
+        .unwrap();
+        assert_eq!(
+            active_turn_kind(&db, "core", "t1", 42, Some(&key)).unwrap().2,
+            ActiveTurnKind::Checkin,
+        );
+        assert!(due_human_waiter(&db, "core", &bot.id, &agent).unwrap().is_none());
+        db.execute(
+            "INSERT OR REPLACE INTO session_active_task(launch_key,task_id,is_user,dispatched_ms) VALUES (?1, ?2, 0, 3000)",
+            params![&key, bg_task],
+        )
+        .unwrap();
+        assert!(due_human_waiter(&db, "core", &bot.id, &agent).unwrap().is_none());
+        assert_eq!(
+            due_waiter(&db, "core", &bot.id, &agent).unwrap().map(|(id, _)| id),
+            Some(queued),
+        );
+    }
+
+    #[tokio::test]
+    async fn nudge_human_turn_if_working_marks_state_only_after_delivered_send() {
+        use std::collections::VecDeque;
+        use std::sync::{Arc, Mutex};
+        use tokio::{
+            io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+            net::UnixListener,
+        };
+
+        let (scratch, history) = crate::bots::testing::journal(&["Assistant"]);
+        let bot = crate::bots::testing::bot(&history, "Assistant");
+        let key = crate::bots::testing::session(&history, "Assistant", "t1");
+        crate::bots::noted(&history, &bot.id, &key).unwrap();
+        let terminal_val = json!({
+            "address": "t1",
+            "created_ms": 42,
+            "turn": 1,
+            "name": bot.agent_name,
+            "state": "live",
+            "template": "codex",
+            "status": {"state": "working", "app": "codex"},
+            "labels": {"swarmhub.workspace": "agent", "swarmhub.launch": key}
+        });
+        let agent: Terminal = serde_json::from_value(terminal_val.clone()).unwrap();
+
+        let active_task: i64 = {
+            let db = history.db().unwrap();
+            let task_id: i64 = db
+                .query_row("SELECT id FROM journal WHERE launch_key=?1 LIMIT 1", [&key], |r| r.get(0))
+                .unwrap();
+            db.execute(
+                "INSERT OR REPLACE INTO session_active_task(launch_key,task_id,is_user,dispatched_ms) VALUES (?1, ?2, 1, 1000)",
+                params![&key, task_id],
+            )
+            .unwrap();
+            task_id
+        };
+        let _queued = crate::bot_messages::admit(
+            &history,
+            &bot.id,
+            serde_json::from_value(json!({"text": "Quick status?", "client_message_id": "m-nudge-1"}))
+                .unwrap(),
+            &[],
+        )
+        .unwrap();
+
+        let send_responses: Arc<Mutex<VecDeque<serde_json::Value>>> =
+            Arc::new(Mutex::new(VecDeque::from([
+                json!({"result": {"status": "idle", "started": false, "turn": 1}}),
+                json!({"error": {"code": -32000, "message": "transient failure"}}),
+                json!({"result": {"status": "working", "started": true, "turn": 1}}),
+            ])));
+        let send_calls: Arc<Mutex<Vec<serde_json::Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let socket = scratch.path().join("human-nudge.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let responses_srv = send_responses.clone();
+        let sends_srv = send_calls.clone();
+        let term_srv = terminal_val.clone();
+        let server = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let responses = responses_srv.clone();
+                let sends = sends_srv.clone();
+                let terminal = term_srv.clone();
+                tokio::spawn(async move {
+                    let (reader, mut writer) = stream.into_split();
+                    let mut lines = BufReader::new(reader).lines();
+                    while let Ok(Some(line)) = lines.next_line().await {
+                        let req: serde_json::Value = serde_json::from_str(&line).unwrap();
+                        let id = req["id"].clone();
+                        let resp = match req["method"].as_str().unwrap_or("") {
+                            "hello" => json!({"jsonrpc": "2.0", "id": id, "result": {
+                                "generation": 1, "version": "test", "core": {"id": "core"},
+                                "methods": ["templates.list", "terminal.get", "terminal.list",
+                                    "terminal.run", "terminal.read", "terminal.send",
+                                    "terminal.interrupt", "terminal.kill", "terminal.keys"]
+                            }}),
+                            "terminal.get" => json!({"jsonrpc": "2.0", "id": id, "result": terminal.clone()}),
+                            "terminal.read" => json!({"jsonrpc": "2.0", "id": id, "result": {"text": "working", "complete": true}}),
+                            "terminal.send" => {
+                                sends.lock().unwrap().push(req["params"].clone());
+                                let mut body = responses
+                                    .lock()
+                                    .unwrap()
+                                    .pop_front()
+                                    .expect("unexpected extra terminal.send call");
+                                body["jsonrpc"] = json!("2.0");
+                                body["id"] = id;
+                                body
+                            }
+                            other => panic!("unexpected mock core method: {other}"),
+                        };
+                        let _ = writer.write_all(resp.to_string().as_bytes()).await;
+                        let _ = writer.write_all(b"\n").await;
+                    }
+                });
+            }
+        });
+
+        let w = Workspace {
+            core: crate::core::Core(socket),
+            worker_core: None,
+            history: history.clone(),
+            fleet_policy: Ok(None),
+            parks: crate::parks::Service::default(),
+            approvals: crate::approvals::Desk::default(),
+            drafts: Drafts::default(),
+            connected_files: None,
+            drive_access: crate::drive_access::Desk::default(),
+            drive_files: None,
+            github_project: None,
+            vault: None,
+            slack: None,
+            browser_boxes: Default::default(),
+            port: 0,
+            token: "test-token".into(),
+        };
+
+        // 1. started == Some(false): returns false and leaves bot_state unmarked.
+        assert!(!nudge_human_turn_if_working(&w, "core", &bot.id, &agent).await);
+        assert!(!is_human_turn_already_nudged(&history.db().unwrap(), active_task));
+
+        // 2. RPC error: returns false and leaves bot_state unmarked.
+        assert!(!nudge_human_turn_if_working(&w, "core", &bot.id, &agent).await);
+        assert!(!is_human_turn_already_nudged(&history.db().unwrap(), active_task));
+
+        // 3. Successful delivery: returns true, marks bot_state, and blocks repeat nudges.
+        assert!(nudge_human_turn_if_working(&w, "core", &bot.id, &agent).await);
+        assert!(is_human_turn_already_nudged(&history.db().unwrap(), active_task));
+        assert!(!nudge_human_turn_if_working(&w, "core", &bot.id, &agent).await);
+        assert_eq!(send_calls.lock().unwrap().len(), 3);
+        assert_eq!(send_calls.lock().unwrap()[2]["text"], HUMAN_WAITING_ON_HUMAN_TURN_STEER);
+
+        server.abort();
     }
 }

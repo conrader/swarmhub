@@ -181,10 +181,10 @@ impl Request {
                         if super::latest_turn_replied(&db, key) {
                             return (false, false);
                         }
-                        let bg = super::super::turn_guard::due_waiter(&db, core, &bot.id, &agent)
+                        let human = super::super::turn_guard::due_human_waiter(&db, core, &bot.id, &agent)
                             .is_ok_and(|head| head.is_some_and(|(id, _)| id == task));
-                        let human = !bg
-                            && super::super::turn_guard::due_human_waiter(&db, core, &bot.id, &agent)
+                        let bg = !human
+                            && super::super::turn_guard::due_waiter(&db, core, &bot.id, &agent)
                                 .is_ok_and(|head| head.is_some_and(|(id, _)| id == task));
                         (bg, human)
                     });
