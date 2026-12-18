@@ -336,6 +336,7 @@ impl History {
              finished_ms=?1, prompt='' WHERE state='delivering'",
             [now()],
         )?;
+        reconcile_stale_active_tasks(&tx)?;
         tx.commit()?;
         db.execute(
             "UPDATE group_deliveries SET state = 'unconfirmed' WHERE state = 'pending'",
@@ -2126,7 +2127,11 @@ pub fn publish_thread_answer(
         |row| Ok((row.get(0)?, row.get(1)?)),
     ).optional()?;
     if let Some((id, task)) = saved {
+        let _ = record_reply_boundary_on(&db, id, task);
+        let _ = clear_active_task_up_to_on(&db, launch, task);
         crate::bots::circuit_breaker::threaded_reply(&db, launch, task, at, id, text);
+        crate::live_reply::notify_reply(path, launch);
+        crate::bots::desk::kick();
     }
     Ok(saved.is_some())
 }
@@ -2211,6 +2216,7 @@ pub fn publish_reply(
     }
     if saved {
         crate::live_reply::notify_reply(path, launch_key);
+        crate::bots::desk::kick();
     }
     Ok(saved)
 }
@@ -2219,6 +2225,90 @@ pub fn publish_reply(
 pub(crate) struct UnansweredQuestion {
     pub id: i64,
     pub excerpt: String,
+}
+
+pub(crate) const NON_TURN_REPLY_DETAILS: &[&str] = &[
+    "fast_desk",
+    "quota_choice",
+    "whatsapp_draft",
+    "telegram_draft",
+    "line_draft",
+    "wechat_draft",
+    "Email draft",
+    "Memory suggestion",
+    "Routine proposal",
+    "Skill proposal",
+];
+
+pub(crate) fn is_non_turn_reply_detail(detail: Option<&str>) -> bool {
+    detail.is_some_and(|d| NON_TURN_REPLY_DETAILS.contains(&d))
+}
+
+pub(crate) fn record_reply_boundary_on(
+    db: &Connection,
+    reply_id: i64,
+    after_id: i64,
+) -> rusqlite::Result<usize> {
+    if after_id >= reply_id {
+        return Ok(0);
+    }
+    db.execute(
+        "INSERT OR IGNORE INTO journal_reply_boundaries(reply_id, after_id) VALUES (?1, ?2)",
+        params![reply_id, after_id],
+    )
+}
+
+pub(crate) fn clear_active_task_up_to_on(
+    db: &Connection,
+    launch_key: &str,
+    max_task_id: i64,
+) -> rusqlite::Result<usize> {
+    db.execute(
+        "DELETE FROM session_active_task WHERE launch_key = ?1 AND task_id <= ?2",
+        params![launch_key, max_task_id],
+    )
+}
+
+/// Clears `session_active_task` rows that are provably stale from durable journal state:
+/// 1. A non-synthetic reply (`kind='reply'`, `state='received'`, `id > task_id`) already exists
+///    for `launch_key` (excluding delayed captured/salvaged replies whose boundary predates
+///    `task_id` and threaded replies whose `answers_task` predates `task_id`).
+/// 2. The pointed-to task was never sent (`state='not_sent'`).
+/// 3. The launch has already been superseded by a newer `bots.noted_launch` for the same bot.
+pub(crate) fn reconcile_stale_active_tasks(db: &Connection) -> rusqlite::Result<usize> {
+    db.execute(
+        "DELETE FROM session_active_task
+         WHERE EXISTS (
+             SELECT 1 FROM journal r
+             WHERE r.reply_for = session_active_task.launch_key
+               AND r.kind = 'reply'
+               AND r.state = 'received'
+               AND r.id > session_active_task.task_id
+               AND (r.answers_task IS NULL OR r.answers_task >= session_active_task.task_id)
+               AND coalesce(r.detail, '') NOT IN (
+                   'fast_desk', 'quota_choice',
+                   'whatsapp_draft', 'telegram_draft', 'line_draft', 'wechat_draft',
+                   'Email draft', 'Memory suggestion', 'Routine proposal', 'Skill proposal'
+               )
+               AND NOT EXISTS (
+                   SELECT 1 FROM journal_reply_boundaries b
+                   WHERE b.reply_id = r.id AND b.after_id < session_active_task.task_id
+               )
+         )
+         OR EXISTS (
+             SELECT 1 FROM journal t
+             WHERE t.id = session_active_task.task_id AND t.state = 'not_sent'
+         )
+         OR EXISTS (
+             SELECT 1 FROM journal l
+             JOIN bots b ON b.removed_ms IS NULL AND b.agent_name = l.agent
+             JOIN journal nl ON nl.launch_key = b.noted_launch
+             WHERE l.launch_key = session_active_task.launch_key
+               AND b.noted_launch != session_active_task.launch_key
+               AND nl.id > l.id
+         )",
+        [],
+    )
 }
 
 pub(crate) fn set_active_task_on(
@@ -2647,6 +2737,12 @@ fn publish_reply_with_links(
         )
         .optional()?;
     if let Some((reply_id, core_id, address, created_ms)) = inserted {
+        let clear_bound = match &links {
+            ReplyLinks::Live => reply_id,
+            ReplyLinks::Captured { after, .. } => *after,
+            #[cfg(test)]
+            ReplyLinks::Interim => 0,
+        };
         let stale = match &links {
             ReplyLinks::Captured { after, captured_ns, .. } => db.query_row(
                 "SELECT EXISTS(SELECT 1 FROM journal WHERE kind='task' AND core_id=?1
@@ -2672,6 +2768,11 @@ fn publish_reply_with_links(
             &explicit_ids,
             links,
         )?;
+        // Unconditionally clear any active task at or before this reply boundary so
+        // no launch stays wedged after replying (even when answers_task/reply_to_id is NULL).
+        if !is_non_turn_reply_detail(Some(source)) {
+            clear_active_task_up_to_on(db, launch_key, clear_bound)?;
+        }
         if clean_text.trim().is_empty()
             || matches!(source, crate::helpers::STOPPED_SOURCE | crate::helpers::CLOSED_SOURCE)
         {
@@ -2706,13 +2807,34 @@ fn publish_reply_with_links(
         let _ = crate::bots::todos::on_helper_replied(db, launch_key, clean_text, reply_at);
         return Ok((true, Some(reply_id)));
     }
-    let replay = event_key.is_some()
-        && db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM journal WHERE reply_for=?1 AND event_key=?2)",
-            params![launch_key, event_key],
-            |row| row.get::<_, bool>(0),
-        )?;
-    Ok((replay, None))
+    let replay: Option<(i64, Option<i64>)> = match event_key {
+        Some(key) => db
+            .query_row(
+                "SELECT j.id, b.after_id
+                 FROM journal j
+                 LEFT JOIN journal_reply_boundaries b ON b.reply_id = j.id
+                 WHERE j.reply_for = ?1 AND j.event_key = ?2",
+                params![launch_key, key],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?,
+        None => None,
+    };
+    if let Some((existing_reply_id, existing_after_id)) = replay
+        && !is_non_turn_reply_detail(Some(source))
+    {
+        let bound = match links {
+            ReplyLinks::Live => Some(existing_reply_id),
+            ReplyLinks::Captured { after, .. } => Some(after),
+            #[cfg(test)]
+            ReplyLinks::Interim => None,
+        }
+        .map(|bound| existing_after_id.map_or(bound, |after_id| bound.min(after_id)));
+        if let Some(bound) = bound {
+            clear_active_task_up_to_on(db, launch_key, bound)?;
+        }
+    }
+    Ok((replay.is_some(), None))
 }
 
 pub fn publish_artifact(
@@ -3812,6 +3934,227 @@ mod tests {
         let unanswered = unanswered_user_questions(&history.db().unwrap(), &key).unwrap();
         assert_eq!(unanswered.len(), 1);
         assert_eq!(unanswered[0].id, user_q2);
+    }
+
+    #[tokio::test]
+    async fn reply_receipt_clears_session_active_task_and_startup_reconciliation_heals_stale_rows() {
+        let scratch = tempfile::tempdir().unwrap();
+        let dir = scratch.path().join("db");
+        let history = History::open_at(&dir).unwrap();
+        let (launch1, key1) = history
+            .start_launch("core", "bot1", "Boot 1", None, "{}", "")
+            .unwrap()
+            .unwrap();
+        let agent1: Terminal = serde_json::from_value(serde_json::json!({
+            "state": "live", "address": "t1", "created_ms": 100, "name": "bot1"
+        }))
+        .unwrap();
+        history.finish(launch1, State::Sent, None, Some(&agent1)).unwrap();
+
+        let (launch2, key2) = history
+            .start_launch("core", "bot2", "Boot 2", None, "{}", "")
+            .unwrap()
+            .unwrap();
+        let agent2: Terminal = serde_json::from_value(serde_json::json!({
+            "state": "live", "address": "t2", "created_ms": 200, "name": "bot2"
+        }))
+        .unwrap();
+        history.finish(launch2, State::Sent, None, Some(&agent2)).unwrap();
+
+        // 1. Live reply (Antigravity CLI, answers_task IS NULL) unconditionally clears session_active_task.
+        let MessageAdmission::New(user_q1, _) = history
+            .start_message("core", &agent1, "where did you get it from?", None, false, &[], None)
+            .await
+            .unwrap()
+            .unwrap()
+        else {
+            panic!("expected new message");
+        };
+        history.set_active_task_from_journal(&key1, user_q1).unwrap();
+        history.finish(user_q1, State::Sent, None, None).unwrap();
+
+        // A synthetic fast_desk reply must NOT clear the active CLI task.
+        assert!(publish_reply_on(&history.db().unwrap(), &key1, "fast_desk", "Quick ack.", Some("fd-1")).unwrap());
+        let still_active: Option<i64> = history
+            .db()
+            .unwrap()
+            .query_row("SELECT task_id FROM session_active_task WHERE launch_key=?1", [&key1], |r| r.get(0))
+            .optional()
+            .unwrap();
+        assert_eq!(still_active, Some(user_q1));
+
+        // Real CLI reply clears session_active_task immediately.
+        assert!(publish_reply(history.file(), &key1, "Antigravity CLI", "From the release notes.", Some("agy:1")).unwrap());
+        let after_reply: Option<i64> = history
+            .db()
+            .unwrap()
+            .query_row("SELECT task_id FROM session_active_task WHERE launch_key=?1", [&key1], |r| r.get(0))
+            .optional()
+            .unwrap();
+        assert_eq!(after_reply, None);
+
+        // 2. Delayed recovered reply for an older task must NOT clear a newer active task.
+        let MessageAdmission::New(newer_q, _) = history
+            .start_message("core", &agent1, "deploy ?", None, false, &[], None)
+            .await
+            .unwrap()
+            .unwrap()
+        else {
+            panic!("expected new message");
+        };
+        history.set_active_task_from_journal(&key1, newer_q).unwrap();
+        history.finish(newer_q, State::Sent, None, None).unwrap();
+        assert!(
+            publish_recovered_reply_on(
+                &history.db().unwrap(),
+                &key1,
+                "Antigravity CLI",
+                "Late old answer.",
+                "agy:late-old",
+                user_q1,
+            )
+            .unwrap()
+        );
+        let preserved_newer: Option<i64> = history
+            .db()
+            .unwrap()
+            .query_row("SELECT task_id FROM session_active_task WHERE launch_key=?1", [&key1], |r| r.get(0))
+            .optional()
+            .unwrap();
+        assert_eq!(preserved_newer, Some(newer_q));
+
+        // Replaying the same previously-captured delayed reply via ReplyLinks::Live must
+        // honor its persisted journal_reply_boundaries.after_id and keep newer_q active.
+        assert!(
+            publish_reply_on(
+                &history.db().unwrap(),
+                &key1,
+                "Antigravity CLI",
+                "Late old answer.",
+                Some("agy:late-old"),
+            )
+            .unwrap()
+        );
+        let preserved_after_replay: Option<i64> = history
+            .db()
+            .unwrap()
+            .query_row("SELECT task_id FROM session_active_task WHERE launch_key=?1", [&key1], |r| r.get(0))
+            .optional()
+            .unwrap();
+        assert_eq!(
+            preserved_after_replay,
+            Some(newer_q),
+            "replaying a captured delayed reply via ReplyLinks::Live must not clear a newer active task"
+        );
+
+        // 3. Startup reconciliation clears pre-existing stale rows (where reply id > task_id)
+        //    while preserving legitimately active rows (no reply after task_id yet).
+        let MessageAdmission::New(active_q2, _) = history
+            .start_message("core", &agent2, "Still working on this", None, false, &[], None)
+            .await
+            .unwrap()
+            .unwrap()
+        else {
+            panic!("expected new message");
+        };
+        history.set_active_task_from_journal(&key2, active_q2).unwrap();
+        history.finish(active_q2, State::Sent, None, None).unwrap();
+
+        // Simulate a pre-upgrade stale row on key1 (task user_q1 already replied by agy:1).
+        history.set_active_task(&key1, user_q1, true).unwrap();
+        drop(history);
+
+        let reopened = History::open_at(&dir).unwrap();
+        let db = reopened.db().unwrap();
+        let stale_after_open: Option<i64> = db
+            .query_row("SELECT task_id FROM session_active_task WHERE launch_key=?1", [&key1], |r| r.get(0))
+            .optional()
+            .unwrap();
+        assert_eq!(stale_after_open, None, "startup reconciliation must clear stale replied row");
+        let legit_after_open: Option<i64> = db
+            .query_row("SELECT task_id FROM session_active_task WHERE launch_key=?1", [&key2], |r| r.get(0))
+            .optional()
+            .unwrap();
+        assert_eq!(legit_after_open, Some(active_q2), "startup reconciliation must preserve active unreplied row");
+    }
+
+    #[tokio::test]
+    async fn late_threaded_reply_does_not_clear_newer_active_task_on_reconcile() {
+        let scratch = tempfile::tempdir().unwrap();
+        let history = History::open_at(&scratch.path().join("db")).unwrap();
+
+        let (l1, key1) = history
+            .start_launch("core", "bot1", "Boot 1", None, "{}", "")
+            .unwrap()
+            .unwrap();
+        let agent1: Terminal = serde_json::from_value(serde_json::json!({
+            "state": "live", "address": "t1", "created_ms": 100, "name": "bot1"
+        }))
+        .unwrap();
+        history.finish(l1, State::Sent, None, Some(&agent1)).unwrap();
+
+        assert!(publish_reply(history.file(), &key1, "Agent", "Root reply", Some("root-1")).unwrap());
+        let root_id: i64 = history
+            .db()
+            .unwrap()
+            .query_row("SELECT id FROM journal WHERE event_key='root-1'", [], |r| r.get(0))
+            .unwrap();
+        let quote = History::direct_reply_quote(&history.db().unwrap(), "core", "t1", 100, root_id)
+            .unwrap()
+            .unwrap();
+        let MessageAdmission::New(old_thread_q, old_token) = history
+            .start_message("core", &agent1, "Older thread question", Some(&quote), true, &[], None)
+            .await
+            .unwrap()
+            .unwrap()
+        else {
+            panic!("expected new threaded message");
+        };
+        history.finish(old_thread_q, State::Sent, None, None).unwrap();
+
+        let MessageAdmission::New(newer_q1, _) = history
+            .start_message("core", &agent1, "Newer active question", None, false, &[], None)
+            .await
+            .unwrap()
+            .unwrap()
+        else {
+            panic!("expected newer message");
+        };
+        history.set_active_task_from_journal(&key1, newer_q1).unwrap();
+        history.finish(newer_q1, State::Sent, None, None).unwrap();
+
+        assert!(publish_thread_answer(history.file(), &key1, &old_token.unwrap(), "Late thread answer").unwrap());
+        let db = history.db().unwrap();
+        let boundary: Option<i64> = db
+            .query_row(
+                "SELECT b.after_id FROM journal j
+                 JOIN journal_reply_boundaries b ON b.reply_id = j.id
+                 WHERE j.answers_task = ?1",
+                [old_thread_q],
+                |r| r.get(0),
+            )
+            .optional()
+            .unwrap();
+        assert_eq!(boundary, Some(old_thread_q));
+        assert_eq!(reconcile_stale_active_tasks(&db).unwrap(), 0);
+        let active: Option<i64> = db
+            .query_row("SELECT task_id FROM session_active_task WHERE launch_key=?1", [&key1], |r| r.get(0))
+            .optional()
+            .unwrap();
+        assert_eq!(active, Some(newer_q1), "late threaded answer must not clear newer active task");
+
+        // Even if a pre-upgrade threaded answer lacked a boundary row, answers_task < task_id protects newer_q1.
+        db.execute("DELETE FROM journal_reply_boundaries", []).unwrap();
+        assert_eq!(reconcile_stale_active_tasks(&db).unwrap(), 0);
+        let active_without_boundary: Option<i64> = db
+            .query_row("SELECT task_id FROM session_active_task WHERE launch_key=?1", [&key1], |r| r.get(0))
+            .optional()
+            .unwrap();
+        assert_eq!(
+            active_without_boundary,
+            Some(newer_q1),
+            "pre-existing threaded answer with answers_task < active task_id must not clear newer active task"
+        );
     }
 
     #[tokio::test]

@@ -38,13 +38,21 @@ pub(crate) fn effective_idle_context_limit(set: &Settings) -> i64 {
     (set.auto_rotate_idle_context_tokens as i64).min(PROACTIVE_IDLE_CONTEXT_CEILING_TOKENS)
 }
 
-/// Removes stale `session_active_task` rows older than `STALE_ACTIVE_TASK_MS` (20 minutes) whose
-/// launch has ended or is currently idle (not in `live_working_keys`).
+/// Grace window before treating a launch missing from a Core snapshot as dead, so a
+/// concurrent dispatch right after `core.agents()` is never cleared prematurely.
+const DEAD_LAUNCH_GRACE_MS: i64 = 5_000;
+
+/// Removes stale `session_active_task` rows:
+/// 1. Immediately removes any row whose active task already has a reply, was `not_sent`, or
+///    belongs to a superseded bot launch (regardless of age or `live_working_keys`).
+/// 2. Removes rows older than `STALE_ACTIVE_TASK_MS` (20 minutes) whose launch is not actively
+///    working in Core (`live_working_keys`).
 pub(crate) fn cleanup_stale_active_tasks(
     db: &Connection,
     live_working_keys: &HashSet<&str>,
     now_ms: i64,
 ) -> rusqlite::Result<usize> {
+    let mut removed = history::reconcile_stale_active_tasks(db)?;
     let cutoff = now_ms.saturating_sub(STALE_ACTIVE_TASK_MS);
     let mut stmt = db.prepare_cached(
         "SELECT launch_key FROM session_active_task WHERE dispatched_ms <= ?1",
@@ -52,9 +60,36 @@ pub(crate) fn cleanup_stale_active_tasks(
     let stale: Vec<String> = stmt
         .query_map([cutoff], |row| row.get::<_, String>(0))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    let mut removed = 0usize;
     for key in stale {
         if !live_working_keys.contains(key.as_str()) {
+            removed += db.execute("DELETE FROM session_active_task WHERE launch_key = ?1", [&key])?;
+        }
+    }
+    Ok(removed)
+}
+
+/// Watchdog reconciliation combining durable journal checks with a live Core terminal snapshot:
+/// also clears rows whose terminal is explicitly ended or missing from Core (past a short race grace).
+pub(crate) fn reconcile_active_tasks_with_live(
+    db: &Connection,
+    live_keys: &HashSet<&str>,
+    live_working_keys: &HashSet<&str>,
+    ended_keys: &HashSet<&str>,
+    snapshot_ms: i64,
+    now_ms: i64,
+) -> rusqlite::Result<usize> {
+    let mut removed = cleanup_stale_active_tasks(db, live_working_keys, now_ms)?;
+    let dead_cutoff = snapshot_ms.min(now_ms).saturating_sub(DEAD_LAUNCH_GRACE_MS);
+    let mut stmt = db.prepare_cached(
+        "SELECT launch_key, dispatched_ms FROM session_active_task",
+    )?;
+    let rows: Vec<(String, i64)> = stmt
+        .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for (key, dispatched_ms) in rows {
+        let dead = ended_keys.contains(key.as_str())
+            || (!live_keys.contains(key.as_str()) && dispatched_ms <= dead_cutoff);
+        if dead {
             removed += db.execute("DELETE FROM session_active_task WHERE launch_key = ?1", [&key])?;
         }
     }

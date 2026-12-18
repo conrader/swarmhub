@@ -1923,8 +1923,12 @@ impl<'a> AgentView<'a> {
                 {
                     return None;
                 }
+                let db = history.reader().ok()?;
+                if bots::desk::latest_turn_replied(&db, key) {
+                    return None;
+                }
                 let (task, _, kind) = bots::turn_guard::active_turn_kind(
-                    &*history.reader().ok()?, &hello.core.id, &terminal.address, terminal.created_ms, Some(key),
+                    &db, &hello.core.id, &terminal.address, terminal.created_ms, Some(key),
                 ).ok()?;
                 (task > 0 && kind == bots::turn_guard::ActiveTurnKind::Human).then_some(task)
             }),
@@ -4396,6 +4400,13 @@ mod steer_turn_tests {
         let view = AgentView::new(&w, &hello, &direct, None);
         assert!(view.opencode_api);
         assert_eq!(view.active_human_task, None);
+
+        // Once the latest turn replies, active_human_task must clear immediately even if Core still reports working.
+        assert!(
+            history::publish_reply(w.history.file(), &key, "Antigravity CLI", "Answered.", Some("agy:r1"))
+                .unwrap()
+        );
+        assert_eq!(AgentView::new(&w, &hello, &terminal, None).active_human_task, None);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

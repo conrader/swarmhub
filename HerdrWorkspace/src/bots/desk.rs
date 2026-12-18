@@ -561,6 +561,7 @@ pub(crate) fn start_serving(w: Workspace) {
 
 pub(crate) fn recover_outbox(history: &crate::History) {
     let _ = super::write(history, |ctx| {
+        let _ = crate::history::reconcile_stale_active_tasks(ctx.db)?;
         // Older restarts marked interrupted attempts typed without recording delivery.
         // Migration 67 identifies those receipts as uncertain. Keep their original cutoff.
         ctx.db.execute(
@@ -1162,15 +1163,46 @@ pub(crate) fn maybe_nudge_unanswered(
     let Some(key) = launch_key else {
         return Ok(false);
     };
-    let active: Option<(i64, i64)> = ctx
+    let active_non_user: Option<i64> = match ctx
         .db
         .query_row(
             "SELECT task_id, is_user FROM session_active_task WHERE launch_key = ?1",
             [key],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
         )
-        .optional()?;
-    let Some((active_task_id, 0)) = active else {
+        .optional()?
+    {
+        Some((task_id, 0)) => Some(task_id),
+        Some((_, _)) => return Ok(false),
+        None => {
+            // Replies clear `session_active_task`; fall back to the latest delivered task on this launch.
+            let latest: Option<(i64, Option<String>)> = ctx
+                .db
+                .query_row(
+                    "SELECT t.id, t.task_origin
+                     FROM journal l
+                     JOIN journal t
+                       ON t.id = l.id
+                       OR (t.core_id = l.core_id AND t.address = l.address AND t.created_ms = l.created_ms)
+                     WHERE l.launch_key = ?1
+                       AND t.kind = 'task'
+                       AND t.state IN ('sent', 'unconfirmed')
+                       AND t.detail IS NOT 'fast_desk_direct'
+                       AND t.detail IS NOT 'fast_desk_action'
+                       AND t.detail IS NOT 'quota_choice'
+                       AND NOT EXISTS (SELECT 1 FROM warm_launches w WHERE w.launch = t.id AND w.first_task_ms IS NULL)
+                     ORDER BY t.id DESC LIMIT 1",
+                    [key],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?;
+            match latest {
+                Some((task_id, origin)) if origin.as_deref() == Some("system") => Some(task_id),
+                _ => None,
+            }
+        }
+    };
+    let Some(active_task_id) = active_non_user else {
         return Ok(false);
     };
     let finished_wakeup: bool = ctx.db.query_row(
@@ -1223,7 +1255,7 @@ pub(crate) fn maybe_nudge_unanswered(
     Ok(true)
 }
 
-pub(super) fn latest_turn_replied(db: &rusqlite::Connection, key: &str) -> bool {
+pub(crate) fn latest_turn_replied(db: &rusqlite::Connection, key: &str) -> bool {
     db.query_row(
         "SELECT EXISTS(
              SELECT 1 FROM journal r
@@ -1350,18 +1382,23 @@ pub(crate) async fn completed_background_only(w: &Workspace, agent: &Terminal) -
     !effectively_working(w,agent).await
 }
 
-// Start with active sessions (typically a handful), not all past launches.
+// Start with active sessions and live bot launches (typically a handful), not all past launches.
 // SQLite preserves the loop order of a CROSS JOIN.
-const NUDGE_LAUNCHES: &str = "SELECT sat.launch_key
-    FROM session_active_task sat
-    CROSS JOIN journal l ON l.launch_key = sat.launch_key
-    WHERE sat.is_user = 0
-      AND EXISTS (
+const NUDGE_LAUNCHES: &str = "SELECT DISTINCT l.launch_key
+    FROM (
+        SELECT launch_key, task_id FROM session_active_task WHERE is_user = 0
+        UNION
+        SELECT noted_launch, 0 FROM bots
+        WHERE removed_ms IS NULL AND NOT sleeping AND noted_launch IS NOT NULL
+          AND NOT EXISTS (SELECT 1 FROM session_active_task sat WHERE sat.launch_key = bots.noted_launch)
+    ) cand
+    CROSS JOIN journal l ON l.launch_key = cand.launch_key
+    WHERE EXISTS (
           SELECT 1 FROM journal t
           WHERE t.core_id = l.core_id AND t.address = l.address AND t.created_ms = l.created_ms
             AND t.kind = 'task' AND t.task_origin = 'user'
             AND t.state IN ('sent', 'unconfirmed') AND t.in_reply_to IS NULL
-            AND t.id < sat.task_id
+            AND (cand.task_id = 0 OR t.id < cand.task_id)
             AND NOT EXISTS (SELECT 1 FROM journal_reply_links rl WHERE rl.task_id = t.id)
             AND NOT EXISTS (SELECT 1 FROM bot_state bs WHERE bs.key = 'unanswered_nudge:' || t.id)
       )";
@@ -3403,12 +3440,55 @@ async fn watch_at(w: &Workspace, seen: &mut Seen, at: i64) {
     seen.round = seen.round.wrapping_add(1);
     let mut recovered_any =
         retry_pending_recovery_bookkeeping(&w.history, &mut seen.pending_recovery_bookkeeping);
+    let snapshot_at = at;
     let (Ok(hello), Ok(agents)) = (w.core.identify().await, w.core.agents().await) else {
+        if let Ok(db) = w.history.db()
+            && crate::history::reconcile_stale_active_tasks(&db).unwrap_or(0) > 0
+        {
+            recovered_any = true;
+        }
         if recovered_any {
             kick();
         }
         return;
     };
+    if let Ok(db) = w.history.db() {
+        let live_keys: std::collections::HashSet<&str> = agents
+            .iter()
+            .filter(|agent| agent.require_live().is_ok())
+            .filter_map(Terminal::launch_key)
+            .collect();
+        let ended_keys: std::collections::HashSet<&str> = agents
+            .iter()
+            .filter(|agent| agent.require_live().is_err())
+            .filter_map(Terminal::launch_key)
+            .collect();
+        let live_working: std::collections::HashSet<&str> = agents
+            .iter()
+            .filter(|agent| {
+                agent.require_live().is_ok()
+                    && agent
+                        .status
+                        .as_ref()
+                        .is_some_and(|s| matches!(s.state.as_str(), "working" | "running" | "blocked"))
+            })
+            .filter_map(Terminal::launch_key)
+            .collect();
+        if super::rotation::reconcile_active_tasks_with_live(
+            &db,
+            &live_keys,
+            &live_working,
+            &ended_keys,
+            snapshot_at,
+            at,
+        )
+        .unwrap_or(0)
+            > 0
+        {
+            recovered_any = true;
+            kick();
+        }
+    }
     let person_waiting_bots = w.history.db().ok()
         .and_then(|db| due_people(&db, at).ok()).unwrap_or_default();
     let _ = super::turn_guard::tick_and_steer(
@@ -3425,20 +3505,6 @@ async fn watch_at(w: &Workspace, seen: &mut Seen, at: i64) {
         } else if super::rotation::ready(agent) {
             let _ = super::rotation::rotate_if_due(w, &hello.core.id, agent).await;
         }
-    }
-    if let Ok(db) = w.history.db() {
-        let live_working: std::collections::HashSet<&str> = agents
-            .iter()
-            .filter(|agent| {
-                agent.require_live().is_ok()
-                    && agent
-                        .status
-                        .as_ref()
-                        .is_some_and(|s| matches!(s.state.as_str(), "working" | "running" | "blocked"))
-            })
-            .filter_map(Terminal::launch_key)
-            .collect();
-        let _ = super::rotation::cleanup_stale_active_tasks(&db, &live_working, at);
     }
     let mut flags: Vec<(&str, String, String)> = Vec::new();
     let mut gemini_probes: Vec<(usize, String, Option<(String, bool)>)> = Vec::new();
@@ -5073,6 +5139,49 @@ mod tests {
         assert!(steps.iter().any(|s| s.contains("SEARCH l ") && s.contains("launch_key=?")), "{steps:?}");
     }
 
+    #[test]
+    fn nudge_launches_respects_active_task_owner_and_deduplicates_noted_launch() {
+        let (_scratch, history) = testing::journal(&["Jarvis"]);
+        let bot = testing::bot(&history, "Jarvis");
+        let key = testing::session(&history, "Jarvis", "t-nudge");
+        super::super::noted(&history, &bot.id, &key).unwrap();
+
+        let db = history.db().unwrap();
+        db.execute(
+            "INSERT INTO journal(id,core_id,address,created_ms,agent,kind,state,text,at_ms,task_origin)
+             VALUES (100,'core','t-nudge',42,?1,'task','sent','user question',1000,'user')",
+            [&bot.agent_name],
+        )
+        .unwrap();
+
+        let query = || -> Vec<String> {
+            db.prepare(NUDGE_LAUNCHES)
+                .unwrap()
+                .query_map([], |row| row.get(0))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap()
+        };
+
+        // Active user turn (is_user = 1): noted_launch must NOT bypass is_user = 0.
+        crate::history::set_active_task_on(&db, &key, 100, true).unwrap();
+        assert!(query().is_empty(), "active user task must not emit noted_launch for nudging");
+
+        // Active non-user turn (is_user = 0) older than the unanswered user question:
+        // noted_launch must NOT bypass t.id < cand.task_id.
+        crate::history::set_active_task_on(&db, &key, 50, false).unwrap();
+        assert!(query().is_empty(), "older non-user task must not emit noted_launch via task_id=0 fallback");
+
+        // Active non-user turn (is_user = 0) newer than the unanswered user question:
+        // must emit launch_key exactly once (never duplicated by bots.noted_launch).
+        crate::history::set_active_task_on(&db, &key, 200, false).unwrap();
+        assert_eq!(query(), vec![key.clone()]);
+
+        // Once session_active_task is cleared on reply, bots.noted_launch emits launch_key once.
+        crate::history::clear_active_task_up_to_on(&db, &key, 200).unwrap();
+        assert_eq!(query(), vec![key]);
+    }
+
     #[tokio::test]
     async fn helper_wakeup_rider_and_single_shot_unanswered_nudge() {
         let (_scratch, history) = testing::journal(&["Jarvis"]);
@@ -5763,6 +5872,216 @@ Handled #47073.\n\
             "real agent draft must keep person delivery blocked even after reply"
         );
         assert_eq!(sends.lock().unwrap().len(), 2);
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn reply_and_watchdog_clear_stale_active_task_and_unblock_idle_agy_bg_footer() {
+        use std::sync::{Arc, Mutex};
+        use serde_json::json;
+
+        let (scratch, history) = testing::journal(&["JetClerk", "OtherBot"]);
+        let key = testing::session(&history, "JetClerk", "t6r9");
+        let other_key = testing::session(&history, "OtherBot", "t9x1");
+        let bot = testing::bot(&history, "JetClerk");
+        let other_bot = testing::bot(&history, "OtherBot");
+
+        // Exact JetClerk screen: idle `>` prompt with `? for shortcuts`, indented reply after
+        // `▸ Thought for 3s`, and an orphaned background `/tasks` command footer.
+        let jetclerk_screen = "\
+▸ Thought for 3s\n\
+  - Pulled directly from workspace logs\n\
+────────────────────────────────────────────────────────────────────────────────────────────────────\n\
+>\n\
+────────────────────────────────────────────────────────────────────────────────────────────────────\n\
+  ● [03:37:37] echo \"=== CHECK SB / OTHER PATHS FOR IMPECCABLE ===\" find /Users/example... running\n\
+────────────────────────────────────────────────────────────────────────────────────────────────────\n\
+? for shortcuts                                     auto · Gemini 4 Neon · high · 1 task(s) · /tasks\n";
+
+        let terminals = Arc::new(Mutex::new(vec![
+            json!({
+                "address": "t6r9", "created_ms": 42, "name": bot.agent_name, "state": "live",
+                "template": "antigravity", "turn": 5,
+                "status": {"app": "antigravity", "state": "working"},
+                "labels": {"swarmhub.workspace": "agent", "swarmhub.launch": key},
+                "test_screen": jetclerk_screen
+            }),
+            json!({
+                "address": "t9x1", "created_ms": 42, "name": other_bot.agent_name, "state": "live",
+                "template": "antigravity", "turn": 2,
+                "status": {"app": "antigravity", "state": "working"},
+                "labels": {"swarmhub.workspace": "agent", "swarmhub.launch": other_key},
+                "test_screen": "⠋ Thinking...\n────────\n>\n────────\nesc to cancel\n"
+            }),
+        ]));
+        let killed = Arc::new(Mutex::new(Vec::new()));
+        let sends = Arc::new(Mutex::new(Vec::new()));
+        let socket = scratch.path().join("rsi100-jetclerk.sock");
+        let server = spawn_mock_error_core(socket.clone(), terminals.clone(), killed, sends.clone());
+        let w = test_workspace(&history, socket);
+
+        // Set up JetClerk task #50689 (active) and OtherBot task #50691 (legitimately active, unreplied).
+        {
+            let db = history.db().unwrap();
+            db.execute_batch(&format!(
+                "INSERT INTO journal(id,core_id,address,created_ms,agent,kind,state,text,at_ms,task_origin)
+                 VALUES (50689,'core','t6r9',42,'{}','task','sent','where did you get it from?',1000,'user'),
+                        (50691,'core','t9x1',42,'{}','task','sent','active task',1000,'user');
+                 INSERT OR REPLACE INTO session_active_task(launch_key,task_id,is_user,dispatched_ms)
+                 VALUES ('{key}',50689,1,1000), ('{other_key}',50691,1,1000);",
+                bot.agent_name, other_bot.agent_name
+            ))
+            .unwrap();
+        }
+
+        // Queue a deferred background outcome (`bot_outbox_busy.reason='working'`) AND a pending person message.
+        let outbox_id: i64 = {
+            let db = history.db().unwrap();
+            let now_ms = now();
+            db.execute(
+                "INSERT INTO bot_outbox(bot,text,cause,state,created_ms,give_up_ms,retry_after_ms)
+                 VALUES (?1,'helper finished','outcome','pending',?2,?3,?4)",
+                params![bot.id, now_ms, now_ms + 600_000, now_ms + 60_000],
+            )
+            .unwrap();
+            let oid = db.last_insert_rowid();
+            db.execute(
+                "INSERT INTO bot_outbox_busy(outbox,original_deadline_ms,last_live_ms,reason)
+                 VALUES (?1,?2,?3,'working')",
+                params![oid, now_ms + 600_000, now_ms],
+            )
+            .unwrap();
+            oid
+        };
+
+        // 1. Recording the CLI reply (answers_task IS NULL) unconditionally clears session_active_task.
+        assert!(
+            crate::history::publish_reply(
+                history.file(),
+                &key,
+                "Antigravity CLI",
+                "From the logs.",
+                Some("agy:50690"),
+            )
+            .unwrap()
+        );
+        let active_after_reply: Option<i64> = history
+            .db()
+            .unwrap()
+            .query_row("SELECT task_id FROM session_active_task WHERE launch_key=?1", [&key], |r| r.get(0))
+            .optional()
+            .unwrap();
+        assert_eq!(active_after_reply, None);
+        assert!(
+            !effectively_working(&w, &serde_json::from_value(terminals.lock().unwrap()[0].clone()).unwrap()).await,
+            "idle agy prompt (? for shortcuts + orphaned bg /tasks footer) after reply must not report working"
+        );
+
+        // 2. observe_turns sees Turn::Ready and immediately releases bot_outbox_busy to 'ready' with retry_after_ms=0.
+        let mut subs = BTreeMap::new();
+        observe_turns(&w, &mut subs).await.unwrap();
+        {
+            let db = history.db().unwrap();
+            let (reason, retry_after): (String, i64) = db
+                .query_row(
+                    "SELECT b.reason, o.retry_after_ms FROM bot_outbox o JOIN bot_outbox_busy b ON b.outbox=o.id WHERE o.id=?1",
+                    [outbox_id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!(reason, "ready");
+            assert_eq!(retry_after, 0);
+        }
+
+        // 3. Re-insert a stale session_active_task row for JetClerk and run watchdog `watch_at`:
+        //    must clear JetClerk's stale row immediately (even while Core reports working) and wake kick(),
+        //    while preserving OtherBot's legitimately active unreplied row!
+        history.set_active_task(&key, 50689, true).unwrap();
+        let kicks_before = kick_count();
+        let mut seen = Seen::default();
+        watch_at(&w, &mut seen, now()).await;
+        assert!(kick_count() > kicks_before, "watchdog reconciliation must wake desk when clearing stale row");
+        {
+            let db = history.db().unwrap();
+            let jetclerk_active: Option<i64> = db
+                .query_row("SELECT task_id FROM session_active_task WHERE launch_key=?1", [&key], |r| r.get(0))
+                .optional()
+                .unwrap();
+            let other_active: Option<i64> = db
+                .query_row("SELECT task_id FROM session_active_task WHERE launch_key=?1", [&other_key], |r| r.get(0))
+                .optional()
+                .unwrap();
+            assert_eq!(jetclerk_active, None, "watchdog must clear stale replied session_active_task");
+            assert_eq!(other_active, Some(50691), "watchdog must preserve legitimately active unreplied row");
+        }
+
+        // 4. Queued human message ("deploy ?") delivers immediately instead of wedging on "Waiting for the current task to finish.".
+        let task_deploy = crate::bot_messages::admit(
+            &history,
+            &bot.id,
+            serde_json::from_value(json!({"text":"deploy ?","client_message_id":"k-50777"})).unwrap(),
+            &[],
+        )
+        .unwrap();
+        let head = crate::History::pending_person_messages(&history.db().unwrap())
+            .unwrap()
+            .remove(0);
+        assert_eq!(head.task, task_deploy);
+        assert!(deliver_person(&w, &head).await, "deploy ? must deliver immediately");
+        assert_eq!(sends.lock().unwrap().len(), 1);
+        assert!(sends.lock().unwrap()[0]["text"].as_str().unwrap().contains("deploy ?"));
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn watch_at_dead_launch_grace_uses_injected_clock() {
+        use std::sync::{Arc, Mutex};
+
+        let (scratch, history) = testing::journal(&["Jarvis"]);
+        let key = testing::session(&history, "Jarvis", "t-missing");
+        let bot = testing::bot(&history, "Jarvis");
+        {
+            let db = history.db().unwrap();
+            db.execute_batch(&format!(
+                "INSERT INTO journal(id,core_id,address,created_ms,agent,kind,state,text,at_ms,task_origin)
+                 VALUES (900,'core','t-missing',42,'{}','task','sent','in-flight task',1000000,'user');
+                 INSERT OR REPLACE INTO session_active_task(launch_key,task_id,is_user,dispatched_ms)
+                 VALUES ('{key}',900,1,1000000);",
+                bot.agent_name
+            ))
+            .unwrap();
+        }
+
+        // Core reports no live terminals, so `key` is missing from the snapshot.
+        let terminals = Arc::new(Mutex::new(Vec::new()));
+        let killed = Arc::new(Mutex::new(Vec::new()));
+        let sends = Arc::new(Mutex::new(Vec::new()));
+        let socket = scratch.path().join("watch-at-grace.sock");
+        let server = spawn_mock_error_core(socket.clone(), terminals, killed, sends);
+        let w = test_workspace(&history, socket);
+        let mut seen = Seen::default();
+
+        // Within DEAD_LAUNCH_GRACE_MS (5_000 ms) of dispatched_ms=1_000_000 on synthetic clock: must stay.
+        watch_at(&w, &mut seen, 1_004_999).await;
+        let still_within_grace: Option<i64> = history
+            .db()
+            .unwrap()
+            .query_row("SELECT task_id FROM session_active_task WHERE launch_key=?1", [&key], |r| r.get(0))
+            .optional()
+            .unwrap();
+        assert_eq!(still_within_grace, Some(900), "watch_at must obey DEAD_LAUNCH_GRACE_MS using injected at");
+
+        // At dispatched_ms + 5_000 ms: past grace window, must clear.
+        watch_at(&w, &mut seen, 1_005_000).await;
+        let cleared_past_grace: Option<i64> = history
+            .db()
+            .unwrap()
+            .query_row("SELECT task_id FROM session_active_task WHERE launch_key=?1", [&key], |r| r.get(0))
+            .optional()
+            .unwrap();
+        assert_eq!(cleared_past_grace, None, "watch_at must clear missing launch once injected at passes grace");
 
         server.abort();
     }
