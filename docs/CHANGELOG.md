@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.8.229 (build 263)
+
+- Fixes missing helpers and bot working avatar animations on macOS after startup or wake over Direct Tailscale HTTPS, and speeds up iOS presence and helper status updates.
+- Adds Company Brain Phase 1 and 2 note search with Polish stemming and diacritic folding, cross-project and frontmatter metadata filtering, helper read-only note access, and idempotent folder/Git note sync.
+- Adds a 48-hour recency limit on pending Inbox email drafts and main-bot Inbox review tools (`inbox_list`, `inbox_approve`, and `inbox_dismiss`).
+- Adds opt-in structured TurnTransport canary support for Antigravity ACP and Codex RPC while keeping legacy PTY as the default transport.
+- Pairs with workspace server 0.2.136 and iOS 0.8.229 (build 16).
+
 ## 0.8.228 (build 262)
 
 - Defaults mid-turn messages to Steer on macOS (`↩ steer · ⌘↩ queue`, including active routine and background turns) and iOS, with automatic queue fallback when a turn finishes.
