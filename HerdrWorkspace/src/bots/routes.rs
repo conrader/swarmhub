@@ -3833,9 +3833,9 @@ mod tests {
         )
         .unwrap();
         db.execute(
-            "INSERT INTO bot_cards (bot, reply, card, kind, state, posted_ms, kept, question, options)
-             VALUES (?1, 100, 0, 'choice', 'open', ?3, 0, 'Ship Jarvis?', 'Yes\nNo'),
-                    (?2, 101, 0, 'choice', 'open', ?3, 0, 'Ship Infra?', 'Yes\nNo')",
+            "INSERT INTO bot_cards (bot, launch_key, reply, card, kind, state, posted_ms, created_ms, kept, question, options)
+             VALUES (?1, 'lk1', 100, 0, 'choice', 'open', ?3, ?3, 0, 'Ship Jarvis?', 'Yes\nNo'),
+                    (?2, 'lk2', 101, 0, 'choice', 'open', ?3, ?3, 0, 'Ship Infra?', 'Yes\nNo')",
             params![&jarvis, &infra, now],
         )
         .unwrap();
@@ -3952,9 +3952,9 @@ mod tests {
         )
         .unwrap();
         db.execute(
-            "INSERT INTO bot_cards (bot, reply, card, kind, state, posted_ms, kept, question, options)
-             VALUES (?1, 100, 0, 'choice', 'open', ?3, 0, 'Ship Jarvis?', 'Yes\nNo'),
-                    (?2, 101, 0, 'choice', 'open', ?3, 0, 'Ship Infra?', 'Yes\nNo')",
+            "INSERT INTO bot_cards (bot, launch_key, reply, card, kind, state, posted_ms, created_ms, kept, question, options)
+             VALUES (?1, 'lk1', 100, 0, 'choice', 'open', ?3, ?3, 0, 'Ship Jarvis?', 'Yes\nNo'),
+                    (?2, 'lk2', 101, 0, 'choice', 'open', ?3, ?3, 0, 'Ship Infra?', 'Yes\nNo')",
             params![&jarvis, &infra, now],
         )
         .unwrap();
