@@ -1831,33 +1831,40 @@ pub(crate) fn record_launch_dispatch(
     if prompt.is_empty() {
         return;
     }
-    let Ok(db) = history.db() else {
-        return;
-    };
-    let is_antigravity: bool = db
-        .query_row(
-            "SELECT EXISTS(
-                 SELECT 1 FROM journal
-                 WHERE id = ?1 AND launch_key = ?2
-                   AND (
-                       launch_template = ?3
-                       OR json_extract(CASE WHEN json_valid(launch_runtime) THEN launch_runtime END, '$.harness') = 'Antigravity CLI'
-                   )
-             )",
-            params![task, launch_key, crate::runtimes::ANTIGRAVITY_TEMPLATE],
-            |r| r.get(0),
-        )
-        .unwrap_or(false);
-    if !is_antigravity {
-        return;
-    }
     let hash = format!("{:x}", Sha256::digest(prompt));
     let at_ms = history::now();
-    let _ = db.execute(
-        "INSERT OR REPLACE INTO antigravity_dispatches(task,launch,conversation,dispatched_ms,after_step,prompt_hash)
-         VALUES (?1,?2,NULL,?3,-1,?4)",
-        params![task, launch_key, at_ms, hash],
-    );
+    if let Err(err) = history::run_queued_write_with_budget(
+        history.file(),
+        HOOK_WRITE_RETRY_BUDGET,
+        |conn| {
+            let is_antigravity: bool = conn.query_row(
+                "SELECT EXISTS(
+                     SELECT 1 FROM journal
+                     WHERE id = ?1 AND launch_key = ?2
+                       AND (
+                           launch_template = ?3
+                           OR json_extract(CASE WHEN json_valid(launch_runtime) THEN launch_runtime END, '$.harness') = 'Antigravity CLI'
+                       )
+                 )",
+                params![task, launch_key, crate::runtimes::ANTIGRAVITY_TEMPLATE],
+                |r| r.get(0),
+            )?;
+            if !is_antigravity {
+                return Ok(());
+            }
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            tx.execute(
+                "INSERT OR REPLACE INTO antigravity_dispatches(task,launch,conversation,dispatched_ms,after_step,prompt_hash)
+                 VALUES (?1,?2,NULL,?3,-1,?4)",
+                params![task, launch_key, at_ms, hash],
+            )?;
+            tx.commit()
+        },
+    ) {
+        eprintln!(
+            "Antigravity: failed to record cold-launch dispatch for task {task} ({launch_key}): {err}"
+        );
+    }
 }
 
 impl Dispatch {
@@ -2362,7 +2369,12 @@ fn matching_helper_launch_task(
            AND l.at_ms <= ?3 + 999
            AND NOT EXISTS (
                SELECT 1 FROM antigravity_dispatches d
-               WHERE d.task = h.launch AND d.prompt_hash != ?4
+               WHERE d.task = h.launch
+                 AND (
+                     d.prompt_hash IS NOT ?4
+                     OR d.after_step >= 0
+                     OR (d.conversation IS NOT NULL AND d.conversation != ?2)
+                 )
            )
            AND NOT EXISTS (SELECT 1 FROM task_reply_receipts WHERE task = h.launch)
            AND NOT EXISTS (SELECT 1 FROM journal_reply_links WHERE task_id = h.launch)
@@ -7723,12 +7735,13 @@ Done.\n\
         let prompt = "You are a helper agent.\n\nReview ONLY the sanitized diff file.";
         let clipped_reply = "CONCERNS\n\n1. Truncated preview...";
         let full_reply = "CONCERNS\n\n1. Full security finding #1\n2. Full security finding #2 (complete)";
-        let now_ms = history::now();
-        let ts = chrono::DateTime::from_timestamp_millis(now_ms + 1_000)
-            .unwrap()
-            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let fresh_ts = || {
+            chrono::DateTime::from_timestamp_millis(history::now() + 2_000)
+                .unwrap()
+                .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+        };
 
-        let write_helper_transcript = |conv: &str, with_full: bool| -> PathBuf {
+        let write_helper_transcript = |conv: &str, ts: &str, with_full: bool| -> PathBuf {
             let dir = tmp
                 .path()
                 .join(".gemini/antigravity-cli/brain")
@@ -7815,14 +7828,15 @@ Done.\n\
             )
             .unwrap();
 
-        let compact1 = write_helper_transcript(CONVERSATION, false);
+        let ts1 = fresh_ts();
+        let compact1 = write_helper_transcript(CONVERSATION, &ts1, false);
         let mut seen = SeenTranscripts::new();
         // First poll while transcript_full.jsonl is missing must fail without caching `seen`.
         assert!(poll_transcript(db.file(), &key1, CONVERSATION, &compact1, &mut seen, |_| {}).is_err());
         assert!(!seen.contains_key(&key1));
 
         // Once transcript_full.jsonl arrives, next poll recovers the full untruncated CONCERNS reply.
-        write_helper_transcript(CONVERSATION, true);
+        write_helper_transcript(CONVERSATION, &ts1, true);
         poll_transcript(db.file(), &key1, CONVERSATION, &compact1, &mut seen, |_| {}).unwrap();
         assert!(seen.contains_key(&key1));
         let (saved_text, saved_detail): (String, String) = db
@@ -7868,7 +7882,8 @@ Done.\n\
             )
             .unwrap();
 
-        let compact2 = write_helper_transcript(OTHER, true);
+        let ts2 = fresh_ts();
+        let compact2 = write_helper_transcript(OTHER, &ts2, true);
         poll_transcript(db.file(), &key2, OTHER, &compact2, &mut seen, |_| {}).unwrap();
         let saved_text2: String = db
             .db()
@@ -7914,7 +7929,8 @@ Done.\n\
                 params![launch3, conv3],
             )
             .unwrap();
-        let compact3 = write_helper_transcript(conv3, true);
+        let ts3 = fresh_ts();
+        let compact3 = write_helper_transcript(conv3, &ts3, true);
         poll_transcript(db.file(), &key3, conv3, &compact3, &mut seen, |_| {}).unwrap();
         let count3: i64 = db
             .db()
@@ -7926,6 +7942,118 @@ Done.\n\
             )
             .unwrap();
         assert_eq!(count3, 0, "mismatched prompt_hash must never be bypassed");
+
+        // Case 4: Safety invariant — an antigravity_dispatches row with after_step >= 0
+        // (even with matching prompt_hash) must prevent step-0 fallback matching.
+        let conv4 = "00000000-0000-0000-0000-000000000004";
+        let (launch4, key4) = db
+            .start_launch(
+                "core",
+                "review-60a-t6tz",
+                "Review ONLY the sanitized diff file.",
+                None,
+                r#"{"harness":"Antigravity CLI"}"#,
+                "",
+            )
+            .unwrap()
+            .unwrap();
+        let terminal4 =
+            serde_json::from_value(json!({"address":"t6z7a","state":"live","created_ms":4})).unwrap();
+        db.finish(launch4, history::State::Sent, None, Some(&terminal4)).unwrap();
+        db.db()
+            .unwrap()
+            .execute(
+                "INSERT INTO helpers (launch,parent_key,name,difficulty,template,model,is_review)
+                 VALUES (?1,?2,'review-60a','hard','swarmhub-antigravity','gemini-4-neon-high',1)",
+                params![launch4, parent_key],
+            )
+            .unwrap();
+        let prompt_hash = format!("{:x}", Sha256::digest(prompt));
+        db.db()
+            .unwrap()
+            .execute(
+                "INSERT INTO antigravity_dispatches(task,launch,conversation,dispatched_ms,after_step,prompt_hash)
+                 VALUES (?1,?2,NULL,?3,0,?4)",
+                params![launch4, key4, history::now(), prompt_hash],
+            )
+            .unwrap();
+        db.db()
+            .unwrap()
+            .execute(
+                "INSERT INTO antigravity_sessions(launch,conversation) VALUES (?1,?2)",
+                params![launch4, conv4],
+            )
+            .unwrap();
+        let ts4 = fresh_ts();
+        let compact4 = write_helper_transcript(conv4, &ts4, true);
+        poll_transcript(db.file(), &key4, conv4, &compact4, &mut seen, |_| {}).unwrap();
+        let count4: i64 = db
+            .db()
+            .unwrap()
+            .query_row(
+                "SELECT count(*) FROM helper_replies WHERE reply_for=?1",
+                [&key4],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(count4, 0, "dispatch row with after_step >= 0 must block step-0 fallback");
+
+        // Case 5: Safety invariant — an antigravity_dispatches row bound to a different non-null
+        // conversation must prevent step-0 fallback matching.
+        let conv5 = "00000000-0000-0000-0000-000000000005";
+        let (launch5, key5) = db
+            .start_launch(
+                "core",
+                "review-60b-t6tz",
+                "Review ONLY the sanitized diff file.",
+                None,
+                r#"{"harness":"Antigravity CLI"}"#,
+                "",
+            )
+            .unwrap()
+            .unwrap();
+        let terminal5 =
+            serde_json::from_value(json!({"address":"t6z7b","state":"live","created_ms":5})).unwrap();
+        db.finish(launch5, history::State::Sent, None, Some(&terminal5)).unwrap();
+        db.db()
+            .unwrap()
+            .execute(
+                "INSERT INTO helpers (launch,parent_key,name,difficulty,template,model,is_review)
+                 VALUES (?1,?2,'review-60b','hard','swarmhub-antigravity','gemini-4-neon-high',1)",
+                params![launch5, parent_key],
+            )
+            .unwrap();
+        db.db()
+            .unwrap()
+            .execute(
+                "INSERT INTO antigravity_dispatches(task,launch,conversation,dispatched_ms,after_step,prompt_hash)
+                 VALUES (?1,?2,'00000000-0000-0000-0000-000000000099',?3,-1,?4)",
+                params![launch5, key5, history::now(), prompt_hash],
+            )
+            .unwrap();
+        db.db()
+            .unwrap()
+            .execute(
+                "INSERT INTO antigravity_sessions(launch,conversation) VALUES (?1,?2)",
+                params![launch5, conv5],
+            )
+            .unwrap();
+        let ts5 = fresh_ts();
+        let compact5 = write_helper_transcript(conv5, &ts5, true);
+        poll_transcript(db.file(), &key5, conv5, &compact5, &mut seen, |_| {}).unwrap();
+        let count5: i64 = db
+            .db()
+            .unwrap()
+            .query_row(
+                "SELECT count(*) FROM helper_replies WHERE reply_for=?1",
+                [&key5],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            count5, 0,
+            "dispatch row with mismatched non-null conversation must block step-0 fallback"
+        );
     }
 
     #[test]
@@ -8031,5 +8159,49 @@ Done.\n\
             )
             .unwrap();
         assert_eq!(saved, "CONCERNS full complete verdict");
+    }
+
+    #[test]
+    fn record_launch_dispatch_retries_under_busy_writer() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = history::History::open_at(&tmp.path().join("db")).unwrap();
+        let (launch, key) = db
+            .start_launch(
+                "core",
+                "review-busy-t6tz",
+                "Review diff",
+                None,
+                r#"{"harness":"Antigravity CLI"}"#,
+                "",
+            )
+            .unwrap()
+            .unwrap();
+        let db_path = db.file().to_path_buf();
+        let (tx_locked, rx_locked) = std::sync::mpsc::channel();
+        let locker = std::thread::spawn(move || {
+            let mut conn = history::connection(&db_path).unwrap();
+            let tx = conn
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .unwrap();
+            tx_locked.send(()).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            tx.commit().unwrap();
+        });
+        rx_locked.recv().unwrap();
+
+        record_launch_dispatch(&db, &key, launch, "Cold launch prompt");
+        locker.join().unwrap();
+
+        let (after_step, prompt_hash): (i64, String) = db
+            .db()
+            .unwrap()
+            .query_row(
+                "SELECT after_step, prompt_hash FROM antigravity_dispatches WHERE task=?1 AND launch=?2",
+                params![launch, key],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(after_step, -1);
+        assert_eq!(prompt_hash, format!("{:x}", Sha256::digest("Cold launch prompt")));
     }
 }

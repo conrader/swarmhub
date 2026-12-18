@@ -2799,7 +2799,8 @@ pub(crate) fn publish_recovered_hook_reply_on(
     };
     let (saved, inserted) =
         publish_reply_with_links(db, launch, source, text, Some(event), links)?;
-    Ok((saved, inserted.zip(snapshot)))
+    let evidence = (!newer).then(|| inserted.zip(snapshot)).flatten();
+    Ok((saved, evidence))
 }
 
 /// A delayed transcript reply must never answer a newer active task.
@@ -4953,5 +4954,93 @@ mod tests {
             assert_eq!(stored_name, name);
             assert_eq!(stored_data, payload);
         }
+    }
+
+    #[tokio::test]
+    async fn recovered_hook_reply_suppresses_chain_evidence_when_newer_task_exists() {
+        let dir = tempfile::tempdir().unwrap();
+        let history = History::open_at(&dir.path().join("journal.db")).unwrap();
+        let (launch, key) = history
+            .start_launch("core", "helper-bot", "Boot", None, "{}", "")
+            .unwrap()
+            .unwrap();
+        let agent: Terminal = serde_json::from_value(serde_json::json!({
+            "state": "live", "address": "t1", "created_ms": 100, "name": "helper-bot"
+        }))
+        .unwrap();
+        history.finish(launch, State::Sent, None, Some(&agent)).unwrap();
+
+        let make_snapshot = || -> crate::helpers::cli::ChainSnapshot {
+            serde_json::from_value(serde_json::json!({
+                "identity": {
+                    "owner": "owner",
+                    "parent": "parent",
+                    "core": "core",
+                    "source": "source",
+                    "plan": { "repo": "/tmp/repo", "dir": "wt", "branch": "br" },
+                    "base": "main",
+                    "base_oid": "0000000",
+                    "head": "1111111"
+                },
+                "check": "fp",
+                "masked": "diff --git a/x b/x"
+            }))
+            .unwrap()
+        };
+
+        let MessageAdmission::New(older_q, _) = history
+            .start_message("core", &agent, "First task", None, false, &[], None)
+            .await
+            .unwrap()
+            .unwrap()
+        else {
+            panic!("expected first task");
+        };
+        history.finish(older_q, State::Sent, None, None).unwrap();
+
+        // No newer active task yet -> ChainEvidence is preserved.
+        let (saved_current, evidence_current) = publish_recovered_hook_reply_on(
+            &history.db().unwrap(),
+            &key,
+            "Antigravity CLI",
+            "On-time recovered reply.",
+            "agy:current",
+            older_q,
+            Some(make_snapshot()),
+        )
+        .unwrap();
+        assert!(saved_current);
+        assert!(
+            evidence_current.is_some(),
+            "evidence should be emitted when no newer task exists"
+        );
+
+        // Once a newer active task exists on the same launch, delayed recovery for older_q
+        // must suppress ChainEvidence so it never captures against the helper's newer state.
+        let MessageAdmission::New(newer_q, _) = history
+            .start_message("core", &agent, "Second task", None, false, &[], None)
+            .await
+            .unwrap()
+            .unwrap()
+        else {
+            panic!("expected newer task");
+        };
+        history.finish(newer_q, State::Sent, None, None).unwrap();
+
+        let (saved_stale, evidence_stale) = publish_recovered_hook_reply_on(
+            &history.db().unwrap(),
+            &key,
+            "Antigravity CLI",
+            "Delayed reply for older task.",
+            "agy:stale",
+            older_q,
+            Some(make_snapshot()),
+        )
+        .unwrap();
+        assert!(saved_stale);
+        assert!(
+            evidence_stale.is_none(),
+            "evidence must be None when a newer active task exists on the same launch"
+        );
     }
 }
