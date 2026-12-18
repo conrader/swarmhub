@@ -11,7 +11,7 @@ struct HerdrHelperSelection: Hashable, Sendable {
         let thread: HerdrClient.NativeThread
         let core: String
         let owner: HerdrClient.AgentRef
-        let server: HerdrServer
+        var server: HerdrServer
     }
     var native: Native? = nil
     var parent: HerdrHelperParent { .init(botID: botID, groupRuntime: groupRuntime, source: source, archive: archive) }
@@ -68,7 +68,7 @@ enum HerdrHelperRead { case polled, streamed, unavailable }
 
 /// Count workspace sessions once, including group sessions and nested helpers outside the selected chat.
 struct ServerActivity: Equatable {
-    let server: HerdrServer
+    var server: HerdrServer
     let agents: Int
     let helpers: Int
 
@@ -138,7 +138,7 @@ struct WorkspaceSteerTarget: Equatable {
 
 /// A workspace read can confirm that a bot has no session, even when a cached model reading still has one.
 struct HerdrAgentPresence: Equatable {
-    let server: HerdrServer
+    var server: HerdrServer
     let session: HerdrClient.AgentRef?
     let vaultSessionStale: Bool?
     let isActive: Bool
@@ -400,12 +400,12 @@ extension AppStore {
 
     func herdrTerminalSession(for bot: Bot) -> HerdrClient.AgentRef? {
         guard bot.backend == .herdr, !bot.isReadOnlyArchive else { return nil }
-        if let presence = herdrAgentPresence[bot.id] { return presence.server == herdrServer(for: bot) ? presence.session : nil }
+        if let presence = herdrAgentPresence[bot.id] { return presence.server.matchesAfterAutoPopulate(herdrServer(for: bot)) ? presence.session : nil }
         return herdrAgentReadings[bot.id]?.session
     }
 
     func herdrPresence(for bot: Bot) -> HerdrAgentPresence? {
-        guard let presence = herdrAgentPresence[bot.id], presence.server == herdrServer(for: bot) else { return nil }
+        guard let presence = herdrAgentPresence[bot.id], presence.server.matchesAfterAutoPopulate(herdrServer(for: bot)) else { return nil }
         return presence
     }
 
@@ -443,9 +443,9 @@ extension AppStore {
             guard watch[server.id] != true else { continue }
             let awaitsHelper = bot.promotedHelper.map { $0.awaitsReply && $0.serverID == server.id } ?? false
             let busy = awaitsHelper || isAnswering(bot) || herdrReadiness[bot.id]?.isStarting == true
-                || herdrAgentPresence[bot.id].map { $0.server == server && $0.isActive } == true || live.contains(bot.id)
+                || herdrAgentPresence[bot.id].map { $0.server.matchesAfterAutoPopulate(server) && $0.isActive } == true || live.contains(bot.id)
             let isOpen = selectedGroup?.memberIDs.contains(bot.id) ?? (selectedBot?.id == bot.id)
-            if server.kind != .ssh || sshIsOpen(server.id) || isOpen || busy || cached.contains(bot.id) {
+            if server.kind != .ssh || server.usesDirectHTTPS || sshIsOpen(server.id) || isOpen || busy || cached.contains(bot.id) {
                 watch[server.id] = busy
             }
         }
@@ -489,6 +489,23 @@ extension AppStore {
         }
     }
 
+    /// Triggers an immediate workspace/helper refresh for all watched servers (on wake, path change, or server edit),
+    /// cancelling any stale pre-sleep poll wait so direct HTTPS resolves right away.
+    func reconcileHerdrHelpers() {
+        guard launchWorkEnabled else { return }
+        herdrWorkspaceCaches.removeAll()
+        if herdrHelperPoll != nil {
+            herdrHelperPoll?.cancel()
+            herdrHelperPoll = nil
+            startHerdrHelperPolling()
+        } else {
+            let watch = herdrHelperWatch()
+            for serverID in watch.keys {
+                Task { [weak self] in await self?.refreshHerdrHelpers(on: serverID) }
+            }
+        }
+    }
+
     /// How many reads of a server may fail in a row before its bots' helpers are taken off the screen.
     static let herdrHelperFailureLimit = 5
     private static let helperRosterLifetime: Duration = .seconds(25)
@@ -523,28 +540,28 @@ extension AppStore {
             read = nil
             needsLogin = server.kind == .ssh && HerdrTunnel.offersPassword(error)
         }
-        guard !Task.isCancelled, herdrServer(id: serverID) == server else { return }
+        guard !Task.isCancelled, var activeServer = herdrServer(id: serverID), activeServer.matchesAfterAutoPopulate(server) else { return }
         if let read {
-            if read.prefersLegacy { legacyHelperParentServers.insert(server) }
-            else { legacyHelperParentServers.remove(server) }
+            if read.prefersLegacy { legacyHelperParentServers.insert(activeServer) }
+            else { legacyHelperParentServers.remove(activeServer) }
         }
         let workspace = read?.workspace
-        let request = needsLogin && !herdrTunnels.isOpen(serverID) ? server : nil
+        let request = needsLogin && !herdrTunnels.isOpen(serverID) ? activeServer : nil
         if sshLoginRequests[serverID] != request { sshLoginRequests[serverID] = request }
         if let workspace {
-            if let statuses = workspace.taskStatuses { projectWorkspaceStatuses(statuses, on: server, started: started) }
-            let gainedQueue = botQueueCores[server] == nil && workspace.botMessageQueue == true
-            botQueueCores[server] = workspace.botMessageQueue == true ? workspace.core ?? "" : nil
-            if workspace.botChoiceReply == true { botChoiceReplyServers.insert(server) }
-            else { botChoiceReplyServers.remove(server) }
+            if let statuses = workspace.taskStatuses { projectWorkspaceStatuses(statuses, on: activeServer, started: started) }
+            let gainedQueue = botQueueCores[activeServer] == nil && workspace.botMessageQueue == true
+            botQueueCores[activeServer] = workspace.botMessageQueue == true ? workspace.core ?? "" : nil
+            if workspace.botChoiceReply == true { botChoiceReplyServers.insert(activeServer) }
+            else { botChoiceReplyServers.remove(activeServer) }
             // A bridge can come back or upgrade without a Mac network path change.
             if workspace.botMessageQueue == true, gainedQueue || herdrHelperFailures[serverID, default: 0] > 0 {
-                reconcileSubmissions(on: server)
+                reconcileSubmissions(on: activeServer)
             }
-            let rows = AIQuota.rows(workspace.aiQuota ?? [], server: server, core: workspace.core)
-            if herdrAIQuotas[server.id] != rows { herdrAIQuotas[server.id] = rows }
+            let rows = AIQuota.rows(workspace.aiQuota ?? [], server: activeServer, core: workspace.core)
+            if herdrAIQuotas[activeServer.id] != rows { herdrAIQuotas[activeServer.id] = rows }
         }
-        let group = herdrBots(on: server).filter { !$0.isReadOnlyArchive }
+        let group = herdrBots(on: activeServer).filter { !$0.isReadOnlyArchive }
         var results: [HerdrHelperParent: HelperPollResult] = [:]
         var targets: [(HerdrHelperParent, HerdrClient.Agent?)] = []
         var archiveTargets: [HerdrHelperParent: HerdrClient.ArchivedHelperParent] = [:]
@@ -569,7 +586,10 @@ extension AppStore {
         let usableTemplates = workspace?.templates.filter { $0.error == nil } ?? []
         for bot in group {
             let direct = workspace.flatMap { client?.liveAgent(named: bot.herdrAgentName, in: $0) }
-            if let workspace, previousPresence[bot.id] == herdrAgentPresence[bot.id] {
+            if let workspace, previousPresence[bot.id].map({ $0.server.matchesAfterAutoPopulate(herdrAgentPresence[bot.id]?.server ?? activeServer) }) ?? (herdrAgentPresence[bot.id] == nil)
+                && (previousPresence[bot.id]?.session == herdrAgentPresence[bot.id]?.session
+                    && previousPresence[bot.id]?.isActive == herdrAgentPresence[bot.id]?.isActive
+                    && previousPresence[bot.id]?.steerableSession == herdrAgentPresence[bot.id]?.steerableSession) {
                 let nextTemplate = herdrTemplate(for: bot)
                 let template: HerdrClient.Template?
                 if let direct {
@@ -577,7 +597,7 @@ extension AppStore {
                 } else {
                     template = HerdrAgentReading.template(own: nextTemplate, shared: nil, in: usableTemplates).template
                 }
-                presence[bot.id] = HerdrAgentPresence(server: server, agent: direct, program: template?.programName, nextTemplate: nextTemplate)
+                presence[bot.id] = HerdrAgentPresence(server: activeServer, agent: direct, program: template?.programName, nextTemplate: nextTemplate)
                 if workspace.currentTurnSteer == true, workspace.taskStatuses != nil, let direct, direct.isLive, direct.opencodeApi != true {
                     if let task = direct.activeHumanTask {
                         presence[bot.id]?.steerableSession = WorkspaceSteerTarget(session: direct.ref, task: task)
@@ -613,7 +633,7 @@ extension AppStore {
             }
         }
         if presence != herdrAgentPresence { herdrAgentPresence = presence }
-        if workspace != nil { noteHerdrReadiness(readiness, watched: group, on: server) }
+        if workspace != nil { noteHerdrReadiness(readiness, watched: group, on: activeServer) }
 
         if let workspace, let core = workspace.core {
             let live = workspace.agents.filter { $0.isLive && $0.parent != nil }
@@ -678,18 +698,24 @@ extension AppStore {
             let saved = await readArchivedHelpers(archiveTargets, previous: previousHelpers, workspace: workspace, client: client)
             results.merge(saved) { _, fresh in fresh }
         }
-        guard !Task.isCancelled, herdrServer(id: serverID) == server else { return }
+        guard !Task.isCancelled, let latestServer = herdrServer(id: serverID), latestServer.matchesAfterAutoPopulate(activeServer) else { return }
+        if latestServer != activeServer {
+            for bot in herdrBots(on: latestServer) where presence[bot.id]?.server == activeServer {
+                presence[bot.id]?.server = latestServer
+            }
+            activeServer = latestServer
+        }
         if workspace == nil { herdrHelperFailures[serverID, default: 0] += 1 }
         else { herdrHelperFailures[serverID] = nil }
         let discard = client == nil || herdrHelperFailures[serverID, default: 0] >= Self.herdrHelperFailureLimit
-        let current = herdrBots(on: server).filter { !$0.isReadOnlyArchive }
+        let current = herdrBots(on: activeServer).filter { !$0.isReadOnlyArchive }
         if discard && workspace == nil {
             for bot in current where previousPresence[bot.id] == herdrAgentPresence[bot.id] {
-                presence[bot.id] = HerdrAgentPresence(server: server, agent: nil)
+                presence[bot.id] = HerdrAgentPresence(server: activeServer, agent: nil)
                 readiness[bot.id] = .some(nil)
             }
             if presence != herdrAgentPresence { herdrAgentPresence = presence }
-            noteHerdrReadiness(readiness, watched: current, on: server)
+            noteHerdrReadiness(readiness, watched: current, on: activeServer)
         }
         let bound = Set(current.map(\.id))
         let remainingBots = Set(bots.filter { ($0.backend == .herdr && !$0.isReadOnlyArchive) || SampleWorkspace.isCoordinator($0) }.map(\.id))
@@ -707,7 +733,7 @@ extension AppStore {
         if let workspace {
             let known = Set(targets.compactMap { $0.1?.ref })
             let count = workspace.agents.filter { $0.isLive && $0.parent.map { !known.contains($0) } == true }.count
-            roster = .available(unattributed: count, activity: ServerActivity(server: server, sessions: workspace.agents))
+            roster = .available(unattributed: count, activity: ServerActivity(server: activeServer, sessions: workspace.agents))
         } else { roster = .unavailable }
         recordHerdrHelperRoster(roster, on: serverID, started: started)
 
@@ -745,7 +771,7 @@ extension AppStore {
         }
         if found != herdrHelpers { herdrHelpers = found }
         if reads != herdrHelperReads { herdrHelperReads = reads }
-        if let workspace, let client { await collectPromotedReplies(on: server, workspace: workspace, client: client) }
+        if let workspace, let client { await collectPromotedReplies(on: activeServer, workspace: workspace, client: client) }
     }
 
     private func recordHerdrHelperRoster(_ roster: HerdrHelperRoster, on serverID: String, started: ContinuousClock.Instant) {

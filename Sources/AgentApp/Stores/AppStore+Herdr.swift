@@ -133,15 +133,62 @@ extension AppStore {
 
     /// Auto-populates `directAddress` on an `.ssh` server when `/api/workspace` succeeds and no explicit
     /// direct HTTPS address is saved yet (`https://<remoteHosts[0]>` or `https://<sshHost>:8444` for `.ts.net`).
+    /// Migrates in-memory presence/rosters cleanly without resetting the router or closing active tunnels.
     func autoPopulateDirectAddress(for serverID: String, remoteHosts: [String]?) {
         var servers = herdrServers
         guard let index = servers.firstIndex(where: { $0.id == serverID }),
               servers[index].kind == .ssh else { return }
-        let existing = servers[index].directAddress?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let old = servers[index]
+        let existing = old.directAddress?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         guard existing.isEmpty,
-              let derived = HerdrServer.derivedDirectHTTPSURL(remoteHosts: remoteHosts, sshHost: servers[index].sshHost)?.absoluteString else { return }
-        servers[index].directAddress = derived
+              let derived = HerdrServer.derivedDirectHTTPSURL(remoteHosts: remoteHosts, sshHost: old.sshHost)?.absoluteString else { return }
+        var updated = old
+        updated.directAddress = derived
+        servers[index] = updated
+        migrateServerSnapshot(from: old, to: updated)
         saveHerdrServers(servers)
+    }
+
+    /// Re-keys in-memory snapshots that embed a `HerdrServer` value after a non-disruptive metadata update
+    /// (such as auto-populating `directAddress` or renaming a server), preventing stale `==` mismatches.
+    func migrateServerSnapshot(from old: HerdrServer, to updated: HerdrServer) {
+        guard old != updated else { return }
+        if legacyHelperParentServers.remove(old) != nil { legacyHelperParentServers.insert(updated) }
+        if let queueCore = botQueueCores.removeValue(forKey: old) { botQueueCores[updated] = queueCore }
+        if botChoiceReplyServers.remove(old) != nil { botChoiceReplyServers.insert(updated) }
+        if let receipt = autonomyReceipts.removeValue(forKey: old) { autonomyReceipts[updated] = receipt }
+        if changingAutonomy.remove(old) != nil { changingAutonomy.insert(updated) }
+        if integrationStatusServer == old { integrationStatusServer = updated }
+        var presence = herdrAgentPresence
+        var presenceChanged = false
+        for (botID, var entry) in presence where entry.server == old {
+            entry.server = updated
+            presence[botID] = entry
+            presenceChanged = true
+        }
+        if presenceChanged { herdrAgentPresence = presence }
+        var rosters = helperRosters
+        var rostersChanged = false
+        for (id, roster) in rosters {
+            if case .available(let unattributed, var activity) = roster, activity?.server == old {
+                activity?.server = updated
+                rosters[id] = .available(unattributed: unattributed, activity: activity)
+                rostersChanged = true
+            }
+        }
+        if rostersChanged { helperRosters = rosters }
+        var readings = herdrAgentReadings
+        var readingsChanged = false
+        for (botID, var reading) in readings where reading.catalogServer == old {
+            reading.catalogServer = updated
+            readings[botID] = reading
+            readingsChanged = true
+        }
+        if readingsChanged { herdrAgentReadings = readings }
+        if var open = openHerdrHelper, open.native?.server == old {
+            open.native?.server = updated
+            openHerdrHelper = open
+        }
     }
 
     /// Forces an on-demand SSH loopback tunnel client for flows that require a `127.0.0.1:<port>` callback
@@ -281,18 +328,28 @@ extension AppStore {
                     forgetHerdrAgentState(for: bot)
                 }
             }
-            if old != server {
+            let connectionChanged = old.kind != server.kind || old.address != server.address
+                || old.sshHost != server.sshHost || old.sshUser != server.sshUser
+                || old.sshKeyPath != server.sshKeyPath
+                || old.directAddress != server.directAddress
+                || old.transportMode != server.transportMode
+            if connectionChanged {
                 sshLoginRequests[server.id] = nil
                 herdrWorkspaceCaches[server.id] = nil
                 herdrTransportRouter.reset(server.id)
                 herdrTunnels.close(server.id)
+            } else if old != server {
+                migrateServerSnapshot(from: old, to: server)
             }
             if old.sshHost != server.sshHost || old.sshUser != server.sshUser { herdrTunnels.forgetPassword(for: old) }
             servers[index] = server
         }
         if let token, !token.isEmpty { setHerdrToken(token, for: server) }
         saveHerdrServers(servers)
-        if launchWorkEnabled { personSettings(for: server).refresh() }
+        if launchWorkEnabled {
+            personSettings(for: server).refresh()
+            reconcileHerdrHelpers()
+        }
     }
 
     // phase 2: remove — one server: Settings no longer removes a server (its rule for main bots is reused by the migration).
@@ -400,7 +457,7 @@ extension AppStore {
             let botID = bot.id
             backend.onDirectDelivery = { [weak self] turn in
                 Task { @MainActor in
-                    guard let self, let bot = self.bots.first(where: { $0.id == botID }), self.herdrServer(for: bot) == server else { return }
+                    guard let self, let bot = self.bots.first(where: { $0.id == botID }), self.herdrServer(for: bot).matchesAfterAutoPopulate(server) else { return }
                     let session = HerdrClient.AgentRef(address: turn.address, createdMs: turn.createdMs)
                     let last = self.herdrAgentReadings[bot.id]
                     guard last?.core != turn.core || last?.session != session else { return }
@@ -412,7 +469,7 @@ extension AppStore {
             backend.onDirectModel = { [weak self] turn, modelID in
                 Task { @MainActor in
                     guard let self, let bot = self.bots.first(where: { $0.id == botID }),
-                          self.herdrServer(for: bot) == server else { return }
+                          self.herdrServer(for: bot).matchesAfterAutoPopulate(server) else { return }
                     let reading = self.herdrAgentReadings[botID]
                     let session = HerdrClient.AgentRef(address: turn.address, createdMs: turn.createdMs)
                     if reading?.core == turn.core, reading?.session == session,
@@ -456,7 +513,7 @@ extension AppStore {
                 guard let self else { return }
                 // The end of a stream releases the hold its own server took, even after the bot moved server.
                 if note == .following(false) { self.herdrLive(note, botID: botID, groupRuntime: groupRuntime, server: liveServer.id); return }
-                guard let current = self.bots.first(where: { $0.id == botID }), self.herdrServer(for: current) == liveServer else { return }
+                guard let current = self.bots.first(where: { $0.id == botID }), self.herdrServer(for: current).matchesAfterAutoPopulate(liveServer) else { return }
                 self.herdrLive(note, botID: botID, groupRuntime: groupRuntime, server: liveServer.id)
             }
         }
@@ -504,16 +561,17 @@ extension AppStore {
                                                          sharedTemplate: shared, ownModel: model, requireFresh: requireFresh)
             guard let self,
                   let currentBot = self.bots.first(where: { $0.id == botID }) ?? (bot.id == botID ? bot : nil),
-                  server == self.herdrServer(for: currentBot), model == self.herdrModel(for: currentBot),
+                  let currentServer = Optional(self.herdrServer(for: currentBot)),
+                  currentServer.matchesAfterAutoPopulate(server), model == self.herdrModel(for: currentBot),
                   template == self.defaults.string(forKey: HerdrBackend.botTemplateKey(botID)),
                   shared == self.defaults.string(forKey: HerdrBackend.templateKey) else { return nil }
             if reading?.confirmed == false, let record = [observation, self.modelConfirmation(currentBot)].compactMap({ $0 }).first(where: {
-                $0.matches(server: server.id, core: reading?.core, agent: reading?.session)
+                $0.matches(server: currentServer.id, core: reading?.core, agent: reading?.session)
             }) {
                 reading?.running = .model(id: record.id, label: record.label)
                 reading?.confirmed = true
             }
-            reading?.catalogServer = server
+            reading?.catalogServer = currentServer
             if let reading {
                 // A refresh that started later and finished first keeps its reading on screen. This one is still fresh
                 // for a caller that asked for one: dropping it failed the message being sent.

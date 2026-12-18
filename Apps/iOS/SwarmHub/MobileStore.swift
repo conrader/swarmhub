@@ -448,6 +448,77 @@ import SwiftUI
 
     // MARK: Reading
 
+    enum PeriodicRefreshKind: Equatable, Sendable {
+        /// Full HTTP reconciliation (directory, approvals, feed, layout, todos, workspace, helpers).
+        case full
+        /// Lightweight directory + workspace refresh while ChatView is open.
+        case lightweight
+        /// Workspace working-state + helpers only (`/api/workspace` + `/helpers`) while Fleet SSE is connected.
+        case presenceAndHelpers
+    }
+
+    struct PeriodicRefreshStep: Equatable, Sendable {
+        let intervalSeconds: Int
+        let kind: PeriodicRefreshKind
+    }
+
+    /// Computes the next periodic refresh delay and scope. Fleet SSE pushes directory, entries, approvals,
+    /// and cards, but NOT `/api/workspace` working state or `/helpers`, so while `!isChatOpen` we keep a
+    /// lightweight ~10s presence/helpers cadence alongside the 45s full reconciliation safety net.
+    nonisolated static func nextPeriodicRefresh(
+        isFleetSSEConnected: Bool,
+        isChatOpen: Bool,
+        failuresInARow: Int,
+        secondsSinceFullRefresh: TimeInterval
+    ) -> PeriodicRefreshStep {
+        if isFleetSSEConnected {
+            if isChatOpen {
+                return PeriodicRefreshStep(intervalSeconds: 45, kind: .lightweight)
+            }
+            let presenceInterval = failuresInARow > 0 ? 5 : 10
+            if secondsSinceFullRefresh + Double(presenceInterval) >= 45 {
+                return PeriodicRefreshStep(intervalSeconds: presenceInterval, kind: .full)
+            }
+            return PeriodicRefreshStep(intervalSeconds: presenceInterval, kind: .presenceAndHelpers)
+        } else if isChatOpen {
+            return PeriodicRefreshStep(intervalSeconds: 30, kind: .lightweight)
+        } else {
+            return PeriodicRefreshStep(intervalSeconds: failuresInARow > 0 ? 5 : 10, kind: .full)
+        }
+    }
+
+    /// Refreshes only `/api/workspace` (working state) and `/helpers` (when `!isChatOpen`),
+    /// avoiding redundant polling of endpoints already pushed in real time by Fleet SSE.
+    func refreshPresenceAndHelpers(in connection: UUID) async {
+        guard !Task.isCancelled, let api = api(for: connection) else { return }
+        if let active = activeRefresh, active.connection == connection, !active.lightweight {
+            await active.task.value
+            return
+        }
+        func current() -> Bool { connection == connectionID && !Task.isCancelled }
+        let wsGeneration = workspaceGeneration
+        guard let nextWorkspace = try? await api.workspace(codejobs: true) else { return }
+        guard current() else { return }
+        let currentBots = bots
+        let nextHelperLists: [String: HelperList]?
+        if !isChatOpen {
+            nextHelperLists = await Self.helpers(of: currentBots, in: nextWorkspace, api: api)
+        } else {
+            nextHelperLists = nil
+        }
+        guard current() else { return }
+        if wsGeneration == workspaceGeneration, workspace != nextWorkspace {
+            workspaceGeneration &+= 1
+            workspace = nextWorkspace
+            clearIdleStopProblems(in: connection)
+        }
+        if let nextHelperLists, helperLists != nextHelperLists {
+            helperLists = nextHelperLists
+        }
+        invalidateStaleCachedSessions(in: connection)
+        rebuildListSnapshot(now: .now)
+    }
+
     func refresh(in connection: UUID, lightweight: Bool = false) async {
         guard !Task.isCancelled, api(for: connection) != nil else { return }
         while let active = activeRefresh, active.connection == connection {
