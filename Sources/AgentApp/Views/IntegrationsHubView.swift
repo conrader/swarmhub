@@ -740,7 +740,7 @@ private struct IntegrationsHubContent: View {
                         .accessibilityIdentifier("integrations.setAll.\(provider.rawValue).\(account.id)")
                     }
                 }
-                if names.count > 8 {
+                if names.count > 8 || isFiltered {
                     HStack(spacing: 6) {
                         Image(systemName: "magnifyingglass")
                             .font(.caption)

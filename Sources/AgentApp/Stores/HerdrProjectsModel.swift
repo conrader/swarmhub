@@ -334,8 +334,9 @@ extension AppStore {
         for bot in targets {
             let current = herdrProjects(for: bot)
             let alreadyHas = current.contains { $0.matches(project) }
-            guard alreadyHas != enabled else { continue }
-            var next = current.filter { $0.id != project.id }
+            let needsChange = enabled ? !alreadyHas : (alreadyHas || current.contains { $0.id == project.id })
+            guard needsChange else { continue }
+            var next = current.filter { $0.id != project.id && !$0.matches(project) }
             if enabled { next.append(HerdrBotProject(project)) }
             setHerdrProjects(next, for: bot)
             changedBots.append(bot)

@@ -569,11 +569,27 @@ private struct HerdrBotProjectsBody: View {
 
     private func setAll(_ on: Bool) {
         let current = staged?.wrappedValue ?? store.herdrProjects(for: bot)
-        let serverIDs = Set(model.projects.map(\.id))
-        let orphaned = current.filter { !serverIDs.contains($0.id) }
-        let list = on ? (orphaned + model.projects.map(HerdrBotProject.init)) : orphaned
+        let list = HerdrBotProjectsSection.bulkUpdatedSelection(
+            current: current,
+            serverProjects: model.projects,
+            selectAll: on
+        )
         if let staged { staged.wrappedValue = list; return }
         store.setHerdrProjects(list, for: bot)
         Task { note = await store.applyHerdrProjects(for: bot) }
+    }
+}
+
+extension HerdrBotProjectsSection {
+    nonisolated static func bulkUpdatedSelection(
+        current: [HerdrBotProject],
+        serverProjects: [HerdrProject],
+        selectAll: Bool
+    ) -> [HerdrBotProject] {
+        let serverIDs = Set(serverProjects.map(\.id))
+        let orphaned = current.filter { entry in
+            !serverIDs.contains(entry.id) && !serverProjects.contains { entry.matches($0) }
+        }
+        return selectAll ? (orphaned + serverProjects.map(HerdrBotProject.init)) : orphaned
     }
 }

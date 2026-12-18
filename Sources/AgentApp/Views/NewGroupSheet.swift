@@ -17,6 +17,7 @@ struct NewGroupSheet: View {
             if let packError { Text(packError).font(.callout).foregroundStyle(.secondary) }
         }.padding(20).frame(width: 420).background(AppColor.panel)
             .onAppear { picked = preselected }
+            .onChange(of: store.theHerdrServer) { _, _ in botQuery = "" }
     }
 
     private func choosePack() {
@@ -60,7 +61,7 @@ struct NewGroupSheet: View {
                     .disabled(!anyVisiblePicked)
                 }
             }
-            if bots.count > 8 {
+            if bots.count > 8 || !trimmedQuery.isEmpty {
                 HStack(spacing: 6) {
                     Image(systemName: "magnifyingglass").font(.caption).foregroundStyle(.secondary).accessibilityHidden(true)
                     TextField("Filter \(bots.count) bots", text: $botQuery).textFieldStyle(.plain)

@@ -466,4 +466,112 @@ struct BulkSetAllTests {
         #expect(helperResult.updated == 2)
         #expect(!store.startsHerdrHelpers(botA) && !store.startsHerdrHelpers(botB))
     }
+
+    @Test @MainActor func bulkProjectRevokeAndGrantHandleLegacyAssignmentsCleanly() async {
+        let store = AppStore(storeURL: temporaryStore(), autoStart: false, keyStore: InMemoryKeyStore(), defaults: isolatedDefaults())
+        let server = store.theHerdrServer
+        let botA = Bot(name: "Alpha", backend: .herdr)
+        let botB = Bot(name: "Beta", backend: .herdr)
+        store.bots = [botA, botB]
+        for bot in [botA, botB] {
+            store.setHerdrServer(server, for: bot)
+        }
+
+        // Legacy project without createdMs matches by id + name + machine and is removed on bulk revoke.
+        let legacyProject = HerdrProject(id: 77, name: "LegacyApp", machine: "box", folder: "/src/legacy", note: "", createdMs: nil)
+        let legacyEntry = HerdrBotProject(id: 77, name: "LegacyApp", machine: "box", createdMs: nil)
+        let unrelated = HerdrBotProject(id: 99, name: "Other", machine: "box", createdMs: 1)
+        store.setHerdrProjects([legacyEntry, unrelated], for: botA)
+        store.setHerdrProjects([legacyEntry], for: botB)
+        #expect(store.herdrProjectGrantCount(for: legacyProject, on: server) == 2)
+
+        let legacyRevoke = await store.setHerdrProject(legacyProject, enabled: false, forAllBotsOn: server)
+        #expect(legacyRevoke.updated == 2)
+        #expect(store.herdrProjectGrantCount(for: legacyProject, on: server) == 0)
+        #expect(store.herdrProjects(for: botA) == [unrelated])
+        #expect(store.herdrProjects(for: botB).isEmpty)
+
+        // Legacy saved entry (createdMs == nil) against a modern project (createdMs != nil):
+        // bulk revoke cleans out the stale entry and bulk grant replaces it without duplicating the project ID.
+        let modernProject = HerdrProject(id: 88, name: "ModernApp", machine: "box", folder: "/src/modern", note: "", createdMs: 500)
+        let staleLegacy = HerdrBotProject(id: 88, name: "ModernApp", machine: "box", createdMs: nil)
+        store.setHerdrProjects([staleLegacy, unrelated], for: botA)
+
+        let staleRevoke = await store.setHerdrProject(modernProject, enabled: false, forAllBotsOn: server)
+        #expect(staleRevoke.updated == 1)
+        #expect(store.herdrProjects(for: botA) == [unrelated])
+
+        store.setHerdrProjects([staleLegacy, unrelated], for: botA)
+        let upgradeGrant = await store.setHerdrProject(modernProject, enabled: true, forAllBotsOn: server)
+        #expect(upgradeGrant.updated == 2)
+        #expect(store.herdrProjects(for: botA) == [unrelated, HerdrBotProject(modernProject)])
+        #expect(store.herdrProjects(for: botB) == [HerdrBotProject(modernProject)])
+    }
+
+    @Test func botProjectsBulkSelectionClearsAndUpgradesLegacyAssignmentsWithoutDuplicates() {
+        let modern = HerdrProject(id: 1, name: "App", machine: "box", folder: "/src/app", note: "", createdMs: 100)
+        let legacyServerProject = HerdrProject(id: 2, name: "Docs", machine: "box", folder: "/src/docs", note: "", createdMs: nil)
+        let serverProjects = [modern, legacyServerProject]
+
+        let orphan = HerdrBotProject(id: 99, name: "Removed", machine: "box", createdMs: 50)
+        let legacyModernEntry = HerdrBotProject(id: 1, name: "App", machine: "box", createdMs: nil)
+        let legacyPlainEntry = HerdrBotProject(id: 2, name: "Docs", machine: "box", createdMs: nil)
+        let current = [orphan, legacyModernEntry, legacyPlainEntry]
+
+        // Clear all removes both legacy server assignments while preserving truly orphaned entries.
+        let cleared = HerdrBotProjectsSection.bulkUpdatedSelection(
+            current: current,
+            serverProjects: serverProjects,
+            selectAll: false
+        )
+        #expect(cleared == [orphan])
+
+        // Select all upgrades legacy entries to current server projects with no duplicate project IDs.
+        let selected = HerdrBotProjectsSection.bulkUpdatedSelection(
+            current: current,
+            serverProjects: serverProjects,
+            selectAll: true
+        )
+        #expect(selected == [orphan, HerdrBotProject(modern), HerdrBotProject(legacyServerProject)])
+        #expect(Set(selected.map(\.id)).count == selected.count)
+    }
+
+    @Test @MainActor func fleetBulkSleepDistinguishesInProgressChangesFromAlreadyMatching() async {
+        let store = AppStore(storeURL: temporaryStore(), autoStart: false, keyStore: InMemoryKeyStore(), defaults: isolatedDefaults())
+        let server = store.theHerdrServer
+        let botA = Bot(name: "Alpha", backend: .herdr)
+        let botB = Bot(name: "Beta", backend: .herdr)
+        store.bots = [botA, botB]
+        for bot in [botA, botB] {
+            store.setHerdrServer(server, for: bot)
+        }
+        store.applySleepingBots([], on: server)
+        #expect(store.supportsSleep(botA) && store.supportsSleep(botB))
+
+        // One bot is already transitioning while the other is awake: waking all reports in-progress rather than already matched.
+        store.sleepChanges.insert(botA.id)
+        let oneInProgress = await store.applyHerdrFleetBulkSetting(.sleep, enabled: false, on: server)
+        #expect(oneInProgress.updated == 0)
+        #expect(oneInProgress.failed == 0)
+        #expect(oneInProgress.inProgress == 1)
+        #expect(oneInProgress.summary == "Sleep change already in progress for 1 bot.")
+
+        // Both bots transitioning: plural message.
+        store.sleepChanges.insert(botB.id)
+        let twoInProgress = await store.applyHerdrFleetBulkSetting(.sleep, enabled: false, on: server)
+        #expect(twoInProgress.updated == 0)
+        #expect(twoInProgress.inProgress == 2)
+        #expect(twoInProgress.summary == "Sleep changes already in progress for 2 bots.")
+
+        // Once no changes are in progress and both bots are already awake, report already matched.
+        store.sleepChanges.removeAll()
+        let alreadyMatched = await store.applyHerdrFleetBulkSetting(.sleep, enabled: false, on: server)
+        #expect(alreadyMatched.updated == 0)
+        #expect(alreadyMatched.inProgress == 0)
+        #expect(alreadyMatched.summary == "All 2 bots already matched.")
+
+        // Mixed result summary includes skipped in-progress count.
+        let mixed = HerdrFleetBulkResult(updated: 1, total: 2, failed: 0, inProgress: 1)
+        #expect(mixed.summary == "Updated 1 of 2 bots (1 already in progress).")
+    }
 }

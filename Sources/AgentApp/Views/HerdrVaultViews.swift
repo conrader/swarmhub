@@ -295,7 +295,7 @@ struct HerdrVaultSettings: View {
                     .filter { $0.value.count > 1 }
                     .sorted { $0.key.localizedCaseInsensitiveCompare($1.key) == .orderedAscending }
                 Section {
-                    if grants.count > 8 {
+                    if grants.count > 8 || !trimmedQuery.isEmpty {
                         HStack(spacing: 6) {
                             Image(systemName: "magnifyingglass").foregroundStyle(.secondary).accessibilityHidden(true)
                             TextField("Filter \(grants.count) grants by bot or secret", text: $grantQuery)
@@ -376,6 +376,8 @@ struct HerdrVaultSettings: View {
         .task(id: server) {
             listing = nil
             error = nil
+            grantQuery = ""
+            bulkRevokeTarget = nil
             if let server { await refresh(server) }
         }
         .sheet(item: $edit) { edit in

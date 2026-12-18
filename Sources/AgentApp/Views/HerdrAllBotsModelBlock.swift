@@ -48,17 +48,32 @@ struct HerdrFleetBulkResult: Equatable, Sendable {
     let updated: Int
     let total: Int
     let failed: Int
+    let inProgress: Int
     let firstError: String?
+
+    init(updated: Int, total: Int, failed: Int, inProgress: Int = 0, firstError: String? = nil) {
+        self.updated = updated
+        self.total = total
+        self.failed = failed
+        self.inProgress = inProgress
+        self.firstError = firstError
+    }
 
     var summary: String {
         if updated == 0 && failed == 0 {
+            if inProgress > 0 {
+                return inProgress == 1
+                    ? "Sleep change already in progress for 1 bot."
+                    : "Sleep changes already in progress for \(inProgress) bots."
+            }
             return "All \(total) bots already matched."
         }
+        let skippedDetail = inProgress > 0 ? " (\(inProgress) already in progress)" : ""
         if failed > 0 {
             let detail = firstError.map { " (\($0))" } ?? ""
-            return "Updated \(updated) of \(updated + failed) bots; \(failed) failed\(detail)."
+            return "Updated \(updated) of \(updated + failed) bots; \(failed) failed\(detail)\(skippedDetail)."
         }
-        return "Updated \(updated) of \(total) bots."
+        return "Updated \(updated) of \(total) bots\(skippedDetail)."
     }
 }
 
@@ -115,15 +130,24 @@ extension AppStore {
             return HerdrFleetBulkResult(updated: changed.count, total: bots.count, failed: 0, firstError: nil)
         case .sleep:
             let eligible = bots.filter { supportsSleep($0) }
-            let changed = eligible.filter { isSleeping($0) != enabled && !sleepChanges.contains($0.id) }
-            guard !changed.isEmpty else { return HerdrFleetBulkResult(updated: 0, total: eligible.count, failed: 0, firstError: nil) }
+            var inProgress = eligible.filter { sleepChanges.contains($0.id) }.count
+            let changed = eligible.filter { !sleepChanges.contains($0.id) && isSleeping($0) != enabled }
+            guard !changed.isEmpty else {
+                return HerdrFleetBulkResult(updated: 0, total: eligible.count, failed: 0, inProgress: inProgress, firstError: nil)
+            }
             var updated = 0
             var failed = 0
             var firstError: String?
             for bot in changed {
+                if sleepChanges.contains(bot.id) {
+                    inProgress += 1
+                    continue
+                }
                 guard let task = startSleepChange(enabled, for: bot) else {
-                    failed += 1
-                    firstError = firstError ?? "Sleep change already in progress."
+                    if isSleeping(bot) != enabled {
+                        failed += 1
+                        firstError = firstError ?? "Sleep change already in progress."
+                    }
                     continue
                 }
                 do {
@@ -134,7 +158,7 @@ extension AppStore {
                     firstError = firstError ?? error.localizedDescription
                 }
             }
-            return HerdrFleetBulkResult(updated: updated, total: eligible.count, failed: failed, firstError: firstError)
+            return HerdrFleetBulkResult(updated: updated, total: eligible.count, failed: failed, inProgress: inProgress, firstError: firstError)
         case .quotaFallback:
             let eligible = bots.filter { usesQuotaFallback($0) != nil }
             let changed = eligible.filter { usesQuotaFallback($0) != enabled }
@@ -244,10 +268,12 @@ struct HerdrAllBotsModelBlock: View {
             }
         }
         .task(id: server.id) {
+            bulkNote = ""
             guard store.launchWorkEnabled else { return }
             templates = (try? await store.herdrTemplates(on: server)) ?? []
             if !templates.contains(where: { $0.name == template }) { template = templates.first?.name ?? "" }
         }
+        .onChange(of: server) { _, _ in bulkNote = "" }
         .task(id: template) {
             model = HerdrModelChoice.recommended; note = ""
             guard let effective, effective.takesModel else { models = []; return }
@@ -257,10 +283,16 @@ struct HerdrAllBotsModelBlock: View {
 
     private func applyBulk(_ setting: HerdrFleetBulkSetting, enabled: Bool) async {
         guard applyingBulkSetting == nil else { return }
+        let targetServer = server
         applyingBulkSetting = setting
         bulkNote = ""
-        defer { applyingBulkSetting = nil }
-        let result = await store.applyHerdrFleetBulkSetting(setting, enabled: enabled, on: server)
+        defer {
+            if applyingBulkSetting == setting { applyingBulkSetting = nil }
+        }
+        let result = await store.applyHerdrFleetBulkSetting(setting, enabled: enabled, on: targetServer)
+        guard !Task.isCancelled,
+              store.herdrServer(id: targetServer.id) == targetServer,
+              store.theHerdrServer == targetServer else { return }
         bulkNote = "\(setting.title): \(result.summary)"
     }
 
