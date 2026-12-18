@@ -512,8 +512,8 @@ extension AppStore {
             serverID: serverID,
             botID: bot.id,
             workspaceRoot: root,
-            projectDirectories: grantedProjectDirectories(for: bot, on: serverID),
-            libraryDirectory: herdrLibraryModels[serverID]?.library?.source
+            projectDirectories: isLocal ? grantedProjectDirectories(for: bot, on: serverID) : [],
+            libraryDirectory: isLocal ? herdrLibraryModels[serverID]?.library?.source : nil
         )
         return files.resolutionDirectories
     }

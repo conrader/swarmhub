@@ -321,4 +321,253 @@ struct RelativeMarkdownLinkTests {
         view.clicked(onLink: try #require(URL(string: "../../etc/passwd")), at: 0)
         #expect(externallyOpened.isEmpty)
     }
+
+    // MARK: - Review-22 Regressions
+
+    @MainActor @Test func remoteRelativeLinkIgnoresProjectAndLibraryFallbacksWhenWorkspaceRootIsUncached() async throws {
+        let remoteRoot = "/Users/remote/swarmhub-agents"
+        let projectDir = "/Users/remote/my-project"
+        let libraryDir = "/Users/remote/.config/skillshare"
+
+        // 1. Model-level check: LinkedBotFiles.file(forLink:) must resolve relative links ONLY against
+        //    botWorkspaceDirectory, falling back to a relative LinkedBotFile when workspaceRoot == nil.
+        let uncachedRemote = LinkedBotFiles(
+            serverID: "mini-m4",
+            botID: botID,
+            workspaceRoot: nil,
+            projectDirectories: [projectDir],
+            libraryDirectory: libraryDir
+        )
+        let specURL = try #require(URL(string: "docs/spec.md#L10-L20"))
+        let relativeFile = LinkedBotFile(serverID: "mini-m4", botID: botID, path: "docs/spec.md")
+        #expect(uncachedRemote.file(forLink: specURL) == relativeFile)
+        #expect(relativeFile.isRelative)
+        #expect(ReplyLinkAction.resolve(specURL, published: nil, media: [], localMedia: false, linkedFiles: uncachedRemote) == .linked(relativeFile))
+
+        // 2. Store + UI click check: remote bot with granted project + library and workspaceRoot == nil
+        //    must omit project/library fallbacks and lazily resolve via /api/workspace.
+        let bot = Bot(id: botID, name: "RemoteBot", backend: .herdr)
+        let http = MockHTTPProtocol.serve { request in
+            switch request.url?.path {
+            case "/api/workspace":
+                return (200, ["core": "c", "agents": [], "templates": [], "workspace_root": remoteRoot])
+            case "/api/bots/\(self.botID.uuidString.lowercased())/linked-file":
+                return (200, Data("# Remote Spec\n".utf8))
+            default:
+                return (404, ["error": "Unknown route"])
+            }
+        }
+        let store = AppStore(storeURL: temporaryStore(), autoStart: false, keyStore: InMemoryKeyStore(), defaults: isolatedDefaults())
+        let server = HerdrServer(id: "mini-m4", name: "Mini M4", kind: .address, address: "http://\(http.host)")
+        store.saveHerdrServer(server, token: "fixture")
+        store.herdrClientSetup = { $0.session = http.session }
+        store.bots = [bot]
+        store.setHerdrServer(server.id, for: bot)
+
+        let project = HerdrProject(id: 7, name: "MyProject", machine: "mini-m4", folder: projectDir)
+        store.herdrProjectModels[server.id] = HerdrProjectsModel(showing: HerdrMachines(), projects: [project])
+        store.setHerdrProjects([HerdrBotProject(project)], for: bot)
+        store.herdrLibraryModels[server.id] = HerdrLibraryModel(
+            preset: .init(library: HerdrLibrary(installed: true, source: libraryDir))
+        )
+        #expect(store.herdrWorkspaceRoots[server.id] == nil)
+
+        let message = ChatMessage(role: .assistant, content: "See [Spec](docs/spec.md#L10-L20) and [Shot](./shot.png).")
+        bot.messages = [message]
+
+        let linked = try #require(store.linkedFiles(message, target: .bot(botID: bot.id)))
+        #expect(linked.workspaceRoot == nil)
+        #expect(linked.projectDirectories == [projectDir])
+        #expect(linked.libraryDirectory == libraryDir)
+        #expect(store.replyLinkBaseDirectories(message, target: .bot(botID: bot.id)).isEmpty)
+
+        let selection = MessageSelection()
+        selection.show(rows: [message], conversation: UUID(), body: store.transcriptBody) { store.copiedMessage($0, botName: "RemoteBot") }
+        var externallyOpened: [URL] = []
+        let row = MessageView(message: message, actionTarget: .bot(botID: bot.id))
+            .environment(\.openURL, OpenURLAction { externallyOpened.append($0); return .handled })
+        let host = NSHostingView(rootView: ScrollView {
+            row.selectableMessage(message.id, in: selection)
+                .messageSelectionContent(selection)
+        }.environmentObject(store).defaultAppStorage(store.defaults))
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 360, height: 360), styleMask: [.titled], backing: .buffered, defer: false)
+        window.contentView = host
+        defer { window.contentView = nil }
+        host.layoutSubtreeIfNeeded()
+        selection.hoverTranscript(true)
+
+        func runs(in root: NSView) -> [TranscriptTextView] {
+            ((root as? TranscriptTextView).map { [$0] } ?? []) + root.subviews.flatMap(runs)
+        }
+        let contentView = try #require(window.contentView)
+        let view = try #require(runs(in: contentView).first { $0.string.contains("Spec") })
+        view.clicked(onLink: specURL, at: 0)
+
+        let expectedRoute = LinkedBotFile(
+            serverID: server.id,
+            botID: bot.id,
+            path: "\(remoteRoot)/\(bot.id.uuidString.lowercased())/docs/spec.md"
+        ).route
+        try await waitUntil {
+            MockHTTPProtocol.recorded(http.host).contains { $0.url?.absoluteString == "http://\(http.host)\(expectedRoute)" }
+        }
+        let recorded = MockHTTPProtocol.recorded(http.host).compactMap { $0.url?.absoluteString }
+        #expect(recorded.contains("http://\(http.host)/api/workspace"))
+        #expect(!recorded.contains { $0.contains("my-project") || $0.contains("skillshare") })
+        #expect(externallyOpened.isEmpty)
+    }
+
+    @MainActor @Test func schemelessLinkDoesNotFallThroughToOpenURLWhenOpenAttachmentReturnsFalse() throws {
+        var externallyOpened: [URL] = []
+        let message = ChatMessage(role: .assistant, content: "Open [Spec](docs/spec.md), [Bare](/tmp/bare.md), [BadFile](file:docs/spec.md), and [Web](https://example.com/ok).")
+        let selection = MessageSelection()
+        selection.show(rows: [message], conversation: UUID(), body: { $0.content }) {
+            CopiedMessage(author: "Test", date: Date(), text: $0.content)
+        }
+        // No appStoreRef injected -> openAttachment returns false for non-media local files.
+        let view = ProseBlock(
+            text: message.content,
+            replyID: message.id,
+            localMedia: true,
+            baseDirectories: [botWorkspaceURL]
+        ).environment(\.openURL, OpenURLAction { externallyOpened.append($0); return .handled })
+        let host = NSHostingView(rootView: ScrollView {
+            view.selectableMessage(message.id, in: selection)
+                .messageSelectionContent(selection)
+        })
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 360, height: 240), styleMask: [.titled], backing: .buffered, defer: false)
+        window.contentView = host
+        defer { window.contentView = nil }
+        host.layoutSubtreeIfNeeded()
+        selection.hoverTranscript(true)
+
+        func runs(in root: NSView) -> [TranscriptTextView] {
+            ((root as? TranscriptTextView).map { [$0] } ?? []) + root.subviews.flatMap(runs)
+        }
+        let contentView = try #require(window.contentView)
+        let textView = try #require(runs(in: contentView).first { $0.string.contains("Spec") })
+
+        textView.clicked(onLink: try #require(URL(string: "docs/spec.md")), at: 0)
+        textView.clicked(onLink: try #require(URL(string: "/tmp/bare.md")), at: 0)
+        textView.clicked(onLink: try #require(URL(string: "file:docs/spec.md")), at: 0)
+        textView.clicked(onLink: try #require(URL(string: "file:../etc/passwd")), at: 0)
+        #expect(externallyOpened.isEmpty, "scheme-less and malformed file: links must never fall through to SwiftUI openURL")
+
+        let external = try #require(URL(string: "https://example.com/ok"))
+        textView.clicked(onLink: external, at: 0)
+        #expect(externallyOpened == [external])
+    }
+
+    @Test func malformedRelativeFileURLsAreRefusedAndNeverFallThrough() throws {
+        let source = LinkedBotFiles(serverID: "mini-m4", botID: botID, workspaceRoot: workspaceRoot)
+        for raw in ["file:docs/spec.md", "file:../etc/passwd", "file://otherhost/etc/passwd", "file:"] {
+            let url = try #require(URL(string: raw))
+            #expect(ReplyMediaLink.localFileURL(url) == nil, "must not parse as valid local file URL: \(raw)")
+            for isLocal in [false, true] {
+                let action = ReplyLinkAction.resolve(
+                    url,
+                    published: nil,
+                    media: [],
+                    localMedia: isLocal,
+                    linkedFiles: source
+                )
+                if case .refused = action {
+                    // expected
+                } else {
+                    Issue.record("Expected .refused for \(raw) (localMedia=\(isLocal)), got \(action)")
+                }
+            }
+        }
+        for raw in ["file:docs/spec.md", "file:../etc/passwd", "file:"] {
+            let url = try #require(URL(string: raw))
+            #expect(!ExternalLink.canOpenURL(url), "ExternalLink.canOpenURL must reject malformed relative file URL: \(raw)")
+        }
+    }
+
+    @MainActor @Test func missingSkillLibraryLinksReturnLibraryRefusalAndNeverReachRemoteAlertOrOpenURL() throws {
+        let files = ["SKILL.md", "references/guide.md"]
+
+        #expect(
+            ReplyMediaLink.libraryLinkAction(for: try #require(URL(string: "references/guide.md")), currentFile: "SKILL.md", availableFiles: files)
+                == .openFile("references/guide.md")
+        )
+        #expect(
+            ReplyMediaLink.libraryLinkAction(for: try #require(URL(string: "../SKILL.md")), currentFile: "references/guide.md", availableFiles: files)
+                == .openFile("SKILL.md")
+        )
+        #expect(
+            ReplyMediaLink.libraryLinkAction(for: try #require(URL(string: "#overview")), currentFile: "SKILL.md", availableFiles: files)
+                == .ignored
+        )
+        #expect(
+            ReplyMediaLink.libraryLinkAction(for: try #require(URL(string: "https://example.com/guide.md")), currentFile: "SKILL.md", availableFiles: files)
+                == .external
+        )
+
+        for (raw, current, expectedName) in [
+            ("missing.md", "SKILL.md", "missing.md"),
+            ("../missing.md", "references/guide.md", "missing.md"),
+            ("../../etc/passwd", "references/guide.md", "passwd"),
+            ("file:docs/spec.md", "SKILL.md", "spec.md"),
+            ("file:///etc/passwd", "SKILL.md", "passwd"),
+        ] {
+            let url = try #require(URL(string: raw))
+            let action = ReplyMediaLink.libraryLinkAction(for: url, currentFile: current, availableFiles: files)
+            if case .unavailable(let name, let reason) = action {
+                #expect(name == expectedName)
+                #expect(!reason.localizedCaseInsensitiveContains("bot’s machine"))
+                #expect(!reason.localizedCaseInsensitiveContains("publish"))
+            } else {
+                Issue.record("Expected .unavailable for \(raw), got \(action)")
+            }
+        }
+
+        // Verify clicking a broken relative link in MarkdownContent with LibraryPreviewFile's handler
+        // consumes the click with a library refusal and never falls through to ReplyLinkAction or openURL.
+        var externallyOpened: [URL] = []
+        var refusedInLibrary: [(String, String)] = []
+        let message = ChatMessage(role: .assistant, content: "See [Missing](missing.md) and [External](https://example.com/docs).")
+        let selection = MessageSelection()
+        selection.show(rows: [message], conversation: UUID(), body: { $0.content }) {
+            CopiedMessage(author: "Test", date: Date(), text: $0.content)
+        }
+        let view = MarkdownContent(
+            message: message,
+            onLibraryLink: { url in
+                switch ReplyMediaLink.libraryLinkAction(for: url, currentFile: "SKILL.md", availableFiles: files) {
+                case .openFile, .ignored:
+                    return true
+                case .unavailable(let name, let reason):
+                    refusedInLibrary.append((name, reason))
+                    return true
+                case .external:
+                    return false
+                }
+            }
+        ).environment(\.openURL, OpenURLAction { externallyOpened.append($0); return .handled })
+        let host = NSHostingView(rootView: ScrollView {
+            view.selectableMessage(message.id, in: selection)
+                .messageSelectionContent(selection)
+        })
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 360, height: 240), styleMask: [.titled], backing: .buffered, defer: false)
+        window.contentView = host
+        defer { window.contentView = nil }
+        host.layoutSubtreeIfNeeded()
+        selection.hoverTranscript(true)
+
+        func runs(in root: NSView) -> [TranscriptTextView] {
+            ((root as? TranscriptTextView).map { [$0] } ?? []) + root.subviews.flatMap(runs)
+        }
+        let contentView = try #require(window.contentView)
+        let textView = try #require(runs(in: contentView).first { $0.string.contains("Missing") })
+
+        textView.clicked(onLink: try #require(URL(string: "missing.md")), at: 0)
+        #expect(refusedInLibrary.count == 1)
+        #expect(refusedInLibrary.first?.0 == "missing.md")
+        #expect(externallyOpened.isEmpty)
+
+        let external = try #require(URL(string: "https://example.com/docs"))
+        textView.clicked(onLink: external, at: 0)
+        #expect(externallyOpened == [external])
+    }
 }

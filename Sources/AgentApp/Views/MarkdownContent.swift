@@ -244,10 +244,10 @@ struct ProseBlock: View {
                     if let onLibraryLink, onLibraryLink(url) { return true }
                     guard let replyID else {
                         if ReplyMediaLink.isFragmentOnly(url) { return true }
-                        guard url.scheme == nil else { return false }
+                        guard !ExternalLink.canOpenURL(url) else { return false }
                         let raw = url.path(percentEncoded: false)
                         let name = (raw as NSString).lastPathComponent
-                        let display = name.isEmpty ? url.absoluteString : name
+                        let display = name.isEmpty || name == "/" ? url.absoluteString : name
                         if ReplyMediaLink.isEscapingRelativePath(url) {
                             serverOnlyFile = (display, "This link points outside the workspace folder, so SwarmHub will not open it.")
                         } else {
@@ -260,18 +260,18 @@ struct ProseBlock: View {
                                                    linkedFiles: linkedFiles, baseDirectories: baseDirectories, checkExistence: localMedia) {
                     case .publication(let local):
                         let link = media.first { $0.url == local } ?? ReplyMediaLink(url: local, title: local.lastPathComponent)
-                        return openAttachment(link, replyID: replyID)
+                        return openAttachmentOrConsume(link, originalURL: url, replyID: replyID)
                     case .media(let file):
                         if localMedia {
                             let link = media.first(where: { $0.url == file }) ?? ReplyMediaLink(url: file, title: file.lastPathComponent)
-                            return openAttachment(link, replyID: replyID)
+                            return openAttachmentOrConsume(link, originalURL: url, replyID: replyID)
                         } else if let linked = linkedFiles?.file(forLink: url) ?? linkedFiles?.file(forLink: file) {
                             openLinked(linked)
                         } else {
                             serverOnlyFile = (file.lastPathComponent, nil)
                         }
                     case .localFile(let file):
-                        return openAttachment(ReplyMediaLink(url: file, title: file.lastPathComponent), replyID: replyID)
+                        return openAttachmentOrConsume(ReplyMediaLink(url: file, title: file.lastPathComponent), originalURL: url, replyID: replyID)
                     case .linked(let file):
                         openLinked(file)
                     case .serverOnly(let name):
@@ -281,8 +281,17 @@ struct ProseBlock: View {
                     case .ignored:
                         return true
                     case .none:
-                        guard localMedia, let file = ReplyMediaLink.localFileURL(url) else { return false }
-                        return openAttachment(ReplyMediaLink(url: file, title: file.lastPathComponent), replyID: replyID)
+                        if localMedia, let file = ReplyMediaLink.localFileURL(url) {
+                            return openAttachmentOrConsume(ReplyMediaLink(url: file, title: file.lastPathComponent), originalURL: url, replyID: replyID)
+                        }
+                        if !ExternalLink.canOpenURL(url) {
+                            let raw = url.path(percentEncoded: false)
+                            let name = (raw as NSString).lastPathComponent
+                            let display = name.isEmpty || name == "/" ? url.absoluteString : name
+                            serverOnlyFile = (display, "SwarmHub cannot open this link.")
+                            return true
+                        }
+                        return false
                     }
                     return true
                 }
@@ -358,6 +367,15 @@ struct ProseBlock: View {
                 UnavailableReplyAttachmentSheet()
             }
         }
+    }
+
+    private func openAttachmentOrConsume(_ link: ReplyMediaLink, originalURL url: URL, replyID: UUID) -> Bool {
+        if openAttachment(link, replyID: replyID) { return true }
+        guard !ExternalLink.canOpenURL(url) else { return false }
+        let name = link.url.lastPathComponent
+        let display = name.isEmpty || name == "/" ? url.absoluteString : name
+        serverOnlyFile = (display, "SwarmHub could not open this file link.")
+        return true
     }
 
     private func openAttachment(_ link: ReplyMediaLink, replyID: UUID) -> Bool {

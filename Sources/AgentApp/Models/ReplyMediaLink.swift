@@ -111,31 +111,73 @@ struct ReplyMediaLink: Identifiable {
         return resolved
     }
 
+    /// How clicking a link inside a skill/agent library preview should be handled.
+    enum LibraryLinkAction: Equatable, Sendable {
+        /// Another file in the same library item (e.g. `references/guide.md`).
+        case openFile(String)
+        /// An in-document `#anchor` link.
+        case ignored
+        /// A relative, escaping, or non-external link that cannot be opened in this library preview.
+        case unavailable(name: String, reason: String)
+        /// A valid external link (e.g. `https://...`) handled by the default opener.
+        case external
+    }
+
+    /// Resolves a link inside a skill/agent library preview against `currentFile`'s folder,
+    /// staying inside the library item's file list (`availableFiles`) and refusing traversal or missing relative links
+    /// with a library-appropriate message instead of falling through to bot reply link handling.
+    static func libraryLinkAction(for url: URL, currentFile: String?, availableFiles: [String]) -> LibraryLinkAction {
+        if isFragmentOnly(url) { return .ignored }
+        let raw = url.path(percentEncoded: false)
+        let lastComponent = (raw as NSString).lastPathComponent
+        let display = lastComponent.isEmpty || lastComponent == "/" ? url.absoluteString : lastComponent
+
+        if url.scheme == nil && url.host == nil && !url.absoluteString.hasPrefix("//") {
+            guard url.query == nil, !raw.isEmpty, !raw.hasPrefix("/"),
+                  !raw.contains("\0"), !raw.contains("\\"), !raw.hasSuffix("/") else {
+                return .unavailable(name: display, reason: "This file is not in this library item.")
+            }
+            var baseParts: [String] = []
+            if let currentFile, !currentFile.isEmpty {
+                let currentParts = currentFile.split(separator: "/", omittingEmptySubsequences: true).map(String.init)
+                if currentParts.count > 1 {
+                    baseParts = Array(currentParts.dropLast())
+                }
+            }
+            for segment in raw.split(separator: "/", omittingEmptySubsequences: true) {
+                if segment == "." { continue }
+                if segment == ".." {
+                    guard !baseParts.isEmpty else {
+                        return .unavailable(name: display, reason: "This link points outside this library item, so SwarmHub will not open it.")
+                    }
+                    baseParts.removeLast()
+                } else {
+                    baseParts.append(String(segment))
+                }
+            }
+            guard !baseParts.isEmpty else {
+                return .unavailable(name: display, reason: "This file is not in this library item.")
+            }
+            let target = baseParts.joined(separator: "/")
+            if let match = availableFiles.first(where: { $0 == target }) {
+                return .openFile(match)
+            }
+            return .unavailable(name: display, reason: "This file is not in this library item.")
+        }
+
+        if url.isFileURL || !ExternalLink.canOpenURL(url) {
+            return .unavailable(name: display, reason: "SwarmHub cannot open this link from a library preview.")
+        }
+        return .external
+    }
+
     /// Resolves a relative link inside a skill/agent library preview against `currentFile`'s folder,
     /// staying inside the library item's file list (`availableFiles`) and refusing traversal outside it.
     static func resolveLibraryFile(_ url: URL, currentFile: String?, availableFiles: [String]) -> String? {
-        guard url.scheme == nil, url.host == nil, url.query == nil, !url.absoluteString.hasPrefix("//") else { return nil }
-        let raw = url.path(percentEncoded: false)
-        guard !raw.isEmpty, !raw.hasPrefix("/"), !raw.contains("\0"), !raw.contains("\\"), !raw.hasSuffix("/") else { return nil }
-        var baseParts: [String] = []
-        if let currentFile, !currentFile.isEmpty {
-            let currentParts = currentFile.split(separator: "/", omittingEmptySubsequences: true).map(String.init)
-            if currentParts.count > 1 {
-                baseParts = Array(currentParts.dropLast())
-            }
+        if case .openFile(let target) = libraryLinkAction(for: url, currentFile: currentFile, availableFiles: availableFiles) {
+            return target
         }
-        for segment in raw.split(separator: "/", omittingEmptySubsequences: true) {
-            if segment == "." { continue }
-            if segment == ".." {
-                guard !baseParts.isEmpty else { return nil }
-                baseParts.removeLast()
-            } else {
-                baseParts.append(String(segment))
-            }
-        }
-        guard !baseParts.isEmpty else { return nil }
-        let target = baseParts.joined(separator: "/")
-        return availableFiles.first { $0 == target }
+        return nil
     }
 
     /// The media links in the prose; `anyFile` also keeps links to other local files (pages, documents).

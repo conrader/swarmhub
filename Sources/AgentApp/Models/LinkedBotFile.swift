@@ -41,7 +41,8 @@ struct LinkedBotFiles: Equatable, Sendable {
             return LinkedBotFile(serverID: serverID, botID: botID, path: local.path(percentEncoded: false))
         }
         guard let relative = ReplyMediaLink.relativeFilePath(url) else { return nil }
-        if let resolved = ReplyMediaLink.resolvedFileURL(url, relativeTo: resolutionDirectories) {
+        if let workspace = botWorkspaceDirectory,
+           let resolved = ReplyMediaLink.resolvedFileURL(url, relativeTo: workspace) {
             return LinkedBotFile(serverID: serverID, botID: botID, path: resolved.path(percentEncoded: false))
         }
         return LinkedBotFile(serverID: serverID, botID: botID, path: relative)
@@ -119,7 +120,9 @@ enum ReplyLinkAction: Equatable {
         if ReplyMediaLink.isFragmentOnly(url) {
             return .ignored
         }
-        let resolvedBases = baseDirectories.isEmpty ? (linkedFiles?.resolutionDirectories ?? []) : baseDirectories
+        let resolvedBases = baseDirectories.isEmpty
+            ? (localMedia ? (linkedFiles?.resolutionDirectories ?? []) : (linkedFiles?.botWorkspaceDirectory.map { [$0] } ?? []))
+            : baseDirectories
         if let item = published?.publication(forLink: url) {
             let local = ReplyMediaLink.resolvedFileURL(url, relativeTo: resolvedBases, checkExistence: checkExistence)
                 ?? URL(fileURLWithPath: "/" + (ReplyMediaLink.relativeFilePath(url) ?? item.title), isDirectory: false)
@@ -141,11 +144,14 @@ enum ReplyLinkAction: Equatable {
             return linkedFiles?.file(forLink: url).map(Self.linked) ?? .serverOnly(name.isEmpty ? relative : name)
         }
         guard !localMedia, let local = ReplyMediaLink.localFileURL(url) else {
-            if url.scheme == nil && ReplyMediaLink.localFileURL(url) == nil {
+            if ReplyMediaLink.localFileURL(url) == nil && (url.isFileURL || !ExternalLink.canOpenURL(url)) {
                 let raw = url.path(percentEncoded: false)
                 let name = (raw as NSString).lastPathComponent
-                return .refused(name: name.isEmpty ? url.absoluteString : name,
-                                reason: "SwarmHub cannot open this relative link.")
+                let display = name.isEmpty || name == "/" ? url.absoluteString : name
+                let reason = url.isFileURL
+                    ? "SwarmHub cannot open this file link."
+                    : "SwarmHub cannot open this relative link."
+                return .refused(name: display, reason: reason)
             }
             return .none
         }

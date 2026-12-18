@@ -8,7 +8,7 @@ import SwiftUI
 
     /// macOS `NSWorkspace.shared.open` fails with `OSStatus -50` (`paramErr`) when given a scheme-less relative URL
     /// or malformed URL. Only URLs with a valid scheme and target may leave the app.
-    static func canOpenURL(_ url: URL) -> Bool {
+    nonisolated static func canOpenURL(_ url: URL) -> Bool {
         guard let rawScheme = url.scheme?.trimmingCharacters(in: .whitespacesAndNewlines),
               !rawScheme.isEmpty,
               let first = rawScheme.unicodeScalars.first,
