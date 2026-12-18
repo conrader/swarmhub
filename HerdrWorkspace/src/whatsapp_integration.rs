@@ -7997,7 +7997,15 @@ mod tests {
         let reader = make_bot("AttachReader");
         {
             let db = history.db().unwrap();
+            insert_bot_row(&db, &sender);
+            insert_bot_row(&db, &drafter);
+            insert_bot_row(&db, &reader);
             insert_account(&db, account_id, true, false);
+            db.execute(
+                "UPDATE whatsapp_accounts SET jid = '15550008888:1@s.whatsapp.net', phone_number = '+15550008888' WHERE id = ?1",
+                [account_id],
+            )
+            .unwrap();
             set_grant(&db, account_id, "AttachSender", "read_send", false);
             set_grant(&db, account_id, "AttachDrafter", "read_draft", false);
             set_grant(&db, account_id, "AttachReader", "read", false);
