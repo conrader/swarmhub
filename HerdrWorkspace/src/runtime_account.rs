@@ -187,12 +187,37 @@ async fn opencode_status() -> Option<Account> {
     result
 }
 
+fn antigravity_status_command(home: Option<&std::path::Path>) -> tokio::process::Command {
+    let mut command = tokio::process::Command::from(crate::antigravity_agent::agy_command(home));
+    command
+        .args(["login", "--status"])
+        .env("BROWSER", "/usr/bin/true")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    command
+}
+
 async fn antigravity_status(home: Option<&std::path::Path>) -> Account {
+    let managed_root = std::env::var_os("SWARMHUB_AGY_ROOT").map(std::path::PathBuf::from);
+    antigravity_status_with_root(home, managed_root.as_deref()).await
+}
+
+async fn antigravity_status_with_root(
+    home: Option<&std::path::Path>,
+    managed_root: Option<&std::path::Path>,
+) -> Account {
+    if let Some(root) = managed_root
+        && !crate::ai_accounts::agy_signed_in(root)
+    {
+        return Account::signed_out();
+    }
     match crate::antigravity_agent::supports_login_flag(home, "--status").await {
         None => return Account::default(),
         Some(false) => {
-            if let Some(root) = std::env::var_os("SWARMHUB_AGY_ROOT") {
-                return if crate::ai_accounts::agy_signed_in(std::path::Path::new(&root)) {
+            if let Some(root) = managed_root {
+                return if crate::ai_accounts::agy_signed_in(root) {
                     Account::default()
                 } else {
                     Account::signed_out()
@@ -203,12 +228,7 @@ async fn antigravity_status(home: Option<&std::path::Path>) -> Account {
         Some(true) => {}
     }
     // The CLI knows which session is active. Discard all account details.
-    let mut command = tokio::process::Command::from(crate::antigravity_agent::agy_command(home));
-    command.args(["login", "--status"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .kill_on_drop(true);
+    let mut command = antigravity_status_command(home);
     match tokio::time::timeout(Duration::from_secs(6), command.status()).await {
         Ok(Ok(status)) if status.success() => Account::signed_in(None),
         Ok(Ok(status)) if status.code() == Some(1) => Account::signed_out(),
@@ -449,5 +469,41 @@ mod tests {
         let unified = cli.join("antigravity-oauth-token-unified");
         std::fs::write(unified, b"x").unwrap();
         assert_eq!(Account::antigravity(Some(home.path())), Account::default());
+    }
+
+    #[test]
+    fn antigravity_status_command_disables_browser() {
+        let cmd = antigravity_status_command(None);
+        let env_of = |key: &str| {
+            cmd.as_std()
+                .get_envs()
+                .find(|(k, _)| *k == std::ffi::OsStr::new(key))
+                .and_then(|(_, v)| v)
+                .map(|v| v.to_string_lossy().into_owned())
+        };
+        assert_eq!(env_of("AGY_RAW").as_deref(), Some("1"));
+        assert_eq!(env_of("BROWSER").as_deref(), Some("/usr/bin/true"));
+    }
+
+    #[tokio::test]
+    async fn antigravity_status_fails_closed_for_unsigned_managed_root_without_spawning() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("account");
+        let marker = dir.path().join("spawned");
+        std::fs::create_dir_all(root.join(".gemini/antigravity-cli")).unwrap();
+        let local_bin = root.join(".local/bin");
+        std::fs::create_dir_all(&local_bin).unwrap();
+        let fake_agy = local_bin.join("agy");
+        std::fs::write(
+            &fake_agy,
+            format!("#!/bin/sh\ntouch \"{}\"\nexit 0\n", marker.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_agy, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let account = antigravity_status_with_root(Some(&root), Some(&root)).await;
+        assert_eq!(account, Account::signed_out());
+        assert!(!marker.exists(), "agy must not be spawned when managed root lacks a non-empty token");
     }
 }

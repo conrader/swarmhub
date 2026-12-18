@@ -229,6 +229,7 @@ pub(crate) fn environment(
         let keep = match name.as_ref() {
             "PATH" | "LANG" | "USER" => true,
             "HOME" => runner != Runner::Codex,
+            "AGY_CLI_FORCE_FILE_TOKEN_STORAGE" => runner == Runner::Antigravity,
             _ => name.starts_with("LC_"),
         };
         if keep {
@@ -249,6 +250,10 @@ pub(crate) fn environment(
             out.insert((*key).into(), (*value).into());
         }
     }
+    if runner == Runner::Antigravity {
+        out.insert("AGY_RAW".into(), "1".into());
+    }
+    out.insert("BROWSER".into(), "/usr/bin/true".into());
     if runner == Runner::Codex {
         match codex_home {
             Some(home) => out.insert("CODEX_HOME".into(), home.into()),
@@ -348,6 +353,9 @@ pub(crate) async fn run(
                 }
                 (Runner::Antigravity, ModelAgent::Antigravity) => {
                     let root = Path::new(env.get("SWARMHUB_AGY_ROOT")?);
+                    if !crate::ai_accounts::agy_signed_in(root) {
+                        return None;
+                    }
                     if cfg!(target_os = "macos") {
                         let home = crate::ai_accounts::agy_real_home().ok()?;
                         crate::ai_accounts::prepare_agy_home(root, &home).ok()?;
@@ -854,16 +862,56 @@ mod tests {
     async fn managed_agy_quick_ack_uses_shadow_home_without_mount() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("account");
+        let marker = dir.path().join("spawned");
         crate::service::private_folder(&root.join(".gemini")).unwrap();
         std::fs::write(root.join(".swarmhub-antigravity"), "").unwrap();
         let env = BTreeMap::from([
             ("SWARMHUB_AI_ACCOUNT_TEMPLATE", "swarmhub-agy-123456abcdef"),
             ("SWARMHUB_AGY_ROOT", root.to_str().unwrap()),
         ]);
-        let p = script(dir.path(), r#"[ -f "$HOME/.swarmhub-antigravity" ] &&
-            [ "$AGY_CLI_FORCE_FILE_TOKEN_STORAGE" = 1 ] && echo isolated"#);
+        let body = format!(
+            r#"touch "{}"
+[ -f "$HOME/.swarmhub-antigravity" ] &&
+[ "$AGY_CLI_FORCE_FILE_TOKEN_STORAGE" = 1 ] &&
+[ "$AGY_RAW" = 1 ] &&
+[ "$BROWSER" = /usr/bin/true ] && echo isolated"#,
+            marker.display()
+        );
+        // Unsigned-in managed account (no token file, then 0-byte token file) must fail closed without spawning agy.
+        let p = script(dir.path(), &body);
+        assert_eq!(run(p, Runner::Antigravity, vec![], &env, "", Duration::from_secs(5)).await, None);
+        assert!(!marker.exists(), "agy must not be spawned for unsigned-in managed account");
+
+        let cli = root.join(".gemini/antigravity-cli");
+        std::fs::create_dir_all(&cli).unwrap();
+        std::fs::write(cli.join("antigravity-oauth-token-unified"), b"").unwrap();
+        let p = script(dir.path(), &body);
+        assert_eq!(run(p, Runner::Antigravity, vec![], &env, "", Duration::from_secs(5)).await, None);
+        assert!(!marker.exists(), "agy must not be spawned for empty token file");
+
+        std::fs::write(cli.join("antigravity-oauth-token-unified"), b"token").unwrap();
+        let p = script(dir.path(), &body);
         let got = run(p, Runner::Antigravity, vec![], &env, "", Duration::from_secs(5)).await;
         assert_eq!(got.as_deref(), Some("isolated"));
+        assert!(marker.exists());
+    }
+
+    #[test]
+    fn antigravity_environment_sets_headless_browser_raw_and_preserves_file_storage() {
+        let inherited = [
+            ("PATH", "/bin"),
+            ("HOME", "/real"),
+            ("BROWSER", "/usr/bin/open"),
+            ("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "1"),
+        ]
+        .map(|(k, v)| (OsString::from(k), OsString::from(v)));
+        let template = BTreeMap::from([("BROWSER", "/Applications/Chrome")]);
+        let agy = environment(Runner::Antigravity, inherited, &[], &template, Path::new("/tmp/t"), None);
+        let get = |k: &str| agy.get(OsStr::new(k)).map(|v| v.to_string_lossy().into_owned());
+        assert_eq!(get("HOME").as_deref(), Some("/real"));
+        assert_eq!(get("AGY_RAW").as_deref(), Some("1"));
+        assert_eq!(get("AGY_CLI_FORCE_FILE_TOKEN_STORAGE").as_deref(), Some("1"));
+        assert_eq!(get("BROWSER").as_deref(), Some("/usr/bin/true"));
     }
 
     #[tokio::test]

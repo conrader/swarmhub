@@ -213,17 +213,70 @@ pub(crate) async fn run_custom_distiller_with_timeout(
     parse_distilled_json(&stdout).ok_or_else(|| "distiller output was not valid JSON".into())
 }
 
-async fn run_cli_prompt(bin: &str, base_args: &[&str], prompt: &str) -> Result<String, String> {
-    if is_forbidden_cli(bin) {
-        return Err("forbidden Claude CLI".into());
-    }
+fn cli_prompt_command_with_agy_root(
+    bin: &str,
+    base_args: &[&str],
+    prompt: &str,
+    managed_agy_root: Option<&Path>,
+    real_home: Option<&Path>,
+) -> Result<tokio::process::Command, String> {
+    let base = Path::new(bin)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(bin)
+        .to_ascii_lowercase();
     let mut cmd = tokio::process::Command::new(bin);
-    cmd.args(base_args)
-        .arg(prompt)
+    cmd.args(base_args).arg(prompt);
+    if base == "agy" {
+        if let Some(root) = managed_agy_root {
+            if !crate::ai_accounts::agy_signed_in(root) {
+                return Err("managed Antigravity account is not signed in".into());
+            }
+            if cfg!(target_os = "macos") {
+                let home = match real_home {
+                    Some(home) => home.to_path_buf(),
+                    None => crate::ai_accounts::agy_real_home()
+                        .map_err(|e| format!("managed Antigravity home error: {e}"))?,
+                };
+                crate::ai_accounts::prepare_agy_home(root, &home)
+                    .map_err(|e| format!("managed Antigravity home error: {e}"))?;
+                cmd.env("SWARMHUB_AGY_REAL_HOME", &home);
+            } else if let Some(mut mount) = crate::ai_accounts::agy_mount(root)
+                .map_err(|e| format!("managed Antigravity mount error: {e}"))?
+            {
+                mount.arg(bin).args(base_args).arg(prompt);
+                cmd = tokio::process::Command::from(mount);
+                cmd.env("SWARMHUB_AGY_MOUNTED", "1");
+            }
+            cmd.env("HOME", root)
+                .env("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "1");
+        }
+        cmd.env("AGY_RAW", "1");
+    }
+    cmd.env("BROWSER", "/usr/bin/true")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    Ok(cmd)
+}
+
+fn cli_prompt_command(
+    bin: &str,
+    base_args: &[&str],
+    prompt: &str,
+) -> Result<tokio::process::Command, String> {
+    let managed_agy_root = std::env::var_os("SWARMHUB_AGY_ROOT")
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from);
+    cli_prompt_command_with_agy_root(bin, base_args, prompt, managed_agy_root.as_deref(), None)
+}
+
+async fn run_cli_prompt(bin: &str, base_args: &[&str], prompt: &str) -> Result<String, String> {
+    if is_forbidden_cli(bin) {
+        return Err("forbidden Claude CLI".into());
+    }
+    let mut cmd = cli_prompt_command(bin, base_args, prompt)?;
     let output = tokio::time::timeout(Duration::from_secs(90), cmd.output())
         .await
         .map_err(|_| "CLI timed out".to_owned())?
@@ -504,4 +557,101 @@ pub(crate) fn render_wiki_markdown(
     }
 
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn env_of(cmd: &tokio::process::Command, key: &str) -> Option<String> {
+        cmd.as_std()
+            .get_envs()
+            .find(|(k, _)| *k == std::ffi::OsStr::new(key))
+            .and_then(|(_, v)| v)
+            .map(|v| v.to_string_lossy().into_owned())
+    }
+
+    #[test]
+    fn cli_prompt_command_sets_headless_browser_and_agy_raw() {
+        let agy = cli_prompt_command_with_agy_root(
+            "/Users/ada/.local/bin/agy",
+            &["--non-interactive", "--prompt"],
+            "hello",
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(env_of(&agy, "BROWSER").as_deref(), Some("/usr/bin/true"));
+        assert_eq!(env_of(&agy, "AGY_RAW").as_deref(), Some("1"));
+        assert_eq!(env_of(&agy, "AGY_CLI_FORCE_FILE_TOKEN_STORAGE"), None);
+
+        let codex = cli_prompt_command_with_agy_root(
+            "/usr/local/bin/codex",
+            &["exec"],
+            "hello",
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(env_of(&codex, "BROWSER").as_deref(), Some("/usr/bin/true"));
+        assert_eq!(env_of(&codex, "AGY_RAW"), None);
+    }
+
+    #[test]
+    fn cli_prompt_command_prepares_managed_agy_home_and_fails_closed_when_unsigned_in() {
+        let scratch = tempfile::tempdir().unwrap();
+        let real_home = scratch.path().join("host-home");
+        std::fs::create_dir(&real_home).unwrap();
+        std::fs::create_dir(real_home.join(".local")).unwrap();
+
+        let root = scratch.path().join("managed-agy");
+        crate::service::private_folder(&root.join(".gemini")).unwrap();
+        std::fs::write(root.join(".swarmhub-antigravity"), "").unwrap();
+
+        // Unsigned-in managed account fails closed without preparing or spawning.
+        let err = cli_prompt_command_with_agy_root(
+            "/Users/ada/.local/bin/agy",
+            &["--non-interactive", "--prompt"],
+            "hello",
+            Some(&root),
+            Some(&real_home),
+        )
+        .unwrap_err();
+        assert!(err.contains("not signed in"), "unexpected error: {err}");
+
+        // Signed-in managed account prepares home (on macOS) and sets HOME + file token storage.
+        let cli_dir = root.join(".gemini/antigravity-cli");
+        std::fs::create_dir(&cli_dir).unwrap();
+        std::fs::write(cli_dir.join("antigravity-oauth-token-unified"), "synthetic-token")
+            .unwrap();
+
+        let cmd = cli_prompt_command_with_agy_root(
+            "/Users/ada/.local/bin/agy",
+            &["--non-interactive", "--prompt"],
+            "hello",
+            Some(&root),
+            Some(&real_home),
+        )
+        .unwrap();
+        assert_eq!(
+            env_of(&cmd, "HOME").as_deref(),
+            Some(root.to_string_lossy().as_ref())
+        );
+        assert_eq!(
+            env_of(&cmd, "AGY_CLI_FORCE_FILE_TOKEN_STORAGE").as_deref(),
+            Some("1")
+        );
+        assert_eq!(env_of(&cmd, "BROWSER").as_deref(), Some("/usr/bin/true"));
+        assert_eq!(env_of(&cmd, "AGY_RAW").as_deref(), Some("1"));
+        if cfg!(target_os = "macos") {
+            assert_eq!(
+                env_of(&cmd, "SWARMHUB_AGY_REAL_HOME").as_deref(),
+                Some(real_home.to_string_lossy().as_ref())
+            );
+            assert_eq!(
+                root.join(".local").read_link().unwrap(),
+                real_home.join(".local")
+            );
+        }
+    }
 }
