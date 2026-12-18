@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.8.221 (build 255)
+
+- Cuts human-turn silence before bot replies with tighter 20s/25s human turn-guard soft thresholds when no helper is active.
+- Updates bot standing instructions to offload step 1 of multi-step research, scans, or builds to SwarmHub helpers and reply quickly.
+- Returns non-review `helper start --after` socket requests immediately after persisting the helper and follow-up so parent bots no longer stall waiting for helper terminal startup.
+- Pairs with workspace server 0.2.128.
+
 ## 0.8.220 (build 254)
 
 - Adds direct WhatsApp sending with per-bot `read_send` and `send_only` access grants, the `whatsapp_send` MCP tool and CLI command, and Mac/iOS Integrations Hub grant controls.
