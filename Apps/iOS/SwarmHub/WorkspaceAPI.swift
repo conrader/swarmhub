@@ -425,6 +425,7 @@ struct HistoryPage: Codable, Sendable, Equatable {
     }
     let items: [Item]
     let before: Int?
+    var more: Bool? = nil
 }
 
 struct BotHistory: Decodable, Sendable {

@@ -321,6 +321,7 @@ fn newest_session_for_agent(
                AND j.created_ms IS NOT NULL
                AND (j.parent_bot_id IS NULL OR j.parent_bot_id = ?2)
                AND NOT EXISTS (SELECT 1 FROM helpers h WHERE h.launch = j.id)
+               AND NOT EXISTS (SELECT 1 FROM warm_launches w WHERE w.launch = j.id AND w.first_task_ms IS NULL)
              ORDER BY j.id DESC
              LIMIT 1",
         )?
@@ -340,10 +341,12 @@ fn newest_session_for_agent(
            AND j.created_ms IS NOT NULL
            AND (j.parent_bot_id IS NULL OR j.parent_bot_id = ?2)
            AND NOT EXISTS (SELECT 1 FROM helpers h WHERE h.launch = j.id)
+           AND NOT EXISTS (SELECT 1 FROM warm_launches w WHERE w.launch = j.id AND w.first_task_ms IS NULL)
            AND (j.reply_for IS NULL OR NOT EXISTS (
                SELECT 1 FROM journal hl
                WHERE hl.launch_key = j.reply_for
                  AND (EXISTS (SELECT 1 FROM helpers h WHERE h.launch = hl.id)
+                      OR EXISTS (SELECT 1 FROM warm_launches w WHERE w.launch = hl.id AND w.first_task_ms IS NULL)
                       OR (hl.parent_bot_id IS NOT NULL AND hl.parent_bot_id != ?2))
            ))
            AND NOT EXISTS (
@@ -354,6 +357,7 @@ fn newest_session_for_agent(
                  AND hl.address = j.address
                  AND hl.created_ms = j.created_ms
                  AND (EXISTS (SELECT 1 FROM helpers h WHERE h.launch = hl.id)
+                      OR EXISTS (SELECT 1 FROM warm_launches w WHERE w.launch = hl.id AND w.first_task_ms IS NULL)
                       OR (hl.parent_bot_id IS NOT NULL AND hl.parent_bot_id != ?2))
            )
          ORDER BY j.id DESC
@@ -882,7 +886,7 @@ fn history_payload(db: &rusqlite::Connection, query: &HistoryQuery) -> rusqlite:
         .include_person
         .as_deref()
         .is_some_and(|v| !v.is_empty() && v != "0" && !v.eq_ignore_ascii_case("false"));
-    let compact = bot.is_some()
+    let compact = bot.as_deref().is_some_and(|b| !b.is_empty())
         && query
             .compact
             .as_deref()
@@ -3867,5 +3871,115 @@ mod tests {
         assert_eq!(cards.len(), 1);
         assert_eq!(cards[0]["bot"], jarvis);
         assert_eq!(cards[0]["question"], "Ship Jarvis?");
+    }
+
+    #[test]
+    fn directory_excludes_unpromoted_warm_launches_from_latest_session() {
+        let (_scratch, history) = testing::journal(&["Jarvis", "Standby"]);
+        let db = history.db().unwrap();
+        let jarvis = super::super::one(&db, &testing::id_of("Jarvis")).unwrap().unwrap();
+        let standby = super::super::one(&db, &testing::id_of("Standby")).unwrap().unwrap();
+
+        // Real prior conversation session for Jarvis.
+        db.execute(
+            "INSERT INTO journal (id, launch_key, core_id, address, created_ms, agent, kind, state, text, at_ms, parent_bot_id)
+             VALUES (20, 'lk-real', 'core-a', 't-real', 2000, ?1, 'task', 'sent', 'Hello', 2000, ?2)",
+            params![&jarvis.agent_name, &jarvis.id],
+        )
+        .unwrap();
+        // Newer standby warm launch for Jarvis (unpromoted: first_task_ms IS NULL).
+        db.execute(
+            "INSERT INTO journal (id, launch_key, core_id, address, created_ms, agent, kind, state, text, at_ms, parent_bot_id)
+             VALUES (40, 'lk-warm', 'core-a', 't-warm', 4000, ?1, 'task', 'sent', '', 4000, ?2)",
+            params![&jarvis.agent_name, &jarvis.id],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO warm_launches (launch, started_ms, instructions, hints)
+             VALUES (40, 4000, '', '[]')",
+            [],
+        )
+        .unwrap();
+        // Bot with ONLY an unpromoted warm launch must not report any latest_session.
+        db.execute(
+            "INSERT INTO journal (id, launch_key, core_id, address, created_ms, agent, kind, state, text, at_ms, parent_bot_id)
+             VALUES (50, 'lk-standby', 'core-a', 't-standby', 5000, ?1, 'task', 'sent', '', 5000, ?2)",
+            params![&standby.agent_name, &standby.id],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO warm_launches (launch, started_ms, instructions, hints)
+             VALUES (50, 5000, '', '[]')",
+            [],
+        )
+        .unwrap();
+
+        let dir = directory(&db).unwrap();
+        let bots = dir["bots"].as_array().unwrap();
+        let j_view = bots.iter().find(|b| b["id"] == jarvis.id).unwrap();
+        assert_eq!(
+            j_view["latest_session"],
+            json!({"core": "core-a", "address": "t-real", "created_ms": 2000})
+        );
+        let s_view = bots.iter().find(|b| b["id"] == standby.id).unwrap();
+        assert!(s_view.get("latest_session").is_none());
+
+        // Once the warm launch receives its first task (promoted), it becomes latest_session.
+        db.execute("UPDATE warm_launches SET first_task_ms = 4500 WHERE launch = 40", [])
+            .unwrap();
+        let dir_after = directory(&db).unwrap();
+        let bots_after = dir_after["bots"].as_array().unwrap();
+        let j_after = bots_after.iter().find(|b| b["id"] == jarvis.id).unwrap();
+        assert_eq!(
+            j_after["latest_session"],
+            json!({"core": "core-a", "address": "t-warm", "created_ms": 4000})
+        );
+    }
+
+    #[test]
+    fn empty_bot_with_compact_returns_full_fleet_payload() {
+        let (_scratch, history) = testing::journal(&["Jarvis", "Infra"]);
+        let db = history.db().unwrap();
+        let jarvis = testing::id_of("Jarvis");
+        let infra = testing::id_of("Infra");
+        let now = crate::history::now();
+
+        db.execute(
+            "INSERT INTO journal (id, core_id, address, created_ms, agent, kind, state, text, at_ms)
+             VALUES (100, 'c', 't1', 1, 'j', 'reply', 'received', 'q1', ?1),
+                    (101, 'c', 't2', 2, 'i', 'reply', 'received', 'q2', ?1)",
+            [now],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO bot_cards (bot, reply, card, kind, state, posted_ms, kept, question, options)
+             VALUES (?1, 100, 0, 'choice', 'open', ?3, 0, 'Ship Jarvis?', 'Yes\nNo'),
+                    (?2, 101, 0, 'choice', 'open', ?3, 0, 'Ship Infra?', 'Yes\nNo')",
+            params![&jarvis, &infra, now],
+        )
+        .unwrap();
+
+        let full = history_payload(
+            &db,
+            &HistoryQuery {
+                bot: Some(String::new()),
+                kind: None,
+                after: None,
+                before: None,
+                limit: Some(50),
+                include_person: None,
+                compact: Some("1".into()),
+            },
+        )
+        .unwrap();
+
+        // Empty `?bot=&compact=1` must NOT enter compact mode: fleet-wide fields and all cards are returned.
+        assert!(full.get("goals").is_some());
+        assert!(full.get("missions").is_some());
+        assert!(full.get("sleeping_bots").is_some());
+        assert!(full.get("quota_fallbacks").is_some());
+        assert!(full.get("bot_revisions").is_some());
+        let cards = full["cards"].as_array().unwrap();
+        assert_eq!(cards.len(), 2);
     }
 }

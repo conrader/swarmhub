@@ -191,6 +191,8 @@ pub struct Archive {
 pub struct Page {
     pub items: Vec<Item>,
     pub before: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub more: Option<bool>,
 }
 
 impl Item {
@@ -823,24 +825,43 @@ impl History {
         if let Some(after_id) = after
             && before.is_none()
         {
+            // Fetch up to `limit + 1` newest rows strictly after `after_id` (DESC), then reverse to ASC.
+            // When `<= limit` rows exist, returns every newer row contiguously (`more: Some(false)`, `before: None`).
+            // When `> limit` rows exist (large offline gap), returns the newest `limit` tail immediately with
+            // `more: Some(true)` and `before: Some(oldest_returned_id)` so clients jump straight to the latest
+            // messages without crawling `limit` rows at a time.
             let mut statement = db.prepare(&format!(
                 "{select_cols}
                  WHERE core_id=?1 AND address=?2 AND created_ms=?3 AND journal.id>?4 AND {}
-                 ORDER BY journal.id ASC LIMIT ?5",
+                 ORDER BY journal.id DESC LIMIT ?5",
                 crate::warm::SHOWN
             ))?;
             let mut items = statement
                 .query_map(
-                    params![core_id, address, created, after_id, limit as i64],
+                    params![core_id, address, created, after_id, (limit + 1) as i64],
                     item,
                 )?
                 .collect::<Result<Vec<_>, _>>()?;
+            let more = items.len() > limit;
+            if more {
+                items.pop();
+            }
+            items.reverse();
+            let gap_before = if more {
+                items.first().map(|item| item.id)
+            } else {
+                None
+            };
             if !items.is_empty() {
                 populate_task_files(db, &mut items)?;
                 populate_proposals(db, &mut items)?;
                 populate_reply_links(db, &mut items)?;
             }
-            return Ok(Page { items, before: None });
+            return Ok(Page {
+                items,
+                before: gap_before,
+                more: Some(more),
+            });
         }
         let mut statement = db.prepare(&format!(
             "{select_cols}
@@ -3070,7 +3091,11 @@ fn chronological_page_with_limit(mut items: Vec<Item>, limit: usize) -> Page {
         None
     };
     items.reverse();
-    Page { items, before }
+    Page {
+        items,
+        before,
+        more: None,
+    }
 }
 
 pub(crate) fn private_directory() -> Result<PathBuf, Box<dyn std::error::Error>> {
@@ -4687,10 +4712,62 @@ mod tests {
         let ids: Vec<i64> = delta.items.iter().map(|i| i.id).collect();
         assert_eq!(ids, vec![48, 49, 50]);
         assert_eq!(delta.before, None);
+        assert_eq!(delta.more, Some(false));
 
         // Delta `after=50` when unchanged returns an empty array.
         let empty = History::page_from_with_options(&db, "core-1", "t1", 100, None, Some(50), 60).unwrap();
         assert!(empty.items.is_empty());
         assert_eq!(empty.before, None);
+        assert_eq!(empty.more, Some(false));
+    }
+
+    #[test]
+    fn history_delta_after_large_offline_gap_returns_newest_tail_with_more_and_gap_cursor() {
+        let scratch = tempfile::tempdir().unwrap();
+        let history = History::open_at(&scratch.path().join("db")).unwrap();
+        let db = history.db().unwrap();
+
+        for i in 1..=150_i64 {
+            db.execute(
+                "INSERT INTO journal (id, core_id, address, created_ms, agent, kind, state, text, at_ms)
+                 VALUES (?1, 'core-1', 't1', 100, 'jarvis', 'reply', 'sent', ?2, ?3)",
+                params![i, format!("Msg {i}"), i * 100],
+            )
+            .unwrap();
+        }
+
+        // Large offline gap (>60 newer rows): returns the newest 60 rows (91..=150) in ASC order,
+        // sets `more: Some(true)` and `before: Some(91)` so the client jumps straight to the tail.
+        let gap = History::page_from_with_options(&db, "core-1", "t1", 100, None, Some(10), 60).unwrap();
+        assert_eq!(gap.items.len(), 60);
+        assert_eq!(gap.items.first().unwrap().id, 91);
+        assert_eq!(gap.items.last().unwrap().id, 150);
+        assert_eq!(gap.before, Some(91));
+        assert_eq!(gap.more, Some(true));
+        let gap_json = serde_json::to_value(&gap).unwrap();
+        assert_eq!(gap_json["more"], true);
+        assert_eq!(gap_json["before"], 91);
+
+        // Exact boundary: 60 newer rows (91..=150) after 90 -> no gap (`more: Some(false)`, `before: None`).
+        let exact = History::page_from_with_options(&db, "core-1", "t1", 100, None, Some(90), 60).unwrap();
+        assert_eq!(exact.items.len(), 60);
+        assert_eq!(exact.items.first().unwrap().id, 91);
+        assert_eq!(exact.items.last().unwrap().id, 150);
+        assert_eq!(exact.before, None);
+        assert_eq!(exact.more, Some(false));
+
+        // Just over boundary: 61 newer rows (90..=150) after 89 -> newest 60 (91..=150) with `more: Some(true)`.
+        let overflow = History::page_from_with_options(&db, "core-1", "t1", 100, None, Some(89), 60).unwrap();
+        assert_eq!(overflow.items.len(), 60);
+        assert_eq!(overflow.items.first().unwrap().id, 91);
+        assert_eq!(overflow.items.last().unwrap().id, 150);
+        assert_eq!(overflow.before, Some(91));
+        assert_eq!(overflow.more, Some(true));
+
+        // Non-delta page omits `more` from JSON serialization.
+        let normal = History::page_from_with_options(&db, "core-1", "t1", 100, None, None, 60).unwrap();
+        assert_eq!(normal.more, None);
+        let normal_json = serde_json::to_value(&normal).unwrap();
+        assert!(normal_json.get("more").is_none());
     }
 }

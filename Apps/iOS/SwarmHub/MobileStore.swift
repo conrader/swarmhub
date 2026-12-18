@@ -67,11 +67,12 @@ import SwiftUI
     }
 
     @ObservationIgnored private var chatReads: [String: UUID] = [:]
+    @ObservationIgnored private var chatSessionGeneration: [String: UInt64] = [:]
     @ObservationIgnored private var identityReads: [String: UUID] = [:]
     @ObservationIgnored private var noticeReads: [String: UUID] = [:]
     @ObservationIgnored private var writes: [String: Task<Void, Never>] = [:]
     @ObservationIgnored private var heldBurstTimers: [String: Task<Void, Never>] = [:]
-    @ObservationIgnored private var activeRefresh: (connection: UUID, task: Task<Void, Never>)?
+    @ObservationIgnored private var activeRefresh: (id: UUID, connection: UUID, lightweight: Bool, task: Task<Void, Never>)?
     @ObservationIgnored private var failedSendBots: Set<String> = []
     @ObservationIgnored private var localActivityByBot: [String: BotListModel.LocalActivity] = [:]
     @ObservationIgnored private var cachedProfiles: [Profile]?
@@ -82,6 +83,7 @@ import SwiftUI
 
     static let initialVisibleMessageTarget = 60
     static let initialBackfillMaxPages = 3
+    static let maxDeltaPendingLag = 25
     private static let profilesCacheTTL: TimeInterval = 60
 
     private func api(for connection: UUID) -> WorkspaceAPI? {
@@ -92,6 +94,7 @@ import SwiftUI
         connectionID = UUID()
         activeRefresh = nil
         chatReads.removeAll()
+        chatSessionGeneration.removeAll()
         identityReads.removeAll()
         noticeReads.removeAll()
         writes.removeAll()
@@ -413,19 +416,28 @@ import SwiftUI
 
     func refresh(in connection: UUID, lightweight: Bool = false) async {
         guard !Task.isCancelled, api(for: connection) != nil else { return }
-        if let active = activeRefresh, active.connection == connection {
+        while let active = activeRefresh, active.connection == connection {
+            if lightweight || !active.lightweight {
+                await active.task.value
+                return
+            }
+            // A full refresh cannot coalesce onto an in-flight lightweight refresh:
+            // wait for the lightweight pass to settle, then run (or coalesce onto) a full refresh.
             await active.task.value
-            return
+            guard !Task.isCancelled, api(for: connection) != nil else { return }
         }
+        let refreshID = UUID()
         let task = Task<Void, Never> { [weak self] in
             guard let self else { return }
+            defer {
+                if self.activeRefresh?.id == refreshID {
+                    self.activeRefresh = nil
+                }
+            }
             await self.performRefresh(in: connection, lightweight: lightweight)
         }
-        activeRefresh = (connection, task)
+        activeRefresh = (refreshID, connection, lightweight, task)
         await task.value
-        if activeRefresh?.task == task {
-            activeRefresh = nil
-        }
     }
 
     private func performRefresh(in connection: UUID, lightweight: Bool = false) async {
@@ -460,7 +472,7 @@ import SwiftUI
                     workspace = nextWorkspace
                     clearIdleStopProblems(in: connection)
                 }
-                invalidateStaleCachedSessions()
+                invalidateStaleCachedSessions(in: connection)
                 rebuildListSnapshot(now: .now)
                 return
             }
@@ -549,7 +561,7 @@ import SwiftUI
                 clearIdleStopProblems(in: connection)
             }
             if let nextHelperLists, helperLists != nextHelperLists { helperLists = nextHelperLists }
-            invalidateStaleCachedSessions()
+            invalidateStaleCachedSessions(in: connection)
             rebuildListSnapshot(now: .now)
         } catch WorkspaceAPI.Failure.unreachable(_) {
             guard current() else { return }
@@ -695,10 +707,13 @@ import SwiftUI
         guard connection == connectionID else { return nil }
         guard let target = authoritativeSession(for: bot) else { return chats[bot.id]?.session }
         if var chat = chats[bot.id], chat.session != target {
+            chatReads[bot.id] = nil
             noticeReads[bot.id] = nil
             backfilledSessions.removeValue(forKey: bot.id)
+            chatSessionGeneration[bot.id, default: 0] &+= 1
             chat.botName = bot.name
             chat.select(target)
+            chat.loaded = false
             chat.clearStopProblem()
             chat.problem = nil
             chats[bot.id] = chat
@@ -707,18 +722,36 @@ import SwiftUI
         return target
     }
 
-    private func invalidateStaleCachedSessions() {
+    private func invalidateStaleCachedSessions(in connection: UUID) {
+        guard connection == connectionID else { return }
+        var switchedActiveBots: [Bot] = []
+        var anyChanged = false
         for bot in bots {
             guard let target = authoritativeSession(for: bot),
                   var chat = chats[bot.id],
                   chat.session != target else { continue }
+            chatReads[bot.id] = nil
             noticeReads[bot.id] = nil
             backfilledSessions.removeValue(forKey: bot.id)
+            chatSessionGeneration[bot.id, default: 0] &+= 1
             chat.botName = bot.name
             chat.select(target)
+            chat.loaded = false
             chat.clearStopProblem()
             chat.problem = nil
             chats[bot.id] = chat
+            anyChanged = true
+            if activeChatBotIDs.contains(bot.id) {
+                switchedActiveBots.append(bot)
+            }
+        }
+        if anyChanged {
+            syncChatListState()
+        }
+        for bot in switchedActiveBots {
+            Task { @MainActor [weak self] in
+                await self?.loadChat(bot, in: connection)
+            }
         }
     }
 
@@ -886,13 +919,22 @@ import SwiftUI
 
     func loadChat(_ bot: Bot, in connection: UUID) async {
         guard let api = api(for: connection) else { return }
+        // Reconcile before registering our read token so switching away from a stale session
+        // invalidates any older in-flight `loadChat` without cancelling this read.
+        let reconciled = reconcileSessionIfNeeded(for: bot, in: connection)
         let read = UUID()
         chatReads[bot.id] = read
-        func current() -> Bool { !Task.isCancelled && chatReads[bot.id] == read }
+        let generation = chatSessionGeneration[bot.id, default: 0]
+        func current() -> Bool {
+            !Task.isCancelled
+                && connection == connectionID
+                && chatReads[bot.id] == read
+                && chatSessionGeneration[bot.id, default: 0] == generation
+        }
         do {
             // Strict priority: liveSession -> bot.latestSession -> cached chat.session -> fallback resolveSession().
             let session: SessionRef?
-            if let authoritative = reconcileSessionIfNeeded(for: bot, in: connection) {
+            if let authoritative = reconciled {
                 session = authoritative
             } else if let cached = freshCachedProfiles().flatMap({ Self.profile(of: bot, in: $0)?.sessions.first }) {
                 session = cached
@@ -914,37 +956,68 @@ import SwiftUI
                 backfilledSessions.removeValue(forKey: bot.id)
                 switched.botName = bot.name
                 switched.select(session)
+                switched.loaded = false
                 chats[bot.id] = switched
                 syncChatListState()
             }
 
             let deltaAfter: Int?
-            if let session, let existing = chats[bot.id], existing.session == session, existing.loaded,
-               let newest = existing.newestHistoryID {
-                if let pendingID = existing.oldestPendingTaskID {
-                    deltaAfter = pendingID > 1 ? pendingID - 1 : nil
-                } else {
-                    deltaAfter = newest
-                }
+            if let session, let existing = chats[bot.id], existing.session == session, existing.loaded {
+                deltaAfter = existing.deltaCursor()
             } else {
                 deltaAfter = nil
             }
 
+            var usedDelta = false
             let page: HistoryPage?
             if let session {
                 if let deltaAfter {
-                    page = try await api.history(
+                    let deltaPage = try await api.history(
                         session,
                         after: Int64(deltaAfter),
                         limit: Self.initialVisibleMessageTarget,
                         markup: false
                     )
+                    guard current() else { return }
+                    if deltaPage.more == true {
+                        if deltaPage.before != nil && !deltaPage.items.isEmpty {
+                            // Server returned the newest tail directly with a gap cursor (`before`).
+                            page = deltaPage
+                            usedDelta = false
+                        } else {
+                            // Server signaled >limit newer rows without a newest-tail window; jump straight to newest tail.
+                            page = try await api.history(
+                                session,
+                                limit: Self.initialVisibleMessageTarget,
+                                markup: false
+                            )
+                            usedDelta = false
+                        }
+                    } else if deltaPage.more == nil, deltaPage.before == nil,
+                              deltaPage.items.count >= Self.initialVisibleMessageTarget {
+                        // Defensive fallback for servers that cap ascending deltas without reporting `more`.
+                        page = try await api.history(
+                            session,
+                            limit: Self.initialVisibleMessageTarget,
+                            markup: false
+                        )
+                        usedDelta = false
+                    } else if deltaPage.more == nil, deltaPage.before != nil,
+                              let firstID = deltaPage.items.first?.id, firstID > deltaAfter + 1 {
+                        // Older server ignored `after` across a gap: apply as a disjoint newest tail.
+                        page = deltaPage
+                        usedDelta = false
+                    } else {
+                        page = deltaPage
+                        usedDelta = true
+                    }
                 } else {
                     page = try await api.history(
                         session,
                         limit: Self.initialVisibleMessageTarget,
                         markup: false
                     )
+                    usedDelta = false
                 }
             } else {
                 page = nil
@@ -958,7 +1031,7 @@ import SwiftUI
             }
             chat.select(session)
             if let page {
-                if let deltaAfter {
+                if usedDelta, let deltaAfter {
                     chat.applyDelta(page, after: deltaAfter)
                 } else {
                     chat.apply(page)
@@ -1036,6 +1109,7 @@ import SwiftUI
                     chatReads[bot.id] = nil
                     noticeReads[bot.id] = nil
                     backfilledSessions.removeValue(forKey: bot.id)
+                    chatSessionGeneration[bot.id, default: 0] &+= 1
                     chat.botName = bot.name
                     chat.select(nil)
                     chat.loaded = true
@@ -1051,6 +1125,7 @@ import SwiftUI
             chatReads[bot.id] = nil
             noticeReads[bot.id] = nil
             backfilledSessions.removeValue(forKey: bot.id)
+            chatSessionGeneration[bot.id, default: 0] &+= 1
             chat.botName = bot.name
             chat.select(resolved)
             chat.loaded = false

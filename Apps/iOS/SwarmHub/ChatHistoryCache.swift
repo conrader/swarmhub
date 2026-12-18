@@ -130,14 +130,17 @@ final class ChatHistoryCacheWriter: @unchecked Sendable {
         if fm.fileExists(atPath: legacyFile.path),
            let data = try? Data(contentsOf: legacyFile),
            let legacy = try? decoder.decode([String: ChatHistoryCache.SavedBot].self, from: data) {
-            var migratedAny = false
+            var allMigratedOrPresent = true
             for (botID, saved) in legacy where result[botID] == nil {
                 result[botID] = saved
                 let target = ChatHistoryCache.botFile(for: botID, in: directory)
-                try? writeEnvelopeAtomically(StoredBotEnvelope(botID: botID, saved: saved), to: target)
-                migratedAny = true
+                do {
+                    try writeEnvelopeAtomically(StoredBotEnvelope(botID: botID, saved: saved), to: target)
+                } catch {
+                    allMigratedOrPresent = false
+                }
             }
-            if migratedAny || legacy.isEmpty {
+            if allMigratedOrPresent {
                 try? fm.removeItem(at: legacyFile)
             }
         }
@@ -181,10 +184,10 @@ final class ChatHistoryCacheWriter: @unchecked Sendable {
     let directory: URL
     private let writer: ChatHistoryCacheWriter
     private(set) var entries: [String: SavedBot] = [:]
-    private var dirtyBotIDs: Set<String> = []
     private var locallyWrittenBotIDs: Set<String> = []
     private var loaded = false
-    private var loadTask: Task<[String: SavedBot], Never>?
+    private var loadTask: Task<Void, Never>?
+    private var pendingOnLoaded: [@MainActor ([String: SavedBot]) -> Void] = []
 
     init(file: URL, writer: ChatHistoryCacheWriter = .shared) {
         self.file = file
@@ -198,39 +201,32 @@ final class ChatHistoryCacheWriter: @unchecked Sendable {
             onLoaded(entries)
             return
         }
-        if let existing = loadTask {
-            Task { @MainActor [weak self] in
-                _ = await existing.value
-                guard let self else { return }
-                onLoaded(self.entries)
-            }
+        pendingOnLoaded.append(onLoaded)
+        if loadTask != nil {
             return
         }
         let dir = directory
         let legacy = file
         let writer = writer
-        let task = Task<[String: SavedBot], Never> {
-            await writer.loadAll(directory: dir, legacyFile: legacy)
-        }
-        loadTask = task
-        Task { @MainActor [weak self] in
-            let decoded = await task.value
+        loadTask = Task { @MainActor [weak self] in
+            let decoded = await writer.loadAll(directory: dir, legacyFile: legacy)
             guard let self else { return }
-            for (botID, saved) in decoded where !self.locallyWrittenBotIDs.contains(botID) {
+            let filtered = decoded.filter { !self.locallyWrittenBotIDs.contains($0.key) }
+            for (botID, saved) in filtered {
                 self.entries[botID] = saved
             }
             self.loaded = true
             self.loadTask = nil
-            onLoaded(decoded)
+            let callbacks = self.pendingOnLoaded
+            self.pendingOnLoaded.removeAll()
+            for callback in callbacks {
+                callback(filtered)
+            }
         }
     }
 
     func waitForLoad() async {
-        if let task = loadTask {
-            _ = await task.value
-            // Yield once so the @MainActor continuation that applies entries finishes.
-            await Task.yield()
-        }
+        await loadTask?.value
     }
 
     func load() {
@@ -251,18 +247,11 @@ final class ChatHistoryCacheWriter: @unchecked Sendable {
         } else {
             entries.removeValue(forKey: botID)
         }
-        dirtyBotIDs.remove(botID)
         writer.enqueueBot(botID, snapshot: snapshot, in: directory)
     }
 
     func flush() {
-        if !dirtyBotIDs.isEmpty {
-            let pending = dirtyBotIDs.map { ($0, entries[$0]) }
-            dirtyBotIDs.removeAll()
-            writer.flushBotsSynchronously(pending, in: directory)
-        } else {
-            writer.drainSynchronously()
-        }
+        writer.drainSynchronously()
     }
 
     func waitForPendingWrites() async {

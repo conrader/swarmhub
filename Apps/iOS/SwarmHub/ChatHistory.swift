@@ -148,10 +148,26 @@ extension MobileStore {
         var before: Int? { ranges.last(where: { $0.lowerBound != Int.min })?.lowerBound }
         var newestID: Int? { ranges.last?.upperBound }
         var newestHistoryID: Int? { rawHistoryItems.keys.max() }
+        private static let inFlightTaskStates: Set<String> = [
+            "pending", "queued", "sending", "running", "working",
+        ]
+
         var oldestPendingTaskID: Int? {
             taskStates.compactMap { id, state in
-                (state != "sent" && state != "not_sent") ? id : nil
+                Self.inFlightTaskStates.contains(state.lowercased()) ? id : nil
             }.min()
+        }
+
+        /// Computes the exclusive `after` cursor for an incremental delta fetch, or `nil` when a full newest-tail fetch is needed.
+        /// Never lets a stale pending task drag the cursor more than `maxPendingLag` rows behind `newestHistoryID`.
+        func deltaCursor(maxPendingLag: Int = MobileStore.maxDeltaPendingLag) -> Int? {
+            guard let newest = newestHistoryID else { return nil }
+            if let pendingID = oldestPendingTaskID,
+               pendingID <= newest,
+               newest - pendingID <= maxPendingLag {
+                return pendingID > 1 ? pendingID - 1 : nil
+            }
+            return newest
         }
         private var history: [Int: [ChatLine]] = [:]
         private var rawHistoryItems: [Int: HistoryPage.Item] = [:]
@@ -341,7 +357,10 @@ extension MobileStore {
                 changed = true
             }
             if maxSeenID > cursor {
-                let deltaRange = cursor...maxSeenID
+                // Server `after=<cursor>` is strictly exclusive (`id > cursor`), so the covered range
+                // starts at `cursor + 1` and never absorbs `cursor` itself.
+                let lowerBound = cursor < Int.max ? cursor + 1 : maxSeenID
+                let deltaRange = lowerBound...maxSeenID
                 var merged: [ClosedRange<Int>] = []
                 for range in (ranges + [deltaRange]).sorted(by: { $0.lowerBound < $1.lowerBound }) {
                     if let last = merged.last,
