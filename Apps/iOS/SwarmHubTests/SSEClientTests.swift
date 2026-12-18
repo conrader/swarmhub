@@ -244,7 +244,7 @@ private func sseFrame(_ event: String, _ json: String, crlf: Bool = false) -> St
     live.sendHeaders()
     live.sendChunk(sseFrame(
         "snapshot",
-        #"{"bots":[{"id":"bot-1","name":"Jarvis","agent_name":"jarvis","main":true,"template":"codex","model":"","instructions":"","unread":2,"latest_session":{"core":"c1","address":"t2","created_ms":200}}],"main":"bot-1","history":{"items":[],"more":false},"last":42,"approvals":[{"id":7,"agent":"jarvis","tool":"Bash","arguments":"{\"command\":\"ls\"}"}],"cards":[]}"#
+        #"{"bots":[{"id":"bot-1","name":"Jarvis","agent_name":"jarvis","main":true,"template":"codex","model":"","instructions":"","projects":[],"unread":2,"read_through":0,"latest_session":{"core":"c1","address":"t2","created_ms":200}}],"main":"bot-1","history":{"items":[],"more":false},"last":42,"approvals":[{"id":7,"agent":"jarvis","tool":"Bash","arguments":"{\"command\":\"ls\"}"}],"cards":[]}"#
     ))
     for _ in 0..<200 where !f.store.isFleetSSEConnected || f.store.approvals.count != 1 {
         try await Task.sleep(for: .milliseconds(10))
@@ -590,7 +590,7 @@ private func sseFrame(_ event: String, _ json: String, crlf: Bool = false) -> St
     stream.sendHeaders()
     stream.sendChunk(sseFrame(
         "snapshot",
-        #"{"bots":[{"id":"bot-1","name":"Jarvis","agent_name":"jarvis","main":true,"template":"codex","model":"","instructions":""}],"main":"bot-1","history":{"items":[],"more":false},"last":1,"approvals":[],"cards":[{"id":1,"bot":"bot-1","journal":20,"card":0,"state":"withdrawn","reason":"Withdrawn","asked_ms":1000}]}"#
+        #"{"bots":[{"id":"bot-1","name":"Jarvis","agent_name":"jarvis","main":true,"template":"codex","model":"","instructions":"","projects":[],"unread":0,"read_through":0}],"main":"bot-1","history":{"items":[],"more":false},"last":1,"approvals":[],"cards":[{"id":1,"bot":"bot-1","journal":20,"card":0,"state":"withdrawn","reason":"Withdrawn","asked_ms":1000}]}"#
     ))
     for _ in 0..<200 where f.store.chats[sseBot.id]?.choiceState(for: "h20") != .closed(reason: "Withdrawn") {
         try await Task.sleep(for: .milliseconds(10))

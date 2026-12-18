@@ -100,6 +100,8 @@ private final class StaticPollProtocol: URLProtocol, @unchecked Sendable {
             answer(200, #"{"bot":"j"}"#)
         case "/api/fleet/todos":
             answer(200, #"{}"#)
+        case "/api/email-drafts/pending":
+            answer(200, #"{"drafts":[]}"#)
         default:
             if url.path.hasSuffix("/helpers") {
                 answer(200, #"{"core":"c","parent":{"address":"t1","created_ms":1},"helpers":[]}"#)
@@ -185,8 +187,9 @@ private final class StaticPollProtocol: URLProtocol, @unchecked Sendable {
     await first.value
     await second.value
 
-    // 7 initial endpoints + 1 helper endpoint = 8 total (not 16 from duplicate overlapping refreshes).
-    #expect(StaticPollProtocol.count(host: host) == 8)
+    // 8 initial endpoints (including /api/email-drafts/pending) + 1 helper endpoint = 9 total
+    // (not 18 from duplicate overlapping refreshes).
+    #expect(StaticPollProtocol.count(host: host) == 9)
 }
 
 @MainActor @Test func cachedListSnapshotComputesActivityHelperTreeAndRowEqualityInLinearTime() throws {

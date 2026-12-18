@@ -455,6 +455,54 @@ struct Bot: Decodable, Sendable, Identifiable, Equatable {
     /// The bot's newest non-helper session, from a workspace that sends it.
     var latestSession: SessionRef? = nil
 
+    enum CodingKeys: String, CodingKey {
+        case id, name, agentName, main, template, model, instructions, projects, unread, readThrough, last, latestSession
+    }
+
+    init(
+        id: String,
+        name: String,
+        agentName: String,
+        main: Bool,
+        template: String,
+        model: String,
+        instructions: String,
+        projects: [Int] = [],
+        unread: Int = 0,
+        readThrough: Int = 0,
+        last: Last? = nil,
+        latestSession: SessionRef? = nil
+    ) {
+        self.id = id
+        self.name = name
+        self.agentName = agentName
+        self.main = main
+        self.template = template
+        self.model = model
+        self.instructions = instructions
+        self.projects = projects
+        self.unread = unread
+        self.readThrough = readThrough
+        self.last = last
+        self.latestSession = latestSession
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        name = try c.decode(String.self, forKey: .name)
+        agentName = try c.decode(String.self, forKey: .agentName)
+        main = try c.decode(Bool.self, forKey: .main)
+        template = try c.decode(String.self, forKey: .template)
+        model = try c.decode(String.self, forKey: .model)
+        instructions = try c.decode(String.self, forKey: .instructions)
+        projects = try c.decodeIfPresent([Int].self, forKey: .projects) ?? []
+        unread = try c.decodeIfPresent(Int.self, forKey: .unread) ?? 0
+        readThrough = try c.decodeIfPresent(Int.self, forKey: .readThrough) ?? 0
+        last = try c.decodeIfPresent(Last.self, forKey: .last)
+        latestSession = try c.decodeIfPresent(SessionRef.self, forKey: .latestSession)
+    }
+
     struct Last: Decodable, Sendable, Equatable {
         let kind: String
         var state: String = ""
