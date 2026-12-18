@@ -909,6 +909,21 @@ enum EmailDraftState: String, Codable, Sendable, Equatable, CaseIterable {
     case uncertain
     case dismissed
 
+    static func parse(_ raw: String) -> EmailDraftState? {
+        EmailDraftState(rawValue: raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
+    }
+
+    static func displayLabel(for raw: String) -> String {
+        if let parsed = parse(raw) {
+            return parsed.badgeLabel
+        }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            return "Unknown"
+        }
+        return trimmed.replacingOccurrences(of: "_", with: " ").capitalized
+    }
+
     var badgeLabel: String {
         switch self {
         case .suggested, .reviewed: "Suggested"
@@ -922,6 +937,11 @@ enum EmailDraftState: String, Codable, Sendable, Equatable, CaseIterable {
     var isActionable: Bool {
         self == .suggested || self == .reviewed
     }
+}
+
+enum EmailDraftActionKind: Sendable, Equatable {
+    case sending
+    case dismissing
 }
 
 struct EmailDraftAccount: Codable, Sendable, Equatable, Identifiable, Hashable {
@@ -955,6 +975,23 @@ struct EmailDraftPayload: Codable, Sendable, Equatable {
 struct EmailDraftStagedVersion: Decodable, Sendable, Equatable {
     var version: Int64? = nil
     var state: String? = nil
+
+    static let unknownPlaceholder = EmailDraftStagedVersion(version: nil, state: nil)
+
+    private enum CodingKeys: String, CodingKey {
+        case version, state
+    }
+
+    init(version: Int64? = nil, state: String? = nil) {
+        self.version = version
+        self.state = state
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        version = try? c.decodeIfPresent(Int64.self, forKey: .version)
+        state = try? c.decodeIfPresent(String.self, forKey: .state)
+    }
 }
 
 struct EmailDraftSuggestion: Decodable, Sendable, Equatable {
@@ -970,16 +1007,36 @@ struct EmailDraftSuggestion: Decodable, Sendable, Equatable {
     var sentMessageId: String? = nil
     var gmailAccounts: [EmailDraftAccount] = []
 
+    var hasStaged: Bool {
+        staged != nil
+    }
+
     var draftState: EmailDraftState? {
-        EmailDraftState(rawValue: state.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
+        EmailDraftState.parse(state)
     }
 
     var isActionable: Bool {
-        (draftState?.isActionable ?? false) && staged == nil
+        (draftState?.isActionable ?? false) && !hasStaged
     }
 
     var badgeLabel: String {
-        draftState?.badgeLabel ?? state.capitalized
+        EmailDraftState.displayLabel(for: state)
+    }
+
+    func withState(_ nextState: String) -> EmailDraftSuggestion {
+        EmailDraftSuggestion(
+            state: nextState,
+            revision: revision,
+            draft: draft,
+            canStage: canStage,
+            staged: staged,
+            comms: comms,
+            verifiedFrom: verifiedFrom,
+            sentAccount: sentAccount,
+            sentAtMs: sentAtMs,
+            sentMessageId: sentMessageId,
+            gmailAccounts: gmailAccounts
+        )
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -1018,7 +1075,11 @@ struct EmailDraftSuggestion: Decodable, Sendable, Equatable {
         revision = try c.decode(Int64.self, forKey: .revision)
         draft = try c.decodeIfPresent(EmailDraftPayload.self, forKey: .draft)
         canStage = try c.decodeIfPresent(Bool.self, forKey: .canStage)
-        staged = try? c.decodeIfPresent(EmailDraftStagedVersion.self, forKey: .staged)
+        if c.contains(.staged), (try? c.decodeNil(forKey: .staged)) != true {
+            staged = (try? c.decode(EmailDraftStagedVersion.self, forKey: .staged)) ?? .unknownPlaceholder
+        } else {
+            staged = nil
+        }
         comms = try c.decodeIfPresent(Bool.self, forKey: .comms)
         verifiedFrom = try c.decodeIfPresent(String.self, forKey: .verifiedFrom)
         sentAccount = try c.decodeIfPresent(String.self, forKey: .sentAccount)
@@ -1047,11 +1108,49 @@ struct PendingEmailDraft: Decodable, Sendable, Equatable, Identifiable {
     }
 
     var draftState: EmailDraftState? {
-        EmailDraftState(rawValue: state.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
+        EmailDraftState.parse(state)
     }
 
     var toDisplay: String {
         to.joined(separator: ", ")
+    }
+
+    func updating(from suggestion: EmailDraftSuggestion) -> PendingEmailDraft {
+        let nextTo = suggestion.draft.map { EmailDraftPayload.parseRecipients($0.to) } ?? to
+        let nextSubject = suggestion.draft?.subject ?? subject
+        let nextBody = suggestion.draft?.body ?? body
+        let nextAccounts = suggestion.gmailAccounts.isEmpty ? gmailAccounts : suggestion.gmailAccounts
+        return PendingEmailDraft(
+            message: message,
+            botId: botId,
+            botName: botName,
+            session: session,
+            state: suggestion.state,
+            revision: suggestion.revision,
+            createdMs: createdMs,
+            to: nextTo,
+            subject: nextSubject,
+            bodyPreview: bodyPreview,
+            body: nextBody,
+            gmailAccounts: nextAccounts
+        )
+    }
+
+    func withState(_ nextState: String) -> PendingEmailDraft {
+        PendingEmailDraft(
+            message: message,
+            botId: botId,
+            botName: botName,
+            session: session,
+            state: nextState,
+            revision: revision,
+            createdMs: createdMs,
+            to: to,
+            subject: subject,
+            bodyPreview: bodyPreview,
+            body: body,
+            gmailAccounts: gmailAccounts
+        )
     }
 
     private enum CodingKeys: String, CodingKey {

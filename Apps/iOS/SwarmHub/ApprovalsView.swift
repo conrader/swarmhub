@@ -15,10 +15,16 @@ struct ApprovalsView: View {
                 if !store.pendingEmailDrafts.isEmpty {
                     Section("Email Drafts") {
                         ForEach(store.pendingEmailDrafts) { draft in
-                            PendingEmailDraftCardView(draft: draft, connection: connection)
-                                .listRowInsets(EdgeInsets(top: 6, leading: 12, bottom: 6, trailing: 12))
-                                .listRowSeparator(.hidden)
-                                .listRowBackground(Color.clear)
+                            PendingEmailDraftCardView(
+                                draft: draft,
+                                connection: connection,
+                                onHideUncertain: {
+                                    store.clearUncertainPendingEmailDraft(session: draft.session, message: draft.message)
+                                }
+                            )
+                            .listRowInsets(EdgeInsets(top: 6, leading: 12, bottom: 6, trailing: 12))
+                            .listRowSeparator(.hidden)
+                            .listRowBackground(Color.clear)
                         }
                     }
                 }

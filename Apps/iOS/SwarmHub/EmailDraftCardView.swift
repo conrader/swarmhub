@@ -10,6 +10,11 @@ struct EmailDraftCardView: View {
 
     @Environment(MobileStore.self) private var store: MobileStore?
 
+    private struct LoadTaskID: Equatable {
+        let connection: UUID?
+        let draftKey: MobileStore.EmailDraftKey?
+    }
+
     private var draftKey: MobileStore.EmailDraftKey? {
         session.map { MobileStore.EmailDraftKey(session: $0, message: messageID) }
     }
@@ -24,9 +29,9 @@ struct EmailDraftCardView: View {
         return store?.emailDraftLoading.contains(draftKey) == true
     }
 
-    private var isActing: Bool {
-        guard let draftKey else { return false }
-        return store?.emailDraftActing.contains(draftKey) == true
+    private var activeAction: EmailDraftActionKind? {
+        guard let draftKey else { return nil }
+        return store?.emailDraftActing[draftKey]
     }
 
     private var errorMessage: String? {
@@ -35,24 +40,24 @@ struct EmailDraftCardView: View {
     }
 
     var body: some View {
-        let effectiveState = EmailDraftState(
-            rawValue: (suggestion?.state ?? initialState).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        ) ?? .suggested
+        let rawState = suggestion?.state ?? initialState
+        let effectiveState = EmailDraftState.parse(rawState)
         EmailDraftCardContent(
             botName: nil,
             state: effectiveState,
+            rawState: rawState,
             revision: suggestion?.revision ?? 0,
             toDisplay: suggestion?.draft?.to ?? "",
             subject: suggestion?.draft?.subject ?? "",
             bodyText: suggestion?.draft?.body ?? "",
             hasDraftContent: suggestion?.draft != nil,
-            isStaged: suggestion?.staged != nil,
+            isStaged: suggestion?.hasStaged == true,
             verifiedFrom: suggestion?.verifiedFrom,
             sentAccount: suggestion?.sentAccount,
             sentAtMs: suggestion?.sentAtMs,
             gmailAccounts: suggestion?.gmailAccounts ?? [],
             isLoading: isLoading && suggestion == nil,
-            isActing: isActing,
+            activeAction: activeAction,
             errorMessage: errorMessage,
             onRetry: {
                 guard let session, let connection else { return }
@@ -83,9 +88,10 @@ struct EmailDraftCardView: View {
                         in: connection
                     )
                 }
-            }
+            },
+            onHideUncertain: nil
         )
-        .task(id: draftKey) {
+        .task(id: LoadTaskID(connection: connection, draftKey: draftKey)) {
             guard let session, let connection else { return }
             await store?.loadEmailDraft(session: session, message: messageID, in: connection)
         }
@@ -102,6 +108,7 @@ struct EmailDraftCardView: View {
 struct PendingEmailDraftCardView: View {
     let draft: PendingEmailDraft
     let connection: UUID
+    var onHideUncertain: (() -> Void)? = nil
 
     @Environment(MobileStore.self) private var store
 
@@ -113,8 +120,8 @@ struct PendingEmailDraftCardView: View {
         store.emailDraftSuggestions[draftKey]
     }
 
-    private var isActing: Bool {
-        store.emailDraftActing.contains(draftKey)
+    private var activeAction: EmailDraftActionKind? {
+        store.emailDraftActing[draftKey]
     }
 
     private var errorMessage: String? {
@@ -122,7 +129,8 @@ struct PendingEmailDraftCardView: View {
     }
 
     var body: some View {
-        let effectiveState = suggestion?.draftState ?? draft.draftState ?? .suggested
+        let rawState = suggestion?.state ?? draft.state
+        let effectiveState = EmailDraftState.parse(rawState)
         let effectiveRevision = suggestion?.revision ?? draft.revision
         let effectiveTo = suggestion?.draft?.to ?? draft.toDisplay
         let effectiveSubject = suggestion?.draft?.subject ?? draft.subject
@@ -132,18 +140,19 @@ struct PendingEmailDraftCardView: View {
         EmailDraftCardContent(
             botName: draft.botName,
             state: effectiveState,
+            rawState: rawState,
             revision: effectiveRevision,
             toDisplay: effectiveTo,
             subject: effectiveSubject,
             bodyText: effectiveBody,
             hasDraftContent: !effectiveTo.isEmpty || !effectiveSubject.isEmpty || !effectiveBody.isEmpty,
-            isStaged: suggestion?.staged != nil,
+            isStaged: suggestion?.hasStaged == true,
             verifiedFrom: suggestion?.verifiedFrom,
             sentAccount: suggestion?.sentAccount,
             sentAtMs: suggestion?.sentAtMs,
             gmailAccounts: effectiveAccounts,
             isLoading: false,
-            isActing: isActing,
+            activeAction: activeAction,
             errorMessage: errorMessage,
             onRetry: nil,
             onSend: { accountID, to, subject, body in
@@ -167,6 +176,9 @@ struct PendingEmailDraftCardView: View {
                         in: connection
                     )
                 }
+            },
+            onHideUncertain: onHideUncertain ?? {
+                store.clearUncertainPendingEmailDraft(session: draft.session, message: draft.message)
             }
         )
     }
@@ -175,7 +187,8 @@ struct PendingEmailDraftCardView: View {
 /// Shared native card presentation for both inline chat email drafts and Approvals email drafts.
 struct EmailDraftCardContent: View {
     let botName: String?
-    let state: EmailDraftState
+    let state: EmailDraftState?
+    let rawState: String
     let revision: Int64
     let toDisplay: String
     let subject: String
@@ -187,17 +200,22 @@ struct EmailDraftCardContent: View {
     let sentAtMs: Int64?
     let gmailAccounts: [EmailDraftAccount]
     let isLoading: Bool
-    let isActing: Bool
+    let activeAction: EmailDraftActionKind?
     let errorMessage: String?
     let onRetry: (() -> Void)?
     let onSend: (_ accountID: String?, _ to: [String]?, _ subject: String?, _ body: String?) async -> Result<EmailDraftSuggestion, Error>
     let onDismiss: () -> Void
+    let onHideUncertain: (() -> Void)?
 
     @Environment(\.colorScheme) private var colorScheme
     @State private var selectedAccountID: String?
     @State private var showsEditSheet = false
     @State private var bodyExpanded = false
     @State private var copied = false
+
+    private var isActing: Bool {
+        activeAction != nil
+    }
 
     private var brand: ChannelBrand {
         let senderHint = sentAccount ?? selectedAccount?.email ?? verifiedFrom
@@ -228,7 +246,23 @@ struct EmailDraftCardContent: View {
     }
 
     private var isActionable: Bool {
-        state.isActionable && !isStaged
+        (state?.isActionable ?? false) && !isStaged
+    }
+
+    private var accentBarColor: Color {
+        switch state {
+        case .dismissed: Color(.separator)
+        case .uncertain: .orange
+        default: brand.accentColor
+        }
+    }
+
+    private var cardBorderColor: Color {
+        switch state {
+        case .dismissed: Color(.separator)
+        case .uncertain: Color.orange.opacity(0.55)
+        default: brand.borderColor(for: colorScheme)
+        }
     }
 
     private var shouldCollapseBody: Bool {
@@ -297,14 +331,14 @@ struct EmailDraftCardContent: View {
         .background(Color(.secondarySystemGroupedBackground))
         .overlay(alignment: .leading) {
             Rectangle()
-                .fill(state == .dismissed ? Color(.separator) : brand.accentColor)
+                .fill(accentBarColor)
                 .frame(width: 3.5)
         }
         .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 14, style: .continuous)
                 .stroke(
-                    state == .dismissed ? Color(.separator) : brand.borderColor(for: colorScheme),
+                    cardBorderColor,
                     lineWidth: 1
                 )
         )
@@ -337,7 +371,10 @@ struct EmailDraftCardContent: View {
                 }
             }
             Spacer(minLength: 6)
-            EmailDraftStatusBadge(state: isActing ? .sending : state)
+            EmailDraftStatusBadge(
+                state: activeAction == .sending ? .sending : state,
+                rawState: activeAction == .sending ? EmailDraftState.sending.rawValue : rawState
+            )
             if hasDraftContent {
                 Button {
                     UIPasteboard.general.string = copyText
@@ -445,7 +482,7 @@ struct EmailDraftCardContent: View {
     private var footerSection: some View {
         let showsSentDetails = state == .sent && (sentAccount != nil || sentAtMs != nil)
         let showsUncertainWarning = state == .uncertain
-        let showsStagedNote = isStaged && state.isActionable
+        let showsStagedNote = isStaged && (state?.isActionable ?? false)
         let showsNoAccountNote = isActionable && hasDraftContent && gmailAccounts.isEmpty
         let showsActions = isActionable && hasDraftContent
         let showsError = errorMessage != nil && !errorMessage!.isEmpty
@@ -472,9 +509,19 @@ struct EmailDraftCardContent: View {
                 }
 
                 if showsUncertainWarning {
-                    Label("Delivery could not be confirmed. Check Gmail Sent before resending.", systemImage: "exclamationmark.triangle.fill")
-                        .font(.caption)
-                        .foregroundStyle(.orange)
+                    HStack(alignment: .center, spacing: 8) {
+                        Label("Delivery could not be confirmed. Check Gmail Sent before resending.", systemImage: "exclamationmark.triangle.fill")
+                            .font(.caption)
+                            .foregroundStyle(.orange)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        if let onHideUncertain {
+                            Button("Hide", action: onHideUncertain)
+                                .font(.caption.weight(.medium))
+                                .buttonStyle(.bordered)
+                                .controlSize(.mini)
+                                .accessibilityIdentifier("emailDraft.hideUncertain")
+                        }
+                    }
                 }
 
                 if showsStagedNote {
@@ -511,7 +558,7 @@ struct EmailDraftCardContent: View {
                                 _ = await onSend(resolvedAccountID, nil, nil, nil)
                             }
                         } label: {
-                            if isActing {
+                            if activeAction == .sending {
                                 HStack(spacing: 6) {
                                     ProgressView().controlSize(.mini)
                                     Text("Sending…")
@@ -535,8 +582,17 @@ struct EmailDraftCardContent: View {
 
                         Spacer(minLength: 0)
 
-                        Button("Dismiss", role: .destructive) {
+                        Button(role: .destructive) {
                             onDismiss()
+                        } label: {
+                            if activeAction == .dismissing {
+                                HStack(spacing: 6) {
+                                    ProgressView().controlSize(.mini)
+                                    Text("Dismissing…")
+                                }
+                            } else {
+                                Text("Dismiss")
+                            }
                         }
                         .buttonStyle(.bordered)
                         .controlSize(.small)
@@ -551,9 +607,15 @@ struct EmailDraftCardContent: View {
     }
 }
 
-/// Compact status pill for all 6 email draft lifecycle states.
+/// Compact status pill for known email draft lifecycle states and fail-closed unknown states.
 struct EmailDraftStatusBadge: View {
-    let state: EmailDraftState
+    let state: EmailDraftState?
+    let rawState: String
+
+    init(state: EmailDraftState?, rawState: String? = nil) {
+        self.state = state
+        self.rawState = rawState ?? state?.rawValue ?? ""
+    }
 
     private var tint: Color {
         switch state {
@@ -561,8 +623,18 @@ struct EmailDraftStatusBadge: View {
         case .sending: .secondary
         case .sent: .green
         case .uncertain: .orange
-        case .dismissed: .secondary
+        case .dismissed, nil: .secondary
         }
+    }
+
+    private var label: String {
+        state?.badgeLabel ?? EmailDraftState.displayLabel(for: rawState)
+    }
+
+    private var accessibilityStateID: String {
+        if let state { return state.rawValue }
+        let normalized = rawState.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return normalized.isEmpty ? "unknown" : normalized
     }
 
     var body: some View {
@@ -577,17 +649,17 @@ struct EmailDraftStatusBadge: View {
             case .uncertain:
                 Image(systemName: "exclamationmark.triangle.fill")
                     .font(.caption2)
-            case .suggested, .reviewed, .dismissed:
+            case .suggested, .reviewed, .dismissed, nil:
                 EmptyView()
             }
-            Text(state.badgeLabel)
+            Text(label)
                 .font(.caption2.weight(.semibold))
         }
         .foregroundStyle(tint)
         .padding(.horizontal, 8)
         .padding(.vertical, 3)
         .background(tint.opacity(0.14), in: Capsule())
-        .accessibilityIdentifier("emailDraft.status.\(state.rawValue)")
+        .accessibilityIdentifier("emailDraft.status.\(accessibilityStateID)")
     }
 }
 
