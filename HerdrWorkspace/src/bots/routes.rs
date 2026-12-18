@@ -1611,6 +1611,8 @@ struct Now {
     checkins: Value,
     promises: Value,
     settings: Value,
+    approvals: Value,
+    cards: Value,
 }
 
 fn read_now(db: &rusqlite::Connection) -> rusqlite::Result<Now> {
@@ -1624,7 +1626,15 @@ fn read_now(db: &rusqlite::Connection) -> rusqlite::Result<Now> {
         bots: directory,
         checkins: json!({"checkins":plans::checkins(db, None, false)?}),
         promises: json!({"promises":plans::promises(db, None, false)?}),
+        approvals: json!({"approvals":[]}),
+        cards: json!({"cards":super::card_life::feed(db, crate::history::now())?}),
     })
+}
+
+async fn read_stream_now(w: &Workspace) -> Option<Now> {
+    let mut now = crate::history_http::read(&w.history, read_now).await.ok()?;
+    now.approvals = json!({"approvals": w.approvals.pending_values()});
+    Some(now)
 }
 
 fn event(name: &str, data: &Value) -> Event {
@@ -1681,7 +1691,7 @@ async fn events(State(w): State<Workspace>, Query(resume): Query<Resume>) -> Res
                 })
                 .unwrap_or_default()
         };
-        let Ok(now) = crate::history_http::read(&w.history, read_now).await else {
+        let Some(now) = read_stream_now(&w).await else {
             return;
         };
         let mut last = resume.after.unwrap_or_else(|| newest(&w));
@@ -1698,6 +1708,8 @@ async fn events(State(w): State<Workspace>, Query(resume): Query<Resume>) -> Res
         snapshot["settings"] = now.settings["settings"].clone();
         snapshot["checkins"] = now.checkins["checkins"].clone();
         snapshot["promises"] = now.promises["promises"].clone();
+        snapshot["approvals"] = now.approvals["approvals"].clone();
+        snapshot["cards"] = now.cards["cards"].clone();
         snapshot["history"] = json!({"items":missed,"more":more});
         snapshot["last"] = last.into();
         if !send(event("snapshot", &snapshot)).await {
@@ -1708,6 +1720,8 @@ async fn events(State(w): State<Workspace>, Query(resume): Query<Resume>) -> Res
             hashed(&now.checkins),
             hashed(&now.promises),
             hashed(&now.settings),
+            hashed(&now.approvals),
+            hashed(&now.cards),
         ];
         loop {
             tokio::select! {
@@ -1723,7 +1737,7 @@ async fn events(State(w): State<Workspace>, Query(resume): Query<Resume>) -> Res
                     }
                 }
             }
-            let Ok(now) = crate::history_http::read(&w.history, read_now).await else {
+            let Some(now) = read_stream_now(&w).await else {
                 continue;
             };
             for (index, (name, value)) in [
@@ -1731,6 +1745,8 @@ async fn events(State(w): State<Workspace>, Query(resume): Query<Resume>) -> Res
                 ("checkins", &now.checkins),
                 ("promises", &now.promises),
                 ("settings", &now.settings),
+                ("approvals", &now.approvals),
+                ("cards", &now.cards),
             ]
             .into_iter()
             .enumerate()
@@ -3981,5 +3997,108 @@ mod tests {
         assert!(full.get("bot_revisions").is_some());
         let cards = full["cards"].as_array().unwrap();
         assert_eq!(cards.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn bots_events_emits_approvals_and_cards_in_snapshot_and_on_change() {
+        use futures_util::StreamExt;
+        use tokio::time::timeout;
+
+        let (scratch, history) = testing::journal(&["Jarvis"]);
+        let jarvis = testing::id_of("Jarvis");
+        let now = crate::history::now();
+        {
+            let db = history.db().unwrap();
+            db.execute(
+                "INSERT INTO journal (id, core_id, address, created_ms, agent, kind, state, text, at_ms)
+                 VALUES (200, 'c', 't1', 1, 'j', 'reply', 'received', 'q1', ?1)",
+                [now],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO bot_cards (bot, launch_key, reply, card, kind, state, posted_ms, created_ms, kept, question, options)
+                 VALUES (?1, 'lk1', 200, 0, 'choice', 'open', ?2, ?2, 0, 'Ship Jarvis?', 'Yes\nNo')",
+                params![&jarvis, now],
+            )
+            .unwrap();
+        }
+        let workspace = crate::steer_turn_tests::test_workspace(
+            scratch.path().join("core.sock"),
+            history.clone(),
+        );
+        let _hold_initial = workspace
+            .approvals
+            .push_test_pending(501, "jarvis-1", "Bash", r#"{"command":"ls"}"#);
+
+        let mut stream = events(State(workspace.clone()), Query(Resume { after: None }))
+            .await
+            .into_body()
+            .into_data_stream();
+
+        let first = timeout(Duration::from_secs(3), stream.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let snapshot_text = String::from_utf8_lossy(&first);
+        assert!(snapshot_text.contains("event: snapshot"), "{snapshot_text}");
+        let data_line = snapshot_text
+            .lines()
+            .find_map(|line| line.strip_prefix("data: "))
+            .unwrap();
+        let snapshot: Value = serde_json::from_str(data_line).unwrap();
+        assert_eq!(snapshot["approvals"].as_array().unwrap().len(), 1);
+        assert_eq!(snapshot["approvals"][0]["id"], 501);
+        assert_eq!(snapshot["cards"].as_array().unwrap().len(), 1);
+        assert_eq!(snapshot["cards"][0]["question"], "Ship Jarvis?");
+
+        // Mutate both approvals and cards, then verify incremental events are emitted.
+        let _hold_second = workspace
+            .approvals
+            .push_test_pending(502, "jarvis-1", "Write", r#"{"path":"README.md"}"#);
+        {
+            let db = history.db().unwrap();
+            db.execute(
+                "UPDATE bot_cards SET state='answered', closed_ms=?1 WHERE reply=200",
+                [now + 100],
+            )
+            .unwrap();
+        }
+
+        let mut saw_approvals = false;
+        let mut saw_cards = false;
+        for _ in 0..8 {
+            if saw_approvals && saw_cards {
+                break;
+            }
+            let chunk = timeout(Duration::from_secs(4), stream.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            let text = String::from_utf8_lossy(&chunk);
+            if text.contains("event: approvals") {
+                let payload = text
+                    .lines()
+                    .find_map(|line| line.strip_prefix("data: "))
+                    .unwrap();
+                let parsed: Value = serde_json::from_str(payload).unwrap();
+                assert_eq!(parsed["approvals"].as_array().unwrap().len(), 2);
+                saw_approvals = true;
+            }
+            if text.contains("event: cards") {
+                let payload = text
+                    .lines()
+                    .find_map(|line| line.strip_prefix("data: "))
+                    .unwrap();
+                let parsed: Value = serde_json::from_str(payload).unwrap();
+                assert_eq!(parsed["cards"][0]["state"], "answered");
+                saw_cards = true;
+            }
+        }
+        assert!(saw_approvals, "expected incremental approvals SSE event");
+        assert!(saw_cards, "expected incremental cards SSE event");
+        workspace.approvals.clear_test_pending(501);
+        workspace.approvals.clear_test_pending(502);
     }
 }

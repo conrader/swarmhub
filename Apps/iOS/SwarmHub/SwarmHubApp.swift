@@ -79,8 +79,22 @@ struct RootView: View {
         } message: {
             Text("This replaces the server this iPhone is connected to with \(store.pendingPairing?.address.host ?? "the one in the code").")
         }
-        .task(id: RefreshLoopKey(active: phase == .active && store.connected, chatOpen: store.isChatOpen)) {
+        .task(id: FleetSSEKey(active: phase == .active && store.connected, connection: connection)) {
             guard phase == .active, store.connected else { return }
+            await store.runFleetSSE(in: connection)
+        }
+        .task(id: RefreshLoopKey(active: phase == .active && store.connected, chatOpen: store.isChatOpen, fleetSSEConnected: store.isFleetSSEConnected)) {
+            guard phase == .active, store.connected else { return }
+            if store.isFleetSSEConnected {
+                // Fleet SSE pushes directory, entries, approvals, and cards in real time;
+                // demote HTTP refresh to a 45s safety-net reconciliation.
+                while !Task.isCancelled {
+                    try? await Task.sleep(for: .seconds(45))
+                    guard !Task.isCancelled else { break }
+                    await store.refresh(in: store.connectionID, lightweight: store.isChatOpen)
+                }
+                return
+            }
             if store.isChatOpen {
                 // While a ChatView is pushed, pause the heavy 10s fleet + /helpers fan-out so
                 // chat fetches never compete for connections; do only a light periodic sync.
@@ -91,7 +105,7 @@ struct RootView: View {
                 }
                 return
             }
-            // While the app is open on list/tabs, the list, missions and approvals stay current.
+            // While the app is open on list/tabs without live SSE, poll normally.
             while !Task.isCancelled {
                 await store.refresh(in: store.connectionID)
                 // Sooner after a failed refresh, so a short drop is over before the banner would show.
@@ -100,8 +114,14 @@ struct RootView: View {
         }
     }
 
+    private struct FleetSSEKey: Equatable {
+        let active: Bool
+        let connection: UUID
+    }
+
     private struct RefreshLoopKey: Equatable {
         let active: Bool
         let chatOpen: Bool
+        let fleetSSEConnected: Bool
     }
 }

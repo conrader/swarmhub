@@ -80,9 +80,35 @@ struct ChatView: View {
         return false
     }
 
+    private var isChatSSEConnected: Bool {
+        connection == store.connectionID && store.isChatSSEConnected(for: bot.id)
+    }
+
+    private struct ChatSSEKey: Equatable {
+        let active: Bool
+        let session: SessionRef?
+        let connection: UUID
+    }
+
+    private struct ChatPollKey: Equatable {
+        let lastCompletedWrite: String?
+        let sseConnected: Bool
+    }
+
+    private struct NoticesPollKey: Equatable {
+        let loaded: Bool
+        let sseConnected: Bool
+    }
+
+    private struct IdentityPollKey: Equatable {
+        let botID: String
+        let sseConnected: Bool
+    }
+
     private struct LiveStepsPollKey: Equatable {
         let session: SessionRef?
         let active: Bool
+        let sseConnected: Bool
     }
 
     private struct BackfillKey: Equatable {
@@ -300,8 +326,20 @@ struct ChatView: View {
         }
         .sheet(isPresented: $showsMission) { MissionView(bot: bot, connection: connection) }
         .sheet(isPresented: $showsRulesPlaybooks) { BotRulesPlaybooksSheet(bot: bot, connection: connection) }
-        .task(id: chat.loaded) {
+        .task(id: ChatSSEKey(active: phase == .active, session: chat.session, connection: connection)) {
+            guard phase == .active, let session = chat.session else { return }
+            await store.runChatSSE(for: bot, session: session, in: connection)
+        }
+        .task(id: NoticesPollKey(loaded: chat.loaded, sseConnected: isChatSSEConnected)) {
             guard chat.loaded else { return }
+            if isChatSSEConnected {
+                while !Task.isCancelled {
+                    try? await Task.sleep(for: .seconds(30))
+                    guard !Task.isCancelled else { break }
+                    await store.loadNotices(bot, in: connection)
+                }
+                return
+            }
             while !Task.isCancelled {
                 await store.loadNotices(bot, in: connection)
                 try? await Task.sleep(for: .seconds(4))
@@ -315,26 +353,44 @@ struct ChatView: View {
         .task(id: chat.readTarget) {
             if let target = chat.readTarget { await store.acknowledgeWhileOpen(bot, through: target, in: connection) }
         }
-        .task(id: bot.id) {
+        .task(id: IdentityPollKey(botID: bot.id, sseConnected: isChatSSEConnected)) {
             // Reconcile immediately at T=0s against liveSession / bot.latestSession, then poll identity lightly
-            // without hitting /api/profiles once a session is known.
+            // without hitting /api/profiles once a session is known (demoted to 30s safety-net while SSE is live).
             store.reconcileSessionIfNeeded(for: bot, in: connection)
+            let interval = isChatSSEConnected ? 30 : 12
             while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(12))
+                try? await Task.sleep(for: .seconds(interval))
                 guard !Task.isCancelled else { break }
                 let sessionUnknown = store.chats[bot.id]?.session == nil
                 await store.refreshChatIdentity(bot, in: connection, allowProfilesFallback: sessionUnknown)
             }
         }
-        .task(id: chat.lastCompletedWrite) {
-            // The open chat follows its session while it is on screen.
+        .task(id: ChatPollKey(lastCompletedWrite: chat.lastCompletedWrite, sseConnected: isChatSSEConnected)) {
+            // While chat SSE is connected, demote HTTP history polling to a 30s safety-net reconciliation;
+            // automatically revert to 2-4s polling whenever SSE drops.
+            if isChatSSEConnected && chat.loaded {
+                while !Task.isCancelled {
+                    try? await Task.sleep(for: .seconds(30))
+                    guard !Task.isCancelled else { break }
+                    await store.loadChat(bot, in: connection)
+                }
+                return
+            }
             while !Task.isCancelled {
                 await store.loadChat(bot, in: connection)
                 try? await Task.sleep(for: .seconds(chat.sending ? 2 : 4))
             }
         }
-        .task(id: LiveStepsPollKey(session: chat.session, active: shouldPollLiveSteps)) {
+        .task(id: LiveStepsPollKey(session: chat.session, active: shouldPollLiveSteps, sseConnected: isChatSSEConnected)) {
             guard shouldPollLiveSteps else { return }
+            if isChatSSEConnected {
+                while !Task.isCancelled {
+                    try? await Task.sleep(for: .seconds(30))
+                    guard !Task.isCancelled else { break }
+                    await store.refreshLiveSteps(for: bot, in: connection)
+                }
+                return
+            }
             while !Task.isCancelled {
                 await store.refreshLiveSteps(for: bot, in: connection)
                 try? await Task.sleep(for: .seconds(3))

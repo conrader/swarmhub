@@ -67,7 +67,61 @@ pub(crate) struct ApprovalSummary {
     model: Option<String>,
 }
 
+#[cfg(test)]
+pub(crate) struct TestApprovalHold(#[allow(dead_code)] oneshot::Receiver<Decision>);
+
 impl Desk {
+    pub(crate) fn pending_values(&self) -> Vec<serde_json::Value> {
+        let Ok(guard) = self.pending.lock() else {
+            return Vec::new();
+        };
+        let now = Instant::now();
+        guard
+            .values()
+            .filter(|item| item.answer.is_some() && now < item.until)
+            .map(|item| json!(item.info))
+            .collect()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn push_test_pending(
+        &self,
+        id: i64,
+        agent: &str,
+        tool: &str,
+        arguments: &str,
+    ) -> TestApprovalHold {
+        let (tx, rx) = oneshot::channel();
+        self.pending.lock().unwrap().insert(
+            id,
+            Pending {
+                info: Review {
+                    id,
+                    agent: agent.to_owned(),
+                    tool: tool.to_owned(),
+                    provider: "Claude Code",
+                    cwd: "/workspace".to_owned(),
+                    arguments: arguments.to_owned(),
+                    expires_ms: now() + 30_000,
+                    can_remember_read: false,
+                    can_remember_command: false,
+                    can_remember_command_hour: false,
+                    reviewer: None,
+                },
+                launch: "test-launch".to_owned(),
+                every_tool: false,
+                until: Instant::now() + WAIT,
+                answer: Some(tx),
+            },
+        );
+        TestApprovalHold(rx)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn clear_test_pending(&self, id: i64) {
+        self.pending.lock().unwrap().remove(&id);
+    }
+
     pub(crate) fn waits_on(&self, key: &str) -> Result<bool, StoreError> {
         Ok(self.pending.lock().map_err(|_| StoreError)?.values()
             .any(|item| item.launch == key && item.answer.is_some() && Instant::now() < item.until))
