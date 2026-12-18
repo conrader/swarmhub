@@ -407,7 +407,7 @@ impl History {
             )
             .map_err(StoreError::from)?;
         }
-        profile.copied_setup = copy_setup(&txn, id)?;
+        profile.copied_setup = copy_setup(&txn, id).map_err(StoreError::from)?;
         txn.commit().map_err(StoreError::from)?;
         Ok(profile)
     }
