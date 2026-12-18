@@ -231,6 +231,28 @@ pub(crate) fn can_use(db: &Connection, key: &str, project: i64) -> rusqlite::Res
     Ok(granted(db, key)?.iter().any(|candidate| candidate.id == project))
 }
 
+/// Returns compact metadata for the projects explicitly granted to a bot (`bot.projects`),
+/// ordered deterministically by project name then ID. Never includes ungranted projects.
+pub(crate) fn granted_brains_for_ids(
+    db: &Connection,
+    ids: &[i64],
+) -> rusqlite::Result<Vec<crate::bots::notes::GrantedBrain>> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut matched: Vec<crate::bots::notes::GrantedBrain> = all(db)?
+        .into_iter()
+        .filter(|project| ids.contains(&project.id))
+        .map(|project| crate::bots::notes::GrantedBrain {
+            id: project.id,
+            name: project.name,
+            auto_approve: project.auto_approve_trusted_bots,
+        })
+        .collect();
+    matched.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.id.cmp(&b.id)));
+    Ok(matched)
+}
+
 pub(crate) fn fixture_placement(
     project: &Project, policy: &crate::fleet_policy::Policy, input: &crate::jobs::Submit,
 ) -> Option<crate::job_worker::bridge::Placement> {

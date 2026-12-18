@@ -171,6 +171,17 @@ impl Command {
             | Self::NoteContextPack { project, .. } => *project,
         }
     }
+
+    pub(crate) fn is_read_only(&self) -> bool {
+        match self {
+            Self::NoteSearch { .. }
+            | Self::NoteGet { .. }
+            | Self::NoteList { .. }
+            | Self::NoteDelta { .. }
+            | Self::NoteContextPack { .. } => true,
+            Self::NotePropose { .. } => false,
+        }
+    }
 }
 
 pub(crate) fn definitions() -> Vec<Value> {
@@ -191,7 +202,7 @@ pub(crate) fn definitions() -> Vec<Value> {
     vec![
         tool(
             "note_search",
-            "Hybrid lexical + semantic search over approved notes in one granted project. Returns hits (with evidence & create_safety) and response meta (confidence, degraded, vector_coverage).",
+            "Hybrid lexical + semantic search over approved notes in one granted project. Returns hits (with evidence & create_safety) and response meta (confidence, degraded, vector_coverage). Prefer note_context_pack first when reading knowledge; use note_search for create_safety/duplicate checks or fast title/ID lookups.",
             json!({
                 "project": id,
                 "query": string(256),
@@ -202,7 +213,7 @@ pub(crate) fn definitions() -> Vec<Value> {
         ),
         tool(
             "note_get",
-            "Read a project note. Supply the cited revision to read that exact version.",
+            "Read the full body of one project note by ID (supply the cited revision for that exact version). Prefer note_context_pack first to locate relevant sections; use note_get only when you need the complete note or an exact cited revision.",
             json!({"project":id,"note":id,"revision":id}),
             &["project", "note"],
         ),
@@ -214,7 +225,7 @@ pub(crate) fn definitions() -> Vec<Value> {
         ),
         tool(
             "note_list",
-            "List active approved notes in one granted project with optional prefix filter and pagination.",
+            "List active approved notes in one granted project with optional prefix filter and pagination. Prefer note_context_pack first for topical lookup; use note_list to browse folder/prefix structure.",
             json!({
                 "project": id,
                 "prefix": {"type": "string", "maxLength": 256},
@@ -236,7 +247,7 @@ pub(crate) fn definitions() -> Vec<Value> {
         ),
         tool(
             "note_context_pack",
-            "Hybrid search that expands winning chunks to their enclosing Markdown sections, deduplicates overlaps, and packs excerpts + 1-hop linked titles within max_chars.",
+            "PREFERRED FIRST CALL for reading knowledge from a granted brain/project. Hybrid lexical + semantic search that expands winning chunks to their enclosing Markdown sections, deduplicates overlaps, and packs excerpts + 1-hop linked titles within max_chars.",
             json!({
                 "project": id,
                 "query": string(256),
@@ -253,14 +264,23 @@ fn bounded(value: &str, max: usize) -> bool {
     !value.trim().is_empty() && value.chars().count() <= max && !value.contains('\0')
 }
 
+pub(super) fn combine_vector_ms(embed_ms: Option<i64>, scan_ms: Option<i64>) -> Option<i64> {
+    match (embed_ms, scan_ms) {
+        (Some(a), Some(b)) => Some(a.saturating_add(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    }
+}
+
 pub(crate) async fn maybe_embed_query_http(
     history: &crate::history::History,
     project: i64,
     query: &str,
-) -> Option<embedder::QueryVector> {
+) -> Option<(embedder::QueryVector, Option<i64>)> {
     let trimmed = query.trim();
     if trimmed.is_empty() {
-        return Some(embedder::QueryVector::Disabled);
+        return Some((embedder::QueryVector::Disabled, None));
     }
     if retrieval::is_potential_exact_id_query(trimmed) {
         let permit = history.reader_slot()?;
@@ -277,73 +297,171 @@ pub(crate) async fn maybe_embed_query_http(
         .await
         .unwrap_or(false);
         if skip {
-            return Some(embedder::QueryVector::Disabled);
+            return Some((embedder::QueryVector::Disabled, None));
         }
     }
     let emb: Option<&dyn embedder::Embedder> = embedder::configured_embedder().map(|e| e as _);
-    Some(embedder::embed_query(emb, trimmed).await)
+    let started = std::time::Instant::now();
+    let qv = embedder::embed_query(emb, trimmed).await;
+    let embed_ms = match &qv {
+        embedder::QueryVector::Disabled => None,
+        embedder::QueryVector::Vector { .. } | embedder::QueryVector::Degraded { .. } => {
+            Some(started.elapsed().as_millis().min(i64::MAX as u128) as i64)
+        }
+    };
+    Some((qv, embed_ms))
 }
 
-/// Async entry point for `bots::desk` so HTTP query embedding runs OUTSIDE SQLite locks and
-/// auto-approved revisions trigger background chunk embedding cleanly.
+const HELPER_WRITE_DENIED: &str = "A helper may not write to bots, plan check-ins or record promises. Put what you need into your answer: the agent that started you reads it.";
+const UNKNOWN_BOT: &str = "This agent does not belong to a bot that SwarmHub knows on this server, so nothing was sent or planned. Tell the person what you wanted to do.";
+const STORAGE: &str = "The workspace could not use its saved history. Nothing was changed.";
+
+/// Resolves the authorized bot and telemetry actor name for `key`.
+/// Helpers are permitted strictly for read-only note commands using their parent bot's grants;
+/// mutating commands (`NotePropose`) remain strictly denied for helpers.
+fn resolve_caller(
+    db: &Connection,
+    key: &str,
+    read_only: bool,
+) -> rusqlite::Result<Result<(Bot, String), String>> {
+    match crate::bots::of_launch(db, key)? {
+        crate::bots::Who::Bot(bot) => {
+            let actor = bot.name.clone();
+            Ok(Ok((*bot, actor)))
+        }
+        crate::bots::Who::Helper => {
+            if !read_only {
+                return Ok(Err(HELPER_WRITE_DENIED.to_owned()));
+            }
+            match crate::bots::helper_parent_bot(db, key)? {
+                Some(parent) => {
+                    let actor = format!("{} (helper)", parent.name);
+                    Ok(Ok((parent, actor)))
+                }
+                None => Ok(Err(UNKNOWN_BOT.to_owned())),
+            }
+        }
+        crate::bots::Who::Nobody => Ok(Err(UNKNOWN_BOT.to_owned())),
+    }
+}
+
+/// Async entry point for `bots::desk` so HTTP query embedding runs OUTSIDE SQLite locks,
+/// read-only commands execute on non-blocking `read_snapshot` connections (with best-effort
+/// async telemetry), and auto-approved revisions trigger background chunk embedding cleanly.
 pub(crate) async fn bot_command_async(
     w: &Workspace,
     key: &str,
     command: Command,
 ) -> Result<String, String> {
-    const HELPER: &str = "A helper may not write to bots, plan check-ins or record promises. Put what you need into your answer: the agent that started you reads it.";
-    const UNKNOWN_BOT: &str = "This agent does not belong to a bot that SwarmHub knows on this server, so nothing was sent or planned. Tell the person what you wanted to do.";
-    const STORAGE: &str = "The workspace could not use its saved history. Nothing was changed.";
+    let emb: Option<&dyn embedder::Embedder> = embedder::configured_embedder().map(|e| e as _);
+    bot_command_async_with_embedder(&w.history, key, command, emb).await
+}
 
-    // For search / context-pack, pre-embed query text outside SQLite locks (1500 ms fail-safe timeout).
-    let query_to_embed: Option<String> = match &command {
-        Command::NoteSearch { query, .. } | Command::NoteContextPack { query, .. }
-            if bounded(query, 256) =>
-        {
-            Some(query.clone())
-        }
-        _ => None,
-    };
-
-    let query_vec = if let Some(ref q) = query_to_embed {
-        // Quick authorization + exact-ID short-circuit check before making any outbound embedder request.
-        let (authorized, skip_embed) = {
-            let db = w.history.db().map_err(|_| STORAGE.to_owned())?;
-            let project = command.project();
-            let auth = match crate::bots::of_launch(&db, key).map_err(|_| STORAGE.to_owned())? {
-                crate::bots::Who::Bot(bot) => {
-                    bot.projects.contains(&project)
-                        && projects::can_use(&db, key, project).map_err(|_| STORAGE.to_owned())?
-                }
-                crate::bots::Who::Helper => return Err(HELPER.to_owned()),
-                crate::bots::Who::Nobody => return Err(UNKNOWN_BOT.to_owned()),
-            };
-            let skip = auth
-                && retrieval::has_authoritative_exact_id_match(&db, project, q).unwrap_or(false);
-            (auth, skip)
-        };
-        if !authorized {
-            return Err(MISSING.to_owned());
-        }
-        if skip_embed {
-            embedder::QueryVector::Disabled
-        } else {
-            let emb: Option<&dyn embedder::Embedder> = embedder::configured_embedder().map(|e| e as _);
-            embedder::embed_query(emb, q).await
-        }
-    } else {
-        embedder::QueryVector::Disabled
-    };
-
+pub(crate) async fn bot_command_async_with_embedder(
+    history: &history::History,
+    key: &str,
+    command: Command,
+    emb: Option<&dyn embedder::Embedder>,
+) -> Result<String, String> {
+    let started = std::time::Instant::now();
     let project = command.project();
-    let cache = w.history.note_vectors();
+
+    if command.is_read_only() {
+        // For search / context-pack, pre-embed query text outside SQLite locks.
+        // Authorization + exact-ID check runs strictly on `read_snapshot` (never touches writer lock).
+        let query_to_embed: Option<String> = match &command {
+            Command::NoteSearch { query, .. } | Command::NoteContextPack { query, .. }
+                if bounded(query, 256) =>
+            {
+                Some(query.clone())
+            }
+            _ => None,
+        };
+
+        let (query_vec, embed_ms) = if let Some(ref q) = query_to_embed {
+            let history_clone = history.clone();
+            let key_owned = key.to_owned();
+            let q_owned = q.clone();
+            let precheck = tokio::task::spawn_blocking(move || {
+                history_clone.read_snapshot(|db| {
+                    let (bot, _) = match resolve_caller(db, &key_owned, true)? {
+                        Ok(caller) => caller,
+                        Err(msg) => return Ok(Err(msg)),
+                    };
+                    let auth = bot.projects.contains(&project)
+                        && projects::can_use(db, &key_owned, project)?;
+                    if !auth {
+                        return Ok(Err(MISSING.to_owned()));
+                    }
+                    let skip = retrieval::has_authoritative_exact_id_match(db, project, &q_owned)
+                        .unwrap_or(false);
+                    Ok(Ok(skip))
+                })
+            })
+            .await
+            .map_err(|_| STORAGE.to_owned())?
+            .map_err(|_| STORAGE.to_owned())?;
+
+            let skip_embed = precheck?;
+            if skip_embed {
+                (embedder::QueryVector::Disabled, None)
+            } else {
+                let emb_started = std::time::Instant::now();
+                let qv = embedder::embed_query(emb, q).await;
+                let ms = match &qv {
+                    embedder::QueryVector::Disabled => None,
+                    embedder::QueryVector::Vector { .. }
+                    | embedder::QueryVector::Degraded { .. } => {
+                        Some(emb_started.elapsed().as_millis().min(i64::MAX as u128) as i64)
+                    }
+                };
+                (qv, ms)
+            }
+        } else {
+            (embedder::QueryVector::Disabled, None)
+        };
+
+        let history_clone = history.clone();
+        let key_owned = key.to_owned();
+        let now_ms = history::now();
+        let (outcome, telemetry_event) = tokio::task::spawn_blocking(move || {
+            history_clone.read_snapshot(|db| {
+                let (bot, actor_name) = match resolve_caller(db, &key_owned, true)? {
+                    Ok(caller) => caller,
+                    Err(msg) => return Ok((Err(msg), None)),
+                };
+                execute_read_command(
+                    db,
+                    &key_owned,
+                    &bot,
+                    &actor_name,
+                    command,
+                    now_ms,
+                    started,
+                    &query_vec,
+                    embed_ms,
+                    Some(history_clone.note_vectors()),
+                )
+            })
+        })
+        .await
+        .map_err(|_| STORAGE.to_owned())?
+        .map_err(|_| STORAGE.to_owned())?;
+
+        if let Some(event) = telemetry_event {
+            stats::record_event_best_effort(history.clone(), event).await;
+        }
+        return outcome;
+    }
+
+    // Mutating note commands (`NotePropose`): parent bots only, serialized on writer transaction.
+    let cache = history.note_vectors();
     let mut auto_approved: Option<i64> = None;
 
-    let outcome = crate::bots::write(&w.history, |ctx| {
-        let bot = match crate::bots::of_launch(ctx.db, key)? {
-            crate::bots::Who::Bot(bot) => *bot,
-            crate::bots::Who::Helper => return Ok(Err(HELPER.to_owned())),
-            crate::bots::Who::Nobody => return Ok(Err(UNKNOWN_BOT.to_owned())),
+    let outcome = crate::bots::write(history, |ctx| {
+        let (bot, _) = match resolve_caller(ctx.db, key, false)? {
+            Ok(caller) => caller,
+            Err(msg) => return Ok(Err(msg)),
         };
         let (res, published) = bot_command_inner(
             ctx.db,
@@ -351,7 +469,8 @@ pub(crate) async fn bot_command_async(
             &bot,
             command,
             ctx.now,
-            &query_vec,
+            &embedder::QueryVector::Disabled,
+            None,
             Some(cache),
         )?;
         auto_approved = published;
@@ -360,8 +479,8 @@ pub(crate) async fn bot_command_async(
     .map_err(|_| STORAGE.to_owned())?;
 
     if let Some(proposal) = auto_approved {
-        w.history.note_vectors().invalidate_project(project);
-        spawn_background_embed(w.history.clone(), project, vec![proposal]);
+        history.note_vectors().invalidate_project(project);
+        spawn_background_embed(history.clone(), project, vec![proposal]);
     }
     outcome
 }
@@ -381,26 +500,30 @@ pub(crate) fn bot_command(
         now,
         &embedder::QueryVector::Disabled,
         None,
+        None,
     )?;
     Ok(res)
 }
 
-fn bot_command_inner(
+#[allow(clippy::too_many_arguments)]
+fn execute_read_command(
     db: &Connection,
     key: &str,
     bot: &Bot,
+    actor_name: &str,
     command: Command,
     now: i64,
+    started: std::time::Instant,
     query_vec: &embedder::QueryVector,
+    embed_ms: Option<i64>,
     cache: Option<&VectorCache>,
-) -> rusqlite::Result<(Result<String, String>, Option<i64>)> {
+) -> rusqlite::Result<(Result<String, String>, Option<stats::OwnedNoteEvent>)> {
     let project = command.project();
     if !bot.projects.contains(&project) || !projects::can_use(db, key, project)? {
         return Ok((Err(MISSING.into()), None));
     }
-    let started = std::time::Instant::now();
     let elapsed_ms = || started.elapsed().as_millis().min(i64::MAX as u128) as i64;
-    let mut auto_approved_proposal: Option<i64> = None;
+    let mut event: Option<stats::OwnedNoteEvent> = None;
     let result: Result<Value, String> = match command {
         Command::NoteSearch {
             query,
@@ -418,39 +541,38 @@ fn bot_command_inner(
             let res = retrieval::search_with_vector(
                 db, project, &query, opts, query_vec, cache,
             )?;
-            let _ = stats::record_event(
-                db,
-                &stats::OwnedNoteEvent {
-                    project,
-                    event_type: "search",
-                    actor_name: bot.name.clone(),
-                    note_id: None,
-                    query_text: Some(query),
-                    confidence: Some(res.meta.confidence.as_str().to_owned()),
-                    hit_count: Some(res.hits.len() as i64),
-                    latency_ms: Some(elapsed_ms()),
-                    created_ms: now,
-                },
-            );
+            let vector_ms = combine_vector_ms(embed_ms, res.vector_scan_ms);
+            event = Some(stats::OwnedNoteEvent {
+                project,
+                event_type: "search",
+                actor_name: actor_name.to_owned(),
+                note_id: None,
+                query_text: Some(query),
+                confidence: Some(res.meta.confidence.as_str().to_owned()),
+                hit_count: Some(res.hits.len() as i64),
+                latency_ms: Some(elapsed_ms()),
+                degraded: stats::encode_degraded(&res.meta.degraded),
+                vector_ms,
+                created_ms: now,
+            });
             Ok(json!(res))
         }
         Command::NoteGet { note, revision, .. } => {
             let found = get(db, project, note, revision, false)?;
             if found.is_some() {
-                let _ = stats::record_event(
-                    db,
-                    &stats::OwnedNoteEvent {
-                        project,
-                        event_type: "read",
-                        actor_name: bot.name.clone(),
-                        note_id: Some(note),
-                        query_text: None,
-                        confidence: None,
-                        hit_count: None,
-                        latency_ms: Some(elapsed_ms()),
-                        created_ms: now,
-                    },
-                );
+                event = Some(stats::OwnedNoteEvent {
+                    project,
+                    event_type: "read",
+                    actor_name: actor_name.to_owned(),
+                    note_id: Some(note),
+                    query_text: None,
+                    confidence: None,
+                    hit_count: None,
+                    latency_ms: Some(elapsed_ms()),
+                    degraded: None,
+                    vector_ms: None,
+                    created_ms: now,
+                });
             }
             found.ok_or_else(|| MISSING.to_owned())
         }
@@ -507,27 +629,69 @@ fn bot_command_inner(
                 .unwrap_or(DEFAULT_CONTEXT_PACK_LIMIT)
                 .clamp(1, MAX_CONTEXT_PACK_LIMIT);
             let expand = expand_links.unwrap_or(true);
-            let pack = context_pack_with_vector(
+            let (pack, degraded_flags, scan_ms) = context_pack_with_telemetry(
                 db, project, &query, max_chars, limit, expand, query_vec, cache,
             )?;
             let hit_count = pack["items"].as_array().map(|items| items.len() as i64);
             let confidence = pack["meta"]["confidence"].as_str().map(str::to_owned);
-            let _ = stats::record_event(
-                db,
-                &stats::OwnedNoteEvent {
-                    project,
-                    event_type: "context_pack",
-                    actor_name: bot.name.clone(),
-                    note_id: None,
-                    query_text: Some(query),
-                    confidence,
-                    hit_count,
-                    latency_ms: Some(elapsed_ms()),
-                    created_ms: now,
-                },
-            );
+            let vector_ms = combine_vector_ms(embed_ms, scan_ms);
+            event = Some(stats::OwnedNoteEvent {
+                project,
+                event_type: "context_pack",
+                actor_name: actor_name.to_owned(),
+                note_id: None,
+                query_text: Some(query),
+                confidence,
+                hit_count,
+                latency_ms: Some(elapsed_ms()),
+                degraded: stats::encode_degraded(&degraded_flags),
+                vector_ms,
+                created_ms: now,
+            });
             Ok(pack)
         }
+        Command::NotePropose { .. } => Err(HELPER_WRITE_DENIED.to_owned()),
+    };
+    Ok((result.map(|v| v.to_string()), event))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn bot_command_inner(
+    db: &Connection,
+    key: &str,
+    bot: &Bot,
+    command: Command,
+    now: i64,
+    query_vec: &embedder::QueryVector,
+    embed_ms: Option<i64>,
+    cache: Option<&VectorCache>,
+) -> rusqlite::Result<(Result<String, String>, Option<i64>)> {
+    let started = std::time::Instant::now();
+    if command.is_read_only() {
+        let (res, event) = execute_read_command(
+            db,
+            key,
+            bot,
+            &bot.name,
+            command,
+            now,
+            started,
+            query_vec,
+            embed_ms,
+            cache,
+        )?;
+        if let Some(ev) = event {
+            let _ = stats::record_event(db, &ev);
+        }
+        return Ok((res, None));
+    }
+    let project = command.project();
+    if !bot.projects.contains(&project) || !projects::can_use(db, key, project)? {
+        return Ok((Err(MISSING.into()), None));
+    }
+    let elapsed_ms = || started.elapsed().as_millis().min(i64::MAX as u128) as i64;
+    let mut auto_approved_proposal: Option<i64> = None;
+    let result: Result<Value, String> = match command {
         Command::NotePropose {
             note,
             base,
@@ -670,6 +834,8 @@ fn bot_command_inner(
                             confidence: None,
                             hit_count: None,
                             latency_ms: Some(elapsed_ms()),
+                            degraded: None,
+                            vector_ms: None,
                             created_ms: now,
                         },
                     );
@@ -693,6 +859,8 @@ fn bot_command_inner(
                             confidence: None,
                             hit_count: None,
                             latency_ms: Some(elapsed_ms()),
+                            degraded: None,
+                            vector_ms: None,
                             created_ms: now,
                         },
                     );
@@ -700,6 +868,7 @@ fn bot_command_inner(
                 }
             }
         }
+        _ => unreachable!("read-only commands handled above"),
     };
     Ok((result.map(|v| v.to_string()), auto_approved_proposal))
 }
@@ -998,7 +1167,7 @@ pub(super) fn delta_notes(
 /// Hybrid search + enclosing ATX `##` section packing within `max_chars` with a per-note minimum
 /// floor so lower-ranked hits still appear (`2C` + `#3621` item 5).
 #[allow(clippy::too_many_arguments)]
-pub(super) fn context_pack_with_vector(
+pub(super) fn context_pack_with_telemetry(
     db: &Connection,
     project: i64,
     query: &str,
@@ -1007,7 +1176,7 @@ pub(super) fn context_pack_with_vector(
     expand_links: bool,
     query_vec: &embedder::QueryVector,
     cache: Option<&VectorCache>,
-) -> rusqlite::Result<Value> {
+) -> rusqlite::Result<(Value, Vec<String>, Option<i64>)> {
     let search_res = retrieval::search_with_vector(
         db,
         project,
@@ -1019,6 +1188,8 @@ pub(super) fn context_pack_with_vector(
         query_vec,
         cache,
     )?;
+    let degraded_flags = search_res.meta.degraded.clone();
+    let vector_scan_ms = search_res.vector_scan_ms;
 
     struct SectionDraft {
         hit: retrieval::Hit,
@@ -1144,14 +1315,18 @@ pub(super) fn context_pack_with_vector(
         items.push(item);
     }
 
-    Ok(json!({
-        "project": project,
-        "query": query,
-        "max_chars": max_chars,
-        "total_chars": total_chars,
-        "items": items,
-        "meta": search_res.meta,
-    }))
+    Ok((
+        json!({
+            "project": project,
+            "query": query,
+            "max_chars": max_chars,
+            "total_chars": total_chars,
+            "items": items,
+            "meta": search_res.meta,
+        }),
+        degraded_flags,
+        vector_scan_ms,
+    ))
 }
 
 pub(super) fn archive_note(
@@ -1514,6 +1689,8 @@ fn review_as(
                 confidence: None,
                 hit_count: None,
                 latency_ms: Some(started.elapsed().as_millis().min(i64::MAX as u128) as i64),
+                degraded: None,
+                vector_ms: None,
                 created_ms: now,
             },
         );

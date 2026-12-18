@@ -64,7 +64,18 @@ pub(crate) struct OwnedNoteEvent {
     pub(crate) confidence: Option<String>,
     pub(crate) hit_count: Option<i64>,
     pub(crate) latency_ms: Option<i64>,
+    pub(crate) degraded: Option<String>,
+    pub(crate) vector_ms: Option<i64>,
     pub(crate) created_ms: i64,
+}
+
+/// Encodes non-empty degradation flags (e.g. `["embed_timeout"]`) as a compact JSON array string.
+pub(crate) fn encode_degraded(flags: &[String]) -> Option<String> {
+    if flags.is_empty() {
+        None
+    } else {
+        serde_json::to_string(flags).ok()
+    }
 }
 
 /// Truncates `s` to at most `max_chars` Unicode scalar values on a valid UTF-8 boundary.
@@ -116,6 +127,14 @@ fn has_events_table(db: &Connection) -> rusqlite::Result<bool> {
     )
 }
 
+fn has_event_telemetry_columns(db: &Connection) -> rusqlite::Result<bool> {
+    db.query_row(
+        "SELECT count(*) = 2 FROM pragma_table_info('note_events') WHERE name IN ('degraded', 'vector_ms')",
+        [],
+        |r| r.get(0),
+    )
+}
+
 /// Records one telemetry event synchronously on an existing writable SQLite connection.
 /// Periodically runs bounded retention pruning so `note_events` stays compact.
 pub(crate) fn record_event(db: &Connection, event: &OwnedNoteEvent) -> rusqlite::Result<()> {
@@ -127,22 +146,43 @@ pub(crate) fn record_event(db: &Connection, event: &OwnedNoteEvent) -> rusqlite:
         .query_text
         .as_deref()
         .and_then(sanitize_query_text);
-    db.execute(
-        "INSERT INTO note_events
-         (project, event_type, actor_name, note_id, query_text, confidence, hit_count, latency_ms, created_ms)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-        params![
-            event.project,
-            event.event_type,
-            actor,
-            event.note_id,
-            query,
-            event.confidence,
-            event.hit_count,
-            event.latency_ms,
-            event.created_ms,
-        ],
-    )?;
+    if has_event_telemetry_columns(db)? {
+        db.execute(
+            "INSERT INTO note_events
+             (project, event_type, actor_name, note_id, query_text, confidence, hit_count, latency_ms, degraded, vector_ms, created_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            params![
+                event.project,
+                event.event_type,
+                actor,
+                event.note_id,
+                query,
+                event.confidence,
+                event.hit_count,
+                event.latency_ms,
+                event.degraded,
+                event.vector_ms,
+                event.created_ms,
+            ],
+        )?;
+    } else {
+        db.execute(
+            "INSERT INTO note_events
+             (project, event_type, actor_name, note_id, query_text, confidence, hit_count, latency_ms, created_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                event.project,
+                event.event_type,
+                actor,
+                event.note_id,
+                query,
+                event.confidence,
+                event.hit_count,
+                event.latency_ms,
+                event.created_ms,
+            ],
+        )?;
+    }
     let n = EVENT_INSERT_COUNTER.fetch_add(1, Ordering::Relaxed) + 1;
     if n.is_multiple_of(PRUNE_EVERY_N_INSERTS) {
         let _ = prune_events(
@@ -334,6 +374,12 @@ fn query_event_rows(
     filter_clause: &str,
     limit: i64,
 ) -> rusqlite::Result<Vec<Value>> {
+    let has_telemetry = has_event_telemetry_columns(db)?;
+    let extra_cols = if has_telemetry {
+        "e.degraded, e.vector_ms"
+    } else {
+        "NULL AS degraded, NULL AS vector_ms"
+    };
     let sql = format!(
         "SELECT
            e.id,
@@ -347,7 +393,8 @@ fn query_event_rows(
            e.confidence,
            e.hit_count,
            e.latency_ms,
-           e.created_ms
+           e.created_ms,
+           {extra_cols}
          FROM note_events e
          WHERE e.project = ?1
            AND e.created_ms >= ?2
@@ -358,6 +405,12 @@ fn query_event_rows(
     let mut stmt = db.prepare(&sql)?;
     let rows = stmt
         .query_map(params![project, cutoff_window, limit], |r| {
+            let degraded_raw: Option<String> = r.get(10)?;
+            let degraded: Option<Value> = degraded_raw.map(|raw| {
+                serde_json::from_str::<Vec<String>>(&raw)
+                    .map(|flags| json!(flags))
+                    .unwrap_or_else(|_| json!(raw))
+            });
             Ok(json!({
                 "id": r.get::<_, i64>(0)?,
                 "event_type": r.get::<_, String>(1)?,
@@ -369,6 +422,8 @@ fn query_event_rows(
                 "hit_count": r.get::<_, Option<i64>>(7)?,
                 "latency_ms": r.get::<_, Option<i64>>(8)?,
                 "created_ms": r.get::<_, i64>(9)?,
+                "degraded": degraded,
+                "vector_ms": r.get::<_, Option<i64>>(11)?,
             }))
         })?
         .collect::<Result<Vec<_>, _>>()?;

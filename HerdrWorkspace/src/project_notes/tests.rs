@@ -2365,6 +2365,8 @@ fn note_events_pruning_30d_and_row_cap_and_compact() {
                 confidence: Some("weak".into()),
                 hit_count: Some(0),
                 latency_ms: Some(5),
+                degraded: None,
+                vector_ms: None,
                 created_ms: old_ms + i,
             },
         )
@@ -2382,6 +2384,8 @@ fn note_events_pruning_30d_and_row_cap_and_compact() {
                 confidence: None,
                 hit_count: None,
                 latency_ms: Some(2),
+                degraded: None,
+                vector_ms: None,
                 created_ms: now_ms - 10_000 + i * 100,
             },
         )
@@ -2398,6 +2402,8 @@ fn note_events_pruning_30d_and_row_cap_and_compact() {
             confidence: None,
             hit_count: None,
             latency_ms: Some(1),
+            degraded: None,
+            vector_ms: None,
             created_ms: old_ms,
         },
     )
@@ -2518,6 +2524,8 @@ fn note_stats_kpis_activity_weak_queries_hubs_graph_and_project_isolation() {
                 confidence: conf.map(str::to_owned),
                 hit_count: hits,
                 latency_ms: Some(lat),
+                degraded: None,
+                vector_ms: None,
                 created_ms: ts,
             },
         )
@@ -2550,6 +2558,8 @@ fn note_stats_kpis_activity_weak_queries_hubs_graph_and_project_isolation() {
             confidence: Some("weak".into()),
             hit_count: Some(0),
             latency_ms: Some(7),
+            degraded: None,
+            vector_ms: None,
             created_ms: now_ms - 500,
         },
     )
@@ -2565,6 +2575,8 @@ fn note_stats_kpis_activity_weak_queries_hubs_graph_and_project_isolation() {
             confidence: None,
             hit_count: None,
             latency_ms: Some(2),
+            degraded: None,
+            vector_ms: None,
             created_ms: now_ms - 400,
         },
     )
@@ -2641,4 +2653,661 @@ fn note_stats_kpis_activity_weak_queries_hubs_graph_and_project_isolation() {
     // Days clamping (1..=90).
     assert_eq!(stats::project_stats(&db, 1, 0, now_ms).unwrap()["days"], 1);
     assert_eq!(stats::project_stats(&db, 1, 999, now_ms).unwrap()["days"], 90);
+}
+
+fn attach_helper(history: &History, parent_key: &str, helper_key: &str) {
+    let db = history.db().unwrap();
+    db.execute(
+        "INSERT INTO journal (launch_key,core_id,agent,kind,state,text,at_ms)
+         VALUES (?1,'core','helper-1-writer','task','sent','Read notes',1)",
+        [helper_key],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO helpers (launch,parent_key,name,difficulty,template,model)
+         SELECT id,?1,'helper-1','easy','fixture','small' FROM journal WHERE launch_key=?2",
+        params![parent_key, helper_key],
+    )
+    .unwrap();
+    assert_eq!(bots::of_launch(&db, helper_key).unwrap(), bots::Who::Helper);
+}
+
+#[tokio::test]
+async fn helper_read_only_notes_inherit_parent_grants_and_deny_writes() {
+    let p = Notes::new();
+    // Seed a third ungranted project (`exec`) that neither the bot nor its launch has access to.
+    {
+        let db = p.history.db().unwrap();
+        db.execute(
+            "INSERT INTO projects(id,name,machine,folder,created_ms) VALUES(3,'dmt-brain-exec','local','/exec',0)",
+            [],
+        )
+        .unwrap();
+    }
+    let prop_id = p.draft_body(
+        "helper-note-1",
+        "Operations Runbook",
+        "## Escalation\nFollow the standard escalation path for billing outages.",
+        None,
+    );
+    p.approve_at(1, prop_id, 100).unwrap();
+
+    // Also seed a note in project 3 (ungranted exec) so we verify denial is authorization, not empty project.
+    {
+        let db = p.history.db().unwrap();
+        bulk_import(
+            &db,
+            3,
+            &[BulkImportItem {
+                key: "exec-secret".into(),
+                title: "Executive Compensation".into(),
+                body: "Confidential executive plan.".into(),
+                source: "00-exec/comp.md".into(),
+                provenance: Some(test_prov("00-exec/comp.md")),
+            }],
+            100,
+        )
+        .unwrap()
+        .unwrap();
+    }
+
+    let helper_key = "helper-ro-key-1";
+    attach_helper(&p.history, &p.key, helper_key);
+
+    // 1. Helper succeeds on ALL 5 read-only commands on parent's granted project 1.
+    let search_raw = bot_command_async_with_embedder(
+        &p.history,
+        helper_key,
+        Command::NoteSearch {
+            project: 1,
+            query: "billing outages".into(),
+            limit: Some(5),
+            expand_links: Some(true),
+        },
+        None,
+    )
+    .await
+    .unwrap();
+    let search_json: Value = serde_json::from_str(&search_raw).unwrap();
+    assert_eq!(search_json["hits"].as_array().unwrap().len(), 1);
+
+    let get_raw = bot_command_async_with_embedder(
+        &p.history,
+        helper_key,
+        Command::NoteGet {
+            project: 1,
+            note: prop_id,
+            revision: None,
+        },
+        None,
+    )
+    .await
+    .unwrap();
+    let get_json: Value = serde_json::from_str(&get_raw).unwrap();
+    assert_eq!(get_json["title"], "Operations Runbook");
+
+    let list_raw = bot_command_async_with_embedder(
+        &p.history,
+        helper_key,
+        Command::NoteList {
+            project: 1,
+            prefix: None,
+            limit: Some(10),
+            offset: Some(0),
+        },
+        None,
+    )
+    .await
+    .unwrap();
+    let list_json: Value = serde_json::from_str(&list_raw).unwrap();
+    assert_eq!(list_json["total"], 1);
+
+    let delta_raw = bot_command_async_with_embedder(
+        &p.history,
+        helper_key,
+        Command::NoteDelta {
+            project: 1,
+            since_ms: Some(0),
+            since_revision: None,
+            limit: Some(10),
+        },
+        None,
+    )
+    .await
+    .unwrap();
+    let delta_json: Value = serde_json::from_str(&delta_raw).unwrap();
+    assert_eq!(delta_json["count"], 1);
+
+    let pack_raw = bot_command_async_with_embedder(
+        &p.history,
+        helper_key,
+        Command::NoteContextPack {
+            project: 1,
+            query: "escalation path".into(),
+            max_chars: Some(2000),
+            limit: Some(4),
+            expand_links: Some(true),
+        },
+        None,
+    )
+    .await
+    .unwrap();
+    let pack_json: Value = serde_json::from_str(&pack_raw).unwrap();
+    assert_eq!(pack_json["items"].as_array().unwrap().len(), 1);
+
+    // 2. Helper is denied on project 2 (not in parent's agent_projects) AND project 3 (exec).
+    for denied_project in [2, 3] {
+        let err = bot_command_async_with_embedder(
+            &p.history,
+            helper_key,
+            Command::NoteSearch {
+                project: denied_project,
+                query: "plan".into(),
+                limit: Some(5),
+                expand_links: None,
+            },
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err, MISSING, "project {denied_project} must be denied to helper");
+
+        let err_list = bot_command_async_with_embedder(
+            &p.history,
+            helper_key,
+            Command::NoteList {
+                project: denied_project,
+                prefix: None,
+                limit: None,
+                offset: None,
+            },
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err_list, MISSING);
+    }
+
+    // 3. Helper is STRICTLY DENIED on NotePropose even on parent's granted project 1.
+    let write_err = bot_command_async_with_embedder(
+        &p.history,
+        helper_key,
+        Command::NotePropose {
+            project: 1,
+            note: None,
+            base: None,
+            key: "helper-write-attempt".into(),
+            title: "Should Not Persist".into(),
+            body: "Helpers may not propose notes.".into(),
+            source: "test".into(),
+            provenance: None,
+        },
+        None,
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        write_err.contains("helper may not"),
+        "expected helper write denial, got: {write_err}"
+    );
+    let db = p.history.db().unwrap();
+    let proposal_count: i64 = db
+        .query_row(
+            "SELECT count(*) FROM note_proposals WHERE request_key = 'helper-write-attempt'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(proposal_count, 0, "denied helper propose must never write rows");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bot_read_only_commands_use_read_snapshot_without_write_lock_and_degrade_telemetry() {
+    let p = Notes::new();
+    let prop_id = p.draft_body(
+        "nonblock-1",
+        "Warehouse Dispatch Guide",
+        "## Picking\nScan barcodes before sealing outbound parcels.",
+        None,
+    );
+    p.approve_at(1, prop_id, 500).unwrap();
+
+    // Hold the workspace's single writer mutex AND an active BEGIN IMMEDIATE SQLite write lock.
+    // Any code path attempting `bots::write` or `history.db()` synchronously would deadlock!
+    {
+        let writer_guard = p.history.db().unwrap();
+        writer_guard.execute_batch("BEGIN IMMEDIATE;").unwrap();
+
+        let search_raw = tokio::time::timeout(
+            Duration::from_secs(3),
+            bot_command_async_with_embedder(
+                &p.history,
+                &p.key,
+                Command::NoteSearch {
+                    project: 1,
+                    query: "outbound parcels".into(),
+                    limit: Some(5),
+                    expand_links: Some(true),
+                },
+                None,
+            ),
+        )
+        .await
+        .expect("NoteSearch must not block on writer lock")
+        .unwrap();
+        let search_json: Value = serde_json::from_str(&search_raw).unwrap();
+        assert_eq!(search_json["hits"].as_array().unwrap().len(), 1);
+
+        let pack_raw = tokio::time::timeout(
+            Duration::from_secs(3),
+            bot_command_async_with_embedder(
+                &p.history,
+                &p.key,
+                Command::NoteContextPack {
+                    project: 1,
+                    query: "Scan barcodes".into(),
+                    max_chars: Some(2000),
+                    limit: Some(4),
+                    expand_links: Some(true),
+                },
+                None,
+            ),
+        )
+        .await
+        .expect("NoteContextPack must not block on writer lock")
+        .unwrap();
+        let pack_json: Value = serde_json::from_str(&pack_raw).unwrap();
+        assert_eq!(pack_json["items"].as_array().unwrap().len(), 1);
+
+        let get_raw = tokio::time::timeout(
+            Duration::from_secs(3),
+            bot_command_async_with_embedder(
+                &p.history,
+                &p.key,
+                Command::NoteGet {
+                    project: 1,
+                    note: prop_id,
+                    revision: None,
+                },
+                None,
+            ),
+        )
+        .await
+        .expect("NoteGet must not block on writer lock")
+        .unwrap();
+        assert!(get_raw.contains("Warehouse Dispatch Guide"));
+
+        let list_raw = tokio::time::timeout(
+            Duration::from_secs(3),
+            bot_command_async_with_embedder(
+                &p.history,
+                &p.key,
+                Command::NoteList {
+                    project: 1,
+                    prefix: None,
+                    limit: Some(10),
+                    offset: Some(0),
+                },
+                None,
+            ),
+        )
+        .await
+        .expect("NoteList must not block on writer lock")
+        .unwrap();
+        assert!(list_raw.contains("Warehouse Dispatch Guide"));
+
+        let delta_raw = tokio::time::timeout(
+            Duration::from_secs(3),
+            bot_command_async_with_embedder(
+                &p.history,
+                &p.key,
+                Command::NoteDelta {
+                    project: 1,
+                    since_ms: Some(0),
+                    since_revision: None,
+                    limit: Some(10),
+                },
+                None,
+            ),
+        )
+        .await
+        .expect("NoteDelta must not block on writer lock")
+        .unwrap();
+        assert!(delta_raw.contains("Warehouse Dispatch Guide"));
+
+        writer_guard.execute_batch("ROLLBACK;").unwrap();
+    }
+
+    // Once the writer lock is released, subsequent searches record telemetry cleanly.
+    bot_command_async_with_embedder(
+        &p.history,
+        &p.key,
+        Command::NoteSearch {
+            project: 1,
+            query: "post-unlock-telemetry".into(),
+            limit: Some(5),
+            expand_links: None,
+        },
+        None,
+    )
+    .await
+    .unwrap();
+    let db = p.history.db().unwrap();
+    let recorded: i64 = db
+        .query_row(
+            "SELECT count(*) FROM note_events WHERE project = 1 AND query_text = 'post-unlock-telemetry'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(recorded, 1);
+}
+
+#[test]
+fn markdown_relative_links_frontmatter_and_icm_hubs() {
+    let body = r#"---
+title: "Q4 Finance Budget"
+domain: "02-finance"
+consumes: ["01-people/roles.md", "../00-exec/CONTEXT.md#goals"]
+produces:
+  - ./summary.md#totals
+  - 06-sops/invoicing.md
+  - "[[billing-policy]]"
+---
+# Budget
+
+See [Sibling Ledger](ledger.md), [Nested](./sub/rates.md#eur),
+[Exec Hub](../00-exec/CONTEXT.md#strategy), and [[legacy-wiki]].
+
+External links must be ignored:
+[Site](https://example.com/docs/a.md)
+[Http](http://internal.test/b.md)
+[Email](mailto:finance@example.com)
+[AnchorOnly](#budget)
+![Logo](assets/logo.png)
+[Script](../_tools/index.py)
+
+Inline code `[Ignored](ignored-inline.md)` and fenced blocks must be ignored:
+```markdown
+[IgnoredFence](../00-exec/fenced.md)
+```
+"#;
+
+    let extracted = links::extract_links(body, Some("02-finance/budget.md"));
+    for expected in [
+        "01-people/roles",
+        "00-exec/context",
+        "02-finance/summary",
+        "06-sops/invoicing",
+        "billing-policy",
+        "02-finance/ledger",
+        "02-finance/sub/rates",
+        "legacy-wiki",
+    ] {
+        assert!(
+            extracted.iter().any(|s| s == expected),
+            "missing expected slug `{expected}` in {extracted:?}"
+        );
+    }
+    for forbidden in [
+        "ignored-inline",
+        "02-finance/ignored-inline",
+        "00-exec/fenced",
+        "https://example.com/docs/a",
+        "http://internal.test/b",
+        "mailto:finance@example.com",
+        "assets/logo",
+        "_tools/index",
+    ] {
+        assert!(
+            !extracted.iter().any(|s| s.contains(forbidden)),
+            "unexpected slug `{forbidden}` in {extracted:?}"
+        );
+    }
+
+    // End-to-end DB graph resolution: nested CONTEXT.md files resolve by full path without stem collision.
+    let p = Notes::new();
+    let db = p.history.db().unwrap();
+    let (_, props) = bulk_import(
+        &db,
+        1,
+        &[
+            BulkImportItem {
+                key: "exec-ctx".into(),
+                title: "Exec Context".into(),
+                body: "# Exec Context\nTop hub.".into(),
+                source: "00-exec/CONTEXT.md".into(),
+                provenance: Some(test_prov("00-exec/CONTEXT.md")),
+            },
+            BulkImportItem {
+                key: "people-ctx".into(),
+                title: "People Context".into(),
+                body: "# People Context\nTeam hub.".into(),
+                source: "01-people/CONTEXT.md".into(),
+                provenance: Some(test_prov("01-people/CONTEXT.md")),
+            },
+            BulkImportItem {
+                key: "budget".into(),
+                title: "Budget".into(),
+                body: "---\nconsumes: [\"01-people/CONTEXT.md\"]\n---\nSee [Exec](../00-exec/CONTEXT.md#q4) and [Missing](../99-missing/CONTEXT.md).".into(),
+                source: "02-finance/budget.md".into(),
+                provenance: Some(test_prov("02-finance/budget.md")),
+            },
+        ],
+        100,
+    )
+    .unwrap()
+    .unwrap();
+    links::rebuild_project_links(&db, 1).unwrap();
+    let exec_id = props[0];
+    let people_id = props[1];
+    let budget_id = props[2];
+
+    let graph = links::ProjectGraph::load(&db, 1).unwrap();
+    let neighbors = graph.neighbors_of(budget_id);
+    assert!(neighbors.contains(&exec_id), "expected link to 00-exec/CONTEXT.md: {neighbors:?}");
+    assert!(neighbors.contains(&people_id), "expected frontmatter consumes link to 01-people/CONTEXT.md: {neighbors:?}");
+
+    // Dangling `99-missing/context` must remain unresolved (NULL) instead of colliding on stem `context`.
+    let dangling_target: Option<i64> = db
+        .query_row(
+            "SELECT to_note FROM note_links WHERE project = 1 AND from_note = ?1 AND to_slug = '99-missing/context'",
+            [budget_id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(dangling_target, None);
+
+    // ICM canonical hubs in retrieval::is_canonical_hub.
+    for hub in [
+        "CONTEXT.md",
+        "context.md",
+        "./CONTEXT.md",
+        "00-exec/CONTEXT.md",
+        "02-finance/context.md",
+        "00-exec/charter.md",
+        "06-sops/invoicing.md",
+        "wiki/projects/alpha.md",
+    ] {
+        assert!(
+            retrieval::is_canonical_hub(Some(hub)),
+            "expected canonical hub: {hub}"
+        );
+    }
+    for non_hub in [
+        "02-finance/invoicing.md",
+        "02-finance/my-context.md",
+        "01-people/roles.md",
+    ] {
+        assert!(
+            !retrieval::is_canonical_hub(Some(non_hub)),
+            "did not expect canonical hub: {non_hub}"
+        );
+    }
+    assert!(!retrieval::is_canonical_hub(None));
+}
+
+struct MockEmbedder {
+    model: &'static str,
+    outcome: MockEmbedOutcome,
+}
+
+enum MockEmbedOutcome {
+    Timeout,
+    Unavailable,
+    Vector(Vec<f32>),
+}
+
+impl embedder::Embedder for MockEmbedder {
+    fn model(&self) -> &str {
+        self.model
+    }
+    fn embed_batch<'a>(
+        &'a self,
+        texts: &'a [String],
+        _is_query: bool,
+    ) -> embedder::EmbedFuture<'a> {
+        let count = texts.len();
+        Box::pin(async move {
+            match &self.outcome {
+                MockEmbedOutcome::Timeout => Err(embedder::EmbedError::Timeout),
+                MockEmbedOutcome::Unavailable => {
+                    Err(embedder::EmbedError::Unavailable("connection refused".into()))
+                }
+                MockEmbedOutcome::Vector(v) => Ok((0..count).map(|_| v.clone()).collect()),
+            }
+        })
+    }
+}
+
+#[tokio::test]
+async fn note_events_records_degraded_flags_and_vector_ms_and_mcp_guides_context_pack_first() {
+    let p = Notes::new();
+    let prop1 = p.draft_body(
+        "tel-1",
+        "Stripe Billing Policy",
+        "## Overview\nHandling monthly invoicing and Stripe payouts.",
+        None,
+    );
+    p.approve_at(1, prop1, 100).unwrap();
+    let prop2 = p.draft_body(
+        "tel-2",
+        "Apilo Sync Guide",
+        "## Overview\nInventory sync schedule.",
+        None,
+    );
+    p.approve_at(1, prop2, 110).unwrap();
+
+    // Seed vector for only 1 of 2 notes to trigger `vectors_backfilling` on healthy vector queries.
+    {
+        let db = p.history.db().unwrap();
+        seed_chunk_vectors(&db, 1, prop1, "mock-bge", |_| vec![1.0, 0.0, 0.0, 0.0]);
+    }
+
+    let timeout_emb = MockEmbedder {
+        model: "mock-bge",
+        outcome: MockEmbedOutcome::Timeout,
+    };
+    bot_command_async_with_embedder(
+        &p.history,
+        &p.key,
+        Command::NoteSearch {
+            project: 1,
+            query: "Stripe payouts".into(),
+            limit: Some(5),
+            expand_links: None,
+        },
+        Some(&timeout_emb),
+    )
+    .await
+    .unwrap();
+
+    let unavail_emb = MockEmbedder {
+        model: "mock-bge",
+        outcome: MockEmbedOutcome::Unavailable,
+    };
+    bot_command_async_with_embedder(
+        &p.history,
+        &p.key,
+        Command::NoteContextPack {
+            project: 1,
+            query: "monthly invoicing".into(),
+            max_chars: Some(2000),
+            limit: Some(4),
+            expand_links: None,
+        },
+        Some(&unavail_emb),
+    )
+    .await
+    .unwrap();
+
+    let ok_emb = MockEmbedder {
+        model: "mock-bge",
+        outcome: MockEmbedOutcome::Vector(vec![1.0, 0.0, 0.0, 0.0]),
+    };
+    bot_command_async_with_embedder(
+        &p.history,
+        &p.key,
+        Command::NoteSearch {
+            project: 1,
+            query: "payouts vector".into(),
+            limit: Some(5),
+            expand_links: None,
+        },
+        Some(&ok_emb),
+    )
+    .await
+    .unwrap();
+
+    let db = p.history.db().unwrap();
+    let rows: Vec<(String, Option<String>, Option<String>, Option<i64>)> = {
+        let mut stmt = db
+            .prepare(
+                "SELECT event_type, query_text, degraded, vector_ms
+                 FROM note_events
+                 WHERE project = 1 AND event_type IN ('search', 'context_pack')
+                 ORDER BY id ASC",
+            )
+            .unwrap();
+        stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap()
+    };
+    assert_eq!(rows.len(), 3, "rows: {rows:?}");
+    assert_eq!(rows[0].0, "search");
+    assert_eq!(rows[0].2.as_deref(), Some("[\"embed_timeout\"]"));
+    assert!(rows[0].3.is_some(), "expected vector_ms on timed-out embed search");
+
+    assert_eq!(rows[1].0, "context_pack");
+    assert_eq!(rows[1].2.as_deref(), Some("[\"embed_unavailable\"]"));
+    assert!(rows[1].3.is_some(), "expected vector_ms on unavailable embed context_pack");
+
+    assert_eq!(rows[2].0, "search");
+    assert_eq!(rows[2].2.as_deref(), Some("[\"vectors_backfilling\"]"));
+    assert!(rows[2].3.is_some(), "expected vector_ms on vector search");
+
+    // Verify stats endpoint surfaces degraded flags + vector_ms cleanly.
+    let stats_json = stats::project_stats(&db, 1, 7, history::now() + 1000).unwrap();
+    let recent = stats_json["recent_events"].as_array().unwrap();
+    let latest_search = recent
+        .iter()
+        .find(|ev| ev["query_text"] == "Stripe payouts")
+        .expect("Stripe payouts event in stats");
+    assert_eq!(latest_search["degraded"], json!(["embed_timeout"]));
+    assert!(latest_search["vector_ms"].is_i64());
+
+    // Item 8: MCP tool descriptions guide `note_context_pack` first.
+    let defs = definitions();
+    for tool_name in ["note_context_pack", "note_search", "note_get", "note_list"] {
+        let desc = defs
+            .iter()
+            .find(|d| d["name"] == tool_name)
+            .and_then(|d| d["description"].as_str())
+            .unwrap_or("");
+        assert!(
+            desc.contains("note_context_pack") || desc.contains("PREFERRED FIRST CALL"),
+            "tool {tool_name} description should guide note_context_pack first: {desc}"
+        );
+    }
 }

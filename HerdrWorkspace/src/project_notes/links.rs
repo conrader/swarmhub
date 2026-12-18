@@ -1,5 +1,5 @@
-//! Bidirectional `[[wikilink]]` graph extraction, slug resolution, and hub dampening
-//! (`2B` + `#3621` item 4).
+//! Bidirectional link graph extraction (`[[wikilinks]]`, relative Markdown links, and YAML
+//! frontmatter `consumes:`/`produces:`), slug resolution, and hub dampening (`2B` + `#3621` item 4).
 
 use rusqlite::{Connection, OptionalExtension, params};
 use std::collections::{HashMap, HashSet};
@@ -15,14 +15,319 @@ fn is_ignored_slug(slug: &str) -> bool {
     matches!(slug, "" | "index" | "log")
 }
 
-/// Extracts normalized unique `[[wikilink]]` target slugs from Markdown `body`, skipping
-/// fenced code blocks (` ``` ` / `~~~`) and inline code spans (`` `...` ``).
-pub(crate) fn extract_wikilinks(body: &str) -> Vec<String> {
+/// Generic hub filenames that appear in multiple domain folders (e.g. `00-exec/CONTEXT.md`,
+/// `02-finance/CONTEXT.md`) and must not collapse onto a bare stem key from nested paths.
+fn is_generic_hub_stem(stem: &str) -> bool {
+    matches!(stem, "context" | "_index" | "readme")
+}
+
+fn has_uri_scheme(raw: &str) -> bool {
+    if raw.starts_with("//") {
+        return true;
+    }
+    let Some(colon) = raw.find(':') else {
+        return false;
+    };
+    if colon == 0 {
+        return false;
+    }
+    let scheme = &raw[..colon];
+    let mut bytes = scheme.bytes();
+    bytes.next().is_some_and(|b| b.is_ascii_alphabetic())
+        && bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+}
+
+/// Resolves a relative Markdown or frontmatter link target against `source_id`'s directory,
+/// handling `./`, `../`, `#anchor`/`?query` stripping, and ignoring external URI schemes.
+fn resolve_link_target(
+    source_id: Option<&str>,
+    raw_target: &str,
+    from_frontmatter: bool,
+) -> Option<String> {
+    let mut target = raw_target.trim();
+    if target.is_empty() {
+        return None;
+    }
+    if target.starts_with('<') && target.ends_with('>') && target.len() >= 2 {
+        target = target[1..target.len() - 1].trim();
+    }
+    if from_frontmatter {
+        target = target.trim_matches(|c| matches!(c, '\'' | '"')).trim();
+        if let Some(inner) = target.strip_prefix("[[").and_then(|s| s.strip_suffix("]]")) {
+            target = inner.split('|').next().unwrap_or("").trim();
+        }
+    }
+    let path_part = target.split(['#', '?']).next().unwrap_or("").trim();
+    if path_part.is_empty() || has_uri_scheme(path_part) {
+        return None;
+    }
+    let normalized_sep = path_part.replace('\\', "/");
+    let lower_path = normalized_sep.to_ascii_lowercase();
+
+    if !from_frontmatter {
+        // Standard Markdown body links: index only Markdown note targets (`.md`), ignoring images/assets/scripts.
+        if !lower_path.ends_with(".md") {
+            return None;
+        }
+    } else if !lower_path.ends_with(".md")
+        && !normalized_sep.starts_with("./")
+        && !normalized_sep.starts_with("../")
+        && !normalized_sep.contains('/')
+    {
+        // Bare slug in frontmatter (e.g. `consumes: ["billing-policy"]`).
+        let slug = normalize_slug(&normalized_sep);
+        return (!is_ignored_slug(&slug)).then_some(slug);
+    }
+
+    let use_source_dir = if normalized_sep.starts_with('/') {
+        false
+    } else if from_frontmatter {
+        // Frontmatter paths starting with `./`, `../`, or a bare filename (`sibling.md`) resolve
+        // relative to the source note's folder; paths with a domain prefix (`01-people/roles.md`)
+        // resolve from the repository root.
+        normalized_sep.starts_with("./")
+            || normalized_sep.starts_with("../")
+            || !normalized_sep.contains('/')
+    } else {
+        true
+    };
+
+    let mut stack: Vec<&str> = Vec::new();
+    if use_source_dir
+        && let Some(src) = source_id
+    {
+        let src_clean = src.trim().trim_start_matches("./").trim_start_matches('/');
+        let parts: Vec<&str> = src_clean.split('/').filter(|p| !p.is_empty()).collect();
+        if parts.len() > 1 {
+            stack.extend_from_slice(&parts[..parts.len() - 1]);
+        }
+    }
+
+    for part in normalized_sep.trim_start_matches('/').split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                stack.pop();
+            }
+            seg => stack.push(seg),
+        }
+    }
+    let joined = stack.join("/");
+    let slug = normalize_slug(&joined);
+    (!is_ignored_slug(&slug)).then_some(slug)
+}
+
+fn split_frontmatter(body: &str) -> (Option<&str>, &str) {
+    let trimmed_bom = body.strip_prefix('\u{feff}').unwrap_or(body);
+    let mut lines = trimmed_bom.split_inclusive('\n');
+    let Some(first) = lines.next() else {
+        return (None, trimmed_bom);
+    };
+    if first.trim() != "---" {
+        return (None, trimmed_bom);
+    }
+    let fm_start = first.len();
+    let mut offset = fm_start;
+    for line in lines {
+        let t = line.trim();
+        if t == "---" || t == "..." {
+            let fm = &trimmed_bom[fm_start..offset];
+            let rest = &trimmed_bom[offset + line.len()..];
+            return (Some(fm), rest);
+        }
+        offset += line.len();
+    }
+    (None, trimmed_bom)
+}
+
+fn strip_yaml_inline_comment(raw: &str) -> &str {
+    let bytes = raw.as_bytes();
+    let mut in_single = false;
+    let mut in_double = false;
+    for i in 0..bytes.len() {
+        match bytes[i] {
+            b'\'' if !in_double => in_single = !in_single,
+            b'"' if !in_single => in_double = !in_double,
+            b'#' if !in_single && !in_double && (i == 0 || bytes[i - 1].is_ascii_whitespace()) => {
+                return raw[..i].trim_end();
+            }
+            _ => {}
+        }
+    }
+    raw.trim_end()
+}
+
+fn parse_yaml_flow_list(inner: &str) -> Vec<String> {
+    let mut items = Vec::new();
+    let mut cur = String::new();
+    let mut in_single = false;
+    let mut in_double = false;
+    for ch in inner.chars() {
+        match ch {
+            '\'' if !in_double => {
+                in_single = !in_single;
+                cur.push(ch);
+            }
+            '"' if !in_single => {
+                in_double = !in_double;
+                cur.push(ch);
+            }
+            ',' if !in_single && !in_double => {
+                let t = cur.trim();
+                if !t.is_empty() {
+                    items.push(t.to_owned());
+                }
+                cur.clear();
+            }
+            _ => cur.push(ch),
+        }
+    }
+    let t = cur.trim();
+    if !t.is_empty() {
+        items.push(t.to_owned());
+    }
+    items
+}
+
+fn extract_frontmatter_links(
+    fm: &str,
+    source_id: Option<&str>,
+    seen: &mut HashSet<String>,
+    out: &mut Vec<String>,
+) {
+    let mut active_list = false;
+    for raw_line in fm.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let is_indented = raw_line.starts_with([' ', '\t']);
+        if active_list {
+            if let Some(rest) = trimmed.strip_prefix('-')
+                && (rest.is_empty() || rest.starts_with([' ', '\t']))
+            {
+                let val = strip_yaml_inline_comment(rest.trim()).trim();
+                if let Some(slug) = resolve_link_target(source_id, val, true)
+                    && seen.insert(slug.clone())
+                {
+                    out.push(slug);
+                }
+                continue;
+            }
+            if !is_indented {
+                active_list = false;
+            } else {
+                continue;
+            }
+        }
+        if !is_indented
+            && let Some((key, val_raw)) = trimmed.split_once(':')
+        {
+            let key_lower = key.trim().to_ascii_lowercase();
+            if matches!(key_lower.as_str(), "consumes" | "produces") {
+                let val = strip_yaml_inline_comment(val_raw.trim()).trim();
+                if val.is_empty() {
+                    active_list = true;
+                } else if let Some(inner) = val.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+                    for item in parse_yaml_flow_list(inner) {
+                        if let Some(slug) = resolve_link_target(source_id, &item, true)
+                            && seen.insert(slug.clone())
+                        {
+                            out.push(slug);
+                        }
+                    }
+                } else if let Some(slug) = resolve_link_target(source_id, val, true)
+                    && seen.insert(slug.clone())
+                {
+                    out.push(slug);
+                }
+            }
+        }
+    }
+}
+
+fn parse_markdown_link_dest(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    if let Some(after_lt) = trimmed.strip_prefix('<')
+        && let Some(end) = after_lt.find('>')
+    {
+        return after_lt[..end].trim();
+    }
+    trimmed
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
+}
+
+fn extract_markdown_links_from_line(
+    cleaned: &str,
+    source_id: Option<&str>,
+    seen: &mut HashSet<String>,
+    out: &mut Vec<String>,
+) {
+    let bytes = cleaned.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'[' {
+            // Skip images `![alt](url)` and wikilinks `[[...]]`.
+            let is_image = i > 0 && bytes[i - 1] == b'!';
+            let is_wikilink = i + 1 < bytes.len() && bytes[i + 1] == b'[';
+            if is_image || is_wikilink {
+                i += 1;
+                continue;
+            }
+            if let Some(rel_close_bracket) = cleaned[i + 1..].find(']') {
+                let close_bracket = i + 1 + rel_close_bracket;
+                if close_bracket + 1 < bytes.len() && bytes[close_bracket + 1] == b'(' {
+                    let dest_start = close_bracket + 2;
+                    // Find matching `)` allowing balanced parentheses inside paths.
+                    let mut depth = 1usize;
+                    let mut j = dest_start;
+                    while j < bytes.len() && depth > 0 {
+                        match bytes[j] {
+                            b'(' => depth += 1,
+                            b')' => depth -= 1,
+                            _ => {}
+                        }
+                        if depth > 0 {
+                            j += 1;
+                        }
+                    }
+                    if depth == 0 {
+                        let raw_inside = &cleaned[dest_start..j];
+                        let dest = parse_markdown_link_dest(raw_inside);
+                        if let Some(slug) = resolve_link_target(source_id, dest, false)
+                            && seen.insert(slug.clone())
+                        {
+                            out.push(slug);
+                        }
+                        i = j + 1;
+                        continue;
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+}
+
+/// Extracts normalized unique target slugs from:
+/// - YAML frontmatter `consumes:` / `produces:` lists,
+/// - `[[wikilinks]]`, and
+/// - standard relative Markdown `.md` links (`[label](path.md)`, `[label](../domain/file.md#anchor)`),
+/// resolving relative paths against `source_id` and skipping fenced code blocks, inline code,
+/// images, and external URLs (`http://`, `https://`, `mailto:`, etc.).
+pub(crate) fn extract_links(body: &str, source_id: Option<&str>) -> Vec<String> {
     let mut out = Vec::new();
     let mut seen = HashSet::new();
-    let mut fence = false;
 
-    for line in body.lines() {
+    let (frontmatter, content) = split_frontmatter(body);
+    if let Some(fm) = frontmatter {
+        extract_frontmatter_links(fm, source_id, &mut seen, &mut out);
+    }
+
+    let mut fence = false;
+    for line in content.lines() {
         let trimmed = line.trim_start();
         if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
             fence = !fence;
@@ -39,14 +344,17 @@ pub(crate) fn extract_wikilinks(body: &str) -> Vec<String> {
                 if let Some(rel_end) = cleaned[i + 2..].find("]]") {
                     let raw = &cleaned[i + 2..i + 2 + rel_end];
                     if !raw.contains('\n') && !raw.contains('[') {
-                        // Strip optional `#section` and `|alias`.
                         let target = raw
                             .split(['#', '|'])
                             .next()
                             .unwrap_or("")
                             .trim()
                             .trim_matches(|c| matches!(c, '\'' | '"'));
-                        let normalized = normalize_slug(target);
+                        let normalized = if target.starts_with("./") || target.starts_with("../") {
+                            resolve_link_target(source_id, target, true).unwrap_or_default()
+                        } else {
+                            normalize_slug(target)
+                        };
                         if !is_ignored_slug(&normalized) && seen.insert(normalized.clone()) {
                             out.push(normalized);
                         }
@@ -57,6 +365,7 @@ pub(crate) fn extract_wikilinks(body: &str) -> Vec<String> {
             }
             i += 1;
         }
+        extract_markdown_links_from_line(&cleaned, source_id, &mut seen, &mut out);
     }
     out
 }
@@ -104,7 +413,7 @@ fn title_slug_variants(title: &str, source_id: Option<&str>) -> Vec<(String, boo
         }
     }
     if let Some(src) = source_id {
-        let lower = src.trim().to_lowercase();
+        let lower = src.trim().trim_start_matches("./").trim_start_matches('/').to_lowercase();
         let is_project = lower.starts_with("wiki/projects/");
         let no_md = lower.strip_suffix(".md").unwrap_or(&lower);
         let no_wiki = no_md.strip_prefix("wiki/").unwrap_or(no_md);
@@ -114,7 +423,7 @@ fn title_slug_variants(title: &str, source_id: Option<&str>) -> Vec<(String, boo
                 keys.push((cand.to_owned(), is_project));
             }
         }
-        if !is_ignored_slug(stem) {
+        if !is_ignored_slug(stem) && !(no_wiki.contains('/') && is_generic_hub_stem(stem)) {
             keys.push((stem.to_owned(), is_project));
         }
     }
@@ -163,7 +472,8 @@ fn resolve_target(
         })
         .or_else(|| {
             let stem = slug_stem(to_slug);
-            (!is_ignored_slug(stem)).then(|| slug_map.get(stem)).flatten()
+            let skip_stem = is_ignored_slug(stem) || (to_slug.contains('/') && is_generic_hub_stem(stem));
+            (!skip_stem).then(|| slug_map.get(stem)).flatten()
         })
         .map(|&(note, _)| note);
     candidate.filter(|&target| target != from_note)
@@ -193,7 +503,7 @@ pub(crate) fn sync_revision_links(
         return Ok(());
     }
     let slug_map = build_slug_map(db, project)?;
-    let slugs = extract_wikilinks(body);
+    let slugs = extract_links(body, source_id);
 
     db.execute(
         "DELETE FROM note_links WHERE project = ?1 AND from_note = ?2",
@@ -258,11 +568,12 @@ pub(crate) fn rebuild_project_links(db: &Connection, project: i64) -> rusqlite::
         return Ok(0);
     }
     let slug_map = build_slug_map(db, project)?;
-    let notes: Vec<(i64, i64, String)> = {
+    let notes: Vec<(i64, i64, String, Option<String>)> = {
         let mut stmt = db.prepare(
-            "SELECT proposal, note, body FROM current_project_notes WHERE project = ?1 ORDER BY note ASC",
+            "SELECT proposal, note, body, json_extract(provenance, '$.record_id')
+             FROM current_project_notes WHERE project = ?1 ORDER BY note ASC",
         )?;
-        stmt.query_map([project], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+        stmt.query_map([project], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
             .collect::<Result<Vec<_>, _>>()?
     };
 
@@ -273,8 +584,8 @@ pub(crate) fn rebuild_project_links(db: &Connection, project: i64) -> rusqlite::
             "INSERT OR REPLACE INTO note_links(project, from_proposal, from_note, to_slug, to_note)
              VALUES (?1, ?2, ?3, ?4, ?5)",
         )?;
-        for (proposal, note, body) in notes {
-            for slug in extract_wikilinks(&body) {
+        for (proposal, note, body, source_id) in notes {
+            for slug in extract_links(&body, source_id.as_deref()) {
                 let to_note = resolve_target(&slug_map, note, &slug);
                 insert.execute(params![project, proposal, note, slug, to_note])?;
                 inserted += 1;
@@ -284,7 +595,7 @@ pub(crate) fn rebuild_project_links(db: &Connection, project: i64) -> rusqlite::
     Ok(inserted)
 }
 
-/// Backfills `note_links` across all projects that have active notes with wikilinks not yet indexed.
+/// Backfills `note_links` across all projects that have active notes with links not yet indexed.
 pub(crate) fn ensure_links_populated(db: &Connection) -> rusqlite::Result<()> {
     if !has_links_table(db)? {
         return Ok(());
@@ -299,7 +610,11 @@ pub(crate) fn ensure_links_populated(db: &Connection) -> rusqlite::Result<()> {
     }
     let projects: Vec<i64> = {
         let mut stmt = db.prepare(
-            "SELECT DISTINCT project FROM current_project_notes WHERE instr(body, '[[') > 0",
+            "SELECT DISTINCT project FROM current_project_notes
+             WHERE instr(body, '[[') > 0
+                OR instr(body, '](') > 0
+                OR instr(body, 'consumes:') > 0
+                OR instr(body, 'produces:') > 0",
         )?;
         stmt.query_map([], |r| r.get(0))?
             .collect::<Result<Vec<_>, _>>()?

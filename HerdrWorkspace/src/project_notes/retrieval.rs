@@ -106,6 +106,9 @@ pub(crate) struct SearchMeta {
 pub(crate) struct SearchResponse {
     pub(crate) hits: Vec<Hit>,
     pub(crate) meta: SearchMeta,
+    /// Elapsed milliseconds spent in local vector matrix load + cosine scan (omitted from JSON).
+    #[serde(skip)]
+    pub(crate) vector_scan_ms: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1203,12 +1206,20 @@ fn is_single_non_stopword_token(query: &str) -> Option<String> {
     Some(no_md.to_owned())
 }
 
-fn is_canonical_hub(source_id: Option<&str>) -> bool {
+pub(super) fn is_canonical_hub(source_id: Option<&str>) -> bool {
     let Some(src) = source_id else {
         return false;
     };
-    let lower = src.trim().trim_start_matches("./").to_lowercase();
-    lower.starts_with("wiki/cases/")
+    let lower = src
+        .trim()
+        .trim_start_matches("./")
+        .trim_start_matches('/')
+        .to_lowercase();
+    lower == "context.md"
+        || lower.ends_with("/context.md")
+        || lower.starts_with("00-exec/")
+        || lower.starts_with("06-sops/")
+        || lower.starts_with("wiki/cases/")
         || lower.starts_with("wiki/projects/")
         || lower.starts_with("wiki/synthesis/")
         || lower.starts_with("cases/")
@@ -1929,15 +1940,19 @@ pub(crate) fn search_with_vector(
     let mut active_model: Option<String> = None;
 
     // Resolve matrix & vector coverage (O(1) when cached).
+    let mut vector_scan_ms: Option<i64> = None;
     let (matrix_arc, owned_matrix): (Option<std::sync::Arc<ProjectMatrix>>, Option<ProjectMatrix>) =
         match query_vec {
             QueryVector::Vector { model, .. } => {
                 active_model = Some(model.clone());
-                if let Some(cache) = cache {
+                let t0 = std::time::Instant::now();
+                let loaded = if let Some(cache) = cache {
                     (Some(cache.get_or_load(db, project, model)?), None)
                 } else {
                     (None, Some(ProjectMatrix::load(db, project, model)?))
-                }
+                };
+                vector_scan_ms = Some(t0.elapsed().as_millis().min(i64::MAX as u128) as i64);
+                loaded
             }
             QueryVector::Degraded { model, code } => {
                 active_model = Some(model.clone());
@@ -2002,6 +2017,7 @@ pub(crate) fn search_with_vector(
                         degraded,
                         vector_coverage,
                     },
+                    vector_scan_ms,
                 });
             }
         }
@@ -2013,6 +2029,7 @@ pub(crate) fn search_with_vector(
                     degraded,
                     vector_coverage,
                 },
+                vector_scan_ms,
             });
         }
     }
@@ -2024,6 +2041,7 @@ pub(crate) fn search_with_vector(
                 degraded,
                 vector_coverage,
             },
+            vector_scan_ms,
         });
     }
 
@@ -2069,6 +2087,7 @@ pub(crate) fn search_with_vector(
                 degraded,
                 vector_coverage,
             },
+            vector_scan_ms,
         });
     }
 
@@ -2092,7 +2111,10 @@ pub(crate) fn search_with_vector(
     // 5. Vector cosine scan across full in-memory project matrix (no LIMIT 128).
     let mut vec_best: HashMap<i64, (f32, usize, usize)> = HashMap::new(); // proposal -> (cosine, best_chunk_idx, vec_rank)
     if let (QueryVector::Vector { values, .. }, Some(matrix)) = (query_vec, matrix_ref) {
+        let t0 = std::time::Instant::now();
         let scanned = matrix.cosine_scan(values);
+        let scan_ms = t0.elapsed().as_millis().min(i64::MAX as u128) as i64;
+        vector_scan_ms = Some(vector_scan_ms.unwrap_or(0).saturating_add(scan_ms));
         for (v_rank, hit) in scanned.into_iter().take(200).enumerate() {
             vec_best.insert(hit.proposal, (hit.cosine, hit.best_chunk_idx, v_rank));
         }
@@ -2512,6 +2534,7 @@ pub(crate) fn search_with_vector(
             degraded,
             vector_coverage,
         },
+        vector_scan_ms,
     })
 }
 

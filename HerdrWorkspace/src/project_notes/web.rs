@@ -124,13 +124,13 @@ async fn run_http_search(
     q: String,
     limit: Option<usize>,
     expand_links: Option<bool>,
-) -> Result<retrieval::SearchResponse, ApiError> {
+) -> Result<(retrieval::SearchResponse, Option<i64>), ApiError> {
     if q.chars().count() > 256 {
         return Err(Failure::Input("Use at most 256 search characters.").into());
     }
     // Pre-embed query asynchronously OUTSIDE SQLite locks (1500 ms fail-safe timeout),
     // skipping Ollama when the query is a pure exact-ID lookup with an authoritative match.
-    let query_vec = super::maybe_embed_query_http(&w.history, project, &q)
+    let (query_vec, embed_ms) = super::maybe_embed_query_http(&w.history, project, &q)
         .await
         .ok_or(ApiError::Journal(crate::history_http::Error::ReadersFull))?;
 
@@ -163,7 +163,10 @@ async fn run_http_search(
     .await
     .map_err(|_| ApiError::Storage(StoreError))?;
     match outcome {
-        Ok(Some(res)) => Ok(res),
+        Ok(Some(res)) => {
+            let vector_ms = combine_vector_ms(embed_ms, res.vector_scan_ms);
+            Ok((res, vector_ms))
+        }
         Ok(None) => Err(ApiError::NotFound),
         Err(error) if error.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy) => {
             Err(ApiError::Journal(crate::history_http::Error::ReadBusy))
@@ -183,7 +186,7 @@ async fn search(
     let query_for_log = input.q.clone();
     let actor = actor_from_headers(&headers);
     let history = w.history.clone();
-    let res = run_http_search(w, project, input.q, input.limit, input.expand_links).await?;
+    let (res, vector_ms) = run_http_search(w, project, input.q, input.limit, input.expand_links).await?;
     let latency_ms = started.elapsed().as_millis().min(i64::MAX as u128) as i64;
     stats::record_event_best_effort(
         history,
@@ -196,6 +199,8 @@ async fn search(
             confidence: Some(res.meta.confidence.as_str().to_owned()),
             hit_count: Some(res.hits.len() as i64),
             latency_ms: Some(latency_ms),
+            degraded: stats::encode_degraded(&res.meta.degraded),
+            vector_ms,
             created_ms: now(),
         },
     )
@@ -219,7 +224,7 @@ async fn search_with_meta(
     let query_for_log = input.q.clone();
     let actor = actor_from_headers(&headers);
     let history = w.history.clone();
-    let res = run_http_search(w, project, input.q, input.limit, input.expand_links).await?;
+    let (res, vector_ms) = run_http_search(w, project, input.q, input.limit, input.expand_links).await?;
     let latency_ms = started.elapsed().as_millis().min(i64::MAX as u128) as i64;
     stats::record_event_best_effort(
         history,
@@ -232,6 +237,8 @@ async fn search_with_meta(
             confidence: Some(res.meta.confidence.as_str().to_owned()),
             hit_count: Some(res.hits.len() as i64),
             latency_ms: Some(latency_ms),
+            degraded: stats::encode_degraded(&res.meta.degraded),
+            vector_ms,
             created_ms: now(),
         },
     )
@@ -325,7 +332,7 @@ async fn context_pack(
     }
     let actor = actor_from_headers(&headers);
     let query_for_log = input.q.clone();
-    let query_vec = super::maybe_embed_query_http(&w.history, project, &input.q)
+    let (query_vec, embed_ms) = super::maybe_embed_query_http(&w.history, project, &input.q)
         .await
         .ok_or(ApiError::Journal(crate::history_http::Error::ReadersFull))?;
     let permit = w
@@ -349,7 +356,7 @@ async fn context_pack(
             if projects::one(db, project)?.is_none() {
                 return Ok(None);
             }
-            let pack = context_pack_with_vector(
+            let pack = context_pack_with_telemetry(
                 db,
                 project,
                 &q,
@@ -365,10 +372,11 @@ async fn context_pack(
     .await
     .map_err(|_| ApiError::Storage(StoreError))?;
     match outcome {
-        Ok(Some(pack)) => {
+        Ok(Some((pack, degraded_flags, scan_ms))) => {
             let latency_ms = started.elapsed().as_millis().min(i64::MAX as u128) as i64;
             let hit_count = pack["items"].as_array().map(|items| items.len() as i64);
             let confidence = pack["meta"]["confidence"].as_str().map(str::to_owned);
+            let vector_ms = combine_vector_ms(embed_ms, scan_ms);
             stats::record_event_best_effort(
                 w.history.clone(),
                 stats::OwnedNoteEvent {
@@ -380,6 +388,8 @@ async fn context_pack(
                     confidence,
                     hit_count,
                     latency_ms: Some(latency_ms),
+                    degraded: stats::encode_degraded(&degraded_flags),
+                    vector_ms,
                     created_ms: now(),
                 },
             )
@@ -580,6 +590,8 @@ async fn read(
             confidence: None,
             hit_count: None,
             latency_ms: Some(latency_ms),
+            degraded: None,
+            vector_ms: None,
             created_ms: now(),
         },
     )
@@ -633,6 +645,8 @@ async fn archive(
                 confidence: None,
                 hit_count: None,
                 latency_ms: Some(started.elapsed().as_millis().min(i64::MAX as u128) as i64),
+                degraded: None,
+                vector_ms: None,
                 created_ms: ts,
             },
         );
@@ -685,6 +699,8 @@ async fn import_notes(
                             confidence: None,
                             hit_count: Some(1),
                             latency_ms: Some(elapsed_ms),
+                            degraded: None,
+                            vector_ms: None,
                             created_ms: ts,
                         },
                     );
@@ -701,6 +717,8 @@ async fn import_notes(
                         confidence: None,
                         hit_count: Some(proposals.len() as i64),
                         latency_ms: Some(elapsed_ms),
+                        degraded: None,
+                        vector_ms: None,
                         created_ms: ts,
                     },
                 );
