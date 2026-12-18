@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.8.227 (build 261)
+
+- Improves local semantic note search reliability by allowing local embeddings enough time to warm up and respecting the embedding server's configured keep-alive window.
+- Pairs with workspace server 0.2.134.
+
 ## 0.8.226 (build 260)
 
 - Adds person-driven Gmail email-draft cards end-to-end across the workspace server (`POST .../email-drafts/{message}/send` and `GET /api/email-drafts/pending`), native macOS chat and Needs Attention views, and native iOS chat and Approvals views so proposed emails can be reviewed, edited, sent, or dismissed directly in SwarmHub.
