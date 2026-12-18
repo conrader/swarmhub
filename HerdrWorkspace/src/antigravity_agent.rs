@@ -97,6 +97,8 @@ pub fn models() -> Result<(), Error> {
     Err(models_command(home.as_deref()).exec().into())
 }
 
+const HOOK_READ_RETRY_BUDGET: std::time::Duration = std::time::Duration::from_secs(8);
+
 fn open_readonly(db: &Path) -> rusqlite::Result<rusqlite::Connection> {
     let conn = rusqlite::Connection::open_with_flags(
         db,
@@ -106,13 +108,47 @@ fn open_readonly(db: &Path) -> rusqlite::Result<rusqlite::Connection> {
     Ok(conn)
 }
 
+fn run_readonly<T>(
+    db: &Path,
+    retry_busy: bool,
+    mut op: impl FnMut(&rusqlite::Connection) -> rusqlite::Result<T>,
+) -> rusqlite::Result<T> {
+    let deadline = std::time::Instant::now() + HOOK_READ_RETRY_BUDGET;
+    let mut attempt: u32 = 0;
+    loop {
+        let conn = match open_readonly(db) {
+            Ok(conn) => conn,
+            Err(err) if retry_busy && is_sqlite_busy(&err) && std::time::Instant::now() < deadline => {
+                attempt = attempt.saturating_add(1);
+                std::thread::sleep(std::time::Duration::from_millis((50 * u64::from(attempt)).min(250)));
+                continue;
+            }
+            Err(err) => return Err(err),
+        };
+        match op(&conn) {
+            Ok(val) => return Ok(val),
+            Err(err) if retry_busy && is_sqlite_busy(&err) && std::time::Instant::now() < deadline => {
+                attempt = attempt.saturating_add(1);
+                std::thread::sleep(std::time::Duration::from_millis((50 * u64::from(attempt)).min(250)));
+                continue;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
 fn is_helper_launch(db: &Path, launch: &str) -> rusqlite::Result<bool> {
-    let conn = open_readonly(db)?;
-    conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM helpers h JOIN journal j ON j.id=h.launch WHERE j.launch_key=?1)",
-        [launch],
-        |row| row.get::<_, bool>(0),
-    )
+    is_helper_launch_with_retry(db, launch, true)
+}
+
+fn is_helper_launch_with_retry(db: &Path, launch: &str, retry_busy: bool) -> rusqlite::Result<bool> {
+    run_readonly(db, retry_busy, |conn| {
+        conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM helpers h JOIN journal j ON j.id=h.launch WHERE j.launch_key=?1)",
+            [launch],
+            |row| row.get::<_, bool>(0),
+        )
+    })
 }
 
 fn workspace_allowed(db: &Path, launch: &str, folder: &Path) -> rusqlite::Result<bool> {
@@ -1478,13 +1514,14 @@ impl Session {
 }
 
 fn recorded_terminal_tty(db: &Path, launch: &str) -> Option<String> {
-    let conn = open_readonly(db).ok()?;
-    conn.query_row(
-        "SELECT tty FROM antigravity_terminals t JOIN journal j ON j.id=t.launch WHERE j.launch_key=?1",
-        [launch],
-        |r| r.get::<_, String>(0),
-    )
-    .optional()
+    run_readonly(db, true, |conn| {
+        conn.query_row(
+            "SELECT tty FROM antigravity_terminals t JOIN journal j ON j.id=t.launch WHERE j.launch_key=?1",
+            [launch],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()
+    })
     .ok()
     .flatten()
 }
@@ -1780,6 +1817,54 @@ pub(crate) fn account_home(journal: &Path, template: Option<&str>, home: &Path) 
     template.filter(|name| crate::ai_accounts::stock_template(name) == Some(crate::runtimes::ANTIGRAVITY_TEMPLATE))
         .and_then(|name| crate::ai_accounts::credential_dir(journal, name))
         .unwrap_or_else(|| home.to_owned())
+}
+
+/// Records the initial cold-launch prompt in `antigravity_dispatches` for Antigravity CLI
+/// sessions (including helpers and non-warm bots) so transcript recovery (`recover_replies`)
+/// can deterministically recover a completed turn if the `Stop` hook misses or fails.
+pub(crate) fn record_launch_dispatch(
+    history: &history::History,
+    launch_key: &str,
+    task: i64,
+    prompt: &str,
+) {
+    if prompt.is_empty() {
+        return;
+    }
+    let hash = format!("{:x}", Sha256::digest(prompt));
+    let at_ms = history::now();
+    if let Err(err) = history::run_queued_write_with_budget(
+        history.file(),
+        HOOK_WRITE_RETRY_BUDGET,
+        |conn| {
+            let is_antigravity: bool = conn.query_row(
+                "SELECT EXISTS(
+                     SELECT 1 FROM journal
+                     WHERE id = ?1 AND launch_key = ?2
+                       AND (
+                           launch_template = ?3
+                           OR json_extract(CASE WHEN json_valid(launch_runtime) THEN launch_runtime END, '$.harness') = 'Antigravity CLI'
+                       )
+                 )",
+                params![task, launch_key, crate::runtimes::ANTIGRAVITY_TEMPLATE],
+                |r| r.get(0),
+            )?;
+            if !is_antigravity {
+                return Ok(());
+            }
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            tx.execute(
+                "INSERT OR REPLACE INTO antigravity_dispatches(task,launch,conversation,dispatched_ms,after_step,prompt_hash)
+                 VALUES (?1,?2,NULL,?3,-1,?4)",
+                params![task, launch_key, at_ms, hash],
+            )?;
+            tx.commit()
+        },
+    ) {
+        eprintln!(
+            "Antigravity: failed to record cold-launch dispatch for task {task} ({launch_key}): {err}"
+        );
+    }
 }
 
 impl Dispatch {
@@ -2250,7 +2335,7 @@ fn recover_replies(
             continue;
         };
         // Avoid usage scans and write transactions for unrelated history.
-        if matching_dispatch(&conn, launch, id, &input)?.is_none() {
+        if matching_recovery_task(&conn, launch, id, &input)?.is_none() {
             continue;
         }
         if let Err(err) = save_final(db, launch, id.to_owned(), path, transcript, found, Some(input), None) {
@@ -2258,6 +2343,62 @@ fn recover_replies(
         }
     }
     failure.map_or(Ok(()), Err)
+}
+
+/// Fallback for a helper's initial cold-launch turn when `antigravity_sessions` explicitly
+/// binds `h.launch` to `id` and step 0 is the conversation's first prompt. Handles helpers
+/// launched without an `antigravity_dispatches` row (e.g., pre-upgrade) or whose cold boot
+/// exceeded the 135 s dispatch window, without ever bypassing an existing mismatched hash.
+fn matching_helper_launch_task(
+    conn: &rusqlite::Connection,
+    launch: &str,
+    id: &str,
+    input: &Input,
+) -> rusqlite::Result<Option<i64>> {
+    if input.index != 0 {
+        return Ok(None);
+    }
+    conn.query_row(
+        "SELECT h.launch
+         FROM helpers h
+         JOIN journal l ON l.id = h.launch
+         JOIN antigravity_sessions s ON s.launch = h.launch
+         WHERE l.launch_key = ?1
+           AND s.conversation = ?2
+           AND l.state != 'not_sent'
+           AND l.at_ms <= ?3 + 999
+           AND NOT EXISTS (
+               SELECT 1 FROM antigravity_dispatches d
+               WHERE d.task = h.launch
+                 AND (
+                     d.prompt_hash IS NOT ?4
+                     OR d.after_step >= 0
+                     OR (d.conversation IS NOT NULL AND d.conversation != ?2)
+                 )
+           )
+           AND NOT EXISTS (SELECT 1 FROM task_reply_receipts WHERE task = h.launch)
+           AND NOT EXISTS (SELECT 1 FROM journal_reply_links WHERE task_id = h.launch)
+           AND NOT EXISTS (SELECT 1 FROM journal WHERE answers_task = h.launch)
+           AND NOT EXISTS (
+               SELECT 1 FROM helper_replies
+               WHERE reply_for = ?1 AND id > h.launch AND boundary >= h.launch
+           )",
+        params![launch, id, input.at_ms, input.hash],
+        |r| r.get(0),
+    )
+    .optional()
+}
+
+fn matching_recovery_task(
+    conn: &rusqlite::Connection,
+    launch: &str,
+    id: &str,
+    input: &Input,
+) -> rusqlite::Result<Option<i64>> {
+    if let Some(task) = matching_dispatch(conn, launch, id, input)? {
+        return Ok(Some(task));
+    }
+    matching_helper_launch_task(conn, launch, id, input)
 }
 
 // Stop can precede the transport result or be replayed days later. Bind
@@ -2301,7 +2442,34 @@ fn matching_dispatch(
     ).optional()
 }
 
-const HOOK_WRITE_RETRY_BUDGET: std::time::Duration = std::time::Duration::from_secs(12);
+const HOOK_WRITE_RETRY_BUDGET: std::time::Duration = std::time::Duration::from_secs(22);
+
+fn expand_truncated_final_step(
+    expected_real: &Path,
+    mut found: FinalStep,
+    wait_for_full: bool,
+) -> FinalStep {
+    let full_real = expected_real.with_file_name("transcript_full.jsonl");
+    let attempts = if wait_for_full { 6 } else { 1 };
+    for attempt in 0..attempts {
+        if full_real.canonicalize().ok().as_ref() == Some(&full_real)
+            && let Ok(Some(full_log)) = Transcript::read(&full_real, REPLY_LIMIT)
+            && let Some(full) = full_log
+                .lines()
+                .rev()
+                .filter_map(|line| final_step(std::iter::once(line)))
+                .find(|step| step.index == found.index)
+            && !full.truncated
+        {
+            found = full;
+            break;
+        }
+        if attempt + 1 < attempts {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+    }
+    found
+}
 
 fn is_sqlite_busy(err: &rusqlite::Error) -> bool {
     matches!(
@@ -2361,16 +2529,7 @@ fn save_final(
     let recovery = recovered_input.is_some();
     let compact_log = expected_real.file_name().is_some_and(|n| n == "transcript.jsonl");
     if found.truncated && compact_log {
-        let full_real = expected_real.with_file_name("transcript_full.jsonl");
-        if full_real.canonicalize().ok().as_ref() == Some(&full_real)
-            && let Ok(Some(full_log)) = Transcript::read(&full_real, REPLY_LIMIT)
-            && let Some(full) = full_log.lines().rev()
-                .filter_map(|line| final_step(std::iter::once(line)))
-                .find(|step| step.index == found.index)
-            && !full.truncated
-        {
-            found = full;
-        }
+        found = expand_truncated_final_step(expected_real, found, !recovery);
     }
     let key = format!("agy:{id}:{}", found.index);
     let compact;
@@ -2388,7 +2547,7 @@ fn save_final(
         return Err("Full Antigravity reply is not available yet.".into());
     }
     let (session, turn) = usage_log.map(|log| log.usage(found.index)).unwrap_or_default();
-    let is_helper = is_helper_launch(db, launch)?;
+    let is_helper = is_helper_launch_with_retry(db, launch, !recovery)?;
     let background_active = is_helper
         && match fully_idle {
             Some(true) => false,
@@ -2427,7 +2586,7 @@ fn save_final(
         usage_log.and_then(|log| turn_input(log, i64::try_from(found.index).ok()?, expected_real))
     });
     let notified = run_hook_write(db, !recovery, |conn| {
-        let snapshot = if is_helper && !recovery {
+        let snapshot = if is_helper {
             history::capture_hook_snapshot(conn, launch, "Antigravity CLI", &found.text, Some(&key))
         } else {
             None
@@ -2444,12 +2603,22 @@ fn save_final(
         if recovery && existing {
             return Ok(false);
         }
-        let task = input.as_ref().map(|input| matching_dispatch(&tx, launch, &id, input))
-            .transpose()?.flatten();
+        let task = input
+            .as_ref()
+            .map(|input| {
+                if recovery {
+                    matching_recovery_task(&tx, launch, &id, input)
+                } else {
+                    matching_dispatch(&tx, launch, &id, input)
+                }
+            })
+            .transpose()?
+            .flatten();
         let (saved, evidence) = if recovery {
             let Some(task) = task else { return Ok(false) };
-            history::publish_recovered_reply_on(&tx, launch, "Antigravity CLI", &found.text, &key, task)
-                .map(|saved| (saved, None))?
+            history::publish_recovered_hook_reply_on(
+                &tx, launch, "Antigravity CLI", &found.text, &key, task, snapshot,
+            )?
         } else {
             history::publish_hook_reply_on(
                 &tx, launch, "Antigravity CLI", &found.text, Some(&key), snapshot,
@@ -3593,7 +3762,8 @@ fn reconcile_dispatches_in(history: &crate::History, home: &Path) {
 
 // A failed pre-dispatch drain forces a fresh scan on the next poll.
 static RECOVERY_RETRY: AtomicU64 = AtomicU64::new(0);
-type SeenTranscripts = std::collections::HashMap<String, (u64, Option<std::time::SystemTime>, u64)>;
+type FileStamp = (u64, Option<std::time::SystemTime>);
+type SeenTranscripts = std::collections::HashMap<String, (FileStamp, Option<FileStamp>, u64)>;
 
 fn poll_transcript(
     db: &Path,
@@ -3604,7 +3774,14 @@ fn poll_transcript(
     update_steps: impl FnOnce(&Transcript),
 ) -> Result<(), Error> {
     let meta = fs::metadata(path)?;
-    let stamp = (meta.len(), meta.modified().ok(), RECOVERY_RETRY.load(Ordering::Relaxed));
+    let full_stamp = fs::metadata(path.with_file_name("transcript_full.jsonl"))
+        .ok()
+        .map(|m| (m.len(), m.modified().ok()));
+    let stamp = (
+        (meta.len(), meta.modified().ok()),
+        full_stamp,
+        RECOVERY_RETRY.load(Ordering::Relaxed),
+    );
     if seen.get(key) == Some(&stamp) {
         return Ok(());
     }
@@ -4248,7 +4425,10 @@ mod tests {
         assert!(seen.is_empty());
         // Even a previously cached stamp must be invalidated by a failed drain.
         let meta = fs::metadata(&file).unwrap();
-        seen.insert(probe.launch.clone(), (meta.len(), meta.modified().ok(), RECOVERY_RETRY.load(Ordering::Relaxed)));
+        seen.insert(
+            probe.launch.clone(),
+            ((meta.len(), meta.modified().ok()), None, RECOVERY_RETRY.load(Ordering::Relaxed)),
+        );
         let next = Dispatch::begin_at(&db, &probe.launch, None, "Next", tmp.path().into()).unwrap();
         assert_eq!(next.after_step, Some(6));
         assert!(poll(&mut seen).is_err());
@@ -7541,5 +7721,487 @@ Done.\n\
             err.downcast_ref::<rusqlite::Error>().is_some(),
             "save_final must preserve rusqlite::Error for busy-retry downcasting, got: {err}"
         );
+    }
+
+    #[test]
+    fn helper_cold_launch_recovers_truncated_multistep_reply_when_stop_misses() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = history::History::open_at(&tmp.path().join("db")).unwrap();
+        let (_, parent_key) = db
+            .start_launch("core", "parent-bot", "Parent", None, "{}", "")
+            .unwrap()
+            .unwrap();
+
+        let prompt = "You are a helper agent.\n\nReview ONLY the sanitized diff file.";
+        let clipped_reply = "CONCERNS\n\n1. Truncated preview...";
+        let full_reply = "CONCERNS\n\n1. Full security finding #1\n2. Full security finding #2 (complete)";
+        let fresh_ts = || {
+            chrono::DateTime::from_timestamp_millis(history::now() + 2_000)
+                .unwrap()
+                .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+        };
+
+        let write_helper_transcript = |conv: &str, ts: &str, with_full: bool| -> PathBuf {
+            let dir = tmp
+                .path()
+                .join(".gemini/antigravity-cli/brain")
+                .join(conv)
+                .join(LOGS);
+            fs::create_dir_all(&dir).unwrap();
+            // Match the poller's canonical brain root even when TMPDIR is a symlink.
+            let compact = transcript_path(tmp.path(), conv).unwrap();
+            let full = compact.with_file_name("transcript_full.jsonl");
+            let step0 = json!({
+                "step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT",
+                "status": "DONE", "created_at": ts,
+                "content": format!("<USER_REQUEST>\n{prompt}\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\n</ADDITIONAL_METADATA>")
+            });
+            let step1 = json!({
+                "step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE",
+                "status": "DONE", "created_at": ts, "model": "gemini-4-neon-high",
+                "input_tokens": 100, "cache_read_tokens": 50, "output_tokens": 20,
+                "tool_calls": [{"name": "read_file", "args": {"Path": "review.diff"}}]
+            });
+            let step2 = json!({
+                "step_index": 2, "source": "TOOL", "type": "GENERIC",
+                "status": "DONE", "created_at": ts, "content": "diff --git a/x b/x",
+                "truncated_fields": ["content"]
+            });
+            let step8_compact = json!({
+                "step_index": 8, "source": "MODEL", "type": "PLANNER_RESPONSE",
+                "status": "DONE", "created_at": ts, "model": "gemini-4-neon-high",
+                "input_tokens": 46438, "cache_read_tokens": 25579, "output_tokens": 39646,
+                "content": clipped_reply, "thinking": "short...",
+                "truncated_fields": ["content", "thinking"]
+            });
+            let step8_full = json!({
+                "step_index": 8, "source": "MODEL", "type": "PLANNER_RESPONSE",
+                "status": "DONE", "created_at": ts, "model": "gemini-4-neon-high",
+                "input_tokens": 46438, "cache_read_tokens": 25579, "output_tokens": 39646,
+                "content": full_reply, "thinking": "complete reasoning"
+            });
+            fs::write(
+                &compact,
+                format!("{step0}\n{step1}\n{step2}\n{step8_compact}\n"),
+            )
+            .unwrap();
+            if with_full {
+                fs::write(
+                    &full,
+                    format!("{step0}\n{step1}\n{step2}\n{step8_full}\n"),
+                )
+                .unwrap();
+            }
+            compact
+        };
+
+        // Case 1: Cold-launched review helper with record_launch_dispatch; Stop misses AND
+        // transcript_full.jsonl appears after the first poll tick.
+        let (launch1, key1) = db
+            .start_launch(
+                "core",
+                "review-57-t6tz",
+                "Review ONLY the sanitized diff file.",
+                None,
+                r#"{"harness":"Antigravity CLI"}"#,
+                "",
+            )
+            .unwrap()
+            .unwrap();
+        let terminal1 =
+            serde_json::from_value(json!({"address":"t6z5","state":"live","created_ms":1})).unwrap();
+        db.finish(launch1, history::State::Sent, None, Some(&terminal1)).unwrap();
+        db.db()
+            .unwrap()
+            .execute(
+                "INSERT INTO helpers (launch,parent_key,name,difficulty,template,model,is_review)
+                 VALUES (?1,?2,'review-57','hard','swarmhub-antigravity','gemini-4-neon-high',1)",
+                params![launch1, parent_key],
+            )
+            .unwrap();
+        record_launch_dispatch(&db, &key1, launch1, prompt);
+        db.db()
+            .unwrap()
+            .execute(
+                "INSERT INTO antigravity_sessions(launch,conversation) VALUES (?1,?2)",
+                params![launch1, CONVERSATION],
+            )
+            .unwrap();
+
+        let ts1 = fresh_ts();
+        let compact1 = write_helper_transcript(CONVERSATION, &ts1, false);
+        let mut seen = SeenTranscripts::new();
+        // First poll while transcript_full.jsonl is missing must fail without caching `seen`.
+        assert!(poll_transcript(db.file(), &key1, CONVERSATION, &compact1, &mut seen, |_| {}).is_err());
+        assert!(!seen.contains_key(&key1));
+
+        // Once transcript_full.jsonl arrives, next poll recovers the full untruncated CONCERNS reply.
+        write_helper_transcript(CONVERSATION, &ts1, true);
+        poll_transcript(db.file(), &key1, CONVERSATION, &compact1, &mut seen, |_| {}).unwrap();
+        assert!(seen.contains_key(&key1));
+        let (saved_text, saved_detail): (String, String) = db
+            .db()
+            .unwrap()
+            .query_row(
+                "SELECT text, detail FROM helper_replies WHERE reply_for=?1",
+                [&key1],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(saved_text, full_reply);
+        assert_eq!(saved_detail, "Antigravity CLI");
+
+        // Case 2: Bound Antigravity helper with NO antigravity_dispatches row (exact review-57/t6z5 live state).
+        let (launch2, key2) = db
+            .start_launch(
+                "core",
+                "review-58-t6tz",
+                "Review ONLY the sanitized diff file.",
+                None,
+                r#"{"harness":"Antigravity CLI"}"#,
+                "",
+            )
+            .unwrap()
+            .unwrap();
+        let terminal2 =
+            serde_json::from_value(json!({"address":"t6z6","state":"live","created_ms":2})).unwrap();
+        db.finish(launch2, history::State::Sent, None, Some(&terminal2)).unwrap();
+        db.db()
+            .unwrap()
+            .execute(
+                "INSERT INTO helpers (launch,parent_key,name,difficulty,template,model,is_review)
+                 VALUES (?1,?2,'review-58','hard','swarmhub-antigravity','gemini-4-neon-high',1)",
+                params![launch2, parent_key],
+            )
+            .unwrap();
+        db.db()
+            .unwrap()
+            .execute(
+                "INSERT INTO antigravity_sessions(launch,conversation) VALUES (?1,?2)",
+                params![launch2, OTHER],
+            )
+            .unwrap();
+
+        let ts2 = fresh_ts();
+        let compact2 = write_helper_transcript(OTHER, &ts2, true);
+        poll_transcript(db.file(), &key2, OTHER, &compact2, &mut seen, |_| {}).unwrap();
+        let saved_text2: String = db
+            .db()
+            .unwrap()
+            .query_row(
+                "SELECT text FROM helper_replies WHERE reply_for=?1",
+                [&key2],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(saved_text2, full_reply);
+
+        // Case 3: Safety invariant — an existing antigravity_dispatches row with a mismatched
+        // prompt_hash must NOT be bypassed by matching_helper_launch_task.
+        let conv3 = "00000000-0000-0000-0000-000000000003";
+        let (launch3, key3) = db
+            .start_launch(
+                "core",
+                "review-59-t6tz",
+                "Different task",
+                None,
+                r#"{"harness":"Antigravity CLI"}"#,
+                "",
+            )
+            .unwrap()
+            .unwrap();
+        let terminal3 =
+            serde_json::from_value(json!({"address":"t6z7","state":"live","created_ms":3})).unwrap();
+        db.finish(launch3, history::State::Sent, None, Some(&terminal3)).unwrap();
+        db.db()
+            .unwrap()
+            .execute(
+                "INSERT INTO helpers (launch,parent_key,name,difficulty,template,model,is_review)
+                 VALUES (?1,?2,'review-59','hard','swarmhub-antigravity','gemini-4-neon-high',1)",
+                params![launch3, parent_key],
+            )
+            .unwrap();
+        record_launch_dispatch(&db, &key3, launch3, "Completely different prompt");
+        db.db()
+            .unwrap()
+            .execute(
+                "INSERT INTO antigravity_sessions(launch,conversation) VALUES (?1,?2)",
+                params![launch3, conv3],
+            )
+            .unwrap();
+        let ts3 = fresh_ts();
+        let compact3 = write_helper_transcript(conv3, &ts3, true);
+        poll_transcript(db.file(), &key3, conv3, &compact3, &mut seen, |_| {}).unwrap();
+        let count3: i64 = db
+            .db()
+            .unwrap()
+            .query_row(
+                "SELECT count(*) FROM helper_replies WHERE reply_for=?1",
+                [&key3],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(count3, 0, "mismatched prompt_hash must never be bypassed");
+
+        // Case 4: Safety invariant — an antigravity_dispatches row with after_step >= 0
+        // (even with matching prompt_hash) must prevent step-0 fallback matching.
+        let conv4 = "00000000-0000-0000-0000-000000000004";
+        let (launch4, key4) = db
+            .start_launch(
+                "core",
+                "review-60a-t6tz",
+                "Review ONLY the sanitized diff file.",
+                None,
+                r#"{"harness":"Antigravity CLI"}"#,
+                "",
+            )
+            .unwrap()
+            .unwrap();
+        let terminal4 =
+            serde_json::from_value(json!({"address":"t6z7a","state":"live","created_ms":4})).unwrap();
+        db.finish(launch4, history::State::Sent, None, Some(&terminal4)).unwrap();
+        db.db()
+            .unwrap()
+            .execute(
+                "INSERT INTO helpers (launch,parent_key,name,difficulty,template,model,is_review)
+                 VALUES (?1,?2,'review-60a','hard','swarmhub-antigravity','gemini-4-neon-high',1)",
+                params![launch4, parent_key],
+            )
+            .unwrap();
+        let prompt_hash = format!("{:x}", Sha256::digest(prompt));
+        db.db()
+            .unwrap()
+            .execute(
+                "INSERT INTO antigravity_dispatches(task,launch,conversation,dispatched_ms,after_step,prompt_hash)
+                 VALUES (?1,?2,NULL,?3,0,?4)",
+                params![launch4, key4, history::now(), prompt_hash],
+            )
+            .unwrap();
+        db.db()
+            .unwrap()
+            .execute(
+                "INSERT INTO antigravity_sessions(launch,conversation) VALUES (?1,?2)",
+                params![launch4, conv4],
+            )
+            .unwrap();
+        let ts4 = fresh_ts();
+        let compact4 = write_helper_transcript(conv4, &ts4, true);
+        poll_transcript(db.file(), &key4, conv4, &compact4, &mut seen, |_| {}).unwrap();
+        let count4: i64 = db
+            .db()
+            .unwrap()
+            .query_row(
+                "SELECT count(*) FROM helper_replies WHERE reply_for=?1",
+                [&key4],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(count4, 0, "dispatch row with after_step >= 0 must block step-0 fallback");
+
+        // Case 5: Safety invariant — an antigravity_dispatches row bound to a different non-null
+        // conversation must prevent step-0 fallback matching.
+        let conv5 = "00000000-0000-0000-0000-000000000005";
+        let (launch5, key5) = db
+            .start_launch(
+                "core",
+                "review-60b-t6tz",
+                "Review ONLY the sanitized diff file.",
+                None,
+                r#"{"harness":"Antigravity CLI"}"#,
+                "",
+            )
+            .unwrap()
+            .unwrap();
+        let terminal5 =
+            serde_json::from_value(json!({"address":"t6z7b","state":"live","created_ms":5})).unwrap();
+        db.finish(launch5, history::State::Sent, None, Some(&terminal5)).unwrap();
+        db.db()
+            .unwrap()
+            .execute(
+                "INSERT INTO helpers (launch,parent_key,name,difficulty,template,model,is_review)
+                 VALUES (?1,?2,'review-60b','hard','swarmhub-antigravity','gemini-4-neon-high',1)",
+                params![launch5, parent_key],
+            )
+            .unwrap();
+        db.db()
+            .unwrap()
+            .execute(
+                "INSERT INTO antigravity_dispatches(task,launch,conversation,dispatched_ms,after_step,prompt_hash)
+                 VALUES (?1,?2,'00000000-0000-0000-0000-000000000099',?3,-1,?4)",
+                params![launch5, key5, history::now(), prompt_hash],
+            )
+            .unwrap();
+        db.db()
+            .unwrap()
+            .execute(
+                "INSERT INTO antigravity_sessions(launch,conversation) VALUES (?1,?2)",
+                params![launch5, conv5],
+            )
+            .unwrap();
+        let ts5 = fresh_ts();
+        let compact5 = write_helper_transcript(conv5, &ts5, true);
+        poll_transcript(db.file(), &key5, conv5, &compact5, &mut seen, |_| {}).unwrap();
+        let count5: i64 = db
+            .db()
+            .unwrap()
+            .query_row(
+                "SELECT count(*) FROM helper_replies WHERE reply_for=?1",
+                [&key5],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            count5, 0,
+            "dispatch row with mismatched non-null conversation must block step-0 fallback"
+        );
+    }
+
+    #[test]
+    fn capture_stop_waits_briefly_for_full_transcript_and_tolerates_busy_writer() {
+        let tmp = tempfile::tempdir().unwrap();
+        let workspace = tmp.path().join("review-ws");
+        fs::create_dir_all(&workspace).unwrap();
+        let db = history::History::open_at(&tmp.path().join("db")).unwrap();
+        let (_, parent_key) = db
+            .start_launch("core", "parent-bot", "Parent", None, "{}", "")
+            .unwrap()
+            .unwrap();
+        let (launch, key) = db
+            .start_launch(
+                "core",
+                "review-60-t6tz",
+                "Review diff",
+                None,
+                r#"{"harness":"Antigravity CLI"}"#,
+                "",
+            )
+            .unwrap()
+            .unwrap();
+        let terminal =
+            serde_json::from_value(json!({"address":"t6z8","state":"live","created_ms":1})).unwrap();
+        db.finish(launch, history::State::Sent, None, Some(&terminal)).unwrap();
+        db.db()
+            .unwrap()
+            .execute(
+                "INSERT INTO helpers (launch,parent_key,name,difficulty,template,model,is_review)
+                 VALUES (?1,?2,'review-60','hard','swarmhub-antigravity','gemini-4-neon-high',1)",
+                params![launch, parent_key],
+            )
+            .unwrap();
+
+        let dir = tmp
+            .path()
+            .join(".gemini/antigravity-cli/brain")
+            .join(CONVERSATION)
+            .join(LOGS);
+        fs::create_dir_all(&dir).unwrap();
+        let compact = dir.join("transcript.jsonl");
+        let full = dir.join("transcript_full.jsonl");
+        let ts = chrono::DateTime::from_timestamp_millis(history::now())
+            .unwrap()
+            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let step0 = json!({
+            "step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT",
+            "status": "DONE", "created_at": ts, "content": "Review diff"
+        });
+        let step8_compact = json!({
+            "step_index": 8, "source": "MODEL", "type": "PLANNER_RESPONSE",
+            "status": "DONE", "created_at": ts, "content": "CONCERNS clipped...",
+            "truncated_fields": ["content"]
+        });
+        let step8_full = json!({
+            "step_index": 8, "source": "MODEL", "type": "PLANNER_RESPONSE",
+            "status": "DONE", "created_at": ts, "content": "CONCERNS full complete verdict"
+        });
+        fs::write(&compact, format!("{step0}\n{step8_compact}\n")).unwrap();
+
+        let full_writer = {
+            let full = full.clone();
+            let full_body = format!("{step0}\n{step8_full}\n");
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(120));
+                fs::write(full, full_body).unwrap();
+            })
+        };
+
+        let db_path = db.file().to_path_buf();
+        let (tx_locked, rx_locked) = std::sync::mpsc::channel();
+        let locker = std::thread::spawn(move || {
+            let mut conn = history::connection(&db_path).unwrap();
+            let tx = conn
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .unwrap();
+            tx_locked.send(()).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(250));
+            tx.commit().unwrap();
+        });
+        rx_locked.recv().unwrap();
+
+        let payload = json!({
+            "conversationId": CONVERSATION,
+            "transcriptPath": &compact,
+            "workspacePaths": [&workspace],
+            "terminationReason": "NO_TOOL_CALL",
+            "fullyIdle": true
+        })
+        .to_string();
+        capture_stop(db.file(), &key, &workspace, tmp.path(), &payload).unwrap();
+        full_writer.join().unwrap();
+        locker.join().unwrap();
+
+        let saved: String = db
+            .db()
+            .unwrap()
+            .query_row(
+                "SELECT text FROM helper_replies WHERE reply_for=?1",
+                [&key],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(saved, "CONCERNS full complete verdict");
+    }
+
+    #[test]
+    fn record_launch_dispatch_retries_under_busy_writer() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = history::History::open_at(&tmp.path().join("db")).unwrap();
+        let (launch, key) = db
+            .start_launch(
+                "core",
+                "review-busy-t6tz",
+                "Review diff",
+                None,
+                r#"{"harness":"Antigravity CLI"}"#,
+                "",
+            )
+            .unwrap()
+            .unwrap();
+        let db_path = db.file().to_path_buf();
+        let (tx_locked, rx_locked) = std::sync::mpsc::channel();
+        let locker = std::thread::spawn(move || {
+            let mut conn = history::connection(&db_path).unwrap();
+            let tx = conn
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .unwrap();
+            tx_locked.send(()).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            tx.commit().unwrap();
+        });
+        rx_locked.recv().unwrap();
+
+        record_launch_dispatch(&db, &key, launch, "Cold launch prompt");
+        locker.join().unwrap();
+
+        let (after_step, prompt_hash): (i64, String) = db
+            .db()
+            .unwrap()
+            .query_row(
+                "SELECT after_step, prompt_hash FROM antigravity_dispatches WHERE task=?1 AND launch=?2",
+                params![launch, key],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(after_step, -1);
+        assert_eq!(prompt_hash, format!("{:x}", Sha256::digest("Cold launch prompt")));
     }
 }

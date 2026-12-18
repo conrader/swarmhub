@@ -2816,6 +2816,9 @@ async fn start(
             }))
             .flatten();
         let first = direct.then(|| message.clone());
+        if !direct {
+            crate::antigravity_agent::record_launch_dispatch(&w.history, &helper_key, record, &message);
+        }
         let launched = w
             .core
             .launch(
@@ -3374,6 +3377,7 @@ async fn spawn_one_chained_review(
     }
 
     let approval_socket = crate::approvals::socket_path(&w.history);
+    crate::antigravity_agent::record_launch_dispatch(&w.history, &helper_key, record, &message);
     let launched = w
         .core
         .launch(

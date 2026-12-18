@@ -1650,6 +1650,46 @@ pub(crate) fn queued_writer(path: &Path) -> rusqlite::Result<Connection> {
     writer_connection(path, |db| db.busy_handler(Some(writer_backoff)))
 }
 
+const PUBLISH_ARTIFACT_RETRY_BUDGET: Duration = Duration::from_secs(20);
+
+fn is_busy_or_locked(err: &rusqlite::Error) -> bool {
+    matches!(
+        err.sqlite_error_code(),
+        Some(ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked)
+    )
+}
+
+pub(crate) fn run_queued_write_with_budget<T>(
+    path: &Path,
+    budget: Duration,
+    mut op: impl FnMut(&mut Connection) -> rusqlite::Result<T>,
+) -> rusqlite::Result<T> {
+    let deadline = std::time::Instant::now() + budget;
+    let mut attempt: u32 = 0;
+    loop {
+        let mut db = match queued_writer(path) {
+            Ok(db) => db,
+            Err(err) if is_busy_or_locked(&err) && std::time::Instant::now() < deadline => {
+                attempt = attempt.saturating_add(1);
+                let sleep_ms = (50 * u64::from(attempt)).min(250);
+                std::thread::sleep(Duration::from_millis(sleep_ms));
+                continue;
+            }
+            Err(err) => return Err(err),
+        };
+        match op(&mut db) {
+            Ok(val) => return Ok(val),
+            Err(err) if is_busy_or_locked(&err) && std::time::Instant::now() < deadline => {
+                attempt = attempt.saturating_add(1);
+                let sleep_ms = (50 * u64::from(attempt)).min(250);
+                std::thread::sleep(Duration::from_millis(sleep_ms));
+                continue;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
 fn writer_backoff(attempt: i32) -> bool {
     use std::hash::{BuildHasher, RandomState};
     if !(0..64).contains(&attempt) {
@@ -2737,14 +2777,15 @@ pub(crate) fn publish_reply_on(
 }
 
 /// A delayed transcript reply must never answer a newer active task.
-pub(crate) fn publish_recovered_reply_on(
+pub(crate) fn publish_recovered_hook_reply_on(
     db: &Connection,
     launch: &str,
     source: &str,
     text: &str,
     event: &str,
     task: i64,
-) -> rusqlite::Result<bool> {
+    snapshot: Option<crate::helpers::cli::ChainSnapshot>,
+) -> rusqlite::Result<(bool, Option<ChainEvidence>)> {
     let newer: bool = db.query_row(
         "SELECT EXISTS(SELECT 1 FROM journal t JOIN journal l ON l.launch_key=?1
          WHERE t.core_id=l.core_id AND t.address=l.address AND t.created_ms=l.created_ms
@@ -2756,7 +2797,24 @@ pub(crate) fn publish_recovered_reply_on(
     } else {
         ReplyLinks::Live
     };
-    publish_reply_with_links(db, launch, source, text, Some(event), links).map(|(saved, _)| saved)
+    let (saved, inserted) =
+        publish_reply_with_links(db, launch, source, text, Some(event), links)?;
+    let evidence = (!newer).then(|| inserted.zip(snapshot)).flatten();
+    Ok((saved, evidence))
+}
+
+/// A delayed transcript reply must never answer a newer active task.
+#[cfg(test)]
+pub(crate) fn publish_recovered_reply_on(
+    db: &Connection,
+    launch: &str,
+    source: &str,
+    text: &str,
+    event: &str,
+    task: i64,
+) -> rusqlite::Result<bool> {
+    publish_recovered_hook_reply_on(db, launch, source, text, event, task, None)
+        .map(|(saved, _)| saved)
 }
 
 /// An interim reply leaves the queued task awaiting the main bot's answer.
@@ -2907,23 +2965,38 @@ pub fn publish_artifact(
     name: &str,
     data: &[u8],
 ) -> Result<Option<i64>, StoreError> {
-    let mut db = connection(path)?;
-    let transaction = db.transaction()?;
-    let at = now();
-    let id = transaction.query_row(
-        "INSERT INTO journal (reply_for, core_id, address, created_ms, agent, kind, state, text, detail, at_ms)
-         SELECT launch_key, core_id, address, created_ms, agent, 'artifact', 'saved', '', ?2, ?3
-         FROM journal WHERE launch_key = ?1 RETURNING id",
-        params![launch_key, name, at], |row| row.get(0),
-    ).optional()?;
-    if let Some(id) = id {
-        transaction.execute(
-            "INSERT INTO artifacts (id, data) VALUES (?1, ?2)",
-            params![id, data],
-        )?;
-        crate::bots::circuit_breaker::saved_artifact(&transaction, id, at);
-    }
-    transaction.commit()?;
+    publish_artifact_with_budget(path, launch_key, name, data, PUBLISH_ARTIFACT_RETRY_BUDGET)
+}
+
+fn publish_artifact_with_budget(
+    path: &Path,
+    launch_key: &str,
+    name: &str,
+    data: &[u8],
+    budget: Duration,
+) -> Result<Option<i64>, StoreError> {
+    let id = run_queued_write_with_budget(path, budget, |db| {
+        let transaction = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let at = now();
+        let id = transaction
+            .query_row(
+                "INSERT INTO journal (reply_for, core_id, address, created_ms, agent, kind, state, text, detail, at_ms)
+                 SELECT launch_key, core_id, address, created_ms, agent, 'artifact', 'saved', '', ?2, ?3
+                 FROM journal WHERE launch_key = ?1 RETURNING id",
+                params![launch_key, name, at],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if let Some(id) = id {
+            transaction.execute(
+                "INSERT INTO artifacts (id, data) VALUES (?1, ?2)",
+                params![id, data],
+            )?;
+            crate::bots::circuit_breaker::saved_artifact(&transaction, id, at);
+        }
+        transaction.commit()?;
+        Ok(id)
+    })?;
     Ok(id)
 }
 
@@ -4773,5 +4846,201 @@ mod tests {
         assert_eq!(normal.more, None);
         let normal_json = serde_json::to_value(&normal).unwrap();
         assert!(normal_json.get("more").is_none());
+    }
+
+    #[test]
+    fn publish_artifact_tolerates_concurrent_immediate_writes_without_database_busy() {
+        let scratch = tempfile::tempdir().unwrap();
+        let history = History::open_at(&scratch.path().join("workspace")).unwrap();
+        let (launch_id, key) = history
+            .start_launch("core-1", "admin-bot", "Upload KYC PDF", None, "{}", "")
+            .unwrap()
+            .unwrap();
+        let terminal: crate::core::Terminal =
+            serde_json::from_value(serde_json::json!({"address":"t1","state":"live","created_ms":1}))
+                .unwrap();
+        history
+            .finish(launch_id, State::Sent, None, Some(&terminal))
+            .unwrap();
+
+        // 1. Hold an IMMEDIATE write transaction longer than a short busy wait while publish_artifact runs.
+        let db_path = history.file().to_path_buf();
+        let (tx_locked, rx_locked) = std::sync::mpsc::channel();
+        let locker = std::thread::spawn(move || {
+            let mut conn = connection(&db_path).unwrap();
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .unwrap();
+            tx_locked.send(()).unwrap();
+            std::thread::sleep(Duration::from_millis(350));
+            tx.execute(
+                "INSERT INTO journal (core_id, address, created_ms, agent, kind, state, text, at_ms)
+                 VALUES ('core-1', 't1', 1, 'admin-bot', 'reply', 'received', 'concurrent write', 100)",
+                [],
+            )
+            .unwrap();
+            tx.commit().unwrap();
+        });
+        rx_locked.recv().unwrap();
+
+        let first_id = publish_artifact(history.file(), &key, "krs.pdf", b"%PDF-1.7-first")
+            .expect("publish_artifact must tolerate concurrent IMMEDIATE writer")
+            .expect("launch row exists");
+        locker.join().unwrap();
+
+        // 2. Hammer concurrent journal writers and parallel publish_artifact calls together.
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(6));
+        let mut handles = Vec::new();
+        for writer_idx in 0..3_usize {
+            let path = history.file().to_path_buf();
+            let barrier = barrier.clone();
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                for iter in 0..15_usize {
+                    let _ = run_queued_write_with_budget(&path, Duration::from_secs(10), |conn| {
+                        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                        tx.execute(
+                            "INSERT INTO journal (core_id, address, created_ms, agent, kind, state, text, at_ms)
+                             VALUES ('core-1', 't1', 1, 'admin-bot', 'reply', 'received', ?1, ?2)",
+                            params![format!("bg-{writer_idx}-{iter}"), (iter as i64) + 200],
+                        )?;
+                        std::thread::sleep(Duration::from_millis(5));
+                        tx.commit()
+                    })
+                    .unwrap();
+                }
+            }));
+        }
+        let mut pub_handles = Vec::new();
+        for pub_idx in 0..3_usize {
+            let path = history.file().to_path_buf();
+            let key = key.clone();
+            let barrier = barrier.clone();
+            pub_handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                let mut ids = Vec::new();
+                for iter in 0..5_usize {
+                    let name = format!("doc-{pub_idx}-{iter}.pdf");
+                    let payload = format!("payload-{pub_idx}-{iter}").into_bytes();
+                    let id = publish_artifact(&path, &key, &name, &payload)
+                        .expect("concurrent publish_artifact must not fail with DatabaseBusy")
+                        .expect("launch row exists");
+                    ids.push((id, name, payload));
+                }
+                ids
+            }));
+        }
+
+        for h in handles {
+            h.join().unwrap();
+        }
+        let mut published = vec![(first_id, "krs.pdf".to_owned(), b"%PDF-1.7-first".to_vec())];
+        for h in pub_handles {
+            published.extend(h.join().unwrap());
+        }
+        assert_eq!(published.len(), 16);
+
+        let db = history.db().unwrap();
+        for (id, name, payload) in published {
+            let (stored_name, stored_data): (String, Vec<u8>) = db
+                .query_row(
+                    "SELECT j.detail, a.data
+                     FROM journal j JOIN artifacts a ON a.id = j.id
+                     WHERE j.id = ?1 AND j.kind = 'artifact'",
+                    [id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!(stored_name, name);
+            assert_eq!(stored_data, payload);
+        }
+    }
+
+    #[tokio::test]
+    async fn recovered_hook_reply_suppresses_chain_evidence_when_newer_task_exists() {
+        let dir = tempfile::tempdir().unwrap();
+        let history = History::open_at(&dir.path().join("journal.db")).unwrap();
+        let (launch, key) = history
+            .start_launch("core", "helper-bot", "Boot", None, "{}", "")
+            .unwrap()
+            .unwrap();
+        let agent: Terminal = serde_json::from_value(serde_json::json!({
+            "state": "live", "address": "t1", "created_ms": 100, "name": "helper-bot"
+        }))
+        .unwrap();
+        history.finish(launch, State::Sent, None, Some(&agent)).unwrap();
+
+        let make_snapshot = || -> crate::helpers::cli::ChainSnapshot {
+            serde_json::from_value(serde_json::json!({
+                "identity": {
+                    "owner": "owner",
+                    "parent": "parent",
+                    "core": "core",
+                    "source": "source",
+                    "plan": { "repo": "/tmp/repo", "dir": "wt", "branch": "br" },
+                    "base": "main",
+                    "base_oid": "0000000",
+                    "head": "1111111"
+                },
+                "check": "fp",
+                "masked": "diff --git a/x b/x"
+            }))
+            .unwrap()
+        };
+
+        let MessageAdmission::New(older_q, _) = history
+            .start_message("core", &agent, "First task", None, false, &[], None)
+            .await
+            .unwrap()
+            .unwrap()
+        else {
+            panic!("expected first task");
+        };
+        history.finish(older_q, State::Sent, None, None).unwrap();
+
+        // No newer active task yet -> ChainEvidence is preserved.
+        let (saved_current, evidence_current) = publish_recovered_hook_reply_on(
+            &history.db().unwrap(),
+            &key,
+            "Antigravity CLI",
+            "On-time recovered reply.",
+            "agy:current",
+            older_q,
+            Some(make_snapshot()),
+        )
+        .unwrap();
+        assert!(saved_current);
+        assert!(
+            evidence_current.is_some(),
+            "evidence should be emitted when no newer task exists"
+        );
+
+        // Once a newer active task exists on the same launch, delayed recovery for older_q
+        // must suppress ChainEvidence so it never captures against the helper's newer state.
+        let MessageAdmission::New(newer_q, _) = history
+            .start_message("core", &agent, "Second task", None, false, &[], None)
+            .await
+            .unwrap()
+            .unwrap()
+        else {
+            panic!("expected newer task");
+        };
+        history.finish(newer_q, State::Sent, None, None).unwrap();
+
+        let (saved_stale, evidence_stale) = publish_recovered_hook_reply_on(
+            &history.db().unwrap(),
+            &key,
+            "Antigravity CLI",
+            "Delayed reply for older task.",
+            "agy:stale",
+            older_q,
+            Some(make_snapshot()),
+        )
+        .unwrap();
+        assert!(saved_stale);
+        assert!(
+            evidence_stale.is_none(),
+            "evidence must be None when a newer active task exists on the same launch"
+        );
     }
 }
