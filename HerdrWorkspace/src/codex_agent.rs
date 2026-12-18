@@ -85,7 +85,8 @@ pub fn launch() -> Result<(), Box<dyn std::error::Error>> {
     let plain = args.is_empty();
     let auto_enabled = !every_tool && plain && crate::bot_agent_settings::project_auto();
     let agent = crate::runtimes::ModelAgent::Codex;
-    let has_env_model = agent.env_model()?.is_some();
+    let env_model = agent.env_model()?;
+    let has_env_model = env_model.is_some();
     agent.add_model_arg(&mut args)?;
     // Validate before trust discovery or streaming can start any Codex process.
     if role == LaunchRole::Unresolved {
@@ -160,7 +161,7 @@ pub fn launch() -> Result<(), Box<dyn std::error::Error>> {
         if !plain || protocol != crate::dispatch::structured::Protocol::Codex {
             return Err("Incompatible Codex RPC launch.".into());
         }
-        return stream::direct(&journal, &key, path, &server_configs, args.get(1).and_then(|v| v.to_str()));
+        return stream::direct(&journal, &key, path, &server_configs, env_model.as_deref());
     }
     match plain
         .then(|| stream::start(&journal, &key, path, &server_configs))

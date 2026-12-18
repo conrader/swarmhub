@@ -74,6 +74,11 @@ pub(crate) fn routes() -> Router<Workspace> {
         .route("/api/bots/{id}/todos/plan", post(create_todo_plan))
         .route("/api/bots/{id}/todos/external", put(upsert_external_todos))
         .route("/api/bots/{id}/todos/{todo}", patch(update_todo))
+        .route("/api/dispatch/status", get(dispatch_status))
+        .route(
+            "/api/bots/{id}/turn-transport",
+            get(get_turn_transport).post(set_turn_transport),
+        )
 }
 
 type Refusal = (StatusCode, Json<Value>);
@@ -108,6 +113,66 @@ fn answered(result: Result<Response, Refusal>) -> Response {
 
 fn body<T: for<'a> Deserialize<'a>>(bytes: &[u8], shape: &str) -> Result<T, Refusal> {
     serde_json::from_slice(bytes).map_err(|_| invalid(shape))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TurnTransportBody {
+    transport: String,
+}
+
+async fn dispatch_status(State(w): State<Workspace>) -> Response {
+    answered((|| {
+        let db = w.history.reader().map_err(storage)?;
+        let status = crate::dispatch::status_snapshot(&db).map_err(storage)?;
+        Ok(Json(status).into_response())
+    })())
+}
+
+async fn get_turn_transport(State(w): State<Workspace>, Path(id): Path<String>) -> Response {
+    answered((|| {
+        let db = w.history.reader().map_err(storage)?;
+        let bot = super::one(&db, &id.to_ascii_lowercase())
+            .map_err(storage)?
+            .ok_or_else(unknown)?;
+        let transport =
+            crate::dispatch::structured::get_bot_transport(&db, &bot.id).map_err(storage)?;
+        Ok(Json(json!({
+            "bot_id": bot.id,
+            "transport": transport,
+        }))
+        .into_response())
+    })())
+}
+
+async fn set_turn_transport(
+    State(w): State<Workspace>,
+    Path(id): Path<String>,
+    bytes: Bytes,
+) -> Response {
+    answered((|| {
+        let req: TurnTransportBody = body(
+            &bytes,
+            r#"Send {"transport":"core"|"codex_rpc"|"agy_acp"}."#,
+        )?;
+        let transport = req.transport.trim();
+        if !crate::dispatch::structured::valid_transport_name(transport) {
+            return Err(invalid(
+                "Choose one of 'core', 'codex_rpc', or 'agy_acp' for transport.",
+            ));
+        }
+        let db = w.history.db().map_err(storage)?;
+        let bot = super::one(&db, &id.to_ascii_lowercase())
+            .map_err(storage)?
+            .ok_or_else(unknown)?;
+        crate::dispatch::structured::set_bot_transport(&db, &bot.id, transport)
+            .map_err(storage)?;
+        Ok(Json(json!({
+            "bot_id": bot.id,
+            "transport": transport,
+        }))
+        .into_response())
+    })())
 }
 
 /// The directory as the app reads it: every bot with its counts, the main bot, the settings.
@@ -2564,6 +2629,209 @@ mod tests {
         let error = response(request(Method::POST, jarvis, Some(bad.clone())), StatusCode::UNPROCESSABLE_ENTITY).await;
         assert!(error["error"].as_str().unwrap().contains("Remove secrets"));
         assert!(!error.to_string().contains(bad["body_md"].as_str().unwrap()));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn dispatch_status_and_bot_turn_transport_http_endpoints_enforce_auth_and_validation() {
+        let scratch = tempfile::tempdir().unwrap();
+        let (_journal, history) = testing::journal(&["Jarvis", "RunStage"]);
+        {
+            let mut db = crate::history::connection(history.file()).unwrap();
+            let mut tx = db.transaction().unwrap();
+            let sections = [crate::dispatch::attempts::Section {
+                task: 501,
+                outbox: None,
+            }];
+            let req = crate::dispatch::attempts::Request {
+                logical: "task:501",
+                client_id: None,
+                launch: "launch-http",
+                address: "t1",
+                created_ms: 1,
+                backend: "codex_rpc",
+                epoch: 1,
+                session: "sess-http",
+                payload: b"ping",
+                sections: &sections,
+                deadline_ms: 9_999_999_999_999,
+            };
+            assert_eq!(
+                crate::dispatch::attempts::enqueue(&mut tx, &req, 100).unwrap(),
+                crate::dispatch::attempts::Admission::Created
+            );
+            let cur = crate::dispatch::attempts::latest(&tx, "task:501")
+                .unwrap()
+                .unwrap();
+            assert!(
+                crate::dispatch::attempts::advance(
+                    &mut tx,
+                    &cur,
+                    crate::dispatch::attempts::Change::Reserve,
+                    101
+                )
+                .unwrap()
+            );
+            let cur = crate::dispatch::attempts::latest(&tx, "task:501")
+                .unwrap()
+                .unwrap();
+            assert!(
+                crate::dispatch::attempts::advance(
+                    &mut tx,
+                    &cur,
+                    crate::dispatch::attempts::Change::Intent,
+                    102
+                )
+                .unwrap()
+            );
+            let cur = crate::dispatch::attempts::latest(&tx, "task:501")
+                .unwrap()
+                .unwrap();
+            assert!(
+                crate::dispatch::attempts::advance(
+                    &mut tx,
+                    &cur,
+                    crate::dispatch::attempts::Change::Lost,
+                    103
+                )
+                .unwrap()
+            );
+            tx.commit().unwrap();
+            crate::dispatch::attempts::record_telemetry(
+                &db,
+                "task:501",
+                1,
+                "codex_rpc",
+                "launch-http",
+                Some(12),
+                Some(34),
+                Some(56),
+                200,
+            )
+            .unwrap();
+        }
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let token = "b".repeat(64);
+        let app = crate::workspace_router(crate::Workspace {
+            core: crate::Core(scratch.path().join("core.sock")),
+            history,
+            worker_core: None,
+            fleet_policy: Ok(None),
+            parks: crate::parks::Service::default(),
+            approvals: Default::default(),
+            drafts: Default::default(),
+            connected_files: None,
+            drive_access: Default::default(),
+            browser_boxes: Default::default(),
+            drive_files: None,
+            github_project: None,
+            vault: None,
+            slack: None,
+            port,
+            token: token.clone(),
+        });
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let base = format!("http://127.0.0.1:{port}");
+
+        // Unauthenticated requests must be rejected with 401.
+        let unauth = client
+            .get(format!("{base}/api/dispatch/status"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unauth.status().as_u16(), StatusCode::UNAUTHORIZED.as_u16());
+
+        // Default transport for a registered bot is "core".
+        let current_bytes = client
+            .get(format!("{base}/api/bots/jarvis-id/turn-transport"))
+            .bearer_auth(&token)
+            .send()
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap();
+        let current: Value = serde_json::from_slice(&current_bytes).unwrap();
+        assert_eq!(current, json!({"bot_id": "jarvis-id", "transport": "core"}));
+
+        // Invalid enum value is rejected with 422.
+        let bad = client
+            .post(format!("{base}/api/bots/jarvis-id/turn-transport"))
+            .bearer_auth(&token)
+            .header("Origin", &base)
+            .header("Content-Type", "application/json")
+            .body(json!({"transport": "invalid_backend"}).to_string())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad.status().as_u16(), StatusCode::UNPROCESSABLE_ENTITY.as_u16());
+
+        // Unknown bot returns 404.
+        let missing = client
+            .post(format!("{base}/api/bots/does-not-exist/turn-transport"))
+            .bearer_auth(&token)
+            .header("Origin", &base)
+            .header("Content-Type", "application/json")
+            .body(json!({"transport": "codex_rpc"}).to_string())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(missing.status().as_u16(), StatusCode::NOT_FOUND.as_u16());
+
+        // Valid overrides persist and appear in GET /api/bots/{id}/turn-transport and GET /api/dispatch/status.
+        let updated_bytes = client
+            .post(format!("{base}/api/bots/jarvis-id/turn-transport"))
+            .bearer_auth(&token)
+            .header("Origin", &base)
+            .header("Content-Type", "application/json")
+            .body(json!({"transport": "codex_rpc"}).to_string())
+            .send()
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap();
+        let updated: Value = serde_json::from_slice(&updated_bytes).unwrap();
+        assert_eq!(updated, json!({"bot_id": "jarvis-id", "transport": "codex_rpc"}));
+
+        let updated2_bytes = client
+            .post(format!("{base}/api/bots/runstage-id/turn-transport"))
+            .bearer_auth(&token)
+            .header("Origin", &base)
+            .header("Content-Type", "application/json")
+            .body(json!({"transport": "agy_acp"}).to_string())
+            .send()
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap();
+        let updated2: Value = serde_json::from_slice(&updated2_bytes).unwrap();
+        assert_eq!(updated2, json!({"bot_id": "runstage-id", "transport": "agy_acp"}));
+
+        let status_bytes = client
+            .get(format!("{base}/api/dispatch/status"))
+            .bearer_auth(&token)
+            .send()
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap();
+        let status: Value = serde_json::from_slice(&status_bytes).unwrap();
+        assert_eq!(status["phase_counts"]["uncertain"], 1);
+        assert_eq!(status["unresolved"].as_array().unwrap().len(), 1);
+        assert_eq!(status["unresolved"][0]["logical_delivery"], "task:501");
+        assert_eq!(
+            status["telemetry_report"]["by_backend"]["codex_rpc"]["claim_to_accept"]["p50"],
+            34
+        );
+        assert_eq!(
+            status["bot_turn_transports"],
+            json!({"jarvis-id": "codex_rpc", "runstage-id": "agy_acp"})
+        );
         server.abort();
     }
 

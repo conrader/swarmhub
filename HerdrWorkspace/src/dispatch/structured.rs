@@ -35,7 +35,7 @@ pub(crate) enum Event {
     Failed,
 }
 impl Protocol {
-    fn name(self) -> &'static str {
+    pub(crate) fn name(self) -> &'static str {
         match self {
             Self::Codex => "codex_rpc",
             Self::Acp => "agy_acp",
@@ -154,6 +154,51 @@ fn parse(name: &str) -> rusqlite::Result<Option<Protocol>> {
         _ => Err(rusqlite::Error::InvalidQuery),
     }
 }
+pub(crate) fn valid_transport_name(name: &str) -> bool {
+    matches!(name, "core" | "codex_rpc" | "agy_acp")
+}
+
+pub(crate) fn get_bot_transport(db: &Connection, bot: &str) -> rusqlite::Result<String> {
+    Ok(db
+        .query_row(
+            "SELECT turn_transport FROM bot_turn_transports WHERE bot=?1",
+            [bot],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()?
+        .unwrap_or_else(|| "core".into()))
+}
+
+pub(crate) fn set_bot_transport(
+    db: &Connection,
+    bot: &str,
+    transport: &str,
+) -> rusqlite::Result<()> {
+    if !valid_transport_name(transport) {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
+    db.execute(
+        "INSERT INTO bot_turn_transports(bot,turn_transport) VALUES(?1,?2)
+         ON CONFLICT(bot) DO UPDATE SET turn_transport=excluded.turn_transport",
+        params![bot, transport],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn list_bot_transports(
+    db: &Connection,
+) -> rusqlite::Result<std::collections::BTreeMap<String, String>> {
+    let mut stmt = db.prepare(
+        "SELECT bot, turn_transport FROM bot_turn_transports ORDER BY bot ASC",
+    )?;
+    let mut out = std::collections::BTreeMap::new();
+    for row in stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
+        let (bot, transport) = row?;
+        out.insert(bot, transport);
+    }
+    Ok(out)
+}
+
 pub(crate) fn configured(db: &Connection, bot: Option<&str>) -> rusqlite::Result<Option<Protocol>> {
     let value = db
         .query_row(
@@ -948,10 +993,60 @@ pub(crate) fn approval_response(p: Protocol, f: &Value, decision: Option<u8>) ->
     }
 }
 
+fn is_mutating_tool(tool: &str) -> bool {
+    matches!(
+        tool,
+        "write_file"
+            | "edit_file"
+            | "write_to_file"
+            | "replace_file_content"
+            | "multi_replace_file_content"
+            | "delete_file"
+            | "Write"
+            | "Edit"
+    )
+}
+
+fn value_targets_protected_dir(val: &Value, protected: &[String]) -> bool {
+    match val {
+        Value::String(s) => {
+            let trimmed = s.trim_end_matches('/');
+            protected.iter().any(|dir| {
+                trimmed == dir
+                    || trimmed
+                        .strip_prefix(dir.as_str())
+                        .is_some_and(|rest| rest.starts_with('/'))
+            })
+        }
+        Value::Array(items) => items.iter().any(|v| value_targets_protected_dir(v, protected)),
+        Value::Object(map) => map.values().any(|v| value_targets_protected_dir(v, protected)),
+        _ => false,
+    }
+}
+
+pub(crate) fn denies_readonly_core_files(
+    tool: &str,
+    cwd: &str,
+    input: &Value,
+    protected: &[String],
+) -> bool {
+    if protected.is_empty() || !is_mutating_tool(tool) {
+        return false;
+    }
+    value_targets_protected_dir(&Value::String(cwd.to_owned()), protected)
+        || value_targets_protected_dir(input, protected)
+}
+
 async fn respond_request(p: Protocol, key: &str, f: &Value, socket: Option<&Path>) -> Value {
     let Some((provider, tool, cwd, input)) = approval_query(p, f) else {
         return p.deny(f);
     };
+    let protected = crate::service::core_files_directory()
+        .map(|dir| crate::service::safe_core_files_paths(&dir))
+        .unwrap_or_default();
+    if denies_readonly_core_files(&tool, &cwd, &input, &protected) {
+        return p.deny(f);
+    }
     let Some(sock) = socket.map(Path::to_path_buf) else {
         return p.deny(f);
     };
@@ -1047,6 +1142,200 @@ async fn read_command(stream: &mut UnixStream) -> io::Result<Value> {
     Ok(serde_json::from_str(&line)?)
 }
 
+const ACP_DRAFT_LIMIT: usize = 32 * 1024;
+const ACP_FEED_WAIT: Duration = Duration::from_millis(200);
+
+fn acp_chunk_text(update: &Value) -> Option<&str> {
+    update["content"]["text"]
+        .as_str()
+        .or_else(|| update["delta"].as_str())
+        .or_else(|| update["text"].as_str())
+}
+
+fn acp_i64(obj: &Value, keys: &[&str]) -> Option<i64> {
+    keys.iter()
+        .find_map(|k| obj.get(*k).and_then(Value::as_i64))
+        .filter(|n| *n >= 0)
+}
+
+fn acp_usage(v: &Value) -> Option<crate::session_usage::SessionUsage> {
+    let candidate = v
+        .get("usage")
+        .or_else(|| v.get("tokenUsage"))
+        .unwrap_or(v);
+    if !candidate.is_object() {
+        return None;
+    }
+    let input = acp_i64(candidate, &["inputTokens", "input_tokens"]);
+    let output = acp_i64(candidate, &["outputTokens", "output_tokens"]);
+    let cache_read = acp_i64(candidate, &["cachedReadTokens", "cacheReadTokens", "cache_read_tokens"]);
+    let context = acp_i64(candidate, &["contextTokens", "context_tokens"]);
+    let window = acp_i64(candidate, &["windowTokens", "window_tokens", "modelContextWindow"])
+        .filter(|n| *n > 0);
+    let total = acp_i64(candidate, &["totalTokens", "total_tokens"])
+        .or_else(|| match (input, output) {
+            (Some(i), Some(o)) => Some(i.saturating_add(o)),
+            _ => None,
+        })?;
+    Some(crate::session_usage::SessionUsage {
+        context_tokens: context.or(input),
+        window_tokens: window,
+        total_tokens: total,
+        input_tokens: input,
+        cache_read_tokens: cache_read,
+        output_tokens: output,
+        model: candidate["model"].as_str().map(str::to_owned),
+        ..Default::default()
+    })
+}
+
+struct AcpStream {
+    feed_path: std::path::PathBuf,
+    feed_sock: Option<UnixStream>,
+    draft: String,
+    turn_id: Option<u64>,
+}
+
+impl AcpStream {
+    fn new(feed_path: std::path::PathBuf) -> Self {
+        Self {
+            feed_path,
+            feed_sock: None,
+            draft: String::new(),
+            turn_id: None,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.feed_sock = None;
+        self.draft.clear();
+        self.turn_id = None;
+    }
+
+    async fn on_frame(
+        &mut self,
+        db: &Connection,
+        key: &str,
+        session: &str,
+        turn_id: u64,
+        f: &Value,
+    ) {
+        if self.turn_id != Some(turn_id) {
+            self.reset();
+            self.turn_id = Some(turn_id);
+        }
+        if f["method"] != "session/update" || f["params"]["sessionId"] != session {
+            return;
+        }
+        let update = &f["params"]["update"];
+        if update["sessionUpdate"] == "agent_message_chunk"
+            && let Some(chunk) = acp_chunk_text(update)
+            && !chunk.is_empty()
+            && self.draft.len() < ACP_DRAFT_LIMIT
+        {
+            let remaining = ACP_DRAFT_LIMIT - self.draft.len();
+            if chunk.len() <= remaining {
+                self.draft.push_str(chunk);
+            } else {
+                let mut end = remaining;
+                while end > 0 && !chunk.is_char_boundary(end) {
+                    end -= 1;
+                }
+                self.draft.push_str(&chunk[..end]);
+            }
+            if !self.draft.trim().is_empty()
+                && let Ok(mut line) = serde_json::to_vec(&json!({
+                    "key": key,
+                    "id": format!("acp-{turn_id}"),
+                    "text": self.draft,
+                }))
+            {
+                line.push(b'\n');
+                let write = async {
+                    if self.feed_sock.is_none() {
+                        self.feed_sock = Some(UnixStream::connect(&self.feed_path).await?);
+                    }
+                    match &mut self.feed_sock {
+                        Some(sock) => sock.write_all(&line).await,
+                        None => Ok(()),
+                    }
+                };
+                if !matches!(timeout(ACP_FEED_WAIT, write).await, Ok(Ok(()))) {
+                    self.feed_sock = None;
+                }
+            }
+        }
+        if let Some(usage) = acp_usage(update).or_else(|| acp_usage(&f["params"])) {
+            let _ = crate::session_usage::Change::Report(session.to_owned(), usage).save_to(db, key);
+        }
+    }
+
+    fn on_complete(
+        &mut self,
+        db: &mut Connection,
+        key: &str,
+        session: &str,
+        logical: &str,
+        turn: &str,
+        result: &Value,
+    ) {
+        self.feed_sock = None;
+        self.turn_id = None;
+        if let Some(usage) = acp_usage(result) {
+            let _ = crate::session_usage::Change::Report(session.to_owned(), usage).save_to(db, key);
+        }
+        let text = std::mem::take(&mut self.draft);
+        let trimmed = text.trim();
+        if result["stopReason"] != "end_turn" || trimmed.is_empty() {
+            return;
+        }
+        let _ = (|| -> rusqlite::Result<()> {
+            let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let task_id: Option<i64> = tx
+                .query_row(
+                    "SELECT task FROM dispatch_sections WHERE logical_delivery=?1 ORDER BY position LIMIT 1",
+                    [logical],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let covered: bool = if let Some(task) = task_id {
+                tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM task_reply_receipts WHERE task=?1)",
+                    [task],
+                    |r| r.get(0),
+                )?
+            } else {
+                false
+            };
+            let event_key = format!("agy-acp:{session}:{turn}");
+            let existing: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM journal WHERE reply_for=?1 AND event_key=?2)",
+                params![key, event_key],
+                |r| r.get(0),
+            )?;
+            if !covered && !existing {
+                let (saved, _) = history::publish_hook_reply_on(
+                    &tx,
+                    key,
+                    "Antigravity CLI",
+                    trimmed,
+                    Some(&event_key),
+                    None,
+                )?;
+                if saved && let Some(task) = task_id {
+                    tx.execute(
+                        "INSERT OR IGNORE INTO task_reply_receipts(task,reply)
+                         SELECT ?1,id FROM journal WHERE reply_for=?2 AND event_key=?3",
+                        params![task, key, event_key],
+                    )?;
+                }
+                tx.commit()?;
+            }
+            Ok(())
+        })();
+    }
+}
+
 pub(crate) async fn serve(
     wire: impl Wire,
     p: Protocol,
@@ -1070,7 +1359,8 @@ pub(crate) async fn serve(
         db.execute("INSERT INTO antigravity_sessions(launch,conversation) SELECT id,?2 FROM journal WHERE launch_key=?1
                     ON CONFLICT(launch) DO NOTHING", params![key,session])?;
     }
-    let result = run(wire, p, &mut db, listener, key, session).await;
+    let feed_path = path.with_file_name("replies.sock");
+    let result = run(wire, p, &mut db, listener, key, session, feed_path).await;
     // The pinned session has a single writer. A fatal wire or protocol error
     // must release its busy state even if the turn was never acknowledged.
     db.execute(
@@ -1088,10 +1378,12 @@ async fn run(
     listener: UnixListener,
     key: &str,
     session: &str,
+    feed_path: std::path::PathBuf,
 ) -> Result<(), Error> {
     // ACP reserves ids 3 and 4 for model and thought_level.
     let mut seq = if p == Protocol::Acp { 4 } else { 2 };
     let mut active: Option<Pending> = None;
+    let mut acp_stream = AcpStream::new(feed_path);
     let mut steer: Option<(Pending, String)> = None;
     // A turn may finish before the steer RPC. Keep its original turn ID
     // until the response or the end of the caller's response window.
@@ -1234,6 +1526,9 @@ async fn run(
                     continue
                 }
                 let Some(t)=active.as_mut() else{continue};
+                if p == Protocol::Acp {
+                    acp_stream.on_frame(db, key, session, t.id, &f).await;
+                }
                 if is_delta(p, &f, session, t.receipt.turn.as_deref()) {
                     t.record_first_delta(db);
                 }
@@ -1285,6 +1580,9 @@ async fn run(
                     if p == Protocol::Acp {
                         t.record_accept(db);
                     }
+                }
+                if p == Protocol::Acp {
+                    acp_stream.on_complete(db, key, session, &t.receipt.logical, &turn, &f["result"]);
                 }
                 if db.execute("UPDATE structured_launches SET active_logical=NULL WHERE launch_key=?1 AND active_logical=?2",params![key,t.receipt.logical])?!=1{return Err(invalid().into())}
                 if let Some(mut c)=t.client.take() && t.receipt.phase=="acknowledged" {
@@ -2070,5 +2368,195 @@ mod tests {
         );
 
         responder.join().unwrap();
+    }
+
+    #[test]
+    fn readonly_core_files_guard_denies_mutating_tools_even_when_approved() {
+        let protected = vec!["/tmp/herdr-core-files".to_owned()];
+        assert!(denies_readonly_core_files(
+            "write_file",
+            "/tmp/bot",
+            &json!({"path": "/tmp/herdr-core-files/secret.txt"}),
+            &protected
+        ));
+        assert!(denies_readonly_core_files(
+            "edit_file",
+            "/tmp/herdr-core-files",
+            &json!({}),
+            &protected
+        ));
+        assert!(!denies_readonly_core_files(
+            "read_file",
+            "/tmp/bot",
+            &json!({"path": "/tmp/herdr-core-files/readme.md"}),
+            &protected
+        ));
+        assert!(!denies_readonly_core_files(
+            "write_file",
+            "/tmp/bot",
+            &json!({"path": "/tmp/herdr-core-files-other/ok.txt"}),
+            &protected
+        ));
+    }
+
+    #[tokio::test]
+    async fn acp_session_update_streams_drafts_usage_and_reply_fallback_when_hooks_absent() {
+        let dir = tempfile::tempdir().unwrap();
+        let history = History::open_at(&dir.path().join("workspace")).unwrap();
+        let (task, key) = history
+            .start_launch("core", "bot", "first", None, "{}", "")
+            .unwrap()
+            .unwrap();
+        let a: Terminal = serde_json::from_value(json!({
+            "address": "t1", "created_ms": 12, "state": "live", "name": "bot",
+            "template": "antigravity", "labels": {"swarmhub.launch": key}
+        }))
+        .unwrap();
+        history.finish(task, history::State::Sent, None, Some(&a)).unwrap();
+        let (t1, _) = history.start_task("core", &a, "Prompt one", None, false, &[]).unwrap();
+        Protocol::Acp.pin(&history.db().unwrap(), &key).unwrap();
+
+        let feed_path = history.file().with_file_name("replies.sock");
+        let feed_listener = UnixListener::bind(&feed_path).unwrap();
+        let draft_task = tokio::spawn(async move {
+            let (mut sock, _) = feed_listener.accept().await.unwrap();
+            let mut reader = BufReader::new(&mut sock);
+            let mut lines = Vec::new();
+            loop {
+                let mut line = String::new();
+                let n = reader.read_line(&mut line).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                lines.push(serde_json::from_str::<Value>(&line).unwrap());
+            }
+            lines
+        });
+
+        let (out, mut frames) = mpsc::channel(8);
+        let (replies, input) = mpsc::channel(8);
+        let server = serve(Fixture(out, input), Protocol::Acp, history.file(), &key, "acp-sess");
+        let client = async {
+            bind(&history, &a, &key).await.unwrap();
+            let direct = route(&history, &a, Some(t1)).unwrap().unwrap();
+            let respond = async {
+                let frame = frames.recv().await.unwrap();
+                let id = frame["id"].as_u64().unwrap();
+                replies
+                    .send(json!({
+                        "jsonrpc": "2.0", "method": "session/update",
+                        "params": {"sessionId": "acp-sess", "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "Part 1 "}}}
+                    }))
+                    .await
+                    .unwrap();
+                replies
+                    .send(json!({
+                        "jsonrpc": "2.0", "method": "session/update",
+                        "params": {"sessionId": "acp-sess", "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "Part 2"}}}
+                    }))
+                    .await
+                    .unwrap();
+                replies
+                    .send(json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {"stopReason": "end_turn", "usage": {"inputTokens": 40, "outputTokens": 15, "totalTokens": 55}}
+                    }))
+                    .await
+                    .unwrap();
+            };
+            tokio::join!(direct.submit(&a, "Prompt one", None), respond).0.unwrap();
+            // Probe ensures completion processing finished before inspecting DB.
+            let probe = json!({"jsonrpc": "2.0", "id": 99, "method": "probe"});
+            replies.send(probe.clone()).await.unwrap();
+            assert_eq!(frames.recv().await.unwrap(), Protocol::Acp.deny(&probe));
+        };
+        let (exit, ()) = timeout(Duration::from_secs(10), async { tokio::join!(server, client) })
+            .await
+            .unwrap();
+        assert!(exit.is_err());
+
+        let drafts = timeout(Duration::from_secs(5), draft_task).await.unwrap().unwrap();
+        assert_eq!(drafts.len(), 2);
+        assert_eq!(drafts[0]["key"], key);
+        assert_eq!(drafts[0]["text"], "Part 1 ");
+        assert_eq!(drafts[1]["text"], "Part 1 Part 2");
+
+        let db = history.db().unwrap();
+        let saved_reply: String = db
+            .query_row(
+                "SELECT text FROM journal WHERE reply_for=?1 AND kind='reply' ORDER BY id DESC LIMIT 1",
+                [&key],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(saved_reply, "Part 1 Part 2");
+        let usage_raw: String = db
+            .query_row("SELECT session_usage FROM journal WHERE launch_key=?1", [&key], |r| r.get(0))
+            .unwrap();
+        let usage_val: Value = serde_json::from_str(&usage_raw).unwrap();
+        assert_eq!(usage_val["total_tokens"], 55);
+    }
+
+    #[tokio::test]
+    async fn fault_injection_crash_before_and_after_write_and_delayed_late_ack() {
+        // 1. Crash before write (guard mismatch -> zero_write -> not_sent) never writes to provider.
+        // 2. Crash after write (provider drops stream before ACK -> uncertain -> cutoff unconfirmed -> late-ACK repair -> acknowledged).
+        with_writer(Protocol::Codex, async |d, a, mut frames, replies| {
+            let refused = d.submit(a, "first", Some("working")).await;
+            assert!(matches!(refused, Err(Failure::Rejected(kind, _)) if kind == "status_mismatch"));
+            assert_eq!(receipt(&d).phase, "not_sent");
+            assert!(frames.is_empty());
+
+            // Advance backoff + simulate crash/restart epoch bump.
+            let mut db = history::connection(d.history.file()).unwrap();
+            db.execute(
+                "UPDATE dispatch_attempts SET updated_ms = updated_ms - 6000 WHERE logical_delivery=?1",
+                [format!("task:{}", d.task.unwrap())],
+            )
+            .unwrap();
+            let (epoch2, _) = init_epoch(&mut db, now()).unwrap();
+            assert!(epoch2 >= 2);
+            drop(db);
+
+            // Attempt 2 writes to provider, then provider crashes before ACK -> uncertain.
+            let crash_after_write = async {
+                let frame = frames.recv().await.unwrap();
+                assert_eq!(frame["method"], "turn/start");
+                drop(replies);
+            };
+            let (res, ()) = tokio::join!(d.submit(a, "first", Some("idle")), crash_after_write);
+            assert!(matches!(res, Err(Failure::Uncertain)));
+            let r = receipt(&d);
+            assert_eq!(r.attempt, 2);
+            assert_eq!(r.epoch, epoch2);
+            assert_eq!(r.phase, "uncertain");
+
+            // Reconciler closes expired uncertain -> unconfirmed, then repairs late reply receipt -> acknowledged.
+            let rep = crate::dispatch::reconcile_once(d.history, r.deadline + 100).unwrap();
+            assert_eq!(rep.cutoffs, 1);
+            assert_eq!(receipt(&d).phase, "unconfirmed");
+
+            let db = d.history.db().unwrap();
+            let reply_id: i64 = db
+                .query_row(
+                    "INSERT INTO journal(core_id,address,created_ms,agent,kind,state,text,at_ms)
+                     VALUES('core','t1',12,'bot','reply','received','late ok',9999999) RETURNING id",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            db.execute(
+                "INSERT INTO task_reply_receipts(task, reply) VALUES(?1, ?2)",
+                params![d.task.unwrap(), reply_id],
+            )
+            .unwrap();
+            drop(db);
+
+            let rep2 = crate::dispatch::reconcile_once(d.history, r.deadline + 200).unwrap();
+            assert_eq!(rep2.late_acks, 1);
+            assert_eq!(receipt(&d).phase, "acknowledged");
+        })
+        .await;
     }
 }

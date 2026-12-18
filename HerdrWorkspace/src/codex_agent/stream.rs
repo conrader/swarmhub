@@ -409,7 +409,10 @@ pub async fn run() -> Result<(), Failed> {
                 if orphaned() { return Ok(()); }
                 feed.flush_health(&mut follower).await;
                 if connection.is_some() {
-                    let requests = follower.read_children();
+                    let mut requests = follower.read_children();
+                    if let Some(root) = direct_root_thread(&journal, &feed.key) {
+                        requests.extend(follower.attach_direct(&root));
+                    }
                     send_all(&mut connection, requests).await;
                 }
             },
@@ -476,6 +479,9 @@ pub async fn run() -> Result<(), Failed> {
                     flush_at = None;
                     feed.show(None).await;
                     let mut requests = follower.list_threads();
+                    if let Some(root) = direct_root_thread(&journal, &feed.key) {
+                        requests.extend(follower.attach_direct(&root));
+                    }
                     requests.extend(follower.read_quota());
                     send_all(&mut connection, requests).await;
                 }
@@ -717,6 +723,7 @@ struct Reply {
 struct Follower {
     children: children::Children,
     launch_key: String,
+    direct_root: Option<String>,
     command: Option<crate::tool_activity::Frame>,
     steps: Option<crate::live_reply::StepsUpdate>,
     usage: Option<usage::Change>,
@@ -885,6 +892,15 @@ impl Follower {
         self.usage = Some(usage::Change::Start(thread.to_owned(), self.models.get(thread).cloned()));
     }
 
+    fn attach_direct(&mut self, thread: &str) -> Vec<Value> {
+        if thread.is_empty() {
+            return Vec::new();
+        }
+        self.direct_root = Some(thread.to_owned());
+        self.skipped.remove(thread);
+        self.join(thread, 0)
+    }
+
     fn join(&mut self, thread: &str, tries: u8) -> Vec<Value> {
         if self.joined.contains(thread)
             || self.skipped.contains(thread)
@@ -950,6 +966,7 @@ impl Follower {
         let health_turns = std::mem::take(&mut self.health_turns);
         *self = Self {
             launch_key: std::mem::take(&mut self.launch_key),
+            direct_root: std::mem::take(&mut self.direct_root),
             health_detached: health_turns.keys().cloned().collect(),
             health_turns,
             ..Self::default()
@@ -1053,6 +1070,9 @@ impl Follower {
                     } else {
                         self.configured(id, model_id(&params["thread"]["model"]));
                         self.activate(id);
+                        if self.direct_root.as_deref() == Some(id) {
+                            return self.join(id, 0);
+                        }
                     }
                 }
             }
@@ -1233,7 +1253,14 @@ impl Follower {
                 .collect();
             return threads
                 .iter()
-                .flat_map(|thread| self.join(thread, JOIN_TRIES - 1))
+                .flat_map(|thread| {
+                    let tries = if self.direct_root.as_deref() == Some(thread.as_str()) {
+                        0
+                    } else {
+                        JOIN_TRIES - 1
+                    };
+                    self.join(thread, tries)
+                })
                 .collect();
         }
         let Some((thread, tries)) = self.joining.remove(&id) else {
@@ -2151,6 +2178,18 @@ fn codex_disposable_contract() {
     );
 }
 
+fn direct_root_thread(journal: &Path, key: &str) -> Option<String> {
+    let db = crate::history::connection(journal).ok()?;
+    db.query_row(
+        "SELECT provider_session FROM structured_launches
+         WHERE launch_key=?1 AND turn_transport='codex_rpc'
+           AND provider_session IS NOT NULL AND provider_session != ''",
+        [key],
+        |r| r.get::<_, String>(0),
+    )
+    .ok()
+}
+
 struct DirectWire(Connection, PathBuf);
 impl crate::dispatch::structured::Wire for DirectWire {
     async fn send(&mut self, frame: Value) -> io::Result<()> {
@@ -2340,4 +2379,84 @@ async fn disposable_websocket_initializes_and_opens_one_root() {
         assert_eq!(reply["thread"]["id"], "root");
     };
     tokio::join!(server, client);
+}
+
+#[test]
+fn direct_wire_root_thread_attaches_with_retries_and_streams_drafts_usage_and_reply() {
+    let dir = tempfile::tempdir().unwrap();
+    let history = crate::history::History::open_at(&dir.path().join("workspace")).unwrap();
+    let (_, key) = history
+        .start_launch("core", "bot", "hello", None, "{}", "")
+        .unwrap()
+        .unwrap();
+    {
+        let db = history.db().unwrap();
+        crate::dispatch::structured::Protocol::Codex
+            .pin(&db, &key)
+            .unwrap();
+        db.execute(
+            "UPDATE structured_launches SET endpoint='/tmp/turn', provider_session='root-thread' WHERE launch_key=?1",
+            [&key],
+        )
+        .unwrap();
+    }
+    let root = direct_root_thread(history.file(), &key).unwrap();
+    assert_eq!(root, "root-thread");
+
+    let mut follower = Follower {
+        launch_key: key.clone(),
+        ..Default::default()
+    };
+    // Initial attach before first turn is on disk fails once, then queues a retry instead of giving up.
+    let first = follower.attach_direct(&root);
+    assert_eq!(first.len(), 1);
+    assert_eq!(first[0]["method"], "thread/resume");
+    let first_id = first[0]["id"].as_u64().unwrap();
+    follower.heard(&json!({"id": first_id, "error": {"code": -32000, "message": "not ready"}}).to_string());
+    assert_eq!(follower.retries.len(), 1);
+
+    // Retry succeeds and joins the root thread.
+    follower.retries[0].0 = Instant::now();
+    let retry = follower.join_again();
+    assert_eq!(retry.len(), 1);
+    let retry_id = retry[0]["id"].as_u64().unwrap();
+    follower.heard(&json!({
+        "id": retry_id,
+        "result": {"thread": {"id": root, "model": "gpt-5.4", "status": {"type": "active"}}}
+    }).to_string());
+    assert!(follower.joined.contains(&root));
+
+    // Draft deltas, token usage, and completed reply all stream cleanly on the attached root thread.
+    follower.heard(&json!({
+        "method": "turn/started",
+        "params": {"threadId": root, "turn": {"id": "turn-1"}}
+    }).to_string());
+    follower.heard(&json!({
+        "method": "item/started",
+        "params": {"threadId": root, "turnId": "turn-1", "item": {"type": "agentMessage", "id": "msg-1", "text": "Hello "}}
+    }).to_string());
+    follower.heard(&json!({
+        "method": "item/agentMessage/delta",
+        "params": {"threadId": root, "turnId": "turn-1", "itemId": "msg-1", "delta": "world"}
+    }).to_string());
+    assert_eq!(follower.reply.as_ref().map(|r| r.text.as_str()), Some("Hello world"));
+
+    follower.heard(&json!({
+        "method": "thread/tokenUsage/updated",
+        "params": {"threadId": root, "tokenUsage": {"last": {"totalTokens": 120}, "total": {"totalTokens": 340}, "modelContextWindow": 200000}}
+    }).to_string());
+    assert!(matches!(follower.usage.take(), Some(usage::Change::Report(ref t, ref u)) if t == &root && u.total_tokens == 340));
+
+    follower.heard(&json!({
+        "method": "item/completed",
+        "params": {"threadId": root, "turnId": "turn-1", "item": {"type": "agentMessage", "id": "msg-1", "text": "Hello world", "phase": "final_answer"}}
+    }).to_string());
+    follower.heard(&json!({
+        "method": "turn/completed",
+        "params": {"threadId": root, "turn": {"id": "turn-1", "status": "completed", "items": []}}
+    }).to_string());
+    assert_eq!(
+        follower.completed.take(),
+        Some(("turn-1".to_owned(), "Hello world".to_owned()))
+    );
 }

@@ -1009,3 +1009,175 @@ fn structured_intent_is_single_use_and_stale_writer_cannot_ack() {
     assert!(!advance(&mut tx, &r, Change::Lost, 13).unwrap());
     assert_eq!(latest(&tx, "request").unwrap().unwrap().phase, "uncertain");
 }
+
+#[tokio::test]
+async fn structured_thousand_turn_fixture_confirms_999_per_mille_within_cutoff() {
+    use super::structured::{Protocol, Wire, bind, route, serve};
+    use std::io;
+    use tokio::{
+        sync::mpsc::{self, Receiver, Sender},
+        time::{Duration, timeout},
+    };
+
+    struct ChannelWire(Sender<Value>, Receiver<Value>);
+    impl Wire for ChannelWire {
+        async fn send(&mut self, v: Value) -> io::Result<()> {
+            self.0.send(v).await.map_err(io::Error::other)
+        }
+        async fn recv(&mut self) -> io::Result<Value> {
+            self.1
+                .recv()
+                .await
+                .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidData))
+        }
+    }
+
+    const TURNS: usize = 1_000;
+    for p in [Protocol::Codex, Protocol::Acp] {
+        let dir = tempfile::tempdir().unwrap();
+        let history = history::History::open_at(&dir.path().join("workspace")).unwrap();
+        let (launch_task, key) = history
+            .start_launch("core", "bot", "bootstrap", None, "{}", "")
+            .unwrap()
+            .unwrap();
+        let template = match p {
+            Protocol::Codex => "codex",
+            Protocol::Acp => "antigravity",
+        };
+        let a: Terminal = serde_json::from_value(json!({
+            "address": "t1",
+            "created_ms": 12,
+            "state": "live",
+            "name": "bot",
+            "template": template,
+            "labels": { "swarmhub.launch": key }
+        }))
+        .unwrap();
+        history
+            .finish(launch_task, history::State::Sent, None, Some(&a))
+            .unwrap();
+        p.pin(&history.db().unwrap(), &key).unwrap();
+
+        let (out, mut frames) = mpsc::channel(16);
+        let (replies, input) = mpsc::channel(16);
+        let server = serve(ChannelWire(out, input), p, history.file(), &key, "root");
+        let client = async {
+            bind(&history, &a, &key).await.unwrap();
+            let mut confirmed = 0usize;
+            for i in 0..TURNS {
+                let prompt = format!("turn-{i}");
+                let (task, _) = history
+                    .start_task("core", &a, &prompt, None, false, &[])
+                    .unwrap();
+                let direct = route(&history, &a, Some(task)).unwrap().unwrap();
+                let turn_name = format!("t-{i}");
+                let out_of_order = i % 10 == 0;
+                let respond = async {
+                    let frame = frames.recv().await.unwrap();
+                    let id = frame["id"].as_u64().unwrap();
+                    match p {
+                        Protocol::Codex => {
+                            if out_of_order {
+                                replies
+                                    .send(json!({
+                                        "method": "turn/started",
+                                        "params": {"threadId": "root", "turn": {"id": turn_name}}
+                                    }))
+                                    .await
+                                    .unwrap();
+                                replies
+                                    .send(json!({
+                                        "method": "turn/completed",
+                                        "params": {"threadId": "root", "turn": {"id": turn_name, "status": "completed"}}
+                                    }))
+                                    .await
+                                    .unwrap();
+                                replies
+                                    .send(json!({"id": id, "result": {"turn": {"id": turn_name}}}))
+                                    .await
+                                    .unwrap();
+                            } else {
+                                replies
+                                    .send(json!({"id": id, "result": {"turn": {"id": turn_name}}}))
+                                    .await
+                                    .unwrap();
+                                replies
+                                    .send(json!({
+                                        "method": "turn/started",
+                                        "params": {"threadId": "root", "turn": {"id": turn_name}}
+                                    }))
+                                    .await
+                                    .unwrap();
+                                if i % 25 == 0 {
+                                    replies
+                                        .send(json!({
+                                            "method": "item/agentMessage/delta",
+                                            "params": {"threadId": "root", "turnId": turn_name, "delta": "ok"}
+                                        }))
+                                        .await
+                                        .unwrap();
+                                }
+                                replies
+                                    .send(json!({
+                                        "method": "turn/completed",
+                                        "params": {"threadId": "root", "turn": {"id": turn_name, "status": "completed"}}
+                                    }))
+                                    .await
+                                    .unwrap();
+                            }
+                        }
+                        Protocol::Acp => {
+                            if out_of_order {
+                                replies
+                                    .send(json!({
+                                        "jsonrpc": "2.0",
+                                        "method": "session/update",
+                                        "params": {"sessionId": "root", "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "ok"}}}
+                                    }))
+                                    .await
+                                    .unwrap();
+                            }
+                            replies
+                                .send(json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": {"stopReason": "end_turn"}
+                                }))
+                                .await
+                                .unwrap();
+                        }
+                    }
+                };
+                let (res, ()) = tokio::join!(direct.submit(&a, &prompt, Some("idle")), respond);
+                if res.is_ok_and(|sent| sent.delivery.started == Some(true)) {
+                    confirmed += 1;
+                }
+                // Synchronize idle state on turns whose submit returned on Started before Completed.
+                if (p == Protocol::Codex && !out_of_order) || (p == Protocol::Acp && out_of_order) {
+                    let probe = json!({"jsonrpc": "2.0", "id": 900_000 + i, "method": "probe"});
+                    replies.send(probe.clone()).await.unwrap();
+                    assert_eq!(frames.recv().await.unwrap(), p.deny(&probe));
+                }
+            }
+            assert!(
+                confirmed * 1000 >= TURNS * 999,
+                "provider {} confirmed {confirmed}/{TURNS} (<99.9%)",
+                p.name()
+            );
+            assert_eq!(confirmed, TURNS);
+        };
+        let (exit, ()) = timeout(Duration::from_secs(90), async {
+            tokio::join!(server, client)
+        })
+        .await
+        .unwrap();
+        assert!(exit.is_err());
+
+        let db = history.db().unwrap();
+        assert!(attempts::unresolved(&db, 100).unwrap().is_empty());
+        let counts: BTreeMap<String, i64> = attempts::phase_counts(&db).unwrap().into_iter().collect();
+        assert_eq!(counts.get("acknowledged").copied(), Some(TURNS as i64));
+        let telemetry = attempts::telemetry_report(&db, TURNS + 100).unwrap();
+        assert_eq!(telemetry.by_backend[p.name()].samples, TURNS);
+    }
+}

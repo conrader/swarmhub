@@ -109,6 +109,167 @@ pub(crate) fn reconcile_once(
     attempts::reconcile(&mut db, at)
 }
 
+pub(crate) fn status_snapshot(db: &rusqlite::Connection) -> rusqlite::Result<serde_json::Value> {
+    let phase_counts: std::collections::BTreeMap<String, i64> =
+        attempts::phase_counts(db)?.into_iter().collect();
+    let unresolved = attempts::unresolved(db, 100)?;
+    let telemetry_report = attempts::telemetry_report(db, 10_000)?;
+    let bot_turn_transports = structured::list_bot_transports(db)?;
+    Ok(serde_json::json!({
+        "writer_epoch": attempts::current_epoch(),
+        "phase_counts": phase_counts,
+        "unresolved": unresolved,
+        "telemetry_report": telemetry_report,
+        "bot_turn_transports": bot_turn_transports,
+    }))
+}
+
+const DISPATCH_USAGE: &str = "Structured dispatch operator controls:
+  swarmhub-herdr dispatch status
+      Inspect phase counts, unresolved attempts, latency percentiles, and bot transport overrides.
+  swarmhub-herdr dispatch transport <BOT>
+      Show the configured turn transport for a bot (core, codex_rpc, or agy_acp).
+  swarmhub-herdr dispatch transport <BOT> <core|codex_rpc|agy_acp>
+      Set a bot's turn transport override for future launches.";
+
+#[derive(Debug, PartialEq, Eq)]
+enum DispatchCli {
+    Help,
+    Status,
+    GetTransport { bot: String },
+    SetTransport { bot: String, transport: String },
+}
+
+fn parse_cli_args(args: &[String]) -> Result<DispatchCli, String> {
+    match args.first().map(String::as_str) {
+        None | Some("--help" | "-h" | "help") => Ok(DispatchCli::Help),
+        Some("status") if args.len() == 1 => Ok(DispatchCli::Status),
+        Some("transport") if args.len() == 2 => Ok(DispatchCli::GetTransport {
+            bot: args[1].clone(),
+        }),
+        Some("transport") if args.len() == 3 => {
+            let transport = args[2].trim();
+            if !structured::valid_transport_name(transport) {
+                return Err(format!(
+                    "Invalid transport '{transport}'. Choose one of: core, codex_rpc, agy_acp."
+                ));
+            }
+            Ok(DispatchCli::SetTransport {
+                bot: args[1].clone(),
+                transport: transport.to_owned(),
+            })
+        }
+        _ => Err(format!("Unknown dispatch arguments.\n{DISPATCH_USAGE}")),
+    }
+}
+
+async fn resolve_bot_id(
+    client: &reqwest::Client,
+    origin: &str,
+    token: &str,
+    query: &str,
+) -> Result<String, Box<dyn std::error::Error>> {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return Err("Bot identifier must not be empty.".into());
+    }
+    let resp = client
+        .get(format!("{origin}/api/bots"))
+        .bearer_auth(token)
+        .send()
+        .await?;
+    if !resp.status().is_success() {
+        return Ok(trimmed.to_owned());
+    }
+    let bytes = resp.bytes().await?;
+    let body: serde_json::Value = serde_json::from_slice(&bytes)?;
+    let lower = trimmed.to_ascii_lowercase();
+    if let Some(bots) = body["bots"].as_array() {
+        if let Some(bot) = bots.iter().find(|b| {
+            b["id"].as_str().is_some_and(|id| id.eq_ignore_ascii_case(&lower))
+                || b["name"].as_str().is_some_and(|n| n.eq_ignore_ascii_case(&lower))
+                || b["agent_name"]
+                    .as_str()
+                    .is_some_and(|n| n.eq_ignore_ascii_case(&lower))
+        }) && let Some(id) = bot["id"].as_str()
+        {
+            return Ok(id.to_owned());
+        }
+    }
+    Ok(trimmed.to_owned())
+}
+
+pub(crate) fn cli() -> Result<(), Box<dyn std::error::Error>> {
+    let raw: Result<Vec<String>, _> = std::env::args_os()
+        .skip(2)
+        .map(|arg| arg.into_string())
+        .collect();
+    let args = raw.map_err(|_| "Use UTF-8 arguments for dispatch commands.")?;
+    let cmd = parse_cli_args(&args)?;
+    if cmd == DispatchCli::Help {
+        println!("{DISPATCH_USAGE}");
+        return Ok(());
+    }
+    let token = std::env::var(crate::TOKEN_ENV)
+        .map_err(|_| format!("Set {} to the workspace access token.", crate::TOKEN_ENV))?;
+    let port = std::env::var("SWARMHUB_PORT")
+        .unwrap_or_else(|_| "8787".into())
+        .parse::<u16>()
+        .map_err(|_| "SWARMHUB_PORT must be a port number.")?;
+    let origin = format!("http://127.0.0.1:{port}");
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let output: serde_json::Value = rt.block_on(async {
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(10))
+            .build()?;
+        let response = match cmd {
+            DispatchCli::Help => unreachable!(),
+            DispatchCli::Status => {
+                client
+                    .get(format!("{origin}/api/dispatch/status"))
+                    .bearer_auth(&token)
+                    .send()
+                    .await?
+            }
+            DispatchCli::GetTransport { bot } => {
+                let id = resolve_bot_id(&client, &origin, &token, &bot).await?;
+                client
+                    .get(format!("{origin}/api/bots/{id}/turn-transport"))
+                    .bearer_auth(&token)
+                    .send()
+                    .await?
+            }
+            DispatchCli::SetTransport { bot, transport } => {
+                let id = resolve_bot_id(&client, &origin, &token, &bot).await?;
+                client
+                    .post(format!("{origin}/api/bots/{id}/turn-transport"))
+                    .header(reqwest::header::ORIGIN, &origin)
+                    .header(reqwest::header::CONTENT_TYPE, "application/json")
+                    .bearer_auth(&token)
+                    .body(serde_json::json!({ "transport": transport }).to_string())
+                    .send()
+                    .await?
+            }
+        };
+        let status = response.status();
+        let bytes = response.bytes().await?;
+        let parsed: serde_json::Value = serde_json::from_slice(&bytes)
+            .unwrap_or_else(|_| serde_json::json!({ "error": String::from_utf8_lossy(&bytes) }));
+        if !status.is_success() {
+            return Err::<_, Box<dyn std::error::Error>>(
+                format!("Workspace returned HTTP {status}: {parsed}").into(),
+            );
+        }
+        Ok(parsed)
+    })?;
+    println!("{}", serde_json::to_string_pretty(&output)?);
+    Ok(())
+}
+
 /// Fence prior-epoch attempts synchronously at startup and spawn the periodic
 /// reconciler for expired cutoffs and late reply-receipt ACKs.
 pub(crate) fn start_reconciling(history: crate::history::History) {
@@ -234,5 +395,30 @@ mod tests {
                 .phase,
             "acknowledged"
         );
+    }
+
+    #[test]
+    fn dispatch_cli_parses_status_and_transport_commands() {
+        let s = |xs: &[&str]| xs.iter().map(|v| (*v).to_owned()).collect::<Vec<_>>();
+        assert_eq!(parse_cli_args(&s(&[])).unwrap(), DispatchCli::Help);
+        assert_eq!(parse_cli_args(&s(&["--help"])).unwrap(), DispatchCli::Help);
+        assert_eq!(parse_cli_args(&s(&["status"])).unwrap(), DispatchCli::Status);
+        assert_eq!(
+            parse_cli_args(&s(&["transport", "jarvis"])).unwrap(),
+            DispatchCli::GetTransport {
+                bot: "jarvis".into()
+            }
+        );
+        for valid in ["core", "codex_rpc", "agy_acp"] {
+            assert_eq!(
+                parse_cli_args(&s(&["transport", "jarvis", valid])).unwrap(),
+                DispatchCli::SetTransport {
+                    bot: "jarvis".into(),
+                    transport: valid.into()
+                }
+            );
+        }
+        assert!(parse_cli_args(&s(&["transport", "jarvis", "invalid"])).is_err());
+        assert!(parse_cli_args(&s(&["status", "extra"])).is_err());
     }
 }

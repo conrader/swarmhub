@@ -190,14 +190,24 @@ pub fn launch() -> Result<(), Error> {
             .env_remove(HOOK_EXE_ENV)
             .env_remove(HELPER_APPROVALS_ENV);
     }
+    let core_files = crate::service::core_files_directory();
     if pinned_protocol.is_some() {
-        return acp::launch(cmd, &journal, &key, agent.env_model()?.as_deref());
+        return acp::launch(
+            cmd,
+            &journal,
+            &key,
+            agent.env_model()?.as_deref(),
+            acp::Policy {
+                core_files: core_files.as_deref(),
+                auto_mode,
+                workspace_approvals,
+            },
+        );
     }
     if !review_helper {
         agent.add_model_arg(&mut args)?;
     }
     agent.add_effort_arg(&mut args, plain);
-    let core_files = crate::service::core_files_directory();
     apply_session_args(
         &mut args,
         &folder,

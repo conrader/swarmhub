@@ -136,6 +136,7 @@ pub fn run(command: &OsStr) -> Result<(), Box<dyn std::error::Error>> {
         Some("line") => crate::line_integration::cli(),
         Some("wechat") => crate::wechat_integration::cli(),
         Some(family @ ("bot" | "checkin" | "promise")) => crate::bots::cli::run(family),
+        Some("dispatch") => crate::dispatch::cli(),
         Some("mcp") => crate::bots::mcp::run(),
         Some("--help" | "-h") => {
             println!(

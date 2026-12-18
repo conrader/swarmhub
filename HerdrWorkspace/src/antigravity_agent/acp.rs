@@ -4,13 +4,39 @@ mod tests {
     use crate::dispatch::structured::{Event, Protocol};
 
     #[test]
-    fn acp_command_has_only_stdio_transport_args() {
-        let cmd = command(std::process::Command::new("agy"));
+    fn acp_command_wires_stdio_readonly_core_files_and_policy_without_bypassing_permissions() {
+        let cmd = command(std::process::Command::new("agy"), Policy::default());
         assert_eq!(cmd.get_args().collect::<Vec<_>>(), ["acp", "--stdio"]);
         assert_eq!(
             selection(Some("gemini-4-neon-high"), Some("low")),
             (Some("gemini-4-neon"), Some("low"))
         );
+
+        let dir = tempfile::tempdir().unwrap();
+        let files = dir.path().join("core-files");
+        std::fs::create_dir_all(&files).unwrap();
+        let expected_paths = crate::service::safe_core_files_paths(&files);
+        assert!(!expected_paths.is_empty());
+
+        let policy = Policy {
+            core_files: Some(&files),
+            auto_mode: true,
+            workspace_approvals: true,
+        };
+        let cmd = command(std::process::Command::new("agy"), policy);
+        let args: Vec<_> = cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        assert_eq!(args[0], "acp");
+        assert_eq!(args[1], "--stdio");
+        assert!(!args.iter().any(|a| a == "--dangerously-skip-permissions"));
+        for p in &expected_paths {
+            assert!(args.windows(2).any(|w| w[0] == "--add-dir" && w[1] == *p));
+        }
+        let envs: std::collections::HashMap<_, _> = cmd
+            .get_envs()
+            .filter_map(|(k, v)| Some((k.to_string_lossy().into_owned(), v?.to_string_lossy().into_owned())))
+            .collect();
+        assert_eq!(envs.get(AUTO_MODE_ENV).map(String::as_str), Some("1"));
+        assert_eq!(envs.get(WORKSPACE_APPROVALS_ENV).map(String::as_str), Some("1"));
     }
 
     struct Fixture(Vec<Value>, std::collections::VecDeque<Value>);
@@ -136,8 +162,31 @@ impl Wire for StdioWire {
         Ok(serde_json::from_str(&line)?)
     }
 }
-fn command(mut cmd: std::process::Command) -> std::process::Command {
+pub(super) const AUTO_MODE_ENV: &str = "SWARMHUB_ACP_AUTO_MODE";
+pub(super) const WORKSPACE_APPROVALS_ENV: &str = "SWARMHUB_ACP_WORKSPACE_APPROVALS";
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct Policy<'a> {
+    pub core_files: Option<&'a Path>,
+    pub auto_mode: bool,
+    pub workspace_approvals: bool,
+}
+
+fn command(mut cmd: std::process::Command, policy: Policy<'_>) -> std::process::Command {
     cmd.args(["acp", "--stdio"]);
+    // Expose SwarmHub's core_files_directory read-only via --add-dir; writes under it are
+    // fail-closed denied in dispatch::structured::respond_request. Never pass
+    // --dangerously-skip-permissions so ACP permission checks stay enforced.
+    if let Some(dir) = policy.core_files {
+        for path in crate::service::safe_core_files_paths(dir) {
+            cmd.args(["--add-dir", &path]);
+        }
+    }
+    cmd.env(AUTO_MODE_ENV, if policy.auto_mode { "1" } else { "0" })
+        .env(
+            WORKSPACE_APPROVALS_ENV,
+            if policy.workspace_approvals { "1" } else { "0" },
+        );
     cmd
 }
 
@@ -204,6 +253,7 @@ pub(super) fn launch(
     path: &Path,
     key: &str,
     model: Option<&str>,
+    policy: Policy<'_>,
 ) -> Result<(), super::Error> {
     let raw = std::env::var_os(crate::runtimes::EFFORT_ENV).filter(|v| !v.is_empty());
     let effort = raw
@@ -218,7 +268,7 @@ pub(super) fn launch(
         .build()?
         .block_on(async {
             let deadline = tokio::time::Instant::now() + structured::START_TIMEOUT;
-            let mut child = tokio::process::Command::from(command(cmd))
+            let mut child = tokio::process::Command::from(command(cmd, policy))
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .kill_on_drop(true)
