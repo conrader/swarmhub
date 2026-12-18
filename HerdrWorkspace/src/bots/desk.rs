@@ -9449,4 +9449,168 @@ Done — finished background check-in.\n\
             core_server.abort();
         }
     }
+
+    #[tokio::test]
+    async fn rollover_idle_fails_closed_for_warmed_structured_launch_on_error_or_working() {
+        use crate::dispatch::structured::Protocol;
+        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::net::UnixListener;
+        use std::sync::{Arc, Mutex};
+        use serde_json::json;
+
+        for (protocol, template, provider_session) in [
+            (Protocol::Acp, "antigravity", "acp-warm-1"),
+            (Protocol::Codex, "codex", "cdx-warm-1"),
+        ] {
+            let (scratch, history) = testing::journal(&["Alpha"]);
+            let key = testing::session(&history, "Alpha", "t92");
+            let bot = testing::bot(&history, "Alpha");
+            protocol.pin(&history.db().unwrap(), &key).unwrap();
+
+            // Mark the launch as warmed (no delivered task yet) so `warm::Start::of().warm == true`.
+            {
+                let db = history.db().unwrap();
+                let launch_id: i64 = db
+                    .query_row("SELECT id FROM journal WHERE launch_key=?1", [&key], |r| r.get(0))
+                    .unwrap();
+                db.execute(
+                    "INSERT INTO warm_launches(launch, started_ms, instructions, hints)
+                     VALUES (?1, 1000, '', '[]')",
+                    [launch_id],
+                )
+                .unwrap();
+            }
+
+            let raw_terminal_json = json!({
+                "address": "t92",
+                "created_ms": 42,
+                "name": bot.agent_name,
+                "state": "live",
+                "template": template,
+                "turn": 1,
+                "status": null,
+                "labels": {"swarmhub.workspace": "agent", "swarmhub.launch": key}
+            });
+            let raw_terminal: Terminal = serde_json::from_value(raw_terminal_json.clone()).unwrap();
+            let terminals = Arc::new(Mutex::new(vec![raw_terminal_json]));
+            let killed = Arc::new(Mutex::new(Vec::new()));
+            let sends = Arc::new(Mutex::new(Vec::new()));
+            let core_sock = scratch.path().join(format!("{}-warm-core.sock", protocol.name()));
+            let core_server = spawn_mock_error_core(core_sock.clone(), terminals, killed, sends);
+            let w = test_workspace(&history, core_sock);
+
+            assert!(
+                crate::warm::Start::of(&w.history, &raw_terminal).warm,
+                "precondition: launch must be warmed ({})",
+                protocol.name()
+            );
+
+            // 1. Missing endpoint / unbound structured launch -> MUST fail closed (false),
+            //    never falling through to `warm::Start::of().warm`.
+            assert!(
+                !crate::rollover_idle(&w, &raw_terminal).await,
+                "unbound warmed structured launch must fail closed ({})",
+                protocol.name()
+            );
+
+            // 2. Endpoint pointing to a nonexistent socket -> reconciliation error -> fail closed (false).
+            let missing_sock = scratch.path().join(format!("{}-missing.sock", protocol.name()));
+            history
+                .db()
+                .unwrap()
+                .execute(
+                    "UPDATE structured_launches
+                     SET address='t92', created_ms=42, endpoint=?1, provider_session=?2, active_logical=NULL
+                     WHERE launch_key=?3",
+                    rusqlite::params![missing_sock.to_str().unwrap(), provider_session, key],
+                )
+                .unwrap();
+            assert!(
+                !crate::rollover_idle(&w, &raw_terminal).await,
+                "warmed structured launch with missing socket must fail closed ({})",
+                protocol.name()
+            );
+
+            // 3. Valid 0o600 socket inside a 0o700 directory + `active_logical IS NOT NULL` (`working`)
+            //    -> fail closed (false), never falling through to PTY `completed_background_only`.
+            let priv_dir = scratch.path().join(format!("{}-priv", protocol.name()));
+            std::fs::create_dir(&priv_dir).unwrap();
+            std::fs::set_permissions(&priv_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let valid_sock = priv_dir.join("turn");
+            let _listener = UnixListener::bind(&valid_sock).unwrap();
+            std::fs::set_permissions(&valid_sock, std::fs::Permissions::from_mode(0o600)).unwrap();
+            history
+                .db()
+                .unwrap()
+                .execute(
+                    "UPDATE structured_launches
+                     SET endpoint=?1, active_logical='task:77'
+                     WHERE launch_key=?2",
+                    rusqlite::params![valid_sock.to_str().unwrap(), key],
+                )
+                .unwrap();
+            assert!(
+                !crate::rollover_idle(&w, &raw_terminal).await,
+                "working structured launch must fail closed ({})",
+                protocol.name()
+            );
+
+            // 4. Valid 0o600 socket in 0o700 directory + `active_logical IS NULL` (`idle`) -> returns true.
+            history
+                .db()
+                .unwrap()
+                .execute(
+                    "UPDATE structured_launches SET active_logical=NULL WHERE launch_key=?1",
+                    [&key],
+                )
+                .unwrap();
+            assert!(
+                crate::rollover_idle(&w, &raw_terminal).await,
+                "cleanly idle structured launch must return true ({})",
+                protocol.name()
+            );
+
+            core_server.abort();
+        }
+
+        // 5. Legacy `core` launch (not in `structured_launches`) keeps warm-start behavior unchanged.
+        let (scratch, history) = testing::journal(&["Beta"]);
+        let key = testing::session(&history, "Beta", "t93");
+        let bot = testing::bot(&history, "Beta");
+        {
+            let db = history.db().unwrap();
+            let launch_id: i64 = db
+                .query_row("SELECT id FROM journal WHERE launch_key=?1", [&key], |r| r.get(0))
+                .unwrap();
+            db.execute(
+                "INSERT INTO warm_launches(launch, started_ms, instructions, hints)
+                 VALUES (?1, 1000, '', '[]')",
+                [launch_id],
+            )
+            .unwrap();
+        }
+        let legacy_json = json!({
+            "address": "t93",
+            "created_ms": 42,
+            "name": bot.agent_name,
+            "state": "live",
+            "template": "antigravity",
+            "turn": 1,
+            "status": null,
+            "labels": {"swarmhub.workspace": "agent", "swarmhub.launch": key}
+        });
+        let legacy_terminal: Terminal = serde_json::from_value(legacy_json.clone()).unwrap();
+        let terminals = Arc::new(Mutex::new(vec![legacy_json]));
+        let killed = Arc::new(Mutex::new(Vec::new()));
+        let sends = Arc::new(Mutex::new(Vec::new()));
+        let core_sock = scratch.path().join("legacy-warm-core.sock");
+        let core_server = spawn_mock_error_core(core_sock.clone(), terminals, killed, sends);
+        let w = test_workspace(&history, core_sock);
+        assert!(crate::warm::Start::of(&w.history, &legacy_terminal).warm);
+        assert!(
+            crate::rollover_idle(&w, &legacy_terminal).await,
+            "legacy warmed core launch with status=None must remain rollover-idle"
+        );
+        core_server.abort();
+    }
 }

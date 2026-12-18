@@ -421,7 +421,7 @@ pub(super) fn launch(
             if tokio::time::Instant::now() >= deadline {
                 return Err(io::Error::from(io::ErrorKind::TimedOut).into());
             }
-            structured::serve(wire, p, path, key, &session).await
+            structured::serve_with_mcp(wire, p, path, key, &session, policy.mcp_servers).await
         })
 }
 

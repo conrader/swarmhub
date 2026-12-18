@@ -1676,29 +1676,126 @@ fn is_safe_swarmhub_mcp_tool(name: &str) -> bool {
     )
 }
 
-fn mcp_server_field(val: &Value) -> Option<&str> {
-    for key in ["ServerName", "serverName", "server_name", "server"] {
-        if let Some(s) = val.get(key).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
-            return Some(s);
-        }
-    }
-    None
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum McpServerField {
+    None,
+    AllSwarmhub,
+    Other,
 }
 
-fn mcp_tool_field(val: &Value) -> Option<&str> {
-    for key in ["ToolName", "toolName", "tool_name", "name"] {
-        if let Some(s) = val.get(key).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
-            return Some(s);
+/// Returns `true` iff `mcp_servers` passed to ACP `session/new` configures SwarmHub's
+/// `"swarmhub"` MCP server and EVERY configured entry is an internal SwarmHub server
+/// (`"swarmhub"`, `"swarmhub_browser"`, or `"swarmhub-browser"`).
+///
+/// Returns `false` if no `"swarmhub"` server is configured or if any third-party or
+/// unnamed MCP server is present.
+pub(crate) fn acp_only_swarmhub_mcp_servers(mcp_servers: &[Value]) -> bool {
+    let mut saw_swarmhub = false;
+    for server in mcp_servers {
+        let Some(name) = server
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return false;
+        };
+        if name.eq_ignore_ascii_case("swarmhub") {
+            saw_swarmhub = true;
+        } else if name.eq_ignore_ascii_case(crate::browser_box::SERVER)
+            || name.eq_ignore_ascii_case("swarmhub-browser")
+        {
+            // SwarmHub's browser MCP tools (`browser_*`) are disjoint from the
+            // 69-tool SwarmHub allowlist.
+        } else {
+            return false;
         }
     }
-    None
+    saw_swarmhub
 }
 
+/// Inspects ALL MCP server keys across every provided object (never stopping at the first
+/// non-empty key). If ANY server field is present and does not equal `"swarmhub"` (including
+/// non-string or empty-string values), returns `McpServerField::Other` so callers fail closed.
+fn inspect_mcp_server_fields(values: &[&Value]) -> McpServerField {
+    let mut saw_server = false;
+    for val in values {
+        let Some(obj) = val.as_object() else {
+            continue;
+        };
+        for key in ["ServerName", "serverName", "server_name", "server"] {
+            let Some(raw) = obj.get(key) else {
+                continue;
+            };
+            if raw.is_null() {
+                continue;
+            }
+            let Some(s) = raw.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+                return McpServerField::Other;
+            };
+            if !s.eq_ignore_ascii_case("swarmhub") {
+                return McpServerField::Other;
+            }
+            saw_server = true;
+        }
+    }
+    if saw_server {
+        McpServerField::AllSwarmhub
+    } else {
+        McpServerField::None
+    }
+}
+
+/// Inspects ALL MCP tool-name keys across the provided objects. Returns `None` if no
+/// tool-name field is present, if any present non-null value is invalid, or if two
+/// present fields disagree on the tool name.
+fn inspect_mcp_tool_fields(values: &[&Value]) -> Option<String> {
+    let mut found: Option<String> = None;
+    for val in values {
+        let Some(obj) = val.as_object() else {
+            continue;
+        };
+        for key in ["ToolName", "toolName", "tool_name", "name"] {
+            let Some(raw) = obj.get(key) else {
+                continue;
+            };
+            if raw.is_null() {
+                continue;
+            }
+            let s = raw.as_str().map(str::trim).filter(|s| !s.is_empty())?;
+            let lower = s.to_ascii_lowercase();
+            match &found {
+                Some(prev) if prev != &lower => return None,
+                None => found = Some(lower),
+                _ => {}
+            }
+        }
+    }
+    found
+}
+
+/// Classifies whether an ACP `session/request_permission` frame refers to an allowlisted
+/// safe internal SwarmHub MCP tool that may be auto-approved with `allow_once`.
+///
+/// Fail-closed invariants:
+/// - Disabled whenever `every_tool` review is active or `toolCall.kind` is mutating (`edit`/`delete`/`move`).
+/// - Inspects ALL server fields (`ServerName`, `serverName`, `server_name`, `server`) across
+///   `rawInput`, `input`, and `toolCall`: if ANY present server field is not `"swarmhub"`,
+///   returns `None` immediately (preventing spoofing via conflicting server fields).
+/// - On macOS `agy 1.6.0`, `agy acp` emits `toolCall.title = "MCP Tool: <name>"` (`mcp_tool:*`)
+///   without a server field. When NO server field is present in an `mcp_tool:*` frame, matching
+///   the exact 69-tool SwarmHub allowlist is permitted ONLY when `only_swarmhub_mcp_servers` is
+///   `true` (every `mcpServers` entry configured in `session/new` is `"swarmhub"` or
+///   `"swarmhub_browser"` / `"swarmhub-browser"`). If any third-party MCP server is configured
+///   (or `"swarmhub"` is not configured), omitted-server frames fail closed.
+/// - `call_mcp_tool` always requires at least one explicit `"swarmhub"` server field (and no
+///   conflicting server/tool fields).
 pub(crate) fn safe_acp_swarmhub_mcp_tool(
     f: &Value,
     tool: &str,
     input: &Value,
     every_tool: bool,
+    only_swarmhub_mcp_servers: bool,
 ) -> Option<String> {
     if every_tool || f["method"].as_str() != Some("session/request_permission") {
         return None;
@@ -1713,14 +1810,10 @@ pub(crate) fn safe_acp_swarmhub_mcp_tool(
     {
         return None;
     }
-    // If an MCP server is specified anywhere in the request payload, it MUST be `swarmhub`.
-    let raw_input = &f["params"]["toolCall"]["rawInput"];
-    let server = mcp_server_field(raw_input)
-        .or_else(|| mcp_server_field(input))
-        .or_else(|| mcp_server_field(&f["params"]["toolCall"]));
-    if let Some(srv) = server
-        && !srv.eq_ignore_ascii_case("swarmhub")
-    {
+    let tool_call = &f["params"]["toolCall"];
+    let raw_input = &tool_call["rawInput"];
+    let server_state = inspect_mcp_server_fields(&[raw_input, input, tool_call]);
+    if server_state == McpServerField::Other {
         return None;
     }
     let lower = tool.trim().to_ascii_lowercase();
@@ -1729,6 +1822,9 @@ pub(crate) fn safe_acp_swarmhub_mcp_tool(
         .or_else(|| lower.strip_prefix("mcp_tool:"))
         .or_else(|| lower.strip_prefix("mcp_tool_"))
     {
+        if server_state == McpServerField::None && !only_swarmhub_mcp_servers {
+            return None;
+        }
         let stripped = rest
             .strip_prefix("swarmhub__")
             .or_else(|| rest.strip_prefix("swarmhub_"))
@@ -1744,27 +1840,56 @@ pub(crate) fn safe_acp_swarmhub_mcp_tool(
     {
         Some(rest.to_owned())
     } else if lower == "call_mcp_tool" {
-        if !server.is_some_and(|s| s.eq_ignore_ascii_case("swarmhub")) {
+        if server_state != McpServerField::AllSwarmhub {
             return None;
         }
-        mcp_tool_field(raw_input)
-            .or_else(|| mcp_tool_field(input))
-            .map(|s| s.to_ascii_lowercase())
+        inspect_mcp_tool_fields(&[raw_input, input])
     } else {
         None
     };
     candidate.filter(|name| is_safe_swarmhub_mcp_tool(name))
 }
 
-fn should_auto_approve_acp_request(p: Protocol, f: &Value, tool: &str, input: &Value) -> bool {
+fn env_every_tool() -> bool {
+    std::env::var(crate::agent::TOOL_REVIEW_ENV).as_deref() == Ok("1")
+}
+
+fn should_auto_approve_acp_request(
+    p: Protocol,
+    f: &Value,
+    tool: &str,
+    input: &Value,
+    every_tool: bool,
+    only_swarmhub_mcp_servers: bool,
+) -> bool {
     if p != Protocol::Acp {
         return false;
     }
-    let every_tool = std::env::var(crate::agent::TOOL_REVIEW_ENV).as_deref() == Ok("1");
-    safe_acp_swarmhub_mcp_tool(f, tool, input, every_tool).is_some()
+    safe_acp_swarmhub_mcp_tool(f, tool, input, every_tool, only_swarmhub_mcp_servers).is_some()
 }
 
-fn fast_handle_request(p: Protocol, f: &Value, socket: Option<&Path>) -> Option<Value> {
+fn fast_handle_request(
+    p: Protocol,
+    f: &Value,
+    socket: Option<&Path>,
+    only_swarmhub_mcp_servers: bool,
+) -> Option<Value> {
+    fast_handle_request_with_policy(
+        p,
+        f,
+        socket,
+        env_every_tool(),
+        only_swarmhub_mcp_servers,
+    )
+}
+
+fn fast_handle_request_with_policy(
+    p: Protocol,
+    f: &Value,
+    socket: Option<&Path>,
+    every_tool: bool,
+    only_swarmhub_mcp_servers: bool,
+) -> Option<Value> {
     let Some((_provider, tool, cwd, input)) = approval_query(p, f) else {
         return Some(p.deny(f));
     };
@@ -1774,7 +1899,14 @@ fn fast_handle_request(p: Protocol, f: &Value, socket: Option<&Path>) -> Option<
     if denies_readonly_core_files_frame(p, f, &tool, &cwd, &input, &protected) {
         return Some(p.deny(f));
     }
-    if should_auto_approve_acp_request(p, f, &tool, &input) {
+    if should_auto_approve_acp_request(
+        p,
+        f,
+        &tool,
+        &input,
+        every_tool,
+        only_swarmhub_mcp_servers,
+    ) {
         return Some(approval_response(p, f, Some(b'A')));
     }
     if socket.is_none() {
@@ -1783,7 +1915,32 @@ fn fast_handle_request(p: Protocol, f: &Value, socket: Option<&Path>) -> Option<
     None
 }
 
-async fn respond_request(p: Protocol, key: &str, f: &Value, socket: Option<&Path>) -> Value {
+async fn respond_request(
+    p: Protocol,
+    key: &str,
+    f: &Value,
+    socket: Option<&Path>,
+    only_swarmhub_mcp_servers: bool,
+) -> Value {
+    respond_request_with_policy(
+        p,
+        key,
+        f,
+        socket,
+        env_every_tool(),
+        only_swarmhub_mcp_servers,
+    )
+    .await
+}
+
+async fn respond_request_with_policy(
+    p: Protocol,
+    key: &str,
+    f: &Value,
+    socket: Option<&Path>,
+    every_tool: bool,
+    only_swarmhub_mcp_servers: bool,
+) -> Value {
     let Some((provider, tool, cwd, input)) = approval_query(p, f) else {
         return p.deny(f);
     };
@@ -1793,7 +1950,14 @@ async fn respond_request(p: Protocol, key: &str, f: &Value, socket: Option<&Path
     if denies_readonly_core_files_frame(p, f, &tool, &cwd, &input, &protected) {
         return p.deny(f);
     }
-    if should_auto_approve_acp_request(p, f, &tool, &input) {
+    if should_auto_approve_acp_request(
+        p,
+        f,
+        &tool,
+        &input,
+        every_tool,
+        only_swarmhub_mcp_servers,
+    ) {
         return approval_response(p, f, Some(b'A'));
     }
     let Some(sock) = socket.map(Path::to_path_buf) else {
@@ -2182,9 +2346,31 @@ pub(crate) async fn serve(
     key: &str,
     session: &str,
 ) -> Result<(), Error> {
+    serve_with_mcp(wire, p, path, key, session, &[]).await
+}
+
+pub(crate) async fn serve_with_mcp(
+    wire: impl Wire,
+    p: Protocol,
+    path: &Path,
+    key: &str,
+    session: &str,
+    mcp_servers: &[Value],
+) -> Result<(), Error> {
     let approval_socket =
         std::env::var_os("SWARMHUB_APPROVAL_SOCKET").map(std::path::PathBuf::from);
-    serve_with_approval_socket(wire, p, path, key, session, approval_socket).await
+    let only_swarmhub_mcp_servers =
+        p == Protocol::Acp && acp_only_swarmhub_mcp_servers(mcp_servers);
+    serve_with_approval_socket(
+        wire,
+        p,
+        path,
+        key,
+        session,
+        approval_socket,
+        only_swarmhub_mcp_servers,
+    )
+    .await
 }
 
 async fn serve_with_approval_socket(
@@ -2194,6 +2380,7 @@ async fn serve_with_approval_socket(
     key: &str,
     session: &str,
     approval_socket: Option<std::path::PathBuf>,
+    only_swarmhub_mcp_servers: bool,
 ) -> Result<(), Error> {
     if session.is_empty() {
         return Err(invalid().into());
@@ -2212,7 +2399,19 @@ async fn serve_with_approval_socket(
                     ON CONFLICT(launch) DO NOTHING", params![key,session])?;
     }
     let feed_path = path.with_file_name("replies.sock");
-    let result = run(wire, p, &mut db, listener, key, session, path.to_path_buf(), feed_path, approval_socket).await;
+    let result = run(
+        wire,
+        p,
+        &mut db,
+        listener,
+        key,
+        session,
+        path.to_path_buf(),
+        feed_path,
+        approval_socket,
+        only_swarmhub_mcp_servers,
+    )
+    .await;
     // The pinned session has a single writer. A fatal wire or protocol error
     // must release its busy state and session_active_task even if the turn
     // was never acknowledged or never published a reply.
@@ -2235,6 +2434,7 @@ async fn serve_with_approval_socket(
     result
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run(
     mut wire: impl Wire,
     p: Protocol,
@@ -2245,6 +2445,7 @@ async fn run(
     db_path: std::path::PathBuf,
     feed_path: std::path::PathBuf,
     approval_socket: Option<std::path::PathBuf>,
+    only_swarmhub_mcp_servers: bool,
 ) -> Result<(), Error> {
     // ACP reserves ids 3 and 4 for model and thought_level.
     let mut seq = if p == Protocol::Acp { 4 } else { 2 };
@@ -2342,7 +2543,9 @@ async fn run(
                     }
                 };
                 if f.get("method").is_some() && f.get("id").is_some() {
-                    if let Some(reply) = fast_handle_request(p, &f, approval_socket.as_deref()) {
+                    if let Some(reply) =
+                        fast_handle_request(p, &f, approval_socket.as_deref(), only_swarmhub_mcp_servers)
+                    {
                         wire.write_frame(reply).await?;
                     } else if approval_tasks.len() >= MAX_INFLIGHT_APPROVALS {
                         wire.write_frame(p.deny(&f)).await?;
@@ -2352,7 +2555,14 @@ async fn run(
                         let sock = approval_socket.clone();
                         let frame = f;
                         approval_tasks.spawn(async move {
-                            let reply = respond_request(p, &key, &frame, sock.as_deref()).await;
+                            let reply = respond_request(
+                                p,
+                                &key,
+                                &frame,
+                                sock.as_deref(),
+                                only_swarmhub_mcp_servers,
+                            )
+                            .await;
                             let _ = tx.send(reply).await;
                         });
                     }
@@ -3250,22 +3460,22 @@ mod tests {
         });
         // 1. Codex approved (b'A') -> accept
         assert_eq!(
-            respond_request(Protocol::Codex, "launch-1", &codex_cmd, Some(&sock)).await,
+            respond_request_with_policy(Protocol::Codex, "launch-1", &codex_cmd, Some(&sock), false, false).await,
             json!({"id": 11, "result": {"decision": "accept"}})
         );
         // 2. Codex denied (b'D') -> fail closed (decline)
         assert_eq!(
-            respond_request(Protocol::Codex, "launch-1", &codex_cmd, Some(&sock)).await,
+            respond_request_with_policy(Protocol::Codex, "launch-1", &codex_cmd, Some(&sock), false, false).await,
             json!({"id": 11, "result": {"decision": "decline"}})
         );
         // 3. Codex timeout/terminal fallback (b'T') -> fail closed (decline)
         assert_eq!(
-            respond_request(Protocol::Codex, "launch-1", &codex_cmd, Some(&sock)).await,
+            respond_request_with_policy(Protocol::Codex, "launch-1", &codex_cmd, Some(&sock), false, false).await,
             json!({"id": 11, "result": {"decision": "decline"}})
         );
         // Missing socket -> fail closed (decline) without contacting socket
         assert_eq!(
-            respond_request(Protocol::Codex, "launch-1", &codex_cmd, None).await,
+            respond_request_with_policy(Protocol::Codex, "launch-1", &codex_cmd, None, false, false).await,
             json!({"id": 11, "result": {"decision": "decline"}})
         );
 
@@ -3284,12 +3494,12 @@ mod tests {
         });
         // 4. ACP approved (b'A') -> selects allow option
         assert_eq!(
-            respond_request(Protocol::Acp, "launch-1", &acp_perm, Some(&sock)).await,
+            respond_request_with_policy(Protocol::Acp, "launch-1", &acp_perm, Some(&sock), false, true).await,
             json!({"jsonrpc": "2.0", "id": 22, "result": {"outcome": {"outcome": "selected", "optionId": "allow-1"}}})
         );
         // 5. ACP denied (b'D') -> fail closed (cancelled)
         assert_eq!(
-            respond_request(Protocol::Acp, "launch-1", &acp_perm, Some(&sock)).await,
+            respond_request_with_policy(Protocol::Acp, "launch-1", &acp_perm, Some(&sock), false, true).await,
             json!({"jsonrpc": "2.0", "id": 22, "result": {"outcome": {"outcome": "cancelled"}}})
         );
         // ACP approved decision with no allow option in params -> fail closed (cancelled)
@@ -3565,6 +3775,7 @@ mod tests {
             &key,
             "root",
             Some(approval_sock),
+            false,
         );
         let client = async {
             bind(&history, &a, &key).await.unwrap();
@@ -4451,10 +4662,37 @@ mod tests {
             ])
         };
 
-        // 1. Safe internal SwarmHub MCP tools auto-approve with `allow_once` even without an approval socket.
+        // 0. Session MCP server allowlist classification (`acp_only_swarmhub_mcp_servers`).
+        assert!(acp_only_swarmhub_mcp_servers(&[
+            json!({"name": "swarmhub", "command": "swarmhub-herdr", "args": ["mcp"]}),
+        ]));
+        assert!(acp_only_swarmhub_mcp_servers(&[
+            json!({"name": "swarmhub", "command": "swarmhub-herdr", "args": ["mcp"]}),
+            json!({"name": crate::browser_box::SERVER, "command": "swarmhub-herdr", "args": ["mcp-browser"]}),
+        ]));
+        assert!(acp_only_swarmhub_mcp_servers(&[
+            json!({"name": "swarmhub", "command": "swarmhub-herdr", "args": ["mcp"]}),
+            json!({"name": "swarmhub-browser", "command": "swarmhub-herdr", "args": ["mcp-browser"]}),
+        ]));
+        assert!(!acp_only_swarmhub_mcp_servers(&[]));
+        assert!(!acp_only_swarmhub_mcp_servers(&[
+            json!({"name": crate::browser_box::SERVER, "command": "swarmhub-herdr", "args": ["mcp-browser"]}),
+        ]));
+        assert!(!acp_only_swarmhub_mcp_servers(&[
+            json!({"name": "swarmhub", "command": "swarmhub-herdr", "args": ["mcp"]}),
+            json!({"name": "github", "command": "github-mcp", "args": []}),
+        ]));
+        assert!(!acp_only_swarmhub_mcp_servers(&[
+            json!({"command": "swarmhub-herdr", "args": ["mcp"]}),
+        ]));
+
+        // 1. Safe internal SwarmHub MCP tools auto-approve with `allow_once` even without an approval socket
+        //    when `every_tool == false` and `only_swarmhub_mcp_servers == true` (including omitted server field
+        //    like `agy 1.6.0`'s `MCP Tool: helper_list`).
         let safe_cases = [
             ("MCP_Tool_helper_list", Some("other"), json!({})),
             ("MCP Tool helper_list", Some("other"), json!({})),
+            ("MCP Tool: helper_list", Some("other"), json!({})),
             ("MCP Tool: helper_start", Some("execute"), json!({"task": "check logs"})),
             ("MCP Tool: helper_read", None, json!({"name": "probe"})),
             ("MCP Tool: todo_list", Some("read"), json!({})),
@@ -4472,20 +4710,141 @@ mod tests {
             let frame = perm_frame(100 + idx as u64, title, kind, raw_input, std_opts());
             let (_, tool, _, input) = approval_query(Protocol::Acp, &frame).unwrap();
             assert!(
-                safe_acp_swarmhub_mcp_tool(&frame, &tool, &input, false).is_some(),
+                safe_acp_swarmhub_mcp_tool(&frame, &tool, &input, false, true).is_some(),
                 "expected safe auto-approve for title={title:?} (normalized={tool:?})"
             );
-            // Must NOT auto-approve when `every_tool` is enabled.
+            // Must NOT auto-approve when `every_tool` is enabled (isolated from process-global TOOL_REVIEW_ENV).
             assert!(
-                safe_acp_swarmhub_mcp_tool(&frame, &tool, &input, true).is_none(),
+                safe_acp_swarmhub_mcp_tool(&frame, &tool, &input, true, true).is_none(),
                 "every_tool must disable auto-approve for {title:?}"
             );
-            let reply = respond_request(Protocol::Acp, "launch-k", &frame, None).await;
+            let reply = respond_request_with_policy(
+                Protocol::Acp,
+                "launch-k",
+                &frame,
+                None,
+                false,
+                true,
+            )
+            .await;
             assert_eq!(
                 reply["result"]["outcome"],
                 json!({"outcome": "selected", "optionId": "once-1"}),
                 "expected allow_once auto-approval for {title:?}"
             );
+            let every_tool_reply = respond_request_with_policy(
+                Protocol::Acp,
+                "launch-k",
+                &frame,
+                None,
+                true,
+                true,
+            )
+            .await;
+            assert_eq!(
+                every_tool_reply,
+                Protocol::Acp.deny(&frame),
+                "every_tool=true must fail closed without approval socket for {title:?}"
+            );
+        }
+
+        // 1b. Omitted server field (`MCP Tool: helper_list`) with a third-party MCP server configured
+        //     (`only_swarmhub_mcp_servers == false`) MUST fail closed.
+        for (idx, title) in ["MCP Tool: helper_list", "MCP Tool: swarmhub__helper_list"]
+            .into_iter()
+            .enumerate()
+        {
+            let omitted = perm_frame(150 + idx as u64, title, Some("other"), json!({}), std_opts());
+            let (_, tool, _, input) = approval_query(Protocol::Acp, &omitted).unwrap();
+            assert!(
+                safe_acp_swarmhub_mcp_tool(&omitted, &tool, &input, false, false).is_none(),
+                "omitted server field with third-party MCP configured must fail closed for {title:?}"
+            );
+            let reply = respond_request_with_policy(
+                Protocol::Acp,
+                "launch-k",
+                &omitted,
+                None,
+                false,
+                false,
+            )
+            .await;
+            assert_eq!(
+                reply,
+                Protocol::Acp.deny(&omitted),
+                "omitted server field must fail closed when third-party MCP is configured ({title:?})"
+            );
+            let fast = fast_handle_request_with_policy(Protocol::Acp, &omitted, None, false, false);
+            assert_eq!(fast, Some(Protocol::Acp.deny(&omitted)));
+        }
+
+        // 1c. Conflicting server fields across `rawInput`, `input`, and `toolCall` (and within
+        //     the same object) MUST fail closed even when `only_swarmhub_mcp_servers == true`.
+        let conflicting_cross_obj = json!({
+            "jsonrpc": "2.0",
+            "id": 180,
+            "method": "session/request_permission",
+            "params": {
+                "cwd": "/tmp/ws",
+                "toolCall": {
+                    "title": "MCP Tool: helper_list",
+                    "kind": "other",
+                    "server": "other",
+                    "rawInput": {"ServerName": "swarmhub"}
+                },
+                "options": std_opts()
+            }
+        });
+        let conflicting_same_obj = perm_frame(
+            181,
+            "MCP Tool: helper_list",
+            Some("other"),
+            json!({"ServerName": "swarmhub", "server": "other"}),
+            std_opts(),
+        );
+        let conflicting_call_mcp = json!({
+            "jsonrpc": "2.0",
+            "id": 182,
+            "method": "session/request_permission",
+            "params": {
+                "cwd": "/tmp/ws",
+                "toolCall": {
+                    "title": "call_mcp_tool",
+                    "kind": "other",
+                    "server": "other",
+                    "rawInput": {"ServerName": "swarmhub", "ToolName": "helper_list"}
+                },
+                "options": std_opts()
+            }
+        });
+        let conflicting_tool_name = perm_frame(
+            183,
+            "call_mcp_tool",
+            Some("other"),
+            json!({"ServerName": "swarmhub", "ToolName": "helper_list", "name": "whatsapp_send"}),
+            std_opts(),
+        );
+        for frame in [
+            conflicting_cross_obj,
+            conflicting_same_obj,
+            conflicting_call_mcp,
+            conflicting_tool_name,
+        ] {
+            let (_, tool, _, input) = approval_query(Protocol::Acp, &frame).unwrap();
+            assert!(
+                safe_acp_swarmhub_mcp_tool(&frame, &tool, &input, false, true).is_none(),
+                "conflicting MCP server/tool fields must fail closed: {frame}"
+            );
+            let reply = respond_request_with_policy(
+                Protocol::Acp,
+                "launch-k",
+                &frame,
+                None,
+                false,
+                true,
+            )
+            .await;
+            assert_eq!(reply, Protocol::Acp.deny(&frame));
         }
 
         // 2. If only `allow_always` is offered (no `allow_once`), still fail closed.
@@ -4496,7 +4855,15 @@ mod tests {
             json!({}),
             json!([{"optionId": "always-1", "kind": "allow_always"}]),
         );
-        let reply = respond_request(Protocol::Acp, "launch-k", &always_only, None).await;
+        let reply = respond_request_with_policy(
+            Protocol::Acp,
+            "launch-k",
+            &always_only,
+            None,
+            false,
+            true,
+        )
+        .await;
         assert_eq!(reply, Protocol::Acp.deny(&always_only));
 
         // 3. Shell commands, file writes, external sends, admin tools, third-party/unknown MCP tools,
@@ -4540,10 +4907,18 @@ mod tests {
             let frame = perm_frame(300 + idx as u64, title, kind, raw_input, std_opts());
             let (_, tool, _, input) = approval_query(Protocol::Acp, &frame).unwrap();
             assert!(
-                safe_acp_swarmhub_mcp_tool(&frame, &tool, &input, false).is_none(),
+                safe_acp_swarmhub_mcp_tool(&frame, &tool, &input, false, true).is_none(),
                 "must NOT auto-approve unsafe tool title={title:?} (normalized={tool:?})"
             );
-            let reply = respond_request(Protocol::Acp, "launch-k", &frame, None).await;
+            let reply = respond_request_with_policy(
+                Protocol::Acp,
+                "launch-k",
+                &frame,
+                None,
+                false,
+                true,
+            )
+            .await;
             assert_eq!(
                 reply,
                 Protocol::Acp.deny(&frame),

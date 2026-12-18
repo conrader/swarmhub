@@ -4282,12 +4282,24 @@ async fn end_if_idle(
 
 async fn rollover_idle(w: &Workspace, agent: &core::Terminal) -> bool {
     if agent.require_live().is_err() { return false; }
-    let agent = dispatch::structured::reconcile_terminal(&w.history, agent.clone());
-    match agent.status.as_ref().map(|s| s.state.as_str()) {
-        Some("idle" | "done") => true,
-        None => warm::Start::of(&w.history, &agent).warm,
-        Some("working" | "running") => bots::desk::completed_background_only(w, &agent).await,
-        _ => false,
+    match dispatch::structured::route(&w.history, agent, None) {
+        Ok(Some(direct)) => {
+            // Structured launches (`agy_acp`, `codex_rpc`) must fail closed on any
+            // reconciliation error or active turn: never fall back to warm-start or
+            // PTY background-only heuristics.
+            direct
+                .reconcile_sync(agent)
+                .ok()
+                .and_then(|reconciled| reconciled.status)
+                .is_some_and(|s| s.state == "idle")
+        }
+        Err(_) => false,
+        Ok(None) => match agent.status.as_ref().map(|s| s.state.as_str()) {
+            Some("idle" | "done") => true,
+            None => warm::Start::of(&w.history, agent).warm,
+            Some("working" | "running") => bots::desk::completed_background_only(w, agent).await,
+            _ => false,
+        },
     }
 }
 
