@@ -548,21 +548,17 @@ fn location_for_message(db: &Connection, message: i64) -> Result<Location, ApiEr
     .ok_or(ApiError::NotFound)
 }
 
-pub(crate) fn dismiss_by_message(
-    db: &mut Connection,
+/// Dismisses an email draft inside a caller-managed `BEGIN IMMEDIATE` transaction so callers
+/// (such as main-bot inbox dismissal) can record audit entries atomically with the state change.
+pub(crate) fn dismiss_by_message_on(
+    tx: &Connection,
     message: i64,
     expected_revision: Option<i64>,
 ) -> Result<Value, ApiError> {
-    let tx = db
-        .transaction_with_behavior(TransactionBehavior::Immediate)
-        .map_err(StoreError::from)?;
-    let at = location_for_message(&tx, message)?;
-    let current = suggestion(&tx, &at)?;
+    let at = location_for_message(tx, message)?;
+    let current = suggestion(tx, &at)?;
     let (already_dismissed, revision) =
-        dismiss_loaded_in_tx(&tx, message, &current, expected_revision)?;
-    if !already_dismissed {
-        tx.commit().map_err(StoreError::from)?;
-    }
+        dismiss_loaded_in_tx(tx, message, &current, expected_revision)?;
     Ok(json!({
         "dismissed": true,
         "already_dismissed": already_dismissed,

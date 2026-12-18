@@ -74,6 +74,58 @@ fn normalize_kind(raw: &str) -> String {
     raw.trim().to_ascii_lowercase().replace('-', "_")
 }
 
+fn is_noop_result(result: &Value) -> bool {
+    result
+        .get("already_saved")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+        || result
+            .get("already_dismissed")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+}
+
+/// Best-effort post-send audit helper for `email_draft` approvals.
+///
+/// Once `email_drafts::send_by_message_with_api` has already sent the email via Gmail, a transient
+/// failure to re-open SQLite for the audit row MUST NOT fail the tool call or return `STORAGE_ERR`
+/// ("Nothing was changed.").
+fn finalize_email_draft_approve<D, E>(
+    db: Result<D, E>,
+    actor: &Bot,
+    id: i64,
+    suggestion: impl serde::Serialize,
+    reason: Option<String>,
+    at_ms: i64,
+) -> Value
+where
+    D: std::ops::Deref<Target = Connection>,
+{
+    if let Ok(db) = db {
+        let _ = record_audit(
+            &db,
+            actor,
+            "approve",
+            "email_draft",
+            id,
+            reason.as_deref(),
+            at_ms,
+        );
+    }
+    json!({
+        "action": "approve",
+        "kind": "email_draft",
+        "id": id,
+        "result": suggestion,
+        "audit": {
+            "actor_id": actor.id,
+            "actor_name": actor.name,
+            "reason": reason,
+            "at_ms": at_ms,
+        }
+    })
+}
+
 pub(crate) async fn handle(
     w: &Workspace,
     launch_key: &str,
@@ -373,6 +425,10 @@ async fn approve_item(
     reason: Option<&str>,
     gmail_api: Arc<GmailApi>,
 ) -> Result<Value, String> {
+    let actor = {
+        let db = w.history.db().map_err(|_| STORAGE_ERR.to_owned())?;
+        require_main_bot(&db, launch_key).map_err(|_| STORAGE_ERR.to_owned())??
+    };
     if id <= 0 {
         return Err("Item `id` must be a positive integer.".to_owned());
     }
@@ -381,10 +437,6 @@ async fn approve_item(
     {
         return Err("Argument `revision` must be a positive integer.".to_owned());
     }
-    let actor = {
-        let db = w.history.db().map_err(|_| STORAGE_ERR.to_owned())?;
-        require_main_bot(&db, launch_key).map_err(|_| STORAGE_ERR.to_owned())??
-    };
     let kind = normalize_kind(raw_kind);
     let reason = clean_reason(reason);
     let at_ms = now();
@@ -401,28 +453,14 @@ async fn approve_item(
             .await
             .map_err(|err| err.message())?;
 
-            let db = w.history.db().map_err(|_| STORAGE_ERR.to_owned())?;
-            let _ = record_audit(
-                &db,
+            Ok(finalize_email_draft_approve(
+                w.history.db(),
                 &actor,
-                "approve",
-                "email_draft",
                 id,
-                reason.as_deref(),
+                suggestion,
+                reason,
                 at_ms,
-            );
-            Ok(json!({
-                "action": "approve",
-                "kind": "email_draft",
-                "id": id,
-                "result": suggestion,
-                "audit": {
-                    "actor_id": actor.id,
-                    "actor_name": actor.name,
-                    "reason": reason,
-                    "at_ms": at_ms,
-                }
-            }))
+            ))
         }
         "skill_proposal" => {
             let mut db = w.history.db().map_err(|_| STORAGE_ERR.to_owned())?;
@@ -431,17 +469,19 @@ async fn approve_item(
                 .map_err(|_| STORAGE_ERR.to_owned())?;
             let result = skill_proposals::approve_by_message(&tx, id)
                 .map_err(|err| email_drafts::api_error_message(&err))?;
-            record_audit(
-                &tx,
-                &actor,
-                "approve",
-                "skill_proposal",
-                id,
-                reason.as_deref(),
-                at_ms,
-            )
-            .map_err(|_| STORAGE_ERR.to_owned())?;
-            tx.commit().map_err(|_| STORAGE_ERR.to_owned())?;
+            if !is_noop_result(&result) {
+                record_audit(
+                    &tx,
+                    &actor,
+                    "approve",
+                    "skill_proposal",
+                    id,
+                    reason.as_deref(),
+                    at_ms,
+                )
+                .map_err(|_| STORAGE_ERR.to_owned())?;
+                tx.commit().map_err(|_| STORAGE_ERR.to_owned())?;
+            }
             Ok(json!({
                 "action": "approve",
                 "kind": "skill_proposal",
@@ -462,17 +502,19 @@ async fn approve_item(
                 .map_err(|_| STORAGE_ERR.to_owned())?;
             let result = memory_proposals::approve_by_message(&tx, id)
                 .map_err(|err| email_drafts::api_error_message(&err))?;
-            record_audit(
-                &tx,
-                &actor,
-                "approve",
-                "memory_proposal",
-                id,
-                reason.as_deref(),
-                at_ms,
-            )
-            .map_err(|_| STORAGE_ERR.to_owned())?;
-            tx.commit().map_err(|_| STORAGE_ERR.to_owned())?;
+            if !is_noop_result(&result) {
+                record_audit(
+                    &tx,
+                    &actor,
+                    "approve",
+                    "memory_proposal",
+                    id,
+                    reason.as_deref(),
+                    at_ms,
+                )
+                .map_err(|_| STORAGE_ERR.to_owned())?;
+                tx.commit().map_err(|_| STORAGE_ERR.to_owned())?;
+            }
             Ok(json!({
                 "action": "approve",
                 "kind": "memory_proposal",
@@ -492,21 +534,24 @@ async fn approve_item(
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(|_| STORAGE_ERR.to_owned())?;
             let actor_str = actor_label(&actor);
-            let (project_id, receipt) = project_notes::review_proposal_by_id(&tx, id, true, at_ms, &actor_str)
-                .map_err(|_| STORAGE_ERR.to_owned())?
-                .map_err(|err| err.message())?;
-            record_audit(
-                &tx,
-                &actor,
-                "approve",
-                "note_proposal",
-                id,
-                reason.as_deref(),
-                at_ms,
-            )
-            .map_err(|_| STORAGE_ERR.to_owned())?;
-            tx.commit().map_err(|_| STORAGE_ERR.to_owned())?;
-            project_notes::trigger_background_embed(w.history.clone(), project_id, id);
+            let (project_id, already_approved, receipt) =
+                project_notes::review_proposal_by_id(&tx, id, true, at_ms, &actor_str)
+                    .map_err(|_| STORAGE_ERR.to_owned())?
+                    .map_err(|err| err.message())?;
+            if !already_approved {
+                record_audit(
+                    &tx,
+                    &actor,
+                    "approve",
+                    "note_proposal",
+                    id,
+                    reason.as_deref(),
+                    at_ms,
+                )
+                .map_err(|_| STORAGE_ERR.to_owned())?;
+                tx.commit().map_err(|_| STORAGE_ERR.to_owned())?;
+                project_notes::trigger_background_embed(w.history.clone(), project_id, id);
+            }
             Ok(json!({
                 "action": "approve",
                 "kind": "note_proposal",
@@ -540,6 +585,8 @@ fn dismiss_item(
     revision: Option<i64>,
     reason: Option<&str>,
 ) -> Result<Value, String> {
+    let mut db = w.history.db().map_err(|_| STORAGE_ERR.to_owned())?;
+    let actor = require_main_bot(&db, launch_key).map_err(|_| STORAGE_ERR.to_owned())??;
     if id <= 0 {
         return Err("Item `id` must be a positive integer.".to_owned());
     }
@@ -548,25 +595,30 @@ fn dismiss_item(
     {
         return Err("Argument `revision` must be a positive integer.".to_owned());
     }
-    let mut db = w.history.db().map_err(|_| STORAGE_ERR.to_owned())?;
-    let actor = require_main_bot(&db, launch_key).map_err(|_| STORAGE_ERR.to_owned())??;
     let kind = normalize_kind(raw_kind);
     let reason = clean_reason(reason);
     let at_ms = now();
 
     let result = match kind.as_str() {
         "email_draft" => {
-            let res = email_drafts::dismiss_by_message(&mut db, id, revision)
+            let tx = db
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(|_| STORAGE_ERR.to_owned())?;
+            let res = email_drafts::dismiss_by_message_on(&tx, id, revision)
                 .map_err(|err| email_drafts::api_error_message(&err))?;
-            let _ = record_audit(
-                &db,
-                &actor,
-                "dismiss",
-                "email_draft",
-                id,
-                reason.as_deref(),
-                at_ms,
-            );
+            if !is_noop_result(&res) {
+                record_audit(
+                    &tx,
+                    &actor,
+                    "dismiss",
+                    "email_draft",
+                    id,
+                    reason.as_deref(),
+                    at_ms,
+                )
+                .map_err(|_| STORAGE_ERR.to_owned())?;
+                tx.commit().map_err(|_| STORAGE_ERR.to_owned())?;
+            }
             res
         }
         "skill_proposal" => {
@@ -575,17 +627,19 @@ fn dismiss_item(
                 .map_err(|_| STORAGE_ERR.to_owned())?;
             let res = skill_proposals::dismiss_by_message(&tx, id)
                 .map_err(|err| email_drafts::api_error_message(&err))?;
-            record_audit(
-                &tx,
-                &actor,
-                "dismiss",
-                "skill_proposal",
-                id,
-                reason.as_deref(),
-                at_ms,
-            )
-            .map_err(|_| STORAGE_ERR.to_owned())?;
-            tx.commit().map_err(|_| STORAGE_ERR.to_owned())?;
+            if !is_noop_result(&res) {
+                record_audit(
+                    &tx,
+                    &actor,
+                    "dismiss",
+                    "skill_proposal",
+                    id,
+                    reason.as_deref(),
+                    at_ms,
+                )
+                .map_err(|_| STORAGE_ERR.to_owned())?;
+                tx.commit().map_err(|_| STORAGE_ERR.to_owned())?;
+            }
             res
         }
         "memory_proposal" => {
@@ -594,17 +648,19 @@ fn dismiss_item(
                 .map_err(|_| STORAGE_ERR.to_owned())?;
             let res = memory_proposals::dismiss_by_message(&tx, id)
                 .map_err(|err| email_drafts::api_error_message(&err))?;
-            record_audit(
-                &tx,
-                &actor,
-                "dismiss",
-                "memory_proposal",
-                id,
-                reason.as_deref(),
-                at_ms,
-            )
-            .map_err(|_| STORAGE_ERR.to_owned())?;
-            tx.commit().map_err(|_| STORAGE_ERR.to_owned())?;
+            if !is_noop_result(&res) {
+                record_audit(
+                    &tx,
+                    &actor,
+                    "dismiss",
+                    "memory_proposal",
+                    id,
+                    reason.as_deref(),
+                    at_ms,
+                )
+                .map_err(|_| STORAGE_ERR.to_owned())?;
+                tx.commit().map_err(|_| STORAGE_ERR.to_owned())?;
+            }
             res
         }
         "note_proposal" => {
@@ -612,21 +668,23 @@ fn dismiss_item(
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(|_| STORAGE_ERR.to_owned())?;
             let actor_str = actor_label(&actor);
-            let (_project_id, receipt) =
+            let (_project_id, already_declined, receipt) =
                 project_notes::review_proposal_by_id(&tx, id, false, at_ms, &actor_str)
                     .map_err(|_| STORAGE_ERR.to_owned())?
                     .map_err(|err| err.message())?;
-            record_audit(
-                &tx,
-                &actor,
-                "dismiss",
-                "note_proposal",
-                id,
-                reason.as_deref(),
-                at_ms,
-            )
-            .map_err(|_| STORAGE_ERR.to_owned())?;
-            tx.commit().map_err(|_| STORAGE_ERR.to_owned())?;
+            if !already_declined {
+                record_audit(
+                    &tx,
+                    &actor,
+                    "dismiss",
+                    "note_proposal",
+                    id,
+                    reason.as_deref(),
+                    at_ms,
+                )
+                .map_err(|_| STORAGE_ERR.to_owned())?;
+                tx.commit().map_err(|_| STORAGE_ERR.to_owned())?;
+            }
             receipt
         }
         "bot_card" => {
@@ -641,17 +699,19 @@ fn dismiss_item(
                 reason.as_deref(),
             )
             .map_err(|_| STORAGE_ERR.to_owned())??;
-            record_audit(
-                &tx,
-                &actor,
-                "dismiss",
-                "bot_card",
-                id,
-                reason.as_deref(),
-                at_ms,
-            )
-            .map_err(|_| STORAGE_ERR.to_owned())?;
-            tx.commit().map_err(|_| STORAGE_ERR.to_owned())?;
+            if !is_noop_result(&res) {
+                record_audit(
+                    &tx,
+                    &actor,
+                    "dismiss",
+                    "bot_card",
+                    id,
+                    reason.as_deref(),
+                    at_ms,
+                )
+                .map_err(|_| STORAGE_ERR.to_owned())?;
+                tx.commit().map_err(|_| STORAGE_ERR.to_owned())?;
+            }
             res
         }
         _ => {
@@ -1258,8 +1318,768 @@ mod tests {
                 |row| row.get(0),
             )
             .unwrap();
-        assert!(audit_count >= 6, "expected durable audit entries, got {audit_count}");
+        assert_eq!(audit_count, 6, "expected 6 durable audit entries (no duplicate for idempotent re-dismiss), got {audit_count}");
 
         mock_task.abort();
+    }
+
+    fn count_inbox_audits(history: &History) -> i64 {
+        history
+            .db()
+            .unwrap()
+            .query_row(
+                "SELECT count(*) FROM bot_history WHERE code IN ('inbox_approve', 'inbox_dismiss')",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn unauthorized_caller_with_invalid_args_still_gets_403() {
+        let (scratch, history) = testing::journal(&["Jarvis", "Shop"]);
+        let main_key = seed_launch(&history, "Jarvis", "main-launch-auth");
+        let worker_key = seed_launch(&history, "Shop", "shop-launch-auth");
+        let helper_key = "helper-launch-auth";
+        {
+            let db = history.db().unwrap();
+            seed_helper_launch(&db, &main_key, helper_key);
+        }
+        let w = test_workspace(scratch.path(), history, None);
+
+        for (label, key) in [
+            ("non-main worker", worker_key.as_str()),
+            ("main bot helper", helper_key),
+            ("unknown launch", "unknown-launch-auth"),
+        ] {
+            for (bad_id, bad_rev) in [(0, None), (-5, Some(0)), (1, Some(-2))] {
+                let approve_err = handle(
+                    &w,
+                    key,
+                    Ask::InboxApprove {
+                        kind: "bogus_kind".into(),
+                        id: bad_id,
+                        revision: bad_rev,
+                        account_id: None,
+                        reason: None,
+                    },
+                )
+                .await
+                .unwrap_err();
+                assert!(
+                    approve_err.contains("403"),
+                    "{label} approve (id={bad_id}, rev={bad_rev:?}) must fail closed with 403, got: {approve_err}"
+                );
+
+                let dismiss_err = handle(
+                    &w,
+                    key,
+                    Ask::InboxDismiss {
+                        kind: "bogus_kind".into(),
+                        id: bad_id,
+                        revision: bad_rev,
+                        reason: None,
+                    },
+                )
+                .await
+                .unwrap_err();
+                assert!(
+                    dismiss_err.contains("403"),
+                    "{label} dismiss (id={bad_id}, rev={bad_rev:?}) must fail closed with 403, got: {dismiss_err}"
+                );
+            }
+        }
+
+        // Main bot still gets argument validation errors for id <= 0 / revision <= 0.
+        let main_bad_id = handle(
+            &w,
+            &main_key,
+            Ask::InboxApprove {
+                kind: "email_draft".into(),
+                id: 0,
+                revision: None,
+                account_id: None,
+                reason: None,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(main_bad_id.contains("positive integer"), "{main_bad_id}");
+
+        let main_bad_rev = handle(
+            &w,
+            &main_key,
+            Ask::InboxDismiss {
+                kind: "email_draft".into(),
+                id: 1,
+                revision: Some(0),
+                reason: None,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(main_bad_rev.contains("positive integer"), "{main_bad_rev}");
+    }
+
+    #[test]
+    fn email_draft_approve_best_effort_audit_succeeds_when_db_open_fails() {
+        let (_scratch, history) = testing::journal(&["Jarvis"]);
+        let actor = testing::bot(&history, "Jarvis");
+        let sent_payload = json!({
+            "state": "sent",
+            "sent_message_id": "gmail-sent-42",
+            "revision": 3,
+        });
+        let out = finalize_email_draft_approve(
+            Err::<&Connection, _>(crate::history::StoreError),
+            &actor,
+            77,
+            sent_payload.clone(),
+            Some("Approved by person".to_owned()),
+            123_456,
+        );
+        assert_eq!(out["action"], "approve");
+        assert_eq!(out["kind"], "email_draft");
+        assert_eq!(out["id"], 77);
+        assert_eq!(out["result"], sent_payload);
+        assert_eq!(out["audit"]["actor_id"], actor.id);
+        assert_eq!(out["audit"]["reason"], "Approved by person");
+        assert_eq!(out["audit"]["at_ms"], 123_456);
+    }
+
+    #[tokio::test]
+    async fn email_draft_dismiss_and_audit_are_atomic() {
+        let (scratch, history) = testing::journal(&["Jarvis", "Shop"]);
+        let main_key = seed_launch(&history, "Jarvis", "main-launch-atomic");
+        let shop_key = seed_launch(&history, "Shop", "shop-launch-atomic");
+
+        let draft_id: i64 = {
+            let db = history.db().unwrap();
+            let ts = now();
+            let msg: i64 = db
+                .query_row(
+                    "INSERT INTO journal (reply_for, core_id, address, created_ms, agent, kind, state, text, detail, at_ms)
+                     SELECT launch_key, core_id, address, created_ms, agent, 'reply', 'received', 'An email draft was suggested.', 'Email draft', ?2
+                     FROM journal WHERE launch_key = ?1 RETURNING id",
+                    params![shop_key, ts],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            db.execute(
+                "INSERT INTO email_drafts (message, launch, recipients, subject, body, fingerprint, state)
+                 VALUES (?1, ?2, 'bob@example.com', 'Atomic Subject', 'Atomic body', X'AA', 'suggested')",
+                params![msg, shop_key],
+            )
+            .unwrap();
+            // Simulate a storage failure during audit insertion inside the same transaction.
+            db.execute_batch(
+                "CREATE TRIGGER fail_inbox_dismiss_audit
+                 BEFORE INSERT ON bot_history
+                 WHEN NEW.code = 'inbox_dismiss'
+                 BEGIN
+                     SELECT RAISE(ABORT, 'simulated audit write failure');
+                 END;",
+            )
+            .unwrap();
+            msg
+        };
+
+        let w = test_workspace(scratch.path(), history, None);
+
+        // Because dismiss + audit run in the same BEGIN IMMEDIATE transaction, the audit failure
+        // must roll back the draft dismissal completely.
+        let err = handle(
+            &w,
+            &main_key,
+            Ask::InboxDismiss {
+                kind: "email_draft".into(),
+                id: draft_id,
+                revision: Some(1),
+                reason: Some("Atomic rollback check".into()),
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err, STORAGE_ERR);
+        assert_eq!(count_inbox_audits(&w.history), 0);
+        {
+            let db = w.history.db().unwrap();
+            let (state, rev): (String, i64) = db
+                .query_row(
+                    "SELECT state, revision FROM email_drafts WHERE message = ?1",
+                    [draft_id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!(state, "suggested", "draft state must be rolled back on audit failure");
+            assert_eq!(rev, 1, "draft revision must be rolled back on audit failure");
+            db.execute_batch("DROP TRIGGER fail_inbox_dismiss_audit;").unwrap();
+        }
+
+        // Now dismiss succeeds atomically with 1 audit row.
+        let first: Value = serde_json::from_str(
+            &handle(
+                &w,
+                &main_key,
+                Ask::InboxDismiss {
+                    kind: "email_draft".into(),
+                    id: draft_id,
+                    revision: Some(1),
+                    reason: Some("Atomic commit check".into()),
+                },
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(first["result"]["already_dismissed"], false);
+        assert_eq!(first["result"]["revision"], 2);
+        assert_eq!(count_inbox_audits(&w.history), 1);
+
+        // Idempotent re-dismiss must NOT append a duplicate audit row.
+        let second: Value = serde_json::from_str(
+            &handle(
+                &w,
+                &main_key,
+                Ask::InboxDismiss {
+                    kind: "email_draft".into(),
+                    id: draft_id,
+                    revision: Some(1),
+                    reason: Some("Retry".into()),
+                },
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(second["result"]["already_dismissed"], true);
+        assert_eq!(count_inbox_audits(&w.history), 1);
+    }
+
+    #[tokio::test]
+    async fn idempotent_reapprove_and_redismiss_skip_duplicate_audit_rows() {
+        let (scratch, history) = testing::journal(&["Jarvis", "Shop"]);
+        let main_key = seed_launch(&history, "Jarvis", "main-launch-idem");
+        let shop_key = seed_launch(&history, "Shop", "shop-launch-idem");
+        let shop = testing::bot(&history, "Shop");
+
+        let (
+            skill_approve_id,
+            skill_dismiss_id,
+            mem_approve_id,
+            mem_dismiss_id,
+            note_approve_id,
+            note_dismiss_id,
+            card_id,
+        ) = {
+            let db = history.db().unwrap();
+            let ts = now();
+
+            let profile_id: i64 = db
+                .query_row(
+                    "INSERT INTO profiles (runtime_name, name, instructions)
+                     VALUES ('shop-idem-rt', 'Shop Idem', 'Base.') RETURNING id",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            db.execute(
+                "UPDATE journal SET profile_id = ?1 WHERE launch_key = ?2",
+                params![profile_id, shop_key],
+            )
+            .unwrap();
+
+            let insert_reply = |detail: &str| -> i64 {
+                db.query_row(
+                    "INSERT INTO journal (reply_for, core_id, address, created_ms, agent, kind, state, text, detail, at_ms)
+                     SELECT launch_key, core_id, address, created_ms, agent, 'reply', 'received', 'item', ?2, ?3
+                     FROM journal WHERE launch_key = ?1 RETURNING id",
+                    params![shop_key, detail, ts],
+                    |row| row.get(0),
+                )
+                .unwrap()
+            };
+
+            let skill_approve = insert_reply("Skill proposal");
+            db.execute(
+                "INSERT INTO skill_proposals (message, launch, name, summary, instructions, fingerprint, state)
+                 VALUES (?1, ?2, 'idem-skill-a', 'Summary A', 'Instructions A.', X'11', 'pending')",
+                params![skill_approve, shop_key],
+            )
+            .unwrap();
+
+            let skill_dismiss = insert_reply("Skill proposal");
+            db.execute(
+                "INSERT INTO skill_proposals (message, launch, name, summary, instructions, fingerprint, state)
+                 VALUES (?1, ?2, 'idem-skill-d', 'Summary D', 'Instructions D.', X'12', 'pending')",
+                params![skill_dismiss, shop_key],
+            )
+            .unwrap();
+
+            let mem_approve = insert_reply("Memory suggestion");
+            db.execute(
+                "INSERT INTO memory_proposals (message, launch, text, fingerprint, state)
+                 VALUES (?1, ?2, 'Memory to approve idempotently.', X'13', 'pending')",
+                params![mem_approve, shop_key],
+            )
+            .unwrap();
+
+            let mem_dismiss = insert_reply("Memory suggestion");
+            db.execute(
+                "INSERT INTO memory_proposals (message, launch, text, fingerprint, state)
+                 VALUES (?1, ?2, 'Memory to dismiss idempotently.', X'14', 'pending')",
+                params![mem_dismiss, shop_key],
+            )
+            .unwrap();
+
+            let project_id: i64 = db
+                .query_row(
+                    "INSERT INTO projects (name, machine, folder, created_ms) VALUES ('IdemProj', 'local', '/tmp/idem', ?1) RETURNING id",
+                    [ts],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            let shop_launch_id: i64 = db
+                .query_row(
+                    "SELECT id FROM journal WHERE launch_key = ?1",
+                    [&shop_key],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            db.execute(
+                "INSERT INTO agent_projects (launch_key, project) VALUES (?1, ?2)",
+                params![shop_key, project_id],
+            )
+            .unwrap();
+            db.execute(
+                "UPDATE bots SET projects = ?1 WHERE id = ?2",
+                params![serde_json::to_string(&vec![project_id]).unwrap(), shop.id],
+            )
+            .unwrap();
+
+            let note_approve: i64 = db
+                .query_row(
+                    "INSERT INTO note_proposals (project, author, author_name, launch, request_key, title, body, source, proposed_ms, state)
+                     VALUES (?1, ?2, 'Shop', ?3, 'req-idem-a', 'Approve Note', 'Body A.', 'docs/a.md', ?4, 'pending')
+                     RETURNING id",
+                    params![project_id, shop.id, shop_launch_id, ts],
+                    |row| row.get(0),
+                )
+                .unwrap();
+
+            let note_dismiss: i64 = db
+                .query_row(
+                    "INSERT INTO note_proposals (project, author, author_name, launch, request_key, title, body, source, proposed_ms, state)
+                     VALUES (?1, ?2, 'Shop', ?3, 'req-idem-d', 'Dismiss Note', 'Body D.', 'docs/d.md', ?4, 'pending')
+                     RETURNING id",
+                    params![project_id, shop.id, shop_launch_id, ts],
+                    |row| row.get(0),
+                )
+                .unwrap();
+
+            let card_reply = insert_reply("Card");
+            let card: i64 = db
+                .query_row(
+                    "INSERT INTO bot_cards (bot, launch_key, reply, card, kind, question, options, posted_ms, state, created_ms)
+                     VALUES (?1, ?2, ?3, 1, 'choice', 'Proceed?', 'Yes\nNo', ?4, 'open', ?4)
+                     RETURNING id",
+                    params![shop.id, shop_key, card_reply, ts],
+                    |row| row.get(0),
+                )
+                .unwrap();
+
+            (
+                skill_approve,
+                skill_dismiss,
+                mem_approve,
+                mem_dismiss,
+                note_approve,
+                note_dismiss,
+                card,
+            )
+        };
+
+        let w = test_workspace(scratch.path(), history, None);
+        let mut expected_audits = 0i64;
+
+        // 1. skill_proposal approve twice
+        let first: Value = serde_json::from_str(
+            &handle(
+                &w,
+                &main_key,
+                Ask::InboxApprove {
+                    kind: "skill_proposal".into(),
+                    id: skill_approve_id,
+                    revision: None,
+                    account_id: None,
+                    reason: None,
+                },
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(first["result"]["already_saved"], false);
+        expected_audits += 1;
+        assert_eq!(count_inbox_audits(&w.history), expected_audits);
+
+        let second: Value = serde_json::from_str(
+            &handle(
+                &w,
+                &main_key,
+                Ask::InboxApprove {
+                    kind: "skill_proposal".into(),
+                    id: skill_approve_id,
+                    revision: None,
+                    account_id: None,
+                    reason: None,
+                },
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(second["result"]["already_saved"], true);
+        assert_eq!(count_inbox_audits(&w.history), expected_audits);
+
+        // 2. skill_proposal dismiss twice
+        let first: Value = serde_json::from_str(
+            &handle(
+                &w,
+                &main_key,
+                Ask::InboxDismiss {
+                    kind: "skill_proposal".into(),
+                    id: skill_dismiss_id,
+                    revision: None,
+                    reason: None,
+                },
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(first["result"]["already_dismissed"], false);
+        expected_audits += 1;
+        assert_eq!(count_inbox_audits(&w.history), expected_audits);
+
+        let second: Value = serde_json::from_str(
+            &handle(
+                &w,
+                &main_key,
+                Ask::InboxDismiss {
+                    kind: "skill_proposal".into(),
+                    id: skill_dismiss_id,
+                    revision: None,
+                    reason: None,
+                },
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(second["result"]["already_dismissed"], true);
+        assert_eq!(count_inbox_audits(&w.history), expected_audits);
+
+        // 3. memory_proposal approve twice
+        let first: Value = serde_json::from_str(
+            &handle(
+                &w,
+                &main_key,
+                Ask::InboxApprove {
+                    kind: "memory_proposal".into(),
+                    id: mem_approve_id,
+                    revision: None,
+                    account_id: None,
+                    reason: None,
+                },
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(first["result"]["already_saved"], false);
+        expected_audits += 1;
+        assert_eq!(count_inbox_audits(&w.history), expected_audits);
+
+        let second: Value = serde_json::from_str(
+            &handle(
+                &w,
+                &main_key,
+                Ask::InboxApprove {
+                    kind: "memory_proposal".into(),
+                    id: mem_approve_id,
+                    revision: None,
+                    account_id: None,
+                    reason: None,
+                },
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(second["result"]["already_saved"], true);
+        assert_eq!(count_inbox_audits(&w.history), expected_audits);
+
+        // 4. memory_proposal dismiss twice
+        let first: Value = serde_json::from_str(
+            &handle(
+                &w,
+                &main_key,
+                Ask::InboxDismiss {
+                    kind: "memory_proposal".into(),
+                    id: mem_dismiss_id,
+                    revision: None,
+                    reason: None,
+                },
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(first["result"]["already_dismissed"], false);
+        expected_audits += 1;
+        assert_eq!(count_inbox_audits(&w.history), expected_audits);
+
+        let second: Value = serde_json::from_str(
+            &handle(
+                &w,
+                &main_key,
+                Ask::InboxDismiss {
+                    kind: "memory_proposal".into(),
+                    id: mem_dismiss_id,
+                    revision: None,
+                    reason: None,
+                },
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(second["result"]["already_dismissed"], true);
+        assert_eq!(count_inbox_audits(&w.history), expected_audits);
+
+        // 5. note_proposal approve twice
+        handle(
+            &w,
+            &main_key,
+            Ask::InboxApprove {
+                kind: "note_proposal".into(),
+                id: note_approve_id,
+                revision: None,
+                account_id: None,
+                reason: None,
+            },
+        )
+        .await
+        .unwrap();
+        expected_audits += 1;
+        assert_eq!(count_inbox_audits(&w.history), expected_audits);
+
+        handle(
+            &w,
+            &main_key,
+            Ask::InboxApprove {
+                kind: "note_proposal".into(),
+                id: note_approve_id,
+                revision: None,
+                account_id: None,
+                reason: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(count_inbox_audits(&w.history), expected_audits);
+
+        // 6. note_proposal dismiss twice
+        handle(
+            &w,
+            &main_key,
+            Ask::InboxDismiss {
+                kind: "note_proposal".into(),
+                id: note_dismiss_id,
+                revision: None,
+                reason: None,
+            },
+        )
+        .await
+        .unwrap();
+        expected_audits += 1;
+        assert_eq!(count_inbox_audits(&w.history), expected_audits);
+
+        handle(
+            &w,
+            &main_key,
+            Ask::InboxDismiss {
+                kind: "note_proposal".into(),
+                id: note_dismiss_id,
+                revision: None,
+                reason: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(count_inbox_audits(&w.history), expected_audits);
+
+        // 7. bot_card dismiss twice
+        let first: Value = serde_json::from_str(
+            &handle(
+                &w,
+                &main_key,
+                Ask::InboxDismiss {
+                    kind: "bot_card".into(),
+                    id: card_id,
+                    revision: None,
+                    reason: None,
+                },
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(first["result"]["already_dismissed"], false);
+        expected_audits += 1;
+        assert_eq!(count_inbox_audits(&w.history), expected_audits);
+
+        let second: Value = serde_json::from_str(
+            &handle(
+                &w,
+                &main_key,
+                Ask::InboxDismiss {
+                    kind: "bot_card".into(),
+                    id: card_id,
+                    revision: None,
+                    reason: None,
+                },
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(second["result"]["already_dismissed"], true);
+        assert_eq!(count_inbox_audits(&w.history), expected_audits);
+    }
+
+    #[tokio::test]
+    async fn note_edit_proposal_embed_uses_proposal_id_not_note_id() {
+        let (scratch, history) = testing::journal(&["Jarvis", "Shop"]);
+        let main_key = seed_launch(&history, "Jarvis", "main-launch-note-edit");
+        let shop_key = seed_launch(&history, "Shop", "shop-launch-note-edit");
+        let shop = testing::bot(&history, "Shop");
+
+        let (project_id, orig_proposal_id, edit_proposal_id) = {
+            let db = history.db().unwrap();
+            let ts = now();
+            let project_id: i64 = db
+                .query_row(
+                    "INSERT INTO projects (name, machine, folder, created_ms) VALUES ('EmbedProj', 'local', '/tmp/embed', ?1) RETURNING id",
+                    [ts],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            let shop_launch_id: i64 = db
+                .query_row(
+                    "SELECT id FROM journal WHERE launch_key = ?1",
+                    [&shop_key],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            db.execute(
+                "INSERT INTO agent_projects (launch_key, project) VALUES (?1, ?2)",
+                params![shop_key, project_id],
+            )
+            .unwrap();
+            db.execute(
+                "UPDATE bots SET projects = ?1 WHERE id = ?2",
+                params![serde_json::to_string(&vec![project_id]).unwrap(), shop.id],
+            )
+            .unwrap();
+
+            // Seed initial proposal (becomes note_id = orig_proposal_id, revision = 1).
+            let orig_id: i64 = db
+                .query_row(
+                    "INSERT INTO note_proposals (project, author, author_name, launch, request_key, title, body, source, proposed_ms, state)
+                     VALUES (?1, ?2, 'Shop', ?3, 'req-orig', 'Runbook', 'Original v1 body.', 'docs/runbook.md', ?4, 'pending')
+                     RETURNING id",
+                    params![project_id, shop.id, shop_launch_id, ts],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            let (_, _, receipt_v1) =
+                project_notes::review_proposal_by_id(&db, orig_id, true, ts, "Jarvis")
+                    .unwrap()
+                    .unwrap();
+            assert_eq!(receipt_v1["note"], orig_id);
+            assert_eq!(receipt_v1["revision"], 1);
+
+            // Seed an EDIT proposal targeting the existing note (edit_id != orig_id).
+            let edit_id: i64 = db
+                .query_row(
+                    "INSERT INTO note_proposals (project, note, base, author, author_name, launch, request_key, title, body, source, proposed_ms, state)
+                     VALUES (?1, ?2, 1, ?3, 'Shop', ?4, 'req-edit', 'Runbook', 'Updated v2 body for embed check.', 'docs/runbook.md', ?5, 'pending')
+                     RETURNING id",
+                    params![project_id, orig_id, shop.id, shop_launch_id, ts + 1],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_ne!(edit_id, orig_id, "edit proposal ID must differ from original note ID");
+
+            (project_id, orig_id, edit_id)
+        };
+
+        let w = test_workspace(scratch.path(), history, None);
+        let approved: Value = serde_json::from_str(
+            &handle(
+                &w,
+                &main_key,
+                Ask::InboxApprove {
+                    kind: "note_proposal".into(),
+                    id: edit_proposal_id,
+                    revision: None,
+                    account_id: None,
+                    reason: Some("Approve v2 edit".into()),
+                },
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(approved["result"]["state"], "approved");
+        assert_eq!(approved["result"]["proposal"], edit_proposal_id);
+        assert_eq!(approved["result"]["note"], orig_proposal_id);
+        assert_eq!(approved["result"]["revision"], 2);
+
+        // Verify spawn_background_embed / prepare_revision_for_embed expects proposal_id (edit_proposal_id),
+        // NOT note_id (orig_proposal_id).
+        let db = w.history.db().unwrap();
+        let prepared_by_proposal = project_notes::prepare_revision_for_embed(
+            &db,
+            project_id,
+            edit_proposal_id,
+            "test-embed-model",
+        )
+        .unwrap();
+        let prepared = prepared_by_proposal
+            .expect("prepare_revision_for_embed must resolve current revision by proposal_id");
+        assert_eq!(prepared.proposal, edit_proposal_id);
+        assert_eq!(prepared.note, orig_proposal_id);
+        assert!(
+            prepared
+                .chunks
+                .iter()
+                .any(|c| c.embed_text.contains("Updated v2 body for embed check.")),
+            "expected chunks for v2 revision body"
+        );
+
+        let prepared_by_note_id = project_notes::prepare_revision_for_embed(
+            &db,
+            project_id,
+            orig_proposal_id,
+            "test-embed-model",
+        )
+        .unwrap();
+        assert!(
+            prepared_by_note_id.is_none(),
+            "passing note_id instead of proposal_id on an edit proposal does NOT match current_project_notes"
+        );
     }
 }

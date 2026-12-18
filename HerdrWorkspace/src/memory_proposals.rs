@@ -225,6 +225,7 @@ fn apply_save(tx: &Connection, message: i64, current: Proposal, body: &Review) -
 
 pub(crate) fn approve_by_message(tx: &Connection, message: i64) -> Result<Value, ApiError> {
     let current = proposal_by_id(tx, message)?;
+    let already_saved = current.revision.is_some();
     let profile_id = current
         .profile
         .as_ref()
@@ -233,7 +234,7 @@ pub(crate) fn approve_by_message(tx: &Connection, message: i64) -> Result<Value,
         ))?
         .id;
     let text = current.text.clone().unwrap_or_default();
-    apply_save(
+    let mut out = apply_save(
         tx,
         message,
         current,
@@ -241,7 +242,11 @@ pub(crate) fn approve_by_message(tx: &Connection, message: i64) -> Result<Value,
             profile_id,
             text,
         },
-    )
+    )?;
+    if let Some(obj) = out.as_object_mut() {
+        obj.insert("already_saved".to_owned(), json!(already_saved));
+    }
+    Ok(out)
 }
 
 pub(crate) fn dismiss_by_message(tx: &Connection, message: i64) -> Result<Value, ApiError> {
