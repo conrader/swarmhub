@@ -176,7 +176,8 @@ pub(crate) fn reconcile_stale_rows_with_candidates(
             let stale = if is_live {
                 false
             } else if row.journal_id.is_none()
-                || matches!(row.state.as_deref(), Some("not_sent" | "start_not_observed"))
+                || (matches!(row.state.as_deref(), Some("not_sent" | "start_not_observed"))
+                    && (row.address.is_none() || agents.is_some()))
                 || core_id.is_some_and(|cid| row.journal_core.as_deref() != Some(cid))
             {
                 true
@@ -266,7 +267,13 @@ pub(crate) fn reconcile_stale_rows_with_candidates(
 /// Reconciles stale `session_metrics` rows once on workspace startup.
 pub(crate) async fn reconcile_startup(w: &Workspace) {
     let now_ms = now();
-    let allowed = stale_helper_candidates(&w.history, now_ms).ok();
+    let allowed = match stale_helper_candidates(&w.history, now_ms) {
+        Ok(candidates) => candidates,
+        Err(error) => {
+            eprintln!("Could not snapshot stale session_metrics candidates on startup: {error:?}");
+            HashSet::new()
+        }
+    };
     let (hello, agents) = tokio::join!(w.core.identify(), w.core.agents());
     let (core_id, agents) = match (&hello, &agents) {
         (Ok(hello), Ok(agents)) => (Some(hello.core.id.as_str()), Some(agents.as_slice())),
@@ -278,7 +285,7 @@ pub(crate) async fn reconcile_startup(w: &Workspace) {
         agents,
         Some(&w.drafts),
         now_ms,
-        allowed.as_ref(),
+        Some(&allowed),
     ) {
         eprintln!("Could not reconcile stale session_metrics on startup: {error:?}");
     }
@@ -545,5 +552,144 @@ mod tests {
         assert_eq!(ended_of("2"), None);
         assert_eq!(ended_of("3"), None);
         assert_eq!(ended_of("4"), None);
+    }
+
+    #[test]
+    fn reconcile_fail_closed_with_empty_allowed_set_skips_helpers() {
+        let scratch = tempfile::tempdir().unwrap();
+        let history = History::open_at(&scratch.path().join("workspace")).unwrap();
+        let now_ms = 10_000_000;
+
+        history
+            .db()
+            .unwrap()
+            .execute_batch(
+                "INSERT INTO bots(id,name,agent_name,created_ms,updated_ms) VALUES('owner','Parent','parent',1,1);
+                 INSERT INTO journal(id,launch_key,core_id,address,created_ms,agent,kind,state,text,at_ms) VALUES
+                   (1,'parent-key','core-2','t1',1,'parent','task','sent','work',1000),
+                   (2,'dead-key','core-2','t2',2,'helper','task','sent','dead helper',2000),
+                   (3,'failed-key','core-2',NULL,NULL,'helper','task','start_not_observed','never started',3000);
+                 INSERT INTO helpers(launch,parent_key,name,difficulty,template,model) VALUES
+                   (2,'parent-key','dead-h','easy','code','default'),
+                   (3,'parent-key','failed-h','easy','code','default');
+                 INSERT INTO session_metrics(kind,ref,bot,name,started_ms)
+                   VALUES('helper','999','owner','orphan-h',1500);",
+            )
+            .unwrap();
+
+        // Fail-closed: an empty allowed set (used when stale_helper_candidates errors) must close 0 helpers.
+        let empty = HashSet::new();
+        let count = reconcile_stale_rows_with_candidates(
+            &history,
+            Some("core-2"),
+            Some(&[]),
+            None,
+            now_ms,
+            Some(&empty),
+        )
+        .unwrap();
+        assert_eq!(count, 0, "empty allowed set must fail closed and leave helper metrics open");
+
+        let ended_of = |reference: &str| -> Option<i64> {
+            history
+                .db()
+                .unwrap()
+                .query_row(
+                    "SELECT ended_ms FROM session_metrics WHERE kind='helper' AND ref=?1",
+                    [reference],
+                    |row| row.get(0),
+                )
+                .unwrap()
+        };
+        assert_eq!(ended_of("2"), None);
+        assert_eq!(ended_of("3"), None);
+        assert_eq!(ended_of("999"), None);
+
+        // Once the snapshot succeeds, those genuinely stale rows are reconciled.
+        let allowed = stale_helper_candidates(&history, now_ms).unwrap();
+        let count = reconcile_stale_rows_with_candidates(
+            &history,
+            Some("core-2"),
+            Some(&[]),
+            None,
+            now_ms,
+            Some(&allowed),
+        )
+        .unwrap();
+        assert_eq!(count, 3);
+        assert!(ended_of("2").is_some());
+        assert_eq!(ended_of("3"), Some(3000));
+        assert_eq!(ended_of("999"), Some(now_ms));
+    }
+
+    #[test]
+    fn reconcile_when_agents_none_preserves_not_sent_and_start_not_observed_with_address() {
+        let scratch = tempfile::tempdir().unwrap();
+        let history = History::open_at(&scratch.path().join("workspace")).unwrap();
+        let now_ms = 10_000_000;
+
+        history
+            .db()
+            .unwrap()
+            .execute_batch(
+                "INSERT INTO bots(id,name,agent_name,created_ms,updated_ms) VALUES('owner','Parent','parent',1,1);
+                 INSERT INTO journal(id,launch_key,core_id,address,created_ms,agent,kind,state,text,at_ms) VALUES
+                   (1,'parent-key','core-2','t1',1,'parent','task','sent','work',1000),
+                   (2,'not-sent-addr-key','core-2','t2',2,'helper','task','not_sent','auth prompt',2000),
+                   (3,'unobserved-addr-key','core-2','t3',3,'helper','task','start_not_observed','slow start',3000),
+                   (4,'not-sent-no-addr-key','core-2',NULL,NULL,'helper','task','not_sent','no terminal',4000),
+                   (5,'unobserved-no-addr-key','core-2',NULL,NULL,'helper','task','start_not_observed','no terminal',5000);
+                 INSERT INTO helpers(launch,parent_key,name,difficulty,template,model) VALUES
+                   (2,'parent-key','not-sent-addr-h','easy','code','default'),
+                   (3,'parent-key','unobserved-addr-h','easy','code','default'),
+                   (4,'parent-key','not-sent-no-addr-h','easy','code','default'),
+                   (5,'parent-key','unobserved-no-addr-h','easy','code','default');",
+            )
+            .unwrap();
+
+        let allowed = stale_helper_candidates(&history, now_ms).unwrap();
+
+        // Core unreachable (`agents: None`): rows with a Core address must stay open because
+        // we cannot confirm whether those terminals are still live; address-less failures still close.
+        let count = reconcile_stale_rows_with_candidates(
+            &history,
+            None,
+            None,
+            None,
+            now_ms,
+            Some(&allowed),
+        )
+        .unwrap();
+        assert_eq!(count, 2);
+
+        let ended_of = |reference: &str| -> Option<i64> {
+            history
+                .db()
+                .unwrap()
+                .query_row(
+                    "SELECT ended_ms FROM session_metrics WHERE kind='helper' AND ref=?1",
+                    [reference],
+                    |row| row.get(0),
+                )
+                .unwrap()
+        };
+        assert_eq!(ended_of("2"), None, "not_sent with address must stay open when Core is unreachable");
+        assert_eq!(ended_of("3"), None, "start_not_observed with address must stay open when Core is unreachable");
+        assert_eq!(ended_of("4"), Some(4000));
+        assert_eq!(ended_of("5"), Some(5000));
+
+        // Once Core is reachable and confirms neither terminal is live, both close.
+        let count = reconcile_stale_rows_with_candidates(
+            &history,
+            Some("core-2"),
+            Some(&[]),
+            None,
+            now_ms,
+            Some(&allowed),
+        )
+        .unwrap();
+        assert_eq!(count, 2);
+        assert_eq!(ended_of("2"), Some(2000));
+        assert_eq!(ended_of("3"), Some(3000));
     }
 }

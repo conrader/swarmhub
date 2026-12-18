@@ -3366,7 +3366,7 @@ fn snapshot_helper_watch(db: &rusqlite::Connection, core_id: &str) -> (i64, Vec<
     (cursor, helpers)
 }
 
-fn helper_answered(db: &rusqlite::Connection, launch: i64, core_id: &str) -> bool {
+fn helper_answered(db: &rusqlite::Connection, launch: i64, core_id: &str) -> rusqlite::Result<bool> {
     db.prepare_cached(
         "SELECT EXISTS(SELECT 1 FROM journal r
          WHERE r.reply_for=j.launch_key AND r.kind='reply'
@@ -3374,9 +3374,8 @@ fn helper_answered(db: &rusqlite::Connection, launch: i64, core_id: &str) -> boo
                      WHERE t.kind='task' AND t.core_id=j.core_id AND t.address=j.address
                        AND t.created_ms=j.created_ms))
          FROM journal j WHERE j.id=?1 AND j.core_id=?2",
-    )
-    .and_then(|mut stmt| stmt.query_row(params![launch, core_id], |row| row.get(0)))
-    .unwrap_or(false)
+    )?
+    .query_row(params![launch, core_id], |row| row.get(0))
 }
 
 fn format_error_recovery_note(bot: &Bot, reason: &str, paused: bool) -> String {
@@ -3534,7 +3533,13 @@ async fn watch_at(w: &Workspace, seen: &mut Seen, at: i64) {
         .map(|db| snapshot_helper_watch(&db, &hello.core.id))
         .unwrap_or((i64::MAX, Vec::new()));
     let stale_metric_candidates = if seen.round.is_multiple_of(3) {
-        crate::session_metrics::stale_helper_candidates(&w.history, at).ok()
+        Some(match crate::session_metrics::stale_helper_candidates(&w.history, at) {
+            Ok(candidates) => candidates,
+            Err(error) => {
+                eprintln!("Could not snapshot stale session_metrics candidates: {error:?}");
+                std::collections::HashSet::new()
+            }
+        })
     } else {
         None
     };
@@ -3748,54 +3753,58 @@ async fn watch_at(w: &Workspace, seen: &mut Seen, at: i64) {
                 }
                 continue;
             }
-            let in_agents = agents
+            if agents.iter().any(|agent| {
+                agent.launch_key() == Some(row.key.as_str()) && agent.require_live().is_ok()
+            }) {
+                // It may still answer: everything from here on is looked at again.
+                unbroken = false;
+                continue;
+            }
+            let reported_finished = agents
                 .iter()
-                .find(|agent| agent.launch_key() == Some(row.key.as_str()));
-            match in_agents {
-                Some(agent) if agent.require_live().is_ok() => {
-                    // It may still answer: everything from here on is looked at again.
-                    unbroken = false;
-                    continue;
-                }
-                Some(_) => {
-                    // Explicitly reported as finished/exited by Core.
-                }
-                None => {
-                    if let (Some(address), Some(created_ms)) =
-                        (row.address.as_deref(), row.created_ms)
-                    {
-                        match w.core.agent(address, created_ms).await {
-                            Ok(current)
-                                if current.require_live().is_ok()
-                                    && current.launch_key() == Some(row.key.as_str()) =>
-                            {
-                                unbroken = false;
-                                continue;
-                            }
-                            Ok(_) | Err(crate::core::Failure::Missing) => {}
-                            Err(_) => {
-                                // Transient Core error: do not falsely declare the helper stopped.
-                                unbroken = false;
-                                continue;
-                            }
+                .any(|agent| agent.launch_key() == Some(row.key.as_str()));
+            if !reported_finished {
+                if let (Some(address), Some(created_ms)) =
+                    (row.address.as_deref(), row.created_ms)
+                {
+                    match w.core.agent(address, created_ms).await {
+                        Ok(current)
+                            if current.require_live().is_ok()
+                                && current.launch_key() == Some(row.key.as_str()) =>
+                        {
+                            unbroken = false;
+                            continue;
                         }
-                    } else {
-                        still_missing_helpers.insert(row.launch);
-                        let looks = seen.missing_helpers.entry(row.launch).or_insert(0);
-                        *looks += 1;
-                        if *looks < 2 {
+                        Ok(_) | Err(crate::core::Failure::Missing) => {}
+                        Err(_) => {
+                            // Transient Core error: do not falsely declare the helper stopped.
                             unbroken = false;
                             continue;
                         }
                     }
+                } else {
+                    still_missing_helpers.insert(row.launch);
+                    let looks = seen.missing_helpers.entry(row.launch).or_insert(0);
+                    *looks += 1;
+                    if *looks < 2 {
+                        unbroken = false;
+                        continue;
+                    }
                 }
             }
             if let Ok(db) = w.history.db() {
-                if helper_answered(&db, row.launch, &hello.core.id) {
-                    if unbroken {
-                        passed = row.launch;
+                match helper_answered(&db, row.launch, &hello.core.id) {
+                    Ok(true) => {
+                        if unbroken {
+                            passed = row.launch;
+                        }
+                        continue;
                     }
-                    continue;
+                    Ok(false) => {}
+                    Err(_) => {
+                        unbroken = false;
+                        continue;
+                    }
                 }
                 if let Ok(Who::Bot(bot)) = super::of_launch(&db, &row.parent) {
                     flags.push((
@@ -8807,6 +8816,237 @@ Done — finished background check-in.\n\
                 .unwrap();
             assert_eq!(*get_calls.lock().unwrap(), vec!["t601", "t601"]);
             assert_eq!(cursor, 602, "cursor advances past 601 and 602 once both are settled");
+        }
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn watch_at_prefers_live_terminal_over_earlier_finished_duplicate_launch_key() {
+        use serde_json::json;
+        use std::sync::{Arc, Mutex};
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::UnixListener;
+
+        let (scratch, history) = testing::journal(&["Jarvis", "SwarmHub"]);
+        let parent_key = testing::session(&history, "SwarmHub", "t1");
+        let helper_key = "helper-dup-launch-key".to_owned();
+        {
+            let db = history.db().unwrap();
+            db.execute("UPDATE bot_state SET value='0' WHERE key='helper_cursor'", [])
+                .unwrap();
+            db.execute_batch(&format!(
+                "INSERT INTO journal(id,launch_key,core_id,address,created_ms,agent,kind,state,text,at_ms)
+                 VALUES (700,'{helper_key}','core','t700',7000,'helper','task','sent','duplicate launch key',7000);
+                 INSERT INTO helpers(launch,parent_key,name,difficulty,template,model)
+                 VALUES (700,'{parent_key}','dup-h','hard','swarmhub-antigravity','gemini-4-neon-high');"
+            ))
+            .unwrap();
+        }
+
+        let include_live = Arc::new(Mutex::new(true));
+        let include_live_srv = include_live.clone();
+        let socket = scratch.path().join("watch-helper-dup-key.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else { break };
+                let include_live = include_live_srv.clone();
+                let helper_key = helper_key.clone();
+                tokio::spawn(async move {
+                    let (reader, mut writer) = stream.into_split();
+                    let mut lines = BufReader::new(reader).lines();
+                    while let Ok(Some(line)) = lines.next_line().await {
+                        let req: serde_json::Value = serde_json::from_str(&line).unwrap();
+                        let id = req["id"].clone();
+                        let result = match req["method"].as_str().unwrap_or("") {
+                            "hello" => json!({
+                                "generation": 1, "version": "test", "core": {"id": "core"},
+                                "methods": [
+                                    "templates.list", "terminal.get", "terminal.list",
+                                    "terminal.run", "terminal.read", "terminal.send",
+                                    "terminal.interrupt", "terminal.kill"
+                                ]
+                            }),
+                            "terminal.list" => {
+                                // `Core::agents()` sorts terminals by `Reverse(created_ms)`, so give
+                                // the finished duplicate a newer `created_ms` (and valid local address)
+                                // so it appears BEFORE the live terminal in `agents`.
+                                let mut terms = vec![json!({
+                                    "address": "t701", "created_ms": 7001, "name": "dup-h",
+                                    "state": "finished", "reason": "exited", "template": "swarmhub-antigravity",
+                                    "labels": {"swarmhub.workspace": "agent", "swarmhub.launch": helper_key}
+                                })];
+                                if *include_live.lock().unwrap() {
+                                    terms.push(json!({
+                                        "address": "t700", "created_ms": 7000, "name": "dup-h",
+                                        "state": "live", "template": "swarmhub-antigravity",
+                                        "status": {"state": "working", "app": "antigravity"},
+                                        "labels": {"swarmhub.workspace": "agent", "swarmhub.launch": helper_key}
+                                    }));
+                                }
+                                json!({"terminals": terms})
+                            }
+                            _ => json!({}),
+                        };
+                        let resp = json!({"jsonrpc": "2.0", "id": id, "result": result});
+                        writer.write_all(format!("{resp}\n").as_bytes()).await.unwrap();
+                    }
+                });
+            }
+        });
+
+        let w = test_workspace(&history, socket);
+        let mut seen = Seen::default();
+
+        // Tick 1: finished terminal appears BEFORE live terminal for the same launch_key; live must win.
+        watch_at(&w, &mut seen, 10_000).await;
+        {
+            let db = history.db().unwrap();
+            let helper_flags: i64 = db
+                .query_row("SELECT count(*) FROM bot_flags WHERE kind='helper'", [], |r| r.get(0))
+                .unwrap();
+            let cursor: i64 = db
+                .query_row("SELECT CAST(value AS INTEGER) FROM bot_state WHERE key='helper_cursor'", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(helper_flags, 0, "finished duplicate must not shadow live terminal with same launch_key");
+            assert_eq!(cursor, 0, "cursor must not advance past live helper");
+        }
+
+        // Tick 2: live terminal is gone and only the finished duplicate remains -> now flag and settle.
+        *include_live.lock().unwrap() = false;
+        watch_at(&w, &mut seen, 15_000).await;
+        {
+            let db = history.db().unwrap();
+            let keys: Vec<String> = db
+                .prepare("SELECT key FROM bot_flags WHERE kind='helper' ORDER BY key")
+                .unwrap()
+                .query_map([], |r| r.get(0))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap();
+            let cursor: i64 = db
+                .query_row("SELECT CAST(value AS INTEGER) FROM bot_state WHERE key='helper_cursor'", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(keys, vec!["helper:700"]);
+            assert_eq!(cursor, 700);
+        }
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn watch_at_helper_answered_propagates_sqlite_errors_and_defers_flagging() {
+        use serde_json::json;
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::UnixListener;
+
+        // 1. Direct unit check: helper_answered returns Err on SQLite failures instead of false.
+        let empty_db = rusqlite::Connection::open_in_memory().unwrap();
+        assert!(
+            helper_answered(&empty_db, 1, "core").is_err(),
+            "missing journal table must propagate SQLite error rather than returning false"
+        );
+
+        let (scratch, history) = testing::journal(&["Jarvis", "SwarmHub"]);
+        let parent_key = testing::session(&history, "SwarmHub", "t1");
+        let helper_key = "helper-err-defer-key".to_owned();
+        {
+            let db = history.db().unwrap();
+            db.execute("UPDATE bot_state SET value='0' WHERE key='helper_cursor'", [])
+                .unwrap();
+            db.execute_batch(&format!(
+                "INSERT INTO journal(id,launch_key,core_id,address,created_ms,agent,kind,state,text,at_ms)
+                 VALUES (710,'{helper_key}','core','t710',7100,'helper','task','sent','err check',7100);
+                 INSERT INTO helpers(launch,parent_key,name,difficulty,template,model)
+                 VALUES (710,'{parent_key}','err-h','easy','swarmhub-antigravity','gemini-4-neon-high');"
+            ))
+            .unwrap();
+            assert_eq!(helper_answered(&db, 710, "core").unwrap(), false);
+            assert!(
+                matches!(
+                    helper_answered(&db, 999_999, "core"),
+                    Err(rusqlite::Error::QueryReturnedNoRows)
+                ),
+                "missing launch row must return Err instead of silently claiming unanswered"
+            );
+        }
+
+        // 2. End-to-end watch_at check: if helper_answered returns Err during flagging, watch_at defers
+        //    flagging and does not advance helper_cursor.
+        let socket = scratch.path().join("watch-helper-err-defer.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let history_srv = history.clone();
+        let helper_key_srv = helper_key.clone();
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else { break };
+                let history = history_srv.clone();
+                let helper_key = helper_key_srv.clone();
+                tokio::spawn(async move {
+                    let (reader, mut writer) = stream.into_split();
+                    let mut lines = BufReader::new(reader).lines();
+                    while let Ok(Some(line)) = lines.next_line().await {
+                        let req: serde_json::Value = serde_json::from_str(&line).unwrap();
+                        let id = req["id"].clone();
+                        let result = match req["method"].as_str().unwrap_or("") {
+                            "hello" => json!({
+                                "generation": 1, "version": "test", "core": {"id": "core"},
+                                "methods": [
+                                    "templates.list", "terminal.get", "terminal.list",
+                                    "terminal.run", "terminal.read", "terminal.send",
+                                    "terminal.interrupt", "terminal.kill"
+                                ]
+                            }),
+                            "terminal.list" => {
+                                // Mutate row's core_id after snapshot_helper_watch so helper_answered
+                                // returns Err(QueryReturnedNoRows) when watch_at re-checks the DB.
+                                let db = history.db().unwrap();
+                                db.execute(
+                                    "UPDATE journal SET core_id='other-core' WHERE id=710",
+                                    [],
+                                )
+                                .unwrap();
+                                json!({"terminals": [{
+                                    "address": "t710", "created_ms": 7100, "name": "err-h",
+                                    "state": "finished", "reason": "exited", "template": "swarmhub-antigravity",
+                                    "labels": {"swarmhub.workspace": "agent", "swarmhub.launch": helper_key}
+                                }]})
+                            }
+                            _ => json!({}),
+                        };
+                        let resp = json!({"jsonrpc": "2.0", "id": id, "result": result});
+                        writer.write_all(format!("{resp}\n").as_bytes()).await.unwrap();
+                    }
+                });
+            }
+        });
+
+        let w = test_workspace(&history, socket);
+        let mut seen = Seen::default();
+        watch_at(&w, &mut seen, 10_000).await;
+
+        {
+            let db = history.db().unwrap();
+            let helper_flags: i64 = db
+                .query_row("SELECT count(*) FROM bot_flags WHERE kind='helper'", [], |r| r.get(0))
+                .unwrap();
+            let cursor: i64 = db
+                .query_row("SELECT CAST(value AS INTEGER) FROM bot_state WHERE key='helper_cursor'", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(helper_flags, 0, "helper_answered error must defer flagging");
+            assert_eq!(cursor, 0, "helper_answered error must not advance helper_cursor");
+
+            // Restore core_id and record a reply to verify helper_answered returns Ok(true).
+            db.execute("UPDATE journal SET core_id='core' WHERE id=710", [])
+                .unwrap();
+            db.execute(
+                "INSERT INTO journal(core_id,reply_for,agent,kind,state,text,at_ms)
+                 VALUES ('core',?1,'helper','reply','received','done',7200)",
+                [&helper_key],
+            )
+            .unwrap();
+            assert_eq!(helper_answered(&db, 710, "core").unwrap(), true);
         }
 
         server.abort();
