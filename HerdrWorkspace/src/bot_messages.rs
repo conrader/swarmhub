@@ -364,9 +364,18 @@ fn commit(
         .map_err(StoreError::from)?;
     tx.commit().map_err(StoreError::from)?;
     drop(db);
-    bots::desk::kick();
     if let Some((w, arrival)) = coordinator {
+        // Dispatch directly to this bot without waiting on the global desk sweep loop.
+        bots::desk::dispatch_person_now(
+            w.clone(),
+            Some(bot.id.clone()),
+            expected_core.to_owned(),
+            String::new(),
+            0,
+        );
         status.start(w, arrival, None);
+    } else {
+        bots::desk::kick();
     }
     Ok(task)
 }

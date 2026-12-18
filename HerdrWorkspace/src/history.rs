@@ -2528,7 +2528,7 @@ pub(crate) fn unanswered_user_questions(
     .collect()
 }
 
-fn link_reply_to_task(db: &Connection, reply_id: i64, task_id: i64) -> rusqlite::Result<()> {
+pub(crate) fn link_reply_to_task(db: &Connection, reply_id: i64, task_id: i64) -> rusqlite::Result<()> {
     db.execute(
         "INSERT OR IGNORE INTO journal_reply_links (reply_id, task_id)
          SELECT ?1, ?2 UNION ALL
