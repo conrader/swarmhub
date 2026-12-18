@@ -7,6 +7,12 @@ struct GroupChatView: View {
     @State private var draft: String; private var intake: AttachmentIntake { store.attachmentIntake(for: group.id) }
     @StateObject private var viewportBox = ChatViewportBox()
     private var viewport: ChatViewport { viewportBox.viewport }
+    private struct ScrollRevealKey: Equatable {
+        let groupID: UUID
+        let target: ChatMessageLocation?
+        let nonce: UInt64
+    }
+
     @State private var selection = MessageSelection()
     private var transcriptActions = ChatTranscriptActions()
     @State private var composerWantsFocus = false
@@ -66,6 +72,7 @@ struct GroupChatView: View {
                             group: group,
                             members: members,
                             viewport: viewport,
+                            messageHighlight: store.messageHighlight,
                             selection: selection,
                             proxy: proxy,
                             shown: shown,
@@ -77,7 +84,9 @@ struct GroupChatView: View {
                 }.frame(maxWidth: .infinity, maxHeight: .infinity).id(group.id).background(AppColor.chat)
                 // ⌘/⇧-click picks rows, ⌘C copies them; another group starts with none picked.
                 .messageSelection(selection, viewport: viewport).onChange(of: group.id) { _, _ in selection.clear() }
-                .task(id: store.scrollTarget) { await viewport.reveal(store.scrollTarget, in: store) }
+                .task(id: ScrollRevealKey(groupID: group.id, target: store.scrollTarget, nonce: store.scrollTargetNonce)) {
+                    await viewport.reveal(store.scrollTarget, in: store)
+                }
                 .onChange(of: shown.last?.content) { _, _ in if !selection.characters.holdsScroll { viewport.grew(proxy: proxy) } }
                 .background {
                     if let streamingTail = shown.last, streamingTail.isStreaming {
@@ -266,6 +275,7 @@ private struct GroupTranscriptRows: View {
     @ObservedObject var group: GroupChat
     let members: [Bot]
     @ObservedObject var viewport: ChatViewport
+    @ObservedObject var messageHighlight: ChatMessageHighlightModel
     let selection: MessageSelection
     let proxy: ScrollViewProxy
     let shown: [ChatMessage]
@@ -288,7 +298,9 @@ private struct GroupTranscriptRows: View {
             let lastShownIndex = shown.isEmpty ? nil : shown.count - 1
             ForEach(Array(zip(page.indices, page)), id: \.1.id) { index, message in
                 GroupMessageRow(message: message, author: message.authorID.flatMap { id in store.bots.first { $0.id == id } },
-                                repliedMessage: message.replyToID.flatMap { id in group.messages.first { $0.id == id } }, groupID: group.id)
+                                repliedMessage: message.replyToID.flatMap { id in group.messages.first { $0.id == id } },
+                                isHighlighted: messageHighlight.isHighlighted(message.id, in: group.id),
+                                groupID: group.id)
                     .id(message.id)
                     .chatRow(message.id)
                     .selectableMessage(message.id, in: selection)
@@ -316,9 +328,9 @@ private struct GroupTranscriptRows: View {
 /// A member's reply carries its avatar and name; user and system lines render as in a one-bot chat.
 private struct GroupMessageRow: View {
     @EnvironmentObject private var store: AppStore
-    let message: ChatMessage; let author: Bot?; let repliedMessage: ChatMessage?; let groupID: UUID
+    let message: ChatMessage; let author: Bot?; let repliedMessage: ChatMessage?; var isHighlighted = false; let groupID: UUID
     var body: some View {
-        MessageView(message: message, repliedMessage: repliedMessage,
+        MessageView(message: message, repliedMessage: repliedMessage, isHighlighted: isHighlighted,
                     actionTarget: message.authorID.map { .group(groupID: groupID, botID: $0) },
                     reply: { store.replyTo = message }, author: author, showsRemovedAuthor: author == nil)
     }

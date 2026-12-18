@@ -94,6 +94,7 @@ struct MessageRowView: View, @MainActor Equatable {
     @State private var hovering = false
     @FocusState private var actionsFocused: Bool
     @FocusState private var rowFocused: Bool
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.accessibilityVoiceOverEnabled) private var voiceOver
     @Environment(\.showTranscriptActions) private var showActions
     private var feedback = CopyFeedback()
@@ -365,13 +366,18 @@ struct MessageRowView: View, @MainActor Equatable {
         .modifier(ReadingInset())
             .background {
                 if isHighlighted {
-                    RoundedRectangle(cornerRadius: 10)
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
                         .fill(Color.accentColor.opacity(0.14))
+                        .overlay {
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .strokeBorder(Color.accentColor.opacity(0.55), lineWidth: 1.5)
+                        }
                         .padding(.horizontal, 16)
                         .padding(.vertical, 2)
                         .transition(.opacity)
                 }
             }
+            .animation(reduceMotion ? nil : .easeInOut(duration: 0.25), value: isHighlighted)
     }
 
     private var showsWaitingForAnswer: Bool {

@@ -45,7 +45,12 @@ import AppKit
     @Published var recentInboxDecisions: [InboxDecisionReceipt] = []
     var showOnlyAttention: Bool {
         get { workspaceSelection.showOnlyAttention }
-        set { if workspaceSelection.showOnlyAttention != newValue { workspaceSelection.showOnlyAttention = newValue } }
+        set {
+            if workspaceSelection.showOnlyAttention != newValue {
+                if newValue { messageHighlight.clear() }
+                workspaceSelection.showOnlyAttention = newValue
+            }
+        }
     }
     @Published var showingActivity = false
     @Published var showingTodos = false
@@ -465,6 +470,30 @@ import AppKit
     /// A message the transcript should scroll to after opening a media item or search result.
     @Published var sidebarReveal: (request: UUID, target: SidebarSessionID)?
     @Published var scrollTarget: ChatMessageLocation?
+    @Published private(set) var scrollTargetNonce: UInt64 = 0
+    let messageHighlight = ChatMessageHighlightModel()
+    /// Optional bounded older-history page loader used when jumping to a target message not yet in memory.
+    var olderHistoryPageLoader: ChatViewport.OlderHistoryPageLoader?
+
+    func requestScrollTarget(_ location: ChatMessageLocation) {
+        if let previous = scrollTarget, previous.conversation != location.conversation {
+            chatScroll.clearPendingJump(previous.conversation)
+        }
+        if case .live = location.row {
+            chatScroll.prepareForJump(location.conversation)
+        } else {
+            chatScroll.clearPendingJump(location.conversation)
+        }
+        scrollTargetNonce &+= 1
+        scrollTarget = location
+    }
+
+    func clearScrollTarget() {
+        if let previous = scrollTarget {
+            chatScroll.clearPendingJump(previous.conversation)
+            scrollTarget = nil
+        }
+    }
     /// A saved document on its way from the Media tab into a chat's composer.
     @Published var pendingComposerAttachment: PendingComposerAttachment?
     /// A todo `#` mention handed from the right-panel Todos tab into the active chat's composer.

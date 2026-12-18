@@ -1,5 +1,15 @@
 import SwiftUI
 
+struct TurnAttentionItem: Identifiable, Equatable {
+    let messageID: UUID
+    let identity: ChatMessageIdentity
+    let mark: AttentionMark
+    let detail: String
+    let preview: String?
+
+    var id: UUID { messageID }
+}
+
 struct WorkspaceActivityItem: Identifiable {
     enum Section: String, CaseIterable {
         case attention = "Needs attention", working = "Working", queued = "Queued", unread = "Unread"
@@ -14,6 +24,8 @@ struct WorkspaceActivityItem: Identifiable {
     var sleeps: [AppStore.PendingHerdrSleep] = []
     /// Unanswered choices, unsent messages and Page drafts in the chat, newest first.
     var cards: [OpenCard] = []
+    /// Failed/unsent or incomplete turns in this chat, newest first, each carrying its stable message identity.
+    var turnItems: [TurnAttentionItem] = []
     var hasChatAction = false
     /// What `hasChatAction` stands for, to dismiss or hide it.
     var chatAction: AttentionMark?
@@ -21,7 +33,16 @@ struct WorkspaceActivityItem: Identifiable {
     var clearable: [AttentionMark] = []
     /// A reply streams: the row shows its working line live (`LiveWorkingLine`), not this snapshot's `detail`.
     var liveWorking = false
-    var actionCount: Int { reviews.count + creations.count + models.count + sleeps.count + cards.count + (hasChatAction ? 1 : 0) }
+    /// The turn item represented by the primary `activityLink(row)` when `chatAction` is a turn failure.
+    var primaryTurnItem: TurnAttentionItem? {
+        guard let chatAction, chatAction.kind == .turn else { return nil }
+        return turnItems.first { $0.mark == chatAction }
+    }
+    /// Additional non-dismissed turn items in the same chat beyond `chatAction` (e.g. multiple failed messages).
+    var extraTurnItems: [TurnAttentionItem] {
+        turnItems.filter { $0.mark != chatAction }
+    }
+    var actionCount: Int { reviews.count + creations.count + models.count + sleeps.count + cards.count + (hasChatAction ? 1 : 0) + extraTurnItems.count }
     var id: UUID { chat.id }
 }
 
@@ -72,8 +93,15 @@ extension AppStore {
 
     /// Opens the chat at the card's message.
     func open(_ card: OpenCard, in chat: SidebarChat) {
-        open(chat)
-        scrollTarget = ChatMessageLocation(conversation: chat.id, message: card.messageID)
+        chatScroll.prepareForJump(chat.id)
+        messageHighlight.clear()
+        open(chat, preserveScrollTarget: true)
+        requestScrollTarget(ChatMessageLocation(conversation: chat.id, message: card.messageID))
+    }
+
+    /// Opens the chat directly at an unsent/failed turn item and highlights that exact message.
+    func open(_ turn: TurnAttentionItem, in chat: SidebarChat) {
+        open(chat, focusing: turn.identity, highlight: true)
     }
 
     func workspaceReviews(in chat: SidebarChat, inboxes: [String: WorkspaceApprovalInbox]) -> [WorkspaceReview] {
@@ -127,9 +155,44 @@ extension AppStore {
             }
         }
         let last = conversation.messages.last(where: { $0.role == .assistant })
-        for row in attentionCache.turnAttentionRows(in: chat) {
+        let turnRows = attentionCache.turnAttentionRows(in: chat)
+        let messagesByID: [UUID: ChatMessage]? = turnRows.isEmpty ? nil : Dictionary(
+            conversation.messages.map { ($0.id, $0) },
+            uniquingKeysWith: { first, _ in first }
+        )
+        func turnPreview(for row: ChatMessage) -> String? {
+            func compact(_ text: String) -> String? {
+                let single = text
+                    .split(whereSeparator: \.isWhitespace)
+                    .joined(separator: " ")
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !single.isEmpty else { return nil }
+                return single.count > 80 ? String(single.prefix(79)) + "…" : single
+            }
+            if let own = compact(row.content) { return own }
+            if let triggerID = row.metadata[TurnKey.forUser].flatMap(UUID.init(uuidString:)),
+               let trigger = messagesByID?[triggerID],
+               let text = compact(trigger.content) {
+                return text
+            }
+            if let idx = conversation.messages.lastIndex(where: { $0.id == row.id }), idx > 0 {
+                let prev = conversation.messages[idx - 1]
+                if prev.role == .user, let text = compact(prev.content) { return text }
+            }
+            return nil
+        }
+        for row in turnRows {
             let turn = AttentionMark.turn(row, in: chat)
-            if !isDismissed(turn) { pending.clearable.append(turn) }
+            if !isDismissed(turn) {
+                pending.clearable.append(turn)
+                pending.turnItems.append(TurnAttentionItem(
+                    messageID: row.id,
+                    identity: ChatMessageIdentity(row),
+                    mark: turn,
+                    detail: row.turnAttentionDetail,
+                    preview: turnPreview(for: row)
+                ))
+            }
             offer(turn, row.turnAttentionDetail)
         }
         pending.chatAction = action?.mark
@@ -300,15 +363,26 @@ struct WorkspaceActivityView: View {
     }
 
     private func activityLink(_ row: WorkspaceActivityItem) -> some View {
-        Button {
-            store.open(row.chat)
+        let primaryTurn = row.section == .attention ? row.primaryTurnItem : nil
+        return Button {
+            if let primaryTurn {
+                store.open(primaryTurn, in: row.chat)
+            } else {
+                store.open(row.chat)
+            }
             if !attentionOnly { dismiss() }
         } label: {
             HStack {
                 VStack(alignment: .leading, spacing: 2) {
                     Text(row.chat.displayName).font(WorkspaceType.row)
                     Group {
-                        if row.liveWorking { liveWorkingLine(row) } else { Text(row.detail) }
+                        if row.liveWorking {
+                            liveWorkingLine(row)
+                        } else if let preview = primaryTurn?.preview, !preview.isEmpty {
+                            Text("\(row.detail) · \(preview)")
+                        } else {
+                            Text(row.detail)
+                        }
                     }.font(.callout).foregroundStyle(AppColor.secondaryText).lineLimit(2)
                 }
                 Spacer()
@@ -323,6 +397,33 @@ struct WorkspaceActivityView: View {
         }.buttonStyle(.plain).accessibilityLabel("\(row.chat.displayName), \(row.detail)")
             .accessibilityValue(row.chat.isUnread ? "Unread" : "")
             .modifier(ActivityRowAction(row: row))
+    }
+
+    private func turnAttentionLink(_ item: TurnAttentionItem, in row: WorkspaceActivityItem) -> some View {
+        let subtitle = item.preview.map { "\(item.detail) · \($0)" } ?? item.detail
+        return Button {
+            store.open(item, in: row.chat)
+            if !attentionOnly { dismiss() }
+        } label: {
+            HStack {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(row.chat.displayName).font(WorkspaceType.row)
+                    Text(subtitle)
+                        .font(.callout)
+                        .foregroundStyle(AppColor.secondaryText)
+                        .lineLimit(2)
+                }
+                Spacer()
+                Image(systemName: "chevron.right").foregroundStyle(AppColor.secondaryText).accessibilityHidden(true)
+            }
+            .padding(.horizontal, 10).padding(.vertical, 8)
+            .background(AppColor.panel, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("\(row.chat.displayName), \(subtitle)")
+        .accessibilityIdentifier("workspace.attention.turn.\(item.messageID.uuidString)")
+        .attentionAction(item.mark, store: store)
     }
 
     /// Tool and status events publish on their chat, not on the attention snapshot, so the line observes the chat.
@@ -502,6 +603,7 @@ struct WorkspaceActivityView: View {
                                     }
                                     if row.section == .attention {
                                         if attentionOnly {
+                                            ForEach(row.extraTurnItems) { item in turnAttentionLink(item, in: row) }
                                             ForEach(row.cards) { card in cardLink(card, in: row) }
                                         }
                                         if attentionOnly, case .bot(let manager) = row.chat, store.createsHerdrBots(manager) {
