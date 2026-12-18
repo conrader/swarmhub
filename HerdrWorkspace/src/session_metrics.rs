@@ -26,20 +26,14 @@ const LIMIT: i64 = 500;
 /// Grace window for freshly-admitted `pending` launches that do not have a Core address yet.
 const PENDING_GRACE_MS: i64 = 5 * 60 * 1_000;
 
-/// Closes the rows of helpers whose terminal has ended: their end time and tool count.
-pub(crate) fn close_ended_helpers(
+/// Captures open helper metric rows eligible for closure before asking Core for its terminal list.
+/// A helper that acquires an address during or after that RPC must not be closed against a stale snapshot.
+pub(crate) fn open_helper_candidates(
     history: &History,
     core_id: &str,
-    agents: &[Terminal],
-    drafts: &crate::live_reply::Drafts,
-) -> Result<(), StoreError> {
-    let live: HashSet<&str> = agents
-        .iter()
-        .filter(|agent| agent.require_live().is_ok())
-        .filter_map(Terminal::launch_key)
-        .collect();
+) -> Result<Vec<(String, String)>, StoreError> {
     let db = history.db()?;
-    let open: Vec<(String, String)> = db
+    let open = db
         .prepare_cached(
             "SELECT m.ref,j.launch_key FROM session_metrics m JOIN journal j ON j.id=CAST(m.ref AS INTEGER)
              WHERE m.kind='helper' AND m.ended_ms IS NULL AND j.core_id=?1
@@ -47,6 +41,25 @@ pub(crate) fn close_ended_helpers(
         )?
         .query_map([core_id], |row| Ok((row.get(0)?, row.get(1)?)))?
         .collect::<rusqlite::Result<_>>()?;
+    Ok(open)
+}
+
+/// Closes pre-snapshotted helper rows whose terminal has ended: their end time and tool count.
+pub(crate) fn close_ended_helpers(
+    history: &History,
+    agents: &[Terminal],
+    drafts: &crate::live_reply::Drafts,
+    open: Vec<(String, String)>,
+) -> Result<(), StoreError> {
+    if open.is_empty() {
+        return Ok(());
+    }
+    let live: HashSet<&str> = agents
+        .iter()
+        .filter(|agent| agent.require_live().is_ok())
+        .filter_map(Terminal::launch_key)
+        .collect();
+    let db = history.db()?;
     for (reference, key) in open {
         if live.contains(key.as_str()) {
             continue;
@@ -59,6 +72,30 @@ pub(crate) fn close_ended_helpers(
         )?;
     }
     Ok(())
+}
+
+/// Captures open helper metric refs that are already eligible for stale-row reconciliation
+/// before asking Core for its terminal list.
+pub(crate) fn stale_helper_candidates(
+    history: &History,
+    now_ms: i64,
+) -> Result<HashSet<String>, StoreError> {
+    let db = history.db()?;
+    let pending_cutoff = now_ms.saturating_sub(PENDING_GRACE_MS);
+    let refs = db
+        .prepare_cached(
+            "SELECT m.ref
+             FROM session_metrics m
+             LEFT JOIN journal j ON m.kind='helper' AND j.id = CAST(m.ref AS INTEGER)
+             WHERE m.kind='helper' AND m.ended_ms IS NULL
+               AND (j.id IS NULL
+                    OR j.address IS NOT NULL
+                    OR j.state IN ('sent','unconfirmed','not_sent','start_not_observed')
+                    OR m.started_ms <= ?1)",
+        )?
+        .query_map([pending_cutoff], |row| row.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(refs)
 }
 
 struct OpenMetric {
@@ -83,6 +120,19 @@ pub(crate) fn reconcile_stale_rows(
     agents: Option<&[Terminal]>,
     drafts: Option<&crate::live_reply::Drafts>,
     now_ms: i64,
+) -> Result<usize, StoreError> {
+    reconcile_stale_rows_with_candidates(history, core_id, agents, drafts, now_ms, None)
+}
+
+/// Same as `reconcile_stale_rows`, optionally restricted to helper refs snapshotted before
+/// `agents` was fetched from Core so newly-launched helpers cannot be closed against a stale list.
+pub(crate) fn reconcile_stale_rows_with_candidates(
+    history: &History,
+    core_id: Option<&str>,
+    agents: Option<&[Terminal]>,
+    drafts: Option<&crate::live_reply::Drafts>,
+    now_ms: i64,
+    allowed_helpers: Option<&HashSet<String>>,
 ) -> Result<usize, StoreError> {
     let live: HashSet<&str> = agents
         .into_iter()
@@ -118,13 +168,20 @@ pub(crate) fn reconcile_stale_rows(
     let mut reconciled = 0usize;
     for row in open {
         if row.kind == "helper" {
-            let stale = if row.journal_id.is_none()
+            if allowed_helpers.is_some_and(|allowed| !allowed.contains(&row.reference)) {
+                continue;
+            }
+            let is_live = agents.is_some()
+                && row.launch_key.as_deref().is_some_and(|k| live.contains(k));
+            let stale = if is_live {
+                false
+            } else if row.journal_id.is_none()
                 || matches!(row.state.as_deref(), Some("not_sent" | "start_not_observed"))
                 || core_id.is_some_and(|cid| row.journal_core.as_deref() != Some(cid))
             {
                 true
             } else if agents.is_some() {
-                if row.launch_key.as_deref().is_some_and(|k| live.contains(k)) {
+                if row.started_ms > now_ms {
                     false
                 } else if row.address.is_some()
                     || matches!(row.state.as_deref(), Some("sent" | "unconfirmed"))
@@ -208,12 +265,21 @@ pub(crate) fn reconcile_stale_rows(
 
 /// Reconciles stale `session_metrics` rows once on workspace startup.
 pub(crate) async fn reconcile_startup(w: &Workspace) {
+    let now_ms = now();
+    let allowed = stale_helper_candidates(&w.history, now_ms).ok();
     let (hello, agents) = tokio::join!(w.core.identify(), w.core.agents());
     let (core_id, agents) = match (&hello, &agents) {
         (Ok(hello), Ok(agents)) => (Some(hello.core.id.as_str()), Some(agents.as_slice())),
         _ => (None, None),
     };
-    if let Err(error) = reconcile_stale_rows(&w.history, core_id, agents, Some(&w.drafts), now()) {
+    if let Err(error) = reconcile_stale_rows_with_candidates(
+        &w.history,
+        core_id,
+        agents,
+        Some(&w.drafts),
+        now_ms,
+        allowed.as_ref(),
+    ) {
         eprintln!("Could not reconcile stale session_metrics on startup: {error:?}");
     }
 }
@@ -405,5 +471,79 @@ mod tests {
             .unwrap(),
             0
         );
+    }
+
+    #[test]
+    fn reconcile_preserves_live_not_sent_and_post_snapshot_helpers() {
+        let scratch = tempfile::tempdir().unwrap();
+        let history = History::open_at(&scratch.path().join("workspace")).unwrap();
+        let now_ms = 10_000_000;
+
+        history
+            .db()
+            .unwrap()
+            .execute_batch(&format!(
+                "INSERT INTO bots(id,name,agent_name,created_ms,updated_ms) VALUES('owner','Parent','parent',1,1);
+                 INSERT INTO journal(id,launch_key,core_id,address,created_ms,agent,kind,state,text,at_ms) VALUES
+                   (1,'parent-key','core-2','t1',1,'parent','task','sent','work',1000),
+                   (2,'live-not-sent-key','core-2','t2',2,'helper','task','not_sent','auth prompt',{now_ms}),
+                   (3,'pending-at-snap-key','core-2',NULL,NULL,'helper','task','pending','launching',{now_ms});
+                 INSERT INTO helpers(launch,parent_key,name,difficulty,template,model) VALUES
+                   (2,'parent-key','review-21','easy','swarmhub-antigravity','default'),
+                   (3,'parent-key','impl-ios-fast-load','hard','swarmhub-antigravity','default');"
+            ))
+            .unwrap();
+
+        // Snapshot candidates BEFORE Core's terminal list is queried.
+        let allowed = stale_helper_candidates(&history, now_ms).unwrap();
+        let open_candidates = open_helper_candidates(&history, "core-2").unwrap();
+        assert!(allowed.contains("2"));
+        assert!(!allowed.contains("3"), "freshly pending launch must not be in stale pre-snapshot");
+        assert_eq!(open_candidates.len(), 1);
+        assert_eq!(open_candidates[0].0, "2");
+
+        // Simulate helpers #3 transitioning pending->sent and #4 launching completely AFTER the snapshot.
+        history
+            .db()
+            .unwrap()
+            .execute_batch(&format!(
+                "UPDATE journal SET state='sent',address='t3',created_ms=3 WHERE id=3;
+                 INSERT INTO journal(id,launch_key,core_id,address,created_ms,agent,kind,state,text,at_ms)
+                   VALUES(4,'brand-new-key','core-2','t4',4,'helper','task','sent','ship-08221',{});
+                 INSERT INTO helpers(launch,parent_key,name,difficulty,template,model)
+                   VALUES(4,'parent-key','ship-08221','hard','swarmhub-antigravity','default');",
+                now_ms + 500
+            ))
+            .unwrap();
+
+        // Core snapshot only knows about t2 (live, despite initial not_sent) because t3/t4 launched after.
+        let agents = [live_terminal("t2", "live-not-sent-key", 2)];
+        let drafts = crate::live_reply::Drafts::default();
+        close_ended_helpers(&history, &agents, &drafts, open_candidates).unwrap();
+        let count = reconcile_stale_rows_with_candidates(
+            &history,
+            Some("core-2"),
+            Some(agents.as_slice()),
+            None,
+            now_ms,
+            Some(&allowed),
+        )
+        .unwrap();
+        assert_eq!(count, 0, "live not_sent helper and post-snapshot helpers must remain open");
+
+        let ended_of = |reference: &str| -> Option<i64> {
+            history
+                .db()
+                .unwrap()
+                .query_row(
+                    "SELECT ended_ms FROM session_metrics WHERE kind='helper' AND ref=?1",
+                    [reference],
+                    |row| row.get(0),
+                )
+                .unwrap()
+        };
+        assert_eq!(ended_of("2"), None);
+        assert_eq!(ended_of("3"), None);
+        assert_eq!(ended_of("4"), None);
     }
 }

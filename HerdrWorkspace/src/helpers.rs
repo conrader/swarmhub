@@ -371,6 +371,8 @@ pub(crate) async fn stop_answered(w: &Workspace) {
     let todos = w.history.db().ok()
         .and_then(|db| crate::bots::todos::helper_todo_candidates(&db, &hello.core.id).ok())
         .unwrap_or_default();
+    let open_metrics = crate::session_metrics::open_helper_candidates(&w.history, &hello.core.id)
+        .unwrap_or_default();
     let Ok(agents) = w.core.agents().await else {
         return;
     };
@@ -402,7 +404,7 @@ pub(crate) async fn stop_answered(w: &Workspace) {
         eprintln!("Could not queue a helper follow-up: {error:?}");
     }
     spawn_chained_reviews(w, &hello.core.id, &agents).await;
-    if let Err(error) = crate::session_metrics::close_ended_helpers(&w.history, &hello.core.id, &agents, &w.drafts) {
+    if let Err(error) = crate::session_metrics::close_ended_helpers(&w.history, &agents, &w.drafts, open_metrics) {
         eprintln!("Could not record how long a helper ran: {error:?}");
     }
     let hard_stopped = enforce_antigravity_budgets(w, &hello.core.id, &agents).await;
