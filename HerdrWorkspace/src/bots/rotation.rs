@@ -584,7 +584,8 @@ pub(crate) async fn rotate_if_due(
     if w.core.identify().await?.core.id != core {
         return Ok(false);
     }
-    let agents = w.core.agents().await?;
+    let mut agents = w.core.agents().await?;
+    crate::dispatch::structured::reconcile_terminals(&w.history, &mut agents);
     let Some(agent) = agents.iter().find(|a| {
         a.address == old.address && a.created_ms == old.created_ms && a.launch_key() == Some(key)
     }) else {
@@ -594,7 +595,10 @@ pub(crate) async fn rotate_if_due(
         return Ok(false);
     };
     crate::check_rollover(w, core, &agents, agent, key)?;
-    let current = w.core.agent(&agent.address, agent.created_ms).await?;
+    let current = crate::dispatch::structured::reconcile_terminal(
+        &w.history,
+        w.core.agent(&agent.address, agent.created_ms).await?,
+    );
     if current.launch_key() != Some(key)
         || !ready(&current)
         || current.turn() != agent.turn()

@@ -164,7 +164,10 @@ impl Request {
                     .map_err(|e| hold(&format!("Waiting to start the bot. {e}")))
             }
             CompletionLaunch::Current(i) => {
-                let agent = agents.swap_remove(i);
+                let agent = crate::dispatch::structured::reconcile_terminal(
+                    &w.history,
+                    agents.swap_remove(i),
+                );
                 let Some(key) = agent.launch_key() else {
                     return Err(hold("Waiting for the launch identity."));
                 };
@@ -220,11 +223,12 @@ impl Request {
                     return Err(hold("Waiting for the selected model."));
                 }
                 let _turn = crate::task_turn(w, &agent.address, agent.created_ms).await;
-                let agents = w
+                let mut agents = w
                     .core
                     .agents()
                     .await
                     .map_err(|_| hold("Waiting for Herdr Core."))?;
+                crate::dispatch::structured::reconcile_terminals(&w.history, &mut agents);
                 let live = agents
                     .iter()
                     .find(|a| {
@@ -263,6 +267,8 @@ impl Request {
         agent: &Terminal,
         task: i64,
     ) -> Result<(), &'static str> {
+        let reconciled = crate::dispatch::structured::reconcile_terminal(&w.history, agent.clone());
+        let agent = &reconciled;
         self.current(w, task)
             .map_err(|_| "Waiting for the bot to be available.")?;
         if !self.matches(w, agent).unwrap_or(false) {

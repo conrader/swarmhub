@@ -1439,7 +1439,10 @@ pub(crate) async fn observe_turns(
     }
     let mut watching = BTreeSet::new();
     if !targets.is_empty() {
-        let (hello, agents) = tokio::join!(w.core.identify(), w.core.agents());
+        let (hello, mut agents) = tokio::join!(w.core.identify(), w.core.agents());
+        if let Ok(list) = &mut agents {
+            crate::dispatch::structured::reconcile_terminals(&w.history, list);
+        }
         for target in targets {
             let bot = super::one(&*w.history.db()?, &target)?;
             let agent = match (&hello, &agents, bot) {
@@ -1859,9 +1862,9 @@ pub(crate) fn with_person_riders_for_task(
     prompt: String,
 ) -> (String, Vec<i64>) {
     let Some(key) = agent.launch_key() else { return (prompt, Vec::new()) };
-    let is_structured = match crate::dispatch::structured::route(history, agent, None) {
-        Ok(Some(_)) => true,
-        Ok(None) => false,
+    let (is_structured, structured_busy) = match crate::dispatch::structured::route(history, agent, None) {
+        Ok(Some(direct)) => (true, direct.busy(agent).unwrap_or(true)),
+        Ok(None) => (false, false),
         Err(_) => return (prompt, Vec::new()),
     };
     // Structured transports require a task ID so every riding section is reserved atomically in Direct::claim.
@@ -1871,6 +1874,7 @@ pub(crate) fn with_person_riders_for_task(
     let deferred = history.db().ok().and_then(|db| {
         let Ok(Who::Bot(bot)) = super::of_launch(&db, key) else { return None };
         if crate::History::has_person_pending_for_bot(&db, &bot.id).ok()?
+            || structured_busy
             || agent.status.as_ref().is_some_and(|s| matches!(s.state.as_str(), "working" | "running" | "blocked"))
         {
             return None;
@@ -2203,7 +2207,9 @@ async fn deliver_person(w: &Workspace, item: &crate::history::PersonPending) -> 
         }
     } else {
         match w.core.agent(&item.address, item.created_ms).await {
-            Ok(agent) if agent.require_live().is_ok() => agent,
+            Ok(agent) if agent.require_live().is_ok() => {
+                crate::dispatch::structured::reconcile_terminal(&w.history, agent)
+            }
             Ok(_) | Err(Failure::Missing) => {
                 return fail("The agent ended before the queued message could be sent.");
             }
@@ -2215,6 +2221,7 @@ async fn deliver_person(w: &Workspace, item: &crate::history::PersonPending) -> 
     let Ok(agent) = w.core.agent(&agent.address, agent.created_ms).await else {
         return waiting("Waiting for the bot session.");
     };
+    let agent = crate::dispatch::structured::reconcile_terminal(&w.history, agent);
     if agent.require_live().is_ok() && launch.as_deref() == agent.launch_key() {
         crate::fast_desk::observe_wait(w, item.task, &agent);
     }
@@ -2258,6 +2265,7 @@ async fn deliver_person(w: &Workspace, item: &crate::history::PersonPending) -> 
     } else { None };
     if let Some(request) = &durable {
         let Ok(current) = w.core.agent(&agent.address, agent.created_ms).await else { return waiting("Waiting for the current launch.") };
+        let current = crate::dispatch::structured::reconcile_terminal(&w.history, current);
         if current.launch_key() != agent.launch_key() {
             return waiting("Waiting for the current launch.");
         }
@@ -2953,6 +2961,7 @@ async fn deliver(w: &Workspace, item: &Waiting) -> Outcome {
             Err(why) => return Outcome::Failed(format!("its agent could not be started: {why}")),
         },
     };
+    let agent = crate::dispatch::structured::reconcile_terminal(&w.history, agent);
     if crate::bot_agent_settings::delivery(w, &agent, Some(&hello.core.id), Some(&bot.id)).is_err() {
         return if item.recoverable { Outcome::Later }
             else { Outcome::Failed(crate::bot_agent_settings::ROLE_UNAVAILABLE.into()) };
@@ -3592,7 +3601,7 @@ async fn watch_at(w: &Workspace, seen: &mut Seen, at: i64) {
     } else {
         None
     };
-    let Ok(agents) = w.core.agents().await else {
+    let Ok(mut agents) = w.core.agents().await else {
         if let Ok(db) = w.history.db()
             && crate::history::reconcile_stale_active_tasks(&db).unwrap_or(0) > 0
         {
@@ -3603,6 +3612,7 @@ async fn watch_at(w: &Workspace, seen: &mut Seen, at: i64) {
         }
         return;
     };
+    crate::dispatch::structured::reconcile_terminals(&w.history, &mut agents);
     if let Ok(db) = w.history.db() {
         let live_keys: std::collections::HashSet<&str> = agents
             .iter()
@@ -9199,5 +9209,408 @@ Done — finished background check-in.\n\
         }
 
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn structured_session_reconciles_ready_after_unreplied_turn_and_blocks_while_busy() {
+        use crate::dispatch::structured::{self, Protocol, Wire};
+        use std::sync::{Arc, Mutex};
+        use tokio::sync::mpsc::{self, Receiver, Sender};
+        use serde_json::json;
+
+        struct TestWire(Sender<serde_json::Value>, Receiver<serde_json::Value>);
+        impl Wire for TestWire {
+            async fn send(&mut self, v: serde_json::Value) -> std::io::Result<()> {
+                self.0.send(v).await.map_err(std::io::Error::other)
+            }
+            async fn recv(&mut self) -> std::io::Result<serde_json::Value> {
+                self.1
+                    .recv()
+                    .await
+                    .ok_or_else(|| std::io::ErrorKind::InvalidData.into())
+            }
+        }
+
+        for (protocol, template, provider_session) in [
+            (Protocol::Acp, "antigravity", "acp-sess-1"),
+            (Protocol::Codex, "codex", "cdx-sess-1"),
+        ] {
+            let (scratch, history) = testing::journal(&["Alpha"]);
+            let key = testing::session(&history, "Alpha", "t91");
+            let bot = testing::bot(&history, "Alpha");
+            protocol.pin(&history.db().unwrap(), &key).unwrap();
+
+            // Core reports `status: None` for `sh`-wrapped structured launches.
+            let raw_terminal_json = json!({
+                "address": "t91",
+                "created_ms": 42,
+                "name": bot.agent_name,
+                "state": "live",
+                "template": template,
+                "turn": 1,
+                "status": null,
+                "labels": {"swarmhub.workspace": "agent", "swarmhub.launch": key}
+            });
+            let raw_terminal: Terminal = serde_json::from_value(raw_terminal_json.clone()).unwrap();
+            assert!(raw_terminal.status.is_none());
+
+            let terminals = Arc::new(Mutex::new(vec![raw_terminal_json]));
+            let killed = Arc::new(Mutex::new(Vec::new()));
+            let sends = Arc::new(Mutex::new(Vec::new()));
+            let socket = scratch.path().join(format!("{}-core.sock", protocol.name()));
+            let core_server = spawn_mock_error_core(socket.clone(), terminals, killed, sends);
+            let w = test_workspace(&history, socket);
+
+            let (out, mut frames) = mpsc::channel(8);
+            let (replies, input) = mpsc::channel(8);
+            let serve_fut = structured::serve(
+                TestWire(out, input),
+                protocol,
+                history.file(),
+                &key,
+                provider_session,
+            );
+
+            let client_fut = async {
+                structured::bind(&history, &raw_terminal, &key).await.unwrap();
+
+                // Simulate a previous turn that ended WITHOUT writing a `journal` `reply` row
+                // (e.g. denied tool approval or mid-turn interrupt). `session_active_task` cleared,
+                // `latest_turn_replied` is `false`.
+                {
+                    let db = history.db().unwrap();
+                    db.execute(
+                        "INSERT INTO journal(id,core_id,address,created_ms,agent,kind,state,text,at_ms)
+                         VALUES (10,'core','t91',42,?1,'task','sent','Interrupted turn',2000)",
+                        [&bot.agent_name],
+                    )
+                    .unwrap();
+                    assert!(
+                        !latest_turn_replied(&db, &key),
+                        "precondition: prior turn has no journal reply ({})",
+                        protocol.name()
+                    );
+                }
+
+                let task = crate::bot_messages::admit(
+                    &history,
+                    &bot.id,
+                    serde_json::from_value(json!({
+                        "text": "Next user turn",
+                        "client_message_id": format!("msg-{}", protocol.name())
+                    }))
+                    .unwrap(),
+                    &[],
+                )
+                .unwrap();
+                let req = person_message::Request::load(&w, task).unwrap().unwrap();
+                let head = crate::History::pending_person_messages(&history.db().unwrap())
+                    .unwrap()
+                    .remove(0);
+                assert_eq!(head.task, task);
+
+                // (b) When `active_logical IS NOT NULL`, the session MUST be treated as busy so turns never overlap.
+                history
+                    .db()
+                    .unwrap()
+                    .execute(
+                        "UPDATE structured_launches SET active_logical='task:10' WHERE launch_key=?1",
+                        [&key],
+                    )
+                    .unwrap();
+                assert_eq!(
+                    req.ready(&w, "core", &raw_terminal, task).await,
+                    Err("Waiting for the current task to finish."),
+                    "active_logical IS NOT NULL must hold ready() for {}",
+                    protocol.name()
+                );
+                assert!(
+                    !deliver_person(&w, &head).await,
+                    "active_logical IS NOT NULL must block deliver_person for {}",
+                    protocol.name()
+                );
+                assert!(
+                    !crate::rollover_idle(&w, &raw_terminal).await,
+                    "active_logical IS NOT NULL must block rollover_idle for {}",
+                    protocol.name()
+                );
+
+                // (a) When `active_logical IS NULL` (even with `latest_turn_replied == false`),
+                // the session MUST be recognized as ready and accept the next person_message without wedging.
+                history
+                    .db()
+                    .unwrap()
+                    .execute(
+                        "UPDATE structured_launches SET active_logical=NULL WHERE launch_key=?1",
+                        [&key],
+                    )
+                    .unwrap();
+                assert_eq!(
+                    req.ready(&w, "core", &raw_terminal, task).await,
+                    Ok(()),
+                    "idle structured launch with no prior reply must be ready for {}",
+                    protocol.name()
+                );
+                assert!(
+                    crate::rollover_idle(&w, &raw_terminal).await,
+                    "idle structured launch must satisfy rollover_idle for {}",
+                    protocol.name()
+                );
+
+                // End-to-end delivery through `deliver_person` -> structured wire.
+                let (done_tx, mut done_rx) = tokio::sync::oneshot::channel::<()>();
+                let deliver_fut = async {
+                    let ok = deliver_person(&w, &head).await;
+                    let _ = done_tx.send(());
+                    ok
+                };
+                let responder = async {
+                    let frame = tokio::select! {
+                        frame = frames.recv() => frame.expect("provider prompt frame"),
+                        _ = &mut done_rx => return false,
+                    };
+                    let id = frame["id"].as_u64().unwrap();
+                    match protocol {
+                        Protocol::Acp => {
+                            assert_eq!(frame["method"], "session/prompt");
+                            replies
+                                .send(json!({
+                                    "jsonrpc": "2.0",
+                                    "method": "session/update",
+                                    "params": {
+                                        "sessionId": provider_session,
+                                        "update": {
+                                            "sessionUpdate": "agent_message_chunk",
+                                            "content": {"type": "text", "text": "Recovered cleanly."}
+                                        }
+                                    }
+                                }))
+                                .await
+                                .unwrap();
+                            replies
+                                .send(json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": {"stopReason": "end_turn"}
+                                }))
+                                .await
+                                .unwrap();
+                        }
+                        Protocol::Codex => {
+                            assert_eq!(frame["method"], "turn/start");
+                            replies
+                                .send(json!({"id": id, "result": {"turn": {"id": "turn-next"}}}))
+                                .await
+                                .unwrap();
+                            replies
+                                .send(json!({
+                                    "method": "turn/started",
+                                    "params": {"threadId": provider_session, "turn": {"id": "turn-next"}}
+                                }))
+                                .await
+                                .unwrap();
+                            replies
+                                .send(json!({
+                                    "method": "turn/completed",
+                                    "params": {"threadId": provider_session, "turn": {"id": "turn-next", "status": "completed"}}
+                                }))
+                                .await
+                                .unwrap();
+                        }
+                    }
+                    true
+                };
+                let (delivered, got_frame) = tokio::join!(deliver_fut, responder);
+                let (j_state, j_detail): (Option<String>, Option<String>) = history
+                    .db()
+                    .unwrap()
+                    .query_row(
+                        "SELECT state, detail FROM journal WHERE id=?1",
+                        [task],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .optional()
+                    .unwrap()
+                    .unwrap_or((None, None));
+                assert!(
+                    delivered && got_frame,
+                    "deliver_person must deliver next turn after unreplied structured turn ({}): delivered={delivered} got_frame={got_frame} state={j_state:?} detail={j_detail:?}",
+                    protocol.name()
+                );
+
+                drop(replies);
+                drop(frames);
+            };
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                tokio::join!(serve_fut, client_fut)
+            })
+            .await
+            .expect("structured desk readiness test timed out");
+            core_server.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn rollover_idle_fails_closed_for_warmed_structured_launch_on_error_or_working() {
+        use crate::dispatch::structured::Protocol;
+        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::net::UnixListener;
+        use std::sync::{Arc, Mutex};
+        use serde_json::json;
+
+        for (protocol, template, provider_session) in [
+            (Protocol::Acp, "antigravity", "acp-warm-1"),
+            (Protocol::Codex, "codex", "cdx-warm-1"),
+        ] {
+            let (scratch, history) = testing::journal(&["Alpha"]);
+            let key = testing::session(&history, "Alpha", "t92");
+            let bot = testing::bot(&history, "Alpha");
+            protocol.pin(&history.db().unwrap(), &key).unwrap();
+
+            // Mark the launch as warmed (no delivered task yet) so `warm::Start::of().warm == true`.
+            {
+                let db = history.db().unwrap();
+                let launch_id: i64 = db
+                    .query_row("SELECT id FROM journal WHERE launch_key=?1", [&key], |r| r.get(0))
+                    .unwrap();
+                db.execute(
+                    "INSERT INTO warm_launches(launch, started_ms, instructions, hints)
+                     VALUES (?1, 1000, '', '[]')",
+                    [launch_id],
+                )
+                .unwrap();
+            }
+
+            let raw_terminal_json = json!({
+                "address": "t92",
+                "created_ms": 42,
+                "name": bot.agent_name,
+                "state": "live",
+                "template": template,
+                "turn": 1,
+                "status": null,
+                "labels": {"swarmhub.workspace": "agent", "swarmhub.launch": key}
+            });
+            let raw_terminal: Terminal = serde_json::from_value(raw_terminal_json.clone()).unwrap();
+            let terminals = Arc::new(Mutex::new(vec![raw_terminal_json]));
+            let killed = Arc::new(Mutex::new(Vec::new()));
+            let sends = Arc::new(Mutex::new(Vec::new()));
+            let core_sock = scratch.path().join(format!("{}-warm-core.sock", protocol.name()));
+            let core_server = spawn_mock_error_core(core_sock.clone(), terminals, killed, sends);
+            let w = test_workspace(&history, core_sock);
+
+            assert!(
+                crate::warm::Start::of(&w.history, &raw_terminal).warm,
+                "precondition: launch must be warmed ({})",
+                protocol.name()
+            );
+
+            // 1. Missing endpoint / unbound structured launch -> MUST fail closed (false),
+            //    never falling through to `warm::Start::of().warm`.
+            assert!(
+                !crate::rollover_idle(&w, &raw_terminal).await,
+                "unbound warmed structured launch must fail closed ({})",
+                protocol.name()
+            );
+
+            // 2. Endpoint pointing to a nonexistent socket -> reconciliation error -> fail closed (false).
+            let missing_sock = scratch.path().join(format!("{}-missing.sock", protocol.name()));
+            history
+                .db()
+                .unwrap()
+                .execute(
+                    "UPDATE structured_launches
+                     SET address='t92', created_ms=42, endpoint=?1, provider_session=?2, active_logical=NULL
+                     WHERE launch_key=?3",
+                    rusqlite::params![missing_sock.to_str().unwrap(), provider_session, key],
+                )
+                .unwrap();
+            assert!(
+                !crate::rollover_idle(&w, &raw_terminal).await,
+                "warmed structured launch with missing socket must fail closed ({})",
+                protocol.name()
+            );
+
+            // 3. Valid 0o600 socket inside a 0o700 directory + `active_logical IS NOT NULL` (`working`)
+            //    -> fail closed (false), never falling through to PTY `completed_background_only`.
+            let priv_dir = scratch.path().join(format!("{}-priv", protocol.name()));
+            std::fs::create_dir(&priv_dir).unwrap();
+            std::fs::set_permissions(&priv_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let valid_sock = priv_dir.join("turn");
+            let _listener = UnixListener::bind(&valid_sock).unwrap();
+            std::fs::set_permissions(&valid_sock, std::fs::Permissions::from_mode(0o600)).unwrap();
+            history
+                .db()
+                .unwrap()
+                .execute(
+                    "UPDATE structured_launches
+                     SET endpoint=?1, active_logical='task:77'
+                     WHERE launch_key=?2",
+                    rusqlite::params![valid_sock.to_str().unwrap(), key],
+                )
+                .unwrap();
+            assert!(
+                !crate::rollover_idle(&w, &raw_terminal).await,
+                "working structured launch must fail closed ({})",
+                protocol.name()
+            );
+
+            // 4. Valid 0o600 socket in 0o700 directory + `active_logical IS NULL` (`idle`) -> returns true.
+            history
+                .db()
+                .unwrap()
+                .execute(
+                    "UPDATE structured_launches SET active_logical=NULL WHERE launch_key=?1",
+                    [&key],
+                )
+                .unwrap();
+            assert!(
+                crate::rollover_idle(&w, &raw_terminal).await,
+                "cleanly idle structured launch must return true ({})",
+                protocol.name()
+            );
+
+            core_server.abort();
+        }
+
+        // 5. Legacy `core` launch (not in `structured_launches`) keeps warm-start behavior unchanged.
+        let (scratch, history) = testing::journal(&["Beta"]);
+        let key = testing::session(&history, "Beta", "t93");
+        let bot = testing::bot(&history, "Beta");
+        {
+            let db = history.db().unwrap();
+            let launch_id: i64 = db
+                .query_row("SELECT id FROM journal WHERE launch_key=?1", [&key], |r| r.get(0))
+                .unwrap();
+            db.execute(
+                "INSERT INTO warm_launches(launch, started_ms, instructions, hints)
+                 VALUES (?1, 1000, '', '[]')",
+                [launch_id],
+            )
+            .unwrap();
+        }
+        let legacy_json = json!({
+            "address": "t93",
+            "created_ms": 42,
+            "name": bot.agent_name,
+            "state": "live",
+            "template": "antigravity",
+            "turn": 1,
+            "status": null,
+            "labels": {"swarmhub.workspace": "agent", "swarmhub.launch": key}
+        });
+        let legacy_terminal: Terminal = serde_json::from_value(legacy_json.clone()).unwrap();
+        let terminals = Arc::new(Mutex::new(vec![legacy_json]));
+        let killed = Arc::new(Mutex::new(Vec::new()));
+        let sends = Arc::new(Mutex::new(Vec::new()));
+        let core_sock = scratch.path().join("legacy-warm-core.sock");
+        let core_server = spawn_mock_error_core(core_sock.clone(), terminals, killed, sends);
+        let w = test_workspace(&history, core_sock);
+        assert!(crate::warm::Start::of(&w.history, &legacy_terminal).warm);
+        assert!(
+            crate::rollover_idle(&w, &legacy_terminal).await,
+            "legacy warmed core launch with status=None must remain rollover-idle"
+        );
+        core_server.abort();
     }
 }
