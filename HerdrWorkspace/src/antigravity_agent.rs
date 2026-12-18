@@ -2633,6 +2633,16 @@ fn save_final(
                  SELECT ?1,id FROM journal WHERE reply_for=?2 AND event_key=?3",
                 params![task, launch, key],
             )?;
+            if let Some(reply_id) = tx
+                .query_row(
+                    "SELECT id FROM journal WHERE reply_for=?1 AND event_key=?2",
+                    params![launch, key],
+                    |r| r.get::<_, i64>(0),
+                )
+                .optional()?
+            {
+                history::link_reply_to_task(&tx, reply_id, task)?;
+            }
         }
         if let Some(report) = turn.as_ref() {
             tx.execute("UPDATE journal SET usage_thread=?3, session_usage=?4 WHERE reply_for=?1 AND event_key=?2",

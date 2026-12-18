@@ -1615,11 +1615,26 @@ fn push_bounded(buf: &mut String, chunk: &str, limit: usize) -> bool {
     }
 }
 
-fn acp_chunk_text(update: &Value) -> Option<&str> {
-    update["content"]["text"]
+fn acp_chunk_text(update: &Value) -> Option<std::borrow::Cow<'_, str>> {
+    if let Some(s) = update["content"]["text"]
         .as_str()
         .or_else(|| update["delta"].as_str())
         .or_else(|| update["text"].as_str())
+    {
+        return Some(std::borrow::Cow::Borrowed(s));
+    }
+    if let Some(blocks) = update["content"].as_array() {
+        let mut combined = String::new();
+        for block in blocks {
+            if let Some(s) = block["text"].as_str() {
+                combined.push_str(s);
+            }
+        }
+        if !combined.is_empty() {
+            return Some(std::borrow::Cow::Owned(combined));
+        }
+    }
+    None
 }
 
 fn acp_i64(obj: &Value, keys: &[&str]) -> Option<i64> {
@@ -1660,6 +1675,7 @@ fn acp_usage(v: &Value) -> Option<crate::session_usage::SessionUsage> {
 }
 
 struct AcpStream {
+    db_path: std::path::PathBuf,
     feed_path: std::path::PathBuf,
     feed_sock: Option<UnixStream>,
     draft: String,
@@ -1668,8 +1684,9 @@ struct AcpStream {
 }
 
 impl AcpStream {
-    fn new(feed_path: std::path::PathBuf) -> Self {
+    fn new(db_path: std::path::PathBuf, feed_path: std::path::PathBuf) -> Self {
         Self {
+            db_path,
             feed_path,
             feed_sock: None,
             draft: String::new(),
@@ -1705,8 +1722,8 @@ impl AcpStream {
             && let Some(chunk) = acp_chunk_text(update)
             && !chunk.is_empty()
         {
-            push_bounded(&mut self.full_reply, chunk, ACP_REPLY_LIMIT);
-            if push_bounded(&mut self.draft, chunk, ACP_DRAFT_LIMIT)
+            push_bounded(&mut self.full_reply, &chunk, ACP_REPLY_LIMIT);
+            if push_bounded(&mut self.draft, &chunk, ACP_DRAFT_LIMIT)
                 && !self.draft.trim().is_empty()
                 && let Ok(mut line) = serde_json::to_vec(&json!({
                     "key": key,
@@ -1743,61 +1760,78 @@ impl AcpStream {
         turn: &str,
         result: &Value,
     ) {
-        self.feed_sock = None;
-        self.turn_id = None;
-        self.draft.clear();
         if let Some(usage) = acp_usage(result) {
             let _ = crate::session_usage::Change::Report(session.to_owned(), usage).save_to(db, key);
         }
         let text = std::mem::take(&mut self.full_reply);
         let trimmed = text.trim();
-        if result["stopReason"] != "end_turn" || trimmed.is_empty() {
-            return;
-        }
-        let _ = (|| -> rusqlite::Result<()> {
-            let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-            let task_id: Option<i64> = tx
-                .query_row(
-                    "SELECT task FROM dispatch_sections WHERE logical_delivery=?1 ORDER BY position LIMIT 1",
-                    [logical],
+        let mut committed = false;
+        if result["stopReason"] == "end_turn" && !trimmed.is_empty() {
+            committed = (|| -> rusqlite::Result<bool> {
+                let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+                let task_id: Option<i64> = tx
+                    .query_row(
+                        "SELECT task FROM dispatch_sections WHERE logical_delivery=?1 ORDER BY position LIMIT 1",
+                        [logical],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                let covered: bool = if let Some(task) = task_id {
+                    tx.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM task_reply_receipts WHERE task=?1)",
+                        [task],
+                        |r| r.get(0),
+                    )?
+                } else {
+                    false
+                };
+                let event_key = format!("agy-acp:{session}:{turn}");
+                let existing: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM journal WHERE reply_for=?1 AND event_key=?2)",
+                    params![key, event_key],
                     |r| r.get(0),
-                )
-                .optional()?;
-            let covered: bool = if let Some(task) = task_id {
-                tx.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM task_reply_receipts WHERE task=?1)",
-                    [task],
-                    |r| r.get(0),
-                )?
-            } else {
-                false
-            };
-            let event_key = format!("agy-acp:{session}:{turn}");
-            let existing: bool = tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM journal WHERE reply_for=?1 AND event_key=?2)",
-                params![key, event_key],
-                |r| r.get(0),
-            )?;
-            if !covered && !existing {
-                let (saved, _) = history::publish_hook_reply_on(
-                    &tx,
-                    key,
-                    "Antigravity CLI",
-                    trimmed,
-                    Some(&event_key),
-                    None,
                 )?;
-                if saved && let Some(task) = task_id {
-                    tx.execute(
-                        "INSERT OR IGNORE INTO task_reply_receipts(task,reply)
-                         SELECT ?1,id FROM journal WHERE reply_for=?2 AND event_key=?3",
-                        params![task, key, event_key],
+                if !covered && !existing {
+                    let (saved, _) = history::publish_hook_reply_on(
+                        &tx,
+                        key,
+                        "Antigravity CLI",
+                        trimmed,
+                        Some(&event_key),
+                        None,
                     )?;
+                    if saved && let Some(task) = task_id {
+                        tx.execute(
+                            "INSERT OR IGNORE INTO task_reply_receipts(task,reply)
+                             SELECT ?1,id FROM journal WHERE reply_for=?2 AND event_key=?3",
+                            params![task, key, event_key],
+                        )?;
+                        if let Some(reply_id) = tx
+                            .query_row(
+                                "SELECT id FROM journal WHERE reply_for=?1 AND event_key=?2",
+                                params![key, event_key],
+                                |r| r.get::<_, i64>(0),
+                            )
+                            .optional()?
+                        {
+                            history::link_reply_to_task(&tx, reply_id, task)?;
+                        }
+                    }
+                    tx.commit()?;
+                    return Ok(saved);
                 }
-                tx.commit()?;
-            }
-            Ok(())
-        })();
+                Ok(false)
+            })()
+            .unwrap_or(false);
+        }
+        // Broadcast committed reply BEFORE clearing the live draft socket so SSE clients
+        // never observe the draft vanish before the persisted reply arrives.
+        if committed {
+            crate::live_reply::notify_reply(&self.db_path, key);
+        }
+        self.feed_sock = None;
+        self.turn_id = None;
+        self.draft.clear();
     }
 }
 
@@ -1838,7 +1872,7 @@ async fn serve_with_approval_socket(
                     ON CONFLICT(launch) DO NOTHING", params![key,session])?;
     }
     let feed_path = path.with_file_name("replies.sock");
-    let result = run(wire, p, &mut db, listener, key, session, feed_path, approval_socket).await;
+    let result = run(wire, p, &mut db, listener, key, session, path.to_path_buf(), feed_path, approval_socket).await;
     // The pinned session has a single writer. A fatal wire or protocol error
     // must release its busy state even if the turn was never acknowledged.
     db.execute(
@@ -1856,13 +1890,14 @@ async fn run(
     listener: UnixListener,
     key: &str,
     session: &str,
+    db_path: std::path::PathBuf,
     feed_path: std::path::PathBuf,
     approval_socket: Option<std::path::PathBuf>,
 ) -> Result<(), Error> {
     // ACP reserves ids 3 and 4 for model and thought_level.
     let mut seq = if p == Protocol::Acp { 4 } else { 2 };
     let mut active: Option<Pending> = None;
-    let mut acp_stream = AcpStream::new(feed_path);
+    let mut acp_stream = AcpStream::new(db_path, feed_path);
     let mut steer: Option<(Pending, String)> = None;
     // A turn may finish before the steer RPC. Keep its original turn ID
     // until the response or the end of the caller's response window.

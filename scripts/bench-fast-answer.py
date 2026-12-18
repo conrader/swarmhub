@@ -27,6 +27,7 @@ import sys
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 
@@ -34,6 +35,10 @@ import uuid
 def http_json(url: str, token: str | None, method: str = "GET", body: dict | None = None, timeout: float = 15.0) -> tuple[int, dict]:
     data = json.dumps(body).encode("utf-8") if body is not None else None
     headers = {"Accept": "application/json"}
+    if method.upper() != "GET":
+        parsed = urllib.parse.urlsplit(url)
+        if parsed.scheme and parsed.netloc:
+            headers["Origin"] = f"{parsed.scheme}://{parsed.netloc}"
     if data is not None:
         headers["Content-Type"] = "application/json"
     if token:

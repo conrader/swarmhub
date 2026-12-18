@@ -233,9 +233,10 @@ impl Drafts {
         let mut state = self.lock().map_err(|_| StoreError)?;
         let cleared_steps = state.steps.remove(key).is_some();
         let cleared_agy = state.antigravity.remove(key).is_some();
+        let cleared_fast = state.fast_desk.remove(key).is_some();
         let count = state.tools.take_count(key);
         drop(state);
-        if cleared_steps || cleared_agy {
+        if cleared_steps || cleared_agy || cleared_fast {
             self.announce();
         }
         Ok(count)
@@ -338,7 +339,6 @@ impl Drafts {
     }
 
     /// Publishes a live streaming draft delta from Fast Front Desk (`fast_desk`), waking SSE streams.
-    #[cfg(test)]
     pub(crate) fn set_fast_draft(&self, key: &str, id: &str, text: &str) {
         if let Ok(mut state) = self.lock() {
             let trimmed = if text.len() > TEXT_LIMIT {
@@ -350,24 +350,40 @@ impl Drafts {
             } else {
                 text
             };
-            state.fast_desk.insert(
-                key.to_owned(),
-                Draft {
-                    id: id.to_owned(),
-                    text: trimmed.to_owned(),
-                },
-            );
+            let next = Draft {
+                id: id.to_owned(),
+                text: trimmed.to_owned(),
+            };
+            if state.fast_desk.get(key).is_some_and(|existing| existing == &next) {
+                return;
+            }
+            if !state.fast_desk.contains_key(key) && state.fast_desk.len() >= STEPS_SESSIONS {
+                if let Some(evict) = state.fast_desk.keys().next().cloned() {
+                    state.fast_desk.remove(&evict);
+                }
+            }
+            state.fast_desk.insert(key.to_owned(), next);
             drop(state);
             self.announce();
         }
     }
 
     /// Clears any live Fast Front Desk draft for `key` and notifies SSE streams.
-    #[cfg(test)]
     pub(crate) fn clear_fast_draft(&self, key: &str) {
         if let Ok(mut state) = self.lock()
             && state.fast_desk.remove(key).is_some()
         {
+            drop(state);
+            self.announce();
+        }
+    }
+
+    /// Clears a live Fast Front Desk draft only when its ID matches `id`, avoiding races with a newer task.
+    pub(crate) fn clear_fast_draft_if_id(&self, key: &str, id: &str) {
+        if let Ok(mut state) = self.lock()
+            && state.fast_desk.get(key).is_some_and(|d| d.id == id)
+        {
+            state.fast_desk.remove(key);
             drop(state);
             self.announce();
         }
@@ -463,6 +479,8 @@ async fn read_updates(w: Workspace, socket: UnixStream, source: u64) {
                 && launch_exists(&w, &wake.key)
             {
                 w.drafts.clear_antigravity_draft(&wake.key);
+                w.drafts.clear_fast_draft(&wake.key);
+                w.history.notify_changed();
                 crate::bots::desk::kick();
             }
             continue;

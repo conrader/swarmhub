@@ -20,7 +20,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     ffi::OsString,
-    fmt,
     fs::OpenOptions,
     io::Read,
     os::unix::fs::OpenOptionsExt,
@@ -373,6 +372,7 @@ fn default_true() -> bool {
 }
 
 /// Runtime configuration for Fast Front Desk.
+#[cfg(test)]
 #[derive(Clone)]
 pub(crate) struct FastDeskConfig {
     pub provider: Provider,
@@ -382,8 +382,9 @@ pub(crate) struct FastDeskConfig {
     pub timeout: Duration,
 }
 
-impl fmt::Debug for FastDeskConfig {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+#[cfg(test)]
+impl std::fmt::Debug for FastDeskConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("FastDeskConfig")
             .field("provider", &self.provider)
             .field("api_key", &"[REDACTED]")
@@ -1173,6 +1174,7 @@ fn subscription_home(home: &Path) -> Option<tempfile::TempDir> {
     copied.then_some(private_home)
 }
 
+#[cfg(test)]
 fn subscription_command(
     binary: &Path,
     workspace: &Path,
@@ -1233,6 +1235,7 @@ fn subscription_command(
 
 /// Run only the subscription CLI. The empty workspace and tool denial apply even
 /// when message or transcript content attempts to override the triage instructions.
+#[cfg(test)]
 async fn subscription_text(config: &FastDeskConfig, system: &str, user: &str) -> Option<String> {
     use tokio::io::AsyncReadExt;
 
@@ -3093,6 +3096,7 @@ pub(crate) struct TaskStatus {
     revision: String,
     bot: String,
     busy: bool,
+    launch: Option<String>,
 }
 
 impl TaskStatus {
@@ -3123,6 +3127,7 @@ impl TaskStatus {
             revision,
             bot: bot.to_owned(),
             busy,
+            launch: None,
         })
     }
 
@@ -3151,6 +3156,7 @@ impl TaskStatus {
     }
 
     fn observe(&mut self, w: &Workspace, key: &str) {
+        self.launch = Some(key.to_owned());
         let approval = w.approvals.waits_on(key).unwrap_or(false);
         self.busy |= approval;
         if !self.busy {
@@ -3183,8 +3189,8 @@ impl TaskStatus {
     ) {
         w.history.notify_changed();
         let w = w.clone();
-        let probe = agent.is_none() && !self.busy;
         let known = agent.and_then(|a| a.launch_key().map(str::to_owned));
+        let probe = known.is_none();
         tokio::spawn(async move {
             if let Some(agent) = known {
                 self.observe(&w, &agent);
@@ -3208,12 +3214,13 @@ impl TaskStatus {
             // Unit tests drive the same scheduler with injected providers.
             // Never use a developer's real subscription in a route test.
             #[cfg(not(test))]
-            self.run(&w.history, &w.drafts, arrival, subscription_ack).await;
+            self.run_live(&w.history, &w.drafts, arrival, warm_subscription_quick_answer).await;
             #[cfg(test)]
             self.run(&w.history, &w.drafts, arrival, async |_,_| None).await;
         });
     }
 
+    #[cfg(test)]
     async fn run<F: AsyncFn(&Path, &str) -> Option<&'static str>>(
         self,
         history: &History,
@@ -3267,6 +3274,146 @@ impl TaskStatus {
             history.notify_changed();
         }
     }
+
+    async fn run_live<F, Fut>(
+        self,
+        history: &History,
+        drafts: &Drafts,
+        arrival: Instant,
+        streamer: F,
+    ) where
+        F: FnOnce(
+            std::path::PathBuf,
+            QuickAnswerPrompt,
+            Instant,
+            Instant,
+            Box<dyn FnMut(&str) + Send>,
+        ) -> Fut,
+        Fut: std::future::Future<Output = Option<String>>,
+    {
+        let first_token_deadline = arrival + ACK_LIMIT;
+        let stream_deadline = arrival + FAST_DESK_STREAM_LIMIT;
+        if !self.busy {
+            tokio::time::sleep_until(arrival + Duration::from_secs(1)).await;
+        }
+        let Some((prompt, observed_launch)) = history.reader().ok().and_then(|db| {
+            if project(&db, Some(self.task), Some(drafts), None)
+                .ok()?
+                .is_empty()
+            {
+                return None;
+            }
+            let (raw_text, saved_launch): (String, Option<String>) = db
+                .query_row(
+                    "SELECT substr(j.text,1,640), s.observed_launch
+                     FROM task_status s JOIN journal j ON j.id=s.task
+                     WHERE s.task=?1 AND s.revision=?2",
+                    params![self.task, self.revision],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .ok()?;
+            let ctx = build_quick_answer_prompt(&db, &self.bot, &raw_text, self.busy)?;
+            Some((ctx, self.launch.clone().or(saved_launch)))
+        }) else {
+            return;
+        };
+        if Instant::now() >= first_token_deadline {
+            return;
+        }
+        let draft_id = format!("fast-desk-{}-r{}", self.task, self.revision);
+        let history_cb = history.clone();
+        let drafts_cb = drafts.clone();
+        let launch_cb = observed_launch.clone();
+        let draft_id_cb = draft_id.clone();
+        let task_id = self.task;
+        let revision = self.revision.clone();
+        let published = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let published_cb = published.clone();
+        let on_delta: Box<dyn FnMut(&str) + Send> = Box::new(move |text: &str| {
+            let Some(ref key) = launch_cb else {
+                return;
+            };
+            let safe = sanitize_quick_answer(text);
+            if safe.is_empty() {
+                if published_cb.swap(false, std::sync::atomic::Ordering::AcqRel) {
+                    drafts_cb.clear_fast_draft_if_id(key, &draft_id_cb);
+                }
+                return;
+            }
+            let still_active = history_cb.reader().ok().is_some_and(|db| {
+                db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM task_status WHERE task=?1 AND revision=?2)",
+                    params![task_id, revision],
+                    |r| r.get::<_, bool>(0),
+                )
+                .unwrap_or(false)
+                    && project(&db, Some(task_id), Some(&drafts_cb), None)
+                        .is_ok_and(|rows| !rows.is_empty())
+            });
+            if !still_active {
+                published_cb.store(false, std::sync::atomic::Ordering::Release);
+                drafts_cb.clear_fast_draft_if_id(key, &draft_id_cb);
+                return;
+            }
+            if !drafts_cb.has_agent_draft(key).unwrap_or(false) {
+                published_cb.store(true, std::sync::atomic::Ordering::Release);
+                drafts_cb.set_fast_draft(key, &draft_id_cb, &safe);
+            }
+        });
+        let result = streamer(
+            history.file().to_path_buf(),
+            prompt,
+            first_token_deadline,
+            stream_deadline,
+            on_delta,
+        )
+        .await;
+        let Some(answer) = result
+            .map(|s| sanitize_quick_answer(&s))
+            .filter(|s| !s.is_empty())
+        else {
+            if published.swap(false, std::sync::atomic::Ordering::AcqRel)
+                && let Some(ref key) = observed_launch
+            {
+                drafts.clear_fast_draft_if_id(key, &draft_id);
+            }
+            return;
+        };
+        let still_active = history.reader().ok().is_some_and(|db| {
+            db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM task_status WHERE task=?1 AND revision=?2)",
+                params![self.task, self.revision],
+                |r| r.get::<_, bool>(0),
+            )
+            .unwrap_or(false)
+                && project(&db, Some(self.task), Some(drafts), None)
+                    .is_ok_and(|rows| !rows.is_empty())
+        });
+        if !still_active {
+            if let Some(ref key) = observed_launch {
+                drafts.clear_fast_draft_if_id(key, &draft_id);
+            }
+            return;
+        }
+        if let Some(ref key) = observed_launch
+            && !drafts.has_agent_draft(key).unwrap_or(false)
+        {
+            drafts.set_fast_draft(key, &draft_id, &answer);
+        }
+        let ack_line = memory::one_line(&answer, 240);
+        if let Ok(db) = crate::history::connect(history.file(), Duration::ZERO)
+            && project(&db, Some(self.task), Some(drafts), None).is_ok_and(|rows| !rows.is_empty())
+            && db
+                .execute(
+                    "UPDATE task_status SET ack=?3 WHERE task=?1 AND revision=?2 AND ack IS NULL",
+                    params![self.task, self.revision, ack_line],
+                )
+                .ok()
+                == Some(1)
+        {
+            history.notify_changed();
+        }
+    }
 }
 
 fn active(agent: &crate::core::Terminal) -> bool {
@@ -3305,7 +3452,8 @@ pub(crate) fn observed_start(history: &History, task: i64) {
     if let Ok(db) = crate::history::connect(history.file(), Duration::ZERO) {
         let changed = db.execute(
             "UPDATE task_status SET state='working'
-            WHERE task=?1 OR task IN (SELECT task FROM person_turn_members WHERE lead=?1)",
+            WHERE (task=?1 OR task IN (SELECT task FROM person_turn_members WHERE lead=?1))
+              AND state NOT IN ('steer_requested', 'steer_accepted')",
             [task],
         );
         if changed.is_ok_and(|n| n > 0) { history.notify_changed(); }
@@ -3359,7 +3507,7 @@ fn project(
                 .preview(key)
                 .ok()
                 .and_then(|p| p.draft)
-                .is_some_and(|d| !d.text.trim().is_empty())
+                .is_some_and(|d| !d.text.trim().is_empty() && !d.id.starts_with("fast-desk-"))
         {
             continue;
         }
@@ -3372,7 +3520,9 @@ fn project(
             _ if waiting && matches!(delivery.as_str(), "pending" | "sent") => {
                 ("awaiting_approval", "Waiting for approval.")
             }
-            "working" if launch.is_some() => ("working", "Working on your message."),
+            // Monotonic state progression: once a task has started working, never flicker
+            // backward to `received` mid-turn even if `session_active_task` advances or lags.
+            "working" => ("working", "Working on your message."),
             "queued_behind_active_work" if delivery == "pending" => {
                 ("queued_behind_active_work", "Queued behind active work.")
             }
@@ -3481,8 +3631,8 @@ fn subscription_enabled(path: &Path, env: impl Fn(&str) -> Option<String>) -> bo
         .all(|name| env(name).is_none_or(|v| v.is_empty()))
 }
 
-// Only a closed vocabulary reaches the UI. Never render model prose, actions,
-// instructions, an inferred approval or a claimed result.
+// Only a closed vocabulary reaches the UI in the legacy receipt classifier.
+#[cfg(test)]
 fn receipt_line(token: &str) -> Option<&'static str> {
     match token.trim() {
         "QUESTION" => Some("I received your question."),
@@ -3492,6 +3642,7 @@ fn receipt_line(token: &str) -> Option<&'static str> {
     }
 }
 
+#[cfg(test)]
 async fn subscription_ack(path: &Path, message: &str) -> Option<&'static str> {
     let env = |k: &str| std::env::var_os(k).map(|s| s.to_string_lossy().into_owned());
     if !subscription_enabled(path, env) {
@@ -3517,6 +3668,725 @@ async fn subscription_ack(path: &Path, message: &str) -> Option<&'static str> {
     receipt_line(&result)
 }
 
+const FAST_DESK_STREAM_LIMIT: Duration = Duration::from_secs(6);
+const FAST_DESK_MAX_ANSWER_BYTES: usize = 480;
+#[cfg(not(test))]
+const WARM_ACP_IDLE_TTL: Duration = Duration::from_secs(5 * 60);
+const WARM_ACP_REAP_INTERVAL: Duration = Duration::from_secs(60);
+
+struct QuickAnswerPrompt {
+    system: String,
+    user: String,
+}
+
+fn build_quick_answer_prompt(
+    db: &Connection,
+    bot_id: &str,
+    raw_user_message: &str,
+    busy: bool,
+) -> Option<QuickAnswerPrompt> {
+    let clean_msg = redact_output(raw_user_message, "").trim().to_owned();
+    if clean_msg.is_empty() || crate::quick_ack::leaks_secret(&clean_msg, &[]) {
+        return None;
+    }
+    let bot_id_lc = bot_id.to_ascii_lowercase();
+    let bot = bots::one(db, &bot_id_lc).ok().flatten();
+    let bot_name = bot
+        .as_ref()
+        .map(|b| memory::one_line(&b.name, 64))
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "Assistant".to_owned());
+    let bot_key = bot.as_ref().map(|b| b.id.as_str()).unwrap_or(bot_id_lc.as_str());
+    let agent_name = bot.as_ref().map(|b| b.agent_name.as_str()).unwrap_or("");
+    let mut recent = Vec::new();
+    if let Ok(mut stmt) = db.prepare_cached(
+        "SELECT kind, text FROM (
+            SELECT j.id, j.kind, j.text FROM journal j
+            WHERE ((?1 != '' AND j.parent_bot_id = ?1)
+                   OR (j.parent_bot_id IS NULL AND ?2 != '' AND j.agent = ?2)
+                   OR (j.parent_bot_id IS NULL AND ?1 != '' AND j.reply_for IS NOT NULL AND EXISTS (
+                       SELECT 1 FROM journal p
+                       WHERE p.launch_key = j.reply_for
+                         AND p.parent_bot_id = ?1
+                         AND NOT EXISTS (SELECT 1 FROM helpers h WHERE h.launch = p.id)
+                   )))
+              AND (j.kind = 'reply' OR (j.kind = 'task' AND j.state = 'sent'))
+              AND j.detail IS NOT 'fast_desk'
+              AND length(trim(j.text)) > 0
+              AND NOT EXISTS (SELECT 1 FROM helpers h WHERE h.launch = j.id)
+              AND (j.reply_for IS NULL OR NOT EXISTS (
+                  SELECT 1 FROM journal hl
+                  WHERE hl.launch_key = j.reply_for
+                    AND (EXISTS (SELECT 1 FROM helpers h WHERE h.launch = hl.id)
+                         OR (hl.parent_bot_id IS NOT NULL AND ?1 != '' AND hl.parent_bot_id != ?1))
+              ))
+              AND (j.address IS NULL OR j.created_ms IS NULL OR NOT EXISTS (
+                  SELECT 1 FROM journal hl
+                  WHERE hl.launch_key IS NOT NULL
+                    AND hl.core_id = j.core_id
+                    AND hl.address = j.address
+                    AND hl.created_ms = j.created_ms
+                    AND (EXISTS (SELECT 1 FROM helpers h WHERE h.launch = hl.id)
+                         OR (hl.parent_bot_id IS NOT NULL AND ?1 != '' AND hl.parent_bot_id != ?1))
+              ))
+            ORDER BY j.id DESC
+            LIMIT 6
+         ) ORDER BY id ASC",
+    ) && let Ok(rows) = stmt.query_map(params![bot_key, agent_name], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+    }) {
+        for row in rows.flatten() {
+            let role = if row.0 == "task" { "User" } else { "Bot" };
+            let snippet = memory::one_line(&redact_output(&row.1, ""), 180);
+            if !snippet.is_empty() && !crate::quick_ack::leaks_secret(&snippet, &[]) {
+                recent.push(format!("{role}: {snippet}"));
+            }
+        }
+    }
+    let status_note = if busy {
+        "The main bot is currently busy finishing an earlier turn."
+    } else {
+        "The main bot is preparing a full response."
+    };
+    let system = format!(
+        "You are the Fast Front Desk responder for bot \"{bot_name}\". {status_note} \
+         Give an immediate, concise, natural visible answer (1-2 sentences, under 220 chars) using ONLY the supplied context. \
+         If the user's message is a simple question, greeting, or quick check that can be answered directly from context, answer it directly. \
+         Otherwise briefly acknowledge what they asked and note that the full turn will handle it right after the current step. \
+         NEVER call tools, NEVER claim you ran commands or edited files, and NEVER invent facts."
+    );
+    let mut user = String::new();
+    if !recent.is_empty() {
+        user.push_str("Recent conversation:\n");
+        for line in recent {
+            user.push_str(&line);
+            user.push('\n');
+        }
+        user.push('\n');
+    }
+    user.push_str("Current user message (JSON string):\n");
+    user.push_str(&json!(clean_msg).to_string());
+    Some(QuickAnswerPrompt { system, user })
+}
+
+fn sanitize_quick_answer(raw: &str) -> String {
+    let redacted = redact_output(raw, "");
+    let trimmed = redacted.trim();
+    if trimmed.is_empty() || crate::quick_ack::leaks_secret(trimmed, &[]) {
+        return String::new();
+    }
+    if trimmed.len() <= FAST_DESK_MAX_ANSWER_BYTES {
+        return trimmed.to_owned();
+    }
+    let mut end = FAST_DESK_MAX_ANSWER_BYTES;
+    while end > 0 && !trimmed.is_char_boundary(end) {
+        end -= 1;
+    }
+    trimmed[..end].trim_end().to_owned()
+}
+
+fn warm_acp_command(
+    binary: &Path,
+    workspace: &Path,
+    private_home: &Path,
+    temp_dir: &Path,
+    inherited: impl IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
+) -> tokio::process::Command {
+    let mut command = tokio::process::Command::new(binary);
+    command
+        .current_dir(workspace)
+        .args(["acp", "--stdio"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true);
+    // Preserve fix-p0-agy-oauth guards: isolated HOME with copied OAuth token files,
+    // forced file token storage, and BROWSER=/usr/bin/true so OAuth never pops a browser.
+    command
+        .env_clear()
+        .envs(crate::quick_ack::environment(
+            crate::quick_ack::Runner::Antigravity,
+            inherited,
+            &[],
+            &Default::default(),
+            temp_dir,
+            None,
+        ))
+        .env("HOME", private_home)
+        .env("AGY_RAW", "1")
+        .env("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "1")
+        .env("BROWSER", "/usr/bin/true");
+    command
+}
+
+fn select_fast_acp_options(
+    session_result: &Value,
+    preferred_model: &str,
+) -> (Option<String>, Option<String>) {
+    let options = match session_result["configOptions"].as_array() {
+        Some(opts) => opts,
+        None => return (None, None),
+    };
+    let find_values = |id: &str| -> Vec<String> {
+        options
+            .iter()
+            .find(|c| c["id"] == id)
+            .and_then(|c| c["options"].as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|o| o["value"].as_str().map(str::to_owned))
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let models = find_values("model");
+    let efforts = find_values("thought_level");
+
+    let (pref_base, pref_tier) = if !preferred_model.is_empty() {
+        if let Some((base, tier @ ("low" | "medium" | "high" | "xhigh"))) =
+            preferred_model.rsplit_once('-')
+        {
+            (Some(base), Some(tier))
+        } else {
+            (Some(preferred_model), None)
+        }
+    } else {
+        (None, None)
+    };
+
+    let chosen_model = pref_base
+        .and_then(|b| models.iter().find(|m| m.as_str() == b).cloned())
+        .or_else(|| {
+            // Prefer the fastest flat-rate Antigravity model (hydrogen / flash) when available.
+            models
+                .iter()
+                .find(|m| m.eq_ignore_ascii_case("gemini-4-hydrogen"))
+                .or_else(|| models.iter().find(|m| m.to_ascii_lowercase().contains("hydrogen")))
+                .or_else(|| models.iter().find(|m| m.to_ascii_lowercase().contains("flash")))
+                .cloned()
+        });
+
+    let chosen_effort = if efforts.iter().any(|e| e == "low") {
+        Some("low".to_owned())
+    } else {
+        pref_tier.and_then(|t| efforts.iter().find(|e| e.as_str() == t).cloned())
+    };
+    (chosen_model, chosen_effort)
+}
+
+fn extract_acp_message_chunk(frame: &Value, session: &str) -> Option<String> {
+    if frame["jsonrpc"] != "2.0"
+        || frame["method"] != "session/update"
+        || frame["params"]["sessionId"] != session
+    {
+        return None;
+    }
+    let update = &frame["params"]["update"];
+    if update["sessionUpdate"] != "agent_message_chunk" {
+        return None;
+    }
+    if let Some(s) = update["content"]["text"]
+        .as_str()
+        .or_else(|| update["delta"].as_str())
+        .or_else(|| update["text"].as_str())
+    {
+        return (!s.is_empty()).then(|| s.to_owned());
+    }
+    if let Some(blocks) = update["content"].as_array() {
+        let mut out = String::new();
+        for block in blocks {
+            if let Some(s) = block["text"].as_str() {
+                out.push_str(s);
+            }
+        }
+        return (!out.is_empty()).then_some(out);
+    }
+    None
+}
+
+enum AcpRequestError {
+    /// Transport, framing, or I/O failure: the JSON-RPC stream may be broken or out of sync.
+    Io(std::io::Error),
+    /// Server replied to our request ID with a JSON-RPC `error` object: the stream stayed synchronized.
+    RpcError,
+}
+
+struct WarmAcpWorker {
+    // Drop handles and kill child BEFORE removing `_private_home` (OAuth token files) and `_workspace`.
+    stdin: tokio::process::ChildStdin,
+    stdout: tokio::io::Lines<tokio::io::BufReader<tokio::process::ChildStdout>>,
+    child: tokio::process::Child,
+    _private_home: Option<tempfile::TempDir>,
+    _workspace: tempfile::TempDir,
+    workspace_path: String,
+    binary: std::path::PathBuf,
+    next_id: u64,
+    last_used: Instant,
+}
+
+impl Drop for WarmAcpWorker {
+    fn drop(&mut self) {
+        let _ = self.child.start_kill();
+    }
+}
+
+impl WarmAcpWorker {
+    async fn send_frame(&mut self, frame: &Value) -> std::io::Result<()> {
+        use tokio::io::AsyncWriteExt;
+        self.stdin
+            .write_all(format!("{frame}\n").as_bytes())
+            .await?;
+        self.stdin.flush().await
+    }
+
+    async fn recv_frame(&mut self) -> std::io::Result<Value> {
+        let line = self
+            .stdout
+            .next_line()
+            .await?
+            .ok_or(std::io::ErrorKind::UnexpectedEof)?;
+        serde_json::from_str(&line).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+    }
+
+    /// Sends a JSON-RPC request and denies any server-initiated requests (such as
+    /// `session/request_permission`) fail-closed until the matching response arrives.
+    async fn request_rpc(&mut self, frame: Value) -> Result<Value, AcpRequestError> {
+        let id = frame["id"].clone();
+        self.send_frame(&frame)
+            .await
+            .map_err(AcpRequestError::Io)?;
+        loop {
+            let f = self.recv_frame().await.map_err(AcpRequestError::Io)?;
+            if f.get("method").is_some() {
+                if f.get("id").is_some() {
+                    let deny = crate::dispatch::structured::Protocol::Acp.deny(&f);
+                    self.send_frame(&deny)
+                        .await
+                        .map_err(AcpRequestError::Io)?;
+                }
+            } else if f["id"] == id {
+                if f.get("error").is_some() {
+                    return Err(AcpRequestError::RpcError);
+                }
+                return f.get("result").cloned().ok_or_else(|| {
+                    AcpRequestError::Io(std::io::Error::from(std::io::ErrorKind::InvalidData))
+                });
+            }
+        }
+    }
+
+    async fn request(&mut self, frame: Value) -> std::io::Result<Value> {
+        self.request_rpc(frame).await.map_err(|err| match err {
+            AcpRequestError::Io(e) => e,
+            AcpRequestError::RpcError => {
+                std::io::Error::other("ACP request returned error")
+            }
+        })
+    }
+
+    async fn initialize(&mut self, deadline: Instant) -> std::io::Result<()> {
+        let id = self.next_id;
+        self.next_id += 1;
+        let hello = tokio::time::timeout_at(
+            deadline,
+            self.request(json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "initialize",
+                "params": {"protocolVersion": 1, "clientCapabilities": {}}
+            })),
+        )
+        .await
+        .map_err(|_| std::io::Error::from(std::io::ErrorKind::TimedOut))??;
+        if hello["protocolVersion"] != 1 {
+            return Err(std::io::Error::from(std::io::ErrorKind::InvalidData));
+        }
+        Ok(())
+    }
+
+    #[cfg(not(test))]
+    async fn spawn_subscription(
+        binary: &Path,
+        home: &Path,
+        deadline: Instant,
+    ) -> Option<Self> {
+        use tokio::io::AsyncBufReadExt;
+        if !crate::ai_accounts::agy_signed_in(home) {
+            return None;
+        }
+        let private_home = subscription_home(home)?;
+        let hooks = private_home.path().join(".gemini/config/hooks.json");
+        std::fs::create_dir_all(hooks.parent()?).ok()?;
+        std::fs::write(
+            hooks,
+            json!({
+                "fast-desk": {
+                    "enabled": true,
+                    "PreToolUse": [{
+                        "matcher": "*",
+                        "hooks": [{
+                            "type": "command",
+                            "command": "/usr/bin/printf '%s' '{\"decision\":\"deny\",\"reason\":\"Fast Front Desk only uses the supplied context.\"}'",
+                            "timeout": 1
+                        }]
+                    }]
+                }
+            })
+            .to_string(),
+        )
+        .ok()?;
+        let workspace = tempfile::tempdir().ok()?;
+        let workspace_canon = workspace.path().canonicalize().ok()?;
+        let workspace_path = workspace_canon.to_str()?.to_owned();
+        let mut cmd = warm_acp_command(
+            binary,
+            &workspace_canon,
+            private_home.path(),
+            workspace.path(),
+            std::env::vars_os(),
+        );
+        let mut child = cmd.spawn().ok()?;
+        let stdin = child.stdin.take()?;
+        let stdout = tokio::io::BufReader::new(child.stdout.take()?).lines();
+        let mut worker = Self {
+            _private_home: Some(private_home),
+            _workspace: workspace,
+            workspace_path,
+            binary: binary.to_path_buf(),
+            child,
+            stdin,
+            stdout,
+            next_id: 1,
+            last_used: Instant::now(),
+        };
+        worker.initialize(deadline).await.ok()?;
+        worker.last_used = Instant::now();
+        Some(worker)
+    }
+
+    #[cfg(test)]
+    async fn spawn_custom(
+        mut cmd: tokio::process::Command,
+        binary: std::path::PathBuf,
+        deadline: Instant,
+    ) -> std::io::Result<Self> {
+        use tokio::io::AsyncBufReadExt;
+        let workspace = tempfile::tempdir()?;
+        let workspace_path = workspace.path().to_string_lossy().into_owned();
+        cmd.stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true);
+        let mut child = cmd.spawn()?;
+        let stdin = child.stdin.take().ok_or(std::io::ErrorKind::BrokenPipe)?;
+        let stdout = tokio::io::BufReader::new(
+            child.stdout.take().ok_or(std::io::ErrorKind::BrokenPipe)?,
+        )
+        .lines();
+        let mut worker = Self {
+            _private_home: None,
+            _workspace: workspace,
+            workspace_path,
+            binary,
+            child,
+            stdin,
+            stdout,
+            next_id: 1,
+            last_used: Instant::now(),
+        };
+        worker.initialize(deadline).await?;
+        worker.last_used = Instant::now();
+        Ok(worker)
+    }
+
+    fn is_alive(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(None))
+    }
+
+    async fn stream_turn(
+        &mut self,
+        prompt: &QuickAnswerPrompt,
+        preferred_model: &str,
+        first_token_deadline: Instant,
+        stream_deadline: Instant,
+        on_delta: &mut (dyn FnMut(&str) + Send),
+    ) -> std::io::Result<String> {
+        let new_id = self.next_id;
+        self.next_id += 1;
+        let session_result = tokio::time::timeout_at(
+            first_token_deadline,
+            self.request(json!({
+                "jsonrpc": "2.0",
+                "id": new_id,
+                "method": "session/new",
+                "params": {"cwd": self.workspace_path, "mcpServers": []}
+            })),
+        )
+        .await
+        .map_err(|_| std::io::Error::from(std::io::ErrorKind::TimedOut))??;
+        let session = session_result["sessionId"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::InvalidData))?
+            .to_owned();
+
+        let (chosen_model, chosen_effort) =
+            select_fast_acp_options(&session_result, preferred_model);
+        for (config_id, value) in [("model", chosen_model), ("thought_level", chosen_effort)] {
+            if let Some(val) = value {
+                let cfg_id = self.next_id;
+                self.next_id += 1;
+                match tokio::time::timeout_at(
+                    first_token_deadline,
+                    self.request_rpc(json!({
+                        "jsonrpc": "2.0",
+                        "id": cfg_id,
+                        "method": "session/set_config_option",
+                        "params": {"sessionId": session, "configId": config_id, "value": val}
+                    })),
+                )
+                .await
+                {
+                    Ok(Ok(_)) | Ok(Err(AcpRequestError::RpcError)) => {}
+                    Ok(Err(AcpRequestError::Io(e))) => return Err(e),
+                    Err(_) => return Err(std::io::Error::from(std::io::ErrorKind::TimedOut)),
+                }
+            }
+        }
+
+        let prompt_id = self.next_id;
+        self.next_id += 1;
+        let full_prompt = format!("{}\n\n{}", prompt.system, prompt.user);
+        self.send_frame(&json!({
+            "jsonrpc": "2.0",
+            "id": prompt_id,
+            "method": "session/prompt",
+            "params": {"sessionId": session, "prompt": [{"type": "text", "text": full_prompt}]}
+        }))
+        .await?;
+
+        let mut accumulated = String::new();
+        let mut got_token = false;
+        let mut emitted_delta = false;
+        loop {
+            let active_deadline = if got_token {
+                stream_deadline
+            } else {
+                first_token_deadline
+            };
+            let frame = match tokio::time::timeout_at(active_deadline, self.recv_frame()).await {
+                Ok(Ok(f)) => f,
+                Ok(Err(e)) => return Err(e),
+                Err(_) => {
+                    let _ = tokio::time::timeout(
+                        Duration::from_millis(100),
+                        self.send_frame(&json!({
+                            "jsonrpc": "2.0",
+                            "method": "session/cancel",
+                            "params": {"sessionId": session}
+                        })),
+                    )
+                    .await;
+                    return Err(std::io::Error::from(std::io::ErrorKind::TimedOut));
+                }
+            };
+            if frame.get("method").is_some() && frame.get("id").is_some() {
+                let deny = crate::dispatch::structured::Protocol::Acp.deny(&frame);
+                self.send_frame(&deny).await?;
+                continue;
+            }
+            if let Some(chunk) = extract_acp_message_chunk(&frame, &session) {
+                if accumulated.len() >= FAST_DESK_MAX_ANSWER_BYTES {
+                    continue;
+                }
+                let prev_len = accumulated.len();
+                let remaining = FAST_DESK_MAX_ANSWER_BYTES - accumulated.len();
+                if chunk.len() <= remaining {
+                    accumulated.push_str(&chunk);
+                } else {
+                    let mut end = remaining;
+                    while end > 0 && !chunk.is_char_boundary(end) {
+                        end -= 1;
+                    }
+                    accumulated.push_str(&chunk[..end]);
+                }
+                if accumulated.len() == prev_len {
+                    continue;
+                }
+                let safe = sanitize_quick_answer(&accumulated);
+                if !safe.is_empty() {
+                    got_token = true;
+                    emitted_delta = true;
+                    on_delta(&safe);
+                } else if emitted_delta {
+                    emitted_delta = false;
+                    on_delta("");
+                }
+                continue;
+            }
+            if frame.get("method").is_none() && frame["id"] == prompt_id {
+                if frame.get("error").is_some() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::Other,
+                        "ACP prompt error",
+                    ));
+                }
+                self.last_used = Instant::now();
+                return Ok(sanitize_quick_answer(&accumulated));
+            }
+        }
+    }
+}
+
+struct WarmAcpPool {
+    worker: tokio::sync::Mutex<Option<WarmAcpWorker>>,
+    idle_ttl: Duration,
+    reaper_started: std::sync::atomic::AtomicBool,
+}
+
+impl WarmAcpPool {
+    fn new(idle_ttl: Duration) -> Self {
+        Self {
+            worker: tokio::sync::Mutex::new(None),
+            idle_ttl,
+            reaper_started: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    fn ensure_reaper(self: &std::sync::Arc<Self>) {
+        if self
+            .reaper_started
+            .swap(true, std::sync::atomic::Ordering::AcqRel)
+        {
+            return;
+        }
+        let pool = std::sync::Arc::clone(self);
+        let interval_dur = self.idle_ttl.min(WARM_ACP_REAP_INTERVAL);
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(interval_dur);
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                tick.tick().await;
+                pool.reap_if_idle().await;
+            }
+        });
+    }
+
+    async fn reap_if_idle(&self) -> bool {
+        let Ok(mut slot) = self.worker.try_lock() else {
+            return false;
+        };
+        if let Some(worker) = slot.as_mut()
+            && (!worker.is_alive() || worker.last_used.elapsed() >= self.idle_ttl)
+        {
+            *slot = None;
+            return true;
+        }
+        false
+    }
+
+    async fn stream_with_spawn<F, Fut>(
+        self: &std::sync::Arc<Self>,
+        binary: &Path,
+        preferred_model: &str,
+        prompt: &QuickAnswerPrompt,
+        first_token_deadline: Instant,
+        stream_deadline: Instant,
+        on_delta: &mut (dyn FnMut(&str) + Send),
+        spawn: F,
+    ) -> Option<String>
+    where
+        F: FnOnce(Instant) -> Fut,
+        Fut: std::future::Future<Output = Option<WarmAcpWorker>>,
+    {
+        self.ensure_reaper();
+        let mut slot = tokio::time::timeout_at(first_token_deadline, self.worker.lock())
+            .await
+            .ok()?;
+        let need_spawn = match slot.as_mut() {
+            Some(w) if w.binary == binary && w.last_used.elapsed() < self.idle_ttl => {
+                if w.is_alive() {
+                    false
+                } else {
+                    *slot = None;
+                    true
+                }
+            }
+            _ => {
+                *slot = None;
+                true
+            }
+        };
+        if need_spawn {
+            let worker = spawn(first_token_deadline).await?;
+            *slot = Some(worker);
+        }
+        let worker = slot.as_mut()?;
+        match worker
+            .stream_turn(
+                prompt,
+                preferred_model,
+                first_token_deadline,
+                stream_deadline,
+                on_delta,
+            )
+            .await
+        {
+            Ok(text) => Some(text),
+            Err(_) => {
+                // Drop unhealthy or out-of-sync worker so the next call spawns cleanly.
+                *slot = None;
+                None
+            }
+        }
+    }
+}
+
+#[cfg(not(test))]
+fn shared_warm_acp() -> &'static std::sync::Arc<WarmAcpPool> {
+    static POOL: std::sync::OnceLock<std::sync::Arc<WarmAcpPool>> = std::sync::OnceLock::new();
+    POOL.get_or_init(|| std::sync::Arc::new(WarmAcpPool::new(WARM_ACP_IDLE_TTL)))
+}
+
+#[cfg(not(test))]
+async fn warm_subscription_quick_answer(
+    path: std::path::PathBuf,
+    prompt: QuickAnswerPrompt,
+    first_token_deadline: Instant,
+    stream_deadline: Instant,
+    mut on_delta: Box<dyn FnMut(&str) + Send>,
+) -> Option<String> {
+    let env = |k: &str| std::env::var_os(k).map(|s| s.to_string_lossy().into_owned());
+    if !subscription_enabled(&path, env) {
+        return None;
+    }
+    let home = std::path::PathBuf::from(std::env::var_os("HOME")?);
+    if !crate::ai_accounts::agy_signed_in(&home) {
+        return None;
+    }
+    let configured = std::env::var_os("SWARMHUB_ANTIGRAVITY_BIN");
+    let binary =
+        crate::service::subscription_antigravity(&home, configured.as_deref().map(Path::new))?;
+    let preferred_model = resolve_subscription_model(&path, env).unwrap_or_default();
+    if !preferred_model.is_empty() && !ModelAgent::Antigravity.accepts(&preferred_model) {
+        return None;
+    }
+    let binary_for_spawn = binary.clone();
+    shared_warm_acp()
+        .stream_with_spawn(
+            &binary,
+            &preferred_model,
+            &prompt,
+            first_token_deadline,
+            stream_deadline,
+            on_delta.as_mut(),
+            |deadline| async move {
+                WarmAcpWorker::spawn_subscription(&binary_for_spawn, &home, deadline).await
+            },
+        )
+        .await
+}
+
 impl TaskStatus {
     pub(crate) fn resume(
         w: &Workspace,
@@ -3534,6 +4404,7 @@ impl TaskStatus {
                         bot: r.get(0)?,
                         revision: r.get(1)?,
                         busy: active(agent),
+                        launch: agent.launch_key().map(str::to_owned),
                     })
                 },
             )
@@ -3801,5 +4672,598 @@ mod status_tests {
         s.run(&h, &Drafts::default(), Instant::now(), subscription_ack)
             .await;
         assert_eq!(current(&h), initial);
+    }
+
+    #[test]
+    fn warm_acp_command_enforces_oauth_guards_and_strips_api_keys() {
+        let ws = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let inherited = [
+            ("PATH", "/usr/bin:/bin"),
+            ("BROWSER", "/usr/bin/open"),
+            ("GEMINI_API_KEY", "secret-gemini"),
+            ("OPENAI_API_KEY", "secret-openai"),
+            ("ANTHROPIC_API_KEY", "secret-anthropic"),
+            ("SWARMHUB_TOKEN", "secret-token"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (std::ffi::OsString::from(k), std::ffi::OsString::from(v)));
+        let cmd = warm_acp_command(
+            Path::new("/usr/local/bin/agy"),
+            ws.path(),
+            home.path(),
+            ws.path(),
+            inherited,
+        );
+        let envs: std::collections::HashMap<String, Option<String>> = cmd
+            .as_std()
+            .get_envs()
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().into_owned(),
+                    v.map(|val| val.to_string_lossy().into_owned()),
+                )
+            })
+            .collect();
+        assert_eq!(envs.get("BROWSER").and_then(|v| v.as_deref()), Some("/usr/bin/true"));
+        assert_eq!(
+            envs.get("AGY_CLI_FORCE_FILE_TOKEN_STORAGE")
+                .and_then(|v| v.as_deref()),
+            Some("1")
+        );
+        assert_eq!(envs.get("AGY_RAW").and_then(|v| v.as_deref()), Some("1"));
+        assert_eq!(
+            envs.get("HOME").and_then(|v| v.as_deref()),
+            Some(home.path().to_string_lossy().as_ref())
+        );
+        for forbidden in [
+            "GEMINI_API_KEY",
+            "OPENAI_API_KEY",
+            "ANTHROPIC_API_KEY",
+            "SWARMHUB_TOKEN",
+        ] {
+            assert!(
+                envs.get(forbidden).and_then(|v| v.as_deref()).is_none(),
+                "{forbidden} must be stripped"
+            );
+        }
+    }
+
+    #[test]
+    fn select_fast_acp_options_and_chunk_extraction() {
+        let session = json!({
+            "sessionId": "s1",
+            "configOptions": [
+                {"id": "model", "options": [{"value": "gemini-4-neon"}, {"value": "gemini-4-hydrogen"}]},
+                {"id": "thought_level", "options": [{"value": "low"}, {"value": "high"}]}
+            ]
+        });
+        assert_eq!(
+            select_fast_acp_options(&session, ""),
+            (Some("gemini-4-hydrogen".into()), Some("low".into()))
+        );
+        assert_eq!(
+            select_fast_acp_options(&session, "gemini-4-neon-high"),
+            (Some("gemini-4-neon".into()), Some("low".into()))
+        );
+        let str_frame = json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "s1",
+                "update": {"sessionUpdate": "agent_message_chunk", "content": {"text": "Hello "}}
+            }
+        });
+        let arr_frame = json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "s1",
+                "update": {"sessionUpdate": "agent_message_chunk", "content": [{"text": "world"}, {"text": "!"}]}
+            }
+        });
+        assert_eq!(extract_acp_message_chunk(&str_frame, "s1").as_deref(), Some("Hello "));
+        assert_eq!(extract_acp_message_chunk(&arr_frame, "s1").as_deref(), Some("world!"));
+        assert_eq!(extract_acp_message_chunk(&str_frame, "other"), None);
+    }
+
+    #[tokio::test]
+    async fn warm_acp_pool_reuses_worker_denies_tools_and_reaps_idle() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("fake-acp.py");
+        let spawn_log = dir.path().join("spawns.log");
+        let deny_log = dir.path().join("denied.log");
+        std::fs::write(
+            &script,
+            format!(
+                r#"import json, os, sys
+with open({spawn_log:?}, "a") as f:
+    f.write(f"{{os.getpid()}}\n")
+for raw in sys.stdin:
+    msg = json.loads(raw)
+    m = msg.get("method")
+    mid = msg.get("id")
+    if m == "initialize":
+        print(json.dumps({{"jsonrpc":"2.0","id":mid,"result":{{"protocolVersion":1}}}}), flush=True)
+    elif m == "session/new":
+        print(json.dumps({{"jsonrpc":"2.0","id":mid,"result":{{"sessionId":"s-1","configOptions":[{{"id":"model","options":[{{"value":"gemini-4-hydrogen"}}]}},{{"id":"thought_level","options":[{{"value":"low"}}]}}]}}}}), flush=True)
+    elif m == "session/set_config_option":
+        print(json.dumps({{"jsonrpc":"2.0","id":mid,"result":{{}}}}), flush=True)
+    elif m == "session/prompt":
+        print(json.dumps({{"jsonrpc":"2.0","id":999,"method":"session/request_permission","params":{{"tool":"bash"}}}}), flush=True)
+        resp = json.loads(sys.stdin.readline())
+        with open({deny_log:?}, "a") as f:
+            f.write(json.dumps(resp) + "\n")
+        print(json.dumps({{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"s-1","update":{{"sessionUpdate":"agent_message_chunk","content":{{"text":"Quick "}}}}}}}}), flush=True)
+        print(json.dumps({{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"s-1","update":{{"sessionUpdate":"agent_message_chunk","content":[{{"text":"answer."}}]}}}}}}), flush=True)
+        print(json.dumps({{"jsonrpc":"2.0","id":mid,"result":{{"stopReason":"end_turn"}}}}), flush=True)
+"#,
+                spawn_log = spawn_log.display().to_string(),
+                deny_log = deny_log.display().to_string(),
+            ),
+        )
+        .unwrap();
+
+        let pool = std::sync::Arc::new(WarmAcpPool::new(Duration::from_millis(80)));
+        let prompt = QuickAnswerPrompt {
+            system: "sys".into(),
+            user: "hello".into(),
+        };
+        let mut deltas = Vec::new();
+        for _ in 0..2 {
+            let now = Instant::now();
+            let bin = script.clone();
+            let ans = pool
+                .stream_with_spawn(
+                    &script,
+                    "",
+                    &prompt,
+                    now + Duration::from_secs(3),
+                    now + Duration::from_secs(5),
+                    &mut |d| deltas.push(d.to_owned()),
+                    |deadline| async move {
+                        let mut cmd = tokio::process::Command::new("python3");
+                        cmd.arg(&bin);
+                        WarmAcpWorker::spawn_custom(cmd, bin, deadline).await.ok()
+                    },
+                )
+                .await;
+            assert_eq!(ans.as_deref(), Some("Quick answer."));
+        }
+        let spawns: Vec<String> = std::fs::read_to_string(&spawn_log)
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(spawns.len(), 1, "warm worker should be reused across turns");
+        assert!(deltas.iter().any(|d| d == "Quick"));
+        assert!(deltas.iter().any(|d| d == "Quick answer."));
+        let denied = std::fs::read_to_string(&deny_log).unwrap();
+        assert!(denied.contains("cancelled") || denied.contains("error"));
+
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        let _ = pool.reap_if_idle().await;
+        assert!(pool.worker.lock().await.is_none(), "idle worker should be reaped");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn run_live_streams_fast_draft_and_writes_ack() {
+        let (_dir, h, mut s) = fixture(true);
+        let key = crate::bots::testing::session(&h, "Alpha", "t1");
+        s.launch = Some(key.clone());
+        let expected_id = format!("fast-desk-{}-r{}", s.task, s.revision);
+        let drafts = Drafts::default();
+        let start = Instant::now();
+        s.run_live(&h, &drafts, start, |_path, prompt, _first, _stream, mut on_delta| async move {
+            assert!(prompt.user.contains("yes"));
+            on_delta("Working ");
+            on_delta("Working on it now.");
+            Some("Working on it now.".to_owned())
+        })
+        .await;
+        let preview = drafts.preview(&key).unwrap().draft.unwrap();
+        assert_eq!(preview.id, expected_id);
+        assert_eq!(preview.text, "Working on it now.");
+        let rows = current(&h);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["model_ack"], true);
+        assert!(rows[0]["text"].as_str().unwrap().contains("Working on it now."));
+    }
+
+    #[test]
+    fn build_quick_answer_prompt_isolates_empty_agent_and_excludes_helpers() {
+        let (_dir, history) = crate::bots::testing::journal(&["Alpha", "Beta"]);
+        let db = history.db().unwrap();
+        let alpha_agent = bots::one(&db, "alpha-id").unwrap().unwrap().agent_name;
+
+        // Alpha's own conversation (launch task + reply via reply_for + legacy reply by agent_name).
+        db.execute(
+            "INSERT INTO journal(launch_key,core_id,address,created_ms,agent,kind,state,text,at_ms,parent_bot_id)
+             VALUES('alpha-launch','core','t1',100,'alpha-rotated','task','sent','Bot user question',10,'alpha-id')",
+            [],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO journal(reply_for,core_id,address,created_ms,agent,kind,state,text,at_ms)
+             VALUES('alpha-launch','core','t1',100,'alpha-rotated','reply','received','Bot visible reply',20)",
+            [],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO journal(core_id,address,created_ms,agent,kind,state,text,at_ms)
+             VALUES('core','t0',90,?1,'reply','received','Bot agent reply',25)",
+            [&alpha_agent],
+        )
+        .unwrap();
+
+        // Helper launch, follow-up task, and replies (both with parent_bot_id and colliding agent_name).
+        let helper_launch: i64 = db
+            .query_row(
+                "INSERT INTO journal(launch_key,core_id,address,created_ms,agent,kind,state,text,at_ms,parent_bot_id)
+                 VALUES('helper-launch','core','t2',200,'easy-1-t2','task','sent','SECRET HELPER TASK',30,'alpha-id')
+                 RETURNING id",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        db.execute(
+            "INSERT INTO helpers(launch,parent_key,name,difficulty,template,model)
+             VALUES(?1,'alpha-launch','easy-1','easy','fixture','small')",
+            [helper_launch],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO journal(core_id,address,created_ms,agent,kind,state,text,at_ms,parent_bot_id)
+             VALUES('core','t2',200,'easy-1-t2','task','sent','SECRET HELPER FOLLOWUP',35,'alpha-id')",
+            [],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO journal(reply_for,core_id,address,created_ms,agent,kind,state,text,at_ms,parent_bot_id)
+             VALUES('helper-launch','core','t2',200,'easy-1-t2','reply','received','SECRET HELPER REPLY',40,'alpha-id')",
+            [],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO journal(reply_for,core_id,address,created_ms,agent,kind,state,text,at_ms)
+             VALUES('helper-launch','core','t2',200,?1,'reply','received','SECRET HELPER COLLISION',45)",
+            [&alpha_agent],
+        )
+        .unwrap();
+
+        // Another bot's row (even with colliding agent_name) and an unrelated row with empty agent name.
+        db.execute(
+            "INSERT INTO journal(core_id,agent,kind,state,text,at_ms,parent_bot_id)
+             VALUES('core',?1,'task','sent','OTHER BOT MESSAGE',50,'beta-id')",
+            [&alpha_agent],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO journal(core_id,agent,kind,state,text,at_ms)
+             VALUES('core','','reply','received','EMPTY AGENT LEAK',55)",
+            [],
+        )
+        .unwrap();
+
+        let prompt = build_quick_answer_prompt(&db, "alpha-id", "Any update?", true).unwrap();
+        assert!(prompt.user.contains("User: Bot user question"), "{}", prompt.user);
+        assert!(prompt.user.contains("Bot: Bot visible reply"), "{}", prompt.user);
+        assert!(prompt.user.contains("Bot: Bot agent reply"), "{}", prompt.user);
+        for forbidden in [
+            "SECRET HELPER TASK",
+            "SECRET HELPER FOLLOWUP",
+            "SECRET HELPER REPLY",
+            "SECRET HELPER COLLISION",
+            "OTHER BOT MESSAGE",
+            "EMPTY AGENT LEAK",
+        ] {
+            assert!(
+                !prompt.user.contains(forbidden),
+                "unexpected context leak {forbidden:?} in:\n{}",
+                prompt.user
+            );
+        }
+
+        // Unknown bot resolves empty agent_name and must never match empty-agent journal rows.
+        let unknown = build_quick_answer_prompt(&db, "unknown-bot", "Hello", false).unwrap();
+        assert!(!unknown.user.contains("EMPTY AGENT LEAK"), "{}", unknown.user);
+        assert!(!unknown.user.contains("Bot visible reply"), "{}", unknown.user);
+
+        // Registered bot with empty agent_name must also stay isolated from empty-agent rows.
+        db.execute("UPDATE bots SET agent_name='' WHERE id='alpha-id'", [])
+            .unwrap();
+        let empty_agent = build_quick_answer_prompt(&db, "alpha-id", "Hi", false).unwrap();
+        assert!(empty_agent.user.contains("User: Bot user question"), "{}", empty_agent.user);
+        assert!(empty_agent.user.contains("Bot: Bot visible reply"), "{}", empty_agent.user);
+        assert!(!empty_agent.user.contains("EMPTY AGENT LEAK"), "{}", empty_agent.user);
+    }
+
+    #[tokio::test]
+    async fn warm_acp_set_config_option_ignores_rpc_error_but_drops_on_timeout() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("fake-acp-cfg.py");
+        let spawn_log = dir.path().join("spawns.log");
+        let turn_log = dir.path().join("turns.log");
+        std::fs::write(
+            &script,
+            format!(
+                r#"import json, os, sys, time
+with open({spawn_log:?}, "a") as f:
+    f.write(f"{{os.getpid()}}\n")
+for raw in sys.stdin:
+    msg = json.loads(raw)
+    m = msg.get("method")
+    mid = msg.get("id")
+    if m == "initialize":
+        print(json.dumps({{"jsonrpc":"2.0","id":mid,"result":{{"protocolVersion":1}}}}), flush=True)
+    elif m == "session/new":
+        with open({turn_log:?}, "a") as f:
+            f.write("turn\n")
+        turn = sum(1 for _ in open({turn_log:?}))
+        print(json.dumps({{"jsonrpc":"2.0","id":mid,"result":{{"sessionId":f"s-{{turn}}","configOptions":[{{"id":"model","options":[{{"value":"gemini-4-hydrogen"}}]}}]}}}}), flush=True)
+    elif m == "session/set_config_option":
+        turn = sum(1 for _ in open({turn_log:?}))
+        if turn == 1:
+            print(json.dumps({{"jsonrpc":"2.0","id":mid,"error":{{"code":-32602,"message":"unsupported"}}}}), flush=True)
+        elif turn == 2:
+            time.sleep(5)
+        else:
+            print(json.dumps({{"jsonrpc":"2.0","id":mid,"result":{{}}}}), flush=True)
+    elif m == "session/prompt":
+        sid = msg["params"]["sessionId"]
+        print(json.dumps({{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":sid,"update":{{"sessionUpdate":"agent_message_chunk","content":{{"text":"OK"}}}}}}}}), flush=True)
+        print(json.dumps({{"jsonrpc":"2.0","id":mid,"result":{{"stopReason":"end_turn"}}}}), flush=True)
+"#,
+                spawn_log = spawn_log.display().to_string(),
+                turn_log = turn_log.display().to_string(),
+            ),
+        )
+        .unwrap();
+
+        let pool = std::sync::Arc::new(WarmAcpPool::new(Duration::from_secs(30)));
+        let prompt = QuickAnswerPrompt {
+            system: "sys".into(),
+            user: "hello".into(),
+        };
+
+        // Turn 1: JSON-RPC error on session/set_config_option is ignored and stream stays synchronized.
+        let now = Instant::now();
+        let bin = script.clone();
+        let ans1 = pool
+            .stream_with_spawn(
+                &script,
+                "",
+                &prompt,
+                now + Duration::from_secs(3),
+                now + Duration::from_secs(5),
+                &mut |_| {},
+                |deadline| async move {
+                    let mut cmd = tokio::process::Command::new("python3");
+                    cmd.arg(&bin);
+                    WarmAcpWorker::spawn_custom(cmd, bin, deadline).await.ok()
+                },
+            )
+            .await;
+        assert_eq!(ans1.as_deref(), Some("OK"));
+        assert!(pool.worker.lock().await.is_some(), "worker should remain pooled after RPC error");
+
+        // Turn 2: timeout during session/set_config_option must fail and drop the desynchronized worker.
+        let now = Instant::now();
+        let bin = script.clone();
+        let ans2 = pool
+            .stream_with_spawn(
+                &script,
+                "",
+                &prompt,
+                now + Duration::from_millis(200),
+                now + Duration::from_secs(2),
+                &mut |_| {},
+                |deadline| async move {
+                    let mut cmd = tokio::process::Command::new("python3");
+                    cmd.arg(&bin);
+                    WarmAcpWorker::spawn_custom(cmd, bin, deadline).await.ok()
+                },
+            )
+            .await;
+        assert_eq!(ans2, None);
+        assert!(pool.worker.lock().await.is_none(), "timed-out worker must be dropped");
+
+        // Turn 3: pool spawns a fresh worker cleanly.
+        let now = Instant::now();
+        let bin = script.clone();
+        let ans3 = pool
+            .stream_with_spawn(
+                &script,
+                "",
+                &prompt,
+                now + Duration::from_secs(3),
+                now + Duration::from_secs(5),
+                &mut |_| {},
+                |deadline| async move {
+                    let mut cmd = tokio::process::Command::new("python3");
+                    cmd.arg(&bin);
+                    WarmAcpWorker::spawn_custom(cmd, bin, deadline).await.ok()
+                },
+            )
+            .await;
+        assert_eq!(ans3.as_deref(), Some("OK"));
+        let spawns: Vec<String> = std::fs::read_to_string(&spawn_log)
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(spawns.len(), 2, "expected fresh spawn after timeout drop");
+    }
+
+    #[tokio::test]
+    async fn warm_acp_stream_clears_split_secret_and_skips_capped_chunks() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("fake-acp-stream.py");
+        std::fs::write(
+            &script,
+            r#"import json, sys
+for raw in sys.stdin:
+    msg = json.loads(raw)
+    m = msg.get("method")
+    mid = msg.get("id")
+    if m == "initialize":
+        print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"protocolVersion":1}}), flush=True)
+    elif m == "session/new":
+        print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"sessionId":"s-1"}}), flush=True)
+    elif m == "session/prompt":
+        text = msg["params"]["prompt"][0]["text"]
+        if "SPLIT_SECRET" in text:
+            chunks = ["Token: ghp_abc", "defgh12345", " trailing"]
+        else:
+            chunks = ["A" * 300, "B" * 300, "C" * 50, "D" * 50]
+        for c in chunks:
+            print(json.dumps({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s-1","update":{"sessionUpdate":"agent_message_chunk","content":{"text":c}}}}), flush=True)
+        print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"stopReason":"end_turn"}}), flush=True)
+"#,
+        )
+        .unwrap();
+
+        let pool = std::sync::Arc::new(WarmAcpPool::new(Duration::from_secs(30)));
+
+        // 1) Split secret across chunks: emits initial safe prefix, then immediately emits "" to clear.
+        let mut secret_deltas = Vec::new();
+        let now = Instant::now();
+        let bin = script.clone();
+        let ans = pool
+            .stream_with_spawn(
+                &script,
+                "",
+                &QuickAnswerPrompt {
+                    system: "sys".into(),
+                    user: "SPLIT_SECRET".into(),
+                },
+                now + Duration::from_secs(3),
+                now + Duration::from_secs(5),
+                &mut |d| secret_deltas.push(d.to_owned()),
+                |deadline| async move {
+                    let mut cmd = tokio::process::Command::new("python3");
+                    cmd.arg(&bin);
+                    WarmAcpWorker::spawn_custom(cmd, bin, deadline).await.ok()
+                },
+            )
+            .await;
+        assert_eq!(ans.as_deref(), Some(""));
+        assert_eq!(secret_deltas, vec!["Token: ghp_abc", ""]);
+
+        // 2) Capped answer: chunks after FAST_DESK_MAX_ANSWER_BYTES must not re-invoke on_delta.
+        let mut cap_deltas = Vec::new();
+        let now = Instant::now();
+        let bin = script.clone();
+        let ans = pool
+            .stream_with_spawn(
+                &script,
+                "",
+                &QuickAnswerPrompt {
+                    system: "sys".into(),
+                    user: "CAP_TEST".into(),
+                },
+                now + Duration::from_secs(3),
+                now + Duration::from_secs(5),
+                &mut |d| cap_deltas.push(d.len()),
+                |deadline| async move {
+                    let mut cmd = tokio::process::Command::new("python3");
+                    cmd.arg(&bin);
+                    WarmAcpWorker::spawn_custom(cmd, bin, deadline).await.ok()
+                },
+            )
+            .await;
+        assert_eq!(ans.as_deref().map(str::len), Some(FAST_DESK_MAX_ANSWER_BYTES));
+        assert_eq!(cap_deltas, vec![300, FAST_DESK_MAX_ANSWER_BYTES]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn run_live_clears_partial_draft_on_timeout_or_split_secret_and_scopes_by_revision() {
+        // (a) Streamer fails/times out after emitting a partial delta while task is still active:
+        // the truncated partial draft MUST be cleared immediately.
+        {
+            let (_dir, h, mut s) = fixture(true);
+            let key = crate::bots::testing::session(&h, "Alpha", "t1");
+            s.launch = Some(key.clone());
+            let drafts = Drafts::default();
+            let drafts_check = drafts.clone();
+            let key_check = key.clone();
+            s.run_live(&h, &drafts, Instant::now(), move |_path, _prompt, _first, _stream, mut on_delta| {
+                let drafts_check = drafts_check.clone();
+                let key_check = key_check.clone();
+                async move {
+                    on_delta("Truncated partial");
+                    assert_eq!(
+                        drafts_check.preview(&key_check).unwrap().draft.unwrap().text,
+                        "Truncated partial"
+                    );
+                    None
+                }
+            })
+            .await;
+            assert!(
+                drafts.preview(&key).unwrap().draft.is_none(),
+                "partial draft must be cleared when stream fails/times out"
+            );
+        }
+
+        // (b) Split secret clears partial draft immediately mid-stream on empty delta.
+        {
+            let (_dir, h, mut s) = fixture(true);
+            let key = crate::bots::testing::session(&h, "Alpha", "t1");
+            s.launch = Some(key.clone());
+            let drafts = Drafts::default();
+            let drafts_check = drafts.clone();
+            let key_check = key.clone();
+            s.run_live(&h, &drafts, Instant::now(), move |_path, _prompt, _first, _stream, mut on_delta| {
+                let drafts_check = drafts_check.clone();
+                let key_check = key_check.clone();
+                async move {
+                    on_delta("Token: ghp_abc");
+                    assert!(drafts_check.preview(&key_check).unwrap().draft.is_some());
+                    on_delta("");
+                    assert!(
+                        drafts_check.preview(&key_check).unwrap().draft.is_none(),
+                        "draft must be cleared immediately when chunk becomes unsafe/empty"
+                    );
+                    Some(String::new())
+                }
+            })
+            .await;
+            assert!(drafts.preview(&key).unwrap().draft.is_none());
+        }
+
+        // (c) Older revision's run_live must never clear a newer revision's fast draft.
+        {
+            let (_dir, h, mut s) = fixture(true);
+            let key = crate::bots::testing::session(&h, "Alpha", "t1");
+            s.launch = Some(key.clone());
+            let drafts = Drafts::default();
+            let task_id = s.task;
+            let newer_id = format!("fast-desk-{task_id}-rrev2");
+            let h_edit = h.clone();
+            let drafts_edit = drafts.clone();
+            let key_edit = key.clone();
+            let newer_id_cb = newer_id.clone();
+            s.run_live(&h, &drafts, Instant::now(), move |_path, _prompt, _first, _stream, mut on_delta| {
+                let h_edit = h_edit.clone();
+                let drafts_edit = drafts_edit.clone();
+                let key_edit = key_edit.clone();
+                let newer_id_cb = newer_id_cb.clone();
+                async move {
+                    on_delta("Old revision partial");
+                    h_edit
+                        .db()
+                        .unwrap()
+                        .execute("UPDATE task_status SET revision='rev2' WHERE task=?1", [task_id])
+                        .unwrap();
+                    drafts_edit.set_fast_draft(&key_edit, &newer_id_cb, "New revision answer");
+                    None
+                }
+            })
+            .await;
+            let preview = drafts.preview(&key).unwrap().draft.unwrap();
+            assert_eq!(preview.id, newer_id);
+            assert_eq!(preview.text, "New revision answer");
+        }
     }
 }
