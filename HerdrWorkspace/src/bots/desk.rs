@@ -5974,8 +5974,12 @@ Handled #47073.\n\
             .optional()
             .unwrap();
         assert_eq!(active_after_reply, None);
+        let jetclerk: Terminal = {
+            let list = terminals.lock().unwrap();
+            serde_json::from_value(list[0].clone()).unwrap()
+        };
         assert!(
-            !effectively_working(&w, &serde_json::from_value(terminals.lock().unwrap()[0].clone()).unwrap()).await,
+            !effectively_working(&w, &jetclerk).await,
             "idle agy prompt (? for shortcuts + orphaned bg /tasks footer) after reply must not report working"
         );
 
