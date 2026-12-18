@@ -32,6 +32,41 @@ struct HerdrAIRow: Equatable, Identifiable, Sendable {
 
     var canAdd = false
     var needsWorkspaceUpdate = false
+    var installedVersion: String? = nil
+    var latestVersion: String? = nil
+    var updateAvailable = false
+    var canUpdate = false
+    var updateStatus: UpdateStatus? = nil
+
+    enum UpdateStatus: Equatable, Sendable {
+        case updating
+        case updated(String)
+        case failed(String)
+    }
+
+    var isUpdating: Bool { updateStatus == .updating }
+    var canStartUpdate: Bool { canUpdate && !isUpdating && state != .working && state != .checking }
+
+    mutating func beginUpdate() {
+        updateStatus = .updating
+    }
+
+    mutating func applyUpdateResult(_ answer: HerdrClient.ServerAIs) {
+        if let updatedProgram = answer.programs.first(where: { $0.id == id }) {
+            installedVersion = updatedProgram.installedVersion ?? answer.update?.installedVersion ?? installedVersion
+            latestVersion = updatedProgram.latestVersion ?? latestVersion
+            updateAvailable = updatedProgram.updateAvailable ?? false
+            canUpdate = (answer.canUpdateAi ?? true) && (updatedProgram.canUpdate ?? canUpdate)
+        } else if let version = answer.update?.installedVersion {
+            installedVersion = version
+            updateAvailable = false
+        }
+        updateStatus = .updated(answer.update?.message ?? WizardCopy.aiUpdated(name))
+    }
+
+    mutating func failUpdate(_ message: String) {
+        updateStatus = .failed(message)
+    }
 
     mutating func recordPreparation(_ answer: HerdrClient.ServerAIs) {
         guard isCodex else { return }
@@ -42,7 +77,7 @@ struct HerdrAIRow: Equatable, Identifiable, Sendable {
     }
 
     enum Mutation: Hashable {
-        case add, install
+        case add, install, update
     }
 
     func blocking(_ mutations: Set<Mutation>) -> Self {
@@ -54,6 +89,9 @@ struct HerdrAIRow: Equatable, Identifiable, Sendable {
         if mutations.contains(.install), case .notInstalled(_, let how) = state {
             row.state = .notInstalled(canInstall: false, how: how)
             row.needsWorkspaceUpdate = true
+        }
+        if mutations.contains(.update) {
+            row.canUpdate = false
         }
         return row
     }
@@ -76,7 +114,7 @@ struct HerdrAIRow: Equatable, Identifiable, Sendable {
 
     /// The rows for a server: one per program it lists (`/api/ais`, nil from a server that predates it), then one
     /// per template it offers that none of those programs is. `accounts`: the account reading of each template.
-    static func rows(programs: [HerdrClient.ServerAIs.Program]?, offer: HerdrOffer?, accounts: [String: HerdrClient.RuntimeAccount?], failed: Set<String> = [], verifiedInstall: Bool = false, canAdd: Bool = false, missingInventoryRoute: Bool = false, inventoryReadFailed: Bool = false) -> [HerdrAIRow] {
+    static func rows(programs: [HerdrClient.ServerAIs.Program]?, offer: HerdrOffer?, accounts: [String: HerdrClient.RuntimeAccount?], failed: Set<String> = [], verifiedInstall: Bool = false, canAdd: Bool = false, canUpdateAi: Bool = false, missingInventoryRoute: Bool = false, inventoryReadFailed: Bool = false) -> [HerdrAIRow] {
         func state(template: String) -> State {
             if failed.contains(template) {
                 return .failed("Sign-in not verified. Check the connection and try again.")
@@ -95,15 +133,17 @@ struct HerdrAIRow: Equatable, Identifiable, Sendable {
             let isCodex = program.id == "codex"
             let template = isCodex ? program.templateName : program.template
             let preparationNeeded = isCodex ? program.authoritativePreparationNeeded : nil
+            let canUpdate = program.installed && canUpdateAi && program.canUpdate == true
+            let updateAvailable = program.installed && program.updateAvailable == true
             if let template { listed.insert(template) }
             if !program.installed {
                 let canInstall = verifiedInstall && program.canInstall == true
                 let how = program.manualInstallInstructions(verifiedInventory: verifiedInstall)
                 rows.append(HerdrAIRow(id: program.id, name: program.name, template: isCodex ? template : nil, state: .notInstalled(canInstall: canInstall, how: how), preparationNeeded: preparationNeeded, needsWorkspaceUpdate: !verifiedInstall || !canAdd))
             } else if let template, program.templateWritten != false, offer?.program(template) != nil || offer == nil {
-                rows.append(HerdrAIRow(id: program.id, name: program.name, template: template, state: state(template: template), preparationNeeded: preparationNeeded, canAdd: canAdd, needsWorkspaceUpdate: preparationNeeded == true && !canAdd))
+                rows.append(HerdrAIRow(id: program.id, name: program.name, template: template, state: state(template: template), preparationNeeded: preparationNeeded, canAdd: canAdd, needsWorkspaceUpdate: preparationNeeded == true && !canAdd, installedVersion: program.installedVersion, latestVersion: program.latestVersion, updateAvailable: updateAvailable, canUpdate: canUpdate))
             } else {
-                rows.append(HerdrAIRow(id: program.id, name: program.name, template: template, state: .notAdded, preparationNeeded: preparationNeeded, canAdd: canAdd, needsWorkspaceUpdate: !canAdd))
+                rows.append(HerdrAIRow(id: program.id, name: program.name, template: template, state: .notAdded, preparationNeeded: preparationNeeded, canAdd: canAdd, needsWorkspaceUpdate: !canAdd, installedVersion: program.installedVersion, latestVersion: program.latestVersion, updateAvailable: updateAvailable, canUpdate: canUpdate))
             }
         }
         for program in offer?.programs ?? [] where !listed.contains(program.template) {
@@ -145,14 +185,14 @@ struct HerdrCodexPreparation: Equatable {
 extension AppStore {
     /// Reads what the wizard's "Your AIs" step shows for `server`: its AI programs and, for each one bots can start,
     /// whether it is signed in. A server that cannot say either gets a row per program it offers.
-    func readServerAIs(on server: HerdrServer, key: String?, offer: HerdrOffer?) async -> [HerdrAIRow] {
+    func readServerAIs(on server: HerdrServer, key: String?, offer: HerdrOffer?, refresh: Bool = false) async -> [HerdrAIRow] {
         guard let client = try? herdrClient(for: server, token: key) else {
             return HerdrAIRow.rows(programs: nil, offer: offer, accounts: [:], failed: Set(offer?.programs.map(\.template) ?? []), inventoryReadFailed: true)
         }
         let inventory: HerdrClient.ServerAIs?
         let missingInventoryRoute: Bool
         do {
-            inventory = try await client.serverAIs()
+            inventory = try await client.serverAIs(refresh: refresh)
             missingInventoryRoute = false
         } catch {
             inventory = nil
@@ -179,6 +219,6 @@ extension AppStore {
             }
             return (found, failures)
         }
-        return HerdrAIRow.rows(programs: programs, offer: offer, accounts: accounts, failed: failed, verifiedInstall: inventory?.verifiedInstall == true, canAdd: inventory?.canAddAi == true, missingInventoryRoute: missingInventoryRoute, inventoryReadFailed: inventory == nil && !missingInventoryRoute)
+        return HerdrAIRow.rows(programs: programs, offer: offer, accounts: accounts, failed: failed, verifiedInstall: inventory?.verifiedInstall == true, canAdd: inventory?.canAddAi == true, canUpdateAi: inventory?.canUpdateAi == true, missingInventoryRoute: missingInventoryRoute, inventoryReadFailed: inventory == nil && !missingInventoryRoute)
     }
 }

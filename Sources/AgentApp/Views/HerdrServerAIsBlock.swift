@@ -24,6 +24,14 @@ extension HerdrClient {
             let accounts: [ManagedAccount]
         }
 
+        struct UpdateReceipt: Decodable, Sendable, Equatable {
+            let id: String
+            var previousVersion: String? = nil
+            var installedVersion: String? = nil
+            let updated: Bool
+            let message: String
+        }
+
         struct Program: Decodable, Sendable, Equatable, Identifiable {
             let id: String
             let name: String
@@ -32,6 +40,10 @@ extension HerdrClient {
             var templateWritten: Bool? = nil
             var canInstall: Bool? = nil
             var preparationNeeded: Bool? = nil
+            var installedVersion: String? = nil
+            var latestVersion: String? = nil
+            var updateAvailable: Bool? = nil
+            var canUpdate: Bool? = nil
             let how: String
             var firstTime: String? = nil
             var supportsMultipleAccounts: Bool? = nil
@@ -82,10 +94,14 @@ extension HerdrClient {
         let programs: [Program]
         var canAddAi: Bool? = nil
         var verifiedInstall: Bool? = nil
+        var canUpdateAi: Bool? = nil
         var preparation: [HerdrLocalReport.FirstTime]? = nil
+        var update: UpdateReceipt? = nil
     }
 
-    func serverAIs() async throws -> ServerAIs { try await get("/api/ais") }
+    func serverAIs(refresh: Bool = false) async throws -> ServerAIs {
+        try await get(refresh ? "/api/ais?refresh=1" : "/api/ais")
+    }
 
     func addServerAI(_ id: String) async throws -> ServerAIs {
         try await post(aiPath(id), [:], timeout: 90)
@@ -93,6 +109,10 @@ extension HerdrClient {
 
     func installServerAI(_ id: String) async throws -> ServerAIs {
         try await post(aiPath(id) + "/install", [:], timeout: 850)
+    }
+
+    func updateServerAI(_ id: String) async throws -> ServerAIs {
+        try await post(aiPath(id) + "/update", [:], timeout: 330)
     }
 
     func managedAIAccounts(_ program: String) async throws -> ServerAIs.AccountList {
@@ -186,9 +206,12 @@ struct HerdrServerAIsBlock: View {
     @State private var olderServer = false
     @State private var missingAddRoute = false
     @State private var missingInstallRoute = false
+    @State private var missingUpdateRoute = false
     @State private var scanning = false
     @State private var checkingProgramID: String?
+    @State private var updatingProgramID: String?
     @State private var checkFeedback: [String: CheckFeedback] = [:]
+    @State private var updateFeedback: [String: CheckFeedback] = [:]
     private struct SignInRequest: Equatable {
         let id = UUID()
         let template: String
@@ -202,10 +225,11 @@ struct HerdrServerAIsBlock: View {
     private var signingInTemplate: String? { signInRequest?.template }
 
     private var changing: Bool { store.serversChangingAIs.contains(server.id) }
-    private var busy: Bool { scanning || changing || changingAccount }
+    private var busy: Bool { scanning || changing || changingAccount || updatingProgramID != nil }
     private var canAdd: Bool { inventory?.canAddAi == true && !missingAddRoute }
+    private var canUpdateAI: Bool { inventory?.canUpdateAi == true && !missingUpdateRoute }
     private var needsUpdate: Bool {
-        olderServer || missingAddRoute || missingInstallRoute || (inventory.map {
+        olderServer || missingAddRoute || missingInstallRoute || missingUpdateRoute || (inventory.map {
             $0.canAddAi != true || ($0.verifiedInstall != true && $0.programs.contains { !$0.installed })
         } ?? false)
     }
@@ -215,7 +239,7 @@ struct HerdrServerAIsBlock: View {
         SettingBlock(title: "AIs on \(server.name)") {
             VStack(alignment: .leading, spacing: 12) {
                 if busy {
-                    StatusCard(kind: .working, title: changing ? "Preparing AI on \(server.name)…" : "Scanning \(server.name) for AIs…")
+                    StatusCard(kind: .working, title: updatingProgramID != nil ? "Updating AI CLI on \(server.name)…" : changing ? "Preparing AI on \(server.name)…" : "Scanning \(server.name) for AIs…")
                 }
                 if let problem {
                     StatusCard(kind: .warning, title: "AI setup on \(server.name) needs attention.", detail: problem)
@@ -229,12 +253,18 @@ struct HerdrServerAIsBlock: View {
                 } else if inventory != nil, !canAdd {
                     Text("Update the workspace on \(server.name) to register installed AIs here, then scan again.")
                         .font(.callout).foregroundStyle(.secondary)
+                } else if missingUpdateRoute {
+                    Text("Update the workspace on \(server.name) to update installed AIs here, then scan again.")
+                        .font(.callout).foregroundStyle(.secondary)
                 } else if needsUpdate {
                     Text("Update the workspace on \(server.name) to check which AIs it can install.")
                         .font(.callout).foregroundStyle(.secondary)
                 }
                 HStack {
                     Button(problem != nil || needsUpdate ? "Retry scan" : "Scan again") { scan() }.disabled(busy)
+                    if inventory != nil {
+                        Button("Check for updates") { scan(refreshVersions: true) }.disabled(busy)
+                    }
                     if needsUpdate { SettingsPaneButton(title: "Software Update…", pane: .updates) }
                     if problem != nil, let openConnection { Button("Connection Settings", action: openConnection) }
                     if server.kind == .local, !store.herdrConfigured, inventory == nil {
@@ -250,10 +280,18 @@ struct HerdrServerAIsBlock: View {
                     }
                     ForEach(programs) { program in
                         VStack(alignment: .leading, spacing: 6) {
-                            HStack {
+                            HStack(spacing: 8) {
                                 Text(program.name).font(.headline)
+                                if let version = program.installedVersion, program.installed {
+                                    Text("v\(version)")
+                                        .font(.caption.monospacedDigit())
+                                        .foregroundStyle(.secondary)
+                                }
                                 Spacer()
                                 if program.id != "gemini" { action(for: program).disabled(!inventoryCurrent) }
+                            }
+                            if program.installed, program.id != "gemini" {
+                                cliUpdateRow(for: program)
                             }
                             if !program.installed && !canInstall(program) {
                                 manualInstallation(for: program)
@@ -333,7 +371,16 @@ struct HerdrServerAIsBlock: View {
                 AccessibilityNotification.Announcement(message).post()
             }
         }
-        .onDisappear { visit = UUID(); signInRequest = nil }
+        .onChange(of: server) { _, _ in
+            visit = UUID()
+            signInRequest = nil
+            resetUpdateState()
+        }
+        .onDisappear {
+            visit = UUID()
+            signInRequest = nil
+            resetUpdateState()
+        }
         .task(id: changing) {
             if store.launchWorkEnabled, !changing, !inventoryCurrent, problem == nil, !olderServer {
                 await refresh(ticket: visit)
@@ -508,9 +555,85 @@ struct HerdrServerAIsBlock: View {
         return template.error == nil
     }
 
-    private func scan() {
+    @ViewBuilder private func cliUpdateRow(for program: HerdrClient.ServerAIs.Program) -> some View {
+        if updatingProgramID == program.id {
+            HStack(spacing: 6) {
+                ProgressView().controlSize(.small)
+                Text("Updating \(program.name)… Active bot sessions stay running.")
+                    .font(.callout).foregroundStyle(.secondary)
+            }
+        } else if program.updateAvailable == true, let installed = program.installedVersion, let latest = program.latestVersion {
+            HStack(spacing: 8) {
+                Label("Update available: \(installed) → \(latest)", systemImage: "arrow.down.circle")
+                    .font(.callout.weight(.medium))
+                    .foregroundStyle(AppColor.plum)
+                Spacer(minLength: 4)
+                if canUpdateAI, program.canUpdate == true {
+                    Button("Update") { updateCLI(program) }
+                        .controlSize(.small)
+                        .disabled(busy || !inventoryCurrent)
+                }
+            }
+        }
+        if let feedback = updateFeedback[program.id] {
+            Label(feedback.message, systemImage: feedback.found ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+                .font(.callout)
+                .foregroundStyle(feedback.found ? AppColor.good : AppColor.caution)
+                .fixedSize(horizontal: false, vertical: true)
+                .textSelection(.enabled)
+        }
+    }
+
+    private func scan(refreshVersions: Bool = false) {
         let ticket = visit
-        Task { await refresh(ticket: ticket) }
+        Task { await refresh(ticket: ticket, refreshVersions: refreshVersions) }
+    }
+
+    private func resetUpdateState() {
+        updatingProgramID = nil
+        updateFeedback = [:]
+        missingUpdateRoute = false
+    }
+
+    private func updateCLI(_ program: HerdrClient.ServerAIs.Program) {
+        guard !busy, canUpdateAI, program.canUpdate == true else { return }
+        let ticket = visit
+        let serverID = server.id
+        store.serversChangingAIs.insert(serverID)
+        updatingProgramID = program.id
+        problem = nil
+        receipt = nil
+        updateFeedback.removeValue(forKey: program.id)
+        Task {
+            defer {
+                store.serversChangingAIs.remove(serverID)
+                if isCurrent(ticket), updatingProgramID == program.id {
+                    updatingProgramID = nil
+                }
+            }
+            do {
+                var client = try store.herdrClient(for: server)
+                client.beforeMutation = {
+                    guard isCurrent(ticket) else { throw CancellationError() }
+                }
+                let answer = try await client.updateServerAI(program.id)
+                guard isCurrent(ticket) else { return }
+                takeInventory(answer)
+                try? await refreshWorkspaceAndAccounts(using: client, ticket: ticket)
+                guard isCurrent(ticket) else { return }
+                store.serverAIRevision += 1
+                let message = answer.update?.message ?? "Updated \(program.name)."
+                updateFeedback[program.id] = CheckFeedback(found: true, message: message)
+            } catch {
+                guard isCurrent(ticket) else { return }
+                if (error as? HerdrClient.Failure)?.isMissingAIMutationRoute == true {
+                    missingUpdateRoute = true
+                    updateFeedback[program.id] = CheckFeedback(found: false, message: "CLI updates require a newer workspace version on \(server.name).")
+                } else {
+                    updateFeedback[program.id] = CheckFeedback(found: false, message: error.localizedDescription)
+                }
+            }
+        }
     }
 
     private func checkInstallation(for program: HerdrClient.ServerAIs.Program) {
@@ -527,7 +650,7 @@ struct HerdrServerAIsBlock: View {
         !Task.isCancelled && visit == ticket && store.theHerdrServer == server
     }
 
-    private func refresh(ticket: UUID, program: HerdrClient.ServerAIs.Program? = nil, install: Bool = false, checkingProgram: HerdrClient.ServerAIs.Program? = nil) async {
+    private func refresh(ticket: UUID, program: HerdrClient.ServerAIs.Program? = nil, install: Bool = false, checkingProgram: HerdrClient.ServerAIs.Program? = nil, refreshVersions: Bool = false) async {
         guard !busy, isCurrent(ticket) else { return }
         if program != nil { store.serversChangingAIs.insert(server.id) } else { scanning = true }
         checkingProgramID = checkingProgram?.id
@@ -551,6 +674,8 @@ struct HerdrServerAIsBlock: View {
         if program == nil {
             missingAddRoute = false
             missingInstallRoute = false
+            missingUpdateRoute = false
+            if refreshVersions { updateFeedback = [:] }
         }
         do {
             var codexMutation = false
@@ -585,7 +710,7 @@ struct HerdrServerAIsBlock: View {
                     }
                 }
             } else {
-                let answer = try await client.serverAIs()
+                let answer = try await client.serverAIs(refresh: refreshVersions)
                 guard isCurrent(ticket) else { return }
                 takeInventory(answer)
                 for program in answer.programs where program.installed && program.id != checkingProgram?.id {
@@ -595,42 +720,8 @@ struct HerdrServerAIsBlock: View {
                     checkFeedback[checkingProgram.id] = Self.checkInstallationResult(for: checkingProgram, inventory: answer, serverName: server.name)
                 }
             }
+            try await refreshWorkspaceAndAccounts(using: client, ticket: ticket, codexMutation: codexMutation)
             guard isCurrent(ticket) else { return }
-            if inventory?.programs.contains(where: { $0.installed && $0.templateName != nil }) == true {
-                let workspace = try await client.workspace()
-                guard isCurrent(ticket) else { return }
-                if let root = workspace.workspaceRoot {
-                    if let workspaceRoot, root != workspaceRoot, let inventory {
-                        codexPreparation = HerdrCodexPreparation()
-                        codexPreparation.record(inventory, codexMutation: codexMutation)
-                    }
-                    workspaceRoot = root
-                }
-                templates = workspace.templates.reduce(into: [:]) { $0[$1.name] = $1 }
-                checkedTemplates = true
-                let managedNames = (inventory?.programs ?? []).flatMap { ($0.accounts ?? []).map(\.templateName) }
-                let templatesToCheck = Set((inventory?.programs ?? []).compactMap { prog -> String? in
-                    guard isAvailable(prog) else { return nil }
-                    return prog.templateName
-                } + managedNames)
-                if !templatesToCheck.isEmpty {
-                    let accountClient = client
-                    let fetched = await withTaskGroup(of: (String, HerdrClient.RuntimeAccount?).self) { group in
-                        for name in templatesToCheck {
-                            group.addTask {
-                                (name, try? await accountClient.runtimeAccount(template: name))
-                            }
-                        }
-                        var result: [String: HerdrClient.RuntimeAccount] = [:]
-                        for await (name, account) in group {
-                            if let account { result[name] = account }
-                        }
-                        return result
-                    }
-                    guard isCurrent(ticket) else { return }
-                    accounts = fetched
-                }
-            }
             store.serverAIRevision += 1
             if let program, problem == nil {
                 if codexPreparationIncomplete(for: program) {
@@ -655,6 +746,45 @@ struct HerdrServerAIsBlock: View {
                 if let checkingProgram, checkFeedback[checkingProgram.id] == nil {
                     checkFeedback[checkingProgram.id] = CheckFeedback(found: false, message: "Could not check \(checkingProgram.name): \(detail)")
                 }
+            }
+        }
+    }
+
+    private func refreshWorkspaceAndAccounts(using client: HerdrClient, ticket: UUID, codexMutation: Bool = false) async throws {
+        guard isCurrent(ticket) else { return }
+        if inventory?.programs.contains(where: { $0.installed && $0.templateName != nil }) == true {
+            let workspace = try await client.workspace()
+            guard isCurrent(ticket) else { return }
+            if let root = workspace.workspaceRoot {
+                if let workspaceRoot, root != workspaceRoot, let inventory {
+                    codexPreparation = HerdrCodexPreparation()
+                    codexPreparation.record(inventory, codexMutation: codexMutation)
+                }
+                workspaceRoot = root
+            }
+            templates = workspace.templates.reduce(into: [:]) { $0[$1.name] = $1 }
+            checkedTemplates = true
+            let managedNames = (inventory?.programs ?? []).flatMap { ($0.accounts ?? []).map(\.templateName) }
+            let templatesToCheck = Set((inventory?.programs ?? []).compactMap { prog -> String? in
+                guard isAvailable(prog) else { return nil }
+                return prog.templateName
+            } + managedNames)
+            if !templatesToCheck.isEmpty {
+                let accountClient = client
+                let fetched = await withTaskGroup(of: (String, HerdrClient.RuntimeAccount?).self) { group in
+                    for name in templatesToCheck {
+                        group.addTask {
+                            (name, try? await accountClient.runtimeAccount(template: name))
+                        }
+                    }
+                    var result: [String: HerdrClient.RuntimeAccount] = [:]
+                    for await (name, account) in group {
+                        if let account { result[name] = account }
+                    }
+                    return result
+                }
+                guard isCurrent(ticket) else { return }
+                accounts = fetched
             }
         }
     }

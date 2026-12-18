@@ -484,3 +484,315 @@ func savedWizardValidatesTheExplicitProviderAndAdditionalChoices(state: HerdrAIR
     #expect(account.displayState(live: .init(state: .signedOut)) == .signedOut)
     #expect(account.displayState(live: .init(state: .signedIn)) == .signedIn)
 }
+
+@Test func cliVersionFieldsAndUpdateReceiptDecodeFromInventoryJSON() throws {
+    let decoder = JSONDecoder()
+    decoder.keyDecodingStrategy = .convertFromSnakeCase
+    let payload = Data("""
+    {
+      "can_add_ai": true,
+      "verified_install": true,
+      "can_update_ai": true,
+      "programs": [
+        {
+          "id": "codex",
+          "name": "Codex",
+          "installed": true,
+          "installed_version": "0.177.3",
+          "latest_version": "0.179.0",
+          "update_available": true,
+          "can_update": true,
+          "template": "swarmhub-codex",
+          "template_written": true,
+          "how": ""
+        },
+        {
+          "id": "antigravity",
+          "name": "Gemini",
+          "installed": true,
+          "installed_version": "1.6.1",
+          "latest_version": null,
+          "update_available": false,
+          "can_update": true,
+          "template": "swarmhub-antigravity",
+          "template_written": true,
+          "how": ""
+        }
+      ],
+      "update": {
+        "id": "codex",
+        "previous_version": "0.177.3",
+        "installed_version": "0.179.0",
+        "updated": true,
+        "message": "Updated Codex from 0.177.3 to 0.179.0. Active bot sessions were not interrupted."
+      }
+    }
+    """.utf8)
+    let inventory = try decoder.decode(HerdrClient.ServerAIs.self, from: payload)
+    #expect(inventory.canUpdateAi == true)
+    let codexProg = try #require(inventory.programs.first(where: { $0.id == "codex" }))
+    #expect(codexProg.installedVersion == "0.177.3")
+    #expect(codexProg.latestVersion == "0.179.0")
+    #expect(codexProg.updateAvailable == true)
+    #expect(codexProg.canUpdate == true)
+
+    let agyProg = try #require(inventory.programs.first(where: { $0.id == "antigravity" }))
+    #expect(agyProg.installedVersion == "1.6.1")
+    #expect(agyProg.latestVersion == nil)
+    #expect(agyProg.updateAvailable == false)
+
+    let receipt = try #require(inventory.update)
+    #expect(receipt.id == "codex")
+    #expect(receipt.previousVersion == "0.177.3")
+    #expect(receipt.installedVersion == "0.179.0")
+    #expect(receipt.updated == true)
+    #expect(receipt.message.contains("Active bot sessions were not interrupted"))
+}
+
+@Test func cliUpdateStateTransitionsPreserveSignInAndGateMutationWorking() throws {
+    var prog = program("codex", "Codex", installed: true, template: codex.template, written: true)
+    prog.installedVersion = "0.177.3"
+    prog.latestVersion = "0.179.0"
+    prog.updateAvailable = true
+    prog.canUpdate = true
+
+    let rows = HerdrAIRow.rows(
+        programs: [prog],
+        offer: HerdrOffer(programs: [codex]),
+        accounts: [codex.template: account(.signedIn)],
+        verifiedInstall: true,
+        canAdd: true,
+        canUpdateAi: true
+    )
+    var row = try #require(rows.first)
+    #expect(row.installedVersion == "0.177.3")
+    #expect(row.latestVersion == "0.179.0")
+    #expect(row.updateAvailable == true)
+    #expect(row.canStartUpdate == true)
+    #expect(row.blocking([.update]).canStartUpdate == false)
+
+    var flow = SetupFlow()
+    flow.apply(.pickHerdr(.address))
+    flow.herdr.address = box.address
+    flow.herdr.key = "k"
+    flow.apply(.herdrTest(.connected(server: box, key: "k", offer: HerdrOffer(programs: [codex]))))
+    flow.apply(.advance)
+    flow.apply(.aiRows([row]))
+    #expect(flow.aisReady && !flow.aiMutationWorking)
+
+    row.beginUpdate()
+    flow.apply(.aiRow(row))
+    #expect(row.isUpdating && !row.canStartUpdate)
+    #expect(flow.aiMutationWorking && !flow.aisReady)
+
+    row.failUpdate("Permission denied.")
+    flow.apply(.aiRow(row))
+    #expect(row.state == .signedIn)
+    #expect(row.updateStatus == .failed("Permission denied."))
+    #expect(!flow.aiMutationWorking && flow.aisReady)
+    #expect(row.canStartUpdate)
+
+    var updatedProg = prog
+    updatedProg.installedVersion = "0.179.0"
+    updatedProg.latestVersion = "0.179.0"
+    updatedProg.updateAvailable = false
+    let receipt = HerdrClient.ServerAIs.UpdateReceipt(
+        id: "codex",
+        previousVersion: "0.177.3",
+        installedVersion: "0.179.0",
+        updated: true,
+        message: "Updated Codex from 0.177.3 to 0.179.0."
+    )
+    row.applyUpdateResult(.init(programs: [updatedProg], canUpdateAi: true, update: receipt))
+    flow.apply(.aiRow(row))
+    #expect(row.installedVersion == "0.179.0")
+    #expect(row.updateAvailable == false)
+    #expect(row.updateStatus == .updated("Updated Codex from 0.177.3 to 0.179.0."))
+    #expect(flow.aisReady)
+}
+
+@Test @MainActor func serverAICLIUpdateClientRefreshesInstalledVersionAndHandlesErrors() async throws {
+    let calls = LockedTrace()
+    let served = MockHTTPProtocol.serve { request in
+        let path = request.url?.path ?? ""
+        let query = request.url?.query ?? ""
+        calls.add(query.isEmpty ? path : "\(path)?\(query)")
+        switch path {
+        case "/api/ais":
+            let updated = calls.read().contains("/api/ais/codex/update")
+            let provider: [String: Any] = [
+                "id": "codex",
+                "name": "Codex",
+                "installed": true,
+                "installed_version": updated ? "0.179.0" : "0.177.3",
+                "latest_version": "0.179.0",
+                "update_available": !updated,
+                "can_update": true,
+                "template": "swarmhub-codex",
+                "template_written": true,
+                "preparation_needed": false,
+                "how": "",
+            ]
+            return (200, ["can_add_ai": true, "verified_install": true, "can_update_ai": true, "programs": [provider]])
+        case "/api/ais/codex/update":
+            let provider: [String: Any] = [
+                "id": "codex",
+                "name": "Codex",
+                "installed": true,
+                "installed_version": "0.179.0",
+                "latest_version": "0.179.0",
+                "update_available": false,
+                "can_update": true,
+                "template": "swarmhub-codex",
+                "template_written": true,
+                "preparation_needed": false,
+                "how": "",
+            ]
+            return (200, [
+                "can_add_ai": true,
+                "verified_install": true,
+                "can_update_ai": true,
+                "programs": [provider],
+                "update": [
+                    "id": "codex",
+                    "previous_version": "0.177.3",
+                    "installed_version": "0.179.0",
+                    "updated": true,
+                    "message": "Updated Codex from 0.177.3 to 0.179.0. Active bot sessions were not interrupted.",
+                ],
+            ])
+        case "/api/ais/claude/update":
+            return (409, ["error": "Could not update Claude Code: network unreachable.", "kind": "ai_update"])
+        case "/api/runtime-account/swarmhub-codex":
+            return (200, ["state": "signed_in", "sign_in": true])
+        default:
+            return (404, ["error": "not found"])
+        }
+    }
+    let store = AppStore(storeURL: temporaryStore(), autoStart: false, keyStore: InMemoryKeyStore(), defaults: isolatedDefaults())
+    store.herdrClientSetup = { $0.session = served.session }
+    let server = HerdrServer(id: "box1", name: "Box", kind: .address, address: "http://\(served.host)")
+    let offer = HerdrOffer(programs: [codex])
+
+    let rows = await store.readServerAIs(on: server, key: "k", offer: offer, refresh: true)
+    #expect(calls.read().contains("/api/ais?refresh=1"))
+    var row = try #require(rows.first)
+    #expect(row.installedVersion == "0.177.3")
+    #expect(row.latestVersion == "0.179.0")
+    #expect(row.updateAvailable == true)
+    #expect(row.canStartUpdate == true)
+
+    let client = try store.herdrClient(for: server, token: "k")
+    row.beginUpdate()
+    let answer = try await client.updateServerAI(row.id)
+    row.applyUpdateResult(answer)
+    #expect(calls.read().contains("/api/ais/codex/update"))
+    #expect(row.installedVersion == "0.179.0")
+    #expect(row.updateAvailable == false)
+    #expect(row.updateStatus == .updated("Updated Codex from 0.177.3 to 0.179.0. Active bot sessions were not interrupted."))
+
+    do {
+        _ = try await client.updateServerAI("claude")
+        Issue.record("Expected HTTP 409 failure for claude update")
+    } catch {
+        var failedRow = row
+        failedRow.failUpdate(error.localizedDescription)
+        #expect(failedRow.state == .signedIn)
+        guard case .failed(let message) = failedRow.updateStatus else {
+            Issue.record("Expected failed update status")
+            return
+        }
+        #expect(message.contains("network unreachable"))
+    }
+}
+
+@Test @MainActor func setupAIRowDoesNotDuplicateUpdatingTextWhileUpdating() async throws {
+    var prog = program("codex", "Codex", installed: true, template: codex.template, written: true)
+    prog.installedVersion = "0.177.3"
+    prog.latestVersion = "0.179.0"
+    prog.updateAvailable = true
+    prog.canUpdate = true
+    var row = try #require(HerdrAIRow.rows(
+        programs: [prog],
+        offer: HerdrOffer(programs: [codex]),
+        accounts: [codex.template: account(.signedIn)],
+        verifiedInstall: true,
+        canAdd: true,
+        canUpdateAi: true
+    ).first)
+    row.beginUpdate()
+
+    var flow = SetupFlow()
+    flow.apply(.pickHerdr(.address))
+    flow.herdr.address = box.address
+    flow.herdr.key = "k"
+    flow.apply(.herdrTest(.connected(server: box, key: "k", offer: HerdrOffer(programs: [codex]))))
+    flow.apply(.advance)
+    flow.apply(.aiRows([row]))
+
+    let fixture = ServerFixture { _ in (404, [:]) }
+    let step = SetupAIsStep(flow: .constant(flow), install: { _ in }, add: { _ in }, signIn: { _ in }, again: {})
+    try await withMountedBlock(step, fixture: fixture) { host in
+        let text = try await mountedText(host)
+        let updatingCount = text.components(separatedBy: "Updating").count - 1
+        #expect(updatingCount == 1, "expected a single Updating label, got \(updatingCount) in: \(text)")
+    }
+}
+
+@Test @MainActor func herdrServerAIsBlockSurfacesSoftwareUpdateOnMissingUpdateRouteAndRequiresExplicitCanUpdate() async throws {
+    let calls = LockedTrace()
+    let fixture = ServerFixture { request in
+        switch request.url?.path {
+        case "/api/ais":
+            return (200, [
+                "can_add_ai": true,
+                "verified_install": true,
+                "can_update_ai": true,
+                "programs": [
+                    [
+                        "id": "codex",
+                        "name": "Codex",
+                        "installed": true,
+                        "installed_version": "0.177.3",
+                        "latest_version": "0.179.0",
+                        "update_available": true,
+                        "can_update": true,
+                        "template": "swarmhub-codex",
+                        "template_written": true,
+                        "preparation_needed": false,
+                        "how": "",
+                    ],
+                    [
+                        "id": "claude",
+                        "name": "Claude",
+                        "installed": true,
+                        "installed_version": "2.1.239",
+                        "latest_version": "2.1.353",
+                        "update_available": true,
+                        "template": "swarmhub-claude",
+                        "template_written": true,
+                        "how": "",
+                    ],
+                ],
+            ] as [String: Any])
+        case "/api/ais/codex/update":
+            calls.add("update-codex")
+            return (404, ["error": "not found"])
+        case "/api/workspace":
+            return (200, ["agents": [], "templates": [["name": "swarmhub-codex"], ["name": "swarmhub-claude"]]] as [String: Any])
+        case "/api/runtime-account/swarmhub-codex", "/api/runtime-account/swarmhub-claude":
+            return (200, ["state": "signed_in", "sign_in": true] as [String: Any])
+        default:
+            return (404, [:])
+        }
+    }
+    try await withMountedBlock(HerdrServerAIsBlock(server: fixture.server), fixture: fixture, size: CGSize(width: 640, height: 640)) { host in
+        try await waitUntil { (try? await mountedText(host))?.contains("Update available") == true }
+        let before = try await mountedText(host)
+        #expect(!before.contains("Software Update"))
+        try clickMountedButton("Update", in: host)
+        try await waitUntil { (try? await mountedText(host))?.contains("Software Update") == true }
+        #expect(calls.read() == ["update-codex"])
+        #expect(!fixture.store.serversChangingAIs.contains(fixture.server.id))
+    }
+}
