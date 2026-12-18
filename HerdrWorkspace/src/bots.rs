@@ -802,13 +802,11 @@ pub(crate) fn register(
         let change = Change {
             messaging_off: before.as_ref().is_some_and(|b| b.may_message) && !bot.may_message,
         };
+        db.execute_batch("RELEASE SAVEPOINT bot_register")?;
         Ok((bot, change))
     })();
     match outcome {
-        Ok(result) => {
-            db.execute_batch("RELEASE SAVEPOINT bot_register")?;
-            Ok(Ok(result))
-        }
+        Ok(result) => Ok(Ok(result)),
         Err(err) => {
             let _ = db.execute_batch("ROLLBACK TO SAVEPOINT bot_register; RELEASE SAVEPOINT bot_register");
             Err(err)
@@ -950,17 +948,20 @@ fn load_grant_rows_for_account_and_name(
 
 /// Picks the canonical winning row when a case-sensitive grant table contains multiple case
 /// variants for the same `(account_id, lower(bot_name))`:
-/// exact name match > non-'none' access > newest `updated_ms` > lexicographical `bot_name`.
+/// newest `updated_ms` > exact name match > non-'none' access > lexicographical `bot_name`.
+/// Matches runtime lookup order (`ORDER BY (lower(bot_name) = lower(?2)) DESC, updated_ms DESC`)
+/// so a newer revocation is never resurrected and a newer active grant is never masked by an older
+/// exact-case `'none'` row.
 fn pick_best_grant_row(mut rows: Vec<GrantRow>, preferred_exact: &str) -> GrantRow {
     rows.sort_by(|a, b| {
         let a_exact = a.bot_name == preferred_exact;
         let b_exact = b.bot_name == preferred_exact;
         let a_active = a.access != "none";
         let b_active = b.access != "none";
-        b_exact
-            .cmp(&a_exact)
+        b.updated_ms
+            .cmp(&a.updated_ms)
+            .then_with(|| b_exact.cmp(&a_exact))
             .then_with(|| b_active.cmp(&a_active))
-            .then_with(|| b.updated_ms.cmp(&a.updated_ms))
             .then_with(|| a.bot_name.cmp(&b.bot_name))
     });
     rows.into_iter().next().expect("non-empty grant rows")
@@ -1090,18 +1091,18 @@ fn migrate_renamed_bot_grants(
             };
 
             let winner = match existing {
-                Some(_) if other_uses_new => None,
-                Some(dest) => {
-                    if dest.access == "none" && source.access != "none" {
-                        Some(source)
-                    } else if source.access == "none" && dest.access != "none" {
-                        Some(dest)
-                    } else if dest.updated_ms > source.updated_ms {
-                        Some(dest)
-                    } else {
-                        Some(source)
+                _ if other_uses_new => None,
+                Some(dest) => match source.updated_ms.cmp(&dest.updated_ms) {
+                    std::cmp::Ordering::Greater => Some(source),
+                    std::cmp::Ordering::Less => Some(dest),
+                    std::cmp::Ordering::Equal => {
+                        if dest.access != "none" && source.access == "none" {
+                            Some(dest)
+                        } else {
+                            Some(source)
+                        }
                     }
-                }
+                },
                 None => Some(source),
             };
 
@@ -2136,7 +2137,7 @@ mod tests {
             "INSERT INTO whatsapp_bot_grants(account_id,bot_name,access,allow_groups,updated_ms)
              VALUES('wa1','reactor','none',0,100),
                    ('wa1','Reactor','read_draft',1,200),
-                   ('wa1','oskar','none',0,300)",
+                   ('wa1','oskar','none',0,150)",
             [],
         ).unwrap();
         // 2) Newer active grant already present under target name on gmail_bot_grants -> keep newer active grant, remove old orphan.
@@ -2225,7 +2226,8 @@ mod tests {
             "OSKAR"
         );
 
-        // Renaming into an unrelated active bot's name ("Guard") must NOT overwrite Guard's existing grant.
+        // Renaming into an unrelated active bot's name ("Guard") must NOT overwrite Guard's existing grant
+        // or grant Guard access to accounts where Guard previously had no row.
         db.execute(
             "INSERT INTO gmail_bot_grants(account_id,bot_name,access,updated_ms)
              VALUES('gm1','Guard','read',50)",
@@ -2252,6 +2254,176 @@ mod tests {
         assert_eq!(guard_access, "read");
         assert_eq!(
             db.query_row::<i64, _, _>("SELECT COUNT(*) FROM gmail_bot_grants WHERE lower(bot_name)='oskar'", [], |r| r.get(0)).unwrap(),
+            0
+        );
+        for table in ["whatsapp_bot_grants", "gdrive_bot_grants", "gcal_bot_grants"] {
+            assert_eq!(
+                db.query_row::<i64, _, _>(
+                    &format!("SELECT COUNT(*) FROM {table} WHERE lower(bot_name)='guard'"),
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap(),
+                0,
+                "Guard must not inherit OSKAR's grant in {table}"
+            );
+            assert_eq!(
+                db.query_row::<i64, _, _>(
+                    &format!("SELECT COUNT(*) FROM {table} WHERE lower(bot_name)='oskar'"),
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap(),
+                0,
+                "OSKAR's old grant in {table} should be removed"
+            );
+        }
+    }
+
+    #[test]
+    fn renaming_bot_mixed_case_conflict_prefers_newest_updated_ms() {
+        let (_scratch, history) = testing::journal(&["Jarvis", "Reactor"]);
+        let reactor = testing::bot(&history, "Reactor");
+        let db = history.db().unwrap();
+        seed_all_integration_accounts(&db);
+
+        // (a) Older exact-case active (t=100) + newer different-case 'none' (t=200) -> preserves 'none'.
+        db.execute(
+            "INSERT INTO whatsapp_bot_grants(account_id,bot_name,access,allow_groups,updated_ms)
+             VALUES('wa1','Reactor','read_draft',1,100),
+                   ('wa1','reactor','none',0,200)",
+            [],
+        )
+        .unwrap();
+        // (b) Older exact-case 'none' (t=100) + newer different-case active (t=200) -> preserves active grant.
+        db.execute(
+            "INSERT INTO gmail_bot_grants(account_id,bot_name,access,updated_ms)
+             VALUES('gm1','Reactor','none',100),
+                   ('gm1','reactor','read_send',200)",
+            [],
+        )
+        .unwrap();
+
+        register(
+            &db,
+            &Registration {
+                id: reactor.id.clone(),
+                name: Some("Oskar".into()),
+                ..Default::default()
+            },
+            2_000,
+        )
+        .unwrap()
+        .unwrap();
+
+        let (wa_name, wa_access): (String, String) = db
+            .query_row(
+                "SELECT bot_name, access FROM whatsapp_bot_grants WHERE account_id='wa1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((wa_name.as_str(), wa_access.as_str()), ("Oskar", "none"));
+
+        let (gm_name, gm_access): (String, String) = db
+            .query_row(
+                "SELECT bot_name, access FROM gmail_bot_grants WHERE account_id='gm1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((gm_name.as_str(), gm_access.as_str()), ("Oskar", "read_send"));
+
+        // Exercise the same mixed-case conflict priority on case-only rename ("Oskar" -> "OSKAR").
+        db.execute(
+            "INSERT INTO telegram_grants(account_id,bot_name,access,allow_groups,chat_allowlist,updated_ms)
+             VALUES('tg1','Oskar','read_send',1,NULL,100),
+                   ('tg1','oskar','none',0,NULL,200)",
+            [],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO line_bot_grants(account_id,bot_name,access,allow_groups,chat_allowlist,updated_ms)
+             VALUES('ln1','Oskar','none',0,NULL,100),
+                   ('ln1','oskar','read_draft',1,NULL,200)",
+            [],
+        )
+        .unwrap();
+
+        register(
+            &db,
+            &Registration {
+                id: reactor.id.clone(),
+                name: Some("OSKAR".into()),
+                ..Default::default()
+            },
+            3_000,
+        )
+        .unwrap()
+        .unwrap();
+
+        let (tg_name, tg_access): (String, String) = db
+            .query_row(
+                "SELECT bot_name, access FROM telegram_grants WHERE account_id='tg1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((tg_name.as_str(), tg_access.as_str()), ("OSKAR", "none"));
+
+        let (ln_name, ln_access): (String, String) = db
+            .query_row(
+                "SELECT bot_name, access FROM line_bot_grants WHERE account_id='ln1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((ln_name.as_str(), ln_access.as_str()), ("OSKAR", "read_draft"));
+    }
+
+    #[test]
+    fn renaming_bot_preserves_newer_explicit_revocation_over_older_orphaned_dest_grant() {
+        let (_scratch, history) = testing::journal(&["Jarvis", "Reactor"]);
+        let reactor = testing::bot(&history, "Reactor");
+        let db = history.db().unwrap();
+        seed_all_integration_accounts(&db);
+
+        // Source has a newer explicit revocation (t=200); target has an older orphaned active grant (t=100).
+        db.execute(
+            "INSERT INTO gmail_bot_grants(account_id,bot_name,access,updated_ms)
+             VALUES('gm1','Reactor','none',200),
+                   ('gm1','Oskar','read_send',100)",
+            [],
+        )
+        .unwrap();
+
+        register(
+            &db,
+            &Registration {
+                id: reactor.id.clone(),
+                name: Some("Oskar".into()),
+                ..Default::default()
+            },
+            2_000,
+        )
+        .unwrap()
+        .unwrap();
+
+        let (gm_name, gm_access): (String, String) = db
+            .query_row(
+                "SELECT bot_name, access FROM gmail_bot_grants WHERE account_id='gm1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((gm_name.as_str(), gm_access.as_str()), ("Oskar", "none"));
+        assert_eq!(
+            db.query_row::<i64, _, _>(
+                "SELECT COUNT(*) FROM gmail_bot_grants WHERE lower(bot_name)='reactor'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap(),
             0
         );
     }
@@ -2283,6 +2455,64 @@ mod tests {
         assert!(err.is_err(), "expected forced trigger error");
 
         // Both bots.name AND earlier grant tables must remain completely rolled back.
+        assert!(db.is_autocommit(), "savepoint must be released after rollback");
+        assert_eq!(one(&db, &reactor.id).unwrap().unwrap().name, "Reactor");
+        for (table, _) in INTEGRATION_GRANT_TABLES {
+            let old_count: i64 = db
+                .query_row(
+                    &format!("SELECT COUNT(*) FROM {table} WHERE bot_name = 'Reactor'"),
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            let new_count: i64 = db
+                .query_row(
+                    &format!("SELECT COUNT(*) FROM {table} WHERE bot_name = 'Oskar'"),
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(old_count, 1, "rollback lost Reactor grant in {table}");
+            assert_eq!(new_count, 0, "rollback leaked Oskar grant in {table}");
+        }
+    }
+
+    #[test]
+    fn register_rolls_back_and_releases_savepoint_if_release_savepoint_fails() {
+        let (_scratch, history) = testing::journal(&["Reactor"]);
+        let reactor = testing::bot(&history, "Reactor");
+        let db = history.db().unwrap();
+        seed_all_integration_accounts(&db);
+        seed_bot_grants_across_all_tables(&db, "Reactor", 1_000);
+
+        // Force RELEASE SAVEPOINT bot_register to fail via a deferred foreign key violation.
+        db.execute_batch(
+            "PRAGMA foreign_keys = ON;
+             CREATE TABLE deferred_fk_parent(id INTEGER PRIMARY KEY);
+             CREATE TABLE deferred_fk_child(
+                 parent_id INTEGER REFERENCES deferred_fk_parent(id) DEFERRABLE INITIALLY DEFERRED
+             );
+             CREATE TRIGGER fail_on_bot_register_release AFTER UPDATE ON bots
+             BEGIN
+                 INSERT INTO deferred_fk_child(parent_id) VALUES(999);
+             END;",
+        )
+        .unwrap();
+
+        let err = register(
+            &db,
+            &Registration {
+                id: reactor.id.clone(),
+                name: Some("Oskar".into()),
+                ..Default::default()
+            },
+            2_000,
+        );
+        assert!(err.is_err(), "expected deferred foreign key error on RELEASE SAVEPOINT");
+        assert!(
+            db.is_autocommit(),
+            "savepoint must be rolled back and released when RELEASE SAVEPOINT fails"
+        );
         assert_eq!(one(&db, &reactor.id).unwrap().unwrap().name, "Reactor");
         for (table, _) in INTEGRATION_GRANT_TABLES {
             let old_count: i64 = db
