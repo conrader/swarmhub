@@ -364,3 +364,247 @@ private func sseFrame(_ event: String, _ json: String, crlf: Bool = false) -> St
     #expect(SSEErrorAction.classify(WorkspaceAPI.Failure.http(429, "Busy")) == .degradeToPolling)
     #expect(SSEErrorAction.classify(WorkspaceAPI.Failure.http(503, "Unavailable")) == .retry)
 }
+
+@Test func toolCallDecodesWithOmittedFinishedAndFailedFlags() throws {
+    let minimalTool = AgentSSEEvent.decode(
+        name: "tool",
+        data: #"{"seq":1,"tool":"Bash","detail":"ls"}"#
+    )
+    #expect(minimalTool == .tool(.init(
+        seq: 1,
+        tool: "Bash",
+        detail: "ls",
+        finished: false,
+        failed: false,
+        startedMs: nil,
+        completedMs: nil
+    )))
+
+    let finishedOnly = AgentSSEEvent.decode(
+        name: "tool",
+        data: #"{"seq":2,"tool":"Read","finished":true,"started_ms":100,"completed_ms":250}"#
+    )
+    #expect(finishedOnly == .tool(.init(
+        seq: 2,
+        tool: "Read",
+        detail: nil,
+        finished: true,
+        failed: false,
+        startedMs: 100,
+        completedMs: 250
+    )))
+
+    let failedOnly = AgentSSEEvent.decode(
+        name: "tool",
+        data: #"{"seq":3,"tool":"Write","failed":true}"#
+    )
+    #expect(failedOnly == .tool(.init(
+        seq: 3,
+        tool: "Write",
+        detail: nil,
+        finished: false,
+        failed: true
+    )))
+
+    let snapshot = AgentSSEEvent.decode(
+        name: "snapshot",
+        data: #"{"core":"c1","address":"t1","created_ms":100,"history":{"items":[],"before":null},"draft":null,"tools":[{"seq":4,"tool":"Edit","detail":"ChatView.swift"}]}"#
+    )
+    guard case .snapshot(let decodedSnapshot) = snapshot else {
+        Issue.record("Expected snapshot event to decode when tool omits finished/failed")
+        return
+    }
+    #expect(decodedSnapshot.tools == [.init(
+        seq: 4,
+        tool: "Edit",
+        detail: "ChatView.swift",
+        finished: false,
+        failed: false
+    )])
+}
+
+@MainActor @Test func chatSSEConsecutiveDraftOffsetMismatchesBackOffAfterFirstImmediateResync() async throws {
+    let f = SSEFixture()
+    let recordedDelays = TestBox<[Duration]>([])
+    f.store.sseSleep = { delay in
+        recordedDelays.value.append(delay)
+    }
+
+    let sseTask = Task {
+        await f.store.runChatSSE(for: sseBot, session: sseSession, in: f.connection)
+    }
+    defer { sseTask.cancel() }
+
+    let snapshotJSON = #"{"core":"c1","address":"t1","created_ms":100,"history":{"items":[],"before":null},"draft":{"id":"d1","text":"abc"},"tools":[]}"#
+    let badAppendJSON = #"{"id":"d1","offset":99,"text":"lost"}"#
+
+    // 1st consecutive mismatch -> immediate 0ms resync (no sseSleep).
+    let conn1 = try await f.next("/api/agents/t1/100/events")
+    conn1.sendHeaders()
+    conn1.sendChunk(sseFrame("snapshot", snapshotJSON))
+    conn1.sendChunk(sseFrame("draft_append", badAppendJSON))
+
+    let conn2 = try await f.next("/api/agents/t1/100/events")
+    #expect(recordedDelays.value.isEmpty, "first draft offset mismatch must resync immediately")
+
+    // 2nd consecutive mismatch -> must back off (~0.5s), NOT spin at 0ms.
+    conn2.sendHeaders()
+    conn2.sendChunk(sseFrame("snapshot", snapshotJSON))
+    conn2.sendChunk(sseFrame("draft_append", badAppendJSON))
+
+    let conn3 = try await f.next("/api/agents/t1/100/events")
+    #expect(recordedDelays.value.count == 1)
+    #expect(recordedDelays.value[0] >= .milliseconds(500))
+    #expect(recordedDelays.value[0] < .seconds(1))
+
+    // 3rd consecutive mismatch -> must keep advancing exponential backoff (~1.0s).
+    conn3.sendHeaders()
+    conn3.sendChunk(sseFrame("snapshot", snapshotJSON))
+    conn3.sendChunk(sseFrame("draft_append", badAppendJSON))
+
+    let conn4 = try await f.next("/api/agents/t1/100/events")
+    #expect(recordedDelays.value.count == 2)
+    #expect(recordedDelays.value[1] >= .seconds(1))
+
+    // A healthy draft_append resets consecutiveDraftResyncs so a later mismatch gets 1 immediate resync again.
+    conn4.sendHeaders()
+    conn4.sendChunk(sseFrame("snapshot", snapshotJSON))
+    conn4.sendChunk(sseFrame("draft_append", #"{"id":"d1","offset":3,"text":"def"}"#))
+    for _ in 0..<200 where f.store.liveDrafts[sseBot.id]?.text != "abcdef" {
+        try await Task.sleep(for: .milliseconds(10))
+    }
+    #expect(f.store.liveDrafts[sseBot.id]?.text == "abcdef")
+
+    conn4.sendChunk(sseFrame("draft_append", badAppendJSON))
+    let conn5 = try await f.next("/api/agents/t1/100/events")
+    #expect(recordedDelays.value.count == 2, "healthy draft_append must reset consecutive resync backoff")
+
+    sseTask.cancel()
+    conn1.close()
+    conn2.close()
+    conn3.close()
+    conn4.close()
+    conn5.close()
+    await sseTask.value
+}
+
+@MainActor @Test func chatSSEClearsLiveDraftAndLiveToolsOnExit() async throws {
+    let liveSnapshot = #"{"core":"c1","address":"t1","created_ms":100,"history":{"items":[],"before":null},"draft":{"id":"d1","text":"Streaming..."},"tools":[{"seq":1,"tool":"Bash","detail":"ls"}]}"#
+
+    // 1. Degrade to polling (404) and auth stop (401) must clear stale draft and tools on exit.
+    for status in [404, 401] {
+        let f = SSEFixture()
+        f.store.sseSleep = { _ in }
+        let sseTask = Task {
+            await f.store.runChatSSE(for: sseBot, session: sseSession, in: f.connection)
+        }
+
+        let conn1 = try await f.next("/api/agents/t1/100/events")
+        conn1.sendHeaders()
+        conn1.sendChunk(sseFrame("snapshot", liveSnapshot))
+        for _ in 0..<200 where f.store.liveDrafts[sseBot.id] == nil || f.store.liveTools[sseBot.id] == nil {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(f.store.liveDrafts[sseBot.id]?.text == "Streaming...")
+        #expect(f.store.liveTools[sseBot.id]?.count == 1)
+
+        conn1.close()
+        try await f.next("/api/agents/t1/100/events").finishStatus(status)
+        await sseTask.value
+        #expect(f.store.liveDrafts[sseBot.id] == nil, "status \(status) exit must clear stale liveDraft")
+        #expect(f.store.liveTools[sseBot.id] == nil, "status \(status) exit must clear stale liveTools")
+        #expect(f.store.isChatSSEConnected(for: sseBot.id) == false)
+    }
+
+    // 2. Cancellation must clear stale draft and tools on exit.
+    do {
+        let f = SSEFixture()
+        let sseTask = Task {
+            await f.store.runChatSSE(for: sseBot, session: sseSession, in: f.connection)
+        }
+
+        let conn = try await f.next("/api/agents/t1/100/events")
+        conn.sendHeaders()
+        conn.sendChunk(sseFrame("snapshot", liveSnapshot))
+        for _ in 0..<200 where f.store.liveDrafts[sseBot.id] == nil || f.store.liveTools[sseBot.id] == nil {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+
+        sseTask.cancel()
+        conn.close()
+        await sseTask.value
+        #expect(f.store.liveDrafts[sseBot.id] == nil)
+        #expect(f.store.liveTools[sseBot.id] == nil)
+    }
+
+    // 3. Session rotation must clear stale draft and tools when the superseded stream exits.
+    do {
+        let f = SSEFixture()
+        let initialLoad = Task { await f.store.loadChat(sseBot, in: f.connection) }
+        try await f.next("/api/workspace").finishJSON(#"{"core":"c1","agents":[{"address":"t1","name":"jarvis","state":"live","created_ms":100}],"templates":[]}"#)
+        try await f.next("/api/history/c1/t1/100").finishJSON(#"{"items":[],"before":null}"#)
+        await initialLoad.value
+
+        let sseTask = Task {
+            await f.store.runChatSSE(for: sseBot, session: sseSession, in: f.connection)
+        }
+
+        let conn = try await f.next("/api/agents/t1/100/events")
+        conn.sendHeaders()
+        conn.sendChunk(sseFrame("snapshot", liveSnapshot))
+        for _ in 0..<200 where f.store.liveDrafts[sseBot.id] == nil || f.store.liveTools[sseBot.id] == nil {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+
+        // Rotate session to t2/200 and nudge the old SSE stream so it observes the session mismatch and exits.
+        let rotate = Task { await f.store.refreshChatIdentity(sseBot, in: f.connection, allowProfilesFallback: false) }
+        try await f.next("/api/workspace").finishJSON(#"{"core":"c1","agents":[{"address":"t2","name":"jarvis","state":"live","created_ms":200}],"templates":[]}"#)
+        try await f.next("/api/history/c1/t2/200").finishJSON(#"{"items":[],"before":null}"#)
+        await rotate.value
+
+        conn.sendChunk(": heartbeat\n\n")
+        conn.close()
+        await sseTask.value
+        #expect(f.store.liveDrafts[sseBot.id] == nil)
+        #expect(f.store.liveTools[sseBot.id] == nil)
+    }
+}
+
+@MainActor @Test func fleetSSEEmptyCardsEventClearsPriorCardClosures() async throws {
+    let f = SSEFixture()
+    let choicePage = """
+    {"items":[{"id":20,"kind":"reply","state":"sent","text":"Ready?\\n\\n```choices\\nShip Jarvis?\\n- Yes\\n- No\\n```","at_ms":1000}],"before":null}
+    """
+    let initialLoad = Task { await f.store.loadChat(sseBot, in: f.connection) }
+    try await f.next("/api/workspace").finishJSON(#"{"core":"c1","agents":[{"address":"t1","name":"jarvis","state":"live","created_ms":100}],"templates":[]}"#)
+    try await f.next("/api/history/c1/t1/100").finishJSON(choicePage)
+    await initialLoad.value
+    #expect(f.store.chats[sseBot.id]?.choiceState(for: "h20") == .open(error: nil))
+
+    let sseTask = Task {
+        await f.store.runFleetSSE(in: f.connection)
+    }
+    defer { sseTask.cancel() }
+
+    let stream = try await f.next("/api/bots/events")
+    stream.sendHeaders()
+    stream.sendChunk(sseFrame(
+        "snapshot",
+        #"{"bots":[{"id":"bot-1","name":"Jarvis","agent_name":"jarvis","main":true,"template":"codex","model":"","instructions":""}],"main":"bot-1","history":{"items":[],"more":false},"last":1,"approvals":[],"cards":[{"id":1,"bot":"bot-1","journal":20,"card":0,"state":"withdrawn","reason":"Withdrawn","asked_ms":1000}]}"#
+    ))
+    for _ in 0..<200 where f.store.chats[sseBot.id]?.choiceState(for: "h20") != .closed(reason: "Withdrawn") {
+        try await Task.sleep(for: .milliseconds(10))
+    }
+    #expect(f.store.chats[sseBot.id]?.choiceState(for: "h20") == .closed(reason: "Withdrawn"))
+
+    // An empty `cards` event must not be early-returned; prior closures must clear immediately.
+    stream.sendChunk(sseFrame("cards", #"{"cards":[]}"#))
+    for _ in 0..<200 where f.store.chats[sseBot.id]?.choiceState(for: "h20") != .open(error: nil) {
+        try await Task.sleep(for: .milliseconds(10))
+    }
+    #expect(f.store.chats[sseBot.id]?.choiceState(for: "h20") == .open(error: nil))
+
+    sseTask.cancel()
+    stream.close()
+    await sseTask.value
+}

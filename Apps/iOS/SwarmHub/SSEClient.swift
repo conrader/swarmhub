@@ -106,6 +106,39 @@ enum AgentSSEEvent: Sendable, Equatable {
         var completedMs: UInt64? = nil
 
         var id: UInt64 { seq }
+
+        private enum CodingKeys: String, CodingKey {
+            case seq, tool, detail, finished, failed, startedMs, completedMs
+        }
+
+        init(
+            seq: UInt64,
+            tool: String,
+            detail: String? = nil,
+            finished: Bool = false,
+            failed: Bool = false,
+            startedMs: UInt64? = nil,
+            completedMs: UInt64? = nil
+        ) {
+            self.seq = seq
+            self.tool = tool
+            self.detail = detail
+            self.finished = finished
+            self.failed = failed
+            self.startedMs = startedMs
+            self.completedMs = completedMs
+        }
+
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            seq = try c.decode(UInt64.self, forKey: .seq)
+            tool = try c.decode(String.self, forKey: .tool)
+            detail = try c.decodeIfPresent(String.self, forKey: .detail)
+            finished = try c.decodeIfPresent(Bool.self, forKey: .finished) ?? false
+            failed = try c.decodeIfPresent(Bool.self, forKey: .failed) ?? false
+            startedMs = try c.decodeIfPresent(UInt64.self, forKey: .startedMs)
+            completedMs = try c.decodeIfPresent(UInt64.self, forKey: .completedMs)
+        }
     }
 
     struct Snapshot: Sendable, Equatable {

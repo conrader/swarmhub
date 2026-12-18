@@ -88,6 +88,7 @@ import SwiftUI
     @ObservationIgnored private var profilesTask: (connection: UUID, task: Task<[Profile], Error>)?
     @ObservationIgnored private var backfilledSessions: [String: SessionRef] = [:]
     @ObservationIgnored private var fleetSSELastEntryID: Int64?
+    @ObservationIgnored private var chatSSERunTokens: [String: UUID] = [:]
     @ObservationIgnored var sseSleep: @MainActor (Duration) async throws -> Void = { try await Task.sleep(for: $0) }
     private(set) var connectionID = UUID()
 
@@ -133,6 +134,7 @@ import SwiftUI
         liveTools = [:]
         isFleetSSEConnected = false
         connectedChatSSEBotIDs.removeAll()
+        chatSSERunTokens.removeAll()
         fleetSSELastEntryID = nil
         fleetTodos = FleetTodosSnapshot()
         problem = nil
@@ -2052,7 +2054,7 @@ import SwiftUI
     }
 
     private func applyFleetCards(_ cards: [BotHistory.Card], in connection: UUID) {
-        guard connection == connectionID, !cards.isEmpty else { return }
+        guard connection == connectionID else { return }
         var anyChanged = false
         for (botID, existing) in chats where existing.loaded {
             var chat = existing
@@ -2070,18 +2072,28 @@ import SwiftUI
 
     /// Maintains a persistent SSE stream to `GET /api/agents/{address}/{created_ms}/events?after=<cursor>`
     /// for the open chat session, reconnecting with exponential backoff on transient failures,
-    /// forcing an immediate resync on `draft_append` UTF-8 offset mismatch, and reconciling
-    /// session identity + final history on `.end`.
+    /// forcing at most one immediate resync on `draft_append` UTF-8 offset mismatch before backing off,
+    /// and reconciling session identity + final history on `.end`.
     func runChatSSE(for bot: Bot, session: SessionRef, in connection: UUID) async {
         guard api(for: connection) != nil else { return }
+        if chatSSERunTokens[bot.id] != nil {
+            liveDrafts.removeValue(forKey: bot.id)
+            liveTools.removeValue(forKey: bot.id)
+        }
+        let runToken = UUID()
+        chatSSERunTokens[bot.id] = runToken
         var backoff = SSEBackoff()
+        var consecutiveDraftResyncs = 0
         defer {
-            if connection == connectionID {
+            if connection == connectionID, chatSSERunTokens[bot.id] == runToken {
+                chatSSERunTokens.removeValue(forKey: bot.id)
                 connectedChatSSEBotIDs.remove(bot.id)
+                liveDrafts.removeValue(forKey: bot.id)
+                liveTools.removeValue(forKey: bot.id)
             }
         }
 
-        while !Task.isCancelled, let api = api(for: connection) {
+        while !Task.isCancelled, let api = api(for: connection), chatSSERunTokens[bot.id] == runToken {
             if let activeSession = chats[bot.id]?.session, activeSession != session {
                 return
             }
@@ -2089,35 +2101,45 @@ import SwiftUI
                 existing.session == session ? existing.deltaCursor() : nil
             }
             var receivedFrame = false
-            var forceImmediateResync = false
+            var needsDraftResync = false
             var ended = false
 
             do {
                 let stream = api.streamAgentEvents(session, after: afterCursor.map(Int64.init))
                 for try await event in stream {
-                    guard !Task.isCancelled, connection == connectionID else { return }
+                    guard !Task.isCancelled, connection == connectionID, chatSSERunTokens[bot.id] == runToken else { return }
                     if let activeSession = chats[bot.id]?.session, activeSession != session {
                         return
                     }
-                    if !receivedFrame {
-                        receivedFrame = true
-                        backoff.reset()
-                        connectedChatSSEBotIDs.insert(bot.id)
-                    }
                     switch applyChatSSEEvent(event, for: bot, session: session, afterCursor: afterCursor, in: connection) {
                     case .continue:
-                        break
+                        switch event {
+                        case .draft, .draftAppend, .history:
+                            if consecutiveDraftResyncs > 0 {
+                                consecutiveDraftResyncs = 0
+                                backoff.reset()
+                            }
+                        default:
+                            break
+                        }
+                        if !receivedFrame {
+                            receivedFrame = true
+                            if consecutiveDraftResyncs == 0 {
+                                backoff.reset()
+                            }
+                            connectedChatSSEBotIDs.insert(bot.id)
+                        }
                     case .resyncDraft:
-                        forceImmediateResync = true
+                        needsDraftResync = true
                     case .ended:
                         ended = true
                     }
-                    if forceImmediateResync || ended {
+                    if needsDraftResync || ended {
                         break
                     }
                 }
             } catch {
-                guard !Task.isCancelled, connection == connectionID else { return }
+                guard !Task.isCancelled, connection == connectionID, chatSSERunTokens[bot.id] == runToken else { return }
                 connectedChatSSEBotIDs.remove(bot.id)
                 switch SSEErrorAction.classify(error) {
                 case .stop, .degradeToPolling:
@@ -2127,21 +2149,24 @@ import SwiftUI
                 }
             }
 
-            guard !Task.isCancelled, connection == connectionID else { return }
+            guard !Task.isCancelled, connection == connectionID, chatSSERunTokens[bot.id] == runToken else { return }
             connectedChatSSEBotIDs.remove(bot.id)
 
             if ended {
                 liveDrafts.removeValue(forKey: bot.id)
                 liveTools.removeValue(forKey: bot.id)
                 await refreshChatIdentity(bot, in: connection, allowProfilesFallback: false)
-                guard !Task.isCancelled, connection == connectionID else { return }
+                guard !Task.isCancelled, connection == connectionID, chatSSERunTokens[bot.id] == runToken else { return }
                 await loadChat(bot, in: connection)
                 return
             }
 
-            if forceImmediateResync {
+            if needsDraftResync {
                 liveDrafts.removeValue(forKey: bot.id)
-                continue
+                consecutiveDraftResyncs += 1
+                if consecutiveDraftResyncs == 1 {
+                    continue
+                }
             }
 
             let delay = backoff.nextDelay()

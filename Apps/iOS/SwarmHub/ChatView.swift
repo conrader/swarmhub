@@ -19,6 +19,7 @@ struct ChatView: View {
     @State private var lastSyncedAttachments: [TaskAttachment] = []
     @State private var photoLoadTask: Task<Void, Never>?
     @State private var photoProblem: String?
+    @State private var initialNoticesScope: NoticesFetchScope?
     @FocusState private var typing: Bool
 
     struct PendingPhoto: Identifiable, Equatable {
@@ -84,6 +85,15 @@ struct ChatView: View {
         connection == store.connectionID && store.isChatSSEConnected(for: bot.id)
     }
 
+    private var isFleetSSEConnected: Bool {
+        connection == store.connectionID && store.isFleetSSEConnected
+    }
+
+    private struct NoticesFetchScope: Equatable {
+        let connection: UUID
+        let session: SessionRef?
+    }
+
     private struct ChatSSEKey: Equatable {
         let active: Bool
         let session: SessionRef?
@@ -97,7 +107,9 @@ struct ChatView: View {
 
     private struct NoticesPollKey: Equatable {
         let loaded: Bool
-        let sseConnected: Bool
+        let connection: UUID
+        let session: SessionRef?
+        let fleetSSEConnected: Bool
     }
 
     private struct IdentityPollKey: Equatable {
@@ -265,6 +277,7 @@ struct ChatView: View {
             refreshPhotoProblem()
         }
         .onDisappear {
+            initialNoticesScope = nil
             store.chatDidDisappear(bot.id)
             photoLoadTask?.cancel()
             syncDraftToStore(immediately: false)
@@ -330,19 +343,21 @@ struct ChatView: View {
             guard phase == .active, let session = chat.session else { return }
             await store.runChatSSE(for: bot, session: session, in: connection)
         }
-        .task(id: NoticesPollKey(loaded: chat.loaded, sseConnected: isChatSSEConnected)) {
+        .task(id: NoticesPollKey(loaded: chat.loaded, connection: connection, session: chat.session, fleetSSEConnected: isFleetSSEConnected)) {
             guard chat.loaded else { return }
-            if isChatSSEConnected {
-                while !Task.isCancelled {
-                    try? await Task.sleep(for: .seconds(30))
-                    guard !Task.isCancelled else { break }
-                    await store.loadNotices(bot, in: connection)
-                }
-                return
-            }
-            while !Task.isCancelled {
+            let scope = NoticesFetchScope(connection: connection, session: chat.session)
+            let sseLive = isFleetSSEConnected
+            if initialNoticesScope != scope || !sseLive {
                 await store.loadNotices(bot, in: connection)
-                try? await Task.sleep(for: .seconds(4))
+                guard !Task.isCancelled else { return }
+                initialNoticesScope = scope
+            }
+            // Bot notices and cards arrive over Fleet SSE (/api/bots/events); keep a 30s safety-net
+            // while Fleet SSE is live and revert to 4s polling whenever it drops.
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(sseLive ? 30 : 4))
+                guard !Task.isCancelled else { break }
+                await store.loadNotices(bot, in: connection)
             }
         }
         .task(id: BackfillKey(botID: bot.id, session: chat.session, loaded: chat.loaded)) {

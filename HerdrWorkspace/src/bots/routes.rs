@@ -4052,10 +4052,11 @@ mod tests {
         assert_eq!(snapshot["cards"].as_array().unwrap().len(), 1);
         assert_eq!(snapshot["cards"][0]["question"], "Ship Jarvis?");
 
-        // Mutate both approvals and cards, then verify incremental events are emitted.
+        // Mutate both approvals (insert a lower ID to verify deterministic sort order) and cards,
+        // then verify incremental events are emitted.
         let _hold_second = workspace
             .approvals
-            .push_test_pending(502, "jarvis-1", "Write", r#"{"path":"README.md"}"#);
+            .push_test_pending(500, "jarvis-1", "Write", r#"{"path":"README.md"}"#);
         {
             let db = history.db().unwrap();
             db.execute(
@@ -4083,7 +4084,13 @@ mod tests {
                     .find_map(|line| line.strip_prefix("data: "))
                     .unwrap();
                 let parsed: Value = serde_json::from_str(payload).unwrap();
-                assert_eq!(parsed["approvals"].as_array().unwrap().len(), 2);
+                let ids: Vec<i64> = parsed["approvals"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|item| item["id"].as_i64().unwrap())
+                    .collect();
+                assert_eq!(ids, vec![500, 501]);
                 saw_approvals = true;
             }
             if text.contains("event: cards") {
@@ -4098,7 +4105,7 @@ mod tests {
         }
         assert!(saw_approvals, "expected incremental approvals SSE event");
         assert!(saw_cards, "expected incremental cards SSE event");
+        workspace.approvals.clear_test_pending(500);
         workspace.approvals.clear_test_pending(501);
-        workspace.approvals.clear_test_pending(502);
     }
 }

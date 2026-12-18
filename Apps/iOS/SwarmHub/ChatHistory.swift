@@ -419,11 +419,13 @@ extension MobileStore {
 
         mutating func applyNotices(_ items: [BotHistory.Entry], cards: [BotHistory.Card]? = nil, botID: String? = nil) {
             if let cards {
+                var nextClosures: [Int: String] = [:]
                 for card in cards where card.kind != "draft" && card.state != "open" {
                     if let botID, card.bot.caseInsensitiveCompare(botID) != .orderedSame { continue }
                     let reason = card.reason.trimmingCharacters(in: .whitespacesAndNewlines)
-                    serverCardClosures[card.journal] = reason.isEmpty ? "Closed" : reason
+                    nextClosures[card.journal] = reason.isEmpty ? "Closed" : reason
                 }
+                serverCardClosures = nextClosures
             }
             let since = history.values.flatMap { $0 }.map(\.atMs).min() ?? 0
             for entry in items where entry.atMs >= since && (entry.kind == "notice" || (entry.kind == "message" && entry.message != nil)) {

@@ -76,11 +76,12 @@ impl Desk {
             return Vec::new();
         };
         let now = Instant::now();
-        guard
+        let mut items: Vec<&Pending> = guard
             .values()
             .filter(|item| item.answer.is_some() && now < item.until)
-            .map(|item| json!(item.info))
-            .collect()
+            .collect();
+        items.sort_by_key(|item| item.info.id);
+        items.into_iter().map(|item| json!(item.info)).collect()
     }
 
     #[cfg(test)]
@@ -2058,5 +2059,24 @@ mod helper_auto_tests {
         assert!(normalize_antigravity_command(r#"{"CommandLine":"npm run dev","IsDaemon":true}"#).is_none());
         assert!(normalize_antigravity_command(r#"{"CommandLine":"git status","BypassSandbox":true}"#).is_none());
         assert!(normalize_antigravity_command(r#"{"CommandLine":"ls","UnexpectedEnv":"1"}"#).is_none());
+    }
+
+    #[test]
+    fn pending_values_are_sorted_deterministically_by_id() {
+        let desk = Desk::default();
+        let _h3 = desk.push_test_pending(30, "jarvis-1", "Bash", r#"{"command":"ls"}"#);
+        let _h1 = desk.push_test_pending(10, "jarvis-1", "Read", r#"{"path":"a.rs"}"#);
+        let _h2 = desk.push_test_pending(20, "jarvis-1", "Edit", r#"{"path":"b.rs"}"#);
+
+        let ids: Vec<i64> = desk
+            .pending_values()
+            .into_iter()
+            .map(|value| value["id"].as_i64().unwrap())
+            .collect();
+        assert_eq!(ids, vec![10, 20, 30]);
+
+        desk.clear_test_pending(10);
+        desk.clear_test_pending(20);
+        desk.clear_test_pending(30);
     }
 }
