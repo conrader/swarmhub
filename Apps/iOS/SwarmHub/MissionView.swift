@@ -35,7 +35,7 @@ struct MissionView: View {
                     Section {
                         Text(mission.objective)
                         LabeledContent("State", value: MissionText.status(mission, now: .now))
-                        LabeledContent("Rhythm", value: "Every " + MissionText.span(mission.intervalSeconds))
+                        LabeledContent("Rhythm", value: MissionText.rhythm(mission))
                         if !mission.nextStep.isEmpty { LabeledContent("Next", value: mission.nextStep) }
                     } header: { Text("Mission") }
                     if let metrics = mission.metrics, !metrics.isEmpty {
@@ -104,16 +104,32 @@ enum MissionText {
         return "in \((seconds + 43_200) / 86_400) d"
     }
 
+    static func rhythm(_ mission: Mission) -> String {
+        mission.isMainDirected ? "Main-directed" : "Every " + span(mission.intervalSeconds)
+    }
+
     static func status(_ mission: Mission, now: Date) -> String {
         switch (mission.state, mission.pause) {
-        case ("stopped", _): "Stopped"
-        case ("paused", "budget"): "Paused until tomorrow: budget used"
-        case ("paused", "silent"): "Paused: its agent gave no results"
-        case ("paused", _): "Paused"
-        default:
-            mission.running ? "Working on cycle \(mission.cycle)"
-                : mission.cycle == 0 ? "Starting" : "Cycle \(mission.cycle) · next \(until(mission.nextMs, now: now))"
+        case ("stopped", _): return "Stopped"
+        case ("paused", "budget"): return "Paused until tomorrow: budget used"
+        case ("paused", "silent"): return "Paused: its agent gave no results"
+        case ("paused", _): return "Paused"
+        default: break
         }
+        if mission.running { return "Working on cycle \(mission.cycle)" }
+        if mission.isMainDirected {
+            var parts = ["Main-directed", mission.cycle > 0 ? "cycle \(mission.cycle)" : "standing by"]
+            if let untilMs = mission.backoffUntilMs, mission.isBackedOff(now: now) {
+                parts.append("backoff \(until(untilMs, now: now))")
+            }
+            return parts.joined(separator: " · ")
+        }
+        if let untilMs = mission.backoffUntilMs, mission.isBackedOff(now: now) {
+            return "Cycle \(mission.cycle) · backoff \(until(untilMs, now: now))"
+        }
+        if mission.cycle == 0 { return "Starting" }
+        if mission.nextMs <= 0 { return "Cycle \(mission.cycle)" }
+        return "Cycle \(mission.cycle) · next \(until(mission.nextMs, now: now))"
     }
 
     static func number(_ value: Double) -> String {

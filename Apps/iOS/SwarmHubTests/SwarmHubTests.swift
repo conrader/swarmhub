@@ -102,6 +102,40 @@ import Testing
     #expect(ApprovalText.arguments("not json") == "not json" && ApprovalText.arguments(nil) == nil)
 }
 
+@Test func missionWakeModeAndBackoffFormatting() throws {
+    func decodeMission(_ extra: String, cycle: Int = 19, nextMs: Int64 = 0, running: Bool = false) throws -> Mission {
+        let json = """
+        {"id":3,"bot":"b","objective":"Make the app known","state":"active","pause":null,"interval_seconds":14400,"cycle":\(cycle),"next_ms":\(nextMs),"running":\(running),"stalls":0,"detail":"","next_step":""\(extra)}
+        """
+        return try WorkspaceAPI.decoder.decode(Mission.self, from: Data(json.utf8))
+    }
+
+    let now = Date(timeIntervalSince1970: 1_000)
+
+    let mainZero = try decodeMission(#","wake_mode":"main_directed","last_value":"productive""#, cycle: 0, nextMs: 0)
+    #expect(mainZero.isMainDirected && mainZero.effectiveWakeMode == "main_directed" && mainZero.lastValue == "productive")
+    #expect(MissionText.status(mainZero, now: now) == "Main-directed · standing by")
+    #expect(MissionText.rhythm(mainZero) == "Main-directed")
+
+    let mainStale = try decodeMission(#","wake_mode":"main_directed""#, cycle: 19, nextMs: 500)
+    #expect(MissionText.status(mainStale, now: now) == "Main-directed · cycle 19")
+    #expect(!MissionText.status(mainStale, now: now).contains("next"))
+
+    let selfTimerActive = try decodeMission(#","wake_mode":"self_timer""#, cycle: 12, nextMs: 8_200_000)
+    #expect(!selfTimerActive.isMainDirected)
+    #expect(MissionText.status(selfTimerActive, now: now) == "Cycle 12 · next in 2 h")
+    #expect(MissionText.rhythm(selfTimerActive) == "Every 4 hours")
+
+    let selfTimerNoNext = try decodeMission(#","wake_mode":"self_timer""#, cycle: 12, nextMs: 0)
+    #expect(MissionText.status(selfTimerNoNext, now: now) == "Cycle 12")
+
+    let selfTimerBackoff = try decodeMission(#","wake_mode":"self_timer","backoff_until_ms":4600000"#, cycle: 12, nextMs: 8_200_000)
+    #expect(MissionText.status(selfTimerBackoff, now: now) == "Cycle 12 · backoff in 1 h")
+
+    let runningMain = try decodeMission(#","wake_mode":"main_directed""#, cycle: 19, nextMs: 0, running: true)
+    #expect(MissionText.status(runningMain, now: now) == "Working on cycle 19")
+}
+
 @Test func repliesBecomeHeadingsItemsParagraphsAndCode() {
     let blocks = Transcript.blocks("## Planning notes\n\nStart with **two** owners.\nThen publish.\n\n- One\n* Two\n1. Kept as text\n```\nls -la\n```")
     #expect(blocks == [.heading("Planning notes"), .text("Start with **two** owners.\nThen publish."), .item("One"), .item("Two"), .text("1. Kept as text"), .code("ls -la")])
