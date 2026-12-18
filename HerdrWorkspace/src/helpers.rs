@@ -701,6 +701,20 @@ fn listen(w: Workspace) -> io::Result<()> {
     Ok(())
 }
 
+fn should_defer_socket_action(action: &Action) -> bool {
+    // Non-review starts with `--after` persist the helper record, worktree plan, todo, and
+    // atomic follow-up before replying; backgrounding Core launch avoids blocking the parent
+    // bot's turn for 4–9s while the helper terminal boots and accepts its first prompt.
+    matches!(
+        action,
+        Action::Start {
+            review: false,
+            after: Some(_),
+            ..
+        }
+    )
+}
+
 async fn serve(w: Workspace, stream: UnixStream) {
     let mut stream = BufReader::new(stream);
     let mut line = Vec::new();
@@ -715,24 +729,46 @@ async fn serve(w: Workspace, stream: UnixStream) {
     {
         return;
     }
-    let reply = match serde_json::from_slice::<Request>(&line) {
-        Ok(request) => match perform(&w, request, false, Some(stream.get_ref())).await {
-            Ok((reply, _)) => reply,
-            Err(error) => Reply {
-                error: Some(error),
+    let (reply, deferred) = match serde_json::from_slice::<Request>(&line) {
+        Ok(request) => {
+            let defer = should_defer_socket_action(&request.action);
+            match perform(&w, request, defer, Some(stream.get_ref())).await {
+                Ok((reply, deferred)) => (reply, deferred),
+                Err(error) => (
+                    Reply {
+                        error: Some(error),
+                        ..Reply::default()
+                    },
+                    None,
+                ),
+            }
+        }
+        Err(_) => (
+            Reply {
+                error: Some("The workspace did not understand this helper command. Use the same swarmhub-herdr build as the running workspace.".into()),
                 ..Reply::default()
             },
-        },
-        Err(_) => Reply {
-            error: Some("The workspace did not understand this helper command. Use the same swarmhub-herdr build as the running workspace.".into()),
-            ..Reply::default()
-        },
+            None,
+        ),
     };
     let Ok(mut bytes) = serde_json::to_vec(&reply) else {
+        if let Some(deferred) = deferred {
+            deferred.cancel(&w);
+        }
         return;
     };
     bytes.push(b'\n');
-    let _ = timeout(Duration::from_secs(5), stream.get_mut().write_all(&bytes)).await;
+    let sent = matches!(
+        timeout(Duration::from_secs(5), stream.get_mut().write_all(&bytes)).await,
+        Ok(Ok(()))
+    );
+    if let Some(deferred) = deferred {
+        if sent {
+            deferred.launch();
+        } else {
+            deferred.cancel(&w);
+        }
+    }
 }
 
 /// Does what `request` asks. With `defer`, a start is admitted and recorded but its launch is handed back to run
@@ -4212,11 +4248,23 @@ mod tests {
         )
         .unwrap();
         assert!(matches!(plain.action, Action::Start { review: false, .. }));
+        assert!(!should_defer_socket_action(&plain.action));
         let review: Request = serde_json::from_str(
             r#"{"launch":"k","action":{"do":"start","difficulty":"easy","name":null,"task":"t","cwd":null,"review":true}}"#,
         )
         .unwrap();
         assert!(matches!(review.action, Action::Start { review: true, .. }));
+        assert!(!should_defer_socket_action(&review.action));
+        let review_after: Request = serde_json::from_str(
+            r#"{"launch":"k","action":{"do":"start","difficulty":"easy","name":null,"task":"t","cwd":null,"review":true,"after":"merge"}}"#,
+        )
+        .unwrap();
+        assert!(!should_defer_socket_action(&review_after.action));
+        let deferred_after: Request = serde_json::from_str(
+            r#"{"launch":"k","action":{"do":"start","difficulty":"medium","name":null,"task":"t","cwd":"/repo","worktree":{},"after":"verify and merge"}}"#,
+        )
+        .unwrap();
+        assert!(should_defer_socket_action(&deferred_after.action));
         let text = serde_json::to_string(&plain).unwrap();
         assert!(!text.contains("review"), "{text}");
     }

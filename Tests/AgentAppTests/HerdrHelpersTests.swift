@@ -147,7 +147,7 @@ private let listingJSON = """
     let note = HerdrHelperNote.text
     #expect(note.contains("swarmhub-herdr helper start --difficulty easy|medium|hard") && note.contains("helper wait NAME") && note.utf8.count < 1_500)
     #expect(note.contains("--worktree[=BRANCH]") && note.contains("--after \"NEXT STEP\"") && note.contains("Avoid `helper wait NAME` in main chat"))
-    #expect(note.contains("offload any >30s work") && note.contains("end your main turn immediately"))
+    #expect(note.contains("reply <20s") && note.contains("no inline research, web searches, or `npx`/build/test scans first") && note.contains("offload step 1") && note.contains("end your main turn immediately"))
     #expect(note.contains("not detached shell scripts") && note.contains("show in the sidebar"))
     #expect(note.contains("helper after NAME") && note.contains("before ending your turn"))
     #expect(note.contains("easy for small mechanical edits, medium for normal features and fixes, hard for design-heavy or risky work"))

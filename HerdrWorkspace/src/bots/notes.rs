@@ -32,8 +32,8 @@ pub(crate) const RULINGS: &str = "- Beyond the yeses above, ask only about the i
 /// Static sender guidance. Never truncate the recipient's copy of an approval.
 const HANDOFF_TEMPLATE: &str = "delegate, reports back. <=900 chars: TASK | APPROVAL (verbatim scope, approver, ref, explicit exclusions or none) | TARGET | CONTEXT REF (workspace file or SwarmHub Page path, never paste raw logs/diffs) | DONE WHEN. Never infer or widen consent.";
 
-/// Fan-out & helper-first rule, folded into the helper line: keep main turns lean, offload >30s work, parallelize, a worktree each, no stash, a build cap.
-const FAN_OUT: &str = "Keep main turns lean (<20 tool calls). Offload >30s work (code/builds/tests/audits/research) to parallel `--worktree` helpers (`helper start --worktree --after \"NEXT STEP\"`) & end turn; avoid `helper wait` in chat. Parallel: --worktree for code, no git stash, ≤2 release builds/host.";
+/// Fan-out & helper-first rule, folded into the helper line: keep main turns lean, fast human replies (<20s), offload on step 1, parallelize, a worktree each, no stash, a build cap.
+const FAN_OUT: &str = "Keep main turns lean (<20 tool calls); reply <20s (no inline web/CLI/`npx` scans) — offload step 1 to parallel `--worktree` helpers (`--worktree --after \"NEXT STEP\"`) & end turn; avoid `helper wait` in chat. --worktree for code, no git stash, ≤2 release builds/host.";
 
 pub(crate) const MERGING: &str = "- Before merging to main, run `scripts/release-preflight.sh` if present; if it fails, do not merge: report the failing line, offer a fix. Also run `helper start --review` (max 1/PR: fix FAIL/CONCERNS, no re-review on CONCERNS, re-review only FAIL) and trust only a verdict read with `helper read NAME` (it checks your checkout). The merge still follows your autonomy rules; PASS is not permission to merge.\n\
 - Every `choices` card names `recommended: OPTION`. SwarmHub never clicks or auto-answers a card for the person — wait for their reply. When your situation changes (new version, decision made elsewhere), withdraw cards that no longer apply (incl. cancelled/replaced `draft`s): `bot card withdraw ID WHY` (`bot card list`); 24h expiry unless `bot card keep ID`.\n";
@@ -880,7 +880,8 @@ mod tests {
             for said in [
                 FAN_OUT,
                 "Keep main turns lean (<20 tool calls)",
-                "Offload >30s work",
+                "reply <20s",
+                "offload step 1",
                 "parallel `--worktree` helpers",
                 "--worktree --after \"NEXT STEP\"",
                 "end turn",

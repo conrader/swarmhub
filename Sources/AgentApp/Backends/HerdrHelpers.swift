@@ -302,7 +302,7 @@ enum HerdrHelperNote {
     static let difficulties = ["easy", "medium", "hard"]
 
     static let text = """
-        Delegate a self-contained task in your shell (offload any >30s work — coding, builds/tests, audits, multi-file edits, deep research — via SwarmHub helpers, not detached shell scripts, so live steps and steering show in the sidebar and main chat stays fast):
+        Delegate a self-contained task in your shell (human msgs: reply <20s — no inline research, web searches, or `npx`/build/test scans first; offload step 1 via SwarmHub helpers, not detached shell scripts, so steps show in the sidebar):
         swarmhub-herdr helper start --difficulty \(difficulties.joined(separator: "|")) [--name NAME] [--dir PATH|--here] [--worktree[=BRANCH]] [--after "NEXT STEP"] "TASK"
 
         \(marker) starts, its result appears in chat. Pass `--after "NEXT STEP"` on `helper start` (or run `helper after NAME "NEXT STEP"` before ending your turn), then end your main turn immediately and leave chat available. Avoid `helper wait NAME` in main chat (it caps at 20–30s and blocks the user). \

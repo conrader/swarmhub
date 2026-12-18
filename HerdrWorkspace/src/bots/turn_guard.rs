@@ -4,7 +4,8 @@
 //! 1. Any bot's main-chat turn hits the marathon ceiling (>=28 tool calls, >=220k context tokens,
 //!    or >=12 consecutive pure-poll calls) — sends an urgent wrap-up steer without killing the
 //!    interactive session or posting in chat;
-//! 2. Any bot's main-chat turn hits the marathon soft threshold (>=8 tool calls, >=3 calls after 45 seconds,
+//! 2. Any bot's main-chat turn hits the marathon soft threshold (>=8 tool calls, >=2 calls after 20s or
+//!    >=1 call after 25s on a Human turn with 0 active helpers, >=3 calls after 45s otherwise,
 //!    >=180k context tokens, or >=6 consecutive pure-poll calls) — sends a soft nudge to wrap up & offload to a
 //!    `--worktree` helper (or a wrap-up steer when helpers are already active/delegated/unavailable);
 //! 3. A human-initiated turn has been running >=15 seconds while a new human message (including a
@@ -24,8 +25,12 @@ use rusqlite::{Connection, OptionalExtension, params};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
-/// Inline tool turn age threshold (45 seconds) before nudging a main bot with 0 active helpers.
+/// Inline tool turn age threshold (45 seconds) before nudging a background turn or main bot with 0 active helpers.
 pub(crate) const HEAVY_INLINE_MS: i64 = 45_000;
+/// Human-turn soft age threshold (20 seconds) with >=2 inline tool calls and 0 active helpers.
+pub(crate) const HUMAN_SOFT_TOOL_AGE_MS: i64 = 20_000;
+/// Human-turn soft age threshold (25 seconds) with >=1 inline tool call and 0 active helpers.
+pub(crate) const HUMAN_SOFT_SINGLE_TOOL_AGE_MS: i64 = 25_000;
 /// Background outbox turn age threshold (15 seconds) when a direct person message is waiting.
 pub(crate) const BACKGROUND_PERSON_WAITING_MS: i64 = 15_000;
 /// Active human-turn age threshold (15 seconds) when a new human message is queued waiting behind it.
@@ -179,6 +184,12 @@ fn mark_turn_preempted(db: &Connection, turn_id: i64) {
 fn format_marathon_soft_nudge(reasons: &str) -> String {
     format!(
         "{MARATHON_STEER_PREFIX}: {reasons}. Wrap up this turn and immediately offload remaining multi-step work via `swarmhub-herdr helper start --difficulty easy|medium|hard --worktree --after \"NEXT STEP\" \"TASK\"` (or MCP `helper_start` with `after`), and reply concisely so main chat stays responsive."
+    )
+}
+
+fn format_human_soft_nudge(reasons: &str) -> String {
+    format!(
+        "{MARATHON_STEER_PREFIX}: {reasons}. Stop running inline web searches, scans, or multi-file reads. If work remains, launch 1 concise `--worktree` helper via `swarmhub-herdr helper start --difficulty easy|medium|hard --worktree --after \"NEXT STEP\" \"TASK\"` (or MCP `helper_start` with `after` — keep the brief concise, do not stall writing an essay), and reply to the person right now."
     )
 }
 
@@ -571,13 +582,29 @@ impl TurnGuard {
                     context_soft,
                     context_ceiling,
                 );
-                if turn_tool_calls >= 3 && age_ms >= HEAVY_INLINE_MS {
+                let is_human_turn =
+                    !obs.background_outbox && !obs.turn_kind.is_background_outbox();
+                if is_human_turn && obs.active_helpers == 0 {
+                    if turn_tool_calls >= 2 && age_ms >= HUMAN_SOFT_TOOL_AGE_MS {
+                        reasons.push(format!(
+                            "{turn_tool_calls} tool calls after 20 seconds on a human turn"
+                        ));
+                    } else if turn_tool_calls >= 1 && age_ms >= HUMAN_SOFT_SINGLE_TOOL_AGE_MS {
+                        reasons.push(format!(
+                            "{turn_tool_calls} tool call after 25 seconds on a human turn"
+                        ));
+                    }
+                } else if turn_tool_calls >= 3 && age_ms >= HEAVY_INLINE_MS {
                     reasons.push(format!("{turn_tool_calls} tool calls after 45 seconds"));
                 }
                 if !reasons.is_empty() {
                     let summary = reasons.join(", ");
                     let message = if obs.can_offload() {
-                        format_marathon_soft_nudge(&summary)
+                        if is_human_turn {
+                            format_human_soft_nudge(&summary)
+                        } else {
+                            format_marathon_soft_nudge(&summary)
+                        }
                     } else {
                         format_marathon_soft_wrapup_nudge(&summary)
                     };
@@ -1603,16 +1630,59 @@ mod tests {
     }
 
     #[test]
-    fn marathon_elapsed_threshold_requires_three_tool_calls_and_45_seconds() {
+    fn marathon_elapsed_threshold_tighter_for_human_turns_and_preserves_45s_for_background() {
         let drafts = Drafts::default();
-        let mut obs = base_obs(1_000);
-        obs.turn_tool_calls = 3;
-        assert!(TurnGuard::new().tick(&[obs.clone()], &drafts, 45_999).is_empty());
-        let steers = TurnGuard::new().tick(&[obs.clone()], &drafts, 46_000);
+
+        // Human turn with 0 active helpers: >=2 tool calls triggers at 20s (not 19.999s).
+        let mut human_two = base_obs(1_000);
+        human_two.turn_tool_calls = 2;
+        assert!(TurnGuard::new().tick(&[human_two.clone()], &drafts, 20_999).is_empty());
+        let steers = TurnGuard::new().tick(&[human_two], &drafts, 21_000);
+        assert_eq!(steers.len(), 1);
         assert_eq!(steers[0].reason, NudgeReason::MarathonSoftWarn);
-        assert!(steers[0].message.contains("3 tool calls after 45 seconds"));
-        obs.turn_tool_calls = 2;
-        assert!(TurnGuard::new().tick(&[obs], &drafts, 46_000).is_empty());
+        assert!(steers[0].message.contains("2 tool calls after 20 seconds on a human turn"));
+        assert!(steers[0].message.contains("Stop running inline web searches, scans, or multi-file reads"));
+        assert!(steers[0].message.contains("reply to the person right now"));
+        assert!(steers[0].message.contains("--worktree"));
+
+        // Human turn with 0 active helpers: >=1 tool call triggers at 25s (not 24.999s).
+        let mut human_one = base_obs(1_000);
+        human_one.turn_tool_calls = 1;
+        assert!(TurnGuard::new().tick(&[human_one.clone()], &drafts, 25_999).is_empty());
+        let steers = TurnGuard::new().tick(&[human_one], &drafts, 26_000);
+        assert_eq!(steers.len(), 1);
+        assert_eq!(steers[0].reason, NudgeReason::MarathonSoftWarn);
+        assert!(steers[0].message.contains("1 tool call after 25 seconds on a human turn"));
+        assert!(steers[0].message.contains("reply to the person right now"));
+
+        // Human turn with 0 tool calls does not trigger the elapsed soft threshold at 25s.
+        let human_zero = base_obs(1_000);
+        assert!(TurnGuard::new().tick(&[human_zero], &drafts, 26_000).is_empty());
+
+        // Background/outbox turns keep the 45s + >=3 tool calls threshold so housekeeping is not nagged.
+        for kind in [
+            ActiveTurnKind::HelperWakeup,
+            ActiveTurnKind::Checkin,
+            ActiveTurnKind::OtherBackground,
+        ] {
+            let mut bg = base_obs(1_000);
+            bg.background_outbox = true;
+            bg.turn_kind = kind;
+            bg.turn_tool_calls = 3;
+            assert!(
+                TurnGuard::new().tick(&[bg.clone()], &drafts, 45_999).is_empty(),
+                "kind={kind:?} must wait until 45s"
+            );
+            let steers = TurnGuard::new().tick(&[bg.clone()], &drafts, 46_000);
+            assert_eq!(steers.len(), 1);
+            assert_eq!(steers[0].reason, NudgeReason::MarathonSoftWarn);
+            assert!(steers[0].message.contains("3 tool calls after 45 seconds"));
+            bg.turn_tool_calls = 2;
+            assert!(
+                TurnGuard::new().tick(&[bg], &drafts, 46_000).is_empty(),
+                "kind={kind:?} requires >=3 tool calls at 45s"
+            );
+        }
     }
 
     #[test]
@@ -2056,6 +2126,7 @@ mod tests {
     #[test]
     fn nudge_messages_are_valid_prompts_and_tool_classifier_covers_sidebar_labels() {
         let soft_msg = format_marathon_soft_nudge("8 tool calls in this turn (ceiling 28)");
+        let human_soft_msg = format_human_soft_nudge("2 tool calls after 20 seconds on a human turn");
         let soft_wrapup_msg = format_marathon_soft_wrapup_nudge("8 tool calls in this turn (ceiling 28)");
         let ceiling_msg = format_marathon_ceiling_nudge("28/28 tool calls in this turn");
         for prompt in [
@@ -2063,6 +2134,7 @@ mod tests {
             PERSON_WAITING_NUDGE,
             HUMAN_WAITING_ON_HUMAN_TURN_STEER,
             soft_msg.as_str(),
+            human_soft_msg.as_str(),
             soft_wrapup_msg.as_str(),
             ceiling_msg.as_str(),
         ] {

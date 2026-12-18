@@ -1813,7 +1813,7 @@ fn tool_definitions_for(include_gmail_read: bool, include_gmail_send: bool) -> V
         },
         {
             "name": "helper_start",
-            "description": "Spawn a visible SwarmHub helper agent for parallel or background work (coding, research, fixes) instead of detached background scripts so live steps, terminal peek, and user steering appear under your bot in the sidebar. Split independent work into tasks and start them together; for code changes give each `worktree: true` so it works in its own git worktree and branch (never use `git stash`). Pass `after` to register your follow-up atomically in one call and end your turn immediately so main chat stays responsive.",
+            "description": "Spawn a visible SwarmHub helper agent for parallel or background work (coding, research, web/CLI scans, fixes) instead of running multi-step work inline before replying to a person or using detached scripts — live steps, terminal peek, and user steering appear in the sidebar. On direct human messages, offload research/edits on step 1 with `after`, then reply immediately (<20s). Split independent work into tasks and start them together; for code changes give each `worktree: true` (never use `git stash`).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
