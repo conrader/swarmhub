@@ -195,17 +195,26 @@ struct BulkSetAllTests {
         #expect(IntegrationBulkGrantPlan.filterBots(bots, query: "") == bots)
     }
 
+    private final class LockedBox<Value>: @unchecked Sendable {
+        private let lock = NSLock()
+        private var value: Value
+        init(_ value: Value) { self.value = value }
+        func withLock<R>(_ body: (inout Value) -> R) -> R {
+            lock.lock()
+            defer { lock.unlock() }
+            return body(&value)
+        }
+    }
+
     @Test func bulkClientExecutionUsesSingleBatchForSixProviders() async throws {
-        let lock = NSLock()
-        var recordedPaths: [String] = []
-        var recordedBodies: [String: Data] = [:]
+        let recorded = LockedBox<(paths: [String], bodies: [String: Data])>(([], [:]))
 
         let fixture = MockHTTPProtocol.serve { request in
             let path = request.url?.path ?? ""
             let body = request.bodyData ?? Data()
-            lock.withLock {
-                recordedPaths.append(path)
-                recordedBodies[path] = body
+            recorded.withLock {
+                $0.paths.append(path)
+                $0.bodies[path] = body
             }
             if path.contains("/gmail/") {
                 return (200, ["account_id": "g1", "grants": []])
@@ -286,11 +295,11 @@ struct BulkSetAllTests {
         #expect(wxResult.updated == 2)
 
         // Exactly 1 HTTP call per provider (6 total), not 2 per provider!
-        let paths = lock.withLock { recordedPaths }
+        let paths = recorded.withLock { $0.paths }
         #expect(paths.count == 6)
 
         // Verify Telegram payload preserved allow_groups & chat_allowlist.
-        let tgBody = try #require(lock.withLock { recordedBodies["/api/integrations/telegram/accounts/tg-1/grants"] })
+        let tgBody = try #require(recorded.withLock { $0.bodies["/api/integrations/telegram/accounts/tg-1/grants"] })
         let tgJSON = try #require(try JSONSerialization.jsonObject(with: tgBody) as? [String: Any])
         let tgGrants = try #require(tgJSON["grants"] as? [[String: Any]])
         #expect(tgGrants.count == 2)
@@ -300,8 +309,7 @@ struct BulkSetAllTests {
     }
 
     @Test func whatsappBulkExecutionPreservesAllowGroupsAndReportsPartialFailures() async throws {
-        let lock = NSLock()
-        var received: [String: (access: String, allowGroups: Bool)] = [:]
+        let received = LockedBox<[String: (access: String, allowGroups: Bool)]>([:])
 
         let fixture = MockHTTPProtocol.serve { request in
             let body = request.bodyData ?? Data()
@@ -309,7 +317,7 @@ struct BulkSetAllTests {
             let bot = json["bot_name"] as? String ?? ""
             let access = json["access"] as? String ?? ""
             let allowGroups = json["allow_groups"] as? Bool ?? false
-            lock.withLock { received[bot] = (access, allowGroups) }
+            received.withLock { $0[bot] = (access, allowGroups) }
             if bot == "BotFail" {
                 return (500, ["error": "bridge busy"])
             }
@@ -330,7 +338,7 @@ struct BulkSetAllTests {
         #expect(summary.contains("Updated 2 of 3 bots"))
         #expect(summary.contains("BotFail"))
 
-        let snapshot = lock.withLock { received }
+        let snapshot = received.withLock { $0 }
         #expect(snapshot["BotA"]?.access == "read_send")
         #expect(snapshot["BotA"]?.allowGroups == true)
         #expect(snapshot["BotC"]?.access == "read_send")
@@ -367,37 +375,38 @@ struct BulkSetAllTests {
     }
 
     @Test @MainActor func skillsModelSetAllTriggersSingleSync() async throws {
-        let lock = NSLock()
-        var skills = [("alpha", false), ("beta", true), ("gamma", false)]
-        var enableCalls = 0
-        var syncCalls = 0
+        let state = LockedBox<(skills: [(String, Bool)], enableCalls: Int, syncCalls: Int)>((
+            [("alpha", false), ("beta", true), ("gamma", false)],
+            0,
+            0
+        ))
 
         let fixture = MockHTTPProtocol.serve { request in
             let path = request.url?.path ?? ""
             let body = (request.bodyData.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }) ?? [:]
-            return lock.withLock {
+            return state.withLock { s in
                 func payload(changed: [String] = []) -> [String: Any] {
                     [
                         "installed": true,
                         "version": "1.0",
                         "problem": NSNull(),
                         "source": "/skills",
-                        "skill_count": skills.count,
-                        "skills": skills.map { ["name": $0.0, "path": $0.0, "description": NSNull(), "enabled": $0.1, "origin": "local", "source": NSNull()] },
-                        "targets": [["name": "claude", "path": "/c", "mode": "merge", "status": "merged", "linked": skills.filter(\.1).count, "skills_enabled": true]],
+                        "skill_count": s.skills.count,
+                        "skills": s.skills.map { ["name": $0.0, "path": $0.0, "description": NSNull(), "enabled": $0.1, "origin": "local", "source": NSNull()] },
+                        "targets": [["name": "claude", "path": "/c", "mode": "merge", "status": "merged", "linked": s.skills.filter(\.1).count, "skills_enabled": true]],
                         "changed": changed,
                         "output": "",
                     ]
                 }
                 if path == "/api/skillshare" { return (200, payload()) }
                 if path == "/api/skillshare/enable" {
-                    enableCalls += 1
+                    s.enableCalls += 1
                     let name = body["name"] as? String ?? ""
-                    if let idx = skills.firstIndex(where: { $0.0 == name }) { skills[idx].1 = true }
+                    if let idx = s.skills.firstIndex(where: { $0.0 == name }) { s.skills[idx].1 = true }
                     return (200, payload(changed: [name]))
                 }
                 if path == "/api/skillshare/sync" {
-                    if body["dry_run"] as? Bool != true { syncCalls += 1 }
+                    if body["dry_run"] as? Bool != true { s.syncCalls += 1 }
                     return (200, ["pending": false, "targets": [["name": "claude", "path": "/c", "mode": "merge", "status": "merged", "linked": 3, "skills_enabled": true]]])
                 }
                 return (404, ["error": "unexpected"])
@@ -412,8 +421,8 @@ struct BulkSetAllTests {
         await model.settled()
 
         // Only the 2 off skills ("alpha" and "gamma") were toggled, and sync ran exactly ONCE.
-        #expect(lock.withLock { enableCalls } == 2)
-        #expect(lock.withLock { syncCalls } == 1)
+        #expect(state.withLock { $0.enableCalls } == 2)
+        #expect(state.withLock { $0.syncCalls } == 1)
         #expect(model.library?.enabledCount == 3)
     }
 
@@ -423,10 +432,10 @@ struct BulkSetAllTests {
         let botA = Bot(name: "Alpha", backend: .herdr)
         let botB = Bot(name: "Beta", backend: .herdr)
         let archived = Bot(name: "Old", backend: .herdr)
-        archived.isReadOnlyArchive = true
+        archived.archivedMembers = ["Old"]
         store.bots = [botA, botB, archived]
         for bot in [botA, botB, archived] {
-            store.setHerdrServer(server, for: bot)
+            store.setHerdrServer(server.id, for: bot)
         }
 
         // Bulk project grant & revoke across eligible bots (excluding read-only archive).
@@ -474,7 +483,7 @@ struct BulkSetAllTests {
         let botB = Bot(name: "Beta", backend: .herdr)
         store.bots = [botA, botB]
         for bot in [botA, botB] {
-            store.setHerdrServer(server, for: bot)
+            store.setHerdrServer(server.id, for: bot)
         }
 
         // Legacy project without createdMs matches by id + name + machine and is removed on bulk revoke.
@@ -543,7 +552,7 @@ struct BulkSetAllTests {
         let botB = Bot(name: "Beta", backend: .herdr)
         store.bots = [botA, botB]
         for bot in [botA, botB] {
-            store.setHerdrServer(server, for: bot)
+            store.setHerdrServer(server.id, for: bot)
         }
         store.applySleepingBots([], on: server)
         #expect(store.supportsSleep(botA) && store.supportsSleep(botB))
