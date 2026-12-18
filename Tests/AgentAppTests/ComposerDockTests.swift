@@ -24,27 +24,42 @@ import Testing
         let idle = ComposerActions(streaming: false, hasQueue: true, workspaceQueued: false,
                                    canStop: false, stopping: false, canSteer: false, hasContent: true, reading: false)
         #expect(idle.canSubmit && !idle.showsStop && !idle.showsFollowUpChoices)
-        #expect(!idle.routesToQueue(steerNow: false) && !idle.routesToQueue(steerNow: true))
+        #expect(!idle.routesToQueue(explicitQueue: false) && !idle.routesToQueue(explicitQueue: true))
         #expect(idle.keyboardHint == "↩ send")
 
         let busy = ComposerActions(streaming: true, hasQueue: true, workspaceQueued: false,
                                    canStop: true, stopping: false, canSteer: true, hasContent: true, reading: false)
         #expect(busy.showsStop && busy.showsFollowUpChoices && busy.canSubmit)
-        #expect(busy.routesToQueue(steerNow: false) && !busy.routesToQueue(steerNow: true))
-        #expect(busy.keyboardHint == "↩ queue · ⌘↩ steer")
+        // Return defaults to Steer when steering is available; ⌘Return explicitly queues.
+        #expect(!busy.routesToQueue(explicitQueue: false) && busy.routesToQueue(explicitQueue: true))
+        #expect(busy.keyboardHint == "↩ steer · ⌘↩ queue")
 
         let queueOnly = ComposerActions(streaming: true, hasQueue: true, workspaceQueued: false,
                                         canStop: true, stopping: false, canSteer: false, hasContent: true, reading: false)
-        #expect(queueOnly.routesToQueue(steerNow: false) && queueOnly.routesToQueue(steerNow: true))
+        #expect(queueOnly.routesToQueue(explicitQueue: false) && queueOnly.routesToQueue(explicitQueue: true))
         #expect(queueOnly.keyboardHint == "↩ queue")
 
         let reading = ComposerActions(streaming: true, hasQueue: true, workspaceQueued: true,
                                       canStop: false, stopping: false, canSteer: false, hasContent: true, reading: true)
         #expect(!reading.canSubmit && !reading.showsStop)
-        #expect(reading.routesToQueue(steerNow: false) && reading.routesToQueue(steerNow: true))
+        #expect(reading.routesToQueue(explicitQueue: false) && reading.routesToQueue(explicitQueue: true))
 
         let stopping = ComposerActions(streaming: false, hasQueue: true, workspaceQueued: false,
                                        canStop: false, stopping: true, canSteer: false, hasContent: false, reading: false)
         #expect(stopping.showsStop && !stopping.canSubmit && !stopping.showsFollowUpChoices)
+    }
+
+    @Test func busySteerableComposerPlaceholderPrefersSteerCopy() {
+        let steerable = ComposerView(
+            text: .constant(""), attachments: .constant([]), isStreaming: true,
+            canSteer: true, send: {}, stop: {}, queueFollowUp: {}
+        )
+        #expect(steerable.placeholder == SteerCopy.placeholder)
+
+        let queueOnly = ComposerView(
+            text: .constant(""), attachments: .constant([]), isStreaming: true,
+            canSteer: false, send: {}, stop: {}, queueFollowUp: {}
+        )
+        #expect(queueOnly.placeholder == "Queue the next message…")
     }
 }

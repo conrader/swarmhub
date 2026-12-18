@@ -1609,3 +1609,129 @@ func botQueueSettlesLostReceiptAfterOfflineCompletion(_ outcome: String) async t
         }
     }
 }
+
+@MainActor @Test func defaultMidTurnSendSteersWorkingBotInsteadOfEnqueuing() async throws {
+    let f = ChatFixture()
+    let api = try #require(f.store.api)
+    let workspace = try WorkspaceAPI.decoder.decode(Workspace.self, from: Data(
+        #"{"core":"core-1","bot_message_queue":true,"current_turn_steer":true,"terminal_turn_steer":true,"codex_turn_steer":true,"attachments":true,"agents":[{"address":"t1","name":"alpha","state":"live","created_ms":123,"status":{"state":"working"},"active_human_task":41}],"templates":[]}"#.utf8))
+    #expect(workspace.currentTurnSteer == true)
+    #expect(workspace.terminalTurnSteer == true)
+    #expect(workspace.codexTurnSteer == true)
+    #expect(workspace.agents.first?.activeHumanTask == 41)
+    f.store.activate(api, workspace: workspace)
+    f.store.bots = [chatBot]
+    f.store.setDraft("actually pivot to plan B", for: chatBot, in: f.connection)
+
+    let write = try #require(f.store.submit("actually pivot to plan B", to: chatBot, in: f.connection))
+    let steer = try await f.next("/api/agents/t1/123/steer")
+    #expect(steer.request.httpMethod == "POST")
+    let body = try #require(steer.jsonBody())
+    let outboxID = try #require(f.store.chats["a"]?.outbox.first?.id)
+    #expect(body["text"] as? String == "actually pivot to plan B")
+    #expect(body["expected_core"] as? String == "core-1")
+    #expect(body["reference"] as? String == "current")
+    #expect(body["client_message_id"] as? String == outboxID)
+    #expect(body["expected_human_task"] as? Int == 41)
+    steer.finish(#"{"delivered":true,"task_id":77}"#)
+    await write.value
+
+    let item = try #require(f.store.chats["a"]?.outbox.first)
+    #expect(item.delivery == .accepted)
+    #expect(item.taskID == 77)
+    #expect(item.session == SessionRef(core: "core-1", address: "t1", createdMs: 123))
+    #expect(f.store.chats["a"]?.draft == "")
+}
+
+@MainActor @Test(arguments: [409, 404])
+func defaultMidTurnSteerFallsBackToEnqueueOnceOnTurnEnded(status: Int) async throws {
+    let f = ChatFixture()
+    let api = try #require(f.store.api)
+    let workspace = try WorkspaceAPI.decoder.decode(Workspace.self, from: Data(
+        #"{"core":"core-1","bot_message_queue":true,"current_turn_steer":true,"agents":[{"address":"t1","name":"alpha","state":"live","created_ms":123,"status":{"state":"working"}}],"templates":[]}"#.utf8))
+    f.store.activate(api, workspace: workspace)
+    f.store.bots = [chatBot]
+
+    let write = try #require(f.store.submit("catch this", to: chatBot, in: f.connection))
+    let steer = try await f.next("/api/agents/t1/123/steer")
+    let steerBody = try #require(steer.jsonBody())
+    let clientID = try #require(steerBody["client_message_id"] as? String)
+    #expect(steerBody["expected_human_task"] == nil)
+    steer.finish(#"{"error":"The intended turn is no longer available."}"#, status: status)
+
+    let fallback = try await f.next("/api/bots/a/messages")
+    #expect(fallback.request.httpMethod == "POST")
+    let fallbackBody = try #require(fallback.jsonBody())
+    #expect(fallbackBody["client_message_id"] as? String == clientID)
+    #expect(fallbackBody["text"] as? String == "catch this")
+    fallback.finish(#"{"queued":true,"task_id":88}"#, status: 202)
+    await write.value
+
+    let item = try #require(f.store.chats["a"]?.outbox.first)
+    #expect(item.id == clientID)
+    #expect(item.delivery == .queued)
+    #expect(item.taskID == 88)
+    #expect(item.session == SessionRef(core: "", address: "a", createdMs: 0))
+}
+
+@MainActor @Test func idleBotOrServerWithoutSteerCapabilityEnqueuesDirectly() async throws {
+    for (label, json) in [
+        ("idle", #"{"core":"core-1","bot_message_queue":true,"current_turn_steer":true,"agents":[{"address":"t1","name":"alpha","state":"live","created_ms":123,"status":{"state":"idle"}}],"templates":[]}"#),
+        ("no_steer_cap", #"{"core":"core-1","bot_message_queue":true,"agents":[{"address":"t1","name":"alpha","state":"live","created_ms":123,"status":{"state":"working"}}],"templates":[]}"#)
+    ] {
+        let f = ChatFixture()
+        let api = try #require(f.store.api)
+        let workspace = try WorkspaceAPI.decoder.decode(Workspace.self, from: Data(json.utf8))
+        f.store.activate(api, workspace: workspace)
+        f.store.bots = [chatBot]
+
+        let write = try #require(f.store.submit("hello \(label)", to: chatBot, in: f.connection))
+        let enqueue = try await f.next("/api/bots/a/messages")
+        let body = try #require(enqueue.jsonBody())
+        #expect(body["text"] as? String == "hello \(label)")
+        enqueue.finish(#"{"queued":true,"task_id":51}"#, status: 202)
+        await write.value
+        #expect(f.store.chats["a"]?.outbox.first?.delivery == .queued)
+    }
+}
+
+@MainActor @Test func steeredMessageReconcilesWithHistoryAndSSEWithoutDuplicates() async throws {
+    let f = ChatFixture()
+    let api = try #require(f.store.api)
+    let session = SessionRef(core: "core-1", address: "t1", createdMs: 123)
+    let workspace = try WorkspaceAPI.decoder.decode(Workspace.self, from: Data(
+        #"{"core":"core-1","bot_message_queue":true,"current_turn_steer":true,"agents":[{"address":"t1","name":"alpha","state":"live","created_ms":123,"status":{"state":"working"}}],"templates":[]}"#.utf8))
+    f.store.activate(api, workspace: workspace)
+    f.store.bots = [chatBot]
+
+    let write = try #require(f.store.submit("mid-turn steer", to: chatBot, in: f.connection))
+    let steer = try await f.next("/api/agents/t1/123/steer")
+    steer.finish(#"{"delivered":true,"task_id":77}"#)
+    await write.value
+
+    var chat = try #require(f.store.chats["a"])
+    chat.select(session)
+    chat.apply(HistoryPage(items: [
+        HistoryPage.Item(id: 70, kind: "task", state: "sent", text: "original task", atMs: 1_000)
+    ], before: nil))
+
+    // Before history echoes, there is exactly one optimistic bubble for "mid-turn steer".
+    let preEchoLines = chat.lines.filter { $0.role == .person && $0.text == "mid-turn steer" }
+    #expect(preEchoLines.count == 1)
+    #expect(preEchoLines.first?.delivery == .accepted)
+    let localID = try #require(preEchoLines.first?.id)
+
+    // 1. SSE echoes pending steer task: still exactly one bubble.
+    chat.upsertHistoryItem(HistoryPage.Item(id: 77, kind: "task", state: "pending", text: "mid-turn steer", atMs: 2_000, detail: "steer"))
+    let pendingLines = chat.lines.filter { $0.role == .person && $0.text == "mid-turn steer" }
+    #expect(pendingLines.count == 1)
+
+    // 2. SSE / history echoes sent steer task: zero duplicates, outbox cleared, status cleared cleanly.
+    chat.upsertHistoryItem(HistoryPage.Item(id: 77, kind: "task", state: "sent", text: "mid-turn steer", atMs: 2_000, detail: "steer"))
+    let finalLines = chat.lines.filter { $0.role == .person && $0.text == "mid-turn steer" }
+    #expect(finalLines.count == 1)
+    #expect(finalLines.first?.localID == localID)
+    #expect(finalLines.first?.delivery == nil)
+    #expect(finalLines.first?.pending == false)
+    #expect(chat.outbox.isEmpty)
+}

@@ -175,3 +175,75 @@ func p10SuppressesLateStatusAfterInvalidation(reason: String) {
     #expect(body["client_message_id"] as? String == id.uuidString)
     #expect(body["queue_only"] == nil)
 }
+
+@MainActor @Test func p10WorkspaceSteerSupportsRoutineTurnAndFallsBackToQueueOn409() async throws {
+    let store = AppStore(storeURL: temporaryStore(), autoStart: false, keyStore: InMemoryKeyStore(), defaults: isolatedDefaults())
+    let bot = Bot(name: "Fixture", backend: .herdr)
+    let botID = bot.id.uuidString.lowercased()
+    let agentName = bot.herdrAgentName
+    let enqueuePath = "/api/bots/\(botID)/messages"
+    let steerPath = "/api/agents/t1/1/steer"
+    let steerStatus = LockedValue(200)
+    let http = MockHTTPProtocol.serve { request in
+        let path = request.url?.path ?? ""
+        if path == "/api/workspace" {
+            return (200, [
+                "core": "core",
+                "current_turn_steer": true,
+                "bot_message_queue": true,
+                "task_statuses": [],
+                "templates": [],
+                "agents": [[
+                    "address": "t1",
+                    "name": agentName,
+                    "state": "live",
+                    "created_ms": 1,
+                    "status": ["state": "working"]
+                ]]
+            ])
+        }
+        if path == steerPath {
+            if steerStatus.current == 200 {
+                return (200, ["delivered": true, "task_id": 51])
+            }
+            return (409, ["error": "The intended turn is no longer available."])
+        }
+        if path == enqueuePath {
+            return (202, ["queued": true, "task_id": 52])
+        }
+        if path.hasPrefix(enqueuePath + "/") {
+            return (200, ["core": "core", "address": "t1", "created_ms": 1, "state": "sent"])
+        }
+        return (404, [:])
+    }
+    let server = HerdrServer(id: HerdrServer.defaultID, name: "Fixture", kind: .address, address: "http://\(http.host)")
+    store.saveHerdrServer(server, token: "fixture")
+    store.herdrClientSetup = { $0.session = http.session }
+    store.bots = [bot]
+    store.botQueueCores[server] = "core"
+    store.defaults.set([botID], forKey: "herdrTeamMembers.\(server.id)")
+
+    // 1. Routine/outbox working turn (no active_human_task) still steers directly without expected_human_task.
+    let routineSteer = ChatMessage(role: .user, content: "stop background check")
+    let routineTarget = WorkspaceSteerTarget(session: .init(address: "t1", createdMs: 1), task: nil)
+    #expect(store.sendWorkspaceSteer(routineSteer, bot: bot, session: routineTarget))
+    try await waitUntil(timeout: .seconds(10)) { routineSteer.metadata["steer"] == "server" }
+    let firstSteerReq = try #require(MockHTTPProtocol.recorded(http.host).first(where: { $0.url?.path == steerPath }))
+    let firstBodyData = try #require(firstSteerReq.bodyData)
+    let firstBody = try #require(JSONSerialization.jsonObject(with: firstBodyData) as? [String: Any])
+    #expect(firstBody["expected_human_task"] == nil)
+    #expect(firstBody["reference"] as? String == "current")
+
+    // 2. If /steer returns 409 because the turn just ended, fall back cleanly to enqueue with the same client_message_id.
+    _ = steerStatus.swap(409)
+    let fallbackUser = ChatMessage(role: .user, content: "after race")
+    #expect(store.sendWorkspaceSteer(fallbackUser, bot: bot, session: routineTarget))
+    try await waitUntil(timeout: .seconds(10)) {
+        MockHTTPProtocol.recorded(http.host).contains(where: { $0.url?.path == enqueuePath })
+    }
+    let enqueueReq = try #require(MockHTTPProtocol.recorded(http.host).first(where: { $0.url?.path == enqueuePath }))
+    let enqueueBodyData = try #require(enqueueReq.bodyData)
+    let enqueueBody = try #require(JSONSerialization.jsonObject(with: enqueueBodyData) as? [String: Any])
+    #expect(enqueueBody["client_message_id"] as? String == fallbackUser.id.uuidString)
+    #expect(enqueueBody["text"] as? String == "after race")
+}

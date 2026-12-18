@@ -149,6 +149,7 @@ struct HerdrClient: Sendable {
         /// `warmEndsMs` for being idle. An older bridge sends none of them.
         var ready: Bool? = nil, warm: Bool? = nil, warmEndsMs: UInt64? = nil
         var activeHumanTask: Int? = nil
+        var opencodeApi: Bool? = nil
         var taskId: Int? = nil
         var isLive: Bool { state == "live" }
         var ref: AgentRef { AgentRef(address: address, createdMs: createdMs) }
@@ -1240,7 +1241,7 @@ struct HerdrClient: Sendable {
     /// after the text. Only for a server whose Core stages files (`Workspace.attachments`).
     @discardableResult
     func steerCurrentTurn(of agent: Agent, core: String, text: String, files: [TaskFile] = [], clientID: UUID? = nil) async throws -> Int? {
-        struct Receipt: Decodable { let delivered: Bool; let taskId: Int? }
+        struct Receipt: Decodable { let delivered: Bool; let queued: Bool?; let taskId: Int? }
         let value = text.isEmpty && !files.isEmpty ? "Read the attached files." : text
         try Self.validateMessage(value)
         try TaskFile.validate(files)
@@ -1252,7 +1253,7 @@ struct HerdrClient: Sendable {
         let path = "/api/agents/\(agent.address)/\(agent.createdMs)/steer"
         do {
             let receipt: Receipt = files.isEmpty ? try await post(path, body) : try await postFileTask(path + "/with-files", body, files: files)
-            guard receipt.delivered else { throw Failure.unconfirmedDelivery }
+            guard receipt.delivered || receipt.queued == true else { throw Failure.unconfirmedDelivery }
             return receipt.taskId
         } catch Failure.http(let code, _) where code >= 500 { throw Failure.unconfirmedDelivery }
     }

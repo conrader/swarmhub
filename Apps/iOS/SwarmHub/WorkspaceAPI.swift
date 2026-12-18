@@ -324,6 +324,41 @@ struct WorkspaceAPI: Sendable {
         return try decode(data, as: MessageReceipt.self)
     }
 
+    func steer(
+        _ agent: Agent,
+        core: String,
+        text: String,
+        files: [TaskAttachment] = [],
+        clientID: String? = nil,
+        expectedHumanTask: Int? = nil
+    ) async throws -> SteerReceipt {
+        let effectiveText = text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !files.isEmpty
+            ? TaskAttachment.emptyTextFallback
+            : text
+        var payload: [String: Any] = [
+            "text": effectiveText,
+            "expected_core": core,
+            "reference": "current",
+        ]
+        if let clientID {
+            payload["client_message_id"] = clientID
+        }
+        if let expected = expectedHumanTask ?? agent.activeHumanTask {
+            payload["expected_human_task"] = expected
+        }
+        let body = try JSONSerialization.data(withJSONObject: payload)
+        let path = "/api/agents/\(Self.segment(agent.address))/\(agent.createdMs)/steer"
+        let req: URLRequest
+        if files.isEmpty {
+            req = request(path, method: "POST", body: body, timeout: 60)
+        } else {
+            try TaskAttachment.validate(files)
+            req = multipartRequest(path + "/with-files", messageJSON: body, files: files, timeout: 180)
+        }
+        let (data, _) = try await response(for: req, sendingTask: true)
+        return try decode(data, as: SteerReceipt.self)
+    }
+
     func message(_ agent: Agent, core: String, text: String, files: [TaskAttachment] = []) async throws -> MessageReceipt {
         let effectiveText = text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !files.isEmpty
             ? TaskAttachment.emptyTextFallback
@@ -403,8 +438,12 @@ struct Workspace: Decodable, Sendable, Equatable {
     var bridge: Bridge? = nil
     var agents: [Agent] = []
     var templates: [Template] = []
+    var attachments: Bool? = nil
     var botMissions: Bool? = nil
     var botMessageQueue: Bool? = nil
+    var codexTurnSteer: Bool? = nil
+    var terminalTurnSteer: Bool? = nil
+    var currentTurnSteer: Bool? = nil
     /// Code jobs on the server's hosts (`?codejobs=true`), as the Mac reads them for a bot's working state.
     var codejobActivity: CodejobActivity? = nil
 
@@ -436,7 +475,17 @@ struct Agent: Decodable, Sendable, Equatable {
     /// False while its program is not ready for a task yet.
     var ready: Bool? = nil
     var parent: Parent? = nil
+    var activeHumanTask: Int? = nil
+    var opencodeApi: Bool? = nil
     struct Parent: Decodable, Sendable, Equatable {}
+
+    /// Live, non-OpenCode agent currently executing a turn (human, routine, outbox, or mission)
+    /// that can receive a mid-turn `/steer`.
+    var isSteerableWorking: Bool {
+        state == "live"
+            && opencodeApi != true
+            && (status?.state == "working" || status?.state == "running")
+    }
 }
 
 struct Bot: Decodable, Sendable, Identifiable, Equatable {
@@ -785,6 +834,22 @@ struct Approvals: Decodable, Sendable {
         }
     }
     let pending: [Pending]
+}
+
+struct SteerReceipt: Decodable, Sendable, Equatable {
+    let delivered: Bool
+    var queued: Bool? = nil
+    var taskId: Int? = nil
+
+    var delivery: MessageDelivery {
+        if delivered { return .accepted }
+        if queued == true {
+            return taskId == nil
+                ? .uncertain("The server queued this message without a tracking ID.")
+                : .queued
+        }
+        return .uncertain("The server did not confirm delivery of this follow-up.")
+    }
 }
 
 struct MessageReceipt: Decodable, Sendable {

@@ -78,8 +78,8 @@ struct ComposerView: View {
                               hasDecision: dock?.decision != nil, hasNotice: deliveryNotice != nil)
     }
     var placeholder: String {
-        if separatesFollowUps { return "Queue the next message…" }
         if isStreaming && canSteer { return SteerCopy.placeholder }
+        if separatesFollowUps { return "Queue the next message…" }
         if isStreaming && awaitingSteer { return "Add a follow-up…" }
         if isStreaming && !isGroupChat { return "Queue the next message…" }
         return "Message " + (recipient ?? AppConstants.name) + "…"
@@ -412,14 +412,14 @@ struct ComposerView: View {
         HStack(spacing: ComposerMetrics.spacing) {
             if actions.showsFollowUpChoices {
                 if canSteer {
-                    Button("Steer now") { submit(steerNow: true) }
-                        .help(submitHelp("Send into the current answer (⌘↩)"))
+                    Button("Steer now") { submit() }
+                        .help(submitHelp("Send into the current answer (↩)"))
                         .controlSize(.small).fixedSize().frame(height: ComposerMetrics.control)
                         .disabled(actions.reading).chromeProbe("composer_steer")
                 }
                 if showsStop {
-                    Button("Queue") { submit() }
-                        .help(submitHelp("Queue as the next message (↩)"))
+                    Button("Queue") { submit(explicitQueue: true) }
+                        .help(submitHelp(canSteer ? "Queue as the next message (⌘↩)" : "Queue as the next message (↩)"))
                         .controlSize(.small).fixedSize().frame(height: ComposerMetrics.control)
                         .disabled(actions.reading).chromeProbe("composer_queue")
                 }
@@ -434,10 +434,11 @@ struct ComposerView: View {
                     .disabled(isStopping)
                     .composerSlot("composer_send")
             } else {
-                Button(action: { submit() }) { Image(systemName: separatesFollowUps ? "text.badge.plus" : "arrow.up").font(.system(size: 12, weight: .semibold)) }
+                let defaultsToQueue = actions.routesToQueue(explicitQueue: false)
+                Button(action: { submit() }) { Image(systemName: defaultsToQueue ? "text.badge.plus" : "arrow.up").font(.system(size: 12, weight: .semibold)) }
                     .buttonStyle(ComposerRoundButtonStyle(prominent: true))
-                    .accessibilityLabel(separatesFollowUps ? "Queue message" : "Send message")
-                    .help(submitHelp(separatesFollowUps ? "Queue as the next message" : "Send message")).disabled(!actions.canSubmit)
+                    .accessibilityLabel(defaultsToQueue ? "Queue message" : (isStreaming && canSteer ? "Steer message" : "Send message"))
+                    .help(submitHelp(defaultsToQueue ? "Queue as the next message" : (isStreaming && canSteer ? "Send into the current answer" : "Send message"))).disabled(!actions.canSubmit)
                     .composerSlot("composer_send")
             }
         }.fixedSize()
@@ -528,14 +529,14 @@ struct ComposerView: View {
         requestEditorFocus()
     }
 
-    private func submit(steerNow: Bool = false) {
+    private func submit(explicitQueue: Bool = false) {
         guard !actions.reading else { return }
         if let choice = slashMenu.selection(for: text) { insert(choice); return }
         commandNotice = nil
         cancelNotice = nil
         switch ComposerSubmission(draft: text, hasAttachments: !attachments.isEmpty) {
         case .message:
-            if actions.routesToQueue(steerNow: steerNow), let queueFollowUp { queueFollowUp() } else { send() }
+            if actions.routesToQueue(explicitQueue: explicitQueue), let queueFollowUp { queueFollowUp() } else { send() }
         case .edit(let draft, let hint):
             slashMenu.reset()
             text = draft
@@ -645,7 +646,7 @@ struct ComposerView: View {
                 return nil
             }
             if modifiers == .command && (event.keyCode == 36 || event.keyCode == 76) {
-                if !event.isARepeat && reading.isEmpty { submit(steerNow: true) }
+                if !event.isARepeat && reading.isEmpty { submit(explicitQueue: true) }
                 return nil
             }
             guard modifiers == .command, event.charactersIgnoringModifiers == "v",
@@ -690,12 +691,13 @@ struct ComposerActions {
     var showsFollowUpChoices: Bool { separatesFollowUps && hasContent }
     var canSubmit: Bool { hasContent && !reading }
     var keyboardHint: String {
-        guard routesToQueue(steerNow: false) else { return "↩ send" }
-        return routesToQueue(steerNow: true) ? "↩ queue" : "↩ queue · ⌘↩ steer"
+        guard separatesFollowUps else { return "↩ send" }
+        return canSteer ? "↩ steer · ⌘↩ queue" : "↩ queue"
     }
 
-    func routesToQueue(steerNow: Bool) -> Bool {
-        separatesFollowUps && !(steerNow && canSteer)
+    func routesToQueue(explicitQueue: Bool = false) -> Bool {
+        guard separatesFollowUps else { return false }
+        return explicitQueue || !canSteer
     }
 }
 

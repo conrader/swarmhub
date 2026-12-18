@@ -112,7 +112,8 @@ extension AppStore {
                 let workspace = try await client.workspace()
                 guard workspace.core == core, workspace.currentTurnSteer == true, workspace.taskStatuses != nil,
                       let agent = client.liveAgent(named: bot.herdrAgentName, in: workspace),
-                      agent.ref == session.session, agent.activeHumanTask == session.task,
+                      agent.ref == session.session,
+                      (session.task.map { agent.activeHumanTask == $0 } ?? (agent.opencodeApi != true && agent.status?.state != "blocked")),
                       files.isEmpty || workspace.attachments == true, !herdrWaits(bot).waits,
                       herdrServer(for: bot) == server, bots.contains(where: { $0 === bot }),
                       bot.messages.contains(where: { $0 === user }), !user.workspaceRetired
@@ -131,11 +132,37 @@ extension AppStore {
                     user.projectWorkspaceStatus(result.taskStatus, task: task, bot: bot.id, server: server.id, started: started)
                 }
             } catch {
+                if Self.shouldFallbackWorkspaceSteerToQueue(error),
+                   !steerDeliveryIsUncertain(error),
+                   user.metadata[Self.herdrTaskIDKey] == nil,
+                   !user.workspaceRetired,
+                   usesWorkspaceQueue(bot),
+                   herdrServer(for: bot) == server,
+                   bots.contains(where: { $0 === bot }),
+                   bot.messages.contains(where: { $0 === user }) {
+                    user.metadata[SteerKey.steer] = nil
+                    if waitForTurn(user, in: bot, reason: "Draft on this Mac · awaiting workspace confirmation",
+                                   predecessor: .independent) {
+                        armWorkspaceReceipt(user, bot: bot)
+                        sendQueuedNextMessage()
+                        return
+                    }
+                }
                 user.retireWorkspaceStatus()
                 user.metadata[SteerKey.steer] = steerDeliveryIsUncertain(error) ? "uncertain" : "failed"
             }
             save()
         }
         return true
+    }
+
+    private static func shouldFallbackWorkspaceSteerToQueue(_ error: Error) -> Bool {
+        if case HerdrClient.Failure.http(let code, _) = error, code == 404 || code == 409 {
+            return true
+        }
+        if case BackendError.unavailable(let reason) = error, reason == "The current turn is unavailable." {
+            return true
+        }
+        return false
     }
 }
