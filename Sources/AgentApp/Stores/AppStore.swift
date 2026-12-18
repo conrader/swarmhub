@@ -266,6 +266,8 @@ import AppKit
     var botChoiceReplyServers: Set<HerdrServer> = []
     /// Per-server short-TTL cache & in-flight coalescer for `/api/workspace` and `/api/profiles`.
     var herdrWorkspaceCaches: [String: (key: String, cache: HerdrWorkspaceCache)] = [:]
+    /// Per-server `workspace_root` observed from `/api/workspace` (e.g. `/Users/you/swarmhub-agents`), for resolving relative links.
+    var herdrWorkspaceRoots: [String: String] = [:]
     /// In-flight `refreshHerdrAgentReading` tasks coalesced per `(bot, server, template, shared, model)`.
     var herdrReadingInFlight: [HerdrReadingKey: Task<HerdrAgentReading?, Never>] = [:]
     /// Config key that produced each bot's current `herdrAgentReadings` entry.

@@ -13,19 +13,22 @@ struct ReplyAttachment: Identifiable {
     let filename: String
     let messageID: UUID
     let publication: HerdrPublishedResult?
+    let extraRoots: [URL]
 
     init(_ item: HerdrPublishedResult, messageID: UUID, serverID: String) {
         id = .published(server: serverID, item: item.id)
         filename = item.title
         self.messageID = messageID
         publication = item
+        extraRoots = []
     }
 
-    init(_ url: URL, messageID: UUID) {
+    init(_ url: URL, messageID: UUID, extraRoots: [URL] = []) {
         id = .local(url)
         filename = url.lastPathComponent
         self.messageID = messageID
         publication = nil
+        self.extraRoots = extraRoots
     }
 
     var kind: ChatMediaKind? { ChatMediaKind(filename: filename) }
@@ -38,7 +41,7 @@ struct ReplyAttachment: Identifiable {
             guard let publication else { throw CocoaError(.fileNoSuchFile) }
             return try await store.publishedReplyFileURL(publication, messageID: messageID, serverID: server)
         case .local(let url):
-            return try await PublishedMediaCache.shared.localFile(url, message: messageID, storeURL: store.fileURL)
+            return try await PublishedMediaCache.shared.localFile(url, message: messageID, storeURL: store.fileURL, extraRoots: extraRoots)
         }
     }
 

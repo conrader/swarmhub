@@ -439,7 +439,7 @@ extension AppStore {
 
 extension PublishedMediaCache {
     /// Retain a message-scoped copy before temporary screenshots and clips are removed.
-    func localFile(_ source: URL, message: UUID, storeURL: URL) throws -> URL {
+    func localFile(_ source: URL, message: UUID, storeURL: URL, extraRoots: [URL] = []) throws -> URL {
         let identity = [storeURL.standardizedFileURL.path, message.uuidString, source.path]
         let hash = SHA256.hash(data: try JSONEncoder().encode(identity)).map { String(format: "%02x", $0) }.joined()
         let cached = directory.appendingPathComponent(hash).appendingPathExtension(source.pathExtension)
@@ -450,7 +450,7 @@ extension PublishedMediaCache {
         }
         let file = source.resolvingSymlinksInPath().standardizedFileURL
         let roots = [URL(fileURLWithPath: "/tmp"), fm.temporaryDirectory,
-                     fm.homeDirectoryForCurrentUser.appending(path: "swarmhub-agents")]
+                     fm.homeDirectoryForCurrentUser.appending(path: "swarmhub-agents")] + extraRoots
         guard roots.contains(where: { file.path.hasPrefix($0.resolvingSymlinksInPath().standardizedFileURL.path + "/") }),
               let attrs = try? fm.attributesOfItem(atPath: file.path), attrs[.type] as? FileAttributeType == .typeRegular,
               (attrs[.ownerAccountID] as? NSNumber)?.uint32Value == getuid(),
@@ -479,15 +479,73 @@ extension AppStore {
     /// current one), asked for that bot's own folder. Nil for a reply that is not a Herdr bot's.
     func linkedFiles(_ message: ChatMessage, target: ConversationActionTarget?) -> LinkedBotFiles? {
         guard message.role == .assistant, let target, let (bot, _) = actionConversation(target), bot.backend == .herdr, !bot.isDemo else { return nil }
+        let serverID: String
         if let receipt = message.metadata["herdrJournal"] ?? message.metadata["herdrTeamEntry"],
            let key = receipt.split(separator: " ").first, let colon = key.lastIndex(of: ":") {
-            return LinkedBotFiles(serverID: String(key[..<colon]), botID: bot.id)
+            serverID = String(key[..<colon])
+        } else {
+            serverID = herdrServer(for: bot).id
         }
-        return LinkedBotFiles(serverID: herdrServer(for: bot).id, botID: bot.id)
+        return LinkedBotFiles(
+            serverID: serverID,
+            botID: bot.id,
+            workspaceRoot: herdrWorkspaceRoots[serverID],
+            projectDirectories: grantedProjectDirectories(for: bot, on: serverID),
+            libraryDirectory: herdrLibraryModels[serverID]?.library?.source
+        )
+    }
+
+    /// Base directories (bot workspace, granted project folders, skill library) for resolving relative markdown links.
+    func replyLinkBaseDirectories(_ message: ChatMessage, target: ConversationActionTarget?) -> [URL] {
+        guard let target, let (bot, _) = actionConversation(target), bot.backend == .herdr, !bot.isDemo else { return [] }
+        let serverID: String
+        if let receipt = message.metadata["herdrJournal"] ?? message.metadata["herdrTeamEntry"],
+           let key = receipt.split(separator: " ").first, let colon = key.lastIndex(of: ":") {
+            serverID = String(key[..<colon])
+        } else {
+            serverID = herdrServer(for: bot).id
+        }
+        let isLocal = herdrServer(id: serverID)?.kind == .local
+        let root = herdrWorkspaceRoots[serverID]
+            ?? (isLocal ? FileManager.default.homeDirectoryForCurrentUser.appending(path: "swarmhub-agents", directoryHint: .isDirectory).path : nil)
+        let files = LinkedBotFiles(
+            serverID: serverID,
+            botID: bot.id,
+            workspaceRoot: root,
+            projectDirectories: grantedProjectDirectories(for: bot, on: serverID),
+            libraryDirectory: herdrLibraryModels[serverID]?.library?.source
+        )
+        return files.resolutionDirectories
+    }
+
+    private func grantedProjectDirectories(for bot: Bot, on serverID: String) -> [String] {
+        let granted = herdrProjects(for: bot)
+        guard !granted.isEmpty, let catalog = herdrProjectModels[serverID]?.projects else { return [] }
+        return granted.compactMap { grant in
+            catalog.first(where: { grant.matches($0) })?.folder
+        }.filter { $0.hasPrefix("/") && !$0.contains("\0") }
     }
 
     func linkedBotFile(_ file: LinkedBotFile) async throws -> Data {
         guard let server = herdrServer(id: file.serverID) else { throw BackendError.unavailable("The server this reply came from is no longer configured.") }
-        return try await herdrClient(for: server).linkedFile(file)
+        let client = try herdrClient(for: server)
+        var target = file
+        if target.isRelative {
+            let root: String?
+            if let cached = herdrWorkspaceRoots[file.serverID] {
+                root = cached
+            } else {
+                let workspace = try await client.workspace(useCache: true)
+                if let discovered = workspace.workspaceRoot, discovered.hasPrefix("/") {
+                    herdrWorkspaceRoots[file.serverID] = discovered
+                }
+                root = workspace.workspaceRoot
+            }
+            guard let root, let resolved = target.resolved(workspaceRoot: root) else {
+                throw BackendError.unavailable("This server keeps no folders for bots, so SwarmHub cannot open relative file links. Ask the bot to publish the file.")
+            }
+            target = resolved
+        }
+        return try await client.linkedFile(target)
     }
 }

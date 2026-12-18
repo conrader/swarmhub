@@ -306,7 +306,18 @@ private struct LibraryPreviewFile: View {
             }
             VStack(alignment: .leading, spacing: 12) {
                 if let text = loaded.text {
-                    if loaded.isMarkdown { MarkdownContent(message: ChatMessage(role: .assistant, content: HerdrLibraryCopy.page(text))) }
+                    if loaded.isMarkdown {
+                        MarkdownContent(
+                            message: ChatMessage(role: .assistant, content: HerdrLibraryCopy.page(text)),
+                            onLibraryLink: { url in
+                                if let target = ReplyMediaLink.resolveLibraryFile(url, currentFile: loaded.file, availableFiles: loaded.files) {
+                                    Task { await model.show(file: target) }
+                                    return true
+                                }
+                                return ReplyMediaLink.isFragmentOnly(url)
+                            }
+                        )
+                    }
                     else { Text(text).font(.system(.callout, design: .monospaced)).textSelection(.enabled).fixedSize(horizontal: false, vertical: true) }
                 } else {
                     Text(HerdrLibraryCopy.notText).font(.callout).foregroundStyle(.secondary)

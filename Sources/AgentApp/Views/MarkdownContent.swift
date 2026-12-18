@@ -16,6 +16,10 @@ struct MarkdownContent: View {
     /// The swarmhub lines of `text`, when the reply's render already read them (`RenderedReply.summaries`).
     var summaryLines: [SwarmhubSummary.Line]? = nil
     var attachmentsShownInMessage = false
+    /// Optional base directories (workspace / project / library) for resolving relative markdown links.
+    var baseDirectories: [URL] = []
+    /// Optional handler for library-relative links (e.g. `SKILL.md` linking to `references/guide.md`).
+    var onLibraryLink: ((URL) -> Bool)? = nil
     var body: some View {
         let shownContent = message.content
         let source = text ?? shownContent
@@ -30,6 +34,8 @@ struct MarkdownContent: View {
                     ProseBlock(text: text, rendered: rendered.prose, parsedLinks: rendered.links, replyID: message.id, helperMedia: helperMedia, published: helperMedia?.published ?? message.publishedResults,
                                localMedia: helperMedia.map { $0.server.kind == .local } ?? storeRef?.store.replyMediaIsOnThisMac(message, target: actionTarget) ?? false,
                                linkedFiles: helperMedia == nil ? storeRef?.store.linkedFiles(message, target: actionTarget) : nil,
+                               baseDirectories: !baseDirectories.isEmpty ? baseDirectories : (helperMedia == nil ? storeRef?.store.replyLinkBaseDirectories(message, target: actionTarget) ?? [] : []),
+                               onLibraryLink: onLibraryLink,
                                attachmentsShownInMessage: attachmentsShownInMessage, replyMedia: { message.replyAttachmentLinks })
                 case .code(_, let body):
                     if let run = rendered.run { CodeBlock(code: body, run: run) }
@@ -200,6 +206,10 @@ struct ProseBlock: View {
     var localMedia = false
     /// Where a remote bot's server sends files this reply only linked to (from that bot's own folder).
     var linkedFiles: LinkedBotFiles? = nil
+    /// Base directories (bot workspace, project, library) used to resolve relative markdown file/media links.
+    var baseDirectories: [URL] = []
+    /// Optional handler for library-relative markdown links (returns true when handled).
+    var onLibraryLink: ((URL) -> Bool)? = nil
     var attachmentsShownInMessage = false
     var replyMedia: (() -> [ReplyMediaLink])? = nil
     @Environment(\.appStoreRef) private var storeRef
@@ -220,30 +230,56 @@ struct ProseBlock: View {
     var body: some View {
         let prose = blocks
         let links = parsedLinks ?? TranscriptText.Links(text, prose: prose)
-        let media = replyID == nil ? [] : links.media
+        let media: [ReplyMediaLink] = {
+            guard replyID != nil else { return [] }
+            guard !baseDirectories.isEmpty else { return links.media }
+            var seen = Set<URL>()
+            return (links.media + ReplyMediaLink.links(in: prose, relativeTo: baseDirectories, checkExistence: localMedia))
+                .filter { seen.insert($0.url).inserted }
+        }()
         let mediaID = media.isEmpty ? nil : (helperMedia?.replyID ?? replyID)
         VStack(alignment: .leading, spacing: 9) {
             MarkdownBlockContent(blocks: prose)
                 .previewReplyLinks { url in
-                    guard let replyID else { return false }
+                    if let onLibraryLink, onLibraryLink(url) { return true }
+                    guard let replyID else {
+                        if ReplyMediaLink.isFragmentOnly(url) { return true }
+                        guard url.scheme == nil else { return false }
+                        let raw = url.path(percentEncoded: false)
+                        let name = (raw as NSString).lastPathComponent
+                        let display = name.isEmpty ? url.absoluteString : name
+                        if ReplyMediaLink.isEscapingRelativePath(url) {
+                            serverOnlyFile = (display, "This link points outside the workspace folder, so SwarmHub will not open it.")
+                        } else {
+                            serverOnlyFile = (display, "SwarmHub cannot open this relative file link here.")
+                        }
+                        return true
+                    }
                     // A path the reply published opens that publication, whatever its type, not a path on this Mac.
-                    switch ReplyLinkAction.resolve(url, published: published, media: media.map(\.url), localMedia: localMedia, linkedFiles: linkedFiles) {
+                    switch ReplyLinkAction.resolve(url, published: published, media: media.map(\.url), localMedia: localMedia,
+                                                   linkedFiles: linkedFiles, baseDirectories: baseDirectories, checkExistence: localMedia) {
                     case .publication(let local):
                         let link = media.first { $0.url == local } ?? ReplyMediaLink(url: local, title: local.lastPathComponent)
                         return openAttachment(link, replyID: replyID)
                     case .media(let file):
                         if localMedia {
-                            guard let link = media.first(where: { $0.url == file }) else { return false }
+                            let link = media.first(where: { $0.url == file }) ?? ReplyMediaLink(url: file, title: file.lastPathComponent)
                             return openAttachment(link, replyID: replyID)
-                        } else if let linked = linkedFiles?.file(forLink: file) {
+                        } else if let linked = linkedFiles?.file(forLink: url) ?? linkedFiles?.file(forLink: file) {
                             openLinked(linked)
                         } else {
                             serverOnlyFile = (file.lastPathComponent, nil)
                         }
+                    case .localFile(let file):
+                        return openAttachment(ReplyMediaLink(url: file, title: file.lastPathComponent), replyID: replyID)
                     case .linked(let file):
                         openLinked(file)
                     case .serverOnly(let name):
                         serverOnlyFile = (name, nil)
+                    case .refused(let name, let reason):
+                        serverOnlyFile = (name, reason)
+                    case .ignored:
+                        return true
                     case .none:
                         guard localMedia, let file = ReplyMediaLink.localFileURL(url) else { return false }
                         return openAttachment(ReplyMediaLink(url: file, title: file.lastPathComponent), replyID: replyID)
@@ -256,7 +292,7 @@ struct ProseBlock: View {
                     if localMedia {
                         StoreAware { relay in
                             ChatReplyAttachmentCards(store: relay.store, attachments: previews.map {
-                                ReplyAttachment($0.url, messageID: replyID)
+                                ReplyAttachment($0.url, messageID: replyID, extraRoots: baseDirectories)
                             })
                         }
                     } else {
@@ -345,7 +381,7 @@ struct ProseBlock: View {
             return ReplyAttachment(item, messageID: helperMedia?.publicationID ?? replyID, serverID: published.serverID)
         }
         guard localMedia else { return nil }
-        return ReplyAttachment(link.url, messageID: helperMedia?.replyID ?? replyID)
+        return ReplyAttachment(link.url, messageID: helperMedia?.replyID ?? replyID, extraRoots: baseDirectories)
     }
 
     private func album(replyID: UUID, localLinks: [ReplyMediaLink]) -> [ReplyAttachment] {
