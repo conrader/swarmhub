@@ -87,6 +87,22 @@ struct HerdrServer: Codable, Hashable, Identifiable, Sendable {
         return Self.derivedDirectHTTPSURL(sshHost: sshHost)
     }
 
+    /// True when this `.ssh` server has a direct HTTPS endpoint and is allowed to use it (zero SSH tunnel cost).
+    var usesDirectHTTPS: Bool {
+        kind == .ssh && effectiveDirectURL != nil && transportMode != .sshTunnel
+    }
+
+    /// True when two snapshots target the same server endpoint, ignoring only auto-populating `directAddress` from blank.
+    func matchesAfterAutoPopulate(_ other: HerdrServer) -> Bool {
+        if self == other { return true }
+        guard id == other.id, kind == other.kind, address == other.address,
+              sshHost == other.sshHost, sshUser == other.sshUser, sshKeyPath == other.sshKeyPath,
+              name == other.name, transportMode == other.transportMode else { return false }
+        let lhs = directAddress?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let rhs = other.directAddress?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return lhs.isEmpty || rhs.isEmpty
+    }
+
     /// "This Mac", "deploy@studio.example.com" or the typed address: where it is, under the name.
     var place: String {
         switch kind {

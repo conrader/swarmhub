@@ -81,6 +81,7 @@ extension AppStore {
         case .didWake, .pathUp, .pathChanged:
             turns.pathDown = false; clearConnectionNotice()
             reconcileSubmissions()
+            reconcileHerdrHelpers()
         }
     }
 

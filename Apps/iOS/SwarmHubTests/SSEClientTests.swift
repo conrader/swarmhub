@@ -608,3 +608,144 @@ private func sseFrame(_ event: String, _ json: String, crlf: Bool = false) -> St
     stream.close()
     await sseTask.value
 }
+
+@MainActor @Test func fleetSSEKeepsFastPresenceAndHelpersCadenceWhileBotListIsVisible() async throws {
+    // 1. Cadence policy: Fleet SSE connected + BotListView visible (!isChatOpen) stays at 10s
+    //    for presence/helpers instead of going stale for 45s, and promotes to full reconciliation at 45s.
+    let step0 = MobileStore.nextPeriodicRefresh(
+        isFleetSSEConnected: true,
+        isChatOpen: false,
+        failuresInARow: 0,
+        secondsSinceFullRefresh: 0
+    )
+    #expect(step0 == .init(intervalSeconds: 10, kind: .presenceAndHelpers))
+
+    let step30 = MobileStore.nextPeriodicRefresh(
+        isFleetSSEConnected: true,
+        isChatOpen: false,
+        failuresInARow: 0,
+        secondsSinceFullRefresh: 30
+    )
+    #expect(step30 == .init(intervalSeconds: 10, kind: .presenceAndHelpers))
+
+    let step40 = MobileStore.nextPeriodicRefresh(
+        isFleetSSEConnected: true,
+        isChatOpen: false,
+        failuresInARow: 0,
+        secondsSinceFullRefresh: 40
+    )
+    #expect(step40 == .init(intervalSeconds: 10, kind: .full))
+
+    // Failed full refresh under Fleet SSE must retry .full promptly at 5s instead of stalling ~45s on .presenceAndHelpers.
+    let retryStep = MobileStore.nextPeriodicRefresh(
+        isFleetSSEConnected: true,
+        isChatOpen: false,
+        failuresInARow: 1,
+        secondsSinceFullRefresh: 0
+    )
+    #expect(retryStep == .init(intervalSeconds: 5, kind: .full))
+
+    let retryMidStep = MobileStore.nextPeriodicRefresh(
+        isFleetSSEConnected: true,
+        isChatOpen: false,
+        failuresInARow: 2,
+        secondsSinceFullRefresh: 10
+    )
+    #expect(retryMidStep == .init(intervalSeconds: 5, kind: .full))
+
+    // While ChatView is open under live SSE, stay on 45s lightweight reconciliation (Chat SSE owns the active chat).
+    let chatStep = MobileStore.nextPeriodicRefresh(
+        isFleetSSEConnected: true,
+        isChatOpen: true,
+        failuresInARow: 0,
+        secondsSinceFullRefresh: 0
+    )
+    #expect(chatStep == .init(intervalSeconds: 45, kind: .lightweight))
+
+    // 2. Behavioral verification: refreshPresenceAndHelpers updates workspace working state and helperLists
+    //    without redundantly polling /api/bots or /api/approvals.
+    let f = SSEFixture()
+    let sseTask = Task {
+        await f.store.runFleetSSE(in: f.connection)
+    }
+    defer { sseTask.cancel() }
+
+    let stream = try await f.next("/api/bots/events")
+    stream.sendHeaders()
+    stream.sendChunk(sseFrame(
+        "snapshot",
+        #"{"bots":[{"id":"bot-1","name":"Jarvis","agent_name":"jarvis","main":true,"template":"codex","model":"","instructions":"","projects":[],"unread":0,"read_through":0}],"main":"bot-1","history":{"items":[],"more":false},"last":1,"approvals":[],"cards":[]}"#
+    ))
+    for _ in 0..<200 where !f.store.isFleetSSEConnected || f.store.bots.isEmpty {
+        try await Task.sleep(for: .milliseconds(10))
+    }
+    #expect(f.store.isFleetSSEConnected == true)
+    #expect(f.store.activity(of: sseBot) == .idle)
+    #expect(f.store.helperLists[sseBot.id] == nil)
+
+    let presenceTask = Task {
+        await f.store.refreshPresenceAndHelpers(in: f.connection)
+    }
+    try await f.next("/api/workspace").finishJSON(
+        #"{"core":"c1","agents":[{"address":"t1","name":"jarvis","state":"live","created_ms":100,"status":{"state":"working"}}],"templates":[]}"#
+    )
+    try await f.next("/api/agents/t1/100/helpers").finishJSON(
+        #"{"core":"c1","parent":{"address":"t1","created_ms":100},"helpers":[{"address":"h1","created_ms":200,"name":"worker","state":"live","status":{"state":"working"},"answered":false}]}"#
+    )
+    await presenceTask.value
+
+    #expect(f.store.activity(of: sseBot) == .working)
+    #expect(f.store.helperLists[sseBot.id]?.helpers.map(\.name) == ["worker"])
+
+    sseTask.cancel()
+    stream.close()
+    await sseTask.value
+}
+
+@MainActor @Test func refreshPresenceAndHelpersDoesNotClobberNewerHelperListsFromConcurrentFullRefresh() async throws {
+    let f = SSEFixture()
+    f.store.bots = [sseBot]
+
+    // Start presence/helpers refresh and hold its /helpers request open while a concurrent full refresh completes.
+    let presenceTask = Task {
+        await f.store.refreshPresenceAndHelpers(in: f.connection)
+    }
+    try await f.next("/api/workspace").finishJSON(
+        #"{"core":"c1","agents":[{"address":"t1","name":"jarvis","state":"live","created_ms":100,"status":{"state":"working"}}],"templates":[]}"#
+    )
+    let staleHelpersRequest = try await f.next("/api/agents/t1/100/helpers")
+
+    // Run a concurrent full refresh that produces a newer workspace + helperLists (advancing workspaceGeneration).
+    let fullRefreshTask = Task {
+        await f.store.refresh(in: f.connection)
+    }
+    try await f.next("/api/bots").finishJSON(
+        #"{"bots":[{"id":"bot-1","name":"Jarvis","agent_name":"jarvis","main":true,"template":"codex","model":"","instructions":"","projects":[],"unread":0,"read_through":0}],"main":"bot-1"}"#
+    )
+    try await f.next("/api/approvals").finishJSON(#"{"pending":[]}"#)
+    try await f.next("/api/email-drafts/pending").finishStatus(404)
+    try await f.next("/api/bots/history").finishJSON(#"{"items":[],"more":false}"#)
+    try await f.next("/api/workspace").finishJSON(
+        #"{"core":"c1","agents":[{"address":"t2","name":"jarvis","state":"live","created_ms":200,"status":{"state":"working"}}],"templates":[]}"#
+    )
+    try await f.next("/api/app/layout").finishStatus(404)
+    try await f.next("/api/browser-box/bot").finishStatus(404)
+    try await f.next("/api/fleet/todos").finishStatus(404)
+    try await f.next("/api/agents/t2/200/helpers").finishJSON(
+        #"{"core":"c1","parent":{"address":"t2","created_ms":200},"helpers":[{"address":"h2","created_ms":300,"name":"fresh-worker","state":"live","status":{"state":"working"},"answered":false}]}"#
+    )
+    await fullRefreshTask.value
+
+    #expect(f.store.workspace?.agents.first?.address == "t2")
+    #expect(f.store.helperLists[sseBot.id]?.helpers.map(\.name) == ["fresh-worker"])
+
+    // Now release the stale /helpers response from the earlier refreshPresenceAndHelpers call.
+    staleHelpersRequest.finishJSON(
+        #"{"core":"c1","parent":{"address":"t1","created_ms":100},"helpers":[{"address":"h1","created_ms":200,"name":"stale-worker","state":"live","status":{"state":"working"},"answered":false}]}"#
+    )
+    await presenceTask.value
+
+    // Stale wsGeneration must skip writing both workspace and helperLists.
+    #expect(f.store.workspace?.agents.first?.address == "t2")
+    #expect(f.store.helperLists[sseBot.id]?.helpers.map(\.name) == ["fresh-worker"])
+}

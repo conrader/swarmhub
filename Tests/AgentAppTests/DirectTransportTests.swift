@@ -573,4 +573,279 @@ private final class AsyncSignal: @unchecked Sendable {
         #expect(reprobeCount3.withLock { $0 } == 1)
         router3.closeAll()
     }
+
+    @MainActor @Test func herdrHelperWatchIncludesDirectHTTPSServersImmediatelyOnColdStartAndPostWake() {
+        let keys = InMemoryKeyStore()
+        let store = AppStore(storeURL: temporaryStore(), autoStart: false, keyStore: keys, defaults: isolatedDefaults())
+
+        let autoTS = HerdrServer(
+            id: "ts-auto",
+            name: "Tailscale Auto",
+            kind: .ssh,
+            address: HerdrServer.loopback(port: 8787),
+            sshHost: "sb.tail9861ea.ts.net",
+            sshUser: "deploy",
+            transportMode: .auto
+        )
+        let directExplicit = HerdrServer(
+            id: "direct-only",
+            name: "Direct Explicit",
+            kind: .ssh,
+            address: HerdrServer.loopback(port: 8787),
+            sshHost: "box.example.com",
+            directAddress: "https://custom.tail.ts.net:8444",
+            transportMode: .directHTTPS
+        )
+        let sshPinned = HerdrServer(
+            id: "ssh-pinned",
+            name: "SSH Pinned",
+            kind: .ssh,
+            address: HerdrServer.loopback(port: 8787),
+            sshHost: "sb.tail9861ea.ts.net",
+            transportMode: .sshTunnel
+        )
+        let plainSSH = HerdrServer(
+            id: "plain-ssh",
+            name: "Plain SSH",
+            kind: .ssh,
+            address: HerdrServer.loopback(port: 8787),
+            sshHost: "plain.example.com",
+            transportMode: .auto
+        )
+
+        store.saveHerdrServers([autoTS, directExplicit, sshPinned, plainSSH])
+        let b1 = Bot(name: "TSAuto", backend: .herdr)
+        let b2 = Bot(name: "DirectOnly", backend: .herdr)
+        let b3 = Bot(name: "SSHPinned", backend: .herdr)
+        let b4 = Bot(name: "PlainSSH", backend: .herdr)
+        store.bots = [b1, b2, b3, b4]
+        store.setHerdrServer(autoTS.id, for: b1)
+        store.setHerdrServer(directExplicit.id, for: b2)
+        store.setHerdrServer(sshPinned.id, for: b3)
+        store.setHerdrServer(plainSSH.id, for: b4)
+
+        // Cold-start / right after wake: nothing connected, no bot selected, no cached helpers.
+        #expect(store.selectedBot == nil)
+        #expect(!store.isHerdrServerConnected(autoTS.id))
+        #expect(!store.isHerdrServerConnected(directExplicit.id))
+        let watch = store.herdrHelperWatch(servers: store.herdrServers, sshIsOpen: { _ in false })
+        #expect(watch[autoTS.id] == false, "direct-HTTPS .ssh server in .auto mode must be watched immediately")
+        #expect(watch[directExplicit.id] == false, "direct-HTTPS .ssh server in .directHTTPS mode must be watched immediately")
+        #expect(watch[sshPinned.id] == nil, ".sshTunnel mode must remain gated on SSH connection/open/busy")
+        #expect(watch[plainSSH.id] == nil, "plain .ssh server without direct HTTPS must remain gated on SSH connection/open/busy")
+    }
+
+    @MainActor @Test func refreshHerdrHelpersPreservesPresenceAndHelpersWhenAutoPopulatingDirectAddress() async throws {
+        let keys = InMemoryKeyStore()
+        let store = AppStore(storeURL: temporaryStore(), autoStart: false, keyStore: keys, defaults: isolatedDefaults())
+        let server = HerdrServer(
+            id: "auto-pop-srv",
+            name: "Studio",
+            kind: .ssh,
+            address: HerdrServer.loopback(port: 8787),
+            sshHost: "sb.tail9861ea.ts.net",
+            sshUser: "deploy",
+            directAddress: nil,
+            transportMode: .auto
+        )
+        store.saveHerdrServer(server, token: "secret")
+        let bot = Bot(name: "Jarvis", backend: .herdr)
+        store.bots = [bot]
+        store.setHerdrServer(server.id, for: bot)
+
+        let agentName = bot.herdrAgentName
+        let mock = MockHTTPProtocol.serve { request in
+            let path = request.url?.path ?? ""
+            if path == "/api/workspace" {
+                return (200, [
+                    "core": "c1",
+                    "remote_hosts": ["sb.tail9861ea.ts.net:8444"],
+                    "templates": [["name": "codex", "runtime": ["harness": "Codex"]]],
+                    "agents": [
+                        [
+                            "address": "t1",
+                            "created_ms": 100,
+                            "name": agentName,
+                            "state": "live",
+                            "template": "codex",
+                            "status": ["state": "working"]
+                        ],
+                        [
+                            "address": "h1",
+                            "created_ms": 200,
+                            "name": "worker-t1",
+                            "state": "live",
+                            "template": "codex",
+                            "parent": ["address": "t1", "created_ms": 100],
+                            "status": ["state": "working"]
+                        ]
+                    ]
+                ])
+            }
+            if path == "/api/agents/t1/100/helpers" {
+                return (200, [
+                    "core": "c1",
+                    "parent": ["address": "t1", "created_ms": 100],
+                    "helpers": [
+                        [
+                            "address": "h1",
+                            "created_ms": 200,
+                            "name": "worker",
+                            "state": "live",
+                            "status": ["state": "working"],
+                            "answered": false
+                        ]
+                    ]
+                ])
+            }
+            return (404, [:])
+        }
+        let mockBase = try #require(URL(string: "http://\(mock.host)"))
+        let pendingAutoPopulate = LockedState<Task<Void, Never>?>(nil)
+        let awaitedInFlightAutoPopulate = LockedState(false)
+        store.herdrClientSetup = { client in
+            client.session = mock.session
+            client.prepareTransport = {
+                let pending = pendingAutoPopulate.withLock { task -> Task<Void, Never>? in
+                    defer { task = nil }
+                    return task
+                }
+                if let pending {
+                    await pending.value
+                    awaitedInFlightAutoPopulate.withLock { $0 = true }
+                }
+                return HerdrClient.ResolvedTransport(baseURL: mockBase, forwardedHost: nil)
+            }
+            // Spawn autoPopulateDirectAddress asynchronously without blocking a cooperative thread;
+            // the follow-up legacy workspace fetch's prepareTransport cooperatively awaits it before
+            // workspaceWithHelperParents returns, deterministically exercising the race in refreshHerdrHelpers.
+            client.onWorkspaceLoaded = { workspace in
+                let hosts = workspace.remoteHosts
+                let task = Task { @MainActor in
+                    store.autoPopulateDirectAddress(for: server.id, remoteHosts: hosts)
+                }
+                pendingAutoPopulate.withLock { $0 = task }
+            }
+        }
+
+        await store.refreshHerdrHelpers(on: server.id)
+
+        // Direct address was auto-populated in flight AND the fetched presence + helpers were NOT discarded.
+        #expect(awaitedInFlightAutoPopulate.withLock { $0 } == true)
+        #expect(store.herdrServer(id: server.id)?.directAddress == "https://sb.tail9861ea.ts.net:8444")
+        let presence = try #require(store.herdrPresence(for: bot))
+        #expect(presence.isActive == true)
+        #expect(presence.session == HerdrClient.AgentRef(address: "t1", createdMs: 100))
+        #expect(store.hasActiveCodingAgent(bot) == true)
+        #expect(store.herdrHelpers[bot.id]?.helpers.map(\.name) == ["worker"])
+    }
+
+    @Test func matchesAfterAutoPopulateTreatsEmptyAndWhitespaceDirectAddressAsBlank() {
+        let base = HerdrServer(
+            id: "s1",
+            name: "Studio",
+            kind: .ssh,
+            address: HerdrServer.loopback(port: 8787),
+            sshHost: "sb.tail9861ea.ts.net",
+            sshUser: "deploy",
+            directAddress: nil,
+            transportMode: .auto
+        )
+        var empty = base
+        empty.directAddress = ""
+        var whitespace = base
+        whitespace.directAddress = "   \t\n  "
+        var populated = base
+        populated.directAddress = "https://sb.tail9861ea.ts.net:8444"
+        var different = base
+        different.directAddress = "https://other.tail9861ea.ts.net:8444"
+
+        #expect(empty.matchesAfterAutoPopulate(populated))
+        #expect(populated.matchesAfterAutoPopulate(empty))
+        #expect(whitespace.matchesAfterAutoPopulate(populated))
+        #expect(populated.matchesAfterAutoPopulate(whitespace))
+        #expect(base.matchesAfterAutoPopulate(whitespace))
+        #expect(!populated.matchesAfterAutoPopulate(different))
+    }
+
+    @MainActor @Test func refreshHerdrHelpersFailureDiscardClearsMigratedPresence() async throws {
+        let keys = InMemoryKeyStore()
+        let store = AppStore(storeURL: temporaryStore(), autoStart: false, keyStore: keys, defaults: isolatedDefaults())
+        let server = HerdrServer(
+            id: "discard-migrated-srv",
+            name: "Studio",
+            kind: .ssh,
+            address: HerdrServer.loopback(port: 8787),
+            sshHost: "sb.tail9861ea.ts.net",
+            sshUser: "deploy",
+            directAddress: nil,
+            transportMode: .auto
+        )
+        store.saveHerdrServer(server, token: "secret")
+        let bot = Bot(name: "Jarvis", backend: .herdr)
+        store.bots = [bot]
+        store.setHerdrServer(server.id, for: bot)
+
+        let agentName = bot.herdrAgentName
+        let shouldFail = LockedState(false)
+        let mock = MockHTTPProtocol.serve { request in
+            if shouldFail.withLock({ $0 }) {
+                return (500, ["error": "bridge unavailable"])
+            }
+            let path = request.url?.path ?? ""
+            if path == "/api/workspace" {
+                return (200, [
+                    "core": "c1",
+                    "templates": [["name": "codex", "runtime": ["harness": "Codex"]]],
+                    "agents": [
+                        [
+                            "address": "t1",
+                            "created_ms": 100,
+                            "name": agentName,
+                            "state": "live",
+                            "template": "codex",
+                            "status": ["state": "working"]
+                        ]
+                    ]
+                ])
+            }
+            return (200, ["core": "c1", "parent": ["address": "t1", "created_ms": 100], "helpers": []])
+        }
+        let mockBase = try #require(URL(string: "http://\(mock.host)"))
+
+        // First poll seeds active presence while directAddress is still nil.
+        store.herdrClientSetup = { client in
+            client.session = mock.session
+            client.prepareTransport = {
+                HerdrClient.ResolvedTransport(baseURL: mockBase, forwardedHost: nil)
+            }
+            client.onWorkspaceLoaded = nil
+        }
+        await store.refreshHerdrHelpers(on: server.id)
+        #expect(store.herdrServer(id: server.id)?.directAddress == nil)
+        #expect(store.herdrPresence(for: bot)?.isActive == true)
+        #expect(store.herdrPresence(for: bot)?.session == HerdrClient.AgentRef(address: "t1", createdMs: 100))
+
+        // Reach the discard threshold while autoPopulateDirectAddress migrates herdrAgentPresence[bot.id].server
+        // in flight during the failing poll.
+        shouldFail.withLock { $0 = true }
+        store.herdrHelperFailures[server.id] = AppStore.herdrHelperFailureLimit - 1
+        store.herdrClientSetup = { client in
+            client.session = mock.session
+            client.prepareTransport = {
+                await MainActor.run {
+                    store.autoPopulateDirectAddress(for: server.id, remoteHosts: ["sb.tail9861ea.ts.net:8444"])
+                }
+                return HerdrClient.ResolvedTransport(baseURL: mockBase, forwardedHost: nil)
+            }
+        }
+
+        await store.refreshHerdrHelpers(on: server.id)
+
+        #expect(store.herdrServer(id: server.id)?.directAddress == "https://sb.tail9861ea.ts.net:8444")
+        let cleared = try #require(store.herdrPresence(for: bot))
+        #expect(cleared.isActive == false)
+        #expect(cleared.session == nil)
+        #expect(store.hasActiveCodingAgent(bot) == false)
+    }
 }
