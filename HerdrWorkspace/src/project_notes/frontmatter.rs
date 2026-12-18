@@ -5,12 +5,292 @@
 pub(crate) struct Frontmatter {
     pub(crate) note_type: Option<String>,
     pub(crate) domain: Option<String>,
+    pub(crate) status: Option<String>,
+    pub(crate) updated: Option<String>,
     pub(crate) access_tier: Option<String>,
     pub(crate) truth_layer: Option<String>,
     pub(crate) owner: Vec<String>,
     pub(crate) description: Option<String>,
     pub(crate) tags: Vec<String>,
     pub(crate) aliases: Vec<String>,
+}
+
+/// Tag filter accepting either a single tag string or an array of tag strings.
+/// Matching semantics: a note matches iff it contains ALL requested tags (case-insensitive).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum TagFilter {
+    Single(String),
+    Many(Vec<String>),
+}
+
+impl TagFilter {
+    pub(crate) fn as_tags(&self) -> Vec<&str> {
+        match self {
+            Self::Single(s) => {
+                let t = s.trim();
+                if t.is_empty() { vec![] } else { vec![t] }
+            }
+            Self::Many(list) => list
+                .iter()
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .collect(),
+        }
+    }
+}
+
+impl serde::Serialize for TagFilter {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Single(s) => serializer.serialize_str(s),
+            Self::Many(list) => list.serialize(serializer),
+        }
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for TagFilter {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct TagFilterVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for TagFilterVisitor {
+            type Value = TagFilter;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a tag string or an array of tag strings")
+            }
+
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(TagFilter::Single(v.to_owned()))
+            }
+
+            fn visit_string<E: serde::de::Error>(self, v: String) -> Result<Self::Value, E> {
+                Ok(TagFilter::Single(v))
+            }
+
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut items = Vec::new();
+                while let Some(item) = seq.next_element::<String>()? {
+                    items.push(item);
+                }
+                Ok(TagFilter::Many(items))
+            }
+        }
+
+        deserializer.deserialize_any(TagFilterVisitor)
+    }
+}
+
+/// Optional structured YAML frontmatter metadata filters for `note_search`, `note_context_pack`,
+/// and `note_list`.
+/// - `domain`, `type`, `status`, `owner`, `access_tier`: exact match (case-insensitive; for
+///   `owner`, matches if any owner entry matches).
+/// - `tags`: single tag or list of tags; matches when note has ALL requested tags (case-insensitive).
+/// - `updated_after`: YYYY-MM-DD / ISO-8601 prefix comparison (`frontmatter.updated >= updated_after`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct MetadataFilter {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) domain: Option<String>,
+    #[serde(rename = "type", default, skip_serializing_if = "Option::is_none")]
+    pub(crate) note_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) owner: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) tags: Option<TagFilter>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) updated_after: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) access_tier: Option<String>,
+}
+
+fn eq_ci(a: &str, b: &str) -> bool {
+    a.trim().to_lowercase() == b.trim().to_lowercase()
+}
+
+fn normalize_iso_cmp(s: &str) -> String {
+    s.trim()
+        .chars()
+        .map(|c| match c {
+            't' => 'T',
+            'z' => 'Z',
+            other => other,
+        })
+        .collect()
+}
+
+fn valid_filter_text(s: &str, max_len: usize) -> bool {
+    let trimmed = s.trim();
+    !trimmed.is_empty() && s.chars().count() <= max_len && !s.contains('\0')
+}
+
+fn valid_iso_date_prefix(s: &str) -> bool {
+    let trimmed = s.trim();
+    trimmed.len() >= 4
+        && trimmed.len() <= 64
+        && trimmed.bytes().take(4).all(|b| b.is_ascii_digit())
+        && trimmed.bytes().all(|b| {
+            b.is_ascii_digit()
+                || matches!(b, b'-' | b':' | b'T' | b't' | b'Z' | b'z' | b'+' | b'.' | b' ')
+        })
+}
+
+impl MetadataFilter {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.domain.as_deref().is_none_or(|s| s.trim().is_empty())
+            && self.note_type.as_deref().is_none_or(|s| s.trim().is_empty())
+            && self.status.as_deref().is_none_or(|s| s.trim().is_empty())
+            && self.owner.as_deref().is_none_or(|s| s.trim().is_empty())
+            && self.tags.as_ref().is_none_or(|t| t.as_tags().is_empty())
+            && self
+                .updated_after
+                .as_deref()
+                .is_none_or(|s| s.trim().is_empty())
+            && self
+                .access_tier
+                .as_deref()
+                .is_none_or(|s| s.trim().is_empty())
+    }
+
+    pub(crate) fn validate(&self) -> Result<(), String> {
+        for (name, val) in [
+            ("domain", &self.domain),
+            ("type", &self.note_type),
+            ("status", &self.status),
+            ("owner", &self.owner),
+            ("access_tier", &self.access_tier),
+        ] {
+            if let Some(v) = val
+                && !valid_filter_text(v, 128)
+            {
+                return Err(format!("Invalid `{name}` metadata filter."));
+            }
+        }
+        if let Some(ref tags) = self.tags {
+            match tags {
+                TagFilter::Single(s) => {
+                    if !valid_filter_text(s, 64) {
+                        return Err("Invalid `tags` metadata filter.".into());
+                    }
+                }
+                TagFilter::Many(items) => {
+                    if items.is_empty()
+                        || items.len() > 16
+                        || items.iter().any(|s| !valid_filter_text(s, 64))
+                    {
+                        return Err("Invalid `tags` metadata filter.".into());
+                    }
+                }
+            }
+        }
+        if let Some(ref after) = self.updated_after
+            && !valid_iso_date_prefix(after)
+        {
+            return Err("Invalid `updated_after` filter (use YYYY-MM-DD or ISO-8601 prefix).".into());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn from_http_params(
+        domain: Option<String>,
+        note_type: Option<String>,
+        status: Option<String>,
+        owner: Option<String>,
+        tags: Option<String>,
+        updated_after: Option<String>,
+        access_tier: Option<String>,
+    ) -> Self {
+        let non_empty = |v: Option<String>| v.filter(|s| !s.trim().is_empty());
+        let parsed_tags = non_empty(tags).map(|raw| {
+            let parts: Vec<String> = raw
+                .split(',')
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+                .collect();
+            if parts.len() == 1 {
+                TagFilter::Single(parts.into_iter().next().unwrap_or_default())
+            } else {
+                TagFilter::Many(parts)
+            }
+        });
+        Self {
+            domain: non_empty(domain),
+            note_type: non_empty(note_type),
+            status: non_empty(status),
+            owner: non_empty(owner),
+            tags: parsed_tags,
+            updated_after: non_empty(updated_after),
+            access_tier: non_empty(access_tier),
+        }
+    }
+
+    pub(crate) fn matches(&self, fm: &Frontmatter) -> bool {
+        if let Some(want) = self.domain.as_deref().map(str::trim).filter(|s| !s.is_empty())
+            && !fm.domain.as_deref().is_some_and(|v| eq_ci(v, want))
+        {
+            return false;
+        }
+        if let Some(want) = self
+            .note_type
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            && !fm.note_type.as_deref().is_some_and(|v| eq_ci(v, want))
+        {
+            return false;
+        }
+        if let Some(want) = self.status.as_deref().map(str::trim).filter(|s| !s.is_empty())
+            && !fm.status.as_deref().is_some_and(|v| eq_ci(v, want))
+        {
+            return false;
+        }
+        if let Some(want) = self.owner.as_deref().map(str::trim).filter(|s| !s.is_empty())
+            && !fm.owner.iter().any(|o| eq_ci(o, want))
+        {
+            return false;
+        }
+        if let Some(ref tags) = self.tags {
+            for want_tag in tags.as_tags() {
+                if !fm.tags.iter().any(|t| eq_ci(t, want_tag)) {
+                    return false;
+                }
+            }
+        }
+        if let Some(after) = self
+            .updated_after
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let Some(ref updated) = fm.updated else {
+                return false;
+            };
+            if normalize_iso_cmp(updated) < normalize_iso_cmp(after) {
+                return false;
+            }
+        }
+        if let Some(want) = self
+            .access_tier
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            && !fm.access_tier.as_deref().is_some_and(|v| eq_ci(v, want))
+        {
+            return false;
+        }
+        true
+    }
+
+    pub(crate) fn matches_body(&self, body: &str) -> bool {
+        if self.is_empty() {
+            return true;
+        }
+        let fm = parse(body);
+        self.matches(&fm)
+    }
 }
 
 /// Folds Polish `ł` / `Ł` to ASCII `l` while preserving all other characters.
@@ -224,6 +504,18 @@ pub(crate) fn parse(body: &str) -> Frontmatter {
                     out.domain = Some(v);
                 }
             }
+            "status" => {
+                let v = unquote_yaml_scalar(val_stripped);
+                if !v.is_empty() {
+                    out.status = Some(v);
+                }
+            }
+            "updated" => {
+                let v = unquote_yaml_scalar(val_stripped);
+                if !v.is_empty() {
+                    out.updated = Some(v);
+                }
+            }
             "access_tier" => {
                 let v = unquote_yaml_scalar(val_stripped);
                 if !v.is_empty() {
@@ -388,5 +680,75 @@ Treść procedury dla zespołu w Łodzi.\n";
         let (fm, offset) = split_frontmatter_offset(crlf);
         assert_eq!(fm, Some("domain: ops\r\n"));
         assert_eq!(&crlf[offset..], "Body line\r\n");
+    }
+
+    #[test]
+    fn metadata_filter_matches_all_structured_frontmatter_fields() {
+        let body = "---\n\
+title: \"Invoicing Policy\"\n\
+type: \"policy\"\n\
+domain: \"02-finance\"\n\
+status: \"active\"\n\
+updated: \"2026-12-18\"\n\
+access_tier: \"internal-ops\"\n\
+owner: [\"Leon\", \"Małgorzata\"]\n\
+tags: [\"vat\", \"ksef\", \"Wypłaty\"]\n\
+---\n\
+Body text.\n";
+        let fm = parse(body);
+        assert_eq!(fm.status.as_deref(), Some("active"));
+        assert_eq!(fm.updated.as_deref(), Some("2026-12-18"));
+
+        let ok = MetadataFilter {
+            domain: Some("02-FINANCE".into()),
+            note_type: Some("Policy".into()),
+            status: Some("ACTIVE".into()),
+            owner: Some("małgorzata".into()),
+            tags: Some(TagFilter::Many(vec!["KSEF".into(), "wypłaty".into()])),
+            updated_after: Some("2026-12-01".into()),
+            access_tier: Some("internal-ops".into()),
+        };
+        assert!(ok.validate().is_ok());
+        assert!(ok.matches_body(body));
+
+        let exact_date = MetadataFilter {
+            updated_after: Some("2026-12-18".into()),
+            ..Default::default()
+        };
+        assert!(exact_date.matches_body(body));
+
+        let later_date = MetadataFilter {
+            updated_after: Some("2026-12-19".into()),
+            ..Default::default()
+        };
+        assert!(!later_date.matches_body(body));
+
+        let single_tag = MetadataFilter {
+            tags: Some(TagFilter::Single("vat".into())),
+            ..Default::default()
+        };
+        assert!(single_tag.matches_body(body));
+
+        let missing_tag = MetadataFilter {
+            tags: Some(TagFilter::Many(vec!["vat".into(), "nonexistent".into()])),
+            ..Default::default()
+        };
+        assert!(!missing_tag.matches_body(body));
+
+        let wrong_tier = MetadataFilter {
+            access_tier: Some("konrad-only".into()),
+            ..Default::default()
+        };
+        assert!(!wrong_tier.matches_body(body));
+
+        let no_fm = "# Plain note\nNo frontmatter here.";
+        assert!(MetadataFilter::default().matches_body(no_fm));
+        assert!(!exact_date.matches_body(no_fm));
+
+        let bad_date = MetadataFilter {
+            updated_after: Some("not-a-date".into()),
+            ..Default::default()
+        };
+        assert!(bad_date.validate().is_err());
     }
 }

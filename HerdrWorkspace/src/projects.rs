@@ -215,13 +215,13 @@ pub(crate) fn one(db: &Connection, id: i64) -> rusqlite::Result<Option<Project>>
 }
 
 /// The projects the agent with this launch key may use. A helper has those of the agent that started it.
-fn granted(db: &Connection, key: &str) -> rusqlite::Result<Vec<Project>> {
+pub(crate) fn granted(db: &Connection, key: &str) -> rusqlite::Result<Vec<Project>> {
     let cols = columns(db)?;
     db.prepare(&format!(
         "SELECT {cols} JOIN agent_projects a ON a.project=p.id
          WHERE a.launch_key=COALESCE(
             (SELECT h.parent_key FROM helpers h JOIN journal j ON j.id=h.launch WHERE j.launch_key=?1), ?1)
-         ORDER BY p.name"
+         ORDER BY p.name, p.id"
     ))?
     .query_map([key], read)?
     .collect()

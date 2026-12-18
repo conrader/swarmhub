@@ -33,6 +33,7 @@ const MIN_CONTEXT_PACK_CHARS: usize = 500;
 const MAX_CONTEXT_PACK_CHARS: usize = 64_000;
 const DEFAULT_CONTEXT_PACK_LIMIT: usize = 8;
 const MAX_CONTEXT_PACK_LIMIT: usize = 20;
+const MAX_CROSS_PROJECT_TARGETS: usize = 32;
 
 const IMPORT_AUTHOR_ID: &str = "workspace-operator";
 const IMPORT_AUTHOR_NAME: &str = "Workspace operator";
@@ -42,7 +43,7 @@ const MISSING: &str = "Project or note unavailable.";
 const STALE: &str = "The note has changed. Read the current revision before proposing an edit.";
 
 pub(crate) const CLI_USAGE: &str =
-    "Notes: notes search '<json>' | notes read '<json>' | notes propose '<json>' | notes export --project <name|id> --dir <path> [--db <sqlite-path>] | notes compact --project <name|id> [--older-than-days <N>] [--vacuum] [--db <sqlite-path>]";
+    "Notes: notes search '<json>' | notes list '<json>' | notes context-pack '<json>' | notes read '<json>' | notes propose '<json>' | notes export --project <name|id> --dir <path> [--db <sqlite-path>] | notes compact --project <name|id> [--older-than-days <N>] [--vacuum] [--db <sqlite-path>]";
 
 /// Source-system identities are distinct from the project/note/revision used for authorization.
 /// Links and digests are citations, never fetch instructions.
@@ -94,16 +95,170 @@ fn provenance_at(row: &rusqlite::Row<'_>, index: usize) -> rusqlite::Result<Opti
         .transpose()
 }
 
+/// Single project ID or `"all"` (every project explicitly granted to the calling bot/helper).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ProjectSelector {
+    One(i64),
+    All,
+}
+
+impl Serialize for ProjectSelector {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::One(id) => serializer.serialize_i64(*id),
+            Self::All => serializer.serialize_str("all"),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for ProjectSelector {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct SelectorVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for SelectorVisitor {
+            type Value = ProjectSelector;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a positive project ID integer or the string \"all\"")
+            }
+
+            fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<Self::Value, E> {
+                Ok(ProjectSelector::One(v))
+            }
+
+            fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<Self::Value, E> {
+                i64::try_from(v)
+                    .map(ProjectSelector::One)
+                    .map_err(|_| E::custom("project ID out of range"))
+            }
+
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                if v == "all" {
+                    Ok(ProjectSelector::All)
+                } else {
+                    Err(E::custom("expected positive project ID or \"all\""))
+                }
+            }
+        }
+
+        deserializer.deserialize_any(SelectorVisitor)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ProjectTarget {
+    Single(i64),
+    List(Vec<i64>),
+    AllGranted,
+}
+
+fn validate_project_target(
+    project: Option<&ProjectSelector>,
+    projects: Option<&[i64]>,
+) -> Result<ProjectTarget, String> {
+    match (project, projects) {
+        (Some(_), Some(_)) => Err("Specify either `project` or `projects`, not both.".into()),
+        (None, None) => Err("Specify `project` (ID or \"all\") or `projects` ([IDs]).".into()),
+        (Some(ProjectSelector::One(id)), None) => {
+            if *id <= 0 {
+                return Err("Invalid project ID.".into());
+            }
+            Ok(ProjectTarget::Single(*id))
+        }
+        (Some(ProjectSelector::All), None) => Ok(ProjectTarget::AllGranted),
+        (None, Some(ids)) => {
+            if ids.is_empty() || ids.len() > MAX_CROSS_PROJECT_TARGETS {
+                return Err(format!(
+                    "Provide between 1 and {MAX_CROSS_PROJECT_TARGETS} project IDs."
+                ));
+            }
+            let mut deduped = Vec::with_capacity(ids.len());
+            let mut seen = HashSet::with_capacity(ids.len());
+            for &id in ids {
+                if id <= 0 {
+                    return Err("All project IDs must be positive integers.".into());
+                }
+                if seen.insert(id) {
+                    deduped.push(id);
+                }
+            }
+            Ok(ProjectTarget::List(deduped))
+        }
+    }
+}
+
+/// Resolves target project(s) strictly against the intersection of the caller's registered
+/// `bot.projects` and active launch `agent_projects` grants (for helpers: parent bot + parent launch).
+/// - `Single(id)` fails closed if `id` is not granted.
+/// - `List(ids)` fails closed if ANY requested ID is not granted.
+/// - `AllGranted` returns ONLY projects explicitly granted to the caller (never ungranted projects).
+fn resolve_target_projects(
+    db: &Connection,
+    key: &str,
+    bot: &Bot,
+    target: &ProjectTarget,
+) -> rusqlite::Result<Result<Vec<(i64, String)>, String>> {
+    let allowed: Vec<(i64, String)> = projects::granted(db, key)?
+        .into_iter()
+        .filter(|p| bot.projects.contains(&p.id()))
+        .map(|p| (p.id(), p.name().to_owned()))
+        .collect();
+    match target {
+        ProjectTarget::Single(id) => {
+            if let Some(found) = allowed.iter().find(|(aid, _)| aid == id) {
+                Ok(Ok(vec![found.clone()]))
+            } else {
+                Ok(Err(MISSING.to_owned()))
+            }
+        }
+        ProjectTarget::List(ids) => {
+            let mut resolved = Vec::with_capacity(ids.len());
+            for id in ids {
+                if let Some(found) = allowed.iter().find(|(aid, _)| aid == id) {
+                    resolved.push(found.clone());
+                } else {
+                    return Ok(Err(MISSING.to_owned()));
+                }
+            }
+            Ok(Ok(resolved))
+        }
+        ProjectTarget::AllGranted => {
+            if allowed.is_empty() {
+                Ok(Err(MISSING.to_owned()))
+            } else {
+                Ok(Ok(allowed))
+            }
+        }
+    }
+}
+
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "tool", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum Command {
     NoteSearch {
-        project: i64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project: Option<ProjectSelector>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        projects: Option<Vec<i64>>,
         query: String,
         #[serde(default)]
         limit: Option<usize>,
         #[serde(default)]
         expand_links: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        domain: Option<String>,
+        #[serde(rename = "type", default, skip_serializing_if = "Option::is_none")]
+        note_type: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        status: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        owner: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tags: Option<frontmatter::TagFilter>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        updated_after: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        access_tier: Option<String>,
     },
     NoteGet {
         project: i64,
@@ -121,13 +276,30 @@ pub(crate) enum Command {
         provenance: Option<Provenance>,
     },
     NoteList {
-        project: i64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project: Option<ProjectSelector>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        projects: Option<Vec<i64>>,
         #[serde(default)]
         prefix: Option<String>,
         #[serde(default)]
         limit: Option<usize>,
         #[serde(default)]
         offset: Option<usize>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        domain: Option<String>,
+        #[serde(rename = "type", default, skip_serializing_if = "Option::is_none")]
+        note_type: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        status: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        owner: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tags: Option<frontmatter::TagFilter>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        updated_after: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        access_tier: Option<String>,
     },
     NoteDelta {
         project: i64,
@@ -139,7 +311,10 @@ pub(crate) enum Command {
         limit: Option<usize>,
     },
     NoteContextPack {
-        project: i64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project: Option<ProjectSelector>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        projects: Option<Vec<i64>>,
         query: String,
         #[serde(default)]
         max_chars: Option<usize>,
@@ -147,6 +322,20 @@ pub(crate) enum Command {
         limit: Option<usize>,
         #[serde(default)]
         expand_links: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        domain: Option<String>,
+        #[serde(rename = "type", default, skip_serializing_if = "Option::is_none")]
+        note_type: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        status: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        owner: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tags: Option<frontmatter::TagFilter>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        updated_after: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        access_tier: Option<String>,
     },
 }
 
@@ -159,17 +348,79 @@ impl Command {
         if args.insert("tool".into(), json!(name)).is_some() {
             return Err("Unexpected tool argument.".into());
         }
-        serde_json::from_value(Value::Object(args))
-            .map_err(|_| "Invalid project note arguments.".into())
+        let cmd: Self = serde_json::from_value(Value::Object(args))
+            .map_err(|_| "Invalid project note arguments.".to_owned())?;
+        let _ = cmd.project_target()?;
+        cmd.metadata_filter().validate()?;
+        Ok(cmd)
     }
-    fn project(&self) -> i64 {
+
+    fn project_target(&self) -> Result<ProjectTarget, String> {
         match self {
-            Self::NoteSearch { project, .. }
-            | Self::NoteGet { project, .. }
+            Self::NoteSearch {
+                project, projects, ..
+            }
+            | Self::NoteList {
+                project, projects, ..
+            }
+            | Self::NoteContextPack {
+                project, projects, ..
+            } => validate_project_target(project.as_ref(), projects.as_deref()),
+            Self::NoteGet { project, .. }
             | Self::NotePropose { project, .. }
-            | Self::NoteList { project, .. }
-            | Self::NoteDelta { project, .. }
-            | Self::NoteContextPack { project, .. } => *project,
+            | Self::NoteDelta { project, .. } => {
+                if *project <= 0 {
+                    Err("Invalid project ID.".into())
+                } else {
+                    Ok(ProjectTarget::Single(*project))
+                }
+            }
+        }
+    }
+
+    fn metadata_filter(&self) -> frontmatter::MetadataFilter {
+        match self {
+            Self::NoteSearch {
+                domain,
+                note_type,
+                status,
+                owner,
+                tags,
+                updated_after,
+                access_tier,
+                ..
+            }
+            | Self::NoteList {
+                domain,
+                note_type,
+                status,
+                owner,
+                tags,
+                updated_after,
+                access_tier,
+                ..
+            }
+            | Self::NoteContextPack {
+                domain,
+                note_type,
+                status,
+                owner,
+                tags,
+                updated_after,
+                access_tier,
+                ..
+            } => frontmatter::MetadataFilter {
+                domain: domain.clone(),
+                note_type: note_type.clone(),
+                status: status.clone(),
+                owner: owner.clone(),
+                tags: tags.clone(),
+                updated_after: updated_after.clone(),
+                access_tier: access_tier.clone(),
+            },
+            Self::NoteGet { .. } | Self::NotePropose { .. } | Self::NoteDelta { .. } => {
+                frontmatter::MetadataFilter::default()
+            }
         }
     }
 
@@ -188,6 +439,46 @@ impl Command {
 pub(crate) fn definitions() -> Vec<Value> {
     let id = json!({"type":"integer","minimum":1});
     let string = |limit| json!({"type":"string","minLength":1,"maxLength":limit});
+    let project_or_all = json!({
+        "description": "Single granted project ID (integer) or \"all\" to search all projects explicitly granted to this bot/helper. Mutually exclusive with `projects`.",
+        "anyOf": [
+            {"type": "integer", "minimum": 1},
+            {"type": "string", "enum": ["all"]}
+        ]
+    });
+    let project_list = json!({
+        "type": "array",
+        "description": "Explicit list of granted project IDs to search together (mutually exclusive with `project`). Fails closed if any requested ID is not granted.",
+        "minItems": 1,
+        "maxItems": MAX_CROSS_PROJECT_TARGETS,
+        "items": id
+    });
+    let filter_str = |desc: &str| {
+        json!({
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128,
+            "description": desc
+        })
+    };
+    let tags_filter = json!({
+        "description": "Filter by YAML frontmatter tag (single string) or tags (array of strings; note must have all requested tags, case-insensitive).",
+        "anyOf": [
+            {"type": "string", "minLength": 1, "maxLength": 64},
+            {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": 16,
+                "items": {"type": "string", "minLength": 1, "maxLength": 64}
+            }
+        ]
+    });
+    let updated_after = json!({
+        "type": "string",
+        "minLength": 4,
+        "maxLength": 64,
+        "description": "Filter to notes whose YAML frontmatter `updated` date/timestamp is >= this YYYY-MM-DD or ISO-8601 prefix."
+    });
     let provenance = json!({"type":"object","additionalProperties":false,"required":["system","record_id"],
         "properties":{"system":string(100),"record_id":string(256),"source_project":string(256),"revision":string(128),
         "created_ms":{"type":"integer"},"updated_ms":{"type":"integer"},
@@ -203,14 +494,22 @@ pub(crate) fn definitions() -> Vec<Value> {
     vec![
         tool(
             "note_search",
-            "Hybrid lexical + semantic search over approved notes in one granted project. Returns hits (with evidence & create_safety) and response meta (confidence, degraded, vector_coverage). Prefer note_context_pack first when reading knowledge; use note_search for create_safety/duplicate checks or fast title/ID lookups.",
+            "Hybrid lexical + semantic search over approved notes in one granted project, explicit `projects` list, or all granted projects (`project: \"all\"`), with optional YAML frontmatter metadata filters (`domain`, `type`, `status`, `owner`, `tags`, `updated_after`, `access_tier`). Provide either `project` or `projects`. Returns hits (with project_id, project_name, evidence & create_safety) and response meta (confidence, degraded, vector_coverage). Prefer note_context_pack first when reading knowledge; use note_search for create_safety/duplicate checks or fast title/ID lookups.",
             json!({
-                "project": id,
+                "project": project_or_all,
+                "projects": project_list,
                 "query": string(256),
                 "limit": {"type": "integer", "minimum": 1, "maximum": retrieval::MAX_SEARCH_LIMIT},
-                "expand_links": {"type": "boolean"}
+                "expand_links": {"type": "boolean"},
+                "domain": filter_str("Filter by YAML frontmatter domain (exact match, case-insensitive)."),
+                "type": filter_str("Filter by YAML frontmatter type (exact match, case-insensitive), e.g. policy, sop, reference, snapshot."),
+                "status": filter_str("Filter by YAML frontmatter status (exact match, case-insensitive), e.g. active, draft, superseded, archived."),
+                "owner": filter_str("Filter by YAML frontmatter owner (exact match against scalar or list entry, case-insensitive)."),
+                "tags": tags_filter,
+                "updated_after": updated_after,
+                "access_tier": filter_str("Filter by YAML frontmatter access_tier (exact match, case-insensitive), e.g. internal-ops or konrad-only.")
             }),
-            &["project", "query"],
+            &["query"],
         ),
         tool(
             "note_get",
@@ -226,14 +525,22 @@ pub(crate) fn definitions() -> Vec<Value> {
         ),
         tool(
             "note_list",
-            "List active approved notes in one granted project with optional prefix filter and pagination. Prefer note_context_pack first for topical lookup; use note_list to browse folder/prefix structure.",
+            "List active approved notes in one granted project, explicit `projects` list, or all granted projects (`project: \"all\"`) with optional prefix filter, YAML frontmatter metadata filters (`domain`, `type`, `status`, `owner`, `tags`, `updated_after`, `access_tier`), and pagination. Provide either `project` or `projects`. Prefer note_context_pack first for topical lookup; use note_list to browse folder/prefix structure.",
             json!({
-                "project": id,
+                "project": project_or_all,
+                "projects": project_list,
                 "prefix": {"type": "string", "maxLength": 256},
                 "limit": {"type": "integer", "minimum": 1, "maximum": MAX_LIST_LIMIT},
-                "offset": {"type": "integer", "minimum": 0}
+                "offset": {"type": "integer", "minimum": 0},
+                "domain": filter_str("Filter by YAML frontmatter domain (exact match, case-insensitive)."),
+                "type": filter_str("Filter by YAML frontmatter type (exact match, case-insensitive), e.g. policy, sop, reference, snapshot."),
+                "status": filter_str("Filter by YAML frontmatter status (exact match, case-insensitive), e.g. active, draft, superseded, archived."),
+                "owner": filter_str("Filter by YAML frontmatter owner (exact match against scalar or list entry, case-insensitive)."),
+                "tags": tags_filter,
+                "updated_after": updated_after,
+                "access_tier": filter_str("Filter by YAML frontmatter access_tier (exact match, case-insensitive), e.g. internal-ops or konrad-only.")
             }),
-            &["project"],
+            &[],
         ),
         tool(
             "note_delta",
@@ -248,15 +555,23 @@ pub(crate) fn definitions() -> Vec<Value> {
         ),
         tool(
             "note_context_pack",
-            "PREFERRED FIRST CALL for reading knowledge from a granted brain/project. Hybrid lexical + semantic search that expands winning chunks to their enclosing Markdown sections, deduplicates overlaps, and packs excerpts + 1-hop linked titles within max_chars.",
+            "PREFERRED FIRST CALL for reading knowledge from one granted brain/project, explicit `projects` list, or all granted projects (`project: \"all\"`). Provide either `project` or `projects`. Hybrid lexical + semantic search with optional YAML frontmatter metadata filters (`domain`, `type`, `status`, `owner`, `tags`, `updated_after`, `access_tier`) that expands winning chunks to their enclosing Markdown sections, deduplicates overlaps, and packs excerpts + 1-hop linked titles within max_chars.",
             json!({
-                "project": id,
+                "project": project_or_all,
+                "projects": project_list,
                 "query": string(256),
                 "max_chars": {"type": "integer", "minimum": MIN_CONTEXT_PACK_CHARS, "maximum": MAX_CONTEXT_PACK_CHARS},
                 "limit": {"type": "integer", "minimum": 1, "maximum": MAX_CONTEXT_PACK_LIMIT},
-                "expand_links": {"type": "boolean"}
+                "expand_links": {"type": "boolean"},
+                "domain": filter_str("Filter by YAML frontmatter domain (exact match, case-insensitive)."),
+                "type": filter_str("Filter by YAML frontmatter type (exact match, case-insensitive), e.g. policy, sop, reference, snapshot."),
+                "status": filter_str("Filter by YAML frontmatter status (exact match, case-insensitive), e.g. active, draft, superseded, archived."),
+                "owner": filter_str("Filter by YAML frontmatter owner (exact match against scalar or list entry, case-insensitive)."),
+                "tags": tags_filter,
+                "updated_after": updated_after,
+                "access_tier": filter_str("Filter by YAML frontmatter access_tier (exact match, case-insensitive), e.g. internal-ops or konrad-only.")
             }),
-            &["project", "query"],
+            &["query"],
         ),
     ]
 }
@@ -365,7 +680,9 @@ pub(crate) async fn bot_command_async_with_embedder(
     emb: Option<&dyn embedder::Embedder>,
 ) -> Result<String, String> {
     let started = std::time::Instant::now();
-    let project = command.project();
+    let target = command.project_target()?;
+    let filters = command.metadata_filter();
+    filters.validate()?;
 
     if command.is_read_only() {
         // For search / context-pack, pre-embed query text outside SQLite locks.
@@ -383,19 +700,24 @@ pub(crate) async fn bot_command_async_with_embedder(
             let history_clone = history.clone();
             let key_owned = key.to_owned();
             let q_owned = q.clone();
+            let target_clone = target.clone();
+            let has_filters = !filters.is_empty();
             let precheck = tokio::task::spawn_blocking(move || {
                 history_clone.read_snapshot(|db| {
                     let (bot, _) = match resolve_caller(db, &key_owned, true)? {
                         Ok(caller) => caller,
                         Err(msg) => return Ok(Err(msg)),
                     };
-                    let auth = bot.projects.contains(&project)
-                        && projects::can_use(db, &key_owned, project)?;
-                    if !auth {
-                        return Ok(Err(MISSING.to_owned()));
-                    }
-                    let skip = retrieval::has_authoritative_exact_id_match(db, project, &q_owned)
-                        .unwrap_or(false);
+                    let resolved = match resolve_target_projects(db, &key_owned, &bot, &target_clone)? {
+                        Ok(list) => list,
+                        Err(msg) => return Ok(Err(msg)),
+                    };
+                    let skip = if resolved.len() == 1 && !has_filters {
+                        retrieval::has_authoritative_exact_id_match(db, resolved[0].0, &q_owned)
+                            .unwrap_or(false)
+                    } else {
+                        false
+                    };
                     Ok(Ok(skip))
                 })
             })
@@ -425,11 +747,11 @@ pub(crate) async fn bot_command_async_with_embedder(
         let history_clone = history.clone();
         let key_owned = key.to_owned();
         let now_ms = history::now();
-        let (outcome, telemetry_event) = tokio::task::spawn_blocking(move || {
+        let (outcome, telemetry_events) = tokio::task::spawn_blocking(move || {
             history_clone.read_snapshot(|db| {
                 let (bot, actor_name) = match resolve_caller(db, &key_owned, true)? {
                     Ok(caller) => caller,
-                    Err(msg) => return Ok((Err(msg), None)),
+                    Err(msg) => return Ok((Err(msg), Vec::new())),
                 };
                 execute_read_command(
                     db,
@@ -449,13 +771,16 @@ pub(crate) async fn bot_command_async_with_embedder(
         .map_err(|_| STORAGE.to_owned())?
         .map_err(|_| STORAGE.to_owned())?;
 
-        if let Some(event) = telemetry_event {
+        for event in telemetry_events {
             stats::record_event_best_effort(history.clone(), event).await;
         }
         return outcome;
     }
 
     // Mutating note commands (`NotePropose`): parent bots only, serialized on writer transaction.
+    let ProjectTarget::Single(project) = target else {
+        return Err("Mutations require a single project ID.".to_owned());
+    };
     let cache = history.note_vectors();
     let mut auto_approved: Option<i64> = None;
 
@@ -518,13 +843,21 @@ fn execute_read_command(
     query_vec: &embedder::QueryVector,
     embed_ms: Option<i64>,
     cache: Option<&VectorCache>,
-) -> rusqlite::Result<(Result<String, String>, Option<stats::OwnedNoteEvent>)> {
-    let project = command.project();
-    if !bot.projects.contains(&project) || !projects::can_use(db, key, project)? {
-        return Ok((Err(MISSING.into()), None));
+) -> rusqlite::Result<(Result<String, String>, Vec<stats::OwnedNoteEvent>)> {
+    let target = match command.project_target() {
+        Ok(t) => t,
+        Err(msg) => return Ok((Err(msg), Vec::new())),
+    };
+    let filters = command.metadata_filter();
+    if let Err(msg) = filters.validate() {
+        return Ok((Err(msg), Vec::new()));
     }
+    let targets = match resolve_target_projects(db, key, bot, &target)? {
+        Ok(list) => list,
+        Err(msg) => return Ok((Err(msg), Vec::new())),
+    };
     let elapsed_ms = || started.elapsed().as_millis().min(i64::MAX as u128) as i64;
-    let mut event: Option<stats::OwnedNoteEvent> = None;
+    let mut events: Vec<stats::OwnedNoteEvent> = Vec::new();
     let result: Result<Value, String> = match command {
         Command::NoteSearch {
             query,
@@ -533,35 +866,43 @@ fn execute_read_command(
             ..
         } => {
             if !bounded(&query, 256) {
-                return Ok((Err("Use a query of 1–256 characters.".into()), None));
+                return Ok((Err("Use a query of 1–256 characters.".into()), Vec::new()));
             }
             let opts = retrieval::SearchOptions {
                 limit: limit.unwrap_or(retrieval::DEFAULT_SEARCH_LIMIT),
                 expand_links: expand_links.unwrap_or(true),
+                filters,
             };
-            let res = retrieval::search_with_vector(
-                db, project, &query, opts, query_vec, cache,
+            let (res, per_project) = retrieval::search_projects_with_vector(
+                db, &targets, &query, opts, query_vec, cache,
             )?;
-            let vector_ms = combine_vector_ms(embed_ms, res.vector_scan_ms);
-            event = Some(stats::OwnedNoteEvent {
-                project,
-                event_type: "search",
-                actor_name: actor_name.to_owned(),
-                note_id: None,
-                query_text: Some(query),
-                confidence: Some(res.meta.confidence.as_str().to_owned()),
-                hit_count: Some(res.hits.len() as i64),
-                latency_ms: Some(elapsed_ms()),
-                degraded: stats::encode_degraded(&res.meta.degraded),
-                vector_ms,
-                created_ms: now,
-            });
+            let latency = elapsed_ms();
+            for tel in per_project {
+                let vector_ms = combine_vector_ms(embed_ms, tel.vector_scan_ms);
+                events.push(stats::OwnedNoteEvent {
+                    project: tel.project,
+                    event_type: "search",
+                    actor_name: actor_name.to_owned(),
+                    note_id: None,
+                    query_text: Some(query.clone()),
+                    confidence: Some(tel.confidence.as_str().to_owned()),
+                    hit_count: Some(tel.hit_count as i64),
+                    latency_ms: Some(latency),
+                    degraded: stats::encode_degraded(&tel.degraded),
+                    vector_ms,
+                    created_ms: now,
+                });
+            }
             Ok(json!(res))
         }
-        Command::NoteGet { note, revision, .. } => {
+        Command::NoteGet {
+            project,
+            note,
+            revision,
+        } => {
             let found = get(db, project, note, revision, false)?;
             if found.is_some() {
-                event = Some(stats::OwnedNoteEvent {
+                events.push(stats::OwnedNoteEvent {
                     project,
                     event_type: "read",
                     actor_name: actor_name.to_owned(),
@@ -586,24 +927,25 @@ fn execute_read_command(
             if let Some(ref p) = prefix
                 && (p.chars().count() > 256 || p.contains('\0'))
             {
-                return Ok((Err("Invalid prefix filter.".into()), None));
+                return Ok((Err("Invalid prefix filter.".into()), Vec::new()));
             }
-            Ok(list_notes(
+            Ok(list_notes_multi(
                 db,
-                project,
+                &targets,
                 prefix.as_deref(),
+                &filters,
                 limit.unwrap_or(DEFAULT_LIST_LIMIT),
                 offset.unwrap_or(0),
             )?)
         }
         Command::NoteDelta {
+            project,
             since_ms,
             since_revision,
             limit,
-            ..
         } => {
             if since_ms.is_some_and(|v| v < 0) || since_revision.is_some_and(|v| v < 0) {
-                return Ok((Err("Invalid delta watermark.".into()), None));
+                return Ok((Err("Invalid delta watermark.".into()), Vec::new()));
             }
             Ok(delta_notes(
                 db,
@@ -621,7 +963,7 @@ fn execute_read_command(
             ..
         } => {
             if !bounded(&query, 256) {
-                return Ok((Err("Use a query of 1–256 characters.".into()), None));
+                return Ok((Err("Use a query of 1–256 characters.".into()), Vec::new()));
             }
             let max_chars = max_chars
                 .unwrap_or(DEFAULT_CONTEXT_PACK_CHARS)
@@ -630,30 +972,31 @@ fn execute_read_command(
                 .unwrap_or(DEFAULT_CONTEXT_PACK_LIMIT)
                 .clamp(1, MAX_CONTEXT_PACK_LIMIT);
             let expand = expand_links.unwrap_or(true);
-            let (pack, degraded_flags, scan_ms) = context_pack_with_telemetry(
-                db, project, &query, max_chars, limit, expand, query_vec, cache,
+            let (pack, per_project) = context_pack_multi_with_telemetry(
+                db, &targets, &query, max_chars, limit, expand, &filters, query_vec, cache,
             )?;
-            let hit_count = pack["items"].as_array().map(|items| items.len() as i64);
-            let confidence = pack["meta"]["confidence"].as_str().map(str::to_owned);
-            let vector_ms = combine_vector_ms(embed_ms, scan_ms);
-            event = Some(stats::OwnedNoteEvent {
-                project,
-                event_type: "context_pack",
-                actor_name: actor_name.to_owned(),
-                note_id: None,
-                query_text: Some(query),
-                confidence,
-                hit_count,
-                latency_ms: Some(elapsed_ms()),
-                degraded: stats::encode_degraded(&degraded_flags),
-                vector_ms,
-                created_ms: now,
-            });
+            let latency = elapsed_ms();
+            for tel in per_project {
+                let vector_ms = combine_vector_ms(embed_ms, tel.vector_scan_ms);
+                events.push(stats::OwnedNoteEvent {
+                    project: tel.project,
+                    event_type: "context_pack",
+                    actor_name: actor_name.to_owned(),
+                    note_id: None,
+                    query_text: Some(query.clone()),
+                    confidence: Some(tel.confidence.as_str().to_owned()),
+                    hit_count: Some(tel.hit_count as i64),
+                    latency_ms: Some(latency),
+                    degraded: stats::encode_degraded(&tel.degraded),
+                    vector_ms,
+                    created_ms: now,
+                });
+            }
             Ok(pack)
         }
         Command::NotePropose { .. } => Err(HELPER_WRITE_DENIED.to_owned()),
     };
-    Ok((result.map(|v| v.to_string()), event))
+    Ok((result.map(|v| v.to_string()), events))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -669,7 +1012,7 @@ fn bot_command_inner(
 ) -> rusqlite::Result<(Result<String, String>, Option<i64>)> {
     let started = std::time::Instant::now();
     if command.is_read_only() {
-        let (res, event) = execute_read_command(
+        let (res, events) = execute_read_command(
             db,
             key,
             bot,
@@ -681,12 +1024,16 @@ fn bot_command_inner(
             embed_ms,
             cache,
         )?;
-        if let Some(ev) = event {
+        for ev in events {
             let _ = stats::record_event(db, &ev);
         }
         return Ok((res, None));
     }
-    let project = command.project();
+    let project = match command.project_target() {
+        Ok(ProjectTarget::Single(id)) => id,
+        Ok(_) => return Ok((Err("Mutations require a single project ID.".into()), None)),
+        Err(msg) => return Ok((Err(msg), None)),
+    };
     if !bot.projects.contains(&project) || !projects::can_use(db, key, project)? {
         return Ok((Err(MISSING.into()), None));
     }
@@ -990,11 +1337,28 @@ fn get(
     Ok(row)
 }
 
-/// Lists active notes in `project` with optional case-insensitive prefix filter and pagination (2C).
+/// Lists active notes in one project with optional prefix & metadata filters and pagination.
 pub(super) fn list_notes(
     db: &Connection,
     project: i64,
     prefix: Option<&str>,
+    filters: &frontmatter::MetadataFilter,
+    limit: usize,
+    offset: usize,
+) -> rusqlite::Result<Value> {
+    let name = projects::one(db, project)?
+        .map(|p| p.name().to_owned())
+        .unwrap_or_default();
+    list_notes_multi(db, &[(project, name)], prefix, filters, limit, offset)
+}
+
+/// Lists active notes across one or more authorized projects with optional case-insensitive prefix
+/// filter, structured YAML frontmatter metadata filters, and pagination.
+pub(super) fn list_notes_multi(
+    db: &Connection,
+    targets: &[(i64, String)],
+    prefix: Option<&str>,
+    filters: &frontmatter::MetadataFilter,
     limit: usize,
     offset: usize,
 ) -> rusqlite::Result<Value> {
@@ -1003,84 +1367,237 @@ pub(super) fn list_notes(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_lowercase);
+    let has_filters = !filters.is_empty();
 
-    let (total, items): (i64, Vec<Value>) = if let Some(ref pfx) = prefix_norm {
-        let like_pat = format!("{}%", escape_like(pfx));
-        let total: i64 = db.query_row(
-            "SELECT count(*) FROM current_project_notes
-             WHERE project = ?1
-               AND (
-                 lower(coalesce(json_extract(provenance, '$.record_id'), '')) LIKE ?2 ESCAPE '\\'
-                 OR lower(source) LIKE ?2 ESCAPE '\\'
-                 OR lower(title) LIKE ?2 ESCAPE '\\'
-               )",
-            params![project, like_pat],
-            |r| r.get(0),
-        )?;
-        let mut stmt = db.prepare(
-            "SELECT note, revision, title, source, json_extract(provenance, '$.record_id'), approved_ms
-             FROM current_project_notes
-             WHERE project = ?1
-               AND (
-                 lower(coalesce(json_extract(provenance, '$.record_id'), '')) LIKE ?2 ESCAPE '\\'
-                 OR lower(source) LIKE ?2 ESCAPE '\\'
-                 OR lower(title) LIKE ?2 ESCAPE '\\'
-               )
-             ORDER BY approved_ms DESC, note ASC
-             LIMIT ?3 OFFSET ?4",
-        )?;
-        let rows = stmt
-            .query_map(params![project, like_pat, limit as i64, offset as i64], |r| {
-                let approved_ms: i64 = r.get(5)?;
-                Ok(json!({
-                    "note": r.get::<_, i64>(0)?,
-                    "revision": r.get::<_, i64>(1)?,
-                    "title": r.get::<_, String>(2)?,
-                    "source": r.get::<_, String>(3)?,
-                    "source_id": r.get::<_, Option<String>>(4)?,
-                    "approved_ms": approved_ms,
-                    "updated_ms": approved_ms,
-                }))
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
-        (total, rows)
+    if targets.len() == 1 && !has_filters {
+        let (project, ref project_name) = targets[0];
+        let (total, items): (i64, Vec<Value>) = if let Some(ref pfx) = prefix_norm {
+            let like_pat = format!("{}%", escape_like(pfx));
+            let total: i64 = db.query_row(
+                "SELECT count(*) FROM current_project_notes
+                 WHERE project = ?1
+                   AND (
+                     lower(coalesce(json_extract(provenance, '$.record_id'), '')) LIKE ?2 ESCAPE '\\'
+                     OR lower(source) LIKE ?2 ESCAPE '\\'
+                     OR lower(title) LIKE ?2 ESCAPE '\\'
+                   )",
+                params![project, like_pat],
+                |r| r.get(0),
+            )?;
+            let mut stmt = db.prepare(
+                "SELECT note, revision, title, source, json_extract(provenance, '$.record_id'), approved_ms
+                 FROM current_project_notes
+                 WHERE project = ?1
+                   AND (
+                     lower(coalesce(json_extract(provenance, '$.record_id'), '')) LIKE ?2 ESCAPE '\\'
+                     OR lower(source) LIKE ?2 ESCAPE '\\'
+                     OR lower(title) LIKE ?2 ESCAPE '\\'
+                   )
+                 ORDER BY approved_ms DESC, note ASC
+                 LIMIT ?3 OFFSET ?4",
+            )?;
+            let rows = stmt
+                .query_map(params![project, like_pat, limit as i64, offset as i64], |r| {
+                    let approved_ms: i64 = r.get(5)?;
+                    Ok(json!({
+                        "project": project,
+                        "project_id": project,
+                        "project_name": project_name,
+                        "note": r.get::<_, i64>(0)?,
+                        "revision": r.get::<_, i64>(1)?,
+                        "title": r.get::<_, String>(2)?,
+                        "source": r.get::<_, String>(3)?,
+                        "source_id": r.get::<_, Option<String>>(4)?,
+                        "approved_ms": approved_ms,
+                        "updated_ms": approved_ms,
+                    }))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            (total, rows)
+        } else {
+            let total: i64 = db.query_row(
+                "SELECT count(*) FROM current_project_notes WHERE project = ?1",
+                [project],
+                |r| r.get(0),
+            )?;
+            let mut stmt = db.prepare(
+                "SELECT note, revision, title, source, json_extract(provenance, '$.record_id'), approved_ms
+                 FROM current_project_notes
+                 WHERE project = ?1
+                 ORDER BY approved_ms DESC, note ASC
+                 LIMIT ?2 OFFSET ?3",
+            )?;
+            let rows = stmt
+                .query_map(params![project, limit as i64, offset as i64], |r| {
+                    let approved_ms: i64 = r.get(5)?;
+                    Ok(json!({
+                        "project": project,
+                        "project_id": project,
+                        "project_name": project_name,
+                        "note": r.get::<_, i64>(0)?,
+                        "revision": r.get::<_, i64>(1)?,
+                        "title": r.get::<_, String>(2)?,
+                        "source": r.get::<_, String>(3)?,
+                        "source_id": r.get::<_, Option<String>>(4)?,
+                        "approved_ms": approved_ms,
+                        "updated_ms": approved_ms,
+                    }))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            (total, rows)
+        };
+        return Ok(json!({
+            "project": project,
+            "project_id": project,
+            "project_name": project_name,
+            "total": total,
+            "offset": offset,
+            "limit": limit,
+            "items": items,
+        }));
+    }
+
+    struct ListRow {
+        project_id: i64,
+        project_name: String,
+        note: i64,
+        revision: i64,
+        title: String,
+        source: String,
+        source_id: Option<String>,
+        approved_ms: i64,
+    }
+
+    let mut matched: Vec<ListRow> = Vec::new();
+    let like_pat = prefix_norm.as_deref().map(|pfx| format!("{}%", escape_like(pfx)));
+
+    for (project_id, project_name) in targets {
+        let rows: Vec<(i64, i64, String, String, Option<String>, i64, Option<String>)> =
+            if let Some(ref pat) = like_pat {
+                let sql = if has_filters {
+                    "SELECT note, revision, title, source, json_extract(provenance, '$.record_id'), approved_ms, body
+                     FROM current_project_notes
+                     WHERE project = ?1
+                       AND (
+                         lower(coalesce(json_extract(provenance, '$.record_id'), '')) LIKE ?2 ESCAPE '\\'
+                         OR lower(source) LIKE ?2 ESCAPE '\\'
+                         OR lower(title) LIKE ?2 ESCAPE '\\'
+                       )"
+                } else {
+                    "SELECT note, revision, title, source, json_extract(provenance, '$.record_id'), approved_ms, NULL
+                     FROM current_project_notes
+                     WHERE project = ?1
+                       AND (
+                         lower(coalesce(json_extract(provenance, '$.record_id'), '')) LIKE ?2 ESCAPE '\\'
+                         OR lower(source) LIKE ?2 ESCAPE '\\'
+                         OR lower(title) LIKE ?2 ESCAPE '\\'
+                       )"
+                };
+                let mut stmt = db.prepare(sql)?;
+                stmt.query_map(params![project_id, pat], |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                        r.get(6)?,
+                    ))
+                })?
+                .collect::<Result<Vec<_>, _>>()?
+            } else {
+                let sql = if has_filters {
+                    "SELECT note, revision, title, source, json_extract(provenance, '$.record_id'), approved_ms, body
+                     FROM current_project_notes
+                     WHERE project = ?1"
+                } else {
+                    "SELECT note, revision, title, source, json_extract(provenance, '$.record_id'), approved_ms, NULL
+                     FROM current_project_notes
+                     WHERE project = ?1"
+                };
+                let mut stmt = db.prepare(sql)?;
+                stmt.query_map([project_id], |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                        r.get(6)?,
+                    ))
+                })?
+                .collect::<Result<Vec<_>, _>>()?
+            };
+
+        for (note, revision, title, source, source_id, approved_ms, body) in rows {
+            if has_filters && !filters.matches_body(body.as_deref().unwrap_or("")) {
+                continue;
+            }
+            matched.push(ListRow {
+                project_id: *project_id,
+                project_name: project_name.clone(),
+                note,
+                revision,
+                title,
+                source,
+                source_id,
+                approved_ms,
+            });
+        }
+    }
+
+    matched.sort_by(|a, b| {
+        b.approved_ms
+            .cmp(&a.approved_ms)
+            .then_with(|| a.project_id.cmp(&b.project_id))
+            .then_with(|| a.note.cmp(&b.note))
+    });
+    let total = matched.len() as i64;
+    let items: Vec<Value> = matched
+        .into_iter()
+        .skip(offset)
+        .take(limit)
+        .map(|r| {
+            json!({
+                "project": r.project_id,
+                "project_id": r.project_id,
+                "project_name": r.project_name,
+                "note": r.note,
+                "revision": r.revision,
+                "title": r.title,
+                "source": r.source,
+                "source_id": r.source_id,
+                "approved_ms": r.approved_ms,
+                "updated_ms": r.approved_ms,
+            })
+        })
+        .collect();
+
+    if targets.len() == 1 {
+        Ok(json!({
+            "project": targets[0].0,
+            "project_id": targets[0].0,
+            "project_name": targets[0].1,
+            "total": total,
+            "offset": offset,
+            "limit": limit,
+            "items": items,
+        }))
     } else {
-        let total: i64 = db.query_row(
-            "SELECT count(*) FROM current_project_notes WHERE project = ?1",
-            [project],
-            |r| r.get(0),
-        )?;
-        let mut stmt = db.prepare(
-            "SELECT note, revision, title, source, json_extract(provenance, '$.record_id'), approved_ms
-             FROM current_project_notes
-             WHERE project = ?1
-             ORDER BY approved_ms DESC, note ASC
-             LIMIT ?2 OFFSET ?3",
-        )?;
-        let rows = stmt
-            .query_map(params![project, limit as i64, offset as i64], |r| {
-                let approved_ms: i64 = r.get(5)?;
-                Ok(json!({
-                    "note": r.get::<_, i64>(0)?,
-                    "revision": r.get::<_, i64>(1)?,
-                    "title": r.get::<_, String>(2)?,
-                    "source": r.get::<_, String>(3)?,
-                    "source_id": r.get::<_, Option<String>>(4)?,
-                    "approved_ms": approved_ms,
-                    "updated_ms": approved_ms,
-                }))
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
-        (total, rows)
-    };
-
-    Ok(json!({
-        "project": project,
-        "total": total,
-        "offset": offset,
-        "limit": limit,
-        "items": items,
-    }))
+        let projects_meta: Vec<Value> = targets
+            .iter()
+            .map(|(id, name)| json!({"project_id": id, "project_name": name}))
+            .collect();
+        Ok(json!({
+            "projects": projects_meta,
+            "total": total,
+            "offset": offset,
+            "limit": limit,
+            "items": items,
+        }))
+    }
 }
 
 fn escape_like(s: &str) -> String {
@@ -1166,8 +1683,7 @@ pub(super) fn delta_notes(
     }))
 }
 
-/// Hybrid search + enclosing ATX `##` section packing within `max_chars` with a per-note minimum
-/// floor so lower-ranked hits still appear (`2C` + `#3621` item 5).
+/// Hybrid search + enclosing ATX `##` section packing within `max_chars` for one project.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn context_pack_with_telemetry(
     db: &Connection,
@@ -1176,22 +1692,57 @@ pub(super) fn context_pack_with_telemetry(
     max_chars: usize,
     limit: usize,
     expand_links: bool,
+    filters: &frontmatter::MetadataFilter,
     query_vec: &embedder::QueryVector,
     cache: Option<&VectorCache>,
 ) -> rusqlite::Result<(Value, Vec<String>, Option<i64>)> {
-    let search_res = retrieval::search_with_vector(
+    let name = projects::one(db, project)?
+        .map(|p| p.name().to_owned())
+        .unwrap_or_default();
+    let (pack, per_project) = context_pack_multi_with_telemetry(
         db,
-        project,
+        &[(project, name)],
+        query,
+        max_chars,
+        limit,
+        expand_links,
+        filters,
+        query_vec,
+        cache,
+    )?;
+    let (degraded, scan_ms) = per_project
+        .into_iter()
+        .next()
+        .map_or((Vec::new(), None), |t| (t.degraded, t.vector_scan_ms));
+    Ok((pack, degraded, scan_ms))
+}
+
+/// Hybrid search + enclosing ATX `##` section packing within `max_chars` across 1 or more
+/// authorized projects, carrying `project_id` and `project_name` on every packed item.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn context_pack_multi_with_telemetry(
+    db: &Connection,
+    targets: &[(i64, String)],
+    query: &str,
+    max_chars: usize,
+    limit: usize,
+    expand_links: bool,
+    filters: &frontmatter::MetadataFilter,
+    query_vec: &embedder::QueryVector,
+    cache: Option<&VectorCache>,
+) -> rusqlite::Result<(Value, Vec<retrieval::PerProjectSearchTelemetry>)> {
+    let (search_res, per_project) = retrieval::search_projects_with_vector(
+        db,
+        targets,
         query,
         retrieval::SearchOptions {
             limit: limit.clamp(1, MAX_CONTEXT_PACK_LIMIT),
             expand_links,
+            filters: filters.clone(),
         },
         query_vec,
         cache,
     )?;
-    let degraded_flags = search_res.meta.degraded.clone();
-    let vector_scan_ms = search_res.vector_scan_ms;
 
     struct SectionDraft {
         hit: retrieval::Hit,
@@ -1212,8 +1763,9 @@ pub(super) fn context_pack_with_telemetry(
     )?;
 
     for hit in search_res.hits {
+        let hit_project = hit.project_id;
         let Some(body) = body_stmt
-            .query_row(params![project, hit.proposal], |r| r.get::<_, String>(0))
+            .query_row(params![hit_project, hit.proposal], |r| r.get::<_, String>(0))
             .optional()?
         else {
             continue;
@@ -1255,11 +1807,11 @@ pub(super) fn context_pack_with_telemetry(
             section_text
         };
 
-        // Resolve 1-hop linked titles/IDs.
+        // Resolve 1-hop linked titles/IDs within the hit's own project.
         let mut linked_notes = Vec::new();
         for &link_id in hit.links.iter().take(4) {
             if let Some((nid, ntitle)) = title_stmt
-                .query_row(params![project, link_id], |r| {
+                .query_row(params![hit_project, link_id], |r| {
                     Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
                 })
                 .optional()?
@@ -1298,6 +1850,8 @@ pub(super) fn context_pack_with_telemetry(
             .collect();
         let mut item = json!({
             "project": draft.hit.project,
+            "project_id": draft.hit.project_id,
+            "project_name": draft.hit.project_name,
             "note": draft.hit.note,
             "revision": draft.hit.revision,
             "title": draft.hit.title,
@@ -1317,18 +1871,33 @@ pub(super) fn context_pack_with_telemetry(
         items.push(item);
     }
 
-    Ok((
+    let pack = if targets.len() == 1 {
         json!({
-            "project": project,
+            "project": targets[0].0,
+            "project_id": targets[0].0,
+            "project_name": targets[0].1,
             "query": query,
             "max_chars": max_chars,
             "total_chars": total_chars,
             "items": items,
             "meta": search_res.meta,
-        }),
-        degraded_flags,
-        vector_scan_ms,
-    ))
+        })
+    } else {
+        let projects_meta: Vec<Value> = targets
+            .iter()
+            .map(|(id, name)| json!({"project_id": id, "project_name": name}))
+            .collect();
+        json!({
+            "projects": projects_meta,
+            "query": query,
+            "max_chars": max_chars,
+            "total_chars": total_chars,
+            "items": items,
+            "meta": search_res.meta,
+        })
+    };
+
+    Ok((pack, per_project))
 }
 
 pub(super) fn archive_note(
@@ -2200,6 +2769,8 @@ fn parse_note_cli_request(
 ) -> Result<Command, String> {
     let tool = match subcommand {
         "search" => "note_search",
+        "list" => "note_list",
+        "context-pack" | "context_pack" => "note_context_pack",
         "read" => "note_get",
         "propose" => "note_propose",
         _ => return Err(format!("Unknown notes subcommand. {CLI_USAGE}")),
@@ -2219,7 +2790,7 @@ pub(crate) fn cli() -> Result<(), Box<dyn std::error::Error>> {
         return Err(format!("Usage: swarmhub-herdr {CLI_USAGE}").into());
     };
     match sub.to_str() {
-        Some(subcommand @ ("search" | "read" | "propose")) => {
+        Some(subcommand @ ("search" | "list" | "context-pack" | "context_pack" | "read" | "propose")) => {
             use crate::{bots::cli::Ask, helpers::{Action, cli as road}};
             let command = parse_note_cli_request(subcommand, args)?;
             let said = road::ask(Action::Bot(Ask::ProjectNote { command }), road::PATIENCE)?;

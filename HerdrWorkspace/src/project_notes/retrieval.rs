@@ -19,10 +19,11 @@ const QUORUM_VECTOR_AGREE_COSINE_THRESHOLD: f32 = 0.40;
 const GRAPH_LINK_MIN_COSINE: f32 = 0.40;
 const SNIPPET_WINDOW_CHARS: usize = 400;
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub(crate) struct SearchOptions {
     pub(crate) limit: usize,
     pub(crate) expand_links: bool,
+    pub(crate) filters: frontmatter::MetadataFilter,
 }
 
 impl Default for SearchOptions {
@@ -30,6 +31,7 @@ impl Default for SearchOptions {
         Self {
             limit: DEFAULT_SEARCH_LIMIT,
             expand_links: true,
+            filters: frontmatter::MetadataFilter::default(),
         }
     }
 }
@@ -39,6 +41,7 @@ impl SearchOptions {
         Self {
             limit: self.limit.clamp(1, MAX_SEARCH_LIMIT),
             expand_links: self.expand_links,
+            filters: self.filters,
         }
     }
 }
@@ -105,9 +108,17 @@ pub(crate) struct SearchMeta {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub(crate) struct SearchedProject {
+    pub(crate) project_id: i64,
+    pub(crate) project_name: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub(crate) struct SearchResponse {
     pub(crate) hits: Vec<Hit>,
     pub(crate) meta: SearchMeta,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) projects: Option<Vec<SearchedProject>>,
     /// Elapsed milliseconds spent in local vector matrix load + cosine scan (omitted from JSON).
     #[serde(skip)]
     pub(crate) vector_scan_ms: Option<i64>,
@@ -116,6 +127,9 @@ pub(crate) struct SearchResponse {
 #[derive(Debug, Clone, Serialize)]
 pub(crate) struct Hit {
     pub(crate) project: i64,
+    pub(crate) project_id: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) project_name: Option<String>,
     pub(crate) note: i64,
     pub(crate) revision: i64,
     pub(crate) title: String,
@@ -302,6 +316,20 @@ pub(super) const FTS_QUERY_SQL: &str = "WITH fts_hits AS MATERIALIZED (
      WHERE r.project = ?2 AND r.archived_ms IS NULL
      ORDER BY fts_hits.rank ASC, r.note ASC
      LIMIT 40";
+
+const FTS_QUERY_SQL_FILTERED: &str = "WITH fts_hits AS MATERIALIZED (
+       SELECT rowid AS proposal, bm25(note_fts, 0.0, 4.0, 1.0, 2.5) AS rank
+       FROM note_fts
+       WHERE note_fts MATCH ?1
+       ORDER BY rank
+       LIMIT ?3
+     )
+     SELECT r.proposal, r.note, r.revision
+     FROM fts_hits
+     CROSS JOIN note_revisions r ON r.proposal = fts_hits.proposal
+     WHERE r.project = ?2 AND r.archived_ms IS NULL
+     ORDER BY fts_hits.rank ASC, r.note ASC
+     LIMIT 200";
 
 pub(crate) fn is_stopword(word: &str) -> bool {
     matches!(
@@ -609,8 +637,19 @@ fn fts_stem_expr(token: &str) -> String {
     }
 }
 
-fn run_fts(db: &Connection, project: i64, query: &str) -> rusqlite::Result<Vec<FtsRow>> {
-    let mut statement = db.prepare_cached(FTS_QUERY_SQL)?;
+fn run_fts(
+    db: &Connection,
+    project: i64,
+    query: &str,
+    expanded_cap: bool,
+) -> rusqlite::Result<Vec<FtsRow>> {
+    let sql = if expanded_cap {
+        FTS_QUERY_SQL_FILTERED
+    } else {
+        FTS_QUERY_SQL
+    };
+    let row_cap = if expanded_cap { 200 } else { 40 };
+    let mut statement = db.prepare_cached(sql)?;
     for fts_limit in [200_i64, 2_000, 20_000] {
         let rows: Vec<FtsRow> = statement
             .query_map(params![query, project, fts_limit], |r| {
@@ -621,7 +660,7 @@ fn run_fts(db: &Connection, project: i64, query: &str) -> rusqlite::Result<Vec<F
                 })
             })?
             .collect::<Result<_, _>>()?;
-        if rows.len() >= 40 || fts_limit >= 20_000 {
+        if rows.len() >= row_cap || fts_limit >= 20_000 {
             return Ok(rows);
         }
         let saturated: bool = db.query_row(
@@ -685,7 +724,12 @@ fn merge_fts_rows(
     }
 }
 
-fn lexical_detailed(db: &Connection, project: i64, term: &str) -> rusqlite::Result<LexicalOutput> {
+fn lexical_detailed(
+    db: &Connection,
+    project: i64,
+    term: &str,
+    expanded_cap: bool,
+) -> rusqlite::Result<LexicalOutput> {
     if term.is_empty() {
         let rows: Vec<i64> = db
             .prepare(
@@ -726,22 +770,23 @@ fn lexical_detailed(db: &Connection, project: i64, term: &str) -> rusqlite::Resu
         let and_query = exact_exprs.join(" AND ");
         let mut hits = Vec::new();
         let mut seen_notes = HashMap::new();
+        let arm_threshold = if expanded_cap { 40 } else { 10 };
         // 1. Exact strict AND (Polish ł->l folded).
         merge_fts_rows(
             &mut hits,
             &mut seen_notes,
-            run_fts(db, project, &and_query)?,
+            run_fts(db, project, &and_query, expanded_cap)?,
             true,
             false,
         );
 
         // 2. Polish/inflectional prefix stem strict AND (`>= 5` char content tokens).
         let stem_and_query = stem_exprs.join(" AND ");
-        if stem_and_query != and_query && hits.len() < 10 {
+        if stem_and_query != and_query && hits.len() < arm_threshold {
             merge_fts_rows(
                 &mut hits,
                 &mut seen_notes,
-                run_fts(db, project, &stem_and_query)?,
+                run_fts(db, project, &stem_and_query, expanded_cap)?,
                 true,
                 false,
             );
@@ -777,13 +822,13 @@ fn lexical_detailed(db: &Connection, project: i64, term: &str) -> rusqlite::Resu
         }
 
         // 3. Compound subpart AND (e.g. `vps-98fe3bb4` -> `vps AND 98fe3bb4`).
-        if has_compound && hits.len() < 10 {
+        if has_compound && hits.len() < arm_threshold {
             let sub_and_query = expanded_and.join(" AND ");
             if sub_and_query != and_query {
                 merge_fts_rows(
                     &mut hits,
                     &mut seen_notes,
-                    run_fts(db, project, &sub_and_query)?,
+                    run_fts(db, project, &sub_and_query, expanded_cap)?,
                     true,
                     false,
                 );
@@ -798,12 +843,12 @@ fn lexical_detailed(db: &Connection, project: i64, term: &str) -> rusqlite::Resu
                 unique_stem_exprs.push(expr.as_str());
             }
         }
-        if unique_stem_exprs.len() >= 5 && hits.len() < 10 {
+        if unique_stem_exprs.len() >= 5 && hits.len() < arm_threshold {
             let quorum_needed = (unique_stem_exprs.len() * 3).div_ceil(5);
             // note -> (proposal, revision, matched_term_count, rank_sum)
             let mut quorum_counts: HashMap<i64, (i64, i64, usize, usize)> = HashMap::new();
             for &term_q in &unique_stem_exprs {
-                let rows = run_fts(db, project, term_q)?;
+                let rows = run_fts(db, project, term_q, expanded_cap)?;
                 let mut seen_in_term = HashSet::new();
                 for (rank_idx, row) in rows.into_iter().enumerate() {
                     if !seen_in_term.insert(row.note) {
@@ -847,13 +892,13 @@ fn lexical_detailed(db: &Connection, project: i64, term: &str) -> rusqlite::Resu
         let strict_and_count = hits.iter().filter(|h| h.strict_and).count();
         let quorum_and_count = hits.iter().filter(|h| h.quorum_and).count();
         let mut used_or_fallback = false;
-        if or_terms.len() > 1 && hits.len() < 10 {
+        if or_terms.len() > 1 && hits.len() < arm_threshold {
             let before = hits.len();
             let or_query = or_terms.join(" OR ");
             merge_fts_rows(
                 &mut hits,
                 &mut seen_notes,
-                run_fts(db, project, &or_query)?,
+                run_fts(db, project, &or_query, expanded_cap)?,
                 false,
                 false,
             );
@@ -886,8 +931,9 @@ fn lexical_detailed(db: &Connection, project: i64, term: &str) -> rusqlite::Resu
     }
     let clauses =
         vec!["instr(lower(title||' '||body),lower(?))>0"; fallback_terms.len()].join(" OR ");
+    let fallback_limit = if expanded_cap { 200 } else { 40 };
     let sql = format!(
-        "SELECT proposal FROM current_project_notes WHERE project=? AND ({clauses}) ORDER BY proposal DESC LIMIT 40"
+        "SELECT proposal FROM current_project_notes WHERE project=? AND ({clauses}) ORDER BY proposal DESC LIMIT {fallback_limit}"
     );
     let values = std::iter::once(rusqlite::types::Value::Integer(project))
         .chain(fallback_terms.into_iter().map(rusqlite::types::Value::Text));
@@ -914,7 +960,7 @@ fn lexical_detailed(db: &Connection, project: i64, term: &str) -> rusqlite::Resu
 
 #[cfg(test)]
 pub(super) fn lexical(db: &Connection, project: i64, term: &str) -> rusqlite::Result<Vec<i64>> {
-    Ok(lexical_detailed(db, project, term)?
+    Ok(lexical_detailed(db, project, term, false)?
         .hits
         .into_iter()
         .map(|h| h.proposal)
@@ -1232,7 +1278,7 @@ fn identifier_probe(
         } else {
             fts_term_expr(&ident.raw)
         };
-        run_fts(db, project, &fts_q)?
+        run_fts(db, project, &fts_q, false)?
             .into_iter()
             .map(|r| r.proposal)
             .collect()
@@ -2069,9 +2115,21 @@ fn vector_coverage_from(
     })
 }
 
+fn fetch_project_name(db: &Connection, project: i64) -> Option<String> {
+    db.query_row(
+        "SELECT name FROM projects WHERE id = ?1",
+        [project],
+        |r| r.get::<_, String>(0),
+    )
+    .optional()
+    .ok()
+    .flatten()
+}
+
 /// Phase 2 hybrid search: structural exact-lookup + identifier probe + FTS5 BM25 +
 /// in-memory `Vec<f32>` chunk cosine RRF + vector-only boost gate + hub-dampened 1-hop
-/// `[[wikilink]]` graph expansion + evidence/create_safety/confidence/degraded metadata.
+/// `[[wikilink]]` graph expansion + structured YAML frontmatter filtering +
+/// evidence/create_safety/confidence/degraded metadata.
 pub(crate) fn search_with_vector(
     db: &Connection,
     project: i64,
@@ -2081,6 +2139,8 @@ pub(crate) fn search_with_vector(
     cache: Option<&VectorCache>,
 ) -> rusqlite::Result<SearchResponse> {
     let options = options.normalized();
+    let has_filters = !options.filters.is_empty();
+    let project_name = fetch_project_name(db, project);
     let term = term.trim();
     let snippet_terms = snippet_terms_for(term);
     let mut degraded: Vec<String> = Vec::new();
@@ -2130,8 +2190,22 @@ pub(crate) fn search_with_vector(
     if let Ok(note_id) = raw_id.parse::<i64>() {
         if let Some(proposal) = fetch_current_proposal_by_note(db, project, note_id)? {
             if let Some(rec) = fetch_note_record(db, project, proposal)? {
+                if !options.filters.matches_body(&rec.body) {
+                    return Ok(SearchResponse {
+                        hits: vec![],
+                        meta: SearchMeta {
+                            confidence: Confidence::Weak,
+                            degraded,
+                            vector_coverage,
+                        },
+                        projects: None,
+                        vector_scan_ms,
+                    });
+                }
                 let hit = Hit {
                     project,
+                    project_id: project,
+                    project_name: project_name.clone(),
                     note: rec.note,
                     revision: rec.revision,
                     title: rec.title,
@@ -2164,6 +2238,7 @@ pub(crate) fn search_with_vector(
                         degraded,
                         vector_coverage,
                     },
+                    projects: None,
                     vector_scan_ms,
                 });
             }
@@ -2176,6 +2251,7 @@ pub(crate) fn search_with_vector(
                     degraded,
                     vector_coverage,
                 },
+                projects: None,
                 vector_scan_ms,
             });
         }
@@ -2188,43 +2264,95 @@ pub(crate) fn search_with_vector(
                 degraded,
                 vector_coverage,
             },
+            projects: None,
             vector_scan_ms,
         });
     }
 
     // 2. Empty query: browse recent notes.
     if term.is_empty() {
-        let lex = lexical_detailed(db, project, "")?;
         let mut hits = Vec::new();
-        for (idx, item) in lex.hits.into_iter().take(options.limit).enumerate() {
-            if let Some(rec) = fetch_note_record(db, project, item.proposal)? {
-                hits.push(Hit {
-                    project,
-                    note: rec.note,
-                    revision: rec.revision,
-                    title: rec.title,
-                    snippet: query_snippet(&rec.body, &[]),
-                    source: rec.source,
-                    source_system: rec.source_system,
-                    source_project: rec.source_project,
-                    source_id: rec.source_id,
-                    source_revision: rec.source_revision,
-                    approved_ms: rec.approved_ms,
-                    ranking: Ranking {
-                        exact_id: false,
-                        lexical_rank: Some(idx + 1),
-                        semantic_rank: None,
-                        reciprocal_rank_score: BM25_WEIGHT / (RRF_K + idx as f64),
-                        cosine: None,
-                        evidence: Evidence::WeakSemantic,
-                        create_safety: CreateSafety::Unknown,
-                    },
-                    links: graph.top_links(rec.note, 4),
-                    via_link: None,
-                    vector_profile: active_model.clone(),
-                    proposal: rec.proposal,
-                    best_chunk_span: None,
-                });
+        if has_filters {
+            let mut stmt = db.prepare(
+                "SELECT proposal FROM current_project_notes WHERE project = ?1 ORDER BY proposal DESC",
+            )?;
+            let proposals: Vec<i64> = stmt
+                .query_map([project], |r| r.get(0))?
+                .collect::<Result<_, _>>()?;
+            for proposal in proposals {
+                if hits.len() >= options.limit {
+                    break;
+                }
+                if let Some(rec) = fetch_note_record(db, project, proposal)? {
+                    if !options.filters.matches_body(&rec.body) {
+                        continue;
+                    }
+                    let idx = hits.len();
+                    hits.push(Hit {
+                        project,
+                        project_id: project,
+                        project_name: project_name.clone(),
+                        note: rec.note,
+                        revision: rec.revision,
+                        title: rec.title,
+                        snippet: query_snippet(&rec.body, &[]),
+                        source: rec.source,
+                        source_system: rec.source_system,
+                        source_project: rec.source_project,
+                        source_id: rec.source_id,
+                        source_revision: rec.source_revision,
+                        approved_ms: rec.approved_ms,
+                        ranking: Ranking {
+                            exact_id: false,
+                            lexical_rank: Some(idx + 1),
+                            semantic_rank: None,
+                            reciprocal_rank_score: BM25_WEIGHT / (RRF_K + idx as f64),
+                            cosine: None,
+                            evidence: Evidence::WeakSemantic,
+                            create_safety: CreateSafety::Unknown,
+                        },
+                        links: graph.top_links(rec.note, 4),
+                        via_link: None,
+                        vector_profile: active_model.clone(),
+                        proposal: rec.proposal,
+                        best_chunk_span: None,
+                    });
+                }
+            }
+        } else {
+            let lex = lexical_detailed(db, project, "", false)?;
+            for (idx, item) in lex.hits.into_iter().take(options.limit).enumerate() {
+                if let Some(rec) = fetch_note_record(db, project, item.proposal)? {
+                    hits.push(Hit {
+                        project,
+                        project_id: project,
+                        project_name: project_name.clone(),
+                        note: rec.note,
+                        revision: rec.revision,
+                        title: rec.title,
+                        snippet: query_snippet(&rec.body, &[]),
+                        source: rec.source,
+                        source_system: rec.source_system,
+                        source_project: rec.source_project,
+                        source_id: rec.source_id,
+                        source_revision: rec.source_revision,
+                        approved_ms: rec.approved_ms,
+                        ranking: Ranking {
+                            exact_id: false,
+                            lexical_rank: Some(idx + 1),
+                            semantic_rank: None,
+                            reciprocal_rank_score: BM25_WEIGHT / (RRF_K + idx as f64),
+                            cosine: None,
+                            evidence: Evidence::WeakSemantic,
+                            create_safety: CreateSafety::Unknown,
+                        },
+                        links: graph.top_links(rec.note, 4),
+                        via_link: None,
+                        vector_profile: active_model.clone(),
+                        proposal: rec.proposal,
+                        best_chunk_span: None,
+                    });
+                }
             }
         }
         return Ok(SearchResponse {
@@ -2234,6 +2362,7 @@ pub(crate) fn search_with_vector(
                 degraded,
                 vector_coverage,
             },
+            projects: None,
             vector_scan_ms,
         });
     }
@@ -2253,7 +2382,7 @@ pub(crate) fn search_with_vector(
         .is_some_and(|id| id.is_whole_query && !ident_matches.is_empty());
 
     // 4. Lexical FTS5 BM25 arm (strict AND first, then compound sub-AND, then OR-fallback).
-    let lex = lexical_detailed(db, project, term)?;
+    let lex = lexical_detailed(db, project, term, has_filters)?;
 
     // 5. Vector cosine scan across full in-memory project matrix (no LIMIT 128).
     let mut vec_best: HashMap<i64, (f32, usize, usize)> = HashMap::new(); // proposal -> (cosine, best_chunk_idx, vec_rank)
@@ -2318,10 +2447,19 @@ pub(crate) fn search_with_vector(
     }
 
     // Fetch lightweight NoteMeta (without full body blobs) for candidate ranking;
-    // bodies are only fetched for the final top-K returned hits.
+    // when structured metadata filters are active, pre-filter candidates against parsed YAML
+    // frontmatter and cache matched bodies so `build_hit` avoids redundant reads.
     let mut records: HashMap<i64, NoteMeta> = HashMap::with_capacity(cands.len());
+    let mut cached_bodies: HashMap<i64, String> = HashMap::new();
     for &proposal in cands.keys() {
         if let Some(rec) = fetch_note_meta(db, project, proposal)? {
+            if has_filters {
+                let body = fetch_note_body(db, project, proposal)?.unwrap_or_default();
+                if !options.filters.matches_body(&body) {
+                    continue;
+                }
+                cached_bodies.insert(proposal, body);
+            }
             records.insert(proposal, rec);
         }
     }
@@ -2366,12 +2504,14 @@ pub(crate) fn search_with_vector(
 
     // Track `strict_lexical_voted` (#3621 item 4):
     // True iff strict AND FTS5, quorum-AND FTS5, exact-lookup, verified identifier, structural prefix,
-    // or exact-title/title-phrase arm returned hits. Plain OR-fallback does NOT count!
-    let strict_lexical_voted = lex.strict_and_count > 0
-        || lex.quorum_and_count > 0
-        || slug_match.is_some()
-        || !structural_matches.is_empty()
-        || !ident_match_set.is_empty()
+    // or exact-title/title-phrase arm returned hits (post-filter when metadata filters are active).
+    let surviving_strict_and = cands.values().any(|c| c.strict_and);
+    let surviving_quorum_and = cands.values().any(|c| c.quorum_and);
+    let strict_lexical_voted = surviving_strict_and
+        || surviving_quorum_and
+        || slug_match.is_some_and(|p| cands.contains_key(&p))
+        || structural_matches.iter().any(|p| cands.contains_key(p))
+        || ident_match_set.iter().any(|p| cands.contains_key(p))
         || any_exact_title_or_phrase
         || any_structural_prefix;
 
@@ -2461,8 +2601,14 @@ pub(crate) fn search_with_vector(
     });
 
     // Helper to build a Hit from a NoteMeta + Cand, fetching body lazily only for returned hits.
-    let build_hit = |rec: &NoteMeta, cand: &Cand, via_link: Option<i64>| -> rusqlite::Result<Hit> {
-        let body = fetch_note_body(db, project, rec.proposal)?.unwrap_or_default();
+    let build_hit = |rec: &NoteMeta, cand: &Cand, via_link: Option<i64>, bodies: &HashMap<i64, String>| -> rusqlite::Result<Hit> {
+        let owned_body;
+        let body: &str = if let Some(cached) = bodies.get(&rec.proposal) {
+            cached.as_str()
+        } else {
+            owned_body = fetch_note_body(db, project, rec.proposal)?.unwrap_or_default();
+            owned_body.as_str()
+        };
         let evidence = if cand.exact_lookup {
             Evidence::ExactLookup
         } else if cand.exact_title {
@@ -2483,21 +2629,23 @@ pub(crate) fn search_with_vector(
             if let (Some(cidx), Some(matrix)) = (cand.best_chunk_idx, matrix_ref) {
                 if let Some(chunk) = matrix.chunks.get(cidx)
                     && let Some(chunk_slice) =
-                        slice_body_span(&body, chunk.byte_start, chunk.byte_end)
+                        slice_body_span(body, chunk.byte_start, chunk.byte_end)
                 {
                     (
                         chunk_snippet(&chunk.heading, chunk_slice, &snippet_terms),
                         Some((chunk.byte_start, chunk.byte_end)),
                     )
                 } else {
-                    (query_snippet(&body, &snippet_terms), None)
+                    (query_snippet(body, &snippet_terms), None)
                 }
             } else {
-                (query_snippet(&body, &snippet_terms), None)
+                (query_snippet(body, &snippet_terms), None)
             };
 
         Ok(Hit {
             project,
+            project_id: project,
+            project_name: project_name.clone(),
             note: rec.note,
             revision: rec.revision,
             title: rec.title.clone(),
@@ -2553,7 +2701,7 @@ pub(crate) fn search_with_vector(
             continue;
         }
         if out.len() < primary_cap {
-            let hit = build_hit(rec, &cand, None)?;
+            let hit = build_hit(rec, &cand, None, &cached_bodies)?;
             if out.is_empty() {
                 top_primary_strict_and = cand.strict_and;
                 top_primary_quorum_and = cand.quorum_and;
@@ -2592,6 +2740,13 @@ pub(crate) fn search_with_vector(
             let Some(nb_proposal) = fetch_current_proposal_by_note(db, project, nb_note)? else {
                 continue;
             };
+            if has_filters && !cached_bodies.contains_key(&nb_proposal) {
+                let nb_body = fetch_note_body(db, project, nb_proposal)?.unwrap_or_default();
+                if !options.filters.matches_body(&nb_body) {
+                    continue;
+                }
+                cached_bodies.insert(nb_proposal, nb_body);
+            }
             let (nb_cos, nb_chunk) = vec_best
                 .get(&nb_proposal)
                 .map_or((None, None), |&(c, ci, _)| (Some(c), Some(ci)));
@@ -2646,7 +2801,7 @@ pub(crate) fn search_with_vector(
                 rrf: last_rrf * 0.9,
             };
             if let Some(rec) = records.get(&nb_proposal) {
-                let hit = build_hit(rec, &graph_cand, Some(srcs[0]))?;
+                let hit = build_hit(rec, &graph_cand, Some(srcs[0]), &cached_bodies)?;
                 seen_notes.insert(nb_note);
                 out.push(hit);
             }
@@ -2664,7 +2819,7 @@ pub(crate) fn search_with_vector(
         if seen_notes.contains(&rec.note) {
             continue;
         }
-        let hit = build_hit(rec, &cand, None)?;
+        let hit = build_hit(rec, &cand, None, &cached_bodies)?;
         seen_notes.insert(hit.note);
         out.push(hit);
     }
@@ -2689,8 +2844,165 @@ pub(crate) fn search_with_vector(
             degraded,
             vector_coverage,
         },
+        projects: None,
         vector_scan_ms,
     })
+}
+
+pub(crate) struct PerProjectSearchTelemetry {
+    pub(crate) project: i64,
+    pub(crate) confidence: Confidence,
+    pub(crate) hit_count: usize,
+    pub(crate) degraded: Vec<String>,
+    pub(crate) vector_scan_ms: Option<i64>,
+}
+
+fn evidence_rank(evidence: Evidence) -> u8 {
+    match evidence {
+        Evidence::ExactLookup => 5,
+        Evidence::ExactTitleMatch => 4,
+        Evidence::HighVectorMatch => 3,
+        Evidence::KeywordExact => 2,
+        Evidence::WeakSemantic => 1,
+    }
+}
+
+fn confidence_rank(confidence: Confidence) -> u8 {
+    match confidence {
+        Confidence::Strong => 3,
+        Confidence::Moderate => 2,
+        Confidence::Weak => 1,
+    }
+}
+
+/// Runs hybrid search across 1 or more explicitly authorized `(project_id, project_name)` targets,
+/// stamping `project_id` and `project_name` on every hit and merging/ranking cross-project results
+/// deterministically.
+pub(crate) fn search_projects_with_vector(
+    db: &Connection,
+    targets: &[(i64, String)],
+    term: &str,
+    options: SearchOptions,
+    query_vec: &QueryVector,
+    cache: Option<&VectorCache>,
+) -> rusqlite::Result<(SearchResponse, Vec<PerProjectSearchTelemetry>)> {
+    let options = options.normalized();
+    if targets.len() == 1 {
+        let (project_id, ref project_name) = targets[0];
+        let mut res = search_with_vector(db, project_id, term, options, query_vec, cache)?;
+        for hit in &mut res.hits {
+            hit.project_id = project_id;
+            hit.project_name = Some(project_name.clone());
+        }
+        let tel = vec![PerProjectSearchTelemetry {
+            project: project_id,
+            confidence: res.meta.confidence,
+            hit_count: res.hits.len(),
+            degraded: res.meta.degraded.clone(),
+            vector_scan_ms: res.vector_scan_ms,
+        }];
+        return Ok((res, tel));
+    }
+
+    let mut all_hits: Vec<Hit> = Vec::new();
+    let mut degraded: Vec<String> = Vec::new();
+    let mut seen_degraded: HashSet<String> = HashSet::new();
+    let mut total_indexed: usize = 0;
+    let mut total_notes: usize = 0;
+    let mut total_scan_ms: Option<i64> = None;
+    let mut project_confidences: HashMap<i64, Confidence> = HashMap::with_capacity(targets.len());
+    let mut telemetry: Vec<PerProjectSearchTelemetry> = Vec::with_capacity(targets.len());
+
+    for (project_id, project_name) in targets {
+        let mut res = search_with_vector(db, *project_id, term, options.clone(), query_vec, cache)?;
+        total_indexed = total_indexed.saturating_add(res.meta.vector_coverage.indexed);
+        total_notes = total_notes.saturating_add(res.meta.vector_coverage.total);
+        if let Some(ms) = res.vector_scan_ms {
+            total_scan_ms = Some(total_scan_ms.unwrap_or(0).saturating_add(ms));
+        }
+        for flag in &res.meta.degraded {
+            if seen_degraded.insert(flag.clone()) {
+                degraded.push(flag.clone());
+            }
+        }
+        project_confidences.insert(*project_id, res.meta.confidence);
+        telemetry.push(PerProjectSearchTelemetry {
+            project: *project_id,
+            confidence: res.meta.confidence,
+            hit_count: res.hits.len(),
+            degraded: res.meta.degraded,
+            vector_scan_ms: res.vector_scan_ms,
+        });
+        for hit in &mut res.hits {
+            hit.project_id = *project_id;
+            hit.project_name = Some(project_name.clone());
+        }
+        all_hits.extend(res.hits);
+    }
+
+    all_hits.sort_by(|a, b| {
+        b.ranking
+            .exact_id
+            .cmp(&a.ranking.exact_id)
+            .then_with(|| evidence_rank(b.ranking.evidence).cmp(&evidence_rank(a.ranking.evidence)))
+            .then_with(|| a.via_link.is_some().cmp(&b.via_link.is_some()))
+            .then_with(|| {
+                b.ranking
+                    .reciprocal_rank_score
+                    .total_cmp(&a.ranking.reciprocal_rank_score)
+            })
+            .then_with(|| {
+                b.ranking
+                    .cosine
+                    .unwrap_or(-1.0)
+                    .total_cmp(&a.ranking.cosine.unwrap_or(-1.0))
+            })
+            .then_with(|| {
+                a.ranking
+                    .lexical_rank
+                    .unwrap_or(usize::MAX)
+                    .cmp(&b.ranking.lexical_rank.unwrap_or(usize::MAX))
+            })
+            .then_with(|| b.approved_ms.cmp(&a.approved_ms))
+            .then_with(|| a.project_id.cmp(&b.project_id))
+            .then_with(|| a.note.cmp(&b.note))
+    });
+    all_hits.truncate(options.limit);
+
+    let confidence = if all_hits.is_empty() {
+        Confidence::Weak
+    } else {
+        all_hits
+            .iter()
+            .filter_map(|h| project_confidences.get(&h.project_id).copied())
+            .max_by_key(|c| confidence_rank(*c))
+            .unwrap_or(Confidence::Weak)
+    };
+
+    let searched_projects: Vec<SearchedProject> = targets
+        .iter()
+        .map(|(id, name)| SearchedProject {
+            project_id: *id,
+            project_name: name.clone(),
+        })
+        .collect();
+
+    Ok((
+        SearchResponse {
+            hits: all_hits,
+            meta: SearchMeta {
+                confidence,
+                degraded,
+                vector_coverage: VectorCoverage {
+                    indexed: total_indexed,
+                    total: total_notes,
+                },
+            },
+            projects: Some(searched_projects),
+            vector_scan_ms: total_scan_ms,
+        },
+        telemetry,
+    ))
 }
 
 fn grade_confidence(
@@ -3311,7 +3623,8 @@ mod tests {
             sync_fts_row(&db, p).unwrap();
         }
 
-        let lex = lexical_detailed(&db, 1, "faktura zaleglosc wyplata umowa termin").unwrap();
+        let lex =
+            lexical_detailed(&db, 1, "faktura zaleglosc wyplata umowa termin", false).unwrap();
         assert_eq!(lex.strict_and_count, 0);
         assert_eq!(lex.quorum_and_count, 2);
         let quorum_proposals: Vec<i64> = lex
@@ -3326,7 +3639,7 @@ mod tests {
 
         // Duplicate tokens in a query must not inflate quorum count on Note 3.
         let dup_lex =
-            lexical_detailed(&db, 1, "termin termin termin alpha beta").unwrap();
+            lexical_detailed(&db, 1, "termin termin termin alpha beta", false).unwrap();
         assert_eq!(dup_lex.quorum_and_count, 0);
 
         // Seed chunk vector for proposal 2 (3/5 quorum match -> missing 2 terms so lexical-only

@@ -391,10 +391,12 @@ fn foreign_notes_leave_lexical_candidates_and_fused_ranks_identical() {
     let opts = retrieval::SearchOptions {
         limit: 20,
         expand_links: false,
+        ..Default::default()
     };
     let snapshot = || {
         let lexical = retrieval::lexical(&db, 1, "gear valve").unwrap();
-        let fused = json!(retrieval::search_with_vector(&db, 1, "gear valve", opts, &qv, None).unwrap());
+        let fused =
+            json!(retrieval::search_with_vector(&db, 1, "gear valve", opts.clone(), &qv, None).unwrap());
         assert_eq!(lexical.len(), 40);
         assert_eq!(fused["hits"].as_array().unwrap().len(), 20);
         (lexical, fused)
@@ -1462,6 +1464,7 @@ fn hub_dampening_wikilink_expansion_and_vector_only_boost_gate() {
         retrieval::SearchOptions {
             limit: 4,
             expand_links: true,
+            ..Default::default()
         },
     )
     .unwrap();
@@ -1482,6 +1485,7 @@ fn hub_dampening_wikilink_expansion_and_vector_only_boost_gate() {
         retrieval::SearchOptions {
             limit: 4,
             expand_links: false,
+            ..Default::default()
         },
     )
     .unwrap();
@@ -1507,6 +1511,7 @@ fn hub_dampening_wikilink_expansion_and_vector_only_boost_gate() {
         retrieval::SearchOptions {
             limit: 4,
             expand_links: true,
+            ..Default::default()
         },
         &q_paraphrase,
         None,
@@ -2718,12 +2723,11 @@ async fn helper_read_only_notes_inherit_parent_grants_and_deny_writes() {
     let search_raw = bot_command_async_with_embedder(
         &p.history,
         helper_key,
-        Command::NoteSearch {
-            project: 1,
-            query: "billing outages".into(),
-            limit: Some(5),
-            expand_links: Some(true),
-        },
+        Command::parse(
+            "note_search",
+            &json!({"project": 1, "query": "billing outages", "limit": 5, "expand_links": true}),
+        )
+        .unwrap(),
         None,
     )
     .await
@@ -2749,12 +2753,7 @@ async fn helper_read_only_notes_inherit_parent_grants_and_deny_writes() {
     let list_raw = bot_command_async_with_embedder(
         &p.history,
         helper_key,
-        Command::NoteList {
-            project: 1,
-            prefix: None,
-            limit: Some(10),
-            offset: Some(0),
-        },
+        Command::parse("note_list", &json!({"project": 1, "limit": 10, "offset": 0})).unwrap(),
         None,
     )
     .await
@@ -2781,13 +2780,11 @@ async fn helper_read_only_notes_inherit_parent_grants_and_deny_writes() {
     let pack_raw = bot_command_async_with_embedder(
         &p.history,
         helper_key,
-        Command::NoteContextPack {
-            project: 1,
-            query: "escalation path".into(),
-            max_chars: Some(2000),
-            limit: Some(4),
-            expand_links: Some(true),
-        },
+        Command::parse(
+            "note_context_pack",
+            &json!({"project": 1, "query": "escalation path", "max_chars": 2000, "limit": 4, "expand_links": true}),
+        )
+        .unwrap(),
         None,
     )
     .await
@@ -2800,12 +2797,11 @@ async fn helper_read_only_notes_inherit_parent_grants_and_deny_writes() {
         let err = bot_command_async_with_embedder(
             &p.history,
             helper_key,
-            Command::NoteSearch {
-                project: denied_project,
-                query: "plan".into(),
-                limit: Some(5),
-                expand_links: None,
-            },
+            Command::parse(
+                "note_search",
+                &json!({"project": denied_project, "query": "plan", "limit": 5}),
+            )
+            .unwrap(),
             None,
         )
         .await
@@ -2815,12 +2811,7 @@ async fn helper_read_only_notes_inherit_parent_grants_and_deny_writes() {
         let err_list = bot_command_async_with_embedder(
             &p.history,
             helper_key,
-            Command::NoteList {
-                project: denied_project,
-                prefix: None,
-                limit: None,
-                offset: None,
-            },
+            Command::parse("note_list", &json!({"project": denied_project})).unwrap(),
             None,
         )
         .await
@@ -2883,12 +2874,11 @@ async fn bot_read_only_commands_use_read_snapshot_without_write_lock_and_degrade
             bot_command_async_with_embedder(
                 &p.history,
                 &p.key,
-                Command::NoteSearch {
-                    project: 1,
-                    query: "outbound parcels".into(),
-                    limit: Some(5),
-                    expand_links: Some(true),
-                },
+                Command::parse(
+                    "note_search",
+                    &json!({"project": 1, "query": "outbound parcels", "limit": 5, "expand_links": true}),
+                )
+                .unwrap(),
                 None,
             ),
         )
@@ -2903,13 +2893,11 @@ async fn bot_read_only_commands_use_read_snapshot_without_write_lock_and_degrade
             bot_command_async_with_embedder(
                 &p.history,
                 &p.key,
-                Command::NoteContextPack {
-                    project: 1,
-                    query: "Scan barcodes".into(),
-                    max_chars: Some(2000),
-                    limit: Some(4),
-                    expand_links: Some(true),
-                },
+                Command::parse(
+                    "note_context_pack",
+                    &json!({"project": 1, "query": "Scan barcodes", "max_chars": 2000, "limit": 4, "expand_links": true}),
+                )
+                .unwrap(),
                 None,
             ),
         )
@@ -2942,12 +2930,8 @@ async fn bot_read_only_commands_use_read_snapshot_without_write_lock_and_degrade
             bot_command_async_with_embedder(
                 &p.history,
                 &p.key,
-                Command::NoteList {
-                    project: 1,
-                    prefix: None,
-                    limit: Some(10),
-                    offset: Some(0),
-                },
+                Command::parse("note_list", &json!({"project": 1, "limit": 10, "offset": 0}))
+                    .unwrap(),
                 None,
             ),
         )
@@ -2982,12 +2966,11 @@ async fn bot_read_only_commands_use_read_snapshot_without_write_lock_and_degrade
     bot_command_async_with_embedder(
         &p.history,
         &p.key,
-        Command::NoteSearch {
-            project: 1,
-            query: "post-unlock-telemetry".into(),
-            limit: Some(5),
-            expand_links: None,
-        },
+        Command::parse(
+            "note_search",
+            &json!({"project": 1, "query": "post-unlock-telemetry", "limit": 5}),
+        )
+        .unwrap(),
         None,
     )
     .await
@@ -3211,12 +3194,8 @@ async fn note_events_records_degraded_flags_and_vector_ms_and_mcp_guides_context
     bot_command_async_with_embedder(
         &p.history,
         &p.key,
-        Command::NoteSearch {
-            project: 1,
-            query: "Stripe payouts".into(),
-            limit: Some(5),
-            expand_links: None,
-        },
+        Command::parse("note_search", &json!({"project": 1, "query": "Stripe payouts", "limit": 5}))
+            .unwrap(),
         Some(&timeout_emb),
     )
     .await
@@ -3229,13 +3208,11 @@ async fn note_events_records_degraded_flags_and_vector_ms_and_mcp_guides_context
     bot_command_async_with_embedder(
         &p.history,
         &p.key,
-        Command::NoteContextPack {
-            project: 1,
-            query: "monthly invoicing".into(),
-            max_chars: Some(2000),
-            limit: Some(4),
-            expand_links: None,
-        },
+        Command::parse(
+            "note_context_pack",
+            &json!({"project": 1, "query": "monthly invoicing", "max_chars": 2000, "limit": 4}),
+        )
+        .unwrap(),
         Some(&unavail_emb),
     )
     .await
@@ -3248,12 +3225,8 @@ async fn note_events_records_degraded_flags_and_vector_ms_and_mcp_guides_context
     bot_command_async_with_embedder(
         &p.history,
         &p.key,
-        Command::NoteSearch {
-            project: 1,
-            query: "payouts vector".into(),
-            limit: Some(5),
-            expand_links: None,
-        },
+        Command::parse("note_search", &json!({"project": 1, "query": "payouts vector", "limit": 5}))
+            .unwrap(),
         Some(&ok_emb),
     )
     .await
@@ -3396,4 +3369,408 @@ Sprawdzenie umowy oraz terminu wypłaty w Łodzi.\n";
                 .is_empty()
         );
     }
+}
+
+#[tokio::test]
+async fn phase2_item6_cross_project_search_enforces_ops_exec_isolation_for_bots_and_helpers() {
+    let p = Notes::new();
+    // Create 4 realistic Company Brain projects:
+    // 101: dmt-brain-ops (granted)
+    // 102: reactor-brain-ops (granted)
+    // 103: dmt-brain-exec (UNGRANTED — strictly isolated)
+    // 104: reactor-brain-exec (in bot.projects ONLY, NOT in launch agent_projects — must still be denied!)
+    {
+        let db = p.history.db().unwrap();
+        db.execute_batch(
+            "INSERT INTO projects(id,name,machine,folder,created_ms) VALUES
+                (101,'dmt-brain-ops','local','/dmt-ops',0),
+                (102,'reactor-brain-ops','local','/reactor-ops',0),
+                (103,'dmt-brain-exec','local','/dmt-exec',0),
+                (104,'reactor-brain-exec','local','/reactor-exec',0);
+             UPDATE bots SET projects='[1,101,102,104]' WHERE id='writer-id';",
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO agent_projects(launch_key,project) VALUES(?1,101),(?1,102)",
+            [&p.key],
+        )
+        .unwrap();
+
+        let seed_one = |proj: i64, key: &str, title: &str, body: &str, path: &str, ts: i64| {
+            bulk_import(
+                &db,
+                proj,
+                &[BulkImportItem {
+                    key: key.into(),
+                    title: title.into(),
+                    body: body.into(),
+                    source: path.into(),
+                    provenance: Some(test_prov(path)),
+                }],
+                ts,
+            )
+            .unwrap()
+            .unwrap();
+        };
+
+        seed_one(
+            101,
+            "dmt-ops-inv",
+            "DMT Invoicing Workflow",
+            "---\ndomain: 02-finance\ntype: sop\nstatus: active\nowner: leon\naccess_tier: internal-ops\nupdated: \"2026-12-18\"\ntags: [\"billing\", \"ksef\"]\n---\n## Settlement\nQuarterly settlement reconciliation for DMT ops.",
+            "06-sops/invoicing.md",
+            1000,
+        );
+        seed_one(
+            102,
+            "reactor-ops-inv",
+            "Reactor Settlement Guide",
+            "---\ndomain: 03-finance-collections\ntype: sop\nstatus: active\nowner: oskar\naccess_tier: internal-ops\nupdated: \"2026-12-17\"\ntags: [\"billing\", \"stripe\"]\n---\n## Settlement\nQuarterly settlement reconciliation for Reactor fleet ops.",
+            "06-sops/settlement.md",
+            1100,
+        );
+        seed_one(
+            103,
+            "dmt-exec-secret",
+            "DMT Exec Settlement Compensation",
+            "---\ndomain: 00-exec\ntype: policy\nstatus: active\nowner: konrad\naccess_tier: konrad-only\nupdated: \"2026-12-18\"\ntags: [\"billing\", \"exec\"]\n---\n## Settlement\nQuarterly settlement reconciliation confidential executive bonus pool.",
+            "00-exec/settlement-comp.md",
+            1200,
+        );
+        seed_one(
+            104,
+            "reactor-exec-secret",
+            "Reactor Exec Settlement Bonus",
+            "---\ndomain: 00-exec\ntype: policy\nstatus: active\nowner: konrad\naccess_tier: konrad-only\nupdated: \"2026-12-18\"\ntags: [\"billing\", \"exec\"]\n---\n## Settlement\nQuarterly settlement reconciliation confidential founder payout.",
+            "00-exec/founder-payout.md",
+            1300,
+        );
+    }
+
+    let helper_key = "helper-cross-project-1";
+    attach_helper(&p.history, &p.key, helper_key);
+
+    // Verify for BOTH parent bot AND Who::Helper:
+    for (label, caller_key) in [("parent_bot", p.key.as_str()), ("helper", helper_key)] {
+        // 1. project: "all" searches ONLY granted projects (1, 101, 102) and NEVER leaks 103 or 104!
+        let search_all: Value = serde_json::from_str(
+            &bot_command_async_with_embedder(
+                &p.history,
+                caller_key,
+                Command::parse(
+                    "note_search",
+                    &json!({"project": "all", "query": "Quarterly settlement reconciliation"}),
+                )
+                .unwrap(),
+                None,
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        let hits = search_all["hits"].as_array().unwrap();
+        assert_eq!(hits.len(), 2, "{label}: expected 2 granted ops hits, got {search_all}");
+        let hit_projects: HashSet<i64> = hits
+            .iter()
+            .map(|h| h["project_id"].as_i64().unwrap())
+            .collect();
+        assert_eq!(hit_projects, HashSet::from([101, 102]), "{label}: leaked ungranted exec project!");
+        assert!(!hit_projects.contains(&103) && !hit_projects.contains(&104));
+        for hit in hits {
+            let pid = hit["project_id"].as_i64().unwrap();
+            let pname = hit["project_name"].as_str().unwrap();
+            assert_eq!(hit["project"].as_i64().unwrap(), pid);
+            assert!(
+                (pid == 101 && pname == "dmt-brain-ops")
+                    || (pid == 102 && pname == "reactor-brain-ops"),
+                "{label}: unexpected project_id/project_name: {pid}/{pname}"
+            );
+        }
+
+        // note_context_pack with project: "all" carries project_id + project_name and excludes exec.
+        let pack_all: Value = serde_json::from_str(
+            &bot_command_async_with_embedder(
+                &p.history,
+                caller_key,
+                Command::parse(
+                    "note_context_pack",
+                    &json!({"project": "all", "query": "Quarterly settlement reconciliation", "max_chars": 4000}),
+                )
+                .unwrap(),
+                None,
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        let pack_items = pack_all["items"].as_array().unwrap();
+        assert_eq!(pack_items.len(), 2, "{label}: pack_all={pack_all}");
+        let pack_projects: HashSet<i64> = pack_items
+            .iter()
+            .map(|i| i["project_id"].as_i64().unwrap())
+            .collect();
+        assert_eq!(pack_projects, HashSet::from([101, 102]));
+        assert!(pack_items.iter().all(|i| i["project_name"].is_string()));
+
+        // note_list with project: "all" lists ONLY granted projects and carries project_id + project_name.
+        let list_all: Value = serde_json::from_str(
+            &bot_command_async_with_embedder(
+                &p.history,
+                caller_key,
+                Command::parse("note_list", &json!({"project": "all"})).unwrap(),
+                None,
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(list_all["total"], 2, "{label}: list_all={list_all}");
+        let list_items = list_all["items"].as_array().unwrap();
+        assert_eq!(list_items[0]["project_id"], 102);
+        assert_eq!(list_items[0]["project_name"], "reactor-brain-ops");
+        assert_eq!(list_items[1]["project_id"], 101);
+        assert_eq!(list_items[1]["project_name"], "dmt-brain-ops");
+
+        // 2. Explicit projects: [101, 102] succeeds across granted projects on search, pack, and list.
+        let explicit_ok: Value = serde_json::from_str(
+            &bot_command_async_with_embedder(
+                &p.history,
+                caller_key,
+                Command::parse(
+                    "note_search",
+                    &json!({"projects": [101, 102], "query": "Quarterly settlement reconciliation"}),
+                )
+                .unwrap(),
+                None,
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(explicit_ok["hits"].as_array().unwrap().len(), 2);
+
+        let explicit_pack: Value = serde_json::from_str(
+            &bot_command_async_with_embedder(
+                &p.history,
+                caller_key,
+                Command::parse(
+                    "note_context_pack",
+                    &json!({"projects": [101, 102], "query": "Quarterly settlement reconciliation", "max_chars": 4000}),
+                )
+                .unwrap(),
+                None,
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(explicit_pack["items"].as_array().unwrap().len(), 2);
+
+        let explicit_list: Value = serde_json::from_str(
+            &bot_command_async_with_embedder(
+                &p.history,
+                caller_key,
+                Command::parse("note_list", &json!({"projects": [101, 102]})).unwrap(),
+                None,
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(explicit_list["total"], 2);
+
+        // 3. Explicit projects: [granted, ungranted] MUST FAIL CLOSED on search, context_pack, and list!
+        for forbidden in [103, 104, 999] {
+            for (tool, args) in [
+                (
+                    "note_search",
+                    json!({"projects": [101, forbidden], "query": "settlement"}),
+                ),
+                (
+                    "note_context_pack",
+                    json!({"projects": [101, forbidden], "query": "settlement"}),
+                ),
+                ("note_list", json!({"projects": [101, forbidden]})),
+            ] {
+                let err = bot_command_async_with_embedder(
+                    &p.history,
+                    caller_key,
+                    Command::parse(tool, &args).unwrap(),
+                    None,
+                )
+                .await
+                .unwrap_err();
+                assert_eq!(
+                    err, MISSING,
+                    "{label}: {tool} with ungranted project {forbidden} must fail closed"
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn phase2_item6_metadata_filters_and_mcp_schemas_work_across_search_pack_and_list() {
+    let p = Notes::new();
+    {
+        let db = p.history.db().unwrap();
+        bulk_import(
+            &db,
+            1,
+            &[
+                BulkImportItem {
+                    key: "f-active-policy".into(),
+                    title: "Invoice Policy Active".into(),
+                    body: "---\ndomain: 02-finance\ntype: policy\nstatus: active\nowner: [\"leon\", \"magda\"]\naccess_tier: internal-ops\nupdated: \"2026-12-18\"\ntags: [\"vat\", \"ksef\", \"billing\"]\n---\n## Rules\nInvoice workflow rules referencing [[Invoice Draft Archived]] and standard VAT handling.".into(),
+                    source: "02-finance/invoice-policy.md".into(),
+                    provenance: Some(test_prov("02-finance/invoice-policy.md")),
+                },
+                BulkImportItem {
+                    key: "f-draft-sop".into(),
+                    title: "Invoice Draft Archived".into(),
+                    body: "---\ndomain: 02-finance\ntype: sop\nstatus: draft\nowner: igor\naccess_tier: konrad-only\nupdated: \"2026-10-01\"\ntags: [\"vat\"]\n---\n## Draft\nInvoice workflow draft restricted note.".into(),
+                    source: "02-finance/invoice-draft.md".into(),
+                    provenance: Some(test_prov("02-finance/invoice-draft.md")),
+                },
+                BulkImportItem {
+                    key: "f-ops-sop".into(),
+                    title: "Invoice Ops Checklist".into(),
+                    body: "---\ndomain: 06-sops\ntype: sop\nstatus: active\nowner: oskar\naccess_tier: internal-ops\nupdated: \"2026-12-10\"\ntags: [\"billing\", \"ops\"]\n---\n## Steps\nInvoice workflow checklist for daily ops.".into(),
+                    source: "06-sops/invoice-ops.md".into(),
+                    provenance: Some(test_prov("06-sops/invoice-ops.md")),
+                },
+            ],
+            1000,
+        )
+        .unwrap()
+        .unwrap();
+        links::rebuild_project_links(&db, 1).unwrap();
+    }
+
+    // Backward-compatible single integer project returns all 3 matching notes unfiltered.
+    let all_hits = p
+        .call("note_search", json!({"project": 1, "query": "Invoice workflow"}))
+        .unwrap();
+    assert_eq!(all_hits["hits"].as_array().unwrap().len(), 3);
+    assert_eq!(all_hits["hits"][0]["project"], 1);
+    assert_eq!(all_hits["hits"][0]["project_id"], 1);
+    assert_eq!(all_hits["hits"][0]["project_name"], "One");
+
+    // Test every single metadata filter across note_search, note_context_pack, and note_list!
+    let cases: Vec<(&str, Value, Vec<&str>)> = vec![
+        ("domain", json!({"domain": "06-sops"}), vec!["Invoice Ops Checklist"]),
+        ("type", json!({"type": "policy"}), vec!["Invoice Policy Active"]),
+        ("status", json!({"status": "draft"}), vec!["Invoice Draft Archived"]),
+        ("owner_list_member", json!({"owner": "MAGDA"}), vec!["Invoice Policy Active"]),
+        ("tags_single", json!({"tags": "ksef"}), vec!["Invoice Policy Active"]),
+        (
+            "tags_array_all_required",
+            json!({"tags": ["vat", "billing"]}),
+            vec!["Invoice Policy Active"],
+        ),
+        (
+            "updated_after",
+            json!({"updated_after": "2026-12-01"}),
+            vec!["Invoice Policy Active", "Invoice Ops Checklist"],
+        ),
+        (
+            "access_tier_internal_ops_excludes_konrad_only_even_with_wikilink",
+            json!({"access_tier": "internal-ops"}),
+            vec!["Invoice Policy Active", "Invoice Ops Checklist"],
+        ),
+        (
+            "combined_filters",
+            json!({
+                "domain": "02-finance",
+                "type": "policy",
+                "status": "active",
+                "owner": "leon",
+                "tags": ["VAT", "KSEF"],
+                "updated_after": "2026-12-15",
+                "access_tier": "internal-ops"
+            }),
+            vec!["Invoice Policy Active"],
+        ),
+    ];
+
+    for (case_name, filter_obj, expected_titles) in cases {
+        let expected_set: HashSet<&str> = expected_titles.into_iter().collect();
+
+        // 1. note_search (with expand_links=true to ensure wikilinks never bypass filters!)
+        let mut s_args = filter_obj.as_object().unwrap().clone();
+        s_args.insert("project".into(), json!(1));
+        s_args.insert("query".into(), json!("Invoice workflow"));
+        s_args.insert("limit".into(), json!(10));
+        s_args.insert("expand_links".into(), json!(true));
+        let s_res = p.call("note_search", Value::Object(s_args)).unwrap();
+        let s_titles: HashSet<&str> = s_res["hits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|h| h["title"].as_str().unwrap())
+            .collect();
+        assert_eq!(s_titles, expected_set, "note_search filter `{case_name}` failed: {s_res}");
+
+        // 2. note_context_pack
+        let mut p_args = filter_obj.as_object().unwrap().clone();
+        p_args.insert("project".into(), json!(1));
+        p_args.insert("query".into(), json!("Invoice workflow"));
+        p_args.insert("max_chars".into(), json!(4000));
+        let p_res = p.call("note_context_pack", Value::Object(p_args)).unwrap();
+        let p_titles: HashSet<&str> = p_res["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|h| h["title"].as_str().unwrap())
+            .collect();
+        assert_eq!(p_titles, expected_set, "note_context_pack filter `{case_name}` failed: {p_res}");
+
+        // 3. note_list
+        let mut l_args = filter_obj.as_object().unwrap().clone();
+        l_args.insert("project".into(), json!(1));
+        let l_res = p.call("note_list", Value::Object(l_args)).unwrap();
+        let l_titles: HashSet<&str> = l_res["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|h| h["title"].as_str().unwrap())
+            .collect();
+        assert_eq!(l_titles, expected_set, "note_list filter `{case_name}` failed: {l_res}");
+        assert_eq!(l_res["total"].as_u64().unwrap() as usize, expected_set.len());
+    }
+
+    // Verify MCP tool schemas expose project (int | "all"), projects ([int]), and all 7 filters.
+    let defs = definitions();
+    for tool_name in ["note_search", "note_list", "note_context_pack"] {
+        let def = defs.iter().find(|d| d["name"] == tool_name).unwrap();
+        let props = &def["inputSchema"]["properties"];
+        assert!(props["project"]["anyOf"].is_array(), "{tool_name} project anyOf");
+        assert_eq!(props["projects"]["type"], "array", "{tool_name} projects array");
+        for filter_key in [
+            "domain",
+            "type",
+            "status",
+            "owner",
+            "tags",
+            "updated_after",
+            "access_tier",
+        ] {
+            assert!(
+                !props[filter_key].is_null(),
+                "{tool_name} missing schema property `{filter_key}`"
+            );
+        }
+        let req = def["inputSchema"]["required"].as_array().unwrap();
+        assert!(
+            !req.iter().any(|r| r == "project"),
+            "{tool_name} must not require `project` when `projects` is allowed"
+        );
+    }
+
+    // Reject ambiguous or malformed selectors cleanly.
+    assert!(Command::parse("note_search", &json!({"project": 1, "projects": [1], "query": "x"})).is_err());
+    assert!(Command::parse("note_search", &json!({"query": "x"})).is_err());
+    assert!(Command::parse("note_search", &json!({"project": "other", "query": "x"})).is_err());
+    assert!(Command::parse("note_search", &json!({"projects": [], "query": "x"})).is_err());
+    assert!(Command::parse("note_search", &json!({"project": 1, "query": "x", "updated_after": "nope"})).is_err());
 }
