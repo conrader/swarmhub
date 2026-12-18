@@ -78,7 +78,7 @@ struct ComposerView: View {
                               hasDecision: dock?.decision != nil, hasNotice: deliveryNotice != nil)
     }
     var placeholder: String {
-        if isStreaming && canSteer { return SteerCopy.placeholder }
+        if canSteer { return SteerCopy.placeholder }
         if separatesFollowUps { return "Queue the next message…" }
         if isStreaming && awaitingSteer { return "Add a follow-up…" }
         if isStreaming && !isGroupChat { return "Queue the next message…" }
@@ -411,13 +411,13 @@ struct ComposerView: View {
     private var primaryActions: some View {
         HStack(spacing: ComposerMetrics.spacing) {
             if actions.showsFollowUpChoices {
-                if canSteer {
+                if actions.showsSteerPill {
                     Button("Steer now") { submit() }
                         .help(submitHelp("Send into the current answer (↩)"))
                         .controlSize(.small).fixedSize().frame(height: ComposerMetrics.control)
                         .disabled(actions.reading).chromeProbe("composer_steer")
                 }
-                if showsStop {
+                if actions.showsQueuePill {
                     Button("Queue") { submit(explicitQueue: true) }
                         .help(submitHelp(canSteer ? "Queue as the next message (⌘↩)" : "Queue as the next message (↩)"))
                         .controlSize(.small).fixedSize().frame(height: ComposerMetrics.control)
@@ -437,8 +437,8 @@ struct ComposerView: View {
                 let defaultsToQueue = actions.routesToQueue(explicitQueue: false)
                 Button(action: { submit() }) { Image(systemName: defaultsToQueue ? "text.badge.plus" : "arrow.up").font(.system(size: 12, weight: .semibold)) }
                     .buttonStyle(ComposerRoundButtonStyle(prominent: true))
-                    .accessibilityLabel(defaultsToQueue ? "Queue message" : (isStreaming && canSteer ? "Steer message" : "Send message"))
-                    .help(submitHelp(defaultsToQueue ? "Queue as the next message" : (isStreaming && canSteer ? "Send into the current answer" : "Send message"))).disabled(!actions.canSubmit)
+                    .accessibilityLabel(actions.roundButtonAccessibilityLabel)
+                    .help(submitHelp(actions.roundButtonHelp)).disabled(!actions.canSubmit)
                     .composerSlot("composer_send")
             }
         }.fixedSize()
@@ -686,10 +686,20 @@ struct ComposerActions {
     let hasContent: Bool
     let reading: Bool
 
-    var separatesFollowUps: Bool { streaming && hasQueue }
+    var separatesFollowUps: Bool { (streaming || canSteer) && hasQueue }
     var showsStop: Bool { (streaming && !workspaceQueued) || canStop || stopping }
     var showsFollowUpChoices: Bool { separatesFollowUps && hasContent }
+    var showsSteerPill: Bool { showsFollowUpChoices && canSteer && showsStop }
+    var showsQueuePill: Bool { showsFollowUpChoices && (showsStop || canSteer) }
     var canSubmit: Bool { hasContent && !reading }
+    var roundButtonAccessibilityLabel: String {
+        if routesToQueue(explicitQueue: false) { return "Queue message" }
+        return canSteer ? "Steer message" : "Send message"
+    }
+    var roundButtonHelp: String {
+        if routesToQueue(explicitQueue: false) { return "Queue as the next message" }
+        return canSteer ? "Send into the current answer" : "Send message"
+    }
     var keyboardHint: String {
         guard separatesFollowUps else { return "↩ send" }
         return canSteer ? "↩ steer · ⌘↩ queue" : "↩ queue"

@@ -113,7 +113,10 @@ extension AppStore {
                 guard workspace.core == core, workspace.currentTurnSteer == true, workspace.taskStatuses != nil,
                       let agent = client.liveAgent(named: bot.herdrAgentName, in: workspace),
                       agent.ref == session.session,
-                      (session.task.map { agent.activeHumanTask == $0 } ?? (agent.opencodeApi != true && agent.status?.state != "blocked")),
+                      agent.opencodeApi != true,
+                      (session.task.map { agent.activeHumanTask == $0 }
+                          ?? (agent.activeHumanTask == nil
+                              && (agent.status?.state == "working" || agent.status?.state == "running"))),
                       files.isEmpty || workspace.attachments == true, !herdrWaits(bot).waits,
                       herdrServer(for: bot) == server, bots.contains(where: { $0 === bot }),
                       bot.messages.contains(where: { $0 === user }), !user.workspaceRetired

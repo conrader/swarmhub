@@ -1769,7 +1769,7 @@ import SwiftUI
            roster.currentTurnSteer == true,
            let agent = Self.liveAgent(of: bot, in: roster),
            agent.isSteerableWorking,
-           attachments.isEmpty || roster.attachments != false {
+           attachments.isEmpty || roster.attachments == true {
             let steerSession = SessionRef(core: roster.core, address: agent.address, createdMs: agent.createdMs)
             try beginPost(session: steerSession, baseline: nil)
             do {

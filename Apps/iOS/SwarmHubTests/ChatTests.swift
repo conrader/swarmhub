@@ -1735,3 +1735,77 @@ func defaultMidTurnSteerFallsBackToEnqueueOnceOnTurnEnded(status: Int) async thr
     #expect(finalLines.first?.pending == false)
     #expect(chat.outbox.isEmpty)
 }
+
+@MainActor @Test func steerReceiptDecodesQueuedPayloadWithoutDeliveredKey() async throws {
+    let queuedReceipt = try WorkspaceAPI.decoder.decode(SteerReceipt.self, from: Data(#"{"queued":true,"task_id":123}"#.utf8))
+    #expect(queuedReceipt.delivered == nil)
+    #expect(queuedReceipt.queued == true)
+    #expect(queuedReceipt.taskId == 123)
+    #expect(queuedReceipt.delivery == .queued)
+
+    let missingIDReceipt = try WorkspaceAPI.decoder.decode(SteerReceipt.self, from: Data(#"{"queued":true}"#.utf8))
+    #expect(missingIDReceipt.delivered == nil)
+    #expect(missingIDReceipt.delivery == .uncertain("The server queued this message without a tracking ID."))
+
+    let f = ChatFixture()
+    let api = try #require(f.store.api)
+    let workspace = try WorkspaceAPI.decoder.decode(Workspace.self, from: Data(
+        #"{"core":"core-1","bot_message_queue":true,"current_turn_steer":true,"agents":[{"address":"t1","name":"alpha","state":"live","created_ms":123,"status":{"state":"working"}}],"templates":[]}"#.utf8))
+    f.store.activate(api, workspace: workspace)
+    f.store.bots = [chatBot]
+
+    let write = try #require(f.store.submit("queued steer", to: chatBot, in: f.connection))
+    let steer = try await f.next("/api/agents/t1/123/steer")
+    steer.finish(#"{"queued":true,"task_id":123}"#, status: 202)
+    await write.value
+
+    let item = try #require(f.store.chats["a"]?.outbox.first)
+    #expect(item.delivery == .queued)
+    #expect(item.taskID == 123)
+}
+
+@MainActor @Test func midTurnSendWithAttachmentsRequiresExplicitAttachmentsCapabilityToSteer() async throws {
+    let photo = TaskAttachment(name: "snap.jpg", mime: "image/jpeg", data: Data([1, 2, 3]))
+
+    // 1. When workspace omits "attachments" (roster.attachments == nil), sends with attachments must fall back to enqueue.
+    do {
+        let f = ChatFixture()
+        let api = try #require(f.store.api)
+        let workspace = try WorkspaceAPI.decoder.decode(Workspace.self, from: Data(
+            #"{"core":"core-1","bot_message_queue":true,"current_turn_steer":true,"agents":[{"address":"t1","name":"alpha","state":"live","created_ms":123,"status":{"state":"working"}}],"templates":[]}"#.utf8))
+        #expect(workspace.attachments == nil)
+        f.store.activate(api, workspace: workspace)
+        f.store.bots = [chatBot]
+
+        let write = try #require(f.store.submit("with photo", attachments: [photo], to: chatBot, in: f.connection))
+        let enqueue = try await f.next("/api/bots/a/messages/with-files")
+        #expect(enqueue.request.httpMethod == "POST")
+        enqueue.finish(#"{"queued":true,"task_id":91}"#, status: 202)
+        await write.value
+
+        let item = try #require(f.store.chats["a"]?.outbox.first)
+        #expect(item.delivery == .queued)
+        #expect(item.taskID == 91)
+    }
+
+    // 2. When workspace explicitly advertises attachments: true, mid-turn sends with attachments steer directly.
+    do {
+        let f = ChatFixture()
+        let api = try #require(f.store.api)
+        let workspace = try WorkspaceAPI.decoder.decode(Workspace.self, from: Data(
+            #"{"core":"core-1","bot_message_queue":true,"current_turn_steer":true,"attachments":true,"agents":[{"address":"t1","name":"alpha","state":"live","created_ms":123,"status":{"state":"working"}}],"templates":[]}"#.utf8))
+        #expect(workspace.attachments == true)
+        f.store.activate(api, workspace: workspace)
+        f.store.bots = [chatBot]
+
+        let write = try #require(f.store.submit("steer photo", attachments: [photo], to: chatBot, in: f.connection))
+        let steer = try await f.next("/api/agents/t1/123/steer/with-files")
+        #expect(steer.request.httpMethod == "POST")
+        steer.finish(#"{"delivered":true,"task_id":92}"#)
+        await write.value
+
+        let item = try #require(f.store.chats["a"]?.outbox.first)
+        #expect(item.delivery == .accepted)
+        #expect(item.taskID == 92)
+    }
+}

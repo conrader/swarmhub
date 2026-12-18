@@ -837,12 +837,12 @@ struct Approvals: Decodable, Sendable {
 }
 
 struct SteerReceipt: Decodable, Sendable, Equatable {
-    let delivered: Bool
+    var delivered: Bool? = nil
     var queued: Bool? = nil
     var taskId: Int? = nil
 
     var delivery: MessageDelivery {
-        if delivered { return .accepted }
+        if delivered == true { return .accepted }
         if queued == true {
             return taskId == nil
                 ? .uncertain("The server queued this message without a tracking ID.")
