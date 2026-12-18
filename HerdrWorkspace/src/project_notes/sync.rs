@@ -1032,6 +1032,7 @@ pub(crate) fn apply_scanned_sync(
 }
 
 /// Convenience entry point for synchronous callers (CLI local DB fallback and unit tests).
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn sync_directory(
     db: &Connection,
     project: i64,
