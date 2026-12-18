@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.8.233 (build 267)
+
+- Fixes warm Antigravity ACP fast-answer deadline starvation by applying post-lock cold-start and warm first-token budgets with a longer streaming window, eliminating speculative idle lock contention against busy follow-up turns, and skipping idle fast-desk turns when the main agent already has an active draft.
+- Drains cancelled `session/prompt` responses cleanly on warm ACP timeouts so synchronized workers stay warm instead of triggering a cold-restart cascade on subsequent turns.
+- Pairs with workspace server 0.2.140.
+
 ## 0.8.232 (build 266)
 
 - Restores macOS Antigravity CLI 1.6+ warm ACP fast-answer authentication by copying the `.gemini/antigravity-unified-session` marker, keeping macOS Keychain storage intact while preserving headless OAuth isolation, preferring the fast `gemini-4-hydrogen` (`low`) default unless overridden, and logging secret-redacted warm ACP failures.
