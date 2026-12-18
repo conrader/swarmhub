@@ -124,8 +124,13 @@ struct HerdrMachineCard: View {
     /// Settings lists the server's projects inside its card and edits them there; the wizard lists them on their own.
     var onThisMac = false
     var listsProjects = false
+    var botCount = 0
+    var grantedBotCount: (HerdrProject) -> Int = { _ in 0 }
+    var applyBulkProjectGrant: ((HerdrProject, Bool) async -> (updated: Int, total: Int, failed: Int))? = nil
     var removeProject: (HerdrProject) -> Void = { _ in }
     @State private var confirmRemove = false
+    @State private var bulkProjectBusyID: Int?
+    @State private var bulkProjectFeedback: String?
 
     private var isWorkspace: Bool { machine.name == model.listing.workspaceProjectHost }
     private var projects: [HerdrProject] { model.projects.filter { $0.machine == machine.name } }
@@ -186,15 +191,46 @@ struct HerdrMachineCard: View {
                 ForEach(projects) { project in
                     if model.draft?.id == project.id { HerdrProjectEditor(model: model, onThisMac: onThisMac) }
                     else {
+                        let grantedCount = grantedBotCount(project)
                         HerdrProjectRow(project: project) {
-                            Menu {
-                                Button("Change…") { model.edit(project) }
-                                Divider()
-                                Button("Remove \(project.name)…", role: .destructive) { removeProject(project) }
-                            } label: { Image(systemName: "ellipsis").font(.system(size: 13, weight: .semibold)).foregroundStyle(.secondary).frame(width: 28, height: 24).contentShape(Rectangle()) }
-                                .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().help("More for \(project.name)").accessibilityLabel("More for \(project.name)")
+                            HStack(spacing: 6) {
+                                if let applyBulkProjectGrant, botCount > 0 {
+                                    if bulkProjectBusyID == project.id {
+                                        ProgressView().controlSize(.mini)
+                                    }
+                                    Menu {
+                                        Button("Grant to all bots (\(botCount))") {
+                                            applyBulkProject(project, enabled: true, apply: applyBulkProjectGrant)
+                                        }
+                                        .disabled(grantedCount == botCount)
+                                        Button("Revoke from all bots (\(botCount))", role: .destructive) {
+                                            applyBulkProject(project, enabled: false, apply: applyBulkProjectGrant)
+                                        }
+                                        .disabled(grantedCount == 0)
+                                    } label: {
+                                        Text("\(grantedCount)/\(botCount) bots")
+                                            .font(.caption.monospacedDigit())
+                                    }
+                                    .controlSize(.small)
+                                    .fixedSize()
+                                    .disabled(bulkProjectBusyID != nil)
+                                    .help("Grant or revoke \(project.name) for all bots")
+                                }
+                                Menu {
+                                    Button("Change…") { model.edit(project) }
+                                    Divider()
+                                    Button("Remove \(project.name)…", role: .destructive) { removeProject(project) }
+                                } label: { Image(systemName: "ellipsis").font(.system(size: 13, weight: .semibold)).foregroundStyle(.secondary).frame(width: 28, height: 24).contentShape(Rectangle()) }
+                                    .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().help("More for \(project.name)").accessibilityLabel("More for \(project.name)")
+                            }
                         }
                     }
+                }
+                if let bulkProjectFeedback {
+                    Text(bulkProjectFeedback)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
                 if editing, model.draft?.id == nil { HerdrProjectEditor(model: model, onThisMac: onThisMac) }
                 else if model.draft == nil {
@@ -209,6 +245,29 @@ struct HerdrMachineCard: View {
         .confirmationDialog("Remove \(machine.name)?", isPresented: $confirmRemove) {
             Button("Remove", role: .destructive) { Task { await model.remove(machine) } }
         } message: { Text("Your bots can no longer work on \(machine.name). Nothing on that server is deleted.") }
+    }
+
+    private func applyBulkProject(
+        _ project: HerdrProject,
+        enabled: Bool,
+        apply: @escaping (HerdrProject, Bool) async -> (updated: Int, total: Int, failed: Int)
+    ) {
+        guard bulkProjectBusyID == nil else { return }
+        bulkProjectBusyID = project.id
+        bulkProjectFeedback = nil
+        Task {
+            defer { if bulkProjectBusyID == project.id { bulkProjectBusyID = nil } }
+            let result = await apply(project, enabled)
+            if result.updated == 0 {
+                bulkProjectFeedback = enabled
+                    ? "All \(result.total) bots already have access to \(project.name)."
+                    : "No bots had access to \(project.name)."
+            } else if result.failed > 0 {
+                bulkProjectFeedback = "\(enabled ? "Granted" : "Revoked") \(project.name) for \(result.updated) bots (\(result.failed) running agents will pick it up on next message)."
+            } else {
+                bulkProjectFeedback = "\(enabled ? "Granted" : "Revoked") \(project.name) for \(result.updated) of \(result.total) bots."
+            }
+        }
     }
 }
 
@@ -349,7 +408,21 @@ private struct HerdrProjectsBody: View {
     /// quiet line on what letting a bot use a project means.
     @ViewBuilder private var ready: some View {
         VStack(alignment: .leading, spacing: 10) {
-            ForEach(model.projectLocations) { HerdrMachineCard(model: model, machine: $0, onThisMac: server.kind == .local, listsProjects: true, removeProject: { removing = $0 }) }
+            let targetBotCount = store.herdrProjectBulkTargets(on: server).count
+            ForEach(model.projectLocations) {
+                HerdrMachineCard(
+                    model: model,
+                    machine: $0,
+                    onThisMac: server.kind == .local,
+                    listsProjects: true,
+                    botCount: targetBotCount,
+                    grantedBotCount: { project in store.herdrProjectGrantCount(for: project, on: server) },
+                    applyBulkProjectGrant: { project, enabled in
+                        await store.setHerdrProject(project, enabled: enabled, forAllBotsOn: server)
+                    },
+                    removeProject: { removing = $0 }
+                )
+            }
             if model.projectLocations.isEmpty || addingServer || model.adding != .fields {
                 if model.projectLocations.isEmpty { EmptyNote(symbol: "folder.badge.plus", title: "No projects yet", detail: "Add the server your code or files are on, then name the folders your bots may work in.") }
                 HerdrAddMachineFlow(model: model, serverName: server.name).padding(.top, 8)
@@ -459,6 +532,19 @@ private struct HerdrBotProjectsBody: View {
             Text("Select projects again to confirm assignments saved by an earlier version.")
                 .font(.caption).foregroundStyle(.secondary)
         }
+        if model.projects.count > 1 {
+            let allSelected = model.projects.allSatisfy { project in chosen.contains { $0.matches(project) } }
+            let anySelected = model.projects.contains { project in chosen.contains { $0.matches(project) } }
+            HStack(spacing: 8) {
+                Spacer()
+                Button("Select all (\(model.projects.count))") { setAll(true) }
+                    .controlSize(.small)
+                    .disabled(allSelected)
+                Button("Clear all") { setAll(false) }
+                    .controlSize(.small)
+                    .disabled(!anySelected)
+            }
+        }
         ForEach(model.projects) { project in
             let on = chosen.contains { $0.matches(project) }
             HerdrProjectCard(project: project, selected: on) {
@@ -479,5 +565,31 @@ private struct HerdrBotProjectsBody: View {
         if let staged { staged.wrappedValue = list; return }
         store.setHerdrProjects(list, for: bot)
         Task { note = await store.applyHerdrProjects(for: bot) }
+    }
+
+    private func setAll(_ on: Bool) {
+        let current = staged?.wrappedValue ?? store.herdrProjects(for: bot)
+        let list = HerdrBotProjectsSection.bulkUpdatedSelection(
+            current: current,
+            serverProjects: model.projects,
+            selectAll: on
+        )
+        if let staged { staged.wrappedValue = list; return }
+        store.setHerdrProjects(list, for: bot)
+        Task { note = await store.applyHerdrProjects(for: bot) }
+    }
+}
+
+extension HerdrBotProjectsSection {
+    nonisolated static func bulkUpdatedSelection(
+        current: [HerdrBotProject],
+        serverProjects: [HerdrProject],
+        selectAll: Bool
+    ) -> [HerdrBotProject] {
+        let serverIDs = Set(serverProjects.map(\.id))
+        let orphaned = current.filter { entry in
+            !serverIDs.contains(entry.id) && !serverProjects.contains { entry.matches($0) }
+        }
+        return selectAll ? (orphaned + serverProjects.map(HerdrBotProject.init)) : orphaned
     }
 }

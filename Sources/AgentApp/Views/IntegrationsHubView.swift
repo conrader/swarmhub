@@ -82,6 +82,8 @@ private struct IntegrationsHubContent: View {
     @State private var disconnectCandidate: IntegrationAccount?
     @State private var defaultsAccount: IntegrationAccount?
     @State private var draftDecisions = IntegrationDraftDecisions()
+    @State private var botSearchByAccount: [String: String] = [:]
+    @State private var bulkApplyingAccountID: String?
 
     private enum ConnectFlow: Equatable {
         case google(IntegrationProvider, goal: IntegrationOAuthGoal, attemptID: UUID)
@@ -659,37 +661,122 @@ private struct IntegrationsHubContent: View {
 
             VStack(alignment: .leading, spacing: 8) {
                 let names = botNames(bots, granted: Array(account.grants.keys))
-                HStack {
+                let query = botSearchByAccount[account.id] ?? ""
+                let trimmedQuery = query.trimmingCharacters(in: .whitespacesAndNewlines)
+                let visibleNames = IntegrationBulkGrantPlan.filterBots(names, query: query)
+                let isFiltered = !trimmedQuery.isEmpty
+                let bulkChoices = provider.bulkAccessChoices(for: account)
+                let groupAllowUpdates = account.ingestsGroups
+                    ? IntegrationBulkGrantPlan.setAllowGroups(true, for: visibleNames, in: account)
+                    : []
+                let groupDenyUpdates = account.ingestsGroups
+                    ? IntegrationBulkGrantPlan.setAllowGroups(false, for: visibleNames, in: account)
+                    : []
+                let hasGrantedVisible = visibleNames.contains { account.access(for: $0) != .none }
+                HStack(spacing: 8) {
                     Text("Bot Access").font(.subheadline.weight(.semibold))
+                    if !names.isEmpty {
+                        Text(isFiltered ? "\(visibleNames.count) of \(names.count)" : "\(names.count)")
+                            .font(.caption2.monospacedDigit().weight(.semibold))
+                            .foregroundStyle(.secondary)
+                            .padding(.horizontal, 6).padding(.vertical, 2)
+                            .background(.primary.opacity(0.07), in: Capsule())
+                    }
+                    if bulkApplyingAccountID == account.id {
+                        ProgressView().controlSize(.mini)
+                    }
                     Spacer()
-                    if provider == .gmail && account.elevatedAccess && !names.isEmpty {
-                        let draftUpdates = HerdrGmail.bulkDraftOnlyUpdates(bots: names) { account.access(for: $0) }
-                        let sendUpdates = HerdrGmail.bulkSendOnlyUpdates(bots: names) { account.access(for: $0) }
-                        HStack(spacing: 6) {
-                            Button("All bots: Draft only") {
-                                perform(.gmail) { client in
-                                    _ = try await client.gmailUpdateGrants(accountId: account.id, grants: draftUpdates)
+                    if !visibleNames.isEmpty {
+                        if account.ingestsGroups && hasGrantedVisible {
+                            Menu {
+                                Button("Allow all groups") {
+                                    applyBulkGrants(groupAllowUpdates, provider: provider, accountID: account.id)
                                 }
+                                .disabled(groupAllowUpdates.isEmpty)
+                                Button("Deny all groups") {
+                                    applyBulkGrants(groupDenyUpdates, provider: provider, accountID: account.id)
+                                }
+                                .disabled(groupDenyUpdates.isEmpty)
+                            } label: {
+                                Text(isFiltered ? "Groups (matching)" : "Groups")
                             }
                             .controlSize(.small)
-                            .disabled(draftUpdates.isEmpty)
-                            .help("Set every bot currently Off to Draft only (1-click human-approved send, no inbox read). Existing grants stay unchanged.")
-
-                            Button("All other bots: Send only") {
-                                perform(.gmail) { client in
-                                    _ = try await client.gmailUpdateGrants(accountId: account.id, grants: sendUpdates)
+                            .fixedSize()
+                            .help("Allow or deny group chats for all granted \(isFiltered ? "matching " : "")bots without changing their access level.")
+                        }
+                        Menu {
+                            ForEach(bulkChoices) { choice in
+                                let updates = IntegrationBulkGrantPlan.setAccess(choice, for: visibleNames, in: account)
+                                Button("Set to \(choice.title(for: provider))") {
+                                    applyBulkGrants(updates, provider: provider, accountID: account.id)
                                 }
+                                .disabled(updates.isEmpty)
                             }
-                            .controlSize(.small)
-                            .disabled(sendUpdates.isEmpty)
-                            .help("Set every non-reader bot (Off or Draft only) to Send only (autonomous direct send, no inbox read). Bots with Read, Read & Draft, or Read & Send stay unchanged.")
+                            if provider == .gmail && account.elevatedAccess {
+                                let draftUpdates = HerdrGmail.bulkDraftOnlyUpdates(bots: visibleNames) { account.access(for: $0) }
+                                let sendUpdates = HerdrGmail.bulkSendOnlyUpdates(bots: visibleNames) { account.access(for: $0) }
+                                Divider()
+                                Button("Only Off bots → Draft only") {
+                                    let mapped = draftUpdates.map {
+                                        IntegrationBulkGrantUpdate(bot: $0.botName, access: .draftOnly, allowGroups: false, chatAllowlist: nil)
+                                    }
+                                    applyBulkGrants(mapped, provider: .gmail, accountID: account.id)
+                                }
+                                .disabled(draftUpdates.isEmpty)
+                                Button("Non-readers → Send only") {
+                                    let mapped = sendUpdates.map {
+                                        IntegrationBulkGrantUpdate(bot: $0.botName, access: .sendOnly, allowGroups: false, chatAllowlist: nil)
+                                    }
+                                    applyBulkGrants(mapped, provider: .gmail, accountID: account.id)
+                                }
+                                .disabled(sendUpdates.isEmpty)
+                            }
+                        } label: {
+                            Text(isFiltered ? "Set matching (\(visibleNames.count))" : "Set all (\(visibleNames.count))")
+                        }
+                        .controlSize(.small)
+                        .fixedSize()
+                        .help("Set access for all \(isFiltered ? "matching " : "")bots at once.")
+                        .accessibilityIdentifier("integrations.setAll.\(provider.rawValue).\(account.id)")
+                    }
+                }
+                if names.count > 8 || isFiltered {
+                    HStack(spacing: 6) {
+                        Image(systemName: "magnifyingglass")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .accessibilityHidden(true)
+                        TextField(
+                            "Filter \(names.count) bots",
+                            text: Binding(
+                                get: { botSearchByAccount[account.id] ?? "" },
+                                set: { botSearchByAccount[account.id] = $0 }
+                            )
+                        )
+                        .textFieldStyle(.plain)
+                        .font(.callout)
+                        if isFiltered {
+                            Button {
+                                botSearchByAccount[account.id] = ""
+                            } label: {
+                                Image(systemName: "xmark.circle.fill")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("Clear bot filter")
                         }
                     }
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 6)
+                    .background(.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 8))
                 }
                 if names.isEmpty {
                     Text("No bots registered on this server yet.").font(.callout).foregroundStyle(.secondary)
+                } else if visibleNames.isEmpty {
+                    Text("No bots match “\(trimmedQuery)”.").font(.callout).foregroundStyle(.secondary)
                 }
-                ForEach(names, id: \.self) { bot in
+                ForEach(visibleNames, id: \.self) { bot in
                     botRow(bot, account: account, provider: provider)
                 }
             }
@@ -949,27 +1036,9 @@ private struct IntegrationsHubContent: View {
     private func botRow(_ bot: String, account: IntegrationAccount, provider: IntegrationProvider) -> some View {
         let access = account.access(for: bot)
         let choices = provider.accessChoices(for: account, current: access)
-        let allowGroups = account.whatsapp?.grant(for: bot).allowGroups
-            ?? account.telegram?.grant(for: bot).allowGroups
-            ?? account.line?.grant(for: bot).allowGroups
-            ?? account.wechat?.grant(for: bot).allowGroups
-            ?? false
-        let existingAllowlist: [String]? = account.telegram.flatMap { tg in
-            let list = tg.grant(for: bot).chatAllowlist
-            return list.isEmpty ? nil : list
-        } ?? account.line.flatMap { line in
-            let list = line.grant(for: bot).chatAllowlist
-            return list.isEmpty ? nil : list
-        } ?? account.wechat.flatMap { wechat in
-            let list = wechat.grant(for: bot).chatAllowlist
-            return list.isEmpty ? nil : list
-        }
-        let showGroupToggle = (
-            account.whatsapp?.ingestGroups == true
-                || account.telegram?.ingestGroups == true
-                || account.line?.ingestGroups == true
-                || account.wechat?.ingestGroups == true
-        ) && access != .none
+        let allowGroups = account.allowGroups(for: bot)
+        let existingAllowlist = account.chatAllowlist(for: bot)
+        let showGroupToggle = account.ingestsGroups && access != .none
         return HStack(spacing: 12) {
             Text(bot).font(.callout)
             Spacer()
@@ -1496,6 +1565,40 @@ private struct IntegrationsHubContent: View {
                 record(listing, for: .wechat)
             case .failure:
                 loadIssues[.wechat] = "Couldn’t refresh pending drafts. Choose Refresh to check their status."
+            }
+        }
+    }
+
+    private func applyBulkGrants(
+        _ updates: [IntegrationBulkGrantUpdate],
+        provider: IntegrationProvider,
+        accountID: String
+    ) {
+        guard !updates.isEmpty, !working else { return }
+        busy = true
+        bulkApplyingAccountID = accountID
+        notices[provider] = nil
+        accountFeedback[accountID] = nil
+        Task {
+            defer {
+                busy = false
+                if bulkApplyingAccountID == accountID { bulkApplyingAccountID = nil }
+            }
+            do {
+                let client = try client()
+                let result = try await client.setIntegrationGrantsBulk(provider, id: accountID, updates: updates)
+                let listing = try await client.integrationAccounts(provider)
+                guard isCurrentServer else { return }
+                record(listing, for: provider)
+                if let summary = result.summaryMessage {
+                    accountFeedback[accountID] = summary
+                }
+            } catch {
+                guard isCurrentServer else { return }
+                if let listing = try? await client().integrationAccounts(provider), isCurrentServer {
+                    record(listing, for: provider)
+                }
+                notices[provider] = error.localizedDescription
             }
         }
     }
