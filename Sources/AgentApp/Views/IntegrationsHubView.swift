@@ -1244,6 +1244,11 @@ private struct IntegrationsHubContent: View {
         return try store.herdrClient(for: server)
     }
 
+    private func oauthClient() throws -> HerdrClient {
+        guard let server, isCurrentServer else { throw HerdrClient.Failure.invalidURL }
+        return try store.herdrSSHTunnelClient(for: server)
+    }
+
     private func refresh() async {
         pendingRefresh = Set(IntegrationProvider.allCases)
         defer { pendingRefresh.removeAll() }
@@ -1351,7 +1356,8 @@ private struct IntegrationsHubContent: View {
                     } else {
                         goal = .connect(provider, listing: listing)
                     }
-                    let url = try await client.integrationOAuthURL(
+                    let oauth = try oauthClient()
+                    let url = try await oauth.integrationOAuthURL(
                         provider, elevated: accountID != nil || provider == .gmail, driveFolderID: driveFolderID
                     )
                     guard !Task.isCancelled, isCurrentServer, url.scheme == "https", url.host != nil else {

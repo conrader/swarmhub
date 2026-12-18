@@ -241,6 +241,21 @@ import AppKit
     @Published var setupGeneration = 0; var isSetupPreview = false
     /// The port forwards this app opened to Herdr servers reached over SSH (`AppStore+Herdr.swift`).
     let herdrTunnels = HerdrTunnels()
+    /// Live transport state per `.ssh` server for the Settings transport badge.
+    @Published var herdrActiveTransports: [String: HerdrActiveTransport] = [:]
+    /// Routes `.ssh` servers over direct Tailscale HTTPS with automatic SSH fallback and periodic re-probing.
+    lazy var herdrTransportRouter: HerdrTransportRouter = {
+        let router = HerdrTransportRouter(tunnels: herdrTunnels)
+        router.onStateChange = { [weak self] serverID, state in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                if self.herdrActiveTransports[serverID] != state {
+                    self.herdrActiveTransports[serverID] = state
+                }
+            }
+        }
+        return router
+    }()
     var personTimezoneObserver: AnyCancellable?
     var personSettingsModels: [String: HerdrPersonSettings] = [:]
     /// Scoped observable state for high-churn Herdr polling data (presence, readiness, helpers, readings, quotas, rosters, SSH logins).

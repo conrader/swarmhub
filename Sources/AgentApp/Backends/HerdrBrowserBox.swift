@@ -82,10 +82,11 @@ enum BrowserBox {
         return parts.url
     }
 
-    /// The bridge accepts the screen's WebSocket only on its loopback address (directly or through the app's SSH
-    /// forward). A server reached at another address shows the box's state, never its screen.
+    /// The bridge accepts the screen's WebSocket on its loopback address (directly or through the app's SSH
+    /// forward) or over direct HTTPS (such as Tailscale Serve). Plain non-loopback HTTP is rejected.
     static func screenReachable(_ base: URL) -> Bool {
-        ["127.0.0.1", "localhost"].contains(base.host?.lowercased() ?? "")
+        if ["127.0.0.1", "localhost"].contains(base.host?.lowercased() ?? "") { return true }
+        return base.scheme?.lowercased() == "https" && !(base.host ?? "").isEmpty
     }
 
     /// The vendored noVNC bundle is one ES module whose only export is its last statement, `export { RFB as default };`.

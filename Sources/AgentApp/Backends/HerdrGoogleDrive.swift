@@ -124,7 +124,8 @@ extension HerdrClient {
     }
 
     func gdriveOAuthStart(label: String, write: Bool, rootFolderId: String?) async throws -> GDriveOAuthStartResponse {
-        let callback = try await GoogleOAuthCallback(base: connectedBaseURL())
+        let client = try sshTunnelClient?(session) ?? self
+        let callback = try await GoogleOAuthCallback(base: client.connectedBaseURL())
         var components = URLComponents()
         components.path = "/api/integrations/gdrive/oauth/start"
         var items = [URLQueryItem(name: "write", value: write ? "1" : "0")]
@@ -137,8 +138,8 @@ extension HerdrClient {
         }
         components.queryItems = items + callback.queryItems
         guard let path = components.string else { throw Failure.invalidURL }
-        let reply: GDriveOAuthStartResponse = try await gdriveSend(request(path, method: "GET", body: nil, timeout: 15))
-        try await callback.validate(url: reply.url, redirectUri: reply.redirectUri, on: self)
+        let reply: GDriveOAuthStartResponse = try await client.gdriveSend(client.request(path, method: "GET", body: nil, timeout: 15))
+        try await callback.validate(url: reply.url, redirectUri: reply.redirectUri, on: client)
         return reply
     }
 

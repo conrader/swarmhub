@@ -32,6 +32,20 @@ struct HerdrServerFields: View {
                     StandaloneField(title: SetupCopy.herdrAccessKeyLabel, text: $draft.key, prompt: SetupCopy.herdrSSHKeyPrompt, secure: true,
                                     note: SetupCopy.herdrSSHKeyCaption, submit: submit)
                     StandaloneField(title: SetupCopy.herdrPortLabel, text: $draft.port, submit: submit).frame(width: 140)
+                    StandaloneField(title: "Direct HTTPS address", text: $draft.directAddress,
+                                    prompt: "Optional, e.g. https://my-server.ts.net:8444",
+                                    note: "Used directly when reachable; falls back to SSH tunnel automatically.",
+                                    submit: submit)
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("Transport").font(.callout.weight(.medium))
+                        Picker("Transport", selection: $draft.transportMode) {
+                            ForEach(HerdrServer.TransportMode.allCases, id: \.self) { mode in
+                                Text(mode.label).tag(mode)
+                            }
+                        }
+                        .labelsHidden()
+                        .pickerStyle(.menu)
+                    }
                 }
             case .address:
                 if part != .details {

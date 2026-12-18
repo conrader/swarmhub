@@ -353,7 +353,7 @@ extension AppStore {
     var herdrHelperOverview: HerdrHelperOverview {
         var result = HerdrHelperOverview()
         let servers = herdrServers
-        let watch = herdrHelperWatch(servers: servers, sshIsOpen: herdrTunnels.isOpen)
+        let watch = herdrHelperWatch(servers: servers, sshIsOpen: isHerdrServerConnected)
         var included: Set<String> = [], checking: Set<String> = [], unavailable: Set<String> = []
         var seenNative: Set<HerdrHelperOverview.NativeRow.ID> = []
         let parents = Dictionary(grouping: herdrHelperReads.keys, by: \.botID)
@@ -428,7 +428,7 @@ extension AppStore {
     /// Discover sidebar sessions on local, address and already-connected SSH servers. An open chat,
     /// work in progress or previously observed helpers can also reconnect an SSH workspace.
     /// An answered helper still live is read often so its terminal disappears when it stops.
-    func herdrHelperWatch() -> [String: Bool] { herdrHelperWatch(servers: herdrServers, sshIsOpen: herdrTunnels.isOpen) }
+    func herdrHelperWatch() -> [String: Bool] { herdrHelperWatch(servers: herdrServers, sshIsOpen: isHerdrServerConnected) }
 
     func herdrHelperWatch(servers: [HerdrServer], sshIsOpen: (String) -> Bool) -> [String: Bool] {
         var watch: [String: Bool] = [:]
@@ -462,7 +462,7 @@ extension AppStore {
             defer { for task in reading.values { task.cancel() } }
             while !Task.isCancelled, let store = self {
                 let servers = store.herdrServers
-                let watch = store.herdrHelperWatch(servers: servers, sshIsOpen: store.herdrTunnels.isOpen)
+                let watch = store.herdrHelperWatch(servers: servers, sshIsOpen: store.isHerdrServerConnected)
                 store.expireHerdrHelperRosters(watching: watch, at: clock.now)
                 last = last.filter { watch[$0.key] != nil }
                 // Who holds each server's browser, for the globe on its avatar (once a minute at most).

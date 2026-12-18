@@ -370,10 +370,16 @@ fn consume_ticket(value: &str) -> Option<Grant> {
     Some(tickets.swap_remove(index))
 }
 
-/// The workspace's own page, or the Mac app's viewer through an SSH forward on another loopback
-/// port (the terminal's rule: Origin must be the forwarded Host). The ticket still has to match.
-fn origin_allowed(headers: &HeaderMap, port: u16, ticket: &str) -> bool {
-    same_origin(headers, port) || crate::terminal::forwarded_resource(&format!("/desktop/session/{ticket}"), headers)
+/// The workspace's own page, the Mac app's viewer through an SSH forward on another loopback
+/// port, or a configured remote host over HTTPS (the terminal's rule: Origin must match Host).
+/// The ticket still has to match.
+fn origin_allowed(headers: &HeaderMap, port: u16, ticket: &str, remote_hosts: &[String]) -> bool {
+    same_origin(headers, port)
+        || crate::terminal::forwarded_resource(
+            &format!("/desktop/session/{ticket}"),
+            headers,
+            remote_hosts,
+        )
 }
 
 async fn upgrade(
@@ -382,7 +388,8 @@ async fn upgrade(
     headers: HeaderMap,
     websocket: WebSocketUpgrade,
 ) -> Response {
-    if !origin_allowed(&headers, w.port, &ticket) {
+    let remote_hosts = crate::effective_remote_hosts(&w.history);
+    if !origin_allowed(&headers, w.port, &ticket, &remote_hosts) {
         return StatusCode::FORBIDDEN.into_response();
     }
     let Some(grant) = consume_ticket(&ticket) else {
@@ -633,17 +640,82 @@ mod tests {
         let mut headers = HeaderMap::new();
         headers.insert(header::HOST, "127.0.0.1:8787".parse().unwrap());
         headers.insert(header::ORIGIN, "http://127.0.0.1:8787".parse().unwrap());
-        assert!(origin_allowed(&headers, 8787, "t"));
+        assert!(origin_allowed(&headers, 8787, "t", &[]));
         headers.insert(header::HOST, "127.0.0.1:49153".parse().unwrap());
         headers.insert(header::ORIGIN, "http://127.0.0.1:49153".parse().unwrap());
-        assert!(origin_allowed(&headers, 8787, "t"));
+        assert!(origin_allowed(&headers, 8787, "t", &[]));
         headers.insert(header::ORIGIN, "http://127.0.0.1:8787".parse().unwrap());
-        assert!(!origin_allowed(&headers, 8787, "t"));
+        assert!(!origin_allowed(&headers, 8787, "t", &[]));
         headers.remove(header::ORIGIN);
-        assert!(!origin_allowed(&headers, 8787, "t"));
+        assert!(!origin_allowed(&headers, 8787, "t", &[]));
         headers.insert(header::HOST, "evil.test:49153".parse().unwrap());
         headers.insert(header::ORIGIN, "http://evil.test:49153".parse().unwrap());
-        assert!(!origin_allowed(&headers, 8787, "t"));
+        assert!(!origin_allowed(&headers, 8787, "t", &[]));
+    }
+
+    #[tokio::test]
+    async fn remote_host_viewer_over_https_is_allowed_and_unconfigured_or_mismatched_returns_403() {
+        let remote_hosts = vec!["sb.tail9861ea.ts.net:8444".to_string()];
+        let mut headers = HeaderMap::new();
+        headers.insert(header::HOST, "sb.tail9861ea.ts.net:8444".parse().unwrap());
+        headers.insert(header::ORIGIN, "https://sb.tail9861ea.ts.net:8444".parse().unwrap());
+        assert!(origin_allowed(&headers, 8787, "t", &remote_hosts));
+
+        headers.insert(header::ORIGIN, "http://sb.tail9861ea.ts.net:8444".parse().unwrap());
+        assert!(!origin_allowed(&headers, 8787, "t", &remote_hosts));
+
+        headers.insert(header::ORIGIN, "https://other.ts.net:8444".parse().unwrap());
+        assert!(!origin_allowed(&headers, 8787, "t", &remote_hosts));
+
+        headers.remove(header::ORIGIN);
+        assert!(!origin_allowed(&headers, 8787, "t", &remote_hosts));
+
+        headers.insert(header::HOST, "unconfigured.ts.net:8444".parse().unwrap());
+        headers.insert(header::ORIGIN, "https://unconfigured.ts.net:8444".parse().unwrap());
+        assert!(!origin_allowed(&headers, 8787, "t", &remote_hosts));
+
+        // Exercise the real upgrade handler to verify 403 vs non-403 (401 invalid ticket) with saved remote_hosts.
+        let (_dir, w) = test_workspace(&["desktop-remote"]);
+        {
+            let db = w.history.db().unwrap();
+            db.execute(
+                "INSERT INTO bot_state (key,value) VALUES ('remote_hosts', ?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                ["sb.tail9861ea.ts.net:8444"],
+            )
+            .unwrap();
+        }
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = routes().with_state(w);
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        async fn send_upgrade(addr: std::net::SocketAddr, host: &str, origin: Option<&str>) -> String {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+            let mut req = format!(
+                "GET /desktop/session/invalidticket HTTP/1.1\r\nHost: {host}\r\nConnection: upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+            );
+            if let Some(o) = origin {
+                req.push_str(&format!("Origin: {o}\r\n"));
+            }
+            req.push_str("\r\n");
+            stream.write_all(req.as_bytes()).await.unwrap();
+            let mut buf = [0u8; 512];
+            let n = stream.read(&mut buf).await.unwrap();
+            String::from_utf8_lossy(&buf[..n]).lines().next().unwrap_or("").to_string()
+        }
+
+        // Configured remote host with matching https Origin passes origin_allowed -> reaches ticket check (401).
+        let ok_origin = send_upgrade(addr, "sb.tail9861ea.ts.net:8444", Some("https://sb.tail9861ea.ts.net:8444")).await;
+        assert!(ok_origin.contains("401"), "expected 401 after passing origin check, got: {ok_origin}");
+
+        // Mismatched Origin, missing Origin, and unconfigured host all return 403 Forbidden.
+        let bad_origin = send_upgrade(addr, "sb.tail9861ea.ts.net:8444", Some("https://evil.ts.net:8444")).await;
+        assert!(bad_origin.contains("403"), "expected 403 for mismatched origin, got: {bad_origin}");
+        let missing_origin = send_upgrade(addr, "sb.tail9861ea.ts.net:8444", None).await;
+        assert!(missing_origin.contains("403"), "expected 403 for missing origin, got: {missing_origin}");
+        let unconfigured_host = send_upgrade(addr, "unconfigured.ts.net:8444", Some("https://unconfigured.ts.net:8444")).await;
+        assert!(unconfigured_host.contains("403"), "expected 403 for unconfigured host, got: {unconfigured_host}");
     }
 
     #[test]

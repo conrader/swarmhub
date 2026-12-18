@@ -237,7 +237,8 @@ extension HerdrClient {
     }
 
     func gmailOAuthStart(label: String, send: Bool = true) async throws -> URL {
-        let callback = try await GoogleOAuthCallback(base: connectedBaseURL())
+        let client = try sshTunnelClient?(session) ?? self
+        let callback = try await GoogleOAuthCallback(base: client.connectedBaseURL())
         var components = URLComponents()
         components.path = "/api/integrations/gmail/oauth/start"
         components.queryItems = [
@@ -245,8 +246,8 @@ extension HerdrClient {
             URLQueryItem(name: "send", value: send ? "1" : "0"),
         ] + callback.queryItems
         guard let path = components.string else { throw Failure.invalidURL }
-        let reply: HerdrGmail.OAuthStart = try await get(path, timeout: 10)
-        return try await HerdrGmail.authorizationURL(reply, localPort: callback.confirmedPort(on: self), send: send)
+        let reply: HerdrGmail.OAuthStart = try await client.get(path, timeout: 10)
+        return try await HerdrGmail.authorizationURL(reply, localPort: callback.confirmedPort(on: client), send: send)
     }
 
     @discardableResult
