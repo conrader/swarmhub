@@ -387,13 +387,54 @@ extension MobileStore {
             }
         }
 
+        /// Upserts a single history item delivered by the agent SSE `history` event.
+        /// Idempotent on duplicate items and preserves existing local outbox associations.
+        @discardableResult
+        mutating func upsertHistoryItem(_ item: HistoryPage.Item) -> Bool {
+            if rawHistoryItems[item.id] == item {
+                return false
+            }
+            if let known = taskStates[item.id] {
+                if known == "sent", history[item.id]?.contains(where: { $0.localID != nil }) == true, item.state != "sent" {
+                    return false
+                }
+                if known == "not_sent", item.state != "not_sent", item.state != "sent" {
+                    return false
+                }
+            }
+            var parsed = Transcript.lines(from: item, receiverName: botName)
+            if let existingLocalID = history[item.id]?.first(where: { $0.localID != nil })?.localID,
+               let targetIndex = parsed.firstIndex(where: { $0.role == .person }) ?? parsed.indices.first {
+                parsed[targetIndex].localID = existingLocalID
+            }
+            history[item.id] = parsed.isEmpty ? nil : parsed
+            rawHistoryItems[item.id] = item
+            taskStates[item.id] = item.kind == "task" ? item.state : nil
+            let itemRange = item.id...item.id
+            var merged: [ClosedRange<Int>] = []
+            for range in (ranges + [itemRange]).sorted(by: { $0.lowerBound < $1.lowerBound }) {
+                if let last = merged.last,
+                   range.lowerBound <= last.upperBound || range.lowerBound - 1 == last.upperBound {
+                    merged[merged.count - 1] = last.lowerBound...max(last.upperBound, range.upperBound)
+                } else {
+                    merged.append(range)
+                }
+            }
+            ranges = merged
+            latestPage = nil
+            rebuild()
+            return true
+        }
+
         mutating func applyNotices(_ items: [BotHistory.Entry], cards: [BotHistory.Card]? = nil, botID: String? = nil) {
             if let cards {
+                var nextClosures: [Int: String] = [:]
                 for card in cards where card.kind != "draft" && card.state != "open" {
                     if let botID, card.bot.caseInsensitiveCompare(botID) != .orderedSame { continue }
                     let reason = card.reason.trimmingCharacters(in: .whitespacesAndNewlines)
-                    serverCardClosures[card.journal] = reason.isEmpty ? "Closed" : reason
+                    nextClosures[card.journal] = reason.isEmpty ? "Closed" : reason
                 }
+                serverCardClosures = nextClosures
             }
             let since = history.values.flatMap { $0 }.map(\.atMs).min() ?? 0
             for entry in items where entry.atMs >= since && (entry.kind == "notice" || (entry.kind == "message" && entry.message != nil)) {

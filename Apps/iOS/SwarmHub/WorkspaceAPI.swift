@@ -7,6 +7,8 @@ struct WorkspaceAPI: Sendable {
     let base: URL
     let token: String
     var session: URLSession = .shared
+    /// Optional override for SSE streaming (tests inject a URLProtocol-backed session here).
+    var sseSession: URLSession? = nil
 
     enum Failure: LocalizedError, Equatable {
         case badAddress, unauthorized, forbidden, unreachable(String), http(Int, String), notSent(String, Int?), unconfirmed(String, Int?), undecodable
@@ -246,6 +248,16 @@ struct WorkspaceAPI: Sendable {
         }
     }
 
+    // MARK: Persistent SSE Streaming
+
+    func streamAgentEvents(_ session: SessionRef, after: Int64? = nil) -> AsyncThrowingStream<AgentSSEEvent, Error> {
+        SSEClient.streamAgentEvents(api: self, session: session, after: after)
+    }
+
+    func streamBotEvents(after: Int64? = nil) -> AsyncThrowingStream<BotSSEEvent, Error> {
+        SSEClient.streamBotEvents(api: self, after: after)
+    }
+
     // MARK: Standing Rules & Playbooks
 
     private struct PlaybooksEnvelope: Decodable { let playbooks: [BotPlaybook] }
@@ -456,7 +468,7 @@ struct BrowserHolder: Decodable, Sendable, Equatable {
     let bot: String?
 }
 
-struct Directory: Decodable, Sendable {
+struct Directory: Decodable, Sendable, Equatable {
     let bots: [Bot]
     let main: String?
 }
@@ -571,6 +583,7 @@ struct BotHistory: Decodable, Sendable {
 
     struct Entry: Codable, Sendable, Equatable, Identifiable {
         let id: Int
+        var bot: String? = nil
         let kind: String
         let text: String
         let atMs: Int64
@@ -582,11 +595,12 @@ struct BotHistory: Decodable, Sendable {
         var message: Exchange? = nil
 
         enum CodingKeys: String, CodingKey {
-            case id, kind, text, atMs, unread, notify, code, journal, direction, message
+            case id, bot, kind, text, atMs, unread, notify, code, journal, direction, message
         }
 
         init(
             id: Int,
+            bot: String? = nil,
             kind: String,
             text: String,
             atMs: Int64,
@@ -598,6 +612,7 @@ struct BotHistory: Decodable, Sendable {
             message: Exchange? = nil
         ) {
             self.id = id
+            self.bot = bot
             self.kind = kind
             self.text = text
             self.atMs = atMs
@@ -612,6 +627,7 @@ struct BotHistory: Decodable, Sendable {
         init(from decoder: Decoder) throws {
             let c = try decoder.container(keyedBy: CodingKeys.self)
             id = try c.decode(Int.self, forKey: .id)
+            bot = try c.decodeIfPresent(String.self, forKey: .bot)
             kind = try c.decode(String.self, forKey: .kind)
             text = try c.decode(String.self, forKey: .text)
             atMs = try c.decode(Int64.self, forKey: .atMs)

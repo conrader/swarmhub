@@ -5,6 +5,12 @@ struct ApprovalsView: View {
     let connection: UUID
     var isActive = true
     @Environment(MobileStore.self) private var store
+    @State private var didInitialFetch = false
+
+    private struct ApprovalsPollKey: Equatable {
+        let isActive: Bool
+        let fleetSSEConnected: Bool
+    }
 
     var body: some View {
         NavigationStack {
@@ -48,13 +54,22 @@ struct ApprovalsView: View {
             }
             .refreshable { await store.refreshApprovals(in: connection) }
             .navigationTitle("Approvals")
-            .task(id: isActive) {
+            .onChange(of: isActive) { _, active in
+                if !active { didInitialFetch = false }
+            }
+            .task(id: ApprovalsPollKey(isActive: isActive, fleetSSEConnected: store.isFleetSSEConnected)) {
                 guard isActive else { return }
-                // A request expires within a minute: look more often while this tab is open, without duplicating
-                // RootView's full refresh storm.
-                while !Task.isCancelled {
+                let sseLive = store.isFleetSSEConnected
+                if !didInitialFetch || !sseLive {
+                    didInitialFetch = true
                     await store.refreshApprovals(in: connection)
-                    try? await Task.sleep(for: .seconds(5))
+                }
+                // Fleet SSE pushes approval updates immediately; keep only a 30s safety-net while connected,
+                // reverting to 5s polling whenever SSE drops.
+                while !Task.isCancelled {
+                    try? await Task.sleep(for: .seconds(sseLive ? 30 : 5))
+                    guard !Task.isCancelled else { break }
+                    await store.refreshApprovals(in: connection)
                 }
             }
         }

@@ -67,7 +67,62 @@ pub(crate) struct ApprovalSummary {
     model: Option<String>,
 }
 
+#[cfg(test)]
+pub(crate) struct TestApprovalHold(#[allow(dead_code)] oneshot::Receiver<Decision>);
+
 impl Desk {
+    pub(crate) fn pending_values(&self) -> Vec<serde_json::Value> {
+        let Ok(guard) = self.pending.lock() else {
+            return Vec::new();
+        };
+        let now = Instant::now();
+        let mut items: Vec<&Pending> = guard
+            .values()
+            .filter(|item| item.answer.is_some() && now < item.until)
+            .collect();
+        items.sort_by_key(|item| item.info.id);
+        items.into_iter().map(|item| json!(item.info)).collect()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn push_test_pending(
+        &self,
+        id: i64,
+        agent: &str,
+        tool: &str,
+        arguments: &str,
+    ) -> TestApprovalHold {
+        let (tx, rx) = oneshot::channel();
+        self.pending.lock().unwrap().insert(
+            id,
+            Pending {
+                info: Review {
+                    id,
+                    agent: agent.to_owned(),
+                    tool: tool.to_owned(),
+                    provider: "Claude Code",
+                    cwd: "/workspace".to_owned(),
+                    arguments: arguments.to_owned(),
+                    expires_ms: now() + 30_000,
+                    can_remember_read: false,
+                    can_remember_command: false,
+                    can_remember_command_hour: false,
+                    reviewer: None,
+                },
+                launch: "test-launch".to_owned(),
+                every_tool: false,
+                until: Instant::now() + WAIT,
+                answer: Some(tx),
+            },
+        );
+        TestApprovalHold(rx)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn clear_test_pending(&self, id: i64) {
+        self.pending.lock().unwrap().remove(&id);
+    }
+
     pub(crate) fn waits_on(&self, key: &str) -> Result<bool, StoreError> {
         Ok(self.pending.lock().map_err(|_| StoreError)?.values()
             .any(|item| item.launch == key && item.answer.is_some() && Instant::now() < item.until))
@@ -2004,5 +2059,24 @@ mod helper_auto_tests {
         assert!(normalize_antigravity_command(r#"{"CommandLine":"npm run dev","IsDaemon":true}"#).is_none());
         assert!(normalize_antigravity_command(r#"{"CommandLine":"git status","BypassSandbox":true}"#).is_none());
         assert!(normalize_antigravity_command(r#"{"CommandLine":"ls","UnexpectedEnv":"1"}"#).is_none());
+    }
+
+    #[test]
+    fn pending_values_are_sorted_deterministically_by_id() {
+        let desk = Desk::default();
+        let _h3 = desk.push_test_pending(30, "jarvis-1", "Bash", r#"{"command":"ls"}"#);
+        let _h1 = desk.push_test_pending(10, "jarvis-1", "Read", r#"{"path":"a.rs"}"#);
+        let _h2 = desk.push_test_pending(20, "jarvis-1", "Edit", r#"{"path":"b.rs"}"#);
+
+        let ids: Vec<i64> = desk
+            .pending_values()
+            .into_iter()
+            .map(|value| value["id"].as_i64().unwrap())
+            .collect();
+        assert_eq!(ids, vec![10, 20, 30]);
+
+        desk.clear_test_pending(10);
+        desk.clear_test_pending(20);
+        desk.clear_test_pending(30);
     }
 }

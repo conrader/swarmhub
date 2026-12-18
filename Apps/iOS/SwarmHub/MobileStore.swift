@@ -24,7 +24,15 @@ import SwiftUI
     private(set) var emailDraftActing: [EmailDraftKey: EmailDraftActionKind] = [:]
     @ObservationIgnored private var emailDraftLoadGeneration: [EmailDraftKey: Int] = [:]
     private(set) var liveSteps: [String: [TodoStep]] = [:]
+    private(set) var liveDrafts: [String: LiveDraftState] = [:]
+    private(set) var liveTools: [String: [AgentSSEEvent.ToolCall]] = [:]
+    private(set) var isFleetSSEConnected = false
+    private(set) var connectedChatSSEBotIDs: Set<String> = []
     private(set) var fleetTodos = FleetTodosSnapshot()
+
+    func isChatSSEConnected(for botID: String) -> Bool {
+        connectedChatSSEBotIDs.contains(botID)
+    }
     var problem: String?
     var approvalsProblem: String?
     var fleetTodosProblem: String?
@@ -90,6 +98,9 @@ import SwiftUI
     @ObservationIgnored private var cachedProfilesAt: Date?
     @ObservationIgnored private var profilesTask: (connection: UUID, task: Task<[Profile], Error>)?
     @ObservationIgnored private var backfilledSessions: [String: SessionRef] = [:]
+    @ObservationIgnored private var fleetSSELastEntryID: Int64?
+    @ObservationIgnored private var chatSSERunTokens: [String: UUID] = [:]
+    @ObservationIgnored var sseSleep: @MainActor (Duration) async throws -> Void = { try await Task.sleep(for: $0) }
     private(set) var connectionID = UUID()
 
     nonisolated static let initialVisibleMessageTarget = 60
@@ -136,6 +147,12 @@ import SwiftUI
         emailDraftActing = [:]
         emailDraftLoadGeneration.removeAll()
         liveSteps = [:]
+        liveDrafts = [:]
+        liveTools = [:]
+        isFleetSSEConnected = false
+        connectedChatSSEBotIDs.removeAll()
+        chatSSERunTokens.removeAll()
+        fleetSSELastEntryID = nil
         fleetTodos = FleetTodosSnapshot()
         problem = nil
         approvalsProblem = nil
@@ -2146,6 +2163,438 @@ import SwiftUI
         } catch {
             guard connection == connectionID else { return }
             fleetTodosProblem = error.localizedDescription
+        }
+    }
+
+    // MARK: Persistent SSE Streaming
+
+    /// Maintains a persistent SSE stream to `GET /api/bots/events` with exponential backoff,
+    /// applying bot directory updates (including immediate `latestSession` rotation), entries,
+    /// approvals, and card state changes in real time.
+    func runFleetSSE(in connection: UUID) async {
+        guard api(for: connection) != nil else { return }
+        var backoff = SSEBackoff()
+        defer {
+            if connection == connectionID, isFleetSSEConnected {
+                isFleetSSEConnected = false
+            }
+        }
+
+        while !Task.isCancelled, let api = api(for: connection) {
+            var receivedFrame = false
+            do {
+                let stream = api.streamBotEvents(after: fleetSSELastEntryID)
+                for try await event in stream {
+                    guard !Task.isCancelled, connection == connectionID else { return }
+                    if !receivedFrame {
+                        receivedFrame = true
+                        backoff.reset()
+                        if !isFleetSSEConnected {
+                            isFleetSSEConnected = true
+                        }
+                    }
+                    applyFleetSSEEvent(event, in: connection)
+                }
+            } catch {
+                guard !Task.isCancelled, connection == connectionID else { return }
+                if isFleetSSEConnected { isFleetSSEConnected = false }
+                switch SSEErrorAction.classify(error) {
+                case .stop, .degradeToPolling:
+                    return
+                case .retry:
+                    break
+                }
+            }
+
+            guard !Task.isCancelled, connection == connectionID else { return }
+            if isFleetSSEConnected { isFleetSSEConnected = false }
+            let delay = backoff.nextDelay()
+            do {
+                try await sseSleep(delay)
+            } catch {
+                return
+            }
+        }
+    }
+
+    private func applyFleetSSEEvent(_ event: BotSSEEvent, in connection: UUID) {
+        guard connection == connectionID else { return }
+        switch event {
+        case .snapshot(let snapshot):
+            let orderedBots = Self.ordered(snapshot.bots, main: snapshot.main)
+            var okHealth = health
+            okHealth.succeeded(at: .now)
+            if health != okHealth { health = okHealth }
+            if bots != orderedBots { bots = orderedBots }
+            if mainBot != snapshot.main { mainBot = snapshot.main }
+            if problem != nil { problem = nil }
+            if let last = snapshot.last {
+                fleetSSELastEntryID = max(fleetSSELastEntryID ?? 0, last)
+            }
+            if let nextApprovals = snapshot.approvals {
+                if approvals != nextApprovals { approvals = nextApprovals }
+                if approvalsProblem != nil { approvalsProblem = nil }
+            }
+            for entry in snapshot.historyItems {
+                fleetSSELastEntryID = max(fleetSSELastEntryID ?? 0, Int64(entry.id))
+                applyFleetEntry(entry, in: connection)
+            }
+            if let nextCards = snapshot.cards {
+                applyFleetCards(nextCards, in: connection)
+            }
+            invalidateStaleCachedSessions(in: connection)
+            rebuildListSnapshot(now: .now)
+
+        case .bots(let directory):
+            let orderedBots = Self.ordered(directory.bots, main: directory.main)
+            var okHealth = health
+            okHealth.succeeded(at: .now)
+            if health != okHealth { health = okHealth }
+            if bots != orderedBots { bots = orderedBots }
+            if mainBot != directory.main { mainBot = directory.main }
+            if problem != nil { problem = nil }
+            invalidateStaleCachedSessions(in: connection)
+            rebuildListSnapshot(now: .now)
+
+        case .entry(let entry):
+            fleetSSELastEntryID = max(fleetSSELastEntryID ?? 0, Int64(entry.id))
+            applyFleetEntry(entry, in: connection)
+
+        case .approvals(let nextApprovals):
+            var changed = false
+            if approvals != nextApprovals {
+                approvals = nextApprovals
+                changed = true
+            }
+            if approvalsProblem != nil { approvalsProblem = nil }
+            if changed { rebuildListSnapshot(now: .now) }
+
+        case .cards(let nextCards):
+            applyFleetCards(nextCards, in: connection)
+
+        case .heartbeat:
+            var okHealth = health
+            okHealth.succeeded(at: .now)
+            if health != okHealth { health = okHealth }
+        }
+    }
+
+    private func applyFleetEntry(_ entry: BotHistory.Entry, in connection: UUID) {
+        guard connection == connectionID,
+              let botID = entry.bot, !botID.isEmpty,
+              var chat = chats[botID], chat.loaded else { return }
+        if let matchedBot = bots.first(where: { $0.id == botID }) {
+            chat.botName = matchedBot.name
+        }
+        chat.applyNotices([entry], botID: botID)
+        chat.lastNoticeID = max(chat.lastNoticeID ?? 0, entry.id)
+        chat.readTarget = max(chat.readTarget ?? 0, entry.id)
+        if chats[botID] != chat {
+            chats[botID] = chat
+            syncChatListState()
+            saveHistoryCache(chat, for: botID)
+        }
+    }
+
+    private func applyFleetCards(_ cards: [BotHistory.Card], in connection: UUID) {
+        guard connection == connectionID else { return }
+        var anyChanged = false
+        for (botID, existing) in chats where existing.loaded {
+            var chat = existing
+            chat.applyNotices([], cards: cards, botID: botID)
+            if chat != existing {
+                chats[botID] = chat
+                saveHistoryCache(chat, for: botID)
+                anyChanged = true
+            }
+        }
+        if anyChanged {
+            syncChatListState()
+        }
+    }
+
+    /// Maintains a persistent SSE stream to `GET /api/agents/{address}/{created_ms}/events?after=<cursor>`
+    /// for the open chat session, reconnecting with exponential backoff on transient failures,
+    /// forcing at most one immediate resync on `draft_append` UTF-8 offset mismatch before backing off,
+    /// and reconciling session identity + final history on `.end`.
+    func runChatSSE(for bot: Bot, session: SessionRef, in connection: UUID) async {
+        guard api(for: connection) != nil else { return }
+        if chatSSERunTokens[bot.id] != nil {
+            liveDrafts.removeValue(forKey: bot.id)
+            liveTools.removeValue(forKey: bot.id)
+        }
+        let runToken = UUID()
+        chatSSERunTokens[bot.id] = runToken
+        var backoff = SSEBackoff()
+        var consecutiveDraftResyncs = 0
+        defer {
+            if connection == connectionID, chatSSERunTokens[bot.id] == runToken {
+                chatSSERunTokens.removeValue(forKey: bot.id)
+                connectedChatSSEBotIDs.remove(bot.id)
+                liveDrafts.removeValue(forKey: bot.id)
+                liveTools.removeValue(forKey: bot.id)
+            }
+        }
+
+        while !Task.isCancelled, let api = api(for: connection), chatSSERunTokens[bot.id] == runToken {
+            if let activeSession = chats[bot.id]?.session, activeSession != session {
+                return
+            }
+            let afterCursor: Int? = chats[bot.id].flatMap { existing in
+                existing.session == session ? existing.deltaCursor() : nil
+            }
+            var receivedFrame = false
+            var needsDraftResync = false
+            var ended = false
+
+            do {
+                let stream = api.streamAgentEvents(session, after: afterCursor.map(Int64.init))
+                for try await event in stream {
+                    guard !Task.isCancelled, connection == connectionID, chatSSERunTokens[bot.id] == runToken else { return }
+                    if let activeSession = chats[bot.id]?.session, activeSession != session {
+                        return
+                    }
+                    switch applyChatSSEEvent(event, for: bot, session: session, afterCursor: afterCursor, in: connection) {
+                    case .continue:
+                        switch event {
+                        case .draft, .draftAppend, .history:
+                            if consecutiveDraftResyncs > 0 {
+                                consecutiveDraftResyncs = 0
+                                backoff.reset()
+                            }
+                        default:
+                            break
+                        }
+                        if !receivedFrame {
+                            receivedFrame = true
+                            if consecutiveDraftResyncs == 0 {
+                                backoff.reset()
+                            }
+                            connectedChatSSEBotIDs.insert(bot.id)
+                        }
+                    case .resyncDraft:
+                        needsDraftResync = true
+                    case .ended:
+                        ended = true
+                    }
+                    if needsDraftResync || ended {
+                        break
+                    }
+                }
+            } catch {
+                guard !Task.isCancelled, connection == connectionID, chatSSERunTokens[bot.id] == runToken else { return }
+                connectedChatSSEBotIDs.remove(bot.id)
+                switch SSEErrorAction.classify(error) {
+                case .stop, .degradeToPolling:
+                    return
+                case .retry:
+                    break
+                }
+            }
+
+            guard !Task.isCancelled, connection == connectionID, chatSSERunTokens[bot.id] == runToken else { return }
+            connectedChatSSEBotIDs.remove(bot.id)
+
+            if ended {
+                liveDrafts.removeValue(forKey: bot.id)
+                liveTools.removeValue(forKey: bot.id)
+                await refreshChatIdentity(bot, in: connection, allowProfilesFallback: false)
+                guard !Task.isCancelled, connection == connectionID, chatSSERunTokens[bot.id] == runToken else { return }
+                await loadChat(bot, in: connection)
+                return
+            }
+
+            if needsDraftResync {
+                liveDrafts.removeValue(forKey: bot.id)
+                consecutiveDraftResyncs += 1
+                if consecutiveDraftResyncs == 1 {
+                    continue
+                }
+            }
+
+            let delay = backoff.nextDelay()
+            do {
+                try await sseSleep(delay)
+            } catch {
+                return
+            }
+        }
+    }
+
+    private enum ChatSSEOutcome {
+        case `continue`
+        case resyncDraft
+        case ended
+    }
+
+    private func applyChatSSEEvent(
+        _ event: AgentSSEEvent,
+        for bot: Bot,
+        session: SessionRef,
+        afterCursor: Int?,
+        in connection: UUID
+    ) -> ChatSSEOutcome {
+        guard connection == connectionID else { return .ended }
+        switch event {
+        case .snapshot(let snapshot):
+            var chat = chats[bot.id] ?? Chat()
+            chat.botName = bot.name
+            chat.select(session)
+            if let page = snapshot.history {
+                if let afterCursor {
+                    if page.before != nil, let firstID = page.items.first?.id, firstID > afterCursor + 1 {
+                        chat.apply(page)
+                    } else {
+                        chat.applyDelta(page, after: afterCursor)
+                    }
+                } else {
+                    chat.apply(page)
+                }
+            }
+            chat.loaded = true
+            if chat.hasStopProblem {
+                if chat.clearStopProblemWhenIdle && !isBotWorking(bot, in: connection) {
+                    chat.clearStopProblem()
+                }
+            } else {
+                chat.problem = nil
+            }
+            if chats[bot.id] != chat {
+                chats[bot.id] = chat
+                syncChatListState()
+                save(chat, for: bot.id, immediately: false)
+                saveHistoryCache(chat, for: bot.id)
+            }
+
+            if let draft = snapshot.draft {
+                var state = LiveDraftState()
+                state.applyDraft(draft)
+                if liveDrafts[bot.id] != state { liveDrafts[bot.id] = state }
+            } else if liveDrafts[bot.id] != nil {
+                liveDrafts.removeValue(forKey: bot.id)
+            }
+
+            let sortedTools = snapshot.tools.sorted { $0.seq < $1.seq }
+            if sortedTools.isEmpty {
+                if liveTools[bot.id] != nil { liveTools.removeValue(forKey: bot.id) }
+            } else if liveTools[bot.id] != sortedTools {
+                liveTools[bot.id] = sortedTools
+            }
+
+            if snapshot.steps.isEmpty {
+                if liveSteps[bot.id] != nil { liveSteps.removeValue(forKey: bot.id) }
+            } else if liveSteps[bot.id] != snapshot.steps {
+                liveSteps[bot.id] = snapshot.steps
+            }
+
+            if let agent = snapshot.agent {
+                applyAgentUpdate(agent, session: session, in: connection)
+            }
+            if let helpers = snapshot.helpers {
+                if helperLists[bot.id] != helpers {
+                    helperLists[bot.id] = helpers
+                    rebuildListSnapshot(now: .now)
+                }
+            }
+            return .continue
+
+        case .history(let item):
+            var chat = chats[bot.id] ?? Chat()
+            chat.botName = bot.name
+            chat.select(session)
+            let changed = chat.upsertHistoryItem(item)
+            chat.loaded = true
+            if changed || chats[bot.id] != chat {
+                chats[bot.id] = chat
+                syncChatListState()
+                save(chat, for: bot.id, immediately: false)
+                saveHistoryCache(chat, for: bot.id)
+            }
+            return .continue
+
+        case .draft(let draft):
+            if let draft {
+                var state = liveDrafts[bot.id] ?? LiveDraftState()
+                state.applyDraft(draft)
+                if liveDrafts[bot.id] != state { liveDrafts[bot.id] = state }
+            } else if liveDrafts[bot.id] != nil {
+                liveDrafts.removeValue(forKey: bot.id)
+            }
+            return .continue
+
+        case .draftAppend(let id, let offset, let text):
+            var state = liveDrafts[bot.id] ?? LiveDraftState()
+            guard state.applyAppend(id: id, offset: offset, text: text) else {
+                return .resyncDraft
+            }
+            liveDrafts[bot.id] = state
+            return .continue
+
+        case .tool(let call):
+            var tools = liveTools[bot.id] ?? []
+            if let idx = tools.firstIndex(where: { $0.seq == call.seq }) {
+                tools[idx] = call
+            } else {
+                tools.append(call)
+                tools.sort { $0.seq < $1.seq }
+            }
+            if liveTools[bot.id] != tools {
+                liveTools[bot.id] = tools
+            }
+            return .continue
+
+        case .steps(let steps):
+            if steps.isEmpty {
+                if liveSteps[bot.id] != nil { liveSteps.removeValue(forKey: bot.id) }
+            } else if liveSteps[bot.id] != steps {
+                liveSteps[bot.id] = steps
+            }
+            return .continue
+
+        case .agent(let agent):
+            applyAgentUpdate(agent, session: session, in: connection)
+            return .continue
+
+        case .helpers(let helpers):
+            if let helpers {
+                if helperLists[bot.id] != helpers {
+                    helperLists[bot.id] = helpers
+                    rebuildListSnapshot(now: .now)
+                }
+            } else if helperLists[bot.id] != nil {
+                helperLists.removeValue(forKey: bot.id)
+                rebuildListSnapshot(now: .now)
+            }
+            return .continue
+
+        case .end:
+            return .ended
+
+        case .heartbeat:
+            return .continue
+        }
+    }
+
+    private func applyAgentUpdate(_ agent: Agent, session: SessionRef, in connection: UUID) {
+        guard connection == connectionID else { return }
+        if var ws = workspace {
+            if let index = ws.agents.firstIndex(where: { $0.address == agent.address && $0.createdMs == agent.createdMs }) {
+                guard ws.agents[index] != agent else { return }
+                ws.agents[index] = agent
+            } else if ws.core == session.core {
+                ws.agents.append(agent)
+            } else {
+                return
+            }
+            workspaceGeneration &+= 1
+            workspace = ws
+            clearIdleStopProblems(in: connection)
+            rebuildListSnapshot(now: .now)
+        } else {
+            workspaceGeneration &+= 1
+            workspace = Workspace(core: session.core, agents: [agent])
+            clearIdleStopProblems(in: connection)
+            rebuildListSnapshot(now: .now)
         }
     }
 }

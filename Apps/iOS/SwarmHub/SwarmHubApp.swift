@@ -22,6 +22,7 @@ struct RootView: View {
     @Environment(MobileStore.self) private var store
     @Environment(\.scenePhase) private var phase
     @State private var selectedTab: RootTab = .bots
+    @State private var needsForegroundRefresh = true
 
     var body: some View {
         let connection = store.connectionID
@@ -61,9 +62,13 @@ struct RootView: View {
         .onChange(of: phase, initial: true) { _, next in
             PhoneAvatarActivity.shared.update(sceneActive: next == .active)
             if next != .active {
+                needsForegroundRefresh = true
                 store.flushAllHeldBursts()
                 store.flushJournal()
             }
+        }
+        .onChange(of: connection) { _, _ in
+            needsForegroundRefresh = true
         }
         .onChange(of: selectedTab, initial: true) { _, next in
             PhoneAvatarActivity.shared.update(botsTabSelected: next == .bots)
@@ -79,29 +84,64 @@ struct RootView: View {
         } message: {
             Text("This replaces the server this iPhone is connected to with \(store.pendingPairing?.address.host ?? "the one in the code").")
         }
-        .task(id: RefreshLoopKey(active: phase == .active && store.connected, chatOpen: store.isChatOpen)) {
+        .task(id: FleetSSEKey(active: phase == .active && store.connected, connection: connection)) {
             guard phase == .active, store.connected else { return }
-            if store.isChatOpen {
-                // While a ChatView is pushed, pause the heavy 10s fleet + /helpers fan-out so
-                // chat fetches never compete for connections; do only a light periodic sync.
-                while !Task.isCancelled {
-                    try? await Task.sleep(for: .seconds(30))
-                    guard !Task.isCancelled else { break }
-                    await store.refresh(in: store.connectionID, lightweight: true)
-                }
+            await store.runFleetSSE(in: connection)
+        }
+        .task(id: RefreshLoopKey(active: phase == .active && store.connected, connection: connection, chatOpen: store.isChatOpen)) {
+            guard phase == .active, store.connected else {
+                needsForegroundRefresh = true
                 return
             }
-            // While the app is open on list/tabs, the list, missions and approvals stay current.
+            let chatOpen = store.isChatOpen
+            if needsForegroundRefresh || !chatOpen {
+                // Keep `isFleetSSEConnected` out of `.task(id:)` so SSE connecting never cancels
+                // an in-flight initial/foreground or post-ChatView refresh and drops straight into a 45s sleep.
+                await store.refresh(in: connection, lightweight: chatOpen)
+                guard !Task.isCancelled else { return }
+                needsForegroundRefresh = false
+            }
             while !Task.isCancelled {
-                await store.refresh(in: store.connectionID)
-                // Sooner after a failed refresh, so a short drop is over before the banner would show.
-                try? await Task.sleep(for: .seconds(store.health.failuresInARow > 0 ? 5 : 10))
+                let startedWithSSE = store.isFleetSSEConnected
+                let intervalSeconds: Int
+                if startedWithSSE {
+                    // Fleet SSE pushes directory, entries, approvals, and cards in real time;
+                    // demote HTTP refresh to a 45s safety-net reconciliation.
+                    intervalSeconds = 45
+                } else if chatOpen {
+                    // While a ChatView is pushed without live SSE, pause the heavy 10s fleet + /helpers
+                    // fan-out so chat fetches never compete for connections; do only a light periodic sync.
+                    intervalSeconds = 30
+                } else {
+                    // While the app is open on list/tabs without live SSE, poll normally;
+                    // sooner after a failed refresh so a short drop is over before the banner would show.
+                    intervalSeconds = store.health.failuresInARow > 0 ? 5 : 10
+                }
+                let deadline = ContinuousClock.now.advanced(by: .seconds(intervalSeconds))
+                while !Task.isCancelled && ContinuousClock.now < deadline {
+                    if startedWithSSE && !store.isFleetSSEConnected {
+                        break
+                    }
+                    let remaining = ContinuousClock.now.duration(to: deadline)
+                    let step = startedWithSSE ? min(remaining, .seconds(1)) : remaining
+                    if step > .zero {
+                        try? await Task.sleep(for: step)
+                    }
+                }
+                guard !Task.isCancelled else { break }
+                await store.refresh(in: connection, lightweight: store.isChatOpen)
             }
         }
     }
 
+    private struct FleetSSEKey: Equatable {
+        let active: Bool
+        let connection: UUID
+    }
+
     private struct RefreshLoopKey: Equatable {
         let active: Bool
+        let connection: UUID
         let chatOpen: Bool
     }
 }
