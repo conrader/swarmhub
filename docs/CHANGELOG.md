@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.8.230 (build 264)
+
+- Fixes bot renames losing integration permissions by atomically migrating all seven per-bot grant tables (Gmail, Google Drive, Google Calendar, WhatsApp, Telegram, LINE, and WeChat) and active messaging drafts to the renamed bot ID.
+- Improves Antigravity reply capture recovery on cold launches and missed Stop hooks by recording initial cold-launch dispatches, adding bound step-0 helper launch fallback, waiting briefly for full transcripts, and retrying transient SQLite busy errors on hook queries and artifact file publishing.
+- Pairs with workspace server 0.2.137.
+
 ## 0.8.229 (build 263)
 
 - Fixes missing helpers and bot working avatar animations on macOS after startup or wake over Direct Tailscale HTTPS, and speeds up iOS presence and helper status updates.
