@@ -7,6 +7,7 @@ mod links;
 mod retrieval;
 pub(crate) mod secret_scan;
 mod stats;
+mod sync;
 mod web;
 
 pub(crate) use embedder::{VectorCache, compact_legacy_f32_vectors};
@@ -43,7 +44,7 @@ const MISSING: &str = "Project or note unavailable.";
 const STALE: &str = "The note has changed. Read the current revision before proposing an edit.";
 
 pub(crate) const CLI_USAGE: &str =
-    "Notes: notes search '<json>' | notes list '<json>' | notes context-pack '<json>' | notes read '<json>' | notes propose '<json>' | notes export --project <name|id> --dir <path> [--db <sqlite-path>] | notes compact --project <name|id> [--older-than-days <N>] [--vacuum] [--db <sqlite-path>]";
+    "Notes: notes search '<json>' | notes list '<json>' | notes context-pack '<json>' | notes read '<json>' | notes propose '<json>' | notes sync --project <name|id> --dir <path> [--access-tier <tier>] [--exclude-prefix <prefix>]... [--include-index] [--dry-run] [--json] [--db <sqlite-path>] | notes export --project <name|id> --dir <path> [--db <sqlite-path>] | notes compact --project <name|id> [--older-than-days <N>] [--vacuum] [--db <sqlite-path>]";
 
 /// Source-system identities are distinct from the project/note/revision used for authorization.
 /// Links and digests are citations, never fetch instructions.
@@ -2797,6 +2798,7 @@ pub(crate) fn cli() -> Result<(), Box<dyn std::error::Error>> {
             println!("{}", said.text);
             Ok(())
         }
+        Some("sync") => sync::run_cli(args),
         Some("export") => {
             let mut project_spec: Option<String> = None;
             let mut dir: Option<PathBuf> = None;

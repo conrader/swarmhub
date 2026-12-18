@@ -54,6 +54,7 @@ pub(crate) fn routes() -> Router<Workspace> {
             "/api/projects/{id}/notes/import",
             post(import_notes).layer(DefaultBodyLimit::max(BULK_IMPORT_BODY_LIMIT)),
         )
+        .route("/api/projects/{id}/notes/sync", post(sync_notes))
         .route("/api/projects/{id}/notes/{note}", get(read))
         .route("/api/projects/{id}/notes/{note}/archive", post(archive))
         .route("/api/projects/{id}/note-proposals", get(drafts))
@@ -1229,6 +1230,91 @@ async fn import_notes(
     if !imported_proposals.is_empty() {
         w.history.note_vectors().invalidate_project(project);
         spawn_background_embed(w.history.clone(), project, imported_proposals);
+    }
+    Ok(res)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SyncRequest {
+    dir: String,
+    #[serde(default)]
+    access_tier: Option<String>,
+    #[serde(default)]
+    exclude_prefixes: Vec<String>,
+    #[serde(default)]
+    include_index: bool,
+    #[serde(default)]
+    dry_run: bool,
+}
+
+async fn sync_notes(
+    State(w): State<Workspace>,
+    Path(project): Path<i64>,
+    headers: HeaderMap,
+    Json(input): Json<SyncRequest>,
+) -> Result<Json<Value>, ApiError> {
+    let started = std::time::Instant::now();
+    let actor = actor_from_headers(&headers);
+    let dry_run = input.dry_run;
+    let opts = sync::SyncOptions {
+        dir: PathBuf::from(input.dir),
+        access_tier: input.access_tier,
+        exclude_prefixes: input.exclude_prefixes,
+        include_index: input.include_index,
+        dry_run,
+    };
+    let scanned = tokio::task::spawn_blocking(move || sync::scan_directory(&opts))
+        .await
+        .map_err(|_| ApiError::Storage(StoreError))?
+        .map_err(|err| match err {
+            sync::SyncError::InvalidInput(msg) | sync::SyncError::Io(msg) => {
+                ApiError::from(Failure::Rejected("invalid_params".into(), msg))
+            }
+            sync::SyncError::Db(db_err) => StoreError::from(db_err).into(),
+        })?;
+
+    let mut changed_proposals = Vec::new();
+    let mut mutated = false;
+    let res = in_project(&w, project, !dry_run, |db| {
+        let ts = now();
+        let outcome =
+            sync::apply_scanned_sync(db, project, &scanned, ts).map_err(|err| match err {
+                sync::SyncError::InvalidInput(msg) | sync::SyncError::Io(msg) => {
+                    ApiError::from(Failure::Rejected("invalid_params".into(), msg))
+                }
+                sync::SyncError::Db(db_err) => StoreError::from(db_err).into(),
+            })?;
+        let elapsed_ms = started.elapsed().as_millis().min(i64::MAX as u128) as i64;
+        if outcome.mutated {
+            let changed_count =
+                (outcome.report.inserted + outcome.report.updated + outcome.report.archived) as i64;
+            let _ = stats::record_event(
+                db,
+                &stats::OwnedNoteEvent {
+                    project,
+                    event_type: "import",
+                    actor_name: actor.clone(),
+                    note_id: None,
+                    query_text: None,
+                    confidence: None,
+                    hit_count: Some(changed_count),
+                    latency_ms: Some(elapsed_ms),
+                    degraded: None,
+                    vector_ms: None,
+                    created_ms: ts,
+                },
+            );
+        }
+        mutated = outcome.mutated;
+        changed_proposals = outcome.changed_proposals;
+        Ok(json!(outcome.report))
+    })?;
+    if mutated {
+        w.history.note_vectors().invalidate_project(project);
+        if !changed_proposals.is_empty() {
+            spawn_background_embed(w.history.clone(), project, changed_proposals);
+        }
     }
     Ok(res)
 }

@@ -3774,3 +3774,593 @@ async fn phase2_item6_metadata_filters_and_mcp_schemas_work_across_search_pack_a
     assert!(Command::parse("note_search", &json!({"projects": [], "query": "x"})).is_err());
     assert!(Command::parse("note_search", &json!({"project": 1, "query": "x", "updated_after": "nope"})).is_err());
 }
+
+fn write_md(root: &Path, rel: &str, content: &str) {
+    let path = root.join(rel);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).unwrap();
+    }
+    std::fs::write(path, content).unwrap();
+}
+
+#[test]
+fn git_sync_first_pass_filters_ignored_dirs_index_exclude_prefix_and_symlinks() {
+    let p = Notes::new();
+    let repo = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    write_md(outside.path(), "escape.md", "# Outside\nMust never be synced.");
+
+    // Ignored directories & files
+    write_md(repo.path(), ".git/HEAD.md", "# Git internal");
+    write_md(repo.path(), ".hidden/secret.md", "# Hidden dir");
+    write_md(repo.path(), ".dotfile.md", "# Hidden file");
+    write_md(repo.path(), "_tools/index.md", "# Tool doc");
+    write_md(repo.path(), "_templates/domain-note.md", "# Template doc");
+    write_md(repo.path(), "_meta/schema.md", "# Meta schema");
+    write_md(repo.path(), "01-people/_index.md", "# Auto-generated index");
+    write_md(repo.path(), "01-people/notes.txt", "Not markdown");
+    write_md(repo.path(), "snapshots/2026-12/old.md", "# Excluded snapshot");
+
+    // Symlink escaping root must be skipped
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(
+        outside.path().join("escape.md"),
+        repo.path().join("01-people/escape-link.md"),
+    )
+    .unwrap();
+
+    // Valid notes (frontmatter title, H1 fallback, and relative markdown link)
+    write_md(
+        repo.path(),
+        "01-people/team.md",
+        "---\ntitle: \"Zespół operacyjny\"\ndomain: \"01-people\"\naccess_tier: \"internal-ops\"\ntags: [\"team\"]\n---\nSee [SOP](../06-sops/dispatch.md).\n",
+    );
+    write_md(
+        repo.path(),
+        "06-sops/dispatch.md",
+        "# Dispatch Procedure\nStep 1: confirm vehicle readiness.\n",
+    );
+
+    let opts = sync::SyncOptions {
+        dir: repo.path().to_path_buf(),
+        access_tier: None,
+        exclude_prefixes: vec!["snapshots/".into()],
+        include_index: false,
+        dry_run: false,
+    };
+
+    let outcome = {
+        let mut db = p.history.db().unwrap();
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).unwrap();
+        let out = sync::sync_directory(&tx, 1, &opts, 1_000).unwrap();
+        tx.commit().unwrap();
+        out
+    };
+
+    assert!(outcome.mutated);
+    assert_eq!(outcome.report.inserted, 2);
+    assert_eq!(outcome.report.updated, 0);
+    assert_eq!(outcome.report.unchanged, 0);
+    assert_eq!(outcome.report.archived, 0);
+    assert_eq!(outcome.report.skipped_tier, 0);
+    assert_eq!(outcome.report.rejected_secret, 0);
+    assert_eq!(
+        outcome.report.inserted_paths,
+        vec!["01-people/team.md", "06-sops/dispatch.md"]
+    );
+    assert_eq!(outcome.changed_proposals.len(), 2);
+
+    // Verify Provenance deserializes cleanly via note_get and FTS + links are indexed.
+    {
+        let db = p.history.db().unwrap();
+        let team_note_id: i64 = db
+            .query_row(
+                "SELECT note FROM current_project_notes WHERE project = 1 AND json_extract(provenance, '$.record_id') = '01-people/team.md'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let got = get(&db, 1, team_note_id, None, false).unwrap().unwrap();
+        assert_eq!(got["title"], "Zespół operacyjny");
+        assert_eq!(got["source"], "git-sync");
+        assert_eq!(got["provenance"]["system"], "git_sync");
+        assert_eq!(got["provenance"]["record_id"], "01-people/team.md");
+        assert_eq!(got["provenance"]["revision"].as_str().unwrap().len(), 64);
+
+        let link_count: i64 = db
+            .query_row(
+                "SELECT count(*) FROM note_links WHERE project = 1 AND from_note = ?1 AND to_note IS NOT NULL",
+                [team_note_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(link_count, 1, "relative markdown link should resolve during sync");
+    }
+
+    // Opting in with --include-index picks up _index.md while keeping the first two unchanged.
+    let opts_with_index = sync::SyncOptions {
+        include_index: true,
+        ..opts
+    };
+    let out2 = {
+        let mut db = p.history.db().unwrap();
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).unwrap();
+        let out = sync::sync_directory(&tx, 1, &opts_with_index, 2_000).unwrap();
+        tx.commit().unwrap();
+        out
+    };
+    assert_eq!(out2.report.inserted, 1);
+    assert_eq!(out2.report.unchanged, 2);
+    assert_eq!(out2.report.inserted_paths, vec!["01-people/_index.md"]);
+}
+
+#[test]
+fn git_sync_second_identical_pass_is_strictly_idempotent() {
+    let p = Notes::new();
+    let repo = tempfile::tempdir().unwrap();
+    write_md(
+        repo.path(),
+        "01-people/roster.md",
+        "---\ntitle: \"Roster\"\naccess_tier: \"internal-ops\"\n---\nTeam roster details.\n",
+    );
+    write_md(
+        repo.path(),
+        "06-sops/closing.md",
+        "---\ntitle: \"Closing SOP\"\naccess_tier: \"internal-ops\"\n---\nEnd of day checklist.\n",
+    );
+
+    let opts = sync::SyncOptions {
+        dir: repo.path().to_path_buf(),
+        access_tier: Some("internal-ops".into()),
+        exclude_prefixes: vec![],
+        include_index: false,
+        dry_run: false,
+    };
+
+    let first = {
+        let mut db = p.history.db().unwrap();
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).unwrap();
+        let out = sync::sync_directory(&tx, 1, &opts, 1_000).unwrap();
+        tx.commit().unwrap();
+        out
+    };
+    assert_eq!(first.report.inserted, 2);
+    assert_eq!(first.changed_proposals.len(), 2);
+
+    let second = {
+        let mut db = p.history.db().unwrap();
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).unwrap();
+        let out = sync::sync_directory(&tx, 1, &opts, 2_000).unwrap();
+        tx.commit().unwrap();
+        out
+    };
+    assert!(!second.mutated);
+    assert_eq!(second.report.inserted, 0);
+    assert_eq!(second.report.updated, 0);
+    assert_eq!(second.report.unchanged, 2);
+    assert_eq!(second.report.archived, 0);
+    assert!(second.changed_proposals.is_empty());
+
+    let db = p.history.db().unwrap();
+    let max_rev: i64 = db
+        .query_row("SELECT max(revision) FROM note_revisions WHERE project = 1", [], |r| r.get(0))
+        .unwrap();
+    let total_revs: i64 = db
+        .query_row("SELECT count(*) FROM note_revisions WHERE project = 1", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(max_rev, 1);
+    assert_eq!(total_revs, 2);
+}
+
+#[test]
+fn git_sync_updates_archives_restores_and_preserves_manual_notes() {
+    let p = Notes::new();
+    // Create a manual (non-sync) note in project 1; sync must NEVER archive or alter it.
+    let manual_prop = p.draft_body("manual-1", "Manual Ops Note", "Handwritten note body.", None);
+    p.approve(1, manual_prop).unwrap();
+
+    let repo = tempfile::tempdir().unwrap();
+    write_md(
+        repo.path(),
+        "06-sops/alpha.md",
+        "---\ntitle: \"Alpha SOP\"\naccess_tier: \"internal-ops\"\n---\nVersion 1.\n",
+    );
+    write_md(
+        repo.path(),
+        "06-sops/beta.md",
+        "---\ntitle: \"Beta SOP\"\naccess_tier: \"internal-ops\"\n---\nBeta body.\n",
+    );
+
+    let opts = sync::SyncOptions {
+        dir: repo.path().to_path_buf(),
+        access_tier: Some("internal-ops".into()),
+        exclude_prefixes: vec![],
+        include_index: false,
+        dry_run: false,
+    };
+
+    let run = |ts: i64| {
+        let mut db = p.history.db().unwrap();
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).unwrap();
+        let out = sync::sync_directory(&tx, 1, &opts, ts).unwrap();
+        tx.commit().unwrap();
+        out
+    };
+
+    let r1 = run(1_000);
+    assert_eq!(r1.report.inserted, 2);
+
+    // Edit alpha.md and delete beta.md
+    write_md(
+        repo.path(),
+        "06-sops/alpha.md",
+        "---\ntitle: \"Alpha SOP\"\naccess_tier: \"internal-ops\"\n---\nVersion 2 updated.\n",
+    );
+    std::fs::remove_file(repo.path().join("06-sops/beta.md")).unwrap();
+
+    let r2 = run(2_000);
+    assert!(r2.mutated);
+    assert_eq!(r2.report.inserted, 0);
+    assert_eq!(r2.report.updated, 1);
+    assert_eq!(r2.report.updated_paths, vec!["06-sops/alpha.md"]);
+    assert_eq!(r2.report.archived, 1);
+    assert_eq!(r2.report.archived_paths, vec!["06-sops/beta.md"]);
+    assert_eq!(r2.changed_proposals.len(), 1);
+
+    {
+        let db = p.history.db().unwrap();
+        let alpha_rev: i64 = db
+            .query_row(
+                "SELECT revision FROM current_project_notes WHERE project = 1 AND json_extract(provenance, '$.record_id') = '06-sops/alpha.md'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(alpha_rev, 2);
+
+        let beta_active: i64 = db
+            .query_row(
+                "SELECT count(*) FROM current_project_notes WHERE project = 1 AND json_extract(provenance, '$.record_id') = '06-sops/beta.md'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(beta_active, 0);
+
+        let manual_active: i64 = db
+            .query_row(
+                "SELECT count(*) FROM current_project_notes WHERE project = 1 AND note = ?1",
+                [manual_prop],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(manual_active, 1, "manual non-sync note must remain active and untouched");
+    }
+
+    // Bring beta.md back on disk -> should create Revision 2 and restore it to current_project_notes!
+    write_md(
+        repo.path(),
+        "06-sops/beta.md",
+        "---\ntitle: \"Beta SOP\"\naccess_tier: \"internal-ops\"\n---\nBeta body restored.\n",
+    );
+    let r3 = run(3_000);
+    assert_eq!(r3.report.inserted, 0);
+    assert_eq!(r3.report.updated, 1);
+    assert_eq!(r3.report.unchanged, 1);
+    assert_eq!(r3.report.archived, 0);
+    assert_eq!(r3.report.updated_paths, vec!["06-sops/beta.md"]);
+
+    let db = p.history.db().unwrap();
+    let beta_rev: i64 = db
+        .query_row(
+            "SELECT revision FROM current_project_notes WHERE project = 1 AND json_extract(provenance, '$.record_id') = '06-sops/beta.md'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(beta_rev, 2);
+}
+
+#[test]
+fn git_sync_enforces_strict_access_tier_isolation_and_fail_closed_untiered() {
+    let p = Notes::new();
+    let repo = tempfile::tempdir().unwrap();
+
+    write_md(
+        repo.path(),
+        "00-exec/CONTEXT.md",
+        "# Exec Hub\nUntiered exec hub must fail closed for internal-ops!\n",
+    );
+    write_md(
+        repo.path(),
+        "00-exec/compensation.md",
+        "---\ntitle: \"Compensation\"\naccess_tier: \"konrad-only\"\n---\nConfidential payroll.\n",
+    );
+    write_md(
+        repo.path(),
+        "01-people/CONTEXT.md",
+        "---\ntitle: \"People Hub\"\naccess_tier: \"internal-ops\"\n---\nTeam operational hub.\n",
+    );
+    write_md(
+        repo.path(),
+        "06-sops/shipping.md",
+        "---\ntitle: \"Shipping SOP\"\naccess_tier: \"internal-ops\"\n---\nOperational shipping steps.\n",
+    );
+    write_md(
+        repo.path(),
+        "04-commerce/untiered.md",
+        "---\ntitle: \"Untiered Doc\"\ndomain: \"04-commerce\"\n---\nMissing access_tier must fail closed.\n",
+    );
+
+    let ops_opts = sync::SyncOptions {
+        dir: repo.path().to_path_buf(),
+        access_tier: Some("internal-ops".into()),
+        exclude_prefixes: vec![],
+        include_index: false,
+        dry_run: false,
+    };
+    let exec_opts = sync::SyncOptions {
+        dir: repo.path().to_path_buf(),
+        access_tier: Some("konrad-only".into()),
+        exclude_prefixes: vec![],
+        include_index: false,
+        dry_run: false,
+    };
+
+    // Sync internal-ops into project 1, konrad-only into project 2
+    let (ops_out, exec_out) = {
+        let mut db = p.history.db().unwrap();
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).unwrap();
+        let o = sync::sync_directory(&tx, 1, &ops_opts, 1_000).unwrap();
+        let e = sync::sync_directory(&tx, 2, &exec_opts, 1_000).unwrap();
+        tx.commit().unwrap();
+        (o, e)
+    };
+
+    assert_eq!(ops_out.report.inserted, 2);
+    assert_eq!(
+        ops_out.report.inserted_paths,
+        vec!["01-people/CONTEXT.md", "06-sops/shipping.md"]
+    );
+    assert_eq!(ops_out.report.skipped_tier, 3);
+    assert_eq!(
+        ops_out.report.skipped_tier_paths,
+        vec![
+            "00-exec/CONTEXT.md",
+            "00-exec/compensation.md",
+            "04-commerce/untiered.md"
+        ]
+    );
+
+    assert_eq!(exec_out.report.inserted, 1);
+    assert_eq!(exec_out.report.inserted_paths, vec!["00-exec/compensation.md"]);
+    assert_eq!(exec_out.report.skipped_tier, 4);
+
+    // Reclassify 06-sops/shipping.md from internal-ops -> konrad-only:
+    // Next internal-ops sync MUST archive it from project 1, and exec sync inserts it into project 2.
+    write_md(
+        repo.path(),
+        "06-sops/shipping.md",
+        "---\ntitle: \"Shipping SOP\"\naccess_tier: \"konrad-only\"\n---\nNow restricted.\n",
+    );
+    let (ops_out2, exec_out2) = {
+        let mut db = p.history.db().unwrap();
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).unwrap();
+        let o = sync::sync_directory(&tx, 1, &ops_opts, 2_000).unwrap();
+        let e = sync::sync_directory(&tx, 2, &exec_opts, 2_000).unwrap();
+        tx.commit().unwrap();
+        (o, e)
+    };
+
+    assert_eq!(ops_out2.report.archived, 1);
+    assert_eq!(ops_out2.report.archived_paths, vec!["06-sops/shipping.md"]);
+    assert_eq!(ops_out2.report.unchanged, 1);
+    assert_eq!(exec_out2.report.inserted, 1);
+    assert_eq!(exec_out2.report.inserted_paths, vec!["06-sops/shipping.md"]);
+}
+
+#[test]
+fn git_sync_rejects_secrets_without_writing_or_archiving_clean_head() {
+    let p = Notes::new();
+    let repo = tempfile::tempdir().unwrap();
+    let fake_secret = "ghp_AbCdEfGhIjKlMnOpQrStUvWxYz0123456789";
+
+    write_md(
+        repo.path(),
+        "06-sops/clean.md",
+        "---\ntitle: \"Clean SOP\"\naccess_tier: \"internal-ops\"\n---\nSafe instructions.\n",
+    );
+    write_md(
+        repo.path(),
+        "06-sops/leaked.md",
+        &format!("---\ntitle: \"Leaked\"\naccess_tier: \"internal-ops\"\n---\nToken: {fake_secret}\n"),
+    );
+
+    let opts = sync::SyncOptions {
+        dir: repo.path().to_path_buf(),
+        access_tier: Some("internal-ops".into()),
+        exclude_prefixes: vec![],
+        include_index: false,
+        dry_run: false,
+    };
+
+    let out1 = {
+        let mut db = p.history.db().unwrap();
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).unwrap();
+        let out = sync::sync_directory(&tx, 1, &opts, 1_000).unwrap();
+        tx.commit().unwrap();
+        out
+    };
+
+    assert_eq!(out1.report.inserted, 1);
+    assert_eq!(out1.report.inserted_paths, vec!["06-sops/clean.md"]);
+    assert_eq!(out1.report.rejected_secret, 1);
+    assert_eq!(out1.report.rejected_secrets.len(), 1);
+    assert_eq!(out1.report.rejected_secrets[0].path, "06-sops/leaked.md");
+    assert!(
+        !out1.report.rejected_secrets[0].reason.contains(fake_secret),
+        "secret rejection message must never echo the secret value"
+    );
+
+    {
+        let db = p.history.db().unwrap();
+        let leaked_rows: i64 = db
+            .query_row(
+                "SELECT count(*) FROM note_proposals WHERE project = 1 AND json_extract(provenance, '$.record_id') = '06-sops/leaked.md'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(leaked_rows, 0, "rejected secret file must never be written to SQLite");
+    }
+
+    // Accidentally add a secret to clean.md: sync rejects the dirty edit and keeps Revision 1 active.
+    write_md(
+        repo.path(),
+        "06-sops/clean.md",
+        &format!("---\ntitle: \"Clean SOP\"\naccess_tier: \"internal-ops\"\n---\napi_key = {fake_secret}\n"),
+    );
+    let out2 = {
+        let mut db = p.history.db().unwrap();
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).unwrap();
+        let out = sync::sync_directory(&tx, 1, &opts, 2_000).unwrap();
+        tx.commit().unwrap();
+        out
+    };
+    assert!(!out2.mutated);
+    assert_eq!(out2.report.rejected_secret, 2);
+    assert_eq!(out2.report.archived, 0);
+
+    let db = p.history.db().unwrap();
+    let (rev, body): (i64, String) = db
+        .query_row(
+            "SELECT revision, body FROM current_project_notes WHERE project = 1 AND json_extract(provenance, '$.record_id') = '06-sops/clean.md'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(rev, 1);
+    assert!(!body.contains(fake_secret));
+}
+
+#[test]
+fn git_sync_dry_run_reports_exact_counts_with_zero_db_mutations_and_cli_parses_flags() {
+    let p = Notes::new();
+    let repo = tempfile::tempdir().unwrap();
+    write_md(
+        repo.path(),
+        "01-people/a.md",
+        "---\ntitle: \"A\"\naccess_tier: \"internal-ops\"\n---\nBody A.\n",
+    );
+    write_md(
+        repo.path(),
+        "01-people/b.md",
+        "---\ntitle: \"B\"\naccess_tier: \"internal-ops\"\n---\nBody B.\n",
+    );
+
+    // 1. Dry run on empty DB: reports 2 inserts, writes 0 rows.
+    let dry_opts = sync::SyncOptions {
+        dir: repo.path().to_path_buf(),
+        access_tier: Some("internal-ops".into()),
+        exclude_prefixes: vec![],
+        include_index: false,
+        dry_run: true,
+    };
+    let dry1 = {
+        let db = p.history.db().unwrap();
+        sync::sync_directory(&db, 1, &dry_opts, 1_000).unwrap()
+    };
+    assert!(!dry1.mutated);
+    assert!(dry1.report.dry_run);
+    assert_eq!(dry1.report.inserted, 2);
+    assert!(dry1.changed_proposals.is_empty());
+    {
+        let db = p.history.db().unwrap();
+        let rows: i64 = db
+            .query_row("SELECT count(*) FROM note_proposals WHERE project = 1", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(rows, 0, "dry-run must perform zero writes");
+    }
+
+    // Real sync seeds A and B.
+    let live_opts = sync::SyncOptions { dry_run: false, ..dry_opts.clone() };
+    {
+        let mut db = p.history.db().unwrap();
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).unwrap();
+        let out = sync::sync_directory(&tx, 1, &live_opts, 2_000).unwrap();
+        tx.commit().unwrap();
+        assert_eq!(out.report.inserted, 2);
+    }
+
+    // Mutate workspace: update A, delete B, add C -> dry-run reports 1 insert, 1 update, 1 archive with zero DB changes.
+    write_md(
+        repo.path(),
+        "01-people/a.md",
+        "---\ntitle: \"A\"\naccess_tier: \"internal-ops\"\n---\nBody A v2.\n",
+    );
+    std::fs::remove_file(repo.path().join("01-people/b.md")).unwrap();
+    write_md(
+        repo.path(),
+        "01-people/c.md",
+        "---\ntitle: \"C\"\naccess_tier: \"internal-ops\"\n---\nBody C.\n",
+    );
+    let dry2 = {
+        let db = p.history.db().unwrap();
+        sync::sync_directory(&db, 1, &dry_opts, 3_000).unwrap()
+    };
+    assert!(!dry2.mutated);
+    assert_eq!(dry2.report.inserted, 1);
+    assert_eq!(dry2.report.updated, 1);
+    assert_eq!(dry2.report.unchanged, 0);
+    assert_eq!(dry2.report.archived, 1);
+    assert_eq!(dry2.report.inserted_paths, vec!["01-people/c.md"]);
+    assert_eq!(dry2.report.updated_paths, vec!["01-people/a.md"]);
+    assert_eq!(dry2.report.archived_paths, vec!["01-people/b.md"]);
+    {
+        let db = p.history.db().unwrap();
+        let active: i64 = db
+            .query_row("SELECT count(*) FROM current_project_notes WHERE project = 1", [], |r| r.get(0))
+            .unwrap();
+        let max_rev: i64 = db
+            .query_row("SELECT max(revision) FROM note_revisions WHERE project = 1", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(active, 2);
+        assert_eq!(max_rev, 1);
+    }
+
+    // 2. CLI parser verification
+    let parsed = sync::parse_cli_args(
+        [
+            "--project",
+            "dmt-brain-ops",
+            "--dir",
+            "/tmp/brain",
+            "--access-tier",
+            "internal-ops",
+            "--exclude-prefix",
+            "snapshots/",
+            "--exclude-prefix",
+            "drafts/",
+            "--include-index",
+            "--dry-run",
+            "--json",
+            "--db",
+            "/tmp/test.sqlite",
+        ]
+        .into_iter()
+        .map(std::ffi::OsString::from),
+    )
+    .unwrap();
+    assert_eq!(parsed.project, "dmt-brain-ops");
+    assert_eq!(parsed.dir, PathBuf::from("/tmp/brain"));
+    assert_eq!(parsed.access_tier.as_deref(), Some("internal-ops"));
+    assert_eq!(parsed.exclude_prefixes, vec!["snapshots/", "drafts/"]);
+    assert!(parsed.include_index);
+    assert!(parsed.dry_run);
+    assert!(parsed.json);
+    assert_eq!(parsed.db_path, Some(PathBuf::from("/tmp/test.sqlite")));
+
+    assert!(sync::parse_cli_args(["--dir", "/tmp/brain"].into_iter().map(std::ffi::OsString::from)).is_err());
+    assert!(sync::parse_cli_args(["--project", "1"].into_iter().map(std::ffi::OsString::from)).is_err());
+    assert!(sync::parse_cli_args(["--project", "1", "--dir", "/tmp", "--bogus"].into_iter().map(std::ffi::OsString::from)).is_err());
+}

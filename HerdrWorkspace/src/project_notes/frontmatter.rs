@@ -3,6 +3,7 @@
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct Frontmatter {
+    pub(crate) title: Option<String>,
     pub(crate) note_type: Option<String>,
     pub(crate) domain: Option<String>,
     pub(crate) status: Option<String>,
@@ -477,6 +478,12 @@ pub(crate) fn parse(body: &str) -> Frontmatter {
         };
 
         match key.as_str() {
+            "title" => {
+                let v = unquote_yaml_scalar(val_stripped);
+                if !v.is_empty() {
+                    out.title = Some(v);
+                }
+            }
             "tags" => {
                 if parse_list_or_scalar(val_stripped, &mut out.tags) {
                     active = Some(ActiveList::Tags);
