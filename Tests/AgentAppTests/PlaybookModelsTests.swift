@@ -189,7 +189,7 @@ struct PlaybookModelsTests {
         Second freeform paragraph without headings.
         [/Matched Playbook]
 
-        [Message from the bot Jarvis, passed on by SwarmHub] ask #42
+        [Message from the bot Jarvis, passed on by SwarmHub]
         Please confirm the invoice total.
         """
         let passed = HerdrPassedOn(delimited)
@@ -259,7 +259,7 @@ struct PlaybookModelsTests {
         ### Rule One (r1)
         Truncated rule without closing tag.
 
-        [Message from the bot Jarvis, passed on by SwarmHub] tell #99
+        [Message from the bot Jarvis, passed on by SwarmHub]
         Build is green.
         """
         #expect(HerdrPassedOn(unclosedBeforeExchange).body == "Build is green.")
