@@ -12,7 +12,7 @@
  *     {"type":"send_result","req_id":"...","ok":true,"msg_id":"...","error":null}
  *
  *   stdin <- Rust supervisor (one JSON object per line):
- *     {"cmd":"send","owner_jid":"...","req_id":"...","chat_jid":"...","body":"...","reply_to":"...","reply_to_sender_jid":"...","reply_to_from_me":false,"reply_to_body":"..."}
+ *     {"cmd":"send","owner_jid":"...","req_id":"...","chat_jid":"...","body":"...","reply_to":"...","reply_to_sender_jid":"...","reply_to_from_me":false,"reply_to_body":"...","file_path":"...","mimetype":"...","file_name":"...","media_kind":"image|document"}
  *     {"cmd":"set_config","ingest_groups":true}
  *     {"cmd":"logout"}
  *     {"cmd":"stop"}
@@ -27,6 +27,13 @@ const DEFAULT_GROUP_LOOKUP_BACKOFF_MS = 60_000;
 const MAX_GROUP_LOOKUP_BACKOFF_MS = 30 * 60_000;
 const MAX_CONCURRENT_GROUP_LOOKUPS = 5;
 const MAX_GROUP_BACKOFF_ENTRIES = 500;
+export const MAX_ATTACHMENT_BYTES = 25 * 1024 * 1024;
+export const IMAGE_MIMETYPES = new Set([
+  "image/jpeg",
+  "image/png",
+  "image/webp",
+  "image/gif",
+]);
 
 export function parseBoolFlag(raw, defaultValue = true) {
   if (raw == null || raw === "") return defaultValue;
@@ -154,6 +161,138 @@ function normalizeTimestampMs(rawTs) {
     : Number(rawTs);
   if (!Number.isFinite(numeric) || numeric <= 0) return Date.now();
   return numeric < 1e12 ? Math.trunc(numeric * 1000) : Math.trunc(numeric);
+}
+
+export function buildSendMessageContent(cmd) {
+  const hasFilePath = typeof cmd?.file_path === "string" && cmd.file_path.trim().length > 0;
+  if (!hasFilePath) {
+    const body = typeof cmd?.body === "string" ? cmd.body : "";
+    if (!body.trim()) {
+      throw new Error("Message body or file_path is required.");
+    }
+    return { text: body };
+  }
+
+  const filePath = cmd.file_path;
+  if (filePath.includes("\0")) {
+    throw new Error("Invalid attachment file_path.");
+  }
+  let stat;
+  try {
+    stat = fs.lstatSync(filePath);
+  } catch (err) {
+    throw new Error(`Attachment file not accessible: ${err?.message || err}`);
+  }
+  if (stat.isSymbolicLink() || !stat.isFile()) {
+    throw new Error("Attachment file_path must point to a regular file.");
+  }
+  if (stat.size <= 0) {
+    throw new Error("Attachment file is empty (0 bytes).");
+  }
+  if (stat.size > MAX_ATTACHMENT_BYTES) {
+    throw new Error("Attachment file exceeds the 25 MiB limit.");
+  }
+
+  const mimetype =
+    typeof cmd.mimetype === "string" && cmd.mimetype.trim()
+      ? cmd.mimetype.trim().toLowerCase()
+      : "application/octet-stream";
+  const fileName =
+    typeof cmd.file_name === "string" && cmd.file_name.trim()
+      ? cmd.file_name.trim()
+      : path.basename(filePath);
+  const caption =
+    typeof cmd.body === "string" && cmd.body.trim().length > 0
+      ? cmd.body
+      : undefined;
+  const sendAsDocument =
+    cmd.media_kind === "document" ||
+    cmd.send_as_document === true ||
+    !IMAGE_MIMETYPES.has(mimetype);
+
+  // Pass `{ url: filePath }` so Baileys streams straight from disk without double-encoding.
+  if (!sendAsDocument) {
+    const content = {
+      image: { url: filePath },
+      mimetype,
+    };
+    if (caption !== undefined) {
+      content.caption = caption;
+    }
+    return content;
+  }
+
+  const content = {
+    document: { url: filePath },
+    mimetype,
+    fileName,
+  };
+  if (caption !== undefined) {
+    content.caption = caption;
+  }
+  return content;
+}
+
+export function buildSendOptions(cmd, ownerJid) {
+  const chatJid = String(cmd?.chat_jid || "");
+  const options = {};
+  if (typeof cmd?.reply_to === "string" && cmd.reply_to.trim()) {
+    const quotedKey = {
+      remoteJid: chatJid,
+      id: cmd.reply_to.trim(),
+      fromMe: Boolean(cmd.reply_to_from_me),
+    };
+    if (chatJid.endsWith("@g.us")) {
+      const participant =
+        typeof cmd.reply_to_sender_jid === "string" && cmd.reply_to_sender_jid.trim()
+          ? cmd.reply_to_sender_jid.trim()
+          : quotedKey.fromMe
+            ? ownerJid || ""
+            : "";
+      if (participant) {
+        quotedKey.participant = participant;
+      }
+    }
+    options.quoted = {
+      key: quotedKey,
+      message: {
+        conversation: typeof cmd.reply_to_body === "string" ? cmd.reply_to_body : "",
+      },
+    };
+  }
+  return options;
+}
+
+export async function executeSendCommand(cmd, { sock, emit }) {
+  const reqId = String(cmd?.req_id || "");
+  try {
+    if (!sock) throw new Error("WhatsApp socket is not connected.");
+    if (!cmd.owner_jid || sock.user?.id !== cmd.owner_jid) {
+      throw new Error("WhatsApp sender identity changed.");
+    }
+    const chatJid = String(cmd.chat_jid || "").trim();
+    if (!chatJid) {
+      throw new Error("Missing destination chat_jid.");
+    }
+    const content = buildSendMessageContent(cmd);
+    const options = buildSendOptions(cmd, sock.user?.id || "");
+    const sent = await sock.sendMessage(chatJid, content, options);
+    emit({
+      type: "send_result",
+      req_id: reqId,
+      ok: true,
+      msg_id: sent?.key?.id || null,
+      error: null,
+    });
+  } catch (err) {
+    emit({
+      type: "send_result",
+      req_id: reqId,
+      ok: false,
+      msg_id: null,
+      error: err?.message || String(err),
+    });
+  }
 }
 
 export function createBridgeController({
@@ -570,55 +709,7 @@ function runCli() {
     }
 
     if (cmd.cmd === "send") {
-      const reqId = String(cmd.req_id || "");
-      try {
-        if (!sock) throw new Error("WhatsApp socket is not connected.");
-        if (!cmd.owner_jid || sock.user?.id !== cmd.owner_jid) {
-          throw new Error("WhatsApp sender identity changed.");
-        }
-        const chatJid = String(cmd.chat_jid || "");
-        const options = {};
-        if (typeof cmd.reply_to === "string" && cmd.reply_to.trim()) {
-          const quotedKey = {
-            remoteJid: chatJid,
-            id: cmd.reply_to.trim(),
-            fromMe: Boolean(cmd.reply_to_from_me),
-          };
-          if (chatJid.endsWith("@g.us")) {
-            const participant =
-              typeof cmd.reply_to_sender_jid === "string" && cmd.reply_to_sender_jid.trim()
-                ? cmd.reply_to_sender_jid.trim()
-                : quotedKey.fromMe
-                  ? sock.user?.id || ""
-                  : "";
-            if (participant) {
-              quotedKey.participant = participant;
-            }
-          }
-          options.quoted = {
-            key: quotedKey,
-            message: {
-              conversation: typeof cmd.reply_to_body === "string" ? cmd.reply_to_body : "",
-            },
-          };
-        }
-        const sent = await sock.sendMessage(chatJid, { text: String(cmd.body || "") }, options);
-        emit({
-          type: "send_result",
-          req_id: reqId,
-          ok: true,
-          msg_id: sent?.key?.id || null,
-          error: null,
-        });
-      } catch (err) {
-        emit({
-          type: "send_result",
-          req_id: reqId,
-          ok: false,
-          msg_id: null,
-          error: err?.message || String(err),
-        });
-      }
+      await executeSendCommand(cmd, { sock, emit });
     } else if (cmd.cmd === "set_config") {
       if (typeof cmd.ingest_groups === "boolean") {
         controller.setIngestGroups(cmd.ingest_groups);

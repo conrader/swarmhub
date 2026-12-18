@@ -1012,15 +1012,47 @@ fn parse_tool_call(name: &str, args: &Value) -> Result<Action, String> {
                 mode: optional_str(args, "mode"),
             },
         },
-        "whatsapp_send" => cli::Ask::Whatsapp {
-            command: crate::whatsapp_integration::Command::Send {
-                account_id: optional_str(args, "account_id"),
-                chat_jid: required_str(args, "chat_jid")?.to_owned(),
-                recipient_name: optional_str(args, "recipient_name"),
-                body: required_str(args, "body")?.to_owned(),
-                reply_to: optional_str(args, "reply_to"),
-            },
-        },
+        "whatsapp_send" => {
+            let chat_jid = required_str(args, "chat_jid")?.to_owned();
+            let body = match args.get("body") {
+                None | Some(Value::Null) => String::new(),
+                Some(Value::String(text)) => text.clone(),
+                Some(_) => return Err("Argument `body` must be a string.".to_owned()),
+            };
+            let file_path = match args.get("file_path") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(path)) if !path.trim().is_empty() => Some(path.clone()),
+                Some(Value::String(_)) => {
+                    return Err("Argument `file_path` must be a non-empty file path.".to_owned());
+                }
+                Some(_) => return Err("Argument `file_path` must be a string.".to_owned()),
+            };
+            let filename = match args.get("filename") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(name)) if !name.trim().is_empty() => Some(name.clone()),
+                Some(Value::String(_)) => {
+                    return Err("Argument `filename` must be a non-empty string.".to_owned());
+                }
+                Some(_) => return Err("Argument `filename` must be a string.".to_owned()),
+            };
+            if body.trim().is_empty() && file_path.is_none() {
+                return Err("whatsapp_send requires `body`, `file_path`, or both.".to_owned());
+            }
+            if filename.is_some() && file_path.is_none() {
+                return Err("Argument `filename` requires `file_path`.".to_owned());
+            }
+            cli::Ask::Whatsapp {
+                command: crate::whatsapp_integration::Command::Send {
+                    account_id: optional_str(args, "account_id"),
+                    chat_jid,
+                    recipient_name: optional_str(args, "recipient_name"),
+                    body,
+                    reply_to: optional_str(args, "reply_to"),
+                    file_path,
+                    filename,
+                },
+            }
+        }
         "telegram_chats" => cli::Ask::Telegram {
             command: crate::telegram_integration::Command::Chats {
                 account_id: optional_str(args, "account_id"),
@@ -2827,10 +2859,57 @@ mod tests {
                     ref chat_jid,
                     ref body,
                     ref reply_to,
+                    ref file_path,
+                    ref filename,
                     ..
                 }
-            }) if chat_jid == "1555@s.whatsapp.net" && body == "Ship it" && reply_to.as_deref() == Some("3EB0MSG2")
+            }) if chat_jid == "1555@s.whatsapp.net"
+                && body == "Ship it"
+                && reply_to.as_deref() == Some("3EB0MSG2")
+                && file_path.is_none()
+                && filename.is_none()
         ));
+        let send_file = parse_tool_call(
+            "whatsapp_send",
+            &json!({
+                "chat_jid": "123456789012345@lid",
+                "file_path": "/tmp/synthetic-report.pdf",
+                "filename": "report.pdf"
+            }),
+        )
+        .unwrap();
+        assert!(matches!(
+            send_file,
+            Action::Bot(cli::Ask::Whatsapp {
+                command: crate::whatsapp_integration::Command::Send {
+                    ref chat_jid,
+                    ref body,
+                    ref file_path,
+                    ref filename,
+                    ..
+                }
+            }) if chat_jid == "123456789012345@lid"
+                && body.is_empty()
+                && file_path.as_deref() == Some("/tmp/synthetic-report.pdf")
+                && filename.as_deref() == Some("report.pdf")
+        ));
+        assert!(
+            parse_tool_call("whatsapp_send", &json!({"chat_jid": "1555@s.whatsapp.net"})).is_err(),
+            "whatsapp_send without body or file_path must fail"
+        );
+        assert!(
+            parse_tool_call(
+                "whatsapp_send",
+                &json!({"chat_jid": "1555@s.whatsapp.net", "body": "Hi", "filename": "x.pdf"}),
+            )
+            .is_err(),
+            "filename without file_path must fail"
+        );
+        let wa_defs = crate::whatsapp_integration::mcp_definitions();
+        let send_def = wa_defs.iter().find(|d| d["name"] == "whatsapp_send").unwrap();
+        assert_eq!(send_def["inputSchema"]["required"], json!(["chat_jid"]));
+        assert!(send_def["inputSchema"]["properties"]["file_path"].is_object());
+        assert!(send_def["inputSchema"]["properties"]["filename"].is_object());
         assert!(parse_tool_call("whatsapp_approve", &json!({"draft_id": "abc"})).is_err());
     }
 

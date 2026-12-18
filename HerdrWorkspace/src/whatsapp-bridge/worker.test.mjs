@@ -1,7 +1,12 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import {
+  buildSendMessageContent,
   createBridgeController,
+  executeSendCommand,
   normalizeChatName,
   parseArgs,
 } from "./worker.mjs";
@@ -421,4 +426,132 @@ test("handleChatsEvent and handleGroupsEvent guard non-string jids and preserve 
     events.filter((e) => e.type === "chat_metadata"),
     [{ type: "chat_metadata", jid: badGroup, name: "Real Group", is_group: true }],
   );
+});
+
+test("executeSendCommand sends PDF documents, images, captions, and @lid/@g.us JIDs cleanly", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "wa-worker-send-"));
+  const pdfPath = path.join(tmpDir, "quarterly-summary.pdf");
+  const pngPath = path.join(tmpDir, "chart.png");
+  const emptyPath = path.join(tmpDir, "empty.pdf");
+  const linkPath = path.join(tmpDir, "link.pdf");
+  fs.writeFileSync(pdfPath, Buffer.from("%PDF-1.4\n%synthetic\n"));
+  fs.writeFileSync(pngPath, Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00]));
+  fs.writeFileSync(emptyPath, Buffer.alloc(0));
+  fs.symlinkSync(pdfPath, linkPath);
+
+  try {
+    const sentCalls = [];
+    const emitted = [];
+    const ownerJid = "15550009999:1@s.whatsapp.net";
+    const sock = {
+      user: { id: ownerJid },
+      async sendMessage(jid, content, options) {
+        sentCalls.push({ jid, content, options });
+        return { key: { id: `wamid.test.${sentCalls.length}` } };
+      },
+    };
+
+    // 1. PDF document without caption to @lid JID
+    await executeSendCommand(
+      {
+        cmd: "send",
+        owner_jid: ownerJid,
+        req_id: "req-pdf",
+        chat_jid: "123456789012345@lid",
+        body: "",
+        file_path: pdfPath,
+        mimetype: "application/pdf",
+        file_name: "summary-2026.pdf",
+      },
+      { sock, emit: (e) => emitted.push(e) },
+    );
+    assert.deepEqual(sentCalls[0], {
+      jid: "123456789012345@lid",
+      content: {
+        document: { url: pdfPath },
+        mimetype: "application/pdf",
+        fileName: "summary-2026.pdf",
+      },
+      options: {},
+    });
+    assert.deepEqual(emitted[0], {
+      type: "send_result",
+      req_id: "req-pdf",
+      ok: true,
+      msg_id: "wamid.test.1",
+      error: null,
+    });
+
+    // 2. PNG image with caption to @s.whatsapp.net JID
+    await executeSendCommand(
+      {
+        cmd: "send",
+        owner_jid: ownerJid,
+        req_id: "req-png",
+        chat_jid: "15550001111@s.whatsapp.net",
+        body: "See attached chart",
+        file_path: pngPath,
+        mimetype: "image/png",
+        file_name: "chart.png",
+      },
+      { sock, emit: (e) => emitted.push(e) },
+    );
+    assert.deepEqual(sentCalls[1], {
+      jid: "15550001111@s.whatsapp.net",
+      content: {
+        image: { url: pngPath },
+        mimetype: "image/png",
+        caption: "See attached chart",
+      },
+      options: {},
+    });
+
+    // 3. Explicit media_kind='document' sends PNG as document to @g.us with reply quote
+    await executeSendCommand(
+      {
+        cmd: "send",
+        owner_jid: ownerJid,
+        req_id: "req-doc-img",
+        chat_jid: "120363000000@g.us",
+        body: "Original uncompressed image",
+        file_path: pngPath,
+        mimetype: "image/png",
+        file_name: "chart-raw.png",
+        media_kind: "document",
+        reply_to: "MSG42",
+        reply_to_sender_jid: "15550002222@s.whatsapp.net",
+        reply_to_from_me: false,
+        reply_to_body: "Send raw PNG please",
+      },
+      { sock, emit: (e) => emitted.push(e) },
+    );
+    assert.deepEqual(sentCalls[2], {
+      jid: "120363000000@g.us",
+      content: {
+        document: { url: pngPath },
+        mimetype: "image/png",
+        fileName: "chart-raw.png",
+        caption: "Original uncompressed image",
+      },
+      options: {
+        quoted: {
+          key: {
+            remoteJid: "120363000000@g.us",
+            id: "MSG42",
+            fromMe: false,
+            participant: "15550002222@s.whatsapp.net",
+          },
+          message: { conversation: "Send raw PNG please" },
+        },
+      },
+    });
+
+    // 4. Reject empty file, symlink, directory, and missing body+file
+    assert.throws(() => buildSendMessageContent({ file_path: emptyPath }), /empty/i);
+    assert.throws(() => buildSendMessageContent({ file_path: linkPath }), /regular file/i);
+    assert.throws(() => buildSendMessageContent({ file_path: tmpDir }), /regular file/i);
+    assert.throws(() => buildSendMessageContent({ body: "   " }), /required/i);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });

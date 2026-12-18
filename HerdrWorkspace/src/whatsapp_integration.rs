@@ -6,8 +6,8 @@ use crate::{
     helpers::{Action, cli as road},
     history::{History, now},
     whatsapp_bridge::{
-        BridgeManager, DeleteUnlinkedOutcome, IngestMessage, ReplyQuote, SendError, UNLINK_WARNING,
-        manager_for, random_hex_id, upsert_message_row,
+        BridgeManager, DeleteUnlinkedOutcome, IngestMessage, OutboundAttachment, ReplyQuote,
+        SendError, UNLINK_WARNING, manager_for, random_hex_id, upsert_message_row,
     },
 };
 use axum::{
@@ -22,8 +22,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
-    fs::File,
+    fs::{self, File, OpenOptions},
     io::{self, Read},
+    os::unix::fs::OpenOptionsExt,
+    path::Path as FsPath,
     sync::{Arc, Mutex, OnceLock},
 };
 
@@ -34,6 +36,8 @@ const DEFAULT_SEARCH_LIMIT: usize = 15;
 const MAX_READ_LIMIT: usize = 50;
 const DEFAULT_READ_LIMIT: usize = 25;
 const MAX_DRAFT_BODY_BYTES: usize = 16 * 1024;
+const MAX_ATTACHMENT_BYTES: u64 = 25 * 1024 * 1024;
+const MAX_ATTACHMENT_FILENAME_CHARS: usize = 180;
 const MAX_LABEL_CHARS: usize = 80;
 const MAX_REPLY_TO_CHARS: usize = 200;
 const DEDUP_WINDOW_MS: i64 = 10 * 60 * 1_000;
@@ -70,7 +74,19 @@ pub(crate) const CLI_USAGE: &str = "WhatsApp:
   swarmhub-herdr whatsapp search QUERY [--account ID] [--chat JID] [--limit N]
   swarmhub-herdr whatsapp read CHAT_JID [--account ID] [--limit N]
   swarmhub-herdr whatsapp draft CHAT_JID BODY [--account ID] [--recipient NAME] [--reply-to MSG_ID] [--mode approval|auto|self_chat]
-  swarmhub-herdr whatsapp send CHAT_JID BODY [--account ID] [--recipient NAME] [--reply-to MSG_ID]";
+  swarmhub-herdr whatsapp send [--account ID] [--recipient NAME] [--reply-to MSG_ID] [--file PATH] [--filename NAME] CHAT_JID [BODY]";
+
+pub(crate) const SEND_CLI_USAGE: &str = "Usage:
+  swarmhub-herdr whatsapp send [--account ID] [--recipient NAME] [--reply-to MSG_ID] [--file PATH] [--filename NAME] CHAT_JID [BODY]
+
+Send a WhatsApp message or file attachment directly (requires 'read_send' or 'send_only' grant):
+  CHAT_JID          Destination JID (e.g. 15551234567@s.whatsapp.net, 123456789012345@lid, or 120363...@g.us)
+  BODY              Message text, or optional caption when --file PATH is provided
+  --file PATH       Attach a local image, PDF, or document (max 25 MiB)
+  --filename NAME   Override the display filename for --file PATH
+  --account ID      WhatsApp account ID or label when multiple accounts are granted
+  --recipient NAME  Optional human-readable recipient or group name
+  --reply-to MSG_ID Optional WhatsApp message ID to quote-reply to";
 
 /// Bot-callable WhatsApp operations. Excludes approve/account management; direct send requires an
 /// explicit `read_send` or `send_only` grant from the operator.
@@ -124,10 +140,17 @@ pub(crate) enum Command {
         chat_jid: String,
         #[serde(default)]
         recipient_name: Option<String>,
+        #[serde(default)]
         body: String,
         /// Optional WhatsApp message ID to quote-reply to.
         #[serde(default)]
         reply_to: Option<String>,
+        /// Optional local file path to attach (images, PDFs, or documents up to 25 MiB).
+        #[serde(default)]
+        file_path: Option<String>,
+        /// Optional display filename override for the attached file.
+        #[serde(default)]
+        filename: Option<String>,
     },
 }
 
@@ -384,6 +407,375 @@ fn validate_reply_to(raw: &str) -> Result<String, String> {
         );
     }
     Ok(trimmed.to_owned())
+}
+
+fn validate_optional_caption(raw: &str) -> Result<String, String> {
+    let normalized = raw.replace("\r\n", "\n");
+    if normalized.trim().is_empty() {
+        return Ok(String::new());
+    }
+    if normalized.len() > MAX_DRAFT_BODY_BYTES {
+        return Err(format!(
+            "Caption must be at most {} bytes.",
+            MAX_DRAFT_BODY_BYTES
+        ));
+    }
+    if normalized
+        .chars()
+        .any(|c| c.is_control() && !matches!(c, '\n' | '\t'))
+    {
+        return Err("Caption contains invalid control characters.".into());
+    }
+    Ok(normalized)
+}
+
+fn validate_explicit_filename(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed == "."
+        || trimmed == ".."
+        || trimmed.chars().count() > MAX_ATTACHMENT_FILENAME_CHARS
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.chars().any(char::is_control)
+    {
+        return Err(format!(
+            "Attachment filename must be 1 to {MAX_ATTACHMENT_FILENAME_CHARS} plain characters without path separators or control characters."
+        ));
+    }
+    Ok(trimmed.to_owned())
+}
+
+fn sanitize_attachment_filename(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .filter(|c| !c.is_control() && *c != '/' && *c != '\\')
+        .take(MAX_ATTACHMENT_FILENAME_CHARS)
+        .collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+        "attachment".to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+fn is_blocked_attachment_path(raw: &str) -> bool {
+    let normalized = raw.trim().replace('\\', "/");
+    let lower = normalized.to_ascii_lowercase();
+    let without_tilde = lower
+        .strip_prefix("~/")
+        .or_else(|| lower.strip_prefix('~'))
+        .unwrap_or(lower.as_str());
+
+    for prefix in [
+        "/etc",
+        "/private/etc",
+        "/proc",
+        "/sys",
+        "/dev",
+        "/system",
+        "/private/var/db/dslocal",
+        "/var/db/dslocal",
+        "/private/var/root",
+        "/var/root",
+        "/root",
+    ] {
+        if lower == prefix || lower.starts_with(&format!("{prefix}/")) {
+            return true;
+        }
+    }
+
+    for fragment in [
+        "/.config/swarmhub-herdr",
+        "/.config/gh/",
+        "/.config/gcloud/",
+        "/library/keychains/",
+    ] {
+        if lower.contains(fragment)
+            || without_tilde.starts_with(fragment.trim_start_matches('/'))
+        {
+            return true;
+        }
+    }
+
+    let segments: Vec<&str> = without_tilde
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .collect();
+    for &seg in &segments {
+        if matches!(
+            seg,
+            ".ssh" | ".aws" | ".gnupg" | ".kube" | ".docker" | "keychains" | "swarmhub-herdr"
+        ) {
+            return true;
+        }
+    }
+
+    if let Some(&base) = segments.last() {
+        if matches!(
+            base,
+            "workspace.sqlite3"
+                | "workspace.sqlite3-wal"
+                | "workspace.sqlite3-shm"
+                | "vault.key"
+                | "creds.json"
+                | "wa-standing-allowlist.json"
+                | "id_rsa"
+                | "id_ed25519"
+                | "id_ecdsa"
+                | "id_dsa"
+                | "authorized_keys"
+                | "known_hosts"
+                | ".npmrc"
+                | ".netrc"
+                | ".pypirc"
+                | "credentials"
+                | "credentials.json"
+                | "secrets.json"
+                | "secrets.yaml"
+                | "secrets.yml"
+                | "secrets.toml"
+                | "shadow"
+                | "passwd"
+                | "master.passwd"
+                | "sudoers"
+                | ".env"
+        ) || base.starts_with(".env.")
+            || base.ends_with(".env")
+            || base.starts_with("id_rsa.")
+            || base.starts_with("id_ed25519.")
+            || base.starts_with("id_ecdsa.")
+            || base.ends_with(".pem")
+            || base.ends_with(".key")
+            || base.ends_with(".p12")
+            || base.ends_with(".pfx")
+            || base.ends_with(".kdbx")
+            || base.ends_with(".keychain")
+            || base.ends_with(".keychain-db")
+            || base.ends_with(".sqlite3")
+            || base.ends_with(".sqlite3-wal")
+            || base.ends_with(".sqlite3-shm")
+        {
+            return true;
+        }
+    }
+
+    false
+}
+
+fn infer_mime_type(path: &FsPath, file_name: &str, head: &[u8]) -> &'static str {
+    let ext = FsPath::new(file_name)
+        .extension()
+        .and_then(|e| e.to_str())
+        .or_else(|| path.extension().and_then(|e| e.to_str()))
+        .map(|s| s.to_ascii_lowercase());
+    let ext_str = ext.as_deref().unwrap_or("");
+
+    // Magic-byte sniffing first.
+    if head.starts_with(b"%PDF-") {
+        return "application/pdf";
+    }
+    if head.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return "image/png";
+    }
+    if head.len() >= 3 && head[0] == 0xFF && head[1] == 0xD8 && head[2] == 0xFF {
+        return "image/jpeg";
+    }
+    if head.starts_with(b"GIF87a") || head.starts_with(b"GIF89a") {
+        return "image/gif";
+    }
+    if head.len() >= 12 && &head[0..4] == b"RIFF" && &head[8..12] == b"WEBP" {
+        return "image/webp";
+    }
+    if head.len() >= 12 && &head[0..4] == b"RIFF" && &head[8..12] == b"WAVE" {
+        return "audio/wav";
+    }
+    if head.len() >= 12 && &head[4..8] == b"ftyp" {
+        return match ext_str {
+            "m4a" => "audio/mp4",
+            "mov" => "video/quicktime",
+            _ => "video/mp4",
+        };
+    }
+    if head.starts_with(b"ID3") {
+        return "audio/mpeg";
+    }
+    if head.starts_with(b"OggS") {
+        return "audio/ogg";
+    }
+    if head.starts_with(b"\x1F\x8B") {
+        return "application/gzip";
+    }
+    if head.starts_with(b"PK\x03\x04")
+        || head.starts_with(b"PK\x05\x06")
+        || head.starts_with(b"PK\x07\x08")
+    {
+        return match ext_str {
+            "docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            "xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            "pptx" => "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+            _ => "application/zip",
+        };
+    }
+
+    // Extension fallback.
+    match ext_str {
+        "pdf" => "application/pdf",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "doc" => "application/msword",
+        "xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        "xls" => "application/vnd.ms-excel",
+        "pptx" => "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        "ppt" => "application/vnd.ms-powerpoint",
+        "txt" | "log" | "md" | "markdown" => "text/plain",
+        "csv" => "text/csv",
+        "json" => "application/json",
+        "xml" => "application/xml",
+        "html" | "htm" => "text/html",
+        "zip" => "application/zip",
+        "gz" | "gzip" => "application/gzip",
+        "tar" => "application/x-tar",
+        "7z" => "application/x-7z-compressed",
+        "mp4" => "video/mp4",
+        "mov" => "video/quicktime",
+        "mp3" => "audio/mpeg",
+        "m4a" => "audio/mp4",
+        "ogg" | "opus" => "audio/ogg",
+        "wav" => "audio/wav",
+        _ => "application/octet-stream",
+    }
+}
+
+fn validate_attachment_file(
+    raw_path: &str,
+    raw_filename: Option<&str>,
+    state_dir: Option<&FsPath>,
+) -> Result<OutboundAttachment, String> {
+    if raw_path.trim().is_empty() {
+        return Err("Attachment file_path must not be empty.".into());
+    }
+    if raw_path.contains('\0') || raw_path.chars().any(char::is_control) {
+        return Err("Attachment file_path contains invalid control characters.".into());
+    }
+    let trimmed = raw_path.trim();
+    if is_blocked_attachment_path(trimmed) {
+        return Err("Attachment path is blocked for security reasons.".into());
+    }
+
+    let explicit_name = match raw_filename {
+        Some(name) => Some(validate_explicit_filename(name)?),
+        None => None,
+    };
+
+    let lmeta = fs::symlink_metadata(FsPath::new(trimmed)).map_err(|err| match err.kind() {
+        io::ErrorKind::NotFound => "Attachment file not found.".to_owned(),
+        io::ErrorKind::PermissionDenied => "Attachment file is not readable.".to_owned(),
+        _ => "Attachment file could not be accessed.".to_owned(),
+    })?;
+    if lmeta.file_type().is_symlink() {
+        return Err("Attachment path must not be a symbolic link.".into());
+    }
+    if !lmeta.is_file() {
+        return Err(
+            "Attachment path must be a regular file (directories, FIFOs, and devices are not allowed)."
+                .into(),
+        );
+    }
+
+    let canonical = fs::canonicalize(FsPath::new(trimmed))
+        .map_err(|_| "Could not resolve attachment file path.".to_owned())?;
+    let canonical_str = canonical
+        .to_str()
+        .ok_or_else(|| "Attachment path must be valid UTF-8.".to_owned())?;
+    if is_blocked_attachment_path(canonical_str) {
+        return Err("Attachment path is blocked for security reasons.".into());
+    }
+    if let Some(sd) = state_dir
+        && let Ok(canon_sd) = fs::canonicalize(sd)
+    {
+        for protected in ["whatsapp", "vault", "browser_box"] {
+            if canonical.starts_with(canon_sd.join(protected)) {
+                return Err("Attachment path is blocked for security reasons.".into());
+            }
+        }
+    }
+
+    // Open with O_NOFOLLOW | O_NONBLOCK to prevent symlink races and FIFO blocking.
+    let mut file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(&canonical)
+        .map_err(|err| match err.kind() {
+            io::ErrorKind::NotFound => "Attachment file not found.".to_owned(),
+            io::ErrorKind::PermissionDenied => "Attachment file is not readable.".to_owned(),
+            _ => "Could not open attachment file.".to_owned(),
+        })?;
+    let meta = file
+        .metadata()
+        .map_err(|_| "Could not inspect attachment file.".to_owned())?;
+    if !meta.is_file() {
+        return Err(
+            "Attachment path must be a regular file (directories, FIFOs, and devices are not allowed)."
+                .into(),
+        );
+    }
+    let size_bytes = meta.len();
+    if size_bytes == 0 {
+        return Err("Attachment file is empty (0 bytes).".into());
+    }
+    if size_bytes > MAX_ATTACHMENT_BYTES {
+        return Err(format!(
+            "Attachment file exceeds the 25 MiB limit ({size_bytes} bytes)."
+        ));
+    }
+
+    let mut head = [0u8; 64];
+    let n = file
+        .read(&mut head)
+        .map_err(|_| "Could not read attachment file.".to_owned())?;
+
+    let file_name = match explicit_name {
+        Some(name) => name,
+        None => {
+            let base = canonical
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("attachment");
+            sanitize_attachment_filename(base)
+        }
+    };
+
+    let mimetype = infer_mime_type(&canonical, &file_name, &head[..n]);
+    let media_type = if matches!(
+        mimetype,
+        "image/jpeg" | "image/png" | "image/webp" | "image/gif"
+    ) {
+        "image"
+    } else {
+        "document"
+    };
+
+    Ok(OutboundAttachment {
+        file_path: canonical_str.to_owned(),
+        mimetype: mimetype.to_owned(),
+        file_name,
+        media_type: media_type.to_owned(),
+        size_bytes,
+    })
+}
+
+fn format_attachment_audit_body(caption: &str, attachment: &OutboundAttachment) -> String {
+    let tag = format!("[{}: {}]", attachment.media_type, attachment.file_name);
+    if caption.is_empty() {
+        tag
+    } else {
+        format!("{caption}\n{tag}")
+    }
 }
 
 fn normalize_dedup_body(body: &str) -> String {
@@ -1397,6 +1789,7 @@ async fn execute_claimed_draft(
     body_override: Option<&str>,
     notify_bot: bool,
     claim_mode: DraftClaimMode,
+    attachment: Option<(&OutboundAttachment, &str)>,
 ) -> Result<OutboundDraft, (StatusCode, String)> {
     let ts = now();
     let (draft, owner, final_body, reply_quote) = {
@@ -1456,7 +1849,11 @@ async fn execute_claimed_draft(
         }
         validate_chat_jid(&existing.chat_jid).map_err(|e| (StatusCode::CONFLICT, e))?;
         let raw_body = body_override.unwrap_or(&existing.body);
-        let final_body = validate_draft_body(raw_body).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+        let final_body = if attachment.is_some() {
+            raw_body.to_owned()
+        } else {
+            validate_draft_body(raw_body).map_err(|e| (StatusCode::BAD_REQUEST, e))?
+        };
         if let Some(ref reply_to) = existing.reply_to {
             validate_reply_to(reply_to).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
         }
@@ -1562,13 +1959,16 @@ async fn execute_claimed_draft(
 
     // A dismissal during dispatch must not suppress the eventual receipt or failure.
     // Only the caller that claimed this pending draft reaches these updates.
+    let wire_body = attachment.map(|(_, caption)| caption).unwrap_or(&final_body);
+    let wire_attachment = attachment.map(|(att, _)| att);
     match bridge
-        .send_message_with_reply(
+        .send_message_with_options(
             &draft.account_id,
             &owner,
             &draft.chat_jid,
-            &final_body,
+            wire_body,
             reply_quote.as_ref(),
+            wire_attachment,
         )
         .await
     {
@@ -1597,6 +1997,26 @@ async fn execute_claimed_draft(
                 ));
             }
             // Record the sent message locally so chat history reflects it immediately.
+            let (stored_body, stored_media_type, stored_raw_json) = match attachment {
+                Some((att, caption)) => {
+                    let display_body = if !caption.is_empty() {
+                        caption.to_owned()
+                    } else {
+                        att.file_name.clone()
+                    };
+                    let meta = json!({
+                        "attachment": {
+                            "file_name": att.file_name,
+                            "mimetype": att.mimetype,
+                            "media_type": att.media_type,
+                            "size_bytes": att.size_bytes,
+                        }
+                    })
+                    .to_string();
+                    (display_body, Some(att.media_type.clone()), Some(meta))
+                }
+                None => (final_body.clone(), None, None),
+            };
             if upsert_message_row(
                 &db,
                 &draft.account_id,
@@ -1608,10 +2028,10 @@ async fn execute_claimed_draft(
                     sender_jid: owner.clone(),
                     sender_name: "Me".into(),
                     from_me: true,
-                    body: final_body.clone(),
-                    media_type: None,
+                    body: stored_body,
+                    media_type: stored_media_type,
                     timestamp_ms: done_ms,
-                    raw_json: None,
+                    raw_json: stored_raw_json,
                 },
                 draft.chat_jid.ends_with("@g.us"),
             )
@@ -1710,6 +2130,7 @@ pub(crate) async fn approve_draft(
         None,
         true,
         DraftClaimMode::Pending,
+        None,
     )
     .await
 }
@@ -1748,6 +2169,7 @@ pub(crate) async fn dispatch_card_approved_drafts(
             None,
             true,
             DraftClaimMode::StagedApproved,
+            None,
         )
         .await
         {
@@ -2517,17 +2939,19 @@ pub(crate) fn mcp_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "whatsapp_send",
-            "description": "Send a plain-text message directly via a connected WhatsApp account granted 'read_send' or 'send_only' to this bot (rate-limited, deduplicated, and audited). Bots with only 'read_draft' must use whatsapp_draft instead.",
+            "description": "Send a message or file attachment (images, PDFs, or documents up to 25 MiB) directly via a connected WhatsApp account granted 'read_send' or 'send_only' to this bot (rate-limited, deduplicated, and audited). Provide `body`, `file_path`, or both (`body` becomes the media caption). Bots with only 'read_draft' must use whatsapp_draft instead.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "chat_jid": { "type": "string", "description": "Destination WhatsApp chat JID (e.g. 15551234567@s.whatsapp.net or 120363...@g.us)." },
-                    "body": { "type": "string", "description": "Exact plain-text message body to send." },
+                    "chat_jid": { "type": "string", "description": "Destination WhatsApp chat JID (e.g. 15551234567@s.whatsapp.net, 123456789012345@lid, or 120363...@g.us)." },
+                    "body": { "type": "string", "description": "Optional plain-text message body or media caption (required when file_path is omitted)." },
+                    "file_path": { "type": "string", "description": "Optional local file path to an image, PDF, or document to attach (max 25 MiB)." },
+                    "filename": { "type": "string", "description": "Optional display filename override for the attached file (defaults to the file's basename)." },
                     "recipient_name": { "type": "string", "description": "Optional human-readable recipient or group name." },
                     "reply_to": { "type": "string", "description": "Optional WhatsApp message ID to quote-reply to." },
                     "account_id": { "type": "string", "description": "Optional WhatsApp account ID or label." }
                 },
-                "required": ["chat_jid", "body"],
+                "required": ["chat_jid"],
                 "additionalProperties": false
             }
         }),
@@ -2919,6 +3343,7 @@ pub(crate) async fn execute_bot_command_for_launch(
                     None,
                     false,
                     DraftClaimMode::Pending,
+                    None,
                 )
                 .await
                 {
@@ -3080,13 +3505,58 @@ pub(crate) async fn execute_bot_command_for_launch(
             recipient_name,
             body,
             reply_to,
+            file_path,
+            filename,
         } => {
             let chat_jid = validate_chat_jid(&chat_jid)?;
-            let body = validate_draft_body(&body)?;
             let reply_to = match reply_to {
                 Some(raw) => Some(validate_reply_to(&raw)?),
                 None => None,
             };
+            let has_file = file_path.is_some();
+            if !has_file && filename.is_some() {
+                return Err("`filename` requires `file_path`.".into());
+            }
+            if !has_file && body.trim().is_empty() {
+                return Err("Provide a non-empty `body` or `file_path` to send.".into());
+            }
+            let validated_body = if has_file {
+                validate_optional_caption(&body)?
+            } else {
+                validate_draft_body(&body)?
+            };
+
+            // Verify direct-send authorization before touching the filesystem (no file-existence oracle).
+            {
+                let db = history
+                    .db()
+                    .map_err(|_| "Could not open workspace history.".to_owned())?;
+                let grant = resolve_bot_grant(
+                    &db,
+                    bot,
+                    account_id.as_deref(),
+                    RequiredCapability::DirectSend,
+                )?;
+                if !grant.allow_groups && chat_is_group(&db, &grant.account_id, &chat_jid) {
+                    return Err(
+                        "Permission denied: group chat sending is disabled for this bot.".into(),
+                    );
+                }
+            }
+
+            let attachment = match file_path.as_deref() {
+                Some(raw_path) => Some(validate_attachment_file(
+                    raw_path,
+                    filename.as_deref(),
+                    history.file().parent(),
+                )?),
+                None => None,
+            };
+            let audit_body = match attachment.as_ref() {
+                Some(att) => format_attachment_audit_body(&validated_body, att),
+                None => validated_body.clone(),
+            };
+
             let draft_id = random_hex_id();
             let ts = now();
 
@@ -3138,7 +3608,7 @@ pub(crate) async fn execute_bot_command_for_launch(
                         bot.name,
                         chat_jid,
                         recipient,
-                        body,
+                        audit_body,
                         reply_to,
                         ts,
                     ],
@@ -3149,6 +3619,7 @@ pub(crate) async fn execute_bot_command_for_launch(
                 (grant, recipient)
             };
 
+            let attachment_arg = attachment.as_ref().map(|att| (att, validated_body.as_str()));
             match execute_claimed_draft(
                 history,
                 bridge,
@@ -3158,21 +3629,37 @@ pub(crate) async fn execute_bot_command_for_launch(
                 None,
                 false,
                 DraftClaimMode::Pending,
+                attachment_arg,
             )
             .await
             {
-                Ok(sent) => Ok(json!({
-                    "draft_id": sent.id,
-                    "account_id": grant.account_id,
-                    "chat_jid": sent.chat_jid,
-                    "recipient_name": resolved_recipient,
-                    "reply_to": sent.reply_to,
-                    "status": sent.status,
-                    "provider_msg_id": sent.provider_msg_id,
-                    "decided_by": sent.decided_by,
-                    "sent_ms": sent.sent_ms,
-                })
-                .to_string()),
+                Ok(sent) => {
+                    let mut out = json!({
+                        "draft_id": sent.id,
+                        "account_id": grant.account_id,
+                        "chat_jid": sent.chat_jid,
+                        "recipient_name": resolved_recipient,
+                        "reply_to": sent.reply_to,
+                        "status": sent.status,
+                        "provider_msg_id": sent.provider_msg_id,
+                        "decided_by": sent.decided_by,
+                        "sent_ms": sent.sent_ms,
+                    });
+                    if let Some(att) = attachment.as_ref()
+                        && let Some(obj) = out.as_object_mut()
+                    {
+                        obj.insert(
+                            "attachment".to_owned(),
+                            json!({
+                                "file_name": att.file_name,
+                                "mimetype": att.mimetype,
+                                "media_type": att.media_type,
+                                "size_bytes": att.size_bytes,
+                            }),
+                        );
+                    }
+                    Ok(out.to_string())
+                }
                 Err((_status, reason)) => {
                     if let Ok(db) = history.db() {
                         let _ = db.execute(
@@ -3194,12 +3681,38 @@ pub(crate) async fn execute_bot_command_for_launch(
 // CLI: `swarmhub-herdr whatsapp chats|search|read|draft`
 // ---------------------------------------------------------------------------
 
+pub(crate) fn cli_help_text(args: &[String]) -> Option<&'static str> {
+    let first = args.first().map(String::as_str)?;
+    if matches!(first, "--help" | "-h" | "help") {
+        return Some(CLI_USAGE);
+    }
+    let has_help = args[1..]
+        .iter()
+        .any(|a| matches!(a.as_str(), "--help" | "-h"));
+    if has_help {
+        return match first {
+            "send" => Some(SEND_CLI_USAGE),
+            "chats" | "search" | "read" | "draft" => Some(CLI_USAGE),
+            _ => None,
+        };
+    }
+    None
+}
+
 pub(crate) fn cli() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().skip(2).collect();
+    if let Some(help) = cli_help_text(&args) {
+        println!("{help}");
+        return Ok(());
+    }
     let command = parse_cli(&args)?;
+    let timeout = match &command {
+        Command::Send { file_path: Some(_), .. } => std::time::Duration::from_secs(150),
+        _ => std::time::Duration::from_secs(60),
+    };
     let said = road::ask(
         Action::Bot(bots::cli::Ask::Whatsapp { command }),
-        std::time::Duration::from_secs(60),
+        timeout,
     )
     .map_err(bots::cli::worded)?;
     println!("{}", said.text);
@@ -3358,6 +3871,8 @@ pub(crate) fn parse_cli(args: &[String]) -> Result<Command, String> {
             let mut account_id = None;
             let mut recipient_name = None;
             let mut reply_to = None;
+            let mut file_path = None;
+            let mut filename = None;
             let mut positional = Vec::new();
             let mut i = 0;
             while i < rest.len() {
@@ -3374,6 +3889,22 @@ pub(crate) fn parse_cli(args: &[String]) -> Result<Command, String> {
                         i += 1;
                         reply_to = Some(rest.get(i).ok_or("Missing value after --reply-to.")?.clone());
                     }
+                    "--file" => {
+                        i += 1;
+                        let v = rest.get(i).ok_or("Missing value after --file.")?;
+                        if v.trim().is_empty() {
+                            return Err("Missing value after --file.".into());
+                        }
+                        file_path = Some(v.clone());
+                    }
+                    "--filename" => {
+                        i += 1;
+                        let v = rest.get(i).ok_or("Missing value after --filename.")?;
+                        if v.trim().is_empty() {
+                            return Err("Missing value after --filename.".into());
+                        }
+                        filename = Some(v.clone());
+                    }
                     other if other.starts_with("--") => {
                         return Err(format!("Unknown flag `{other}`.\n{CLI_USAGE}"));
                     }
@@ -3381,17 +3912,25 @@ pub(crate) fn parse_cli(args: &[String]) -> Result<Command, String> {
                 }
                 i += 1;
             }
-            if positional.len() < 2 {
-                return Err(format!("Provide CHAT_JID and BODY.\n{CLI_USAGE}"));
+            if positional.is_empty() {
+                return Err(format!("Provide CHAT_JID and BODY (or --file PATH).\n{CLI_USAGE}"));
+            }
+            if filename.is_some() && file_path.is_none() {
+                return Err(format!("--filename requires --file PATH.\n{SEND_CLI_USAGE}"));
             }
             let chat_jid = positional.remove(0);
             let body = positional.join(" ");
+            if body.trim().is_empty() && file_path.is_none() {
+                return Err(format!("Provide BODY or --file PATH.\n{SEND_CLI_USAGE}"));
+            }
             Ok(Command::Send {
                 account_id,
                 chat_jid,
                 recipient_name,
                 body,
                 reply_to,
+                file_path,
+                filename,
             })
         }
         _ => Err(CLI_USAGE.into()),
@@ -7018,6 +7557,8 @@ mod tests {
                 recipient_name: Some("Alice".into()),
                 body: "Hello direct".into(),
                 reply_to: Some("MSG1".into()),
+                file_path: None,
+                filename: None,
             }
         );
 
@@ -7032,6 +7573,8 @@ mod tests {
                 recipient_name: None,
                 body: "Blocked direct send".into(),
                 reply_to: None,
+                file_path: None,
+                filename: None,
             },
         )
         .await
@@ -7063,6 +7606,8 @@ mod tests {
                 recipient_name: None,
                 body: "No group access".into(),
                 reply_to: None,
+                file_path: None,
+                filename: None,
             },
         )
         .await
@@ -7111,6 +7656,8 @@ mod tests {
                 recipient_name: Some("Alice".into()),
                 body: "Direct from read_send".into(),
                 reply_to: None,
+                file_path: None,
+                filename: None,
             },
         )
         .await
@@ -7144,6 +7691,8 @@ mod tests {
                 recipient_name: None,
                 body: "Direct 1:1 from send_only".into(),
                 reply_to: None,
+                file_path: None,
+                filename: None,
             },
         )
         .await
@@ -7187,6 +7736,8 @@ mod tests {
                 recipient_name: None,
                 body: "Direct group from send_only".into(),
                 reply_to: None,
+                file_path: None,
+                filename: None,
             },
         )
         .await
@@ -7204,6 +7755,293 @@ mod tests {
                 ("120363000000@g.us".to_owned(), "Direct group from send_only".to_owned()),
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn direct_send_file_attachments_mime_lid_and_validation() {
+        let (_dir, history) = test_history();
+        let files_dir = tempfile::tempdir().unwrap();
+        let pdf_path = files_dir.path().join("synthetic-report.pdf");
+        let png_path = files_dir.path().join("synthetic-chart.png");
+        let empty_path = files_dir.path().join("empty.pdf");
+        let huge_path = files_dir.path().join("oversize.bin");
+        let link_path = files_dir.path().join("symlink.pdf");
+
+        fs::write(&pdf_path, b"%PDF-1.4\n%synthetic test pdf\n").unwrap();
+        fs::write(
+            &png_path,
+            b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01",
+        )
+        .unwrap();
+        fs::write(&empty_path, b"").unwrap();
+        {
+            let f = File::create(&huge_path).unwrap();
+            f.set_len(MAX_ATTACHMENT_BYTES + 1).unwrap();
+        }
+        std::os::unix::fs::symlink(&pdf_path, &link_path).unwrap();
+
+        let factory = MockTransportFactory::new();
+        let bridge = BridgeManager::with_factory(history.clone(), factory.clone());
+        let account_id = "acct-wa-file-send";
+        let sender = make_bot("AttachSender");
+        let drafter = make_bot("AttachDrafter");
+        let reader = make_bot("AttachReader");
+        {
+            let db = history.db().unwrap();
+            insert_account(&db, account_id, true, false);
+            set_grant(&db, account_id, "AttachSender", "read_send", false);
+            set_grant(&db, account_id, "AttachDrafter", "read_draft", false);
+            set_grant(&db, account_id, "AttachReader", "read", false);
+        }
+        bridge.connect(account_id).unwrap();
+        for _ in 0..40 {
+            if factory.wait_for_session(account_id) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(factory.wait_for_session(account_id));
+        bridge.handle_event(
+            account_id,
+            WorkerEvent::Status {
+                status: "connected".into(),
+                jid: Some("15550008888:1@s.whatsapp.net".into()),
+                phone: Some("+15550008888".into()),
+                error: None,
+            },
+            now(),
+        );
+
+        // 1. CLI parsing & help tests
+        assert!(CLI_USAGE.contains("--file PATH"));
+        assert!(CLI_USAGE.contains("--filename NAME"));
+        let send_help = cli_help_text(&["send".into(), "--help".into()]).unwrap();
+        assert!(send_help.contains("--file PATH"));
+        assert!(send_help.contains("--filename NAME"));
+        assert_eq!(
+            parse_cli(&[
+                "send".into(),
+                "--file".into(),
+                pdf_path.to_str().unwrap().into(),
+                "123456789012345@lid".into(),
+            ])
+            .unwrap(),
+            Command::Send {
+                account_id: None,
+                chat_jid: "123456789012345@lid".into(),
+                recipient_name: None,
+                body: String::new(),
+                reply_to: None,
+                file_path: Some(pdf_path.to_str().unwrap().into()),
+                filename: None,
+            }
+        );
+        assert_eq!(
+            parse_cli(&[
+                "send".into(),
+                "15550001234@s.whatsapp.net".into(),
+                "Here".into(),
+                "is".into(),
+                "Q4".into(),
+                "--file".into(),
+                pdf_path.to_str().unwrap().into(),
+                "--filename".into(),
+                "q4-summary.pdf".into(),
+            ])
+            .unwrap(),
+            Command::Send {
+                account_id: None,
+                chat_jid: "15550001234@s.whatsapp.net".into(),
+                recipient_name: None,
+                body: "Here is Q4".into(),
+                reply_to: None,
+                file_path: Some(pdf_path.to_str().unwrap().into()),
+                filename: Some("q4-summary.pdf".into()),
+            }
+        );
+        assert!(parse_cli(&["send".into(), "15550001234@s.whatsapp.net".into()]).is_err());
+
+        // 2. Grant rejection (`read_draft` and `read`)
+        for denied_bot in [&drafter, &reader] {
+            let err = execute_bot_command(
+                &history,
+                &bridge,
+                denied_bot,
+                Command::Send {
+                    account_id: Some(account_id.into()),
+                    chat_jid: "123456789012345@lid".into(),
+                    recipient_name: None,
+                    body: String::new(),
+                    reply_to: None,
+                    file_path: Some(pdf_path.to_str().unwrap().into()),
+                    filename: None,
+                },
+            )
+            .await
+            .unwrap_err();
+            assert!(err.contains("requires 'read_send' or 'send_only'"), "{err}");
+        }
+
+        // 3. Validation failures
+        let missing_both = execute_bot_command(
+            &history,
+            &bridge,
+            &sender,
+            Command::Send {
+                account_id: Some(account_id.into()),
+                chat_jid: "123456789012345@lid".into(),
+                recipient_name: None,
+                body: "   ".into(),
+                reply_to: None,
+                file_path: None,
+                filename: None,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(missing_both.contains("body") && missing_both.contains("file_path"), "{missing_both}");
+
+        for (label, bad_path, expected) in [
+            ("missing file", files_dir.path().join("does-not-exist.pdf").to_str().unwrap().to_owned(), "not found"),
+            ("directory", files_dir.path().to_str().unwrap().to_owned(), "regular file"),
+            ("symlink", link_path.to_str().unwrap().to_owned(), "symbolic link"),
+            ("empty", empty_path.to_str().unwrap().to_owned(), "empty"),
+            ("oversize", huge_path.to_str().unwrap().to_owned(), "25 MiB"),
+            ("ssh key", "~/.ssh/id_rsa".to_owned(), "blocked"),
+            ("vault key", "~/.config/swarmhub-herdr/vault.key".to_owned(), "blocked"),
+            ("etc shadow", "/etc/shadow".to_owned(), "blocked"),
+            ("private etc", "/private/etc/passwd".to_owned(), "blocked"),
+            ("sqlite db", history.file().to_str().unwrap().to_owned(), "blocked"),
+        ] {
+            let err = execute_bot_command(
+                &history,
+                &bridge,
+                &sender,
+                Command::Send {
+                    account_id: Some(account_id.into()),
+                    chat_jid: "123456789012345@lid".into(),
+                    recipient_name: None,
+                    body: String::new(),
+                    reply_to: None,
+                    file_path: Some(bad_path),
+                    filename: None,
+                },
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                err.to_ascii_lowercase().contains(expected),
+                "case `{label}` expected `{expected}`, got `{err}`"
+            );
+        }
+
+        // 4. Successful PDF (no caption, custom filename, @lid JID) + PNG (with caption, default filename)
+        let factory_reply = factory.clone();
+        let responder = tokio::spawn(async move {
+            let mut captured = Vec::new();
+            for idx in 1..=2 {
+                let cmd = factory_reply
+                    .next_command(account_id)
+                    .await
+                    .expect("expected Send command");
+                match cmd {
+                    WorkerCommand::Send {
+                        req_id,
+                        chat_jid,
+                        body,
+                        file_path,
+                        mimetype,
+                        file_name,
+                        media_kind,
+                        ..
+                    } => {
+                        captured.push((chat_jid, body, file_path, mimetype, file_name, media_kind));
+                        factory_reply.emit(
+                            account_id,
+                            WorkerEvent::SendResult {
+                                req_id,
+                                ok: true,
+                                msg_id: Some(format!("wamid.attach.{idx}")),
+                                error: None,
+                            },
+                        );
+                    }
+                    other => panic!("unexpected command: {other:?}"),
+                }
+            }
+            captured
+        });
+
+        let pdf_res_json = execute_bot_command(
+            &history,
+            &bridge,
+            &sender,
+            Command::Send {
+                account_id: Some(account_id.into()),
+                chat_jid: "123456789012345@lid".into(),
+                recipient_name: Some("Synthetic Contact".into()),
+                body: String::new(),
+                reply_to: None,
+                file_path: Some(pdf_path.to_str().unwrap().into()),
+                filename: Some("custom-report.pdf".into()),
+            },
+        )
+        .await
+        .unwrap();
+        let pdf_res: Value = serde_json::from_str(&pdf_res_json).unwrap();
+        assert_eq!(pdf_res["status"], "sent");
+        assert_eq!(pdf_res["chat_jid"], "123456789012345@lid");
+        assert_eq!(pdf_res["attachment"]["mimetype"], "application/pdf");
+        assert_eq!(pdf_res["attachment"]["file_name"], "custom-report.pdf");
+        assert_eq!(pdf_res["attachment"]["media_type"], "document");
+
+        let png_res_json = execute_bot_command(
+            &history,
+            &bridge,
+            &sender,
+            Command::Send {
+                account_id: Some(account_id.into()),
+                chat_jid: "15550001234@s.whatsapp.net".into(),
+                recipient_name: None,
+                body: "Chart caption".into(),
+                reply_to: None,
+                file_path: Some(png_path.to_str().unwrap().into()),
+                filename: None,
+            },
+        )
+        .await
+        .unwrap();
+        let png_res: Value = serde_json::from_str(&png_res_json).unwrap();
+        assert_eq!(png_res["status"], "sent");
+        assert_eq!(png_res["attachment"]["mimetype"], "image/png");
+        assert_eq!(png_res["attachment"]["file_name"], "synthetic-chart.png");
+        assert_eq!(png_res["attachment"]["media_type"], "image");
+
+        let sent = responder.await.unwrap();
+        assert_eq!(sent[0].0, "123456789012345@lid");
+        assert_eq!(sent[0].1, "");
+        assert_eq!(sent[0].3.as_deref(), Some("application/pdf"));
+        assert_eq!(sent[0].4.as_deref(), Some("custom-report.pdf"));
+        assert_eq!(sent[0].5.as_deref(), Some("document"));
+
+        assert_eq!(sent[1].0, "15550001234@s.whatsapp.net");
+        assert_eq!(sent[1].1, "Chart caption");
+        assert_eq!(sent[1].3.as_deref(), Some("image/png"));
+        assert_eq!(sent[1].4.as_deref(), Some("synthetic-chart.png"));
+        assert_eq!(sent[1].5.as_deref(), Some("image"));
+
+        // Verify persisted whatsapp_messages metadata
+        let db = history.db().unwrap();
+        let (stored_body, stored_media, stored_raw): (String, Option<String>, Option<String>) = db
+            .query_row(
+                "SELECT body, media_type, raw_json FROM whatsapp_messages WHERE id = 'wamid.attach.1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(stored_body, "custom-report.pdf");
+        assert_eq!(stored_media.as_deref(), Some("document"));
+        assert!(stored_raw.unwrap().contains("application/pdf"));
     }
 
     #[tokio::test]

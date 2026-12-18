@@ -47,6 +47,7 @@ pub(crate) const UNLINKED_PRUNE_GRACE_MS: i64 = 30_000;
 pub(crate) const UNLINK_WARNING: &str = "Local access retired. Remote logout was not confirmed. Open WhatsApp on your phone and remove this device under Linked devices.";
 const CLEANUP_FAILED: &str = "Local session cleanup failed. Retry logout.";
 const SEND_TIMEOUT: Duration = Duration::from_secs(30);
+const MEDIA_SEND_TIMEOUT: Duration = Duration::from_secs(120);
 const AVAILABILITY_CACHE_TTL: Duration = Duration::from_secs(5);
 const RECONNECT_BACKOFF_SECS: [u64; 5] = [2, 4, 8, 16, 30];
 
@@ -111,6 +112,15 @@ pub(crate) struct ReplyQuote {
     pub body: Option<String>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct OutboundAttachment {
+    pub file_path: String,
+    pub mimetype: String,
+    pub file_name: String,
+    pub media_type: String,
+    pub size_bytes: u64,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum DeleteUnlinkedOutcome {
     Deleted,
@@ -140,6 +150,14 @@ pub(crate) enum WorkerCommand {
         reply_to_from_me: Option<bool>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reply_to_body: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        file_path: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mimetype: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        file_name: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        media_kind: Option<String>,
     },
     SetConfig {
         ingest_groups: bool,
@@ -1065,8 +1083,27 @@ impl BridgeManager {
         body: &str,
         reply_to: Option<&ReplyQuote>,
     ) -> Result<String, SendError> {
-        let (req_id, rx) = self.enqueue_send(account_id, owner_jid, chat_jid, body, reply_to)?;
-        match tokio::time::timeout(SEND_TIMEOUT, rx).await {
+        self.send_message_with_options(account_id, owner_jid, chat_jid, body, reply_to, None)
+            .await
+    }
+
+    pub(crate) async fn send_message_with_options(
+        &self,
+        account_id: &str,
+        owner_jid: &str,
+        chat_jid: &str,
+        body: &str,
+        reply_to: Option<&ReplyQuote>,
+        attachment: Option<&OutboundAttachment>,
+    ) -> Result<String, SendError> {
+        let (req_id, rx) =
+            self.enqueue_send(account_id, owner_jid, chat_jid, body, reply_to, attachment)?;
+        let timeout = if attachment.is_some() {
+            MEDIA_SEND_TIMEOUT
+        } else {
+            SEND_TIMEOUT
+        };
+        match tokio::time::timeout(timeout, rx).await {
             Ok(Ok(result)) => result.map_err(SendError::Unconfirmed),
             Ok(Err(_)) => Err(SendError::Unconfirmed("Bridge disconnected.".into())),
             Err(_) => {
@@ -1084,6 +1121,7 @@ impl BridgeManager {
         chat_jid: &str,
         body: &str,
         reply_to: Option<&ReplyQuote>,
+        attachment: Option<&OutboundAttachment>,
     ) -> Result<(String, oneshot::Receiver<Result<String, String>>), SendError> {
         let _lifecycle = self.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
         let cmd_tx = {
@@ -1122,6 +1160,10 @@ impl BridgeManager {
                 reply_to_sender_jid: reply_to.and_then(|q| q.sender_jid.clone()),
                 reply_to_from_me: reply_to.and_then(|q| q.from_me),
                 reply_to_body: reply_to.and_then(|q| q.body.clone()),
+                file_path: attachment.map(|a| a.file_path.clone()),
+                mimetype: attachment.map(|a| a.mimetype.clone()),
+                file_name: attachment.map(|a| a.file_name.clone()),
+                media_kind: attachment.map(|a| a.media_type.clone()),
             })
             .is_err()
         {
