@@ -41,13 +41,23 @@ impl Protocol {
             Self::Acp => "agy_acp",
         }
     }
+    #[cfg(test)]
     pub(crate) fn open(self, id: u64, cwd: &str, model: Option<&str>) -> Value {
+        self.open_with_mcp(id, cwd, model, &[])
+    }
+    pub(crate) fn open_with_mcp(
+        self,
+        id: u64,
+        cwd: &str,
+        model: Option<&str>,
+        mcp_servers: &[Value],
+    ) -> Value {
         match self {
             Self::Codex => {
                 json!({"id":id,"method":"thread/start","params":{"cwd":cwd,"model":model}})
             }
             Self::Acp => {
-                json!({"jsonrpc":"2.0","id":id,"method":"session/new","params":{"cwd":cwd,"mcpServers":[]}})
+                json!({"jsonrpc":"2.0","id":id,"method":"session/new","params":{"cwd":cwd,"mcpServers":mcp_servers}})
             }
         }
     }
@@ -502,6 +512,17 @@ pub(crate) async fn open_session(
     model: Option<&str>,
     deadline: Instant,
 ) -> io::Result<Value> {
+    open_session_with_mcp(wire, p, cwd, model, &[], deadline).await
+}
+
+pub(crate) async fn open_session_with_mcp(
+    wire: &mut impl Wire,
+    p: Protocol,
+    cwd: &str,
+    model: Option<&str>,
+    mcp_servers: &[Value],
+    deadline: Instant,
+) -> io::Result<Value> {
     let result = timeout_at(deadline, async {
         if p == Protocol::Acp {
             let hello = request(wire, p, json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"clientCapabilities":{}}})).await?;
@@ -509,7 +530,7 @@ pub(crate) async fn open_session(
                 return Err(invalid());
             }
         }
-        request(wire, p, p.open(2, cwd, model)).await
+        request(wire, p, p.open_with_mcp(2, cwd, model, mcp_servers)).await
     }).await??;
     if Instant::now() >= deadline {
         return Err(io::ErrorKind::TimedOut.into());
@@ -624,7 +645,9 @@ impl Direct<'_> {
                     .is_some_and(|probe| probe.observed(self.history));
             let mut db =
                 history::connection(self.history.file()).map_err(|_| Failure::Uncertain)?;
-            let mut tx = db.transaction().map_err(|_| Failure::Uncertain)?;
+            let mut tx = db
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .map_err(|_| Failure::Uncertain)?;
             let current = latest(&tx, &r.logical)
                 .ok()
                 .flatten()
@@ -785,16 +808,23 @@ impl Pending {
         kind: EvidenceKind,
         event: &str,
     ) -> Result<(), Error> {
-        let mut tx = db.transaction()?;
-        // A timed-out client can mark the committed intent lost while the
-        // provider is still answering. Only refresh that exact writer.
+        let mut tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        // A timed-out client or reconciler cutoff can mark the committed intent
+        // uncertain/unconfirmed (or late-ACK acknowledged) while the provider is
+        // still answering. Only refresh that exact writer.
         if let Some(current) = latest(&tx, &self.receipt.logical)?
-            && current.phase == "uncertain"
             && current.epoch == self.receipt.epoch
             && current.attempt == self.receipt.attempt
-            && current.cursor == self.receipt.cursor
         {
-            self.receipt = current;
+            if current.phase == "acknowledged" {
+                self.receipt = current;
+                return Ok(());
+            }
+            if matches!(current.phase.as_str(), "uncertain" | "unconfirmed")
+                && current.cursor == self.receipt.cursor
+            {
+                self.receipt = current;
+            }
         }
         let r = &self.receipt;
         let e = Evidence {
@@ -930,6 +960,35 @@ fn codex_command_string(params: &Value) -> Option<String> {
         .map(str::to_owned)
 }
 
+pub(crate) fn normalize_acp_tool_name(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let is_valid_byte = |b: u8| b.is_ascii_alphanumeric() || b"_.:-".contains(&b);
+    if trimmed.len() <= 256 && trimmed.bytes().all(is_valid_byte) {
+        return Some(trimmed.to_owned());
+    }
+    let mut out = String::with_capacity(trimmed.len().min(256));
+    let mut pending_sep = false;
+    for ch in trimmed.chars() {
+        if ch.is_ascii() && is_valid_byte(ch as u8) {
+            if pending_sep && !out.is_empty() && out.len() < 256 {
+                out.push('_');
+            }
+            pending_sep = false;
+            if out.len() >= 256 {
+                break;
+            }
+            out.push(ch);
+        } else if !out.is_empty() {
+            pending_sep = true;
+        }
+    }
+    let normalized = out.trim_matches('_');
+    (!normalized.is_empty()).then(|| normalized.to_owned())
+}
+
 pub(crate) fn approval_query(
     p: Protocol,
     f: &Value,
@@ -957,26 +1016,44 @@ pub(crate) fn approval_query(
             Some((Provider::Codex, "Write".into(), cwd, input))
         }
         (Protocol::Acp, Some("session/request_permission")) => {
-            let tool = params["toolCall"]["title"]
+            let raw_title = params["toolCall"]["title"]
                 .as_str()
-                .or_else(|| params["toolCall"]["kind"].as_str())
-                .or_else(|| params["tool"].as_str())
                 .map(str::trim)
-                .filter(|s| !s.is_empty())?;
+                .filter(|s| !s.is_empty());
+            let raw_kind = params["toolCall"]["kind"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let raw_tool = params["tool"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let tool = [raw_title, raw_kind, raw_tool]
+                .into_iter()
+                .flatten()
+                .find_map(normalize_acp_tool_name)?;
             let cwd = params["cwd"]
                 .as_str()
                 .or_else(|| params["toolCall"]["cwd"].as_str())
                 .unwrap_or_default()
                 .to_owned();
             let raw_input = &params["toolCall"]["rawInput"];
-            let input = if raw_input.is_object() {
+            let mut input = if raw_input.is_object() {
                 raw_input.clone()
             } else if params.is_object() {
                 params.clone()
             } else {
                 json!({})
             };
-            Some((Provider::AntigravityTool, tool.to_owned(), cwd, input))
+            if let Some(obj) = input.as_object_mut() {
+                if let Some(title) = raw_title {
+                    obj.entry("title".to_owned()).or_insert_with(|| json!(title));
+                }
+                if let Some(kind) = raw_kind {
+                    obj.entry("kind".to_owned()).or_insert_with(|| json!(kind));
+                }
+            }
+            Some((Provider::AntigravityTool, tool, cwd, input))
         }
         _ => None,
     }
@@ -1525,7 +1602,7 @@ fn take(
     let revision = f["revision"].as_i64().ok_or_else(invalid)?;
     let text = f["text"].as_str().ok_or_else(invalid)?;
     let digest = Sha256::digest(text).to_vec();
-    let tx = db.transaction()?;
+    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     if tx.execute(
         "UPDATE dispatch_attempts SET revision=revision+1
          WHERE logical_delivery=?1 AND launch_key=?2 AND provider_session=?3
@@ -1667,6 +1744,39 @@ struct AcpStream {
     turn_id: Option<u64>,
 }
 
+fn clear_session_active_task_on(
+    db: &Connection,
+    key: &str,
+    logical: &str,
+) -> rusqlite::Result<()> {
+    let task_id: Option<i64> = db
+        .query_row(
+            "SELECT MAX(task) FROM dispatch_sections WHERE logical_delivery=?1",
+            [logical],
+            |r| r.get::<_, Option<i64>>(0),
+        )?
+        .or_else(|| {
+            logical
+                .strip_prefix("task:")
+                .and_then(|id| id.parse::<i64>().ok())
+        });
+    if let Some(task) = task_id {
+        history::clear_active_task_up_to_on(db, key, task)?;
+    } else {
+        db.execute("DELETE FROM session_active_task WHERE launch_key=?1", [key])?;
+    }
+    Ok(())
+}
+
+fn clear_session_active_task(db: &mut Connection, key: &str, logical: &str) {
+    let _ = (|| -> rusqlite::Result<()> {
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        clear_session_active_task_on(&tx, key, logical)?;
+        tx.commit()?;
+        Ok(())
+    })();
+}
+
 impl AcpStream {
     fn new(feed_path: std::path::PathBuf) -> Self {
         Self {
@@ -1751,51 +1861,55 @@ impl AcpStream {
         }
         let text = std::mem::take(&mut self.full_reply);
         let trimmed = text.trim();
-        if result["stopReason"] != "end_turn" || trimmed.is_empty() {
-            return;
-        }
+        let publish = result["stopReason"] == "end_turn" && !trimmed.is_empty();
         let _ = (|| -> rusqlite::Result<()> {
             let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-            let task_id: Option<i64> = tx
-                .query_row(
-                    "SELECT task FROM dispatch_sections WHERE logical_delivery=?1 ORDER BY position LIMIT 1",
-                    [logical],
+            if publish {
+                let task_id: Option<i64> = tx
+                    .query_row(
+                        "SELECT task FROM dispatch_sections WHERE logical_delivery=?1 ORDER BY position LIMIT 1",
+                        [logical],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                let covered: bool = if let Some(task) = task_id {
+                    tx.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM task_reply_receipts WHERE task=?1)",
+                        [task],
+                        |r| r.get(0),
+                    )?
+                } else {
+                    false
+                };
+                let event_key = format!("agy-acp:{session}:{turn}");
+                let existing: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM journal WHERE reply_for=?1 AND event_key=?2)",
+                    params![key, event_key],
                     |r| r.get(0),
-                )
-                .optional()?;
-            let covered: bool = if let Some(task) = task_id {
-                tx.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM task_reply_receipts WHERE task=?1)",
-                    [task],
-                    |r| r.get(0),
-                )?
-            } else {
-                false
-            };
-            let event_key = format!("agy-acp:{session}:{turn}");
-            let existing: bool = tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM journal WHERE reply_for=?1 AND event_key=?2)",
-                params![key, event_key],
-                |r| r.get(0),
-            )?;
-            if !covered && !existing {
-                let (saved, _) = history::publish_hook_reply_on(
-                    &tx,
-                    key,
-                    "Antigravity CLI",
-                    trimmed,
-                    Some(&event_key),
-                    None,
                 )?;
-                if saved && let Some(task) = task_id {
-                    tx.execute(
-                        "INSERT OR IGNORE INTO task_reply_receipts(task,reply)
-                         SELECT ?1,id FROM journal WHERE reply_for=?2 AND event_key=?3",
-                        params![task, key, event_key],
+                if !covered && !existing {
+                    let (saved, _) = history::publish_hook_reply_on(
+                        &tx,
+                        key,
+                        "Antigravity CLI",
+                        trimmed,
+                        Some(&event_key),
+                        None,
                     )?;
+                    if saved && let Some(task) = task_id {
+                        tx.execute(
+                            "INSERT OR IGNORE INTO task_reply_receipts(task,reply)
+                             SELECT ?1,id FROM journal WHERE reply_for=?2 AND event_key=?3",
+                            params![task, key, event_key],
+                        )?;
+                    }
                 }
-                tx.commit()?;
             }
+            // Always clear session_active_task on every ACP completion path
+            // (end_turn, cancelled, refusal, denied/empty reply, or already covered)
+            // so person_pending delivery can never wedge.
+            clear_session_active_task_on(&tx, key, logical)?;
+            tx.commit()?;
             Ok(())
         })();
     }
@@ -1840,7 +1954,19 @@ async fn serve_with_approval_socket(
     let feed_path = path.with_file_name("replies.sock");
     let result = run(wire, p, &mut db, listener, key, session, feed_path, approval_socket).await;
     // The pinned session has a single writer. A fatal wire or protocol error
-    // must release its busy state even if the turn was never acknowledged.
+    // must release its busy state and session_active_task even if the turn
+    // was never acknowledged or never published a reply.
+    let active_logical: Option<String> = db
+        .query_row(
+            "SELECT active_logical FROM structured_launches
+             WHERE launch_key=?1 AND provider_session=?2 AND active_logical IS NOT NULL",
+            params![key, session],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if let Some(logical) = active_logical {
+        clear_session_active_task(&mut db, key, &logical);
+    }
     db.execute(
         "UPDATE structured_launches SET active_logical=NULL
          WHERE launch_key=?1 AND provider_session=?2 AND active_logical IS NOT NULL",
@@ -2027,6 +2153,27 @@ async fn run(
                 if is_delta(p, &f, session, t.receipt.turn.as_deref()) {
                     t.record_first_delta(db);
                 }
+                if p == Protocol::Codex
+                    && t.receipt.phase == "accepted"
+                    && f["params"]["threadId"] == session
+                    && matches!(
+                        f["method"].as_str(),
+                        Some(
+                            "item/started"
+                                | "item/completed"
+                                | "item/agentMessage/delta"
+                                | "item/reasoning/summaryTextDelta"
+                                | "item/reasoning/textDelta"
+                                | "item/plan/delta"
+                                | "item/commandExecution/outputDelta"
+                                | "item/fileChange/outputDelta"
+                        )
+                    )
+                    && let Some(active_turn) = t.receipt.turn.clone()
+                    && f["params"]["turnId"].as_str() == Some(active_turn.as_str())
+                {
+                    t.ack(db, &active_turn).await?;
+                }
                 let (turn, interrupted) = match p.event(&f,session,t.id){
                     Event::Accepted(turn)=>{
                         t.evidence(db,&turn,EvidenceKind::Acceptance,"accepted")?;
@@ -2040,13 +2187,14 @@ async fn run(
                             continue;
                         }
                     }
-                    Event::Started(turn) if t.client.is_some()=>{
+                    Event::Started(turn) if t.receipt.phase != "acknowledged" => {
                         if p == Protocol::Acp {
                             if t.transcript_confirmed(db)? { continue; }
                             t.evidence(db,&turn,EvidenceKind::Acceptance,"accepted")?;
                             t.record_accept(db);
                         }
                         if t.receipt.turn.as_ref()==Some(&turn){t.ack(db,&turn).await?}
+                        else if t.started.as_deref() == Some(turn.as_str()) {}
                         else if t.started.replace(turn).is_some(){return Err(invalid().into())}
                         continue;
                     }
@@ -2069,15 +2217,22 @@ async fn run(
                     Event::Failed=>return Err(invalid().into()),
                     _=>continue,
                 };
-                if t.client.is_some() && (p == Protocol::Codex ||
-                    (f["result"]["stopReason"] == "end_turn" && !t.transcript_confirmed(db)?)) {
+                if t.receipt.phase != "acknowledged"
+                    && (p == Protocol::Codex
+                        || (f["result"]["stopReason"] == "end_turn" && !t.transcript_confirmed(db)?))
+                {
                     t.evidence(db,&turn,EvidenceKind::Consumed,"completed")?;
                     if p == Protocol::Acp {
                         t.record_accept(db);
                     }
                 }
+                if p == Protocol::Codex {
+                    t.record_first_delta(db);
+                }
                 if p == Protocol::Acp {
                     acp_stream.on_complete(db, key, session, &t.receipt.logical, &turn, &f["result"]);
+                } else {
+                    clear_session_active_task(db, key, &t.receipt.logical);
                 }
                 if db.execute("UPDATE structured_launches SET active_logical=NULL WHERE launch_key=?1 AND active_logical=?2",params![key,t.receipt.logical])?!=1{return Err(invalid().into())}
                 if let Some(mut c)=t.client.take() && t.receipt.phase=="acknowledged" {
@@ -3452,5 +3607,330 @@ mod tests {
             assert_eq!(receipt(&d).phase, "acknowledged");
         })
         .await;
+    }
+
+    #[test]
+    fn acp_tool_name_normalization_satisfies_approval_contract_and_protects_core_files() {
+        let is_valid = |s: &str| {
+            !s.is_empty()
+                && s.len() <= 256
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"_.:-".contains(&b))
+        };
+
+        assert_eq!(
+            normalize_acp_tool_name("Run command: ls -la /tmp").as_deref(),
+            Some("Run_command:_ls_-la_tmp")
+        );
+        assert_eq!(
+            normalize_acp_tool_name("  write_file  ").as_deref(),
+            Some("write_file")
+        );
+        assert_eq!(normalize_acp_tool_name("   !!!   "), None);
+        let long = format!("run {}", "a".repeat(300));
+        let norm_long = normalize_acp_tool_name(&long).unwrap();
+        assert!(is_valid(&norm_long));
+        assert!(norm_long.len() <= 256);
+
+        let frame = json!({
+            "jsonrpc": "2.0",
+            "id": 77,
+            "method": "session/request_permission",
+            "params": {
+                "sessionId": "acp-s1",
+                "cwd": "/workspace",
+                "toolCall": {
+                    "title": "Run command: echo hi",
+                    "kind": "execute",
+                    "rawInput": {"command": "echo hi"}
+                },
+                "options": [
+                    {"optionId": "once", "kind": "allow_once"},
+                    {"optionId": "deny", "kind": "reject_once"}
+                ]
+            }
+        });
+        let (provider, tool, cwd, input) = approval_query(Protocol::Acp, &frame).unwrap();
+        assert!(matches!(provider, crate::approvals::Provider::AntigravityTool));
+        assert_eq!(tool, "Run_command:_echo_hi");
+        assert!(is_valid(&tool));
+        assert_eq!(cwd, "/workspace");
+        assert_eq!(input["title"], "Run command: echo hi");
+        assert_eq!(input["kind"], "execute");
+        assert_eq!(input["command"], "echo hi");
+
+        // Punctuation-only title falls back to `kind`.
+        let fallback_frame = json!({
+            "jsonrpc": "2.0",
+            "id": 78,
+            "method": "session/request_permission",
+            "params": {
+                "sessionId": "acp-s1",
+                "toolCall": {
+                    "title": "!!!",
+                    "kind": "execute",
+                    "rawInput": {"command": "touch /protected/core-files/x"}
+                }
+            }
+        });
+        let (_, fb_tool, fb_cwd, fb_input) = approval_query(Protocol::Acp, &fallback_frame).unwrap();
+        assert_eq!(fb_tool, "execute");
+        assert!(is_valid(&fb_tool));
+        assert!(denies_readonly_core_files_frame(
+            Protocol::Acp,
+            &fallback_frame,
+            &fb_tool,
+            &fb_cwd,
+            &fb_input,
+            &["/protected/core-files".to_owned()],
+        ));
+    }
+
+    #[tokio::test]
+    async fn acp_completion_and_error_always_clear_session_active_task_and_active_logical() {
+        let dir = tempfile::tempdir().unwrap();
+        let history = History::open_at(&dir.path().join("workspace")).unwrap();
+        let (launch_task, key) = history
+            .start_launch("core", "bot", "first", None, "{}", "")
+            .unwrap()
+            .unwrap();
+        let a: Terminal = serde_json::from_value(json!({
+            "address": "t1", "created_ms": 12, "state": "live", "name": "bot",
+            "template": "antigravity", "labels": {"swarmhub.launch": key}
+        }))
+        .unwrap();
+        history.finish(launch_task, history::State::Sent, None, Some(&a)).unwrap();
+        let (t1, _) = history.start_task("core", &a, "Prompt one", None, false, &[]).unwrap();
+        let (t2, _) = history.start_task("core", &a, "Prompt two", None, false, &[]).unwrap();
+        let (t3, _) = history.start_task("core", &a, "Prompt three", None, false, &[]).unwrap();
+        Protocol::Acp.pin(&history.db().unwrap(), &key).unwrap();
+
+        let (out, mut frames) = mpsc::channel(8);
+        let (replies, input) = mpsc::channel(8);
+        let server = serve(Fixture(out, input), Protocol::Acp, history.file(), &key, "acp-clear");
+        let client = async {
+            bind(&history, &a, &key).await.unwrap();
+
+            let active_task = || -> Option<i64> {
+                history
+                    .db()
+                    .unwrap()
+                    .query_row(
+                        "SELECT task_id FROM session_active_task WHERE launch_key=?1",
+                        [&key],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .unwrap()
+            };
+            let active_logical = || -> Option<String> {
+                history
+                    .db()
+                    .unwrap()
+                    .query_row(
+                        "SELECT active_logical FROM structured_launches WHERE launch_key=?1",
+                        [&key],
+                        |r| r.get(0),
+                    )
+                    .unwrap()
+            };
+
+            // 1. Non-end_turn (`refusal`) clears session_active_task and active_logical.
+            history.set_active_task(&key, t1, false).unwrap();
+            let d1 = route(&history, &a, Some(t1)).unwrap().unwrap();
+            let r1 = async {
+                let frame = frames.recv().await.unwrap();
+                let id = frame["id"].as_u64().unwrap();
+                replies
+                    .send(json!({"jsonrpc":"2.0","id":id,"result":{"stopReason":"refusal"}}))
+                    .await
+                    .unwrap();
+            };
+            let _ = tokio::join!(d1.submit(&a, "Prompt one", None), r1);
+            let probe = json!({"jsonrpc":"2.0","id":901,"method":"probe"});
+            replies.send(probe.clone()).await.unwrap();
+            assert_eq!(frames.recv().await.unwrap(), Protocol::Acp.deny(&probe));
+            assert_eq!(active_task(), None);
+            assert_eq!(active_logical(), None);
+
+            // 2. `end_turn` with empty/whitespace reply still clears session_active_task and active_logical.
+            history.set_active_task(&key, t2, false).unwrap();
+            let d2 = route(&history, &a, Some(t2)).unwrap().unwrap();
+            let r2 = async {
+                let frame = frames.recv().await.unwrap();
+                let id = frame["id"].as_u64().unwrap();
+                replies
+                    .send(json!({
+                        "jsonrpc":"2.0","method":"session/update",
+                        "params":{"sessionId":"acp-clear","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"   \n  "}}}
+                    }))
+                    .await
+                    .unwrap();
+                replies
+                    .send(json!({"jsonrpc":"2.0","id":id,"result":{"stopReason":"end_turn"}}))
+                    .await
+                    .unwrap();
+            };
+            tokio::join!(d2.submit(&a, "Prompt two", None), r2).0.unwrap();
+            let probe2 = json!({"jsonrpc":"2.0","id":902,"method":"probe"});
+            replies.send(probe2.clone()).await.unwrap();
+            assert_eq!(frames.recv().await.unwrap(), Protocol::Acp.deny(&probe2));
+            assert_eq!(active_task(), None);
+            assert_eq!(active_logical(), None);
+
+            // 3. Fatal protocol error mid-turn clears session_active_task and active_logical on exit.
+            history.set_active_task(&key, t3, false).unwrap();
+            let d3 = route(&history, &a, Some(t3)).unwrap().unwrap();
+            let r3 = async {
+                let frame = frames.recv().await.unwrap();
+                let id = frame["id"].as_u64().unwrap();
+                replies
+                    .send(json!({"jsonrpc":"2.0","id":id,"error":{"code":-32000,"message":"boom"}}))
+                    .await
+                    .unwrap();
+            };
+            let _ = tokio::join!(d3.submit(&a, "Prompt three", None), r3);
+            drop(replies);
+        };
+        let (exit, ()) = timeout(Duration::from_secs(10), async { tokio::join!(server, client) })
+            .await
+            .unwrap();
+        assert!(exit.is_err());
+
+        let db = history.db().unwrap();
+        let remaining_task: Option<i64> = db
+            .query_row(
+                "SELECT task_id FROM session_active_task WHERE launch_key=?1",
+                [&key],
+                |r| r.get(0),
+            )
+            .optional()
+            .unwrap();
+        let remaining_logical: Option<String> = db
+            .query_row(
+                "SELECT active_logical FROM structured_launches WHERE launch_key=?1",
+                [&key],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(remaining_task, None);
+        assert_eq!(remaining_logical, None);
+    }
+
+    #[tokio::test]
+    async fn codex_rpc_acks_and_records_telemetry_when_turn_started_races_or_is_absent() {
+        let dir = tempfile::tempdir().unwrap();
+        let history = History::open_at(&dir.path().join("workspace")).unwrap();
+        let (launch_task, key) = history
+            .start_launch("core", "bot", "first", None, "{}", "")
+            .unwrap()
+            .unwrap();
+        let a: Terminal = serde_json::from_value(json!({
+            "address": "t1", "created_ms": 12, "state": "live", "name": "bot",
+            "template": "codex", "labels": {"swarmhub.launch": key}
+        }))
+        .unwrap();
+        history.finish(launch_task, history::State::Sent, None, Some(&a)).unwrap();
+        let (t1, _) = history.start_task("core", &a, "Prompt one", None, false, &[]).unwrap();
+        let (t2, _) = history.start_task("core", &a, "Prompt two", None, false, &[]).unwrap();
+        Protocol::Codex.pin(&history.db().unwrap(), &key).unwrap();
+
+        let (out, mut frames) = mpsc::channel(8);
+        let (replies, input) = mpsc::channel(8);
+        let server = serve(Fixture(out, input), Protocol::Codex, history.file(), &key, "cdx-s1");
+        let client = async {
+            bind(&history, &a, &key).await.unwrap();
+
+            // 1. Early `turn/completed` arrives BEFORE `turn/start` response (and no `turn/started`).
+            history.set_active_task(&key, t1, false).unwrap();
+            let d1 = route(&history, &a, Some(t1)).unwrap().unwrap();
+            let r1 = async {
+                let frame = frames.recv().await.unwrap();
+                let id = frame["id"].as_u64().unwrap();
+                replies
+                    .send(json!({
+                        "method": "turn/completed",
+                        "params": {"threadId": "cdx-s1", "turn": {"id": "turn-race", "status": "completed"}}
+                    }))
+                    .await
+                    .unwrap();
+                replies
+                    .send(json!({"id": id, "result": {"turn": {"id": "turn-race"}}}))
+                    .await
+                    .unwrap();
+            };
+            tokio::join!(d1.submit(&a, "Prompt one", None), r1).0.unwrap();
+            let probe1 = json!({"id": 801, "method": "probe"});
+            replies.send(probe1.clone()).await.unwrap();
+            assert_eq!(frames.recv().await.unwrap(), Protocol::Codex.deny(&probe1));
+
+            // 2. `turn/start` response followed by item delta (no `turn/started`) then `turn/completed`.
+            history.set_active_task(&key, t2, false).unwrap();
+            let d2 = route(&history, &a, Some(t2)).unwrap().unwrap();
+            let r2 = async {
+                let frame = frames.recv().await.unwrap();
+                let id = frame["id"].as_u64().unwrap();
+                replies
+                    .send(json!({"id": id, "result": {"turn": {"id": "turn-no-start"}}}))
+                    .await
+                    .unwrap();
+                replies
+                    .send(json!({
+                        "method": "item/agentMessage/delta",
+                        "params": {"threadId": "cdx-s1", "turnId": "turn-no-start", "delta": "hi"}
+                    }))
+                    .await
+                    .unwrap();
+                replies
+                    .send(json!({
+                        "method": "turn/completed",
+                        "params": {"threadId": "cdx-s1", "turn": {"id": "turn-no-start", "status": "completed"}}
+                    }))
+                    .await
+                    .unwrap();
+            };
+            tokio::join!(d2.submit(&a, "Prompt two", None), r2).0.unwrap();
+            let probe2 = json!({"id": 802, "method": "probe"});
+            replies.send(probe2.clone()).await.unwrap();
+            assert_eq!(frames.recv().await.unwrap(), Protocol::Codex.deny(&probe2));
+            drop(replies);
+        };
+        let (exit, ()) = timeout(Duration::from_secs(10), async { tokio::join!(server, client) })
+            .await
+            .unwrap();
+        assert!(exit.is_err());
+
+        let db = history.db().unwrap();
+        for task in [t1, t2] {
+            let logical = format!("task:{task}");
+            let r = latest(&db, &logical).unwrap().unwrap();
+            assert_eq!(r.phase, "acknowledged", "logical={logical}");
+            let (accept_ms, first_delta_ms): (Option<i64>, Option<i64>) = db
+                .query_row(
+                    "SELECT claim_to_accept_ms, time_to_first_delta_ms FROM dispatch_telemetry WHERE logical_delivery=?1 AND attempt=?2",
+                    params![logical, r.attempt],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .unwrap();
+            assert!(accept_ms.is_some(), "missing accept_ms for {logical}");
+            assert!(first_delta_ms.is_some(), "missing first_delta_ms for {logical}");
+        }
+        let remaining_task: Option<i64> = db
+            .query_row(
+                "SELECT task_id FROM session_active_task WHERE launch_key=?1",
+                [&key],
+                |r| r.get(0),
+            )
+            .optional()
+            .unwrap();
+        let remaining_logical: Option<String> = db
+            .query_row(
+                "SELECT active_logical FROM structured_launches WHERE launch_key=?1",
+                [&key],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(remaining_task, None);
+        assert_eq!(remaining_logical, None);
     }
 }

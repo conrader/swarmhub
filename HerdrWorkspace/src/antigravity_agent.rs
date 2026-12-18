@@ -242,6 +242,20 @@ pub fn launch() -> Result<(), Error> {
     }
     let core_files = crate::service::core_files_directory();
     if pinned_protocol.is_some() {
+        let spool = env::var(crate::helpers::SPOOL_ENV)
+            .ok()
+            .filter(|s| !s.is_empty());
+        let acp_mcp = if !review_helper && env::var("SWARMHUB_DISABLE_MCP").as_deref() != Ok("1") {
+            acp::mcp_servers(
+                path,
+                &journal,
+                &key,
+                spool.as_deref(),
+                crate::browser_box::browser_for(&journal, &key),
+            )
+        } else {
+            Vec::new()
+        };
         return acp::launch(
             cmd,
             &journal,
@@ -251,6 +265,9 @@ pub fn launch() -> Result<(), Error> {
                 core_files: core_files.as_deref(),
                 auto_mode,
                 workspace_approvals,
+                mcp_servers: &acp_mcp,
+                session_env: Some((&journal, &key)),
+                helper_spool: spool.as_deref(),
             },
         );
     }

@@ -477,27 +477,55 @@ pub(crate) fn reconcile(db: &mut Connection, now: i64) -> rusqlite::Result<Recon
     let mut report = ReconcileReport::default();
 
     // 1. Late-ACK repair from matching `task_reply_receipts` rows.
-    // Restrict strictly to `uncertain`/`unconfirmed` rows so periodic reconcile never
-    // bumps revision/phase out from under an active `serve::run` single writer.
+    // Repairs `uncertain`/`unconfirmed` rows AND any orphaned `submitting`/`accepted` rows
+    // that already have a published reply receipt and are no longer `active_logical` in
+    // `structured_launches` (so periodic reconcile never races with an active `serve::run`).
     let has_receipts: bool = db.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='task_reply_receipts')",
         [],
         |r| r.get(0),
     )?;
+    let has_structured_launches: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='structured_launches')",
+        [],
+        |r| r.get(0),
+    )?;
     if has_receipts {
+        let query = if has_structured_launches {
+            "SELECT a.logical_delivery, r.task, r.reply
+             FROM dispatch_attempts a
+             JOIN dispatch_sections s ON s.logical_delivery = a.logical_delivery
+             JOIN task_reply_receipts r ON r.task = s.task
+             WHERE (
+                 a.phase IN ('uncertain','unconfirmed')
+                 OR (
+                     a.phase IN ('submitting','accepted')
+                     AND EXISTS(
+                         SELECT 1 FROM structured_launches sl
+                         WHERE sl.launch_key = a.launch_key
+                           AND (sl.active_logical IS NULL OR sl.active_logical != a.logical_delivery)
+                     )
+                 )
+             )
+               AND NOT EXISTS(
+                   SELECT 1 FROM dispatch_attempts b
+                   WHERE b.logical_delivery=a.logical_delivery AND b.attempt>a.attempt
+               )
+             ORDER BY a.logical_delivery ASC, r.reply ASC"
+        } else {
+            "SELECT a.logical_delivery, r.task, r.reply
+             FROM dispatch_attempts a
+             JOIN dispatch_sections s ON s.logical_delivery = a.logical_delivery
+             JOIN task_reply_receipts r ON r.task = s.task
+             WHERE a.phase IN ('uncertain','unconfirmed')
+               AND NOT EXISTS(
+                   SELECT 1 FROM dispatch_attempts b
+                   WHERE b.logical_delivery=a.logical_delivery AND b.attempt>a.attempt
+               )
+             ORDER BY a.logical_delivery ASC, r.reply ASC"
+        };
         let matches: Vec<(String, i64, i64)> = {
-            let mut stmt = db.prepare(
-                "SELECT a.logical_delivery, r.task, r.reply
-                 FROM dispatch_attempts a
-                 JOIN dispatch_sections s ON s.logical_delivery = a.logical_delivery
-                 JOIN task_reply_receipts r ON r.task = s.task
-                 WHERE a.phase IN ('uncertain','unconfirmed')
-                   AND NOT EXISTS(
-                       SELECT 1 FROM dispatch_attempts b
-                       WHERE b.logical_delivery=a.logical_delivery AND b.attempt>a.attempt
-                   )
-                 ORDER BY a.logical_delivery ASC, r.reply ASC",
-            )?;
+            let mut stmt = db.prepare(query)?;
             let mut seen = std::collections::HashSet::new();
             let mut rows = Vec::new();
             for row in stmt.query_map([], |row| {
@@ -516,27 +544,36 @@ pub(crate) fn reconcile(db: &mut Connection, now: i64) -> rusqlite::Result<Recon
         };
         for (logical, task, reply_id) in matches {
             let mut tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-            if let Some(r) = latest(&tx, &logical)?
-                && matches!(r.phase.as_str(), "uncertain" | "unconfirmed")
-            {
-                let fallback_turn = format!("reply:{reply_id}");
-                let turn = r.turn.as_deref().unwrap_or(&fallback_turn);
-                let event = format!("reply:{reply_id}");
-                let ev = Evidence {
-                    logical: &r.logical,
-                    launch: &r.launch,
-                    session: &r.session,
-                    turn,
-                    attempt: r.attempt,
-                    epoch: r.epoch,
-                    digest: &r.digest,
-                    event: &event,
-                    cursor: r.cursor + 1,
-                    kind: EvidenceKind::Reply(task),
-                };
-                if advance(&mut tx, &r, Change::Evidence(ev), now)? {
-                    tx.commit()?;
-                    report.late_acks += 1;
+            if let Some(r) = latest(&tx, &logical)? {
+                let eligible = matches!(r.phase.as_str(), "uncertain" | "unconfirmed")
+                    || (has_structured_launches
+                        && matches!(r.phase.as_str(), "submitting" | "accepted")
+                        && tx.query_row(
+                            "SELECT EXISTS(SELECT 1 FROM structured_launches
+                             WHERE launch_key=?1 AND (active_logical IS NULL OR active_logical != ?2))",
+                            params![r.launch, r.logical],
+                            |row| row.get::<_, bool>(0),
+                        )?);
+                if eligible {
+                    let fallback_turn = format!("reply:{reply_id}");
+                    let turn = r.turn.as_deref().unwrap_or(&fallback_turn);
+                    let event = format!("reply:{reply_id}");
+                    let ev = Evidence {
+                        logical: &r.logical,
+                        launch: &r.launch,
+                        session: &r.session,
+                        turn,
+                        attempt: r.attempt,
+                        epoch: r.epoch,
+                        digest: &r.digest,
+                        event: &event,
+                        cursor: r.cursor + 1,
+                        kind: EvidenceKind::Reply(task),
+                    };
+                    if advance(&mut tx, &r, Change::Evidence(ev), now)? {
+                        tx.commit()?;
+                        report.late_acks += 1;
+                    }
                 }
             }
         }
@@ -983,5 +1020,62 @@ mod tests {
         let rep_prior = reconcile(&mut db, 10_001).unwrap();
         assert_eq!(rep_prior.cutoffs, 1);
         assert_eq!(latest(&db, "task:201").unwrap().unwrap().phase, "unconfirmed");
+    }
+
+    #[test]
+    fn reconcile_repairs_orphaned_accepted_attempt_while_leaving_active_logical_alone() {
+        let mut db = test_db();
+        db.execute_batch(
+            "CREATE TABLE task_reply_receipts(task INTEGER PRIMARY KEY, reply INTEGER NOT NULL);",
+        )
+        .unwrap();
+
+        for (task, logical, turn) in [
+            (301_i64, "task:301", "t-active"),
+            (302_i64, "task:302", "t-orphan"),
+        ] {
+            let mut tx = db.transaction().unwrap();
+            let sections = [Section { task, outbox: None }];
+            let r = req(logical, &sections, 1, 5_000);
+            assert_eq!(enqueue(&mut tx, &r, 100).unwrap(), Admission::Created);
+            let cur = latest(&tx, logical).unwrap().unwrap();
+            assert!(advance(&mut tx, &cur, Change::Reserve, 101).unwrap());
+            let cur = latest(&tx, logical).unwrap().unwrap();
+            assert!(advance(&mut tx, &cur, Change::Intent, 102).unwrap());
+            let cur = latest(&tx, logical).unwrap().unwrap();
+            let acc = Evidence {
+                logical: &cur.logical,
+                launch: &cur.launch,
+                session: &cur.session,
+                turn,
+                attempt: cur.attempt,
+                epoch: cur.epoch,
+                digest: &cur.digest,
+                event: "accepted",
+                cursor: cur.cursor + 1,
+                kind: EvidenceKind::Acceptance,
+            };
+            assert!(advance(&mut tx, &cur, Change::Evidence(acc), 103).unwrap());
+            tx.commit().unwrap();
+        }
+
+        // task:301 is still active on launch `l`; give task:302 a distinct orphaned launch.
+        db.execute(
+            "UPDATE dispatch_attempts SET launch_key='l-orphan' WHERE logical_delivery='task:302'",
+            [],
+        )
+        .unwrap();
+        db.execute_batch(
+            "INSERT INTO structured_launches(launch_key, turn_transport, endpoint, provider_session, active_logical)
+             VALUES ('l', 'codex_rpc', '/tmp/a.sock', 's', 'task:301'),
+                    ('l-orphan', 'codex_rpc', '/tmp/o.sock', 's', NULL);
+             INSERT INTO task_reply_receipts(task, reply) VALUES (301, 601), (302, 602);",
+        )
+        .unwrap();
+
+        let rep = reconcile(&mut db, 500).unwrap();
+        assert_eq!(rep.late_acks, 1);
+        assert_eq!(latest(&db, "task:301").unwrap().unwrap().phase, "accepted");
+        assert_eq!(latest(&db, "task:302").unwrap().unwrap().phase, "acknowledged");
     }
 }
