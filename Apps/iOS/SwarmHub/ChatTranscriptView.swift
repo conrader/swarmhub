@@ -2,6 +2,7 @@ import SwiftUI
 
 struct ChatTranscriptView: View {
     let chat: MobileStore.Chat
+    var connection: UUID? = nil
     var draftIsEmpty: Bool? = nil
     var heldBurst: MobileStore.HeldBurst? = nil
     let loadOlder: () -> Void
@@ -151,6 +152,8 @@ struct ChatTranscriptView: View {
                                      exchangeReceiver: exchangeReceiver,
                                      exchangeOpen: openExchangeIDs.contains(line.displayID),
                                      toggleExchange: { toggleExchange(line.displayID) },
+                                     emailDraftSession: chat.session,
+                                     emailDraftConnection: connection,
                                      choose: { option, choices in answer(option, choices, line.id) })
                                 .equatable()
                                 .accessibilityFocused($focusedLine, equals: line.displayID)

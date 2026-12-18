@@ -30,6 +30,10 @@ struct ChatLine: Identifiable, Equatable, Sendable {
     var attachmentNames: [String] = []
     /// Structured inter-bot exchange metadata rendered with `BotExchangeCardView`.
     var exchange: BotExchangeInfo? = nil
+    /// State of a server-backed email draft card (`suggested`, `reviewed`, `sending`, `sent`, `uncertain`, `dismissed`).
+    var emailDraftState: String? = nil
+    /// Server message/journal ID for a server-backed email draft card.
+    var messageID: Int? = nil
     var displayID: String { localID ?? id }
 
     struct Choices: Equatable, Sendable {
@@ -128,9 +132,25 @@ enum Transcript {
                 return line
             }
         case "reply":
+            let replyToID = item.replyToId ?? item.replyToIds?.first
+            if let draftState = item.emailDraft?.trimmingCharacters(in: .whitespacesAndNewlines), !draftState.isEmpty {
+                let (parsedText, choices) = reply(item.text)
+                let cleanedText = parsedText == "An email draft was suggested." ? "" : parsedText
+                return [ChatLine(
+                    id: id,
+                    role: .bot,
+                    text: cleanedText,
+                    atMs: item.atMs,
+                    choices: choices,
+                    journalID: item.id,
+                    replyToID: replyToID,
+                    replyToExcerpt: item.replyToExcerpt,
+                    emailDraftState: draftState,
+                    messageID: item.id
+                )]
+            }
             let (text, choices) = reply(item.text)
             guard !text.isEmpty || choices != nil else { return [] }
-            let replyToID = item.replyToId ?? item.replyToIds?.first
             return [ChatLine(id: id, role: .bot, text: text, atMs: item.atMs, choices: choices,
                              journalID: item.id, replyToID: replyToID, replyToExcerpt: item.replyToExcerpt)]
         default:
@@ -691,7 +711,8 @@ enum Transcript {
                     delivery: only.delivery, localID: only.localID, journalID: only.journalID,
                     replyToID: only.replyToID, replyToExcerpt: only.replyToExcerpt,
                     answerID: only.answerID, attachments: only.attachments,
-                    attachmentNames: only.attachmentNames, exchange: only.exchange
+                    attachmentNames: only.attachmentNames, exchange: only.exchange,
+                    emailDraftState: only.emailDraftState, messageID: only.messageID
                 )
             }
             return [only]
@@ -714,7 +735,8 @@ enum Transcript {
                 delivery: line.delivery, localID: line.localID, journalID: line.journalID,
                 replyToID: line.replyToID, replyToExcerpt: line.replyToExcerpt,
                 answerID: line.answerID, attachments: line.attachments,
-                attachmentNames: line.attachmentNames, exchange: line.exchange
+                attachmentNames: line.attachmentNames, exchange: line.exchange,
+                emailDraftState: line.emailDraftState, messageID: line.messageID
             )
         }
     }

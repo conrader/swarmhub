@@ -45,7 +45,7 @@ struct RootView: View {
                     Tab("Approvals", systemImage: "checkmark.shield", value: RootTab.approvals) {
                         ApprovalsView(connection: connection, isActive: phase == .active && selectedTab == .approvals)
                     }
-                    .badge(store.approvals.count)
+                    .badge(store.pendingApprovalsBadgeCount)
                     Tab("Settings", systemImage: "gearshape", value: RootTab.settings) {
                         SettingsView()
                     }

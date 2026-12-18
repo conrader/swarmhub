@@ -183,6 +183,7 @@ struct ChatView: View {
                     }
                 } else {
                     ChatTranscriptView(chat: chat,
+                                       connection: connection,
                                        draftIsEmpty: draft.isEmpty && pendingPhotos.isEmpty,
                                        heldBurst: heldBurst,
                                        loadOlder: { Task { await store.loadOlder(bot, in: connection) } },
@@ -620,6 +621,8 @@ struct LineView: View, Equatable {
     let exchangeReceiver: BotExchangePartyLook?
     let exchangeOpen: Bool
     let toggleExchange: (() -> Void)?
+    let emailDraftSession: SessionRef?
+    let emailDraftConnection: UUID?
     @State private var showsReview = false
     @State private var localExchangeOpen = false
     let choose: (String, ChatLine.Choices) -> Bool
@@ -632,6 +635,7 @@ struct LineView: View, Equatable {
          onJump: ((Int) -> Void)? = nil,
          exchangeSender: BotExchangePartyLook? = nil, exchangeReceiver: BotExchangePartyLook? = nil,
          exchangeOpen: Bool = false, toggleExchange: (() -> Void)? = nil,
+         emailDraftSession: SessionRef? = nil, emailDraftConnection: UUID? = nil,
          choose: @escaping (String, ChatLine.Choices) -> Bool) {
         self.line = line
         self.time = time
@@ -653,6 +657,8 @@ struct LineView: View, Equatable {
         self.exchangeReceiver = exchangeReceiver
         self.exchangeOpen = exchangeOpen
         self.toggleExchange = toggleExchange
+        self.emailDraftSession = emailDraftSession
+        self.emailDraftConnection = emailDraftConnection
         self.choose = choose
     }
 
@@ -672,6 +678,8 @@ struct LineView: View, Equatable {
             && lhs.exchangeSender == rhs.exchangeSender
             && lhs.exchangeReceiver == rhs.exchangeReceiver
             && lhs.exchangeOpen == rhs.exchangeOpen
+            && lhs.emailDraftSession == rhs.emailDraftSession
+            && lhs.emailDraftConnection == rhs.emailDraftConnection
     }
 
     private var stamp: some View {
@@ -820,6 +828,14 @@ struct LineView: View, Equatable {
                         .textSelection(.enabled)
                         .padding(.horizontal, 12).padding(.vertical, 8)
                         .background(.quaternary.opacity(0.55), in: RoundedRectangle(cornerRadius: 16))
+                    }
+                    if let emailDraftState = line.emailDraftState, let messageID = line.messageID {
+                        EmailDraftCardView(
+                            session: emailDraftSession,
+                            messageID: Int64(messageID),
+                            initialState: emailDraftState,
+                            connection: emailDraftConnection
+                        )
                     }
                     if let choices = line.choices {
                         ChoiceCardView(choices: choices, state: choiceState) { option in
