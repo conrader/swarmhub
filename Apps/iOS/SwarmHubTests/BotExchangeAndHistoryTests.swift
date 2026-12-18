@@ -1050,3 +1050,45 @@ private final class FastHistoryProtocol: URLProtocol, @unchecked Sendable {
     await store.backfillInitialHistory(bot, in: connection, targetVisibleCount: 80, maxPages: 3)
     #expect(FastHistoryProtocol.recordedPaths(host: host).count == countAfterFirstBackfill)
 }
+
+@Test func standingRulesBlockStripsCleanlyFromPersonTurnsAndExchanges() throws {
+    let rawPerson = """
+    [Standing Rules — follow on every turn]
+    ### 2FA Routing (two-factor)
+    Always check Vault before asking Konrad.
+
+    Second paragraph of rule.
+    [/Standing Rules]
+
+    [Matched Playbook: runstage-render-clip | verified 2026-04-01]
+    ## Canonical State
+    RunStage renders clips.
+
+    Please check today's invoice queue.
+    """
+    let personLines = Transcript.lines(
+        from: HistoryPage.Item(id: 201, kind: "task", state: "sent", text: rawPerson, atMs: 2000),
+        receiverName: "Operator"
+    )
+    #expect(personLines.count == 1)
+    #expect(personLines[0].role == .person)
+    #expect(personLines[0].text == "Please check today's invoice queue.")
+
+    let rawExchange = """
+    FIRST run: swarmhub-herdr bot accept 77
+    [Standing Rules — follow on every turn]
+    ### Login Rule (login-rule)
+    Use Chrome Work profile.
+    [/Standing Rules]
+
+    [Message from the bot Jarvis, passed on by SwarmHub] handoff #77
+    Please inspect the billing page.
+    """
+    let exchangeLines = Transcript.lines(
+        from: HistoryPage.Item(id: 202, kind: "task", state: "sent", text: rawExchange, atMs: 2100),
+        receiverName: "Operator"
+    )
+    #expect(exchangeLines.count == 1)
+    #expect(exchangeLines[0].exchange?.from == "Jarvis")
+    #expect(exchangeLines[0].exchange?.body == "Please inspect the billing page.")
+}

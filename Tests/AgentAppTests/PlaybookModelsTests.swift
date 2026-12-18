@@ -27,7 +27,7 @@ struct PlaybookModelsTests {
     @Test func decodesFullPlaybookAndEncodesExactKeys() throws {
         let json = Data("""
         {
-            "slug":"s24","title":"S24 Document Signing","triggers":{"keywords":["Profil Zaufany"],"regex":["T[0-9]"],"error_codes":["E123"]},
+            "slug":"s24","title":"S24 Document Signing","triggers":{"keywords":["Profil Zaufany"],"regex":["T[0-9]"],"error_codes":["E123"],"always":false},
             "priority":83,"body_md":"## Steps","verified_at_ms":1765000000000,"stale_after_d":28,
             "stale":true,"enabled":false,"version":3,"bot_id":"*","is_fleet":true
         }
@@ -92,7 +92,7 @@ struct PlaybookModelsTests {
                 #expect(body == [
                     "slug": "s24", "title": "S24 Document Signing", "body_md": draft.bodyMd, "priority": 83,
                     "stale_after_d": 28, "fleet": true,
-                    "triggers": ["keywords": ["Profil Zaufany"], "regex": ["[0-9]{1,3}"], "error_codes": ["E123"]]
+                    "triggers": ["keywords": ["Profil Zaufany"], "regex": ["[0-9]{1,3}"], "error_codes": ["E123"], "always": false]
                 ] as NSDictionary)
                 return (201, ["playbook": row.merging(["version": 2]) { _, new in new }])
             case ("POST", base + "/s24/verify"):
@@ -140,5 +140,36 @@ struct PlaybookModelsTests {
         #expect(BotPlaybooksPanel.isUnavailableResponse(plainText404))
         #expect(!BotPlaybooksPanel.isUnavailableResponse(botUnknown404))
         #expect(!BotPlaybooksPanel.isUnavailableResponse(serverError500))
+    }
+
+    @Test func decodesAndEncodesAlwaysStandingRuleTriggers() throws {
+        let legacyJSON = Data("""
+        {"slug":"legacy","title":"Legacy","triggers":{"keywords":["bank"]},"body_md":"## Steps","bot_id":"bot-1"}
+        """.utf8)
+        let legacy = try JSONDecoder().decode(BotPlaybook.self, from: legacyJSON)
+        #expect(!legacy.triggers.always)
+        #expect(!legacy.isStandingRule)
+        #expect(legacy.triggerSummary == "bank")
+
+        let standingJSON = Data("""
+        {"slug":"route-2fa","title":"2FA Routing","triggers":{"always":true},"body_md":"Use Vault key Work 2FA.","bot_id":"bot-1","stale":true,"verified_at_ms":0}
+        """.utf8)
+        let standing = try JSONDecoder().decode(BotPlaybook.self, from: standingJSON)
+        #expect(standing.triggers.always)
+        #expect(standing.isStandingRule)
+        #expect(standing.triggerSummary == "Always included")
+        #expect(standing.statusLabel == "Always on")
+        let encoded = try JSONSerialization.jsonObject(with: JSONEncoder().encode(standing.triggers)) as? NSDictionary
+        #expect(encoded?["always"] as? Bool == true)
+
+        let stripped = HerdrPassedOn.strippingInjectedGuidance("""
+        [Standing Rules — follow on every turn]
+        ### 2FA Routing (route-2fa)
+        Use Vault key Work 2FA.
+        [/Standing Rules]
+
+        Actual message body
+        """)
+        #expect(stripped == "Actual message body")
     }
 }

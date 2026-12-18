@@ -17,8 +17,34 @@ struct HerdrPassedOn: Equatable, Sendable {
     /// Words that are shown as they are (the app's own line about a message a bot sent).
     init(words: String) { body = words.trimmingCharacters(in: .whitespacesAndNewlines) }
 
+    /// Strips leading `[Standing Rules — follow on every turn] ... [/Standing Rules]` and
+    /// `[Matched Playbook: ...]` blocks if workspace prompt prefixes ever appear in displayed text.
+    static func strippingInjectedGuidance(_ text: String) -> String {
+        var result = text
+        while true {
+            let trimmed = result.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.hasPrefix("[Standing Rules") {
+                if let end = trimmed.range(of: "[/Standing Rules]") {
+                    result = String(trimmed[end.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+                    continue
+                }
+                if let split = trimmed.range(of: "\n\n") {
+                    result = String(trimmed[split.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+                    continue
+                }
+                return ""
+            }
+            if trimmed.hasPrefix("[Matched Playbook: "), let split = trimmed.range(of: "\n\n") {
+                result = String(trimmed[split.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+                continue
+            }
+            return result
+        }
+    }
+
     init(_ text: String) {
-        var lines = text.components(separatedBy: "\n")
+        let cleaned = Self.strippingInjectedGuidance(text)
+        var lines = cleaned.components(separatedBy: "\n")
         // "[Request from the bot Boppy, passed on by SwarmHub]": the caption says that in plain words.
         if let first = lines.first?.trimmingCharacters(in: .whitespaces), first.hasPrefix("["), first.hasSuffix("]") { lines.removeFirst() }
         lines.removeAll { line in

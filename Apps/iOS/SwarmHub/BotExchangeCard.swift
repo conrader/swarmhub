@@ -135,6 +135,7 @@ struct BotExchangeInfo: Equatable, Sendable {
             "[Report from the bot ",
             "[Open hand-off, from SwarmHub]",
             "[From SwarmHub]",
+            "[Standing Rules",
             "[Matched Playbook: ",
             "[SwarmHub ",
             "Standing instructions for this whole conversation:\n",

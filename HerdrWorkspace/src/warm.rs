@@ -241,11 +241,46 @@ pub(crate) fn first_message_with_dynamic(
             base
         });
     }
+    let base = build(task)?;
     let tailed = crate::bots::notes::append_dynamic(task, dynamic);
     match build(&tailed) {
-        Ok(message) => Ok(message),
-        Err(_) => build(task),
+        Ok(message) if !base.contains(NOTE_LEAD) || message.contains(NOTE_LEAD) => Ok(message),
+        _ => Ok(base),
     }
+}
+
+/// Composes a Turn-1 prompt with a matched playbook / Standing Rules prefix, dropping `dynamic`
+/// (and if still needed, conditional playbooks) before ever dropping Standing Rules or `preserve_lead`.
+pub(crate) fn first_message_with_playbook(
+    task: &str,
+    playbook: &str,
+    instructions: &str,
+    hints: &[&str],
+    dynamic: Option<&str>,
+    outbox: bool,
+    preserve_lead: &str,
+) -> Result<String, Failure> {
+    let base = first_message_with_dynamic(task, instructions, hints, dynamic, outbox)?;
+    if playbook.is_empty() {
+        return Ok(base);
+    }
+    let keep_lead = |msg: &str| !base.contains(preserve_lead) || msg.contains(preserve_lead);
+    let try_prefix = |prefix: &str| -> Option<String> {
+        let matched = format!("{prefix}{task}");
+        first_message_with_dynamic(&matched, instructions, hints, dynamic, outbox)
+            .ok()
+            .filter(|msg| keep_lead(msg))
+    };
+    if let Some(msg) = try_prefix(playbook) {
+        return Ok(msg);
+    }
+    if let Some(standing) = crate::bots::playbooks::standing_rules_only(playbook)
+        && standing.len() < playbook.len()
+        && let Some(msg) = try_prefix(standing)
+    {
+        return Ok(msg);
+    }
+    Ok(base)
 }
 
 fn with_hints(task: &str, instructions: &str, hints: &[&str]) -> Result<String, Failure> {
@@ -575,17 +610,15 @@ pub(crate) async fn send(
     let dynamic = (!prompt.contains(crate::bots::notes::DYNAMIC_LEAD))
         .then(|| crate::bots::launch_dynamic_note(w, agent.display_name()).ok().flatten())
         .flatten();
-    let build = |text: &str| first_message_with_dynamic(
-        text, &waiting.instructions, &hints, dynamic.as_deref(), matches!(wait, Wait::Outbox { .. }),
-    );
-    let base = build(&prompt)?;
-    let prompt = if let Some(playbook) = playbook {
-        build(&format!("{playbook}{prompt}")).ok().filter(|message| {
-            !base.contains(NOTE_LEAD) || message.contains(NOTE_LEAD)
-        }).unwrap_or(base)
-    } else {
-        base
-    };
+    let prompt = first_message_with_playbook(
+        &prompt,
+        playbook.as_deref().unwrap_or(""),
+        &waiting.instructions,
+        &hints,
+        dynamic.as_deref(),
+        matches!(wait, Wait::Outbox { .. }),
+        NOTE_LEAD,
+    )?;
     let agent = ready(w, agent, wait).await?;
     // From here on the agent may have been written to, so it is never ended for being idle.
     mark(&w.history, waiting.launch, "tried_ms").map_err(lookup)?;
@@ -1475,5 +1508,71 @@ mod tests {
                 && elapsed_unchanged < Duration::from_secs(2),
             "expected prompt release after tools/list with unchanged cache, got {elapsed_unchanged:?}",
         );
+    }
+
+    #[test]
+    fn turn_one_cap_preserves_standing_rules_over_dynamic_note() {
+        let instructions = format!("Bot standing instructions. {}", "i".repeat(3_500));
+        let standing_notes = format!("{NOTE_LEAD} for the bot \"Operator\"] {}", "n".repeat(6_500));
+        let dynamic = format!("{} {}", crate::bots::notes::DYNAMIC_LEAD, "d".repeat(4_000));
+        let standing_rules = format!(
+            "{}\n### 2FA routing (two-factor)\n{}\n{}\n\n",
+            crate::bots::playbooks::STANDING_RULES_LEAD,
+            "Always route 2FA codes via Vault. ".repeat(60),
+            crate::bots::playbooks::STANDING_RULES_END,
+        );
+        let task = "Check the invoice portal.";
+
+        // Without Standing Rules, instructions + standing_notes + dynamic fits within 16 KiB.
+        let base = first_message_with_dynamic(
+            task,
+            &instructions,
+            &[standing_notes.as_str()],
+            Some(dynamic.as_str()),
+            false,
+        )
+        .unwrap();
+        assert!(base.contains(NOTE_LEAD));
+        assert!(base.contains(crate::bots::notes::DYNAMIC_LEAD));
+
+        // With Standing Rules + dynamic, total would exceed 16 KiB. Turn-1 composition must
+        // drop dynamic_note first so Standing Rules and NOTE_LEAD both survive!
+        let composed = first_message_with_playbook(
+            task,
+            &standing_rules,
+            &instructions,
+            &[standing_notes.as_str()],
+            Some(dynamic.as_str()),
+            false,
+            NOTE_LEAD,
+        )
+        .unwrap();
+        assert!(core::validate_task(&composed).is_ok());
+        assert!(composed.contains(crate::bots::playbooks::STANDING_RULES_LEAD), "{composed}");
+        assert!(composed.contains("Always route 2FA codes via Vault."), "{composed}");
+        assert!(composed.contains(NOTE_LEAD), "{composed}");
+        assert!(!composed.contains(crate::bots::notes::DYNAMIC_LEAD), "dynamic_note should be dropped first");
+
+        // Also when Standing Rules + conditional playbook exceeds 16 KiB even without dynamic_note,
+        // conditional playbook is dropped while Standing Rules survive.
+        let big_conditional = format!(
+            "[Matched Playbook: big-cond | verified 2026-04-01]\n{}\n\n",
+            "c".repeat(3_000),
+        );
+        let combined_prefix = format!("{standing_rules}{big_conditional}");
+        let composed_standing_only = first_message_with_playbook(
+            task,
+            &combined_prefix,
+            &instructions,
+            &[standing_notes.as_str()],
+            Some(dynamic.as_str()),
+            false,
+            NOTE_LEAD,
+        )
+        .unwrap();
+        assert!(core::validate_task(&composed_standing_only).is_ok());
+        assert!(composed_standing_only.contains(crate::bots::playbooks::STANDING_RULES_LEAD));
+        assert!(composed_standing_only.contains(NOTE_LEAD));
+        assert!(!composed_standing_only.contains("[Matched Playbook: big-cond"));
     }
 }

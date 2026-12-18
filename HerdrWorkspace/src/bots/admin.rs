@@ -31,6 +31,8 @@ pub(crate) struct BotSettingsEdit {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub instructions: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub autonomy: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub auto_mode: Option<bool>,
@@ -58,6 +60,7 @@ impl BotSettingsEdit {
     pub(crate) fn has_bot_row_changes(&self) -> bool {
         self.template.is_some()
             || self.model.is_some()
+            || self.instructions.is_some()
             || self.sleeping.is_some()
             || self.takes_messages.is_some()
             || self.may_message.is_some()
@@ -335,6 +338,7 @@ fn render_settings_view(db: &Connection, bot: &Bot) -> rusqlite::Result<Value> {
             "main": bot.main,
             "template": bot.template,
             "model": bot.model,
+            "instructions": bot.instructions,
             "sleeping": bot.sleeping,
             "takes_messages": bot.takes_messages,
             "may_message": bot.may_message,
@@ -421,6 +425,7 @@ pub(crate) fn settings_set(
             id: target.id.clone(),
             template: edit.template.clone(),
             model: edit.model.clone(),
+            instructions: edit.instructions.clone(),
             sleeping: edit.sleeping,
             takes_messages: edit.takes_messages,
             may_message: edit.may_message,
@@ -1070,5 +1075,51 @@ mod tests {
             assert_eq!(wa.len(), 1);
             assert_eq!(wa[0]["grants"][0]["access"], tier);
         }
+    }
+
+    #[test]
+    fn settings_set_updates_bot_instructions_for_main_bot_only() {
+        let (_scratch, history) = testing::journal(&["Jarvis", "Shop"]);
+        let jarvis = testing::bot(&history, "Jarvis");
+        let shop = testing::bot(&history, "Shop");
+
+        let denied = write(&history, |ctx| {
+            settings_set(
+                ctx,
+                Some(&shop),
+                "Shop",
+                BotSettingsEdit {
+                    instructions: Some("Unauthorized edit".into()),
+                    ..Default::default()
+                },
+            )
+        })
+        .unwrap()
+        .unwrap_err();
+        assert_eq!(denied, SETTINGS_MAIN_ONLY);
+
+        let updated = write(&history, |ctx| {
+            settings_set(
+                ctx,
+                Some(&jarvis),
+                "Shop",
+                BotSettingsEdit {
+                    instructions: Some("Always verify vendor invoice totals before paying.".into()),
+                    ..Default::default()
+                },
+            )
+        })
+        .unwrap()
+        .unwrap();
+        let parsed: Value = serde_json::from_str(&updated).unwrap();
+        assert_eq!(
+            parsed["bot"]["instructions"],
+            "Always verify vendor invoice totals before paying."
+        );
+        let reloaded = testing::bot(&history, "Shop");
+        assert_eq!(
+            reloaded.instructions,
+            "Always verify vendor invoice totals before paying."
+        );
     }
 }

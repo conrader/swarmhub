@@ -5,10 +5,13 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, sync::{Arc, Mutex}};
 
+pub(crate) const STANDING_RULES_LEAD: &str = "[Standing Rules — follow on every turn]";
+pub(crate) const STANDING_RULES_END: &str = "[/Standing Rules]";
 const MAX_BODY: usize = 3 * 1024;
+const MAX_STANDING_SLOTS: usize = 3;
+const MAX_STANDING_BYTES: usize = 3 * 1024;
 const MAX_INJECTION: usize = 6 * 1024;
-const MAX_INJECTION_SLOTS: usize = 2;
-const MAX_ALWAYS_SLOTS: usize = 1;
+const MAX_CONDITIONAL_SLOTS: usize = 2;
 const DAY: i64 = 86_400_000;
 const HEADINGS: [&str; 4] = [
     "## Canonical State",
@@ -137,11 +140,15 @@ impl Playbook {
             .map_or_else(|| "unknown".into(), |date| date.format("%Y-%m-%d").to_string())
     }
 
+    fn render_standing(&self) -> String {
+        format!("### {} ({})\n{}", self.title, self.slug, self.body_md.trim_end())
+    }
+
     fn render(&self, now: i64) -> String {
         let date = self.date();
         let verified = if self.verified_at_ms == 0 { "unverified".into() } else { format!("verified {date}") };
         let mut text = format!("[Matched Playbook: {} | {verified}]\n", self.slug);
-        if self.stale(now) {
+        if !self.is_always() && self.stale(now) {
             let last = if self.verified_at_ms == 0 { "never" } else { &date };
             text.push_str(&format!("[STALE PLAYBOOK — last verified {last}; verify paths/accounts before running]\n"));
         }
@@ -236,7 +243,7 @@ fn validate(draft: &Draft, person: bool) -> Result<(), String> {
     }
     let _ = compiled(&serde_json::to_string(&draft.triggers).expect("triggers serialize"))
         .ok_or("Invalid playbook regular expression.")?;
-    if !person {
+    if !person && !draft.triggers.always {
         validate_headings(&draft.body_md)?;
     }
     Ok(())
@@ -305,71 +312,79 @@ pub(crate) fn match_turn(db: &Connection, bot: &str, task: &str, error_tags: &[S
 
 fn match_at(db: &Connection, bot: &str, task: &str, error_tags: &[String], now: i64) -> rusqlite::Result<String> {
     let lower = task.to_lowercase();
-    let mut always_candidates = Vec::new();
-    let mut turn_candidates = Vec::new();
+    let mut standing_candidates = Vec::new();
+    let mut conditional_candidates = Vec::new();
     for row in enabled_for_bot(db, bot)? {
         let (always, hits) = match_info(&row, task, &lower, error_tags);
-        if !always && hits == 0 {
-            continue;
-        }
-        let block = row.render(now);
-        match (always, hits > 0) {
-            (true, true) => {
-                always_candidates.push((hits, row.priority, row.slug.clone(), block.clone()));
-                turn_candidates.push((hits, row.priority, row.slug, block));
-            }
-            (true, false) => always_candidates.push((hits, row.priority, row.slug, block)),
-            (false, true) => turn_candidates.push((hits, row.priority, row.slug, block)),
-            (false, false) => {}
+        if always {
+            let body_bytes = row.body_md.len();
+            let entry = row.render_standing();
+            standing_candidates.push((row.priority, row.slug, body_bytes, entry));
+        } else if hits > 0 {
+            let block = row.render(now);
+            conditional_candidates.push((hits, row.priority, row.slug, block));
         }
     }
-    let rank = |a: &(usize, i64, String, String), b: &(usize, i64, String, String)| {
+    standing_candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    conditional_candidates.sort_by(|a, b| {
         b.0.cmp(&a.0)
             .then_with(|| b.1.cmp(&a.1))
             .then_with(|| a.2.cmp(&b.2))
-    };
-    always_candidates.sort_by(rank);
-    turn_candidates.sort_by(rank);
+    });
 
-    // Reserve byte budget for the highest-ranked turn-matched playbook so an unconditional
-    // always=true playbook cannot crowd out keyword/regex/error-code matches by slot or size.
-    let turn_reserve = turn_candidates
-        .iter()
-        .map(|(_, _, _, block)| block.len())
-        .find(|&len| len <= MAX_INJECTION)
-        .unwrap_or(0);
-
-    let mut prefix = String::new();
-    let mut selected_slugs = Vec::with_capacity(MAX_INJECTION_SLOTS);
-    let mut always_selected = 0;
-    for (hits, _, slug, block) in always_candidates {
-        let reserve = if hits > 0 { 0 } else { turn_reserve };
-        if prefix.len() + block.len() + reserve <= MAX_INJECTION {
-            prefix.push_str(&block);
-            selected_slugs.push(slug);
-            always_selected += 1;
-            if always_selected == MAX_ALWAYS_SLOTS || selected_slugs.len() == MAX_INJECTION_SLOTS {
-                break;
-            }
-        }
-    }
-    for (_, _, slug, block) in turn_candidates {
-        if selected_slugs.len() == MAX_INJECTION_SLOTS {
+    // Dedicated Standing Rules budget (up to 3 rules / 3,072 body bytes total) so keyword/regex
+    // matches can never evict Standing Rules.
+    let mut standing_entries = Vec::with_capacity(MAX_STANDING_SLOTS);
+    let mut standing_body_bytes = 0usize;
+    for (_, _, body_bytes, entry) in standing_candidates {
+        if standing_entries.len() == MAX_STANDING_SLOTS {
             break;
         }
-        if selected_slugs.iter().any(|picked| picked == &slug) {
-            continue;
+        if standing_body_bytes + body_bytes <= MAX_STANDING_BYTES {
+            standing_body_bytes += body_bytes;
+            standing_entries.push(entry);
+        }
+    }
+
+    let mut prefix = String::new();
+    if !standing_entries.is_empty() {
+        prefix.push_str(STANDING_RULES_LEAD);
+        prefix.push('\n');
+        prefix.push_str(&standing_entries.join("\n\n"));
+        prefix.push('\n');
+        prefix.push_str(STANDING_RULES_END);
+        prefix.push_str("\n\n");
+    }
+
+    // Conditional playbooks get up to 2 slots in the remaining budget up to 6 KiB total.
+    let mut conditional_selected = 0usize;
+    for (_, _, _, block) in conditional_candidates {
+        if conditional_selected == MAX_CONDITIONAL_SLOTS {
+            break;
         }
         if prefix.len() + block.len() <= MAX_INJECTION {
             prefix.push_str(&block);
-            selected_slugs.push(slug);
+            conditional_selected += 1;
         }
     }
     Ok(prefix)
 }
 
+/// Extracts only the leading `[Standing Rules — follow on every turn] ... [/Standing Rules]\n\n`
+/// block from a `match_turn` prefix when present.
+pub(crate) fn standing_rules_only(prefix: &str) -> Option<&str> {
+    if !prefix.starts_with(STANDING_RULES_LEAD) {
+        return None;
+    }
+    let marker = format!("\n{STANDING_RULES_END}\n\n");
+    if let Some(pos) = prefix.find(&marker) {
+        return Some(&prefix[..pos + marker.len()]);
+    }
+    prefix.find(STANDING_RULES_END).map(|pos| &prefix[..pos + STANDING_RULES_END.len()])
+}
+
 pub(crate) fn stale_status(db: &Connection, bot: &str, now: i64) -> rusqlite::Result<String> {
-    Ok(enabled_for_bot(db, bot)?.into_iter().filter(|row| row.stale(now)).map(|row| {
+    Ok(enabled_for_bot(db, bot)?.into_iter().filter(|row| !row.is_always() && row.stale(now)).map(|row| {
         format!("Stale playbook: {} (last verified {})", row.slug, row.date())
     }).collect::<Vec<_>>().join("\n"))
 }
@@ -418,8 +433,8 @@ pub(super) fn set_enabled(db: &Connection, bot_id: &str, slug: &str, enabled: bo
 
 pub(super) fn command(ctx: &Ctx<'_>, actor: Option<&Bot>, scope: &str, command: Command) -> rusqlite::Result<Result<String, String>> {
     let read = matches!(command, Command::List | Command::Show(_));
-    if !read && actor.is_some_and(|bot| if scope == "*" { !bot.main } else { scope != bot.id }) {
-        return Ok(Err("Only the main bot or person can write fleet playbooks. Other writes require the owning bot or person.".into()));
+    if !read && actor.is_some_and(|bot| !bot.main && scope != bot.id) {
+        return Ok(Err("Only the main bot or person can write fleet or other bots' playbooks. Other writes require the owning bot or person.".into()));
     }
     Ok(match command {
         Command::List => {
@@ -458,11 +473,14 @@ pub(super) fn command(ctx: &Ctx<'_>, actor: Option<&Bot>, scope: &str, command: 
     })
 }
 
-/// Use just the original peer payload, not the wrapper's generic instructions, to select a playbook.
+/// Use the original peer payload when `o.message` is present, or `o.text` for non-message outbox
+/// turns (`mission`, `checkin`, `todo`, `goal`, `trigger`, `outcome`, etc.) so Standing Rules and
+/// matched playbooks inject across all outbox turn types.
 pub(super) fn for_outbox(db: &Connection, bot: &str, outbox: i64) -> rusqlite::Result<String> {
     let payload: Option<(String, Option<String>)> = db.query_row(
-        "SELECT m.text, o.playbook_retry_error FROM bot_outbox o JOIN bot_messages m ON m.id=o.message
-         WHERE o.id=?1 AND o.cause='message' AND m.kind IN ('ask','handoff')",
+        "SELECT COALESCE(m.text, o.text), o.playbook_retry_error
+         FROM bot_outbox o LEFT JOIN bot_messages m ON m.id=o.message
+         WHERE o.id=?1",
         [outbox], |row| Ok((row.get(0)?, row.get(1)?)),
     ).optional()?;
     match payload {
@@ -476,8 +494,15 @@ pub(super) fn for_outbox(db: &Connection, bot: &str, outbox: i64) -> rusqlite::R
 }
 
 pub(crate) fn prepend(prompt: &mut String, prefix: &str, overhead: usize) {
-    if !prefix.is_empty() && prompt.len() + prefix.len() + overhead <= crate::core::MAX_TASK_BYTES {
+    if prefix.is_empty() {
+        return;
+    }
+    if prompt.len() + prefix.len() + overhead <= crate::core::MAX_TASK_BYTES {
         prompt.insert_str(0, prefix);
+    } else if let Some(standing) = standing_rules_only(prefix)
+        && prompt.len() + standing.len() + overhead <= crate::core::MAX_TASK_BYTES
+    {
+        prompt.insert_str(0, standing);
     }
 }
 
@@ -671,10 +696,13 @@ mod tests {
             };
             command(ctx, Some(&main), "*", Command::Upsert(fleet_always.clone()))?.unwrap();
 
-            // Matches arbitrary turn text with zero keyword triggers.
+            // Matches arbitrary turn text with zero keyword triggers under [Standing Rules — follow on every turn].
             let matched = match_at(ctx.db, &operator.id, "Sort this grocery list", &[], ctx.now)?;
-            assert!(matched.starts_with("[Matched Playbook: standing-auth |"), "{matched}");
-            assert_eq!(matched.matches("[Matched Playbook: standing-auth").count(), 1);
+            assert!(matched.starts_with(STANDING_RULES_LEAD), "{matched}");
+            assert!(matched.contains("### Standing auth rules (standing-auth)"), "{matched}");
+            assert!(matched.contains(STANDING_RULES_END), "{matched}");
+            assert!(!matched.contains("[STALE PLAYBOOK"), "always rules must not emit stale banner: {matched}");
+            assert_eq!(matched.matches("standing-auth").count(), 1);
             assert!(!match_at(ctx.db, &operator.id, "", &[], ctx.now)?.is_empty());
 
             // Command::List annotates always playbooks.
@@ -694,7 +722,8 @@ mod tests {
             assert!(match_at(ctx.db, &operator.id, "Sort this grocery list", &[], ctx.now)?.is_empty());
             assert!(match_at(ctx.db, &operator.id, "Check bank balance", &[], ctx.now)?.contains("standing-auth"));
 
-            // Playbook with both always=true and matching keyword is injected once, prioritized over keyword-only, and bounded.
+            // Playbook with both always=true and matching keyword is injected once under Standing Rules,
+            // and up to 2 conditional playbooks still fit alongside it within 6 KiB.
             let both = Draft {
                 slug: "profil-zaufany".into(),
                 title: "Profil Zaufany signing".into(),
@@ -717,10 +746,12 @@ mod tests {
             }
             let combined = match_at(ctx.db, &operator.id, "Handle signing request", &[], ctx.now)?;
             assert!(combined.len() <= MAX_INJECTION);
-            assert_eq!(combined.matches("[Matched Playbook:").count(), 2);
-            assert_eq!(combined.matches("[Matched Playbook: profil-zaufany").count(), 1);
-            assert!(combined.starts_with("[Matched Playbook: profil-zaufany"));
+            assert!(combined.starts_with(STANDING_RULES_LEAD), "{combined}");
+            assert_eq!(combined.matches("profil-zaufany").count(), 1);
+            assert_eq!(combined.matches("[Matched Playbook:").count(), 2, "{combined}");
             assert!(combined.contains("[Matched Playbook: kw-0"));
+            assert!(combined.contains("[Matched Playbook: kw-1"));
+            assert!(!combined.contains("[Matched Playbook: kw-2"));
 
             // enabled_summaries orders always first, then priority DESC, then slug ASC, and skips disabled/shadowed.
             let tie_a = Draft {
@@ -754,7 +785,7 @@ mod tests {
     }
 
     #[test]
-    fn always_playbooks_do_not_starve_turn_matched_playbooks_by_slot_or_budget() {
+    fn standing_rules_have_dedicated_budget_and_are_never_evicted_by_keywords() {
         let (_scratch, history) = testing::journal(&["Jarvis", "Operator"]);
         let bot = testing::bot(&history, "Operator");
         write(&history, |ctx| {
@@ -762,15 +793,20 @@ mod tests {
                 "{}\n- Vault keys\n{}\n1. Verify state\n{}\n1. Execute\n{}\n- Retry once",
                 HEADINGS[0], HEADINGS[1], HEADINGS[2], HEADINGS[3]
             );
-            // Two always=true playbooks + one lower-priority keyword-matched playbook.
-            for (slug, prio) in [("always-top", 95), ("always-second", 85)] {
+            // Four always=true standing rules: top 3 fit in the dedicated 3-rule / 3 KiB budget.
+            for (slug, prio) in [
+                ("rule-1", 95),
+                ("rule-2", 85),
+                ("rule-3", 75),
+                ("rule-4", 65),
+            ] {
                 let draft = Draft {
                     slug: slug.into(),
                     title: format!("Standing {slug}"),
                     triggers: Triggers { always: true, ..Triggers::default() },
                     priority: prio,
                     stale_after_d: 14,
-                    body_md: body.clone(),
+                    body_md: format!("Always follow {slug} before acting."),
                 };
                 command(ctx, Some(&bot), &bot.id, Command::Upsert(draft))?.unwrap();
             }
@@ -782,59 +818,164 @@ mod tests {
                     regex: vec!["(?i)vat-\\d+".into()],
                     ..Triggers::default()
                 },
-                priority: 40,
+                priority: 100,
                 stale_after_d: 14,
                 body_md: body.clone(),
             };
             command(ctx, Some(&bot), &bot.id, Command::Upsert(kw))?.unwrap();
 
-            // Unmatched turn caps unconditional always=true injection to 1 slot (highest priority).
-            let unmatched = match_at(ctx.db, &bot.id, "Sort this grocery list", &[], ctx.now)?;
-            assert_eq!(unmatched.matches("[Matched Playbook:").count(), 1, "{unmatched}");
-            assert!(unmatched.contains("[Matched Playbook: always-top"), "{unmatched}");
-            assert!(!unmatched.contains("always-second"), "{unmatched}");
-
-            // Turn matching keyword/regex gets slot 2 alongside always-top; always-second does not starve it.
+            // All 3 top standing rules inject on unmatched turn AND on keyword-matched turn.
             let matched = match_at(ctx.db, &bot.id, "Process VAT-42 invoice", &[], ctx.now)?;
-            assert_eq!(matched.matches("[Matched Playbook:").count(), 2, "{matched}");
-            assert!(matched.starts_with("[Matched Playbook: always-top"), "{matched}");
+            assert!(matched.starts_with(STANDING_RULES_LEAD), "{matched}");
+            assert!(matched.contains("(rule-1)"), "{matched}");
+            assert!(matched.contains("(rule-2)"), "{matched}");
+            assert!(matched.contains("(rule-3)"), "{matched}");
+            assert!(!matched.contains("(rule-4)"), "{matched}");
             assert!(matched.contains("[Matched Playbook: invoice-flow"), "{matched}");
-            assert!(!matched.contains("always-second"), "{matched}");
 
-            // Oversized always=true playbook (near MAX_BODY) must not budget-starve an oversized error-code match.
-            command(ctx, Some(&bot), &bot.id, Command::Disable("always-top".into()))?.unwrap();
-            command(ctx, Some(&bot), &bot.id, Command::Disable("always-second".into()))?.unwrap();
-            let mut big_body = body.clone();
-            big_body.push('\n');
-            big_body.push_str(&"x".repeat(MAX_BODY - big_body.len()));
-            let big_always = Draft {
-                slug: "big-always".into(),
+            // Even a 3 KiB Standing Rule cannot be evicted by a 3 KiB error-code match.
+            for slug in ["rule-1", "rule-2", "rule-3", "rule-4", "invoice-flow"] {
+                command(ctx, Some(&bot), &bot.id, Command::Disable(slug.into()))?.unwrap();
+            }
+            let big_rule = Draft {
+                slug: "big-standing".into(),
                 title: "Big standing".into(),
                 triggers: Triggers { always: true, ..Triggers::default() },
-                priority: 100,
+                priority: 50,
                 stale_after_d: 14,
-                body_md: big_body.clone(),
+                body_md: "r".repeat(MAX_STANDING_BYTES),
             };
+            let mut big_body = body;
+            big_body.push('\n');
+            big_body.push_str(&"x".repeat(MAX_BODY - big_body.len()));
             let big_error = Draft {
                 slug: "big-error".into(),
                 title: "Big error recovery".into(),
                 triggers: Triggers { error_codes: vec!["http:502:api.example".into()], ..Triggers::default() },
-                priority: 50,
+                priority: 100,
                 stale_after_d: 14,
                 body_md: big_body,
             };
-            command(ctx, Some(&bot), &bot.id, Command::Upsert(big_always))?.unwrap();
+            command(ctx, Some(&bot), &bot.id, Command::Upsert(big_rule))?.unwrap();
             command(ctx, Some(&bot), &bot.id, Command::Upsert(big_error))?.unwrap();
 
-            // When the error code matches and both cannot fit in MAX_INJECTION, the turn-matched playbook wins.
             let error_turn = match_at(ctx.db, &bot.id, "Retry API call", &["http:502:api.example".into()], ctx.now)?;
-            assert!(error_turn.len() <= MAX_INJECTION);
-            assert!(error_turn.contains("[Matched Playbook: big-error"), "{error_turn}");
-            assert!(!error_turn.contains("big-always"), "{error_turn}");
+            assert!(error_turn.starts_with(STANDING_RULES_LEAD), "{error_turn}");
+            assert!(error_turn.contains("(big-standing)"), "{error_turn}");
+            assert!(!error_turn.contains("big-error"), "oversized keyword match must not evict Standing Rules: {error_turn}");
+            Ok(())
+        }).unwrap();
+    }
 
-            // When no turn-specific playbook matches, big-always is still injected.
-            let plain_turn = match_at(ctx.db, &bot.id, "Routine status check", &[], ctx.now)?;
-            assert!(plain_turn.contains("[Matched Playbook: big-always"), "{plain_turn}");
+    #[test]
+    fn standing_rules_skip_stale_banners_and_stale_status() {
+        let (_scratch, history) = testing::journal(&["Jarvis", "Operator"]);
+        let bot = testing::bot(&history, "Operator");
+        write(&history, |ctx| {
+            let standing = Draft {
+                slug: "two-factor-routing".into(),
+                title: "2FA routing".into(),
+                triggers: Triggers { always: true, ..Triggers::default() },
+                priority: 90,
+                stale_after_d: 1,
+                body_md: "Route 2FA codes to the Vault helper.".into(),
+            };
+            command(ctx, Some(&bot), &bot.id, Command::Upsert(standing))?.unwrap();
+            let future = ctx.now + 30 * DAY;
+            let injected = match_at(ctx.db, &bot.id, "Check inbox", &[], future)?;
+            assert!(injected.contains("Route 2FA codes to the Vault helper."), "{injected}");
+            assert!(!injected.contains("[STALE PLAYBOOK"), "{injected}");
+            assert!(stale_status(ctx.db, &bot.id, future)?.is_empty());
+            Ok(())
+        }).unwrap();
+    }
+
+    #[test]
+    fn for_outbox_injects_standing_rules_and_matches_across_all_causes() {
+        let (_scratch, history) = testing::journal(&["Jarvis", "Operator"]);
+        let sender = testing::bot(&history, "Jarvis");
+        let receiver = testing::bot(&history, "Operator");
+        write(&history, |ctx| {
+            let standing = Draft {
+                slug: "always-2fa".into(),
+                title: "Always 2FA".into(),
+                triggers: Triggers { always: true, ..Triggers::default() },
+                priority: 90,
+                stale_after_d: 14,
+                body_md: "Never ask Konrad for 2FA before checking Vault.".into(),
+            };
+            command(ctx, Some(&receiver), &receiver.id, Command::Upsert(standing))?.unwrap();
+            command(ctx, Some(&sender), "*", Command::Seed)?.unwrap();
+
+            // Tell message (o.message IS NOT NULL, m.kind='tell')
+            super::super::rules::send(
+                ctx, &sender, None, super::super::rules::Kind::Tell, "Operator",
+                "Heads up: render a clip on RunStage soon.", "command",
+            )?.unwrap();
+            let tell_id: i64 = ctx.db.query_row(
+                "SELECT id FROM bot_outbox WHERE bot=?1 AND cause='message' ORDER BY id DESC LIMIT 1",
+                [&receiver.id], |r| r.get(0),
+            )?;
+            let tell_injected = for_outbox(ctx.db, &receiver.id, tell_id)?;
+            assert!(tell_injected.contains("(always-2fa)"), "{tell_injected}");
+            assert!(tell_injected.contains("[Matched Playbook: runstage-render-clip"), "{tell_injected}");
+
+            // Non-message causes (o.message IS NULL): checkin, notice (mission/trigger/todo/goal), outcome.
+            for (cause, body) in [
+                ("checkin", "Scheduled check-in: inspect RunStage queue."),
+                ("notice", "Mission beat: check Browser Box sign-in."),
+                ("outcome", "Work outcome: completed background check."),
+                ("note", "Trigger event fired for routine sync."),
+            ] {
+                ctx.db.execute(
+                    "INSERT INTO bot_outbox(bot,cause,text,state,created_ms,give_up_ms)
+                     VALUES(?1,?2,?3,'pending',?4,?5)",
+                    params![receiver.id, cause, body, ctx.now, ctx.now + 60_000],
+                )?;
+                let id = ctx.db.last_insert_rowid();
+                let injected = for_outbox(ctx.db, &receiver.id, id)?;
+                assert!(injected.starts_with(STANDING_RULES_LEAD), "cause={cause}: {injected}");
+                assert!(injected.contains("(always-2fa)"), "cause={cause}: {injected}");
+                if cause == "checkin" {
+                    assert!(injected.contains("[Matched Playbook: runstage-render-clip"), "{injected}");
+                }
+                if cause == "notice" {
+                    assert!(injected.contains("[Matched Playbook: operator-browser-box-auth"), "{injected}");
+                }
+            }
+            Ok(())
+        }).unwrap();
+    }
+
+    #[test]
+    fn main_bot_can_manage_other_bot_playbooks_while_non_main_is_blocked() {
+        let (_scratch, history) = testing::journal(&["Jarvis", "Operator", "Shop"]);
+        let main = testing::bot(&history, "Jarvis");
+        let operator = testing::bot(&history, "Operator");
+        let shop = testing::bot(&history, "Shop");
+        write(&history, |ctx| {
+            let rule = Draft {
+                slug: "login-routing".into(),
+                title: "Login routing".into(),
+                triggers: Triggers { always: true, ..Triggers::default() },
+                priority: 80,
+                stale_after_d: 14,
+                body_md: "Use Chrome profile Work for login.".into(),
+            };
+            // Non-main bot cannot mutate another bot's or fleet playbooks.
+            assert!(command(ctx, Some(&shop), &operator.id, Command::Upsert(rule.clone()))?.is_err());
+            assert!(command(ctx, Some(&shop), "*", Command::Upsert(rule.clone()))?.is_err());
+
+            // Main bot can upsert, verify, disable, and enable another bot's bot-scoped playbook.
+            assert!(command(ctx, Some(&main), &operator.id, Command::Upsert(rule.clone()))?.is_ok());
+            assert!(command(ctx, Some(&main), &operator.id, Command::Verify(rule.slug.clone()))?.is_ok());
+            assert!(command(ctx, Some(&shop), &operator.id, Command::Verify(rule.slug.clone()))?.is_err());
+            assert!(command(ctx, Some(&shop), &operator.id, Command::Disable(rule.slug.clone()))?.is_err());
+            assert!(command(ctx, Some(&main), &operator.id, Command::Disable(rule.slug.clone()))?.is_ok());
+            assert!(match_at(ctx.db, &operator.id, "hello", &[], ctx.now)?.is_empty());
+            assert!(command(ctx, Some(&shop), &operator.id, Command::Enable(rule.slug.clone()))?.is_err());
+            assert!(command(ctx, Some(&main), &operator.id, Command::Enable(rule.slug.clone()))?.is_ok());
+            assert!(match_at(ctx.db, &operator.id, "hello", &[], ctx.now)?.contains("(login-routing)"));
             Ok(())
         }).unwrap();
     }

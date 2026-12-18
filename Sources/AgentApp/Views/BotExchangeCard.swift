@@ -43,7 +43,7 @@ struct BotExchangeInfo: Equatable, Sendable {
         self.kind = kind
         self.state = state
         self.wakes = wakes
-        self.body = message.content
+        self.body = HerdrPassedOn.strippingInjectedGuidance(message.content)
         self.exchangeID = exchangeID
     }
 

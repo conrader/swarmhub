@@ -52,6 +52,8 @@ enum Transcript {
     static let personBackgroundSeparator = "\n\n---\n\nBackground notices (for context; answer the person's message above first):\n\n"
     static let openTodosLead = "Open persistent Todos (use `todo_list` for the queue):"
     static let dynamicContextLead = "[SwarmHub current state]"
+    static let standingRulesLead = "[Standing Rules"
+    static let standingRulesEnd = "[/Standing Rules]"
     static let matchedPlaybookLead = "[Matched Playbook: "
     static let carryOverLead = "The chat so far, carried over from your previous session"
     static let deliveryReadLead = "Read the full task with MCP bot_delivery_read"
@@ -225,6 +227,15 @@ enum Transcript {
                 text = String(text[split.upperBound...])
             }
 
+            // Leading `[Standing Rules — follow on every turn] ... [/Standing Rules]` block (`playbooks.rs`).
+            if text.hasPrefix(standingRulesLead) {
+                if let stripped = stripLeadingStandingRules(text) {
+                    text = stripped
+                } else {
+                    return .standaloneSystem(ChatLine(id: id, role: .system, text: "Standing rules", atMs: at))
+                }
+            }
+
             // Leading `[Matched Playbook: ...]` metadata blocks (`playbooks.rs:143`).
             if text.hasPrefix(matchedPlaybookLead) {
                 if let stripped = stripLeadingMatchedPlaybooks(text) {
@@ -282,6 +293,28 @@ enum Transcript {
             }
         }
         return nil
+    }
+
+    private static func stripLeadingStandingRules(_ text: String) -> String? {
+        guard text.hasPrefix(standingRulesLead) else { return nil }
+        if let close = text.range(of: standingRulesEnd) {
+            let remainder = String(text[close.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+            return remainder.isEmpty ? nil : remainder
+        }
+        // Fallback for unclosed `[Standing Rules ...]` blocks: jump to next workspace block or next paragraph.
+        let parts = text.components(separatedBy: "\n\n")
+        guard parts.count >= 2 else { return nil }
+        for index in 1..<parts.count {
+            let candidate = parts[index]
+            if stripSwarmHubMessageTag(candidate) != nil
+                || (isWorkspaceBlockStart(candidate) && !candidate.hasPrefix(standingRulesLead))
+            {
+                let remainder = parts[index...].joined(separator: "\n\n").trimmingCharacters(in: .whitespacesAndNewlines)
+                return remainder.isEmpty ? nil : remainder
+            }
+        }
+        let remainder = parts.dropFirst().joined(separator: "\n\n").trimmingCharacters(in: .whitespacesAndNewlines)
+        return remainder.isEmpty ? nil : remainder
     }
 
     private static func stripLeadingMatchedPlaybooks(_ text: String) -> String? {
@@ -546,6 +579,7 @@ enum Transcript {
         }
         let prefixes = [
             "[SwarmHub notes",
+            standingRulesLead,
             matchedPlaybookLead,
             "FIRST run: ",
             carryOverLead,
