@@ -5,7 +5,7 @@ import Foundation
 /// when a newer event happens: a different item id (a new message, failure or request), or an `eventDate` after
 /// the dismissal.
 struct AttentionMark: Hashable {
-    enum Kind: String { case turn, prompt, goal, sample, approval, botRequest, model, sleep, card, ci, job }
+    enum Kind: String { case turn, prompt, goal, sample, approval, botRequest, model, sleep, card, ci, job, emailDraft }
 
     let scope: String
     let kind: Kind
@@ -60,6 +60,10 @@ struct AttentionMark: Hashable {
 
     static func job(_ job: HerdrClient.JobCompletion, on server: HerdrServer) -> Self {
         Self(scope: server.id, kind: .job, item: job.id)
+    }
+
+    static func emailDraft(_ draft: HerdrEmailDraft.Pending, on server: HerdrServer) -> Self {
+        Self(scope: server.id, kind: .emailDraft, item: "\(draft.message)#\(draft.revision)")
     }
 }
 
@@ -137,9 +141,10 @@ extension AppStore {
         save()
     }
 
-    /// The sidebar's Needs Attention count: every action in the visible rows, plus the CI failures not dismissed.
+    /// The sidebar's Needs Attention count: every action in the visible rows, plus the CI failures and pending email drafts not dismissed.
     func attentionBadgeCount(inboxes: [String: WorkspaceApprovalInbox], readings: [String: WorkspaceAttentionReading]) -> Int {
-        attentionCache.snapshot(inboxes).count + herdrServers.reduce(0) { $0 + pendingCI(on: $1, readings: readings).count }
+        attentionCache.snapshot(inboxes).count
+            + herdrServers.reduce(0) { $0 + pendingCI(on: $1, readings: readings).count + pendingEmailDrafts(on: $1, readings: readings).count }
     }
 
     /// The chat's items that Dismiss or Clear all may hide: a failed or incomplete send, even behind a prompt.

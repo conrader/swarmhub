@@ -351,6 +351,9 @@ import AppKit
     @Published var herdrStoppingBots: Set<UUID> = []
     /// Latest workspace approval inboxes mirrored from `WorkspaceApprovalReader` so scenes outside `ContentView` (like the menu bar) can inspect pending approvals.
     @Published var workspaceApprovalInboxes: [String: WorkspaceApprovalInbox] = [:]
+    let emailDraftCache = HerdrEmailDraftCache()
+    @Published var pendingEmailDraftsByServer: [String: [HerdrEmailDraft.Pending]] = [:]
+    @Published var resolvedEmailDraftKeys: Set<String> = []
     /// What each Herdr bot's agent runs on, as last read from its server (`refreshHerdrAgentReading`): the Details
     /// panel and the chat header show it by name.
     var herdrReadingUpdated: [UUID: ContinuousClock.Instant] = [:]

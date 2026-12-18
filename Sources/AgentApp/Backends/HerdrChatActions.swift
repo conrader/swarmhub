@@ -7,7 +7,7 @@ struct HerdrReplyResults: Codable, Sendable, Equatable {
 
 /// The journal row identifies the card. Pages also carry a separate document ID.
 struct HerdrPublishedResult: Identifiable, Codable, Sendable, Equatable {
-    enum Kind: String, Codable { case file, page, memory }
+    enum Kind: String, Codable, Sendable { case file, page, memory, emailDraft }
     let id: Int
     let kind: Kind
     let title: String
@@ -16,6 +16,8 @@ struct HerdrPublishedResult: Identifiable, Codable, Sendable, Equatable {
 
     var excerpt: String?
     var routineAt: Date?
+    var emailSession: HerdrEmailDraft.Session? = nil
+    var emailState: String? = nil
 
     func matchesPage(_ term: String) -> Bool {
         kind == .page && (term.isEmpty || title.localizedStandardContains(term) || excerpt?.localizedStandardContains(term) == true)
@@ -27,6 +29,16 @@ struct HerdrPublishedResult: Identifiable, Codable, Sendable, Equatable {
         title = "Memory suggestion"
         pageID = nil
         revision = nil
+    }
+
+    init(emailJournalID: Int, session: HerdrEmailDraft.Session? = nil, state: String? = nil) {
+        id = emailJournalID
+        kind = .emailDraft
+        title = "Email draft"
+        pageID = nil
+        revision = nil
+        emailSession = session
+        emailState = state
     }
 
     init(page: HerdrClient.RoutinePage, journalID: Int, routineAt: Date? = nil) {
@@ -45,12 +57,28 @@ struct HerdrPublishedResult: Identifiable, Codable, Sendable, Equatable {
         case "artifact": kind = .file
         case "page" where (row.pageId ?? 0) > 0: kind = .page
         case "reply" where row.isMemoryProposal: kind = .memory
+        case "reply" where row.isEmailDraft: kind = .emailDraft
         default: return nil
         }
         id = row.id
-        title = row.detail.flatMap { $0.isEmpty ? nil : $0 } ?? (kind == .file ? "Published file" : kind == .memory ? "Memory suggestion" : "Published Page")
+        let fallbackTitle: String = switch kind {
+        case .file: "Published file"
+        case .memory: "Memory suggestion"
+        case .emailDraft: "Email draft"
+        case .page: "Published Page"
+        }
+        title = row.detail.flatMap { $0.isEmpty ? nil : $0 } ?? fallbackTitle
         pageID = row.pageId
         revision = row.pageRevision
+        emailState = kind == .emailDraft ? row.emailDraft : nil
+    }
+
+    static func from(_ row: HerdrClient.Item, session: HerdrEmailDraft.Session?) -> Self? {
+        guard var result = Self(row) else { return nil }
+        if result.kind == .emailDraft {
+            result.emailSession = session
+        }
+        return result
     }
 }
 

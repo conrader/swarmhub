@@ -259,10 +259,13 @@ struct HerdrClient: Sendable {
         var codexModel: String?, codexRerouted: Bool?
         var pageId: Int?, pageRevision: Int?
         var memoryProposal: String?
-        enum CodingKeys: CodingKey { case id, kind, text, state, detail, pageId, pageRevision, memoryProposal, answerTo, replyTo, replyToId, replyToExcerpt, replyToIds, answerId, atMs, codexModel, codexRerouted, clientMessageId }
+        var emailDraft: String? = nil
+        enum CodingKeys: CodingKey { case id, kind, text, state, detail, pageId, pageRevision, memoryProposal, emailDraft, answerTo, replyTo, replyToId, replyToExcerpt, replyToIds, answerId, atMs, codexModel, codexRerouted, clientMessageId }
         init(id: Int, kind: String, text: String, state: String? = nil, detail: String? = nil, memoryProposal: String? = nil,
+             emailDraft: String? = nil,
              replyToId: Int? = nil, replyToExcerpt: String? = nil, replyToIds: [Int]? = nil, answerId: Int? = nil) {
-            self.id = id; self.kind = kind; self.text = text; self.state = state; self.detail = detail; self.memoryProposal = memoryProposal
+            self.id = id; self.kind = kind; self.text = text; self.state = state; self.detail = detail
+            self.memoryProposal = memoryProposal; self.emailDraft = emailDraft
             self.replyToId = replyToId; self.replyToExcerpt = replyToExcerpt; self.replyToIds = replyToIds; self.answerId = answerId
         }
         init(from decoder: Decoder) throws {
@@ -282,10 +285,13 @@ struct HerdrClient: Sendable {
             pageId = try c.decodeIfPresent(Int.self, forKey: .pageId)
             pageRevision = try c.decodeIfPresent(Int.self, forKey: .pageRevision)
             memoryProposal = try? c.decodeIfPresent(String.self, forKey: .memoryProposal)
+            emailDraft = try? c.decodeIfPresent(String.self, forKey: .emailDraft)
             state = try? c.decodeIfPresent(String.self, forKey: .state); detail = try? c.decodeIfPresent(String.self, forKey: .detail)
         }
         /// A memory-suggestion placeholder row inserted by `swarmhub-herdr propose-memory`.
         var isMemoryProposal: Bool { kind == "reply" && memoryProposal != nil }
+        /// An email-draft placeholder row inserted by `swarmhub-herdr propose-email`.
+        var isEmailDraft: Bool { kind == "reply" && emailDraft != nil }
         /// A task that was never typed into the agent.
         var wasNotSent: Bool { kind == "task" && state == "not_sent" }
         /// The bridge tried to type the task and saw no turn start.
@@ -838,7 +844,7 @@ struct HerdrClient: Sendable {
             try Task.checkCancellation()
             let page = try await historyPage(core: target.core, address: target.agent.address,
                                              createdMs: target.agent.createdMs, before: before)
-            for reply in page.items.reversed() where reply.kind == "reply" && !reply.isMemoryProposal && !reply.text.isEmpty {
+            for reply in page.items.reversed() where reply.kind == "reply" && !reply.isMemoryProposal && !reply.isEmailDraft && !reply.text.isEmpty {
                 for id in reply.replyToIds ?? [] { repliesByTask[id] = reply }
                 if let id = reply.answerTo?.id ?? reply.replyToId { repliesByTask[id] = reply }
             }
@@ -1562,6 +1568,7 @@ struct HerdrClient: Sendable {
         }
         var follower = HerdrTurnFollower(after: turn.after, afterTool: turn.afterTool, quietLimit: quietLimit,
                                         program: turn.program, starting: turn.starting, submittedText: turn.submittedText)
+        follower.session = HerdrEmailDraft.Session(core: turn.core, address: turn.address, createdMs: turn.createdMs)
         follower.codexReference = turn.codexReference
         follower.priorSpendRefusals = turn.priorSpendRefusals
         if turn.allowsConcurrentPersonMessages { follower.submittedTaskID = turn.taskID }

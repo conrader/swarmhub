@@ -12,6 +12,7 @@ struct WorkspaceAttentionReading: Equatable, Sendable {
     var failures: [HerdrClient.CIFailure] = []
     var completions: [HerdrClient.JobCompletion] = []
     var unavailable = false
+    var emailDrafts: [HerdrEmailDraft.Pending] = []
 }
 
 enum WorkspaceCoverage: Equatable {
@@ -165,6 +166,7 @@ struct WorkspaceApprovalReader: ViewModifier {
                             let configuredIDs = Set(store.herdrServers.map(\.id))
                             if !configuredIDs.contains(target.id) {
                                 store.workspaceApprovalInboxes[target.id] = nil
+                                store.pendingEmailDraftsByServer[target.id] = nil
                             }
                             attention[target.id] = nil
                             readNames[target.id] = nil
@@ -182,7 +184,21 @@ struct WorkspaceApprovalReader: ViewModifier {
             do {
                 let client = try store.herdrClient(for: target.server)
                 let result: HerdrClient.AttentionInbox = try await client.get("/api/attention")
-                reading = WorkspaceAttentionReading(server: target.server, failures: result.ciFailures ?? [], completions: result.completions ?? [])
+                let drafts: [HerdrEmailDraft.Pending]
+                do {
+                    drafts = try await client.pendingEmailDrafts()
+                } catch HerdrClient.Failure.http(404, _) {
+                    drafts = []
+                } catch {
+                    drafts = attention[target.id].flatMap { $0.server == target.server ? $0.emailDrafts : nil } ?? []
+                }
+                reading = WorkspaceAttentionReading(
+                    server: target.server,
+                    failures: result.ciFailures ?? [],
+                    completions: result.completions ?? [],
+                    unavailable: false,
+                    emailDrafts: drafts
+                )
             } catch {
                 var previous = attention[target.id].flatMap { $0.server == target.server ? $0 : nil } ?? WorkspaceAttentionReading(server: target.server)
                 previous.unavailable = true
@@ -191,6 +207,10 @@ struct WorkspaceApprovalReader: ViewModifier {
             guard !Task.isCancelled else { return }
             checkingAttention.remove(target.id)
             store.reconcileCI(reading)
+            store.reconcileEmailDrafts(reading)
+            if !reading.unavailable {
+                store.updatePendingEmailDrafts(reading.emailDrafts, for: target.id)
+            }
             if attention[target.id] != reading { attention[target.id] = reading }
             do { try await AppForeground.shared.pause(.seconds(target.frequent ? 4 : 12), for: .attention) } catch { return }
         }

@@ -483,21 +483,34 @@ struct MessageRowView: View, @MainActor Equatable {
 
     private var resolvedPublishedResults: HerdrReplyResults? {
         if let results = message.publishedResults { return results }
-        guard message.role == .assistant,
-              message.content.trimmingCharacters(in: .whitespacesAndNewlines) == "A memory was suggested.",
+        guard message.role == .assistant else { return nil }
+        let trimmed = message.content.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed == "A memory was suggested." || trimmed == "An email draft was suggested.",
               let journal = message.metadata["herdrJournal"]?.split(separator: " ").first,
               let split = journal.lastIndex(of: ":"),
               let id = Int(journal[journal.index(after: split)...]) else { return nil }
         let serverID = String(journal[..<split])
         guard !serverID.isEmpty else { return nil }
+        if trimmed == "An email draft was suggested." {
+            let session = message.deliveryReceipt.map {
+                HerdrEmailDraft.Session(core: $0.core, address: $0.address, createdMs: $0.createdMs)
+            }
+            return HerdrReplyResults(serverID: serverID, items: [HerdrPublishedResult(emailJournalID: id, session: session)])
+        }
         return HerdrReplyResults(serverID: serverID, items: [HerdrPublishedResult(memoryJournalID: id)])
     }
 
     private var showsAssistantBody: Bool {
-        if message.role == .assistant,
-           message.content.trimmingCharacters(in: .whitespacesAndNewlines) == "A memory was suggested.",
-           resolvedPublishedResults?.items.contains(where: { $0.kind == .memory }) == true {
-            return false
+        if message.role == .assistant {
+            let trimmed = message.content.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed == "A memory was suggested.",
+               resolvedPublishedResults?.items.contains(where: { $0.kind == .memory }) == true {
+                return false
+            }
+            if trimmed == "An email draft was suggested.",
+               resolvedPublishedResults?.items.contains(where: { $0.kind == .emailDraft }) == true {
+                return false
+            }
         }
         return true
     }
