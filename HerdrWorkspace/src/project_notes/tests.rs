@@ -4364,3 +4364,494 @@ fn git_sync_dry_run_reports_exact_counts_with_zero_db_mutations_and_cli_parses_f
     assert!(sync::parse_cli_args(["--project", "1"].into_iter().map(std::ffi::OsString::from)).is_err());
     assert!(sync::parse_cli_args(["--project", "1", "--dir", "/tmp", "--bogus"].into_iter().map(std::ffi::OsString::from)).is_err());
 }
+
+#[test]
+fn filtered_fts_search_finds_candidate_ranked_past_40() {
+    let p = Notes::new();
+    // Seed 50 high-BM25 notes in domain 02-finance that mention "widget" repeatedly.
+    for i in 1..=50 {
+        let title = format!("Widget widget report {i}");
+        let body = format!(
+            "---\ntitle: \"{title}\"\ndomain: \"02-finance\"\n---\nwidget widget widget widget finance note {i}."
+        );
+        let prop = p.draft_body(&format!("fin-{i}"), &title, &body, None);
+        p.approve(1, prop).unwrap();
+    }
+    // Seed note 51 in domain 06-sops with a single mention of "widget" in a long body so it ranks > 40 in FTS.
+    let filler = "operational logistics warehouse dispatch checklist ".repeat(30);
+    let target_prop = p.draft_body(
+        "sops-target",
+        "Warehouse Dispatch SOP",
+        &format!(
+            "---\ntitle: \"Warehouse Dispatch SOP\"\ndomain: \"06-sops\"\n---\n{filler} widget end."
+        ),
+        None,
+    );
+    p.approve(1, target_prop).unwrap();
+
+    // Seed note 52 in domain 06-sops matching only the second OR term "sprocket" (not "widget"),
+    // to verify `arm_threshold` is raised to 200 when metadata filters are active so later lexical
+    // arms still run even when exact-AND already has > 40 raw matches.
+    let or_target_prop = p.draft_body(
+        "sops-sprocket",
+        "Sprocket Calibration SOP",
+        "---\ntitle: \"Sprocket Calibration SOP\"\ndomain: \"06-sops\"\n---\nCalibrate the sprocket assembly weekly.",
+        None,
+    );
+    p.approve(1, or_target_prop).unwrap();
+
+    let db = p.history.db().unwrap();
+    let unfiltered_lex = retrieval::lexical(&db, 1, "widget").unwrap();
+    assert_eq!(unfiltered_lex.len(), 40);
+    assert!(
+        !unfiltered_lex.contains(&target_prop),
+        "target note should rank past 40 in unfiltered FTS"
+    );
+
+    let mut filters = frontmatter::MetadataFilter::default();
+    filters.domain = Some("06-sops".into());
+    let (res, _) = retrieval::search_projects_with_vector(
+        &db,
+        &[(1, "One".into())],
+        "widget",
+        retrieval::SearchOptions {
+            limit: 10,
+            expand_links: false,
+            filters: filters.clone(),
+        },
+        &embedder::QueryVector::Disabled,
+        None,
+    )
+    .unwrap();
+    assert!(
+        res.hits.iter().any(|h| h.note == target_prop),
+        "filtered search must retain FTS candidates 41..=200; got {:?}",
+        res.hits.iter().map(|h| h.note).collect::<Vec<_>>()
+    );
+
+    // Query with 50 exact hits on "widget" (all in 02-finance) + "sprocket" (only in 06-sops).
+    // With arm_threshold raised to 200 when filtered, OR fallback runs and finds `or_target_prop`.
+    let (or_res, _) = retrieval::search_projects_with_vector(
+        &db,
+        &[(1, "One".into())],
+        "widget sprocket",
+        retrieval::SearchOptions {
+            limit: 10,
+            expand_links: false,
+            filters,
+        },
+        &embedder::QueryVector::Disabled,
+        None,
+    )
+    .unwrap();
+    assert!(
+        or_res.hits.iter().any(|h| h.note == or_target_prop),
+        "filtered multi-term search must run later lexical arms when raw matches < 200; got {:?}",
+        or_res.hits.iter().map(|h| h.note).collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn git_sync_survives_manual_bot_edit_without_duplicates_or_unique_conflict() {
+    let p = Notes::new();
+    let repo = tempfile::tempdir().unwrap();
+    let v1_body = "---\ntitle: \"Alpha SOP\"\naccess_tier: \"internal-ops\"\n---\nDisk version 1.\n";
+    write_md(repo.path(), "06-sops/alpha.md", v1_body);
+
+    let opts = sync::SyncOptions {
+        dir: repo.path().to_path_buf(),
+        access_tier: Some("internal-ops".into()),
+        exclude_prefixes: vec![],
+        include_index: false,
+        dry_run: false,
+    };
+
+    let run_sync = |ts: i64| {
+        let mut db = p.history.db().unwrap();
+        let tx = db
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .unwrap();
+        let out = sync::sync_directory(&tx, 1, &opts, ts).unwrap();
+        tx.commit().unwrap();
+        out
+    };
+
+    let r1 = run_sync(1_000);
+    assert_eq!(r1.report.inserted, 1);
+    let note_id = r1.changed_proposals[0];
+
+    // Bot edits the synced note via `note_propose` (creating revision 2 with NO git_sync provenance).
+    let bot_rev2_prop = p.draft_body(
+        "bot-edit-r2",
+        "Alpha SOP",
+        "---\ntitle: \"Alpha SOP\"\naccess_tier: \"internal-ops\"\n---\nManual bot edit rev 2.\n",
+        Some((note_id, 1)),
+    );
+    p.approve_at(1, bot_rev2_prop, 2_000).unwrap();
+
+    // Case A: Disk still has v1 (differs from manual rev 2).
+    // Next sync MUST NOT fail with UNIQUE(project, author, request_key) or create a duplicate note;
+    // it must advance the existing note cleanly to Revision 3.
+    let r2 = run_sync(3_000);
+    assert!(r2.mutated);
+    assert_eq!(r2.report.inserted, 0);
+    assert_eq!(r2.report.updated, 1);
+    assert_eq!(r2.report.updated_paths, vec!["06-sops/alpha.md"]);
+    {
+        let db = p.history.db().unwrap();
+        let distinct_notes: i64 = db
+            .query_row(
+                "SELECT count(DISTINCT note) FROM note_revisions WHERE project = 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let head_rev: i64 = db
+            .query_row(
+                "SELECT revision FROM current_project_notes WHERE project = 1 AND note = ?1",
+                [note_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(distinct_notes, 1, "sync must never create a duplicate note");
+        assert_eq!(head_rev, 3, "sync must advance existing note to revision 3");
+    }
+
+    // Case B: Bot edits to rev 4, and disk is ALSO updated to exact matching content.
+    // Next sync MUST recognize head matches disk and skip cleanly (unchanged == 1, stays at rev 4).
+    let v4_body = "---\ntitle: \"Alpha SOP\"\naccess_tier: \"internal-ops\"\n---\nSynced & bot-aligned version 4.\n";
+    let bot_rev4_prop = p.draft_body("bot-edit-r4", "Alpha SOP", v4_body, Some((note_id, 3)));
+    p.approve_at(1, bot_rev4_prop, 4_000).unwrap();
+    write_md(repo.path(), "06-sops/alpha.md", v4_body);
+
+    let r3 = run_sync(5_000);
+    assert!(!r3.mutated);
+    assert_eq!(r3.report.inserted, 0);
+    assert_eq!(r3.report.updated, 0);
+    assert_eq!(r3.report.unchanged, 1);
+    {
+        let db = p.history.db().unwrap();
+        let head_rev: i64 = db
+            .query_row(
+                "SELECT revision FROM current_project_notes WHERE project = 1 AND note = ?1",
+                [note_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(head_rev, 4, "matching head content must skip without bumping revision");
+    }
+
+    // Case C: File removed from disk while current head is a non-git_sync revision -> still archived.
+    std::fs::remove_file(repo.path().join("06-sops/alpha.md")).unwrap();
+    let r4 = run_sync(6_000);
+    assert!(r4.mutated);
+    assert_eq!(r4.report.archived, 1);
+    assert_eq!(r4.report.archived_paths, vec!["06-sops/alpha.md"]);
+}
+
+struct CountingEmbedder {
+    calls: AtomicUsize,
+}
+
+impl embedder::Embedder for CountingEmbedder {
+    fn model(&self) -> &str {
+        "counting-test"
+    }
+    fn embed_batch<'a>(
+        &'a self,
+        texts: &'a [String],
+        _is_query: bool,
+    ) -> embedder::EmbedFuture<'a> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        let count = texts.len();
+        Box::pin(async move { Ok((0..count).map(|_| vec![1.0, 0.0, 0.0, 0.0]).collect()) })
+    }
+}
+
+#[tokio::test]
+async fn filtered_http_search_skips_embedder_for_empty_queries() {
+    let p = Notes::new();
+    let prop = p.draft_body(
+        "filter-only-1",
+        "Ops Runbook",
+        "---\ntitle: \"Ops Runbook\"\ndomain: \"06-sops\"\n---\nRunbook content.",
+        None,
+    );
+    p.approve(1, prop).unwrap();
+
+    let emb = CountingEmbedder {
+        calls: AtomicUsize::new(0),
+    };
+    let mut filters = frontmatter::MetadataFilter::default();
+    filters.domain = Some("06-sops".into());
+
+    // Empty and whitespace-only queries with non-empty filters MUST NOT invoke the embedder.
+    let (res_empty, embed_ms_empty) = web::run_http_search_with_embedder(
+        &p.history,
+        1,
+        "".into(),
+        Some(10),
+        Some(false),
+        filters.clone(),
+        Some(&emb),
+    )
+    .await
+    .unwrap();
+    assert_eq!(res_empty.hits.len(), 1);
+    assert_eq!(embed_ms_empty, None);
+    assert_eq!(emb.calls.load(Ordering::SeqCst), 0);
+
+    let (res_ws, embed_ms_ws) = web::run_http_search_with_embedder(
+        &p.history,
+        1,
+        "   \t ".into(),
+        Some(10),
+        Some(false),
+        filters.clone(),
+        Some(&emb),
+    )
+    .await
+    .unwrap();
+    assert_eq!(res_ws.hits.len(), 1);
+    assert_eq!(embed_ms_ws, None);
+    assert_eq!(emb.calls.load(Ordering::SeqCst), 0);
+
+    // Non-empty query with filters still invokes the embedder normally.
+    let (res_q, _) = web::run_http_search_with_embedder(
+        &p.history,
+        1,
+        "Runbook".into(),
+        Some(10),
+        Some(false),
+        filters,
+        Some(&emb),
+    )
+    .await
+    .unwrap();
+    assert_eq!(res_q.hits.len(), 1);
+    assert_eq!(emb.calls.load(Ordering::SeqCst), 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn git_sync_blocks_in_repo_symlinks_to_ignored_and_excluded_targets() {
+    use std::os::unix::fs::symlink;
+
+    let p = Notes::new();
+    let repo = tempfile::tempdir().unwrap();
+
+    write_md(
+        repo.path(),
+        ".git/leak.md",
+        "---\ntitle: \"Git Leak\"\n---\nShould never be synced.\n",
+    );
+    write_md(
+        repo.path(),
+        "_tools/helper.md",
+        "---\ntitle: \"Tool Doc\"\n---\nShould never be synced.\n",
+    );
+    write_md(
+        repo.path(),
+        "snapshots/archive.md",
+        "---\ntitle: \"Snapshot\"\n---\nExcluded prefix doc.\n",
+    );
+    write_md(
+        repo.path(),
+        "_index.md",
+        "---\ntitle: \"Index\"\n---\nIgnored index.\n",
+    );
+    write_md(
+        repo.path(),
+        "06-sops/valid.md",
+        "---\ntitle: \"Valid SOP\"\n---\nAllowed note.\n",
+    );
+
+    let people_dir = repo.path().join("01-people");
+    std::fs::create_dir_all(&people_dir).unwrap();
+    symlink(repo.path().join(".git"), people_dir.join("git-dir-link")).unwrap();
+    symlink(repo.path().join("_tools"), people_dir.join("tools-dir-link")).unwrap();
+    symlink(repo.path().join("snapshots"), people_dir.join("snap-dir-link")).unwrap();
+    symlink(
+        repo.path().join("snapshots/archive.md"),
+        people_dir.join("snap-file-link.md"),
+    )
+    .unwrap();
+    symlink(
+        repo.path().join(".git/leak.md"),
+        people_dir.join("git-file-link.md"),
+    )
+    .unwrap();
+    symlink(
+        repo.path().join("_index.md"),
+        people_dir.join("index-file-link.md"),
+    )
+    .unwrap();
+    symlink(
+        repo.path().join("06-sops/valid.md"),
+        people_dir.join("good-link.md"),
+    )
+    .unwrap();
+
+    let opts = sync::SyncOptions {
+        dir: repo.path().to_path_buf(),
+        access_tier: None,
+        exclude_prefixes: vec!["snapshots/".into()],
+        include_index: false,
+        dry_run: false,
+    };
+
+    let mut db = p.history.db().unwrap();
+    let tx = db
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .unwrap();
+    let out = sync::sync_directory(&tx, 1, &opts, 1_000).unwrap();
+    tx.commit().unwrap();
+
+    assert_eq!(
+        out.report.inserted_paths,
+        vec!["01-people/good-link.md", "06-sops/valid.md"],
+        "symlinks pointing to .git/, _tools/, snapshots/, or _index.md must be ignored"
+    );
+}
+
+#[test]
+fn git_sync_enforces_bounded_depth_file_count_and_byte_caps() {
+    // 1. Depth cap
+    let depth_repo = tempfile::tempdir().unwrap();
+    let mut nested = depth_repo.path().to_path_buf();
+    for i in 0..4 {
+        nested = nested.join(format!("d{i}"));
+    }
+    std::fs::create_dir_all(&nested).unwrap();
+    std::fs::write(nested.join("deep.md"), "# Deep\nBody.\n").unwrap();
+    let depth_opts = sync::SyncOptions {
+        dir: depth_repo.path().to_path_buf(),
+        ..Default::default()
+    };
+    let err = sync::scan_directory_with_limits(
+        &depth_opts,
+        sync::ScanLimits {
+            max_depth: 2,
+            ..sync::ScanLimits::DEFAULT
+        },
+    )
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("maximum nesting depth"),
+        "expected depth cap error, got: {err}"
+    );
+
+    // 2. File count cap
+    let count_repo = tempfile::tempdir().unwrap();
+    for i in 0..4 {
+        write_md(count_repo.path(), &format!("f{i}.md"), "# Note\nBody.\n");
+    }
+    let count_opts = sync::SyncOptions {
+        dir: count_repo.path().to_path_buf(),
+        ..Default::default()
+    };
+    let err = sync::scan_directory_with_limits(
+        &count_opts,
+        sync::ScanLimits {
+            max_files: 3,
+            ..sync::ScanLimits::DEFAULT
+        },
+    )
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("maximum markdown file count"),
+        "expected file count cap error, got: {err}"
+    );
+
+    // 3. Total scanned bytes cap
+    let bytes_repo = tempfile::tempdir().unwrap();
+    write_md(bytes_repo.path(), "a.md", &"x".repeat(600));
+    write_md(bytes_repo.path(), "b.md", &"y".repeat(600));
+    let bytes_opts = sync::SyncOptions {
+        dir: bytes_repo.path().to_path_buf(),
+        ..Default::default()
+    };
+    let err = sync::scan_directory_with_limits(
+        &bytes_opts,
+        sync::ScanLimits {
+            max_total_bytes: 1_000,
+            ..sync::ScanLimits::DEFAULT
+        },
+    )
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("maximum total scanned size"),
+        "expected byte cap error, got: {err}"
+    );
+}
+
+#[tokio::test]
+async fn cross_project_telemetry_batches_in_single_tx_and_bounded_under_writer_lock() {
+    let p = Notes::new();
+    {
+        let db = p.history.db().unwrap();
+        db.execute_batch(
+            "INSERT INTO projects(id,name,machine,folder,created_ms)
+             VALUES(3,'Three','local','/three',0),(4,'Four','local','/four',0),(5,'Five','local','/five',0);
+             UPDATE bots SET projects='[1,2,3,4,5]' WHERE id='writer-id';",
+        )
+        .unwrap();
+        for pid in 2..=5 {
+            db.execute("INSERT INTO agent_projects VALUES(?1,?2)", params![&p.key, pid])
+                .unwrap();
+        }
+    }
+
+    // 1. Batched telemetry writes all 5 projects in a single call.
+    bot_command_async_with_embedder(
+        &p.history,
+        &p.key,
+        Command::parse(
+            "note_search",
+            &json!({"projects": [1, 2, 3, 4, 5], "query": "batched-telemetry", "limit": 5}),
+        )
+        .unwrap(),
+        None,
+    )
+    .await
+    .unwrap();
+    {
+        let db = p.history.db().unwrap();
+        let count: i64 = db
+            .query_row(
+                "SELECT count(DISTINCT project) FROM note_events WHERE query_text = 'batched-telemetry'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 5, "all 5 project events must be persisted in one batch");
+    }
+
+    // 2. While the SQLite writer lock is held, a 5-project search incurs at most ONE 100ms
+    // best-effort telemetry timeout (NOT 5 sequential 100ms timeouts = >= 500ms).
+    {
+        let writer_guard = p.history.db().unwrap();
+        writer_guard.execute_batch("BEGIN IMMEDIATE;").unwrap();
+
+        let started = std::time::Instant::now();
+        bot_command_async_with_embedder(
+            &p.history,
+            &p.key,
+            Command::parse(
+                "note_search",
+                &json!({"projects": [1, 2, 3, 4, 5], "query": "locked-batch", "limit": 5}),
+            )
+            .unwrap(),
+            None,
+        )
+        .await
+        .unwrap();
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(400),
+            "5-project search under writer lock must not wait sequentially per project (elapsed {elapsed:?})"
+        );
+
+        writer_guard.execute_batch("ROLLBACK;").unwrap();
+    }
+}

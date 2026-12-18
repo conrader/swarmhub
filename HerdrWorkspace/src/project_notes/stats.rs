@@ -135,18 +135,17 @@ fn has_event_telemetry_columns(db: &Connection) -> rusqlite::Result<bool> {
     )
 }
 
-/// Records one telemetry event synchronously on an existing writable SQLite connection.
-/// Periodically runs bounded retention pruning so `note_events` stays compact.
-pub(crate) fn record_event(db: &Connection, event: &OwnedNoteEvent) -> rusqlite::Result<()> {
-    if !has_events_table(db)? {
-        return Ok(());
-    }
+fn record_event_with_schema(
+    db: &Connection,
+    event: &OwnedNoteEvent,
+    has_telemetry_cols: bool,
+) -> rusqlite::Result<()> {
     let actor = sanitize_actor_name(&event.actor_name);
     let query = event
         .query_text
         .as_deref()
         .and_then(sanitize_query_text);
-    if has_event_telemetry_columns(db)? {
+    if has_telemetry_cols {
         db.execute(
             "INSERT INTO note_events
              (project, event_type, actor_name, note_id, query_text, confidence, hit_count, latency_ms, degraded, vector_ms, created_ms)
@@ -196,15 +195,54 @@ pub(crate) fn record_event(db: &Connection, event: &OwnedNoteEvent) -> rusqlite:
     Ok(())
 }
 
+/// Records one telemetry event synchronously on an existing writable SQLite connection.
+/// Periodically runs bounded retention pruning so `note_events` stays compact.
+pub(crate) fn record_event(db: &Connection, event: &OwnedNoteEvent) -> rusqlite::Result<()> {
+    if !has_events_table(db)? {
+        return Ok(());
+    }
+    let has_telemetry_cols = has_event_telemetry_columns(db)?;
+    record_event_with_schema(db, event, has_telemetry_cols)
+}
+
+/// Records a batch of telemetry events synchronously inside a single SQLite transaction.
+pub(crate) fn record_events_batch(
+    db: &mut Connection,
+    events: &[OwnedNoteEvent],
+) -> rusqlite::Result<()> {
+    if events.is_empty() || !has_events_table(db)? {
+        return Ok(());
+    }
+    let has_telemetry_cols = has_event_telemetry_columns(db)?;
+    let tx = db.transaction()?;
+    for event in events {
+        record_event_with_schema(&tx, event, has_telemetry_cols)?;
+    }
+    tx.commit()
+}
+
 /// Best-effort async telemetry recording for read-only HTTP routes:
 /// runs outside the read snapshot with a short timeout so telemetry never fails or stalls a response.
 pub(crate) async fn record_event_best_effort(
     history: crate::history::History,
     event: OwnedNoteEvent,
 ) {
+    record_events_best_effort(history, vec![event]).await;
+}
+
+/// Best-effort async telemetry recording for multi-project read-only routes:
+/// writes all events in a single SQLite transaction under one bounded timeout so telemetry
+/// never performs sequential per-project SQLite writes on the response path.
+pub(crate) async fn record_events_best_effort(
+    history: crate::history::History,
+    events: Vec<OwnedNoteEvent>,
+) {
+    if events.is_empty() {
+        return;
+    }
     let handle = tokio::task::spawn_blocking(move || {
-        if let Ok(db) = history.db() {
-            let _ = record_event(&db, &event);
+        if let Ok(mut db) = history.db() {
+            let _ = record_events_batch(&mut db, &events);
         }
     });
     let _ = tokio::time::timeout(ASYNC_LOG_TIMEOUT, handle).await;

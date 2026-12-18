@@ -293,6 +293,48 @@ async fn project_notes_spool_to_operator_library_and_back() {
     assert_eq!(stats2["searches_window"], 0);
     assert!(stats2["recent_events"].as_array().unwrap().is_empty());
 
+    // `POST /api/projects/{unknown}/notes/sync` must return 404 immediately BEFORE probing disk,
+    // even when `dir` points to a nonexistent path.
+    let unknown_sync = api
+        .client
+        .post(format!("{ORIGIN}/api/projects/99999/notes/sync"))
+        .header("Origin", ORIGIN)
+        .bearer_auth(AUTH)
+        .header("Content-Type", "application/json")
+        .body(r#"{"dir":"/nonexistent/path/that/must/not/be/probed"}"#)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        unknown_sync.status(),
+        StatusCode::NOT_FOUND,
+        "unknown project must return 404 before scanning disk"
+    );
+
+    // `GET /api/library/notes/list` must execute on a non-blocking read snapshot and never block
+    // on the global SQLite writer mutex.
+    {
+        let writer_guard = history.db().unwrap();
+        writer_guard.execute_batch("BEGIN IMMEDIATE;").unwrap();
+
+        let list_resp = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            api.client
+                .get(format!("{ORIGIN}/api/library/notes/list?projects=1"))
+                .bearer_auth(AUTH)
+                .send(),
+        )
+        .await
+        .expect("library_list must not block on SQLite writer lock")
+        .unwrap();
+        assert_eq!(list_resp.status(), StatusCode::OK);
+        let list_body = list_resp.text().await.unwrap();
+        let list_json: Value = serde_json::from_str(&list_body).unwrap();
+        assert_eq!(list_json["total"], 1);
+
+        writer_guard.execute_batch("ROLLBACK;").unwrap();
+    }
+
     listener.abort();
     let _ = listener.await;
 }

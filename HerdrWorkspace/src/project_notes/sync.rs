@@ -42,7 +42,29 @@ const DEFAULT_IGNORED_FILES: &[&str] = &["_index.md"];
 const MAX_TITLE_CHARS: usize = 160;
 const MAX_RECORD_ID_CHARS: usize = 256;
 const MAX_EXCLUDE_PREFIXES: usize = 64;
+const MAX_SCAN_DEPTH: usize = 32;
+const MAX_SCAN_FILES: usize = 10_000;
+const MAX_SCAN_ENTRIES: usize = 100_000;
+const MAX_SCAN_TOTAL_BYTES: u64 = 128 * 1024 * 1024;
+const MAX_FILE_READ_BYTES: u64 = (MAX_BODY_CHARS as u64) * 4 + 3;
 const HTTP_SYNC_TIMEOUT: Duration = Duration::from_secs(60);
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ScanLimits {
+    pub(crate) max_depth: usize,
+    pub(crate) max_files: usize,
+    pub(crate) max_entries: usize,
+    pub(crate) max_total_bytes: u64,
+}
+
+impl ScanLimits {
+    pub(crate) const DEFAULT: Self = Self {
+        max_depth: MAX_SCAN_DEPTH,
+        max_files: MAX_SCAN_FILES,
+        max_entries: MAX_SCAN_ENTRIES,
+        max_total_bytes: MAX_SCAN_TOTAL_BYTES,
+    };
+}
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub(crate) struct SyncOptions {
@@ -257,13 +279,69 @@ fn is_ignored_file_name(name: &str, include_index: bool) -> bool {
         .is_some_and(|ext| ext.eq_ignore_ascii_case("md"))
 }
 
+/// Returns true if the resolved canonical path inside `canonical_root` points to or inside
+/// an ignored directory (`.git/`, `_tools/`, etc.), an ignored file (`_index.md`, hidden file),
+/// or an excluded prefix. Prevents in-repo symlinks from bypassing exclusion rules.
+fn canonical_target_is_blocked(
+    canonical_root: &Path,
+    canonical_target: &Path,
+    is_dir: bool,
+    exclude_prefixes: &[String],
+    include_index: bool,
+) -> bool {
+    let Ok(rel) = canonical_target.strip_prefix(canonical_root) else {
+        return true;
+    };
+    let mut parts: Vec<&str> = Vec::new();
+    for comp in rel.components() {
+        let Component::Normal(os) = comp else {
+            return true;
+        };
+        let Some(seg) = os.to_str() else {
+            return true;
+        };
+        parts.push(seg);
+    }
+    if parts.is_empty() {
+        // Points to canonical_root itself (symlink cycle).
+        return true;
+    }
+    let dir_parts = if is_dir {
+        &parts[..]
+    } else {
+        &parts[..parts.len() - 1]
+    };
+    if dir_parts.iter().any(|seg| is_ignored_dir_name(seg)) {
+        return true;
+    }
+    if !is_dir && is_ignored_file_name(parts[parts.len() - 1], include_index) {
+        return true;
+    }
+    let target_rel = parts.join("/");
+    if is_dir {
+        let with_slash = format!("{target_rel}/");
+        is_excluded(&with_slash, exclude_prefixes) || is_excluded(&target_rel, exclude_prefixes)
+    } else {
+        is_excluded(&target_rel, exclude_prefixes)
+    }
+}
+
+struct WalkBudget {
+    limits: ScanLimits,
+    entries_seen: usize,
+    total_bytes: u64,
+}
+
+#[allow(clippy::too_many_arguments)]
 fn walk_markdown_files(
     canonical_root: &Path,
     current_dir: &Path,
     rel_prefix: &str,
+    depth: usize,
     exclude_prefixes: &[String],
     include_index: bool,
     visited_dirs: &mut HashSet<PathBuf>,
+    budget: &mut WalkBudget,
     out: &mut Vec<(String, PathBuf)>,
 ) -> Result<(), SyncError> {
     let entries = fs::read_dir(current_dir).map_err(|err| {
@@ -275,6 +353,13 @@ fn walk_markdown_files(
 
     let mut children: Vec<(String, PathBuf)> = Vec::new();
     for entry in entries {
+        budget.entries_seen += 1;
+        if budget.entries_seen > budget.limits.max_entries {
+            return Err(SyncError::InvalidInput(format!(
+                "Sync directory exceeds maximum scanned entries ({}).",
+                budget.limits.max_entries
+            )));
+        }
         let entry = entry.map_err(|err| {
             SyncError::Io(format!(
                 "Could not read directory entry in '{}': {err}",
@@ -325,7 +410,9 @@ fn walk_markdown_files(
                 continue;
             }
             let dir_with_slash = format!("{rel_path}/");
-            if is_excluded(&dir_with_slash, exclude_prefixes) {
+            if is_excluded(&dir_with_slash, exclude_prefixes)
+                || is_excluded(&rel_path, exclude_prefixes)
+            {
                 continue;
             }
             let canonical_dir = if is_symlink {
@@ -336,6 +423,21 @@ fn walk_markdown_files(
                     _ => continue,
                 }
             };
+            if canonical_target_is_blocked(
+                canonical_root,
+                &canonical_dir,
+                true,
+                exclude_prefixes,
+                include_index,
+            ) {
+                continue;
+            }
+            if depth >= budget.limits.max_depth {
+                return Err(SyncError::InvalidInput(format!(
+                    "Sync directory exceeds maximum nesting depth ({}).",
+                    budget.limits.max_depth
+                )));
+            }
             if !visited_dirs.insert(canonical_dir.clone()) {
                 continue;
             }
@@ -343,9 +445,11 @@ fn walk_markdown_files(
                 canonical_root,
                 &canonical_dir,
                 &rel_path,
+                depth + 1,
                 exclude_prefixes,
                 include_index,
                 visited_dirs,
+                budget,
                 out,
             )?;
         } else if meta.is_file() {
@@ -354,6 +458,28 @@ fn walk_markdown_files(
             }
             if is_excluded(&rel_path, exclude_prefixes) {
                 continue;
+            }
+            if canonical_target_is_blocked(
+                canonical_root,
+                &target_path,
+                false,
+                exclude_prefixes,
+                include_index,
+            ) {
+                continue;
+            }
+            if out.len() >= budget.limits.max_files {
+                return Err(SyncError::InvalidInput(format!(
+                    "Sync directory exceeds maximum markdown file count ({}).",
+                    budget.limits.max_files
+                )));
+            }
+            budget.total_bytes = budget.total_bytes.saturating_add(meta.len());
+            if budget.total_bytes > budget.limits.max_total_bytes {
+                return Err(SyncError::InvalidInput(format!(
+                    "Sync directory exceeds maximum total scanned size ({} bytes).",
+                    budget.limits.max_total_bytes
+                )));
             }
             out.push((rel_path, target_path));
         }
@@ -439,6 +565,13 @@ fn extract_title(fm: &frontmatter::Frontmatter, body: &str, rel_path: &str) -> S
 /// `access_tier` filtering, computes SHA-256 content hashes, and runs `secret_scan::check_note`.
 /// Performs all filesystem I/O outside any SQLite lock.
 pub(crate) fn scan_directory(options: &SyncOptions) -> Result<ScannedDirectory, SyncError> {
+    scan_directory_with_limits(options, ScanLimits::DEFAULT)
+}
+
+pub(crate) fn scan_directory_with_limits(
+    options: &SyncOptions,
+    limits: ScanLimits,
+) -> Result<ScannedDirectory, SyncError> {
     let dir_str = options.dir.to_string_lossy();
     if dir_str.trim().is_empty() || dir_str.contains('\0') {
         return Err(SyncError::InvalidInput("Provide a valid sync directory.".into()));
@@ -474,14 +607,21 @@ pub(crate) fn scan_directory(options: &SyncOptions) -> Result<ScannedDirectory, 
 
     let mut visited_dirs = HashSet::new();
     visited_dirs.insert(canonical_root.clone());
+    let mut budget = WalkBudget {
+        limits,
+        entries_seen: 0,
+        total_bytes: 0,
+    };
     let mut files = Vec::new();
     walk_markdown_files(
         &canonical_root,
         &canonical_root,
         "",
+        0,
         &exclude_prefixes,
         options.include_index,
         &mut visited_dirs,
+        &mut budget,
         &mut files,
     )?;
     files.sort_by(|a, b| a.0.cmp(&b.0));
@@ -491,12 +631,39 @@ pub(crate) fn scan_directory(options: &SyncOptions) -> Result<ScannedDirectory, 
     let mut rejected_secrets = Vec::new();
     let mut skipped_invalid = Vec::new();
     let mut retained_paths = HashSet::new();
+    let mut read_bytes: u64 = 0;
 
     for (rel_path, abs_path) in files {
         if !bounded(&rel_path, MAX_RECORD_ID_CHARS) || rel_path.chars().any(char::is_control) {
             skipped_invalid.push(SkippedInvalid {
                 path: rel_path.clone(),
                 reason: format!("Relative path exceeds {MAX_RECORD_ID_CHARS} characters or contains control characters."),
+            });
+            retained_paths.insert(rel_path);
+            continue;
+        }
+        let file_len = match fs::metadata(&abs_path) {
+            Ok(m) => m.len(),
+            Err(err) => {
+                skipped_invalid.push(SkippedInvalid {
+                    path: rel_path.clone(),
+                    reason: format!("Could not inspect markdown file: {err}"),
+                });
+                retained_paths.insert(rel_path);
+                continue;
+            }
+        };
+        read_bytes = read_bytes.saturating_add(file_len);
+        if read_bytes > limits.max_total_bytes {
+            return Err(SyncError::InvalidInput(format!(
+                "Sync directory exceeds maximum total scanned size ({} bytes).",
+                limits.max_total_bytes
+            )));
+        }
+        if file_len > MAX_FILE_READ_BYTES {
+            skipped_invalid.push(SkippedInvalid {
+                path: rel_path.clone(),
+                reason: format!("File exceeds maximum note size ({MAX_BODY_CHARS} characters)."),
             });
             retained_paths.insert(rel_path);
             continue;
@@ -612,21 +779,48 @@ fn load_existing_sync_notes(
     db: &Connection,
     project: i64,
 ) -> rusqlite::Result<BTreeMap<String, ExistingSyncNote>> {
+    // Match any note that has at least one `git_sync` revision, while reading the note's
+    // CURRENT head revision (`max(revision)`), `title`, `body`, and `archived_ms`.
+    // That way, if a bot or operator manually edited a synced note (creating revision N+1
+    // without `git_sync` provenance), subsequent syncs still find the existing note,
+    // compare current head content against disk, and advance cleanly to revision N+2 when
+    // disk differs instead of re-inserting revision 1 or creating duplicates.
     let mut stmt = db.prepare(
-        "SELECT r.note, r.revision, r.title, r.body, r.archived_ms,
-                json_extract(r.provenance, '$.record_id') AS record_id,
-                json_extract(r.provenance, '$.revision') AS stored_hash
-         FROM note_revisions r
-         WHERE r.project = ?1
-           AND r.revision = (
-             SELECT max(r2.revision)
-             FROM note_revisions r2
-             WHERE r2.project = r.project AND r2.note = r.note
-           )
-           AND r.provenance IS NOT NULL
-           AND json_extract(r.provenance, '$.system') = ?2
-           AND json_extract(r.provenance, '$.record_id') IS NOT NULL
-         ORDER BY r.note ASC",
+        "WITH sync_latest AS (
+           SELECT r.note,
+                  max(r.revision) AS sync_rev
+           FROM note_revisions r
+           WHERE r.project = ?1
+             AND r.provenance IS NOT NULL
+             AND json_extract(r.provenance, '$.system') = ?2
+             AND typeof(json_extract(r.provenance, '$.record_id')) = 'text'
+           GROUP BY r.note
+         ),
+         head_latest AS (
+           SELECT r.note,
+                  max(r.revision) AS head_rev
+           FROM note_revisions r
+           INNER JOIN sync_latest s ON s.note = r.note
+           WHERE r.project = ?1
+           GROUP BY r.note
+         )
+         SELECT cur.note,
+                cur.revision,
+                cur.title,
+                cur.body,
+                cur.archived_ms,
+                json_extract(gs.provenance, '$.record_id') AS record_id,
+                CASE
+                  WHEN cur.revision = gs.revision THEN json_extract(cur.provenance, '$.revision')
+                  ELSE NULL
+                END AS stored_hash
+         FROM head_latest h
+         INNER JOIN sync_latest s ON s.note = h.note
+         INNER JOIN note_revisions cur
+           ON cur.project = ?1 AND cur.note = h.note AND cur.revision = h.head_rev
+         INNER JOIN note_revisions gs
+           ON gs.project = ?1 AND gs.note = s.note AND gs.revision = s.sync_rev
+         ORDER BY cur.note ASC",
     )?;
     let mut rows = stmt.query(params![project, GIT_SYNC_SYSTEM])?;
     let mut by_record: BTreeMap<String, ExistingSyncNote> = BTreeMap::new();

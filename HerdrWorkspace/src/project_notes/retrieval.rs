@@ -696,6 +696,7 @@ fn merge_fts_rows(
     rows: Vec<FtsRow>,
     strict_and: bool,
     quorum_and: bool,
+    max_hits: usize,
 ) {
     for row in rows {
         if let Some((prev_rev, idx)) = seen_notes.get_mut(&row.note) {
@@ -711,7 +712,7 @@ fn merge_fts_rows(
             }
             continue;
         }
-        if hits.len() >= 40 {
+        if hits.len() >= max_hits {
             break;
         }
         let idx = hits.len();
@@ -730,12 +731,13 @@ fn lexical_detailed(
     term: &str,
     expanded_cap: bool,
 ) -> rusqlite::Result<LexicalOutput> {
+    let effective_cap: usize = if expanded_cap { 200 } else { 40 };
     if term.is_empty() {
         let rows: Vec<i64> = db
             .prepare(
-                "SELECT proposal FROM current_project_notes WHERE project=?1 ORDER BY proposal DESC LIMIT 40",
+                "SELECT proposal FROM current_project_notes WHERE project=?1 ORDER BY proposal DESC LIMIT ?2",
             )?
-            .query_map([project], |r| r.get(0))?
+            .query_map(params![project, effective_cap as i64], |r| r.get(0))?
             .collect::<Result<_, _>>()?;
         return Ok(LexicalOutput {
             hits: rows
@@ -770,7 +772,7 @@ fn lexical_detailed(
         let and_query = exact_exprs.join(" AND ");
         let mut hits = Vec::new();
         let mut seen_notes = HashMap::new();
-        let arm_threshold = if expanded_cap { 40 } else { 10 };
+        let arm_threshold = if expanded_cap { effective_cap } else { 10 };
         // 1. Exact strict AND (Polish ł->l folded).
         merge_fts_rows(
             &mut hits,
@@ -778,6 +780,7 @@ fn lexical_detailed(
             run_fts(db, project, &and_query, expanded_cap)?,
             true,
             false,
+            effective_cap,
         );
 
         // 2. Polish/inflectional prefix stem strict AND (`>= 5` char content tokens).
@@ -789,6 +792,7 @@ fn lexical_detailed(
                 run_fts(db, project, &stem_and_query, expanded_cap)?,
                 true,
                 false,
+                effective_cap,
             );
         }
 
@@ -831,6 +835,7 @@ fn lexical_detailed(
                     run_fts(db, project, &sub_and_query, expanded_cap)?,
                     true,
                     false,
+                    effective_cap,
                 );
             }
         }
@@ -886,7 +891,14 @@ fn lexical_detailed(
                     .then_with(|| a.0.note.cmp(&b.0.note))
             });
             let quorum_rows: Vec<FtsRow> = qualified.into_iter().map(|(r, _, _)| r).collect();
-            merge_fts_rows(&mut hits, &mut seen_notes, quorum_rows, false, true);
+            merge_fts_rows(
+                &mut hits,
+                &mut seen_notes,
+                quorum_rows,
+                false,
+                true,
+                effective_cap,
+            );
         }
 
         let strict_and_count = hits.iter().filter(|h| h.strict_and).count();
@@ -901,6 +913,7 @@ fn lexical_detailed(
                 run_fts(db, project, &or_query, expanded_cap)?,
                 false,
                 false,
+                effective_cap,
             );
             if hits.len() > before {
                 used_or_fallback = true;

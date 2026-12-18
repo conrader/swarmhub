@@ -595,6 +595,16 @@ pub(crate) async fn maybe_embed_query_http(
     project: i64,
     query: &str,
 ) -> Option<(embedder::QueryVector, Option<i64>)> {
+    let emb: Option<&dyn embedder::Embedder> = embedder::configured_embedder().map(|e| e as _);
+    maybe_embed_query_http_with(history, project, query, emb).await
+}
+
+pub(crate) async fn maybe_embed_query_http_with(
+    history: &crate::history::History,
+    project: i64,
+    query: &str,
+    emb: Option<&dyn embedder::Embedder>,
+) -> Option<(embedder::QueryVector, Option<i64>)> {
     let trimmed = query.trim();
     if trimmed.is_empty() {
         return Some((embedder::QueryVector::Disabled, None));
@@ -617,7 +627,6 @@ pub(crate) async fn maybe_embed_query_http(
             return Some((embedder::QueryVector::Disabled, None));
         }
     }
-    let emb: Option<&dyn embedder::Embedder> = embedder::configured_embedder().map(|e| e as _);
     let started = std::time::Instant::now();
     let qv = embedder::embed_query(emb, trimmed).await;
     let embed_ms = match &qv {
@@ -772,9 +781,7 @@ pub(crate) async fn bot_command_async_with_embedder(
         .map_err(|_| STORAGE.to_owned())?
         .map_err(|_| STORAGE.to_owned())?;
 
-        for event in telemetry_events {
-            stats::record_event_best_effort(history.clone(), event).await;
-        }
+        stats::record_events_best_effort(history.clone(), telemetry_events).await;
         return outcome;
     }
 
