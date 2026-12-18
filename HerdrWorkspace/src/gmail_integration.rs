@@ -2027,6 +2027,16 @@ pub(crate) async fn send_approved_email_with_api(
     Ok(reply)
 }
 
+#[derive(Debug)]
+pub(crate) enum PersonSendOutcome {
+    /// Gmail accepted the message (2xx). Contains optional provider message ID.
+    Sent(Option<String>),
+    /// Pre-send error or definitive 4xx rejection: Gmail did not send the message.
+    DefiniteFailure(&'static str),
+    /// Network drop, timeout, or ambiguous 5xx response after request submission.
+    Uncertain(&'static str),
+}
+
 pub(crate) async fn send_person_email_with_api(
     history: &History,
     vault: &Vault,
@@ -2035,26 +2045,30 @@ pub(crate) async fn send_person_email_with_api(
     email: &outbound::Email,
     rfc_message_id: &str,
     sent_at_ms: i64,
-) -> Result<Option<String>, ApiError> {
-    let gmail_msg = outbound_gmail::Message::from_snapshot(email, rfc_message_id, sent_at_ms)
-        .ok_or(Failure::Input("Could not encode email to RFC-2822."))?;
+) -> PersonSendOutcome {
+    let Some(gmail_msg) = outbound_gmail::Message::from_snapshot(email, rfc_message_id, sent_at_ms)
+    else {
+        return PersonSendOutcome::DefiniteFailure("Could not encode email to RFC-2822.");
+    };
     let reply = api
         .send_raw(history, vault, &account.vault_token_key, &gmail_msg)
         .await;
     match reply {
         outbound_gmail::SendReply::Response { status, id } if (200..300).contains(&status) => {
             record_account_sync(history, &account.id, None, None);
-            Ok(id)
+            PersonSendOutcome::Sent(id)
         }
-        outbound_gmail::SendReply::Response { .. } => Err(ApiError::ConnectedFiles(
-            "Gmail rejected the email send request.",
-        )),
-        outbound_gmail::SendReply::NotSubmitted => Err(ApiError::ConnectedFiles(
+        outbound_gmail::SendReply::Response { status, .. } if (400..500).contains(&status) => {
+            PersonSendOutcome::DefiniteFailure("Gmail rejected the email send request.")
+        }
+        outbound_gmail::SendReply::NotSubmitted => PersonSendOutcome::DefiniteFailure(
             "Could not reach the Gmail API to send this email.",
-        )),
-        outbound_gmail::SendReply::Uncertain => Err(ApiError::ConnectedFiles(
-            "Gmail send outcome could not be confirmed. Check Sent mail before retrying.",
-        )),
+        ),
+        outbound_gmail::SendReply::Uncertain | outbound_gmail::SendReply::Response { .. } => {
+            PersonSendOutcome::Uncertain(
+                "Delivery could not be confirmed; check Gmail Sent before resending.",
+            )
+        }
     }
 }
 

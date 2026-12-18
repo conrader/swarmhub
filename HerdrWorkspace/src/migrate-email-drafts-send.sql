@@ -9,7 +9,7 @@ CREATE TABLE email_drafts_new (
   body TEXT,
   fingerprint BLOB NOT NULL,
   revision INTEGER NOT NULL DEFAULT 1,
-  state TEXT NOT NULL DEFAULT 'suggested' CHECK(state IN ('suggested','reviewed','sent','dismissed')),
+  state TEXT NOT NULL DEFAULT 'suggested' CHECK(state IN ('suggested','reviewed','sending','sent','uncertain','dismissed')),
   sent_account TEXT,
   sent_at_ms INTEGER,
   sent_message_id TEXT,
