@@ -1874,6 +1874,7 @@ pub(crate) fn migrations() -> &'static [&'static str] {
         include_str!("migrate-warm-launches-pending-index.sql"),
         include_str!("migrate-email-drafts-send.sql"),
         include_str!("migrate-note-events-telemetry.sql"),
+        include_str!("migrate-note-fts-polish-frontmatter.sql"),
     ]
 }
 

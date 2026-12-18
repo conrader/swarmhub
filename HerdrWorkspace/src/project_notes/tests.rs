@@ -3311,3 +3311,89 @@ async fn note_events_records_degraded_flags_and_vector_ms_and_mcp_guides_context
         );
     }
 }
+
+#[test]
+fn phase2_item5_polish_fts_frontmatter_and_archive_sync_end_to_end() {
+    let p = Notes::new();
+    let body = "---\n\
+domain: księgowość\n\
+type: procedura\n\
+truth_layer: canonical\n\
+access_tier: internal\n\
+owner: [\"Małgorzata\"]\n\
+tags: [faktury, wypłaty]\n\
+aliases: [\"rozliczenie płac\"]\n\
+---\n\
+## Obsługa zaległości\n\
+Sprawdzenie umowy oraz terminu wypłaty w Łodzi.\n";
+    let provenance = json!({
+        "system": "vault",
+        "record_id": "06-sops/placowka-lodz.md"
+    });
+    let proposal = p
+        .call(
+            "note_propose",
+            json!({
+                "project": 1,
+                "key": "item5-pl",
+                "title": "Wypłata i faktura",
+                "body": body,
+                "source": "vault",
+                "provenance": provenance,
+            }),
+        )
+        .unwrap()["proposal"]
+        .as_i64()
+        .unwrap();
+    p.approve(1, proposal).unwrap();
+
+    // Polish ł->l, inflections, frontmatter metadata, and source_id all match via bot note_search.
+    for query in [
+        "lodz",
+        "Łodzi",
+        "faktur",
+        "zaleglosc",
+        "umowa",
+        "malgorzata",
+        "rozliczenie plac",
+        "06-sops/placowka-lodz.md",
+    ] {
+        let res = p
+            .call("note_search", json!({"project": 1, "query": query}))
+            .unwrap();
+        let hits = res["hits"].as_array().unwrap();
+        assert!(
+            !hits.is_empty() && hits[0]["note"] == proposal,
+            "note_search '{query}' expected note {proposal}, got: {res}"
+        );
+    }
+
+    // Raw YAML key noise stripped by sync_fts_row on approve.
+    let key_noise = p
+        .call("note_search", json!({"project": 1, "query": "access_tier"}))
+        .unwrap();
+    assert!(key_noise["hits"].as_array().unwrap().is_empty());
+
+    // Archive removes from FTS; unarchive re-syncs clean frontmatter FTS row.
+    {
+        let db = p.history.db().unwrap();
+        archive_note(&db, 1, proposal, true, 5000).unwrap();
+        assert!(
+            retrieval::search(&db, 1, "malgorzata", retrieval::SearchOptions::default())
+                .unwrap()
+                .hits
+                .is_empty()
+        );
+        archive_note(&db, 1, proposal, false, 6000).unwrap();
+        let unarchived =
+            retrieval::search(&db, 1, "malgorzata", retrieval::SearchOptions::default()).unwrap();
+        assert_eq!(unarchived.hits.len(), 1);
+        assert_eq!(unarchived.hits[0].note, proposal);
+        assert!(
+            retrieval::search(&db, 1, "truth_layer", retrieval::SearchOptions::default())
+                .unwrap()
+                .hits
+                .is_empty()
+        );
+    }
+}

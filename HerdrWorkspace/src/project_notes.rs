@@ -2,6 +2,7 @@
 //! workspace bearer API. Bot commands run inside the desk's authenticated launch transaction.
 mod chunker;
 mod embedder;
+mod frontmatter;
 mod links;
 mod retrieval;
 pub(crate) mod secret_scan;
@@ -810,6 +811,7 @@ fn bot_command_inner(
                         params![project, id, AUTO_APPROVE_BY, now],
                     )?;
                     archive_superseded_revisions(db, project, target_note, next_rev, now)?;
+                    retrieval::sync_fts_row(db, id)?;
                     links::sync_revision_links(
                         db,
                         project,
@@ -1358,6 +1360,16 @@ pub(super) fn archive_note(
             params![project, note],
         )?;
         links::sync_unarchived_note(db, project, note)?;
+        if let Some(proposal) = db
+            .query_row(
+                "SELECT proposal FROM current_project_notes WHERE project=?1 AND note=?2",
+                params![project, note],
+                |r| r.get::<_, i64>(0),
+            )
+            .optional()?
+        {
+            retrieval::sync_fts_row(db, proposal)?;
+        }
     }
     let current_archived_ms: Option<i64> = db
         .query_row(
@@ -1526,6 +1538,7 @@ pub(crate) fn bulk_import(
              FROM note_proposals WHERE project=?1 AND id=?2",
             params![project, id, now],
         )?;
+        retrieval::sync_fts_row(db, id)?;
         links::sync_revision_links(
             db,
             project,
@@ -1669,6 +1682,7 @@ fn review_as(
         )?;
         let published_note = target.unwrap_or(id);
         archive_superseded_revisions(db, project, published_note, base.unwrap_or(0) + 1, now)?;
+        retrieval::sync_fts_row(db, id)?;
         links::sync_revision_links(
             db,
             project,
