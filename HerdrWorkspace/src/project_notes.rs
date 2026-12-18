@@ -9,6 +9,8 @@ mod stats;
 mod web;
 
 pub(crate) use embedder::{VectorCache, compact_legacy_f32_vectors};
+#[cfg(test)]
+pub(crate) use embedder::prepare_revision_for_embed;
 pub(crate) use retrieval::prepare_search;
 pub(crate) use web::routes;
 
@@ -1399,10 +1401,60 @@ fn proposal_receipt(db: &Connection, project: i64, id: i64) -> rusqlite::Result<
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub(super) enum ReviewError {
+pub(crate) enum ReviewError {
     Missing,
     Conflict(&'static str),
     SecretRejected(String),
+}
+
+impl ReviewError {
+    pub(crate) fn message(&self) -> String {
+        match self {
+            Self::Missing => "No matching project note proposal was found.".to_owned(),
+            Self::Conflict(msg) => (*msg).to_owned(),
+            Self::SecretRejected(msg) => msg.clone(),
+        }
+    }
+}
+
+pub(crate) fn review_proposal_by_id(
+    db: &Connection,
+    id: i64,
+    approve: bool,
+    now: i64,
+    actor_name: &str,
+) -> rusqlite::Result<Result<(i64, bool, Value), ReviewError>> {
+    let row: Option<(i64, String)> = db
+        .query_row(
+            "SELECT project, state FROM note_proposals WHERE id=?1",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let Some((project, state)) = row else {
+        return Ok(Err(ReviewError::Missing));
+    };
+    let next = if approve { "approved" } else { "declined" };
+    let already_in_state = state == next;
+    match review_as(db, project, id, approve, now, actor_name)? {
+        Ok(receipt) => Ok(Ok((project, already_in_state, receipt))),
+        Err(err) => Ok(Err(err)),
+    }
+}
+
+/// Invalidates cached note vectors for `project` and schedules background embedding for the
+/// newly approved revision.
+///
+/// `proposal_id` MUST be `note_proposals.id` (which is stored as `note_revisions.proposal` and
+/// matched in `current_project_notes` by `embedder::prepare_revision_for_embed`), NOT
+/// `note_revisions.note` — on edit proposals `proposal_id != note_id`.
+pub(crate) fn trigger_background_embed(
+    history: history::History,
+    project: i64,
+    proposal_id: i64,
+) {
+    history.note_vectors().invalidate_project(project);
+    spawn_background_embed(history, project, vec![proposal_id]);
 }
 
 #[cfg_attr(not(test), allow(dead_code))]

@@ -223,6 +223,54 @@ fn apply_save(tx: &Connection, message: i64, current: Proposal, body: &Review) -
     Ok(json!({"profile_id":profile.id,"revision":revision}))
 }
 
+pub(crate) fn approve_by_message(tx: &Connection, message: i64) -> Result<Value, ApiError> {
+    let current = proposal_by_id(tx, message)?;
+    let already_saved = current.revision.is_some();
+    let profile_id = current
+        .profile
+        .as_ref()
+        .ok_or(ApiError::Conflict(
+            "This suggestion is waiting for its saved agent profile.",
+        ))?
+        .id;
+    let text = current.text.clone().unwrap_or_default();
+    let mut out = apply_save(
+        tx,
+        message,
+        current,
+        &Review {
+            profile_id,
+            text,
+        },
+    )?;
+    if let Some(obj) = out.as_object_mut() {
+        obj.insert("already_saved".to_owned(), json!(already_saved));
+    }
+    Ok(out)
+}
+
+pub(crate) fn dismiss_by_message(tx: &Connection, message: i64) -> Result<Value, ApiError> {
+    let current = proposal_by_id(tx, message)?;
+    if current.revision.is_some() {
+        return Err(ApiError::Conflict(
+            "This suggestion has already been saved to the profile.",
+        ));
+    }
+    let already_dismissed = current.state == "dismissed";
+    if !already_dismissed {
+        tx.execute(
+            "UPDATE memory_proposals SET state='dismissed',text=NULL WHERE message=?1",
+            [message],
+        )
+        .map_err(StoreError::from)?;
+    }
+    Ok(json!({
+        "dismissed": true,
+        "already_dismissed": already_dismissed,
+        "message": message,
+    }))
+}
+
 async fn save(
     State(w): State<Workspace>,
     Path(source): Path<Location>,

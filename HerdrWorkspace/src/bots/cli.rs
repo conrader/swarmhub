@@ -17,6 +17,9 @@ pub(crate) const USAGE: &str = "Bots (messages to the other bots of this server;
   swarmhub-herdr bot rights set <gmail|gdrive|gcal|whatsapp|telegram|line|wechat> BOT ACCESS [--account EMAIL_OR_ID_OR_ALL] [--allow-groups BOOL]   main bot only: grant, update or revoke ('none') integration access
   swarmhub-herdr bot settings show [BOT]      show a bot's row settings, agent settings and effective policy
   swarmhub-herdr bot settings set BOT [--template T] [--model M] [--instructions TEXT|-] [--autonomy careful|balanced|full|inherit] [--auto-mode BOOL] [--review-every-tool BOOL] [--document-read-only BOOL] [--context-rotation-tokens N|inherit] [--sleeping BOOL] [--takes-messages BOOL] [--may-message BOOL] [--takes-initiative BOOL] [--notifications BOOL] [--fallback BOOL]   main bot only: patch per-bot settings
+  swarmhub-herdr bot inbox list [--max-age-hours N] [--bot BOT]               main bot only: list pending Inbox items
+  swarmhub-herdr bot inbox approve KIND ID [--revision N] [--account ID] [--reason TEXT]   main bot only: approve a pending Inbox item
+  swarmhub-herdr bot inbox dismiss KIND ID [--revision N] [--reason TEXT]     main bot only: dismiss a pending Inbox item
   swarmhub-herdr bot playbook [--bot BOT|*] list|show SLUG|upsert JSON_OR_-|verify SLUG|disable SLUG|enable SLUG|seed
       Upsert JSON: slug, title, triggers (keywords, regex, error_codes, always), body_md, optional priority and stale_after_d.
       Playbooks default to your bot. Use --bot '*' for fleet-wide playbooks.
@@ -154,6 +157,30 @@ pub(crate) enum Ask {
     },
     SettingsShow { bot: Option<String> },
     SettingsSet { bot: String, edit: super::admin::BotSettingsEdit },
+    InboxList {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_age_hours: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        bot: Option<String>,
+    },
+    InboxApprove {
+        kind: String,
+        id: i64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        revision: Option<i64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        account_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
+    InboxDismiss {
+        kind: String,
+        id: i64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        revision: Option<i64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
     Playbook { scope: Option<String>, command: super::playbooks::Command },
     DeliveryRead { id: i64 },
     ProjectNote { command: crate::project_notes::Command },
@@ -720,6 +747,119 @@ fn parse(
                 );
             }
         },
+        ("bot", "inbox") => {
+            const INBOX_USAGE: &str = "Use bot inbox list [--max-age-hours N] [--bot BOT], bot inbox approve KIND ID [--revision N] [--account ID] [--reason TEXT], or bot inbox dismiss KIND ID [--revision N] [--reason TEXT].";
+            match rest {
+                ["list", flags @ ..] => {
+                    let mut max_age_hours = None;
+                    let mut bot = None;
+                    let mut i = 0;
+                    while i < flags.len() {
+                        let (flag, value, step) = if let Some((f, v)) = flags[i].split_once('=') {
+                            (f, v, 1)
+                        } else {
+                            let Some(v) = flags.get(i + 1) else {
+                                return Err(format!("Missing value after {}.", flags[i]));
+                            };
+                            (flags[i], *v, 2)
+                        };
+                        match flag {
+                            "--max-age-hours" if max_age_hours.is_none() => {
+                                max_age_hours = Some(value.parse::<u64>().map_err(|_| {
+                                    "Use a non-negative integer for --max-age-hours.".to_owned()
+                                })?);
+                            }
+                            "--bot" if bot.is_none() => {
+                                if value.trim().is_empty() {
+                                    return Err("Provide a non-empty value for --bot.".into());
+                                }
+                                bot = Some(value.to_owned());
+                            }
+                            _ => return Err(format!("Unknown or repeated inbox list flag: {flag}.")),
+                        }
+                        i += step;
+                    }
+                    Ask::InboxList { max_age_hours, bot }
+                }
+                ["approve", kind, raw_id, flags @ ..] => {
+                    let item_id = id(Some(raw_id))?;
+                    let mut revision = None;
+                    let mut account_id = None;
+                    let mut reason = None;
+                    let mut i = 0;
+                    while i < flags.len() {
+                        let (flag, value, step) = if let Some((f, v)) = flags[i].split_once('=') {
+                            (f, v, 1)
+                        } else {
+                            let Some(v) = flags.get(i + 1) else {
+                                return Err(format!("Missing value after {}.", flags[i]));
+                            };
+                            (flags[i], *v, 2)
+                        };
+                        match flag {
+                            "--revision" if revision.is_none() => {
+                                revision = Some(id(Some(&value)).map_err(|_| {
+                                    "Use a positive integer for --revision.".to_owned()
+                                })?);
+                            }
+                            "--account" | "--account-id" if account_id.is_none() => {
+                                if value.trim().is_empty() {
+                                    return Err("Provide a non-empty value for --account.".into());
+                                }
+                                account_id = Some(value.to_owned());
+                            }
+                            "--reason" if reason.is_none() => {
+                                reason = Some(value.to_owned());
+                            }
+                            _ => return Err(format!("Unknown or repeated inbox approve flag: {flag}.")),
+                        }
+                        i += step;
+                    }
+                    Ask::InboxApprove {
+                        kind: (*kind).into(),
+                        id: item_id,
+                        revision,
+                        account_id,
+                        reason,
+                    }
+                }
+                ["dismiss", kind, raw_id, flags @ ..] => {
+                    let item_id = id(Some(raw_id))?;
+                    let mut revision = None;
+                    let mut reason = None;
+                    let mut i = 0;
+                    while i < flags.len() {
+                        let (flag, value, step) = if let Some((f, v)) = flags[i].split_once('=') {
+                            (f, v, 1)
+                        } else {
+                            let Some(v) = flags.get(i + 1) else {
+                                return Err(format!("Missing value after {}.", flags[i]));
+                            };
+                            (flags[i], *v, 2)
+                        };
+                        match flag {
+                            "--revision" if revision.is_none() => {
+                                revision = Some(id(Some(&value)).map_err(|_| {
+                                    "Use a positive integer for --revision.".to_owned()
+                                })?);
+                            }
+                            "--reason" if reason.is_none() => {
+                                reason = Some(value.to_owned());
+                            }
+                            _ => return Err(format!("Unknown or repeated inbox dismiss flag: {flag}.")),
+                        }
+                        i += step;
+                    }
+                    Ask::InboxDismiss {
+                        kind: (*kind).into(),
+                        id: item_id,
+                        revision,
+                        reason,
+                    }
+                }
+                _ => return Err(INBOX_USAGE.into()),
+            }
+        }
         ("bot", "playbook") => {
             use super::playbooks::Command as Playbook;
             let (scope, words) = match rest {
@@ -2001,5 +2141,48 @@ mod tests {
         assert!(parsed("bot", "settings set Shop --sleeping yes").is_err());
         assert!(parsed("bot", "settings set Shop --model a --model b").is_err());
         assert!(parsed("bot", "settings set Shop --unknown x").is_err());
+    }
+
+    #[test]
+    fn reads_bot_inbox_commands() {
+        assert_eq!(
+            ask("bot", "inbox list"),
+            Ask::InboxList {
+                max_age_hours: None,
+                bot: None,
+            }
+        );
+        assert_eq!(
+            ask("bot", "inbox list --max-age-hours 24 --bot Shop"),
+            Ask::InboxList {
+                max_age_hours: Some(24),
+                bot: Some("Shop".into()),
+            }
+        );
+        assert_eq!(
+            ask(
+                "bot",
+                "inbox approve email_draft 12 --revision 2 --account ops@example.com --reason approved"
+            ),
+            Ask::InboxApprove {
+                kind: "email_draft".into(),
+                id: 12,
+                revision: Some(2),
+                account_id: Some("ops@example.com".into()),
+                reason: Some("approved".into()),
+            }
+        );
+        assert_eq!(
+            ask("bot", "inbox dismiss bot_card 9 --reason stale"),
+            Ask::InboxDismiss {
+                kind: "bot_card".into(),
+                id: 9,
+                revision: None,
+                reason: Some("stale".into()),
+            }
+        );
+        assert!(parsed("bot", "inbox list --max-age-hours nope").is_err());
+        assert!(parsed("bot", "inbox approve email_draft 0").is_err());
+        assert!(parsed("bot", "inbox dismiss").is_err());
     }
 }
