@@ -69,6 +69,13 @@ import Foundation
         }
     }
 
+    /// Sets every skill in `skills` whose current state differs, followed by a single sync at the end.
+    func setAll(_ skills: [HerdrSkillLibrary.Skill], on: Bool) {
+        for skill in skills where isOn(skill) != on {
+            set(skill, on: on)
+        }
+    }
+
     /// Waits for the switches and the sync that are on their way (tests).
     func settled() async { await chain?.value }
 

@@ -235,6 +235,14 @@ struct HerdrVaultSettings: View {
     @State private var error: String?
     @State private var edit: Edit?
     @State private var revoking = false
+    @State private var grantQuery = ""
+    @State private var bulkRevokeTarget: BulkRevokeTarget?
+
+    private struct BulkRevokeTarget: Identifiable {
+        let id = UUID()
+        let title: String
+        let grants: [HerdrVault.Grant]
+    }
 
     private enum Edit: Identifiable {
         case add, rename(HerdrVault.Entry), remove(HerdrVault.Entry)
@@ -278,9 +286,32 @@ struct HerdrVaultSettings: View {
                 }
             }
             if let grants = listing?.grants, let server {
-                Section("Permanent access") {
+                let trimmedQuery = grantQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+                let visibleGrants = trimmedQuery.isEmpty ? grants : grants.filter {
+                    $0.bot.localizedCaseInsensitiveContains(trimmedQuery)
+                        || $0.name.localizedCaseInsensitiveContains(trimmedQuery)
+                }
+                let secretsWithMultiple = Dictionary(grouping: visibleGrants, by: \.name)
+                    .filter { $0.value.count > 1 }
+                    .sorted { $0.key.localizedCaseInsensitiveCompare($1.key) == .orderedAscending }
+                Section {
+                    if grants.count > 8 {
+                        HStack(spacing: 6) {
+                            Image(systemName: "magnifyingglass").foregroundStyle(.secondary).accessibilityHidden(true)
+                            TextField("Filter \(grants.count) grants by bot or secret", text: $grantQuery)
+                                .textFieldStyle(.plain)
+                            if !trimmedQuery.isEmpty {
+                                Button { grantQuery = "" } label: {
+                                    Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityLabel("Clear grant filter")
+                            }
+                        }
+                    }
                     if grants.isEmpty { Text("No permanent access granted.").foregroundStyle(.secondary) }
-                    ForEach(grants) { grant in
+                    else if visibleGrants.isEmpty { Text("No grants match “\(trimmedQuery)”.").foregroundStyle(.secondary) }
+                    ForEach(visibleGrants) { grant in
                         HerdrVaultGrantRow(grant: grant) {
                             revoking = true
                             Task {
@@ -293,6 +324,50 @@ struct HerdrVaultSettings: View {
                             }
                         }
                         .disabled(revoking)
+                    }
+                } header: {
+                    HStack(spacing: 8) {
+                        Text("Permanent access")
+                        if !grants.isEmpty {
+                            Text(trimmedQuery.isEmpty ? "(\(grants.count))" : "(\(visibleGrants.count) of \(grants.count))")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        if revoking { ProgressView().controlSize(.mini) }
+                        Spacer()
+                        if visibleGrants.count > 1 {
+                            Menu {
+                                Button(
+                                    trimmedQuery.isEmpty
+                                        ? "Revoke all (\(visibleGrants.count))…"
+                                        : "Revoke matching (\(visibleGrants.count))…",
+                                    role: .destructive
+                                ) {
+                                    bulkRevokeTarget = BulkRevokeTarget(
+                                        title: trimmedQuery.isEmpty
+                                            ? "Revoke all \(visibleGrants.count) permanent grants?"
+                                            : "Revoke \(visibleGrants.count) matching grants?",
+                                        grants: visibleGrants
+                                    )
+                                }
+                                if !secretsWithMultiple.isEmpty {
+                                    Divider()
+                                    ForEach(secretsWithMultiple, id: \.key) { secretName, matching in
+                                        Button("Revoke all for \(secretName) (\(matching.count))…", role: .destructive) {
+                                            bulkRevokeTarget = BulkRevokeTarget(
+                                                title: "Revoke \(matching.count) grants for “\(secretName)”?",
+                                                grants: matching
+                                            )
+                                        }
+                                    }
+                                }
+                            } label: {
+                                Text(trimmedQuery.isEmpty ? "Revoke all" : "Revoke matching")
+                            }
+                            .controlSize(.small)
+                            .fixedSize()
+                            .disabled(revoking)
+                        }
                     }
                 }
             }
@@ -320,6 +395,34 @@ struct HerdrVaultSettings: View {
                     }
                 }
             }
+        }
+        .confirmationDialog(
+            bulkRevokeTarget?.title ?? "Revoke permanent grants?",
+            isPresented: Binding(get: { bulkRevokeTarget != nil }, set: { if !$0 { bulkRevokeTarget = nil } }),
+            titleVisibility: .visible,
+            presenting: bulkRevokeTarget
+        ) { target in
+            Button("Revoke \(target.grants.count) grants", role: .destructive) {
+                guard let server else { return }
+                revoking = true
+                Task {
+                    defer { revoking = false }
+                    do {
+                        guard self.server == server else { return }
+                        let client = try store.herdrClient(for: server)
+                        let result = try await client.vaultRevokeBulk(target.grants)
+                        await refresh(server)
+                        if let summary = result.summaryMessage, self.server == server {
+                            self.error = summary
+                        }
+                    } catch {
+                        await refresh(server)
+                        if self.server == server { self.error = error.localizedDescription }
+                    }
+                }
+            }
+        } message: { target in
+            Text("Bots will need your approval again before using these secrets (\(target.grants.count) permanent grants).")
         }
     }
 

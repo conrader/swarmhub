@@ -6,6 +6,7 @@ struct NewGroupSheet: View {
     @EnvironmentObject private var store: AppStore; @Environment(\.dismiss) private var dismiss
     var preselected: Set<UUID> = []
     @State private var name = ""; @State private var picked: Set<UUID> = []
+    @State private var botQuery = ""
 
     @State private var pack: TeamPack?
     @State private var packError: String?
@@ -35,13 +36,51 @@ struct NewGroupSheet: View {
 
     private var groupForm: some View {
         let bots = store.groupCandidates(including: picked)
+        let trimmedQuery = botQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        let visibleBots = trimmedQuery.isEmpty ? bots : bots.filter { $0.name.localizedCaseInsensitiveContains(trimmedQuery) }
+        let visibleIDs = Set(visibleBots.map(\.id))
+        let allVisiblePicked = !visibleBots.isEmpty && visibleIDs.isSubset(of: picked)
+        let anyVisiblePicked = !visibleIDs.isDisjoint(with: picked)
         return VStack(alignment: .leading, spacing: 12) {
             Text("New group").font(.title3.weight(.semibold))
             TextField(picked.count >= 2 ? store.defaultGroupName(ordered(bots)) : "Group name (optional)", text: $name).textFieldStyle(.roundedBorder)
-            Text("Pick at least two bots").font(.caption).foregroundStyle(.secondary)
+            HStack(spacing: 8) {
+                Text("Pick at least two bots (\(picked.count) selected)").font(.caption).foregroundStyle(.secondary)
+                Spacer()
+                if bots.count > 2 {
+                    Button(trimmedQuery.isEmpty ? "Select all" : "Select matching") {
+                        picked.formUnion(visibleIDs)
+                    }
+                    .controlSize(.small)
+                    .disabled(allVisiblePicked)
+                    Button(trimmedQuery.isEmpty ? "Select none" : "Clear matching") {
+                        picked.subtract(visibleIDs)
+                    }
+                    .controlSize(.small)
+                    .disabled(!anyVisiblePicked)
+                }
+            }
+            if bots.count > 8 {
+                HStack(spacing: 6) {
+                    Image(systemName: "magnifyingglass").font(.caption).foregroundStyle(.secondary).accessibilityHidden(true)
+                    TextField("Filter \(bots.count) bots", text: $botQuery).textFieldStyle(.plain)
+                    if !trimmedQuery.isEmpty {
+                        Button { botQuery = "" } label: {
+                            Image(systemName: "xmark.circle.fill").font(.caption).foregroundStyle(.secondary)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Clear bot filter")
+                    }
+                }
+                .padding(.horizontal, 8).padding(.vertical, 5)
+                .background(.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 7))
+            }
             ScrollView {
                 VStack(alignment: .leading, spacing: 4) {
-                    ForEach(bots) { bot in
+                    if visibleBots.isEmpty && !trimmedQuery.isEmpty {
+                        Text("No bots match “\(trimmedQuery)”.").font(.callout).foregroundStyle(.secondary)
+                    }
+                    ForEach(visibleBots) { bot in
                         Toggle(isOn: Binding(get: { picked.contains(bot.id) }, set: { if $0 { picked.insert(bot.id) } else { picked.remove(bot.id) } })) {
                             HStack(spacing: 8) { BotAvatar(bot: bot, size: 22, motion: .list, isWorking: store.isWorking(bot)); Text(bot.name) }
                         }.toggleStyle(.checkbox)

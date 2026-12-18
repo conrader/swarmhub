@@ -125,7 +125,28 @@ private struct HerdrSkillsContentBody: View {
             StatusCard(kind: .warning, title: library.problem ?? "Skills are not set up on this server yet (skillshare is not installed there).", inInspector: inInspector) { Button("Try again") { Task { await model.load() } }.padding(.top, 4) }
         } else {
             if let problem = library.problem { StatusCard(kind: .warning, title: problem, inInspector: inInspector) }
-            if !library.skills.isEmpty { Text("\(library.enabledCount) of \(library.skills.count) on").font(.callout.weight(.medium)).foregroundStyle(.secondary) }
+            if !library.skills.isEmpty {
+                let shownForBulk = library.matching(model.query)
+                let isFiltered = !model.query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                HStack(spacing: 8) {
+                    Text("\(library.enabledCount) of \(library.skills.count) on").font(.callout.weight(.medium)).foregroundStyle(.secondary)
+                    Spacer()
+                    if shownForBulk.count > 1 {
+                        let anyOff = shownForBulk.contains { !model.isOn($0) }
+                        let anyOn = shownForBulk.contains { model.isOn($0) }
+                        Button(isFiltered ? "Enable matching" : "Enable all") {
+                            model.setAll(shownForBulk, on: true)
+                        }
+                        .controlSize(.small)
+                        .disabled(!anyOff || model.isBusy)
+                        Button(isFiltered ? "Disable matching" : "Disable all") {
+                            model.setAll(shownForBulk, on: false)
+                        }
+                        .controlSize(.small)
+                        .disabled(!anyOn || model.isBusy)
+                    }
+                }
+            }
             if library.skills.isEmpty {
                 Text(HerdrSkillsCopy.empty).font(.callout).foregroundStyle(.secondary)
             } else {

@@ -54,6 +54,10 @@ enum IntegrationProvider: String, CaseIterable, Identifiable, Sendable {
             return [.none, .read, .readDraft, .readSend, .sendOnly]
         }
     }
+
+    func bulkAccessChoices(for account: IntegrationAccount) -> [IntegrationAccess] {
+        accessChoices(for: account, current: .none)
+    }
 }
 
 enum IntegrationAccess: String, Identifiable, Sendable {
@@ -123,6 +127,103 @@ struct IntegrationAccount: Identifiable, Sendable {
 
     func access(for bot: String) -> IntegrationAccess {
         grants.first { $0.key.caseInsensitiveCompare(bot) == .orderedSame }?.value ?? .none
+    }
+
+    var ingestsGroups: Bool {
+        whatsapp?.ingestGroups == true
+            || telegram?.ingestGroups == true
+            || line?.ingestGroups == true
+            || wechat?.ingestGroups == true
+    }
+
+    func allowGroups(for bot: String) -> Bool {
+        whatsapp?.grant(for: bot).allowGroups
+            ?? telegram?.grant(for: bot).allowGroups
+            ?? line?.grant(for: bot).allowGroups
+            ?? wechat?.grant(for: bot).allowGroups
+            ?? false
+    }
+
+    func chatAllowlist(for bot: String) -> [String]? {
+        telegram.flatMap { tg in
+            let list = tg.grant(for: bot).chatAllowlist
+            return list.isEmpty ? nil : list
+        } ?? line.flatMap { line in
+            let list = line.grant(for: bot).chatAllowlist
+            return list.isEmpty ? nil : list
+        } ?? wechat.flatMap { wechat in
+            let list = wechat.grant(for: bot).chatAllowlist
+            return list.isEmpty ? nil : list
+        }
+    }
+}
+
+struct IntegrationBulkGrantUpdate: Equatable, Sendable {
+    let bot: String
+    let access: IntegrationAccess
+    let allowGroups: Bool
+    let chatAllowlist: [String]?
+}
+
+struct IntegrationBulkGrantResult: Equatable, Sendable {
+    let updated: Int
+    let failedBots: [String]
+    let firstError: String?
+
+    var hasFailures: Bool { !failedBots.isEmpty }
+
+    var summaryMessage: String? {
+        guard !failedBots.isEmpty else { return nil }
+        let total = updated + failedBots.count
+        let sample = failedBots.prefix(3).joined(separator: ", ")
+        let suffix = failedBots.count > 3 ? " and \(failedBots.count - 3) more" : ""
+        let detail = firstError.map { " (\($0))" } ?? ""
+        return "Updated \(updated) of \(total) bots. Failed for \(sample)\(suffix)\(detail)."
+    }
+}
+
+enum IntegrationBulkGrantPlan {
+    static func filterBots(_ bots: [String], query: String) -> [String] {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return bots }
+        return bots.filter { $0.localizedCaseInsensitiveContains(trimmed) }
+    }
+
+    /// Plans bulk access changes for `bots`, skipping bots that already have `access`
+    /// and preserving each bot's existing `allowGroups` and `chatAllowlist`.
+    static func setAccess(
+        _ access: IntegrationAccess,
+        for bots: [String],
+        in account: IntegrationAccount
+    ) -> [IntegrationBulkGrantUpdate] {
+        bots.compactMap { bot in
+            guard account.access(for: bot) != access else { return nil }
+            return IntegrationBulkGrantUpdate(
+                bot: bot,
+                access: access,
+                allowGroups: account.allowGroups(for: bot),
+                chatAllowlist: account.chatAllowlist(for: bot)
+            )
+        }
+    }
+
+    /// Plans bulk group-chat toggle changes for granted bots (`access != .none`),
+    /// preserving each bot's existing `access` and `chatAllowlist`.
+    static func setAllowGroups(
+        _ allowGroups: Bool,
+        for bots: [String],
+        in account: IntegrationAccount
+    ) -> [IntegrationBulkGrantUpdate] {
+        bots.compactMap { bot in
+            let currentAccess = account.access(for: bot)
+            guard currentAccess != .none, account.allowGroups(for: bot) != allowGroups else { return nil }
+            return IntegrationBulkGrantUpdate(
+                bot: bot,
+                access: currentAccess,
+                allowGroups: allowGroups,
+                chatAllowlist: account.chatAllowlist(for: bot)
+            )
+        }
     }
 }
 
@@ -501,6 +602,164 @@ extension HerdrClient {
                 access: access,
                 allowGroups: allowGroups,
                 chatAllowlist: chatAllowlist
+            )
+        }
+    }
+
+    func setIntegrationGrantsBulk(
+        _ provider: IntegrationProvider,
+        id: String,
+        updates: [IntegrationBulkGrantUpdate]
+    ) async throws -> IntegrationBulkGrantResult {
+        guard !updates.isEmpty else {
+            return IntegrationBulkGrantResult(updated: 0, failedBots: [], firstError: nil)
+        }
+        switch provider {
+        case .gmail:
+            let payload: [(botName: String, access: HerdrGmail.Access)] = updates.compactMap { update in
+                guard let access = HerdrGmail.Access(rawValue: update.access.rawValue) else { return nil }
+                return (botName: update.bot, access: access)
+            }
+            guard !payload.isEmpty else {
+                return IntegrationBulkGrantResult(updated: 0, failedBots: [], firstError: nil)
+            }
+            _ = try await gmailUpdateGrants(accountId: id, grants: payload)
+            return IntegrationBulkGrantResult(updated: payload.count, failedBots: [], firstError: nil)
+        case .drive:
+            var payload: [String: GDriveAccess] = [:]
+            for update in updates {
+                if let access = GDriveAccess(rawValue: update.access.rawValue) {
+                    payload[update.bot] = access
+                }
+            }
+            guard !payload.isEmpty else {
+                return IntegrationBulkGrantResult(updated: 0, failedBots: [], firstError: nil)
+            }
+            _ = try await gdriveUpdateGrants(id: id, grants: payload)
+            return IntegrationBulkGrantResult(updated: payload.count, failedBots: [], firstError: nil)
+        case .calendar:
+            var payload: [String: GcalAccess] = [:]
+            for update in updates {
+                if let access = GcalAccess(rawValue: update.access.rawValue) {
+                    payload[update.bot] = access
+                }
+            }
+            guard !payload.isEmpty else {
+                return IntegrationBulkGrantResult(updated: 0, failedBots: [], firstError: nil)
+            }
+            _ = try await gcalUpdateGrants(id: id, grants: payload)
+            return IntegrationBulkGrantResult(updated: payload.count, failedBots: [], firstError: nil)
+        case .telegram:
+            let payload: [HerdrTelegram.GrantUpdate] = updates.compactMap { update in
+                guard let access = HerdrTelegram.AccessLevel(integrationAccess: update.access) else { return nil }
+                return HerdrTelegram.GrantUpdate(
+                    botName: update.bot,
+                    access: access,
+                    allowGroups: update.allowGroups,
+                    chatAllowlist: update.chatAllowlist
+                )
+            }
+            guard !payload.isEmpty else {
+                return IntegrationBulkGrantResult(updated: 0, failedBots: [], firstError: nil)
+            }
+            _ = try await telegramUpdateGrants(accountId: id, grants: payload)
+            return IntegrationBulkGrantResult(updated: payload.count, failedBots: [], firstError: nil)
+        case .line:
+            let payload: [HerdrLine.GrantUpdate] = updates.compactMap { update in
+                guard let access = HerdrLine.AccessLevel(integrationAccess: update.access) else { return nil }
+                return HerdrLine.GrantUpdate(
+                    botName: update.bot,
+                    access: access,
+                    allowGroups: update.allowGroups,
+                    chatAllowlist: update.chatAllowlist
+                )
+            }
+            guard !payload.isEmpty else {
+                return IntegrationBulkGrantResult(updated: 0, failedBots: [], firstError: nil)
+            }
+            _ = try await lineUpdateGrants(accountId: id, grants: payload)
+            return IntegrationBulkGrantResult(updated: payload.count, failedBots: [], firstError: nil)
+        case .wechat:
+            let payload: [HerdrWeChat.GrantUpdate] = updates.compactMap { update in
+                guard let access = HerdrWeChat.AccessLevel(integrationAccess: update.access) else { return nil }
+                return HerdrWeChat.GrantUpdate(
+                    botName: update.bot,
+                    access: access,
+                    allowGroups: update.allowGroups,
+                    chatAllowlist: update.chatAllowlist
+                )
+            }
+            guard !payload.isEmpty else {
+                return IntegrationBulkGrantResult(updated: 0, failedBots: [], firstError: nil)
+            }
+            _ = try await wechatUpdateGrants(accountId: id, grants: payload)
+            return IntegrationBulkGrantResult(updated: payload.count, failedBots: [], firstError: nil)
+        case .whatsapp:
+            let valid: [(bot: String, access: HerdrWhatsApp.Access, allowGroups: Bool)] = updates.compactMap { update in
+                guard let access = HerdrWhatsApp.Access(rawValue: update.access.rawValue) else { return nil }
+                return (bot: update.bot, access: access, allowGroups: update.allowGroups)
+            }
+            guard !valid.isEmpty else {
+                return IntegrationBulkGrantResult(updated: 0, failedBots: [], firstError: nil)
+            }
+            let maxConcurrency = 6
+            var updatedCount = 0
+            var failures: [(index: Int, bot: String, error: Error)] = []
+            await withTaskGroup(of: (Int, String, Error?).self) { group in
+                var nextIndex = 0
+                let initial = min(maxConcurrency, valid.count)
+                while nextIndex < initial {
+                    let index = nextIndex
+                    let item = valid[index]
+                    nextIndex += 1
+                    group.addTask {
+                        do {
+                            _ = try await self.whatsappSetGrant(
+                                accountId: id,
+                                botName: item.bot,
+                                access: item.access,
+                                allowGroups: item.allowGroups
+                            )
+                            return (index, item.bot, nil)
+                        } catch {
+                            return (index, item.bot, error)
+                        }
+                    }
+                }
+                for await (index, bot, error) in group {
+                    if let error {
+                        failures.append((index: index, bot: bot, error: error))
+                    } else {
+                        updatedCount += 1
+                    }
+                    if nextIndex < valid.count {
+                        let currentIndex = nextIndex
+                        let item = valid[currentIndex]
+                        nextIndex += 1
+                        group.addTask {
+                            do {
+                                _ = try await self.whatsappSetGrant(
+                                    accountId: id,
+                                    botName: item.bot,
+                                    access: item.access,
+                                    allowGroups: item.allowGroups
+                                )
+                                return (currentIndex, item.bot, nil)
+                            } catch {
+                                return (currentIndex, item.bot, error)
+                            }
+                        }
+                    }
+                }
+            }
+            failures.sort { $0.index < $1.index }
+            if updatedCount == 0, let first = failures.first {
+                throw first.error
+            }
+            return IntegrationBulkGrantResult(
+                updated: updatedCount,
+                failedBots: failures.map(\.bot),
+                firstError: failures.first?.error.localizedDescription
             )
         }
     }

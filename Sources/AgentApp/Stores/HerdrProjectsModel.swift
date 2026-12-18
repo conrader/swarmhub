@@ -311,4 +311,44 @@ extension AppStore {
             if fresh != chosen { setHerdrProjects(fresh, for: bot) }
         }
     }
+
+    func herdrProjectBulkTargets(on server: HerdrServer) -> [Bot] {
+        herdrBots(on: server).filter { !$0.isReadOnlyArchive && !$0.isDemo }
+    }
+
+    func herdrProjectGrantCount(for project: HerdrProject, on server: HerdrServer) -> Int {
+        herdrProjectBulkTargets(on: server).filter { bot in
+            herdrProjects(for: bot).contains { $0.matches(project) }
+        }.count
+    }
+
+    /// Grants or revokes `project` across every eligible bot on `server`, applying pending updates to running agents.
+    @discardableResult
+    func setHerdrProject(
+        _ project: HerdrProject,
+        enabled: Bool,
+        forAllBotsOn server: HerdrServer
+    ) async -> (updated: Int, total: Int, failed: Int) {
+        let targets = herdrProjectBulkTargets(on: server)
+        var changedBots: [Bot] = []
+        for bot in targets {
+            let current = herdrProjects(for: bot)
+            let alreadyHas = current.contains { $0.matches(project) }
+            guard alreadyHas != enabled else { continue }
+            var next = current.filter { $0.id != project.id }
+            if enabled { next.append(HerdrBotProject(project)) }
+            setHerdrProjects(next, for: bot)
+            changedBots.append(bot)
+        }
+        guard !changedBots.isEmpty else { return (0, targets.count, 0) }
+        var failed = 0
+        for bot in changedBots {
+            do {
+                _ = try await applyPendingProjects(for: bot)
+            } catch {
+                failed += 1
+            }
+        }
+        return (changedBots.count, targets.count, failed)
+    }
 }

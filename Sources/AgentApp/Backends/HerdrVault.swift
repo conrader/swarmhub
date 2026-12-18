@@ -22,6 +22,21 @@ enum HerdrVault {
         let name: String
     }
 
+    struct BulkRevokeResult: Equatable, Sendable {
+        let revoked: Int
+        let failed: [String]
+        let firstError: String?
+
+        var summaryMessage: String? {
+            guard !failed.isEmpty else { return nil }
+            let total = revoked + failed.count
+            let sample = failed.prefix(3).joined(separator: ", ")
+            let suffix = failed.count > 3 ? " and \(failed.count - 3) more" : ""
+            let detail = firstError.map { " (\($0))" } ?? ""
+            return "Revoked \(revoked) of \(total) grants. Failed for \(sample)\(suffix)\(detail)."
+        }
+    }
+
     enum Access: String, Sendable {
         case once = "One command within 5 minutes"
         case repeated = "Allow up to 10 commands in 30 minutes"
@@ -95,6 +110,61 @@ extension HerdrClient {
     func vaultRevoke(_ grant: HerdrVault.Grant) async throws {
         let path = try HerdrVault.path(grant.id, under: "/api/vault/grants")
         try await vaultWrite(path + "/revoke", [:])
+    }
+
+    func vaultRevokeBulk(_ grants: [HerdrVault.Grant]) async throws -> HerdrVault.BulkRevokeResult {
+        guard !grants.isEmpty else {
+            return HerdrVault.BulkRevokeResult(revoked: 0, failed: [], firstError: nil)
+        }
+        let maxConcurrency = 6
+        var revokedCount = 0
+        var failures: [(index: Int, label: String, error: Error)] = []
+        await withTaskGroup(of: (Int, String, Error?).self) { group in
+            var nextIndex = 0
+            let initial = min(maxConcurrency, grants.count)
+            while nextIndex < initial {
+                let index = nextIndex
+                let grant = grants[index]
+                nextIndex += 1
+                group.addTask {
+                    do {
+                        try await self.vaultRevoke(grant)
+                        return (index, "\(grant.bot) (\(grant.name))", nil)
+                    } catch {
+                        return (index, "\(grant.bot) (\(grant.name))", error)
+                    }
+                }
+            }
+            for await (index, label, error) in group {
+                if let error {
+                    failures.append((index: index, label: label, error: error))
+                } else {
+                    revokedCount += 1
+                }
+                if nextIndex < grants.count {
+                    let currentIndex = nextIndex
+                    let grant = grants[currentIndex]
+                    nextIndex += 1
+                    group.addTask {
+                        do {
+                            try await self.vaultRevoke(grant)
+                            return (currentIndex, "\(grant.bot) (\(grant.name))", nil)
+                        } catch {
+                            return (currentIndex, "\(grant.bot) (\(grant.name))", error)
+                        }
+                    }
+                }
+            }
+        }
+        failures.sort { $0.index < $1.index }
+        if revokedCount == 0, let first = failures.first {
+            throw first.error
+        }
+        return HerdrVault.BulkRevokeResult(
+            revoked: revokedCount,
+            failed: failures.map(\.label),
+            firstError: failures.first?.error.localizedDescription
+        )
     }
 
     func vaultAdd(name: String, value: String) async throws {
