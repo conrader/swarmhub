@@ -81,9 +81,9 @@ import SwiftUI
     @ObservationIgnored private var backfilledSessions: [String: SessionRef] = [:]
     private(set) var connectionID = UUID()
 
-    static let initialVisibleMessageTarget = 60
-    static let initialBackfillMaxPages = 3
-    static let maxDeltaPendingLag = 25
+    nonisolated static let initialVisibleMessageTarget = 60
+    nonisolated static let initialBackfillMaxPages = 3
+    nonisolated static let maxDeltaPendingLag = 25
     private static let profilesCacheTTL: TimeInterval = 60
 
     private func api(for connection: UUID) -> WorkspaceAPI? {
