@@ -1734,6 +1734,15 @@ import SwiftUI
         }
     }
 
+    private nonisolated static func shouldFallbackFromSteer(_ error: Error) -> Bool {
+        switch error as? WorkspaceAPI.Failure {
+        case .http(404, _), .http(409, _), .notSent:
+            return true
+        default:
+            return false
+        }
+    }
+
     private func deliver(_ text: String, attachments: [TaskAttachment] = [], to bot: Bot, api: WorkspaceAPI, connection: UUID, item: Chat.Outgoing) async throws -> SendResult {
         // Keep the queued state throughout preflight. Cross this durable boundary immediately before the POST.
         func beginPost(session: SessionRef?, baseline: Int?) throws {
@@ -1755,6 +1764,24 @@ import SwiftUI
         if let cached = workspace, cached.botMessageQueue == true { roster = cached }
         else { roster = try await api.workspace() }
         guard connection == connectionID else { throw CancellationError() }
+        // Default mid-turn sends to Steer when the bot has a live working agent and the server advertises steering.
+        if item.choiceLineID == nil,
+           roster.currentTurnSteer == true,
+           let agent = Self.liveAgent(of: bot, in: roster),
+           agent.isSteerableWorking,
+           attachments.isEmpty || roster.attachments == true {
+            let steerSession = SessionRef(core: roster.core, address: agent.address, createdMs: agent.createdMs)
+            try beginPost(session: steerSession, baseline: nil)
+            do {
+                let receipt = try await api.steer(agent, core: roster.core, text: text, files: attachments, clientID: item.id)
+                return SendResult(session: steerSession, taskID: receipt.taskId, delivery: receipt.delivery)
+            } catch where Self.shouldFallbackFromSteer(error) {
+                // Turn ended / agent went idle / 404 / 409 before delivery: fall back transparently to enqueue/send
+                // with the exact same `item.id` so messages are never lost or duplicated.
+            } catch {
+                return writeFailure(error, session: steerSession)
+            }
+        }
         if roster.botMessageQueue == true {
             // A bot receipt follows the task even if its launch changes before dispatch.
             let scope = SessionRef(core: "", address: bot.id, createdMs: 0)

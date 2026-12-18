@@ -24,27 +24,86 @@ import Testing
         let idle = ComposerActions(streaming: false, hasQueue: true, workspaceQueued: false,
                                    canStop: false, stopping: false, canSteer: false, hasContent: true, reading: false)
         #expect(idle.canSubmit && !idle.showsStop && !idle.showsFollowUpChoices)
-        #expect(!idle.routesToQueue(steerNow: false) && !idle.routesToQueue(steerNow: true))
+        #expect(!idle.showsSteerPill && !idle.showsQueuePill)
+        #expect(!idle.routesToQueue(explicitQueue: false) && !idle.routesToQueue(explicitQueue: true))
+        #expect(idle.roundButtonAccessibilityLabel == "Send message")
+        #expect(idle.roundButtonHelp == "Send message")
         #expect(idle.keyboardHint == "↩ send")
 
         let busy = ComposerActions(streaming: true, hasQueue: true, workspaceQueued: false,
                                    canStop: true, stopping: false, canSteer: true, hasContent: true, reading: false)
         #expect(busy.showsStop && busy.showsFollowUpChoices && busy.canSubmit)
-        #expect(busy.routesToQueue(steerNow: false) && !busy.routesToQueue(steerNow: true))
-        #expect(busy.keyboardHint == "↩ queue · ⌘↩ steer")
+        #expect(busy.showsSteerPill && busy.showsQueuePill)
+        // Return defaults to Steer when steering is available; ⌘Return explicitly queues.
+        #expect(!busy.routesToQueue(explicitQueue: false) && busy.routesToQueue(explicitQueue: true))
+        #expect(busy.keyboardHint == "↩ steer · ⌘↩ queue")
 
         let queueOnly = ComposerActions(streaming: true, hasQueue: true, workspaceQueued: false,
                                         canStop: true, stopping: false, canSteer: false, hasContent: true, reading: false)
-        #expect(queueOnly.routesToQueue(steerNow: false) && queueOnly.routesToQueue(steerNow: true))
+        #expect(!queueOnly.showsSteerPill && queueOnly.showsQueuePill)
+        #expect(queueOnly.routesToQueue(explicitQueue: false) && queueOnly.routesToQueue(explicitQueue: true))
         #expect(queueOnly.keyboardHint == "↩ queue")
 
         let reading = ComposerActions(streaming: true, hasQueue: true, workspaceQueued: true,
                                       canStop: false, stopping: false, canSteer: false, hasContent: true, reading: true)
         #expect(!reading.canSubmit && !reading.showsStop)
-        #expect(reading.routesToQueue(steerNow: false) && reading.routesToQueue(steerNow: true))
+        #expect(!reading.showsSteerPill && !reading.showsQueuePill)
+        #expect(reading.routesToQueue(explicitQueue: false) && reading.routesToQueue(explicitQueue: true))
+        #expect(reading.roundButtonAccessibilityLabel == "Queue message")
+        #expect(reading.roundButtonHelp == "Queue as the next message")
 
         let stopping = ComposerActions(streaming: false, hasQueue: true, workspaceQueued: false,
                                        canStop: false, stopping: true, canSteer: false, hasContent: false, reading: false)
         #expect(stopping.showsStop && !stopping.canSubmit && !stopping.showsFollowUpChoices)
+        #expect(!stopping.showsSteerPill && !stopping.showsQueuePill)
+    }
+
+    @Test func steerableWithoutStopShowsQueuePillAndSteerRoundButton() {
+        // Workspace-queued / routine working turn: canSteer is true while showsStop is false.
+        // Round button handles Steer and the pill offers Queue — never two Steer buttons and zero Queue button.
+        let workspaceSteer = ComposerActions(streaming: true, hasQueue: true, workspaceQueued: true,
+                                             canStop: false, stopping: false, canSteer: true, hasContent: true, reading: false)
+        #expect(!workspaceSteer.showsStop)
+        #expect(workspaceSteer.showsFollowUpChoices)
+        #expect(!workspaceSteer.showsSteerPill)
+        #expect(workspaceSteer.showsQueuePill)
+        #expect(!workspaceSteer.routesToQueue(explicitQueue: false))
+        #expect(workspaceSteer.routesToQueue(explicitQueue: true))
+        #expect(workspaceSteer.roundButtonAccessibilityLabel == "Steer message")
+        #expect(workspaceSteer.roundButtonHelp == "Send into the current answer")
+        #expect(workspaceSteer.keyboardHint == "↩ steer · ⌘↩ queue")
+
+        // Even without local isStreaming, canSteer aligns follow-up routing, hints, and round-button Steer copy.
+        let steerWithoutLocalStream = ComposerActions(streaming: false, hasQueue: true, workspaceQueued: false,
+                                                      canStop: false, stopping: false, canSteer: true, hasContent: true, reading: false)
+        #expect(steerWithoutLocalStream.separatesFollowUps)
+        #expect(!steerWithoutLocalStream.showsStop)
+        #expect(!steerWithoutLocalStream.showsSteerPill)
+        #expect(steerWithoutLocalStream.showsQueuePill)
+        #expect(!steerWithoutLocalStream.routesToQueue(explicitQueue: false))
+        #expect(steerWithoutLocalStream.routesToQueue(explicitQueue: true))
+        #expect(steerWithoutLocalStream.roundButtonAccessibilityLabel == "Steer message")
+        #expect(steerWithoutLocalStream.roundButtonHelp == "Send into the current answer")
+        #expect(steerWithoutLocalStream.keyboardHint == "↩ steer · ⌘↩ queue")
+    }
+
+    @Test func busySteerableComposerPlaceholderPrefersSteerCopy() {
+        let steerable = ComposerView(
+            text: .constant(""), attachments: .constant([]), isStreaming: true,
+            canSteer: true, send: {}, stop: {}, queueFollowUp: {}
+        )
+        #expect(steerable.placeholder == SteerCopy.placeholder)
+
+        let steerableWithoutLocalStream = ComposerView(
+            text: .constant(""), attachments: .constant([]), isStreaming: false,
+            canSteer: true, send: {}, stop: {}, queueFollowUp: {}
+        )
+        #expect(steerableWithoutLocalStream.placeholder == SteerCopy.placeholder)
+
+        let queueOnly = ComposerView(
+            text: .constant(""), attachments: .constant([]), isStreaming: true,
+            canSteer: false, send: {}, stop: {}, queueFollowUp: {}
+        )
+        #expect(queueOnly.placeholder == "Queue the next message…")
     }
 }

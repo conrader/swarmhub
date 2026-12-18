@@ -132,7 +132,8 @@ struct HerdrHelperOverview {
 
 struct WorkspaceSteerTarget: Equatable {
     let session: HerdrClient.AgentRef
-    let task: Int
+    /// Set when steering an in-progress human turn; `nil` when steering a working non-human turn (routine, outbox, mission).
+    let task: Int?
 }
 
 /// A workspace read can confirm that a bot has no session, even when a cached model reading still has one.
@@ -577,8 +578,12 @@ extension AppStore {
                     template = HerdrAgentReading.template(own: nextTemplate, shared: nil, in: usableTemplates).template
                 }
                 presence[bot.id] = HerdrAgentPresence(server: server, agent: direct, program: template?.programName, nextTemplate: nextTemplate)
-                if workspace.currentTurnSteer == true, workspace.taskStatuses != nil, let direct, let task = direct.activeHumanTask {
-                    presence[bot.id]?.steerableSession = WorkspaceSteerTarget(session: direct.ref, task: task)
+                if workspace.currentTurnSteer == true, workspace.taskStatuses != nil, let direct, direct.isLive, direct.opencodeApi != true {
+                    if let task = direct.activeHumanTask {
+                        presence[bot.id]?.steerableSession = WorkspaceSteerTarget(session: direct.ref, task: task)
+                    } else if direct.status?.state == "working" || direct.status?.state == "running" {
+                        presence[bot.id]?.steerableSession = WorkspaceSteerTarget(session: direct.ref, task: nil)
+                    }
                 }
                 if let direct, var reading = herdrAgentReadings[bot.id], reading.session == direct.ref,
                    reading.core == workspace.core, reading.codexSessionModel != direct.codexSessionModel {
