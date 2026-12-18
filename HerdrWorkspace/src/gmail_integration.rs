@@ -376,6 +376,126 @@ fn to_account_view(db: &Connection, rec: AccountRecord) -> Result<AccountView, A
     })
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub(crate) struct SendableAccount {
+    pub id: String,
+    pub email: String,
+    pub label: String,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct ResolvedSendAccount {
+    pub id: String,
+    pub email: String,
+    pub vault_token_key: String,
+}
+
+#[derive(Debug)]
+pub(crate) enum PersonSendAccountError {
+    BadRequest(&'static str),
+    Conflict(&'static str),
+    Store(StoreError),
+}
+
+pub(crate) fn list_sendable_accounts(db: &Connection) -> Result<Vec<SendableAccount>, StoreError> {
+    let mut stmt = db.prepare(
+        "SELECT id, email, label, scopes
+         FROM gmail_accounts
+         WHERE enabled = 1
+         ORDER BY created_ms ASC, email COLLATE NOCASE",
+    )?;
+    let rows = stmt
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows
+        .into_iter()
+        .filter(|(_, _, _, scopes)| gmail_oauth::scopes_allow_send(scopes))
+        .map(|(id, email, label, _)| SendableAccount { id, email, label })
+        .collect())
+}
+
+pub(crate) fn resolve_person_send_account(
+    db: &Connection,
+    requested: Option<&str>,
+    preferred_from: Option<&str>,
+) -> Result<ResolvedSendAccount, PersonSendAccountError> {
+    let mut stmt = db
+        .prepare(
+            "SELECT id, email, label, scopes, enabled, vault_token_key, last_history_id, last_sync_ms, last_error, created_ms, updated_ms
+             FROM gmail_accounts
+             ORDER BY created_ms ASC, email COLLATE NOCASE",
+        )
+        .map_err(|e| PersonSendAccountError::Store(StoreError::from(e)))?;
+    let all = stmt
+        .query_map([], read_account_row)
+        .and_then(|rows| rows.collect::<Result<Vec<_>, _>>())
+        .map_err(|e| PersonSendAccountError::Store(StoreError::from(e)))?;
+
+    let to_resolved = |acc: AccountRecord| ResolvedSendAccount {
+        id: acc.id,
+        email: acc.email,
+        vault_token_key: acc.vault_token_key,
+    };
+
+    if let Some(req) = requested.map(str::trim).filter(|s| !s.is_empty()) {
+        if req.len() > 254 || req.chars().any(crate::email_drafts::control) {
+            return Err(PersonSendAccountError::BadRequest(
+                "Invalid Gmail account identifier.",
+            ));
+        }
+        let Some(matched) = all
+            .into_iter()
+            .find(|acc| acc.id == req || acc.email.eq_ignore_ascii_case(req))
+        else {
+            return Err(PersonSendAccountError::BadRequest(
+                "The selected Gmail account was not found.",
+            ));
+        };
+        if !matched.enabled {
+            return Err(PersonSendAccountError::Conflict(
+                "The selected Gmail account is disabled.",
+            ));
+        }
+        if !gmail_oauth::scopes_allow_send(&matched.scopes) {
+            return Err(PersonSendAccountError::Conflict(
+                "The selected Gmail account is read-only. Reconnect it with send permission enabled.",
+            ));
+        }
+        return Ok(to_resolved(matched));
+    }
+
+    let sendable: Vec<AccountRecord> = all
+        .into_iter()
+        .filter(|acc| acc.enabled && gmail_oauth::scopes_allow_send(&acc.scopes))
+        .collect();
+
+    if let Some(from) = preferred_from.map(str::trim).filter(|s| !s.is_empty())
+        && let Some(matched) = sendable
+            .iter()
+            .find(|acc| acc.email.eq_ignore_ascii_case(from))
+            .cloned()
+    {
+        return Ok(to_resolved(matched));
+    }
+
+    match sendable.len() {
+        0 => Err(PersonSendAccountError::Conflict(
+            "No connected Gmail account with send permission is available.",
+        )),
+        1 => Ok(to_resolved(sendable.into_iter().next().unwrap())),
+        _ => Err(PersonSendAccountError::BadRequest(
+            "Multiple Gmail accounts are connected. Specify account_id to choose the From account.",
+        )),
+    }
+}
+
 fn list_account_views(db: &Connection) -> Result<Vec<AccountView>, ApiError> {
     let mut stmt = db
         .prepare(
@@ -1905,6 +2025,51 @@ pub(crate) async fn send_approved_email_with_api(
         .send_raw(history, vault, &account.vault_token_key, &gmail_msg)
         .await;
     Ok(reply)
+}
+
+#[derive(Debug)]
+pub(crate) enum PersonSendOutcome {
+    /// Gmail accepted the message (2xx). Contains optional provider message ID.
+    Sent(Option<String>),
+    /// Pre-send error or definitive 4xx rejection: Gmail did not send the message.
+    DefiniteFailure(&'static str),
+    /// Network drop, timeout, or ambiguous 5xx response after request submission.
+    Uncertain(&'static str),
+}
+
+pub(crate) async fn send_person_email_with_api(
+    history: &History,
+    vault: &Vault,
+    api: &GmailApi,
+    account: &ResolvedSendAccount,
+    email: &outbound::Email,
+    rfc_message_id: &str,
+    sent_at_ms: i64,
+) -> PersonSendOutcome {
+    let Some(gmail_msg) = outbound_gmail::Message::from_snapshot(email, rfc_message_id, sent_at_ms)
+    else {
+        return PersonSendOutcome::DefiniteFailure("Could not encode email to RFC-2822.");
+    };
+    let reply = api
+        .send_raw(history, vault, &account.vault_token_key, &gmail_msg)
+        .await;
+    match reply {
+        outbound_gmail::SendReply::Response { status, id } if (200..300).contains(&status) => {
+            record_account_sync(history, &account.id, None, None);
+            PersonSendOutcome::Sent(id)
+        }
+        outbound_gmail::SendReply::Response { status, .. } if (400..500).contains(&status) => {
+            PersonSendOutcome::DefiniteFailure("Gmail rejected the email send request.")
+        }
+        outbound_gmail::SendReply::NotSubmitted => PersonSendOutcome::DefiniteFailure(
+            "Could not reach the Gmail API to send this email.",
+        ),
+        outbound_gmail::SendReply::Uncertain | outbound_gmail::SendReply::Response { .. } => {
+            PersonSendOutcome::Uncertain(
+                "Delivery could not be confirmed; check Gmail Sent before resending.",
+            )
+        }
+    }
 }
 
 // =============================================================================
