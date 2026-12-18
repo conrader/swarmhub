@@ -701,32 +701,151 @@ private final class AsyncSignal: @unchecked Sendable {
             return (404, [:])
         }
         let mockBase = try #require(URL(string: "http://\(mock.host)"))
+        let pendingAutoPopulate = LockedState<Task<Void, Never>?>(nil)
+        let awaitedInFlightAutoPopulate = LockedState(false)
         store.herdrClientSetup = { client in
             client.session = mock.session
             client.prepareTransport = {
-                HerdrClient.ResolvedTransport(baseURL: mockBase, forwardedHost: nil)
+                let pending = pendingAutoPopulate.withLock { task -> Task<Void, Never>? in
+                    defer { task = nil }
+                    return task
+                }
+                if let pending {
+                    await pending.value
+                    awaitedInFlightAutoPopulate.withLock { $0 = true }
+                }
+                return HerdrClient.ResolvedTransport(baseURL: mockBase, forwardedHost: nil)
             }
-            // Ensure autoPopulateDirectAddress completes on MainActor before workspaceWithHelperParents
-            // returns, deterministically exercising the exact line-526 race in refreshHerdrHelpers.
+            // Spawn autoPopulateDirectAddress asynchronously without blocking a cooperative thread;
+            // the follow-up legacy workspace fetch's prepareTransport cooperatively awaits it before
+            // workspaceWithHelperParents returns, deterministically exercising the race in refreshHerdrHelpers.
             client.onWorkspaceLoaded = { workspace in
                 let hosts = workspace.remoteHosts
-                let sem = DispatchSemaphore(value: 0)
-                Task { @MainActor in
+                let task = Task { @MainActor in
                     store.autoPopulateDirectAddress(for: server.id, remoteHosts: hosts)
-                    sem.signal()
                 }
-                _ = sem.wait(timeout: .now() + .seconds(2))
+                pendingAutoPopulate.withLock { $0 = task }
             }
         }
 
         await store.refreshHerdrHelpers(on: server.id)
 
-        // Direct address was auto-populated AND the fetched presence + helpers were NOT discarded.
+        // Direct address was auto-populated in flight AND the fetched presence + helpers were NOT discarded.
+        #expect(awaitedInFlightAutoPopulate.withLock { $0 } == true)
         #expect(store.herdrServer(id: server.id)?.directAddress == "https://sb.tail9861ea.ts.net:8444")
         let presence = try #require(store.herdrPresence(for: bot))
         #expect(presence.isActive == true)
         #expect(presence.session == HerdrClient.AgentRef(address: "t1", createdMs: 100))
         #expect(store.hasActiveCodingAgent(bot) == true)
         #expect(store.herdrHelpers[bot.id]?.helpers.map(\.name) == ["worker"])
+    }
+
+    @Test func matchesAfterAutoPopulateTreatsEmptyAndWhitespaceDirectAddressAsBlank() {
+        let base = HerdrServer(
+            id: "s1",
+            name: "Studio",
+            kind: .ssh,
+            address: HerdrServer.loopback(port: 8787),
+            sshHost: "sb.tail9861ea.ts.net",
+            sshUser: "deploy",
+            directAddress: nil,
+            transportMode: .auto
+        )
+        var empty = base
+        empty.directAddress = ""
+        var whitespace = base
+        whitespace.directAddress = "   \t\n  "
+        var populated = base
+        populated.directAddress = "https://sb.tail9861ea.ts.net:8444"
+        var different = base
+        different.directAddress = "https://other.tail9861ea.ts.net:8444"
+
+        #expect(empty.matchesAfterAutoPopulate(populated))
+        #expect(populated.matchesAfterAutoPopulate(empty))
+        #expect(whitespace.matchesAfterAutoPopulate(populated))
+        #expect(populated.matchesAfterAutoPopulate(whitespace))
+        #expect(base.matchesAfterAutoPopulate(whitespace))
+        #expect(!populated.matchesAfterAutoPopulate(different))
+    }
+
+    @MainActor @Test func refreshHerdrHelpersFailureDiscardClearsMigratedPresence() async throws {
+        let keys = InMemoryKeyStore()
+        let store = AppStore(storeURL: temporaryStore(), autoStart: false, keyStore: keys, defaults: isolatedDefaults())
+        let server = HerdrServer(
+            id: "discard-migrated-srv",
+            name: "Studio",
+            kind: .ssh,
+            address: HerdrServer.loopback(port: 8787),
+            sshHost: "sb.tail9861ea.ts.net",
+            sshUser: "deploy",
+            directAddress: nil,
+            transportMode: .auto
+        )
+        store.saveHerdrServer(server, token: "secret")
+        let bot = Bot(name: "Jarvis", backend: .herdr)
+        store.bots = [bot]
+        store.setHerdrServer(server.id, for: bot)
+
+        let agentName = bot.herdrAgentName
+        let shouldFail = LockedState(false)
+        let mock = MockHTTPProtocol.serve { request in
+            if shouldFail.withLock({ $0 }) {
+                return (500, ["error": "bridge unavailable"])
+            }
+            let path = request.url?.path ?? ""
+            if path == "/api/workspace" {
+                return (200, [
+                    "core": "c1",
+                    "templates": [["name": "codex", "runtime": ["harness": "Codex"]]],
+                    "agents": [
+                        [
+                            "address": "t1",
+                            "created_ms": 100,
+                            "name": agentName,
+                            "state": "live",
+                            "template": "codex",
+                            "status": ["state": "working"]
+                        ]
+                    ]
+                ])
+            }
+            return (200, ["core": "c1", "parent": ["address": "t1", "created_ms": 100], "helpers": []])
+        }
+        let mockBase = try #require(URL(string: "http://\(mock.host)"))
+
+        // First poll seeds active presence while directAddress is still nil.
+        store.herdrClientSetup = { client in
+            client.session = mock.session
+            client.prepareTransport = {
+                HerdrClient.ResolvedTransport(baseURL: mockBase, forwardedHost: nil)
+            }
+            client.onWorkspaceLoaded = nil
+        }
+        await store.refreshHerdrHelpers(on: server.id)
+        #expect(store.herdrServer(id: server.id)?.directAddress == nil)
+        #expect(store.herdrPresence(for: bot)?.isActive == true)
+        #expect(store.herdrPresence(for: bot)?.session == HerdrClient.AgentRef(address: "t1", createdMs: 100))
+
+        // Reach the discard threshold while autoPopulateDirectAddress migrates herdrAgentPresence[bot.id].server
+        // in flight during the failing poll.
+        shouldFail.withLock { $0 = true }
+        store.herdrHelperFailures[server.id] = AppStore.herdrHelperFailureLimit - 1
+        store.herdrClientSetup = { client in
+            client.session = mock.session
+            client.prepareTransport = {
+                await MainActor.run {
+                    store.autoPopulateDirectAddress(for: server.id, remoteHosts: ["sb.tail9861ea.ts.net:8444"])
+                }
+                return HerdrClient.ResolvedTransport(baseURL: mockBase, forwardedHost: nil)
+            }
+        }
+
+        await store.refreshHerdrHelpers(on: server.id)
+
+        #expect(store.herdrServer(id: server.id)?.directAddress == "https://sb.tail9861ea.ts.net:8444")
+        let cleared = try #require(store.herdrPresence(for: bot))
+        #expect(cleared.isActive == false)
+        #expect(cleared.session == nil)
+        #expect(store.hasActiveCodingAgent(bot) == false)
     }
 }

@@ -169,6 +169,22 @@ struct HerdrAgentPresence: Equatable {
             && program == other.program
             && nextTemplate == other.nextTemplate
     }
+
+    /// True when two presence snapshots are identical except possibly for `server` auto-populating `directAddress`.
+    func matchesAfterAutoPopulate(_ other: Self) -> Bool {
+        guard server.matchesAfterAutoPopulate(other.server) else { return false }
+        var normalized = self
+        normalized.server = other.server
+        return normalized == other
+    }
+
+    static func matchesAfterAutoPopulate(_ lhs: Self?, _ rhs: Self?) -> Bool {
+        switch (lhs, rhs) {
+        case (nil, nil): true
+        case let (l?, r?): l.matchesAfterAutoPopulate(r)
+        default: false
+        }
+    }
 }
 
 /// Helper agents of Herdr bots. A bot's agent starts them itself (`swarmhub-herdr helper start`, when the bot's
@@ -586,10 +602,7 @@ extension AppStore {
         let usableTemplates = workspace?.templates.filter { $0.error == nil } ?? []
         for bot in group {
             let direct = workspace.flatMap { client?.liveAgent(named: bot.herdrAgentName, in: $0) }
-            if let workspace, previousPresence[bot.id].map({ $0.server.matchesAfterAutoPopulate(herdrAgentPresence[bot.id]?.server ?? activeServer) }) ?? (herdrAgentPresence[bot.id] == nil)
-                && (previousPresence[bot.id]?.session == herdrAgentPresence[bot.id]?.session
-                    && previousPresence[bot.id]?.isActive == herdrAgentPresence[bot.id]?.isActive
-                    && previousPresence[bot.id]?.steerableSession == herdrAgentPresence[bot.id]?.steerableSession) {
+            if let workspace, HerdrAgentPresence.matchesAfterAutoPopulate(previousPresence[bot.id], herdrAgentPresence[bot.id]) {
                 let nextTemplate = herdrTemplate(for: bot)
                 let template: HerdrClient.Template?
                 if let direct {
@@ -710,7 +723,7 @@ extension AppStore {
         let discard = client == nil || herdrHelperFailures[serverID, default: 0] >= Self.herdrHelperFailureLimit
         let current = herdrBots(on: activeServer).filter { !$0.isReadOnlyArchive }
         if discard && workspace == nil {
-            for bot in current where previousPresence[bot.id] == herdrAgentPresence[bot.id] {
+            for bot in current where HerdrAgentPresence.matchesAfterAutoPopulate(previousPresence[bot.id], herdrAgentPresence[bot.id]) {
                 presence[bot.id] = HerdrAgentPresence(server: activeServer, agent: nil)
                 readiness[bot.id] = .some(nil)
             }

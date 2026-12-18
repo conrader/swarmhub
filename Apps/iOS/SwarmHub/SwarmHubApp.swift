@@ -101,7 +101,7 @@ struct RootView: View {
                 await store.refresh(in: connection, lightweight: chatOpen)
                 guard !Task.isCancelled else { return }
                 needsForegroundRefresh = false
-                if !chatOpen { lastFullRefresh = ContinuousClock.now }
+                if !chatOpen && store.health.failuresInARow == 0 { lastFullRefresh = ContinuousClock.now }
             }
             while !Task.isCancelled {
                 let startedWithSSE = store.isFleetSSEConnected
@@ -130,7 +130,7 @@ struct RootView: View {
                 if sseDropped {
                     let isOpen = store.isChatOpen
                     await store.refresh(in: connection, lightweight: isOpen)
-                    if !isOpen { lastFullRefresh = ContinuousClock.now }
+                    if !isOpen && store.health.failuresInARow == 0 { lastFullRefresh = ContinuousClock.now }
                 } else {
                     switch step.kind {
                     case .presenceAndHelpers:
@@ -140,7 +140,7 @@ struct RootView: View {
                     case .full:
                         let isOpen = store.isChatOpen
                         await store.refresh(in: connection, lightweight: isOpen)
-                        if !isOpen { lastFullRefresh = ContinuousClock.now }
+                        if !isOpen && store.health.failuresInARow == 0 { lastFullRefresh = ContinuousClock.now }
                     }
                 }
             }

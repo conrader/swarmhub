@@ -475,7 +475,10 @@ import SwiftUI
             if isChatOpen {
                 return PeriodicRefreshStep(intervalSeconds: 45, kind: .lightweight)
             }
-            let presenceInterval = failuresInARow > 0 ? 5 : 10
+            if failuresInARow > 0 {
+                return PeriodicRefreshStep(intervalSeconds: 5, kind: .full)
+            }
+            let presenceInterval = 10
             if secondsSinceFullRefresh + Double(presenceInterval) >= 45 {
                 return PeriodicRefreshStep(intervalSeconds: presenceInterval, kind: .full)
             }
@@ -498,7 +501,7 @@ import SwiftUI
         func current() -> Bool { connection == connectionID && !Task.isCancelled }
         let wsGeneration = workspaceGeneration
         guard let nextWorkspace = try? await api.workspace(codejobs: true) else { return }
-        guard current() else { return }
+        guard current(), wsGeneration == workspaceGeneration else { return }
         let currentBots = bots
         let nextHelperLists: [String: HelperList]?
         if !isChatOpen {
@@ -506,8 +509,8 @@ import SwiftUI
         } else {
             nextHelperLists = nil
         }
-        guard current() else { return }
-        if wsGeneration == workspaceGeneration, workspace != nextWorkspace {
+        guard current(), wsGeneration == workspaceGeneration else { return }
+        if workspace != nextWorkspace {
             workspaceGeneration &+= 1
             workspace = nextWorkspace
             clearIdleStopProblems(in: connection)
@@ -673,7 +676,10 @@ import SwiftUI
                 workspace = nextWorkspace
                 clearIdleStopProblems(in: connection)
             }
-            if let nextHelperLists, helperLists != nextHelperLists { helperLists = nextHelperLists }
+            if let nextHelperLists, helperLists != nextHelperLists {
+                workspaceGeneration &+= 1
+                helperLists = nextHelperLists
+            }
             invalidateStaleCachedSessions(in: connection)
             rebuildListSnapshot(now: .now)
         } catch WorkspaceAPI.Failure.unreachable(_) {
