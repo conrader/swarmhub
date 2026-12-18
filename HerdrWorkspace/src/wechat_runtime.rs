@@ -1036,6 +1036,7 @@ fn bot_may_read_trigger(
             "SELECT access, allow_groups, chat_allowlist FROM wechat_bot_grants
              WHERE account_id = ?1
                AND (lower(bot_name) = lower(?2) OR lower(bot_name) = lower(?3))
+             ORDER BY (lower(bot_name) = lower(?2)) DESC, updated_ms DESC
              LIMIT 1",
             params![account_id, owner_bot_name, owner_bot_id],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
