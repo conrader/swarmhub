@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.8.224 (build 258)
+
+- Makes opening a bot on iOS near-instant by adding `latest_session` to `/api/bots`, switching `/api/profiles` to a WAL-mode reader, adding `limit`, `after`, and `markup=0` support to `/api/history` plus `compact=1` and `after` delta loading to `/api/bots/history`, moving cache decoding off the main actor, and removing the cold-open delay.
+- Fixes iOS Mission status and rhythm display for `main_directed` missions and error backoff so they no longer show misleading "next now" countdowns.
+- Pairs with workspace server 0.2.131 and iOS 0.8.224 (build 13).
+
 ## 0.8.223 (build 257)
 
 - Adds sibling-outcome coalescing in the bot outbox so parallel helper completions and follow-ups batch cleanly instead of waking a bot repeatedly.
