@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.8.226 (build 260)
+
+- Adds person-driven Gmail email-draft cards end-to-end across the workspace server (`POST .../email-drafts/{message}/send` and `GET /api/email-drafts/pending`), native macOS chat and Needs Attention views, and native iOS chat and Approvals views so proposed emails can be reviewed, edited, sent, or dismissed directly in SwarmHub.
+- Switches macOS remote workspace transport to direct Tailscale HTTPS with automatic SSH loopback fallback, remote WebView and WebSocket CSP support, and on-demand SSH loopback tunneling for Google OAuth callbacks.
+- Adds persistent byte-level SSE push streaming on iOS for chat turns and fleet updates (including real-time `approvals` and `cards` events on `/api/bots/events`) with automatic polling fallback.
+- Fixes false-positive Antigravity startup auth alerts in the workspace desk watchdog during initial CLI startup.
+- Pairs with workspace server 0.2.133 and iOS 0.8.226 (build 14).
+
 ## 0.8.225 (build 259)
 
 - Fixes premature helper silent-stop false positives and stale session-metric closures on live Antigravity helpers so long-running helpers finish cleanly without false stop notifications.
