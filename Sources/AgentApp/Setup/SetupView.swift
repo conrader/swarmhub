@@ -459,15 +459,19 @@ struct SetupView: View {
         Task {
             do {
                 let start = try await client.startSignIn(template: template)
-                guard !closed, aiGeneration == generation, flow.step == .ais,
+                guard !closed, aiGeneration == generation,
                       flow.herdrServer == server, flow.herdr == draft else { return }
                 flow.apply(.aiRow(row))
-                aiSignIn = SetupAISignIn(server: server, key: key, start: start)
+                if flow.step == .ais, !readingAIs, !flow.aiOfferNeedsRefresh {
+                    aiSignIn = SetupAISignIn(server: server, key: key, start: start)
+                }
             } catch {
-                guard !closed, aiGeneration == generation, flow.step == .ais,
+                guard !closed, aiGeneration == generation,
                       flow.herdrServer == server, flow.herdr == draft else { return }
                 flow.apply(.aiRow(row))
-                failure = error.localizedDescription
+                if flow.step == .ais {
+                    failure = error.localizedDescription
+                }
             }
         }
     }
