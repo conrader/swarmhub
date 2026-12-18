@@ -80,7 +80,7 @@ extension AppStore {
 
     /// Selecting a chat clears both the automatic unread count and the manual flag.
     /// `remember: false` (ui-smoke) leaves the chat restored at the next launch unchanged.
-    func open(_ bot: Bot, remember: Bool = true, helper: HerdrHelperSelection? = nil, revealInSidebar: Bool = true) {
+    func open(_ bot: Bot, remember: Bool = true, helper: HerdrHelperSelection? = nil, revealInSidebar: Bool = true, preserveScrollTarget: Bool = false) {
         if inspectorTerminal != nil { inspectorTerminal = nil }
         // From the attention view the chat was off screen even when it is the selected one.
         let wasAway = showOnlyAttention
@@ -89,8 +89,13 @@ extension AppStore {
         if selectedBot !== bot { selectedBot = bot }
         if selectedGroup != nil { selectedGroup = nil }
         if openHerdrHelper != helper { openHerdrHelper = helper }
-        // Switching to a bot chat always opens at the newest message.
-        if helper == nil, switching { chatScroll.toBottom(bot.id) }
+        if !preserveScrollTarget {
+            messageHighlight.clear()
+            chatScroll.clearPendingJump(bot.id)
+            if scrollTarget != nil { scrollTarget = nil }
+            // Switching to a bot chat always opens at the newest message.
+            if helper == nil, switching { chatScroll.toBottom(bot.id) }
+        }
         if let helper, revealInSidebar { revealSession(helper, for: bot) }
         if remember { rememberSelection(bot: bot) }
         if helper == nil, bot.isUnread { bot.unreadCount = 0; bot.manualUnread = false; save() }
@@ -107,7 +112,7 @@ extension AppStore {
     /// Media tab → the message in the chat.
     func jump(to item: MediaItem) {
         if let selectedBot {
-            scrollTarget = ChatMessageLocation(conversation: selectedBot.id, message: item.messageID)
+            requestScrollTarget(ChatMessageLocation(conversation: selectedBot.id, message: item.messageID))
         }
     }
 }

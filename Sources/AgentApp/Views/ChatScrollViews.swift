@@ -20,6 +20,9 @@ import SwiftUI
     static let visibleUpgradeBuffer = 2
     static let hiddenDemoteTailWindow = 12
     static let minKeepBeyondViewport = 120
+    /// Upper bound on older-history page fetches when locating a target message so pagination never loops infinitely.
+    static let maxTargetPaginationPages = 20
+    typealias OlderHistoryPageLoader = @MainActor (_ conversation: UUID, _ pageIndex: Int) async -> Bool
     nonisolated static let bottomTolerance: CGFloat = 12
     static func prefetchMargin(for viewportHeight: CGFloat) -> CGFloat {
         max(viewportHeight * 1.5, 1000)
@@ -131,6 +134,7 @@ import SwiftUI
     private var shownCountForArrived: Int?
     private var walkthroughStart: UUID?
     private var order: [UUID] = []
+    private var shownRows: [ChatMessage] = []
     private var openingExpandTask: Task<Void, Never>?
     private var openingExpandToken = 0
     private(set) var isPoolActive = true
@@ -170,6 +174,7 @@ import SwiftUI
         if conversation != id {
             resetTransientScrollState()
             self.order = order
+            self.shownRows = rows
             self.historyRevision = revision
             self.shownCountForArrived = order.count
             walkthroughStart = nil
@@ -214,11 +219,16 @@ import SwiftUI
             fitting = range.count < Self.pageSize
             recordBuffer()
         } else {
-            if let revision, revision == historyRevision, self.order.count == order.count { return }
+            if let revision, revision == historyRevision, self.order.count == order.count {
+                if !rows.isEmpty { self.shownRows = rows }
+                return
+            }
             guard self.order != order else {
+                if !rows.isEmpty { self.shownRows = rows }
                 if let revision { self.historyRevision = revision }
                 return
             }
+            self.shownRows = rows
             let wasAligned = mountedRange == range
             let prevOrder = self.order
             let oldCount = range.count
@@ -848,7 +858,36 @@ import SwiftUI
         )
     }
 
-    func reveal(_ request: ChatMessageLocation?, in store: AppStore) async {
+    private func conversationTranscript(in store: AppStore, for id: UUID) -> (rows: [ChatMessage], order: [UUID], revision: Int)? {
+        if let bot = store.bots.first(where: { $0.id == id }) {
+            let queue = bot.transcriptCache.projection(bot.messages, revision: bot.historyRevision)
+            return (queue.transcript, queue.order, bot.historyRevision)
+        }
+        if let group = store.groups.first(where: { $0.id == id }) {
+            let queue = group.transcriptCache.projection(group.messages, revision: group.historyRevision)
+            return (queue.transcript, queue.order, group.historyRevision)
+        }
+        return nil
+    }
+
+    private func resolveTargetMessageID(_ identity: ChatMessageIdentity, in store: AppStore) -> UUID? {
+        if let resolved = identity.resolve(in: shownRows, order: order) {
+            return resolved
+        }
+        if let conversation, let latest = conversationTranscript(in: store, for: conversation) {
+            if latest.order != order || latest.rows.count != shownRows.count {
+                show(conversation, order: latest.order, model: store.chatScroll, rows: latest.rows, revision: latest.revision)
+            }
+            return identity.resolve(in: latest.rows, order: latest.order)
+        }
+        return nil
+    }
+
+    func reveal(
+        _ request: ChatMessageLocation?,
+        in store: AppStore,
+        loadOlderPage: OlderHistoryPageLoader? = nil
+    ) async {
         guard let conversation,
               let target = request,
               target.conversation == conversation else { return }
@@ -858,7 +897,27 @@ import SwiftUI
                 walkthroughStart = id
                 move(to: .latest, range: page(around: start))
             }
-        case .live(let id): jump(to: id)
+        case .live(let id):
+            let identity = target.identity ?? ChatMessageIdentity(messageID: id)
+            var resolved = resolveTargetMessageID(identity, in: store)
+            if resolved == nil, let loader = loadOlderPage ?? store.olderHistoryPageLoader {
+                for pageIndex in 0..<Self.maxTargetPaginationPages {
+                    guard !Task.isCancelled, request == store.scrollTarget, target.conversation == self.conversation else { return }
+                    let hasMore = await loader(conversation, pageIndex)
+                    guard !Task.isCancelled, request == store.scrollTarget, target.conversation == self.conversation else { return }
+                    resolved = resolveTargetMessageID(identity, in: store)
+                    if resolved != nil || !hasMore { break }
+                }
+            }
+            if let resolved {
+                model?.focusedMessage(conversation, message: resolved)
+                jump(to: resolved)
+                if target.highlight {
+                    store.messageHighlight.highlight(resolved, in: conversation)
+                }
+            } else {
+                model?.clearPendingJump(conversation)
+            }
         case .imported(let key):
             let archive = store.grokHistory
             let page = await GrokHistoryPage.containing(key, cached: archive.loaded[target.conversation], url: archive.fileURL(for: target.conversation))
@@ -869,7 +928,9 @@ import SwiftUI
                 store.errorMessage = "This message is no longer in the imported history."
             }
         }
-        store.scrollTarget = nil
+        if store.scrollTarget == request {
+            store.scrollTarget = nil
+        }
     }
 
     func showArchive(_ page: GrokHistoryPage) {
@@ -959,7 +1020,9 @@ import SwiftUI
         if beginOpening() { return }
         // Placed in the layout that measured it: scrolling again would only repeat it a frame later.
         if placed != request { switch destination {
-        case .latest: proxy.scrollTo(ChatScrollAnchor.bottom, anchor: .bottom)
+        case .latest:
+            if let conversation, model?.hasPendingJump(conversation) == true { return }
+            proxy.scrollTo(ChatScrollAnchor.bottom, anchor: .bottom)
         case let .row(message, anchor):
             // SwiftUI can start the task before the destination row has joined the scroll view.
             let rowReady = scrollObserver != nil ? rowRegistry.isLaidOut(message) : (visible.rows[message] != nil)
@@ -978,7 +1041,8 @@ import SwiftUI
     /// The opening scroll has been applied: what the view shows from here is the person's position.
     private func settle() {
         settled = true
-        if let conversation { model?.opened(conversation, top: nil, atBottom: destination == .latest) }
+        let focusedRow: UUID? = if case .row(let id, _) = destination { id } else { nil }
+        if let conversation { model?.opened(conversation, top: focusedRow, atBottom: destination == .latest) }
         // scrollTo takes effect in a subsequent layout. The old frames describe the previous position. At the newest,
         // rows that grew between the scroll and now (their frames were taken while unsettled) go back to the bottom.
         if let observer = scrollObserver, let clipView = observedScrollView?.contentView, clipView.bounds.height > 0 {
@@ -997,6 +1061,7 @@ import SwiftUI
 
     private func beginOpening() -> Bool {
         guard needsOpen, let conversation else { return false }
+        if model?.hasPendingJump(conversation) == true { return false }
         needsOpen = false
         if case .newest = model?.open(conversation, shown: order), destination != .latest {
             let tail = page(around: order.count)
@@ -1642,6 +1707,7 @@ import SwiftUI
         guard !settled, placed != revision, height > 0, let scrollView = observedScrollView else { return false }
         switch destination {
         case .latest:
+            if let conversation, model?.hasPendingJump(conversation) == true { return false }
             scrollToBottomInAppKitOrProxy()
         case let .row(message, anchor):
             guard let rowFrame = rowRegistry.frame(for: message, in: scrollView.contentView) else { return false }
@@ -1791,6 +1857,7 @@ import SwiftUI
         guard !settled, placed != revision, frames.height > 0, let proxy else { return false }
         switch destination {
         case .latest:
+            if let conversation, model?.hasPendingJump(conversation) == true { return false }
             guard frames.bottom != nil else { return false }
             proxy.scrollTo(ChatScrollAnchor.bottom, anchor: .bottom)
         case let .row(message, anchor):
@@ -1937,7 +2004,7 @@ import SwiftUI
             }
         }
         resyncScrollAttachmentAndLayout()
-        if follow, model.follows(conversation) {
+        if follow, !model.hasPendingJump(conversation), model.follows(conversation) {
             if hasLater || destination != .latest {
                 latest()
             } else if visible.height > 0, visible.bottom.map({ $0 > visible.height + Self.bottomTolerance }) == true {

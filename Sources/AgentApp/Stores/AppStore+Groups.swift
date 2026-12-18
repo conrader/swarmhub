@@ -79,14 +79,19 @@ extension AppStore {
         }
     }
 
-    func open(_ group: GroupChat, remember: Bool = true) {
+    func open(_ group: GroupChat, remember: Bool = true, preserveScrollTarget: Bool = false) {
         if inspectorTerminal != nil { inspectorTerminal = nil }
         let wasAway = showOnlyAttention
         if showOnlyAttention { showOnlyAttention = false }
         openHerdrHelper = nil
         let switching = wasAway || selectedGroup?.id != group.id
-        if switching {
-            chatScroll.toBottom(group.id)
+        if !preserveScrollTarget {
+            messageHighlight.clear()
+            chatScroll.clearPendingJump(group.id)
+            if scrollTarget != nil { scrollTarget = nil }
+            if switching {
+                chatScroll.toBottom(group.id)
+            }
         }
         selectedGroup = group
         if remember { rememberSelection(group: group) }

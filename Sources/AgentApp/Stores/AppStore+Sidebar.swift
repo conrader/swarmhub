@@ -90,7 +90,22 @@ extension AppStore {
         }
     }
 
-    func open(_ chat: SidebarChat) {
-        switch chat { case .bot(let bot): open(bot); case .group(let group): open(group) }
+    func open(_ chat: SidebarChat, preserveScrollTarget: Bool = false) {
+        switch chat {
+        case .bot(let bot): open(bot, preserveScrollTarget: preserveScrollTarget)
+        case .group(let group): open(group, preserveScrollTarget: preserveScrollTarget)
+        }
+    }
+
+    /// Opens `chat` and jumps directly to the message identified by `identity`, suppressing bottom auto-scroll.
+    func open(_ chat: SidebarChat, focusing identity: ChatMessageIdentity, highlight: Bool = true) {
+        chatScroll.prepareForJump(chat.id)
+        messageHighlight.clear()
+        open(chat, preserveScrollTarget: true)
+        requestScrollTarget(ChatMessageLocation(conversation: chat.id, identity: identity, highlight: highlight))
+    }
+
+    func open(_ chat: SidebarChat, focusing message: ChatMessage, highlight: Bool = true) {
+        open(chat, focusing: ChatMessageIdentity(message), highlight: highlight)
     }
 }

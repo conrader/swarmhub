@@ -1,5 +1,74 @@
 import Foundation
 
+/// Stable identity for locating a specific message across bot switches, store reloads, and older history pages.
+struct ChatMessageIdentity: Equatable, Hashable, Sendable {
+    let messageID: UUID
+    let role: MessageRole?
+    let taskID: String?
+    let teamEntryID: String?
+    let journalID: String?
+    let linkedUserMessageID: UUID?
+
+    init(
+        messageID: UUID,
+        role: MessageRole? = nil,
+        taskID: String? = nil,
+        teamEntryID: String? = nil,
+        journalID: String? = nil,
+        linkedUserMessageID: UUID? = nil
+    ) {
+        self.messageID = messageID
+        self.role = role
+        self.taskID = taskID
+        self.teamEntryID = teamEntryID
+        self.journalID = journalID
+        self.linkedUserMessageID = linkedUserMessageID
+    }
+
+    init(_ message: ChatMessage) {
+        self.messageID = message.id
+        self.role = message.role
+        self.taskID = message.metadata[AppStore.herdrTaskIDKey]
+        self.teamEntryID = message.metadata["herdrTeamEntry"]
+        self.journalID = message.metadata["herdrJournal"]
+        self.linkedUserMessageID = message.metadata[TurnKey.forUser].flatMap(UUID.init(uuidString:))
+    }
+
+    /// Resolves this identity to the exact displayed message UUID present in `rows`/`order`.
+    /// Prefers exact `messageID`, then stable server/client metadata keys (preferring matching `role`),
+    /// and falls back to `linkedUserMessageID` only when the primary message is absent.
+    func resolve(in rows: [ChatMessage], order: [UUID]) -> UUID? {
+        if order.contains(messageID) { return messageID }
+        guard !rows.isEmpty else { return nil }
+        let orderSet = Set(order)
+
+        func matchKey(_ predicate: (ChatMessage) -> Bool) -> UUID? {
+            if let role,
+               let exactRole = rows.first(where: { orderSet.contains($0.id) && $0.role == role && predicate($0) }) {
+                return exactRole.id
+            }
+            return rows.first(where: { orderSet.contains($0.id) && predicate($0) })?.id
+        }
+
+        if let taskID, !taskID.isEmpty,
+           let matched = matchKey({ $0.metadata[AppStore.herdrTaskIDKey] == taskID }) {
+            return matched
+        }
+        if let teamEntryID, !teamEntryID.isEmpty,
+           let matched = matchKey({ $0.metadata["herdrTeamEntry"] == teamEntryID }) {
+            return matched
+        }
+        if let journalID, !journalID.isEmpty,
+           let matched = matchKey({ $0.metadata["herdrJournal"] == journalID }) {
+            return matched
+        }
+        if let linkedUserMessageID, orderSet.contains(linkedUserMessageID) {
+            return linkedUserMessageID
+        }
+        return nil
+    }
+}
+
 struct ChatMessageLocation: Equatable, Sendable {
     let conversation: UUID
     enum Row: Equatable, Sendable {
@@ -8,15 +77,89 @@ struct ChatMessageLocation: Equatable, Sendable {
         case imported(String)
     }
     let row: Row
-    init(conversation: UUID, message: UUID) { self.conversation = conversation; row = .live(message) }
-    init(conversation: UUID, walkthrough: UUID) { self.conversation = conversation; row = .walkthrough(walkthrough) }
-    init(conversation: UUID, imported: String) { self.conversation = conversation; row = .imported(imported) }
+    let identity: ChatMessageIdentity?
+    let highlight: Bool
+
+    init(conversation: UUID, message: UUID, highlight: Bool = false) {
+        self.conversation = conversation
+        self.row = .live(message)
+        self.identity = nil
+        self.highlight = highlight
+    }
+
+    init(conversation: UUID, identity: ChatMessageIdentity, highlight: Bool = true) {
+        self.conversation = conversation
+        self.row = .live(identity.messageID)
+        self.identity = identity
+        self.highlight = highlight
+    }
+
+    init(conversation: UUID, walkthrough: UUID) {
+        self.conversation = conversation
+        self.row = .walkthrough(walkthrough)
+        self.identity = nil
+        self.highlight = false
+    }
+
+    init(conversation: UUID, imported: String) {
+        self.conversation = conversation
+        self.row = .imported(imported)
+        self.identity = nil
+        self.highlight = false
+    }
+
     var id: String {
         switch row {
         case .walkthrough(let id): "walkthrough-\(conversation)-\(id)"
         case .live(let id): "message-\(conversation)-\(id)"
         case .imported(let key): "archive-\(conversation)-\(key)"
         }
+    }
+}
+
+/// Manages temporary message highlighting after jumping from Needs Attention or an in-chat reference.
+/// Auto-clears after `duration` (~2.5s) or immediately on the next navigation.
+@MainActor final class ChatMessageHighlightModel: ObservableObject {
+    struct Highlight: Equatable {
+        let conversation: UUID
+        let messageID: UUID
+    }
+
+    static let defaultDuration: Duration = .milliseconds(2500)
+
+    @Published private(set) var current: Highlight?
+    var duration: Duration = ChatMessageHighlightModel.defaultDuration
+    private var clearTask: Task<Void, Never>?
+    private var generation: UInt64 = 0
+
+    func isHighlighted(_ messageID: UUID, in conversation: UUID) -> Bool {
+        current?.conversation == conversation && current?.messageID == messageID
+    }
+
+    func highlight(_ messageID: UUID, in conversation: UUID) {
+        clearTask?.cancel()
+        generation &+= 1
+        let token = generation
+        current = Highlight(conversation: conversation, messageID: messageID)
+        let delay = duration
+        clearTask = Task { @MainActor [weak self] in
+            do {
+                try await Task.sleep(for: delay)
+            } catch {
+                return
+            }
+            guard let self, self.generation == token else { return }
+            self.current = nil
+            self.clearTask = nil
+        }
+    }
+
+    func clear(in conversation: UUID? = nil) {
+        if let conversation, current?.conversation != conversation { return }
+        clearTask?.cancel()
+        clearTask = nil
+        generation &+= 1
+        if current != nil { current = nil }
     }
 }
 
@@ -35,6 +178,8 @@ struct ChatMessageLocation: Equatable, Sendable {
     private var pins: [UUID: ChatPin] = [:]
     /// Conversations whose opening scroll is still settling; what the view shows meanwhile is not the user's position.
     private var opening: Set<UUID> = []
+    /// Conversations opening with an explicit jump target so bottom auto-scroll cannot clobber the jump.
+    private var pendingJumps: Set<UUID> = []
     /// Conversations the person sent into whose view has yet to go to the newest (personSent).
     private var sent: Set<UUID> = []
     /// Conversation id → its earliest unread message, noted as the chat is selected (before its count is cleared)
@@ -98,8 +243,31 @@ struct ChatMessageLocation: Equatable, Sendable {
     /// True while the person recently sent into `id` from outside its composer and the viewport has not yet jumped.
     func hasPendingSend(_ id: UUID) -> Bool { sent.contains(id) }
 
+    /// Marks `id` as opening toward a specific target message, suppressing bottom auto-scroll until the jump lands.
+    func prepareForJump(_ id: UUID) {
+        pendingJumps.insert(id)
+        opening.remove(id)
+        sent.remove(id)
+        if away[id] == nil { setAway(id, 0) }
+    }
+
+    func hasPendingJump(_ id: UUID) -> Bool { pendingJumps.contains(id) }
+
+    func clearPendingJump(_ id: UUID) { pendingJumps.remove(id) }
+
+    /// Records that `id` explicitly jumped to `message` so incoming turns/layout stay off bottom auto-scroll.
+    func focusedMessage(_ id: UUID, message: UUID) {
+        pendingJumps.remove(id)
+        opening.remove(id)
+        sent.remove(id)
+        archivePositions[id] = nil
+        positions[id] = message
+        if away[id] == nil { setAway(id, 0) }
+    }
+
     /// Chats always open at the newest message: clear any stale mid-chat position, archive anchor, unread anchor, or away count.
     func open(_ id: UUID, shown: [UUID], unread: UUID? = nil) -> Opening {
+        if pendingJumps.contains(id) { return .newest }
         opening.insert(id)
         sent.remove(id)
         toBottom(id)
@@ -130,8 +298,8 @@ struct ChatMessageLocation: Equatable, Sendable {
         return false
     }
 
-    /// Streaming text follows only at the bottom, and not while the person scrolls up.
-    func follows(_ id: UUID) -> Bool { away[id] == nil && !scrolledUp(id) }
+    /// Streaming text follows only at the bottom, and not while the person scrolls up or jumps to a target.
+    func follows(_ id: UUID) -> Bool { !pendingJumps.contains(id) && away[id] == nil && !scrolledUp(id) }
 
     /// The person scrolled `id`'s transcript; `delta` > 0 is towards older messages.
     func personScrolled(_ id: UUID, delta: CGFloat) { pins[id, default: ChatPin()].scrolled(delta: delta) }
@@ -155,6 +323,7 @@ struct ChatMessageLocation: Equatable, Sendable {
 
     /// Sending a message, opening a chat, or Jump to latest: back at the newest.
     func toBottom(_ id: UUID) {
+        pendingJumps.remove(id)
         positions[id] = nil
         archivePositions[id] = nil
         unreadOpenings[id] = nil

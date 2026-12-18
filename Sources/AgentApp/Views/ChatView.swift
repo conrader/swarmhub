@@ -85,9 +85,14 @@ struct PooledChatView: View {
     @State private var activeBotID: UUID
     @StateObject private var viewportBox = ChatViewportBox()
     private var viewport: ChatViewport { viewportBox.viewport }
+    private struct ScrollRevealKey: Equatable {
+        let target: ChatMessageLocation?
+        let nonce: UInt64
+        let active: Bool
+    }
+
     @State private var selection = MessageSelection()
     @State private var terminal: HerdrTerminalTarget?
-    @State private var highlightedMessageID: UUID?
     private var transcriptActions = ChatTranscriptActions()
     /// The messages between bots that are unfolded, while this chat is on screen.
     @StateObject private var folds: ChatFolds
@@ -202,11 +207,11 @@ struct PooledChatView: View {
                             relay: relay,
                             bot: bot,
                             viewport: viewport,
+                            messageHighlight: store.messageHighlight,
                             selection: selection,
                             proxy: proxy,
                             queue: queue,
                             requests: requests,
-                            highlightedMessageID: highlightedMessageID,
                             historyExpanded: historyExpanded,
                             findMatches: actions.matches,
                             onJump: { jump(to: $0) }
@@ -230,7 +235,10 @@ struct PooledChatView: View {
                 }
                 .onChange(of: commands) { _, _ in if activeBotID == bot.id, isHostActive, !selection.characters.holdsScroll { viewport.grew(proxy: proxy) } }
                 .onChange(of: shown.count) { _, new in viewport.observeShownCount(new, for: bot.id, follow: !selection.characters.holdsScroll) }
-                .task(id: store.scrollTarget) { await viewport.reveal(store.scrollTarget, in: store) }
+                .task(id: ScrollRevealKey(target: store.scrollTarget, nonce: store.scrollTargetNonce, active: isHostActive)) {
+                    guard isHostActive else { return }
+                    await viewport.reveal(store.scrollTarget, in: store)
+                }
                 }
             }
             .overlay(alignment: .topTrailing) {
@@ -247,15 +255,6 @@ struct PooledChatView: View {
                 activeBotID = next
                 actions.dismiss()
                 terminal = nil
-                highlightedMessageID = nil
-            }
-            .task(id: highlightedMessageID) {
-                guard highlightedMessageID != nil else { return }
-                try? await Task.sleep(for: .milliseconds(1200))
-                guard !Task.isCancelled else { return }
-                withAnimation(reduceMotion ? nil : .easeOut(duration: 0.3)) {
-                    highlightedMessageID = nil
-                }
             }
             .dropDestination(for: URL.self) { urls, _ in
                 let files = urls.filter(\.isFileURL)
@@ -297,17 +296,14 @@ struct PooledChatView: View {
                     } else {
                         actions.dismiss()
                         terminal = nil
-                        highlightedMessageID = nil
+                        store.messageHighlight.clear(in: bot.id)
                     }
                 }
             }
             .onDisappear { viewport.cancelOpeningExpansion() }
     }
     private func jump(to id: UUID) {
-        store.scrollTarget = ChatMessageLocation(conversation: bot.id, message: id)
-        withAnimation(reduceMotion ? nil : .easeIn(duration: 0.15)) {
-            highlightedMessageID = id
-        }
+        store.requestScrollTarget(ChatMessageLocation(conversation: bot.id, identity: ChatMessageIdentity(messageID: id), highlight: true))
     }
 
     /// Under the transcript: whom a reply answers, what waits for the person, and the message box. One group, so
@@ -397,11 +393,11 @@ private struct ChatTranscriptRows: View {
     @ObservedObject var relay: StoreRelay
     let bot: Bot
     @ObservedObject var viewport: ChatViewport
+    @ObservedObject var messageHighlight: ChatMessageHighlightModel
     let selection: MessageSelection
     let proxy: ScrollViewProxy
     let queue: ChatQueuePresentation
     let requests: [HerdrCreationProposal]
-    let highlightedMessageID: UUID?
     let historyExpanded: Bool
     let findMatches: ChatFindMatches
     let onJump: (UUID) -> Void
@@ -446,7 +442,7 @@ private struct ChatTranscriptRows: View {
                                answerMessage: message.role == .user ? answers[message.id] : nil,
                                isAfterLatestReply: awaitingAnswerIDs.contains(message.id),
                                onJump: onJump,
-                               isHighlighted: highlightedMessageID == message.id,
+                               isHighlighted: messageHighlight.isHighlighted(message.id, in: botID),
                                actionTarget: .bot(botID: botID), reply: { store.replyTo = message }, author: author(of: message),
                                reviewBot: bot, proposals: inlineRequests[message.id] ?? [],
                                isLastShown: index == lastShownIndex,
