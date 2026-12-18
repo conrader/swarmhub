@@ -17,9 +17,28 @@ use std::{
 
 pub(crate) const DEFAULT_EMBED_URL: &str = "http://127.0.0.1:11434/api/embed";
 pub(crate) const DEFAULT_EMBED_MODEL: &str = "bge-m3";
-pub(crate) const DEFAULT_OLLAMA_KEEP_ALIVE: &str = "10m";
-pub(crate) const QUERY_EMBED_TIMEOUT: Duration = Duration::from_millis(1500);
+pub(crate) const QUERY_EMBED_TIMEOUT: Duration = Duration::from_millis(8000);
+pub(crate) const MIN_QUERY_EMBED_TIMEOUT_MS: u64 = 500;
+pub(crate) const MAX_QUERY_EMBED_TIMEOUT_MS: u64 = 120_000;
 pub(crate) const INDEX_EMBED_TIMEOUT: Duration = Duration::from_secs(30);
+
+pub(crate) fn resolve_query_timeout(raw: Option<&str>) -> Duration {
+    let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return QUERY_EMBED_TIMEOUT;
+    };
+    match trimmed.parse::<u64>() {
+        Ok(0) | Err(_) => QUERY_EMBED_TIMEOUT,
+        Ok(ms) => {
+            Duration::from_millis(ms.clamp(MIN_QUERY_EMBED_TIMEOUT_MS, MAX_QUERY_EMBED_TIMEOUT_MS))
+        }
+    }
+}
+
+pub(crate) fn parse_keep_alive(raw: Option<&str>) -> Option<String> {
+    raw.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum EmbedMode {
@@ -69,7 +88,7 @@ pub(crate) struct HttpEmbedder {
     url: String,
     model: String,
     mode: EmbedMode,
-    keep_alive: String,
+    keep_alive: Option<String>,
     query_timeout: Duration,
     index_timeout: Duration,
     client: reqwest::Client,
@@ -87,29 +106,37 @@ impl HttpEmbedder {
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|e| format!("Failed to initialize HTTP embedder client: {e}"))?;
-        let keep_alive = std::env::var("SWARMHUB_NOTE_EMBED_KEEP_ALIVE")
-            .ok()
-            .map(|s| s.trim().to_owned())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| DEFAULT_OLLAMA_KEEP_ALIVE.to_owned());
         Ok(Self {
             url: url.into(),
             model: model.into(),
             mode,
-            keep_alive,
+            keep_alive: None,
             query_timeout,
             index_timeout,
             client,
         })
     }
 
+    pub(crate) fn with_keep_alive(mut self, keep_alive: Option<String>) -> Self {
+        self.keep_alive = parse_keep_alive(keep_alive.as_deref());
+        self
+    }
+
     pub(crate) fn build_embed_payload(&self, texts: &[String], is_query: bool) -> serde_json::Value {
         match self.mode {
-            EmbedMode::Ollama => json!({
-                "model": self.model,
-                "input": texts,
-                "keep_alive": self.keep_alive,
-            }),
+            EmbedMode::Ollama => {
+                let mut obj = serde_json::Map::with_capacity(3);
+                obj.insert("model".to_owned(), json!(self.model));
+                obj.insert("input".to_owned(), json!(texts));
+                if let Some(ref ka) = self.keep_alive {
+                    let ka_val = match ka.parse::<i64>() {
+                        Ok(n) => json!(n),
+                        Err(_) => json!(ka),
+                    };
+                    obj.insert("keep_alive".to_owned(), ka_val);
+                }
+                serde_json::Value::Object(obj)
+            }
             EmbedMode::SbEmbed => json!({
                 "texts": texts,
                 "kind": if is_query { "query" } else { "passage" },
@@ -150,13 +177,24 @@ impl HttpEmbedder {
             Some("ollama") => EmbedMode::Ollama,
             _ => detect_mode_from_url(trimmed),
         };
+        let query_timeout = resolve_query_timeout(
+            std::env::var("SWARMHUB_NOTE_EMBED_QUERY_TIMEOUT_MS")
+                .ok()
+                .as_deref(),
+        );
+        let keep_alive = parse_keep_alive(
+            std::env::var("SWARMHUB_NOTE_EMBED_KEEP_ALIVE")
+                .ok()
+                .as_deref(),
+        );
         Self::new(
             trimmed.to_owned(),
             model,
             mode,
-            QUERY_EMBED_TIMEOUT,
+            query_timeout,
             INDEX_EMBED_TIMEOUT,
         )
+        .map(|embedder| embedder.with_keep_alive(keep_alive))
         .ok()
     }
 
@@ -958,5 +996,133 @@ impl VectorCache {
         let guard = self.projects.read().ok()?;
         let matrix = guard.get(&project)?;
         (matrix.model == model).then_some((matrix.indexed_notes, matrix.total_notes))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn query_embed_timeout_default_and_resolution() {
+        assert_eq!(QUERY_EMBED_TIMEOUT, Duration::from_millis(8000));
+
+        // Unset, empty, zero, and invalid inputs fall back to default 8000ms.
+        assert_eq!(resolve_query_timeout(None), Duration::from_millis(8000));
+        assert_eq!(resolve_query_timeout(Some("")), Duration::from_millis(8000));
+        assert_eq!(resolve_query_timeout(Some("   ")), Duration::from_millis(8000));
+        assert_eq!(resolve_query_timeout(Some("0")), Duration::from_millis(8000));
+        assert_eq!(resolve_query_timeout(Some("-100")), Duration::from_millis(8000));
+        assert_eq!(resolve_query_timeout(Some("not-a-number")), Duration::from_millis(8000));
+        assert_eq!(
+            resolve_query_timeout(Some("99999999999999999999999999")),
+            Duration::from_millis(8000)
+        );
+
+        // Valid values in range are honored (including surrounding whitespace).
+        assert_eq!(resolve_query_timeout(Some("500")), Duration::from_millis(500));
+        assert_eq!(resolve_query_timeout(Some("12000")), Duration::from_millis(12_000));
+        assert_eq!(resolve_query_timeout(Some(" 15000 ")), Duration::from_millis(15_000));
+        assert_eq!(resolve_query_timeout(Some("120000")), Duration::from_millis(120_000));
+
+        // Out-of-range positive values are clamped to [500ms, 120_000ms].
+        assert_eq!(resolve_query_timeout(Some("1")), Duration::from_millis(500));
+        assert_eq!(resolve_query_timeout(Some("499")), Duration::from_millis(500));
+        assert_eq!(resolve_query_timeout(Some("120001")), Duration::from_millis(120_000));
+        assert_eq!(resolve_query_timeout(Some("600000")), Duration::from_millis(120_000));
+    }
+
+    #[test]
+    fn parse_keep_alive_filters_unset_and_blank() {
+        assert_eq!(parse_keep_alive(None), None);
+        assert_eq!(parse_keep_alive(Some("")), None);
+        assert_eq!(parse_keep_alive(Some(" \t\n ")), None);
+        assert_eq!(parse_keep_alive(Some(" 20m ")), Some("20m".to_owned()));
+        assert_eq!(parse_keep_alive(Some("-1")), Some("-1".to_owned()));
+        assert_eq!(parse_keep_alive(Some("0")), Some("0".to_owned()));
+    }
+
+    #[test]
+    fn ollama_payload_omits_keep_alive_by_default_and_serializes_explicit_override() {
+        let base = HttpEmbedder::new(
+            DEFAULT_EMBED_URL,
+            DEFAULT_EMBED_MODEL,
+            EmbedMode::Ollama,
+            QUERY_EMBED_TIMEOUT,
+            INDEX_EMBED_TIMEOUT,
+        )
+        .unwrap();
+
+        let default_payload = base.build_embed_payload(&["hello".to_owned()], true);
+        assert_eq!(default_payload["model"], DEFAULT_EMBED_MODEL);
+        assert_eq!(default_payload["input"], json!(["hello"]));
+        assert!(
+            default_payload.get("keep_alive").is_none(),
+            "default Ollama payload must omit keep_alive: {default_payload}"
+        );
+        assert_eq!(default_payload.as_object().unwrap().len(), 2);
+
+        let blank_ka = base.clone().with_keep_alive(Some("   ".to_owned()));
+        assert!(
+            blank_ka
+                .build_embed_payload(&["hello".to_owned()], false)
+                .get("keep_alive")
+                .is_none()
+        );
+
+        let dur_ka = base.clone().with_keep_alive(Some("20m".to_owned()));
+        let dur_payload = dur_ka.build_embed_payload(&["hello".to_owned()], true);
+        assert_eq!(dur_payload["keep_alive"], json!("20m"));
+        assert!(dur_payload["keep_alive"].is_string());
+
+        let neg_one_ka = base.clone().with_keep_alive(Some("-1".to_owned()));
+        let neg_one_payload = neg_one_ka.build_embed_payload(&["hello".to_owned()], true);
+        assert_eq!(neg_one_payload["keep_alive"], json!(-1));
+        assert_eq!(neg_one_payload["keep_alive"].as_i64(), Some(-1));
+
+        let zero_ka = base.clone().with_keep_alive(Some("0".to_owned()));
+        let zero_payload = zero_ka.build_embed_payload(&["hello".to_owned()], false);
+        assert_eq!(zero_payload["keep_alive"], json!(0));
+        assert_eq!(zero_payload["keep_alive"].as_i64(), Some(0));
+
+        let padded_int_ka = base.with_keep_alive(Some(" 300 ".to_owned()));
+        let padded_int_payload = padded_int_ka.build_embed_payload(&["hello".to_owned()], true);
+        assert_eq!(padded_int_payload["keep_alive"], json!(300));
+        assert_eq!(padded_int_payload["keep_alive"].as_i64(), Some(300));
+    }
+
+    #[test]
+    fn sb_embed_and_openai_payloads_unchanged() {
+        let sb = HttpEmbedder::new(
+            "http://127.0.0.1:8080/embed",
+            "bge-m3",
+            EmbedMode::SbEmbed,
+            QUERY_EMBED_TIMEOUT,
+            INDEX_EMBED_TIMEOUT,
+        )
+        .unwrap()
+        .with_keep_alive(Some("20m".to_owned()));
+        assert_eq!(
+            sb.build_embed_payload(&["q".to_owned()], true),
+            json!({ "texts": ["q"], "kind": "query" })
+        );
+        assert_eq!(
+            sb.build_embed_payload(&["p".to_owned()], false),
+            json!({ "texts": ["p"], "kind": "passage" })
+        );
+
+        let openai = HttpEmbedder::new(
+            "https://api.openai.com/v1/embeddings",
+            "text-embedding-3-small",
+            EmbedMode::OpenAi,
+            QUERY_EMBED_TIMEOUT,
+            INDEX_EMBED_TIMEOUT,
+        )
+        .unwrap()
+        .with_keep_alive(Some("-1".to_owned()));
+        assert_eq!(
+            openai.build_embed_payload(&["hello".to_owned()], true),
+            json!({ "model": "text-embedding-3-small", "input": ["hello"] })
+        );
     }
 }
