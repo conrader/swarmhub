@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.8.228 (build 262)
+
+- Defaults mid-turn messages to Steer on macOS (`↩ steer · ⌘↩ queue`, including active routine and background turns) and iOS, with automatic queue fallback when a turn finishes.
+- Fixes background Antigravity helper processes opening stray browser login tabs on macOS.
+- Pairs with workspace server 0.2.135 and iOS 0.8.228 (build 15).
+
 ## 0.8.227 (build 261)
 
 - Improves local semantic note search reliability by allowing local embeddings enough time to warm up and respecting the embedding server's configured keep-alive window.
