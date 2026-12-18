@@ -176,18 +176,28 @@ impl Request {
                 }
                 // Signal on the desk kick, before taking the delivery gate (the guard
                 // takes that gate itself). A requested model switch can also be waiting.
-                if agent.status.as_ref().is_some_and(|s| matches!(s.state.as_str(), "working" | "running"))
-                    && w.history.reader().is_ok_and(|db| {
-                        !super::latest_turn_replied(&db, key)
-                            && super::super::turn_guard::due_waiter(&db, core, &bot.id, &agent)
-                                .is_ok_and(|head| head.is_some_and(|(id, _)| id == task))
-                    })
-                    && super::effectively_working(w, &agent).await
-                {
-                    if crate::antigravity_agent::working(&agent) {
-                        super::super::turn_guard::preempt_antigravity_background_turn(w, core, &bot.id, &agent).await;
-                    } else {
-                        super::super::turn_guard::preempt_background_turn_if_working(w, core, &agent).await;
+                if agent.status.as_ref().is_some_and(|s| matches!(s.state.as_str(), "working" | "running")) {
+                    let (bg_due, human_due) = w.history.reader().ok().map_or((false, false), |db| {
+                        if super::latest_turn_replied(&db, key) {
+                            return (false, false);
+                        }
+                        let bg = super::super::turn_guard::due_waiter(&db, core, &bot.id, &agent)
+                            .is_ok_and(|head| head.is_some_and(|(id, _)| id == task));
+                        let human = !bg
+                            && super::super::turn_guard::due_human_waiter(&db, core, &bot.id, &agent)
+                                .is_ok_and(|head| head.is_some_and(|(id, _)| id == task));
+                        (bg, human)
+                    });
+                    if (bg_due || human_due) && super::effectively_working(w, &agent).await {
+                        if bg_due {
+                            if crate::antigravity_agent::working(&agent) {
+                                super::super::turn_guard::preempt_antigravity_background_turn(w, core, &bot.id, &agent).await;
+                            } else {
+                                super::super::turn_guard::preempt_background_turn_if_working(w, core, &agent).await;
+                            }
+                        } else if human_due {
+                            super::super::turn_guard::nudge_human_turn_if_working(w, core, &bot.id, &agent).await;
+                        }
                     }
                 }
                 if self.matches(w, &agent)? {

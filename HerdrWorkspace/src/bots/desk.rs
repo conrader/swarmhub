@@ -31,7 +31,7 @@ use std::{
 use tokio::sync::Notify;
 
 const TICK: Duration = Duration::from_secs(2);
-const WATCH: Duration = Duration::from_secs(20);
+const WATCH: Duration = Duration::from_secs(5);
 /// An agent that has shown a prompt for this long is flagged.
 const BLOCKED_MS: i64 = 60_000;
 /// Startup window after an Antigravity terminal launches during which transient auth probes are debounced.
