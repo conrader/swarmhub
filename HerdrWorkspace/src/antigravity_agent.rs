@@ -2929,7 +2929,88 @@ fn final_step<'a>(lines: impl Iterator<Item = &'a [u8]>) -> Option<FinalStep> {
 }
 
 const STEPS_READ_LIMIT: u64 = 512 * 1024;
-const STEPS_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(2);
+const STEPS_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// Extracts visible intermediate or streaming assistant text from the active turn in
+/// `transcript.jsonl` so SwarmHub can render it immediately in chat before trailing tool calls
+/// finish. Returns `None` once the turn ends in a completed non-tool `PLANNER_RESPONSE` so no
+/// stale draft lingers after the final reply commits.
+fn latest_transcript_draft(log: &Transcript) -> Option<crate::live_reply::Draft> {
+    let mut turn_id: u64 = 0;
+    let mut parts: Vec<(Option<u64>, String)> = Vec::new();
+    let mut turn_live = false;
+
+    for line in log.lines() {
+        if line.is_empty() {
+            continue;
+        }
+        let Ok(step) = serde_json::from_slice::<Value>(line) else {
+            continue;
+        };
+        match step["type"].as_str() {
+            Some("USER_INPUT") => {
+                if !is_mid_turn_guard_steer(step["content"].as_str()) {
+                    turn_id = step["step_index"].as_u64().unwrap_or(0);
+                    parts.clear();
+                    turn_live = false;
+                }
+            }
+            Some("PLANNER_RESPONSE") => {
+                let is_model = step["source"].as_str().is_none_or(|s| s == "MODEL");
+                let cancelled = matches!(step["status"].as_str(), Some("CANCELLED" | "CANCELED"));
+                if cancelled {
+                    if let Some(step_idx) = step["step_index"].as_u64() {
+                        parts.retain(|(i, _)| *i != Some(step_idx));
+                    }
+                    turn_live = false;
+                } else if is_model {
+                    if let Some(text) = step["content"]
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        let idx = step["step_index"].as_u64();
+                        if let Some(step_idx) = idx
+                            && let Some((_, existing)) =
+                                parts.iter_mut().find(|(i, _)| *i == Some(step_idx))
+                        {
+                            *existing = text.to_owned();
+                        } else {
+                            parts.push((idx, text.to_owned()));
+                        }
+                    }
+                    let has_tools = step["tool_calls"]
+                        .as_array()
+                        .is_some_and(|calls| !calls.is_empty());
+                    let running = step["status"].as_str().is_some_and(is_running_step_status);
+                    turn_live = running || has_tools;
+                }
+            }
+            Some("TOOL_CALL" | "RUN_COMMAND" | "GENERIC") => {
+                let status = step["status"].as_str();
+                if matches!(status, Some("CANCELLED" | "CANCELED")) {
+                    turn_live = false;
+                } else if status.is_some_and(is_running_step_status) {
+                    turn_live = true;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if !turn_live || parts.is_empty() {
+        return None;
+    }
+    let text = parts
+        .into_iter()
+        .map(|(_, t)| t)
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    Some(crate::live_reply::Draft {
+        id: format!("agy-turn-{turn_id}"),
+        text,
+    })
+}
 
 /// Scans `transcript.jsonl` backwards within the current turn (stopping at `USER_INPUT`)
 /// and returns the latest `update_steps` checklist from a `PLANNER_RESPONSE`'s `tool_calls`.
@@ -3530,6 +3611,7 @@ pub(crate) fn start_step_polling(w: crate::Workspace) {
             for key in ended {
                 seen.remove(&key);
                 w.drafts.clear_steps(&key);
+                w.drafts.clear_antigravity_draft(&key);
             }
             if live_keys.is_empty() {
                 continue;
@@ -3556,6 +3638,10 @@ pub(crate) fn start_step_polling(w: crate::Workspace) {
                             Some(steps) => drafts.apply_steps(&key, steps),
                             None => drafts.clear_steps(&key),
                         }
+                        match latest_transcript_draft(log) {
+                            Some(draft) => drafts.apply_antigravity_draft(&key, draft.id, draft.text),
+                            None => drafts.clear_antigravity_draft(&key),
+                        }
                     });
                 }
                 seen
@@ -3574,6 +3660,161 @@ pub(crate) use tests::publish_helper_stop;
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn latest_transcript_draft_streams_intermediate_and_running_text_and_clears_on_final() {
+        let make = |lines: &[Value]| Transcript {
+            bytes: lines
+                .iter()
+                .map(|v| format!("{v}\n"))
+                .collect::<String>()
+                .into_bytes(),
+            partial: false,
+        };
+
+        // 1. Intermediate visible text emitted alongside a tool call surfaces immediately.
+        let mid_tool = make(&[
+            json!({"type":"USER_INPUT","step_index":10,"content":"Check server health"}),
+            json!({
+                "type":"PLANNER_RESPONSE","step_index":11,"source":"MODEL","status":"DONE",
+                "content":"Checking server health now — kicking off a quick probe.",
+                "tool_calls":[{"name":"run_command","args":{"CommandLine":"uptime"}}]
+            }),
+            json!({"type":"RUN_COMMAND","step_index":12,"status":"RUNNING","content":"uptime"}),
+        ]);
+        let draft = latest_transcript_draft(&mid_tool).expect("mid-tool draft");
+        assert_eq!(draft.id, "agy-turn-10");
+        assert_eq!(draft.text, "Checking server health now — kicking off a quick probe.");
+
+        // 2. Mid-turn guard steer preserves current turn draft; streaming RUNNING step updates in place.
+        let streaming = make(&[
+            json!({"type":"USER_INPUT","step_index":10,"content":"Check server health"}),
+            json!({
+                "type":"PLANNER_RESPONSE","step_index":11,"source":"MODEL","status":"DONE",
+                "content":"Checking server health now.",
+                "tool_calls":[{"name":"run_command","args":{"CommandLine":"uptime"}}]
+            }),
+            json!({"type":"USER_INPUT","step_index":13,"content":"[From SwarmHub] URGENT — A new message from the person just arrived"}),
+            json!({
+                "type":"PLANNER_RESPONSE","step_index":14,"source":"MODEL","status":"RUNNING",
+                "content":"Load is 0.42"
+            }),
+            json!({
+                "type":"PLANNER_RESPONSE","step_index":14,"source":"MODEL","status":"RUNNING",
+                "content":"Load is 0.42 and disk is healthy."
+            }),
+        ]);
+        let draft2 = latest_transcript_draft(&streaming).expect("streaming draft");
+        assert_eq!(draft2.id, "agy-turn-10");
+        assert_eq!(draft2.text, "Checking server health now.\n\nLoad is 0.42 and disk is healthy.");
+
+        // 3. Once the final non-tool PLANNER_RESPONSE finishes DONE, draft clears so no ghost lingers.
+        let completed = make(&[
+            json!({"type":"USER_INPUT","step_index":10,"content":"Check server health"}),
+            json!({
+                "type":"PLANNER_RESPONSE","step_index":11,"source":"MODEL","status":"DONE",
+                "content":"Checking server health now.",
+                "tool_calls":[{"name":"run_command","args":{"CommandLine":"uptime"}}]
+            }),
+            json!({
+                "type":"PLANNER_RESPONSE","step_index":14,"source":"MODEL","status":"DONE",
+                "content":"Load is 0.42 and disk is healthy."
+            }),
+        ]);
+        assert!(latest_transcript_draft(&completed).is_none());
+
+        // 4. A brand-new real USER_INPUT resets the turn draft.
+        let next_turn = make(&[
+            json!({"type":"USER_INPUT","step_index":10,"content":"Check server health"}),
+            json!({
+                "type":"PLANNER_RESPONSE","step_index":11,"source":"MODEL","status":"DONE",
+                "content":"Old turn text",
+                "tool_calls":[{"name":"run_command","args":{"CommandLine":"uptime"}}]
+            }),
+            json!({"type":"USER_INPUT","step_index":20,"content":"Next question"}),
+        ]);
+        assert!(latest_transcript_draft(&next_turn).is_none());
+
+        // 5. A cancelled PLANNER_RESPONSE removes its step_index from parts and clears turn_live,
+        //    so a later retry does not retain the cancelled text.
+        let cancelled_planner = make(&[
+            json!({"type":"USER_INPUT","step_index":10,"content":"Check server health"}),
+            json!({
+                "type":"PLANNER_RESPONSE","step_index":11,"source":"MODEL","status":"DONE",
+                "content":"Checking server health now.",
+                "tool_calls":[{"name":"run_command","args":{"CommandLine":"uptime"}}]
+            }),
+            json!({
+                "type":"PLANNER_RESPONSE","step_index":14,"source":"MODEL","status":"RUNNING",
+                "content":"Aborted draft fragment"
+            }),
+            json!({
+                "type":"PLANNER_RESPONSE","step_index":14,"source":"MODEL","status":"CANCELLED",
+                "content":"Aborted draft fragment"
+            }),
+        ]);
+        assert!(latest_transcript_draft(&cancelled_planner).is_none());
+
+        let retried_after_cancel = make(&[
+            json!({"type":"USER_INPUT","step_index":10,"content":"Check server health"}),
+            json!({
+                "type":"PLANNER_RESPONSE","step_index":11,"source":"MODEL","status":"DONE",
+                "content":"Checking server health now.",
+                "tool_calls":[{"name":"run_command","args":{"CommandLine":"uptime"}}]
+            }),
+            json!({
+                "type":"PLANNER_RESPONSE","step_index":14,"source":"MODEL","status":"RUNNING",
+                "content":"Aborted draft fragment"
+            }),
+            json!({
+                "type":"PLANNER_RESPONSE","step_index":14,"source":"MODEL","status":"CANCELED"
+            }),
+            json!({
+                "type":"PLANNER_RESPONSE","step_index":15,"source":"MODEL","status":"RUNNING",
+                "content":"Fresh summary."
+            }),
+        ]);
+        let retried = latest_transcript_draft(&retried_after_cancel).expect("retried draft");
+        assert_eq!(retried.text, "Checking server health now.\n\nFresh summary.");
+
+        // 6. A cancelled TOOL_CALL / RUN_COMMAND / GENERIC step clears turn_live.
+        let cancelled_cmd = make(&[
+            json!({"type":"USER_INPUT","step_index":10,"content":"Check server health"}),
+            json!({
+                "type":"PLANNER_RESPONSE","step_index":11,"source":"MODEL","status":"DONE",
+                "content":"Running command.",
+                "tool_calls":[{"name":"run_command","args":{"CommandLine":"sleep 30"}}]
+            }),
+            json!({"type":"RUN_COMMAND","step_index":12,"status":"RUNNING","content":"sleep 30"}),
+            json!({"type":"RUN_COMMAND","step_index":12,"status":"CANCELLED","content":"sleep 30"}),
+        ]);
+        assert!(latest_transcript_draft(&cancelled_cmd).is_none());
+
+        // 7. A completed GENERIC (DONE) step after a finished non-tool PLANNER_RESPONSE must NOT
+        //    flip turn_live back to true and re-emit the completed reply as a live draft;
+        //    an in-progress GENERIC (RUNNING) or a GENERIC (DONE) mid-tool-loop keeps it live.
+        let post_completion_generic = make(&[
+            json!({"type":"USER_INPUT","step_index":10,"content":"Check server health"}),
+            json!({
+                "type":"PLANNER_RESPONSE","step_index":11,"source":"MODEL","status":"DONE",
+                "content":"Everything looks healthy."
+            }),
+            json!({"type":"GENERIC","step_index":12,"status":"DONE","content":"background metadata"}),
+        ]);
+        assert!(latest_transcript_draft(&post_completion_generic).is_none());
+
+        let mid_tool_generic_done = make(&[
+            json!({"type":"USER_INPUT","step_index":10,"content":"Check server health"}),
+            json!({
+                "type":"PLANNER_RESPONSE","step_index":11,"source":"MODEL","status":"DONE",
+                "content":"Reading status.",
+                "tool_calls":[{"name":"read_file","args":{"Path":"status.txt"}}]
+            }),
+            json!({"type":"GENERIC","step_index":12,"status":"DONE","content":"ok"}),
+        ]);
+        let live_mid_tool = latest_transcript_draft(&mid_tool_generic_done).expect("mid-tool draft");
+        assert_eq!(live_mid_tool.text, "Reading status.");
+    }
+
     #[test]
     fn transcript_roots_follow_only_managed_antigravity_templates() {
         let home = Path::new("/home/test");

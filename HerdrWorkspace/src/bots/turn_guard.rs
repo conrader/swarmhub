@@ -8,10 +8,10 @@
 //!    >=1 call after 25s on a Human turn with 0 active helpers, >=3 calls after 45s otherwise,
 //!    >=180k context tokens, or >=6 consecutive pure-poll calls) — sends a soft nudge to wrap up & offload to a
 //!    `--worktree` helper (or a wrap-up steer when helpers are already active/delegated/unavailable);
-//! 3. A human-initiated turn has been running >=15 seconds while a new human message (including a
-//!    `queue_only` follow-up) is queued waiting behind it — sends an urgent wrap-up steer regardless of
-//!    active helpers or whether a tool call is currently executing;
-//! 4. The main bot runs a background outbox turn for more than 15 seconds while a direct person
+//! 3. A human-initiated turn is running while a new human message is waiting behind it — sends an
+//!    urgent wrap-up steer immediately (0s) for normal non-`queue_only` messages (and after 5s for
+//!    explicit `queue_only` follow-ups), regardless of active helpers or running tools;
+//! 4. The main bot runs a background outbox turn for more than 5 seconds while a direct person
 //!    message is waiting; or
 //! 5. The main bot runs heavy inline tools for more than 45 seconds with 0 active helpers.
 
@@ -33,10 +33,11 @@ pub(crate) const HEAVY_INLINE_MS: i64 = 45_000;
 pub(crate) const HUMAN_SOFT_TOOL_AGE_MS: i64 = 20_000;
 /// Human-turn soft age threshold (25 seconds) with >=1 inline tool call and 0 active helpers.
 pub(crate) const HUMAN_SOFT_SINGLE_TOOL_AGE_MS: i64 = 25_000;
-/// Background outbox turn age threshold (15 seconds) when a direct person message is waiting.
-pub(crate) const BACKGROUND_PERSON_WAITING_MS: i64 = 15_000;
-/// Active human-turn age threshold (15 seconds) when a new human message is queued waiting behind it.
-pub(crate) const HUMAN_WAITING_ON_HUMAN_TURN_MS: i64 = 15_000;
+/// Background outbox turn age threshold (5 seconds) when a direct person message is waiting.
+pub(crate) const BACKGROUND_PERSON_WAITING_MS: i64 = 5_000;
+/// Active human-turn age threshold (5 seconds) for explicit `queue_only` follow-ups waiting behind it.
+/// Normal (non-`queue_only`) human messages nudge an active human turn immediately (0s).
+pub(crate) const HUMAN_WAITING_ON_HUMAN_TURN_MS: i64 = 5_000;
 
 /// Soft main-chat turn tool-call limit before nudging the bot to wrap up & offload to a helper.
 pub(crate) const MAIN_SOFT_TOOL_CALLS: u32 = 8;
@@ -58,7 +59,7 @@ pub(crate) const MAIN_CEILING_CONSECUTIVE_POLLS: u32 = 12;
 pub(crate) const MARATHON_STEER_PREFIX: &str = "[From SwarmHub] Main-turn guardrail";
 pub(crate) const HEAVY_INLINE_NUDGE: &str = "[From SwarmHub] Your main session has been running inline tools for over 45s with no active helper. Offload heavy or multi-step work via `swarmhub-herdr helper start --difficulty easy|medium|hard --worktree --after \"NEXT STEP\" \"TASK\"` (or MCP `helper_start` with `after`), then finish this turn so main chat stays responsive.";
 
-pub(crate) const PERSON_WAITING_NUDGE: &str = "[From SwarmHub] A message from the person is waiting while this background turn runs (>15s). Save state and finish this turn promptly so the person gets an answer.";
+pub(crate) const PERSON_WAITING_NUDGE: &str = "[From SwarmHub] A message from the person is waiting while this background turn runs (>5s). Save state and finish this turn promptly so the person gets an answer.";
 
 pub(crate) const HUMAN_WAITING_ON_HUMAN_TURN_STEER: &str = "[From SwarmHub] URGENT — A new message from the person just arrived and is queued waiting for you. Wrap up this turn concisely right now (offload any remaining work to helpers) so their new message is delivered immediately.";
 
@@ -161,6 +162,32 @@ fn bg_preempt_state_key(turn_id: i64) -> String {
     format!("bg_preempted:{turn_id}")
 }
 
+fn human_nudge_state_key(turn_id: i64) -> String {
+    format!("human_waiting_steered:{turn_id}")
+}
+
+fn is_human_turn_already_nudged(db: &Connection, turn_id: i64) -> bool {
+    if turn_id <= 0 {
+        return false;
+    }
+    db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM bot_state WHERE key=?1)",
+        [human_nudge_state_key(turn_id)],
+        |row| row.get::<_, bool>(0),
+    )
+    .unwrap_or(false)
+}
+
+fn mark_human_turn_nudged(db: &Connection, turn_id: i64) {
+    if turn_id <= 0 {
+        return;
+    }
+    let _ = db.execute(
+        "INSERT OR REPLACE INTO bot_state(key, value) VALUES (?1, '1')",
+        [human_nudge_state_key(turn_id)],
+    );
+}
+
 fn is_turn_already_preempted(db: &Connection, turn_id: i64) -> bool {
     if turn_id <= 0 {
         return false;
@@ -238,6 +265,8 @@ pub(crate) struct Observation {
     pub turn_kind: ActiveTurnKind,
     /// Whether this background turn already received an immediate human-preemption steer.
     pub already_preempted: bool,
+    /// Whether this human turn already received a waiting-human wrap-up steer.
+    pub already_human_nudged: bool,
     /// Whether a due direct message from the person is waiting (`preempt_after_ms <= now`, eligible for background preemption).
     pub person_waiting: bool,
     /// Whether any direct message from the person is pending in `person_pending` (including `queue_only` follow-ups).
@@ -319,6 +348,7 @@ impl Steer {
                 NudgeReason::HumanWaitingOnHumanTurn => {
                     !obs.background_outbox
                         && !obs.turn_kind.is_background_outbox()
+                        && !obs.already_human_nudged
                         && obs.any_person_waiting()
                 }
                 NudgeReason::MarathonCeiling => obs.tool_running(drafts),
@@ -516,8 +546,9 @@ impl TurnGuard {
             if !obs.background_outbox
                 && !obs.turn_kind.is_background_outbox()
                 && obs.any_person_waiting()
+                && !obs.already_human_nudged
                 && !entry.human_waiting_nudged
-                && age_ms >= HUMAN_WAITING_ON_HUMAN_TURN_MS
+                && (obs.person_waiting || age_ms >= HUMAN_WAITING_ON_HUMAN_TURN_MS)
             {
                 steers.push((obs, Steer {
                     bot_id: obs.bot_id.clone(),
@@ -836,6 +867,7 @@ fn observe_bots(
         )?;
         let background_outbox = turn_kind.is_background_outbox();
         let already_preempted = is_turn_already_preempted(db, turn_id);
+        let already_human_nudged = is_human_turn_already_nudged(db, turn_id);
 
         let helper_rows = helpers_stmt.query_map([launch_key], |row| {
             Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, i64>(2)?))
@@ -914,6 +946,7 @@ fn observe_bots(
             background_outbox,
             turn_kind,
             already_preempted,
+            already_human_nudged,
             person_waiting: person_waiting_bots.contains(&bot.id),
             person_queued,
             active_helpers,
@@ -1026,6 +1059,11 @@ pub(crate) async fn tick_and_steer(
                 && w.core.send_if_working(current, &steer.message).await
                     .is_ok_and(|sent| sent.delivery.started != Some(false))
             {
+                if steer.reason == NudgeReason::HumanWaitingOnHumanTurn
+                    && let Ok(db) = w.history.db()
+                {
+                    mark_human_turn_nudged(&db, steer.turn_id);
+                }
                 guard.delivered(obs, steer.reason);
                 steers.push(steer);
             }
@@ -1034,7 +1072,7 @@ pub(crate) async fn tick_and_steer(
     steers
 }
 
-const AGY_PREEMPT_GRACE: std::time::Duration = std::time::Duration::from_secs(9);
+const AGY_PREEMPT_GRACE: std::time::Duration = std::time::Duration::from_secs(4);
 const AGY_PREEMPT_STEER: &str = "[From SwarmHub] Human waiting. Wrap up this turn now.";
 
 /// The caller holds the terminal task gate while validating the pending request and recording the result.
@@ -1082,6 +1120,49 @@ pub(super) fn due_waiter(
 ) -> rusqlite::Result<Option<(i64, i64)>> {
     let Some(key) = agent.launch_key() else { return Ok(None) };
     due_waiter_for_launch(db, core, bot, agent, key)
+}
+
+fn due_human_waiter_turn(
+    db: &Connection, core: &str, bot: &str, agent: &Terminal,
+) -> rusqlite::Result<Option<(i64, i64, i64)>> {
+    let Some(key) = agent.launch_key() else { return Ok(None) };
+    let head = db.query_row(
+        "SELECT p.task,p.created_at_ms,p.bot_message FROM person_pending p
+         JOIN bots b ON b.id=p.bot
+         WHERE p.id=(SELECT min(id) FROM person_pending WHERE bot=?1 AND state IN ('pending','delivering'))
+           AND p.state='pending' AND p.preempt_after_ms<=?2 AND b.removed_ms IS NULL AND NOT b.sleeping
+           AND p.core_id IN ('',?3)
+           AND (p.bot_message OR p.address='' OR (p.address=?4 AND p.created_ms=?5))",
+        params![bot, crate::history::now(), core, agent.address, agent.created_ms],
+        |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, bool>(2)?)),
+    ).optional()?;
+    let Some((task, at, durable)) = head else { return Ok(None) };
+    if durable && (super::completions::owner_launch(db, core, key, bot)?.is_none()
+        || !db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM journal WHERE launch_key=?1 AND address=?2 AND created_ms=?3)",
+            params![key, agent.address, agent.created_ms], |r| r.get::<_, bool>(0))?)
+    {
+        return Ok(None);
+    }
+    let (turn_id, started_ms, kind) =
+        active_turn_kind(db, core, &agent.address, agent.created_ms, Some(key))?;
+    if turn_id <= 0
+        || kind.is_background_outbox()
+        || is_human_turn_already_nudged(db, turn_id)
+        || active_turn_replied(db, key, turn_id, started_ms)?
+    {
+        return Ok(None);
+    }
+    Ok(Some((task, at, turn_id)))
+}
+
+/// Like `due_waiter`, but matches only when the active turn is an un-nudged, non-background human
+/// turn so a newly arrived non-`queue_only` human message can nudge an active human turn at 0s
+/// without churning on background turns or already-nudged turns.
+pub(super) fn due_human_waiter(
+    db: &Connection, core: &str, bot: &str, agent: &Terminal,
+) -> rusqlite::Result<Option<(i64, i64)>> {
+    Ok(due_human_waiter_turn(db, core, bot, agent)?.map(|(task, at, _)| (task, at)))
 }
 
 fn due_waiter_for_launch(
@@ -1378,6 +1459,51 @@ async fn preempt_background_turn(
         .is_ok_and(|sent| sent.delivery.started != Some(false))
 }
 
+/// Immediately nudges an active human turn on `desk::kick()` (0s) when a non-`queue_only`
+/// human message arrives behind it, rate-limited once per active `turn_id` in `bot_state`.
+/// Never kills or Escapes a human turn; only sends `HUMAN_WAITING_ON_HUMAN_TURN_STEER`.
+pub(crate) async fn nudge_human_turn_if_working(
+    w: &Workspace,
+    core_id: &str,
+    bot_id: &str,
+    agent: &Terminal,
+) -> bool {
+    if agent.require_live().is_err() || !matches!(crate::dispatch::structured::route(&w.history, agent, None), Ok(None)) {
+        return false;
+    }
+    let working = agent
+        .status
+        .as_ref()
+        .is_some_and(|status| matches!(status.state.as_str(), "working" | "running"));
+    if !working {
+        return false;
+    }
+    let _turn = crate::task_turn(w, &agent.address, agent.created_ms).await;
+    let Ok(current) = w.core.agent(&agent.address, agent.created_ms).await else { return false };
+    if current.launch_key() != agent.launch_key()
+        || current.turn() != agent.turn()
+        || !approval_clear(w, &current)
+        || !current.status.as_ref().is_some_and(|s| matches!(s.state.as_str(), "working" | "running"))
+        || !super::desk::effectively_working(w, &current).await
+    {
+        return false;
+    }
+    let Some(turn_id) = w.history.reader().ok().and_then(|db| {
+        due_human_waiter_turn(&db, core_id, bot_id, &current)
+            .ok()
+            .flatten()
+            .map(|(_, _, turn_id)| turn_id)
+    }) else {
+        return false;
+    };
+    let sent = w.core.send_if_working(&current, HUMAN_WAITING_ON_HUMAN_TURN_STEER).await
+        .is_ok_and(|sent| sent.delivery.started != Some(false));
+    if sent && let Ok(db) = w.history.db() {
+        mark_human_turn_nudged(&db, turn_id);
+    }
+    sent
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1410,6 +1536,7 @@ mod tests {
             background_outbox: false,
             turn_kind: ActiveTurnKind::Human,
             already_preempted: false,
+            already_human_nudged: false,
             person_waiting: false,
             person_queued: false,
             active_helpers: 0,
@@ -1478,19 +1605,19 @@ mod tests {
     }
 
     #[test]
-    fn background_outbox_turn_over_15s_with_person_waiting_nudges_once() {
+    fn background_outbox_turn_over_5s_with_person_waiting_nudges_once() {
         let mut guard = TurnGuard::new();
         let drafts = Drafts::default();
         let now = crate::history::now();
 
-        let mut bg = base_obs(now - 14_000);
+        let mut bg = base_obs(now - 4_000);
         bg.background_outbox = true;
         bg.person_waiting = true;
-        // Even with an active helper, a background turn blocking a waiting person is nudged after 15s.
+        // Even with an active helper, a background turn blocking a waiting person is nudged after 5s.
         bg.active_helpers = 1;
         assert!(guard.tick(&[bg.clone()], &drafts, now).is_empty());
 
-        // At 15s elapsed (now + 1_000), nudge fires once.
+        // At 5s elapsed (now + 1_000), nudge fires once.
         let fired = guard.tick(&[bg.clone()], &drafts, now + 1_000);
         assert_eq!(fired.len(), 1);
         assert_eq!(fired[0].reason, NudgeReason::BackgroundPersonWaiting);
@@ -1529,16 +1656,28 @@ mod tests {
         let drafts = Drafts::default();
         let now = crate::history::now();
 
-        // Human turn under 15s with person waiting does not fire BackgroundPersonWaiting or HumanWaitingOnHumanTurn.
-        let mut young_direct_turn = base_obs(now - 10_000);
-        young_direct_turn.background_outbox = false;
-        young_direct_turn.person_waiting = true;
-        assert!(guard.tick(&[young_direct_turn], &drafts, now).is_empty());
+        // Explicit queue_only follow-up under 5s on a human turn does not fire either nudge.
+        let mut young_queued_turn = base_obs(now - 4_000);
+        young_queued_turn.turn_id = 10;
+        young_queued_turn.background_outbox = false;
+        young_queued_turn.person_waiting = false;
+        young_queued_turn.person_queued = true;
+        assert!(guard.tick(&[young_queued_turn.clone()], &drafts, now).is_empty());
 
-        // Human turn >= 15s with person waiting fires HumanWaitingOnHumanTurn (never BackgroundPersonWaiting).
-        let mut direct_turn = base_obs(now - 30_000);
+        // At 5s elapsed, queue_only follow-up fires HumanWaitingOnHumanTurn (never BackgroundPersonWaiting).
+        let queued_steers = guard.tick(&[young_queued_turn], &drafts, now + 1_000);
+        assert_eq!(queued_steers.len(), 1);
+        assert_eq!(queued_steers[0].reason, NudgeReason::HumanWaitingOnHumanTurn);
+
+        // Normal (non-queue_only) human message behind a young human turn fires HumanWaitingOnHumanTurn at 0s,
+        // never BackgroundPersonWaiting, and respects persisted `already_human_nudged`.
+        let mut direct_turn = base_obs(now - 500);
+        direct_turn.turn_id = 12;
         direct_turn.background_outbox = false;
         direct_turn.person_waiting = true;
+        direct_turn.already_human_nudged = true;
+        assert!(guard.tick(&[direct_turn.clone()], &drafts, now).is_empty());
+        direct_turn.already_human_nudged = false;
         let steers = guard.tick(&[direct_turn], &drafts, now);
         assert_eq!(steers.len(), 1);
         assert_eq!(steers[0].reason, NudgeReason::HumanWaitingOnHumanTurn);
@@ -2027,11 +2166,12 @@ mod tests {
         obs.transcript_running = Some(false); // thinking, no active tool call
         obs.person_queued = true; // e.g. queue_only follow-up like #49874
 
-        // Under 15s: let quick turns finish naturally.
-        assert!(guard.tick(&[obs.clone()], &drafts, 15_999).is_empty());
+        // Explicit queue_only follow-up (`person_queued = true, person_waiting = false`):
+        // under 5s lets quick turns finish naturally.
+        assert!(guard.tick(&[obs.clone()], &drafts, 5_999).is_empty());
 
-        // At 15s (or immediately when queued behind a turn that already ran >= 15s): fires once.
-        let steers = guard.tick(&[obs.clone()], &drafts, 16_000);
+        // At 5s (or immediately when queued behind a turn that already ran >= 5s): fires once.
+        let steers = guard.tick(&[obs.clone()], &drafts, 6_000);
         assert_eq!(steers.len(), 1);
         assert_eq!(steers[0].reason, NudgeReason::HumanWaitingOnHumanTurn);
         assert_eq!(steers[0].message, HUMAN_WAITING_ON_HUMAN_TURN_STEER);
@@ -2440,19 +2580,35 @@ mod tests {
         assert_eq!(steers[0].reason, NudgeReason::HumanPreemptBackground);
         assert_eq!(steers[0].message, HUMAN_PREEMPT_CHECKIN_STEER);
 
-        // Human-initiated turn with another human message waiting: NEVER triggers immediate background preemption.
-        let mut young_human = base_obs(now - 5_000);
+        // Human-initiated turn with a normal (non-queue_only) human message waiting:
+        // NEVER triggers background preemption, but immediately nudges with HumanWaitingOnHumanTurn (0s).
+        let mut young_human = base_obs(now - 500);
         young_human.turn_id = 30;
         young_human.background_outbox = false;
         young_human.turn_kind = ActiveTurnKind::Human;
         young_human.person_waiting = true;
-        assert!(guard.tick(&[young_human], &drafts, now).is_empty());
+        let steers = guard.tick(&[young_human.clone()], &drafts, now);
+        assert_eq!(steers.len(), 1);
+        assert_eq!(steers[0].reason, NudgeReason::HumanWaitingOnHumanTurn);
+        assert_eq!(steers[0].message, HUMAN_WAITING_ON_HUMAN_TURN_STEER);
+        // Rate-limited on the same turn.
+        assert!(guard.tick(&[young_human], &drafts, now + 5_000).is_empty());
+
+        // Explicit queue_only follow-up (`person_waiting = false, person_queued = true`) waits 5s.
+        let mut queued_young = base_obs(now - 2_000);
+        queued_young.turn_id = 32;
+        queued_young.background_outbox = false;
+        queued_young.turn_kind = ActiveTurnKind::Human;
+        queued_young.person_waiting = false;
+        queued_young.person_queued = true;
+        assert!(guard.tick(&[queued_young], &drafts, now).is_empty());
 
         let mut human_turn = base_obs(now - 30_000);
         human_turn.turn_id = 31;
         human_turn.background_outbox = false;
         human_turn.turn_kind = ActiveTurnKind::Human;
-        human_turn.person_waiting = true;
+        human_turn.person_waiting = false;
+        human_turn.person_queued = true;
         let steers = guard.tick(&[human_turn], &drafts, now);
         assert_eq!(steers.len(), 1);
         assert_eq!(steers[0].reason, NudgeReason::HumanWaitingOnHumanTurn);
@@ -2939,6 +3095,224 @@ Done — finished background report.\n\
         crate::history::publish_reply_on(&history.db().unwrap(), MAIN_KEY, "antigravity", "All done.", None).unwrap();
         finish_agy_preemption(&w, "core", &bot.id, &agy, 20, Some(AGY_PREEMPT_STEER)).await;
         assert!(key_calls.lock().unwrap().is_empty(), "finish_agy_preemption must not send Escape after reply published");
+
+        server.abort();
+    }
+
+    #[test]
+    fn due_human_waiter_allows_active_human_turn_and_tracks_nudge_state() {
+        let (_dir, history) = crate::bots::testing::journal(&["Assistant"]);
+        let bot = crate::bots::testing::bot(&history, "Assistant");
+        let key = crate::bots::testing::session(&history, "Assistant", "t1");
+        crate::bots::noted(&history, &bot.id, &key).unwrap();
+        let agent: Terminal = serde_json::from_value(json!({
+            "address": "t1",
+            "created_ms": 42,
+            "name": bot.agent_name,
+            "state": "live",
+            "template": "antigravity",
+            "status": {"state": "working"},
+            "labels": {"swarmhub.workspace": "agent", "swarmhub.launch": key}
+        }))
+        .unwrap();
+
+        let active_task: i64 = {
+            let db = history.db().unwrap();
+            let task_id: i64 = db
+                .query_row("SELECT id FROM journal WHERE launch_key=?1 LIMIT 1", [&key], |r| r.get(0))
+                .unwrap();
+            db.execute(
+                "INSERT OR REPLACE INTO session_active_task(launch_key,task_id,is_user,dispatched_ms) VALUES (?1, ?2, 1, 1000)",
+                params![&key, task_id],
+            )
+            .unwrap();
+            task_id
+        };
+        let queued = crate::bot_messages::admit(
+            &history,
+            &bot.id,
+            serde_json::from_value(json!({"text": "Quick status?", "client_message_id": "m-fast-1"}))
+                .unwrap(),
+            &[],
+        )
+        .unwrap();
+
+        let db = history.db().unwrap();
+        // Background preemption helper refuses active human turns, while due_human_waiter admits them.
+        assert!(due_waiter(&db, "core", &bot.id, &agent).unwrap().is_none());
+        assert_eq!(
+            due_human_waiter(&db, "core", &bot.id, &agent).unwrap().map(|(id, _)| id),
+            Some(queued),
+        );
+
+        // Once nudged, due_human_waiter returns None so subsequent desk ticks don't churn.
+        assert!(!is_human_turn_already_nudged(&db, active_task));
+        mark_human_turn_nudged(&db, active_task);
+        assert!(is_human_turn_already_nudged(&db, active_task));
+        assert!(due_human_waiter(&db, "core", &bot.id, &agent).unwrap().is_none());
+
+        // Background outbox active turns are also rejected by due_human_waiter.
+        let bg_task = queued + 10;
+        db.execute(
+            "INSERT INTO journal(id,core_id,address,created_ms,agent,kind,state,text,at_ms)
+             VALUES (?1,'core','t1',42,?2,'task','sent','Check-in',3000)",
+            params![bg_task, &bot.agent_name],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO bot_outbox(bot,cause,text,state,task,created_ms,give_up_ms)
+             VALUES (?1,'checkin','Check-in','typed',?2,3000,9999999)",
+            params![&bot.id, bg_task],
+        )
+        .unwrap();
+        assert_eq!(
+            active_turn_kind(&db, "core", "t1", 42, Some(&key)).unwrap().2,
+            ActiveTurnKind::Checkin,
+        );
+        assert!(due_human_waiter(&db, "core", &bot.id, &agent).unwrap().is_none());
+        db.execute(
+            "INSERT OR REPLACE INTO session_active_task(launch_key,task_id,is_user,dispatched_ms) VALUES (?1, ?2, 0, 3000)",
+            params![&key, bg_task],
+        )
+        .unwrap();
+        assert!(due_human_waiter(&db, "core", &bot.id, &agent).unwrap().is_none());
+        assert_eq!(
+            due_waiter(&db, "core", &bot.id, &agent).unwrap().map(|(id, _)| id),
+            Some(queued),
+        );
+    }
+
+    #[tokio::test]
+    async fn nudge_human_turn_if_working_marks_state_only_after_delivered_send() {
+        use std::collections::VecDeque;
+        use std::sync::{Arc, Mutex};
+        use tokio::{
+            io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+            net::UnixListener,
+        };
+
+        let (scratch, history) = crate::bots::testing::journal(&["Assistant"]);
+        let bot = crate::bots::testing::bot(&history, "Assistant");
+        let key = crate::bots::testing::session(&history, "Assistant", "t1");
+        crate::bots::noted(&history, &bot.id, &key).unwrap();
+        let terminal_val = json!({
+            "address": "t1",
+            "created_ms": 42,
+            "turn": 1,
+            "name": bot.agent_name,
+            "state": "live",
+            "template": "codex",
+            "status": {"state": "working", "app": "codex"},
+            "labels": {"swarmhub.workspace": "agent", "swarmhub.launch": key}
+        });
+        let agent: Terminal = serde_json::from_value(terminal_val.clone()).unwrap();
+
+        let active_task: i64 = {
+            let db = history.db().unwrap();
+            let task_id: i64 = db
+                .query_row("SELECT id FROM journal WHERE launch_key=?1 LIMIT 1", [&key], |r| r.get(0))
+                .unwrap();
+            db.execute(
+                "INSERT OR REPLACE INTO session_active_task(launch_key,task_id,is_user,dispatched_ms) VALUES (?1, ?2, 1, 1000)",
+                params![&key, task_id],
+            )
+            .unwrap();
+            task_id
+        };
+        let _queued = crate::bot_messages::admit(
+            &history,
+            &bot.id,
+            serde_json::from_value(json!({"text": "Quick status?", "client_message_id": "m-nudge-1"}))
+                .unwrap(),
+            &[],
+        )
+        .unwrap();
+
+        let send_responses: Arc<Mutex<VecDeque<serde_json::Value>>> =
+            Arc::new(Mutex::new(VecDeque::from([
+                json!({"result": {"status": "idle", "started": false, "turn": 1}}),
+                json!({"error": {"code": -32000, "message": "transient failure"}}),
+                json!({"result": {"status": "working", "started": true, "turn": 1}}),
+            ])));
+        let send_calls: Arc<Mutex<Vec<serde_json::Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let socket = scratch.path().join("human-nudge.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let responses_srv = send_responses.clone();
+        let sends_srv = send_calls.clone();
+        let term_srv = terminal_val.clone();
+        let server = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let responses = responses_srv.clone();
+                let sends = sends_srv.clone();
+                let terminal = term_srv.clone();
+                tokio::spawn(async move {
+                    let (reader, mut writer) = stream.into_split();
+                    let mut lines = BufReader::new(reader).lines();
+                    while let Ok(Some(line)) = lines.next_line().await {
+                        let req: serde_json::Value = serde_json::from_str(&line).unwrap();
+                        let id = req["id"].clone();
+                        let resp = match req["method"].as_str().unwrap_or("") {
+                            "hello" => json!({"jsonrpc": "2.0", "id": id, "result": {
+                                "generation": 1, "version": "test", "core": {"id": "core"},
+                                "methods": ["templates.list", "terminal.get", "terminal.list",
+                                    "terminal.run", "terminal.read", "terminal.send",
+                                    "terminal.interrupt", "terminal.kill", "terminal.keys"]
+                            }}),
+                            "terminal.get" => json!({"jsonrpc": "2.0", "id": id, "result": terminal.clone()}),
+                            "terminal.read" => json!({"jsonrpc": "2.0", "id": id, "result": {"text": "working", "complete": true}}),
+                            "terminal.send" => {
+                                sends.lock().unwrap().push(req["params"].clone());
+                                let mut body = responses
+                                    .lock()
+                                    .unwrap()
+                                    .pop_front()
+                                    .expect("unexpected extra terminal.send call");
+                                body["jsonrpc"] = json!("2.0");
+                                body["id"] = id;
+                                body
+                            }
+                            other => panic!("unexpected mock core method: {other}"),
+                        };
+                        let _ = writer.write_all(resp.to_string().as_bytes()).await;
+                        let _ = writer.write_all(b"\n").await;
+                    }
+                });
+            }
+        });
+
+        let w = Workspace {
+            core: crate::core::Core(socket),
+            worker_core: None,
+            history: history.clone(),
+            fleet_policy: Ok(None),
+            parks: crate::parks::Service::default(),
+            approvals: crate::approvals::Desk::default(),
+            drafts: Drafts::default(),
+            connected_files: None,
+            drive_access: crate::drive_access::Desk::default(),
+            drive_files: None,
+            github_project: None,
+            vault: None,
+            slack: None,
+            browser_boxes: Default::default(),
+            port: 0,
+            token: "test-token".into(),
+        };
+
+        // 1. started == Some(false): returns false and leaves bot_state unmarked.
+        assert!(!nudge_human_turn_if_working(&w, "core", &bot.id, &agent).await);
+        assert!(!is_human_turn_already_nudged(&history.db().unwrap(), active_task));
+
+        // 2. RPC error: returns false and leaves bot_state unmarked.
+        assert!(!nudge_human_turn_if_working(&w, "core", &bot.id, &agent).await);
+        assert!(!is_human_turn_already_nudged(&history.db().unwrap(), active_task));
+
+        // 3. Successful delivery: returns true, marks bot_state, and blocks repeat nudges.
+        assert!(nudge_human_turn_if_working(&w, "core", &bot.id, &agent).await);
+        assert!(is_human_turn_already_nudged(&history.db().unwrap(), active_task));
+        assert!(!nudge_human_turn_if_working(&w, "core", &bot.id, &agent).await);
+        assert_eq!(send_calls.lock().unwrap().len(), 3);
+        assert_eq!(send_calls.lock().unwrap()[2]["text"], HUMAN_WAITING_ON_HUMAN_TURN_STEER);
 
         server.abort();
     }

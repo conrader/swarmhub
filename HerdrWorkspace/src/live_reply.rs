@@ -85,6 +85,8 @@ struct DraftState {
     /// Yields automatically as soon as the heavy lane emits its own `streamed` or `claude` preview.
     fast_desk: HashMap<String, Draft>,
     claude: claude_preview::Previews,
+    /// Live intermediate or streaming replies read from Antigravity's `transcript.jsonl`.
+    antigravity: HashMap<String, Draft>,
     group: group_preview::Previews,
     tools: crate::tool_activity::Activity,
     steps: HashMap<String, Vec<crate::todo_steps::TodoStep>>,
@@ -105,7 +107,8 @@ impl DraftState {
                         id: id.to_owned(),
                         text: text.to_owned(),
                     })
-                }),
+                })
+                .or_else(|| self.antigravity.get(key).cloned()),
             steps: self.steps.get(key).cloned().unwrap_or_default(),
         }
     }
@@ -124,6 +127,30 @@ impl DraftState {
         }
         if turns.len() == HEALTH_TURNS_PER_LAUNCH { turns.remove(0); }
         turns.push(health);
+        true
+    }
+
+    fn apply_antigravity_draft(&mut self, key: &str, id: String, text: String) -> bool {
+        let trimmed = if text.len() > TEXT_LIMIT {
+            let mut end = TEXT_LIMIT;
+            while end > 0 && !text.is_char_boundary(end) {
+                end -= 1;
+            }
+            text[..end].to_owned()
+        } else {
+            text
+        };
+        let next = Draft { id, text: trimmed };
+        if self.antigravity.get(key).is_some_and(|existing| existing == &next) {
+            return false;
+        }
+        if !self.antigravity.contains_key(key) && self.antigravity.len() >= STEPS_SESSIONS {
+            if let Some(evict) = self.antigravity.keys().next().cloned() {
+                self.antigravity.remove(&evict);
+            }
+        }
+        self.fast_desk.remove(key);
+        self.antigravity.insert(key.to_owned(), next);
         true
     }
 
@@ -201,16 +228,37 @@ impl Drafts {
     }
 
     /// The tool calls of a launch that ended (`tool_activity::Activity::take_count`).
-    /// Also clears any live checklist steps held for the ended launch.
+    /// Also clears any live checklist steps and Antigravity draft held for the ended launch.
     pub(crate) fn ended_tool_calls(&self, key: &str) -> Result<Option<u64>, StoreError> {
         let mut state = self.lock().map_err(|_| StoreError)?;
-        let cleared = state.steps.remove(key).is_some();
+        let cleared_steps = state.steps.remove(key).is_some();
+        let cleared_agy = state.antigravity.remove(key).is_some();
         let count = state.tools.take_count(key);
         drop(state);
-        if cleared {
+        if cleared_steps || cleared_agy {
             self.announce();
         }
         Ok(count)
+    }
+
+    /// Publishes or updates the live Antigravity intermediate/streaming draft for `key`.
+    pub(crate) fn apply_antigravity_draft(&self, key: &str, id: String, text: String) {
+        if let Ok(mut state) = self.lock()
+            && state.apply_antigravity_draft(key, id, text)
+        {
+            drop(state);
+            self.announce();
+        }
+    }
+
+    /// Clears any live Antigravity draft for `key`.
+    pub(crate) fn clear_antigravity_draft(&self, key: &str) {
+        if let Ok(mut state) = self.lock()
+            && state.antigravity.remove(key).is_some()
+        {
+            drop(state);
+            self.announce();
+        }
     }
 
     /// Replaces the live checklist steps for `key`. An empty slice clears the entry.
@@ -414,6 +462,7 @@ async fn read_updates(w: Workspace, socket: UnixStream, source: u64) {
                 && grouped.is_none()
                 && launch_exists(&w, &wake.key)
             {
+                w.drafts.clear_antigravity_draft(&wake.key);
                 crate::bots::desk::kick();
             }
             continue;
@@ -580,8 +629,10 @@ async fn current(
 ) -> Result<Json<Preview>, StoreError> {
     let empty = {
         let drafts = w.drafts.lock().map_err(|_| StoreError)?;
-        drafts.streamed.is_empty()
+        drafts.fast_desk.is_empty()
+            && drafts.streamed.is_empty()
             && !drafts.claude.visible()
+            && drafts.antigravity.is_empty()
             && drafts.tools.is_empty()
             && drafts.steps.is_empty()
     };
@@ -680,5 +731,31 @@ mod tests {
             }],
         };
         assert!(!bad_status.valid());
+    }
+
+    #[test]
+    fn apply_antigravity_draft_surfaces_in_preview_yields_to_streamed_and_clears_on_end() {
+        let drafts = Drafts::default();
+        assert!(drafts.preview(KEY).unwrap().draft.is_none());
+
+        drafts.apply_antigravity_draft(KEY, "agy-turn-1".into(), "Checking logs now...".into());
+        let preview = drafts.preview(KEY).unwrap();
+        assert_eq!(
+            preview.draft.as_ref().map(|d| (d.id.as_str(), d.text.as_str())),
+            Some(("agy-turn-1", "Checking logs now..."))
+        );
+
+        // Streamed provider draft takes precedence if present.
+        drafts.set_agent_draft(KEY, "codex-1", "Codex reply");
+        assert_eq!(
+            drafts.preview(KEY).unwrap().draft.as_ref().map(|d| d.text.as_str()),
+            Some("Codex reply")
+        );
+
+        // Clearing via clear_antigravity_draft or ended_tool_calls removes the entry.
+        drafts.clear_antigravity_draft(KEY);
+        drafts.apply_antigravity_draft(KEY, "agy-turn-2".into(), "Second draft".into());
+        let _ = drafts.ended_tool_calls(KEY).unwrap();
+        assert!(drafts.lock().unwrap().antigravity.is_empty());
     }
 }
