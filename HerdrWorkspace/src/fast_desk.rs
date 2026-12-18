@@ -1173,6 +1173,64 @@ fn subscription_home(home: &Path) -> Option<tempfile::TempDir> {
     copied.then_some(private_home)
 }
 
+fn subscription_command(
+    binary: &Path,
+    workspace: &Path,
+    private_home: &Path,
+    temp_dir: &Path,
+    model: &str,
+    system: &str,
+    user: &str,
+    inherited: impl IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
+) -> tokio::process::Command {
+    let mut command = tokio::process::Command::new(binary);
+    let settings = json!({
+        "trustedWorkspaces": [workspace],
+        "allowNonWorkspaceAccess": false,
+        "toolPermission": "request-review",
+        "permissions": {
+            "allow": [],
+            "deny": ["command(*)", "unsandboxed(*)", "read_file(*)", "write_file(*)",
+                "read_url(*)", "execute_url(*)", "download_url(*)", "mcp(*)"]
+        }
+    });
+    let prompt = format!("{}\n\n{}", redact_output(system, ""), redact_output(user, ""));
+    let settings_json = settings.to_string();
+    let mut args: Vec<&str> = Vec::new();
+    if !model.is_empty() {
+        args.extend(["--model", model]);
+    }
+    args.extend([
+        "--mode", "plan", "--sandbox", "--disable-slash-commands", "--print-timeout", "3s",
+        "--settings", &settings_json, "--print", &prompt,
+    ]);
+    command
+        .current_dir(workspace)
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true);
+    // Isolated HOME holds copied OAuth token files; force file token storage so macOS agy
+    // reads them instead of triggering interactive Keychain/browser OAuth, and block any
+    // fallback browser launch as defense-in-depth.
+    command
+        .env_clear()
+        .envs(crate::quick_ack::environment(
+            crate::quick_ack::Runner::Antigravity,
+            inherited,
+            &[],
+            &Default::default(),
+            temp_dir,
+            None,
+        ))
+        .env("HOME", private_home)
+        .env("AGY_RAW", "1")
+        .env("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "1")
+        .env("BROWSER", "/usr/bin/true");
+    command
+}
+
 /// Run only the subscription CLI. The empty workspace and tool denial apply even
 /// when message or transcript content attempts to override the triage instructions.
 async fn subscription_text(config: &FastDeskConfig, system: &str, user: &str) -> Option<String> {
@@ -1208,38 +1266,16 @@ async fn subscription_text(config: &FastDeskConfig, system: &str, user: &str) ->
     }).to_string()).ok()?;
     let folder = tempfile::tempdir().ok()?;
     let workspace = folder.path().canonicalize().ok()?;
-    let mut command = tokio::process::Command::new(binary);
-    let settings = json!({
-        "trustedWorkspaces": [&workspace],
-        "allowNonWorkspaceAccess": false,
-        "toolPermission": "request-review",
-        "permissions": {
-            "allow": [],
-            "deny": ["command(*)", "unsandboxed(*)", "read_file(*)", "write_file(*)",
-                "read_url(*)", "execute_url(*)", "download_url(*)", "mcp(*)"]
-        }
-    });
-    let prompt = format!("{}\n\n{}", redact_output(system, ""), redact_output(user, ""));
-    let settings_json = settings.to_string();
-    let mut args: Vec<&str> = Vec::new();
-    if !config.model.is_empty() {
-        args.extend(["--model", config.model.as_str()]);
-    }
-    args.extend([
-        "--mode", "plan", "--sandbox", "--disable-slash-commands", "--print-timeout", "3s",
-        "--settings", &settings_json, "--print", &prompt,
-    ]);
-    command
-        .current_dir(&workspace)
-        .args(args)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .kill_on_drop(true);
-    command.env_clear().envs(crate::quick_ack::environment(
-        crate::quick_ack::Runner::Antigravity, std::env::vars_os(), &[],
-        &Default::default(), folder.path(), None,
-    )).env("HOME", private_home.path()).env("AGY_RAW", "1");
+    let mut command = subscription_command(
+        &binary,
+        &workspace,
+        private_home.path(),
+        folder.path(),
+        &config.model,
+        system,
+        user,
+        std::env::vars_os(),
+    );
     tokio::time::timeout(config.timeout.min(ACK_LIMIT), async {
         let mut child = command.spawn().ok()?;
         let mut output = Vec::new();
@@ -2764,6 +2800,52 @@ mod tests {
         let isolated = subscription_home(home.path()).unwrap();
         assert!(!isolated.path().join(unified).exists());
         assert_eq!(std::fs::read(isolated.path().join(legacy)).unwrap(), b"x");
+    }
+
+    #[test]
+    fn antigravity_subscription_command_forces_file_token_storage_and_disables_browser() {
+        let workspace = Path::new("/tmp/fast-desk-ws");
+        let private_home = Path::new("/tmp/fast-desk-home");
+        let temp_dir = Path::new("/tmp/fast-desk-tmp");
+        let inherited = [
+            ("PATH", "/usr/bin:/bin"),
+            ("LANG", "C.UTF-8"),
+            ("USER", "ada"),
+            ("HOME", "/Users/real"),
+            ("BROWSER", "/usr/bin/open"),
+            ("SWARMHUB_ACCESS_TOKEN", "secret"),
+            ("HC_SOCKET", "/tmp/core.sock"),
+        ]
+        .map(|(k, v)| (std::ffi::OsString::from(k), std::ffi::OsString::from(v)));
+
+        let cmd = subscription_command(
+            Path::new("/Users/real/.local/bin/agy"),
+            workspace,
+            private_home,
+            temp_dir,
+            "gemini-4-neon-low",
+            "System prompt",
+            "User message",
+            inherited,
+        );
+        let envs: BTreeMap<std::ffi::OsString, Option<std::ffi::OsString>> = cmd
+            .as_std()
+            .get_envs()
+            .map(|(k, v)| (k.to_os_string(), v.map(|v| v.to_os_string())))
+            .collect();
+        let get = |k: &str| {
+            envs.get(std::ffi::OsStr::new(k))
+                .and_then(|v| v.as_ref())
+                .map(|v| v.to_string_lossy().into_owned())
+        };
+
+        assert_eq!(get("HOME").as_deref(), Some("/tmp/fast-desk-home"));
+        assert_eq!(get("AGY_RAW").as_deref(), Some("1"));
+        assert_eq!(get("AGY_CLI_FORCE_FILE_TOKEN_STORAGE").as_deref(), Some("1"));
+        assert_eq!(get("BROWSER").as_deref(), Some("/usr/bin/true"));
+        assert_eq!(get("TERM").as_deref(), Some("dumb"));
+        assert_eq!(get("SWARMHUB_ACCESS_TOKEN"), None);
+        assert_eq!(get("HC_SOCKET"), None);
     }
 
     #[tokio::test]

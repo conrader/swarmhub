@@ -736,9 +736,23 @@ fn managed_agy_model_probe_switches_home_before_exec() {
     let agy = host.join(".local/bin/agy");
     fs::write(&agy, r#"#!/bin/sh
 [ "$HOME" = "$SWARMHUB_AGY_ROOT" ] && [ "$AGY_CLI_FORCE_FILE_TOKEN_STORAGE" = 1 ] &&
+[ "$BROWSER" = /usr/bin/true ] &&
 [ "$1" = models ] && echo managed > "$HOME/.gemini/probe"
 "#).unwrap();
     fs::set_permissions(&agy, fs::Permissions::from_mode(0o700)).unwrap();
+    // Unsigned-in managed account must fail closed without spawning agy.
+    let unsigned = Command::new(env!("CARGO_BIN_EXE_swarmhub-herdr"))
+        .env_clear()
+        .env("HOME", &host)
+        .env("SWARMHUB_AGY_ROOT", &account)
+        .arg("antigravity-models")
+        .status()
+        .unwrap();
+    assert!(!unsigned.success());
+    assert!(!account.join(".gemini/probe").exists());
+
+    fs::create_dir_all(account.join(".gemini/antigravity-cli")).unwrap();
+    fs::write(account.join(".gemini/antigravity-cli/antigravity-oauth-token-unified"), b"token").unwrap();
     let status = Command::new(env!("CARGO_BIN_EXE_swarmhub-herdr"))
         .env_clear()
         .env("HOME", &host)

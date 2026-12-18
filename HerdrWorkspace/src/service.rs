@@ -1078,7 +1078,12 @@ fn ai_path(places: &Places, program: &Program, folders: &[PathBuf]) -> Option<Pa
 
 fn valid_ai(program: &Program, executable: &Path, folders: &[PathBuf]) -> bool {
     let path = joined(folders);
-    run_program(executable, &words(&["--version"]), &[("PATH", &path), ("AGY_RAW", "1")], Duration::from_secs(3))
+    run_program(
+        executable,
+        &words(&["--version"]),
+        &[("PATH", &path), ("AGY_RAW", "1"), ("BROWSER", "/usr/bin/true")],
+        Duration::from_secs(3),
+    )
         .is_ok_and(|ran| ran.ok && (supported_ai_version(&ran.out, program.id) || supported_ai_version(&ran.err, program.id)))
 }
 

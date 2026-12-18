@@ -8,6 +8,13 @@ mod tests {
         let cmd = command(std::process::Command::new("agy"));
         assert_eq!(cmd.get_args().collect::<Vec<_>>(), ["acp", "--stdio"]);
         assert_eq!(
+            cmd.get_envs()
+                .find(|(k, _)| *k == std::ffi::OsStr::new("BROWSER"))
+                .and_then(|(_, v)| v)
+                .and_then(|v| v.to_str()),
+            Some("/usr/bin/true")
+        );
+        assert_eq!(
             selection(Some("gemini-4-neon-high"), Some("low")),
             (Some("gemini-4-neon"), Some("low"))
         );
@@ -137,7 +144,7 @@ impl Wire for StdioWire {
     }
 }
 fn command(mut cmd: std::process::Command) -> std::process::Command {
-    cmd.args(["acp", "--stdio"]);
+    cmd.args(["acp", "--stdio"]).env("BROWSER", "/usr/bin/true");
     cmd
 }
 

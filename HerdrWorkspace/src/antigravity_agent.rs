@@ -57,7 +57,10 @@ pub(crate) const LOGIN_FILES: [&str; 2] = [
 /// option as a status probe: its usage error can also exit with code 1.
 pub(crate) async fn supports_login_flag(home: Option<&Path>, flag: &str) -> Option<bool> {
     let mut help = tokio::process::Command::from(agy_command(home));
-    help.args(["help", "login"]).stdin(std::process::Stdio::null()).kill_on_drop(true);
+    help.args(["help", "login"])
+        .env("BROWSER", "/usr/bin/true")
+        .stdin(std::process::Stdio::null())
+        .kill_on_drop(true);
     // Only successful help output can establish that a flag is absent.
     let output = tokio::time::timeout(std::time::Duration::from_secs(2), help.output())
         .await.ok()?.ok()?;
@@ -69,18 +72,29 @@ pub(crate) async fn supports_login_flag(home: Option<&Path>, flag: &str) -> Opti
     }))
 }
 
+fn managed_account_ready(root: Option<&Path>) -> bool {
+    root.is_none_or(crate::ai_accounts::agy_signed_in)
+}
+
+fn models_command(home: Option<&Path>) -> std::process::Command {
+    let mut command = agy_command(home);
+    command
+        .arg("models")
+        .env("BROWSER", "/usr/bin/true")
+        .stdin(std::process::Stdio::null());
+    command
+}
+
 pub fn models() -> Result<(), Error> {
     if env::args_os().nth(2).is_some() {
         return Err("Model discovery does not take arguments.".into());
     }
+    let root = env::var_os("SWARMHUB_AGY_ROOT").map(PathBuf::from);
+    if !managed_account_ready(root.as_deref()) {
+        return Err("Managed Antigravity account is not signed in.".into());
+    }
     let home = env::var_os("HOME").map(PathBuf::from);
-    Err(
-        agy_command(home.as_deref())
-            .arg("models")
-            .stdin(std::process::Stdio::null())
-            .exec()
-            .into(),
-    )
+    Err(models_command(home.as_deref()).exec().into())
 }
 
 fn open_readonly(db: &Path) -> rusqlite::Result<rusqlite::Connection> {
@@ -1988,19 +2002,29 @@ fn refresh_usage() {
         .spawn();
 }
 
+fn usage_command(home: Option<&Path>) -> std::process::Command {
+    let mut command = agy_command(home);
+    command
+        .args(["usage", "--json"])
+        .env("BROWSER", "/usr/bin/true");
+    command
+}
+
 /// `antigravity-usage`: runs `agy usage --json`, which reads the signed-in account's quota without a model call,
 /// and saves its groups for this launch's core (`ai_quota`). One attempt at a time, at most once a minute,
 /// whether the last one worked or not (`claim_antigravity`, beside the journal).
 pub fn read_usage() -> Result<(), Error> {
     let (journal, launch) = agent::session()?;
     let root = env::var_os("SWARMHUB_AGY_ROOT").map(PathBuf::from);
+    if !managed_account_ready(root.as_deref()) {
+        return Ok(());
+    }
     let claim_file = root.as_deref().or_else(|| journal.parent()).ok_or("No journal folder.")?.join("antigravity-usage.claim");
     let Some(_claim) = crate::ai_quota::claim_antigravity(&claim_file, history::now(), USAGE_EVERY_MS) else {
         return Ok(());
     };
     let home = env::var_os("HOME").map(PathBuf::from);
-    let mut command = agy_command(home.as_deref());
-    command.args(["usage", "--json"]);
+    let command = usage_command(home.as_deref());
     let text = run_bounded(command, USAGE_WAIT)?;
     let usage: Value = serde_json::from_slice(&text)?;
     crate::ai_quota::save_antigravity(&journal, &launch, &usage)
@@ -4635,6 +4659,43 @@ mod tests {
             super::resolve_agy_binary(Some("/custom/agy".into()), Some(&home)),
             Some(PathBuf::from("/custom/agy"))
         );
+    }
+
+    #[test]
+    fn headless_agy_helpers_disable_browser_without_breaking_base_command() {
+        let env_of = |cmd: &std::process::Command, key: &str| {
+            cmd.get_envs()
+                .find(|(k, _)| *k == std::ffi::OsStr::new(key))
+                .and_then(|(_, v)| v)
+                .map(|v| v.to_string_lossy().into_owned())
+        };
+        let base = super::agy_command(None);
+        assert_eq!(env_of(&base, "AGY_RAW").as_deref(), Some("1"));
+        assert_eq!(env_of(&base, "BROWSER"), None);
+
+        let models = super::models_command(None);
+        assert_eq!(env_of(&models, "AGY_RAW").as_deref(), Some("1"));
+        assert_eq!(env_of(&models, "BROWSER").as_deref(), Some("/usr/bin/true"));
+
+        let usage = super::usage_command(None);
+        assert_eq!(env_of(&usage, "AGY_RAW").as_deref(), Some("1"));
+        assert_eq!(env_of(&usage, "BROWSER").as_deref(), Some("/usr/bin/true"));
+    }
+
+    #[test]
+    fn managed_account_ready_requires_non_empty_token_file() {
+        assert!(super::managed_account_ready(None));
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("account");
+        fs::create_dir_all(root.join(".gemini/antigravity-cli")).unwrap();
+        assert!(!super::managed_account_ready(Some(&root)));
+
+        let token = root.join(".gemini/antigravity-cli/antigravity-oauth-token-unified");
+        fs::write(&token, b"").unwrap();
+        assert!(!super::managed_account_ready(Some(&root)));
+
+        fs::write(&token, b"non-empty").unwrap();
+        assert!(super::managed_account_ready(Some(&root)));
     }
 
     #[test]

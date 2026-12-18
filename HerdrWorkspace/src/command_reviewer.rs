@@ -445,6 +445,9 @@ fn apply_account_auth(
             command.env("CODEX_HOME", dir).env("CODEX_SQLITE_HOME", dir);
         }
         ModelAgent::Antigravity => {
+            if !crate::ai_accounts::agy_signed_in(dir) {
+                return None;
+            }
             if cfg!(target_os = "macos") {
                 let home = crate::ai_accounts::agy_real_home().ok()?;
                 crate::ai_accounts::prepare_agy_home(dir, &home).ok()?;
@@ -494,6 +497,7 @@ async fn run_with(
     let mut command = Command::from(program);
     scrub_env(&mut command);
     apply_account_auth(&mut command, agent, auth)?;
+    command.env("BROWSER", "/usr/bin/true");
     let uses_stdin = matches!(agent, ModelAgent::Claude | ModelAgent::Codex);
     let reads_stdout = matches!(agent, ModelAgent::Claude | ModelAgent::Antigravity);
     let mut child = command
@@ -828,6 +832,7 @@ test -z "${SWARMHUB_ACCESS_TOKEN:-}"
 test -z "${SWARMHUB_ANTIGRAVITY_WORKSPACE:-}"
 test -z "${HC_SOCKET:-}"
 test "${AGY_RAW:-}" = "1"
+test "${BROWSER:-}" = "/usr/bin/true"
 test "${PROVIDER_AUTH_KEEP:-}" = "ok"
 prompt=""
 model=""
@@ -924,5 +929,68 @@ head -c 9000 /dev/zero | tr '\0' 'x' > "$out"
             .await,
             None
         );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn managed_antigravity_reviewer_forces_file_storage_and_disables_browser() {
+        let scratch = tempfile::tempdir().unwrap();
+        let root = scratch.path().join("agy-account");
+        let marker = scratch.path().join("spawned");
+        crate::service::private_folder(&root.join(".gemini")).unwrap();
+        std::fs::write(root.join(".swarmhub-antigravity"), "").unwrap();
+
+        let make_cmd = || {
+            let mut agy_cmd = fake_script(
+                scratch.path(),
+                "fake-managed-agy",
+                &format!(
+                    r#"
+touch "{}"
+test "${{AGY_RAW:-}}" = "1"
+test "${{AGY_CLI_FORCE_FILE_TOKEN_STORAGE:-}}" = "1"
+test "${{BROWSER:-}}" = "/usr/bin/true"
+test -f "$HOME/.swarmhub-antigravity"
+printf 'Managed Antigravity review ok.\n'
+"#,
+                    marker.display()
+                ),
+            );
+            agy_cmd.env("AGY_RAW", "1");
+            agy_cmd
+        };
+
+        let auth = AccountAuth::Managed {
+            template: "swarmhub-agy-123456abcdef".into(),
+            dir: root.clone(),
+        };
+        // Unsigned-in managed account dir (missing token, then empty token) must fail closed without spawning agy.
+        assert_eq!(
+            run_with(make_cmd(), ModelAgent::Antigravity, "test-agy-model", "Review.", r#"{"command":"ls"}"#, &auth).await,
+            None
+        );
+        assert!(!marker.exists(), "agy must not be spawned for unsigned-in managed account");
+
+        let cli = root.join(".gemini/antigravity-cli");
+        std::fs::create_dir_all(&cli).unwrap();
+        std::fs::write(cli.join("antigravity-oauth-token-unified"), b"").unwrap();
+        assert_eq!(
+            run_with(make_cmd(), ModelAgent::Antigravity, "test-agy-model", "Review.", r#"{"command":"ls"}"#, &auth).await,
+            None
+        );
+        assert!(!marker.exists(), "agy must not be spawned for empty token file");
+
+        std::fs::write(cli.join("antigravity-oauth-token-unified"), b"token").unwrap();
+        let out = run_with(
+            make_cmd(),
+            ModelAgent::Antigravity,
+            "test-agy-model",
+            "Review.",
+            r#"{"command":"ls"}"#,
+            &auth,
+        )
+        .await;
+        assert_eq!(out.as_deref(), Some("Managed Antigravity review ok."));
+        assert!(marker.exists());
     }
 }

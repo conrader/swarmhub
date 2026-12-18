@@ -213,17 +213,42 @@ pub(crate) async fn run_custom_distiller_with_timeout(
     parse_distilled_json(&stdout).ok_or_else(|| "distiller output was not valid JSON".into())
 }
 
-async fn run_cli_prompt(bin: &str, base_args: &[&str], prompt: &str) -> Result<String, String> {
-    if is_forbidden_cli(bin) {
-        return Err("forbidden Claude CLI".into());
-    }
+fn cli_prompt_command(bin: &str, base_args: &[&str], prompt: &str) -> tokio::process::Command {
     let mut cmd = tokio::process::Command::new(bin);
     cmd.args(base_args)
         .arg(prompt)
+        .env("BROWSER", "/usr/bin/true")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    let base = Path::new(bin)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(bin)
+        .to_ascii_lowercase();
+    if base == "agy" {
+        cmd.env("AGY_RAW", "1");
+    }
+    cmd
+}
+
+async fn run_cli_prompt(bin: &str, base_args: &[&str], prompt: &str) -> Result<String, String> {
+    if is_forbidden_cli(bin) {
+        return Err("forbidden Claude CLI".into());
+    }
+    let base = Path::new(bin)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(bin)
+        .to_ascii_lowercase();
+    if base == "agy"
+        && let Some(root) = std::env::var_os("SWARMHUB_AGY_ROOT")
+        && !crate::ai_accounts::agy_signed_in(Path::new(&root))
+    {
+        return Err("managed Antigravity account is not signed in".into());
+    }
+    let mut cmd = cli_prompt_command(bin, base_args, prompt);
     let output = tokio::time::timeout(Duration::from_secs(90), cmd.output())
         .await
         .map_err(|_| "CLI timed out".to_owned())?
@@ -504,4 +529,27 @@ pub(crate) fn render_wiki_markdown(
     }
 
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_prompt_command_sets_headless_browser_and_agy_raw() {
+        let agy = cli_prompt_command("/Users/ada/.local/bin/agy", &["--non-interactive", "--prompt"], "hello");
+        let env_of = |cmd: &tokio::process::Command, key: &str| {
+            cmd.as_std()
+                .get_envs()
+                .find(|(k, _)| *k == std::ffi::OsStr::new(key))
+                .and_then(|(_, v)| v)
+                .map(|v| v.to_string_lossy().into_owned())
+        };
+        assert_eq!(env_of(&agy, "BROWSER").as_deref(), Some("/usr/bin/true"));
+        assert_eq!(env_of(&agy, "AGY_RAW").as_deref(), Some("1"));
+
+        let codex = cli_prompt_command("/usr/local/bin/codex", &["exec"], "hello");
+        assert_eq!(env_of(&codex, "BROWSER").as_deref(), Some("/usr/bin/true"));
+        assert_eq!(env_of(&codex, "AGY_RAW"), None);
+    }
 }
