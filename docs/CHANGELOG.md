@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.8.234 (build 268)
+
+- Adds in-app AI CLI version checking and safe in-place updates for Antigravity (`agy`), Codex (`codex`), and Claude (`claude`) across the workspace server, first-run "Your AIs" setup, and workspace settings without interrupting active bot sessions.
+- Hardens first-run onboarding wizard retry and sign-in flows with retry recovery on the final setup step, stale error clearing when saving bots, and working-state and stale-offer guards during AI sign-in, backed by an end-to-end onboarding test suite.
+- Pairs with workspace server 0.2.141.
+
 ## 0.8.233 (build 267)
 
 - Fixes warm Antigravity ACP fast-answer deadline starvation by applying post-lock cold-start and warm first-token budgets with a longer streaming window, eliminating speculative idle lock contention against busy follow-up turns, and skipping idle fast-desk turns when the main agent already has an active draft.
