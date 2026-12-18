@@ -1165,6 +1165,7 @@ async fn structured_thousand_turn_fixture_confirms_999_per_mille_within_cutoff()
                 p.name()
             );
             assert_eq!(confirmed, TURNS);
+            drop(replies);
         };
         let (exit, ()) = timeout(Duration::from_secs(90), async {
             tokio::join!(server, client)

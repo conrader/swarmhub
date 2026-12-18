@@ -1197,22 +1197,8 @@ fn ask(provider: Provider, event: &str, hook: Permission) -> Result<Option<u8>, 
 }
 
 /// Single-responder RPC approval query for structured transports (`codex_rpc`, `agy_acp`).
-/// Routes directly to the workspace approval desk over `SWARMHUB_APPROVAL_SOCKET`; callers
-/// must fail closed unless `Ok(Some(b'A'))` is returned.
-pub(crate) fn ask_rpc(
-    key: &str,
-    provider: Provider,
-    tool: &str,
-    cwd: &str,
-    input: &serde_json::Value,
-) -> Result<Option<u8>, Box<dyn std::error::Error + Send + Sync>> {
-    let path = std::env::var_os("SWARMHUB_APPROVAL_SOCKET")
-        .map(PathBuf::from)
-        .filter(|path| FilePath::is_absolute(path))
-        .ok_or("No approval socket configured.")?;
-    ask_rpc_at(&path, key, provider, tool, cwd, input)
-}
-
+/// Routes directly to the workspace approval desk over `path`; callers must fail closed
+/// unless `Ok(Some(b'A'))` is returned.
 pub(crate) fn ask_rpc_at(
     path: &FilePath,
     key: &str,

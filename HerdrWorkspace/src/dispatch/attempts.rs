@@ -4,20 +4,24 @@
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
-use std::{
-    collections::BTreeMap,
-    sync::atomic::{AtomicI64, Ordering},
-};
+use std::collections::BTreeMap;
 
-static CURRENT_EPOCH: AtomicI64 = AtomicI64::new(1);
-
-pub(crate) fn current_epoch() -> i64 {
-    CURRENT_EPOCH.load(Ordering::Acquire).max(1)
-}
-
-#[cfg(test)]
-pub(crate) fn set_epoch_for_test(epoch: i64) {
-    CURRENT_EPOCH.store(epoch.max(1), Ordering::Release);
+/// Return the persisted writer epoch for this database (at least 1).
+pub(crate) fn current_epoch(db: &Connection) -> rusqlite::Result<i64> {
+    let meta_epoch: i64 = db
+        .query_row(
+            "SELECT writer_epoch FROM dispatch_meta WHERE id=1",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?
+        .unwrap_or(0);
+    let attempt_epoch: i64 = db.query_row(
+        "SELECT COALESCE(MAX(writer_epoch), 0) FROM dispatch_attempts",
+        [],
+        |r| r.get(0),
+    )?;
+    Ok(meta_epoch.max(attempt_epoch).max(1))
 }
 
 #[derive(Debug, PartialEq, Clone, Copy)]
@@ -395,27 +399,46 @@ pub(crate) struct ReconcileReport {
     pub late_acks: usize,
 }
 
-/// Advance the workspace writer epoch on startup and fence any prior-epoch
-/// attempts so a crashed writer cannot reuse stale reservations or intents.
+/// Advance this database's writer epoch on startup and fence any prior-epoch
+/// attempts atomically so a crashed writer cannot reuse stale reservations or intents.
 pub(crate) fn init_epoch(db: &mut Connection, now: i64) -> rusqlite::Result<(i64, usize)> {
-    let max_epoch: i64 = db.query_row(
+    let mut tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let meta_epoch: i64 = tx
+        .query_row(
+            "SELECT writer_epoch FROM dispatch_meta WHERE id=1",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?
+        .unwrap_or(0);
+    let max_attempt: i64 = tx.query_row(
         "SELECT COALESCE(MAX(writer_epoch), 0) FROM dispatch_attempts",
         [],
         |r| r.get(0),
     )?;
-    if max_epoch <= 0 {
-        CURRENT_EPOCH.store(1, Ordering::Release);
-        return Ok((1, 0));
-    }
-    let next = max_epoch.saturating_add(1);
-    let fenced = fence_all(db, next, now)?;
-    CURRENT_EPOCH.store(next, Ordering::Release);
+    let prev = meta_epoch.max(max_attempt);
+    let next = if prev <= 0 {
+        1
+    } else {
+        prev.saturating_add(1)
+    };
+    tx.execute(
+        "INSERT INTO dispatch_meta(id, writer_epoch, updated_ms) VALUES(1, ?1, ?2)
+         ON CONFLICT(id) DO UPDATE SET writer_epoch=excluded.writer_epoch, updated_ms=excluded.updated_ms",
+        params![next, now],
+    )?;
+    let fenced = if prev > 0 {
+        fence_all_on(&mut tx, next, now)?
+    } else {
+        0
+    };
+    tx.commit()?;
     Ok((next, fenced))
 }
 
-pub(crate) fn fence_all(db: &mut Connection, new_epoch: i64, now: i64) -> rusqlite::Result<usize> {
+fn fence_all_on(tx: &mut Transaction<'_>, new_epoch: i64, now: i64) -> rusqlite::Result<usize> {
     let targets: Vec<String> = {
-        let mut stmt = db.prepare(
+        let mut stmt = tx.prepare(
             "SELECT a.logical_delivery
              FROM dispatch_attempts a
              WHERE a.phase IN ('queued','reserved','submitting','accepted','uncertain','unconfirmed','not_sent')
@@ -432,24 +455,30 @@ pub(crate) fn fence_all(db: &mut Connection, new_epoch: i64, now: i64) -> rusqli
     };
     let mut fenced = 0;
     for logical in targets {
-        let mut tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        if let Some(r) = latest(&tx, &logical)?
-            && advance(&mut tx, &r, Change::Fence { epoch: new_epoch }, now)?
+        if let Some(r) = latest(tx, &logical)?
+            && advance(tx, &r, Change::Fence { epoch: new_epoch }, now)?
         {
-            tx.commit()?;
             fenced += 1;
         }
     }
     Ok(fenced)
 }
 
-/// Periodic reconciler: repairs late matching reply receipts (even after cutoff)
-/// and closes expired `queued`/`reserved`/`not_sent` -> `stopped` and
-/// `submitting`/`accepted`/`uncertain` -> `unconfirmed`.
+pub(crate) fn fence_all(db: &mut Connection, new_epoch: i64, now: i64) -> rusqlite::Result<usize> {
+    let mut tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let fenced = fence_all_on(&mut tx, new_epoch, now)?;
+    tx.commit()?;
+    Ok(fenced)
+}
+
+/// Periodic reconciler: repairs late matching reply receipts on non-active
+/// (`uncertain`/`unconfirmed`) attempts and closes expired attempts past deadline.
 pub(crate) fn reconcile(db: &mut Connection, now: i64) -> rusqlite::Result<ReconcileReport> {
     let mut report = ReconcileReport::default();
 
     // 1. Late-ACK repair from matching `task_reply_receipts` rows.
+    // Restrict strictly to `uncertain`/`unconfirmed` rows so periodic reconcile never
+    // bumps revision/phase out from under an active `serve::run` single writer.
     let has_receipts: bool = db.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='task_reply_receipts')",
         [],
@@ -462,7 +491,7 @@ pub(crate) fn reconcile(db: &mut Connection, now: i64) -> rusqlite::Result<Recon
                  FROM dispatch_attempts a
                  JOIN dispatch_sections s ON s.logical_delivery = a.logical_delivery
                  JOIN task_reply_receipts r ON r.task = s.task
-                 WHERE a.phase IN ('submitting','accepted','uncertain','unconfirmed')
+                 WHERE a.phase IN ('uncertain','unconfirmed')
                    AND NOT EXISTS(
                        SELECT 1 FROM dispatch_attempts b
                        WHERE b.logical_delivery=a.logical_delivery AND b.attempt>a.attempt
@@ -487,7 +516,9 @@ pub(crate) fn reconcile(db: &mut Connection, now: i64) -> rusqlite::Result<Recon
         };
         for (logical, task, reply_id) in matches {
             let mut tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-            if let Some(r) = latest(&tx, &logical)? {
+            if let Some(r) = latest(&tx, &logical)?
+                && matches!(r.phase.as_str(), "uncertain" | "unconfirmed")
+            {
                 let fallback_turn = format!("reply:{reply_id}");
                 let turn = r.turn.as_deref().unwrap_or(&fallback_turn);
                 let event = format!("reply:{reply_id}");
@@ -511,12 +542,17 @@ pub(crate) fn reconcile(db: &mut Connection, now: i64) -> rusqlite::Result<Recon
         }
     }
 
-    // 2. Cutoff closure for expired attempts.
+    // 2. Cutoff closure for expired non-active or prior-epoch attempts.
+    // Never mutate active current-epoch `submitting`/`accepted` rows out from under `serve::run`.
+    let epoch = current_epoch(db)?;
     let expired: Vec<String> = {
         let mut stmt = db.prepare(
             "SELECT a.logical_delivery
              FROM dispatch_attempts a
-             WHERE a.phase IN ('queued','reserved','not_sent','submitting','accepted','uncertain')
+             WHERE (
+                 a.phase IN ('queued','reserved','not_sent','uncertain')
+                 OR (a.phase IN ('submitting','accepted') AND a.writer_epoch < ?2)
+             )
                AND a.deadline_ms <= ?1
                AND NOT EXISTS(
                    SELECT 1 FROM dispatch_attempts b
@@ -524,13 +560,19 @@ pub(crate) fn reconcile(db: &mut Connection, now: i64) -> rusqlite::Result<Recon
                )",
         )?;
         let rows = stmt
-            .query_map([now], |r| r.get(0))?
+            .query_map(params![now, epoch], |r| r.get(0))?
             .collect::<rusqlite::Result<Vec<String>>>()?;
         rows
     };
     for logical in expired {
         let mut tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let cur_epoch = current_epoch(&tx)?;
         if let Some(r) = latest(&tx, &logical)?
+            && (matches!(
+                r.phase.as_str(),
+                "queued" | "reserved" | "not_sent" | "uncertain"
+            ) || (matches!(r.phase.as_str(), "submitting" | "accepted")
+                && r.epoch < cur_epoch))
             && advance(&mut tx, &r, Change::Cutoff, now)?
         {
             tx.commit()?;
@@ -710,7 +752,7 @@ mod tests {
         db
     }
 
-    fn req<'a>(logical: &'a str, task: i64, epoch: i64, deadline_ms: i64) -> Request<'a> {
+    fn req<'a>(logical: &'a str, sections: &'a [Section], epoch: i64, deadline_ms: i64) -> Request<'a> {
         Request {
             logical,
             client_id: None,
@@ -721,7 +763,7 @@ mod tests {
             epoch,
             session: "sess-1",
             payload: b"hello",
-            sections: &[Section { task, outbox: None }],
+            sections,
             deadline_ms,
         }
     }
@@ -738,7 +780,7 @@ mod tests {
         {
             let mut tx = db.transaction().unwrap();
             let sections = [Section { task: 101, outbox: None }];
-            let r = Request { sections: &sections, ..req("task:101", 101, 1, 5000) };
+            let r = req("task:101", &sections, 1, 5000);
             assert_eq!(enqueue(&mut tx, &r, 100).unwrap(), Admission::Created);
             let cur = latest(&tx, "task:101").unwrap().unwrap();
             assert!(advance(&mut tx, &cur, Change::Reserve, 101).unwrap());
@@ -750,7 +792,7 @@ mod tests {
         {
             let mut tx = db.transaction().unwrap();
             let sections = [Section { task: 102, outbox: None }];
-            let r = Request { sections: &sections, ..req("task:102", 102, 1, 4000) };
+            let r = req("task:102", &sections, 1, 4000);
             assert_eq!(enqueue(&mut tx, &r, 100).unwrap(), Admission::Created);
             let cur = latest(&tx, "task:102").unwrap().unwrap();
             assert!(advance(&mut tx, &cur, Change::Reserve, 101).unwrap());
@@ -822,5 +864,124 @@ mod tests {
         assert_eq!(report.by_backend["agy_acp"].samples, 50);
         assert_eq!(report.by_backend["codex_rpc"].claim_to_accept.max, Some(500));
         assert_eq!(report.by_backend["agy_acp"].claim_to_accept.max, Some(1000));
+    }
+
+    #[test]
+    fn writer_epoch_is_persisted_per_database_without_cross_db_interference() {
+        let mut db_a = test_db();
+        let mut db_b = test_db();
+
+        assert_eq!(current_epoch(&db_a).unwrap(), 1);
+        assert_eq!(current_epoch(&db_b).unwrap(), 1);
+
+        // Advance db_a across multiple restarts.
+        assert_eq!(init_epoch(&mut db_a, 100).unwrap(), (1, 0));
+        assert_eq!(init_epoch(&mut db_a, 200).unwrap(), (2, 0));
+        assert_eq!(init_epoch(&mut db_a, 300).unwrap(), (3, 0));
+        assert_eq!(current_epoch(&db_a).unwrap(), 3);
+
+        // db_b remains completely independent at epoch 1.
+        assert_eq!(current_epoch(&db_b).unwrap(), 1);
+        assert_eq!(init_epoch(&mut db_b, 400).unwrap(), (1, 0));
+        assert_eq!(current_epoch(&db_b).unwrap(), 1);
+        assert_eq!(current_epoch(&db_a).unwrap(), 3);
+    }
+
+    #[test]
+    fn reconcile_leaves_active_submitting_and_accepted_attempts_untouched() {
+        let mut db = test_db();
+        db.execute_batch(
+            "CREATE TABLE task_reply_receipts (task INTEGER NOT NULL, reply INTEGER NOT NULL, PRIMARY KEY(task, reply));",
+        )
+        .unwrap();
+
+        // Active submitting (task 201), active accepted (task 202), and non-active uncertain (task 203).
+        {
+            let mut tx = db.transaction().unwrap();
+            for (task, logical) in [(201, "task:201"), (202, "task:202"), (203, "task:203")] {
+                let sections = [Section { task, outbox: None }];
+                let r = req(logical, &sections, 1, 9000);
+                assert_eq!(enqueue(&mut tx, &r, 100).unwrap(), Admission::Created);
+                let cur = latest(&tx, logical).unwrap().unwrap();
+                assert!(advance(&mut tx, &cur, Change::Reserve, 101).unwrap());
+                let cur = latest(&tx, logical).unwrap().unwrap();
+                assert!(advance(&mut tx, &cur, Change::Intent, 102).unwrap());
+            }
+            let cur202 = latest(&tx, "task:202").unwrap().unwrap();
+            let ev202 = Evidence {
+                logical: &cur202.logical,
+                launch: &cur202.launch,
+                session: &cur202.session,
+                turn: "turn-202",
+                attempt: cur202.attempt,
+                epoch: cur202.epoch,
+                digest: &cur202.digest,
+                event: "accepted",
+                cursor: 1,
+                kind: EvidenceKind::Acceptance,
+            };
+            assert!(advance(&mut tx, &cur202, Change::Evidence(ev202), 103).unwrap());
+            let cur203 = latest(&tx, "task:203").unwrap().unwrap();
+            assert!(advance(&mut tx, &cur203, Change::Lost, 104).unwrap());
+            tx.commit().unwrap();
+        }
+
+        // Insert matching reply receipts for all three tasks while 201/202 are still active.
+        db.execute_batch(
+            "INSERT INTO task_reply_receipts(task, reply) VALUES(201, 501), (202, 502), (203, 503);",
+        )
+        .unwrap();
+
+        let snap201 = latest(&db, "task:201").unwrap().unwrap();
+        let snap202 = latest(&db, "task:202").unwrap().unwrap();
+
+        let rep = reconcile(&mut db, 500).unwrap();
+        // Only uncertain task:203 is repaired; active 201/202 must not have revision/phase mutated.
+        assert_eq!(rep.late_acks, 1);
+        assert_eq!(rep.cutoffs, 0);
+
+        let after201 = latest(&db, "task:201").unwrap().unwrap();
+        let after202 = latest(&db, "task:202").unwrap().unwrap();
+        let after203 = latest(&db, "task:203").unwrap().unwrap();
+        assert_eq!(after201.phase, "submitting");
+        assert_eq!(after201.revision, snap201.revision);
+        assert_eq!(after202.phase, "accepted");
+        assert_eq!(after202.revision, snap202.revision);
+        assert_eq!(after203.phase, "acknowledged");
+
+        // Even past deadline, periodic reconcile must leave active current-epoch
+        // submitting/accepted attempts untouched so single-writer CAS never breaks.
+        let rep_past_deadline = reconcile(&mut db, 10_000).unwrap();
+        assert_eq!(rep_past_deadline, ReconcileReport::default());
+        assert_eq!(latest(&db, "task:201").unwrap().unwrap().revision, snap201.revision);
+        assert_eq!(latest(&db, "task:202").unwrap().unwrap().revision, snap202.revision);
+
+        // Single-writer CAS using original pre-reconcile snapshots still succeeds cleanly.
+        let mut tx = db.transaction().unwrap();
+        let ack202 = Evidence {
+            logical: &snap202.logical,
+            launch: &snap202.launch,
+            session: &snap202.session,
+            turn: "turn-202",
+            attempt: snap202.attempt,
+            epoch: snap202.epoch,
+            digest: &snap202.digest,
+            event: "started",
+            cursor: snap202.cursor + 1,
+            kind: EvidenceKind::TurnStarted,
+        };
+        assert!(advance(&mut tx, &snap202, Change::Evidence(ack202), 505).unwrap());
+        tx.commit().unwrap();
+
+        // A prior-epoch expired submitting attempt (epoch < current_epoch) IS closed on cutoff.
+        db.execute(
+            "INSERT INTO dispatch_meta(id, writer_epoch, updated_ms) VALUES(1, 2, 10000)
+             ON CONFLICT(id) DO UPDATE SET writer_epoch=excluded.writer_epoch, updated_ms=excluded.updated_ms",
+            [],
+        )
+        .unwrap();
+        let rep_prior = reconcile(&mut db, 10_001).unwrap();
+        assert_eq!(rep_prior.cutoffs, 1);
+        assert_eq!(latest(&db, "task:201").unwrap().unwrap().phase, "unconfirmed");
     }
 }

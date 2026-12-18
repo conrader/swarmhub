@@ -84,3 +84,10 @@ CREATE TABLE IF NOT EXISTS structured_launches (
     address TEXT,
     created_ms INTEGER
 );
+
+-- Per-database writer epoch fencing state (avoids cross-DB/process-global coupling).
+CREATE TABLE IF NOT EXISTS dispatch_meta (
+    id INTEGER PRIMARY KEY CHECK(id = 1),
+    writer_epoch INTEGER NOT NULL CHECK(writer_epoch > 0),
+    updated_ms INTEGER NOT NULL
+) WITHOUT ROWID;

@@ -378,21 +378,7 @@ impl Direct<'_> {
                     |r| r.get(0),
                 )?;
                 if !already_reserved {
-                    let saved = tx.execute(
-                        "INSERT OR REPLACE INTO bot_state(key,value)
-                         SELECT 'section:'||id, json_array(id, ?2, state, give_up_ms)
-                         FROM bot_outbox
-                         WHERE id=?1 AND task IS NULL AND state='deferred'",
-                        params![rider, task],
-                    )?;
-                    if saved != 1 {
-                        return Err(rusqlite::Error::QueryReturnedNoRows);
-                    }
-                    tx.execute(
-                        "UPDATE bot_outbox SET state='typing', delivery_receipt='uncertain', give_up_ms=?2
-                         WHERE id=?1 AND state='deferred'",
-                        params![rider, deadline],
-                    )?;
+                    crate::bots::rules::reserve_section_on(&tx, at, rider, rider, task, None)?;
                 }
                 rider_ids.insert(rider);
             }
@@ -435,6 +421,7 @@ impl Direct<'_> {
             }
         }
         let logical = format!("task:{task}");
+        let epoch = current_epoch(&tx)?;
         let r = intent(
             &mut tx,
             &Request {
@@ -444,7 +431,7 @@ impl Direct<'_> {
                 address: &a.address,
                 created_ms: a.created_ms,
                 backend: self.protocol.name(),
-                epoch: current_epoch(),
+                epoch,
                 session,
                 payload: text.as_bytes(),
                 sections: &sections,
@@ -885,23 +872,56 @@ fn is_delta(p: Protocol, f: &Value, session: &str, active_turn: Option<&str>) ->
     }
 }
 
-fn codex_command_string(params: &Value) -> Option<String> {
-    if let Some(cmd) = params["command"]
-        .as_str()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
+fn shell_quote_arg(arg: &str) -> String {
+    if !arg.is_empty()
+        && arg.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(b, b'/' | b'.' | b'_' | b'-' | b':' | b'@' | b'+' | b'=' | b',')
+        })
     {
-        return Some(cmd.to_owned());
+        return arg.to_owned();
     }
-    if let Some(parts) = params["command"].as_array() {
-        let joined = parts
-            .iter()
-            .filter_map(Value::as_str)
-            .collect::<Vec<_>>()
-            .join(" ");
-        if !joined.trim().is_empty() {
-            return Some(joined);
+    let mut out = String::with_capacity(arg.len() + 2);
+    out.push('\'');
+    for ch in arg.chars() {
+        if ch == '\'' {
+            out.push_str("'\\''");
+        } else {
+            out.push(ch);
         }
+    }
+    out.push('\'');
+    out
+}
+
+fn codex_command_string(params: &Value) -> Option<String> {
+    match params.get("command") {
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_owned());
+            }
+        }
+        Some(Value::Array(parts)) => {
+            if parts.is_empty() {
+                return None;
+            }
+            let mut strs = Vec::with_capacity(parts.len());
+            for part in parts {
+                strs.push(part.as_str()?);
+            }
+            if strs[0].trim().is_empty() {
+                return None;
+            }
+            return Some(
+                strs.into_iter()
+                    .map(shell_quote_arg)
+                    .collect::<Vec<_>>()
+                    .join(" "),
+            );
+        }
+        Some(Value::Null) | None => {}
+        Some(_) => return None,
     }
     params["parsedCmd"]
         .as_str()
@@ -977,7 +997,8 @@ pub(crate) fn approval_response(p: Protocol, f: &Value, decision: Option<u8>) ->
                 opts.iter().find_map(|opt| {
                     let kind = opt["kind"].as_str()?;
                     let oid = opt["optionId"].as_str().filter(|s| !s.is_empty())?;
-                    matches!(kind, "allow_once" | "allow_always").then_some(oid)
+                    // Never select `allow_always`; fail closed if only persistent approval is offered.
+                    (kind == "allow_once").then_some(oid)
                 })
             });
             match option_id {
@@ -993,37 +1014,406 @@ pub(crate) fn approval_response(p: Protocol, f: &Value, decision: Option<u8>) ->
     }
 }
 
-fn is_mutating_tool(tool: &str) -> bool {
+fn is_known_readonly_tool(tool: &str) -> bool {
     matches!(
-        tool,
-        "write_file"
-            | "edit_file"
-            | "write_to_file"
-            | "replace_file_content"
-            | "multi_replace_file_content"
-            | "delete_file"
-            | "Write"
-            | "Edit"
+        tool.trim().to_ascii_lowercase().as_str(),
+        "read_file"
+            | "read"
+            | "view_file"
+            | "view_file_outline"
+            | "view_code_item"
+            | "list_dir"
+            | "list_directory"
+            | "ls"
+            | "glob"
+            | "grep"
+            | "grep_search"
+            | "find_by_name"
+            | "search_files"
+            | "search"
+            | "read_notebook"
+            | "fetch"
+            | "web_fetch"
+            | "web_search"
+            | "think"
+            | "switch_mode"
     )
 }
 
-fn value_targets_protected_dir(val: &Value, protected: &[String]) -> bool {
-    match val {
-        Value::String(s) => {
-            let trimmed = s.trim_end_matches('/');
-            protected.iter().any(|dir| {
-                trimmed == dir
-                    || trimmed
-                        .strip_prefix(dir.as_str())
-                        .is_some_and(|rest| rest.starts_with('/'))
-            })
+fn is_explicitly_mutating_tool(tool: &str) -> bool {
+    let lower = tool.trim().to_ascii_lowercase();
+    let head = lower
+        .split(|c: char| c.is_whitespace() || c == ':')
+        .next()
+        .unwrap_or("");
+    let check = |name: &str| {
+        matches!(
+            name,
+            "write_file"
+                | "edit_file"
+                | "write_to_file"
+                | "replace_file_content"
+                | "multi_replace_file_content"
+                | "delete_file"
+                | "remove_file"
+                | "move_file"
+                | "rename_file"
+                | "create_file"
+                | "append_file"
+                | "patch_file"
+                | "apply_patch"
+                | "write"
+                | "edit"
+                | "multiedit"
+                | "multi_edit"
+                | "notebookedit"
+                | "notebook_edit"
+                | "str_replace_editor"
+                | "str_replace_based_edit_tool"
+                | "create_directory"
+                | "mkdir"
+                | "delete"
+                | "move"
+                | "bash"
+                | "sh"
+                | "zsh"
+                | "shell"
+                | "shell_command"
+                | "run_command"
+                | "run_shell_command"
+                | "execute_command"
+                | "exec"
+                | "execute"
+                | "terminal"
+                | "command"
+                | "command_execution"
+                | "local_shell"
+                | "computer"
+        )
+    };
+    check(lower.as_str()) || check(head)
+}
+
+fn is_mutating_tool(tool: &str) -> bool {
+    // Fail closed on unknown tools when targeting protected core_files.
+    is_explicitly_mutating_tool(tool) || !is_known_readonly_tool(tool)
+}
+
+fn is_mutating_acp_call(tool: &str, kind: Option<&str>) -> bool {
+    if is_explicitly_mutating_tool(tool) {
+        return true;
+    }
+    match kind.map(|k| k.trim().to_ascii_lowercase()).as_deref() {
+        Some("read" | "search" | "think" | "fetch" | "switch_mode") => false,
+        Some("edit" | "delete" | "move" | "execute") => true,
+        Some(_) => true, // Fail closed on unknown ACP toolCall.kind.
+        None => is_mutating_tool(tool),
+    }
+}
+
+fn lexical_normalize(path: &Path) -> std::path::PathBuf {
+    use std::path::{Component, PathBuf};
+    let mut out = PathBuf::new();
+    let mut has_root = false;
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(p) => out.push(p.as_os_str()),
+            Component::RootDir => {
+                out.push(Component::RootDir.as_os_str());
+                has_root = true;
+            }
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() && !has_root {
+                    out.push("..");
+                } else if has_root && out.as_os_str().is_empty() {
+                    out.push(Component::RootDir.as_os_str());
+                }
+            }
+            Component::Normal(seg) => out.push(seg),
         }
-        Value::Array(items) => items.iter().any(|v| value_targets_protected_dir(v, protected)),
-        Value::Object(map) => map.values().any(|v| value_targets_protected_dir(v, protected)),
+    }
+    if has_root && out.as_os_str().is_empty() {
+        out.push(Component::RootDir.as_os_str());
+    }
+    out
+}
+
+/// Resolve symlinks incrementally along the longest existing prefix, falling back
+/// to lexical normalization for non-existent leaf targets.
+fn resolve_with_symlinks(abs: &Path) -> std::path::PathBuf {
+    use std::path::{Component, PathBuf};
+    let mut cur = PathBuf::new();
+    let mut prefix_exists = true;
+    for comp in abs.components() {
+        match comp {
+            Component::Prefix(p) => cur.push(p.as_os_str()),
+            Component::RootDir => cur = PathBuf::from("/"),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if prefix_exists
+                    && let Ok(canon) = std::fs::canonicalize(&cur)
+                {
+                    cur = canon;
+                }
+                cur.pop();
+                if cur.as_os_str().is_empty() {
+                    cur.push("/");
+                }
+                if !prefix_exists
+                    && let Ok(canon) = std::fs::canonicalize(&cur)
+                {
+                    cur = canon;
+                    prefix_exists = true;
+                }
+            }
+            Component::Normal(seg) => {
+                cur.push(seg);
+                if prefix_exists {
+                    match std::fs::canonicalize(&cur) {
+                        Ok(canon) => cur = canon,
+                        Err(_) => prefix_exists = false,
+                    }
+                }
+            }
+        }
+    }
+    lexical_normalize(&cur)
+}
+
+fn expand_tilde_path(raw: &str) -> std::path::PathBuf {
+    if (raw == "~" || raw.starts_with("~/"))
+        && let Some(home) = std::env::var_os("HOME")
+    {
+        let mut p = std::path::PathBuf::from(home);
+        if let Some(rest) = raw.strip_prefix("~/") {
+            p.push(rest);
+        }
+        return p;
+    }
+    std::path::PathBuf::from(raw)
+}
+
+fn normalized_protected_dirs(protected: &[String]) -> Vec<std::path::PathBuf> {
+    let mut out = Vec::new();
+    for dir in protected {
+        let p = Path::new(dir);
+        for candidate in [lexical_normalize(p), resolve_with_symlinks(p)] {
+            if !candidate.as_os_str().is_empty() && !out.contains(&candidate) {
+                out.push(candidate);
+            }
+        }
+    }
+    out
+}
+
+fn path_matches_protected(candidate: &Path, protected_norm: &[std::path::PathBuf]) -> bool {
+    protected_norm
+        .iter()
+        .any(|dir| candidate == dir || candidate.starts_with(dir))
+}
+
+fn resolve_against_cwd(raw: &str, cwd: Option<&Path>) -> Option<std::path::PathBuf> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let path = expand_tilde_path(trimmed);
+    if path.is_absolute() {
+        Some(path)
+    } else {
+        cwd.filter(|c| c.is_absolute()).map(|c| c.join(path))
+    }
+}
+
+fn path_targets_protected(
+    raw: &str,
+    cwd: Option<&Path>,
+    protected_norm: &[std::path::PathBuf],
+) -> bool {
+    let Some(abs) = resolve_against_cwd(raw, cwd) else {
+        return false;
+    };
+    let lex = lexical_normalize(&abs);
+    if path_matches_protected(&lex, protected_norm) {
+        return true;
+    }
+    let sym = resolve_with_symlinks(&abs);
+    path_matches_protected(&sym, protected_norm)
+}
+
+fn is_path_boundary_before(ch: char) -> bool {
+    ch.is_whitespace()
+        || matches!(
+            ch,
+            '\'' | '"' | '`' | '=' | ':' | '(' | '[' | '{' | '>' | '<' | ';' | ',' | '&' | '|'
+        )
+}
+
+fn is_path_boundary_after(ch: char) -> bool {
+    ch == '/'
+        || ch.is_whitespace()
+        || matches!(
+            ch,
+            '\'' | '"' | '`' | ')' | ']' | '}' | '>' | '<' | ';' | ',' | '&' | '|' | ':'
+        )
+}
+
+fn contains_protected_dir_literal(s: &str, protected_raw: &[String]) -> bool {
+    for dir in protected_raw {
+        let dir = dir.trim_end_matches('/');
+        if dir.is_empty() {
+            continue;
+        }
+        let mut search_start = 0;
+        while let Some(rel_idx) = s[search_start..].find(dir) {
+            let start = search_start + rel_idx;
+            let end = start + dir.len();
+            let before_ok = s[..start]
+                .chars()
+                .next_back()
+                .is_none_or(is_path_boundary_before);
+            let after_ok = s[end..]
+                .chars()
+                .next()
+                .is_none_or(is_path_boundary_after);
+            if before_ok && after_ok {
+                return true;
+            }
+            search_start = start + s[start..].chars().next().map_or(1, char::len_utf8);
+        }
+    }
+    false
+}
+
+fn extract_shell_tokens(s: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    let mut chars = s.chars().peekable();
+    let flush = |cur: &mut String, tokens: &mut Vec<String>| {
+        if !cur.is_empty() {
+            tokens.push(std::mem::take(cur));
+        }
+    };
+    while let Some(ch) = chars.next() {
+        if let Some(q) = quote {
+            if ch == q {
+                quote = None;
+            } else if ch == '\\' && q == '"' {
+                if let Some(next) = chars.next() {
+                    cur.push(next);
+                }
+            } else {
+                cur.push(ch);
+            }
+            continue;
+        }
+        match ch {
+            '\'' | '"' => {
+                quote = Some(ch);
+            }
+            '\\' => {
+                if let Some(next) = chars.next() {
+                    cur.push(next);
+                }
+            }
+            c if c.is_whitespace()
+                || matches!(
+                    c,
+                    ';' | '&' | '|' | '(' | ')' | '<' | '>' | '`' | ',' | '{' | '}' | '[' | ']'
+                ) =>
+            {
+                flush(&mut cur, &mut tokens);
+            }
+            _ => cur.push(ch),
+        }
+    }
+    flush(&mut cur, &mut tokens);
+    tokens
+}
+
+fn string_targets_protected(
+    s: &str,
+    cwd: Option<&Path>,
+    protected_raw: &[String],
+    protected_norm: &[std::path::PathBuf],
+) -> bool {
+    string_targets_protected_depth(s, cwd, protected_raw, protected_norm, 0)
+}
+
+fn string_targets_protected_depth(
+    s: &str,
+    cwd: Option<&Path>,
+    protected_raw: &[String],
+    protected_norm: &[std::path::PathBuf],
+    depth: u8,
+) -> bool {
+    if path_targets_protected(s, cwd, protected_norm)
+        || contains_protected_dir_literal(s, protected_raw)
+    {
+        return true;
+    }
+    let mut effective_cwd = cwd.map(Path::to_path_buf);
+    let tokens = extract_shell_tokens(s);
+    let mut expect_cd_target = false;
+    for tok in &tokens {
+        let candidate_cwd = effective_cwd.as_deref().or(cwd);
+        if path_targets_protected(tok, candidate_cwd, protected_norm) {
+            return true;
+        }
+        if let Some((_, rhs)) = tok.split_once('=')
+            && !rhs.is_empty()
+            && path_targets_protected(rhs, candidate_cwd, protected_norm)
+        {
+            return true;
+        }
+        if depth < 2
+            && tok != s
+            && tok.chars().any(|c| {
+                c.is_whitespace() || matches!(c, ';' | '&' | '|' | '>' | '<' | '\'' | '"')
+            })
+            && string_targets_protected_depth(
+                tok,
+                candidate_cwd,
+                protected_raw,
+                protected_norm,
+                depth + 1,
+            )
+        {
+            return true;
+        }
+        if expect_cd_target {
+            expect_cd_target = false;
+            if let Some(abs) = resolve_against_cwd(tok, candidate_cwd) {
+                effective_cwd = Some(resolve_with_symlinks(&abs));
+            }
+        } else if tok == "cd" {
+            expect_cd_target = true;
+        }
+    }
+    false
+}
+
+fn value_targets_protected_dir(
+    val: &Value,
+    cwd: Option<&Path>,
+    protected_raw: &[String],
+    protected_norm: &[std::path::PathBuf],
+) -> bool {
+    match val {
+        Value::String(s) => string_targets_protected(s, cwd, protected_raw, protected_norm),
+        Value::Array(items) => items
+            .iter()
+            .any(|v| value_targets_protected_dir(v, cwd, protected_raw, protected_norm)),
+        Value::Object(map) => map
+            .values()
+            .any(|v| value_targets_protected_dir(v, cwd, protected_raw, protected_norm)),
         _ => false,
     }
 }
 
+#[cfg(test)]
 pub(crate) fn denies_readonly_core_files(
     tool: &str,
     cwd: &str,
@@ -1033,8 +1423,65 @@ pub(crate) fn denies_readonly_core_files(
     if protected.is_empty() || !is_mutating_tool(tool) {
         return false;
     }
-    value_targets_protected_dir(&Value::String(cwd.to_owned()), protected)
-        || value_targets_protected_dir(input, protected)
+    let protected_norm = normalized_protected_dirs(protected);
+    let cwd_path = (!cwd.trim().is_empty()).then(|| Path::new(cwd));
+    value_targets_protected_dir(
+        &Value::String(cwd.to_owned()),
+        cwd_path,
+        protected,
+        &protected_norm,
+    ) || value_targets_protected_dir(input, cwd_path, protected, &protected_norm)
+}
+
+pub(crate) fn denies_readonly_core_files_frame(
+    p: Protocol,
+    f: &Value,
+    tool: &str,
+    cwd: &str,
+    input: &Value,
+    protected: &[String],
+) -> bool {
+    if protected.is_empty() {
+        return false;
+    }
+    let mutating = match p {
+        Protocol::Acp => is_mutating_acp_call(tool, f["params"]["toolCall"]["kind"].as_str()),
+        Protocol::Codex => is_mutating_tool(tool),
+    };
+    if !mutating {
+        return false;
+    }
+    let protected_norm = normalized_protected_dirs(protected);
+    let cwd_path = (!cwd.trim().is_empty()).then(|| Path::new(cwd));
+    value_targets_protected_dir(
+        &Value::String(cwd.to_owned()),
+        cwd_path,
+        protected,
+        &protected_norm,
+    ) || value_targets_protected_dir(input, cwd_path, protected, &protected_norm)
+        || (p == Protocol::Acp
+            && value_targets_protected_dir(
+                &f["params"]["toolCall"],
+                cwd_path,
+                protected,
+                &protected_norm,
+            ))
+}
+
+fn fast_deny_request(p: Protocol, f: &Value, socket: Option<&Path>) -> Option<Value> {
+    let Some((_provider, tool, cwd, input)) = approval_query(p, f) else {
+        return Some(p.deny(f));
+    };
+    let protected = crate::service::core_files_directory()
+        .map(|dir| crate::service::safe_core_files_paths(&dir))
+        .unwrap_or_default();
+    if denies_readonly_core_files_frame(p, f, &tool, &cwd, &input, &protected) {
+        return Some(p.deny(f));
+    }
+    if socket.is_none() {
+        return Some(p.deny(f));
+    }
+    None
 }
 
 async fn respond_request(p: Protocol, key: &str, f: &Value, socket: Option<&Path>) -> Value {
@@ -1044,7 +1491,7 @@ async fn respond_request(p: Protocol, key: &str, f: &Value, socket: Option<&Path
     let protected = crate::service::core_files_directory()
         .map(|dir| crate::service::safe_core_files_paths(&dir))
         .unwrap_or_default();
-    if denies_readonly_core_files(&tool, &cwd, &input, &protected) {
+    if denies_readonly_core_files_frame(p, f, &tool, &cwd, &input, &protected) {
         return p.deny(f);
     }
     let Some(sock) = socket.map(Path::to_path_buf) else {
@@ -1143,7 +1590,30 @@ async fn read_command(stream: &mut UnixStream) -> io::Result<Value> {
 }
 
 const ACP_DRAFT_LIMIT: usize = 32 * 1024;
+const ACP_REPLY_LIMIT: usize = 2 * 1024 * 1024;
 const ACP_FEED_WAIT: Duration = Duration::from_millis(200);
+const MAX_INFLIGHT_APPROVALS: usize = 64;
+
+fn push_bounded(buf: &mut String, chunk: &str, limit: usize) -> bool {
+    if chunk.is_empty() || buf.len() >= limit {
+        return false;
+    }
+    let remaining = limit - buf.len();
+    if chunk.len() <= remaining {
+        buf.push_str(chunk);
+        true
+    } else {
+        let mut end = remaining;
+        while end > 0 && !chunk.is_char_boundary(end) {
+            end -= 1;
+        }
+        if end == 0 {
+            return false;
+        }
+        buf.push_str(&chunk[..end]);
+        true
+    }
+}
 
 fn acp_chunk_text(update: &Value) -> Option<&str> {
     update["content"]["text"]
@@ -1193,6 +1663,7 @@ struct AcpStream {
     feed_path: std::path::PathBuf,
     feed_sock: Option<UnixStream>,
     draft: String,
+    full_reply: String,
     turn_id: Option<u64>,
 }
 
@@ -1202,6 +1673,7 @@ impl AcpStream {
             feed_path,
             feed_sock: None,
             draft: String::new(),
+            full_reply: String::new(),
             turn_id: None,
         }
     }
@@ -1209,6 +1681,7 @@ impl AcpStream {
     fn reset(&mut self) {
         self.feed_sock = None;
         self.draft.clear();
+        self.full_reply.clear();
         self.turn_id = None;
     }
 
@@ -1231,19 +1704,10 @@ impl AcpStream {
         if update["sessionUpdate"] == "agent_message_chunk"
             && let Some(chunk) = acp_chunk_text(update)
             && !chunk.is_empty()
-            && self.draft.len() < ACP_DRAFT_LIMIT
         {
-            let remaining = ACP_DRAFT_LIMIT - self.draft.len();
-            if chunk.len() <= remaining {
-                self.draft.push_str(chunk);
-            } else {
-                let mut end = remaining;
-                while end > 0 && !chunk.is_char_boundary(end) {
-                    end -= 1;
-                }
-                self.draft.push_str(&chunk[..end]);
-            }
-            if !self.draft.trim().is_empty()
+            push_bounded(&mut self.full_reply, chunk, ACP_REPLY_LIMIT);
+            if push_bounded(&mut self.draft, chunk, ACP_DRAFT_LIMIT)
+                && !self.draft.trim().is_empty()
                 && let Ok(mut line) = serde_json::to_vec(&json!({
                     "key": key,
                     "id": format!("acp-{turn_id}"),
@@ -1281,10 +1745,11 @@ impl AcpStream {
     ) {
         self.feed_sock = None;
         self.turn_id = None;
+        self.draft.clear();
         if let Some(usage) = acp_usage(result) {
             let _ = crate::session_usage::Change::Report(session.to_owned(), usage).save_to(db, key);
         }
-        let text = std::mem::take(&mut self.draft);
+        let text = std::mem::take(&mut self.full_reply);
         let trimmed = text.trim();
         if result["stopReason"] != "end_turn" || trimmed.is_empty() {
             return;
@@ -1343,6 +1808,19 @@ pub(crate) async fn serve(
     key: &str,
     session: &str,
 ) -> Result<(), Error> {
+    let approval_socket =
+        std::env::var_os("SWARMHUB_APPROVAL_SOCKET").map(std::path::PathBuf::from);
+    serve_with_approval_socket(wire, p, path, key, session, approval_socket).await
+}
+
+async fn serve_with_approval_socket(
+    wire: impl Wire,
+    p: Protocol,
+    path: &Path,
+    key: &str,
+    session: &str,
+    approval_socket: Option<std::path::PathBuf>,
+) -> Result<(), Error> {
     if session.is_empty() {
         return Err(invalid().into());
     }
@@ -1360,7 +1838,7 @@ pub(crate) async fn serve(
                     ON CONFLICT(launch) DO NOTHING", params![key,session])?;
     }
     let feed_path = path.with_file_name("replies.sock");
-    let result = run(wire, p, &mut db, listener, key, session, feed_path).await;
+    let result = run(wire, p, &mut db, listener, key, session, feed_path, approval_socket).await;
     // The pinned session has a single writer. A fatal wire or protocol error
     // must release its busy state even if the turn was never acknowledged.
     db.execute(
@@ -1379,6 +1857,7 @@ async fn run(
     key: &str,
     session: &str,
     feed_path: std::path::PathBuf,
+    approval_socket: Option<std::path::PathBuf>,
 ) -> Result<(), Error> {
     // ACP reserves ids 3 and 4 for model and thought_level.
     let mut seq = if p == Protocol::Acp { 4 } else { 2 };
@@ -1390,6 +1869,8 @@ async fn run(
     let mut steer_deadline = None;
     let mut cancel: Option<(u64, UnixStream)> = None;
     let mut read_deadline = None;
+    let (approval_tx, mut approval_rx) = tokio::sync::mpsc::channel::<Value>(MAX_INFLIGHT_APPROVALS);
+    let mut approval_tasks = tokio::task::JoinSet::new();
     loop {
         tokio::select! {
             _ = async { tokio::time::sleep_until(steer_deadline.unwrap()).await }, if steer_deadline.is_some() => {
@@ -1400,6 +1881,10 @@ async fn run(
                 cancel = None;
                 read_deadline = None;
             }
+            Some(reply) = approval_rx.recv() => {
+                wire.write_frame(reply).await?;
+            }
+            Some(_) = approval_tasks.join_next(), if !approval_tasks.is_empty() => {}
             incoming=listener.accept()=>{
                 let (mut client,_)=incoming?;
                 // A rejected claim can close its socket before accept. On macOS
@@ -1470,10 +1955,20 @@ async fn run(
                     }
                 };
                 if f.get("method").is_some() && f.get("id").is_some() {
-                    let socket = std::env::var_os("SWARMHUB_APPROVAL_SOCKET")
-                        .map(std::path::PathBuf::from);
-                    let reply = respond_request(p, key, &f, socket.as_deref()).await;
-                    wire.write_frame(reply).await?;
+                    if let Some(reply) = fast_deny_request(p, &f, approval_socket.as_deref()) {
+                        wire.write_frame(reply).await?;
+                    } else if approval_tasks.len() >= MAX_INFLIGHT_APPROVALS {
+                        wire.write_frame(p.deny(&f)).await?;
+                    } else {
+                        let tx = approval_tx.clone();
+                        let key = key.to_owned();
+                        let sock = approval_socket.clone();
+                        let frame = f;
+                        approval_tasks.spawn(async move {
+                            let reply = respond_request(p, &key, &frame, sock.as_deref()).await;
+                            let _ = tx.send(reply).await;
+                        });
+                    }
                     continue;
                 }
                 if p == Protocol::Codex && cancel.as_ref().is_some_and(|(id,_)| f["id"] == *id) {
@@ -2162,7 +2657,8 @@ mod tests {
             assert_eq!(unchanged, "Hello bot");
             assert!(none.is_empty());
 
-            // With a task ID, all deferred riders are reserved atomically in bot_state + bot_outbox.
+            // With a task ID, deferred riders are selected WITHOUT pre-reserving bot_outbox
+            // or bot_state; Direct::claim reserves them atomically inside its SQLite transaction.
             let task = d.task.unwrap();
             let (composed, riding) = crate::bots::desk::with_person_riders_for_task(
                 d.history,
@@ -2172,8 +2668,28 @@ mod tests {
             );
             assert_eq!(riding, vec![r1, r2]);
             assert!(composed.starts_with("Hello bot"));
+            {
+                let db = d.history.db().unwrap();
+                for id in [r1, r2] {
+                    let state: String = db
+                        .query_row("SELECT state FROM bot_outbox WHERE id=?1", [id], |r| r.get(0))
+                        .unwrap();
+                    assert_eq!(state, "deferred", "must not pre-reserve before Direct::claim");
+                    let has_section: bool = db
+                        .query_row(
+                            "SELECT EXISTS(SELECT 1 FROM bot_state WHERE key='section:'||?1)",
+                            [id],
+                            |r| r.get(0),
+                        )
+                        .unwrap();
+                    assert!(!has_section, "must not write section state before Direct::claim");
+                }
+            }
 
-            // Submitting records the person task + every reserved rider in dispatch_sections.
+            // Passing riding into Direct.riders reserves all riders atomically in Direct::claim
+            // and records the person task + every reserved rider in dispatch_sections.
+            let mut d = d;
+            d.riders = riding;
             let respond = async {
                 let frame = frames.recv().await.unwrap();
                 let id = frame["id"].as_u64().unwrap();
@@ -2188,6 +2704,15 @@ mod tests {
             };
             let (res, ()) = tokio::join!(d.submit(a, &composed, Some("idle")), respond);
             res.unwrap();
+            {
+                let db = d.history.db().unwrap();
+                for id in [r1, r2] {
+                    let state: String = db
+                        .query_row("SELECT state FROM bot_outbox WHERE id=?1", [id], |r| r.get(0))
+                        .unwrap();
+                    assert_eq!(state, "typing", "Direct::claim must reserve riders atomically");
+                }
+            }
 
             let recorded = sections(&d.history.db().unwrap(), &format!("task:{task}")).unwrap();
             assert_eq!(
@@ -2367,24 +2892,172 @@ mod tests {
             json!({"jsonrpc": "2.0", "id": 23, "result": {"outcome": {"outcome": "cancelled"}}})
         );
 
+        // ACP approved decision with ONLY allow_always option -> fail closed (cancelled); NEVER select allow_always.
+        let acp_only_always = json!({
+            "jsonrpc": "2.0",
+            "id": 24,
+            "method": "session/request_permission",
+            "params": {
+                "cwd": "/tmp/ws",
+                "toolCall": {"title": "write_file", "rawInput": {}},
+                "options": [
+                    {"optionId": "always-1", "kind": "allow_always"},
+                    {"optionId": "deny-1", "kind": "reject_once"}
+                ]
+            }
+        });
+        assert_eq!(
+            approval_response(Protocol::Acp, &acp_only_always, Some(b'A')),
+            json!({"jsonrpc": "2.0", "id": 24, "result": {"outcome": {"outcome": "cancelled"}}})
+        );
+        // ACP approved decision with allow_always listed before allow_once -> MUST pick allow_once.
+        let acp_always_and_once = json!({
+            "jsonrpc": "2.0",
+            "id": 25,
+            "method": "session/request_permission",
+            "params": {
+                "cwd": "/tmp/ws",
+                "toolCall": {"title": "write_file", "rawInput": {}},
+                "options": [
+                    {"optionId": "always-1", "kind": "allow_always"},
+                    {"optionId": "once-1", "kind": "allow_once"}
+                ]
+            }
+        });
+        assert_eq!(
+            approval_response(Protocol::Acp, &acp_always_and_once, Some(b'A')),
+            json!({"jsonrpc": "2.0", "id": 25, "result": {"outcome": {"outcome": "selected", "optionId": "once-1"}}})
+        );
+
         responder.join().unwrap();
     }
 
     #[test]
     fn readonly_core_files_guard_denies_mutating_tools_even_when_approved() {
         let protected = vec!["/tmp/herdr-core-files".to_owned()];
-        assert!(denies_readonly_core_files(
+        // Direct mutating tools & additional tool names.
+        for tool in [
             "write_file",
-            "/tmp/bot",
-            &json!({"path": "/tmp/herdr-core-files/secret.txt"}),
-            &protected
-        ));
+            "edit_file",
+            "MultiEdit",
+            "NotebookEdit",
+            "apply_patch",
+            "move_file",
+            "Bash",
+            "run_command",
+            "shell",
+            "unknown_custom_writer",
+        ] {
+            assert!(
+                denies_readonly_core_files(
+                    tool,
+                    "/tmp/bot",
+                    &json!({"path": "/tmp/herdr-core-files/secret.txt"}),
+                    &protected
+                ),
+                "expected deny for tool {tool}"
+            );
+        }
         assert!(denies_readonly_core_files(
             "edit_file",
             "/tmp/herdr-core-files",
             &json!({}),
             &protected
         ));
+        // Relative path resolution against cwd + lexical normalization (./, ../, //).
+        assert!(denies_readonly_core_files(
+            "write_file",
+            "/tmp/bot",
+            &json!({"path": "../herdr-core-files/./sub/..//secret.txt"}),
+            &protected
+        ));
+        // Shell commands referencing core_files via absolute, relative, redirection, env, or cd.
+        for cmd in [
+            "rm -rf /tmp/herdr-core-files/secret.txt",
+            "echo pwn >../herdr-core-files/pwn.txt",
+            "F=/tmp/herdr-core-files/a && touch $F",
+            "cd .. && rm herdr-core-files/secret.txt",
+            "sh -c \"cat /tmp/herdr-core-files/x\"",
+            "sh -c 'echo pwn > ../herdr-core-files/pwn.txt'",
+            "rm /tmp/\"herdr-core-files\"/secret.txt",
+        ] {
+            assert!(
+                denies_readonly_core_files("Bash", "/tmp/bot", &json!({"command": cmd}), &protected),
+                "expected shell deny for {cmd}"
+            );
+        }
+        // Symlink prefix pointing to core_files with non-existent leaf target.
+        let tmp = tempfile::tempdir().unwrap();
+        let real_core = tmp.path().join("core-files");
+        std::fs::create_dir_all(&real_core).unwrap();
+        let link = tmp.path().join("shortcut");
+        std::os::unix::fs::symlink(&real_core, &link).unwrap();
+        let real_protected = crate::service::safe_core_files_paths(&real_core);
+        assert!(denies_readonly_core_files(
+            "write_file",
+            tmp.path().to_str().unwrap(),
+            &json!({"path": link.join("nonexistent-new-file.txt").to_str().unwrap()}),
+            &real_protected
+        ));
+        assert!(denies_readonly_core_files(
+            "Bash",
+            tmp.path().to_str().unwrap(),
+            &json!({"command": "echo hi > shortcut/new-file.txt"}),
+            &real_protected
+        ));
+        assert!(denies_readonly_core_files(
+            "write_file",
+            tmp.path().to_str().unwrap(),
+            &json!({"path": "nonexistent/../shortcut/new-file.txt"}),
+            &real_protected
+        ));
+        // ACP toolCall.kind classification + locations inspection (fail closed on mutating/unknown kinds).
+        for kind in ["edit", "delete", "move", "execute", "custom_mutator"] {
+            let acp_frame = json!({
+                "jsonrpc": "2.0", "id": 1, "method": "session/request_permission",
+                "params": {
+                    "cwd": "/tmp/bot",
+                    "toolCall": {
+                        "title": "Friendly action title",
+                        "kind": kind,
+                        "locations": [{"path": "../herdr-core-files/doc.md"}],
+                        "rawInput": {}
+                    }
+                }
+            });
+            assert!(
+                denies_readonly_core_files_frame(
+                    Protocol::Acp,
+                    &acp_frame,
+                    "Friendly action title",
+                    "/tmp/bot",
+                    &json!({}),
+                    &protected
+                ),
+                "expected ACP deny for kind {kind}"
+            );
+        }
+        let acp_read = json!({
+            "jsonrpc": "2.0", "id": 2, "method": "session/request_permission",
+            "params": {
+                "cwd": "/tmp/bot",
+                "toolCall": {
+                    "title": "Read file",
+                    "kind": "read",
+                    "locations": [{"path": "/tmp/herdr-core-files/readme.md"}],
+                    "rawInput": {"path": "/tmp/herdr-core-files/readme.md"}
+                }
+            }
+        });
+        assert!(!denies_readonly_core_files_frame(
+            Protocol::Acp,
+            &acp_read,
+            "Read file",
+            "/tmp/bot",
+            &json!({"path": "/tmp/herdr-core-files/readme.md"}),
+            &protected
+        ));
+        // Read-only tools and sibling directory prefixes must NOT be falsely denied.
         assert!(!denies_readonly_core_files(
             "read_file",
             "/tmp/bot",
@@ -2397,6 +3070,226 @@ mod tests {
             &json!({"path": "/tmp/herdr-core-files-other/ok.txt"}),
             &protected
         ));
+        assert!(!denies_readonly_core_files(
+            "Bash",
+            "/tmp/bot",
+            &json!({"command": "echo ok > /tmp/herdr-core-files-other/ok.txt"}),
+            &protected
+        ));
+    }
+
+    #[test]
+    fn codex_command_string_quotes_array_args_and_fails_closed_on_non_strings() {
+        assert_eq!(
+            codex_command_string(&json!({"command": "  git status  "})).as_deref(),
+            Some("git status")
+        );
+        assert_eq!(
+            codex_command_string(&json!({"command": ["git", "status", "-s"]})).as_deref(),
+            Some("git status -s")
+        );
+        assert_eq!(
+            codex_command_string(&json!({"command": ["echo", "hello world", "a'b", "; rm -rf /"]}))
+                .as_deref(),
+            Some("echo 'hello world' 'a'\\''b' '; rm -rf /'")
+        );
+        // Fail closed on non-string elements even when parsedCmd is present.
+        assert_eq!(
+            codex_command_string(&json!({"command": ["rm", 123, "-rf"], "parsedCmd": "rm -rf"})),
+            None
+        );
+        assert_eq!(
+            codex_command_string(&json!({"command": ["echo", null], "parsedCmd": "echo"})),
+            None
+        );
+        assert_eq!(codex_command_string(&json!({"command": []})), None);
+        assert_eq!(codex_command_string(&json!({"command": [""]})), None);
+        assert_eq!(
+            codex_command_string(&json!({"parsedCmd": "ls -la"})).as_deref(),
+            Some("ls -la")
+        );
+    }
+
+    #[tokio::test]
+    async fn serve_run_stays_responsive_to_interrupt_while_approval_rpc_is_blocked() {
+        use std::io::{Read, Write};
+        let dir = tempfile::tempdir().unwrap();
+        let history = History::open_at(&dir.path().join("workspace")).unwrap();
+        let (task, key) = history
+            .start_launch("core", "bot", "first", None, "{}", "")
+            .unwrap()
+            .unwrap();
+        let a: Terminal = serde_json::from_value(json!({
+            "address": "t1", "created_ms": 12, "state": "live", "name": "bot",
+            "template": "codex", "labels": {"swarmhub.launch": key}
+        }))
+        .unwrap();
+        Protocol::Codex.pin(&history.db().unwrap(), &key).unwrap();
+
+        let approval_sock = dir.path().join("approvals.sock");
+        let approval_listener = std::os::unix::net::UnixListener::bind(&approval_sock).unwrap();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let responder = std::thread::spawn(move || {
+            let (mut stream, _) = approval_listener.accept().unwrap();
+            let mut len = [0u8; 4];
+            stream.read_exact(&mut len).unwrap();
+            let mut buf = vec![0u8; u32::from_le_bytes(len) as usize];
+            stream.read_exact(&mut buf).unwrap();
+            // Hold approval RPC blocked until main test proves interrupt completed.
+            let _ = release_rx.recv();
+            let _ = stream.write_all(&[b'A']);
+        });
+
+        let (out, mut frames) = mpsc::channel(16);
+        let (replies, input) = mpsc::channel(16);
+        let server = serve_with_approval_socket(
+            Fixture(out, input),
+            Protocol::Codex,
+            history.file(),
+            &key,
+            "root",
+            Some(approval_sock),
+        );
+        let client = async {
+            bind(&history, &a, &key).await.unwrap();
+            let d = route(&history, &a, Some(task)).unwrap().unwrap();
+            start_codex(&d, &a, &mut frames, &replies).await;
+
+            // Provider sends an approval request that blocks on the approval socket.
+            replies
+                .send(json!({
+                    "id": 77,
+                    "method": "item/commandExecution/requestApproval",
+                    "params": {"command": "git status", "cwd": "/tmp/ws"}
+                }))
+                .await
+                .unwrap();
+
+            // While the approval RPC is blocked, interrupt IPC must still flow immediately.
+            let cancel_provider = async {
+                let frame = timeout(Duration::from_secs(2), frames.recv())
+                    .await
+                    .expect("interrupt must not stall behind pending approval")
+                    .unwrap();
+                assert_eq!(frame["method"], "turn/interrupt");
+                replies
+                    .send(json!({
+                        "method": "turn/completed",
+                        "params": {"threadId": "root", "turn": {"id": "t", "status": "interrupted"}}
+                    }))
+                    .await
+                    .unwrap();
+            };
+            let (res, ()) = tokio::join!(d.interrupt_turn(&a), cancel_provider);
+            res.unwrap();
+
+            // Now release the blocked approval RPC and verify its response arrives on the wire.
+            let _ = release_tx.send(());
+            let approval_reply = timeout(Duration::from_secs(2), frames.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(approval_reply, json!({"id": 77, "result": {"decision": "accept"}}));
+            drop(replies);
+        };
+        let (exit, ()) = timeout(Duration::from_secs(10), async { tokio::join!(server, client) })
+            .await
+            .unwrap();
+        assert!(exit.is_err());
+        responder.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn acp_fallback_reply_preserves_full_text_above_32kib_while_bounding_draft() {
+        let dir = tempfile::tempdir().unwrap();
+        let history = History::open_at(&dir.path().join("workspace")).unwrap();
+        let (task, key) = history
+            .start_launch("core", "bot", "first", None, "{}", "")
+            .unwrap()
+            .unwrap();
+        let a: Terminal = serde_json::from_value(json!({
+            "address": "t1", "created_ms": 12, "state": "live", "name": "bot",
+            "template": "antigravity", "labels": {"swarmhub.launch": key}
+        }))
+        .unwrap();
+        history.finish(task, history::State::Sent, None, Some(&a)).unwrap();
+        let (t1, _) = history.start_task("core", &a, "Big prompt", None, false, &[]).unwrap();
+        Protocol::Acp.pin(&history.db().unwrap(), &key).unwrap();
+
+        let feed_path = history.file().with_file_name("replies.sock");
+        let feed_listener = UnixListener::bind(&feed_path).unwrap();
+        let draft_task = tokio::spawn(async move {
+            let (mut sock, _) = feed_listener.accept().await.unwrap();
+            let mut reader = BufReader::new(&mut sock);
+            let mut lines = Vec::new();
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).await.unwrap() == 0 {
+                    break;
+                }
+                lines.push(serde_json::from_str::<Value>(&line).unwrap());
+            }
+            lines
+        });
+
+        let chunk_a = "A".repeat(20 * 1024);
+        let chunk_b = "B".repeat(20 * 1024);
+        let chunk_c = "C".repeat(8 * 1024);
+        let expected_full = format!("{chunk_a}{chunk_b}{chunk_c}");
+        assert_eq!(expected_full.len(), 48 * 1024);
+
+        let (out, mut frames) = mpsc::channel(8);
+        let (replies, input) = mpsc::channel(8);
+        let server = serve(Fixture(out, input), Protocol::Acp, history.file(), &key, "acp-big");
+        let client = async {
+            bind(&history, &a, &key).await.unwrap();
+            let direct = route(&history, &a, Some(t1)).unwrap().unwrap();
+            let respond = async {
+                let frame = frames.recv().await.unwrap();
+                let id = frame["id"].as_u64().unwrap();
+                for chunk in [&chunk_a, &chunk_b, &chunk_c] {
+                    replies
+                        .send(json!({
+                            "jsonrpc": "2.0", "method": "session/update",
+                            "params": {"sessionId": "acp-big", "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": chunk}}}
+                        }))
+                        .await
+                        .unwrap();
+                }
+                replies
+                    .send(json!({
+                        "jsonrpc": "2.0", "id": id, "result": {"stopReason": "end_turn"}
+                    }))
+                    .await
+                    .unwrap();
+            };
+            tokio::join!(direct.submit(&a, "Big prompt", None), respond).0.unwrap();
+            let probe = json!({"jsonrpc": "2.0", "id": 99, "method": "probe"});
+            replies.send(probe.clone()).await.unwrap();
+            assert_eq!(frames.recv().await.unwrap(), Protocol::Acp.deny(&probe));
+            drop(replies);
+        };
+        let (exit, ()) = timeout(Duration::from_secs(10), async { tokio::join!(server, client) })
+            .await
+            .unwrap();
+        assert!(exit.is_err());
+
+        let drafts = timeout(Duration::from_secs(5), draft_task).await.unwrap().unwrap();
+        assert!(!drafts.is_empty());
+        assert!(drafts.iter().all(|d| d["text"].as_str().unwrap().len() <= ACP_DRAFT_LIMIT));
+        assert_eq!(drafts.last().unwrap()["text"].as_str().unwrap().len(), ACP_DRAFT_LIMIT);
+
+        let saved_reply: String = history
+            .db()
+            .unwrap()
+            .query_row(
+                "SELECT text FROM journal WHERE reply_for=?1 AND kind='reply' ORDER BY id DESC LIMIT 1",
+                [&key],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(saved_reply.len(), expected_full.len());
+        assert_eq!(saved_reply, expected_full);
     }
 
     #[tokio::test]
@@ -2470,6 +3363,7 @@ mod tests {
             let probe = json!({"jsonrpc": "2.0", "id": 99, "method": "probe"});
             replies.send(probe.clone()).await.unwrap();
             assert_eq!(frames.recv().await.unwrap(), Protocol::Acp.deny(&probe));
+            drop(replies);
         };
         let (exit, ()) = timeout(Duration::from_secs(10), async { tokio::join!(server, client) })
             .await

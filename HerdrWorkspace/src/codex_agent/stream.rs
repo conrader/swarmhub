@@ -401,6 +401,8 @@ pub async fn run() -> Result<(), Failed> {
     let mut connection: Option<Connection> = None;
     let mut connect_again = FIRST_CONNECT;
     let mut reconnect_at = Instant::now();
+    let mut direct_root_state = DirectRootState::Pending;
+    let mut direct_root_lookup: Option<tokio::task::JoinHandle<DirectRootState>> = None;
     loop {
         let join_at = follower.retries.first().map(|(at, _, _)| *at);
         tokio::select! {
@@ -410,10 +412,37 @@ pub async fn run() -> Result<(), Failed> {
                 feed.flush_health(&mut follower).await;
                 if connection.is_some() {
                     let mut requests = follower.read_children();
-                    if let Some(root) = direct_root_thread(&journal, &feed.key) {
-                        requests.extend(follower.attach_direct(&root));
+                    match &direct_root_state {
+                        DirectRootState::Bound(root) => {
+                            requests.extend(follower.attach_direct(root));
+                        }
+                        DirectRootState::Pending if direct_root_lookup.is_none() => {
+                            let j = journal.clone();
+                            let k = feed.key.clone();
+                            direct_root_lookup = Some(tokio::task::spawn_blocking(move || {
+                                direct_root_state_query(&j, &k)
+                            }));
+                        }
+                        _ => {}
                     }
                     send_all(&mut connection, requests).await;
+                }
+            },
+            looked = async {
+                match direct_root_lookup.as_mut() {
+                    Some(handle) => handle.await,
+                    None => std::future::pending().await,
+                }
+            }, if direct_root_lookup.is_some() => {
+                direct_root_lookup = None;
+                if let Ok(state) = looked {
+                    direct_root_state = state;
+                    if connection.is_some()
+                        && let DirectRootState::Bound(ref root) = direct_root_state
+                    {
+                        let requests = follower.attach_direct(root);
+                        send_all(&mut connection, requests).await;
+                    }
                 }
             },
             message = next(&mut connection) => {
@@ -479,8 +508,18 @@ pub async fn run() -> Result<(), Failed> {
                     flush_at = None;
                     feed.show(None).await;
                     let mut requests = follower.list_threads();
-                    if let Some(root) = direct_root_thread(&journal, &feed.key) {
-                        requests.extend(follower.attach_direct(&root));
+                    match &direct_root_state {
+                        DirectRootState::Bound(root) => {
+                            requests.extend(follower.attach_direct(root));
+                        }
+                        DirectRootState::Pending if direct_root_lookup.is_none() => {
+                            let j = journal.clone();
+                            let k = feed.key.clone();
+                            direct_root_lookup = Some(tokio::task::spawn_blocking(move || {
+                                direct_root_state_query(&j, &k)
+                            }));
+                        }
+                        _ => {}
                     }
                     requests.extend(follower.read_quota());
                     send_all(&mut connection, requests).await;
@@ -896,8 +935,11 @@ impl Follower {
         if thread.is_empty() {
             return Vec::new();
         }
+        let changed = self.direct_root.as_deref() != Some(thread);
         self.direct_root = Some(thread.to_owned());
-        self.skipped.remove(thread);
+        if changed {
+            self.skipped.remove(thread);
+        }
         self.join(thread, 0)
     }
 
@@ -2178,16 +2220,40 @@ fn codex_disposable_contract() {
     );
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum DirectRootState {
+    NotStructured,
+    Pending,
+    Bound(String),
+}
+
+fn direct_root_state_query(journal: &Path, key: &str) -> DirectRootState {
+    let Ok(db) = crate::history::connection(journal) else {
+        return DirectRootState::Pending;
+    };
+    use rusqlite::OptionalExtension;
+    match db
+        .query_row(
+            "SELECT provider_session FROM structured_launches
+             WHERE launch_key=?1 AND turn_transport='codex_rpc'",
+            [key],
+            |r| r.get::<_, Option<String>>(0),
+        )
+        .optional()
+    {
+        Ok(None) => DirectRootState::NotStructured,
+        Ok(Some(Some(session))) if !session.is_empty() => DirectRootState::Bound(session),
+        Ok(Some(_)) => DirectRootState::Pending,
+        Err(_) => DirectRootState::Pending,
+    }
+}
+
+#[cfg(test)]
 fn direct_root_thread(journal: &Path, key: &str) -> Option<String> {
-    let db = crate::history::connection(journal).ok()?;
-    db.query_row(
-        "SELECT provider_session FROM structured_launches
-         WHERE launch_key=?1 AND turn_transport='codex_rpc'
-           AND provider_session IS NOT NULL AND provider_session != ''",
-        [key],
-        |r| r.get::<_, String>(0),
-    )
-    .ok()
+    match direct_root_state_query(journal, key) {
+        DirectRootState::Bound(session) => Some(session),
+        _ => None,
+    }
 }
 
 struct DirectWire(Connection, PathBuf);
@@ -2459,4 +2525,59 @@ fn direct_wire_root_thread_attaches_with_retries_and_streams_drafts_usage_and_re
         follower.completed.take(),
         Some(("turn-1".to_owned(), "Hello world".to_owned()))
     );
+}
+
+#[test]
+fn attach_direct_does_not_unskip_permanently_invalid_thread_and_state_query_caches_non_structured() {
+    let dir = tempfile::tempdir().unwrap();
+    let history = crate::history::History::open_at(&dir.path().join("workspace")).unwrap();
+    let (_, key) = history
+        .start_launch("core", "bot", "hello", None, "{}", "")
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        direct_root_state_query(history.file(), &key),
+        DirectRootState::NotStructured
+    );
+    {
+        let db = history.db().unwrap();
+        crate::dispatch::structured::Protocol::Codex
+            .pin(&db, &key)
+            .unwrap();
+    }
+    assert_eq!(
+        direct_root_state_query(history.file(), &key),
+        DirectRootState::Pending
+    );
+    {
+        let db = history.db().unwrap();
+        db.execute(
+            "UPDATE structured_launches SET endpoint='/tmp/turn', provider_session='bad-root' WHERE launch_key=?1",
+            [&key],
+        )
+        .unwrap();
+    }
+    assert_eq!(
+        direct_root_state_query(history.file(), &key),
+        DirectRootState::Bound("bad-root".to_owned())
+    );
+
+    let mut follower = Follower {
+        launch_key: key,
+        ..Default::default()
+    };
+    let reqs = follower.attach_direct("bad-root");
+    assert_eq!(reqs.len(), 1);
+    let id = reqs[0]["id"].as_u64().unwrap();
+    // Server reports thread is an ephemeral/other conversation -> permanently skipped.
+    let leave = follower.heard(
+        &json!({"id": id, "result": {"thread": {"id": "bad-root", "ephemeral": true}}}).to_string(),
+    );
+    assert_eq!(leave.len(), 1);
+    assert_eq!(leave[0]["method"], "thread/unsubscribe");
+    assert!(follower.skipped.contains("bad-root"));
+
+    // Subsequent ticks calling attach_direct with the same thread must NOT clear skipped or re-join.
+    assert!(follower.attach_direct("bad-root").is_empty());
+    assert!(follower.skipped.contains("bad-root"));
 }

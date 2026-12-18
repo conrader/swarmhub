@@ -115,8 +115,9 @@ pub(crate) fn status_snapshot(db: &rusqlite::Connection) -> rusqlite::Result<ser
     let unresolved = attempts::unresolved(db, 100)?;
     let telemetry_report = attempts::telemetry_report(db, 10_000)?;
     let bot_turn_transports = structured::list_bot_transports(db)?;
+    let writer_epoch = attempts::current_epoch(db)?;
     Ok(serde_json::json!({
-        "writer_epoch": attempts::current_epoch(),
+        "writer_epoch": writer_epoch,
         "phase_counts": phase_counts,
         "unresolved": unresolved,
         "telemetry_report": telemetry_report,
@@ -163,6 +164,34 @@ fn parse_cli_args(args: &[String]) -> Result<DispatchCli, String> {
     }
 }
 
+fn validate_bot_path_segment(id: &str) -> Result<String, String> {
+    let trimmed = id.trim();
+    if trimmed.is_empty()
+        || trimmed == "."
+        || trimmed == ".."
+        || trimmed.contains("..")
+        || trimmed
+            .chars()
+            .any(|c| matches!(c, '/' | '\\' | '?' | '#') || c.is_control())
+    {
+        return Err(format!("Invalid bot identifier '{trimmed}'."));
+    }
+    let mut encoded = String::with_capacity(trimmed.len());
+    for byte in trimmed.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+            encoded.push(byte as char);
+        } else {
+            encoded.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    Ok(encoded)
+}
+
+fn bot_transport_url(origin: &str, id: &str) -> Result<String, String> {
+    let safe_id = validate_bot_path_segment(id)?;
+    Ok(format!("{origin}/api/bots/{safe_id}/turn-transport"))
+}
+
 async fn resolve_bot_id(
     client: &reqwest::Client,
     origin: &str,
@@ -179,6 +208,7 @@ async fn resolve_bot_id(
         .send()
         .await?;
     if !resp.status().is_success() {
+        validate_bot_path_segment(trimmed)?;
         return Ok(trimmed.to_owned());
     }
     let bytes = resp.bytes().await?;
@@ -193,9 +223,11 @@ async fn resolve_bot_id(
                     .is_some_and(|n| n.eq_ignore_ascii_case(&lower))
         }) && let Some(id) = bot["id"].as_str()
         {
+            validate_bot_path_segment(id)?;
             return Ok(id.to_owned());
         }
     }
+    validate_bot_path_segment(trimmed)?;
     Ok(trimmed.to_owned())
 }
 
@@ -237,16 +269,14 @@ pub(crate) fn cli() -> Result<(), Box<dyn std::error::Error>> {
             }
             DispatchCli::GetTransport { bot } => {
                 let id = resolve_bot_id(&client, &origin, &token, &bot).await?;
-                client
-                    .get(format!("{origin}/api/bots/{id}/turn-transport"))
-                    .bearer_auth(&token)
-                    .send()
-                    .await?
+                let url = bot_transport_url(&origin, &id)?;
+                client.get(url).bearer_auth(&token).send().await?
             }
             DispatchCli::SetTransport { bot, transport } => {
                 let id = resolve_bot_id(&client, &origin, &token, &bot).await?;
+                let url = bot_transport_url(&origin, &id)?;
                 client
-                    .post(format!("{origin}/api/bots/{id}/turn-transport"))
+                    .post(url)
                     .header(reqwest::header::ORIGIN, &origin)
                     .header(reqwest::header::CONTENT_TYPE, "application/json")
                     .bearer_auth(&token)
@@ -272,10 +302,9 @@ pub(crate) fn cli() -> Result<(), Box<dyn std::error::Error>> {
 
 /// Fence prior-epoch attempts synchronously at startup and spawn the periodic
 /// reconciler for expired cutoffs and late reply-receipt ACKs.
-pub(crate) fn start_reconciling(history: crate::history::History) {
-    if let Err(error) = init_startup(&history, crate::history::now()) {
-        eprintln!("SwarmHub dispatch startup reconciliation failed: {error}");
-    }
+/// Fails closed if startup epoch fencing fails so the workspace never runs unfenced.
+pub(crate) fn start_reconciling(history: crate::history::History) -> rusqlite::Result<()> {
+    init_startup(&history, crate::history::now())?;
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(RECONCILE_INTERVAL);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -289,6 +318,7 @@ pub(crate) fn start_reconciling(history: crate::history::History) {
             .await;
         }
     });
+    Ok(())
 }
 
 #[cfg(test)]
@@ -420,5 +450,49 @@ mod tests {
         }
         assert!(parse_cli_args(&s(&["transport", "jarvis", "invalid"])).is_err());
         assert!(parse_cli_args(&s(&["status", "extra"])).is_err());
+    }
+
+    #[test]
+    fn bot_transport_url_rejects_path_injection_and_encodes_segments() {
+        let origin = "http://127.0.0.1:8787";
+        assert_eq!(
+            bot_transport_url(origin, "bot-123_abc.v1").unwrap(),
+            "http://127.0.0.1:8787/api/bots/bot-123_abc.v1/turn-transport"
+        );
+        assert_eq!(
+            bot_transport_url(origin, "bot with space").unwrap(),
+            "http://127.0.0.1:8787/api/bots/bot%20with%20space/turn-transport"
+        );
+        for bad in [
+            "",
+            "   ",
+            ".",
+            "..",
+            "../dispatch/status",
+            "foo/bar",
+            "foo\\bar",
+            "foo?admin=1",
+            "foo#frag",
+            "a..b",
+            "bot\nid",
+        ] {
+            assert!(
+                bot_transport_url(origin, bad).is_err(),
+                "expected rejection for {bad:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn start_reconciling_fails_closed_when_startup_fencing_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let history = History::open_at(&dir.path().join("workspace")).unwrap();
+        // Drop dispatch_meta/dispatch_attempts to force init_startup failure.
+        history
+            .db()
+            .unwrap()
+            .execute_batch("DROP TABLE dispatch_attempts;")
+            .unwrap();
+        assert!(start_reconciling(history).is_err());
     }
 }

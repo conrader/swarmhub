@@ -1840,13 +1840,15 @@ fn fit_riders<T, E>(
 /// The person's message to a bot's agent is a turn of that bot: the person's message comes FIRST, with any
 /// waiting quiet tells and notices placed below a clear separator. Gives the text to type and the rows riding
 /// with it. An agent of no bot, or a bot with nothing waiting, types `prompt` as it is.
+#[cfg(test)]
 pub(crate) fn with_person_riders(history: &crate::history::History, agent: &Terminal, prompt: String) -> (String, Vec<i64>) {
     with_person_riders_for_task(history, agent, None, prompt)
 }
 
-/// Like `with_person_riders`, and when `task` is provided for a structured transport launch, atomically
-/// reserves all riding deferred sections in `bot_state` (`section:<id>`) and `bot_outbox` (`state='typing'`)
-/// so `dispatch::structured::Direct::claim` records every section in `dispatch_sections`.
+/// Like `with_person_riders`, and when `task` is provided for a structured transport launch,
+/// selects riding deferred sections WITHOUT pre-reserving `bot_outbox` rows; callers pass the
+/// returned IDs into `Direct.riders` so `rules::reserve_section_on` runs atomically inside
+/// `dispatch::structured::Direct::claim`'s SQLite transaction.
 pub(crate) fn with_person_riders_for_task(
     history: &crate::history::History,
     agent: &Terminal,
@@ -1859,7 +1861,7 @@ pub(crate) fn with_person_riders_for_task(
         Ok(None) => false,
         Err(_) => return (prompt, Vec::new()),
     };
-    // Structured transports require a task ID so every riding section is reserved atomically.
+    // Structured transports require a task ID so every riding section is reserved atomically in Direct::claim.
     if is_structured && task.is_none() {
         return (prompt, Vec::new());
     }
@@ -1879,22 +1881,30 @@ pub(crate) fn with_person_riders_for_task(
     });
     match fitted {
         Ok(Some((riding, text))) => {
-            // A person turn can also reclaim a refused deferred section.
+            if is_structured {
+                // Never pre-reserve bot_outbox rows before warm::starting or Direct::claim.
+                // Direct::claim reserves every rider atomically inside its SQLite transaction.
+                let still_deferred = history.reader().is_ok_and(|db| {
+                    riding.iter().all(|id| {
+                        db.query_row(
+                            "SELECT state='deferred' AND task IS NULL FROM bot_outbox WHERE id=?1",
+                            [id],
+                            |r| r.get::<_, bool>(0),
+                        )
+                        .unwrap_or(false)
+                    })
+                });
+                return if still_deferred { (text, riding) } else { (prompt, Vec::new()) };
+            }
+            // A person turn can also reclaim a refused deferred section on legacy transports.
             let claimed = super::write(history, |ctx| {
                 for id in &riding {
                     if rules::reconcile_pending(ctx, *id)? || !ctx.db.query_row(
                         "SELECT state='deferred' FROM bot_outbox WHERE id=?1", [id], |r| r.get::<_,bool>(0),
                     )? { return Ok(false); }
                 }
-                if is_structured {
-                    let carrier_task = task.expect("checked above");
-                    for id in &riding {
-                        rules::reserve_section(ctx, *id, *id, carrier_task, None)?;
-                    }
-                } else {
-                    for id in &riding {
-                        ctx.db.execute("DELETE FROM bot_state WHERE key='section:'||?1", [id])?;
-                    }
+                for id in &riding {
+                    ctx.db.execute("DELETE FROM bot_state WHERE key='section:'||?1", [id])?;
                 }
                 Ok(true)
             });
@@ -1912,6 +1922,11 @@ pub(crate) fn person_rode(history: &crate::history::History, rows: &[i64], task:
             rules::settle_sections(ctx)
         });
     }
+}
+
+/// Settle reserved person-rider sections after a refused/failed delivery attempt.
+pub(crate) fn settle_person_riders(history: &crate::history::History) {
+    let _ = super::write(history, rules::settle_sections);
 }
 
 fn drain_people(w: &Workspace) -> Vec<tokio::task::JoinHandle<()>> {

@@ -187,8 +187,21 @@ impl Workspace {
         record: Option<i64>,
         wait: warm::Wait,
     ) -> Result<core::Delivery, Failure> {
+        self.send_to_agent_waiting_with_riders(agent, prompt, group, record, wait, Vec::new())
+            .await
+    }
+
+    async fn send_to_agent_waiting_with_riders(
+        &self,
+        agent: &core::Terminal,
+        prompt: String,
+        group: Option<group_preview::Binding>,
+        record: Option<i64>,
+        wait: warm::Wait,
+        riders: Vec<i64>,
+    ) -> Result<core::Delivery, Failure> {
         let started = std::time::Instant::now();
-        let sent = warm::send(self, agent, prompt, group, record, wait).await;
+        let sent = warm::send_with_riders(self, agent, prompt, group, record, wait, riders).await;
         dispatch::observe_legacy(agent, &sent, started.elapsed());
         if let Some(task) = record
             && sent.as_ref().is_ok_and(|d| d.started == Some(true))
@@ -393,7 +406,7 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
         eprintln!("SwarmHub agent access to the Vault is unavailable.");
     }
     codex_agent::recover_sessions(workspace.history.file());
-    dispatch::start_reconciling(workspace.history.clone());
+    dispatch::start_reconciling(workspace.history.clone())?;
     routine_routes::start(workspace.clone());
     results::start(workspace.history.clone());
     page_share::start_cleanup(workspace.history.clone());
@@ -3696,7 +3709,8 @@ async fn send_message_inner(
         } else {
             warm::Wait::Held
         };
-        let sent = type_recorded_task(&w, &agent, record, prompt, wait).await;
+        let sent =
+            type_recorded_task_with_riders(&w, &agent, record, prompt, wait, riding.clone()).await;
         if sent.is_ok() {
             bots::desk::person_rode(&w.history, &riding, record);
             if !queued
@@ -3705,10 +3719,15 @@ async fn send_message_inner(
             {
                 mirror_person_message_for_launch(&db, key, record, &person_text, has_files);
             }
-        } else if queued
-            && let Ok(db) = w.history.db()
-        {
-            let _ = bots::rules::delete_person_message(&db, record);
+        } else {
+            if !riding.is_empty() {
+                bots::desk::settle_person_riders(&w.history);
+            }
+            if queued
+                && let Ok(db) = w.history.db()
+            {
+                let _ = bots::rules::delete_person_message(&db, record);
+            }
         }
         sent
     });
@@ -3773,10 +3792,23 @@ async fn type_recorded_task(
     prompt: String,
     wait: warm::Wait,
 ) -> Result<core::Delivery, Failure> {
+    type_recorded_task_with_riders(w, agent, record, prompt, wait, Vec::new()).await
+}
+
+async fn type_recorded_task_with_riders(
+    w: &Workspace,
+    agent: &core::Terminal,
+    record: i64,
+    prompt: String,
+    wait: warm::Wait,
+    riders: Vec<i64>,
+) -> Result<core::Delivery, Failure> {
     if let Some(key) = agent.launch_key() {
         let _ = w.history.set_active_task_from_journal(key, record);
     }
-    let outcome = w.send_to_agent_waiting(agent, prompt, None, Some(record), wait).await;
+    let outcome = w
+        .send_to_agent_waiting_with_riders(agent, prompt, None, Some(record), wait, riders)
+        .await;
     finish_task(&w.history, record, outcome)
 }
 
