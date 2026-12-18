@@ -575,6 +575,20 @@ struct Mission: Decodable, Sendable, Equatable, Identifiable {
     let detail: String
     let nextStep: String
     var metrics: [Metric]? = nil
+    /// `main_directed` (woken by main bot) or `self_timer` (standalone periodic heartbeat).
+    var wakeMode: String? = nil
+    var lastValue: String? = nil
+    /// Last cycle value reported for auto-backoff: `productive`, `blocked` or `no_op`.
+    var lastCycleValue: String? = nil
+    var consecutiveLowValue: Int? = nil
+    var backoffUntilMs: Int64? = nil
+
+    var effectiveWakeMode: String { wakeMode ?? "self_timer" }
+    var isMainDirected: Bool { effectiveWakeMode == "main_directed" }
+    func isBackedOff(now: Date) -> Bool {
+        guard let backoffUntilMs else { return false }
+        return Double(backoffUntilMs) / 1000 > now.timeIntervalSince1970
+    }
 }
 
 struct MissionPage: Decodable, Sendable {
