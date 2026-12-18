@@ -14,11 +14,18 @@ extension HerdrReplyResults {
             .compactMap(HerdrPublishedResult.init).filter { $0.kind == .file }
     }
 
-    /// The publication a Markdown link in this reply names: a link to a path (`file://` or a bare absolute path) on
-    /// the bot's machine whose file name is one this reply published. The newest wins when a name was published twice.
+    /// The publication a Markdown link in this reply names: a link to a path (`file://`, a bare absolute path, or a
+    /// safe relative path) on the bot's machine whose file name is one this reply published. The newest wins when a name was published twice.
     func publication(forLink url: URL) -> HerdrPublishedResult? {
-        guard let file = ReplyMediaLink.localFileURL(url) else { return nil }
-        let name = file.lastPathComponent
+        let name: String
+        if let file = ReplyMediaLink.localFileURL(url) {
+            name = file.lastPathComponent
+        } else if let relative = ReplyMediaLink.relativeFilePath(url) {
+            name = (relative as NSString).lastPathComponent
+        } else {
+            return nil
+        }
+        guard !name.isEmpty else { return nil }
         return items.filter { $0.kind == .file && $0.title == name }.max { $0.id < $1.id }
     }
 

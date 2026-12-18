@@ -259,15 +259,23 @@ extension AppStore {
                 tunnel.tunnelAnswered = { tunnels.answered(server, on: $0) }
                 return tunnel
             }
-            let serverID = server.id
-            client.onWorkspaceLoaded = { [weak self] workspace in
-                let remoteHosts = workspace.remoteHosts
-                Task { @MainActor [weak self] in
-                    self?.autoPopulateDirectAddress(for: serverID, remoteHosts: remoteHosts)
-                }
-            }
         } else {
             client = HerdrClient(baseURL: baseURL, token: token)
+        }
+        let serverID = server.id
+        let isSSH = server.kind == .ssh
+        client.onWorkspaceLoaded = { [weak self] workspace in
+            let remoteHosts = workspace.remoteHosts
+            let workspaceRoot = workspace.workspaceRoot
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                if let workspaceRoot, workspaceRoot.hasPrefix("/") {
+                    self.herdrWorkspaceRoots[serverID] = workspaceRoot
+                }
+                if isSSH {
+                    self.autoPopulateDirectAddress(for: serverID, remoteHosts: remoteHosts)
+                }
+            }
         }
         if typed == nil {
             client.readCache = herdrWorkspaceCache(for: server, token: token)
@@ -336,6 +344,7 @@ extension AppStore {
             if connectionChanged {
                 sshLoginRequests[server.id] = nil
                 herdrWorkspaceCaches[server.id] = nil
+                herdrWorkspaceRoots[server.id] = nil
                 herdrTransportRouter.reset(server.id)
                 herdrTunnels.close(server.id)
             } else if old != server {

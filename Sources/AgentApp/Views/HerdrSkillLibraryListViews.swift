@@ -297,6 +297,7 @@ private struct LibraryPreviewFile: View {
     @ObservedObject var model: HerdrLibraryModel
     let loaded: HerdrLibraryPreview
     let loading: Bool
+    @State private var unavailableLink: (name: String, reason: String)?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -306,7 +307,25 @@ private struct LibraryPreviewFile: View {
             }
             VStack(alignment: .leading, spacing: 12) {
                 if let text = loaded.text {
-                    if loaded.isMarkdown { MarkdownContent(message: ChatMessage(role: .assistant, content: HerdrLibraryCopy.page(text))) }
+                    if loaded.isMarkdown {
+                        MarkdownContent(
+                            message: ChatMessage(role: .assistant, content: HerdrLibraryCopy.page(text)),
+                            onLibraryLink: { url in
+                                switch ReplyMediaLink.libraryLinkAction(for: url, currentFile: loaded.file, availableFiles: loaded.files) {
+                                case .openFile(let target):
+                                    Task { await model.show(file: target) }
+                                    return true
+                                case .ignored:
+                                    return true
+                                case .unavailable(let name, let reason):
+                                    unavailableLink = (name, reason)
+                                    return true
+                                case .external:
+                                    return false
+                                }
+                            }
+                        )
+                    }
                     else { Text(text).font(.system(.callout, design: .monospaced)).textSelection(.enabled).fixedSize(horizontal: false, vertical: true) }
                 } else {
                     Text(HerdrLibraryCopy.notText).font(.callout).foregroundStyle(.secondary)
@@ -317,6 +336,12 @@ private struct LibraryPreviewFile: View {
             .background(AppColor.card, in: RoundedRectangle(cornerRadius: AppleMetrics.corner, style: .continuous))
             .overlay { RoundedRectangle(cornerRadius: AppleMetrics.corner, style: .continuous).strokeBorder(Color.primary.opacity(0.06), lineWidth: 1) }
             .opacity(loading ? 0.5 : 1)
+        }
+        .alert("SwarmHub could not open \(unavailableLink?.name ?? "this link")",
+               isPresented: Binding { unavailableLink != nil } set: { if !$0 { unavailableLink = nil } }) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text(unavailableLink?.reason ?? "This file is not in this library item.")
         }
     }
 
