@@ -1302,6 +1302,14 @@ private final class FastHistoryProtocol: URLProtocol, @unchecked Sendable {
     #expect(chat.lines.contains(where: { $0.id == "h9" && $0.text == "Msg 9" }))
 }
 
+private func awaitSemaphore(_ semaphore: DispatchSemaphore, timeoutSeconds: TimeInterval = 5) async -> Bool {
+    await withCheckedContinuation { continuation in
+        DispatchQueue.global().async {
+            continuation.resume(returning: semaphore.wait(timeout: .now() + timeoutSeconds) == .success)
+        }
+    }
+}
+
 @MainActor @Test func sessionSwitchResetsLoadedInvalidatesInFlightLoadChatAndRefetchesActiveChat() async throws {
     let host = "session-race-\(UUID().uuidString.lowercased()).test"
     let dir = FileManager.default.temporaryDirectory.appendingPathComponent("session-race-\(UUID().uuidString)")
@@ -1349,7 +1357,7 @@ private final class FastHistoryProtocol: URLProtocol, @unchecked Sendable {
     // Hold a second `loadChat` for s1 in flight, then switch the session to s2 mid-flight.
     shouldHoldS1.withLock { $0 = true }
     let inFlightS1 = Task { await store.loadChat(botS1, in: connection) }
-    let entered = await Task.detached { enteredS1.wait(timeout: .now() + 5) == .success }.value
+    let entered = await awaitSemaphore(enteredS1)
     #expect(entered == true)
 
     store.reconcileSessionIfNeeded(for: botS2, in: connection)
@@ -1493,7 +1501,7 @@ private final class FastHistoryProtocol: URLProtocol, @unchecked Sendable {
     let connection = store.connectionID
 
     let lightTask = Task { await store.refresh(in: connection, lightweight: true) }
-    let entered = await Task.detached { enteredFirstBots.wait(timeout: .now() + 5) == .success }.value
+    let entered = await awaitSemaphore(enteredFirstBots)
     #expect(entered == true)
 
     // Full refresh called while lightweight refresh is in flight MUST NOT coalesce and skip full endpoints.
