@@ -277,11 +277,12 @@ import Testing
 @Test func pendingEmailDraftsCountInAttentionBadgeAndClearOnResolve() throws {
     let store = AppStore(storeURL: temporaryStore(), autoStart: false, keyStore: InMemoryKeyStore(), defaults: isolatedDefaults())
     let server = try #require(store.herdrServers.first)
+    let session = HerdrEmailDraft.Session(core: "c1", address: "a1", createdMs: 10)
     let draft = HerdrEmailDraft.Pending(
         message: 101,
         botId: UUID().uuidString.lowercased(),
         botName: "Boppy",
-        session: HerdrEmailDraft.Session(core: "c1", address: "a1", createdMs: 10),
+        session: session,
         state: .suggested,
         revision: 1,
         createdMs: 1_760_000_000_000,
@@ -296,7 +297,267 @@ import Testing
     #expect(store.pendingEmailDrafts(on: server, readings: readings).count == 1)
     #expect(store.attentionBadgeCount(inboxes: [:], readings: readings) == baseline + 1)
 
-    store.markEmailDraftResolved(serverID: server.id, message: 101, revision: 1)
+    store.markEmailDraftResolved(serverID: server.id, session: session, message: 101, revision: 1)
     #expect(store.pendingEmailDrafts(on: server, readings: readings).isEmpty)
     #expect(store.attentionBadgeCount(inboxes: [:], readings: readings) == baseline)
+}
+
+@MainActor
+@Test func emailDraftCacheAndResolutionKeysAreScopedBySession() throws {
+    let store = AppStore(storeURL: temporaryStore(), autoStart: false, keyStore: InMemoryKeyStore(), defaults: isolatedDefaults())
+    let server = try #require(store.herdrServers.first)
+    let sessionA = HerdrEmailDraft.Session(core: "c1", address: "a1", createdMs: 10)
+    let sessionB = HerdrEmailDraft.Session(core: "c1", address: "a2", createdMs: 20)
+    let accounts = [HerdrEmailDraft.Account(id: "g1", email: "me@example.com", label: "Work")]
+
+    let suggestionA = HerdrEmailDraft.Suggestion(
+        state: .suggested,
+        revision: 1,
+        draft: HerdrEmailDraft.Draft(to: "a@example.com", subject: "Session A", body: "Body A"),
+        gmailAccounts: accounts
+    )
+    let suggestionB = HerdrEmailDraft.Suggestion(
+        state: .suggested,
+        revision: 1,
+        draft: HerdrEmailDraft.Draft(to: "b@example.com", subject: "Session B", body: "Body B"),
+        gmailAccounts: accounts
+    )
+
+    store.emailDraftCache.store(serverID: server.id, message: 55, session: sessionA, suggestion: suggestionA)
+    store.emailDraftCache.store(serverID: server.id, message: 55, session: sessionB, suggestion: suggestionB)
+
+    let cachedA = try #require(store.emailDraftCache.entry(serverID: server.id, session: sessionA, message: 55))
+    let cachedB = try #require(store.emailDraftCache.entry(serverID: server.id, session: sessionB, message: 55))
+    #expect(cachedA.session == sessionA && cachedA.suggestion.draft?.subject == "Session A")
+    #expect(cachedB.session == sessionB && cachedB.suggestion.draft?.subject == "Session B")
+
+    let draftA = HerdrEmailDraft.Pending(
+        message: 55,
+        botId: UUID().uuidString.lowercased(),
+        botName: "Bot A",
+        session: sessionA,
+        state: .suggested,
+        revision: 1,
+        createdMs: 1_760_000_000_000,
+        to: ["a@example.com"],
+        subject: "Session A",
+        bodyPreview: "Body A",
+        body: "Body A",
+        gmailAccounts: accounts
+    )
+    let draftB = HerdrEmailDraft.Pending(
+        message: 55,
+        botId: UUID().uuidString.lowercased(),
+        botName: "Bot B",
+        session: sessionB,
+        state: .suggested,
+        revision: 1,
+        createdMs: 1_760_000_000_000,
+        to: ["b@example.com"],
+        subject: "Session B",
+        bodyPreview: "Body B",
+        body: "Body B",
+        gmailAccounts: accounts
+    )
+
+    #expect(AppStore.emailDraftKey(serverID: server.id, session: sessionA, message: 55, revision: 1)
+        != AppStore.emailDraftKey(serverID: server.id, session: sessionB, message: 55, revision: 1))
+    #expect(AttentionMark.emailDraft(draftA, on: server) != AttentionMark.emailDraft(draftB, on: server))
+
+    let readings = [server.id: WorkspaceAttentionReading(server: server, emailDrafts: [draftA, draftB])]
+    #expect(store.pendingEmailDrafts(on: server, readings: readings).count == 2)
+
+    store.markEmailDraftResolved(serverID: server.id, session: sessionA, message: 55, revision: 1)
+    let remaining = store.pendingEmailDrafts(on: server, readings: readings)
+    #expect(remaining.count == 1)
+    #expect(remaining.first?.session == sessionB)
+
+    // Dismissing sessionA's attention mark must not hide sessionB.
+    store.dismiss(.emailDraft(draftA, on: server))
+    #expect(!store.isDismissed(.emailDraft(draftB, on: server)))
+}
+
+@MainActor
+@Test func partialPendingDoesNotClobberFullSuggestionWithVerifiedFrom() throws {
+    let cache = HerdrEmailDraftCache()
+    let session = HerdrEmailDraft.Session(core: "c1", address: "a1", createdMs: 100)
+    let accounts = [
+        HerdrEmailDraft.Account(id: "acct-1", email: "personal@example.com", label: "Personal"),
+        HerdrEmailDraft.Account(id: "acct-2", email: "work@example.com", label: "Work"),
+    ]
+    let pendingRev2 = HerdrEmailDraft.Pending(
+        message: 77,
+        botId: "bot-1",
+        botName: "Boppy",
+        session: session,
+        state: .suggested,
+        revision: 2,
+        createdMs: 1_760_000_000_000,
+        to: ["alice@example.com"],
+        subject: "Update",
+        bodyPreview: "Preview…",
+        body: "Full body text",
+        gmailAccounts: accounts
+    )
+
+    // Seed partial first: stored with isFullSuggestion == false.
+    cache.seed(pending: [pendingRev2], serverID: "srv-1")
+    let seeded = try #require(cache.entry(serverID: "srv-1", session: session, message: 77))
+    #expect(seeded.isFullSuggestion == false)
+    #expect(seeded.suggestion.verifiedFrom == nil)
+
+    // Upgrade to full suggestion at the same revision.
+    let fullRev2 = HerdrEmailDraft.Suggestion(
+        state: .suggested,
+        revision: 2,
+        draft: HerdrEmailDraft.Draft(to: "alice@example.com", subject: "Update", body: "Full body text"),
+        canStage: true,
+        staged: HerdrEmailDraft.Staged(draftId: "stg-1", version: 1, state: "staged"),
+        comms: true,
+        verifiedFrom: "work@example.com",
+        gmailAccounts: accounts
+    )
+    cache.store(serverID: "srv-1", message: 77, session: session, suggestion: fullRev2, isFullSuggestion: true)
+
+    var publishCount = 0
+    let cancellable = cache.objectWillChange.sink { _ in publishCount += 1 }
+    defer { cancellable.cancel() }
+
+    // Background polling re-seeding the partial Pending at the same revision must NOT overwrite or publish.
+    cache.seed(pending: [pendingRev2], serverID: "srv-1")
+    // Storing an identical full entry must also skip publishing.
+    cache.store(serverID: "srv-1", message: 77, session: session, suggestion: fullRev2, isFullSuggestion: true)
+    #expect(publishCount == 0)
+
+    let kept = try #require(cache.entry(serverID: "srv-1", session: session, message: 77))
+    #expect(kept.isFullSuggestion == true)
+    #expect(kept.suggestion.verifiedFrom == "work@example.com")
+    #expect(kept.suggestion.preferredAccountID == "acct-2")
+    #expect(kept.suggestion.canStage == true)
+    #expect(kept.suggestion.staged?.draftId == "stg-1")
+    #expect(kept.suggestion.comms == true)
+
+    // A newer revision from Pending advances revision and marks isFullSuggestion == false so full metadata re-fetches.
+    let pendingRev3 = HerdrEmailDraft.Pending(
+        message: 77,
+        botId: "bot-1",
+        botName: "Boppy",
+        session: session,
+        state: .suggested,
+        revision: 3,
+        createdMs: 1_760_000_000_000,
+        to: ["alice@example.com"],
+        subject: "Update v3",
+        bodyPreview: "Preview v3…",
+        body: "Full body text v3",
+        gmailAccounts: accounts
+    )
+    cache.seed(pending: [pendingRev3], serverID: "srv-1")
+    #expect(publishCount == 1)
+    let updated = try #require(cache.entry(serverID: "srv-1", session: session, message: 77))
+    #expect(updated.suggestion.revision == 3)
+    #expect(updated.isFullSuggestion == false)
+}
+
+@MainActor
+@Test func uncertainAndSendingStatesAreNotTreatedAsResolved() throws {
+    #expect(HerdrEmailDraft.State.sent.isResolved)
+    #expect(HerdrEmailDraft.State.dismissed.isResolved)
+    #expect(!HerdrEmailDraft.State.suggested.isResolved)
+    #expect(!HerdrEmailDraft.State.reviewed.isResolved)
+    #expect(!HerdrEmailDraft.State.sending.isResolved)
+    #expect(!HerdrEmailDraft.State.uncertain.isResolved)
+
+    let store = AppStore(storeURL: temporaryStore(), autoStart: false, keyStore: InMemoryKeyStore(), defaults: isolatedDefaults())
+    let server = try #require(store.herdrServers.first)
+    let session = HerdrEmailDraft.Session(core: "c1", address: "a1", createdMs: 42)
+    let draft = HerdrEmailDraft.Pending(
+        message: 202,
+        botId: UUID().uuidString.lowercased(),
+        botName: "Boppy",
+        session: session,
+        state: .suggested,
+        revision: 1,
+        createdMs: 1_760_000_000_000,
+        to: ["alice@example.com"],
+        subject: "Important",
+        bodyPreview: "Preview…",
+        body: "Full important email body",
+        gmailAccounts: [HerdrEmailDraft.Account(id: "g1", email: "me@example.com", label: "Work")]
+    )
+    let readings = [server.id: WorkspaceAttentionReading(server: server, emailDrafts: [draft])]
+
+    // Caching `.uncertain` must keep the draft visible in Needs Attention.
+    store.emailDraftCache.store(
+        serverID: server.id,
+        message: 202,
+        session: session,
+        suggestion: HerdrEmailDraft.Suggestion(state: .uncertain, revision: 2)
+    )
+    #expect(store.pendingEmailDrafts(on: server, readings: readings).count == 1)
+
+    // Caching `.sending` must also keep the draft visible in Needs Attention.
+    store.emailDraftCache.store(
+        serverID: server.id,
+        message: 202,
+        session: session,
+        suggestion: HerdrEmailDraft.Suggestion(state: .sending, revision: 3)
+    )
+    #expect(store.pendingEmailDrafts(on: server, readings: readings).count == 1)
+
+    // Caching `.sent` resolves the draft out of Needs Attention.
+    store.emailDraftCache.store(
+        serverID: server.id,
+        message: 202,
+        session: session,
+        suggestion: HerdrEmailDraft.Suggestion(state: .sent, revision: 4, sentAccount: "me@example.com")
+    )
+    #expect(store.pendingEmailDrafts(on: server, readings: readings).isEmpty)
+}
+
+@Test func emailDraftPathComponentRejectsEmptyAndDotSegments() throws {
+    #expect(throws: HerdrClient.Failure.invalidURL) {
+        _ = try HerdrEmailDraft.pathComponent("")
+    }
+    #expect(throws: HerdrClient.Failure.invalidURL) {
+        _ = try HerdrEmailDraft.pathComponent(".")
+    }
+    #expect(throws: HerdrClient.Failure.invalidURL) {
+        _ = try HerdrEmailDraft.pathComponent("..")
+    }
+    #expect(throws: HerdrClient.Failure.invalidURL) {
+        _ = try HerdrEmailDraft.draftPath(
+            session: HerdrEmailDraft.Session(core: "..", address: "a1", createdMs: 1),
+            message: 10
+        )
+    }
+    #expect(throws: HerdrClient.Failure.invalidURL) {
+        _ = try HerdrEmailDraft.draftPath(
+            session: HerdrEmailDraft.Session(core: "c1", address: ".", createdMs: 1),
+            message: 10
+        )
+    }
+    #expect(try HerdrEmailDraft.pathComponent("core-1.v2") == "core-1.v2")
+    #expect(try HerdrEmailDraft.pathComponent("a/b") == "a%2Fb")
+}
+
+@Test func truncatedPreviewCanAlwaysExpandAndAccountValidationFallsBackCleanly() {
+    #expect(EmailDraftFieldsView.canExpandBody(bodyText: "Short full body message", previewText: "Short full…"))
+    #expect(!EmailDraftFieldsView.canExpandBody(bodyText: "Short body", previewText: "Short body"))
+    #expect(!EmailDraftFieldsView.canExpandBody(bodyText: "Short body", previewText: nil))
+    #expect(EmailDraftFieldsView.canExpandBody(bodyText: String(repeating: "a", count: 281), previewText: nil))
+
+    let suggestion = HerdrEmailDraft.Suggestion(
+        state: .suggested,
+        revision: 2,
+        verifiedFrom: "work@example.com",
+        gmailAccounts: [
+            HerdrEmailDraft.Account(id: "acct-1", email: "personal@example.com", label: "Personal"),
+            HerdrEmailDraft.Account(id: "acct-2", email: "work@example.com", label: "Work"),
+        ]
+    )
+    #expect(suggestion.validatedAccountID("acct-1") == "acct-1")
+    #expect(suggestion.validatedAccountID("removed-acct") == "acct-2")
+    #expect(suggestion.validatedAccountID("") == "acct-2")
+    #expect(suggestion.validatedAccountID(nil) == "acct-2")
 }

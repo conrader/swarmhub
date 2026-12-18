@@ -1,16 +1,26 @@
 import Foundation
 
 extension AppStore {
-    nonisolated static func emailDraftKey(serverID: String, message: Int64, revision: Int64) -> String {
-        "\(serverID)|\(message)|\(revision)"
+    nonisolated static func emailDraftKey(
+        serverID: String,
+        session: HerdrEmailDraft.Session,
+        message: Int64,
+        revision: Int64
+    ) -> String {
+        "\(serverID)|\(session.keyComponent)|\(message)|\(revision)"
     }
 
-    func markEmailDraftResolved(serverID: String, message: Int64, revision: Int64) {
-        let key = Self.emailDraftKey(serverID: serverID, message: message, revision: revision)
+    func markEmailDraftResolved(
+        serverID: String,
+        session: HerdrEmailDraft.Session,
+        message: Int64,
+        revision: Int64
+    ) {
+        let key = Self.emailDraftKey(serverID: serverID, session: session, message: message, revision: revision)
         resolvedEmailDraftKeys.insert(key)
         if var list = pendingEmailDraftsByServer[serverID] {
             let before = list.count
-            list.removeAll { $0.message == message && $0.revision == revision }
+            list.removeAll { $0.session == session && $0.message == message && $0.revision == revision }
             if list.count != before {
                 pendingEmailDraftsByServer[serverID] = list
             }
@@ -31,12 +41,12 @@ extension AppStore {
     ) -> [HerdrEmailDraft.Pending] {
         guard let reading = readings[server.id], reading.server == server else { return [] }
         return reading.emailDrafts.filter { draft in
-            guard draft.state.isActionable else { return false }
-            let key = Self.emailDraftKey(serverID: server.id, message: draft.message, revision: draft.revision)
+            guard !draft.state.isResolved else { return false }
+            let key = Self.emailDraftKey(serverID: server.id, session: draft.session, message: draft.message, revision: draft.revision)
             guard !resolvedEmailDraftKeys.contains(key) else { return false }
-            if let cached = emailDraftCache.entry(serverID: server.id, message: draft.message),
+            if let cached = emailDraftCache.entry(serverID: server.id, session: draft.session, message: draft.message),
                cached.suggestion.revision >= draft.revision,
-               !cached.suggestion.state.isActionable {
+               cached.suggestion.state.isResolved {
                 return false
             }
             return !isDismissed(.emailDraft(draft, on: server))
@@ -48,7 +58,7 @@ extension AppStore {
         guard !reading.unavailable else { return }
         let serverPrefix = "\(reading.server.id)|"
         let liveKeys = Set(reading.emailDrafts.map {
-            Self.emailDraftKey(serverID: reading.server.id, message: $0.message, revision: $0.revision)
+            Self.emailDraftKey(serverID: reading.server.id, session: $0.session, message: $0.message, revision: $0.revision)
         })
         let staleResolved = resolvedEmailDraftKeys.filter { $0.hasPrefix(serverPrefix) && !liveKeys.contains($0) }
         if !staleResolved.isEmpty {
@@ -67,16 +77,17 @@ extension AppStore {
     func resolveEmailDraftSession(
         server: HerdrServer,
         message: Int64
-    ) async throws -> (session: HerdrEmailDraft.Session, suggestion: HerdrEmailDraft.Suggestion)? {
-        if let cached = emailDraftCache.entry(serverID: server.id, message: message) {
-            return (cached.session, cached.suggestion)
-        }
+    ) async throws -> (session: HerdrEmailDraft.Session, suggestion: HerdrEmailDraft.Suggestion, isFullSuggestion: Bool)? {
         let client = try herdrClient(for: server)
         if let pending = try? await client.pendingEmailDrafts(),
            let match = pending.first(where: { $0.message == message }) {
-            let suggestion = (try? await client.emailDraft(session: match.session, message: message)) ?? match.asSuggestion
-            emailDraftCache.store(serverID: server.id, message: message, session: match.session, suggestion: suggestion)
-            return (match.session, suggestion)
+            if let full = try? await client.emailDraft(session: match.session, message: message) {
+                emailDraftCache.store(serverID: server.id, message: message, session: match.session, suggestion: full, isFullSuggestion: true)
+                return (match.session, full, true)
+            }
+            let partial = match.asSuggestion
+            emailDraftCache.store(serverID: server.id, message: message, session: match.session, suggestion: partial, isFullSuggestion: false)
+            return (match.session, partial, false)
         }
         let workspace = try await client.workspace()
         guard let core = workspace.core else { return nil }
@@ -89,8 +100,8 @@ extension AppStore {
             let session = HerdrEmailDraft.Session(core: core, address: agent.address, createdMs: agent.createdMs)
             do {
                 let suggestion = try await client.emailDraft(session: session, message: message)
-                emailDraftCache.store(serverID: server.id, message: message, session: session, suggestion: suggestion)
-                return (session, suggestion)
+                emailDraftCache.store(serverID: server.id, message: message, session: session, suggestion: suggestion, isFullSuggestion: true)
+                return (session, suggestion, true)
             } catch HerdrClient.Failure.http(404, _) {
                 continue
             }

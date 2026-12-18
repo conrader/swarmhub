@@ -47,7 +47,7 @@ extension AppStore {
                 found.append(HiddenAttentionItem(mark: .ci(failure, on: server), place: server.name,
                                                  label: "Failed check · " + failure.pullRequest.replacingOccurrences(of: "https://github.com/", with: "")))
             }
-            for draft in reading.emailDrafts where draft.state.isActionable && isDismissed(.emailDraft(draft, on: server)) {
+            for draft in reading.emailDrafts where !draft.state.isResolved && isDismissed(.emailDraft(draft, on: server)) {
                 let subject = draft.subject.isEmpty ? "Untitled email draft" : draft.subject
                 found.append(HiddenAttentionItem(mark: .emailDraft(draft, on: server), place: draft.botName,
                                                  label: "Email draft · " + subject))

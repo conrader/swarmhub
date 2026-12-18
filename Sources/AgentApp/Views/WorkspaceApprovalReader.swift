@@ -181,14 +181,17 @@ struct WorkspaceApprovalReader: ViewModifier {
         while !Task.isCancelled {
             if attention[target.id]?.server != target.server { checkingAttention.insert(target.id) }
             let reading: WorkspaceAttentionReading
+            var emailDraftsFetched = false
             do {
                 let client = try store.herdrClient(for: target.server)
                 let result: HerdrClient.AttentionInbox = try await client.get("/api/attention")
                 let drafts: [HerdrEmailDraft.Pending]
                 do {
                     drafts = try await client.pendingEmailDrafts()
+                    emailDraftsFetched = true
                 } catch HerdrClient.Failure.http(404, _) {
                     drafts = []
+                    emailDraftsFetched = true
                 } catch {
                     drafts = attention[target.id].flatMap { $0.server == target.server ? $0.emailDrafts : nil } ?? []
                 }
@@ -207,8 +210,8 @@ struct WorkspaceApprovalReader: ViewModifier {
             guard !Task.isCancelled else { return }
             checkingAttention.remove(target.id)
             store.reconcileCI(reading)
-            store.reconcileEmailDrafts(reading)
-            if !reading.unavailable {
+            if emailDraftsFetched {
+                store.reconcileEmailDrafts(reading)
                 store.updatePendingEmailDrafts(reading.emailDrafts, for: target.id)
             }
             if attention[target.id] != reading { attention[target.id] = reading }

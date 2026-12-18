@@ -14,6 +14,11 @@ enum HerdrEmailDraft {
             self == .suggested || self == .reviewed
         }
 
+        /// Terminal states that resolve a pending draft out of Needs Attention and auto-dismiss the edit sheet.
+        var isResolved: Bool {
+            self == .sent || self == .dismissed
+        }
+
         var badgeLabel: String {
             switch self {
             case .suggested, .reviewed: "Suggested"
@@ -52,6 +57,14 @@ enum HerdrEmailDraft {
             } else {
                 createdMs = try c.decode(UInt64.self, forKey: .created_ms)
             }
+        }
+
+        private static let keyAllowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-_."))
+
+        var keyComponent: String {
+            let encodedCore = core.addingPercentEncoding(withAllowedCharacters: Self.keyAllowed) ?? core
+            let encodedAddress = address.addingPercentEncoding(withAllowedCharacters: Self.keyAllowed) ?? address
+            return "\(encodedCore)/\(encodedAddress)/\(createdMs)"
         }
 
         func encode(to encoder: Encoder) throws {
@@ -207,6 +220,13 @@ enum HerdrEmailDraft {
                 return matched.id
             }
             return gmailAccounts.first?.id
+        }
+
+        func validatedAccountID(_ candidate: String?) -> String? {
+            if let candidate, !candidate.isEmpty, gmailAccounts.contains(where: { $0.id == candidate }) {
+                return candidate
+            }
+            return preferredAccountID
         }
     }
 
@@ -366,6 +386,8 @@ enum HerdrEmailDraft {
 
     static func pathComponent(_ value: String) throws -> String {
         guard !value.isEmpty,
+              value != ".",
+              value != "..",
               let encoded = value.addingPercentEncoding(withAllowedCharacters: pathSegmentAllowed) else {
             throw HerdrClient.Failure.invalidURL
         }
@@ -384,33 +406,43 @@ enum HerdrEmailDraft {
 @MainActor final class HerdrEmailDraftCache: ObservableObject {
     struct Key: Hashable, Sendable {
         let serverID: String
+        let session: HerdrEmailDraft.Session
         let message: Int64
     }
 
     struct Entry: Equatable, Sendable {
         let session: HerdrEmailDraft.Session
         let suggestion: HerdrEmailDraft.Suggestion
+        let isFullSuggestion: Bool
     }
 
     @Published private(set) var entries: [Key: Entry] = [:]
 
-    func entry(serverID: String, message: Int64) -> Entry? {
-        entries[Key(serverID: serverID, message: message)]
+    func entry(serverID: String, session: HerdrEmailDraft.Session, message: Int64) -> Entry? {
+        entries[Key(serverID: serverID, session: session, message: message)]
     }
 
     func store(
         serverID: String,
         message: Int64,
         session: HerdrEmailDraft.Session,
-        suggestion: HerdrEmailDraft.Suggestion
+        suggestion: HerdrEmailDraft.Suggestion,
+        isFullSuggestion: Bool = true
     ) {
-        let key = Key(serverID: serverID, message: message)
-        if let existing = entries[key],
-           existing.session == session,
-           existing.suggestion.revision > suggestion.revision {
-            return
+        let key = Key(serverID: serverID, session: session, message: message)
+        let next = Entry(session: session, suggestion: suggestion, isFullSuggestion: isFullSuggestion)
+        if let existing = entries[key] {
+            if existing.suggestion.revision > suggestion.revision {
+                return
+            }
+            if existing.isFullSuggestion && !isFullSuggestion && existing.suggestion.revision >= suggestion.revision {
+                return
+            }
+            if existing == next {
+                return
+            }
         }
-        entries[key] = Entry(session: session, suggestion: suggestion)
+        entries[key] = next
     }
 
     func seed(pending drafts: [HerdrEmailDraft.Pending], serverID: String) {
@@ -419,13 +451,14 @@ enum HerdrEmailDraft {
                 serverID: serverID,
                 message: draft.message,
                 session: draft.session,
-                suggestion: draft.asSuggestion
+                suggestion: draft.asSuggestion,
+                isFullSuggestion: false
             )
         }
     }
 
-    func remove(serverID: String, message: Int64) {
-        entries[Key(serverID: serverID, message: message)] = nil
+    func remove(serverID: String, session: HerdrEmailDraft.Session, message: Int64) {
+        entries[Key(serverID: serverID, session: session, message: message)] = nil
     }
 }
 

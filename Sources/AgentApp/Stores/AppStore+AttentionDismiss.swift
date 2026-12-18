@@ -63,7 +63,7 @@ struct AttentionMark: Hashable {
     }
 
     static func emailDraft(_ draft: HerdrEmailDraft.Pending, on server: HerdrServer) -> Self {
-        Self(scope: server.id, kind: .emailDraft, item: "\(draft.message)#\(draft.revision)")
+        Self(scope: server.id, kind: .emailDraft, item: "\(draft.session.keyComponent)#\(draft.message)#\(draft.revision)")
     }
 }
 
