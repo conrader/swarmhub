@@ -3488,8 +3488,12 @@ fn retry_pending_recovery_bookkeeping(
 }
 
 fn is_antigravity_agent(agent: &Terminal) -> bool {
-    agent.template.as_deref() == Some("antigravity")
-        || agent.status.as_ref().is_some_and(|s| s.app == "antigravity")
+    agent.template.as_deref().is_some_and(|t| {
+        t == "antigravity"
+            || t == crate::runtimes::ANTIGRAVITY_TEMPLATE
+            || crate::ai_accounts::stock_template(t)
+                == Some(crate::runtimes::ANTIGRAVITY_TEMPLATE)
+    }) || agent.status.as_ref().is_some_and(|s| s.app == "antigravity")
 }
 
 /// Notes what the main bot is told about.
@@ -3696,7 +3700,7 @@ async fn watch_at(w: &Workspace, seen: &mut Seen, at: i64) {
                     && i64::try_from(agent.created_ms)
                         .ok()
                         .is_some_and(|created| {
-                            at >= created && at - created < AGY_AUTH_STARTUP_WINDOW_MS
+                            at.saturating_sub(created) < AGY_AUTH_STARTUP_WINDOW_MS
                         });
                 if in_agy_startup && at - since < AGY_AUTH_DEBOUNCE_MS {
                     continue;
@@ -7945,6 +7949,106 @@ Started the background server.\n\
             .query_row("SELECT count(*) FROM bot_flags WHERE kind='auth'", [], |r| r.get(0))
             .unwrap();
         assert_eq!(flag_count, 1, "mid-session auth expiry must alert without startup debounce");
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn agy_swarmhub_template_spawned_after_watch_snapshot_debounces_startup_auth() {
+        use std::sync::{Arc, Mutex};
+
+        let (scratch, history) = testing::journal(&["Main", "Admin"]);
+        let key = testing::session(&history, "Admin", "t1");
+        let bot = testing::bot(&history, "Admin");
+        let at = 1_000_000_i64;
+        let created_ms = (at + 50) as u64;
+        let terminals = Arc::new(Mutex::new(vec![serde_json::json!({
+            "address": "t1",
+            "created_ms": created_ms,
+            "name": bot.agent_name,
+            "state": "live",
+            "template": crate::runtimes::ANTIGRAVITY_TEMPLATE,
+            "status": {"state": "blocked", "kind": "auth", "msg": "Sign in required"},
+            "turn": 0,
+            "labels": {"swarmhub.workspace": "agent", "swarmhub.launch": key}
+        })]));
+        let killed = Arc::new(Mutex::new(Vec::new()));
+        let send_calls = Arc::new(Mutex::new(Vec::new()));
+        let socket = scratch.path().join("desk-agy-auth-swarmhub-created-after.sock");
+        let server = spawn_mock_error_core(socket.clone(), terminals.clone(), killed, send_calls);
+        let w = test_workspace(&history, socket);
+
+        let mut seen = Seen::default();
+        watch_at(&w, &mut seen, at).await;
+        watch_at(&w, &mut seen, at + AGY_AUTH_DEBOUNCE_MS - 1).await;
+
+        let auth_flags = || -> i64 {
+            history
+                .db()
+                .unwrap()
+                .query_row("SELECT count(*) FROM bot_flags WHERE kind='auth'", [], |r| r.get(0))
+                .unwrap()
+        };
+        assert_eq!(
+            auth_flags(),
+            0,
+            "swarmhub-antigravity terminal with created_ms > at must debounce startup auth"
+        );
+        assert_eq!(seen.blocked.get(&key).copied(), Some(at));
+
+        terminals.lock().unwrap()[0]["status"] = serde_json::json!({"state": "idle"});
+        watch_at(&w, &mut seen, at + AGY_AUTH_DEBOUNCE_MS).await;
+
+        assert_eq!(auth_flags(), 0);
+        assert!(!seen.blocked.contains_key(&key));
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn agy_swarmhub_template_persistent_auth_past_startup_window_alerts() {
+        use std::sync::{Arc, Mutex};
+
+        let (scratch, history) = testing::journal(&["Main", "Admin"]);
+        let key = testing::session(&history, "Admin", "t1");
+        let bot = testing::bot(&history, "Admin");
+        let at = 1_000_000_i64;
+        let created = at + 50;
+        let terminals = Arc::new(Mutex::new(vec![serde_json::json!({
+            "address": "t1",
+            "created_ms": created as u64,
+            "name": bot.agent_name,
+            "state": "live",
+            "template": crate::runtimes::ANTIGRAVITY_TEMPLATE,
+            "status": {"state": "blocked", "kind": "auth", "msg": "Sign in required"},
+            "turn": 0,
+            "labels": {"swarmhub.workspace": "agent", "swarmhub.launch": key}
+        })]));
+        let killed = Arc::new(Mutex::new(Vec::new()));
+        let send_calls = Arc::new(Mutex::new(Vec::new()));
+        let socket = scratch.path().join("desk-agy-auth-swarmhub-persistent.sock");
+        let server = spawn_mock_error_core(socket.clone(), terminals, killed, send_calls);
+        let w = test_workspace(&history, socket);
+
+        let mut seen = Seen::default();
+        watch_at(&w, &mut seen, at).await;
+
+        let auth_flags = || -> i64 {
+            history
+                .db()
+                .unwrap()
+                .query_row("SELECT count(*) FROM bot_flags WHERE kind='auth'", [], |r| r.get(0))
+                .unwrap()
+        };
+        assert_eq!(auth_flags(), 0, "first startup probe is debounced");
+
+        // Auth prompt persists past AGY_AUTH_STARTUP_WINDOW_MS -> alert fires.
+        watch_at(&w, &mut seen, created + AGY_AUTH_STARTUP_WINDOW_MS).await;
+        assert_eq!(
+            auth_flags(),
+            1,
+            "persistent auth prompt past AGY_AUTH_STARTUP_WINDOW_MS must alert"
+        );
 
         server.abort();
     }
