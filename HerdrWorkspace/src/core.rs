@@ -959,9 +959,32 @@ impl Core {
         })
     }
 
+    const AUTH_BLOCKED_GRACE: Duration = Duration::from_secs(6);
+
+    /// Transient `blocked/auth` blips happen during CLI startup (e.g. Antigravity 1.6.0
+    /// loading OAuth); only abort once `blocked/auth` persists for `AUTH_BLOCKED_GRACE`.
+    fn blocked_helper_reason(
+        status: Option<&Status>,
+        auth_blocked_since: &mut Option<Instant>,
+    ) -> Option<&'static str> {
+        let Some(status) = status.filter(|s| s.state == "blocked") else {
+            *auth_blocked_since = None;
+            return None;
+        };
+        if status.kind.as_deref() == Some("auth") {
+            let now = Instant::now();
+            let since = *auth_blocked_since.get_or_insert(now);
+            (now.duration_since(since) >= Self::AUTH_BLOCKED_GRACE)
+                .then_some("Sign in to the agent, then retry this message.")
+        } else {
+            Some("The helper terminal is blocked.")
+        }
+    }
+
     async fn deliver_codex_helper(&self, terminal: &mut Terminal, task: &str, cwd: Option<&str>) {
         let until = Instant::now() + Duration::from_secs(75);
         let mut settled: Option<String> = None;
+        let mut auth_blocked_since: Option<Instant> = None;
         let mut failures = 0;
         let reason = loop {
             if terminal.first_message.is_some() {
@@ -1025,12 +1048,8 @@ impl Core {
                 };
                 return;
             }
-            if let Some(status) = terminal.status.as_ref().filter(|s| s.state == "blocked") {
-                break if status.kind.as_deref() == Some("auth") {
-                    "Sign in to the agent, then retry this message."
-                } else {
-                    "The helper terminal is blocked."
-                };
+            if let Some(reason) = Self::blocked_helper_reason(terminal.status.as_ref(), &mut auth_blocked_since) {
+                break reason;
             }
             settled = if idle && let Some(first) = self.codex_composer(terminal, cwd).await {
                 sleep(Duration::from_secs(1)).await;
@@ -1060,6 +1079,7 @@ impl Core {
 
     async fn deliver_review_helper(&self, terminal: &mut Terminal, task: &str) {
         let until = Instant::now() + Duration::from_secs(75);
+        let mut auth_blocked_since: Option<Instant> = None;
         let mut failures = 0;
         let reason = loop {
             if terminal.first_message.is_some() {
@@ -1074,12 +1094,8 @@ impl Core {
             if Instant::now() >= until {
                 break "The helper terminal did not become ready.";
             }
-            if let Some(status) = terminal.status.as_ref().filter(|s| s.state == "blocked") {
-                break if status.kind.as_deref() == Some("auth") {
-                    "Sign in to the agent, then retry this message."
-                } else {
-                    "The helper terminal is blocked."
-                };
+            if let Some(reason) = Self::blocked_helper_reason(terminal.status.as_ref(), &mut auth_blocked_since) {
+                break reason;
             }
             if terminal.status.as_ref().is_some_and(|s| s.state == "idle") {
                 let result = self.send_terminal(terminal, task, Some("idle")).await;
@@ -3868,6 +3884,153 @@ Started background server.\n\
             LEGACY_REVIEW_TEMPLATE: "swarmhub-codex"
         }));
         assert_eq!(no_launch.template, None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn deliver_review_helper_recovers_from_transient_auth_block_and_delivers() {
+        let mut initial = terminal("blocked", 0);
+        initial["status"]["kind"] = json!("auth");
+        initial["status"]["app"] = json!("antigravity");
+        let mut agent: Terminal = serde_json::from_value(initial.clone()).unwrap();
+        let (connect, mut connections) = mpsc::unbounded_channel::<UnixStream>();
+        let server = tokio::spawn(async move {
+            let mut gets = 0usize;
+            let mut sends = 0usize;
+            while let Some(stream) = connections.recv().await {
+                let mut stream = BufReader::new(stream);
+                let mut line = String::new();
+                stream.read_line(&mut line).await.unwrap();
+                let req: Value = serde_json::from_str(&line).unwrap();
+                let result = match req["method"].as_str().unwrap() {
+                    "terminal.get" => {
+                        gets += 1;
+                        let mut snapshot = initial.clone();
+                        // Stay blocked/auth for 2 polls (~500ms), transition to starting,
+                        // blip blocked/auth once more (verifying the grace timer resets),
+                        // then settle to idle.
+                        snapshot["status"] = match gets {
+                            1..=2 | 4 => json!({"state": "blocked", "kind": "auth", "app": "antigravity"}),
+                            3 => json!({"state": "starting", "app": "antigravity"}),
+                            _ => json!({"state": "idle", "app": "antigravity"}),
+                        };
+                        snapshot
+                    }
+                    "terminal.send" => {
+                        sends += 1;
+                        assert_eq!(req["params"]["if"], "idle");
+                        assert_eq!(req["params"]["text"], PROMPT);
+                        json!({"status": "working", "started": true, "turn": 1})
+                    }
+                    other => panic!("unexpected RPC {other}"),
+                };
+                let reply = json!({"jsonrpc": "2.0", "id": req["id"], "result": result});
+                stream.get_mut().write_all(format!("{reply}\n").as_bytes()).await.unwrap();
+            }
+            (gets, sends)
+        });
+        CONNECTIONS.scope(connect, Core(PathBuf::new()).deliver_review_helper(&mut agent, PROMPT)).await;
+        let (gets, sends) = server.await.unwrap();
+        assert_eq!(gets, 5);
+        assert_eq!(sends, 1);
+        let msg = agent.first_message.as_ref().unwrap();
+        assert!(msg.sent);
+        assert_eq!(msg.reason, None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn deliver_review_helper_aborts_on_persistent_auth_block_after_grace() {
+        let mut initial = terminal("blocked", 0);
+        initial["status"]["kind"] = json!("auth");
+        initial["status"]["app"] = json!("antigravity");
+        let mut agent: Terminal = serde_json::from_value(initial.clone()).unwrap();
+        let (connect, mut connections) = mpsc::unbounded_channel::<UnixStream>();
+        let server = tokio::spawn(async move {
+            let mut gets = 0usize;
+            while let Some(stream) = connections.recv().await {
+                let mut stream = BufReader::new(stream);
+                let mut line = String::new();
+                stream.read_line(&mut line).await.unwrap();
+                let req: Value = serde_json::from_str(&line).unwrap();
+                let result = match req["method"].as_str().unwrap() {
+                    "terminal.get" => {
+                        gets += 1;
+                        initial.clone()
+                    }
+                    "terminal.send" => panic!("must not type into an auth screen"),
+                    other => panic!("unexpected RPC {other}"),
+                };
+                let reply = json!({"jsonrpc": "2.0", "id": req["id"], "result": result});
+                stream.get_mut().write_all(format!("{reply}\n").as_bytes()).await.unwrap();
+            }
+            gets
+        });
+        CONNECTIONS.scope(connect, Core(PathBuf::new()).deliver_review_helper(&mut agent, PROMPT)).await;
+        let gets = server.await.unwrap();
+        assert!(gets >= 24, "expected ~6s of 250ms polls before aborting, got {gets}");
+        let msg = agent.first_message.as_ref().unwrap();
+        assert!(!msg.sent);
+        assert_eq!(msg.reason.as_deref(), Some("Sign in to the agent, then retry this message."));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn deliver_review_helper_aborts_immediately_on_non_auth_block() {
+        let mut initial = terminal("blocked", 0);
+        initial["status"]["kind"] = json!("prompt");
+        let mut agent: Terminal = serde_json::from_value(initial).unwrap();
+        let (connect, connections) = mpsc::unbounded_channel::<UnixStream>();
+        drop(connections);
+        CONNECTIONS.scope(connect, Core(PathBuf::new()).deliver_review_helper(&mut agent, PROMPT)).await;
+        let msg = agent.first_message.as_ref().unwrap();
+        assert!(!msg.sent);
+        assert_eq!(msg.reason.as_deref(), Some("The helper terminal is blocked."));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn deliver_codex_helper_tolerates_transient_auth_block_then_delivers() {
+        let mut initial = terminal("blocked", 0);
+        initial["template"] = json!("codex");
+        initial["status"]["kind"] = json!("auth");
+        initial["status"]["app"] = json!("codex");
+        let mut agent: Terminal = serde_json::from_value(initial.clone()).unwrap();
+        let (connect, mut connections) = mpsc::unbounded_channel::<UnixStream>();
+        let server = tokio::spawn(async move {
+            let mut gets = 0usize;
+            let mut sends = 0usize;
+            while let Some(stream) = connections.recv().await {
+                let mut stream = BufReader::new(stream);
+                let mut line = String::new();
+                stream.read_line(&mut line).await.unwrap();
+                let req: Value = serde_json::from_str(&line).unwrap();
+                let result = match req["method"].as_str().unwrap() {
+                    "terminal.get" => {
+                        gets += 1;
+                        let mut snapshot = initial.clone();
+                        snapshot["status"] = if gets <= 2 {
+                            json!({"state": "blocked", "kind": "auth", "app": "codex"})
+                        } else {
+                            json!({"state": "idle", "app": "codex"})
+                        };
+                        snapshot
+                    }
+                    "terminal.read" => json!({"text": CODEX_WELCOME, "complete": true}),
+                    "terminal.send" => {
+                        sends += 1;
+                        json!({"status": "working", "started": true, "turn": 1})
+                    }
+                    other => panic!("unexpected RPC {other}"),
+                };
+                let reply = json!({"jsonrpc": "2.0", "id": req["id"], "result": result});
+                stream.get_mut().write_all(format!("{reply}\n").as_bytes()).await.unwrap();
+            }
+            (gets, sends)
+        });
+        CONNECTIONS.scope(connect, Core(PathBuf::new()).deliver_codex_helper(&mut agent, PROMPT, None)).await;
+        let (gets, sends) = server.await.unwrap();
+        assert!(gets >= 3);
+        assert_eq!(sends, 1);
+        let msg = agent.first_message.as_ref().unwrap();
+        assert!(msg.sent);
+        assert_eq!(msg.reason, None);
     }
 }
 
