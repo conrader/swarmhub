@@ -936,6 +936,7 @@ private final class FastHistoryProtocol: URLProtocol, @unchecked Sendable {
 
     // Reopen fresh store with ZERO network requests: cached messages & exchange card are available immediately!
     let reopened = makeFastStore(host: host, directory: dir)
+    await reopened.waitForHistoryCacheLoad()
     let cached = try #require(reopened.chats["b1"])
     #expect(cached.loaded == true)
     #expect(cached.session == SessionRef(core: "c1", address: "t1", createdMs: 10))
@@ -947,6 +948,7 @@ private final class FastHistoryProtocol: URLProtocol, @unchecked Sendable {
 
     // Different pairing token must NOT see this pairing's cached chat history.
     let otherPairing = makeFastStore(host: host, directory: dir, token: String(repeating: "a", count: 64))
+    await otherPairing.waitForHistoryCacheLoad()
     #expect(otherPairing.chats["b1"] == nil)
 }
 
@@ -1018,11 +1020,13 @@ private final class FastHistoryProtocol: URLProtocol, @unchecked Sendable {
 
     FastHistoryProtocol.install(host: host) { req in
         guard req.url?.path == "/api/history/c/t1/1" else { return (404, "{}") }
-        switch req.url?.query {
+        let items = URLComponents(url: req.url!, resolvingAgainstBaseURL: false)?.queryItems ?? []
+        let before = items.first(where: { $0.name == "before" })?.value
+        switch before {
         case nil: return (200, pageLatest)
-        case "before=81": return (200, pageBefore81)
-        case "before=61": return (200, pageBefore61)
-        case "before=41": return (200, pageBefore41)
+        case "81": return (200, pageBefore81)
+        case "61": return (200, pageBefore61)
+        case "41": return (200, pageBefore41)
         default: return (200, #"{"items":[],"before":null}"#)
         }
     }
@@ -1049,6 +1053,110 @@ private final class FastHistoryProtocol: URLProtocol, @unchecked Sendable {
     // Calling backfill again for the same session is a no-op (no extra network calls).
     await store.backfillInitialHistory(bot, in: connection, targetVisibleCount: 80, maxPages: 3)
     #expect(FastHistoryProtocol.recordedPaths(host: host).count == countAfterFirstBackfill)
+}
+
+@MainActor @Test func sessionResolutionPrefersLiveSessionAndLatestSessionOverStaleCachedSession() async throws {
+    let host = "session-priority-\(UUID().uuidString.lowercased()).test"
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent("session-priority-\(UUID().uuidString)")
+    defer { try? FileManager.default.removeItem(at: dir) }
+
+    let staleSession = SessionRef(core: "c1", address: "old-addr", createdMs: 100)
+    let latestSession = SessionRef(core: "c1", address: "latest-addr", createdMs: 200)
+    let liveSession = SessionRef(core: "c1", address: "live-addr", createdMs: 300)
+
+    let botWithOldCache = Bot(
+        id: "b1", name: "Jarvis", agentName: "jarvis-1", main: true,
+        template: "codex", model: "", instructions: ""
+    )
+    let botWithLatest = Bot(
+        id: "b1", name: "Jarvis", agentName: "jarvis-1", main: true,
+        template: "codex", model: "", instructions: "", latestSession: latestSession
+    )
+
+    FastHistoryProtocol.install(host: host) { req in
+        switch req.url?.path {
+        case "/api/workspace":
+            return (200, #"{"core":"c1","agents":[{"address":"old-addr","name":"jarvis-1","state":"live","created_ms":100}],"templates":[]}"#)
+        case "/api/history/c1/old-addr/100":
+            return (200, #"{"items":[{"id":1,"kind":"reply","state":"sent","text":"Stale old message","at_ms":100}],"before":null}"#)
+        case "/api/history/c1/latest-addr/200":
+            return (200, #"{"items":[{"id":2,"kind":"reply","state":"sent","text":"Fresh latestSession message","at_ms":200}],"before":null}"#)
+        case "/api/history/c1/live-addr/300":
+            return (200, #"{"items":[{"id":3,"kind":"reply","state":"sent","text":"Fresh liveSession message","at_ms":300}],"before":null}"#)
+        default:
+            return (404, "{}")
+        }
+    }
+
+    // Seed disk cache with the stale old session.
+    let firstStore = makeFastStore(host: host, directory: dir)
+    await firstStore.loadChat(botWithOldCache, in: firstStore.connectionID)
+    await firstStore.waitForHistoryCacheWrites()
+    #expect(firstStore.chats["b1"]?.session == staleSession)
+
+    // Reopen fresh store: disk cache loads staleSession, but bot now reports newer latestSession.
+    let reopened = makeFastStore(host: host, directory: dir)
+    await reopened.waitForHistoryCacheLoad()
+    #expect(reopened.chats["b1"]?.session == staleSession)
+    #expect(reopened.preferredSession(for: botWithLatest) == latestSession)
+
+    // Reconcile at T=0s immediately drops stale messages and switches to latestSession (never flashing old messages).
+    let reconciled = reopened.reconcileSessionIfNeeded(for: botWithLatest, in: reopened.connectionID)
+    #expect(reconciled == latestSession)
+    #expect(reopened.chats["b1"]?.session == latestSession)
+    #expect(reopened.chats["b1"]?.lines.isEmpty == true)
+
+    // loadChat fetches latestSession with limit=60&markup=0 and zero /api/profiles calls.
+    await reopened.loadChat(botWithLatest, in: reopened.connectionID)
+    #expect(reopened.chats["b1"]?.lines.map(\.text) == ["Fresh latestSession message"])
+    let pathsAfterLatest = FastHistoryProtocol.recordedPaths(host: host)
+    #expect(!pathsAfterLatest.contains("/api/profiles"))
+    #expect(pathsAfterLatest.contains(where: { $0.hasPrefix("/api/history/c1/latest-addr/200?") && $0.contains("limit=60") && $0.contains("markup=0") }))
+
+    // When a live agent exists in workspace, liveSession takes priority over both bot.latestSession and cached chat.session.
+    let liveRoster = try WorkspaceAPI.decoder.decode(
+        Workspace.self,
+        from: Data(#"{"core":"c1","agents":[{"address":"live-addr","name":"jarvis-1","state":"live","created_ms":300}],"templates":[]}"#.utf8)
+    )
+    reopened.activate(try #require(reopened.api), workspace: liveRoster)
+    #expect(reopened.preferredSession(for: botWithLatest) == liveSession)
+    await reopened.loadChat(botWithLatest, in: reopened.connectionID)
+    #expect(reopened.chats["b1"]?.session == liveSession)
+    #expect(reopened.chats["b1"]?.lines.map(\.text) == ["Fresh liveSession message"])
+}
+
+@MainActor @Test func deltaAfterMergeAppendsNewItemsAndHandlesOlderServerDuplicatesIdempotently() async throws {
+    var chat = MobileStore.Chat()
+    chat.botName = "Jarvis"
+    let session = SessionRef(core: "c1", address: "t1", createdMs: 1)
+    chat.select(session)
+
+    let item1 = HistoryPage.Item(id: 10, kind: "task", state: "sent", text: "Hello", atMs: 100)
+    let item2 = HistoryPage.Item(id: 11, kind: "reply", state: "sent", text: "Hi there", atMs: 200)
+    chat.apply(HistoryPage(items: [item1, item2], before: 10))
+    chat.loaded = true
+    #expect(chat.newestHistoryID == 11)
+    #expect(chat.before == 10)
+    #expect(chat.lines.map(\.text) == ["Hello", "Hi there"])
+
+    // Empty delta leaves lines/before untouched.
+    chat.applyDelta(HistoryPage(items: [], before: nil), after: 11)
+    #expect(chat.lines.map(\.text) == ["Hello", "Hi there"])
+    #expect(chat.before == 10)
+
+    // Older server ignoring `after=11` returns duplicates (10, 11) + one new item (12):
+    // merge is idempotent, appends only item 12, and preserves `before`.
+    let item3 = HistoryPage.Item(id: 12, kind: "reply", state: "sent", text: "Follow-up", atMs: 300)
+    chat.applyDelta(HistoryPage(items: [item1, item2, item3], before: 10), after: 11)
+    #expect(chat.lines.map(\.id) == ["h10", "h11", "h12"])
+    #expect(chat.lines.map(\.text) == ["Hello", "Hi there", "Follow-up"])
+    #expect(chat.newestHistoryID == 12)
+    #expect(chat.before == 10)
+
+    // Re-applying the exact same duplicate payload is a clean no-op.
+    let linesBefore = chat.lines
+    chat.applyDelta(HistoryPage(items: [item1, item2, item3], before: 10), after: 12)
+    #expect(chat.lines == linesBefore)
 }
 
 @Test func standingRulesBlockStripsCleanlyFromPersonTurnsAndExchanges() throws {

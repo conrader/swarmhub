@@ -79,14 +79,29 @@ struct RootView: View {
         } message: {
             Text("This replaces the server this iPhone is connected to with \(store.pendingPairing?.address.host ?? "the one in the code").")
         }
-        .task(id: phase) {
+        .task(id: RefreshLoopKey(active: phase == .active && store.connected, chatOpen: store.isChatOpen)) {
             guard phase == .active, store.connected else { return }
-            // While the app is open, the list, missions and approvals stay current.
+            if store.isChatOpen {
+                // While a ChatView is pushed, pause the heavy 10s fleet + /helpers fan-out so
+                // chat fetches never compete for connections; do only a light periodic sync.
+                while !Task.isCancelled {
+                    try? await Task.sleep(for: .seconds(30))
+                    guard !Task.isCancelled else { break }
+                    await store.refresh(in: store.connectionID, lightweight: true)
+                }
+                return
+            }
+            // While the app is open on list/tabs, the list, missions and approvals stay current.
             while !Task.isCancelled {
                 await store.refresh(in: store.connectionID)
                 // Sooner after a failed refresh, so a short drop is over before the banner would show.
                 try? await Task.sleep(for: .seconds(store.health.failuresInARow > 0 ? 5 : 10))
             }
         }
+    }
+
+    private struct RefreshLoopKey: Equatable {
+        let active: Bool
+        let chatOpen: Bool
     }
 }

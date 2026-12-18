@@ -34,6 +34,8 @@ import SwiftUI
     }
 
     private(set) var chats: [String: Chat] = [:]
+    private(set) var activeChatBotIDs: Set<String> = []
+    var isChatOpen: Bool { !activeChatBotIDs.isEmpty }
     private(set) var heldBursts: [String: HeldBurst] = [:]
     private(set) var stoppingBots: Set<String> = []
     @ObservationIgnored var burstQuiet: Duration = ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil ? .zero : .seconds(5)
@@ -97,6 +99,7 @@ import SwiftUI
         heldBurstTimers.removeAll()
         heldBursts.removeAll()
         chats.removeAll()
+        activeChatBotIDs.removeAll()
         failedSendBots.removeAll()
         localActivityByBot.removeAll()
         cachedProfiles = nil
@@ -158,19 +161,45 @@ import SwiftUI
         let cache = historyCaches[cacheFile] ?? ChatHistoryCache(file: cacheFile)
         historyCaches[cacheFile] = cache
         historyCache = cache
-        cache.load()
-        restoreHistoryCache(cache)
+        let epoch = connectionID
+        cache.loadAsync { [weak self, weak cache] decoded in
+            guard let self, let cache, self.historyCache === cache, self.connectionID == epoch else { return }
+            self.restoreHistoryCache(decoded)
+        }
     }
 
-    private func restoreHistoryCache(_ cache: ChatHistoryCache) {
-        for (id, saved) in cache.entries {
+    private func restoreHistoryCache(_ entries: [String: ChatHistoryCache.SavedBot]) {
+        var changed = false
+        for (id, saved) in entries {
+            // Never overwrite a chat that has already loaded fresh server data or has a newer known session.
+            if let existing = chats[id], existing.loaded { continue }
+            if let bot = bots.first(where: { $0.id == id }),
+               let authoritative = authoritativeSession(for: bot),
+               authoritative != saved.session {
+                continue
+            }
             var chat = chats[id] ?? Chat()
             if chat.session == nil || chat.session == saved.session {
                 chat.applyCached(saved)
                 chats[id] = chat
+                changed = true
             }
         }
-        syncChatListState()
+        if changed {
+            syncChatListState()
+        }
+    }
+
+    func waitForHistoryCacheLoad() async {
+        await historyCache?.waitForLoad()
+    }
+
+    func chatDidAppear(_ botID: String) {
+        activeChatBotIDs.insert(botID)
+    }
+
+    func chatDidDisappear(_ botID: String) {
+        activeChatBotIDs.remove(botID)
     }
 
     private func saveHistoryCache(_ chat: Chat, for id: String) {
@@ -382,7 +411,7 @@ import SwiftUI
 
     // MARK: Reading
 
-    func refresh(in connection: UUID) async {
+    func refresh(in connection: UUID, lightweight: Bool = false) async {
         guard !Task.isCancelled, api(for: connection) != nil else { return }
         if let active = activeRefresh, active.connection == connection {
             await active.task.value
@@ -390,7 +419,7 @@ import SwiftUI
         }
         let task = Task<Void, Never> { [weak self] in
             guard let self else { return }
-            await self.performRefresh(in: connection)
+            await self.performRefresh(in: connection, lightweight: lightweight)
         }
         activeRefresh = (connection, task)
         await task.value
@@ -399,7 +428,7 @@ import SwiftUI
         }
     }
 
-    private func performRefresh(in connection: UUID) async {
+    private func performRefresh(in connection: UUID, lightweight: Bool = false) async {
         guard !Task.isCancelled, let api = api(for: connection) else { return }
         retryChatStorage(in: connection)
         func current() -> Bool { connection == connectionID && !Task.isCancelled }
@@ -409,9 +438,36 @@ import SwiftUI
         startedHealth.began(at: .now)
         if health != startedHealth { health = startedHealth }
         do {
+            if lightweight {
+                async let directory = api.bots()
+                let wsGeneration = workspaceGeneration
+                async let agents = api.workspace(codejobs: false)
+
+                let found = try await directory
+                guard current() else { return }
+                let orderedBots = Self.ordered(found.bots, main: found.main)
+                var okHealth = health
+                okHealth.succeeded(at: .now)
+                if health != okHealth { health = okHealth }
+
+                let nextWorkspace = try? await agents
+                guard current() else { return }
+                if bots != orderedBots { bots = orderedBots }
+                if mainBot != found.main { mainBot = found.main }
+                if problem != nil { problem = nil }
+                if let nextWorkspace, wsGeneration == workspaceGeneration, workspace != nextWorkspace {
+                    workspaceGeneration &+= 1
+                    workspace = nextWorkspace
+                    clearIdleStopProblems(in: connection)
+                }
+                invalidateStaleCachedSessions()
+                rebuildListSnapshot(now: .now)
+                return
+            }
+
             async let directory = api.bots()
             async let pending = api.approvals()
-            async let feed = api.botHistory(bot: "", after: nil, limit: 1)
+            async let feed = api.botHistory(bot: "", after: nil, limit: 1, compact: false)
             let wsGeneration = workspaceGeneration
             async let agents = api.workspace(codejobs: true)
             async let arrangement = api.layout()
@@ -464,7 +520,7 @@ import SwiftUI
 
             let nextWorkspace = try? await agents
             let nextHelperLists: [String: HelperList]?
-            if let nextWorkspace {
+            if let nextWorkspace, !isChatOpen {
                 nextHelperLists = await Self.helpers(of: orderedBots, in: nextWorkspace, api: api)
             } else {
                 nextHelperLists = nil
@@ -493,6 +549,7 @@ import SwiftUI
                 clearIdleStopProblems(in: connection)
             }
             if let nextHelperLists, helperLists != nextHelperLists { helperLists = nextHelperLists }
+            invalidateStaleCachedSessions()
             rebuildListSnapshot(now: .now)
         } catch WorkspaceAPI.Failure.unreachable(_) {
             guard current() else { return }
@@ -616,6 +673,53 @@ import SwiftUI
     private func liveSession(of bot: Bot, in workspace: Workspace?) -> SessionRef? {
         guard let workspace, let agent = Self.liveAgent(of: bot, in: workspace) else { return nil }
         return SessionRef(core: workspace.core, address: agent.address, createdMs: agent.createdMs)
+    }
+
+    /// Authoritative server-known session for `bot` (live agent first, then `bot.latestSession` from `/api/bots`).
+    private func authoritativeSession(for bot: Bot) -> SessionRef? {
+        if let live = liveSession(of: bot, in: workspace) { return live }
+        let currentBot = bots.first(where: { $0.id == bot.id }) ?? bot
+        return currentBot.latestSession ?? bot.latestSession
+    }
+
+    /// Resolves the target session in strict priority order:
+    /// `liveSession` -> `bot.latestSession` -> cached `chats[bot.id]?.session`.
+    func preferredSession(for bot: Bot) -> SessionRef? {
+        authoritativeSession(for: bot) ?? chats[bot.id]?.session
+    }
+
+    /// Immediately switches a stale cached chat to a newer known `liveSession` or `bot.latestSession` at T=0s
+    /// so old session messages never flash while the fresh history request is in flight.
+    @discardableResult
+    func reconcileSessionIfNeeded(for bot: Bot, in connection: UUID) -> SessionRef? {
+        guard connection == connectionID else { return nil }
+        guard let target = authoritativeSession(for: bot) else { return chats[bot.id]?.session }
+        if var chat = chats[bot.id], chat.session != target {
+            noticeReads[bot.id] = nil
+            backfilledSessions.removeValue(forKey: bot.id)
+            chat.botName = bot.name
+            chat.select(target)
+            chat.clearStopProblem()
+            chat.problem = nil
+            chats[bot.id] = chat
+            syncChatListState()
+        }
+        return target
+    }
+
+    private func invalidateStaleCachedSessions() {
+        for bot in bots {
+            guard let target = authoritativeSession(for: bot),
+                  var chat = chats[bot.id],
+                  chat.session != target else { continue }
+            noticeReads[bot.id] = nil
+            backfilledSessions.removeValue(forKey: bot.id)
+            chat.botName = bot.name
+            chat.select(target)
+            chat.clearStopProblem()
+            chat.problem = nil
+            chats[bot.id] = chat
+        }
     }
 
     func isStopping(_ bot: Bot) -> Bool {
@@ -759,10 +863,13 @@ import SwiftUI
         api: WorkspaceAPI,
         connection: UUID,
         preferCachedWorkspace: Bool = false,
-        allowCachedProfiles: Bool = false
+        allowCachedProfiles: Bool = false,
+        allowProfilesFallback: Bool = true
     ) async throws -> SessionRef? {
         if preferCachedWorkspace, let existing = workspace {
             if let live = liveSession(of: bot, in: existing) { return live }
+            if let latest = bots.first(where: { $0.id == bot.id })?.latestSession ?? bot.latestSession { return latest }
+            guard allowProfilesFallback else { return nil }
             let profiles = try await fetchProfiles(api: api, connection: connection, forceRefresh: !allowCachedProfiles)
             guard connection == connectionID, !Task.isCancelled else { throw CancellationError() }
             return Self.profile(of: bot, in: profiles)?.sessions.first
@@ -770,6 +877,8 @@ import SwiftUI
         let roster = try await api.workspace()
         guard connection == connectionID, !Task.isCancelled else { throw CancellationError() }
         if let live = liveSession(of: bot, in: roster) { return live }
+        if let latest = bots.first(where: { $0.id == bot.id })?.latestSession ?? bot.latestSession { return latest }
+        guard allowProfilesFallback else { return nil }
         let profiles = try await fetchProfiles(api: api, connection: connection, forceRefresh: !allowCachedProfiles)
         guard connection == connectionID, !Task.isCancelled else { throw CancellationError() }
         return Self.profile(of: bot, in: profiles)?.sessions.first
@@ -781,11 +890,13 @@ import SwiftUI
         chatReads[bot.id] = read
         func current() -> Bool { !Task.isCancelled && chatReads[bot.id] == read }
         do {
+            // Strict priority: liveSession -> bot.latestSession -> cached chat.session -> fallback resolveSession().
             let session: SessionRef?
-            if let chat = chats[bot.id], chat.loaded || chat.session != nil { session = chat.session }
-            else if let live = liveSession(of: bot, in: workspace) { session = live }
-            else if let cached = freshCachedProfiles().flatMap({ Self.profile(of: bot, in: $0)?.sessions.first }) { session = cached }
-            else {
+            if let authoritative = reconcileSessionIfNeeded(for: bot, in: connection) {
+                session = authoritative
+            } else if let cached = freshCachedProfiles().flatMap({ Self.profile(of: bot, in: $0)?.sessions.first }) {
+                session = cached
+            } else {
                 session = try await resolveSession(
                     bot,
                     api: api,
@@ -795,8 +906,49 @@ import SwiftUI
                 )
             }
             guard current() else { return }
+
+            // If a newly resolved session differs from cached state, switch immediately before awaiting history.
+            if let existing = chats[bot.id], existing.session != session {
+                var switched = existing
+                noticeReads[bot.id] = nil
+                backfilledSessions.removeValue(forKey: bot.id)
+                switched.botName = bot.name
+                switched.select(session)
+                chats[bot.id] = switched
+                syncChatListState()
+            }
+
+            let deltaAfter: Int?
+            if let session, let existing = chats[bot.id], existing.session == session, existing.loaded,
+               let newest = existing.newestHistoryID {
+                if let pendingID = existing.oldestPendingTaskID {
+                    deltaAfter = pendingID > 1 ? pendingID - 1 : nil
+                } else {
+                    deltaAfter = newest
+                }
+            } else {
+                deltaAfter = nil
+            }
+
             let page: HistoryPage?
-            if let session { page = try await api.history(session) } else { page = nil }
+            if let session {
+                if let deltaAfter {
+                    page = try await api.history(
+                        session,
+                        after: Int64(deltaAfter),
+                        limit: Self.initialVisibleMessageTarget,
+                        markup: false
+                    )
+                } else {
+                    page = try await api.history(
+                        session,
+                        limit: Self.initialVisibleMessageTarget,
+                        markup: false
+                    )
+                }
+            } else {
+                page = nil
+            }
             guard current() else { return }
             var chat = chats[bot.id] ?? Chat()
             chat.botName = bot.name
@@ -805,7 +957,13 @@ import SwiftUI
                 backfilledSessions.removeValue(forKey: bot.id)
             }
             chat.select(session)
-            if let page { chat.apply(page) }
+            if let page {
+                if let deltaAfter {
+                    chat.applyDelta(page, after: deltaAfter)
+                } else {
+                    chat.apply(page)
+                }
+            }
             chat.loaded = true
             if chat.hasStopProblem {
                 if chat.clearStopProblemWhenIdle && !isBotWorking(bot, in: connection) {
@@ -828,7 +986,8 @@ import SwiftUI
     }
 
     /// Backfills additional history pages after first paint so each bot opens with a generous
-    /// message window (e.g. 60+ visible lines) instead of a single 30-row server page.
+    /// message window (e.g. 60+ visible lines) when talking to an older 30-row server.
+    /// Skips immediately when the initial `limit=60` fetch already returned the tail or reached the start.
     func backfillInitialHistory(
         _ bot: Bot,
         in connection: UUID,
@@ -839,6 +998,7 @@ import SwiftUI
               let initial = chats[bot.id], initial.loaded, let session = initial.session else { return }
         guard backfilledSessions[bot.id] != session else { return }
         backfilledSessions[bot.id] = session
+        guard initial.before != nil, initial.lines.count < targetVisibleCount else { return }
 
         var pagesFetched = 0
         while pagesFetched < maxPages, !Task.isCancelled, connection == connectionID {
@@ -855,28 +1015,52 @@ import SwiftUI
         }
     }
 
-    /// The visible transcript can keep polling its cached destination during a slow roster read.
-    func refreshChatIdentity(_ bot: Bot, in connection: UUID) async {
+    /// Reconciles the open chat's session identity without stalling first paint.
+    func refreshChatIdentity(_ bot: Bot, in connection: UUID, allowProfilesFallback: Bool = true) async {
         guard let api = api(for: connection), let previous = chats[bot.id], previous.loaded || previous.session != nil else { return }
         let read = UUID()
         identityReads[bot.id] = read
         do {
-            let session = try await resolveSession(bot, api: api, connection: connection)
+            let session = try await resolveSession(
+                bot,
+                api: api,
+                connection: connection,
+                allowProfilesFallback: allowProfilesFallback
+            )
             guard !Task.isCancelled, identityReads[bot.id] == read, var chat = chats[bot.id],
-                  chat.session == previous.session, chat.session != session else { return }
+                  chat.session == previous.session else { return }
+            // When profiles fallback is skipped and no live/latest session was reported, keep the known session.
+            guard let resolved = session ?? (allowProfilesFallback ? nil : previous.session),
+                  chat.session != resolved else {
+                if allowProfilesFallback, session == nil, chat.session != nil {
+                    chatReads[bot.id] = nil
+                    noticeReads[bot.id] = nil
+                    backfilledSessions.removeValue(forKey: bot.id)
+                    chat.botName = bot.name
+                    chat.select(nil)
+                    chat.loaded = true
+                    chat.clearStopProblem()
+                    chat.problem = nil
+                    chats[bot.id] = chat
+                    syncChatListState()
+                    save(chat, for: bot.id, immediately: false)
+                    saveHistoryCache(chat, for: bot.id)
+                }
+                return
+            }
             chatReads[bot.id] = nil
             noticeReads[bot.id] = nil
             backfilledSessions.removeValue(forKey: bot.id)
             chat.botName = bot.name
-            chat.select(session)
-            chat.loaded = session == nil
+            chat.select(resolved)
+            chat.loaded = false
             chat.clearStopProblem()
             chat.problem = nil
             chats[bot.id] = chat
             syncChatListState()
             save(chat, for: bot.id, immediately: false)
             saveHistoryCache(chat, for: bot.id)
-            if session != nil { await loadChat(bot, in: connection) }
+            await loadChat(bot, in: connection)
         } catch { /* Continue reading the last known session. */ }
     }
 
@@ -884,11 +1068,15 @@ import SwiftUI
         guard let api = api(for: connection), chats[bot.id]?.loaded == true else { return }
         let read = UUID()
         noticeReads[bot.id] = read
-        guard let feed = try? await api.botHistory(bot: bot.id, limit: 150),
+        let afterCursor = chats[bot.id]?.lastNoticeID.map(Int64.init)
+        guard let feed = try? await api.botHistory(bot: bot.id, after: afterCursor, limit: 150, compact: true),
               !Task.isCancelled, noticeReads[bot.id] == read, var chat = chats[bot.id] else { return }
         chat.botName = bot.name
         chat.applyNotices(feed.items, cards: feed.cards, botID: bot.id)
-        if let newest = feed.items.last?.id { chat.readTarget = max(chat.readTarget ?? 0, newest) }
+        if let newest = feed.items.map(\.id).max() {
+            chat.lastNoticeID = max(chat.lastNoticeID ?? 0, newest)
+            chat.readTarget = max(chat.readTarget ?? 0, newest)
+        }
         if chats[bot.id] != chat {
             chats[bot.id] = chat
             syncChatListState()

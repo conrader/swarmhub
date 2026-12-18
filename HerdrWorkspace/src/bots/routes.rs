@@ -133,6 +133,9 @@ fn directory(db: &rusqlite::Connection) -> rusqlite::Result<Value> {
         view["open_exchanges"] = waiting.into();
         let agents = bot_agents.get(&bot.id).map(Vec::as_slice).unwrap_or(&[]);
         view["last"] = last_line(db, bot, agents)?;
+        if let Some(session) = latest_session(db, bot, agents)? {
+            view["latest_session"] = session;
+        }
         view["warnings"] = json!(warnings.iter().filter(|w| w.bot == bot.id).collect::<Vec<_>>());
         view["quota_fallback"] = super::quota_fallback::view(db, &bot.id)?.unwrap_or(Value::Null);
         if crate::bot_agent_settings::for_bot(db, &bot.id)?.document_read_only {
@@ -299,6 +302,88 @@ fn newest_said_for_agent(
         Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?))
     })
     .optional()
+}
+
+/// Newest non-helper session `(id, core_id, address, created_ms)` in `journal` for one candidate `agent` name of `bot`.
+fn newest_session_for_agent(
+    db: &rusqlite::Connection,
+    agent: &str,
+    bot_id: &str,
+) -> rusqlite::Result<Option<(i64, String, String, u64)>> {
+    use rusqlite::OptionalExtension;
+    let launch: Option<(i64, String, String, u64)> = db
+        .prepare_cached(
+            "SELECT j.id, j.core_id, j.address, j.created_ms
+             FROM journal j
+             WHERE j.agent = ?1
+               AND j.launch_key IS NOT NULL
+               AND j.address IS NOT NULL
+               AND j.created_ms IS NOT NULL
+               AND (j.parent_bot_id IS NULL OR j.parent_bot_id = ?2)
+               AND NOT EXISTS (SELECT 1 FROM helpers h WHERE h.launch = j.id)
+             ORDER BY j.id DESC
+             LIMIT 1",
+        )?
+        .query_row(rusqlite::params![agent, bot_id], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+        })
+        .optional()?;
+    if launch.is_some() {
+        return Ok(launch);
+    }
+    db.prepare_cached(
+        "SELECT j.id, j.core_id, j.address, j.created_ms
+         FROM journal j
+         WHERE j.agent = ?1
+           AND j.kind IN ('task', 'reply')
+           AND j.address IS NOT NULL
+           AND j.created_ms IS NOT NULL
+           AND (j.parent_bot_id IS NULL OR j.parent_bot_id = ?2)
+           AND NOT EXISTS (SELECT 1 FROM helpers h WHERE h.launch = j.id)
+           AND (j.reply_for IS NULL OR NOT EXISTS (
+               SELECT 1 FROM journal hl
+               WHERE hl.launch_key = j.reply_for
+                 AND (EXISTS (SELECT 1 FROM helpers h WHERE h.launch = hl.id)
+                      OR (hl.parent_bot_id IS NOT NULL AND hl.parent_bot_id != ?2))
+           ))
+           AND NOT EXISTS (
+               SELECT 1 FROM journal hl
+               WHERE hl.agent = j.agent
+                 AND hl.launch_key IS NOT NULL
+                 AND hl.core_id = j.core_id
+                 AND hl.address = j.address
+                 AND hl.created_ms = j.created_ms
+                 AND (EXISTS (SELECT 1 FROM helpers h WHERE h.launch = hl.id)
+                      OR (hl.parent_bot_id IS NOT NULL AND hl.parent_bot_id != ?2))
+           )
+         ORDER BY j.id DESC
+         LIMIT 1",
+    )?
+    .query_row(rusqlite::params![agent, bot_id], |row| {
+        Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+    })
+    .optional()
+}
+
+/// The bot's newest non-helper session, returned as `latest_session` on `GET /api/bots`
+/// so clients can resolve the current session without an extra `/api/profiles` round-trip.
+fn latest_session(
+    db: &rusqlite::Connection,
+    bot: &Bot,
+    agents: &[String],
+) -> rusqlite::Result<Option<Value>> {
+    let mut best: Option<(i64, String, String, u64)> = None;
+    let fallback = std::slice::from_ref(&bot.agent_name);
+    for agent in if agents.is_empty() { fallback } else { agents } {
+        if let Some(row) = newest_session_for_agent(db, agent, &bot.id)? {
+            if best.as_ref().is_none_or(|cur| row.0 > cur.0) {
+                best = Some(row);
+            }
+        }
+    }
+    Ok(best.map(|(_, core, address, created_ms)| {
+        json!({"core": core, "address": address, "created_ms": created_ms})
+    }))
 }
 
 /// The newest line of the bot's conversation for the phone's list: what its agent was told or answered, or the
@@ -779,50 +864,66 @@ struct HistoryQuery {
     limit: Option<usize>,
     #[serde(default)]
     include_person: Option<String>,
+    #[serde(default)]
+    compact: Option<String>,
 }
 
 async fn history(State(w): State<Workspace>, Query(query): Query<HistoryQuery>) -> Response {
-    crate::history_http::read(&w.history, move |db| {
-        let limit = query.limit.unwrap_or(PAGE).clamp(1, 500);
-        let bot = query.bot.map(|bot| bot.to_ascii_lowercase());
-        let include_person = query
-            .include_person
+    crate::history_http::read(&w.history, move |db| history_payload(db, &query))
+        .await
+        .map(|body| Json(body).into_response())
+        .unwrap_or_else(IntoResponse::into_response)
+}
+
+fn history_payload(db: &rusqlite::Connection, query: &HistoryQuery) -> rusqlite::Result<Value> {
+    let limit = query.limit.unwrap_or(PAGE).clamp(1, 500);
+    let bot = query.bot.as_deref().map(str::to_ascii_lowercase);
+    let include_person = query
+        .include_person
+        .as_deref()
+        .is_some_and(|v| !v.is_empty() && v != "0" && !v.eq_ignore_ascii_case("false"));
+    let compact = bot.is_some()
+        && query
+            .compact
             .as_deref()
             .is_some_and(|v| !v.is_empty() && v != "0" && !v.eq_ignore_ascii_case("false"));
-        let mut items = rules::entries(
-            db,
-            &rules::Lines {
-                bot: bot.as_deref(),
-                kind: query.kind.as_deref(),
-                after: query.after,
-                before: query.before,
-                limit: limit + 1,
-                include_person,
-            },
-        )?;
-        let more = items.len() > limit;
-        if more {
-            // The extra line is the one furthest from where the reader is.
-            if query.after.is_some() && query.before.is_none() {
-                items.pop();
-            } else {
-                items.remove(0);
-            }
+    let mut items = rules::entries(
+        db,
+        &rules::Lines {
+            bot: bot.as_deref(),
+            kind: query.kind.as_deref(),
+            after: query.after,
+            before: query.before,
+            limit: limit + 1,
+            include_person,
+        },
+    )?;
+    let more = items.len() > limit;
+    if more {
+        // The extra line is the one furthest from where the reader is.
+        if query.after.is_some() && query.before.is_none() {
+            items.pop();
+        } else {
+            items.remove(0);
         }
-        // Every bot's newest goal comes with the feed the app already reads, so the app shows a goal the
-        // workspace advanced while it was closed without asking again.
-        let goals = goals::latest_all(db)?;
-        let missions = missions::latest_all(db, crate::history::now())?;
-        let sleeping: Vec<String> = db.prepare_cached("SELECT id FROM bots WHERE sleeping AND removed_ms IS NULL")
-            .and_then(|mut stmt| stmt.query_map([], |row| row.get(0))?.collect())?;
-        let bots = super::all(db)?;
-        let fallbacks = quota_fallbacks(db, &bots)?;
-        let revisions = revisions(&bots);
-        // Every card's state, so the app greys out the ones that no longer hold (`card_life`).
-        let cards = super::card_life::feed(db, crate::history::now())?;
-        Ok(json!({"items":items,"more":more,"goals":goals,"missions":missions,"sleeping_bots":sleeping,
-                "quota_fallbacks":fallbacks,"bot_revisions":revisions,"cards":cards}))
-    }).await.map(|body| Json(body).into_response()).unwrap_or_else(IntoResponse::into_response)
+    }
+    if compact {
+        let cards = super::card_life::feed_for_bot(db, bot.as_deref().unwrap_or_default(), crate::history::now())?;
+        return Ok(json!({"items": items, "more": more, "cards": cards}));
+    }
+    // Every bot's newest goal comes with the feed the app already reads, so the app shows a goal the
+    // workspace advanced while it was closed without asking again.
+    let goals = goals::latest_all(db)?;
+    let missions = missions::latest_all(db, crate::history::now())?;
+    let sleeping: Vec<String> = db.prepare_cached("SELECT id FROM bots WHERE sleeping AND removed_ms IS NULL")
+        .and_then(|mut stmt| stmt.query_map([], |row| row.get(0))?.collect())?;
+    let bots = super::all(db)?;
+    let fallbacks = quota_fallbacks(db, &bots)?;
+    let revisions = revisions(&bots);
+    // Every card's state, so the app greys out the ones that no longer hold (`card_life`).
+    let cards = super::card_life::feed(db, crate::history::now())?;
+    Ok(json!({"items":items,"more":more,"goals":goals,"missions":missions,"sleeping_bots":sleeping,
+            "quota_fallbacks":fallbacks,"bot_revisions":revisions,"cards":cards}))
 }
 
 /// Each bot's revision, so the app reads the directory again only after a bot was changed on the server.
@@ -3651,5 +3752,120 @@ mod tests {
         assert_eq!(visible[0].journal, Some(101));
         assert_eq!(visible[0].client_message_id.as_deref(), Some("ios-direct-101"));
         assert!(!visible[0].unread && !visible[0].notify);
+    }
+
+    #[test]
+    fn directory_includes_latest_non_helper_session_for_each_bot() {
+        let (_scratch, history) = testing::journal(&["Jarvis", "Quiet"]);
+        let db = history.db().unwrap();
+        let jarvis = super::super::one(&db, &testing::id_of("Jarvis")).unwrap().unwrap();
+        let quiet = super::super::one(&db, &testing::id_of("Quiet")).unwrap().unwrap();
+
+        // Older bot launch, newer bot launch, and an even newer helper launch that must be excluded.
+        db.execute(
+            "INSERT INTO journal (id, launch_key, core_id, address, created_ms, agent, kind, state, text, at_ms, parent_bot_id)
+             VALUES (10, 'lk-old', 'core-a', 't1', 1000, ?1, 'task', 'sent', 'Old', 1000, ?2)",
+            params![&jarvis.agent_name, &jarvis.id],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO journal (id, launch_key, core_id, address, created_ms, agent, kind, state, text, at_ms, parent_bot_id)
+             VALUES (20, 'lk-new', 'core-a', 't2', 2000, ?1, 'task', 'sent', 'New', 2000, ?2)",
+            params![&jarvis.agent_name, &jarvis.id],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO journal (id, launch_key, core_id, address, created_ms, agent, kind, state, text, at_ms)
+             VALUES (30, 'lk-helper', 'core-a', 't3', 3000, ?1, 'task', 'sent', 'Helper', 3000)",
+            [&jarvis.agent_name],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO helpers (launch, parent_key, name, difficulty, template, model)
+             VALUES (30, 'lk-new', 'Sub', 'medium', 'codex', 'default')",
+            [],
+        )
+        .unwrap();
+
+        let dir = directory(&db).unwrap();
+        let bots = dir["bots"].as_array().unwrap();
+        let j_view = bots.iter().find(|b| b["id"] == jarvis.id).unwrap();
+        assert_eq!(
+            j_view["latest_session"],
+            json!({"core": "core-a", "address": "t2", "created_ms": 2000})
+        );
+        let q_view = bots.iter().find(|b| b["id"] == quiet.id).unwrap();
+        assert!(q_view.get("latest_session").is_none());
+    }
+
+    #[test]
+    fn compact_bots_history_returns_delta_notices_and_bot_scoped_cards_only() {
+        let (_scratch, history) = testing::journal(&["Jarvis", "Infra"]);
+        let db = history.db().unwrap();
+        let jarvis = testing::id_of("Jarvis");
+        let infra = testing::id_of("Infra");
+        let now = crate::history::now();
+
+        db.execute(
+            "INSERT INTO bot_history (id, bot, kind, text, at_ms) VALUES (10, ?1, 'notice', 'Old notice', ?2)",
+            params![&jarvis, now - 1000],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO bot_history (id, bot, kind, text, at_ms) VALUES (11, ?1, 'notice', 'New notice', ?2)",
+            params![&jarvis, now],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO bot_history (id, bot, kind, text, at_ms) VALUES (12, ?1, 'notice', 'Other bot notice', ?2)",
+            params![&infra, now],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO journal (id, core_id, address, created_ms, agent, kind, state, text, at_ms)
+             VALUES (100, 'c', 't1', 1, 'j', 'reply', 'received', 'q1', ?1),
+                    (101, 'c', 't2', 2, 'i', 'reply', 'received', 'q2', ?1)",
+            [now],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO bot_cards (bot, reply, card, kind, state, posted_ms, kept, question, options)
+             VALUES (?1, 100, 0, 'choice', 'open', ?3, 0, 'Ship Jarvis?', 'Yes\nNo'),
+                    (?2, 101, 0, 'choice', 'open', ?3, 0, 'Ship Infra?', 'Yes\nNo')",
+            params![&jarvis, &infra, now],
+        )
+        .unwrap();
+
+        let compact = history_payload(
+            &db,
+            &HistoryQuery {
+                bot: Some(jarvis.clone()),
+                kind: None,
+                after: Some(10),
+                before: None,
+                limit: Some(50),
+                include_person: None,
+                compact: Some("1".into()),
+            },
+        )
+        .unwrap();
+
+        // Delta after=10 returns only id=11 for Jarvis.
+        let items = compact["items"].as_array().unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["id"], 11);
+        assert_eq!(compact["more"], false);
+
+        // Fleet-wide fields are omitted in compact mode.
+        assert!(compact.get("goals").is_none());
+        assert!(compact.get("missions").is_none());
+        assert!(compact.get("quota_fallbacks").is_none());
+        assert!(compact.get("bot_revisions").is_none());
+
+        // Cards are scoped strictly to Jarvis.
+        let cards = compact["cards"].as_array().unwrap();
+        assert_eq!(cards.len(), 1);
+        assert_eq!(cards[0]["bot"], jarvis);
+        assert_eq!(cards[0]["question"], "Ship Jarvis?");
     }
 }

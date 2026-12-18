@@ -140,12 +140,19 @@ extension MobileStore {
         var loadingOlder: UUID?
         var lastOlderPage: UUID?
         var readTarget: Int?
+        var lastNoticeID: Int?
         var acknowledgedThrough = 0
         private var latestPage: HistoryPage?
         private var ranges: [ClosedRange<Int>] = []
         // A disjoint tail (e.g. after a long absence) leaves its gap pageable too.
         var before: Int? { ranges.last(where: { $0.lowerBound != Int.min })?.lowerBound }
         var newestID: Int? { ranges.last?.upperBound }
+        var newestHistoryID: Int? { rawHistoryItems.keys.max() }
+        var oldestPendingTaskID: Int? {
+            taskStates.compactMap { id, state in
+                (state != "sent" && state != "not_sent") ? id : nil
+            }.min()
+        }
         private var history: [Int: [ChatLine]] = [:]
         private var rawHistoryItems: [Int: HistoryPage.Item] = [:]
         private var taskStates: [Int: String] = [:]
@@ -221,6 +228,7 @@ extension MobileStore {
             choiceErrors.removeAll()
             serverCardClosures.removeAll()
             rawNoticeEntries.removeAll()
+            lastNoticeID = nil
             loadingOlder = nil
             rebuild()
         }
@@ -233,6 +241,9 @@ extension MobileStore {
             apply(HistoryPage(items: saved.items, before: saved.before))
             if !saved.notices.isEmpty {
                 applyNotices(saved.notices)
+            }
+            if let maxNotice = saved.notices.map(\.id).max() {
+                lastNoticeID = max(lastNoticeID ?? 0, maxNotice)
             }
             if let target = saved.readTarget {
                 readTarget = max(readTarget ?? 0, target)
@@ -304,6 +315,48 @@ extension MobileStore {
                 taskStates[item.id] = item.kind == "task" ? item.state : nil
             }
             rebuild()
+        }
+
+        /// Merges an incremental `after=<cursor>` delta response without rebuilding the transcript when nothing changed.
+        /// Handles older servers that ignore `after` and return overlapping/duplicate rows idempotently.
+        mutating func applyDelta(_ page: HistoryPage, after cursor: Int) {
+            guard !page.items.isEmpty else { return }
+            var changed = false
+            var maxSeenID = cursor
+            for item in page.items {
+                if item.id > maxSeenID { maxSeenID = item.id }
+                if rawHistoryItems[item.id] == item { continue }
+                if let known = taskStates[item.id] {
+                    if known == "sent", history[item.id]?.contains(where: { $0.localID != nil }) == true, item.state != "sent" { continue }
+                    if known == "not_sent", item.state != "not_sent", item.state != "sent" { continue }
+                }
+                var parsed = Transcript.lines(from: item, receiverName: botName)
+                if let existingLocalID = history[item.id]?.first(where: { $0.localID != nil })?.localID,
+                   let targetIndex = parsed.firstIndex(where: { $0.role == .person }) ?? parsed.indices.first {
+                    parsed[targetIndex].localID = existingLocalID
+                }
+                history[item.id] = parsed.isEmpty ? nil : parsed
+                rawHistoryItems[item.id] = item
+                taskStates[item.id] = item.kind == "task" ? item.state : nil
+                changed = true
+            }
+            if maxSeenID > cursor {
+                let deltaRange = cursor...maxSeenID
+                var merged: [ClosedRange<Int>] = []
+                for range in (ranges + [deltaRange]).sorted(by: { $0.lowerBound < $1.lowerBound }) {
+                    if let last = merged.last,
+                       range.lowerBound <= last.upperBound || range.lowerBound - 1 == last.upperBound {
+                        merged[merged.count - 1] = last.lowerBound...max(last.upperBound, range.upperBound)
+                    } else {
+                        merged.append(range)
+                    }
+                }
+                ranges = merged
+                latestPage = nil
+            }
+            if changed {
+                rebuild()
+            }
         }
 
         mutating func applyNotices(_ items: [BotHistory.Entry], cards: [BotHistory.Card]? = nil, botID: String? = nil) {
