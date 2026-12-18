@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.8.232 (build 266)
+
+- Restores macOS Antigravity CLI 1.6+ warm ACP fast-answer authentication by copying the `.gemini/antigravity-unified-session` marker, keeping macOS Keychain storage intact while preserving headless OAuth isolation, preferring the fast `gemini-4-hydrogen` (`low`) default unless overridden, and logging secret-redacted warm ACP failures.
+- Reconciles structured Antigravity ACP and Codex RPC desk readiness across delivery, rollover, rotation, and steering paths so idle structured sessions accept turns reliably while active turns and unreadable endpoints fail closed.
+- Auto-approves allowlisted safe internal SwarmHub MCP tools on Antigravity ACP permission requests with strict server-field and third-party MCP server guards when every-tool review is disabled.
+- Pairs with workspace server 0.2.139.
+
 ## 0.8.231 (build 265)
 
 - Jumps directly to and highlights the exact unsent or pending message when opening an item from Needs Attention, loading older history pages when needed.
