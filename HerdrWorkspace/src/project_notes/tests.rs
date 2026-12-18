@@ -2037,18 +2037,26 @@ fn f16_vector_roundtrip_legacy_f32_decode_and_storage_trim() {
 async fn ollama_keep_alive_payload_and_exact_id_short_circuit() {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    // 1. Ollama payload includes explicit keep_alive.
+    // 1. Ollama payload omits keep_alive by default so server OLLAMA_KEEP_ALIVE remains authoritative,
+    //    and includes keep_alive only when explicitly configured.
     let emb = embedder::HttpEmbedder::new(
         "http://127.0.0.1:11434/api/embed",
         "bge-m3",
         embedder::EmbedMode::Ollama,
-        std::time::Duration::from_millis(1500),
-        std::time::Duration::from_secs(30),
+        embedder::QUERY_EMBED_TIMEOUT,
+        embedder::INDEX_EMBED_TIMEOUT,
     )
     .unwrap();
     let payload = emb.build_embed_payload(&["hello".to_owned()], true);
     assert_eq!(payload["model"], "bge-m3");
-    assert_eq!(payload["keep_alive"], embedder::DEFAULT_OLLAMA_KEEP_ALIVE);
+    assert!(
+        payload.get("keep_alive").is_none(),
+        "default Ollama payload should omit keep_alive"
+    );
+    let payload_override = emb
+        .with_keep_alive(Some("20m".to_owned()))
+        .build_embed_payload(&["hello".to_owned()], true);
+    assert_eq!(payload_override["keep_alive"], "20m");
 
     // 2. Exact-ID short-circuit skips embedder call when authoritative exact match exists,
     //    but calls embedder for non-matching IDs or natural language queries.
