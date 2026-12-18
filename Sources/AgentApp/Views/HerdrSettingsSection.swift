@@ -216,10 +216,27 @@ struct HerdrServerSection: View {
     @State private var loginTestKey: String?
     @State private var confirmRemoveKey = false
     @State private var showKey = false
+    @State private var directAddress = ""
+    @State private var transportMode = HerdrServer.TransportMode.auto
     /// The service was removed from this Mac just now: what that did stays on screen.
     @State private var localRemoval = false
     /// A server reached by address has no key until one is pasted: its field is open.
     private var keyMissing: Bool { server.kind == .address && store.herdrToken(for: server).isEmpty }
+    private var activeTransport: HerdrActiveTransport? {
+        store.herdrActiveTransports[server.id] ?? store.herdrTransportRouter.activeTransport(for: server.id)
+    }
+
+    static func transportBadge(active: HerdrActiveTransport?, server: HerdrServer) -> (label: String, isDirect: Bool)? {
+        guard server.kind == .ssh else { return nil }
+        if let active {
+            return (active.badgeLabel, active.isDirectHTTPS)
+        }
+        switch server.transportMode {
+        case .directHTTPS: return ("Direct HTTPS", true)
+        case .sshTunnel: return ("SSH tunnel", false)
+        case .auto: return server.effectiveDirectURL != nil ? ("Direct HTTPS", true) : ("SSH tunnel fallback", false)
+        }
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
@@ -229,6 +246,20 @@ struct HerdrServerSection: View {
                     TextField("Name", text: $name, prompt: Text("Name")).textFieldStyle(.plain).font(.title2.bold()).onSubmit(rename).accessibilityLabel("Server name")
                         .padding(.vertical, 3).padding(.horizontal, 8).background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 8, style: .continuous)).frame(maxWidth: 320)
                     if server.place != server.name { Text(server.place).font(.callout).foregroundStyle(.secondary).textSelection(.enabled).padding(.leading, 8) }
+                    if let badge = Self.transportBadge(active: activeTransport, server: server) {
+                        HStack(spacing: 6) {
+                            Circle()
+                                .fill(badge.isDirect ? AppColor.good : AppColor.caution)
+                                .frame(width: 7, height: 7)
+                            Text(badge.label)
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(.secondary)
+                        }
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(Color.primary.opacity(0.05), in: Capsule())
+                        .padding(.leading, 8)
+                    }
                 }
             }
             Text(caption).font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
@@ -265,11 +296,41 @@ struct HerdrServerSection: View {
                             }
                     }
                 }
+                if server.kind == .ssh {
+                    VStack(alignment: .leading, spacing: 12) {
+                        StandaloneField(title: "Direct HTTPS address",
+                                        text: $directAddress,
+                                        prompt: server.effectiveDirectURL?.absoluteString ?? "Optional, e.g. https://my-server.ts.net:8444",
+                                        note: "Leave blank to auto-detect from the server or .ts.net address.",
+                                        submit: saveTransport)
+                            .frame(maxWidth: AppleMetrics.column).disabled(working)
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text("Transport").font(.callout.weight(.medium))
+                            Picker("Transport", selection: $transportMode) {
+                                ForEach(HerdrServer.TransportMode.allCases, id: \.self) { mode in
+                                    Text(mode.label).tag(mode)
+                                }
+                            }
+                            .labelsHidden()
+                            .pickerStyle(.menu)
+                            .disabled(working)
+                        }
+                        HStack(spacing: 10) {
+                            Button("Save transport", action: saveTransport)
+                                .disabled(working || !transportChanged || transportProblem != nil)
+                            if let transportProblem {
+                                Text(transportProblem).font(.callout).foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+                    .padding(.top, 8)
+                }
                 // What setting this Mac up installed can be taken away again here.
                 if server.kind == .local, store.localService.isPlaced || localRemoval { LocalServiceRemoval(shown: $localRemoval).padding(.top, 8) }
             }
         }
-        .onAppear { name = server.name }
+        .onAppear { syncFields() }
+        .onChange(of: server) { syncFields() }
         // The real app reads what the server can run when its connection shows, so "New bots run on" needs no Check first.
         .task(id: server) {
             if store.launchWorkEnabled, let read = try? await store.herdrTemplates(on: server), !Task.isCancelled {
@@ -296,8 +357,51 @@ struct HerdrServerSection: View {
         let count = "\(bots == 1 ? "1 bot runs" : "\(bots) bots run") here."
         switch server.kind {
         case .local: return count
-        case .ssh: return "Connected over SSH; \(AppConstants.name) keeps the connection open. \(count)"
+        case .ssh:
+            if activeTransport?.isDirectHTTPS == true {
+                return "Connected over direct HTTPS; SSH is kept as automatic fallback. \(count)"
+            }
+            return "Connected over SSH; \(AppConstants.name) keeps the connection open. \(count)"
         case .address: return "Reached by its address, a port you forwarded to this Mac. \(count)"
+        }
+    }
+
+    private var normalizedDirectInput: String? {
+        let trimmed = directAddress.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
+    private var transportChanged: Bool {
+        normalizedDirectInput != server.directAddress || transportMode != server.transportMode
+    }
+
+    private var transportProblem: String? {
+        if let raw = normalizedDirectInput, HerdrServer.validatedDirectHTTPSURL(raw) == nil {
+            return "Use an https:// address, for example https://my-server.ts.net:8444."
+        }
+        if transportMode == .directHTTPS,
+           normalizedDirectInput == nil,
+           HerdrServer.derivedDirectHTTPSURL(sshHost: server.sshHost) == nil {
+            return "Direct HTTPS requires a direct HTTPS address or a .ts.net server."
+        }
+        return nil
+    }
+
+    private func syncFields() {
+        name = server.name
+        directAddress = server.directAddress ?? ""
+        transportMode = server.transportMode
+    }
+
+    private func saveTransport() {
+        guard transportProblem == nil else { return }
+        var changed = server
+        changed.directAddress = normalizedDirectInput.flatMap { HerdrServer.validatedDirectHTTPSURL($0)?.absoluteString }
+        changed.transportMode = transportMode
+        if changed != server {
+            store.saveHerdrServer(changed, token: nil)
+            result = "Saved transport settings."
+            failed = false
         }
     }
 

@@ -51,7 +51,7 @@ struct ConnectivityPath: Sendable, Equatable {
     static func observeTerminate(_ store: AppStore) -> NSObjectProtocol {
         NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification, object: nil, queue: .main) { [weak store] _ in
             // The forwards to Herdr servers are child processes: they would outlive the app.
-            MainActor.assumeIsolated { store?.flushNow(); store?.herdrTunnels.closeAll() }
+            MainActor.assumeIsolated { store?.flushNow(); store?.herdrTransportRouter.closeAll(); store?.herdrTunnels.closeAll() }
         }
     }
 }

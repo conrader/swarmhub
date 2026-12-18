@@ -424,6 +424,21 @@ struct HerdrClient: Sendable {
     var recover: (@Sendable () async throws -> Int)? = nil
     var recoverTunnel: (@Sendable (Int) async throws -> Int)? = nil
     var tunnelAnswered: (@Sendable (Int) -> Void)? = nil
+    /// Resolved transport route for `.ssh` servers routed through `HerdrTransportRouter` (direct HTTPS or SSH loopback).
+    struct ResolvedTransport: Equatable, Sendable {
+        let baseURL: URL
+        let forwardedHost: String?
+        var isDirectHTTPS: Bool {
+            forwardedHost == nil && baseURL.scheme?.lowercased() == "https" && !HerdrClient.isLoopback(baseURL)
+        }
+    }
+    var prepareTransport: (@Sendable () async throws -> ResolvedTransport)? = nil
+    var transportFailed: (@Sendable (ResolvedTransport, Error) async throws -> ResolvedTransport?)? = nil
+    var transportAnswered: (@Sendable (ResolvedTransport) -> Void)? = nil
+    /// Builds an on-demand SSH loopback tunnel client for flows requiring loopback callbacks (Google OAuth).
+    var sshTunnelClient: (@Sendable (URLSession) throws -> HerdrClient)? = nil
+    /// Notified whenever `/api/workspace` decodes cleanly so the store can auto-populate `directAddress`.
+    var onWorkspaceLoaded: (@Sendable (Workspace) -> Void)? = nil
     /// Optional selection check for mutations initiated from a workspace-specific view.
     var beforeMutation: (@MainActor @Sendable () throws -> Void)? = nil
     /// How a turn is followed: on the bridge's event stream (`HerdrEvents.swift`), with the polling routes as the
@@ -1783,6 +1798,11 @@ struct HerdrClient: Sendable {
     static let appIdentity = HerdrCompatibility.appIdentity(version: Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String,
                                                             build: Bundle.main.infoDictionary?["CFBundleVersion"] as? String)
 
+    static func isLoopback(_ url: URL) -> Bool {
+        guard let host = url.host?.lowercased() else { return false }
+        return host == "127.0.0.1" || host == "localhost" || host == "::1" || host == "[::1]"
+    }
+
     func request(_ path: String, method: String, body: Data?, timeout: TimeInterval = Self.requestSeconds) throws -> URLRequest {
         guard let url = URL(string: baseURL.absoluteString + path), let host = baseURL.host else { throw Failure.invalidURL }
         let interval: TimeInterval
@@ -1798,7 +1818,9 @@ struct HerdrClient: Sendable {
         var request = URLRequest(url: url, timeoutInterval: interval)
         request.httpMethod = method
         request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
-        // The bridge compares Origin with Host on every POST (its browser page sends both).
+        // The bridge compares Origin with Host on every POST on loopback (its browser page sends both).
+        // Direct HTTPS connections to a non-loopback remote host omit Origin so `remote_client` accepts
+        // Bearer-authenticated native API requests.
         let port = baseURL.port.map { ":\($0)" } ?? ""
         let authority = forwardedHost ?? host + port
         if let forwardedHost, forwardedHost != host + port {
@@ -1806,7 +1828,10 @@ struct HerdrClient: Sendable {
             request.setValue(forwardedHost, forHTTPHeaderField: "Host")
             request.setValue("1", forHTTPHeaderField: "X-SwarmHub-SSH-Forward")
         }
-        request.setValue("\(baseURL.scheme ?? "http")://\(authority)", forHTTPHeaderField: "Origin")
+        let isDirectRemoteHTTPS = forwardedHost == nil && baseURL.scheme?.lowercased() == "https" && !Self.isLoopback(baseURL)
+        if !isDirectRemoteHTTPS {
+            request.setValue("\(baseURL.scheme ?? "http")://\(authority)", forHTTPHeaderField: "Origin")
+        }
         // Which app asks, and the API level it is written for (`HerdrCompatibility`).
         request.setValue(Self.appIdentity, forHTTPHeaderField: HerdrCompatibility.appHeader)
         request.setValue(String(HerdrCompatibility.level), forHTTPHeaderField: HerdrCompatibility.levelHeader)
@@ -1815,15 +1840,55 @@ struct HerdrClient: Sendable {
     }
 
     func connectedBaseURL() async throws -> URL {
+        if let prepareTransport { return try await prepareTransport().baseURL }
         guard let prepare else { return baseURL }
         let port = try await prepare()
         return try url(baseURL, onPort: port)
     }
 
     func prepared(_ request: URLRequest) async throws -> URLRequest {
-        guard let prepare, request.url != nil else { return request }
+        try await preparedWithRoute(request).0
+    }
+
+    func preparedWithRoute(_ request: URLRequest) async throws -> (URLRequest, ResolvedTransport?) {
+        if let prepareTransport, request.url != nil {
+            let route = try await prepareTransport()
+            return (try retargeted(request, to: route), route)
+        }
+        guard let prepare, request.url != nil else { return (request, nil) }
         let port = try await prepare()
-        return try retargeted(request, toPort: port)
+        return (try retargeted(request, toPort: port), nil)
+    }
+
+    func retargeted(_ request: URLRequest, to route: ResolvedTransport) throws -> URLRequest {
+        guard let originalURL = request.url,
+              var baseParts = URLComponents(url: route.baseURL, resolvingAgainstBaseURL: false),
+              let origParts = URLComponents(url: originalURL, resolvingAgainstBaseURL: false) else {
+            throw Failure.invalidURL
+        }
+        baseParts.percentEncodedPath = origParts.percentEncodedPath
+        baseParts.percentEncodedQuery = origParts.percentEncodedQuery
+        guard let targetURL = baseParts.url else { throw Failure.invalidURL }
+        var next = request
+        next.url = targetURL
+        if route.isDirectHTTPS {
+            next.setValue(nil, forHTTPHeaderField: "Origin")
+            next.setValue(nil, forHTTPHeaderField: "Host")
+            next.setValue(nil, forHTTPHeaderField: "X-SwarmHub-SSH-Forward")
+        } else {
+            let host = route.baseURL.host ?? "127.0.0.1"
+            let port = route.baseURL.port.map { ":\($0)" } ?? ""
+            let authority = route.forwardedHost ?? (host + port)
+            if let forwardedHost = route.forwardedHost, forwardedHost != host + port {
+                next.setValue(forwardedHost, forHTTPHeaderField: "Host")
+                next.setValue("1", forHTTPHeaderField: "X-SwarmHub-SSH-Forward")
+            } else {
+                next.setValue(nil, forHTTPHeaderField: "Host")
+                next.setValue(nil, forHTTPHeaderField: "X-SwarmHub-SSH-Forward")
+            }
+            next.setValue("\(route.baseURL.scheme ?? "http")://\(authority)", forHTTPHeaderField: "Origin")
+        }
+        return next
     }
 
     private func retargeted(_ request: URLRequest, toPort port: Int) throws -> URLRequest {
@@ -1875,15 +1940,27 @@ struct HerdrClient: Sendable {
         var request = try request("/api/library/files/\(id)/download?inline=1", method: "GET", body: nil)
         request.setValue("bytes=\(start)-\(end.map(String.init) ?? "")", forHTTPHeaderField: "Range")
         request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
-        request = try await prepared(request)
+        let (preparedRequest, route) = try await preparedWithRoute(request)
+        var activeRoute = route
+        request = preparedRequest
         try Task.checkCancellation()
         let transfer: (URLSession.AsyncBytes, URLResponse)
         do {
+            transfer = try await effectiveMediaSession.bytes(for: request)
+        } catch where activeRoute != nil && transportFailed != nil {
+            try Task.checkCancellation()
+            guard let failedRoute = activeRoute, let transportFailed,
+                  let replacementRoute = try await transportFailed(failedRoute, error) else { throw error }
+            activeRoute = replacementRoute
+            request = try retargeted(request, to: replacementRoute)
+            request.setValue("close", forHTTPHeaderField: "Connection")
+            try Task.checkCancellation()
             transfer = try await effectiveMediaSession.bytes(for: request)
         } catch where recover != nil && Self.isRetryableConnectionDrop(error) {
             try Task.checkCancellation()
             guard let recover else { throw error }
             let port = try await recover()
+            activeRoute = nil
             request = try retargeted(request, toPort: port)
             request.setValue("close", forHTTPHeaderField: "Connection")
             try Task.checkCancellation()
@@ -1894,6 +1971,7 @@ struct HerdrClient: Sendable {
             bytes.task.cancel()
             throw Self.failure(status: (response as? HTTPURLResponse)?.statusCode ?? 0, body: Data())
         }
+        if let activeRoute { transportAnswered?(activeRoute) }
         return (bytes, http)
     }
 
@@ -1928,23 +2006,35 @@ struct HerdrClient: Sendable {
     }
 
     private func rawResponse(_ request: URLRequest, on targetSession: URLSession) async throws -> (data: Data, response: HTTPURLResponse?) {
-        let preparedRequest = try await prepared(request)
+        let (preparedRequest, route) = try await preparedWithRoute(request)
         try Task.checkCancellation()
         let isMutation = preparedRequest.httpMethod != nil && preparedRequest.httpMethod != "GET" && preparedRequest.httpMethod != "HEAD"
         if ["POST", "PATCH", "DELETE"].contains(preparedRequest.httpMethod ?? ""), let beforeMutation { try await beforeMutation() }
         if isMutation { await readCache?.invalidate() }
-        func transfer(_ request: URLRequest) async throws -> (Data, HTTPURLResponse?) {
+        func transfer(_ request: URLRequest, activeRoute: ResolvedTransport?) async throws -> (Data, HTTPURLResponse?) {
             let (data, response) = try await targetSession.data(for: request)
             let http = response as? HTTPURLResponse
-            if http != nil, let port = request.url?.port { tunnelAnswered?(port) }
+            if http != nil {
+                if let activeRoute { transportAnswered?(activeRoute) }
+                else if let port = request.url?.port { tunnelAnswered?(port) }
+            }
             if isMutation { await readCache?.invalidate() }
             return (data, http)
         }
         do {
-            return try await transfer(preparedRequest)
+            return try await transfer(preparedRequest, activeRoute: route)
         } catch {
             try Task.checkCancellation()
             let idempotent = Self.isIdempotent(preparedRequest)
+            if let route, let transportFailed {
+                let replacementRoute = try? await transportFailed(route, error)
+                // A POST can have reached the bridge even when the response was lost.
+                guard idempotent, let replacementRoute else { throw error }
+                var retry = try retargeted(preparedRequest, to: replacementRoute)
+                retry.setValue("close", forHTTPHeaderField: "Connection")
+                try Task.checkCancellation()
+                return try await transfer(retry, activeRoute: replacementRoute)
+            }
             var replacement: Int?
             if let port = preparedRequest.url?.port, recoverTunnel != nil {
                 replacement = await recoverTransport(after: error, on: port, restore: isMutation ? .sending : .connecting)
@@ -1956,7 +2046,7 @@ struct HerdrClient: Sendable {
             var retry = try retargeted(preparedRequest, toPort: replacement)
             retry.setValue("close", forHTTPHeaderField: "Connection")
             try Task.checkCancellation()
-            return try await transfer(retry)
+            return try await transfer(retry, activeRoute: nil)
         }
     }
 
@@ -2011,6 +2101,8 @@ struct HerdrClient: Sendable {
         }
         guard (200..<300).contains(status) else { throw Self.failure(status: status, body: data, sendingTask: sendingTask) }
         let decoder = JSONDecoder(); decoder.keyDecodingStrategy = .convertFromSnakeCase
-        return try decoder.decode(T.self, from: data.isEmpty ? Data("{}".utf8) : data)
+        let decoded = try decoder.decode(T.self, from: data.isEmpty ? Data("{}".utf8) : data)
+        if let workspace = decoded as? Workspace { onWorkspaceLoaded?(workspace) }
+        return decoded
     }
 }

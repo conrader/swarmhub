@@ -763,6 +763,7 @@ async fn local_browser(State(state): State<Workspace>, request: Request, next: N
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.strip_prefix("Bearer "))
         .is_some_and(|value| token_matches(value, &state.token));
+    let remote_hosts = effective_remote_hosts(&state.history);
     // The Chrome extension's socket: no token (it authenticates by its first message), only from the pinned
     // extension Origin on an allowed Host. Nothing else on that path passes.
     let extension = request.uri().path() == browser_box::chrome::SOCKET_PATH
@@ -771,7 +772,7 @@ async fn local_browser(State(state): State<Workspace>, request: Request, next: N
             request.uri().path(),
             request.headers(),
             state.port,
-            &effective_remote_hosts(&state.history),
+            &remote_hosts,
         );
     if request.uri().path() == browser_box::chrome::SOCKET_PATH && !extension {
         return StatusCode::FORBIDDEN.into_response();
@@ -779,19 +780,19 @@ async fn local_browser(State(state): State<Workspace>, request: Request, next: N
     let forwarded = (authorized && ssh_forward(request.headers(), state.port))
         || (authorized
             && !request.headers().contains_key(header::ORIGIN)
-            && remote_client(request.headers(), &effective_remote_hosts(&state.history)))
+            && remote_client(request.headers(), &remote_hosts))
         || (request.method() == axum::http::Method::GET
-            && terminal::forwarded_resource(request.uri().path(), request.headers()))
+            && terminal::forwarded_resource(request.uri().path(), request.headers(), &remote_hosts))
         || (line_webhook
-            && remote_client(request.headers(), &effective_remote_hosts(&state.history)))
+            && remote_client(request.headers(), &remote_hosts))
         || (wechat_webhook
-            && remote_client(request.headers(), &effective_remote_hosts(&state.history)))
+            && remote_client(request.headers(), &remote_hosts))
         || (oauth_browser_page
             && forwarded_oauth_callback(
                 request.method(),
                 request.uri().path(),
                 request.headers(),
-                &effective_remote_hosts(&state.history),
+                &remote_hosts,
             ));
     if !extension
         && !forwarded
@@ -814,6 +815,11 @@ async fn local_browser(State(state): State<Workspace>, request: Request, next: N
     }
     let pdf_worker = request.uri().path() == "/vendor/pdfjs/pdf.worker.min.mjs";
     let page_viewer = request.uri().path() == "/view/page";
+    let default_policy = if !page_viewer && !pdf_worker {
+        Some(default_csp(state.port, request.headers(), &remote_hosts))
+    } else {
+        None
+    };
     let mut response = next.run(request).await;
     let headers = response.headers_mut();
     if !headers.contains_key(header::CACHE_CONTROL) {
@@ -826,13 +832,22 @@ async fn local_browser(State(state): State<Workspace>, request: Request, next: N
         // Image decoding in the PDF parser worker may compile WebAssembly.
         "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'".into()
     } else {
-        format!(
-            "default-src 'none'; script-src 'self'; worker-src 'self'; manifest-src 'self'; style-src 'self' 'unsafe-inline'; img-src blob: 'self'; media-src blob:; font-src data:; connect-src 'self' ws://127.0.0.1:{} ws://localhost:{}; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
-            state.port, state.port
-        )
+        default_policy.unwrap_or_default()
     };
     headers.insert(header::CONTENT_SECURITY_POLICY, policy.parse().unwrap());
     response
+}
+
+pub(crate) fn default_csp(port: u16, headers: &HeaderMap, remote_hosts: &[String]) -> String {
+    let remote_wss = headers
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .filter(|host| remote_hosts.iter().any(|allowed| allowed.eq_ignore_ascii_case(host)))
+        .map(|host| format!(" wss://{host}"))
+        .unwrap_or_default();
+    format!(
+        "default-src 'none'; script-src 'self'; worker-src 'self'; manifest-src 'self'; style-src 'self' 'unsafe-inline'; img-src blob: 'self'; media-src blob:; font-src data:; connect-src 'self' ws://127.0.0.1:{port} ws://localhost:{port}{remote_wss}; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+    )
 }
 
 /// The workspace access token's variable, the app's credential. This server keeps it, and so does its own re-exec
@@ -913,7 +928,7 @@ pub(crate) fn effective_remote_hosts_with_db(db: &rusqlite::Connection) -> Vec<S
     merge_remote_hosts(env_remote_hosts(), &saved_remote_hosts(db))
 }
 
-fn effective_remote_hosts(history: &History) -> Vec<String> {
+pub(crate) fn effective_remote_hosts(history: &History) -> Vec<String> {
     match history.reader() {
         Ok(db) => effective_remote_hosts_with_db(&db),
         Err(_) => env_remote_hosts().to_vec(),

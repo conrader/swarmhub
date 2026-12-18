@@ -106,13 +106,18 @@ extension AppStore {
     }
 
     func setHerdrToken(_ token: String, for server: HerdrServer) {
-        keyStore.setKey(token.trimmingCharacters(in: .whitespacesAndNewlines), for: server.keyAccount)
+        let trimmed = token.trimmingCharacters(in: .whitespacesAndNewlines)
+        let previous = keyStore.key(for: server.keyAccount)
+        keyStore.setKey(trimmed, for: server.keyAccount)
         teamSynced[server.id] = nil
         herdrWorkspaceCaches[server.id] = nil
+        if previous != trimmed {
+            herdrTransportRouter.reset(server.id)
+        }
     }
 
     func herdrWorkspaceCache(for server: HerdrServer, token: String) -> HerdrWorkspaceCache {
-        let key = "\(server.kind.rawValue)|\(server.address)|\(server.sshHost)|\(server.sshUser)|\(server.port)|\(token)"
+        let key = "\(server.kind.rawValue)|\(server.address)|\(server.sshHost)|\(server.sshUser)|\(server.port)|\(server.directAddress ?? "")|\(server.transportMode.rawValue)|\(token)"
         if let existing = herdrWorkspaceCaches[server.id], existing.key == key {
             return existing.cache
         }
@@ -121,8 +126,51 @@ extension AppStore {
         return created
     }
 
-    /// A client for one server. `token` is one typed but not saved yet (the setup window's Test). A server reached
-    /// over SSH opens its forward before each request while it is not up.
+    /// True while a server has an active SSH forward or direct HTTPS transport.
+    func isHerdrServerConnected(_ serverID: String) -> Bool {
+        herdrTunnels.isOpen(serverID) || herdrTransportRouter.isDirectHTTPS(serverID)
+    }
+
+    /// Auto-populates `directAddress` on an `.ssh` server when `/api/workspace` succeeds and no explicit
+    /// direct HTTPS address is saved yet (`https://<remoteHosts[0]>` or `https://<sshHost>:8444` for `.ts.net`).
+    func autoPopulateDirectAddress(for serverID: String, remoteHosts: [String]?) {
+        var servers = herdrServers
+        guard let index = servers.firstIndex(where: { $0.id == serverID }),
+              servers[index].kind == .ssh else { return }
+        let existing = servers[index].directAddress?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard existing.isEmpty,
+              let derived = HerdrServer.derivedDirectHTTPSURL(remoteHosts: remoteHosts, sshHost: servers[index].sshHost)?.absoluteString else { return }
+        servers[index].directAddress = derived
+        saveHerdrServers(servers)
+    }
+
+    /// Forces an on-demand SSH loopback tunnel client for flows that require a `127.0.0.1:<port>` callback
+    /// (such as Google OAuth for Gmail, Drive, and Calendar).
+    func herdrSSHTunnelClient(for server: HerdrServer, token typed: String? = nil) throws -> HerdrClient {
+        guard server.kind == .ssh else { return try herdrClient(for: server, token: typed) }
+        guard HerdrClient.validatedBaseURL(server.address) != nil else { throw HerdrClient.Failure.invalidURL }
+        let token = typed.flatMap { $0.isEmpty ? nil : $0 } ?? herdrToken(for: server)
+        if token.isEmpty { throw BackendError.unavailable(HerdrBackend.missingToken) }
+        let tunnels = herdrTunnels
+        let router = herdrTransportRouter
+        let reserved = herdrReservedPorts
+        router.holdSSHTunnel(for: server.id)
+        let port = try tunnels.forwardPort(for: server, avoiding: reserved)
+        guard let forwardedURL = URL(string: HerdrServer.loopback(port: port)) else { throw HerdrClient.Failure.invalidURL }
+        var client = HerdrClient(baseURL: forwardedURL, token: token)
+        client.forwardedHost = "127.0.0.1:\(server.port)"
+        client.prepare = { try await tunnels.ensure(server, avoiding: reserved) }
+        client.recoverTunnel = { try await tunnels.recover(server, avoiding: reserved, failedPort: $0) }
+        client.tunnelAnswered = { tunnels.answered(server, on: $0) }
+        if typed == nil {
+            client.readCache = herdrWorkspaceCache(for: server, token: token)
+        }
+        herdrClientSetup?(&client)
+        return client
+    }
+
+    /// A client for one server. `token` is one typed but not saved yet (the setup window's Test). An `.ssh` server
+    /// routes through `HerdrTransportRouter` (direct HTTPS when reachable, with automatic SSH tunnel fallback).
     func herdrClient(for server: HerdrServer, token typed: String? = nil) throws -> HerdrClient {
         guard let baseURL = HerdrClient.validatedBaseURL(server.address) else { throw HerdrClient.Failure.invalidURL }
         let token = typed.flatMap { $0.isEmpty ? nil : $0 } ?? herdrToken(for: server)
@@ -130,14 +178,47 @@ extension AppStore {
         var client: HerdrClient
         if server.kind == .ssh {
             let tunnels = herdrTunnels
+            let router = herdrTransportRouter
             let reserved = herdrReservedPorts
-            let port = try tunnels.forwardPort(for: server, avoiding: reserved)
-            guard let forwardedURL = URL(string: HerdrServer.loopback(port: port)) else { throw HerdrClient.Failure.invalidURL }
-            client = HerdrClient(baseURL: forwardedURL, token: token)
-            client.forwardedHost = "127.0.0.1:\(server.port)"
-            client.prepare = { try await tunnels.ensure(server, avoiding: reserved) }
-            client.recoverTunnel = { try await tunnels.recover(server, avoiding: reserved, failedPort: $0) }
-            client.tunnelAnswered = { tunnels.answered(server, on: $0) }
+            if server.transportMode == .directHTTPS {
+                guard let directURL = server.effectiveDirectURL else { throw HerdrClient.Failure.invalidURL }
+                client = HerdrClient(baseURL: directURL, token: token)
+            } else {
+                let port = try tunnels.forwardPort(for: server, avoiding: reserved)
+                guard let forwardedURL = URL(string: HerdrServer.loopback(port: port)) else { throw HerdrClient.Failure.invalidURL }
+                if case .directHTTPS(let activeURL) = router.activeTransport(for: server.id) {
+                    client = HerdrClient(baseURL: activeURL, token: token)
+                } else {
+                    client = HerdrClient(baseURL: forwardedURL, token: token)
+                    client.forwardedHost = "127.0.0.1:\(server.port)"
+                }
+                client.prepare = { try await tunnels.ensure(server, avoiding: reserved) }
+                client.recoverTunnel = { try await tunnels.recover(server, avoiding: reserved, failedPort: $0) }
+                client.tunnelAnswered = { tunnels.answered(server, on: $0) }
+            }
+            client.prepareTransport = { try await router.resolve(for: server, token: token, avoiding: reserved) }
+            client.transportFailed = { route, error in
+                try await router.handleFailure(for: server, token: token, avoiding: reserved, failedRoute: route, error: error)
+            }
+            client.transportAnswered = { router.answered(for: server, route: $0) }
+            client.sshTunnelClient = { session in
+                router.holdSSHTunnel(for: server.id)
+                let port = try tunnels.forwardPort(for: server, avoiding: reserved)
+                guard let forwardedURL = URL(string: HerdrServer.loopback(port: port)) else { throw HerdrClient.Failure.invalidURL }
+                var tunnel = HerdrClient(baseURL: forwardedURL, token: token, session: session)
+                tunnel.forwardedHost = "127.0.0.1:\(server.port)"
+                tunnel.prepare = { try await tunnels.ensure(server, avoiding: reserved) }
+                tunnel.recoverTunnel = { try await tunnels.recover(server, avoiding: reserved, failedPort: $0) }
+                tunnel.tunnelAnswered = { tunnels.answered(server, on: $0) }
+                return tunnel
+            }
+            let serverID = server.id
+            client.onWorkspaceLoaded = { [weak self] workspace in
+                let remoteHosts = workspace.remoteHosts
+                Task { @MainActor [weak self] in
+                    self?.autoPopulateDirectAddress(for: serverID, remoteHosts: remoteHosts)
+                }
+            }
         } else {
             client = HerdrClient(baseURL: baseURL, token: token)
         }
@@ -203,6 +284,7 @@ extension AppStore {
             if old != server {
                 sshLoginRequests[server.id] = nil
                 herdrWorkspaceCaches[server.id] = nil
+                herdrTransportRouter.reset(server.id)
                 herdrTunnels.close(server.id)
             }
             if old.sshHost != server.sshHost || old.sshUser != server.sshUser { herdrTunnels.forgetPassword(for: old) }
@@ -240,6 +322,7 @@ extension AppStore {
         herdrTunnels.forgetPassword(for: server)
         sshLoginRequests[server.id] = nil
         herdrWorkspaceCaches[server.id] = nil
+        herdrTransportRouter.reset(server.id)
         herdrTunnels.release(server.id)
         keyStore.setKey("", for: server.keyAccount)
         // Its bots move to another server, which has its own projects: the ones chosen on this server do not go with them.

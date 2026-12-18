@@ -75,26 +75,44 @@ fn js(content: &'static str) -> ([(header::HeaderName, &'static str); 1], &'stat
     )
 }
 
-// The native web view loads these public assets on its loopback SSH listener.
-pub(super) fn forwarded_resource(path: &str, headers: &HeaderMap) -> bool {
+// The native web view loads these public assets on its loopback SSH listener or a configured direct HTTPS remote host.
+pub(super) fn forwarded_resource(path: &str, headers: &HeaderMap, remote_hosts: &[String]) -> bool {
     let host = headers.get(header::HOST).and_then(|v| v.to_str().ok());
     let Some(host) = host else { return false };
-    let Some((name, port)) = host.rsplit_once(':') else { return false };
-    if !matches!(name, "127.0.0.1" | "localhost") || !port.parse::<u16>().is_ok_and(|p| p > 0 && p.to_string() == port) {
+    let is_loopback = host.rsplit_once(':').is_some_and(|(name, port)| {
+        matches!(name, "127.0.0.1" | "localhost")
+            && port.parse::<u16>().is_ok_and(|p| p > 0 && p.to_string() == port)
+    });
+    let is_remote = !is_loopback
+        && remote_hosts
+            .iter()
+            .any(|allowed| allowed.eq_ignore_ascii_case(host));
+    if !is_loopback && !is_remote {
         return false;
     }
-    // WebKit GETs through a forwarded port carry that port as Host. Only the
-    // observer's geometry read is eligible. The API still requires its bearer token.
+    let expected_origin = if is_loopback {
+        format!("http://{host}")
+    } else {
+        format!("https://{host}")
+    };
+    let origin_matches = |value: &axum::http::HeaderValue| {
+        value
+            .to_str()
+            .ok()
+            .is_some_and(|origin| origin.eq_ignore_ascii_case(&expected_origin))
+    };
+    // WebKit GETs through a forwarded port or configured remote host carry that authority as Host.
+    // Only the observer's geometry read is eligible. The API still requires its bearer token.
     if let Some(agent) = path.strip_prefix("/api/agents/").and_then(|s| s.strip_suffix("/geometry"))
         && let Some((address, created)) = agent.rsplit_once('/')
         && !address.is_empty() && !address.contains('/') && created.parse::<u64>().is_ok()
     {
         return headers.get("x-swarmhub-terminal-preview").is_some_and(|v| v == "1")
-            && headers.get(header::ORIGIN).is_none_or(|v| v == format!("http://{host}").as_str());
+            && headers.get(header::ORIGIN).is_none_or(origin_matches);
     }
-    // The Mac app's Browser Box viewer, on a fallback port: the same rule as the terminal's attach.
+    // The Mac app's Browser Box viewer, on a fallback port or direct HTTPS remote host: the same rule as the terminal's attach.
     if path.starts_with("/attach/") || path.starts_with("/desktop/session/") {
-        return headers.get(header::ORIGIN).is_some_and(|v| v == format!("http://{host}").as_str());
+        return headers.get(header::ORIGIN).is_some_and(origin_matches);
     }
     matches!(path, "/terminal-preview" | "/terminal-preview.js" | "/chat-terminal" | "/terminal.js" | "/chat-model.js"
         | "/vendor/xterm.js" | "/vendor/xterm.css" | "/vendor/addon-fit.js")
@@ -105,24 +123,73 @@ pub(super) fn forwarded_resource(path: &str, headers: &HeaderMap) -> bool {
 fn forwarded_terminal_accepts_its_assets_and_same_origin_attach() {
     let mut headers = HeaderMap::new();
     headers.insert(header::HOST, "127.0.0.1:49152".parse().unwrap());
-    assert!(forwarded_resource("/chat-terminal", &headers));
-    assert!(forwarded_resource("/vendor/xterm.js", &headers));
-    assert!(forwarded_resource("/terminal-preview", &headers) && forwarded_resource("/terminal-preview.js", &headers));
-    assert!(!forwarded_resource("/api/agents/t1/5/geometry", &headers));
+    assert!(forwarded_resource("/chat-terminal", &headers, &[]));
+    assert!(forwarded_resource("/vendor/xterm.js", &headers, &[]));
+    assert!(forwarded_resource("/terminal-preview", &headers, &[]) && forwarded_resource("/terminal-preview.js", &headers, &[]));
+    assert!(!forwarded_resource("/api/agents/t1/5/geometry", &headers, &[]));
     headers.insert("x-swarmhub-terminal-preview", "1".parse().unwrap());
-    assert!(forwarded_resource("/api/agents/t1/5/geometry", &headers));
-    assert!(!forwarded_resource("/api/approvals", &headers));
-    assert!(!forwarded_resource("/attach/t1/5", &headers));
+    assert!(forwarded_resource("/api/agents/t1/5/geometry", &headers, &[]));
+    assert!(!forwarded_resource("/api/approvals", &headers, &[]));
+    assert!(!forwarded_resource("/attach/t1/5", &headers, &[]));
     headers.insert(header::ORIGIN, "http://127.0.0.1:8787".parse().unwrap());
-    assert!(!forwarded_resource("/attach/t1/5", &headers));
+    assert!(!forwarded_resource("/attach/t1/5", &headers, &[]));
     headers.insert(header::ORIGIN, "http://127.0.0.1:49152".parse().unwrap());
-    assert!(forwarded_resource("/attach/t1/5", &headers));
-    assert!(forwarded_resource("/desktop/session/abc", &headers));
+    assert!(forwarded_resource("/attach/t1/5", &headers, &[]));
+    assert!(forwarded_resource("/desktop/session/abc", &headers, &[]));
     headers.insert(header::ORIGIN, "http://127.0.0.1:8787".parse().unwrap());
-    assert!(!forwarded_resource("/desktop/session/abc", &headers));
+    assert!(!forwarded_resource("/desktop/session/abc", &headers, &[]));
     headers.insert(header::ORIGIN, "http://127.0.0.1:49152".parse().unwrap());
     headers.insert(header::HOST, "external.test:49152".parse().unwrap());
-    assert!(!forwarded_resource("/chat-terminal", &headers));
+    assert!(!forwarded_resource("/chat-terminal", &headers, &[]));
+}
+
+#[cfg(test)]
+#[test]
+fn forwarded_resource_accepts_configured_remote_host_over_https() {
+    let remote_hosts = vec!["sb.tail9861ea.ts.net:8444".to_string()];
+    let mut headers = HeaderMap::new();
+    headers.insert(header::HOST, "sb.tail9861ea.ts.net:8444".parse().unwrap());
+    assert!(forwarded_resource("/chat-terminal", &headers, &remote_hosts));
+    assert!(forwarded_resource("/terminal-preview", &headers, &remote_hosts));
+    assert!(forwarded_resource("/vendor/xterm.js", &headers, &remote_hosts));
+    assert!(!forwarded_resource("/api/approvals", &headers, &remote_hosts));
+    // Missing Origin is rejected for WebSocket attach & Browser Box desktop sessions.
+    assert!(!forwarded_resource("/attach/t1/5", &headers, &remote_hosts));
+    assert!(!forwarded_resource("/desktop/session/abc", &headers, &remote_hosts));
+    // http:// scheme or mismatched Origin is rejected for remote hosts.
+    headers.insert(header::ORIGIN, "http://sb.tail9861ea.ts.net:8444".parse().unwrap());
+    assert!(!forwarded_resource("/attach/t1/5", &headers, &remote_hosts));
+    assert!(!forwarded_resource("/desktop/session/abc", &headers, &remote_hosts));
+    headers.insert(header::ORIGIN, "https://evil.ts.net:8444".parse().unwrap());
+    assert!(!forwarded_resource("/attach/t1/5", &headers, &remote_hosts));
+    headers.insert("x-swarmhub-terminal-preview", "1".parse().unwrap());
+    assert!(!forwarded_resource("/api/agents/t1/5/geometry", &headers, &remote_hosts));
+    // Matching https://{host} Origin is accepted for attach, desktop session, and preview geometry.
+    headers.insert(header::ORIGIN, "https://sb.tail9861ea.ts.net:8444".parse().unwrap());
+    assert!(forwarded_resource("/attach/t1/5", &headers, &remote_hosts));
+    assert!(forwarded_resource("/desktop/session/abc", &headers, &remote_hosts));
+    assert!(forwarded_resource("/api/agents/t1/5/geometry", &headers, &remote_hosts));
+    // Unconfigured remote host is rejected even with matching Origin.
+    headers.insert(header::HOST, "other.tail9861ea.ts.net:8444".parse().unwrap());
+    headers.insert(header::ORIGIN, "https://other.tail9861ea.ts.net:8444".parse().unwrap());
+    assert!(!forwarded_resource("/attach/t1/5", &headers, &remote_hosts));
+    assert!(!forwarded_resource("/desktop/session/abc", &headers, &remote_hosts));
+    assert!(!forwarded_resource("/chat-terminal", &headers, &remote_hosts));
+}
+
+#[cfg(test)]
+#[test]
+fn default_csp_includes_wss_for_configured_remote_host() {
+    let remote_hosts = vec!["sb.tail9861ea.ts.net:8444".to_string()];
+    let mut headers = HeaderMap::new();
+    headers.insert(header::HOST, "sb.tail9861ea.ts.net:8444".parse().unwrap());
+    let csp = crate::default_csp(8787, &headers, &remote_hosts);
+    assert!(csp.contains("connect-src 'self' ws://127.0.0.1:8787 ws://localhost:8787 wss://sb.tail9861ea.ts.net:8444;"));
+
+    headers.insert(header::HOST, "unconfigured.ts.net:8444".parse().unwrap());
+    let unconfigured = crate::default_csp(8787, &headers, &remote_hosts);
+    assert!(!unconfigured.contains("wss://"));
+    assert!(unconfigured.contains("connect-src 'self' ws://127.0.0.1:8787 ws://localhost:8787;"));
 }
 
 async fn upgrade(
@@ -131,7 +198,8 @@ async fn upgrade(
     headers: HeaderMap,
     websocket: WebSocketUpgrade,
 ) -> Response {
-    if !forwarded_resource("/attach/", &headers) {
+    let remote_hosts = crate::effective_remote_hosts(&workspace.history);
+    if !forwarded_resource("/attach/", &headers, &remote_hosts) {
         return StatusCode::FORBIDDEN.into_response();
     }
     websocket

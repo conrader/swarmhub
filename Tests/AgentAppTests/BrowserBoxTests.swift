@@ -115,7 +115,8 @@ private func json(_ request: URLRequest) -> [String: Any] {
     #expect(BrowserBox.socketURL(path: "/elsewhere", base: URL(string: "http://127.0.0.1:8787")!) == nil)
     #expect(BrowserBox.screenReachable(URL(string: "http://127.0.0.1:8787")!))
     #expect(BrowserBox.screenReachable(URL(string: "http://localhost:49152")!))
-    #expect(!BrowserBox.screenReachable(URL(string: "https://box.example.ts.net")!))
+    #expect(BrowserBox.screenReachable(URL(string: "https://box.example.ts.net")!))
+    #expect(!BrowserBox.screenReachable(URL(string: "http://box.example.ts.net:8787")!))
 }
 
 @Test func ticketAsksForControlAndChecksTheAnswer() async throws {

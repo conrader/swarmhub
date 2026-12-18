@@ -147,10 +147,11 @@ extension HerdrClient {
     }
 
     func gcalStartOAuth(label: String, write: Bool) async throws -> GcalOAuthStartResponse {
-        let callback = try await GoogleOAuthCallback(base: connectedBaseURL())
+        let client = try sshTunnelClient?(session) ?? self
+        let callback = try await GoogleOAuthCallback(base: client.connectedBaseURL())
         let path = Self.gcalOAuthStartPath(label: label, write: write, callback: callback.queryItems)
-        let reply: GcalOAuthStartResponse = try await get(path, timeout: 15)
-        try await callback.validate(url: reply.url, redirectUri: reply.redirectUri, on: self, allowCustomRedirect: true)
+        let reply: GcalOAuthStartResponse = try await client.get(path, timeout: 15)
+        try await callback.validate(url: reply.url, redirectUri: reply.redirectUri, on: client, allowCustomRedirect: true)
         return reply
     }
 
