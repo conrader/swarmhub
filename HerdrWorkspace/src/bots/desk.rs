@@ -757,11 +757,48 @@ async fn tick(
         })
         .await;
         let agents = mission_agents(w, core_retry).await;
+        let coalesce_live: Option<(String, std::collections::HashSet<String>)> = if let Some(list) = agents.as_deref() {
+            w.core.identify().await.ok().map(|hello| {
+                let keys = list
+                    .iter()
+                    .filter(|a| a.state == "live")
+                    .filter_map(Terminal::launch_key)
+                    .map(str::to_owned)
+                    .collect();
+                (hello.core.id, keys)
+            })
+        } else if w
+            .history
+            .reader()
+            .is_ok_and(|db| super::coalesce::needs_live_check(&db).unwrap_or(false))
+        {
+            match (w.core.identify().await, w.core.agents().await) {
+                (Ok(hello), Ok(list)) => {
+                    let keys = list
+                        .iter()
+                        .filter(|a| a.state == "live")
+                        .filter_map(Terminal::launch_key)
+                        .map(str::to_owned)
+                        .collect();
+                    Some((hello.core.id, keys))
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
         let overloaded = agents.is_some() && crate::one_minute_load().zip(std::thread::available_parallelism().ok())
             .is_some_and(|(load, cpus)| load >= 1.5 * cpus.get() as f64);
         let approved_wa_drafts = super::write(&w.history, |ctx| {
             rules::give_up(ctx)?;
             rules::expire(ctx)?;
+            let live_refs: Option<(&str, std::collections::HashSet<&str>)> = coalesce_live
+                .as_ref()
+                .map(|(core_id, keys)| (core_id.as_str(), keys.iter().map(String::as_str).collect()));
+            let _ = super::coalesce::sweep(
+                ctx,
+                live_refs.as_ref().map(|(core_id, keys)| (*core_id, keys)),
+            )?;
             plans::fire_due(ctx)?;
             // Cards that no longer hold close first, so their defaults are not sent.
             super::card_life::tick(ctx)?;
@@ -851,10 +888,30 @@ const BUSY_WINDOW_MS: i64 = 30 * 60 * 1_000;
 /// Release only delays imposed by a turn. Keep the saved deadline until the
 /// attempt succeeds or transport fails, so a long turn can finish after 10m.
 fn ready_after_busy(ctx: &super::Ctx<'_>, bot: &str, before: Option<i64>) -> rusqlite::Result<()> {
-    ctx.db.execute("UPDATE bot_outbox SET retry_after_ms=0 WHERE bot=?1 AND state='pending'
-        AND (?2 IS NULL OR id<?2) AND retry_after_ms!=0 AND id IN
-        (SELECT outbox FROM bot_outbox_busy WHERE reason!='ready')",
-        params![bot, before])?;
+    // Respect an active sibling-coalesce hard cap that has not yet elapsed, but never add extra
+    // delay past the cap once the bot becomes idle.
+    ctx.db.execute(
+        "UPDATE bot_outbox
+         SET coalesce_hold_ms = CASE
+                 WHEN coalesce_hold_until_ms > 0 AND coalesce_hold_until_ms <= ?3 THEN max(
+                     coalesce_hold_ms,
+                     max(0, coalesce_hold_until_ms - coalesce(coalesce_started_ms, coalesce_hold_until_ms))
+                 )
+                 ELSE coalesce_hold_ms
+             END,
+             retry_after_ms = CASE
+                 WHEN coalesce_hold_until_ms > ?3 THEN coalesce_hold_until_ms
+                 ELSE 0
+             END,
+             coalesce_hold_until_ms = CASE
+                 WHEN coalesce_hold_until_ms <= ?3 THEN 0
+                 ELSE coalesce_hold_until_ms
+             END
+         WHERE bot=?1 AND state='pending'
+           AND (?2 IS NULL OR id<?2) AND retry_after_ms!=0 AND id IN
+           (SELECT outbox FROM bot_outbox_busy WHERE reason!='ready')",
+        params![bot, before, ctx.now],
+    )?;
     ctx.db.execute("UPDATE bot_outbox_busy SET reason='ready',last_live_ms=?3 WHERE outbox IN
         (SELECT id FROM bot_outbox WHERE bot=?1 AND state='pending' AND (?2 IS NULL OR id<?2))",
         params![bot, before, ctx.now])?;
@@ -905,7 +962,9 @@ fn defer_busy(ctx: &super::Ctx<'_>, bot: &str) -> rusqlite::Result<()> {
         params![bot, ctx.now],
     )?;
     ctx.db.execute(
-        "UPDATE bot_outbox AS o SET give_up_ms=max(b.original_deadline_ms,o.created_ms+?3),retry_after_ms=?2+5000
+        "UPDATE bot_outbox AS o
+         SET give_up_ms=max(b.original_deadline_ms,o.created_ms+?3),
+             retry_after_ms=max(o.coalesce_hold_until_ms,?2+5000)
          FROM bot_outbox_busy b WHERE o.id=b.outbox AND o.bot=?1 AND o.state='pending'
            AND o.cause='outcome' AND o.message IS NULL
            AND (o.give_up_ms!=max(b.original_deadline_ms,o.created_ms+?3) OR o.retry_after_ms<=?2)",
@@ -1500,11 +1559,18 @@ const MERGES: &str = "o.cause IN ('outcome','note') AND o.message IS NULL AND o.
     AND o.mission IS NULL AND NOT EXISTS (SELECT 1 FROM job_deliveries WHERE outbox=o.id)
     AND NOT EXISTS (SELECT 1 FROM vault_wakes WHERE outbox=o.id)
     AND NOT EXISTS (SELECT 1 FROM trigger_event_batches WHERE batch=o.id)";
+/// Coalescable outcome carrier/member predicate (inter-bot replies/reports and helper follow-ups).
+const OUTCOME_COALESCE_SQL: &str = "o.cause='outcome' AND o.goal IS NULL AND o.mission IS NULL
+    AND NOT EXISTS (SELECT 1 FROM job_deliveries WHERE outbox=o.id)
+    AND NOT EXISTS (SELECT 1 FROM vault_wakes WHERE outbox=o.id)
+    AND NOT EXISTS (SELECT 1 FROM trigger_event_batches WHERE batch=o.id)";
 /// Between the sections of a merged task.
 const SECTION: &str = "\n\n---\n\n";
 
 /// The notices queued right behind `carrier` that can share its task: the run of mergeable rows that are ready
-/// to type, up to the first row that is not (FIFO order stays as it was).
+/// to type, up to the first row that is not (FIFO order stays as it was). When `carrier` is an exchange outcome
+/// (`cause='outcome' AND message IS NOT NULL`), it also carries other ready exchange outcomes and coalesced or
+/// helper-followup outcomes for the same bot in one turn via `bot_outbox_rides`.
 #[cfg(test)]
 fn mergeable_behind(db: &rusqlite::Connection, bot: &str, carrier: i64) -> rusqlite::Result<Vec<Merged>> {
     mergeable_behind_at(db, bot, carrier, now())
@@ -1516,6 +1582,45 @@ pub(super) fn mergeable_behind_at(
     carrier: i64,
     at: i64,
 ) -> rusqlite::Result<Vec<Merged>> {
+    let exchange_carrier: bool = db
+        .prepare_cached(&format!(
+            "SELECT EXISTS(
+                 SELECT 1 FROM bot_outbox o
+                 WHERE o.id=?1 AND o.bot=?2 AND o.message IS NOT NULL AND {OUTCOME_COALESCE_SQL}
+             )"
+        ))?
+        .query_row(params![carrier, bot], |row| row.get(0))?;
+    if exchange_carrier {
+        let rows = db
+            .prepare_cached(&format!(
+                "SELECT o.id, o.text, o.cause='outcome' AND o.message IS NULL
+                 FROM bot_outbox_undelivered u
+                 JOIN bot_outbox o ON o.id=u.id
+                 JOIN bots b ON b.id=o.bot
+                 LEFT JOIN helper_followups f ON f.outbox=o.id
+                 WHERE u.bot=?1 AND u.id!=?2
+                   AND {OUTCOME_COALESCE_SQL}
+                   AND o.state='pending' AND o.give_up_ms>?3 AND o.retry_after_ms<=?3
+                   AND coalesce(f.cancelled,0)=0
+                   AND (
+                       o.message IS NOT NULL
+                       OR (
+                           (o.coalesce_started_ms IS NOT NULL OR f.task IS NOT NULL)
+                           AND (b.takes_messages OR f.task IS NOT NULL)
+                       )
+                   )
+                 ORDER BY u.id LIMIT 64"
+            ))?
+            .query_map(params![bot, carrier, at], |row| {
+                Ok(Merged {
+                    id: row.get(0)?,
+                    text: row.get(1)?,
+                    outcome: row.get(2)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        return Ok(rows);
+    }
     let rows = db
         .prepare_cached(&format!(
             "SELECT o.id,o.text,o.cause='outcome',
@@ -1717,6 +1822,25 @@ fn drain_people(w: &Workspace) -> Vec<tokio::task::JoinHandle<()>> {
     let Ok(db) = w.history.db() else { return Vec::new() };
     let _ = crate::history::History::expire_stale_person_pending(&db);
     let person_waiting = crate::history::History::pending_person_messages(&db).unwrap_or_default();
+    let now_ms = now();
+    for item in &person_waiting {
+        if let Some(bot) = item.bot.as_deref() {
+            let _ = db.execute(
+                "UPDATE bot_outbox
+                 SET coalesce_hold_ms = max(
+                         coalesce_hold_ms,
+                         max(0, min(?2, coalesce_hold_until_ms) - coalesce(coalesce_started_ms, ?2))
+                     ),
+                     retry_after_ms = CASE
+                         WHEN id IN (SELECT outbox FROM bot_outbox_busy WHERE reason != 'ready') THEN retry_after_ms
+                         ELSE 0
+                     END,
+                     coalesce_hold_until_ms = 0
+                 WHERE bot = ?1 AND state = 'pending' AND coalesce_hold_until_ms > 0",
+                params![bot, now_ms],
+            );
+        }
+    }
     drop(db);
     person_waiting
         .into_iter()
@@ -1877,7 +2001,7 @@ fn ready_outbox_sql() -> String {
     let blocked = lane_blocked_sql("o", "?1");
     format!(
         "SELECT o.id,o.bot,o.text,d.outbox IS NOT NULL,o.cause IN ('message','outcome','checkin'),
-                o.cause='outcome',o.cause='outcome' AND o.message IS NULL,o.mission,{MERGES},
+                o.cause='outcome',o.cause='outcome' AND o.message IS NULL,o.mission,({MERGES} OR ({OUTCOME_COALESCE_SQL})),
                 EXISTS (SELECT 1 FROM bot_todo_nudges n WHERE n.outbox=o.id)
          FROM bot_outbox o LEFT JOIN job_deliveries d ON d.outbox=o.id
          WHERE o.id IN (SELECT id FROM bot_outbox WHERE state='pending'
@@ -2974,6 +3098,7 @@ async fn deliver(w: &Workspace, item: &Waiting) -> Outcome {
             params![item.id, record, ctx.now, item.recoverable, item.mission.is_none().then_some(&item.text)],
         )?;
         if changed == 1 {
+            super::coalesce::finalize_row(ctx.db, item.id, ctx.now)?;
             ctx.db.execute("DELETE FROM bot_state WHERE key='section:'||?1", [item.id])?;
             if item.recoverable { rules::begin_confirmation(ctx, item.id)?; }
             for (row, text) in &merging {
