@@ -1123,8 +1123,10 @@ mod tests {
                 [],
             )
             .unwrap();
-        let wake1 = super::super::testing::at(&history, t0, &set, |ctx| {
-            stage_with_live(ctx, "core", "[]", Some(&live))
+        let wake1 = super::super::coalesce::with_window_ms(COALESCE_MS, || {
+            super::super::testing::at(&history, t0, &set, |ctx| {
+                stage_with_live(ctx, "core", "[]", Some(&live))
+            })
         });
         assert!(!wake1);
 
@@ -1138,8 +1140,10 @@ mod tests {
                 [],
             )
             .unwrap();
-        let wake2 = super::super::testing::at(&history, t0 + 5_000, &set, |ctx| {
-            stage_with_live(ctx, "core", "[]", Some(&live))
+        let wake2 = super::super::coalesce::with_window_ms(COALESCE_MS, || {
+            super::super::testing::at(&history, t0 + 5_000, &set, |ctx| {
+                stage_with_live(ctx, "core", "[]", Some(&live))
+            })
         });
         assert!(!wake2);
 

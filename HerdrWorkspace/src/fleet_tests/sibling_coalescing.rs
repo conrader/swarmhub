@@ -31,6 +31,17 @@ impl Fixture {
         Self { _tmp: tmp, w, core }
     }
 
+    fn at<T>(
+        &self,
+        at: i64,
+        set: &bots::Settings,
+        work: impl FnOnce(&bots::Ctx<'_>) -> rusqlite::Result<T>,
+    ) -> T {
+        coalesce::with_window_ms(DEFAULT_COALESCE_MS, || {
+            testing::at(&self.w.history, at, set, work)
+        })
+    }
+
     async fn drain(&self) {
         for task in desk::drain(&self.w) {
             tokio::time::timeout(std::time::Duration::from_secs(10), task)
@@ -72,7 +83,7 @@ async fn single_flight_outcome_delivers_immediately_with_zero_hold() {
     let set = bots::Settings::default();
     let t0 = now();
 
-    let ask = testing::at(&f.w.history, t0, &set, |ctx| {
+    let ask = f.at(t0, &set, |ctx| {
         rules::send_with_options(
             ctx, &parent, None, Kind::Ask, "Comms", "Status check?", "test", &TellOptions::default(),
         )
@@ -80,7 +91,7 @@ async fn single_flight_outcome_delivers_immediately_with_zero_hold() {
     .unwrap()
     .id;
 
-    testing::at(&f.w.history, t0 + 1_000, &set, |ctx| {
+    f.at(t0 + 1_000, &set, |ctx| {
         rules::close(ctx, &comms, ask, Closing::Reply("All green."), "test")
     })
     .unwrap();
@@ -108,7 +119,7 @@ async fn two_parallel_outcomes_early_flush_together_in_one_turn_via_rides() {
     let set = bots::Settings::default();
     let t0 = now();
 
-    let (ask_id, handoff_id) = testing::at(&f.w.history, t0, &set, |ctx| -> rusqlite::Result<(i64, i64)> {
+    let (ask_id, handoff_id) = f.at(t0, &set, |ctx| -> rusqlite::Result<(i64, i64)> {
         let a = rules::send_with_options(
             ctx, &parent, None, Kind::Ask, "Comms", "Check queue", "test", &TellOptions::default(),
         )?
@@ -123,13 +134,13 @@ async fn two_parallel_outcomes_early_flush_together_in_one_turn_via_rides() {
     });
 
     // Operator accepts handoff -> still an open sibling (state='accepted').
-    testing::at(&f.w.history, t0 + 500, &set, |ctx| {
+    f.at(t0 + 500, &set, |ctx| {
         rules::close(ctx, &operator, handoff_id, Closing::Accept, "test")
     })
     .unwrap();
 
     // Comms replies at t0 -> open_siblings == 1 -> held up to t0 + 30s.
-    testing::at(&f.w.history, t0, &set, |ctx| {
+    f.at(t0, &set, |ctx| {
         rules::close(ctx, &comms, ask_id, Closing::Reply("Queue has 2 items."), "test")
     })
     .unwrap();
@@ -145,7 +156,7 @@ async fn two_parallel_outcomes_early_flush_together_in_one_turn_via_rides() {
     assert!(f.typed().is_empty(), "must stay held while sibling is open");
 
     // Operator reports handoff result at t0 + 10s -> open_siblings drops to 0 -> immediate early flush!
-    testing::at(&f.w.history, t0 + 10_000, &set, |ctx| {
+    f.at(t0 + 10_000, &set, |ctx| {
         rules::close(ctx, &operator, handoff_id, Closing::Reply("Catalog synced 14 SKUs."), "test")
     })
     .unwrap();
@@ -204,7 +215,7 @@ async fn helper_and_interbot_siblings_coalesce_into_one_turn_regardless_of_order
     let t0 = now();
 
     // Parent starts an ask to Comms AND a helper with helper_followups.
-    let ask_id = testing::at(&f.w.history, t0, &set, |ctx| {
+    let ask_id = f.at(t0, &set, |ctx| {
         rules::send_with_options(
             ctx, &parent, None, Kind::Ask, "Comms", "Check vendor", "test", &TellOptions::default(),
         )
@@ -226,7 +237,7 @@ async fn helper_and_interbot_siblings_coalesce_into_one_turn_regardless_of_order
     drop(db);
 
     // Helper finishes first at t0 while ask_id is still open -> held!
-    let helper_outbox = testing::at(&f.w.history, t0, &set, |ctx| -> rusqlite::Result<i64> {
+    let helper_outbox = f.at(t0, &set, |ctx| -> rusqlite::Result<i64> {
         let id = rules::post(
             ctx,
             rules::Post {
@@ -243,7 +254,7 @@ async fn helper_and_interbot_siblings_coalesce_into_one_turn_regardless_of_order
     });
 
     // Comms replies at t0 + 7s -> open_siblings == 0 -> early-flushes helper_outbox!
-    testing::at(&f.w.history, t0 + 7_000, &set, |ctx| {
+    f.at(t0 + 7_000, &set, |ctx| {
         rules::close(ctx, &comms, ask_id, Closing::Reply("Vendor confirmed."), "test")
     })
     .unwrap();
@@ -279,7 +290,7 @@ async fn hard_cap_flushes_at_30s_from_first_held_outcome_even_with_mid_window_ar
     // Use a past anchor so after sweep at t0 + 30_000, give_up_ms > now() and retry_after_ms == 0.
     let t0 = now() - DEFAULT_COALESCE_MS - 1_000;
 
-    let (ask1, ask2, _ask3) = testing::at(&f.w.history, t0, &set, |ctx| -> rusqlite::Result<(i64, i64, i64)> {
+    let (ask1, ask2, _ask3) = f.at(t0, &set, |ctx| -> rusqlite::Result<(i64, i64, i64)> {
         let a1 = rules::send_with_options(
             ctx, &parent, None, Kind::Ask, "Comms", "Q1", "test", &TellOptions::default(),
         )?.unwrap().id;
@@ -293,13 +304,13 @@ async fn hard_cap_flushes_at_30s_from_first_held_outcome_even_with_mid_window_ar
     });
 
     // Q1 finishes at t0 -> held to t0 + 30s (2 open siblings).
-    testing::at(&f.w.history, t0, &set, |ctx| {
+    f.at(t0, &set, |ctx| {
         rules::close(ctx, &comms, ask1, Closing::Reply("Answer 1."), "test")
     })
     .unwrap();
 
     // Q2 finishes mid-window at t0 + 15s while Q3 is still open -> anchored to t0 + 30s (NOT t0 + 45s!).
-    testing::at(&f.w.history, t0 + 15_000, &set, |ctx| {
+    f.at(t0 + 15_000, &set, |ctx| {
         rules::close(ctx, &operator, ask2, Closing::Reply("Answer 2."), "test")
     })
     .unwrap();
@@ -310,13 +321,13 @@ async fn hard_cap_flushes_at_30s_from_first_held_outcome_even_with_mid_window_ar
     assert_eq!(rows[1].2, t0 + DEFAULT_COALESCE_MS, "2nd shares hard cap t0 + 30s (no starvation)");
 
     // At t0 + 29_999, sweep does not release yet.
-    let early = testing::at(&f.w.history, t0 + DEFAULT_COALESCE_MS - 1, &set, |ctx| {
+    let early = f.at(t0 + DEFAULT_COALESCE_MS - 1, &set, |ctx| {
         coalesce::sweep(ctx, None)
     });
     assert!(!early);
 
     // At t0 + 30_000, hard cap expires -> sweep releases BOTH even though Q3 is still open!
-    let flushed = testing::at(&f.w.history, t0 + DEFAULT_COALESCE_MS, &set, |ctx| {
+    let flushed = f.at(t0 + DEFAULT_COALESCE_MS, &set, |ctx| {
         coalesce::sweep(ctx, None)
     });
     assert!(flushed);
@@ -344,7 +355,7 @@ async fn person_pending_urgent_failure_and_outbound_requests_bypass_hold() {
     let t0 = now();
 
     // 1. Outbound ask/handoff requests (`cause='message'`) NEVER get coalesce-held even when receiver has open siblings.
-    let (ask_a, ask_b, ask_c, ask_d) = testing::at(&f.w.history, t0, &set, |ctx| -> rusqlite::Result<(i64, i64, i64, i64)> {
+    let (ask_a, ask_b, ask_c, ask_d) = f.at(t0, &set, |ctx| -> rusqlite::Result<(i64, i64, i64, i64)> {
         let a = rules::send_with_options(
             ctx, &parent, None, Kind::Ask, "Comms", "A", "test", &TellOptions::default(),
         )?.unwrap().id;
@@ -375,7 +386,7 @@ async fn person_pending_urgent_failure_and_outbound_requests_bypass_hold() {
     assert_eq!(outbound_retry, 0, "outbound ask request must have 0ms hold");
 
     // 2. Urgent/P0 reply bypasses hold (0ms) even while ask_b and ask_c are open.
-    testing::at(&f.w.history, t0, &set, |ctx| {
+    f.at(t0, &set, |ctx| {
         rules::close(ctx, &comms, ask_a, Closing::Reply("P0: database outage detected"), "test")
     })
     .unwrap();
@@ -385,7 +396,7 @@ async fn person_pending_urgent_failure_and_outbound_requests_bypass_hold() {
     assert_eq!(rows[0].4, 0, "0ms coalesce_hold_ms on P0 bypass");
 
     // 3. Declined ask (failure) bypasses hold (0ms) even while ask_c is open.
-    testing::at(&f.w.history, t0 + 1_000, &set, |ctx| {
+    f.at(t0 + 1_000, &set, |ctx| {
         rules::close(ctx, &operator, ask_b, Closing::Decline("Cannot access repo"), "test")
     })
     .unwrap();
@@ -394,7 +405,7 @@ async fn person_pending_urgent_failure_and_outbound_requests_bypass_hold() {
     assert_eq!(rows[1].2, 0, "declined outcome bypasses hold");
 
     // 4. Active person_pending on Parent bypasses hold (0ms) even with another open sibling.
-    let _ask_e = testing::at(&f.w.history, t0 + 2_000, &set, |ctx| {
+    let _ask_e = f.at(t0 + 2_000, &set, |ctx| {
         rules::send_with_options(
             ctx, &parent, None, Kind::Ask, "Comms", "E", "test", &TellOptions::default(),
         )
@@ -408,7 +419,7 @@ async fn person_pending_urgent_failure_and_outbound_requests_bypass_hold() {
         .enqueue_person_pending(Some(PARENT), "core", &agent, task_id, "Human message")
         .unwrap();
 
-    testing::at(&f.w.history, t0 + 3_000, &set, |ctx| {
+    f.at(t0 + 3_000, &set, |ctx| {
         rules::close(ctx, &worker, ask_c, Closing::Reply("Routine result."), "test")
     })
     .unwrap();
@@ -426,7 +437,7 @@ async fn busy_bot_becoming_idle_past_hard_cap_adds_no_extra_hold() {
     let set = bots::Settings::default();
     let t0 = now() - DEFAULT_COALESCE_MS - 10_000;
 
-    let (ask1, _ask2) = testing::at(&f.w.history, t0, &set, |ctx| -> rusqlite::Result<(i64, i64)> {
+    let (ask1, _ask2) = f.at(t0, &set, |ctx| -> rusqlite::Result<(i64, i64)> {
         let a1 = rules::send_with_options(
             ctx, &parent, None, Kind::Ask, "Comms", "Q1", "test", &TellOptions::default(),
         )?.unwrap().id;
@@ -437,7 +448,7 @@ async fn busy_bot_becoming_idle_past_hard_cap_adds_no_extra_hold() {
     });
 
     // Helper outcome arrives at t0 while ask1 & ask2 are open -> held to t0 + 30s.
-    let helper_id = testing::at(&f.w.history, t0, &set, |ctx| -> rusqlite::Result<i64> {
+    let helper_id = f.at(t0, &set, |ctx| -> rusqlite::Result<i64> {
         let id = rules::post(
             ctx,
             rules::Post {
@@ -463,7 +474,7 @@ async fn busy_bot_becoming_idle_past_hard_cap_adds_no_extra_hold() {
     drop(db);
 
     // Sweep / ready at t0 + 40s (past hard cap) -> finalize hold; when bot is idle, retry_after_ms is 0.
-    testing::at(&f.w.history, t0 + DEFAULT_COALESCE_MS + 10_000, &set, |ctx| {
+    f.at(t0 + DEFAULT_COALESCE_MS + 10_000, &set, |ctx| {
         ctx.db.execute("UPDATE bot_outbox_busy SET reason='ready' WHERE outbox=?1", [helper_id])?;
         coalesce::sweep(ctx, None).map(|_| ())
     });
@@ -484,7 +495,7 @@ async fn busy_bot_becoming_idle_past_hard_cap_adds_no_extra_hold() {
     assert_eq!(hold_ms, DEFAULT_COALESCE_MS, "hold telemetry capped at 30s");
 
     // Clean up ask1 reply to ensure no stale interactions.
-    let _ = testing::at(&f.w.history, t0 + DEFAULT_COALESCE_MS + 11_000, &set, |ctx| {
+    let _ = f.at(t0 + DEFAULT_COALESCE_MS + 11_000, &set, |ctx| {
         rules::close(ctx, &comms, ask1, Closing::Reply("Ok."), "test")
     });
 }

@@ -30,10 +30,34 @@ pub(crate) fn parse_window_ms(raw: Option<&str>) -> i64 {
     }
 }
 
+#[cfg(test)]
+std::thread_local! {
+    static TEST_WINDOW_MS: std::cell::Cell<Option<i64>> = const { std::cell::Cell::new(None) };
+}
+
 /// Active sibling-outcome coalescing window from `SWARMHUB_OUTCOME_COALESCE_MS`.
 pub(crate) fn window_ms() -> i64 {
+    #[cfg(test)]
+    if let Some(ms) = TEST_WINDOW_MS.with(std::cell::Cell::get) {
+        return ms;
+    }
     let raw = std::env::var(ENV_COALESCE_MS).ok();
     parse_window_ms(raw.as_deref())
+}
+
+/// Runs `f` with a deterministic coalesce window override on the current thread so tests never
+/// depend on ambient `SWARMHUB_OUTCOME_COALESCE_MS` or mutate process environment variables.
+#[cfg(test)]
+pub(crate) fn with_window_ms<T>(ms: i64, f: impl FnOnce() -> T) -> T {
+    struct Reset(Option<i64>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TEST_WINDOW_MS.with(|cell| cell.set(self.0));
+        }
+    }
+    let prev = TEST_WINDOW_MS.with(|cell| cell.replace(Some(ms)));
+    let _guard = Reset(prev);
+    f()
 }
 
 /// Returns true when an outcome body carries urgent, failure, P0, or human-blocking markers
@@ -117,29 +141,38 @@ pub(crate) fn has_person_pending(db: &Connection, bot: &str) -> rusqlite::Result
     .query_row([bot], |row| row.get(0))
 }
 
-/// Live unanswered helper terminals belonging to `bot` that are NOT already counted via an
-/// unstaged `helper_followups` row. Joins from `json_each(?3)` so it only touches live terminals.
+/// Live unanswered helper terminals belonging to `bot` that have no `helper_followups` row
+/// (tracked, staged, and cancelled follow-ups are already handled by `open_db_siblings_count`).
+/// Joins from `json_each(?3)` so it only touches live terminals.
 const LIVE_UNTRACKED_SIBLING_HELPERS_SQL: &str = "
     SELECT count(DISTINCT j.id)
     FROM json_each(?3) live
     CROSS JOIN journal j ON j.launch_key = live.value
     CROSS JOIN helpers h ON h.launch = j.id
-    LEFT JOIN journal p ON p.launch_key = h.parent_key
+    LEFT JOIN journal p
+      ON p.launch_key = h.parent_key
+     AND p.core_id = j.core_id
+     AND h.parent_key != ''
     WHERE j.core_id = ?1
       AND j.state != 'not_sent'
       AND (
           j.parent_bot_id = ?2
-          OR p.agent = (SELECT agent_name FROM bots WHERE id = ?2)
-          OR h.parent_key IN (
-              SELECT DISTINCT h2.parent_key
-              FROM helper_followups f2
-              CROSS JOIN helpers h2 ON h2.launch = f2.launch
-              WHERE f2.bot = ?2
+          OR (
+              h.parent_key != ''
+              AND (
+                  p.agent = (SELECT agent_name FROM bots WHERE id = ?2)
+                  OR h.parent_key IN (
+                      SELECT DISTINCT h2.parent_key
+                      FROM helper_followups f2
+                      CROSS JOIN helpers h2 ON h2.launch = f2.launch
+                      WHERE f2.bot = ?2 AND h2.parent_key != ''
+                  )
+              )
           )
       )
       AND NOT EXISTS (
           SELECT 1 FROM helper_followups f
-          WHERE f.launch = j.id AND f.bot = ?2 AND f.outbox IS NULL AND f.cancelled = 0
+          WHERE f.bot = ?2 AND f.launch = j.id
       )
       AND NOT EXISTS (
           SELECT 1 FROM helper_replies r
@@ -291,7 +324,7 @@ pub(crate) fn apply_for_outcomes(
         flush_held(ctx, bot)?;
         return Ok(true);
     }
-    let mut held_any = false;
+    let mut ready_any = false;
     for &id in outbox_ids {
         let updated = ctx.db.execute(
             "UPDATE bot_outbox
@@ -306,9 +339,9 @@ pub(crate) fn apply_for_outcomes(
                AND NOT EXISTS (SELECT 1 FROM trigger_event_batches WHERE batch = bot_outbox.id)",
             params![id, release_at, ctx.now, siblings],
         )?;
-        held_any |= updated > 0;
+        ready_any |= updated == 0;
     }
-    Ok(!held_any)
+    Ok(outbox_ids.is_empty() || ready_any)
 }
 
 /// Checks if a sibling closing allows `bot`'s held outcomes to early-flush immediately.
@@ -485,5 +518,172 @@ mod tests {
         });
         let db = history.db().unwrap();
         assert_eq!(open_siblings_count(&db, &parent.id, None).unwrap(), 2);
+    }
+
+    #[test]
+    fn live_untracked_helpers_exclude_cancelled_staged_other_core_and_empty_parent() {
+        let (_tmp, history) = testing::journal(&["Parent"]);
+        let parent = testing::bot(&history, "Parent");
+        let set = Settings::default();
+        let t0 = 1_000_000;
+
+        let staged_outbox = testing::at(&history, t0, &set, |ctx| {
+            rules::post(
+                ctx,
+                rules::Post {
+                    bot: &parent.id,
+                    text: "Staged helper result.",
+                    cause: "outcome",
+                    ..Default::default()
+                },
+            )
+        });
+
+        let db = history.db().unwrap();
+        db.execute(
+            "INSERT INTO journal(id,launch_key,core_id,address,created_ms,agent,kind,state,text,at_ms) VALUES
+                 (10,'parent-k','core','t1',1,?1,'task','sent','work',1),
+                 (11,'h-cancelled','core','t2',2,'helper','task','sent','sub1',2),
+                 (12,'h-staged','core','t3',3,'helper','task','sent','sub2',3),
+                 (13,'h-other-core','core','t4',4,'helper','task','sent','sub3',4),
+                 (14,'parent-other','other-core','t5',5,?1,'task','sent','other',5),
+                 (15,'h-empty-parent','core','t6',6,'helper','task','sent','sub4',6),
+                 (16,'','core','t7',7,?1,'task','sent','empty-key',7),
+                 (17,'h-live-untracked','core','t8',8,'helper','task','sent','sub5',8)",
+            [&parent.agent_name],
+        )
+        .unwrap();
+        db.execute_batch(
+            "INSERT INTO helpers(launch,parent_key,name,difficulty,template,model) VALUES
+                 (11,'parent-k','h-cancelled','easy','code','default'),
+                 (12,'parent-k','h-staged','easy','code','default'),
+                 (13,'parent-other','h-other-core','easy','code','default'),
+                 (15,'','h-empty-parent','easy','code','default'),
+                 (17,'parent-k','h-live-untracked','easy','code','default');",
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO helper_followups(task,launch,bot,instruction,outbox,cancelled) VALUES
+                 (11,11,?1,'cancelled followup',NULL,1),
+                 (12,12,?1,'staged followup',?2,0)",
+            params![&parent.id, staged_outbox],
+        )
+        .unwrap();
+
+        let excluded_only = HashSet::from([
+            "h-cancelled",
+            "h-staged",
+            "h-other-core",
+            "h-empty-parent",
+        ]);
+        assert_eq!(
+            open_siblings_count(&db, &parent.id, Some(("core", &excluded_only))).unwrap(),
+            0,
+            "cancelled, already-staged, cross-core, and empty-parent helpers must not count"
+        );
+
+        let with_untracked = HashSet::from([
+            "h-cancelled",
+            "h-staged",
+            "h-other-core",
+            "h-empty-parent",
+            "h-live-untracked",
+        ]);
+        assert_eq!(
+            open_siblings_count(&db, &parent.id, Some(("core", &with_untracked))).unwrap(),
+            1,
+            "only the genuinely untracked live sibling helper should count"
+        );
+    }
+
+    #[test]
+    fn apply_for_outcomes_wakes_on_mixed_batch_with_ineligible_row() {
+        let (_tmp, history) = testing::journal(&["Parent", "Comms"]);
+        let parent = testing::bot(&history, "Parent");
+        let set = Settings::default();
+        let t0 = 1_000_000;
+
+        testing::at(&history, t0, &set, |ctx| {
+            rules::send_with_options(
+                ctx,
+                &parent,
+                None,
+                Kind::Ask,
+                "Comms",
+                "Still open sibling",
+                "test",
+                &TellOptions::default(),
+            )
+            .map(|_| ())
+        });
+
+        let (eligible_id, goal_id, solo_eligible_id) =
+            testing::at(&history, t0, &set, |ctx| -> rusqlite::Result<(i64, i64, i64)> {
+                let eligible = rules::post(
+                    ctx,
+                    rules::Post {
+                        bot: &parent.id,
+                        text: "Routine helper output.",
+                        cause: "outcome",
+                        ..Default::default()
+                    },
+                )?;
+                let goal = rules::post(
+                    ctx,
+                    rules::Post {
+                        bot: &parent.id,
+                        text: "Goal step outcome.",
+                        cause: "outcome",
+                        goal: Some(1),
+                        ..Default::default()
+                    },
+                )?;
+                let wake_mixed = apply_for_outcomes(
+                    ctx,
+                    &parent.id,
+                    &[eligible, goal],
+                    false,
+                    None,
+                    DEFAULT_COALESCE_MS,
+                )?;
+                assert!(wake_mixed, "mixed batch containing an ineligible row must wake immediately");
+
+                let solo = rules::post(
+                    ctx,
+                    rules::Post {
+                        bot: &parent.id,
+                        text: "Another routine helper output.",
+                        cause: "outcome",
+                        ..Default::default()
+                    },
+                )?;
+                let wake_solo = apply_for_outcomes(
+                    ctx,
+                    &parent.id,
+                    &[solo],
+                    false,
+                    None,
+                    DEFAULT_COALESCE_MS,
+                )?;
+                assert!(!wake_solo, "batch with only held eligible rows must not wake");
+
+                let wake_empty =
+                    apply_for_outcomes(ctx, &parent.id, &[], false, None, DEFAULT_COALESCE_MS)?;
+                assert!(wake_empty, "empty batch returns true");
+                Ok((eligible, goal, solo))
+            });
+
+        let db = history.db().unwrap();
+        let row_hold = |id: i64| -> (i64, i64) {
+            db.query_row(
+                "SELECT retry_after_ms, coalesce_hold_until_ms FROM bot_outbox WHERE id = ?1",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap()
+        };
+        assert_eq!(row_hold(eligible_id), (t0 + DEFAULT_COALESCE_MS, t0 + DEFAULT_COALESCE_MS));
+        assert_eq!(row_hold(goal_id), (0, 0));
+        assert_eq!(row_hold(solo_eligible_id), (t0 + DEFAULT_COALESCE_MS, t0 + DEFAULT_COALESCE_MS));
     }
 }
