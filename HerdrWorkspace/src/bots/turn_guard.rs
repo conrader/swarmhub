@@ -25,7 +25,9 @@ use rusqlite::{Connection, OptionalExtension, params};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
-/// Inline tool turn age threshold (45 seconds) before nudging a background turn or main bot with 0 active helpers.
+/// Soft inline tool age threshold (45 seconds) for background turns and human turns with
+/// `active_helpers > 0` (plus the main-bot heavy inline tool nudge); human turns with 0 active
+/// helpers use `HUMAN_SOFT_TOOL_AGE_MS` / `HUMAN_SOFT_SINGLE_TOOL_AGE_MS`.
 pub(crate) const HEAVY_INLINE_MS: i64 = 45_000;
 /// Human-turn soft age threshold (20 seconds) with >=2 inline tool calls and 0 active helpers.
 pub(crate) const HUMAN_SOFT_TOOL_AGE_MS: i64 = 20_000;

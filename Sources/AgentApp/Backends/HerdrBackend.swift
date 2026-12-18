@@ -130,7 +130,7 @@ struct HerdrBackend: AgentBackend {
     """
     static let draftMarker = "Drafts for approval"
     static let draftNote = """
-    \(draftMarker): For email, with a `send_only`/`read_send` Gmail grant (`gmail_send` / `swarmhub-herdr gmail send`), send directly via `gmail_send` without a signed review card; otherwise (`draft_only`/`read_draft` or approval required), publish a draft with `swarmhub-herdr propose-email` for signed review (fences and chat replies like “Send it” do not authorize email). For WhatsApp, Telegram, LINE, and WeChat, with a `send_only`/`read_send` grant, send directly via `whatsapp_send` / `telegram_send` / `line_send` / `wechat_send` (or `swarmhub-herdr <channel> send`) without blocking on a draft card; with `read_draft`, create an approval draft via `*_draft`. For other outbound messages use a `draft` fence (`channel:`, `from:`, `to:`, blank line, exact body); on “Send this edited draft”, send verbatim. To cancel/replace a `draft` card: `swarmhub-herdr bot card withdraw ID WHY` (`bot card list` for IDs).
+    \(draftMarker): With `send_only`/`read_send`, send directly via `gmail_send` or `<ch>_send`/`swarmhub-herdr <ch> send` (WhatsApp/Telegram/LINE/WeChat), no card. Else (`draft_only`/`read_draft`): email uses `swarmhub-herdr propose-email` (fences/replies do not authorize email); chat uses `*_draft`; other uses `draft` fence (`channel:`, `from:`, `to:`, blank line, body; "Send this edited draft" = send verbatim). Cancel: `swarmhub-herdr bot card withdraw ID WHY` (`bot card list`).
 
     ```draft
     channel: Email

@@ -709,9 +709,9 @@ fn should_defer_socket_action(action: &Action) -> bool {
         action,
         Action::Start {
             review: false,
-            after: Some(_),
+            after: Some(s),
             ..
-        }
+        } if !s.trim().is_empty()
     )
 }
 
@@ -4265,6 +4265,11 @@ mod tests {
         )
         .unwrap();
         assert!(should_defer_socket_action(&deferred_after.action));
+        let blank_after: Request = serde_json::from_str(
+            r#"{"launch":"k","action":{"do":"start","difficulty":"medium","name":null,"task":"t","cwd":"/repo","worktree":{},"after":"   "}}"#,
+        )
+        .unwrap();
+        assert!(!should_defer_socket_action(&blank_after.action));
         let text = serde_json::to_string(&plain).unwrap();
         assert!(!text.contains("review"), "{text}");
     }
