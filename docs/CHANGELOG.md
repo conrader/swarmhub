@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.8.222 (build 256)
+
+- Adds native WhatsApp file, document, and image attachment sending up to 25 MB with automatic MIME detection and private spool TOCTOU path hardening.
+- Supports `@lid`, `@s.whatsapp.net`, and `@g.us` JIDs across WhatsApp attachment delivery.
+- Exposes attachment sending through `swarmhub-herdr whatsapp send --file PATH [--filename NAME]` and the `whatsapp_send` MCP tool (`file_path` and `filename`).
+- Pairs with workspace server 0.2.129.
+
 ## 0.8.221 (build 255)
 
 - Cuts human-turn silence before bot replies with tighter 20s/25s human turn-guard soft thresholds when no helper is active.
