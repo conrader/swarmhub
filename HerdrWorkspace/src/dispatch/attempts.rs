@@ -2,7 +2,23 @@
 //! mutation belongs in the same short transaction as its future journal
 //! projection. Only a committed, successful Intent CAS may authorize IO.
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
+use serde::Serialize;
 use sha2::{Digest, Sha256};
+use std::{
+    collections::BTreeMap,
+    sync::atomic::{AtomicI64, Ordering},
+};
+
+static CURRENT_EPOCH: AtomicI64 = AtomicI64::new(1);
+
+pub(crate) fn current_epoch() -> i64 {
+    CURRENT_EPOCH.load(Ordering::Acquire).max(1)
+}
+
+#[cfg(test)]
+pub(crate) fn set_epoch_for_test(epoch: i64) {
+    CURRENT_EPOCH.store(epoch.max(1), Ordering::Release);
+}
 
 #[derive(Debug, PartialEq, Clone, Copy)]
 pub(crate) struct Section {
@@ -34,16 +50,17 @@ pub(crate) struct Receipt {
     pub session: String,
     pub turn: Option<String>,
     pub cursor: i64,
-    revision: i64,
-    digest: Vec<u8>,
-    deadline: i64,
-    updated: i64,
+    pub revision: i64,
+    pub digest: Vec<u8>,
+    pub deadline: i64,
+    pub updated: i64,
+    pub queued: i64,
 }
 
 pub(crate) fn latest(db: &Connection, logical: &str) -> rusqlite::Result<Option<Receipt>> {
     db.query_row(
         "SELECT attempt,writer_epoch,phase,launch_key,provider_session,provider_turn,
-        evidence_cursor,revision,payload_digest,deadline_ms,updated_ms FROM dispatch_attempts
+        evidence_cursor,revision,payload_digest,deadline_ms,updated_ms,queued_ms FROM dispatch_attempts
         WHERE logical_delivery=?1 ORDER BY attempt DESC LIMIT 1",
         [logical],
         |r| {
@@ -60,6 +77,7 @@ pub(crate) fn latest(db: &Connection, logical: &str) -> rusqlite::Result<Option<
                 digest: r.get(8)?,
                 deadline: r.get(9)?,
                 updated: r.get(10)?,
+                queued: r.get(11)?,
             })
         },
     )
@@ -313,4 +331,496 @@ pub(crate) fn advance(
     }
     sp.commit()?;
     Ok(true)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(crate) struct Unresolved {
+    pub logical_delivery: String,
+    pub attempt: i64,
+    pub task: i64,
+    pub outbox: Option<i64>,
+    pub launch_key: String,
+    pub backend: String,
+    pub writer_epoch: i64,
+    pub provider_session: String,
+    pub provider_turn: Option<String>,
+    pub evidence_cursor: i64,
+    pub phase: String,
+    pub reason: Option<String>,
+    pub queued_ms: i64,
+    pub updated_ms: i64,
+    pub deadline_ms: i64,
+}
+
+pub(crate) fn unresolved(db: &Connection, limit: usize) -> rusqlite::Result<Vec<Unresolved>> {
+    let mut stmt = db.prepare(
+        "SELECT a.logical_delivery,a.attempt,a.task,a.outbox,a.launch_key,a.backend,
+                a.writer_epoch,a.provider_session,a.provider_turn,a.evidence_cursor,
+                a.phase,a.reason,a.queued_ms,a.updated_ms,a.deadline_ms
+         FROM dispatch_attempts a
+         WHERE a.phase IN ('uncertain','unconfirmed')
+           AND NOT EXISTS(
+               SELECT 1 FROM dispatch_attempts b
+               WHERE b.logical_delivery=a.logical_delivery AND b.attempt>a.attempt
+           )
+         ORDER BY a.updated_ms DESC, a.logical_delivery ASC
+         LIMIT ?1",
+    )?;
+    stmt.query_map([limit as i64], |r| {
+        Ok(Unresolved {
+            logical_delivery: r.get(0)?,
+            attempt: r.get(1)?,
+            task: r.get(2)?,
+            outbox: r.get(3)?,
+            launch_key: r.get(4)?,
+            backend: r.get(5)?,
+            writer_epoch: r.get(6)?,
+            provider_session: r.get(7)?,
+            provider_turn: r.get(8)?,
+            evidence_cursor: r.get(9)?,
+            phase: r.get(10)?,
+            reason: r.get(11)?,
+            queued_ms: r.get(12)?,
+            updated_ms: r.get(13)?,
+            deadline_ms: r.get(14)?,
+        })
+    })?
+    .collect()
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize)]
+pub(crate) struct ReconcileReport {
+    pub fenced: usize,
+    pub cutoffs: usize,
+    pub late_acks: usize,
+}
+
+/// Advance the workspace writer epoch on startup and fence any prior-epoch
+/// attempts so a crashed writer cannot reuse stale reservations or intents.
+pub(crate) fn init_epoch(db: &mut Connection, now: i64) -> rusqlite::Result<(i64, usize)> {
+    let max_epoch: i64 = db.query_row(
+        "SELECT COALESCE(MAX(writer_epoch), 0) FROM dispatch_attempts",
+        [],
+        |r| r.get(0),
+    )?;
+    if max_epoch <= 0 {
+        CURRENT_EPOCH.store(1, Ordering::Release);
+        return Ok((1, 0));
+    }
+    let next = max_epoch.saturating_add(1);
+    let fenced = fence_all(db, next, now)?;
+    CURRENT_EPOCH.store(next, Ordering::Release);
+    Ok((next, fenced))
+}
+
+pub(crate) fn fence_all(db: &mut Connection, new_epoch: i64, now: i64) -> rusqlite::Result<usize> {
+    let targets: Vec<String> = {
+        let mut stmt = db.prepare(
+            "SELECT a.logical_delivery
+             FROM dispatch_attempts a
+             WHERE a.phase IN ('queued','reserved','submitting','accepted','uncertain','unconfirmed','not_sent')
+               AND a.writer_epoch < ?1
+               AND NOT EXISTS(
+                   SELECT 1 FROM dispatch_attempts b
+                   WHERE b.logical_delivery=a.logical_delivery AND b.attempt>a.attempt
+               )",
+        )?;
+        let rows = stmt
+            .query_map([new_epoch], |r| r.get(0))?
+            .collect::<rusqlite::Result<Vec<String>>>()?;
+        rows
+    };
+    let mut fenced = 0;
+    for logical in targets {
+        let mut tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        if let Some(r) = latest(&tx, &logical)?
+            && advance(&mut tx, &r, Change::Fence { epoch: new_epoch }, now)?
+        {
+            tx.commit()?;
+            fenced += 1;
+        }
+    }
+    Ok(fenced)
+}
+
+/// Periodic reconciler: repairs late matching reply receipts (even after cutoff)
+/// and closes expired `queued`/`reserved`/`not_sent` -> `stopped` and
+/// `submitting`/`accepted`/`uncertain` -> `unconfirmed`.
+pub(crate) fn reconcile(db: &mut Connection, now: i64) -> rusqlite::Result<ReconcileReport> {
+    let mut report = ReconcileReport::default();
+
+    // 1. Late-ACK repair from matching `task_reply_receipts` rows.
+    let has_receipts: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='task_reply_receipts')",
+        [],
+        |r| r.get(0),
+    )?;
+    if has_receipts {
+        let matches: Vec<(String, i64, i64)> = {
+            let mut stmt = db.prepare(
+                "SELECT a.logical_delivery, r.task, r.reply
+                 FROM dispatch_attempts a
+                 JOIN dispatch_sections s ON s.logical_delivery = a.logical_delivery
+                 JOIN task_reply_receipts r ON r.task = s.task
+                 WHERE a.phase IN ('submitting','accepted','uncertain','unconfirmed')
+                   AND NOT EXISTS(
+                       SELECT 1 FROM dispatch_attempts b
+                       WHERE b.logical_delivery=a.logical_delivery AND b.attempt>a.attempt
+                   )
+                 ORDER BY a.logical_delivery ASC, r.reply ASC",
+            )?;
+            let mut seen = std::collections::HashSet::new();
+            let mut rows = Vec::new();
+            for row in stmt.query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, i64>(2)?,
+                ))
+            })? {
+                let item = row?;
+                if seen.insert(item.0.clone()) {
+                    rows.push(item);
+                }
+            }
+            rows
+        };
+        for (logical, task, reply_id) in matches {
+            let mut tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            if let Some(r) = latest(&tx, &logical)? {
+                let fallback_turn = format!("reply:{reply_id}");
+                let turn = r.turn.as_deref().unwrap_or(&fallback_turn);
+                let event = format!("reply:{reply_id}");
+                let ev = Evidence {
+                    logical: &r.logical,
+                    launch: &r.launch,
+                    session: &r.session,
+                    turn,
+                    attempt: r.attempt,
+                    epoch: r.epoch,
+                    digest: &r.digest,
+                    event: &event,
+                    cursor: r.cursor + 1,
+                    kind: EvidenceKind::Reply(task),
+                };
+                if advance(&mut tx, &r, Change::Evidence(ev), now)? {
+                    tx.commit()?;
+                    report.late_acks += 1;
+                }
+            }
+        }
+    }
+
+    // 2. Cutoff closure for expired attempts.
+    let expired: Vec<String> = {
+        let mut stmt = db.prepare(
+            "SELECT a.logical_delivery
+             FROM dispatch_attempts a
+             WHERE a.phase IN ('queued','reserved','not_sent','submitting','accepted','uncertain')
+               AND a.deadline_ms <= ?1
+               AND NOT EXISTS(
+                   SELECT 1 FROM dispatch_attempts b
+                   WHERE b.logical_delivery=a.logical_delivery AND b.attempt>a.attempt
+               )",
+        )?;
+        let rows = stmt
+            .query_map([now], |r| r.get(0))?
+            .collect::<rusqlite::Result<Vec<String>>>()?;
+        rows
+    };
+    for logical in expired {
+        let mut tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        if let Some(r) = latest(&tx, &logical)?
+            && advance(&mut tx, &r, Change::Cutoff, now)?
+        {
+            tx.commit()?;
+            report.cutoffs += 1;
+        }
+    }
+
+    Ok(report)
+}
+
+pub(crate) fn record_telemetry(
+    db: &Connection,
+    logical: &str,
+    attempt: i64,
+    backend: &str,
+    launch: &str,
+    queue_delay_ms: Option<i64>,
+    claim_to_accept_ms: Option<i64>,
+    time_to_first_delta_ms: Option<i64>,
+    now: i64,
+) -> rusqlite::Result<()> {
+    db.execute(
+        "INSERT INTO dispatch_telemetry(
+            logical_delivery,attempt,backend,launch_key,
+            queue_delay_ms,claim_to_accept_ms,time_to_first_delta_ms,recorded_ms
+         ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)
+         ON CONFLICT(logical_delivery,attempt) DO UPDATE SET
+            queue_delay_ms=COALESCE(dispatch_telemetry.queue_delay_ms, excluded.queue_delay_ms),
+            claim_to_accept_ms=COALESCE(dispatch_telemetry.claim_to_accept_ms, excluded.claim_to_accept_ms),
+            time_to_first_delta_ms=COALESCE(dispatch_telemetry.time_to_first_delta_ms, excluded.time_to_first_delta_ms),
+            recorded_ms=excluded.recorded_ms",
+        params![
+            logical,
+            attempt,
+            backend,
+            launch,
+            queue_delay_ms,
+            claim_to_accept_ms,
+            time_to_first_delta_ms,
+            now
+        ],
+    )?;
+    Ok(())
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize)]
+pub(crate) struct Percentiles {
+    pub count: usize,
+    pub p50: Option<i64>,
+    pub p95: Option<i64>,
+    pub p99: Option<i64>,
+    pub max: Option<i64>,
+}
+
+impl Percentiles {
+    fn from_samples(mut values: Vec<i64>) -> Self {
+        if values.is_empty() {
+            return Self::default();
+        }
+        values.sort_unstable();
+        let n = values.len();
+        let at = |num: usize, den: usize| -> i64 {
+            let idx = (n.saturating_mul(num)).div_ceil(den).saturating_sub(1).min(n - 1);
+            values[idx]
+        };
+        Self {
+            count: n,
+            p50: Some(at(50, 100)),
+            p95: Some(at(95, 100)),
+            p99: Some(at(99, 100)),
+            max: values.last().copied(),
+        }
+    }
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize)]
+pub(crate) struct LatencySummary {
+    pub samples: usize,
+    pub queue_delay: Percentiles,
+    pub claim_to_accept: Percentiles,
+    pub time_to_first_delta: Percentiles,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize)]
+pub(crate) struct TelemetryReport {
+    pub overall: LatencySummary,
+    pub by_backend: BTreeMap<String, LatencySummary>,
+}
+
+pub(crate) fn telemetry_report(db: &Connection, limit: usize) -> rusqlite::Result<TelemetryReport> {
+    let has_table: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='dispatch_telemetry')",
+        [],
+        |r| r.get(0),
+    )?;
+    if !has_table {
+        return Ok(TelemetryReport::default());
+    }
+    let mut stmt = db.prepare(
+        "SELECT backend,queue_delay_ms,claim_to_accept_ms,time_to_first_delta_ms
+         FROM dispatch_telemetry
+         ORDER BY recorded_ms DESC
+         LIMIT ?1",
+    )?;
+    let rows = stmt
+        .query_map([limit as i64], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, Option<i64>>(1)?,
+                r.get::<_, Option<i64>>(2)?,
+                r.get::<_, Option<i64>>(3)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+
+    let mut all_q = Vec::new();
+    let mut all_a = Vec::new();
+    let mut all_d = Vec::new();
+    let mut grouped: BTreeMap<String, (usize, Vec<i64>, Vec<i64>, Vec<i64>)> = BTreeMap::new();
+    for (backend, q, a, d) in &rows {
+        if let Some(v) = *q {
+            all_q.push(v);
+        }
+        if let Some(v) = *a {
+            all_a.push(v);
+        }
+        if let Some(v) = *d {
+            all_d.push(v);
+        }
+        let entry = grouped.entry(backend.clone()).or_default();
+        entry.0 += 1;
+        if let Some(v) = *q {
+            entry.1.push(v);
+        }
+        if let Some(v) = *a {
+            entry.2.push(v);
+        }
+        if let Some(v) = *d {
+            entry.3.push(v);
+        }
+    }
+    let by_backend = grouped
+        .into_iter()
+        .map(|(backend, (samples, q, a, d))| {
+            (
+                backend,
+                LatencySummary {
+                    samples,
+                    queue_delay: Percentiles::from_samples(q),
+                    claim_to_accept: Percentiles::from_samples(a),
+                    time_to_first_delta: Percentiles::from_samples(d),
+                },
+            )
+        })
+        .collect();
+    Ok(TelemetryReport {
+        overall: LatencySummary {
+            samples: rows.len(),
+            queue_delay: Percentiles::from_samples(all_q),
+            claim_to_accept: Percentiles::from_samples(all_a),
+            time_to_first_delta: Percentiles::from_samples(all_d),
+        },
+        by_backend,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_db() -> Connection {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(include_str!("../migrate-dispatch-attempts.sql"))
+            .unwrap();
+        db.execute_batch(include_str!("../migrate-dispatch-telemetry.sql"))
+            .unwrap();
+        db
+    }
+
+    fn req<'a>(logical: &'a str, task: i64, epoch: i64, deadline_ms: i64) -> Request<'a> {
+        Request {
+            logical,
+            client_id: None,
+            launch: "launch-1",
+            address: "t1",
+            created_ms: 10,
+            backend: "codex_rpc",
+            epoch,
+            session: "sess-1",
+            payload: b"hello",
+            sections: &[Section { task, outbox: None }],
+            deadline_ms,
+        }
+    }
+
+    #[test]
+    fn reconciler_fences_closes_cutoffs_and_repairs_late_reply_receipts() {
+        let mut db = test_db();
+        db.execute_batch(
+            "CREATE TABLE task_reply_receipts (task INTEGER NOT NULL, reply INTEGER NOT NULL, PRIMARY KEY(task, reply));",
+        )
+        .unwrap();
+
+        // 1. In-flight submitting attempt that will be fenced on restart -> uncertain -> cutoff -> unconfirmed -> late-ACK -> acknowledged.
+        {
+            let mut tx = db.transaction().unwrap();
+            let sections = [Section { task: 101, outbox: None }];
+            let r = Request { sections: &sections, ..req("task:101", 101, 1, 5000) };
+            assert_eq!(enqueue(&mut tx, &r, 100).unwrap(), Admission::Created);
+            let cur = latest(&tx, "task:101").unwrap().unwrap();
+            assert!(advance(&mut tx, &cur, Change::Reserve, 101).unwrap());
+            let cur = latest(&tx, "task:101").unwrap().unwrap();
+            assert!(advance(&mut tx, &cur, Change::Intent, 102).unwrap());
+            tx.commit().unwrap();
+        }
+        // 2. Refused (not_sent) attempt past deadline -> cutoff -> stopped.
+        {
+            let mut tx = db.transaction().unwrap();
+            let sections = [Section { task: 102, outbox: None }];
+            let r = Request { sections: &sections, ..req("task:102", 102, 1, 4000) };
+            assert_eq!(enqueue(&mut tx, &r, 100).unwrap(), Admission::Created);
+            let cur = latest(&tx, "task:102").unwrap().unwrap();
+            assert!(advance(&mut tx, &cur, Change::Reserve, 101).unwrap());
+            let cur = latest(&tx, "task:102").unwrap().unwrap();
+            assert!(advance(&mut tx, &cur, Change::Intent, 102).unwrap());
+            let cur = latest(&tx, "task:102").unwrap().unwrap();
+            assert!(advance(&mut tx, &cur, Change::Refused, 103).unwrap());
+            tx.commit().unwrap();
+        }
+
+        // Restart fences all epoch 1 attempts to epoch 2.
+        let (epoch, fenced) = init_epoch(&mut db, 1000).unwrap();
+        assert_eq!(epoch, 2);
+        assert_eq!(fenced, 2);
+        assert_eq!(latest(&db, "task:101").unwrap().unwrap().phase, "uncertain");
+        assert_eq!(latest(&db, "task:101").unwrap().unwrap().epoch, 2);
+        assert_eq!(latest(&db, "task:102").unwrap().unwrap().phase, "not_sent");
+        assert_eq!(latest(&db, "task:102").unwrap().unwrap().epoch, 2);
+        assert_eq!(unresolved(&db, 10).unwrap().len(), 1);
+
+        // Cutoff at 5000 closes task:101 -> unconfirmed and task:102 -> stopped.
+        let rep = reconcile(&mut db, 5000).unwrap();
+        assert_eq!(rep.cutoffs, 2);
+        assert_eq!(rep.late_acks, 0);
+        assert_eq!(latest(&db, "task:101").unwrap().unwrap().phase, "unconfirmed");
+        assert_eq!(latest(&db, "task:102").unwrap().unwrap().phase, "stopped");
+        assert_eq!(unresolved(&db, 10).unwrap().len(), 1);
+        assert_eq!(unresolved(&db, 10).unwrap()[0].phase, "unconfirmed");
+
+        // Late matching reply receipt arrives after cutoff -> repaired once to acknowledged.
+        db.execute("INSERT INTO task_reply_receipts(task, reply) VALUES(101, 9001)", [])
+            .unwrap();
+        let rep = reconcile(&mut db, 6000).unwrap();
+        assert_eq!(rep.late_acks, 1);
+        assert_eq!(rep.cutoffs, 0);
+        assert_eq!(latest(&db, "task:101").unwrap().unwrap().phase, "acknowledged");
+        assert!(unresolved(&db, 10).unwrap().is_empty());
+
+        // Re-running reconcile is idempotent.
+        let rep2 = reconcile(&mut db, 7000).unwrap();
+        assert_eq!(rep2, ReconcileReport::default());
+    }
+
+    #[test]
+    fn telemetry_percentiles_group_by_backend_and_overall() {
+        let db = test_db();
+        for i in 1..=100_i64 {
+            let backend = if i <= 50 { "codex_rpc" } else { "agy_acp" };
+            record_telemetry(
+                &db,
+                &format!("task:{i}"),
+                1,
+                backend,
+                "launch-1",
+                Some(i * 2),
+                Some(i * 10),
+                Some(i * 20),
+                1000 + i,
+            )
+            .unwrap();
+        }
+        let report = telemetry_report(&db, 500).unwrap();
+        assert_eq!(report.overall.samples, 100);
+        assert_eq!(report.overall.claim_to_accept.p50, Some(500));
+        assert_eq!(report.overall.claim_to_accept.p95, Some(950));
+        assert_eq!(report.overall.claim_to_accept.p99, Some(990));
+        assert_eq!(report.overall.claim_to_accept.max, Some(1000));
+        assert_eq!(report.by_backend["codex_rpc"].samples, 50);
+        assert_eq!(report.by_backend["agy_acp"].samples, 50);
+        assert_eq!(report.by_backend["codex_rpc"].claim_to_accept.max, Some(500));
+        assert_eq!(report.by_backend["agy_acp"].claim_to_accept.max, Some(1000));
+    }
 }

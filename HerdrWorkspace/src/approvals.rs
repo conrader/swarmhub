@@ -1196,6 +1196,60 @@ fn ask(provider: Provider, event: &str, hook: Permission) -> Result<Option<u8>, 
     Ok(Some(byte[0]))
 }
 
+/// Single-responder RPC approval query for structured transports (`codex_rpc`, `agy_acp`).
+/// Routes directly to the workspace approval desk over `SWARMHUB_APPROVAL_SOCKET`; callers
+/// must fail closed unless `Ok(Some(b'A'))` is returned.
+pub(crate) fn ask_rpc(
+    key: &str,
+    provider: Provider,
+    tool: &str,
+    cwd: &str,
+    input: &serde_json::Value,
+) -> Result<Option<u8>, Box<dyn std::error::Error + Send + Sync>> {
+    let path = std::env::var_os("SWARMHUB_APPROVAL_SOCKET")
+        .map(PathBuf::from)
+        .filter(|path| FilePath::is_absolute(path))
+        .ok_or("No approval socket configured.")?;
+    ask_rpc_at(&path, key, provider, tool, cwd, input)
+}
+
+pub(crate) fn ask_rpc_at(
+    path: &FilePath,
+    key: &str,
+    provider: Provider,
+    tool: &str,
+    cwd: &str,
+    input: &serde_json::Value,
+) -> Result<Option<u8>, Box<dyn std::error::Error + Send + Sync>> {
+    if !path.is_absolute() {
+        return Err("Approval socket path must be absolute.".into());
+    }
+    let raw_input = RawValue::from_string(serde_json::to_string(input)?)?;
+    let request = HookRequest {
+        key: key.to_owned(),
+        tool: tool.to_owned(),
+        provider,
+        cwd: cwd.to_owned(),
+        input: raw_input,
+        native_session: None,
+    };
+    if !supported(&request) {
+        return Ok(None);
+    }
+    let bytes = serde_json::to_vec(&request)?;
+    if bytes.len() > MAX_MESSAGE {
+        return Ok(None);
+    }
+    let mut stream = BlockingStream::connect(path)?;
+    stream.set_write_timeout(Some(Duration::from_secs(2)))?;
+    stream.set_read_timeout(Some(Duration::from_secs(49)))?;
+    stream.write_all(&(bytes.len() as u32).to_le_bytes())?;
+    stream.write_all(&bytes)?;
+    let mut byte = [0];
+    stream.read_exact(&mut byte)?;
+    Ok(Some(byte[0]))
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct HelperAuto {
     reviewer_bot_id: Option<String>,
@@ -2004,5 +2058,87 @@ mod helper_auto_tests {
         assert!(normalize_antigravity_command(r#"{"CommandLine":"npm run dev","IsDaemon":true}"#).is_none());
         assert!(normalize_antigravity_command(r#"{"CommandLine":"git status","BypassSandbox":true}"#).is_none());
         assert!(normalize_antigravity_command(r#"{"CommandLine":"ls","UnexpectedEnv":"1"}"#).is_none());
+    }
+
+    #[test]
+    fn rpc_approval_routes_over_socket_and_fails_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("approvals.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+
+        // Spawn responder that answers b'A' for "echo ok", b'D' for anything else, and drops EOF for "drop".
+        let server = std::thread::spawn(move || {
+            for _ in 0..3 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut len = [0u8; 4];
+                stream.read_exact(&mut len).unwrap();
+                let mut buf = vec![0u8; u32::from_le_bytes(len) as usize];
+                stream.read_exact(&mut buf).unwrap();
+                let req: serde_json::Value = serde_json::from_slice(&buf).unwrap();
+                let cmd = req["input"]["command"].as_str().unwrap_or("");
+                if cmd == "drop" {
+                    continue;
+                }
+                let byte = if cmd == "echo ok" { b'A' } else { b'D' };
+                stream.write_all(&[byte]).unwrap();
+            }
+        });
+
+        let approved = ask_rpc_at(
+            &sock,
+            "launch-1",
+            Provider::Codex,
+            "Bash",
+            "/tmp/ws",
+            &json!({"command": "echo ok"}),
+        )
+        .unwrap();
+        assert_eq!(approved, Some(b'A'));
+
+        let denied = ask_rpc_at(
+            &sock,
+            "launch-1",
+            Provider::Codex,
+            "Bash",
+            "/tmp/ws",
+            &json!({"command": "rm -rf /"}),
+        )
+        .unwrap();
+        assert_eq!(denied, Some(b'D'));
+
+        let eof = ask_rpc_at(
+            &sock,
+            "launch-1",
+            Provider::Codex,
+            "Bash",
+            "/tmp/ws",
+            &json!({"command": "drop"}),
+        );
+        assert!(eof.is_err());
+
+        // Unsupported tool / empty command returns Ok(None) without hitting the socket.
+        let unsupported = ask_rpc_at(
+            &sock,
+            "launch-1",
+            Provider::Codex,
+            "Bash",
+            "/tmp/ws",
+            &json!({"command": "   "}),
+        )
+        .unwrap();
+        assert_eq!(unsupported, None);
+
+        // Relative socket path fails closed with Err.
+        assert!(ask_rpc_at(
+            FilePath::new("relative.sock"),
+            "launch-1",
+            Provider::Codex,
+            "Bash",
+            "/tmp/ws",
+            &json!({"command": "echo ok"}),
+        )
+        .is_err());
+
+        server.join().unwrap();
     }
 }

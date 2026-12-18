@@ -1872,6 +1872,7 @@ pub(crate) fn migrations() -> &'static [&'static str] {
         include_str!("migrate-whatsapp-direct-send.sql"),
         include_str!("migrate-sibling-outcome-coalescing.sql"),
         include_str!("migrate-warm-launches-pending-index.sql"),
+        include_str!("migrate-dispatch-telemetry.sql"),
     ]
 }
 

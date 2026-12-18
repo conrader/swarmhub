@@ -393,6 +393,7 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
         eprintln!("SwarmHub agent access to the Vault is unavailable.");
     }
     codex_agent::recover_sessions(workspace.history.file());
+    dispatch::start_reconciling(workspace.history.clone());
     routine_routes::start(workspace.clone());
     results::start(workspace.history.clone());
     page_share::start_cleanup(workspace.history.clone());
@@ -3672,7 +3673,7 @@ async fn send_message_inner(
         }
     }
     // The journal keeps the person's own words; a bot's agent is typed the person's message first with any waiting quiet tells below a separator.
-    let (prompt, riding) = bots::desk::with_person_riders(&w.history, &agent, prompt);
+    let (prompt, riding) = bots::desk::with_person_riders_for_task(&w.history, &agent, Some(record), prompt);
     let queued = warm::starting(&w.history, &agent);
     if queued && body.client_message_id.is_some() {
         // Keep the 202 receipt even after the warm agent becomes ready.

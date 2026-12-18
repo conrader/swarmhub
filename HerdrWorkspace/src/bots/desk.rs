@@ -1841,9 +1841,26 @@ fn fit_riders<T, E>(
 /// waiting quiet tells and notices placed below a clear separator. Gives the text to type and the rows riding
 /// with it. An agent of no bot, or a bot with nothing waiting, types `prompt` as it is.
 pub(crate) fn with_person_riders(history: &crate::history::History, agent: &Terminal, prompt: String) -> (String, Vec<i64>) {
+    with_person_riders_for_task(history, agent, None, prompt)
+}
+
+/// Like `with_person_riders`, and when `task` is provided for a structured transport launch, atomically
+/// reserves all riding deferred sections in `bot_state` (`section:<id>`) and `bot_outbox` (`state='typing'`)
+/// so `dispatch::structured::Direct::claim` records every section in `dispatch_sections`.
+pub(crate) fn with_person_riders_for_task(
+    history: &crate::history::History,
+    agent: &Terminal,
+    task: Option<i64>,
+    prompt: String,
+) -> (String, Vec<i64>) {
     let Some(key) = agent.launch_key() else { return (prompt, Vec::new()) };
-    // Keep these deferred until a carrier can reserve all sections atomically.
-    if !matches!(crate::dispatch::structured::route(history, agent, None), Ok(None)) {
+    let is_structured = match crate::dispatch::structured::route(history, agent, None) {
+        Ok(Some(_)) => true,
+        Ok(None) => false,
+        Err(_) => return (prompt, Vec::new()),
+    };
+    // Structured transports require a task ID so every riding section is reserved atomically.
+    if is_structured && task.is_none() {
         return (prompt, Vec::new());
     }
     let deferred = history.db().ok().and_then(|db| {
@@ -1869,8 +1886,15 @@ pub(crate) fn with_person_riders(history: &crate::history::History, agent: &Term
                         "SELECT state='deferred' FROM bot_outbox WHERE id=?1", [id], |r| r.get::<_,bool>(0),
                     )? { return Ok(false); }
                 }
-                for id in &riding {
-                    ctx.db.execute("DELETE FROM bot_state WHERE key='section:'||?1", [id])?;
+                if is_structured {
+                    let carrier_task = task.expect("checked above");
+                    for id in &riding {
+                        rules::reserve_section(ctx, *id, *id, carrier_task, None)?;
+                    }
+                } else {
+                    for id in &riding {
+                        ctx.db.execute("DELETE FROM bot_state WHERE key='section:'||?1", [id])?;
+                    }
                 }
                 Ok(true)
             });
@@ -1883,7 +1907,10 @@ pub(crate) fn with_person_riders(history: &crate::history::History, agent: &Term
 /// The rows that rode with the person's `task` are typed with it, once the journal confirms it was sent.
 pub(crate) fn person_rode(history: &crate::history::History, rows: &[i64], task: i64) {
     if !rows.is_empty() {
-        let _ = super::write(history, |ctx| rules::rode(ctx, rows, None, task));
+        let _ = super::write(history, |ctx| {
+            rules::rode(ctx, rows, None, task)?;
+            rules::settle_sections(ctx)
+        });
     }
 }
 

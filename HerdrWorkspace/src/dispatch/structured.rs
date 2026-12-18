@@ -212,10 +212,21 @@ pub(super) fn intent(
     req: &Request<'_>,
     at: i64,
 ) -> rusqlite::Result<Receipt> {
-    if enqueue(tx, req, at)? != Admission::Created {
-        return Err(rusqlite::Error::InvalidQuery);
-    }
-    let mut r = latest(tx, req.logical)?.ok_or(rusqlite::Error::InvalidQuery)?;
+    let mut r = match enqueue(tx, req, at)? {
+        Admission::Created => latest(tx, req.logical)?.ok_or(rusqlite::Error::InvalidQuery)?,
+        Admission::Existing(id) => {
+            let existing = latest(tx, &id)?.ok_or(rusqlite::Error::InvalidQuery)?;
+            let digest = Sha256::digest(req.payload);
+            if existing.phase != "not_sent"
+                || existing.digest.as_slice() != &digest[..]
+                || !advance(tx, &existing, Change::Retry { epoch: req.epoch }, at)?
+            {
+                return Err(rusqlite::Error::InvalidQuery);
+            }
+            latest(tx, &id)?.ok_or(rusqlite::Error::InvalidQuery)?
+        }
+        Admission::Conflict => return Err(rusqlite::Error::InvalidQuery),
+    };
     for change in [Change::Reserve, Change::Intent] {
         if !advance(tx, &r, change, at)? {
             return Err(rusqlite::Error::InvalidQuery);
@@ -231,6 +242,7 @@ pub(crate) struct Direct<'a> {
     pub protocol: Protocol,
     pub task: Option<i64>,
     pub outbox: Option<i64>,
+    pub riders: Vec<i64>,
     pub reference: Option<String>,
 }
 pub(crate) fn route<'a>(
@@ -251,6 +263,7 @@ pub(crate) fn route<'a>(
         protocol,
         task,
         outbox: None,
+        riders: Vec::new(),
         reference: None,
     }))
 }
@@ -272,27 +285,108 @@ impl Direct<'_> {
         let mut db = history::connection(self.history.file())?;
         let mut tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let at = now();
-        let client:Option<String>=tx.query_row("SELECT coalesce(j.client_message_id,(SELECT client_id FROM person_pending WHERE task=j.id),(SELECT client_id FROM task_status WHERE task=j.id))
-            FROM journal j WHERE j.id=?1 AND j.state='pending' AND (j.launch_key=?2 OR (j.address=?3 AND j.created_ms=?4))
-            AND NOT EXISTS(SELECT 1 FROM journal l JOIN bots b ON b.id=l.parent_bot_id WHERE l.launch_key=?2 AND (b.sleeping OR b.removed_ms IS NOT NULL))",
-            params![task,self.key,a.address,a.created_ms],|r|r.get(0))?;
+        let (client, mut queued_origin_ms): (Option<String>, i64) = tx.query_row(
+            "SELECT coalesce(j.client_message_id,(SELECT client_id FROM person_pending WHERE task=j.id),(SELECT client_id FROM task_status WHERE task=j.id)),
+                    j.at_ms
+             FROM journal j
+             WHERE j.id=?1
+               AND (j.state='pending' OR (j.state='not_sent' AND EXISTS(
+                   SELECT 1 FROM dispatch_attempts da
+                   WHERE da.logical_delivery='task:'||j.id AND da.phase='not_sent'
+                     AND NOT EXISTS(SELECT 1 FROM dispatch_attempts da2 WHERE da2.logical_delivery=da.logical_delivery AND da2.attempt>da.attempt)
+               )))
+               AND (j.launch_key=?2 OR (j.address=?3 AND j.created_ms=?4))
+               AND NOT EXISTS(SELECT 1 FROM journal l JOIN bots b ON b.id=l.parent_bot_id WHERE l.launch_key=?2 AND (b.sleeping OR b.removed_ms IS NOT NULL))",
+            params![task, self.key, a.address, a.created_ms],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
         let mut sections = vec![Section {
             task,
             outbox: self.outbox,
         }];
         let mut deadline = at + 60_000;
         if let Some(id) = self.outbox {
-            deadline = tx.query_row(
-                "SELECT give_up_ms FROM bot_outbox WHERE id=?1 AND task=?2 AND state='typing'",
+            let (give_up, outbox_created): (i64, i64) = tx.query_row(
+                "SELECT give_up_ms, created_ms FROM bot_outbox WHERE id=?1 AND task=?2 AND state='typing'",
                 params![id, task],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )?;
+            deadline = give_up;
+            queued_origin_ms = outbox_created.min(queued_origin_ms);
             let mut rows=tx.prepare("SELECT o.id FROM bot_outbox o JOIN bot_state b ON b.key='section:'||o.id WHERE o.state='typing' AND json_extract(b.value,'$[0]')=?1 AND json_extract(b.value,'$[1]')=?2 ORDER BY o.id")?;
             for row in rows.query_map(params![id, task], |r| r.get(0))? {
                 sections.push(Section {
                     task,
                     outbox: Some(row?),
                 })
+            }
+        } else {
+            let mut rider_ids = std::collections::BTreeSet::new();
+            for &rider in &self.riders {
+                let already_reserved: bool = tx.query_row(
+                    "SELECT EXISTS(
+                        SELECT 1 FROM bot_outbox o JOIN bot_state b ON b.key='section:'||o.id
+                        WHERE o.id=?1 AND o.state='typing'
+                          AND json_extract(b.value,'$[0]')=o.id AND json_extract(b.value,'$[1]')=?2
+                    )",
+                    params![rider, task],
+                    |r| r.get(0),
+                )?;
+                if !already_reserved {
+                    let saved = tx.execute(
+                        "INSERT OR REPLACE INTO bot_state(key,value)
+                         SELECT 'section:'||id, json_array(id, ?2, state, give_up_ms)
+                         FROM bot_outbox
+                         WHERE id=?1 AND task IS NULL AND state='deferred'",
+                        params![rider, task],
+                    )?;
+                    if saved != 1 {
+                        return Err(rusqlite::Error::QueryReturnedNoRows);
+                    }
+                    tx.execute(
+                        "UPDATE bot_outbox SET state='typing', delivery_receipt='uncertain', give_up_ms=?2
+                         WHERE id=?1 AND state='deferred'",
+                        params![rider, deadline],
+                    )?;
+                }
+                rider_ids.insert(rider);
+            }
+            let existing_sections: Vec<(i64, String, bool)> = {
+                let mut rows = tx.prepare(
+                    "SELECT o.id, o.state, json_array_length(b.value) > 4
+                     FROM bot_outbox o JOIN bot_state b ON b.key='section:'||o.id
+                     WHERE json_extract(b.value,'$[0]')=o.id AND json_extract(b.value,'$[1]')=?1
+                     ORDER BY o.id",
+                )?;
+                let collected = rows
+                    .query_map([task], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                collected
+            };
+            for (id, state, restored) in existing_sections {
+                if state == "typing" {
+                    rider_ids.insert(id);
+                } else if state == "deferred" && restored {
+                    let updated = tx.execute(
+                        "UPDATE bot_outbox SET state='typing', delivery_receipt='uncertain', give_up_ms=?2
+                         WHERE id=?1 AND state='deferred'",
+                        params![id, deadline],
+                    )?;
+                    if updated != 1 {
+                        return Err(rusqlite::Error::QueryReturnedNoRows);
+                    }
+                    tx.execute(
+                        "UPDATE bot_state SET value=json_remove(value, '$[4]') WHERE key='section:'||?1",
+                        [id],
+                    )?;
+                    rider_ids.insert(id);
+                }
+            }
+            for id in rider_ids {
+                sections.push(Section {
+                    task,
+                    outbox: Some(id),
+                });
             }
         }
         let logical = format!("task:{task}");
@@ -305,7 +399,7 @@ impl Direct<'_> {
                 address: &a.address,
                 created_ms: a.created_ms,
                 backend: self.protocol.name(),
-                epoch: 1,
+                epoch: current_epoch(),
                 session,
                 payload: text.as_bytes(),
                 sections: &sections,
@@ -314,6 +408,18 @@ impl Direct<'_> {
             at,
         )?;
         tx.commit()?;
+        let queue_delay_ms = at.saturating_sub(queued_origin_ms).max(0);
+        let _ = record_telemetry(
+            &db,
+            &r.logical,
+            r.attempt,
+            self.protocol.name(),
+            &self.key,
+            Some(queue_delay_ms),
+            None,
+            None,
+            at,
+        );
         Ok(r)
     }
 }
@@ -442,6 +548,7 @@ impl Direct<'_> {
                     .map_err(|_| Failure::Uncertain)?,
             )
         };
+        let claim_started = Instant::now();
         let probe = if self.protocol == Protocol::Acp && op == "submit" {
             crate::antigravity_agent::Dispatch::begin(self.history, a, self.task, text)
         } else {
@@ -461,8 +568,18 @@ impl Direct<'_> {
         } else {
             None
         };
-        let frame = json!({"op":op,"guard":guard,"session":session,"logical":r.as_ref().map(|r|&r.logical),
-            "text":text,"reference":self.reference,"target":target});
+        let frame = json!({
+            "op": op,
+            "guard": guard,
+            "session": session,
+            "logical": r.as_ref().map(|r| &r.logical),
+            "attempt": r.as_ref().map(|r| r.attempt),
+            "writer_epoch": r.as_ref().map(|r| r.epoch),
+            "revision": r.as_ref().map(|r| r.revision),
+            "text": text,
+            "reference": self.reference,
+            "target": target,
+        });
         let result = timeout(CALL_TIMEOUT, async {
             stream.write_all(format!("{frame}\n").as_bytes()).await?;
             stream.read_u8().await
@@ -503,6 +620,17 @@ impl Direct<'_> {
                     .map_err(|_| Failure::Uncertain)?
                 {
                     tx.commit().map_err(|_| Failure::Uncertain)?;
+                    let _ = record_telemetry(
+                        &db,
+                        &current.logical,
+                        current.attempt,
+                        self.protocol.name(),
+                        &self.key,
+                        None,
+                        Some(claim_started.elapsed().as_millis() as i64),
+                        None,
+                        now(),
+                    );
                     return Ok("working".into());
                 }
             }
@@ -576,6 +704,9 @@ struct Pending {
     id: u64,
     receipt: Receipt,
     digest: Vec<u8>,
+    backend: String,
+    claimed_at: Instant,
+    first_delta_recorded: bool,
     client: Option<UnixStream>,
     started: Option<String>,
     // Only while waiting for turn/start. The value records interruption.
@@ -583,6 +714,38 @@ struct Pending {
     marker: String,
 }
 impl Pending {
+    fn record_accept(&self, db: &Connection) {
+        let accept_ms = self.claimed_at.elapsed().as_millis() as i64;
+        let _ = record_telemetry(
+            db,
+            &self.receipt.logical,
+            self.receipt.attempt,
+            &self.backend,
+            &self.receipt.launch,
+            None,
+            Some(accept_ms),
+            None,
+            now(),
+        );
+    }
+    fn record_first_delta(&mut self, db: &Connection) {
+        if self.first_delta_recorded {
+            return;
+        }
+        self.first_delta_recorded = true;
+        let delta_ms = self.claimed_at.elapsed().as_millis() as i64;
+        let _ = record_telemetry(
+            db,
+            &self.receipt.logical,
+            self.receipt.attempt,
+            &self.backend,
+            &self.receipt.launch,
+            None,
+            None,
+            Some(delta_ms),
+            now(),
+        );
+    }
     fn evidence(
         &mut self,
         db: &mut Connection,
@@ -644,22 +807,203 @@ impl Pending {
     }
 }
 
+fn is_delta(p: Protocol, f: &Value, session: &str, active_turn: Option<&str>) -> bool {
+    let params = &f["params"];
+    match p {
+        Protocol::Codex => {
+            params["threadId"] == session
+                && matches!(
+                    f["method"].as_str(),
+                    Some(
+                        "item/agentMessage/delta"
+                            | "item/reasoning/summaryTextDelta"
+                            | "item/reasoning/textDelta"
+                            | "item/plan/delta"
+                            | "item/commandExecution/outputDelta"
+                            | "item/fileChange/outputDelta"
+                    )
+                )
+                && (active_turn.is_none()
+                    || params["turnId"]
+                        .as_str()
+                        .is_none_or(|t| Some(t) == active_turn))
+        }
+        Protocol::Acp => {
+            f["jsonrpc"] == "2.0"
+                && f["method"] == "session/update"
+                && params["sessionId"] == session
+                && matches!(
+                    params["update"]["sessionUpdate"].as_str(),
+                    Some("agent_message_chunk" | "agent_thought_chunk" | "tool_call")
+                )
+        }
+    }
+}
+
+fn codex_command_string(params: &Value) -> Option<String> {
+    if let Some(cmd) = params["command"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(cmd.to_owned());
+    }
+    if let Some(parts) = params["command"].as_array() {
+        let joined = parts
+            .iter()
+            .filter_map(Value::as_str)
+            .collect::<Vec<_>>()
+            .join(" ");
+        if !joined.trim().is_empty() {
+            return Some(joined);
+        }
+    }
+    params["parsedCmd"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+pub(crate) fn approval_query(
+    p: Protocol,
+    f: &Value,
+) -> Option<(crate::approvals::Provider, String, String, Value)> {
+    use crate::approvals::Provider;
+    let params = &f["params"];
+    match (p, f["method"].as_str()) {
+        (Protocol::Codex, Some("item/commandExecution/requestApproval")) => {
+            let command = codex_command_string(params)?;
+            let cwd = params["cwd"].as_str().unwrap_or_default().to_owned();
+            let input = if cwd.is_empty() {
+                json!({"command": command})
+            } else {
+                json!({"command": command, "cwd": cwd})
+            };
+            Some((Provider::Codex, "Bash".into(), cwd, input))
+        }
+        (Protocol::Codex, Some("item/fileChange/requestApproval")) => {
+            let cwd = params["cwd"].as_str().unwrap_or_default().to_owned();
+            let input = if params.is_object() {
+                params.clone()
+            } else {
+                json!({})
+            };
+            Some((Provider::Codex, "Write".into(), cwd, input))
+        }
+        (Protocol::Acp, Some("session/request_permission")) => {
+            let tool = params["toolCall"]["title"]
+                .as_str()
+                .or_else(|| params["toolCall"]["kind"].as_str())
+                .or_else(|| params["tool"].as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())?;
+            let cwd = params["cwd"]
+                .as_str()
+                .or_else(|| params["toolCall"]["cwd"].as_str())
+                .unwrap_or_default()
+                .to_owned();
+            let raw_input = &params["toolCall"]["rawInput"];
+            let input = if raw_input.is_object() {
+                raw_input.clone()
+            } else if params.is_object() {
+                params.clone()
+            } else {
+                json!({})
+            };
+            Some((Provider::AntigravityTool, tool.to_owned(), cwd, input))
+        }
+        _ => None,
+    }
+}
+
+pub(crate) fn approval_response(p: Protocol, f: &Value, decision: Option<u8>) -> Value {
+    if decision != Some(b'A') {
+        return p.deny(f);
+    }
+    let id = &f["id"];
+    match (p, f["method"].as_str()) {
+        (
+            Protocol::Codex,
+            Some("item/commandExecution/requestApproval" | "item/fileChange/requestApproval"),
+        ) => json!({"id": id, "result": {"decision": "accept"}}),
+        (Protocol::Acp, Some("session/request_permission")) => {
+            let option_id = f["params"]["options"].as_array().and_then(|opts| {
+                opts.iter().find_map(|opt| {
+                    let kind = opt["kind"].as_str()?;
+                    let oid = opt["optionId"].as_str().filter(|s| !s.is_empty())?;
+                    matches!(kind, "allow_once" | "allow_always").then_some(oid)
+                })
+            });
+            match option_id {
+                Some(oid) => json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {"outcome": {"outcome": "selected", "optionId": oid}}
+                }),
+                None => p.deny(f),
+            }
+        }
+        _ => p.deny(f),
+    }
+}
+
+async fn respond_request(p: Protocol, key: &str, f: &Value, socket: Option<&Path>) -> Value {
+    let Some((provider, tool, cwd, input)) = approval_query(p, f) else {
+        return p.deny(f);
+    };
+    let Some(sock) = socket.map(Path::to_path_buf) else {
+        return p.deny(f);
+    };
+    let key = key.to_owned();
+    let decision = tokio::task::spawn_blocking(move || {
+        crate::approvals::ask_rpc_at(&sock, &key, provider, &tool, &cwd, &input)
+            .ok()
+            .flatten()
+    })
+    .await
+    .ok()
+    .flatten();
+    approval_response(p, f, decision)
+}
+
 // Claim exactly one handoff of the committed intent. Even replaying the
 // identical local request cannot make a second provider call.
 fn take(
     db: &mut Connection,
+    p: Protocol,
     key: &str,
     session: &str,
     f: &Value,
     id: u64,
 ) -> Result<Option<Pending>, Error> {
     let logical = f["logical"].as_str().ok_or_else(invalid)?;
+    let attempt = f["attempt"].as_i64().ok_or_else(invalid)?;
+    let writer_epoch = f["writer_epoch"].as_i64().ok_or_else(invalid)?;
+    let revision = f["revision"].as_i64().ok_or_else(invalid)?;
     let text = f["text"].as_str().ok_or_else(invalid)?;
     let digest = Sha256::digest(text).to_vec();
     let tx = db.transaction()?;
-    if tx.execute("UPDATE dispatch_attempts SET revision=revision+1 WHERE logical_delivery=?1 AND launch_key=?2 AND provider_session=?3
-        AND attempt=1 AND writer_epoch=1 AND revision=2 AND phase='submitting' AND payload_digest=?4 AND deadline_ms>?5",
-        params![logical,key,session,digest,now()])?!=1{return Err(invalid().into())}
+    if tx.execute(
+        "UPDATE dispatch_attempts SET revision=revision+1
+         WHERE logical_delivery=?1 AND launch_key=?2 AND provider_session=?3
+           AND attempt=?4 AND writer_epoch=?5 AND revision=?6
+           AND phase='submitting' AND payload_digest=?7 AND deadline_ms>?8
+           AND NOT EXISTS(SELECT 1 FROM dispatch_attempts WHERE logical_delivery=?1 AND attempt>?4)",
+        params![
+            logical,
+            key,
+            session,
+            attempt,
+            writer_epoch,
+            revision,
+            digest,
+            now()
+        ],
+    )? != 1
+    {
+        return Err(invalid().into());
+    }
     // A submit can acquire only an idle launch. Evaluate the guard in the
     // same write transaction as the intent revision and idle-to-busy change.
     if f["op"] == "submit"
@@ -682,6 +1026,9 @@ fn take(
         id,
         receipt,
         digest,
+        backend: p.name().into(),
+        claimed_at: Instant::now(),
+        first_delta_recorded: false,
         client: None,
         started: None,
         early_completions: HashMap::new(),
@@ -772,7 +1119,7 @@ async fn run(
                 seq+=1;
                 match f["op"].as_str(){
                     Some("submit") if active.is_none()=>{
-                        let mut pending = match take(db,key,session,&f,seq) {
+                        let mut pending = match take(db,p,key,session,&f,seq) {
                             Ok(Some(pending)) => pending,
                             Ok(None) => {
                                 let _ = client.write_u8(STATUS_MISMATCH).await;
@@ -795,7 +1142,7 @@ async fn run(
                     }
                     Some("steer") if p==Protocol::Codex && steer.is_none() && cancel.is_none() && active.as_ref().is_some_and(|t|
                         f["target"] == t.receipt.logical && t.client.is_none() && f["reference"].as_str().is_some_and(|r|r==crate::CURRENT_TURN || t.marker==format!("[SwarmHub turn {r}]")))=>{
-                        let Ok(Some(mut pending))=take(db,key,session,&f,seq) else{continue};
+                        let Ok(Some(mut pending))=take(db,p,key,session,&f,seq) else{continue};
                         pending.client = Some(client);
                         let turn=active.as_ref().unwrap().receipt.turn.clone().ok_or_else(invalid)?;
                         wire.write_frame(json!({"id":seq,"method":"turn/steer","params":{"threadId":session,"expectedTurnId":turn,"input":[{"type":"text","text":f["text"]}]}})).await?;
@@ -830,7 +1177,13 @@ async fn run(
                         json!({"method":"turn/completed","params":{"threadId":session,"turn":current}})
                     }
                 };
-                if f.get("method").is_some() && f.get("id").is_some(){wire.write_frame(p.deny(&f)).await?;continue}
+                if f.get("method").is_some() && f.get("id").is_some() {
+                    let socket = std::env::var_os("SWARMHUB_APPROVAL_SOCKET")
+                        .map(std::path::PathBuf::from);
+                    let reply = respond_request(p, key, &f, socket.as_deref()).await;
+                    wire.write_frame(reply).await?;
+                    continue;
+                }
                 if p == Protocol::Codex && cancel.as_ref().is_some_and(|(id,_)| f["id"] == *id) {
                     // Keep processing notifications while the read is outstanding.
                     // A matching completion may win the race with either response.
@@ -872,6 +1225,7 @@ async fn run(
                     } else if f["result"]["turnId"]==turn.as_str() {
                         let token=format!("{turn}:steer:{}",request.id);
                         request.evidence(db,&token,EvidenceKind::Consumed,"steered")?;
+                        request.record_accept(db);
                         if let Some(mut c)=request.client.take(){let _=c.write_u8(1).await;}
                     }
                     // A mismatched response closes only the steer as uncertain.
@@ -880,9 +1234,13 @@ async fn run(
                     continue
                 }
                 let Some(t)=active.as_mut() else{continue};
+                if is_delta(p, &f, session, t.receipt.turn.as_deref()) {
+                    t.record_first_delta(db);
+                }
                 let (turn, interrupted) = match p.event(&f,session,t.id){
                     Event::Accepted(turn)=>{
                         t.evidence(db,&turn,EvidenceKind::Acceptance,"accepted")?;
+                        t.record_accept(db);
                         let completed = t.early_completions.remove(&turn);
                         t.early_completions.clear();
                         if let Some(interrupted) = completed {
@@ -896,6 +1254,7 @@ async fn run(
                         if p == Protocol::Acp {
                             if t.transcript_confirmed(db)? { continue; }
                             t.evidence(db,&turn,EvidenceKind::Acceptance,"accepted")?;
+                            t.record_accept(db);
                         }
                         if t.receipt.turn.as_ref()==Some(&turn){t.ack(db,&turn).await?}
                         else if t.started.replace(turn).is_some(){return Err(invalid().into())}
@@ -923,6 +1282,9 @@ async fn run(
                 if t.client.is_some() && (p == Protocol::Codex ||
                     (f["result"]["stopReason"] == "end_turn" && !t.transcript_confirmed(db)?)) {
                     t.evidence(db,&turn,EvidenceKind::Consumed,"completed")?;
+                    if p == Protocol::Acp {
+                        t.record_accept(db);
+                    }
                 }
                 if db.execute("UPDATE structured_launches SET active_logical=NULL WHERE launch_key=?1 AND active_logical=?2",params![key,t.receipt.logical])?!=1{return Err(invalid().into())}
                 if let Some(mut c)=t.client.take() && t.receipt.phase=="acknowledged" {
@@ -1401,5 +1763,312 @@ mod tests {
             .unwrap();
             assert!(exit.is_err());
         }
+    }
+
+    #[tokio::test]
+    async fn not_sent_retry_reclaims_after_backoff_with_exact_attempt_and_epoch() {
+        with_writer(Protocol::Codex, async |d, a, mut frames, replies| {
+            // Force a zero-write refusal on attempt 1 via guard mismatch.
+            let first = d.submit(a, "first", Some("working")).await;
+            assert!(matches!(first, Err(Failure::Rejected(kind, _)) if kind == "status_mismatch"));
+            let r1 = receipt(&d);
+            assert_eq!(r1.attempt, 1);
+            assert_eq!(r1.phase, "not_sent");
+            assert!(frames.is_empty());
+
+            // Immediate retry (<5s backoff) must fail without hitting provider.
+            assert!(d.submit(a, "first", Some("idle")).await.is_err());
+            assert_eq!(receipt(&d).attempt, 1);
+            assert!(frames.is_empty());
+
+            // Simulate 6s elapsed since refusal and fence to a higher writer epoch (simulating restart).
+            let mut db = history::connection(d.history.file()).unwrap();
+            db.execute(
+                "UPDATE dispatch_attempts SET updated_ms = updated_ms - 6000 WHERE logical_delivery=?1",
+                [&r1.logical],
+            )
+            .unwrap();
+            let (new_epoch, fenced) = init_epoch(&mut db, now()).unwrap();
+            assert!(new_epoch > r1.epoch);
+            assert_eq!(fenced, 1);
+            drop(db);
+
+            // Different payload digest must still be rejected even after backoff.
+            assert!(d.submit(a, "tampered", Some("idle")).await.is_err());
+            assert_eq!(receipt(&d).attempt, 1);
+            assert!(frames.is_empty());
+
+            // Matching payload digest after 5s backoff re-claims attempt 2 at new_epoch and succeeds.
+            let respond = async {
+                let frame = frames.recv().await.unwrap();
+                assert_eq!(frame["method"], "turn/start");
+                let id = frame["id"].as_u64().unwrap();
+                replies
+                    .send(json!({"id": id, "result": {"turn": {"id": "t-retry"}}}))
+                    .await
+                    .unwrap();
+                replies
+                    .send(json!({"method": "turn/started", "params": {"threadId": "root", "turn": {"id": "t-retry"}}}))
+                    .await
+                    .unwrap();
+            };
+            let (res, ()) = tokio::join!(d.submit(a, "first", Some("idle")), respond);
+            assert_eq!(res.unwrap().delivery.started, Some(true));
+            let r2 = receipt(&d);
+            assert_eq!(r2.attempt, 2);
+            assert_eq!(r2.epoch, new_epoch);
+            assert_eq!(r2.phase, "acknowledged");
+            assert_eq!(r2.turn.as_deref(), Some("t-retry"));
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn person_riders_reserve_all_sections_atomically_and_reclaim_on_retry() {
+        with_writer(Protocol::Codex, async |d, a, mut frames, replies| {
+            let bot_id = "bot-riders";
+            let (r1, r2) = {
+                let db = d.history.db().unwrap();
+                db.execute(
+                    "INSERT INTO bots(id, name, agent_name, created_ms, updated_ms) VALUES(?1, 'Comms', 'bot', 1, 1)",
+                    [bot_id],
+                )
+                .unwrap();
+                db.execute(
+                    "UPDATE journal SET parent_bot_id=?1 WHERE launch_key=?2",
+                    params![bot_id, &d.key],
+                )
+                .unwrap();
+                let r1: i64 = db
+                    .query_row(
+                        "INSERT INTO bot_outbox(bot,cause,text,state,created_ms,give_up_ms)
+                         VALUES(?1,'message','[Message from Peer] FYI one','deferred',1,9999999999999) RETURNING id",
+                        [bot_id],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                let r2: i64 = db
+                    .query_row(
+                        "INSERT INTO bot_outbox(bot,cause,text,state,created_ms,give_up_ms)
+                         VALUES(?1,'message','[Message from Peer] FYI two','deferred',2,9999999999999) RETURNING id",
+                        [bot_id],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                (r1, r2)
+            };
+
+            // Without a task ID, structured launches keep riders deferred.
+            let (unchanged, none) =
+                crate::bots::desk::with_person_riders(d.history, a, "Hello bot".into());
+            assert_eq!(unchanged, "Hello bot");
+            assert!(none.is_empty());
+
+            // With a task ID, all deferred riders are reserved atomically in bot_state + bot_outbox.
+            let task = d.task.unwrap();
+            let (composed, riding) = crate::bots::desk::with_person_riders_for_task(
+                d.history,
+                a,
+                Some(task),
+                "Hello bot".into(),
+            );
+            assert_eq!(riding, vec![r1, r2]);
+            assert!(composed.starts_with("Hello bot"));
+
+            // Submitting records the person task + every reserved rider in dispatch_sections.
+            let respond = async {
+                let frame = frames.recv().await.unwrap();
+                let id = frame["id"].as_u64().unwrap();
+                replies
+                    .send(json!({"id": id, "result": {"turn": {"id": "t-riders"}}}))
+                    .await
+                    .unwrap();
+                replies
+                    .send(json!({"method": "turn/started", "params": {"threadId": "root", "turn": {"id": "t-riders"}}}))
+                    .await
+                    .unwrap();
+            };
+            let (res, ()) = tokio::join!(d.submit(a, &composed, Some("idle")), respond);
+            res.unwrap();
+
+            let recorded = sections(&d.history.db().unwrap(), &format!("task:{task}")).unwrap();
+            assert_eq!(
+                recorded,
+                vec![
+                    Section { task, outbox: None },
+                    Section { task, outbox: Some(r1) },
+                    Section { task, outbox: Some(r2) },
+                ]
+            );
+
+            // Atomic rollback check: Direct::claim with an invalid/non-deferred rider reserves nothing.
+            let (next_task, _) = d
+                .history
+                .start_task("core", a, "Next", None, false, &[])
+                .unwrap();
+            let r3: i64 = d
+                .history
+                .db()
+                .unwrap()
+                .query_row(
+                    "INSERT INTO bot_outbox(bot,cause,text,state,created_ms,give_up_ms)
+                     VALUES(?1,'message','FYI three','deferred',3,9999999999999) RETURNING id",
+                    [bot_id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            let mut partial = route(d.history, a, Some(next_task)).unwrap().unwrap();
+            partial.riders = vec![r3, 999_999];
+            assert!(partial.claim(a, "root", "Next").is_err());
+            let r3_state: String = d
+                .history
+                .db()
+                .unwrap()
+                .query_row("SELECT state FROM bot_outbox WHERE id=?1", [r3], |r| r.get(0))
+                .unwrap();
+            assert_eq!(r3_state, "deferred");
+        })
+        .await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn monotonic_telemetry_records_queue_accept_and_first_delta_for_codex_and_acp() {
+        for p in [Protocol::Codex, Protocol::Acp] {
+            with_writer(p, async |d, a, mut frames, replies| {
+                let respond = async {
+                    let frame = frames.recv().await.unwrap();
+                    let id = frame["id"].as_u64().unwrap();
+                    tokio::time::advance(Duration::from_millis(25)).await;
+                    if p == Protocol::Codex {
+                        replies
+                            .send(json!({"id": id, "result": {"turn": {"id": "t-tel"}}}))
+                            .await
+                            .unwrap();
+                        replies
+                            .send(json!({"method": "turn/started", "params": {"threadId": "root", "turn": {"id": "t-tel"}}}))
+                            .await
+                            .unwrap();
+                    } else {
+                        replies
+                            .send(json!({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "root", "update": {"sessionUpdate": "agent_message_chunk"}}}))
+                            .await
+                            .unwrap();
+                    }
+                };
+                let (res, ()) = tokio::join!(d.submit(a, "first", None), respond);
+                res.unwrap();
+
+                if p == Protocol::Codex {
+                    tokio::time::advance(Duration::from_millis(40)).await;
+                    replies
+                        .send(json!({"method": "item/agentMessage/delta", "params": {"threadId": "root", "turnId": "t-tel", "delta": "hi"}}))
+                        .await
+                        .unwrap();
+                    // Send a probe so we know the wrapper processed the delta before inspecting DB.
+                    let probe = json!({"id": 77, "method": "probe"});
+                    replies.send(probe.clone()).await.unwrap();
+                    assert_eq!(frames.recv().await.unwrap(), Protocol::Codex.deny(&probe));
+                }
+
+                let rep = telemetry_report(&d.history.db().unwrap(), 10).unwrap();
+                assert_eq!(rep.overall.samples, 1);
+                let backend = &rep.by_backend[p.name()];
+                assert_eq!(backend.samples, 1);
+                assert!(backend.queue_delay.p50.is_some());
+                assert!(backend.claim_to_accept.p50.unwrap() >= 25);
+                if p == Protocol::Codex {
+                    assert!(backend.time_to_first_delta.p50.unwrap() >= 65);
+                } else {
+                    assert!(backend.time_to_first_delta.p50.unwrap() >= 25);
+                }
+            })
+            .await;
+        }
+    }
+
+    #[tokio::test]
+    async fn single_responder_approval_routing_accepts_only_on_allow_and_fails_closed_on_deny() {
+        use std::io::{Read, Write};
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("approvals.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+
+        let responder = std::thread::spawn(move || {
+            for response in [b'A', b'D', b'T', b'A', b'D'] {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut len = [0u8; 4];
+                stream.read_exact(&mut len).unwrap();
+                let mut buf = vec![0u8; u32::from_le_bytes(len) as usize];
+                stream.read_exact(&mut buf).unwrap();
+                stream.write_all(&[response]).unwrap();
+            }
+        });
+
+        let codex_cmd = json!({
+            "id": 11,
+            "method": "item/commandExecution/requestApproval",
+            "params": {"command": "git status", "cwd": "/tmp/ws"}
+        });
+        // 1. Codex approved (b'A') -> accept
+        assert_eq!(
+            respond_request(Protocol::Codex, "launch-1", &codex_cmd, Some(&sock)).await,
+            json!({"id": 11, "result": {"decision": "accept"}})
+        );
+        // 2. Codex denied (b'D') -> fail closed (decline)
+        assert_eq!(
+            respond_request(Protocol::Codex, "launch-1", &codex_cmd, Some(&sock)).await,
+            json!({"id": 11, "result": {"decision": "decline"}})
+        );
+        // 3. Codex timeout/terminal fallback (b'T') -> fail closed (decline)
+        assert_eq!(
+            respond_request(Protocol::Codex, "launch-1", &codex_cmd, Some(&sock)).await,
+            json!({"id": 11, "result": {"decision": "decline"}})
+        );
+        // Missing socket -> fail closed (decline) without contacting socket
+        assert_eq!(
+            respond_request(Protocol::Codex, "launch-1", &codex_cmd, None).await,
+            json!({"id": 11, "result": {"decision": "decline"}})
+        );
+
+        let acp_perm = json!({
+            "jsonrpc": "2.0",
+            "id": 22,
+            "method": "session/request_permission",
+            "params": {
+                "cwd": "/tmp/ws",
+                "toolCall": {"title": "write_file", "rawInput": {"path": "/tmp/ws/a.txt"}},
+                "options": [
+                    {"optionId": "deny-1", "kind": "reject_once"},
+                    {"optionId": "allow-1", "kind": "allow_once"}
+                ]
+            }
+        });
+        // 4. ACP approved (b'A') -> selects allow option
+        assert_eq!(
+            respond_request(Protocol::Acp, "launch-1", &acp_perm, Some(&sock)).await,
+            json!({"jsonrpc": "2.0", "id": 22, "result": {"outcome": {"outcome": "selected", "optionId": "allow-1"}}})
+        );
+        // 5. ACP denied (b'D') -> fail closed (cancelled)
+        assert_eq!(
+            respond_request(Protocol::Acp, "launch-1", &acp_perm, Some(&sock)).await,
+            json!({"jsonrpc": "2.0", "id": 22, "result": {"outcome": {"outcome": "cancelled"}}})
+        );
+        // ACP approved decision with no allow option in params -> fail closed (cancelled)
+        let acp_no_allow = json!({
+            "jsonrpc": "2.0",
+            "id": 23,
+            "method": "session/request_permission",
+            "params": {
+                "cwd": "/tmp/ws",
+                "toolCall": {"title": "write_file", "rawInput": {}},
+                "options": [{"optionId": "deny-1", "kind": "reject_once"}]
+            }
+        });
+        assert_eq!(
+            approval_response(Protocol::Acp, &acp_no_allow, Some(b'A')),
+            json!({"jsonrpc": "2.0", "id": 23, "result": {"outcome": {"outcome": "cancelled"}}})
+        );
+
+        responder.join().unwrap();
     }
 }
