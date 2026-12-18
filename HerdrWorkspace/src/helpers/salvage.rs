@@ -160,6 +160,9 @@ pub(crate) fn save_with_source(
          ON CONFLICT(reply_for, event_key) WHERE event_key IS NOT NULL DO NOTHING",
         params![key, task, text, source, now(), format!("{prefix}:{task}")],
     )?;
+    if changed == 1 {
+        let _ = crate::history::clear_active_task_up_to_on(&db, key, task);
+    }
     Ok(changed == 1)
 }
 

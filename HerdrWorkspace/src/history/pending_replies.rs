@@ -237,6 +237,7 @@ fn replay(path: &Path, record: &Path, data: Pending) -> Result<bool, StoreError>
     // Retrying after a crash here is harmless: (reply_for,event_key) is unique.
     finish(record, at);
     crate::live_reply::notify_reply(path, &launch);
+    crate::bots::desk::kick();
     Ok(true)
 }
 

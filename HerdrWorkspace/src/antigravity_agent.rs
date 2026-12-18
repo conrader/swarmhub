@@ -518,7 +518,7 @@ fn is_safe_below_composer_footer_line(line: &str) -> bool {
     true
 }
 
-fn find_idle_composer_index(tail: &[&str]) -> Option<usize> {
+fn locate_idle_composer_box(tail: &[&str]) -> Option<usize> {
     if tail.iter().any(|raw| {
         let trimmed = raw.trim();
         let lower = trimmed.to_ascii_lowercase();
@@ -584,7 +584,10 @@ fn find_idle_composer_index(tail: &[&str]) -> Option<usize> {
         }
     }
 
-    let prompt_idx = prompt_idx?;
+    prompt_idx
+}
+
+fn has_active_turn_above(tail: &[&str], prompt_idx: usize, shortcuts_idle_footer: bool) -> bool {
     // Inspect the nearest content lines right above the composer box (skipping rules and
     // background-task banners) so an active mid-turn spinner/thinking/tool call is never
     // mistaken for an idle composer. Keep raw lines so indented or terminal-wrapped
@@ -606,8 +609,29 @@ fn find_idle_composer_index(tail: &[&str]) -> Option<usize> {
     }
     let mut still_immediate = true;
     for (idx, raw, trimmed) in above {
-        if is_active_turn_line(trimmed, still_immediate) {
-            return None;
+        if shortcuts_idle_footer {
+            // After a reply is already recorded AND the CLI itself restored the idle
+            // `? for shortcuts` bar (without `esc to cancel`/`esc to interrupt`), completed
+            // `▸ Thought for Xs` / `● Reading ...` / indented markdown reply blocks above the
+            // composer are historical output from the finished turn. Still fail closed on any
+            // live spinner, hourglass, or cancel hint.
+            let stripped = trimmed.trim_start_matches(|c: char| {
+                matches!(c, '│' | '┃' | '├' | '└' | '╰' | '╭' | '─') || c.is_whitespace()
+            });
+            if stripped.chars().take(3).any(is_braille_or_quadrant_spinner) {
+                return true;
+            }
+            if still_immediate {
+                let lower = stripped.to_ascii_lowercase();
+                if stripped.chars().take(3).any(|ch| ch == '⏳')
+                    || lower.ends_with("esc to interrupt")
+                    || lower.ends_with("esc to cancel")
+                {
+                    return true;
+                }
+            }
+        } else if is_active_turn_line(trimmed, still_immediate) {
+            return true;
         }
         let indented_or_box = is_box_continuation(trimmed) || raw.starts_with([' ', '\t']);
         let hard_wrapped_from_active_header = idx > 0
@@ -621,6 +645,14 @@ fn find_idle_composer_index(tail: &[&str]) -> Option<usize> {
         if !indented_or_box && !hard_wrapped_from_active_header {
             still_immediate = false;
         }
+    }
+    false
+}
+
+fn find_idle_composer_index(tail: &[&str]) -> Option<usize> {
+    let prompt_idx = locate_idle_composer_box(tail)?;
+    if has_active_turn_above(tail, prompt_idx, false) {
+        return None;
     }
     Some(prompt_idx)
 }
@@ -647,7 +679,7 @@ pub(crate) fn idle_with_background_tasks(screen: &str) -> bool {
 pub(crate) fn idle_composer_after_reply(screen: &str) -> bool {
     let mut tail: Vec<_> = screen.trim_end().lines().rev().take(30).collect();
     tail.reverse();
-    let Some(prompt_idx) = find_idle_composer_index(&tail) else {
+    let Some(prompt_idx) = locate_idle_composer_box(&tail) else {
         return false;
     };
     let footer = &tail[prompt_idx + 1..];
@@ -658,16 +690,22 @@ pub(crate) fn idle_composer_after_reply(screen: &str) -> bool {
     if !has_cli_footer {
         return false;
     }
+    let footer_has_cancel = footer.iter().any(|raw| {
+        let lower = raw.trim().to_ascii_lowercase();
+        lower.contains("esc to cancel") || lower.contains("esc to interrupt")
+    });
+    let footer_has_shortcuts = footer
+        .iter()
+        .any(|raw| raw.trim().to_ascii_lowercase().contains("? for shortcuts"));
     let footer_has_running_tasks = footer
         .iter()
         .map(|l| l.trim())
         .any(|l| !l.is_empty() && line_has_running_tasks(l));
-    if !footer_has_running_tasks
-        && footer.iter().any(|raw| {
-            let lower = raw.trim().to_ascii_lowercase();
-            lower.contains("esc to cancel") || lower.contains("esc to interrupt")
-        })
-    {
+    if !footer_has_running_tasks && footer_has_cancel {
+        return false;
+    }
+    let shortcuts_idle_footer = footer_has_shortcuts && !footer_has_cancel;
+    if has_active_turn_above(&tail, prompt_idx, shortcuts_idle_footer) {
         return false;
     }
     true
@@ -2421,6 +2459,7 @@ fn save_final(
     })?;
     if notified {
         crate::live_reply::notify_reply(db, launch);
+        crate::bots::desk::kick();
     }
     Ok(())
 }
@@ -5416,6 +5455,31 @@ Done.\n\
 
         // Bare `>` without any CLI footer/border must fail closed.
         assert!(!idle_composer_after_reply("Done.\n>\n"));
+
+        // Exact JetClerk live screen: completed turn with indented reply after `▸ Thought for ...`,
+        // idle `>` prompt, `? for shortcuts` footer, and an orphaned background `/tasks` banner.
+        let jetclerk_idle_bg = "\
+▸ Thought for 3s\n\
+  - Checked deploy status on mini-m1\n\
+  - All services healthy\n\
+────────────────────────────────────────────────────────────────────────────────────────────────────\n\
+>\n\
+────────────────────────────────────────────────────────────────────────────────────────────────────\n\
+  ● [03:37:37] echo \"=== CHECK SB / OTHER PATHS FOR IMPECCABLE ===\" find /Users/example... running\n\
+────────────────────────────────────────────────────────────────────────────────────────────────────\n\
+? for shortcuts                                     auto · Gemini 4 Neon · high · 1 task(s) · /tasks\n";
+        assert!(idle_composer_after_reply(jetclerk_idle_bg));
+
+        // Same footer with a live spinner above the composer MUST still fail closed.
+        let jetclerk_still_spinning = "\
+⠋ Thinking...\n\
+────────────────────────────────────────────────────────────────────────────────────────────────────\n\
+>\n\
+────────────────────────────────────────────────────────────────────────────────────────────────────\n\
+  ● [03:37:37] echo \"=== CHECK SB / OTHER PATHS FOR IMPECCABLE ===\" find /Users/example... running\n\
+────────────────────────────────────────────────────────────────────────────────────────────────────\n\
+? for shortcuts                                     auto · Gemini 4 Neon · high · 1 task(s) · /tasks\n";
+        assert!(!idle_composer_after_reply(jetclerk_still_spinning));
     }
 
     #[test]
