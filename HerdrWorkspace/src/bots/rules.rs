@@ -1699,19 +1699,25 @@ pub(crate) fn rode(ctx: &Ctx<'_>, rows: &[i64], carrier: Option<i64>, task: i64)
 pub(super) fn reserve_section(
     ctx: &Ctx<'_>, id: i64, carrier: i64, task: i64, text: Option<&str>,
 ) -> rusqlite::Result<()> {
-    let saved = ctx.db.execute(
+    reserve_section_on(ctx.db, ctx.now, id, carrier, task, text)
+}
+
+pub(crate) fn reserve_section_on(
+    db: &Connection, now: i64, id: i64, carrier: i64, task: i64, text: Option<&str>,
+) -> rusqlite::Result<()> {
+    let saved = db.execute(
         "INSERT OR REPLACE INTO bot_state(key,value)
          SELECT 'section:'||id,json_array(?2,?3,state,give_up_ms) FROM bot_outbox
          WHERE id=?1 AND task IS NULL AND
            ((?4 IS NULL AND state='deferred') OR
             (?4=text AND state='pending' AND give_up_ms>?5 AND retry_after_ms<=?5))",
-        params![id, carrier, task, text, ctx.now],
+        params![id, carrier, task, text, now],
     )?;
     if saved != 1 { return Err(rusqlite::Error::QueryReturnedNoRows); }
-    super::coalesce::finalize_row(ctx.db, id, ctx.now)?;
-    ctx.db.execute(
+    super::coalesce::finalize_row(db, id, now)?;
+    db.execute(
         "UPDATE bot_outbox SET state='typing',delivery_receipt='uncertain',give_up_ms=?2 WHERE id=?1",
-        params![id, ctx.now.saturating_add(CONFIRM_MS)],
+        params![id, now.saturating_add(CONFIRM_MS)],
     )?;
     Ok(())
 }

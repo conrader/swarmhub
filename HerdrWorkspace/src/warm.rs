@@ -592,17 +592,18 @@ fn person_playbook(history: &History, key: &str, record: Option<i64>) -> Option<
 }
 
 /// Keep the first-task envelope and readiness check across terminal and structured API delivery.
-pub(crate) async fn send(
+pub(crate) async fn send_with_riders(
     w: &Workspace,
     agent: &Terminal,
     prompt: String,
     group: Option<crate::group_preview::Binding>,
     record: Option<i64>,
     wait: Wait,
+    riders: Vec<i64>,
 ) -> Result<Delivery, Failure> {
     crate::bot_agent_settings::delivery(w, agent, None, None)?;
     let Some(key) = agent.launch_key() else {
-        return send_prompt(w, agent, prompt, group, None, record, wait).await;
+        return send_prompt(w, agent, prompt, group, None, record, wait, riders).await;
     };
     let lookup =
         |_| Failure::Input("The workspace could not read this session. The task was not sent.");
@@ -614,13 +615,13 @@ pub(crate) async fn send(
         prompt
     };
     if waiting(&w.history, key).map_err(lookup)?.is_none() {
-        return send_prompt(w, agent, without_envelope(prompt), group, None, record, wait).await;
+        return send_prompt(w, agent, without_envelope(prompt), group, None, record, wait, riders).await;
     }
     let gate = gate(key);
     let _one = gate.lock().await;
     // Another task may have been the first while this one waited its turn.
     let Some(waiting) = waiting(&w.history, key).map_err(lookup)? else {
-        return send_prompt(w, agent, without_envelope(prompt), group, None, record, wait).await;
+        return send_prompt(w, agent, without_envelope(prompt), group, None, record, wait, riders).await;
     };
     core::validate_task(&prompt)?;
     let hints: Vec<&str> = waiting.hints.iter().map(String::as_str).collect();
@@ -639,7 +640,7 @@ pub(crate) async fn send(
     let agent = ready(w, agent, wait).await?;
     // From here on the agent may have been written to, so it is never ended for being idle.
     mark(&w.history, waiting.launch, "tried_ms").map_err(lookup)?;
-    send_prompt(w, &agent, prompt, group, Some(waiting.launch), record, wait).await
+    send_prompt(w, &agent, prompt, group, Some(waiting.launch), record, wait, riders).await
 }
 
 /// Whether a recovery write is permitted for this delivery wait mode.
@@ -676,6 +677,7 @@ async fn send_prompt(
     warm_launch: Option<i64>,
     record: Option<i64>,
     wait: Wait,
+    riders: Vec<i64>,
 ) -> Result<Delivery, Failure> {
     let guard_state = if matches!(wait, Wait::BotMessage { .. })
         && agent.status.as_ref().is_some_and(|s| s.state == "idle") { Some("idle") } else { None };
@@ -704,6 +706,8 @@ async fn send_prompt(
         if let Wait::Outbox { id, task } = wait {
             direct.task = Some(task);
             direct.outbox = Some(id);
+        } else {
+            direct.riders = riders;
         }
         let crate::person_profile::Prompt { text, shown } =
             crate::person_profile::prompt(&w.history, agent.display_name(), prompt)?;
