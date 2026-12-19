@@ -684,7 +684,9 @@ fn readings_at_with_host(
             2, rusqlite::types::Type::Text, Box::new(e)))?;
         Ok((row_core, row_key, quota))
     })?;
-    let mut by_account: std::collections::HashMap<(String, Option<String>, Option<String>, Option<String>), (String, bool, Quota)> =
+    type AccountKey = (String, Option<String>, Option<String>, Option<String>);
+    type AccountEntry = (String, bool, Quota);
+    let mut by_account: std::collections::HashMap<AccountKey, AccountEntry> =
         std::collections::HashMap::new();
     for row in rows {
         let (row_core, row_key, quota) = row?;
@@ -1688,6 +1690,7 @@ mod tests {
     fn codex_and_claude_resolve_account_emails_and_managed_renames_without_exposing_tokens() {
         use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
         let (dir, history) = crate::bots::testing::journal(&["Agent"]);
+        let launch = crate::bots::testing::session(&history, "Agent", "t1");
         let db = history.db().unwrap();
 
         let make_jwt = |claims: Value| {
@@ -1759,7 +1762,6 @@ mod tests {
         ).unwrap();
 
         // Save legacy Claude reading without email; enriched from default .claude.json.
-        let launch = crate::bots::testing::session(&history, "Agent", "t1");
         save_claude(
             history.file(),
             &launch,
