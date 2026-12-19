@@ -54,6 +54,12 @@ pub(crate) const LOGIN_FILES: [&str; 2] = [
 ];
 
 pub(crate) const UNIFIED_SESSION_MARKER: &str = ".gemini/antigravity-unified-session";
+pub(crate) const FILE_STORAGE_UNIFIED_SESSION_MARKER: &str =
+    ".gemini/antigravity-cli/antigravity-oauth-token-unified-session";
+pub(crate) const UNIFIED_SESSION_MARKERS: [&str; 2] = [
+    UNIFIED_SESSION_MARKER,
+    FILE_STORAGE_UNIFIED_SESSION_MARKER,
+];
 
 /// Older CLIs only offer the interactive UI. Never try an unsupported login
 /// option as a status probe: its usage error can also exit with code 1.
