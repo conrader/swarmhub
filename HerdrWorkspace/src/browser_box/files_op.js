@@ -13,7 +13,7 @@ const crypto = require("node:crypto");
 
 const ROOT = process.env.SWARMHUB_FILES_DIR || "/files";
 const TEMP_PREFIX = ".swarmhub-tmp-";
-const MAX_FILE_BYTES = 50 * 1024 * 1024;
+const MAX_FILE_BYTES = 250 * 1024 * 1024;
 const MAX_TOTAL_BYTES = 512 * 1024 * 1024;
 const NOFOLLOW = fs.constants.O_NOFOLLOW || 0;
 
