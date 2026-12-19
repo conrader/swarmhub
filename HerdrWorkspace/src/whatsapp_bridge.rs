@@ -18,7 +18,7 @@ use serde_json::{Value, json};
 use std::{
     collections::HashMap,
     fs::{self, DirBuilder, OpenOptions},
-    io::Write,
+    io::{Read, Write},
     os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     process::Stdio,
@@ -769,11 +769,17 @@ impl BridgeManager {
         if account_id.is_empty() || sanitize_account_id(account_id) != account_id {
             return Err("Invalid WhatsApp account ID.".into());
         }
-        let retired: bool = self.history.db().map_err(|_| "Could not open WhatsApp history.")?
-            .query_row("SELECT status='logged_out' FROM whatsapp_accounts WHERE id=?1",
-                [account_id], |r| r.get(0))
+        let (existing_status, existing_jid, existing_phone): (String, Option<String>, Option<String>) = self
+            .history
+            .db()
+            .map_err(|_| "Could not open WhatsApp history.")?
+            .query_row(
+                "SELECT status, jid, phone_number FROM whatsapp_accounts WHERE id=?1",
+                [account_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
             .map_err(|_| "Could not verify WhatsApp account.")?;
-        if retired {
+        if existing_status == "logged_out" {
             return Err("This account was retired. Connect a new account instead.".into());
         }
         self.stop_supervisor(account_id);
@@ -785,20 +791,33 @@ impl BridgeManager {
             return Err(reason);
         }
 
+        let has_creds = has_linked_creds(&auth_dir);
+        let has_identity = existing_jid.as_deref().is_some_and(|s| !s.trim().is_empty())
+            || existing_phone.as_deref().is_some_and(|s| !s.trim().is_empty());
+        let initial_status = if has_identity || has_creds {
+            "reconnecting"
+        } else {
+            "pairing"
+        };
+
         {
             let db = self.history.db().map_err(|_| "Could not open WhatsApp history.")?;
             if !matches!(db.execute(
-                "UPDATE whatsapp_accounts SET enabled=1, status='pairing', last_error=NULL, updated_ms=?2 WHERE id=?1",
-                params![account_id, now()],
+                "UPDATE whatsapp_accounts SET enabled=1, status=?2, last_error=NULL, updated_ms=?3 WHERE id=?1",
+                params![account_id, initial_status, now()],
             ), Ok(1)) {
-                return Err("Could not prepare WhatsApp account for pairing.".into());
+                return Err(if initial_status == "reconnecting" {
+                    "Could not prepare WhatsApp account for reconnection.".into()
+                } else {
+                    "Could not prepare WhatsApp account for pairing.".into()
+                });
             }
         }
         let (stop_tx, stop_rx) = oneshot::channel();
         {
             let mut guard = self.accounts.lock().unwrap_or_else(|e| e.into_inner());
             let rt = guard.entry(account_id.to_owned()).or_default();
-            rt.state.status = "pairing".into();
+            rt.state.status = initial_status.into();
             rt.state.last_error = None;
             rt.state.qr = None;
             rt.state.reconnect_attempts = 0;
@@ -2462,6 +2481,35 @@ pub(crate) fn random_hex_id() -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// Returns `true` when `creds.json` exists, is valid JSON within a size cap,
+/// and reflects a linked WhatsApp session (`registered == true` or non-empty `me.id`).
+fn has_linked_creds(auth_dir: &Path) -> bool {
+    const MAX_CREDS_BYTES: u64 = 1_048_576;
+    let Ok(file) = fs::File::open(auth_dir.join("creds.json")) else {
+        return false;
+    };
+    let mut buf = Vec::new();
+    if file.take(MAX_CREDS_BYTES + 1).read_to_end(&mut buf).is_err()
+        || buf.len() as u64 > MAX_CREDS_BYTES
+    {
+        return false;
+    }
+    let Ok(Value::Object(obj)) = serde_json::from_slice::<Value>(&buf) else {
+        return false;
+    };
+    let registered = obj
+        .get("registered")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let has_me_id = obj
+        .get("me")
+        .and_then(Value::as_object)
+        .and_then(|me| me.get("id"))
+        .and_then(Value::as_str)
+        .is_some_and(|id| !id.trim().is_empty());
+    registered || has_me_id
+}
+
 #[cfg(test)]
 pub(crate) mod mock {
     use super::*;
@@ -2887,6 +2935,72 @@ pub(crate) mod mock {
                 events: event_rx,
                 exit: exit_rx,
             })
+        }
+    }
+
+    #[tokio::test]
+    async fn connect_requires_linked_creds_before_entering_reconnecting() {
+        let root = tempfile::tempdir().unwrap();
+        let history = History::open_at(&root.path().join("workspace")).unwrap();
+        let cases = [
+            ("acc-empty", "", "pairing"),
+            ("acc-corrupt", "{not valid json", "pairing"),
+            ("acc-unreg", r#"{"registered":false}"#, "pairing"),
+            ("acc-reg", r#"{"registered":true}"#, "reconnecting"),
+            (
+                "acc-me",
+                r#"{"registered":false,"me":{"id":"15551234567:1@s.whatsapp.net"}}"#,
+                "reconnecting",
+            ),
+        ];
+
+        {
+            let db = history.db().unwrap();
+            for (id, _, _) in &cases {
+                db.execute(
+                    "INSERT INTO whatsapp_accounts
+                        (id, label, status, enabled, ingest_groups, self_chat_drafts, created_ms, updated_ms)
+                     VALUES (?1, ?1, 'disconnected', 1, 1, 1, 1000, 1000)",
+                    params![id],
+                )
+                .unwrap();
+            }
+        }
+
+        let bridge = BridgeManager::with_factory(history.clone(), MockTransportFactory::new());
+        for (id, creds_body, expected_status) in &cases {
+            let auth_dir = bridge.auth_dir(id);
+            ensure_private_dir(&auth_dir).unwrap();
+            fs::write(auth_dir.join("creds.json"), creds_body).unwrap();
+
+            bridge.connect(id).unwrap();
+
+            let db_status: String = history
+                .db()
+                .unwrap()
+                .query_row(
+                    "SELECT status FROM whatsapp_accounts WHERE id = ?1",
+                    params![id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(db_status, *expected_status, "DB status mismatch for {id}");
+
+            let mem_status = bridge
+                .accounts
+                .lock()
+                .unwrap()
+                .get(*id)
+                .unwrap()
+                .state
+                .status
+                .clone();
+            assert_eq!(
+                mem_status, *expected_status,
+                "in-memory status mismatch for {id}"
+            );
+
+            bridge.stop_supervisor(id);
         }
     }
 }
