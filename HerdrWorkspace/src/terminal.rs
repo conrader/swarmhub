@@ -9,6 +9,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::get,
 };
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -245,6 +246,10 @@ async fn session(w: Workspace, id: String, created: u64, mut ws: WebSocket) {
     let _interactive = if connect.observe { None } else {
         Some(crate::terminal_gate(&w, &id, created, crate::TerminalAccess::Interactive).read_owned().await)
     };
+    if crate::sessions::is_holder_session(&w.history, &id, created).await {
+        session_holder(w, id, created, connect, ws).await;
+        return;
+    }
     let result = timeout(Duration::from_secs(8), async {
         if let Some(expected) = &connect.expected_core {
             if w.core.identify().await.ok()?.core.id != *expected { return None; }
@@ -363,6 +368,184 @@ async fn session(w: Workspace, id: String, created: u64, mut ws: WebSocket) {
         }
     };
     // Cancel the other half only on disconnect; never cancel and resume a partial frame read.
+    tokio::select! { () = inbound => {}, () = outbound => {} }
+}
+
+async fn session_holder(
+    w: Workspace,
+    id: String,
+    created: u64,
+    connect: Connect,
+    mut ws: WebSocket,
+) {
+    use crate::holder::protocol::{EventKind, ServerStreamFrame};
+
+    let holder = crate::sessions::holder_for(&w.history);
+    let attached = timeout(
+        Duration::from_secs(8),
+        holder.attach(&id, created, connect.cols, connect.rows, connect.observe),
+    )
+    .await;
+    let Ok(Ok(attachment)) = attached else {
+        let _ = ws
+            .send(notice(
+                "error",
+                "Could not attach to this holder session. It may have ended.",
+            ))
+            .await;
+        return;
+    };
+    let cols = attachment.session.cols;
+    let rows = attachment.session.rows;
+    if ws
+        .send(Message::Text(
+            json!({
+                "type": "ready",
+                "message": "Attached",
+                "cols": cols,
+                "rows": rows,
+                "observe": connect.observe,
+                "backend": "holder",
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .is_err()
+    {
+        let _ = attachment.stream.detach().await;
+        return;
+    }
+
+    let (mut out, mut input) = ws.split();
+    let (mut h_reader, mut h_writer) = attachment.stream.into_split();
+    let uncredited = AtomicU32::new(0);
+
+    let inbound = async {
+        while let Some(Ok(message)) = input.next().await {
+            match message {
+                Message::Binary(bytes) if !bytes.is_empty() => {
+                    if connect.observe {
+                        break;
+                    }
+                    if h_writer.send_input(&bytes).await.is_err() {
+                        break;
+                    }
+                }
+                Message::Text(text) => {
+                    let Ok(control) = serde_json::from_str::<Control>(&text) else {
+                        break;
+                    };
+                    if connect.observe && !matches!(control, Control::Credit { .. }) {
+                        break;
+                    }
+                    match control {
+                        Control::Credit { bytes } if bytes != 0 => {
+                            let mut count = uncredited.load(Ordering::Acquire);
+                            loop {
+                                let Some(remaining) = count.checked_sub(bytes) else {
+                                    break;
+                                };
+                                match uncredited.compare_exchange_weak(
+                                    count,
+                                    remaining,
+                                    Ordering::AcqRel,
+                                    Ordering::Acquire,
+                                ) {
+                                    Ok(_) => break,
+                                    Err(actual) => count = actual,
+                                }
+                            }
+                        }
+                        Control::Resize { cols, rows } if valid_size(cols, rows) => {
+                            if h_writer.resize(cols, rows).await.is_err() {
+                                break;
+                            }
+                        }
+                        Control::Focus { .. } => {}
+                        _ => break,
+                    }
+                }
+                Message::Close(_) => break,
+                _ => {}
+            }
+        }
+        let _ = timeout(Duration::from_secs(1), h_writer.detach()).await;
+    };
+
+    let outbound = async {
+        loop {
+            match h_reader.next_frame().await {
+                Ok(Some(ServerStreamFrame::PtyData { data_b64, .. })) => {
+                    let Ok(payload) = STANDARD.decode(&data_b64) else {
+                        continue;
+                    };
+                    if payload.is_empty() {
+                        continue;
+                    }
+                    let size = payload.len() as u32;
+                    if size > WINDOW
+                        || uncredited.fetch_add(size, Ordering::AcqRel) > WINDOW - size
+                    {
+                        let _ = out
+                            .send(notice(
+                                "error",
+                                "Session holder exceeded the terminal's output window.",
+                            ))
+                            .await;
+                        break;
+                    }
+                    if out.send(Message::Binary(payload.into())).await.is_err() {
+                        break;
+                    }
+                }
+                Ok(Some(ServerStreamFrame::Event { event })) => match event.kind {
+                    EventKind::PipeOutput { data_b64, .. } => {
+                        if let Ok(payload) = STANDARD.decode(&data_b64)
+                            && !payload.is_empty()
+                            && out.send(Message::Binary(payload.into())).await.is_err()
+                        {
+                            break;
+                        }
+                    }
+                    EventKind::Exited { exit_code, .. } => {
+                        let text = match exit_code {
+                            Some(code) => format!("The terminal ended with exit code {code}."),
+                            None => "Session holder closed the terminal stream.".into(),
+                        };
+                        let _ = out.send(notice("end", &text)).await;
+                        break;
+                    }
+                    _ => {}
+                },
+                Ok(Some(ServerStreamFrame::Detached { .. })) => {
+                    let _ = out
+                        .send(notice("end", "Session holder closed the terminal stream."))
+                        .await;
+                    break;
+                }
+                Ok(Some(ServerStreamFrame::Error { error })) => {
+                    let _ = out.send(notice("error", &error.message)).await;
+                    break;
+                }
+                Ok(Some(
+                    ServerStreamFrame::PtyGap { .. }
+                    | ServerStreamFrame::EventGap { .. }
+                    | ServerStreamFrame::ReplayComplete { .. },
+                )) => {}
+                Ok(None) | Err(_) => {
+                    let _ = out
+                        .send(notice(
+                            "end",
+                            "Connection to session holder closed. The workspace did not end the session.",
+                        ))
+                        .await;
+                    break;
+                }
+            }
+        }
+    };
+
     tokio::select! { () = inbound => {}, () = outbound => {} }
 }
 
@@ -496,4 +679,126 @@ async fn read_frame(reader: &mut (impl AsyncRead + Unpin)) -> io::Result<(u32, u
     let mut payload = vec![0; length];
     reader.read_exact(&mut payload).await?;
     Ok((channel, header[4], payload))
+}
+
+#[cfg(test)]
+mod holder_attach_tests {
+    use super::*;
+    use crate::{
+        holder::{
+            auth::bind_private_socket,
+            protocol::SessionMode,
+            server::{HolderConfig, HolderServer},
+        },
+        sessions::holder::{HolderBackend, set_holder_for_test},
+    };
+    use std::collections::BTreeMap;
+    use tokio::sync::watch;
+    use tokio_tungstenite::tungstenite::{Message as WsMsg, client::IntoClientRequest};
+
+    #[tokio::test]
+    async fn websocket_attach_routes_holder_sessions_without_core() {
+        let hdir = tempfile::Builder::new()
+            .prefix("shld-ws-")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let hsock = hdir.path().join("st").join("h.sock");
+        let hlistener = bind_private_socket(&hsock).unwrap();
+        let hserver = HolderServer::new(HolderConfig::default()).unwrap();
+        let (htx, hrx) = watch::channel(false);
+        tokio::spawn(async move {
+            let _ = hserver.serve(hlistener, hrx).await;
+        });
+
+        let (_jdir, history) = crate::bots::testing::journal(&["Main"]);
+        let backend = HolderBackend::new(hsock.clone(), 1, "ws-attach", Some(history.clone()));
+        let term = backend
+            .spawn_direct(
+                "ws-pty".into(),
+                "lk-ws-pty-1".into(),
+                "/bin/sh".into(),
+                vec![
+                    "-c".into(),
+                    "printf 'HOLDER-WS-READY\\n'; read line; printf 'ECHO:%s\\n' \"$line\"; sleep 2".into(),
+                ],
+                None,
+                BTreeMap::new(),
+                SessionMode::Pty { cols: 80, rows: 24 },
+                BTreeMap::new(),
+            )
+            .await
+            .unwrap();
+        set_holder_for_test(&history, backend.clone());
+
+        // Start axum server with a non-existent Core socket to prove Core is never touched.
+        let core_sock = hdir.path().join("unused-core.sock");
+        let core_listener = tokio::net::UnixListener::bind(&core_sock).unwrap();
+        let mut w = crate::steer_turn_tests::test_workspace(core_sock, history);
+        w.token = "a".repeat(64);
+        let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = tcp.local_addr().unwrap().port();
+        w.port = port;
+        let app = routes().with_state(w.clone());
+        let srv = tokio::spawn(async move { axum::serve(tcp, app).await.unwrap() });
+
+        let url = format!("ws://127.0.0.1:{port}/attach/{}/{}", term.address, term.created_ms);
+        let mut req = url.into_client_request().unwrap();
+        req.headers_mut()
+            .insert("Origin", format!("http://127.0.0.1:{port}").parse().unwrap());
+        let (mut ws, _) = tokio_tungstenite::connect_async(req).await.unwrap();
+        ws.send(WsMsg::Text(
+            json!({
+                "observe": false,
+                "token": w.token,
+                "cols": 90,
+                "rows": 28,
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+
+        // First frame must be ready with backend="holder".
+        let ready = timeout(Duration::from_secs(5), ws.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let ready_json: Value = serde_json::from_str(ready.to_text().unwrap()).unwrap();
+        assert_eq!(ready_json["type"], "ready");
+        assert_eq!(ready_json["backend"], "holder");
+
+        // Send interactive input and confirm we receive both initial output and echoed input.
+        ws.send(WsMsg::Binary(b"ping-holder\n".to_vec().into()))
+            .await
+            .unwrap();
+        let mut collected = String::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while tokio::time::Instant::now() < deadline {
+            if let Ok(Some(Ok(msg))) = timeout(Duration::from_millis(200), ws.next()).await
+                && let WsMsg::Binary(bytes) = msg
+            {
+                collected.push_str(&String::from_utf8_lossy(&bytes));
+                if collected.contains("HOLDER-WS-READY") && collected.contains("ECHO:ping-holder") {
+                    break;
+                }
+            }
+        }
+        assert!(
+            collected.contains("HOLDER-WS-READY") && collected.contains("ECHO:ping-holder"),
+            "unexpected ws output: {collected:?}"
+        );
+        let _ = ws.close(None).await;
+
+        // Verify Core socket was never contacted.
+        assert!(
+            timeout(Duration::from_millis(50), core_listener.accept())
+                .await
+                .is_err()
+        );
+        let _ = backend.end_session(&term).await;
+        srv.abort();
+        let _ = htx.send(true);
+    }
 }

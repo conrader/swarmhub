@@ -3,6 +3,13 @@ use crate::core::{self, Core, Failure, LaunchEnv, LaunchSource, Output, StagedFi
 use rusqlite::{Connection, OptionalExtension, params};
 use tokio::{io::BufReader, net::UnixStream};
 
+pub(crate) mod holder;
+pub(crate) use holder::{
+    SessionBackendKind, effective_session_backend,
+    get_bot_session_backend, holder_for, is_holder_session, list_bot_session_backends,
+    set_bot_session_backend, valid_session_backend_name,
+};
+
 pub(crate) trait SessionBackend {
     type Attachment;
     async fn list(&self) -> Result<Vec<Terminal>, Failure>;
@@ -164,5 +171,30 @@ impl Launch {
                 .launch_key
                 .as_deref()
                 .is_none_or(|key| Some(key) == agent.launch_key())
+    }
+
+    /// Resolve a holder launch record by either namespaced `session_id` (`holder:<launch_key>`)
+    /// or raw holder `address` (`ses_<hex>`) paired with `created_ms`.
+    pub fn resolve_holder_or_address(
+        db: &Connection,
+        id: &str,
+        created: u64,
+    ) -> rusqlite::Result<Option<Self>> {
+        db.query_row(
+            "SELECT backend,launch_key,address,provider_session FROM session_launches
+             WHERE backend='holder' AND (session_id=?1 OR address=?1) AND created_ms=?2
+             LIMIT 1",
+            params![id, created],
+            |r| {
+                Ok(Self {
+                    backend: r.get(0)?,
+                    launch_key: r.get(1)?,
+                    address: r.get(2)?,
+                    created_ms: created,
+                    provider_session: r.get(3)?,
+                })
+            },
+        )
+        .optional()
     }
 }

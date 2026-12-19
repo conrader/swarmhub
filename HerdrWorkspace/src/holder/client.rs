@@ -381,4 +381,57 @@ impl AttachedStream {
         }
         Ok(())
     }
+
+    /// Split into independent reader and writer halves for bidirectional bridging (e.g. WebSocket `/attach`).
+    pub(crate) fn into_split(self) -> (AttachedReader, AttachedWriter) {
+        (
+            AttachedReader {
+                reader: self.reader,
+            },
+            AttachedWriter {
+                writer: self.writer,
+            },
+        )
+    }
+}
+
+/// Read half of an `AttachedStream`.
+pub(crate) struct AttachedReader {
+    reader: BufReader<OwnedReadHalf>,
+}
+
+impl AttachedReader {
+    pub(crate) async fn next_frame(&mut self) -> Result<Option<ServerStreamFrame>, ClientError> {
+        let Some(line) = read_frame_line(&mut self.reader, MAX_FRAME_BYTES).await? else {
+            return Ok(None);
+        };
+        let frame: ServerStreamFrame = serde_json::from_str(&line)
+            .map_err(|e| ClientError::Protocol(format!("malformed stream frame: {e}")))?;
+        Ok(Some(frame))
+    }
+}
+
+/// Write half of an `AttachedStream`.
+pub(crate) struct AttachedWriter {
+    writer: OwnedWriteHalf,
+}
+
+impl AttachedWriter {
+    pub(crate) async fn send_input(&mut self, data: &[u8]) -> io::Result<()> {
+        write_frame(
+            &mut self.writer,
+            &ClientStreamFrame::Input {
+                data_b64: STANDARD.encode(data),
+            },
+        )
+        .await
+    }
+
+    pub(crate) async fn resize(&mut self, cols: u16, rows: u16) -> io::Result<()> {
+        write_frame(&mut self.writer, &ClientStreamFrame::Resize { cols, rows }).await
+    }
+
+    pub(crate) async fn detach(&mut self) -> io::Result<()> {
+        write_frame(&mut self.writer, &ClientStreamFrame::Detach).await
+    }
 }

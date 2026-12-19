@@ -413,7 +413,12 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
         eprintln!("SwarmHub agent access to the Vault is unavailable.");
     }
     codex_agent::recover_sessions(workspace.history.file());
-    dispatch::start_reconciling(workspace.history.clone())?;
+    let writer_epoch = dispatch::start_reconciling(workspace.history.clone())?;
+    let holder_backend = sessions::holder_for(&workspace.history);
+    holder_backend.set_writer_epoch(writer_epoch.max(1) as u64);
+    if let Err(error) = holder_backend.recover_startup().await {
+        eprintln!("SwarmHub session holder startup recovery warning: {error:?}");
+    }
     routine_routes::start(workspace.clone());
     results::start(workspace.history.clone());
     page_share::start_cleanup(workspace.history.clone());
@@ -2634,7 +2639,7 @@ async fn launch_agent(
         let _ = directory.keep();
     }
     let person_owner = (!body.warm && person_launch && bots::rotation::background_marker(&body.task).is_none())
-        .then_some(owner)
+        .then_some(owner.clone())
         .flatten();
     let has_files = !files.is_empty();
     let action = tokio::spawn(async move {
@@ -2665,41 +2670,55 @@ async fn launch_agent(
             antigravity_agent::record_launch_dispatch(&w.history, &key, record, &message);
         }
         gemini_agent::startup::watch(&w.core, w.history.file(), &key, &template);
-        match w
-            .core
-            .launch_session(
-                body.name,
-                if let Some(role) = reviewed.clone() {
-                    core::LaunchSource::Reviewed { role, task: (!body.warm).then_some(message) }
-                } else if api_first_task {
-                    core::LaunchSource::DirectOpenCode(body.template, template.command)
-                } else if let Some(fixture) = fixture {
-                    core::LaunchSource::FixtureWarm {
-                        template: body.template,
-                        core: fixture.core,
-                    }
-                } else if body.warm || transport.is_some() {
-                    core::LaunchSource::Warm(body.template)
-                } else {
-                    core::LaunchSource::Template(body.template, message)
-                },
-                core::LaunchEnv {
-                    key: &key,
-                    auto_mode,
-                    review_every_tool,
-                    journal,
-                    approval_socket: approval_socket.to_str().unwrap_or_default(),
-                    vault_session,
-                    model: model.as_ref(),
-                    effort: effective_effort.map(fast_desk::EffortHint::as_str),
-                    results: results.as_deref().and_then(std::path::Path::to_str),
-                    opencode_first_task: prepared.as_ref().and_then(|task| task.path().to_str()),
-                    helper: None,
-                    workspace: folder.as_deref().and_then(std::path::Path::to_str),
-                },
-            )
-            .await
-        {
+        let session_backend_policy = w
+            .history
+            .reader()
+            .ok()
+            .and_then(|db| sessions::effective_session_backend(&db, owner.as_deref()).ok())
+            .unwrap_or_default();
+        let launch_source = if let Some(role) = reviewed.clone() {
+            core::LaunchSource::Reviewed { role, task: (!body.warm).then_some(message) }
+        } else if api_first_task {
+            core::LaunchSource::DirectOpenCode(body.template, template.command)
+        } else if let Some(fixture) = fixture {
+            core::LaunchSource::FixtureWarm {
+                template: body.template,
+                core: fixture.core,
+            }
+        } else if body.warm || transport.is_some() {
+            core::LaunchSource::Warm(body.template)
+        } else {
+            core::LaunchSource::Template(body.template, message)
+        };
+        let launch_env = core::LaunchEnv {
+            key: &key,
+            auto_mode,
+            review_every_tool,
+            journal,
+            approval_socket: approval_socket.to_str().unwrap_or_default(),
+            vault_session,
+            model: model.as_ref(),
+            effort: effective_effort.map(fast_desk::EffortHint::as_str),
+            results: results.as_deref().and_then(std::path::Path::to_str),
+            opencode_first_task: prepared.as_ref().and_then(|task| task.path().to_str()),
+            helper: None,
+            workspace: folder.as_deref().and_then(std::path::Path::to_str),
+        };
+        let launched = if session_backend_policy.session_backend == sessions::SessionBackendKind::Holder {
+            sessions::holder_for(&w.history)
+                .launch_with_canary(
+                    &w.core,
+                    session_backend_policy,
+                    owner.as_deref(),
+                    body.name,
+                    launch_source,
+                    launch_env,
+                )
+                .await
+        } else {
+            w.core.launch_session(body.name, launch_source, launch_env).await
+        };
+        match launched {
             Ok(mut terminal) => {
                 if reviewed.is_some() {
                     w.history.db().map_err(|_| Failure::Uncertain)?
@@ -2822,7 +2841,11 @@ async fn terminal_geometry(
     State(w): State<Workspace>,
     Path((id, created)): Path<(String, u64)>,
 ) -> Result<impl IntoResponse, Failure> {
-    let agent = w.core.agent(&id, created).await?;
+    let agent = if sessions::is_holder_session(&w.history, &id, created).await {
+        sessions::holder_for(&w.history).get(&id, created).await?
+    } else {
+        w.core.agent(&id, created).await?
+    };
     agent.require_live()?;
     Ok(Json(json!({"cols":agent.cols,"rows":agent.rows})))
 }
@@ -2831,6 +2854,11 @@ async fn output(
     State(w): State<Workspace>,
     Path((id, created)): Path<(String, u64)>,
 ) -> Result<impl IntoResponse, Failure> {
+    if sessions::is_holder_session(&w.history, &id, created).await {
+        let holder = sessions::holder_for(&w.history);
+        let agent = holder.get(&id, created).await?;
+        return Ok(Json(holder.observe(&agent).await?));
+    }
     let agent = w.core.agent(&id, created).await?;
     Ok(Json(w.core.observe(&agent).await?))
 }
@@ -4417,8 +4445,16 @@ async fn end(
     Path((id, created)): Path<(String, u64)>,
     body: Bytes,
 ) -> Result<impl IntoResponse, Failure> {
-    let agent = w.core.agent(&id, created).await?;
-    let ended = w.core.end(&agent).await?;
+    let (agent, ended) = if sessions::is_holder_session(&w.history, &id, created).await {
+        let holder = sessions::holder_for(&w.history);
+        let agent = holder.get(&id, created).await?;
+        let ended = holder.end_session(&agent).await?;
+        (agent, ended)
+    } else {
+        let agent = w.core.agent(&id, created).await?;
+        let ended = w.core.end(&agent).await?;
+        (agent, ended)
+    };
     if let Some(key) = agent.launch_key() {
         w.drafts.clear_steps(key);
     }

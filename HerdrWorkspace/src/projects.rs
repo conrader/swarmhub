@@ -397,9 +397,107 @@ pub(crate) fn routes() -> Router<Workspace> {
         .route("/api/projects/{id}", post(change))
         .route("/api/projects/{id}/remove", post(remove))
         .route(
+            "/api/projects/{id}/transport",
+            get(get_project_transport).post(set_project_transport),
+        )
+        .route(
             "/api/agents/{id}/{created}/projects",
             get(agent_projects).post(set_agent_projects),
         )
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProjectTransportBody {
+    project_transport: String,
+    #[serde(default)]
+    node_host: Option<String>,
+    #[serde(default)]
+    node_project_id: Option<String>,
+    #[serde(default)]
+    lease_class: Option<String>,
+}
+
+pub(crate) fn list_project_transports(
+    db: &Connection,
+) -> rusqlite::Result<std::collections::BTreeMap<String, serde_json::Value>> {
+    let mut out = std::collections::BTreeMap::new();
+    for project in all(db)? {
+        let mut entry = serde_json::to_value(&project.binding).unwrap_or_else(|_| json!({}));
+        entry["name"] = json!(project.name);
+        entry["machine"] = json!(project.machine);
+        out.insert(project.id.to_string(), entry);
+    }
+    Ok(out)
+}
+
+async fn get_project_transport(State(w): State<Workspace>, Path(id): Path<i64>) -> Response {
+    answered((|| {
+        let db = w.history.reader().map_err(storage)?;
+        let project = one(&db, id).map_err(storage)?.ok_or_else(gone)?;
+        let mut payload = serde_json::to_value(&project.binding).map_err(storage)?;
+        payload["project_id"] = json!(project.id);
+        payload["name"] = json!(project.name);
+        payload["machine"] = json!(project.machine);
+        Ok(Json(payload).into_response())
+    })())
+}
+
+async fn set_project_transport(
+    State(w): State<Workspace>,
+    Path(id): Path<i64>,
+    bytes: Bytes,
+) -> Response {
+    answered((|| {
+        let req: ProjectTransportBody = serde_json::from_slice(&bytes).map_err(|_| {
+            invalid(r#"Send {"project_transport":"core"|"local"|"node"} (with node_host & node_project_id for node)."#)
+        })?;
+        let db = w.history.db().map_err(storage)?;
+        let project = one(&db, id).map_err(storage)?.ok_or_else(gone)?;
+        let binding = match req.project_transport.trim() {
+            "core" => Binding::Core,
+            "local" => {
+                if project.machine != WORKSPACE_HOST {
+                    return Err(invalid(
+                        "Local project transport requires a project on Workspace host.",
+                    ));
+                }
+                Binding::Local
+            }
+            "node" => {
+                let host = req
+                    .node_host
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && core::valid_name(s))
+                    .ok_or_else(|| invalid("Node project transport requires a valid node_host."))?;
+                let node_project_id = req
+                    .node_project_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && s.len() <= 256)
+                    .ok_or_else(|| invalid("Node project transport requires a valid node_project_id."))?;
+                Binding::Node {
+                    node_host: host.to_owned(),
+                    node_project_id: node_project_id.to_owned(),
+                    lease_class: req.lease_class,
+                }
+            }
+            _ => {
+                return Err(invalid(
+                    "Choose one of 'core', 'local', or 'node' for project_transport.",
+                ));
+            }
+        };
+        binding
+            .save(&db, project.id, project.created_ms)
+            .map_err(|_| invalid("Could not update project transport binding."))?;
+        let mut payload = serde_json::to_value(&binding).map_err(storage)?;
+        payload["project_id"] = json!(project.id);
+        payload["name"] = json!(project.name);
+        payload["machine"] = json!(project.machine);
+        Ok(Json(payload).into_response())
+    })())
 }
 
 /// An answer that ends a request early. Boxed: a response is large beside what the same calls return when all
@@ -1468,6 +1566,177 @@ mod tests {
         assert!(matches!(result, Err(e) if e.contains("not enrolled")));
         assert_eq!(std::fs::read(root.join("file")).unwrap(), b"local");
         assert!(tokio::time::timeout(std::time::Duration::from_millis(50), listener.accept()).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn local_project_transport_end_to_end_parity_without_core_calls() {
+        let (scratch, history) = journal();
+        let (_, key) = launch(&history, "agent");
+        let socket = scratch.path().join("core.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let root = scratch.path().join("local-repo");
+        std::fs::create_dir(&root).unwrap();
+        let root_canon = root.canonicalize().unwrap();
+        let id = {
+            let mut db = history.db().unwrap();
+            let id = project(&db, "localrepo", WORKSPACE_HOST);
+            db.execute(
+                "UPDATE projects SET folder=?1 WHERE id=?2",
+                params![root_canon.to_str().unwrap(), id],
+            )
+            .unwrap();
+            assert!(grant(&mut db, &key, &[id]).unwrap());
+            Binding::Local.save(&db, id, 1).unwrap();
+            id
+        };
+        let w = crate::steer_turn_tests::test_workspace(socket, history);
+
+        // 1. Project list & view report local/connected with zero Core calls.
+        let listed = answer(&w, Ok("core".into()), &key, Ask::List, None)
+            .await
+            .unwrap();
+        assert!(listed.text.contains("localrepo"));
+        assert!(listed.text.contains("(local)"));
+        let api_views = listed_views_for_test(&w).await;
+        assert_eq!(api_views[0].project.id, id);
+        assert_eq!(api_views[0].machine_state, "connected");
+        assert!(api_views[0].reachable);
+
+        // 2. Inspect (check / write / read / edit) via Local ProjectTransport.
+        let checked = answer(
+            &w,
+            Ok("core".into()),
+            &key,
+            Ask::Check {
+                project: "localrepo".into(),
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(checked.text.contains("Checked localrepo"));
+
+        answer(
+            &w,
+            Ok("core".into()),
+            &key,
+            Ask::Write {
+                project: "localrepo".into(),
+                path: "hello.txt".into(),
+                text: "line1\nline2\n".into(),
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        let read = answer(
+            &w,
+            Ok("core".into()),
+            &key,
+            Ask::Read {
+                project: "localrepo".into(),
+                path: "hello.txt".into(),
+                offset: Some(1),
+                limit: Some(10),
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(read.text.contains("line1\nline2\n"));
+
+        answer(
+            &w,
+            Ok("core".into()),
+            &key,
+            Ask::Edit {
+                project: "localrepo".into(),
+                path: "hello.txt".into(),
+                edits: vec![("line2".into(), "line2-edited".into())],
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(root_canon.join("hello.txt")).unwrap(),
+            "line1\nline2-edited\n"
+        );
+
+        // 3. Command execution via Local ProjectTransport (no Core calls!).
+        let ran = answer(
+            &w,
+            Ok("core".into()),
+            &key,
+            Ask::Run {
+                project: "localrepo".into(),
+                command: vec!["/bin/cat".into(), "hello.txt".into()],
+                seconds: Some(10),
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(ran.exit, Some(0));
+        assert_eq!(ran.text, "line1\nline2-edited\n");
+
+        // Raw shell interpreter is rejected on Local transport.
+        let shell_denied = answer(
+            &w,
+            Ok("core".into()),
+            &key,
+            Ask::Run {
+                project: "localrepo".into(),
+                command: vec!["/bin/sh".into(), "-c".into(), "echo nope".into()],
+                seconds: Some(5),
+            },
+            None,
+        )
+        .await;
+        assert!(shell_denied.is_err());
+
+        // 4. Detached-job parity on Local (complete + cancel with zero zombies).
+        let state_dir = w.history.file().parent().unwrap();
+        let local = Local::pin(root_canon.to_str().unwrap(), state_dir).unwrap();
+        let job = local
+            .spawn_detached(
+                Program::Argv(&["/bin/cat".into(), "hello.txt".into()]),
+                10,
+            )
+            .unwrap();
+        let (st, out) = job.wait().await.unwrap();
+        assert_eq!(st, "exited");
+        assert_eq!(out.code, Some(0));
+        assert_eq!(
+            STANDARD.decode(&out.stdout).unwrap(),
+            b"line1\nline2-edited\n"
+        );
+
+        let sleeper = local
+            .spawn_detached(
+                Program::Argv(&["/bin/sleep".into(), "30".into()]),
+                30,
+            )
+            .unwrap();
+        let sleeper_pid = sleeper.pid;
+        assert_eq!(sleeper.status(), "running");
+        sleeper.cancel();
+        let (st, _out) = sleeper.wait().await.unwrap();
+        assert_eq!(st, "cancelled");
+        // Verify process is reaped (zero zombies).
+        assert_eq!(unsafe { libc::kill(sleeper_pid as libc::pid_t, 0) }, -1);
+
+        // 5. Verify ZERO connections ever touched the Core Unix socket!
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(50), listener.accept())
+                .await
+                .is_err(),
+            "Local ProjectTransport must never connect to Core"
+        );
+    }
+
+    async fn listed_views_for_test(w: &Workspace) -> Vec<View> {
+        listed(w).await.unwrap()
     }
 
     #[test]

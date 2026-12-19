@@ -79,6 +79,10 @@ pub(crate) fn routes() -> Router<Workspace> {
             "/api/bots/{id}/turn-transport",
             get(get_turn_transport).post(set_turn_transport),
         )
+        .route(
+            "/api/bots/{id}/session-backend",
+            get(get_session_backend).post(set_session_backend),
+        )
 }
 
 type Refusal = (StatusCode, Json<Value>);
@@ -121,11 +125,75 @@ struct TurnTransportBody {
     transport: String,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SessionBackendBody {
+    session_backend: String,
+    #[serde(default)]
+    strict: bool,
+}
+
 async fn dispatch_status(State(w): State<Workspace>) -> Response {
+    let mut status = match (|| {
+        let db = w.history.reader().map_err(storage)?;
+        crate::dispatch::status_snapshot(&db).map_err(storage)
+    })() {
+        Ok(s) => s,
+        Err(refusal) => return refusal.into_response(),
+    };
+    let holder_status = crate::sessions::holder_for(&w.history).status_snapshot().await;
+    status["holder"] = holder_status;
+    Json(status).into_response()
+}
+
+async fn get_session_backend(State(w): State<Workspace>, Path(id): Path<String>) -> Response {
     answered((|| {
         let db = w.history.reader().map_err(storage)?;
-        let status = crate::dispatch::status_snapshot(&db).map_err(storage)?;
-        Ok(Json(status).into_response())
+        let bot = super::one(&db, &id.to_ascii_lowercase())
+            .map_err(storage)?
+            .ok_or_else(unknown)?;
+        let cfg = crate::sessions::get_bot_session_backend(&db, &bot.id).map_err(storage)?;
+        Ok(Json(json!({
+            "bot_id": bot.id,
+            "session_backend": cfg.session_backend,
+            "strict": cfg.strict,
+        }))
+        .into_response())
+    })())
+}
+
+async fn set_session_backend(
+    State(w): State<Workspace>,
+    Path(id): Path<String>,
+    bytes: Bytes,
+) -> Response {
+    answered((|| {
+        let req: SessionBackendBody = body(
+            &bytes,
+            r#"Send {"session_backend":"core"|"holder","strict":false}."#,
+        )?;
+        let Some(kind) = crate::sessions::SessionBackendKind::parse(&req.session_backend) else {
+            return Err(invalid(
+                "Choose one of 'core' or 'holder' for session_backend.",
+            ));
+        };
+        if kind == crate::sessions::SessionBackendKind::Core && req.strict {
+            return Err(invalid(
+                "'strict' can only be enabled when session_backend is 'holder'.",
+            ));
+        }
+        let db = w.history.db().map_err(storage)?;
+        let bot = super::one(&db, &id.to_ascii_lowercase())
+            .map_err(storage)?
+            .ok_or_else(unknown)?;
+        crate::sessions::set_bot_session_backend(&db, &bot.id, kind, req.strict)
+            .map_err(storage)?;
+        Ok(Json(json!({
+            "bot_id": bot.id,
+            "session_backend": kind,
+            "strict": req.strict,
+        }))
+        .into_response())
     })())
 }
 
@@ -2739,7 +2807,7 @@ mod tests {
         let token = "b".repeat(64);
         let app = crate::workspace_router(crate::Workspace {
             core: crate::Core(scratch.path().join("core.sock")),
-            history,
+            history: history.clone(),
             worker_core: None,
             fleet_policy: Ok(None),
             parks: crate::parks::Service::default(),
@@ -2855,6 +2923,105 @@ mod tests {
         assert_eq!(
             status["bot_turn_transports"],
             json!({"jarvis-id": "codex_rpc", "runstage-id": "agy_acp"})
+        );
+        assert_eq!(status["bot_session_backends"], json!({}));
+        assert!(status["holder"].is_object());
+
+        // Session backend canary endpoints: default is core, strict+core is 422, holder persists.
+        let sb_default: Value = serde_json::from_slice(
+            &client
+                .get(format!("{base}/api/bots/jarvis-id/session-backend"))
+                .bearer_auth(&token)
+                .send()
+                .await
+                .unwrap()
+                .bytes()
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            sb_default,
+            json!({"bot_id": "jarvis-id", "session_backend": "core", "strict": false})
+        );
+
+        let sb_bad = client
+            .post(format!("{base}/api/bots/jarvis-id/session-backend"))
+            .bearer_auth(&token)
+            .header("Origin", &base)
+            .header("Content-Type", "application/json")
+            .body(json!({"session_backend": "core", "strict": true}).to_string())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(sb_bad.status().as_u16(), StatusCode::UNPROCESSABLE_ENTITY.as_u16());
+
+        let sb_set: Value = serde_json::from_slice(
+            &client
+                .post(format!("{base}/api/bots/jarvis-id/session-backend"))
+                .bearer_auth(&token)
+                .header("Origin", &base)
+                .header("Content-Type", "application/json")
+                .body(json!({"session_backend": "holder", "strict": true}).to_string())
+                .send()
+                .await
+                .unwrap()
+                .bytes()
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            sb_set,
+            json!({"bot_id": "jarvis-id", "session_backend": "holder", "strict": true})
+        );
+
+        // Project transport operator route: create workspace-host project and toggle to local.
+        let proj_id: i64 = {
+            let db = history.db().unwrap();
+            db.execute(
+                "INSERT INTO projects(id,name,machine,folder,note,created_ms) VALUES(5001,'local-canary',?1,'/tmp','',1)",
+                [crate::projects::WORKSPACE_HOST],
+            )
+            .unwrap();
+            5001
+        };
+        let pt_set: Value = serde_json::from_slice(
+            &client
+                .post(format!("{base}/api/projects/{proj_id}/transport"))
+                .bearer_auth(&token)
+                .header("Origin", &base)
+                .header("Content-Type", "application/json")
+                .body(json!({"project_transport": "local"}).to_string())
+                .send()
+                .await
+                .unwrap()
+                .bytes()
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(pt_set["project_transport"], "local");
+
+        let status2: Value = serde_json::from_slice(
+            &client
+                .get(format!("{base}/api/dispatch/status"))
+                .bearer_auth(&token)
+                .send()
+                .await
+                .unwrap()
+                .bytes()
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            status2["bot_session_backends"]["jarvis-id"],
+            json!({"session_backend": "holder", "strict": true})
+        );
+        assert_eq!(
+            status2["project_transports"][proj_id.to_string()]["project_transport"],
+            "local"
         );
         server.abort();
     }
