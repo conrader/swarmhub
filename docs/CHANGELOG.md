@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.8.242 (build 276)
+
+- Adds Phase 0/1 per-bot Episodic Memory pilot (`user_version` 172: `bot_episodes`, FTS5 index, and `chunks` tables) with distilled journal and session-rotation ingestion guarded by `secret_scan` and `secret_mask`, `<=32 MiB/bot` LRU eviction, an async local/Tailscale `bge-m3` embedding batcher via `SWARMHUB_EPISODIC_EMBED_URL` with FTS5 fallback, caller-scoped `memory_search` MCP tool and CLI, plus 14-day backfill and a Turn 1 prompt note for the 4 pilot bots (`Oskar`, `Leon`, `SwarmHub`, `RunStage`) while keeping `500k/300k/10m` session rotation thresholds unchanged.
+- Improves WhatsApp reconnect UX so already-linked accounts with verified `creds.json` report `"reconnecting"` instead of `"pairing"` across server restarts and serve cached read-only `whatsapp_chats`, `whatsapp_search`, and `whatsapp_read` queries with a non-blocking reconnecting note while keeping outbound sends and unlinked accounts fail-closed.
+- Pairs with workspace server 0.2.148.
+
 ## 0.8.241 (build 275)
 
 - Brings Antigravity ACP (`agy_acp`) tool approvals into full policy parity with `auto_mode`, `review_every_tool`, and `command_reviewer`, adding fail-closed database error handling, `core_files` protection, `toolCall.kind == "execute"` alignment, and `reject_once` denial recovery so denied tool calls let the agent recover instead of aborting the entire turn.
