@@ -405,7 +405,7 @@ async fn live_websocket_cdp_attaches_and_persists_new_passkeys() {
             let msg: Value = serde_json::from_str(text.as_ref()).unwrap();
             let id = msg["id"].clone();
             match msg["method"].as_str() {
-                Some("Target.setAutoAttach") => {
+                Some("Target.setAutoAttach") if msg.get("sessionId").is_none() => {
                     let _ = ws.send(WsMessage::Text(json!({"id": id, "result": {}}).to_string().into())).await;
                     if msg.get("sessionId").is_some() {
                         continue;
@@ -1304,4 +1304,382 @@ console.log(JSON.stringify({
         assert!(!raw_json.contains("EditablePlainSecret"));
         assert!(!raw_json.contains("EditableInheritedSecret"));
     }
+}
+
+fn attach_mock_proxy_extension(coord: &mut WebAuthnCoordinator, sid: &str) {
+    let msgs = coord.on_cdp_message(&json!({
+        "method": "Target.attachedToTarget",
+        "params": {
+            "sessionId": sid,
+            "targetInfo": {
+                "targetId": "EXT-T1",
+                "type": "service_worker",
+                "url": "chrome-extension://abcdefghijklmnopabcdefghijklmnop/background.js"
+            }
+        }
+    }));
+    assert_eq!(msgs.len(), 3);
+    assert_eq!(msgs[0]["method"], "Runtime.enable");
+    assert_eq!(msgs[1]["method"], "Runtime.addBinding");
+    assert_eq!(msgs[1]["params"]["name"], WEBAUTHN_PROXY_BINDING);
+    assert_eq!(msgs[2]["method"], "Runtime.evaluate");
+    let probe_id = msgs[2]["id"].as_u64().unwrap();
+    let after_probe = coord.on_cdp_message(&json!({
+        "id": probe_id,
+        "result": { "result": { "value": { "ok": true, "attached": false, "pendingCount": 0, "version": 1 } } }
+    }));
+    assert!(after_probe.is_empty(), "extension must stay detached on init");
+}
+
+#[test]
+fn iphone_ceremony_pauses_virtual_webauthn_and_unconditionally_restores_persisted_passkeys() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path();
+
+    let saved = StoredPasskey {
+        id: "persisted-cred-1".into(),
+        rp_id: "github.com".into(),
+        user_handle: Some("dXNlcjE=".into()),
+        user_name: Some("konrad@example.com".into()),
+        private_key: "PERSISTED_PRIVATE_KEY_DO_NOT_TOUCH".into(),
+        is_resident_key: true,
+        sign_count: 4,
+        created_at_ms: 1_700_000_000_000,
+        last_used_at_ms: None,
+    };
+    upsert_passkey(data, "ana", saved.clone()).unwrap();
+
+    let mut coord = WebAuthnCoordinator::new(data.to_path_buf(), "ana".into());
+    let init = coord.on_connected();
+    assert_eq!(init[0]["method"], "Target.setAutoAttach");
+
+    // Extension attaches but stays DETACHED by default; page tab gets normal virtual passkey replay.
+    attach_mock_proxy_extension(&mut coord, "EXT1");
+    let tab_msgs = coord.on_cdp_message(&json!({
+        "method": "Target.attachedToTarget",
+        "params": {"sessionId": "S1", "targetInfo": {"targetId": "T1", "type": "page", "url": "https://idmsa.apple.com/signin"}}
+    }));
+    assert_eq!(tab_msgs[0]["method"], "WebAuthn.enable");
+    assert_eq!(tab_msgs[1]["method"], "WebAuthn.addVirtualAuthenticator");
+    let add_auth_id = tab_msgs[1]["id"].as_u64().unwrap();
+    let replay = coord.on_cdp_message(&json!({ "id": add_auth_id, "result": { "authenticatorId": "auth-1" } }));
+    assert_eq!(replay.len(), 1);
+    assert_eq!(replay[0]["method"], "WebAuthn.addCredential");
+
+    // Start ceremony -> disables virtual WebAuthn first, waits for disable ACK, THEN attaches extension.
+    let (start_tx, mut start_rx) = oneshot::channel();
+    let start_cmds = coord.on_command(CoordinatorCmd::StartIphoneCeremony {
+        ttl_ms: 120_000,
+        reply: start_tx,
+    });
+    assert_eq!(start_cmds.len(), 1);
+    assert_eq!(start_cmds[0]["method"], "WebAuthn.disable");
+    assert_eq!(start_cmds[0]["sessionId"], "S1");
+    assert!(start_rx.try_recv().is_err(), "must not finish start before attach");
+
+    // Opening a new tab while paused must NOT call WebAuthn.enable.
+    let paused_tab = coord.on_cdp_message(&json!({
+        "method": "Target.attachedToTarget",
+        "params": {"sessionId": "S2", "targetInfo": {"targetId": "T2", "type": "page", "url": "https://apple.com"}}
+    }));
+    assert!(
+        !paused_tab.iter().any(|m| m["method"] == "WebAuthn.enable"),
+        "must not enable virtual WebAuthn while ceremony is active: {paused_tab:?}"
+    );
+
+    // Disable finishes -> coordinator calls extension attach().
+    let disable_id = start_cmds[0]["id"].as_u64().unwrap();
+    let attach_cmds = coord.on_cdp_message(&json!({ "id": disable_id, "result": {} }));
+    assert_eq!(attach_cmds.len(), 1);
+    assert_eq!(attach_cmds[0]["sessionId"], "EXT1");
+    assert_eq!(attach_cmds[0]["method"], "Runtime.evaluate");
+    assert!(attach_cmds[0]["params"]["expression"].as_str().unwrap().contains(".attach()"));
+
+    let attach_id = attach_cmds[0]["id"].as_u64().unwrap();
+    coord.on_cdp_message(&json!({
+        "id": attach_id,
+        "result": { "result": { "value": { "ok": true, "attached": true } } }
+    }));
+    let started = start_rx.try_recv().unwrap().unwrap();
+    assert_eq!(started.state, IphoneCeremonyState::WaitingForRequest);
+
+    // Second concurrent start is refused with conflict while first is active.
+    let (dup_tx, mut dup_rx) = oneshot::channel();
+    assert!(coord
+        .on_command(CoordinatorCmd::StartIphoneCeremony {
+            ttl_ms: 120_000,
+            reply: dup_tx,
+        })
+        .is_empty());
+    assert!(dup_rx.try_recv().unwrap().is_err());
+
+    // Extension emits onGetRequest with empty origin (real Chrome GetRequest shape) -> probes active tabs for origin.
+    let binding_payload = json!({
+        "event": "get_request",
+        "request_id": 42,
+        "kind": "get",
+        "request_details_json": "{\"challenge\":\"abc\",\"rpId\":\"apple.com\"}",
+        "origin": "",
+        "rp_id": "apple.com"
+    });
+    let probe_cmds = coord.on_cdp_message(&json!({
+        "method": "Runtime.bindingCalled",
+        "sessionId": "EXT1",
+        "params": { "name": WEBAUTHN_PROXY_BINDING, "payload": binding_payload.to_string() }
+    }));
+    assert_eq!(probe_cmds.len(), 2);
+    for (idx, p) in probe_cmds.iter().enumerate() {
+        let origin = if p["sessionId"] == "S1" { "https://idmsa.apple.com" } else { "https://apple.com" };
+        coord.on_cdp_message(&json!({
+            "id": p["id"].as_u64().unwrap(),
+            "result": { "result": { "value": { "visible": idx == 0, "focused": idx == 0, "origin": origin } } }
+        }));
+    }
+    let st = coord.ceremony_status();
+    assert_eq!(st.state, IphoneCeremonyState::RequestReady);
+    let req = st.request.unwrap();
+    assert_eq!(req.request_id, 42);
+    assert_eq!(req.kind, "get");
+    assert_eq!(req.rp_id, "apple.com");
+    assert_eq!(req.origin, "https://idmsa.apple.com");
+
+    // Complete ceremony -> sends complete() to extension -> unconditionally restores virtual WebAuthn on BOTH tabs.
+    let (comp_tx, mut comp_rx) = oneshot::channel();
+    let comp_cmds = coord.on_command(CoordinatorCmd::CompleteIphoneCeremony {
+        ceremony_id: started.ceremony_id.clone(),
+        request_id: 42,
+        payload: IphoneCompletePayload::ResponseJson("{\"id\":\"ok\"}".into()),
+        reply: comp_tx,
+    });
+    assert_eq!(comp_cmds.len(), 1);
+    assert_eq!(comp_cmds[0]["sessionId"], "EXT1");
+    let comp_id = comp_cmds[0]["id"].as_u64().unwrap();
+    let restore_cmds = coord.on_cdp_message(&json!({
+        "id": comp_id,
+        "result": { "result": { "value": { "ok": true, "attached": false } } }
+    }));
+    assert_eq!(comp_rx.try_recv().unwrap().unwrap(), IphoneCeremonyState::Completed);
+
+    // Both S1 and S2 receive WebAuthn.enable + WebAuthn.addVirtualAuthenticator.
+    let enables: Vec<_> = restore_cmds
+        .iter()
+        .filter(|m| m["method"] == "WebAuthn.enable")
+        .collect();
+    let adds: Vec<_> = restore_cmds
+        .iter()
+        .filter(|m| m["method"] == "WebAuthn.addVirtualAuthenticator")
+        .collect();
+    assert_eq!(enables.len(), 2);
+    assert_eq!(adds.len(), 2);
+
+    // Replying to addVirtualAuthenticator replays persisted passkey from disk intact!
+    let replayed = coord.on_cdp_message(&json!({
+        "id": adds[0]["id"].as_u64().unwrap(),
+        "result": { "authenticatorId": "auth-restored-1" }
+    }));
+    assert_eq!(replayed.len(), 1);
+    assert_eq!(replayed[0]["method"], "WebAuthn.addCredential");
+    assert_eq!(replayed[0]["params"]["credential"]["credentialId"], "persisted-cred-1");
+    assert_eq!(replayed[0]["params"]["credential"]["privateKey"], "PERSISTED_PRIVATE_KEY_DO_NOT_TOUCH");
+
+    // Disk store is completely untouched!
+    assert_eq!(load(data, "ana").passkeys, vec![saved]);
+}
+
+#[test]
+fn iphone_ceremony_restores_virtual_webauthn_on_cancel_attach_failure_and_ext_disconnect() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path();
+    let mut coord = WebAuthnCoordinator::new(data.to_path_buf(), "ana".into());
+    attach_mock_proxy_extension(&mut coord, "EXT1");
+    coord.on_cdp_message(&json!({
+        "method": "Target.attachedToTarget",
+        "params": {"sessionId": "S1", "targetInfo": {"targetId": "T1", "type": "page", "url": "https://example.com"}}
+    }));
+
+    // 1) Attach failure restores virtual WebAuthn unconditionally.
+    let (tx1, mut rx1) = oneshot::channel();
+    let dis1 = coord.on_command(CoordinatorCmd::StartIphoneCeremony { ttl_ms: 60_000, reply: tx1 });
+    let att1 = coord.on_cdp_message(&json!({ "id": dis1[0]["id"].as_u64().unwrap(), "result": {} }));
+    let restored1 = coord.on_cdp_message(&json!({
+        "id": att1[0]["id"].as_u64().unwrap(),
+        "result": { "result": { "value": { "ok": false, "error": "Another proxy attached" } } }
+    }));
+    assert!(rx1.try_recv().unwrap().is_err());
+    assert!(restored1.iter().any(|m| m["method"] == "WebAuthn.enable"));
+    assert!(restored1.iter().any(|m| m["method"] == "WebAuthn.addVirtualAuthenticator"));
+    assert_eq!(coord.ceremony_status().state, IphoneCeremonyState::Error);
+
+    // 2) Cancel flow detaches extension and restores virtual WebAuthn.
+    let (tx2, mut rx2) = oneshot::channel();
+    let dis2 = coord.on_command(CoordinatorCmd::StartIphoneCeremony { ttl_ms: 60_000, reply: tx2 });
+    let att2 = coord.on_cdp_message(&json!({ "id": dis2[0]["id"].as_u64().unwrap(), "result": {} }));
+    coord.on_cdp_message(&json!({
+        "id": att2[0]["id"].as_u64().unwrap(),
+        "result": { "result": { "value": { "ok": true, "attached": true } } }
+    }));
+    let started2 = rx2.try_recv().unwrap().unwrap();
+
+    // Mismatched ceremony_id is rejected without cancelling.
+    let (bad_cancel_tx, mut bad_cancel_rx) = oneshot::channel();
+    assert!(coord
+        .on_command(CoordinatorCmd::CancelIphoneCeremony {
+            ceremony_id: Some("wrong-id".into()),
+            reply: bad_cancel_tx,
+        })
+        .is_empty());
+    assert!(bad_cancel_rx.try_recv().unwrap().is_err());
+    assert_eq!(coord.ceremony_status().state, IphoneCeremonyState::WaitingForRequest);
+
+    let (cancel_tx, mut cancel_rx) = oneshot::channel();
+    let det = coord.on_command(CoordinatorCmd::CancelIphoneCeremony {
+        ceremony_id: Some(started2.ceremony_id),
+        reply: cancel_tx,
+    });
+    assert_eq!(det.len(), 1);
+    assert!(det[0]["params"]["expression"].as_str().unwrap().contains(".detach()"));
+    let restored2 = coord.on_cdp_message(&json!({
+        "id": det[0]["id"].as_u64().unwrap(),
+        "result": { "result": { "value": { "ok": true, "attached": false } } }
+    }));
+    assert_eq!(cancel_rx.try_recv().unwrap().unwrap(), IphoneCeremonyState::Cancelled);
+    assert!(restored2.iter().any(|m| m["method"] == "WebAuthn.enable"));
+
+    // 3) Extension service worker crash/detach mid-ceremony restores virtual WebAuthn.
+    let (tx3, mut rx3) = oneshot::channel();
+    let dis3 = coord.on_command(CoordinatorCmd::StartIphoneCeremony { ttl_ms: 60_000, reply: tx3 });
+    let att3 = coord.on_cdp_message(&json!({ "id": dis3[0]["id"].as_u64().unwrap(), "result": {} }));
+    coord.on_cdp_message(&json!({
+        "id": att3[0]["id"].as_u64().unwrap(),
+        "result": { "result": { "value": { "ok": true, "attached": true } } }
+    }));
+    let _ = rx3.try_recv().unwrap().unwrap();
+    let restored3 = coord.on_cdp_message(&json!({
+        "method": "Target.detachedFromTarget",
+        "params": { "sessionId": "EXT1" }
+    }));
+    assert!(restored3.iter().any(|m| m["method"] == "WebAuthn.enable"));
+    assert!(restored3.iter().any(|m| m["method"] == "WebAuthn.addVirtualAuthenticator"));
+    assert_eq!(coord.ceremony_status().state, IphoneCeremonyState::Error);
+}
+
+#[tokio::test]
+async fn iphone_ceremony_auto_expires_on_ttl_and_restores_virtual_webauthn() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().to_path_buf();
+
+    let (client_tx, mut server_rx) = mpsc::unbounded_channel::<Value>();
+    let (server_tx, client_rx) = mpsc::unbounded_channel::<Value>();
+    let once = Arc::new(Mutex::new(Some(CdpStream {
+        tx: client_tx,
+        rx: client_rx,
+        _guard: Box::new(()),
+    })));
+    let connector: CdpConnect = Arc::new(move || {
+        let taken = once.lock().unwrap().take();
+        Box::pin(async move {
+            taken.ok_or_else(|| "one-shot test stream ended".to_string())
+        })
+    });
+
+    let detach_seen = Arc::new(tokio::sync::Notify::new());
+    let restored_seen = Arc::new(tokio::sync::Notify::new());
+    let detach_tx = detach_seen.clone();
+    let restored_tx = restored_seen.clone();
+
+    tokio::spawn(async move {
+        let mut saw_disable = false;
+        while let Some(msg) = server_rx.recv().await {
+            let id = msg.get("id").and_then(Value::as_u64);
+            match msg.get("method").and_then(Value::as_str) {
+                Some("Target.setAutoAttach") if msg.get("sessionId").is_none() => {
+                    let _ = server_tx.send(json!({ "id": id, "result": {} }));
+                    let _ = server_tx.send(json!({
+                        "method": "Target.attachedToTarget",
+                        "params": {
+                            "sessionId": "EXT1",
+                            "targetInfo": {
+                                "targetId": "EXT-T1",
+                                "type": "service_worker",
+                                "url": "chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/background.js"
+                            }
+                        }
+                    }));
+                    let _ = server_tx.send(json!({
+                        "method": "Target.attachedToTarget",
+                        "params": {
+                            "sessionId": "S1",
+                            "targetInfo": {
+                                "targetId": "T1",
+                                "type": "page",
+                                "url": "https://idmsa.apple.com"
+                            }
+                        }
+                    }));
+                }
+                Some("WebAuthn.enable") => {
+                    let _ = server_tx.send(json!({ "id": id, "result": {} }));
+                    if saw_disable {
+                        restored_tx.notify_one();
+                    }
+                }
+                Some("WebAuthn.addVirtualAuthenticator") => {
+                    let _ = server_tx.send(json!({ "id": id, "result": { "authenticatorId": "auth-1" } }));
+                }
+                Some("WebAuthn.disable") => {
+                    saw_disable = true;
+                    let _ = server_tx.send(json!({ "id": id, "result": {} }));
+                }
+                Some("Runtime.evaluate") => {
+                    let expr = msg.pointer("/params/expression").and_then(Value::as_str).unwrap_or("");
+                    if expr.contains(".detach()") {
+                        detach_tx.notify_one();
+                        let _ = server_tx.send(json!({
+                            "id": id,
+                            "result": { "result": { "value": { "ok": true, "attached": false } } }
+                        }));
+                    } else {
+                        let _ = server_tx.send(json!({
+                            "id": id,
+                            "result": { "result": { "value": { "ok": true, "attached": expr.contains(".attach()") } } }
+                        }));
+                    }
+                }
+                _ => {
+                    if let Some(id) = id {
+                        let _ = server_tx.send(json!({ "id": id, "result": {} }));
+                    }
+                }
+            }
+        }
+    });
+
+    let handle = spawn_authenticator(data, "ana".into(), connector);
+    let mut active = handle.subscribe_active();
+    tokio::time::timeout(Duration::from_secs(3), active.wait_for(|v| *v))
+        .await
+        .unwrap()
+        .unwrap();
+
+    // Start with a short 80ms TTL -> auto-expires without polling, detaches, and restores virtual WebAuthn.
+    let started = await_start_iphone_ceremony(handle.request_start_iphone_ceremony(80).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(started.state, IphoneCeremonyState::WaitingForRequest);
+
+    tokio::time::timeout(Duration::from_secs(3), detach_seen.notified())
+        .await
+        .expect("expiry must detach extension");
+    tokio::time::timeout(Duration::from_secs(3), restored_seen.notified())
+        .await
+        .expect("expiry must restore virtual WebAuthn");
+
+    let st = await_iphone_ceremony_status(
+        handle.request_iphone_ceremony_status().unwrap(),
+        IphoneCeremonyStatus::idle(),
+    )
+    .await;
+    assert_eq!(st.state, IphoneCeremonyState::Expired);
+    assert_eq!(st.ceremony_id.as_deref(), Some(started.ceremony_id.as_str()));
+    drop(handle);
 }

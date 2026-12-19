@@ -1122,6 +1122,87 @@ impl Boxes {
         keys::await_type_totp(rx).await
     }
 
+    pub(crate) async fn start_iphone_webauthn(
+        &self,
+        bot: &str,
+        ttl_secs: Option<u64>,
+    ) -> Result<keys::IphoneCeremonyStarted, keys::IphoneOpFailure> {
+        let clamped = ttl_secs
+            .unwrap_or(keys::IPHONE_CEREMONY_DEFAULT_TTL_SECS)
+            .clamp(keys::IPHONE_CEREMONY_MIN_TTL_SECS, keys::IPHONE_CEREMONY_MAX_TTL_SECS);
+        self.start_iphone_webauthn_ms(bot, clamped.saturating_mul(1000)).await
+    }
+
+    pub(crate) async fn start_iphone_webauthn_ms(
+        &self,
+        bot: &str,
+        ttl_ms: u64,
+    ) -> Result<keys::IphoneCeremonyStarted, keys::IphoneOpFailure> {
+        let rx = {
+            let guard = self.webauthn.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(handle) = guard.get(bot) else {
+                return Err(keys::IphoneOpFailure {
+                    state: keys::IphoneCeremonyState::Idle,
+                    message: "Browser Box is not running or its Chrome CDP session is not connected."
+                        .into(),
+                });
+            };
+            handle.request_start_iphone_ceremony(ttl_ms)?
+        };
+        keys::await_start_iphone_ceremony(rx).await
+    }
+
+    pub(crate) async fn iphone_webauthn_status(&self, bot: &str) -> keys::IphoneCeremonyStatus {
+        let pending = {
+            let guard = self.webauthn.lock().unwrap_or_else(|e| e.into_inner());
+            guard.get(bot).map(|handle| {
+                let fallback = handle.cached_iphone_ceremony_status();
+                (handle.request_iphone_ceremony_status(), fallback)
+            })
+        };
+        match pending {
+            Some((Ok(rx), fallback)) => keys::await_iphone_ceremony_status(rx, fallback).await,
+            Some((Err(()), fallback)) => fallback,
+            None => keys::IphoneCeremonyStatus::idle(),
+        }
+    }
+
+    pub(crate) async fn complete_iphone_webauthn(
+        &self,
+        bot: &str,
+        ceremony_id: String,
+        request_id: i64,
+        payload: keys::IphoneCompletePayload,
+    ) -> Result<keys::IphoneCeremonyState, keys::IphoneOpFailure> {
+        let rx = {
+            let guard = self.webauthn.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(handle) = guard.get(bot) else {
+                return Err(keys::IphoneOpFailure {
+                    state: keys::IphoneCeremonyState::Idle,
+                    message: "Browser Box is not running or its Chrome CDP session is not connected."
+                        .into(),
+                });
+            };
+            handle.request_complete_iphone_ceremony(ceremony_id, request_id, payload)?
+        };
+        keys::await_iphone_ceremony_state(rx).await
+    }
+
+    pub(crate) async fn cancel_iphone_webauthn(
+        &self,
+        bot: &str,
+        ceremony_id: Option<String>,
+    ) -> Result<keys::IphoneCeremonyState, keys::IphoneOpFailure> {
+        let rx = {
+            let guard = self.webauthn.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(handle) = guard.get(bot) else {
+                return Ok(keys::IphoneCeremonyState::Idle);
+            };
+            handle.request_cancel_iphone_ceremony(ceremony_id)?
+        };
+        keys::await_iphone_ceremony_state(rx).await
+    }
+
     pub(crate) async fn probe_page(
         &self,
         bot: &str,

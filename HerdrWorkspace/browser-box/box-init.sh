@@ -126,6 +126,10 @@ CHROME_FLAGS=(
   # these a page has no WebGL at all, which a captcha (Cloudflare Turnstile) takes for a bot.
   --use-angle=swiftshader
   --enable-unsafe-swiftshader
+  # Load the internal WebAuthn proxy MV3 extension (detached by default so virtual CTAP2
+  # passkeys stay untouched; only attached during explicit iPhone passkey ceremonies).
+  --enable-unsafe-extension-debugging
+  --load-extension=/opt/swarmhub/webauthn-proxy-ext
   --lang="$SWARMHUB_LANG"
   --accept-lang="$SWARMHUB_ACCEPT_LANGUAGES"
 )

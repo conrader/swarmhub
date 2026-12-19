@@ -23,8 +23,10 @@ RUN mkdir -p /etc/opt/chrome/policies/managed /opt/swarmhub \
 
 COPY policy.json /etc/opt/chrome/policies/managed/swarmhub.json
 COPY openbox-rc.xml /opt/swarmhub/openbox-rc.xml
+COPY webauthn-proxy-ext /opt/swarmhub/webauthn-proxy-ext
 COPY box-init.sh chrome-preferences.mjs door.mjs file-upload.mjs cdp-visual.mjs mcp-proxy.mjs stream-bridge.mjs /opt/swarmhub/
-RUN chmod 0755 /opt/swarmhub/box-init.sh /opt/swarmhub/door.mjs /opt/swarmhub/cdp-visual.mjs /opt/swarmhub/mcp-proxy.mjs /opt/swarmhub/stream-bridge.mjs
+RUN chmod 0755 /opt/swarmhub/box-init.sh /opt/swarmhub/door.mjs /opt/swarmhub/cdp-visual.mjs /opt/swarmhub/mcp-proxy.mjs /opt/swarmhub/stream-bridge.mjs /opt/swarmhub/webauthn-proxy-ext \
+ && chmod 0644 /opt/swarmhub/webauthn-proxy-ext/manifest.json /opt/swarmhub/webauthn-proxy-ext/background.js
 
 USER 10001:10001
 ENV HOME=/home/browser
