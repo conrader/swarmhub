@@ -16,6 +16,17 @@ struct IntegrationsHubView: View {
         guard let whatsapp = account?.whatsapp else { return "Disconnect account?" }
         return whatsapp.canPause ? "Disconnect account?" : "Log out WhatsApp account?"
     }
+
+    nonisolated static func wechatPairingPollKey(for accounts: [IntegrationAccount]) -> [String] {
+        accounts
+            .compactMap(\.wechat)
+            .filter(\.isPairing)
+            .map { account in
+                let qr = account.qr ?? ""
+                let expires = account.qrExpiresMs.map(String.init) ?? ""
+                return "\(account.id):\(qr):\(expires)"
+            }
+    }
 }
 
 enum IntegrationCardStatus: Equatable {
@@ -106,11 +117,8 @@ private struct IntegrationsHubContent: View {
 
     private var working: Bool { refreshing || busy || flow != nil }
 
-    private var wechatPairingIDs: [String] {
-        (listings[.wechat]?.accounts ?? [])
-            .compactMap { $0.wechat }
-            .filter(\.isPairing)
-            .map(\.id)
+    private var wechatPairingPollKey: [String] {
+        IntegrationsHubView.wechatPairingPollKey(for: listings[.wechat]?.accounts ?? [])
     }
 
     var body: some View {
@@ -140,8 +148,8 @@ private struct IntegrationsHubContent: View {
         .task(id: flow) {
             if let flow { await watch(flow) }
         }
-        .task(id: wechatPairingIDs) {
-            guard !wechatPairingIDs.isEmpty else { return }
+        .task(id: wechatPairingPollKey) {
+            guard !wechatPairingPollKey.isEmpty else { return }
             let deadline = ContinuousClock.now + .seconds(300)
             while ContinuousClock.now < deadline {
                 do { try await Task.sleep(for: .seconds(2)) } catch { return }

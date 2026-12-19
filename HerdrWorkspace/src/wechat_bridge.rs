@@ -40,7 +40,10 @@ use std::{
     net::SocketAddr,
     os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, OnceLock},
+    sync::{
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicU64, Ordering},
+    },
     time::Duration,
 };
 use tokio::sync::watch;
@@ -160,21 +163,27 @@ impl ActiveSession {
     }
 
     fn merge_set_cookies(&mut self, headers: &reqwest::header::HeaderMap) {
-        for value in headers.get_all(reqwest::header::SET_COOKIE) {
-            let Ok(raw) = value.to_str() else { continue };
-            let Some(first) = raw.split(';').next() else {
-                continue;
-            };
-            let Some((k, v)) = first.split_once('=') else {
-                continue;
-            };
-            let k = k.trim();
-            let v = v.trim();
-            if !k.is_empty() {
-                self.cookies.insert(k.to_owned(), v.to_owned());
-            }
+        self.cookies.extend(extract_set_cookies(headers));
+    }
+}
+
+fn extract_set_cookies(headers: &reqwest::header::HeaderMap) -> HashMap<String, String> {
+    let mut out = HashMap::new();
+    for value in headers.get_all(reqwest::header::SET_COOKIE) {
+        let Ok(raw) = value.to_str() else { continue };
+        let Some(first) = raw.split(';').next() else {
+            continue;
+        };
+        let Some((k, v)) = first.split_once('=') else {
+            continue;
+        };
+        let k = k.trim();
+        let v = v.trim();
+        if !k.is_empty() {
+            out.insert(k.to_owned(), v.to_owned());
         }
     }
+    out
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -213,6 +222,7 @@ enum SessionState {
 }
 
 struct SessionEntry {
+    generation: u64,
     state: SessionState,
     cancel_poller: Option<watch::Sender<bool>>,
 }
@@ -232,6 +242,13 @@ struct BridgeState {
     http: reqwest::Client,
     poll_http: reqwest::Client,
     sessions: Mutex<HashMap<String, SessionEntry>>,
+    next_generation: AtomicU64,
+}
+
+impl BridgeState {
+    fn next_generation(&self) -> u64 {
+        self.next_generation.fetch_add(1, Ordering::SeqCst)
+    }
 }
 
 pub(crate) struct BuiltInWeChatBridge {
@@ -267,6 +284,7 @@ impl BuiltInWeChatBridge {
             http,
             poll_http,
             sessions: Mutex::new(HashMap::new()),
+            next_generation: AtomicU64::new(1),
         });
 
         let app = Router::new()
@@ -848,7 +866,7 @@ pub(crate) fn parse_add_msg_list(
 async fn fetch_login_uuid(
     http: &reqwest::Client,
     upstream: &WeChatUpstreamConfig,
-) -> Result<String, String> {
+) -> Result<(String, String), String> {
     let ts = now();
     let encoded_redirect =
         utf8_percent_encode(&upstream.redirect_uri, NON_ALPHANUMERIC).to_string();
@@ -856,14 +874,17 @@ async fn fetch_login_uuid(
         "jslogin?appid={}&redirect_uri={encoded_redirect}&fun=new&lang=en_US&_={ts}",
         upstream.appid
     );
-    let primary_url = format!("{}/{query}", upstream.login_base.trim_end_matches('/'));
+    let primary_base = upstream.login_base.trim_end_matches('/').to_owned();
+    let primary_url = format!("{primary_base}/{query}");
     match fetch_login_uuid_from_url(http, &primary_url).await {
-        Ok(uuid) => Ok(uuid),
+        Ok(uuid) => Ok((uuid, primary_base)),
         Err(primary_err) => {
             if let Some(ref fallback) = upstream.fallback_login_base {
-                let fallback_url = format!("{}/{query}", fallback.trim_end_matches('/'));
+                let fallback_base = fallback.trim_end_matches('/').to_owned();
+                let fallback_url = format!("{fallback_base}/{query}");
                 fetch_login_uuid_from_url(http, &fallback_url)
                     .await
+                    .map(|uuid| (uuid, fallback_base))
                     .map_err(|_| primary_err)
             } else {
                 Err(primary_err)
@@ -895,7 +916,7 @@ async fn fetch_login_uuid_from_url(http: &reqwest::Client, url: &str) -> Result<
 
 async fn poll_login_once(
     http: &reqwest::Client,
-    upstream: &WeChatUpstreamConfig,
+    login_base: &str,
     uuid: &str,
     tip: u8,
 ) -> Result<LoginPollResult, String> {
@@ -904,7 +925,7 @@ async fn poll_login_once(
     let encoded_uuid = utf8_percent_encode(uuid, NON_ALPHANUMERIC).to_string();
     let url = format!(
         "{}/cgi-bin/mmwebwx-bin/login?loginicon=true&uuid={encoded_uuid}&tip={tip}&r={r}&_={ts}",
-        upstream.login_base.trim_end_matches('/')
+        login_base.trim_end_matches('/')
     );
     let resp = match http
         .get(&url)
@@ -1142,10 +1163,17 @@ enum SessionOpError {
     Failed(String),
 }
 
+struct SyncOutcome {
+    messages: Vec<Value>,
+    new_cookies: HashMap<String, String>,
+    new_sync_key: Option<Value>,
+    mod_contacts: HashMap<String, ContactInfo>,
+}
+
 async fn sync_active_session(
     http: &reqwest::Client,
     session: &mut ActiveSession,
-) -> Result<Vec<Value>, SessionOpError> {
+) -> Result<SyncOutcome, SessionOpError> {
     let sid = utf8_percent_encode(&session.wxsid, NON_ALPHANUMERIC).to_string();
     let skey = utf8_percent_encode(&session.skey, NON_ALPHANUMERIC).to_string();
     let pt = utf8_percent_encode(&session.pass_ticket, NON_ALPHANUMERIC).to_string();
@@ -1178,7 +1206,8 @@ async fn sync_active_session(
         ))
     })?;
     let status = resp.status();
-    session.merge_set_cookies(resp.headers());
+    let new_cookies = extract_set_cookies(resp.headers());
+    session.cookies.extend(new_cookies.clone());
     let text = resp.text().await.map_err(|err| {
         SessionOpError::Failed(format!(
             "Could not read WeChat sync response: {}",
@@ -1203,31 +1232,43 @@ async fn sync_active_session(
         };
     }
 
-    if let Some(sk) = val
-        .get("SyncCheckKey")
-        .filter(|v| v["Count"].as_i64().unwrap_or(0) > 0)
+    let has_sync_key_entries = |v: &Value| {
+        v["Count"].as_i64().unwrap_or(0) > 0
+            && v["List"].as_array().is_none_or(|arr| !arr.is_empty())
+    };
+    let new_sync_key = val
+        .get("SyncKey")
+        .filter(|v| has_sync_key_entries(v))
         .or_else(|| {
-            val.get("SyncKey")
-                .filter(|v| v["Count"].as_i64().unwrap_or(0) > 0)
+            val.get("SyncCheckKey")
+                .filter(|v| has_sync_key_entries(v))
         })
-    {
+        .cloned();
+    if let Some(ref sk) = new_sync_key {
         session.sync_key = sk.clone();
     }
-    ingest_contacts_array(&mut session.contacts, val.get("ModContactList"));
+    let mut mod_contacts = HashMap::new();
+    ingest_contacts_array(&mut mod_contacts, val.get("ModContactList"));
+    session.contacts.extend(mod_contacts.clone());
     let add_msgs = val
         .get("AddMsgList")
         .and_then(Value::as_array)
         .map(|arr| parse_add_msg_list(arr, &session.user_name, &session.contacts))
         .unwrap_or_default();
-    Ok(add_msgs)
+    Ok(SyncOutcome {
+        messages: add_msgs,
+        new_cookies,
+        new_sync_key,
+        mod_contacts,
+    })
 }
 
 async fn send_active_session(
     http: &reqwest::Client,
-    session: &mut ActiveSession,
+    session: &ActiveSession,
     chat_id: &str,
     text: &str,
-) -> Result<String, SessionOpError> {
+) -> Result<(String, HashMap<String, String>), SessionOpError> {
     let pt = utf8_percent_encode(&session.pass_ticket, NON_ALPHANUMERIC).to_string();
     let url = format!(
         "{}/webwxsendmsg?lang=en_US&pass_ticket={pt}",
@@ -1271,7 +1312,7 @@ async fn send_active_session(
         ))
     })?;
     let status = resp.status();
-    session.merge_set_cookies(resp.headers());
+    let new_cookies = extract_set_cookies(resp.headers());
     let resp_text = resp.text().await.map_err(|err| {
         SessionOpError::Failed(format!(
             "Could not read WeChat send response: {}",
@@ -1301,7 +1342,7 @@ async fn send_active_session(
         .filter(|s| !s.is_empty())
         .map(str::to_owned)
         .unwrap_or(local_id);
-    Ok(msg_id)
+    Ok((msg_id, new_cookies))
 }
 
 async fn logout_active_session(http: &reqwest::Client, session: &ActiveSession) {
@@ -1337,11 +1378,14 @@ async fn logout_active_session(http: &reqwest::Client, session: &ActiveSession) 
 fn spawn_pairing_task(
     state: Arc<BridgeState>,
     account_id: String,
+    generation: u64,
     initial_uuid: String,
+    initial_login_base: String,
 ) -> watch::Sender<bool> {
     let (cancel_tx, mut cancel_rx) = watch::channel(false);
     tokio::spawn(async move {
         let mut uuid = initial_uuid;
+        let mut login_base = initial_login_base;
         let mut tip: u8 = 1;
         let mut refreshes: u32 = 0;
 
@@ -1349,7 +1393,7 @@ fn spawn_pairing_task(
             if *cancel_rx.borrow() {
                 break;
             }
-            let poll_fut = poll_login_once(&state.poll_http, &state.upstream, &uuid, tip);
+            let poll_fut = poll_login_once(&state.poll_http, &login_base, &uuid, tip);
             let poll_res = tokio::select! {
                 changed = cancel_rx.changed() => {
                     if changed.is_err() || *cancel_rx.borrow() {
@@ -1365,7 +1409,11 @@ fn spawn_pairing_task(
                 Ok(LoginPollResult::Scanned) => {
                     tip = 0;
                     let mut guard = state.sessions.lock().unwrap_or_else(|e| e.into_inner());
+                    if *cancel_rx.borrow() {
+                        break;
+                    }
                     if let Some(entry) = guard.get_mut(&account_id)
+                        && entry.generation == generation
                         && let SessionState::Pairing {
                             ref mut scanned,
                             ref mut last_error,
@@ -1374,9 +1422,14 @@ fn spawn_pairing_task(
                     {
                         *scanned = true;
                         *last_error = None;
+                    } else {
+                        break;
                     }
                 }
                 Ok(LoginPollResult::Confirmed { redirect_uri }) => {
+                    if *cancel_rx.borrow() {
+                        break;
+                    }
                     let complete_fut =
                         complete_web_login(&state.http, &state.upstream, &redirect_uri);
                     let complete_res = tokio::select! {
@@ -1390,9 +1443,18 @@ fn spawn_pairing_task(
                     };
                     match complete_res {
                         Ok(active) => {
-                            let _ = save_persisted_session(&state.secrets_dir, &account_id, &active);
                             let mut guard = state.sessions.lock().unwrap_or_else(|e| e.into_inner());
-                            if let Some(entry) = guard.get_mut(&account_id) {
+                            if !*cancel_rx.borrow()
+                                && let Some(entry) = guard.get_mut(&account_id)
+                                && entry.generation == generation
+                                && matches!(entry.state, SessionState::Pairing { .. })
+                            {
+                                let _ = save_persisted_session(
+                                    &state.secrets_dir,
+                                    &account_id,
+                                    &active,
+                                );
+                                entry.generation = state.next_generation();
                                 entry.state = SessionState::Connected {
                                     session: active,
                                     pending_messages: Vec::new(),
@@ -1402,7 +1464,11 @@ fn spawn_pairing_task(
                         }
                         Err(err) => {
                             let mut guard = state.sessions.lock().unwrap_or_else(|e| e.into_inner());
-                            if let Some(entry) = guard.get_mut(&account_id) {
+                            if !*cancel_rx.borrow()
+                                && let Some(entry) = guard.get_mut(&account_id)
+                                && entry.generation == generation
+                                && matches!(entry.state, SessionState::Pairing { .. })
+                            {
                                 entry.state = SessionState::Error { message: err };
                                 entry.cancel_poller = None;
                             }
@@ -1413,7 +1479,11 @@ fn spawn_pairing_task(
                 Ok(LoginPollResult::Expired) => {
                     if refreshes >= state.upstream.max_qr_refreshes {
                         let mut guard = state.sessions.lock().unwrap_or_else(|e| e.into_inner());
-                        if let Some(entry) = guard.get_mut(&account_id) {
+                        if !*cancel_rx.borrow()
+                            && let Some(entry) = guard.get_mut(&account_id)
+                            && entry.generation == generation
+                            && matches!(entry.state, SessionState::Pairing { .. })
+                        {
                             entry.state = SessionState::Error {
                                 message:
                                     "WeChat QR code expired. Click Refresh QR or Reconnect to generate a new QR code."
@@ -1424,25 +1494,49 @@ fn spawn_pairing_task(
                         break;
                     }
                     refreshes += 1;
-                    match fetch_login_uuid(&state.http, &state.upstream).await {
-                        Ok(next_uuid) => {
+                    if *cancel_rx.borrow() {
+                        break;
+                    }
+                    let fetch_fut = fetch_login_uuid(&state.http, &state.upstream);
+                    let fetch_res = tokio::select! {
+                        changed = cancel_rx.changed() => {
+                            if changed.is_err() || *cancel_rx.borrow() {
+                                break;
+                            }
+                            continue;
+                        }
+                        res = fetch_fut => res,
+                    };
+                    match fetch_res {
+                        Ok((next_uuid, next_login_base)) => {
                             let qr = qr_payload_for_uuid(&state.upstream.qr_url_base, &next_uuid);
                             let qr_expires_ms = now().saturating_add(QR_TTL_MS);
                             uuid = next_uuid;
+                            login_base = next_login_base;
                             tip = 1;
                             let mut guard = state.sessions.lock().unwrap_or_else(|e| e.into_inner());
-                            if let Some(entry) = guard.get_mut(&account_id) {
+                            if !*cancel_rx.borrow()
+                                && let Some(entry) = guard.get_mut(&account_id)
+                                && entry.generation == generation
+                                && matches!(entry.state, SessionState::Pairing { .. })
+                            {
                                 entry.state = SessionState::Pairing {
                                     qr,
                                     qr_expires_ms,
                                     scanned: false,
                                     last_error: None,
                                 };
+                            } else {
+                                break;
                             }
                         }
                         Err(err) => {
                             let mut guard = state.sessions.lock().unwrap_or_else(|e| e.into_inner());
-                            if let Some(entry) = guard.get_mut(&account_id) {
+                            if !*cancel_rx.borrow()
+                                && let Some(entry) = guard.get_mut(&account_id)
+                                && entry.generation == generation
+                                && matches!(entry.state, SessionState::Pairing { .. })
+                            {
                                 entry.state = SessionState::Error { message: err };
                                 entry.cancel_poller = None;
                             }
@@ -1456,7 +1550,11 @@ fn spawn_pairing_task(
                         code, raw
                     );
                     let mut guard = state.sessions.lock().unwrap_or_else(|e| e.into_inner());
-                    if let Some(entry) = guard.get_mut(&account_id) {
+                    if !*cancel_rx.borrow()
+                        && let Some(entry) = guard.get_mut(&account_id)
+                        && entry.generation == generation
+                        && matches!(entry.state, SessionState::Pairing { .. })
+                    {
                         entry.state = SessionState::Error { message: msg };
                         entry.cancel_poller = None;
                     }
@@ -1465,12 +1563,18 @@ fn spawn_pairing_task(
                 Err(err) => {
                     {
                         let mut guard = state.sessions.lock().unwrap_or_else(|e| e.into_inner());
+                        if *cancel_rx.borrow() {
+                            break;
+                        }
                         if let Some(entry) = guard.get_mut(&account_id)
+                            && entry.generation == generation
                             && let SessionState::Pairing {
                                 ref mut last_error, ..
                             } = entry.state
                         {
                             *last_error = Some(err);
+                        } else {
+                            break;
                         }
                     }
                     let backoff = tokio::time::sleep(Duration::from_secs(2));
@@ -1572,54 +1676,87 @@ async fn start_session_http(
     }
 
     // 1. If already connected in memory, return immediately.
-    let was_pairing = {
+    let (was_pairing, initial_gen, persisted) = {
         let guard = state.sessions.lock().unwrap_or_else(|e| e.into_inner());
-        match guard.get(&account_id).map(|e| &e.state) {
-            Some(s @ SessionState::Connected { .. }) => {
-                return Json(session_status_json(s)).into_response();
+        match guard.get(&account_id) {
+            Some(entry) if matches!(entry.state, SessionState::Connected { .. }) => {
+                return Json(session_status_json(&entry.state)).into_response();
             }
-            Some(SessionState::Pairing { .. }) => true,
-            _ => false,
+            Some(entry) if matches!(entry.state, SessionState::Pairing { .. }) => {
+                (true, Some(entry.generation), None)
+            }
+            other => {
+                let restored = load_persisted_session(&state.secrets_dir, &account_id)
+                    .ok()
+                    .flatten();
+                (false, other.map(|e| e.generation), restored)
+            }
         }
     };
 
     // 2. If not explicitly refreshing an active pairing QR, try restoring encrypted disk session.
     if !was_pairing
-        && let Ok(Some(mut restored)) = load_persisted_session(&state.secrets_dir, &account_id)
+        && let Some(mut restored) = persisted
     {
         match sync_active_session(&state.http, &mut restored).await {
-            Ok(buffered) => {
-                let _ = save_persisted_session(&state.secrets_dir, &account_id, &restored);
+            Ok(outcome) => {
                 let connected = SessionState::Connected {
-                    session: restored,
-                    pending_messages: buffered,
+                    session: restored.clone(),
+                    pending_messages: outcome.messages,
                 };
                 let resp_json = session_status_json(&connected);
                 let mut guard = state.sessions.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(prev) = guard.get_mut(&account_id) {
-                    prev.cancel_task();
+                let still_on_disk = session_file_path(&state.secrets_dir, &account_id)
+                    .map(|p| p.exists())
+                    .unwrap_or(false);
+                if still_on_disk && guard.get(&account_id).map(|e| e.generation) == initial_gen {
+                    let _ = save_persisted_session(&state.secrets_dir, &account_id, &restored);
+                    if let Some(prev) = guard.get_mut(&account_id) {
+                        prev.cancel_task();
+                    }
+                    guard.insert(
+                        account_id,
+                        SessionEntry {
+                            generation: state.next_generation(),
+                            state: connected,
+                            cancel_poller: None,
+                        },
+                    );
+                    return Json(resp_json).into_response();
                 }
-                guard.insert(
-                    account_id,
-                    SessionEntry {
-                        state: connected,
-                        cancel_poller: None,
-                    },
-                );
+                return Json(session_status_json(&SessionState::Disconnected)).into_response();
+            }
+            Err(SessionOpError::LoggedOut(_) | SessionOpError::Restricted(_)) => {
+                let guard = state.sessions.lock().unwrap_or_else(|e| e.into_inner());
+                if guard.get(&account_id).map(|e| e.generation) == initial_gen {
+                    delete_persisted_session(&state.secrets_dir, &account_id);
+                }
+            }
+            Err(SessionOpError::Failed(err)) => {
+                // Keep the encrypted disk session intact on transient network/HTTP errors.
+                let err_state = SessionState::Error { message: err };
+                let resp_json = session_status_json(&err_state);
+                let mut guard = state.sessions.lock().unwrap_or_else(|e| e.into_inner());
+                if guard.get(&account_id).map(|e| e.generation) == initial_gen {
+                    if let Some(prev) = guard.get_mut(&account_id) {
+                        prev.cancel_task();
+                    }
+                    guard.insert(
+                        account_id,
+                        SessionEntry {
+                            generation: state.next_generation(),
+                            state: err_state,
+                            cancel_poller: None,
+                        },
+                    );
+                }
                 return Json(resp_json).into_response();
-            }
-            Err(SessionOpError::LoggedOut(_)) => {
-                delete_persisted_session(&state.secrets_dir, &account_id);
-            }
-            Err(_) => {
-                // Keep disk session and still let caller re-pair if upstream rejected it.
-                delete_persisted_session(&state.secrets_dir, &account_id);
             }
         }
     }
 
     // 3. Fetch a fresh live WeChat QR login UUID and spawn the background login poller.
-    let uuid = match fetch_login_uuid(&state.http, &state.upstream).await {
+    let (uuid, login_base) = match fetch_login_uuid(&state.http, &state.upstream).await {
         Ok(u) => u,
         Err(err) => {
             let err_state = SessionState::Error {
@@ -1632,6 +1769,7 @@ async fn start_session_http(
             guard.insert(
                 account_id,
                 SessionEntry {
+                    generation: state.next_generation(),
                     state: err_state.clone(),
                     cancel_poller: None,
                 },
@@ -1655,10 +1793,18 @@ async fn start_session_http(
         if let Some(prev) = guard.get_mut(&account_id) {
             prev.cancel_task();
         }
-        let cancel_tx = spawn_pairing_task(Arc::clone(&state), account_id.clone(), uuid);
+        let generation = state.next_generation();
+        let cancel_tx = spawn_pairing_task(
+            Arc::clone(&state),
+            account_id.clone(),
+            generation,
+            uuid,
+            login_base,
+        );
         guard.insert(
             account_id,
             SessionEntry {
+                generation,
                 state: pairing_state,
                 cancel_poller: Some(cancel_tx),
             },
@@ -1680,12 +1826,9 @@ async fn status_session_http(
         return bad_request_response(err);
     }
 
-    let existing = {
-        let guard = state.sessions.lock().unwrap_or_else(|e| e.into_inner());
-        guard.get(&account_id).map(|e| e.state.clone())
-    };
-    if let Some(st) = existing {
-        return Json(session_status_json(&st)).into_response();
+    let mut guard = state.sessions.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(entry) = guard.get(&account_id) {
+        return Json(session_status_json(&entry.state)).into_response();
     }
 
     // Lazily hydrate persisted encrypted session from disk if available (e.g. after restart).
@@ -1695,10 +1838,10 @@ async fn status_session_http(
             pending_messages: Vec::new(),
         };
         let resp_json = session_status_json(&connected);
-        let mut guard = state.sessions.lock().unwrap_or_else(|e| e.into_inner());
         guard.insert(
             account_id,
             SessionEntry {
+                generation: state.next_generation(),
                 state: connected,
                 cancel_poller: None,
             },
@@ -1721,22 +1864,42 @@ async fn sync_session_http(
         return bad_request_response(err);
     }
 
-    let (mut session, mut buffered) = {
+    let (op_generation, mut session, mut buffered) = {
         let mut guard = state.sessions.lock().unwrap_or_else(|e| e.into_inner());
-        match guard.get_mut(&account_id).map(|e| &mut e.state) {
-            Some(SessionState::Connected {
-                session,
-                pending_messages,
-            }) => (session.clone(), std::mem::take(pending_messages)),
-            Some(_) => {
-                return (
-                    StatusCode::CONFLICT,
-                    Json(json!({ "error": "WeChat session is not connected yet." })),
-                )
-                    .into_response();
-            }
+        match guard.get_mut(&account_id) {
+            Some(entry) => match &mut entry.state {
+                SessionState::Connected {
+                    session,
+                    pending_messages,
+                } => (
+                    entry.generation,
+                    session.clone(),
+                    std::mem::take(pending_messages),
+                ),
+                _ => {
+                    return (
+                        StatusCode::CONFLICT,
+                        Json(json!({ "error": "WeChat session is not connected yet." })),
+                    )
+                        .into_response();
+                }
+            },
             None => match load_persisted_session(&state.secrets_dir, &account_id) {
-                Ok(Some(restored)) => (restored, Vec::new()),
+                Ok(Some(restored)) => {
+                    let generation = state.next_generation();
+                    guard.insert(
+                        account_id.clone(),
+                        SessionEntry {
+                            generation,
+                            state: SessionState::Connected {
+                                session: restored.clone(),
+                                pending_messages: Vec::new(),
+                            },
+                            cancel_poller: None,
+                        },
+                    );
+                    (generation, restored, Vec::new())
+                }
                 _ => {
                     return (
                         StatusCode::CONFLICT,
@@ -1749,33 +1912,30 @@ async fn sync_session_http(
     };
 
     match sync_active_session(&state.http, &mut session).await {
-        Ok(mut fresh) => {
-            buffered.append(&mut fresh);
-            let _ = save_persisted_session(&state.secrets_dir, &account_id, &session);
+        Ok(mut outcome) => {
+            buffered.append(&mut outcome.messages);
             let mut guard = state.sessions.lock().unwrap_or_else(|e| e.into_inner());
             let still_connected = match guard.get_mut(&account_id) {
-                Some(entry) => match entry.state {
+                Some(entry) if entry.generation == op_generation => match entry.state {
                     SessionState::Connected {
-                        session: ref mut s, ..
+                        session: ref mut live_session,
+                        ..
                     } => {
-                        *s = session;
+                        live_session.cookies.extend(outcome.new_cookies);
+                        if let Some(sk) = outcome.new_sync_key {
+                            live_session.sync_key = sk;
+                        }
+                        live_session.contacts.extend(outcome.mod_contacts);
+                        let _ = save_persisted_session(
+                            &state.secrets_dir,
+                            &account_id,
+                            live_session,
+                        );
                         true
                     }
                     _ => false,
                 },
-                None => {
-                    guard.insert(
-                        account_id,
-                        SessionEntry {
-                            state: SessionState::Connected {
-                                session,
-                                pending_messages: Vec::new(),
-                            },
-                            cancel_poller: None,
-                        },
-                    );
-                    true
-                }
+                _ => false,
             };
             if !still_connected {
                 return (
@@ -1787,30 +1947,33 @@ async fn sync_session_http(
             Json(json!({ "messages": buffered })).into_response()
         }
         Err(SessionOpError::LoggedOut(msg)) => {
-            delete_persisted_session(&state.secrets_dir, &account_id);
             let mut guard = state.sessions.lock().unwrap_or_else(|e| e.into_inner());
-            guard.insert(
-                account_id,
-                SessionEntry {
-                    state: SessionState::Error {
-                        message: msg.clone(),
-                    },
-                    cancel_poller: None,
-                },
-            );
+            if let Some(entry) = guard.get_mut(&account_id)
+                && entry.generation == op_generation
+                && matches!(entry.state, SessionState::Connected { .. })
+            {
+                delete_persisted_session(&state.secrets_dir, &account_id);
+                entry.cancel_task();
+                entry.generation = state.next_generation();
+                entry.state = SessionState::Error {
+                    message: msg.clone(),
+                };
+            }
             (StatusCode::UNAUTHORIZED, Json(json!({ "error": msg }))).into_response()
         }
         Err(SessionOpError::Restricted(msg)) => {
             let mut guard = state.sessions.lock().unwrap_or_else(|e| e.into_inner());
-            guard.insert(
-                account_id,
-                SessionEntry {
-                    state: SessionState::Error {
-                        message: msg.clone(),
-                    },
-                    cancel_poller: None,
-                },
-            );
+            if let Some(entry) = guard.get_mut(&account_id)
+                && entry.generation == op_generation
+                && matches!(entry.state, SessionState::Connected { .. })
+            {
+                delete_persisted_session(&state.secrets_dir, &account_id);
+                entry.cancel_task();
+                entry.generation = state.next_generation();
+                entry.state = SessionState::Error {
+                    message: msg.clone(),
+                };
+            }
             (StatusCode::FORBIDDEN, Json(json!({ "error": msg }))).into_response()
         }
         Err(SessionOpError::Failed(msg)) => {
@@ -1818,6 +1981,7 @@ async fn sync_session_http(
             if !buffered.is_empty() {
                 let mut guard = state.sessions.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(entry) = guard.get_mut(&account_id)
+                    && entry.generation == op_generation
                     && let SessionState::Connected {
                         pending_messages, ..
                     } = &mut entry.state
@@ -1849,19 +2013,35 @@ async fn send_session_http(
         return bad_request_response("chat_id and text are required.");
     }
 
-    let mut session = {
-        let guard = state.sessions.lock().unwrap_or_else(|e| e.into_inner());
-        match guard.get(&account_id).map(|e| &e.state) {
-            Some(SessionState::Connected { session, .. }) => session.clone(),
-            Some(_) => {
-                return (
-                    StatusCode::CONFLICT,
-                    Json(json!({ "error": "WeChat session is not connected. Scan the QR code first." })),
-                )
-                    .into_response();
-            }
+    let (op_generation, session) = {
+        let mut guard = state.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        match guard.get(&account_id) {
+            Some(entry) => match &entry.state {
+                SessionState::Connected { session, .. } => (entry.generation, session.clone()),
+                _ => {
+                    return (
+                        StatusCode::CONFLICT,
+                        Json(json!({ "error": "WeChat session is not connected. Scan the QR code first." })),
+                    )
+                        .into_response();
+                }
+            },
             None => match load_persisted_session(&state.secrets_dir, &account_id) {
-                Ok(Some(restored)) => restored,
+                Ok(Some(restored)) => {
+                    let generation = state.next_generation();
+                    guard.insert(
+                        account_id.clone(),
+                        SessionEntry {
+                            generation,
+                            state: SessionState::Connected {
+                                session: restored.clone(),
+                                pending_messages: Vec::new(),
+                            },
+                            cancel_poller: None,
+                        },
+                    );
+                    (generation, restored)
+                }
                 _ => {
                     return (
                         StatusCode::CONFLICT,
@@ -1873,34 +2053,51 @@ async fn send_session_http(
         }
     };
 
-    match send_active_session(&state.http, &mut session, chat_id, &body.text).await {
-        Ok(message_id) => {
-            let _ = save_persisted_session(&state.secrets_dir, &account_id, &session);
+    match send_active_session(&state.http, &session, chat_id, &body.text).await {
+        Ok((message_id, new_cookies)) => {
             let mut guard = state.sessions.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(entry) = guard.get_mut(&account_id)
+                && entry.generation == op_generation
                 && let SessionState::Connected {
-                    session: ref mut s, ..
+                    session: ref mut live_session,
+                    ..
                 } = entry.state
             {
-                *s = session;
+                if !new_cookies.is_empty() {
+                    live_session.cookies.extend(new_cookies);
+                    let _ = save_persisted_session(&state.secrets_dir, &account_id, live_session);
+                }
             }
             Json(json!({ "message_id": message_id })).into_response()
         }
         Err(SessionOpError::LoggedOut(msg)) => {
-            delete_persisted_session(&state.secrets_dir, &account_id);
             let mut guard = state.sessions.lock().unwrap_or_else(|e| e.into_inner());
-            guard.insert(
-                account_id,
-                SessionEntry {
-                    state: SessionState::Error {
-                        message: msg.clone(),
-                    },
-                    cancel_poller: None,
-                },
-            );
+            if let Some(entry) = guard.get_mut(&account_id)
+                && entry.generation == op_generation
+                && matches!(entry.state, SessionState::Connected { .. })
+            {
+                delete_persisted_session(&state.secrets_dir, &account_id);
+                entry.cancel_task();
+                entry.generation = state.next_generation();
+                entry.state = SessionState::Error {
+                    message: msg.clone(),
+                };
+            }
             (StatusCode::UNAUTHORIZED, Json(json!({ "error": msg }))).into_response()
         }
         Err(SessionOpError::Restricted(msg)) => {
+            let mut guard = state.sessions.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(entry) = guard.get_mut(&account_id)
+                && entry.generation == op_generation
+                && matches!(entry.state, SessionState::Connected { .. })
+            {
+                delete_persisted_session(&state.secrets_dir, &account_id);
+                entry.cancel_task();
+                entry.generation = state.next_generation();
+                entry.state = SessionState::Error {
+                    message: msg.clone(),
+                };
+            }
             (StatusCode::FORBIDDEN, Json(json!({ "error": msg }))).into_response()
         }
         Err(SessionOpError::Failed(msg)) => {
@@ -1923,7 +2120,7 @@ async fn logout_session_http(
 
     let removed_session = {
         let mut guard = state.sessions.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(mut entry) = guard.remove(&account_id) {
+        let session = if let Some(mut entry) = guard.remove(&account_id) {
             entry.cancel_task();
             match entry.state {
                 SessionState::Connected { session, .. } => Some(session),
@@ -1933,10 +2130,11 @@ async fn logout_session_http(
             load_persisted_session(&state.secrets_dir, &account_id)
                 .ok()
                 .flatten()
-        }
+        };
+        delete_persisted_session(&state.secrets_dir, &account_id);
+        session
     };
 
-    delete_persisted_session(&state.secrets_dir, &account_id);
     if let Some(session) = removed_session {
         logout_active_session(&state.http, &session).await;
     }
@@ -1956,7 +2154,7 @@ mod tests {
         http::{HeaderValue, header as axum_header},
         routing::{get as axum_get, post as axum_post},
     };
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::AtomicUsize;
     use tempfile::TempDir;
 
     async fn spawn_mock_wechat(router: Router) -> String {
@@ -2489,5 +2687,1023 @@ mod tests {
             err_msg.contains("WeChat Desktop/Mobile"),
             "missing guidance: {err_msg}"
         );
+    }
+
+    fn sample_active_session(base_url: &str, sync_val: i64) -> ActiveSession {
+        let mut cookies = HashMap::new();
+        cookies.insert("wxsid".into(), "sid_orig".into());
+        ActiveSession {
+            base_uri: format!("{}/cgi-bin/mmwebwx-bin", base_url.trim_end_matches('/')),
+            sync_host: base_url.trim_end_matches('/').to_owned(),
+            skey: "@crypt_orig".into(),
+            wxsid: "sid_orig".into(),
+            wxuin: "424242".into(),
+            pass_ticket: "pt_orig".into(),
+            device_id: "e000000000000001".into(),
+            cookies,
+            sync_key: json!({ "Count": 1, "List": [{ "Key": 1, "Val": sync_val }] }),
+            user_name: "@me_mock".into(),
+            nick_name: "Mock User".into(),
+            contacts: HashMap::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn logout_during_sync_does_not_resurrect_session_or_rewrite_disk() {
+        let tmp = TempDir::new().unwrap();
+        let secrets_dir = tmp.path().join("wechat-secrets");
+
+        let sync_started = Arc::new(tokio::sync::Notify::new());
+        let sync_release = Arc::new(tokio::sync::Notify::new());
+        let ss = Arc::clone(&sync_started);
+        let sr = Arc::clone(&sync_release);
+
+        let app = Router::new()
+            .route(
+                "/cgi-bin/mmwebwx-bin/webwxsync",
+                axum_post(move || {
+                    let ss = Arc::clone(&ss);
+                    let sr = Arc::clone(&sr);
+                    async move {
+                        ss.notify_one();
+                        sr.notified().await;
+                        Json(json!({
+                            "BaseResponse": { "Ret": 0, "ErrMsg": "" },
+                            "SyncKey": { "Count": 1, "List": [{ "Key": 1, "Val": 200 }] },
+                            "AddMsgList": []
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/cgi-bin/mmwebwx-bin/webwxlogout",
+                axum_post(|| async { Json(json!({ "ok": true })) }),
+            );
+
+        let mock_base = spawn_mock_wechat(app).await;
+        save_persisted_session(&secrets_dir, "wc_sync_lo", &sample_active_session(&mock_base, 100))
+            .unwrap();
+
+        let bridge = BuiltInWeChatBridge::start(
+            secrets_dir.clone(),
+            WeChatUpstreamConfig::for_mock(&mock_base),
+        )
+        .await
+        .unwrap();
+
+        let client = reqwest::Client::new();
+        let sync_url = format!("{}/sessions/wc_sync_lo/sync", bridge.base_url());
+        let token = bridge.bearer_token().to_owned();
+        let sync_client = client.clone();
+        let sync_handle = tokio::spawn(async move {
+            sync_client
+                .post(sync_url)
+                .bearer_auth(token)
+                .send()
+                .await
+                .unwrap()
+        });
+
+        sync_started.notified().await;
+
+        let logout_resp = client
+            .post(format!("{}/sessions/wc_sync_lo/logout", bridge.base_url()))
+            .bearer_auth(bridge.bearer_token())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(logout_resp.status(), reqwest::StatusCode::OK);
+        assert!(
+            load_persisted_session(&secrets_dir, "wc_sync_lo")
+                .unwrap()
+                .is_none()
+        );
+
+        sync_release.notify_one();
+        let sync_resp = sync_handle.await.unwrap();
+        assert_eq!(sync_resp.status(), reqwest::StatusCode::CONFLICT);
+
+        // Neither in-memory state nor disk file was resurrected.
+        assert!(
+            load_persisted_session(&secrets_dir, "wc_sync_lo")
+                .unwrap()
+                .is_none()
+        );
+        let st_text = client
+            .get(format!("{}/sessions/wc_sync_lo/status", bridge.base_url()))
+            .bearer_auth(bridge.bearer_token())
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        let st: Value = serde_json::from_str(&st_text).unwrap();
+        assert_eq!(st["status"], "disconnected");
+    }
+
+    #[tokio::test]
+    async fn logout_during_send_does_not_resurrect_session_or_rewrite_disk() {
+        let tmp = TempDir::new().unwrap();
+        let secrets_dir = tmp.path().join("wechat-secrets");
+
+        let send_started = Arc::new(tokio::sync::Notify::new());
+        let send_release = Arc::new(tokio::sync::Notify::new());
+        let ss = Arc::clone(&send_started);
+        let sr = Arc::clone(&send_release);
+
+        let app = Router::new()
+            .route(
+                "/cgi-bin/mmwebwx-bin/webwxsendmsg",
+                axum_post(move || {
+                    let ss = Arc::clone(&ss);
+                    let sr = Arc::clone(&sr);
+                    async move {
+                        ss.notify_one();
+                        sr.notified().await;
+                        let mut headers = HeaderMap::new();
+                        headers.insert(
+                            axum_header::SET_COOKIE,
+                            HeaderValue::from_static("rotated=yes; Path=/"),
+                        );
+                        (
+                            headers,
+                            Json(json!({
+                                "BaseResponse": { "Ret": 0, "ErrMsg": "" },
+                                "MsgID": "wx_sent_1"
+                            })),
+                        )
+                    }
+                }),
+            )
+            .route(
+                "/cgi-bin/mmwebwx-bin/webwxlogout",
+                axum_post(|| async { Json(json!({ "ok": true })) }),
+            );
+
+        let mock_base = spawn_mock_wechat(app).await;
+        save_persisted_session(&secrets_dir, "wc_send_lo", &sample_active_session(&mock_base, 100))
+            .unwrap();
+
+        let bridge = BuiltInWeChatBridge::start(
+            secrets_dir.clone(),
+            WeChatUpstreamConfig::for_mock(&mock_base),
+        )
+        .await
+        .unwrap();
+
+        let client = reqwest::Client::new();
+        let send_url = format!("{}/sessions/wc_send_lo/send", bridge.base_url());
+        let token = bridge.bearer_token().to_owned();
+        let send_client = client.clone();
+        let send_handle = tokio::spawn(async move {
+            send_client
+                .post(send_url)
+                .bearer_auth(token)
+                .header(reqwest::header::CONTENT_TYPE, "application/json")
+                .body(r#"{"chat_id":"@peer_1","text":"hi"}"#)
+                .send()
+                .await
+                .unwrap()
+        });
+
+        send_started.notified().await;
+
+        let logout_resp = client
+            .post(format!("{}/sessions/wc_send_lo/logout", bridge.base_url()))
+            .bearer_auth(bridge.bearer_token())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(logout_resp.status(), reqwest::StatusCode::OK);
+
+        send_release.notify_one();
+        let send_resp = send_handle.await.unwrap();
+        assert_eq!(send_resp.status(), reqwest::StatusCode::OK);
+
+        assert!(
+            load_persisted_session(&secrets_dir, "wc_send_lo")
+                .unwrap()
+                .is_none()
+        );
+        let st_text = client
+            .get(format!("{}/sessions/wc_send_lo/status", bridge.base_url()))
+            .bearer_auth(bridge.bearer_token())
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        let st: Value = serde_json::from_str(&st_text).unwrap();
+        assert_eq!(st["status"], "disconnected");
+    }
+
+    #[tokio::test]
+    async fn stale_sync_and_send_rejections_do_not_overwrite_new_pairing_session() {
+        let tmp = TempDir::new().unwrap();
+        let secrets_dir = tmp.path().join("wechat-secrets");
+
+        let sync_started = Arc::new(tokio::sync::Notify::new());
+        let sync_release = Arc::new(tokio::sync::Notify::new());
+        let send_started = Arc::new(tokio::sync::Notify::new());
+        let send_release = Arc::new(tokio::sync::Notify::new());
+        let sy_s = Arc::clone(&sync_started);
+        let sy_r = Arc::clone(&sync_release);
+        let se_s = Arc::clone(&send_started);
+        let se_r = Arc::clone(&send_release);
+
+        let app = Router::new()
+            .route(
+                "/jslogin",
+                axum_get(|| async {
+                    r#"window.QRLogin.code = 200; window.QRLogin.uuid = "UUID_NEW_PAIR";"#
+                }),
+            )
+            .route(
+                "/cgi-bin/mmwebwx-bin/login",
+                axum_get(|| async {
+                    tokio::time::sleep(Duration::from_millis(40)).await;
+                    "window.code=408;"
+                }),
+            )
+            .route(
+                "/cgi-bin/mmwebwx-bin/webwxsync",
+                axum_post(move || {
+                    let sy_s = Arc::clone(&sy_s);
+                    let sy_r = Arc::clone(&sy_r);
+                    async move {
+                        sy_s.notify_one();
+                        sy_r.notified().await;
+                        Json(json!({
+                            "BaseResponse": { "Ret": 1101, "ErrMsg": "Session invalid" }
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/cgi-bin/mmwebwx-bin/webwxsendmsg",
+                axum_post(move || {
+                    let se_s = Arc::clone(&se_s);
+                    let se_r = Arc::clone(&se_r);
+                    async move {
+                        se_s.notify_one();
+                        se_r.notified().await;
+                        Json(json!({
+                            "BaseResponse": { "Ret": 1205, "ErrMsg": "Restricted" }
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/cgi-bin/mmwebwx-bin/webwxlogout",
+                axum_post(|| async { Json(json!({ "ok": true })) }),
+            );
+
+        let mock_base = spawn_mock_wechat(app).await;
+        save_persisted_session(&secrets_dir, "wc_stale", &sample_active_session(&mock_base, 100))
+            .unwrap();
+
+        let bridge = BuiltInWeChatBridge::start(
+            secrets_dir.clone(),
+            WeChatUpstreamConfig::for_mock(&mock_base),
+        )
+        .await
+        .unwrap();
+
+        let client = reqwest::Client::new();
+        let tok1 = bridge.bearer_token().to_owned();
+        let tok2 = tok1.clone();
+        let c1 = client.clone();
+        let c2 = client.clone();
+        let sync_url = format!("{}/sessions/wc_stale/sync", bridge.base_url());
+        let send_url = format!("{}/sessions/wc_stale/send", bridge.base_url());
+
+        let sync_handle = tokio::spawn(async move {
+            c1.post(sync_url).bearer_auth(tok1).send().await.unwrap()
+        });
+        let send_handle = tokio::spawn(async move {
+            c2.post(send_url)
+                .bearer_auth(tok2)
+                .header(reqwest::header::CONTENT_TYPE, "application/json")
+                .body(r#"{"chat_id":"@peer_1","text":"hi"}"#)
+                .send()
+                .await
+                .unwrap()
+        });
+
+        sync_started.notified().await;
+        send_started.notified().await;
+
+        // Logout and immediately start a brand-new Pairing session.
+        let lo = client
+            .post(format!("{}/sessions/wc_stale/logout", bridge.base_url()))
+            .bearer_auth(bridge.bearer_token())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(lo.status(), reqwest::StatusCode::OK);
+
+        let st_start = client
+            .post(format!("{}/sessions/wc_stale/start", bridge.base_url()))
+            .bearer_auth(bridge.bearer_token())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(st_start.status(), reqwest::StatusCode::OK);
+        let start_val: Value = serde_json::from_str(&st_start.text().await.unwrap()).unwrap();
+        assert_eq!(start_val["status"], "pairing");
+        assert_eq!(
+            start_val["qr"],
+            "https://login.weixin.qq.com/l/UUID_NEW_PAIR"
+        );
+
+        // Release stale sync (1101) and stale send (1205).
+        sync_release.notify_one();
+        send_release.notify_one();
+        assert_eq!(
+            sync_handle.await.unwrap().status(),
+            reqwest::StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            send_handle.await.unwrap().status(),
+            reqwest::StatusCode::FORBIDDEN
+        );
+
+        // Live session must STILL be the new Pairing session, never overwritten by Error.
+        let status_text = client
+            .get(format!("{}/sessions/wc_stale/status", bridge.base_url()))
+            .bearer_auth(bridge.bearer_token())
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        let status_val: Value = serde_json::from_str(&status_text).unwrap();
+        assert_eq!(status_val["status"], "pairing");
+        assert_eq!(
+            status_val["qr"],
+            "https://login.weixin.qq.com/l/UUID_NEW_PAIR"
+        );
+    }
+
+    #[tokio::test]
+    async fn concurrent_send_merges_cookies_without_clobbering_sync_key_or_contacts() {
+        let tmp = TempDir::new().unwrap();
+        let secrets_dir = tmp.path().join("wechat-secrets");
+
+        let send_started = Arc::new(tokio::sync::Notify::new());
+        let send_release = Arc::new(tokio::sync::Notify::new());
+        let ss = Arc::clone(&send_started);
+        let sr = Arc::clone(&send_release);
+
+        let seen_sync_keys: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let ssk = Arc::clone(&seen_sync_keys);
+        let sync_calls = Arc::new(AtomicUsize::new(0));
+        let sc = Arc::clone(&sync_calls);
+
+        let app = Router::new()
+            .route(
+                "/cgi-bin/mmwebwx-bin/webwxsendmsg",
+                axum_post(move || {
+                    let ss = Arc::clone(&ss);
+                    let sr = Arc::clone(&sr);
+                    async move {
+                        ss.notify_one();
+                        sr.notified().await;
+                        let mut headers = HeaderMap::new();
+                        headers.insert(
+                            axum_header::SET_COOKIE,
+                            HeaderValue::from_static("send_cookie=from_send; Path=/"),
+                        );
+                        (
+                            headers,
+                            Json(json!({
+                                "BaseResponse": { "Ret": 0, "ErrMsg": "" },
+                                "MsgID": "wx_concurrent_send"
+                            })),
+                        )
+                    }
+                }),
+            )
+            .route(
+                "/cgi-bin/mmwebwx-bin/webwxsync",
+                axum_post(move |Json(body): Json<Value>| {
+                    let ssk = Arc::clone(&ssk);
+                    let sc = Arc::clone(&sc);
+                    async move {
+                        ssk.lock().unwrap().push(body["SyncKey"].clone());
+                        let call = sc.fetch_add(1, Ordering::SeqCst);
+                        let mut headers = HeaderMap::new();
+                        if call == 0 {
+                            headers.insert(
+                                axum_header::SET_COOKIE,
+                                HeaderValue::from_static("sync_cookie=from_sync; Path=/"),
+                            );
+                            (
+                                headers,
+                                Json(json!({
+                                    "BaseResponse": { "Ret": 0, "ErrMsg": "" },
+                                    "SyncKey": { "Count": 1, "List": [{ "Key": 1, "Val": 250 }] },
+                                    "ModContactList": [
+                                        { "UserName": "@bob", "NickName": "Bob", "RemarkName": "Bob Remark" }
+                                    ],
+                                    "AddMsgList": []
+                                })),
+                            )
+                        } else {
+                            (
+                                headers,
+                                Json(json!({
+                                    "BaseResponse": { "Ret": 0, "ErrMsg": "" },
+                                    "SyncKey": { "Count": 1, "List": [{ "Key": 1, "Val": 251 }] },
+                                    "AddMsgList": []
+                                })),
+                            )
+                        }
+                    }
+                }),
+            );
+
+        let mock_base = spawn_mock_wechat(app).await;
+        save_persisted_session(&secrets_dir, "wc_conc", &sample_active_session(&mock_base, 100))
+            .unwrap();
+
+        let bridge = BuiltInWeChatBridge::start(
+            secrets_dir.clone(),
+            WeChatUpstreamConfig::for_mock(&mock_base),
+        )
+        .await
+        .unwrap();
+
+        let client = reqwest::Client::new();
+        let send_url = format!("{}/sessions/wc_conc/send", bridge.base_url());
+        let token = bridge.bearer_token().to_owned();
+        let send_client = client.clone();
+        let send_handle = tokio::spawn(async move {
+            send_client
+                .post(send_url)
+                .bearer_auth(token)
+                .header(reqwest::header::CONTENT_TYPE, "application/json")
+                .body(r#"{"chat_id":"@bob","text":"hello"}"#)
+                .send()
+                .await
+                .unwrap()
+        });
+
+        // Wait until send has captured the older SyncKey=100 session and is in-flight.
+        send_started.notified().await;
+
+        // Run a concurrent sync to completion (advances SyncKey -> 250, adds @bob contact + sync_cookie).
+        let sync1 = client
+            .post(format!("{}/sessions/wc_conc/sync", bridge.base_url()))
+            .bearer_auth(bridge.bearer_token())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(sync1.status(), reqwest::StatusCode::OK);
+
+        // Now release send; it must merge send_cookie without clobbering SyncKey=250 or @bob.
+        send_release.notify_one();
+        let send_resp = send_handle.await.unwrap();
+        assert_eq!(send_resp.status(), reqwest::StatusCode::OK);
+
+        // Verify persisted session on disk has advanced SyncKey, @bob contact, AND all cookies.
+        let persisted = load_persisted_session(&secrets_dir, "wc_conc")
+            .unwrap()
+            .unwrap();
+        assert_eq!(persisted.sync_key["List"][0]["Val"], 250);
+        assert_eq!(
+            persisted.contacts.get("@bob").map(ContactInfo::display_name),
+            Some("Bob Remark")
+        );
+        assert_eq!(
+            persisted.cookies.get("wxsid").map(String::as_str),
+            Some("sid_orig")
+        );
+        assert_eq!(
+            persisted.cookies.get("sync_cookie").map(String::as_str),
+            Some("from_sync")
+        );
+        assert_eq!(
+            persisted.cookies.get("send_cookie").map(String::as_str),
+            Some("from_send")
+        );
+
+        // Also verify the live in-memory session sends SyncKey=250 on the next sync.
+        let sync2 = client
+            .post(format!("{}/sessions/wc_conc/sync", bridge.base_url()))
+            .bearer_auth(bridge.bearer_token())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(sync2.status(), reqwest::StatusCode::OK);
+        let keys = seen_sync_keys.lock().unwrap();
+        assert_eq!(keys.len(), 2);
+        assert_eq!(keys[0]["List"][0]["Val"], 100);
+        assert_eq!(keys[1]["List"][0]["Val"], 250);
+    }
+
+    #[tokio::test]
+    async fn cancelled_pairing_task_does_not_persist_credentials_or_clobber_refreshed_pairing() {
+        // Part A: Cancelled during Confirmed (complete_web_login) by a Refresh QR (/start).
+        let tmp = TempDir::new().unwrap();
+        let secrets_dir = tmp.path().join("wechat-secrets");
+
+        let mock_base_holder: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
+        let mbh = Arc::clone(&mock_base_holder);
+        let jslogin_hits = Arc::new(AtomicUsize::new(0));
+        let jh = Arc::clone(&jslogin_hits);
+        let confirm_started = Arc::new(tokio::sync::Notify::new());
+        let confirm_release = Arc::new(tokio::sync::Notify::new());
+        let cs = Arc::clone(&confirm_started);
+        let cr = Arc::clone(&confirm_release);
+
+        let app_a = Router::new()
+            .route(
+                "/jslogin",
+                axum_get(move || {
+                    let jh = Arc::clone(&jh);
+                    async move {
+                        let n = jh.fetch_add(1, Ordering::SeqCst);
+                        if n == 0 {
+                            r#"window.QRLogin.code = 200; window.QRLogin.uuid = "UUID_OLD";"#
+                        } else {
+                            r#"window.QRLogin.code = 200; window.QRLogin.uuid = "UUID_REFRESHED";"#
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/cgi-bin/mmwebwx-bin/login",
+                axum_get(move |AxumQuery(q): AxumQuery<HashMap<String, String>>| {
+                    let mbh = Arc::clone(&mbh);
+                    async move {
+                        if q.get("uuid").map(String::as_str) == Some("UUID_OLD") {
+                            let base = mbh.lock().unwrap().clone();
+                            format!(
+                                r#"window.code=200;window.redirect_uri="{base}/cgi-bin/mmwebwx-bin/webwxnewloginpage?ticket=old";"#
+                            )
+                        } else {
+                            tokio::time::sleep(Duration::from_millis(50)).await;
+                            "window.code=408;".to_owned()
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/cgi-bin/mmwebwx-bin/webwxnewloginpage",
+                axum_get(move || {
+                    let cs = Arc::clone(&cs);
+                    let cr = Arc::clone(&cr);
+                    async move {
+                        cs.notify_one();
+                        cr.notified().await;
+                        r#"<error><ret>0</ret><message></message><skey>@crypt_old</skey><wxsid>sid_old</wxsid><wxuin>111</wxuin><pass_ticket>pt_old</pass_ticket></error>"#
+                    }
+                }),
+            )
+            .route(
+                "/cgi-bin/mmwebwx-bin/webwxinit",
+                axum_post(|| async {
+                    Json(json!({
+                        "BaseResponse": { "Ret": 0, "ErrMsg": "" },
+                        "User": { "UserName": "@old_user", "NickName": "Old User" },
+                        "SyncKey": { "Count": 1, "List": [{ "Key": 1, "Val": 1 }] },
+                        "ContactList": []
+                    }))
+                }),
+            )
+            .route(
+                "/cgi-bin/mmwebwx-bin/webwxstatusnotify",
+                axum_post(|| async { Json(json!({ "BaseResponse": { "Ret": 0 } })) }),
+            )
+            .route(
+                "/cgi-bin/mmwebwx-bin/webwxgetcontact",
+                axum_get(|| async { Json(json!({ "BaseResponse": { "Ret": 0 }, "MemberList": [] })) }),
+            );
+
+        let mock_base_a = spawn_mock_wechat(app_a).await;
+        *mock_base_holder.lock().unwrap() = mock_base_a.clone();
+        let bridge_a = BuiltInWeChatBridge::start(
+            secrets_dir.clone(),
+            WeChatUpstreamConfig::for_mock(&mock_base_a),
+        )
+        .await
+        .unwrap();
+
+        let client = reqwest::Client::new();
+        let s1 = client
+            .post(format!("{}/sessions/wc_pair/start", bridge_a.base_url()))
+            .bearer_auth(bridge_a.bearer_token())
+            .send()
+            .await
+            .unwrap();
+        let s1_val: Value = serde_json::from_str(&s1.text().await.unwrap()).unwrap();
+        assert_eq!(s1_val["qr"], "https://login.weixin.qq.com/l/UUID_OLD");
+
+        // Wait until old pairing task is inside complete_web_login.
+        confirm_started.notified().await;
+
+        // User clicks Refresh QR -> spawns new pairing generation & cancels old task.
+        let s2 = client
+            .post(format!("{}/sessions/wc_pair/start", bridge_a.base_url()))
+            .bearer_auth(bridge_a.bearer_token())
+            .send()
+            .await
+            .unwrap();
+        let s2_val: Value = serde_json::from_str(&s2.text().await.unwrap()).unwrap();
+        assert_eq!(s2_val["status"], "pairing");
+        assert_eq!(
+            s2_val["qr"],
+            "https://login.weixin.qq.com/l/UUID_REFRESHED"
+        );
+
+        // Release old task's HTTP response; it must not persist credentials or clobber refreshed pairing.
+        confirm_release.notify_one();
+        tokio::time::sleep(Duration::from_millis(60)).await;
+
+        assert!(
+            load_persisted_session(&secrets_dir, "wc_pair")
+                .unwrap()
+                .is_none()
+        );
+        let st_text = client
+            .get(format!("{}/sessions/wc_pair/status", bridge_a.base_url()))
+            .bearer_auth(bridge_a.bearer_token())
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        let st_val: Value = serde_json::from_str(&st_text).unwrap();
+        assert_eq!(st_val["status"], "pairing");
+        assert_eq!(
+            st_val["qr"],
+            "https://login.weixin.qq.com/l/UUID_REFRESHED"
+        );
+
+        // Part B: Cancelled during Expired's fetch_login_uuid refresh.
+        let exp_hits = Arc::new(AtomicUsize::new(0));
+        let eh = Arc::clone(&exp_hits);
+        let refresh_started = Arc::new(tokio::sync::Notify::new());
+        let refresh_release = Arc::new(tokio::sync::Notify::new());
+        let rs = Arc::clone(&refresh_started);
+        let rr = Arc::clone(&refresh_release);
+
+        let app_b = Router::new()
+            .route(
+                "/jslogin",
+                axum_get(move || {
+                    let eh = Arc::clone(&eh);
+                    let rs = Arc::clone(&rs);
+                    let rr = Arc::clone(&rr);
+                    async move {
+                        let n = eh.fetch_add(1, Ordering::SeqCst);
+                        if n == 0 {
+                            r#"window.QRLogin.code = 200; window.QRLogin.uuid = "UUID_EXP_1";"#
+                        } else {
+                            rs.notify_one();
+                            rr.notified().await;
+                            r#"window.QRLogin.code = 200; window.QRLogin.uuid = "UUID_STALE_REFRESH";"#
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/cgi-bin/mmwebwx-bin/login",
+                axum_get(|| async { "window.code=400;" }),
+            );
+
+        let mock_base_b = spawn_mock_wechat(app_b).await;
+        let bridge_b = BuiltInWeChatBridge::start(
+            secrets_dir.clone(),
+            WeChatUpstreamConfig::for_mock(&mock_base_b),
+        )
+        .await
+        .unwrap();
+
+        let _ = client
+            .post(format!("{}/sessions/wc_exp/start", bridge_b.base_url()))
+            .bearer_auth(bridge_b.bearer_token())
+            .send()
+            .await
+            .unwrap();
+
+        // Wait until Expired branch enters fetch_login_uuid.
+        refresh_started.notified().await;
+
+        // Logout cancels the pairing task while fetch_login_uuid is in-flight.
+        let lo = client
+            .post(format!("{}/sessions/wc_exp/logout", bridge_b.base_url()))
+            .bearer_auth(bridge_b.bearer_token())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(lo.status(), reqwest::StatusCode::OK);
+
+        refresh_release.notify_one();
+        tokio::time::sleep(Duration::from_millis(60)).await;
+
+        let st_b_text = client
+            .get(format!("{}/sessions/wc_exp/status", bridge_b.base_url()))
+            .bearer_auth(bridge_b.bearer_token())
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        let st_b: Value = serde_json::from_str(&st_b_text).unwrap();
+        assert_eq!(st_b["status"], "disconnected");
+    }
+
+    #[tokio::test]
+    async fn transient_start_sync_error_preserves_disk_session_for_subsequent_reconnect() {
+        let tmp = TempDir::new().unwrap();
+        let secrets_dir = tmp.path().join("wechat-secrets");
+
+        let sync_attempts = Arc::new(AtomicUsize::new(0));
+        let sa = Arc::clone(&sync_attempts);
+
+        let app = Router::new()
+            .route(
+                "/jslogin",
+                axum_get(|| async {
+                    r#"window.QRLogin.code = 200; window.QRLogin.uuid = "UUID_SHOULD_ONLY_ON_REJECT";"#
+                }),
+            )
+            .route(
+                "/cgi-bin/mmwebwx-bin/login",
+                axum_get(|| async {
+                    tokio::time::sleep(Duration::from_millis(40)).await;
+                    "window.code=408;"
+                }),
+            )
+            .route(
+                "/cgi-bin/mmwebwx-bin/webwxsync",
+                axum_post(move || {
+                    let sa = Arc::clone(&sa);
+                    async move {
+                        let attempt = sa.fetch_add(1, Ordering::SeqCst);
+                        match attempt {
+                            // 1st attempt: transient HTTP 502 -> must preserve disk session!
+                            0 => (
+                                StatusCode::BAD_GATEWAY,
+                                Json(json!({ "error": "upstream gateway blip" })),
+                            )
+                                .into_response(),
+                            // 2nd attempt: transient error cleared -> reconnect succeeds!
+                            1 => Json(json!({
+                                "BaseResponse": { "Ret": 0, "ErrMsg": "" },
+                                "SyncKey": { "Count": 1, "List": [{ "Key": 1, "Val": 102 }] },
+                                "AddMsgList": []
+                            }))
+                            .into_response(),
+                            // 3rd attempt (different account): definitive LoggedOut 1101 -> deletes disk session & starts QR pairing.
+                            _ => Json(json!({
+                                "BaseResponse": { "Ret": 1101, "ErrMsg": "Logged out" }
+                            }))
+                            .into_response(),
+                        }
+                    }
+                }),
+            );
+
+        let mock_base = spawn_mock_wechat(app).await;
+        save_persisted_session(&secrets_dir, "wc_retry", &sample_active_session(&mock_base, 100))
+            .unwrap();
+        save_persisted_session(&secrets_dir, "wc_rejected", &sample_active_session(&mock_base, 100))
+            .unwrap();
+
+        let bridge = BuiltInWeChatBridge::start(
+            secrets_dir.clone(),
+            WeChatUpstreamConfig::for_mock(&mock_base),
+        )
+        .await
+        .unwrap();
+
+        let client = reqwest::Client::new();
+
+        // 1. First start hits transient HTTP 502 -> returns error, disk session MUST remain intact.
+        let r1 = client
+            .post(format!("{}/sessions/wc_retry/start", bridge.base_url()))
+            .bearer_auth(bridge.bearer_token())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r1.status(), reqwest::StatusCode::OK);
+        let v1: Value = serde_json::from_str(&r1.text().await.unwrap()).unwrap();
+        assert_eq!(v1["status"], "error");
+        assert!(
+            load_persisted_session(&secrets_dir, "wc_retry")
+                .unwrap()
+                .is_some(),
+            "transient network/HTTP failure must NOT delete persisted session"
+        );
+
+        // 2. Second start once transient error clears -> reconnects directly from preserved disk session!
+        let r2 = client
+            .post(format!("{}/sessions/wc_retry/start", bridge.base_url()))
+            .bearer_auth(bridge.bearer_token())
+            .send()
+            .await
+            .unwrap();
+        let v2: Value = serde_json::from_str(&r2.text().await.unwrap()).unwrap();
+        assert_eq!(v2["status"], "connected");
+
+        // 3. Definitive LoggedOut (1101) rejection DOES delete disk session and falls through to QR pairing.
+        let r3 = client
+            .post(format!("{}/sessions/wc_rejected/start", bridge.base_url()))
+            .bearer_auth(bridge.bearer_token())
+            .send()
+            .await
+            .unwrap();
+        let v3: Value = serde_json::from_str(&r3.text().await.unwrap()).unwrap();
+        assert_eq!(v3["status"], "pairing");
+        assert!(
+            load_persisted_session(&secrets_dir, "wc_rejected")
+                .unwrap()
+                .is_none(),
+            "definitive LoggedOut rejection should clear persisted session"
+        );
+    }
+
+    #[tokio::test]
+    async fn fallback_login_host_is_used_for_subsequent_login_polling() {
+        let tmp = TempDir::new().unwrap();
+        let secrets_dir = tmp.path().join("wechat-secrets");
+
+        let primary_poll_hits = Arc::new(AtomicUsize::new(0));
+        let pph = Arc::clone(&primary_poll_hits);
+        let primary_app = Router::new()
+            .route(
+                "/jslogin",
+                axum_get(|| async { (StatusCode::INTERNAL_SERVER_ERROR, "primary down") }),
+            )
+            .route(
+                "/cgi-bin/mmwebwx-bin/login",
+                axum_get(move || {
+                    let pph = Arc::clone(&pph);
+                    async move {
+                        pph.fetch_add(1, Ordering::SeqCst);
+                        (StatusCode::INTERNAL_SERVER_ERROR, "wrong host")
+                    }
+                }),
+            );
+        let primary_base = spawn_mock_wechat(primary_app).await;
+
+        let fallback_poll_hits = Arc::new(AtomicUsize::new(0));
+        let fph = Arc::clone(&fallback_poll_hits);
+        let fallback_base_holder: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
+        let fbh = Arc::clone(&fallback_base_holder);
+
+        let fallback_app = Router::new()
+            .route(
+                "/jslogin",
+                axum_get(|| async {
+                    r#"window.QRLogin.code = 200; window.QRLogin.uuid = "UUID_FROM_FALLBACK";"#
+                }),
+            )
+            .route(
+                "/cgi-bin/mmwebwx-bin/login",
+                axum_get(move |AxumQuery(q): AxumQuery<HashMap<String, String>>| {
+                    let fph = Arc::clone(&fph);
+                    let fbh = Arc::clone(&fbh);
+                    async move {
+                        fph.fetch_add(1, Ordering::SeqCst);
+                        assert_eq!(q.get("uuid").map(String::as_str), Some("UUID_FROM_FALLBACK"));
+                        let base = fbh.lock().unwrap().clone();
+                        format!(
+                            r#"window.code=200;window.redirect_uri="{base}/cgi-bin/mmwebwx-bin/webwxnewloginpage?ticket=fb";"#
+                        )
+                    }
+                }),
+            )
+            .route(
+                "/cgi-bin/mmwebwx-bin/webwxnewloginpage",
+                axum_get(|| async {
+                    r#"<error><ret>0</ret><message></message><skey>@crypt_fb</skey><wxsid>sid_fb</wxsid><wxuin>777</wxuin><pass_ticket>pt_fb</pass_ticket></error>"#
+                }),
+            )
+            .route(
+                "/cgi-bin/mmwebwx-bin/webwxinit",
+                axum_post(|| async {
+                    Json(json!({
+                        "BaseResponse": { "Ret": 0, "ErrMsg": "" },
+                        "User": { "UserName": "@fb_user", "NickName": "Fallback User" },
+                        "SyncKey": { "Count": 1, "List": [{ "Key": 1, "Val": 1 }] },
+                        "ContactList": []
+                    }))
+                }),
+            )
+            .route(
+                "/cgi-bin/mmwebwx-bin/webwxstatusnotify",
+                axum_post(|| async { Json(json!({ "BaseResponse": { "Ret": 0 } })) }),
+            )
+            .route(
+                "/cgi-bin/mmwebwx-bin/webwxgetcontact",
+                axum_get(|| async { Json(json!({ "BaseResponse": { "Ret": 0 }, "MemberList": [] })) }),
+            );
+        let fallback_base = spawn_mock_wechat(fallback_app).await;
+        *fallback_base_holder.lock().unwrap() = fallback_base.clone();
+
+        let mut upstream = WeChatUpstreamConfig::for_mock(&primary_base);
+        upstream.fallback_login_base = Some(fallback_base.clone());
+
+        let bridge = BuiltInWeChatBridge::start(secrets_dir, upstream)
+            .await
+            .unwrap();
+
+        let client = reqwest::Client::new();
+        let start = client
+            .post(format!("{}/sessions/wc_fb/start", bridge.base_url()))
+            .bearer_auth(bridge.bearer_token())
+            .send()
+            .await
+            .unwrap();
+        let start_val: Value = serde_json::from_str(&start.text().await.unwrap()).unwrap();
+        assert_eq!(
+            start_val["qr"],
+            "https://login.weixin.qq.com/l/UUID_FROM_FALLBACK"
+        );
+
+        let mut connected = false;
+        for _ in 0..40 {
+            let st_text = client
+                .get(format!("{}/sessions/wc_fb/status", bridge.base_url()))
+                .bearer_auth(bridge.bearer_token())
+                .send()
+                .await
+                .unwrap()
+                .text()
+                .await
+                .unwrap();
+            let st: Value = serde_json::from_str(&st_text).unwrap();
+            if st["status"] == "connected" {
+                assert_eq!(st["display_name"], "Fallback User");
+                connected = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(connected, "expected fallback login host polling to connect");
+        assert_eq!(primary_poll_hits.load(Ordering::SeqCst), 0);
+        assert!(fallback_poll_hits.load(Ordering::SeqCst) >= 1);
+    }
+
+    #[tokio::test]
+    async fn sync_prefers_sync_key_over_sync_check_key_and_falls_back_when_empty() {
+        let step = Arc::new(AtomicUsize::new(0));
+        let st = Arc::clone(&step);
+
+        let app = Router::new().route(
+            "/cgi-bin/mmwebwx-bin/webwxsync",
+            axum_post(move || {
+                let st = Arc::clone(&st);
+                async move {
+                    match st.fetch_add(1, Ordering::SeqCst) {
+                        // Both present: must prefer SyncKey (200) over SyncCheckKey (199).
+                        0 => Json(json!({
+                            "BaseResponse": { "Ret": 0, "ErrMsg": "" },
+                            "SyncKey": { "Count": 1, "List": [{ "Key": 1, "Val": 200 }] },
+                            "SyncCheckKey": { "Count": 1, "List": [{ "Key": 1, "Val": 199 }] },
+                            "AddMsgList": []
+                        })),
+                        // SyncKey empty: must fall back to SyncCheckKey (205).
+                        1 => Json(json!({
+                            "BaseResponse": { "Ret": 0, "ErrMsg": "" },
+                            "SyncKey": { "Count": 0, "List": [] },
+                            "SyncCheckKey": { "Count": 1, "List": [{ "Key": 1, "Val": 205 }] },
+                            "AddMsgList": []
+                        })),
+                        // SyncKey missing: must fall back to SyncCheckKey (210).
+                        _ => Json(json!({
+                            "BaseResponse": { "Ret": 0, "ErrMsg": "" },
+                            "SyncCheckKey": { "Count": 1, "List": [{ "Key": 1, "Val": 210 }] },
+                            "AddMsgList": []
+                        })),
+                    }
+                }
+            }),
+        );
+
+        let mock_base = spawn_mock_wechat(app).await;
+        let http = reqwest::Client::new();
+        let mut session = sample_active_session(&mock_base, 100);
+
+        let out1 = sync_active_session(&http, &mut session).await.ok().unwrap();
+        assert_eq!(session.sync_key["List"][0]["Val"], 200);
+        assert_eq!(out1.new_sync_key.unwrap()["List"][0]["Val"], 200);
+
+        let out2 = sync_active_session(&http, &mut session).await.ok().unwrap();
+        assert_eq!(session.sync_key["List"][0]["Val"], 205);
+        assert_eq!(out2.new_sync_key.unwrap()["List"][0]["Val"], 205);
+
+        let out3 = sync_active_session(&http, &mut session).await.ok().unwrap();
+        assert_eq!(session.sync_key["List"][0]["Val"], 210);
+        assert_eq!(out3.new_sync_key.unwrap()["List"][0]["Val"], 210);
     }
 }
