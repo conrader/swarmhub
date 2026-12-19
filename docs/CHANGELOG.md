@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.8.235 (build 269)
+
+- Adds 60fps hardware-accelerated H.264 Browser Box streaming in the native macOS viewer using VideoToolbox (`AVSampleBufferDisplayLayer`) with low-latency binary RFB mouse, scroll, keyboard, clipboard, and resize input.
+- Adds the Browser Box H.264 Annex-B streaming bridge and RFB-backed control endpoint in the workspace server and container stack, with automatic transparent fallback to the existing VNC viewer when H.264 streaming is unavailable or fails to deliver frames.
+- Pairs with workspace server 0.2.142.
+
 ## 0.8.234 (build 268)
 
 - Adds in-app AI CLI version checking and safe in-place updates for Antigravity (`agy`), Codex (`codex`), and Claude (`claude`) across the workspace server, first-run "Your AIs" setup, and workspace settings without interrupting active bot sessions.
