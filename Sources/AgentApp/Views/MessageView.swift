@@ -77,6 +77,8 @@ struct MessageRowView: View, @MainActor Equatable {
     let repliedRevision: Int
     let answerMessage: ChatMessage?
     let answerRevision: Int
+    let receiptAnswerMessage: ChatMessage?
+    let receiptAnswerRevision: Int
     var isAfterLatestReply = false
     let onJump: ((UUID) -> Void)?
     var isHighlighted = false
@@ -89,6 +91,13 @@ struct MessageRowView: View, @MainActor Equatable {
     var proposals: [HerdrCreationProposal]
     var isLastShown = false
     var botName: String = "your bot"
+    let coalescedMessages: [ChatMessage]
+    let coalescedRevisions: [Int]
+    let coalescedAnswerMessages: [ChatMessage]
+    let coalescedAnswerRevisions: [Int]
+    let hasFollowingAssistantReply: Bool
+    let coalescedFindMatchesByID: [UUID: [ChatFindMatches.Match]]
+    let currentFindMatch: ChatFindMatches.Match?
 
     @State private var showingReactions = false
     @State private var hovering = false
@@ -105,6 +114,7 @@ struct MessageRowView: View, @MainActor Equatable {
         message: ChatMessage,
         repliedMessage: ChatMessage? = nil,
         answerMessage: ChatMessage? = nil,
+        receiptAnswerMessage: ChatMessage? = nil,
         isAfterLatestReply: Bool = false,
         onJump: ((UUID) -> Void)? = nil,
         isHighlighted: Bool = false,
@@ -116,7 +126,12 @@ struct MessageRowView: View, @MainActor Equatable {
         reviewBot: Bot? = nil,
         proposals: [HerdrCreationProposal] = [],
         isLastShown: Bool = false,
-        botName: String = "your bot"
+        botName: String = "your bot",
+        coalescedMessages: [ChatMessage] = [],
+        coalescedAnswerMessages: [ChatMessage] = [],
+        hasFollowingAssistantReply: Bool = false,
+        coalescedFindMatchesByID: [UUID: [ChatFindMatches.Match]] = [:],
+        currentFindMatch: ChatFindMatches.Match? = nil
     ) {
         self.message = message
         self.messageRevision = message.contentRevision
@@ -124,6 +139,8 @@ struct MessageRowView: View, @MainActor Equatable {
         self.repliedRevision = repliedMessage?.contentRevision ?? 0
         self.answerMessage = answerMessage
         self.answerRevision = answerMessage?.contentRevision ?? 0
+        self.receiptAnswerMessage = receiptAnswerMessage
+        self.receiptAnswerRevision = receiptAnswerMessage?.contentRevision ?? 0
         self.isAfterLatestReply = isAfterLatestReply
         self.onJump = onJump
         self.isHighlighted = isHighlighted
@@ -136,6 +153,13 @@ struct MessageRowView: View, @MainActor Equatable {
         self.proposals = proposals
         self.isLastShown = isLastShown
         self.botName = botName
+        self.coalescedMessages = coalescedMessages
+        self.coalescedRevisions = coalescedMessages.map(\.contentRevision)
+        self.coalescedAnswerMessages = coalescedAnswerMessages
+        self.coalescedAnswerRevisions = coalescedAnswerMessages.map(\.contentRevision)
+        self.hasFollowingAssistantReply = hasFollowingAssistantReply
+        self.coalescedFindMatchesByID = coalescedFindMatchesByID
+        self.currentFindMatch = currentFindMatch
     }
 
     static func == (lhs: Self, rhs: Self) -> Bool {
@@ -145,6 +169,8 @@ struct MessageRowView: View, @MainActor Equatable {
             && lhs.repliedRevision == rhs.repliedRevision
             && lhs.answerMessage?.id == rhs.answerMessage?.id
             && lhs.answerRevision == rhs.answerRevision
+            && lhs.receiptAnswerMessage?.id == rhs.receiptAnswerMessage?.id
+            && lhs.receiptAnswerRevision == rhs.receiptAnswerRevision
             && lhs.isAfterLatestReply == rhs.isAfterLatestReply
             && lhs.isHighlighted == rhs.isHighlighted
             && lhs.stepsExpanded == rhs.stepsExpanded
@@ -155,6 +181,13 @@ struct MessageRowView: View, @MainActor Equatable {
             && lhs.proposals == rhs.proposals
             && lhs.isLastShown == rhs.isLastShown
             && lhs.botName == rhs.botName
+            && lhs.coalescedMessages.map(\.id) == rhs.coalescedMessages.map(\.id)
+            && lhs.coalescedRevisions == rhs.coalescedRevisions
+            && lhs.coalescedAnswerMessages.map(\.id) == rhs.coalescedAnswerMessages.map(\.id)
+            && lhs.coalescedAnswerRevisions == rhs.coalescedAnswerRevisions
+            && lhs.hasFollowingAssistantReply == rhs.hasFollowingAssistantReply
+            && lhs.coalescedFindMatchesByID == rhs.coalescedFindMatchesByID
+            && lhs.currentFindMatch == rhs.currentFindMatch
     }
 
     private var userBubbleFill: AnyShapeStyle {
@@ -180,12 +213,14 @@ struct MessageRowView: View, @MainActor Equatable {
         message.role == .user && (
             isAfterLatestReply
             || isLastShown
-            || message.isQueuedUserMessage
-            || message.isHeldForBurst
-            || message.failedSteerRecipient != nil
-            || message.metadata[TurnKey.deliveryRetryTarget] != nil
-            || message.metadata[SteerKey.steer] != nil
-            || message.metadata[SteerKey.correction] != nil
+            || allOutgoingMessages.contains { msg in
+                msg.isQueuedUserMessage
+                || msg.isHeldForBurst
+                || msg.failedSteerRecipient != nil
+                || msg.metadata[TurnKey.deliveryRetryTarget] != nil
+                || msg.metadata[SteerKey.steer] != nil
+                || msg.metadata[SteerKey.correction] != nil
+            }
         )
     }
 
@@ -273,7 +308,8 @@ struct MessageRowView: View, @MainActor Equatable {
                         Spacer(minLength: 4)
                     }
                 }
-                if !message.attachments.isEmpty { AttachmentThumbnails(attachments: message.attachments) }
+                let displayedAttachments = coalescedMessages.isEmpty ? message.attachments : allOutgoingMessages.flatMap(\.attachments)
+                if !displayedAttachments.isEmpty { AttachmentThumbnails(attachments: displayedAttachments) }
                 if let exchange = BotExchangeInfo(message: message) {
                     BotExchangeCard(info: exchange)
                 } else if showsQueue {
@@ -295,6 +331,7 @@ struct MessageRowView: View, @MainActor Equatable {
                 if mightHaveLiveUserStatus {
                     MessageLiveStatusSection(
                         message: message,
+                        allOutgoingMessages: allOutgoingMessages,
                         knownConversation: knownConversation,
                         mine: mine,
                         answerMessage: answerMessage,
@@ -348,10 +385,12 @@ struct MessageRowView: View, @MainActor Equatable {
             }
             .frame(maxWidth: .infinity, alignment: mine ? .trailing : .leading)
             .padding(.top, showsQueue ? 3 : mine ? 14 : 9)
-            .padding(.bottom, showsQueue ? 3 : 24)
+            .padding(.bottom, (showsQueue && !mine) ? 3 : 24)
             .overlay(alignment: mine ? .bottomTrailing : .bottomLeading) {
                 if revealed && offersActions && !showsQueue && !message.isHeldForBurst {
                     actions.focused($actionsFocused)
+                } else if let receipt = outgoingReceipt {
+                    outgoingTimestampAndReceipt(receipt)
                 }
             }
             .contentShape(Rectangle())
@@ -401,9 +440,39 @@ struct MessageRowView: View, @MainActor Equatable {
 
     private var showsHeading: Bool { message.role == .assistant && (author != nil || showsRemovedAuthor) }
 
+    private var allOutgoingMessages: [ChatMessage] {
+        coalescedMessages.isEmpty ? [message] : [message] + coalescedMessages
+    }
+
+    private var latestOutgoingMessage: ChatMessage {
+        coalescedMessages.last ?? message
+    }
+
+    private var outgoingReceipt: OutgoingMessageReceipt? {
+        guard mine else { return nil }
+        var answersByQuestion: [UUID: ChatMessage] = [:]
+        if let leadAnswer = receiptAnswerMessage ?? answerMessage {
+            answersByQuestion[message.id] = leadAnswer
+        }
+        for answer in coalescedAnswerMessages {
+            for questionID in answer.answeredQuestionIDs where answersByQuestion[questionID] == nil {
+                answersByQuestion[questionID] = answer
+            }
+            if let forUser = answer.metadata[TurnKey.forUser].flatMap(UUID.init(uuidString:)),
+               answersByQuestion[forUser] == nil {
+                answersByQuestion[forUser] = answer
+            }
+        }
+        return OutgoingMessageReceipt.resolve(
+            for: allOutgoingMessages,
+            answerByQuestionID: answersByQuestion,
+            hasFollowingAssistantReply: hasFollowingAssistantReply
+        )
+    }
+
     /// A reply that continued after the person's follow-ups sits below them, so it shows when it continued, not when
     /// its turn started.
-    private var shownDate: Date { MessageActionTimestamp.shownDate(for: message) }
+    private var shownDate: Date { MessageActionTimestamp.shownDate(for: mine ? latestOutgoingMessage : message) }
 
     private var timestampFormat: Date.FormatStyle {
         MessageActionTimestamp.formatStyle(for: shownDate)
@@ -440,13 +509,35 @@ struct MessageRowView: View, @MainActor Equatable {
     }
 
     private var actionTimestamp: some View {
-        Text(shownDate, format: timestampFormat)
-            .font(.caption2.monospacedDigit())
-            .foregroundStyle(AppColor.secondaryText)
-            .lineLimit(1)
-            .fixedSize()
-            .help(MessageActionTimestamp.tooltip(for: shownDate))
-            .accessibilityIdentifier("message.actionTimestamp")
+        HStack(spacing: 4) {
+            Text(shownDate, format: timestampFormat)
+                .font(.caption2.monospacedDigit())
+                .foregroundStyle(AppColor.secondaryText)
+                .lineLimit(1)
+                .fixedSize()
+                .help(MessageActionTimestamp.tooltip(for: shownDate))
+                .accessibilityIdentifier("message.actionTimestamp")
+            if let receipt = outgoingReceipt {
+                OutgoingReceiptView(receipt: receipt)
+                    .equatable()
+            }
+        }
+    }
+
+    private func outgoingTimestampAndReceipt(_ receipt: OutgoingMessageReceipt) -> some View {
+        HStack(spacing: 4) {
+            Text(shownDate, format: timestampFormat)
+                .font(.caption2.monospacedDigit())
+                .foregroundStyle(AppColor.secondaryText)
+                .lineLimit(1)
+                .fixedSize()
+                .help(MessageActionTimestamp.tooltip(for: shownDate))
+            OutgoingReceiptView(receipt: receipt)
+                .equatable()
+        }
+        .padding(.bottom, 4)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("message.outgoingReceiptRow")
     }
 
     private var actionButtons: some View {
@@ -536,10 +627,25 @@ struct MessageRowView: View, @MainActor Equatable {
             if let helper = message.metadata[HelperGuidanceKey.helper] {
                 Label("Guidance for " + helper, systemImage: "arrow.turn.down.right").font(.caption).foregroundStyle(.secondary)
             }
-            if !message.content.isEmpty {
+            let textSegments = allOutgoingMessages.filter { !$0.content.isEmpty }
+            if !textSegments.isEmpty {
                 let style = UserBubbleStyle(message)
                 let bubble = style.shape
-                MessageBubbleLayout { UserMessageText(projection: message.userText) }
+                Group {
+                    if textSegments.count == 1, let single = textSegments.first {
+                        MessageBubbleLayout { UserMessageText(projection: single.userText) }
+                    } else {
+                        VStack(alignment: .leading, spacing: 6) {
+                            ForEach(textSegments) { segment in
+                                MessageBubbleLayout { UserMessageText(projection: segment.userText) }
+                                    .chatFindRow(segment.id,
+                                                 matches: coalescedFindMatchesByID[segment.id],
+                                                 current: currentFindMatch,
+                                                 deferText: false)
+                            }
+                        }
+                    }
+                }
                     .font(.system(size: ReadingMetrics.typeSize)).lineSpacing(4)
                     .padding(.horizontal, 14).padding(.vertical, 10)
                     .background(userBubbleFill, in: bubble)
@@ -586,6 +692,7 @@ private struct MessageSteerCaptionBody: View {
 
 private struct MessageLiveStatusSection: View {
     @ObservedObject var message: ChatMessage
+    var allOutgoingMessages: [ChatMessage] = []
     let knownConversation: (any Conversation)?
     let mine: Bool
     let answerMessage: ChatMessage?
@@ -594,7 +701,9 @@ private struct MessageLiveStatusSection: View {
 
     var body: some View {
         StoreAware { relay in
-            MessageLiveStatusSectionBody(store: relay.store, message: message, knownConversation: knownConversation,
+            MessageLiveStatusSectionBody(store: relay.store, message: message,
+                                         allOutgoingMessages: allOutgoingMessages.isEmpty ? [message] : allOutgoingMessages,
+                                         knownConversation: knownConversation,
                                          mine: mine, answerMessage: answerMessage, showsWaitingForAnswer: showsWaitingForAnswer, onJump: onJump)
         }
     }
@@ -603,6 +712,7 @@ private struct MessageLiveStatusSection: View {
 private struct MessageLiveStatusSectionBody: View {
     let store: AppStore
     @ObservedObject var message: ChatMessage
+    let allOutgoingMessages: [ChatMessage]
     let knownConversation: (any Conversation)?
     let mine: Bool
     let answerMessage: ChatMessage?
@@ -610,15 +720,20 @@ private struct MessageLiveStatusSectionBody: View {
     let onJump: ((UUID) -> Void)?
 
     var body: some View {
-        let canSendAsNext = store.canSendAsNextMessage(message, in: knownConversation)
-        let showsLiveDelivery = HerdrMessageDelivery(message)?.queuedTranscriptLine == nil
-            && store.deliveryStatusLine(for: message, now: store.now()) != nil
-        let heldBurstBot = store.heldBurstBot(forLastRow: message)
+        let now = store.now()
+        let liveDeliveryTarget = allOutgoingMessages.reversed().first { msg in
+            HerdrMessageDelivery(msg)?.queuedTranscriptLine == nil
+                && store.deliveryStatusLine(for: msg, now: now) != nil
+        }
+        let showsLiveDelivery = liveDeliveryTarget != nil
+        let heldBurstBot = allOutgoingMessages.reversed().compactMap { store.heldBurstBot(forLastRow: $0) }.first
+        let retryRow = allOutgoingMessages.reversed().compactMap { store.idempotentRetryRow(for: $0, in: knownConversation) }.first
+        let sendAsNextTarget = allOutgoingMessages.reversed().first { store.canSendAsNextMessage($0, in: knownConversation) }
         if showsLiveDelivery || heldBurstBot != nil {
             HStack(spacing: 6) {
-                if showsLiveDelivery {
+                if let deliveryMessage = liveDeliveryTarget {
                     TimelineView(.periodic(from: .now, by: 1)) { context in
-                        Text(store.deliveryStatusLine(for: message, now: context.date) ?? "")
+                        Text(store.deliveryStatusLine(for: deliveryMessage, now: context.date) ?? "")
                             .font(.caption2).foregroundStyle(.secondary).monospacedDigit()
                     }
                 }
@@ -662,12 +777,12 @@ private struct MessageLiveStatusSectionBody: View {
                 .foregroundStyle(.tertiary)
                 .accessibilityIdentifier("message.waitingForAnswer")
         }
-        if let retry = store.idempotentRetryRow(for: message, in: knownConversation) {
+        if let retry = retryRow {
             Button("Retry") { store.retry(retry) }
                 .controlSize(.small)
                 .accessibilityIdentifier("message.delivery.retry")
-        } else if canSendAsNext {
-            Button(store.resendTitle(for: message)) { store.sendAsNextMessage(message) }
+        } else if let target = sendAsNextTarget {
+            Button(store.resendTitle(for: target)) { store.sendAsNextMessage(target) }
                 .controlSize(.small).help("Sends this text as a normal message once the current answer ends")
         }
     }

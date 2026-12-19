@@ -41,6 +41,11 @@ extension ChatMessage {
         // The first positive roster can confirm admission before the POST returns.
         if workspaceConfirmedAt == nil { workspaceConfirmedAt = .now }
         workspaceStatus = status
+        if status.state == "working" {
+            markReceiptRead()
+        } else if status.state == "steer_accepted" {
+            markReceiptDelivered()
+        }
         if workspaceLine != status.text { workspaceLine = status.text }
     }
 }
@@ -76,6 +81,7 @@ extension AppStore {
                    matches.count == 1, let status = matches.first, !status.final, !status.revision.isEmpty {
                     user.projectWorkspaceStatus(status, task: status.taskId, bot: bot.id, server: server.id,
                                                 started: started, awaitingTask: true)
+                    propagateReceiptToBurstPeers(of: user, in: bot)
                     continue
                 }
                 guard let key = user.metadata[Self.herdrTaskIDKey], key.hasPrefix(server.id + ":"),
@@ -83,6 +89,7 @@ extension AppStore {
                       user.metadata[Submission.server] == nil || matchesSubmission(user, server: server),
                       byTask[task] != nil || user.workspaceStatus != nil else { continue }
                 user.projectWorkspaceStatus(byTask[task]?.first, task: task, bot: bot.id, server: server.id, started: started)
+                propagateReceiptToBurstPeers(of: user, in: bot)
             }
         }
     }
@@ -102,6 +109,7 @@ extension AppStore {
         captureAttachments(user, readers: [bot.id])
         pinSubmission(user, bot: bot)
         user.metadata[SteerKey.steer] = "sent"
+        stampOutgoingBubbleGroupIfUnread(user, in: bot)
         bot.messages.append(user)
         guard saveNow() == nil else { bot.messages.removeAll { $0 === user }; return false }
         turns.inFlightSteers.insert(user.id)

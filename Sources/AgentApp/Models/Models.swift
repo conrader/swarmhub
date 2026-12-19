@@ -180,8 +180,23 @@ final class ChatMessage: ObservableObject, Identifiable, Codable {
     private(set) var contentRevision: Int = 0
     // Transient receipt state never enters the transcript, model context or journal.
     @Published var workspaceLine: String?
-    var workspaceStatus: HerdrClient.TaskStatus?
-    var workspaceConfirmedAt: ContinuousClock.Instant?
+    var workspaceStatus: HerdrClient.TaskStatus? {
+        didSet {
+            guard oldValue?.state != workspaceStatus?.state
+                || (oldValue == nil) != (workspaceStatus == nil) else { return }
+            contentRevision &+= 1
+            objectWillChange.send()
+            if role == .user { structureDidChange.send() }
+        }
+    }
+    var workspaceConfirmedAt: ContinuousClock.Instant? {
+        didSet {
+            guard (oldValue == nil) != (workspaceConfirmedAt == nil) else { return }
+            contentRevision &+= 1
+            objectWillChange.send()
+            if role == .user { structureDidChange.send() }
+        }
+    }
     var workspaceRead: ContinuousClock.Instant?
     var workspaceTimerArmed = false
     var workspaceRetired = false
@@ -198,6 +213,7 @@ final class ChatMessage: ObservableObject, Identifiable, Codable {
             if role == .user && oldValue != content { retireWorkspaceStatus() }
             if role == .assistant && !content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 workspaceQuestion?.retireWorkspaceStatus()
+                workspaceQuestion?.markReceiptRead()
             }
             savedCache = nil
             renderedReply = nil
@@ -206,7 +222,9 @@ final class ChatMessage: ObservableObject, Identifiable, Codable {
             mediaDidChange.send()
             updateQueuedPlaceholderVisibility()
             if role != .user, attachments.isEmpty,
-               SilentReply.isSilent(oldValue) != isSilent || metadata[TurnWaitCopy.key] == "line" {
+               SilentReply.isSilent(oldValue) != isSilent
+                || metadata[TurnWaitCopy.key] == "line"
+                || (role == .assistant && oldValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty) {
                 structureDidChange.send()
             }
         }
@@ -251,7 +269,19 @@ final class ChatMessage: ObservableObject, Identifiable, Codable {
             contentRevision &+= 1
             historyPlacement = TranscriptHistory.placement(in: metadata)
             updateQueuedPlaceholderVisibility()
-            if oldValue[TurnWaitCopy.key] != metadata[TurnWaitCopy.key] { structureDidChange.send() }
+            if oldValue[TurnWaitCopy.key] != metadata[TurnWaitCopy.key]
+                || oldValue[OutgoingMessageReceipt.deliveredKey] != metadata[OutgoingMessageReceipt.deliveredKey]
+                || oldValue[OutgoingMessageReceipt.readKey] != metadata[OutgoingMessageReceipt.readKey]
+                || oldValue[OutgoingMessageReceipt.attachedToKey] != metadata[OutgoingMessageReceipt.attachedToKey]
+                || oldValue[SteerKey.steer] != metadata[SteerKey.steer]
+                || oldValue[AppStore.herdrTaskIDKey] != metadata[AppStore.herdrTaskIDKey]
+                || oldValue[HerdrMessageDelivery.key] != metadata[HerdrMessageDelivery.key]
+                || oldValue[AppStore.Submission.problem] != metadata[AppStore.Submission.problem]
+                || oldValue["herdrJournal"] != metadata["herdrJournal"]
+                || oldValue[TurnKey.agent] != metadata[TurnKey.agent]
+                || oldValue["sharedWorkspaceQuestionIDs"] != metadata["sharedWorkspaceQuestionIDs"] {
+                structureDidChange.send()
+            }
         }
     }
     @Published var reactions: [String] { didSet { savedCache = nil } }
@@ -272,6 +302,7 @@ final class ChatMessage: ObservableObject, Identifiable, Codable {
             savedCache = nil
             contentRevision &+= 1
             updateQueuedPlaceholderVisibility()
+            if oldValue != turnState { structureDidChange.send() }
         }
     }
     @Published var runSummary: RunSummary? { didSet { savedCache = nil } }

@@ -209,6 +209,7 @@ extension AppStore {
                 try await activeBackend.steer(sessionID: sessionID, text: value, files: files)
                 state = .sent
                 message.metadata[SteerKey.steer] = "delivered"
+                message.markReceiptDelivered()
                 if let bot = conversation as? Bot, let goalID, message.metadata[GoalKey.amendment] == goalID.uuidString, bot.goal?.id == goalID, bot.goal?.state.active == true {
                     bot.goal?.objective += "\nFollow-up: " + value + files.map { "\nAttached file: " + $0.name }.joined()
                 }
@@ -348,6 +349,9 @@ extension AppStore {
     func continueAfterSteer(origin: ChatMessage, row: ChatMessage) -> ChatMessage? {
         guard row.turnState != .stopped, var pending = turns.steers[origin.id] else { return nil }
         guard let anchor = pending.bubbles.last(where: { $0.metadata[SteerKey.steer] == "delivered" }) else { return nil }
+        for delivered in pending.bubbles where delivered.metadata[SteerKey.steer] == "delivered" {
+            delivered.markReceiptRead()
+        }
         pending.bubbles.removeAll { $0.metadata[SteerKey.steer] == "delivered" }
         turns.steers[origin.id] = pending.bubbles.isEmpty ? nil : pending
 

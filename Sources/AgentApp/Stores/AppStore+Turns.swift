@@ -72,6 +72,19 @@ extension AppStore {
             bot.objectWillChange.send()
         }
         let targetConversation: any Conversation = group as (any Conversation)? ?? bot
+        var markedTriggerDelivered = false
+        var markedTriggerRead = false
+        func markTriggerDeliveredOnce() {
+            guard !markedTriggerDelivered else { return }
+            markedTriggerDelivered = true
+            markTurnTriggerDelivered(for: assistant, in: targetConversation)
+        }
+        func markTriggerReadOnce() {
+            guard !markedTriggerRead else { return }
+            markedTriggerDelivered = true
+            markedTriggerRead = true
+            markTurnTriggerRead(for: assistant, in: targetConversation)
+        }
         var invalidateCardsOnFlush = false
         let buffer = TurnTextBuffer(interval: TurnTextBuffer.defaultInterval, flushFirstImmediately: true) { [weak self] info in
             if info.sidebarOrderMayChange { _ = self?.reconcileUncertainSteers(in: targetConversation) }
@@ -121,10 +134,16 @@ extension AppStore {
                 if row.metadata[TurnKey.agent] != agentStatus { row.metadata[TurnKey.agent] = agentStatus }
                 switch event {
                 case .token(let text):
+                    if !markedTriggerRead && !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        markTriggerReadOnce()
+                    }
                     buffer.receive(text, replacing: false, row: row, at: now())
                     autosaveIfDue()
                     continue
                 case .replace(let text) where earlierParts.isEmpty:
+                    if !markedTriggerRead && !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        markTriggerReadOnce()
+                    }
                     if pendingJournalCardInvalidation { invalidateCardsOnFlush = true }
                     buffer.receive(text, replacing: true, row: row, at: now())
                     autosaveIfDue()
@@ -196,6 +215,7 @@ extension AppStore {
                     addition.removeFirst(2)
                 }
                 if !addition.isEmpty {
+                    if !markedTriggerRead { markTriggerReadOnce() }
                     row.applyStreamedText(addition, replacing: false, at: now())
                 } else if row.content.isEmpty {
                     row.lastTextAt = nil
@@ -232,6 +252,15 @@ extension AppStore {
                         }
                     }
                 }
+                if let status = HerdrTurnStatus(code: value) {
+                    switch status {
+                    case .personSent, .delivered, .blocked:
+                        markTriggerDeliveredOnce()
+                    case .working, .finishing:
+                        markTriggerReadOnce()
+                    default: break
+                    }
+                }
                 if group == nil, let status = HerdrTurnStatus(code: value) {
                     switch status {
                     case .personQueued: updateHerdrDelivery(.queued, for: assistant, in: bot)
@@ -250,6 +279,7 @@ extension AppStore {
                 if herdrWaits(bot, in: group).waits != waited { objectWillChange.send() } else { chatChanged() }
             case .status(let value): if row.content.isEmpty { row.metadata["status"] = value }
             case .tool(let tool):
+                markTriggerReadOnce()
                 if tool.name == "_thinking", tool.phase == .progress { row.lastTextAt = nil }
                 let owner: ChatMessage
                 if tool.phase != .started, let part = earlierParts.first(where: { part in
@@ -263,6 +293,7 @@ extension AppStore {
                 if owner !== row, activity.current == nil { activity.finish(at: now()) }
                 if activity.total > 0 { owner.activity = activity; chatChanged() }
             case .steps(let steps):
+                if !steps.isEmpty { markTriggerReadOnce() }
                 if group == nil {
                     if steps.isEmpty {
                         if liveSteps[bot.id] != nil { liveSteps.removeValue(forKey: bot.id) }
@@ -309,6 +340,7 @@ extension AppStore {
                 }
             case .runActivity(let seconds, let tools): activitySummary = (seconds, tools)
             case .completed:
+                markTriggerReadOnce()
                 if let finalJournal {
                     assistant.metadata["herdrJournal"] = finalJournal
                     lookupCaches.invalidateServerCards()
@@ -521,6 +553,11 @@ extension AppStore {
             } else if outcome.state == .finished, herdrDelivery(for: assistant, in: bot) == .acknowledged {
                 updateHerdrDelivery(.delivered, for: assistant, in: bot)
             }
+            if outcome.state == .finished {
+                markTurnTriggerRead(for: assistant, in: conversation)
+            }
+        } else if conversation === bot, outcome.state == .finished {
+            markTurnTriggerRead(for: assistant, in: conversation)
         }
         if outcome.state == .finished, let herdr = activeBackend as? HerdrBackend,
            let correlation = herdr.takeReplyCorrelation(sessionID: turnSessionID(in: conversation, bot: bot)) {
@@ -577,6 +614,7 @@ extension AppStore {
                 deliveryRetryTarget: HerdrClient.DeliveryTarget.decode(assistant.metadata[TurnKey.deliveryRetryTarget])
             ))
             if !(activeBackend is HerdrBackend), isCurrent(token) {
+                markTurnTriggerDelivered(for: assistant, in: conversation)
                 let flags = try? await activeBackend.features()
                 setSteerAvailable(flags?.contains("run_steer") == true, token: token)
             }
@@ -585,6 +623,51 @@ extension AppStore {
         } catch let error as URLError where error.code == .cancelled && Task.isCancelled { end = .stoppedByUser
         } catch { end = .error(error) }
         return end
+    }
+
+    /// Marks the trigger message (plus any shared-reply questions and same-burst peers) as delivered (`✓✓`).
+    func markTurnTriggerDelivered(for assistant: ChatMessage, in conversation: any Conversation) {
+        if let user = trigger(of: assistant, in: conversation) {
+            user.markReceiptDelivered()
+            propagateReceiptToBurstPeers(of: user, in: conversation)
+        }
+        let shared = assistant.sharedWorkspaceQuestionIDs
+        if !shared.isEmpty {
+            let sharedSet = Set(shared)
+            for row in conversation.messages where row.role == .user && sharedSet.contains(row.id) {
+                row.markReceiptDelivered()
+            }
+        }
+    }
+
+    /// Marks the trigger message (plus any shared-reply questions and same-burst peers) as read (blue `✓✓`).
+    func markTurnTriggerRead(for assistant: ChatMessage, in conversation: any Conversation) {
+        if let user = trigger(of: assistant, in: conversation) {
+            user.markReceiptRead()
+            propagateReceiptToBurstPeers(of: user, in: conversation)
+        }
+        let shared = assistant.sharedWorkspaceQuestionIDs
+        if !shared.isEmpty {
+            let sharedSet = Set(shared)
+            for row in conversation.messages where row.role == .user && sharedSet.contains(row.id) {
+                row.markReceiptRead()
+            }
+        }
+    }
+
+    /// Propagates receipt metadata transitions across rows that share the same `QuickAckKey.held` burst submission.
+    func propagateReceiptToBurstPeers(of lead: ChatMessage, in conversation: any Conversation) {
+        guard let burstToken = lead.metadata[QuickAckKey.held], !burstToken.isEmpty else { return }
+        for peer in conversation.messages where peer !== lead && peer.role == .user && peer.metadata[QuickAckKey.held] == burstToken {
+            if let taskID = lead.metadata[Self.herdrTaskIDKey], peer.metadata[Self.herdrTaskIDKey] == nil {
+                peer.metadata[Self.herdrTaskIDKey] = taskID
+            }
+            if lead.metadata[OutgoingMessageReceipt.readKey] == "1" {
+                peer.markReceiptRead()
+            } else if lead.metadata[OutgoingMessageReceipt.deliveredKey] == "1" {
+                peer.markReceiptDelivered()
+            }
+        }
     }
 
     /// The session a turn names to its backend: the chat's own when it has one, else the bot's id.

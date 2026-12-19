@@ -120,10 +120,16 @@ struct PooledChatView: View {
             let box = store.herdrPolling.botBox(for: bot.id)
             return (box.presenceRevision, box.readiness, box.reading, box.helpersRevision)
         }() : nil
+        let _ = {
+            if bot.transcriptCache.onStructureChange == nil {
+                bot.transcriptCache.onStructureChange = { [weak bot] in bot?.objectWillChange.send() }
+            }
+        }()
         let queue = bot.transcriptCache.projection(bot.messages, revision: bot.historyRevision)
         let shown = queue.transcript
         let _ = (activeBox?.chatViewport = viewport)
         let _ = (activeBox?.messageSelection = selection)
+        let _ = (viewport.displayIDMap = queue.coalescedLeadByFollowerID)
         let _ = viewport.show(bot.id, order: queue.order, model: store.chatScroll, rows: shown, revision: bot.historyRevision)
         let commands = store.approvals(for: bot, in: nil, inboxes: approvalInboxes)
         let requests = store.pendingHerdrBots(for: bot)
@@ -434,26 +440,62 @@ private struct ChatTranscriptRows: View {
             }
             let answers = ChatView.answerMap(cached: queue.answerByQuestionID, tail: shown.suffix(4))
             let awaitingAnswerIDs = queue.awaitingAnswerIDs
+            let pageCoalescing = OutgoingBubbleCoalescer.project(page: page, from: queue.coalescing)
             if viewport.hasEarlier { HistoryPageButton(earlier: true, action: viewport.earlier) }
             let lastShownIndex = shown.isEmpty ? nil : shown.count - 1
             let botID = bot.id
             let botName = bot.name
             ForEach(Array(zip(page.indices, page)), id: \.1.id) { index, message in
-                MessageRowView(message: message, repliedMessage: message.replyToID.flatMap { id in queue.byID[id] },
-                               answerMessage: message.role == .user ? answers[message.id] : nil,
-                               isAfterLatestReply: awaitingAnswerIDs.contains(message.id),
-                               onJump: onJump,
-                               isHighlighted: messageHighlight.isHighlighted(message.id, in: botID),
-                               actionTarget: .bot(botID: botID), reply: { store.replyTo = message }, author: author(of: message),
-                               reviewBot: bot, proposals: inlineRequests[message.id] ?? [],
-                               isLastShown: index == lastShownIndex,
-                               botName: botName)
-                    .equatable()
-                    .id(message.id)
-                    .chatRow(message.id)
-                    .selectableMessage(message.id, in: selection)
-                    .chatFindRow(message.id, matches: matchesByRow[message.id], current: current,
-                                 deferText: viewport.isTextViewDeferred(at: index, id: message.id, lastShownIndex: lastShownIndex))
+                if !pageCoalescing.hiddenIDs.contains(message.id) {
+                    let followers = pageCoalescing.followersByLeadID[message.id] ?? []
+                    let groupIDs = followers.isEmpty ? [message.id] : [message.id] + followers.map(\.id)
+                    let effectiveLastShown = index == lastShownIndex
+                        || (lastShownIndex.map { shown[$0].id }.map { lastID in followers.contains { $0.id == lastID } } == true)
+                    let groupAnswerMessage: ChatMessage? = message.role == .user
+                        ? (answers[message.id] ?? followers.compactMap { answers[$0.id] }.first)
+                        : nil
+                    let leadReceiptAnswer = message.role == .user
+                        ? (queue.receiptAnswerByQuestionID[message.id] ?? answers[message.id])
+                        : nil
+                    let groupReceiptAnswers: [ChatMessage] = followers.compactMap {
+                        queue.receiptAnswerByQuestionID[$0.id] ?? answers[$0.id]
+                    }
+                    let groupHasFollowingReply = pageCoalescing.hasFollowingAssistantReplyByID.contains(message.id)
+                        || followers.contains { pageCoalescing.hasFollowingAssistantReplyByID.contains($0.id) }
+                    let groupHighlighted = groupIDs.contains { messageHighlight.isHighlighted($0, in: botID) }
+                    let groupProposals = followers.isEmpty
+                        ? (inlineRequests[message.id] ?? [])
+                        : groupIDs.flatMap { inlineRequests[$0] ?? [] }
+                    let groupAwaiting = awaitingAnswerIDs.contains(message.id)
+                        || followers.contains { awaitingAnswerIDs.contains($0.id) }
+                    let groupFindMatchesByID: [UUID: [ChatFindMatches.Match]] = followers.isEmpty ? [:] : Dictionary(
+                        uniqueKeysWithValues: groupIDs.compactMap { id in matchesByRow[id].map { (id, $0) } }
+                    )
+                    let hasActiveFindMatch = current.map { groupIDs.contains($0.row) } == true
+                    MessageRowView(message: message, repliedMessage: message.replyToID.flatMap { id in queue.byID[id] },
+                                   answerMessage: groupAnswerMessage,
+                                   receiptAnswerMessage: leadReceiptAnswer,
+                                   isAfterLatestReply: groupAwaiting,
+                                   onJump: onJump,
+                                   isHighlighted: groupHighlighted,
+                                   actionTarget: .bot(botID: botID), reply: { store.replyTo = message }, author: author(of: message),
+                                   reviewBot: bot, proposals: groupProposals,
+                                   isLastShown: effectiveLastShown,
+                                   botName: botName,
+                                   coalescedMessages: followers,
+                                   coalescedAnswerMessages: groupReceiptAnswers,
+                                   hasFollowingAssistantReply: groupHasFollowingReply,
+                                   coalescedFindMatchesByID: groupFindMatchesByID,
+                                   currentFindMatch: followers.isEmpty ? nil : current)
+                        .equatable()
+                        .id(message.id)
+                        .chatRow(message.id)
+                        .selectableMessage(message.id, coalescedIDs: followers.map(\.id), in: selection)
+                        .chatFindRow(message.id,
+                                     matches: followers.isEmpty ? matchesByRow[message.id] : nil,
+                                     current: current,
+                                     deferText: !hasActiveFindMatch && viewport.isTextViewDeferred(at: index, id: message.id, lastShownIndex: lastShownIndex))
+                }
             }
             if viewport.hasLater { HistoryPageButton(earlier: false, action: viewport.later) }
             if bot.backend == .herdr, !bot.isReadOnlyArchive, !viewport.hasLater, !viewport.hasMountedLater, viewport.mountedRange.upperBound >= shown.count {
@@ -814,7 +856,24 @@ private struct ChatComposerHost: View {
 
     private func submit(_ value: String, items: [ChatAttachment], queueFollowUp: Bool, steerSession: WorkspaceSteerTarget? = nil) {
         viewport.latest() // Sending always returns to the newest, wherever the person was reading.
-        if store.send(text: value, attachments: items, queueFollowUp: queueFollowUp, steerSession: steerSession) {
+        // Clear immediately on submit (WhatsApp-style), restoring only if send fails and no newer draft was typed.
+        let accepted = ComposerSendCoordinator.submit(
+            text: value,
+            attachments: items,
+            clear: {
+                draft = ""
+                intake.items = []
+                store.drafts.set("", for: bot.id)
+            },
+            dispatch: { text, attachments in
+                store.send(text: text, attachments: attachments, queueFollowUp: queueFollowUp, steerSession: steerSession)
+            },
+            restore: { text, attachments in
+                ComposerSendCoordinator.restoreIfEmpty(text: text, attachments: attachments, into: &draft, attachments: &intake.items)
+                if !draft.isEmpty { store.drafts.set(draft, for: bot.id) }
+            }
+        )
+        if accepted {
             UIClickDiagnostics.shared.recordUIAction(
                 action: "composer_send",
                 source: "chat_composer",
@@ -822,7 +881,6 @@ private struct ChatComposerHost: View {
                 botName: bot.name,
                 details: ["attachments": String(items.count)]
             )
-            draft = ""; intake.items = []
         } else {
             UIClickDiagnostics.shared.recordActionDropped(
                 action: "composer_send",
