@@ -568,10 +568,12 @@ final class MessageSelectionReader: NSView, NSUserInterfaceValidations {
 /// A picked row: tinted with the accent, outlined.
 private struct SelectableMessageRow: ViewModifier {
     @Environment(\.chatRowRegistry) private var chatRowRegistry
-    let id: UUID; @ObservedObject var selection: MessageSelection
+    let id: UUID
+    var coalescedIDs: [UUID] = []
+    @ObservedObject var selection: MessageSelection
     func body(content: Content) -> some View {
         let _ = (ChatScrollProfiler.selectableRowBodyCount &+= 1)
-        let picked = selection.isSelected(id)
+        let picked = selection.isSelected(id) || coalescedIDs.contains { selection.isSelected($0) }
         content
             .background {
                 if picked {
@@ -592,8 +594,8 @@ private struct SelectableMessageRow: ViewModifier {
 
 extension View {
     /// A transcript row ⌘-click and ⇧-click can pick.
-    func selectableMessage(_ id: UUID, in selection: MessageSelection) -> some View {
-        environment(\.transcriptRow, .message(id)).modifier(SelectableMessageRow(id: id, selection: selection))
+    func selectableMessage(_ id: UUID, coalescedIDs: [UUID] = [], in selection: MessageSelection) -> some View {
+        environment(\.transcriptRow, .message(id)).modifier(SelectableMessageRow(id: id, coalescedIDs: coalescedIDs, selection: selection))
     }
     /// The transcript content whose rows `selection` picks (inside the scroll view, around the rows).
     func messageSelectionContent(_ selection: MessageSelection) -> some View {

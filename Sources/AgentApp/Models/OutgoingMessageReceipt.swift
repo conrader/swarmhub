@@ -62,10 +62,10 @@ enum OutgoingMessageReceipt: Int, Comparable, Equatable, Sendable {
         hasFollowingAssistantReply: Bool = false
     ) -> OutgoingMessageReceipt? {
         guard isHumanOutgoing(message), !isFailed(message) else { return nil }
+        if answerMessage?.turnState == .notSent { return nil }
 
-        // 4. Read (double BLUE ✓✓): bot actively working, streaming output/tools, or replied.
+        // 4. Read (double BLUE ✓✓): bot actively working, streaming output/tools, or explicitly replied.
         if message.metadata[readKey] == "1"
-            || hasFollowingAssistantReply
             || message.workspaceStatus?.state == "working"
             || HerdrMessageDelivery(message) == .delivered
             || answerShowsRead(answerMessage) {
@@ -73,12 +73,19 @@ enum OutgoingMessageReceipt: Int, Comparable, Equatable, Sendable {
         }
 
         // 3. Delivered (double grey ✓✓): dispatched/delivered into the bot runtime turn.
-        if message.metadata[deliveredKey] == "1"
+        let isDelivered = message.metadata[deliveredKey] == "1"
             || HerdrMessageDelivery(message) == .sent
             || message.workspaceStatus?.state == "steer_accepted"
             || message.metadata[SteerKey.steer] == "delivered"
             || message.metadata[SteerKey.steer] == "server"
-            || answerShowsDelivered(answerMessage) {
+            || message.metadata[SteerKey.steer] == "goalContext"
+            || answerShowsDelivered(answerMessage)
+        if isDelivered {
+            // Only promote to `.read` on a following assistant reply when this message was already
+            // delivered (never while still pending locally or queued behind active work).
+            if hasFollowingAssistantReply && !message.isQueuedUserMessage {
+                return .read
+            }
             return .delivered
         }
 
@@ -93,23 +100,43 @@ enum OutgoingMessageReceipt: Int, Comparable, Equatable, Sendable {
             return .sent
         }
 
+        // Local/non-Herdr turns stopped or cancelled before delivery should not stay stuck on a pending clock.
+        if message.turnState == .stopped || answerMessage?.turnState == .stopped {
+            return nil
+        }
+
         // 1. Pending (subtle clock): still held locally or in-flight pre-ack.
         return .pending
     }
 
     /// Resolves the aggregate receipt for a coalesced outgoing bubble containing one or more messages.
     /// Uses the least-advanced member receipt so newly attached unread text never overstates delivery/read.
+    /// Burst followers sharing the exact same `QuickAckKey.held` burst submission as their lead inherit
+    /// the burst lead's resolved receipt when they have no independent submission status of their own.
     static func resolve(
         for group: [ChatMessage],
         answerByQuestionID: [UUID: ChatMessage] = [:],
         hasFollowingAssistantReply: Bool = false
     ) -> OutgoingMessageReceipt? {
-        let receipts = group.compactMap { msg in
-            resolve(
+        var burstLeadReceipts: [String: OutgoingMessageReceipt] = [:]
+        var receipts: [OutgoingMessageReceipt] = []
+        receipts.reserveCapacity(group.count)
+        for msg in group {
+            guard var resolved = resolve(
                 for: msg,
                 answerMessage: answerByQuestionID[msg.id],
                 hasFollowingAssistantReply: hasFollowingAssistantReply
-            )
+            ) else { continue }
+            if let burstToken = msg.metadata[QuickAckKey.held], !burstToken.isEmpty {
+                if let leadReceipt = burstLeadReceipts[burstToken] {
+                    if resolved == .pending && leadReceipt > .pending {
+                        resolved = leadReceipt
+                    }
+                } else {
+                    burstLeadReceipts[burstToken] = resolved
+                }
+            }
+            receipts.append(resolved)
         }
         return receipts.min()
     }
@@ -165,6 +192,7 @@ extension ChatMessage {
 enum OutgoingBubbleCoalescer {
     struct Projection {
         var followersByLeadID: [UUID: [ChatMessage]] = [:]
+        var leadIDByFollowerID: [UUID: UUID] = [:]
         var hiddenIDs: Set<UUID> = []
         var hasFollowingAssistantReplyByID: Set<UUID> = []
     }
@@ -180,37 +208,82 @@ enum OutgoingBubbleCoalescer {
 
     /// Returns the root outgoing user message to attach a newly sent message to, if the latest outgoing bubble
     /// is still unread (pending / sent / delivered) and no bot reply has appeared after it.
+    /// If the lead or any member of the trailing outgoing group is already `.read` (even before visible reply text),
+    /// returns `nil` so the newly sent message starts a fresh bubble.
     static func unreadGroupRoot(
         in messages: [ChatMessage],
         replyToID: UUID? = nil
     ) -> String? {
         guard replyToID == nil else { return nil }
+        var trailingGroupID: String?
+        var trailingMembers: [ChatMessage] = []
+        var trailingAnswers: [UUID: ChatMessage] = [:]
+
         for message in messages.reversed() {
             if message.isSilent || message.hidesQueuedReplyPlaceholder { continue }
             if message.role == .system {
                 if message.metadata[TurnWaitCopy.key] == "line" { continue }
                 // A warning/status system line breaks coalescing.
-                return nil
+                break
             }
             if message.role == .assistant {
-                if isVisibleAssistantReply(message) { return nil }
-                // Empty pre-read streaming placeholder: if it already entered working/finishing, the trigger is read.
-                if let agent = message.metadata[TurnKey.agent].flatMap(HerdrTurnStatus.init(code:)) {
+                if isVisibleAssistantReply(message) { break }
+                // Empty pre-read streaming placeholder: if it already entered working/finishing after the latest
+                // outgoing bubble, the bubble is already read.
+                if trailingMembers.isEmpty,
+                   let agent = message.metadata[TurnKey.agent].flatMap(HerdrTurnStatus.init(code:)) {
                     switch agent {
                     case .working, .finishing: return nil
                     default: break
                     }
                 }
+                for qID in message.answeredQuestionIDs where trailingAnswers[qID] == nil {
+                    trailingAnswers[qID] = message
+                }
+                if let forUser = message.metadata[TurnKey.forUser].flatMap(UUID.init(uuidString:)),
+                   trailingAnswers[forUser] == nil {
+                    trailingAnswers[forUser] = message
+                }
                 continue
             }
             guard OutgoingMessageReceipt.isHumanOutgoing(message),
                   !OutgoingMessageReceipt.isFailed(message),
-                  message.replyToID == nil else { return nil }
-            let receipt = OutgoingMessageReceipt.resolve(for: message)
-            guard receipt != nil, receipt != .read else { return nil }
-            return message.metadata[OutgoingMessageReceipt.attachedToKey] ?? message.id.uuidString
+                  message.replyToID == nil else {
+                break
+            }
+            let messageGroupID = message.metadata[OutgoingMessageReceipt.attachedToKey] ?? message.id.uuidString
+            if let currentGroupID = trailingGroupID {
+                if messageGroupID != currentGroupID { break }
+            } else {
+                trailingGroupID = messageGroupID
+            }
+            trailingMembers.append(message)
+            if message.id.uuidString == trailingGroupID { break }
         }
-        return nil
+
+        guard let groupID = trailingGroupID, !trailingMembers.isEmpty else { return nil }
+        // Check chronological members (lead first) so burst-lead receipt resolution applies, and reject attaching
+        // whenever the lead or any member in the trailing group is already `.read` (or non-receipted).
+        let chronological = Array(trailingMembers.reversed())
+        var burstLeadReceipts: [String: OutgoingMessageReceipt] = [:]
+        for member in chronological {
+            guard var receipt = OutgoingMessageReceipt.resolve(
+                for: member,
+                answerMessage: trailingAnswers[member.id],
+                hasFollowingAssistantReply: false
+            ) else { return nil }
+            if let burstToken = member.metadata[QuickAckKey.held], !burstToken.isEmpty {
+                if let leadReceipt = burstLeadReceipts[burstToken] {
+                    if receipt == .pending && leadReceipt > .pending {
+                        receipt = leadReceipt
+                    }
+                } else {
+                    burstLeadReceipts[burstToken] = receipt
+                }
+            }
+            guard receipt != .read else { return nil }
+        }
+        return groupID
     }
 
     /// Projects display coalescing over a transcript in O(N).
@@ -219,12 +292,20 @@ enum OutgoingBubbleCoalescer {
         answerByQuestionID: [UUID: ChatMessage]
     ) -> Projection {
         var result = Projection()
+        var receiptAnswers = answerByQuestionID
 
-        // Pass 1 (reverse): find every user message that has a visible assistant reply after it.
+        // Pass 1 (reverse): find every user message that has a visible assistant reply after it,
+        // and index `TurnKey.forUser` assistant rows for receipt resolution.
         var seenAssistantReply = false
         for message in transcript.reversed() {
-            if isVisibleAssistantReply(message) {
-                seenAssistantReply = true
+            if message.role == .assistant {
+                if let forUser = message.metadata[TurnKey.forUser].flatMap(UUID.init(uuidString:)),
+                   receiptAnswers[forUser] == nil {
+                    receiptAnswers[forUser] = message
+                }
+                if isVisibleAssistantReply(message) {
+                    seenAssistantReply = true
+                }
             } else if message.role == .user && seenAssistantReply {
                 result.hasFollowingAssistantReplyByID.insert(message.id)
             }
@@ -269,18 +350,27 @@ enum OutgoingBubbleCoalescer {
                 let implicitUnreadMatch: Bool = {
                     guard message.replyToID == nil, currentLead.replyToID == nil else { return false }
                     // Reconciled or local consecutive outgoing user messages before any read/reply:
+                    var burstLeadReceipts: [String: OutgoingMessageReceipt] = [:]
                     return leadMembers.allSatisfy { member in
-                        let r = OutgoingMessageReceipt.resolve(
+                        guard var r = OutgoingMessageReceipt.resolve(
                             for: member,
-                            answerMessage: answerByQuestionID[member.id],
+                            answerMessage: receiptAnswers[member.id],
                             hasFollowingAssistantReply: result.hasFollowingAssistantReplyByID.contains(member.id)
-                        )
-                        return r != nil && r != .read
+                        ) else { return false }
+                        if let burstToken = member.metadata[QuickAckKey.held], !burstToken.isEmpty {
+                            if let leadR = burstLeadReceipts[burstToken] {
+                                if r == .pending && leadR > .pending { r = leadR }
+                            } else {
+                                burstLeadReceipts[burstToken] = r
+                            }
+                        }
+                        return r != .read
                     }
                 }()
 
                 if explicitMatch || sharedAnswerMatch || implicitUnreadMatch {
                     result.followersByLeadID[currentLead.id, default: []].append(message)
+                    result.leadIDByFollowerID[message.id] = currentLead.id
                     result.hiddenIDs.insert(message.id)
                     leadMembers.append(message)
                     continue
@@ -292,6 +382,50 @@ enum OutgoingBubbleCoalescer {
             leadMembers = [message]
         }
 
+        return result
+    }
+
+    /// Constrains a full-transcript coalescing projection to a mounted page so a follower is NEVER hidden
+    /// when its lead message lies outside the currently mounted page (promoting the first in-page member
+    /// of that group as the visible lead for the remaining in-page members).
+    static func project(
+        page: ArraySlice<ChatMessage>,
+        from full: Projection
+    ) -> Projection {
+        guard !full.hiddenIDs.isEmpty else { return full }
+        var pageIDs = Set<UUID>()
+        pageIDs.reserveCapacity(page.count)
+        for msg in page { pageIDs.insert(msg.id) }
+
+        var result = Projection()
+        result.hasFollowingAssistantReplyByID = full.hasFollowingAssistantReplyByID
+
+        var handledGroups = Set<UUID>()
+        for message in page {
+            let groupRootID = full.leadIDByFollowerID[message.id] ?? message.id
+            guard full.followersByLeadID[groupRootID] != nil else { continue }
+            guard handledGroups.insert(groupRootID).inserted else { continue }
+
+            let inPageFollowers = (full.followersByLeadID[groupRootID] ?? []).filter { pageIDs.contains($0.id) }
+            if pageIDs.contains(groupRootID) {
+                if !inPageFollowers.isEmpty {
+                    result.followersByLeadID[groupRootID] = inPageFollowers
+                    for f in inPageFollowers {
+                        result.hiddenIDs.insert(f.id)
+                        result.leadIDByFollowerID[f.id] = groupRootID
+                    }
+                }
+            } else if let promotedLead = inPageFollowers.first {
+                let remaining = Array(inPageFollowers.dropFirst())
+                if !remaining.isEmpty {
+                    result.followersByLeadID[promotedLead.id] = remaining
+                    for f in remaining {
+                        result.hiddenIDs.insert(f.id)
+                        result.leadIDByFollowerID[f.id] = promotedLead.id
+                    }
+                }
+            }
+        }
         return result
     }
 }

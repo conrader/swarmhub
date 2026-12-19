@@ -935,8 +935,9 @@ import SwiftUI
                 }
             }
             if let resolved {
-                model?.focusedMessage(conversation, message: resolved)
-                jump(to: resolved)
+                let displayTarget = displayIDMap[resolved] ?? resolved
+                model?.focusedMessage(conversation, message: displayTarget)
+                jump(to: displayTarget)
                 if target.highlight {
                     store.messageHighlight.highlight(resolved, in: conversation)
                 }
@@ -971,10 +972,15 @@ import SwiftUI
         move(to: .archive(page.key), range: self.page(around: 0), archive: page)
     }
 
+    /// Maps coalesced follower message IDs to their rendered lead bubble ID so scroll/jump targets always resolve
+    /// to an actually mounted row.
+    var displayIDMap: [UUID: UUID] = [:]
+
     func jump(to message: UUID) {
-        guard let i = order.firstIndex(of: message) else { return }
+        let target = displayIDMap[message] ?? message
+        guard let i = order.firstIndex(of: target) else { return }
         walkthroughStart = nil
-        move(to: .row(message, .center), range: page(around: i))
+        move(to: .row(target, .center), range: page(around: i))
     }
 
     func latest() {

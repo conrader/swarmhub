@@ -200,7 +200,10 @@ extension AppStore {
         switch outcome {
         case .waiting, .sent:
             if case .sent = outcome {
-                trigger(of: row, in: conversation)?.markReceiptDelivered()
+                if let user = trigger(of: row, in: conversation) {
+                    markTurnTriggerDelivered(for: row, in: conversation)
+                    _ = user
+                }
                 if herdrDelivery(for: row, in: conversation) != .sent {
                     updateHerdrDelivery(.sent, for: row, in: conversation)
                     bot.objectWillChange.send()
@@ -268,7 +271,7 @@ extension AppStore {
             if let reason { addWarning(reason, in: conversation, after: row) }
         case .answered(let reply, let results):
             if receipt.personQueued == true { updateHerdrDelivery(.sent, for: row, in: conversation) }
-            trigger(of: row, in: conversation)?.markReceiptRead()
+            markTurnTriggerRead(for: row, in: conversation)
             restoreSavedAnswer(reply, results: results, for: row, in: bot, group: group, serverID: server.id, journalCore: journalCore)
         }
         trigger(of: row, in: conversation)?.retireWorkspaceStatus()
@@ -395,7 +398,10 @@ extension ChatMessage {
         let questions = messages.filter {
             $0.role == .user && $0.metadata[AppStore.herdrTaskIDKey].map(taskKeys.contains) == true
         }
-        for question in questions { question.retireWorkspaceStatus() }
+        for question in questions {
+            question.retireWorkspaceStatus()
+            question.markReceiptRead()
+        }
         metadata["sharedWorkspaceQuestionIDs"] = questions.map { $0.id.uuidString }.joined(separator: ",")
     }
 }

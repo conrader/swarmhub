@@ -81,6 +81,7 @@ extension AppStore {
                    matches.count == 1, let status = matches.first, !status.final, !status.revision.isEmpty {
                     user.projectWorkspaceStatus(status, task: status.taskId, bot: bot.id, server: server.id,
                                                 started: started, awaitingTask: true)
+                    propagateReceiptToBurstPeers(of: user, in: bot)
                     continue
                 }
                 guard let key = user.metadata[Self.herdrTaskIDKey], key.hasPrefix(server.id + ":"),
@@ -88,6 +89,7 @@ extension AppStore {
                       user.metadata[Submission.server] == nil || matchesSubmission(user, server: server),
                       byTask[task] != nil || user.workspaceStatus != nil else { continue }
                 user.projectWorkspaceStatus(byTask[task]?.first, task: task, bot: bot.id, server: server.id, started: started)
+                propagateReceiptToBurstPeers(of: user, in: bot)
             }
         }
     }

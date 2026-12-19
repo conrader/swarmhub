@@ -998,8 +998,10 @@ import AppKit
     }
     /// Attaches a newly sent outgoing user message to the latest unread outgoing bubble so the bubble expands
     /// immediately until it is read (blue ✓✓) or a bot reply appears after it.
+    /// Skipped for group chats (`GroupChatView` does not coalesce outgoing bubbles).
     func stampOutgoingBubbleGroupIfUnread(_ user: ChatMessage, in conversation: any Conversation) {
-        guard OutgoingMessageReceipt.isHumanOutgoing(user),
+        guard conversation is Bot,
+              OutgoingMessageReceipt.isHumanOutgoing(user),
               user.metadata[OutgoingMessageReceipt.attachedToKey] == nil,
               let root = OutgoingBubbleCoalescer.unreadGroupRoot(in: conversation.messages, replyToID: user.replyToID) else { return }
         user.metadata[OutgoingMessageReceipt.attachedToKey] = root

@@ -31,6 +31,8 @@ final class ChatTranscriptCache {
         let contentRevision: Int
     }
 
+    /// Invoked whenever any watched row emits `structureDidChange` (after invalidating `cached`).
+    var onStructureChange: (() -> Void)?
     private var cached: ChatQueuePresentation?
     private var cachedSidebarDate: Date?
     private var sidebarDateKey: SidebarDateKey?
@@ -101,7 +103,10 @@ final class ChatTranscriptCache {
                 guard kept[id] == nil else { continue }
                 if let watch = subscriptions.removeValue(forKey: id) { kept[id] = watch; continue }
                 watchesMade += 1
-                kept[id] = (message, message.structureDidChange.sink { [weak self] in self?.cached = nil })
+                kept[id] = (message, message.structureDidChange.sink { [weak self] in
+                    self?.cached = nil
+                    self?.onStructureChange?()
+                })
             }
             // What is left belongs to rows that are gone; dropping it ends their watch.
             subscriptions = kept
@@ -124,10 +129,13 @@ struct ChatQueuePresentation {
     var reason: String?
     private(set) var order: [UUID] = []
     private(set) var answerByQuestionID: [UUID: ChatMessage] = [:]
+    private(set) var receiptAnswerByQuestionID: [UUID: ChatMessage] = [:]
     private(set) var awaitingAnswerIDs: Set<UUID> = []
-    private(set) var coalescedFollowersByLeadID: [UUID: [ChatMessage]] = [:]
-    private(set) var coalescedHiddenIDs: Set<UUID> = []
-    private(set) var hasFollowingAssistantReplyByID: Set<UUID> = []
+    private(set) var coalescing = OutgoingBubbleCoalescer.Projection()
+    var coalescedFollowersByLeadID: [UUID: [ChatMessage]] { coalescing.followersByLeadID }
+    var coalescedLeadByFollowerID: [UUID: UUID] { coalescing.leadIDByFollowerID }
+    var coalescedHiddenIDs: Set<UUID> { coalescing.hiddenIDs }
+    var hasFollowingAssistantReplyByID: Set<UUID> { coalescing.hasFollowingAssistantReplyByID }
 
     init(_ messages: [ChatMessage]) {
         transcript.reserveCapacity(messages.count)
@@ -153,17 +161,20 @@ struct ChatQueuePresentation {
                     for questionID in message.answeredQuestionIDs where answerByQuestionID[questionID] == nil {
                         answerByQuestionID[questionID] = message
                     }
+                    if let forUser = message.metadata[TurnKey.forUser].flatMap(UUID.init(uuidString:)) {
+                        receiptAnswerByQuestionID[forUser] = message
+                    }
                 }
             }
+        }
+        for (questionID, answer) in answerByQuestionID {
+            receiptAnswerByQuestionID[questionID] = answer
         }
         let start = lastAssistantIndex >= 0 ? lastAssistantIndex + 1 : 0
         if start < transcript.count {
             awaitingAnswerIDs = Set(transcript[start...].compactMap { $0.role == .user ? $0.id : nil })
         }
-        let coalesced = OutgoingBubbleCoalescer.project(transcript, answerByQuestionID: answerByQuestionID)
-        coalescedFollowersByLeadID = coalesced.followersByLeadID
-        coalescedHiddenIDs = coalesced.hiddenIDs
-        hasFollowingAssistantReplyByID = coalesced.hasFollowingAssistantReplyByID
+        coalescing = OutgoingBubbleCoalescer.project(transcript, answerByQuestionID: answerByQuestionID)
     }
 }
 
