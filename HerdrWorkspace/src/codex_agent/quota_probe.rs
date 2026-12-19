@@ -90,6 +90,17 @@ fn account_id_from_account_read(account: &Value) -> Option<&str> {
     .find(|id| !id.is_empty())
 }
 
+fn account_email_from_account_read(account: &Value) -> Option<&str> {
+    [
+        account["account"]["email"].as_str(),
+        account["email"].as_str(),
+    ]
+    .into_iter()
+    .flatten()
+    .map(str::trim)
+    .find(|email| crate::ai_quota::is_safe_email(email))
+}
+
 pub(crate) fn probe_with(
     command: Command,
     auth_file: &Path,
@@ -117,6 +128,13 @@ pub(crate) fn probe_with(
             .is_none_or(|id| id.trim().is_empty());
         if missing_id && let Some(id) = account_id_from_account_read(&account) {
             obj.insert("accountId".into(), Value::String(id.to_owned()));
+        }
+        let missing_email = obj
+            .get("accountEmail")
+            .and_then(Value::as_str)
+            .is_none_or(|e| e.trim().is_empty());
+        if missing_email && let Some(email) = account_email_from_account_read(&account) {
+            obj.insert("accountEmail".into(), Value::String(email.to_owned()));
         }
     }
     Ok(Some(limits))
@@ -184,7 +202,7 @@ while IFS= read -r line; do
       printf '%s\n' '{"id":1,"result":{"serverInfo":{"name":"fake"}}}'
       ;;
     *'"method":"account/read"'*)
-      printf '%s\n' '{"id":2,"result":{"account":{"type":"chatgpt","id":"acct-from-read","planType":"pro"},"requiresOpenaiAuth":false}}'
+      printf '%s\n' '{"id":2,"result":{"account":{"type":"chatgpt","id":"acct-from-read","email":"pro@example.com","planType":"pro"},"requiresOpenaiAuth":false}}'
       ;;
     *'"method":"account/rateLimits/read"'*)
       printf '%s\n' '{"id":3,"result":{"rateLimitsByLimitId":{"codex":{"limitId":"codex","planType":"pro","primary":{"usedPercent":27,"windowDurationMins":300,"resetsAt":1896060000},"secondary":{"usedPercent":61,"windowDurationMins":10080,"resetsAt":1896400000}}}}}'
@@ -224,6 +242,7 @@ done
         assert_eq!(readings.len(), 1);
         assert_eq!(readings[0].provider, "Codex");
         assert_eq!(readings[0].account_id.as_deref(), Some("acct-from-read"));
+        assert_eq!(readings[0].account_email.as_deref(), Some("pro@example.com"));
         assert_eq!(readings[0].plan.as_deref(), Some("pro"));
         assert_eq!(readings[0].primary.as_ref().unwrap().used_percent, 27);
         assert_eq!(readings[0].secondary.as_ref().unwrap().used_percent, 61);

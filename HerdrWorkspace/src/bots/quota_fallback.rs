@@ -415,6 +415,13 @@ pub(crate) fn forget(db: &Connection, bot: &str) -> rusqlite::Result<()> {
     Ok(())
 }
 
+/// Clears any active/held quota fallback when a bot's configured template is explicitly changed,
+/// while preserving the bot's `bot_fallback_off` preference.
+pub(crate) fn clear_active_for_template_change(db: &Connection, bot: &str) -> rusqlite::Result<()> {
+    db.execute("DELETE FROM bot_state WHERE key IN (?1,?2)", params![key(bot), seen_key(bot)])?;
+    Ok(())
+}
+
 /// The providers out of quota now, and until when, by name.
 pub(crate) fn out_of_quota(db: &Connection, now: i64) -> rusqlite::Result<Vec<(String, i64)>> {
     let mut out: std::collections::BTreeMap<String, i64> = std::collections::BTreeMap::new();

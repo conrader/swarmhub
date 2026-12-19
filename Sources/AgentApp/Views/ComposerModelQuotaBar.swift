@@ -181,10 +181,19 @@ struct ComposerModelQuotaProjection: Equatable, Sendable {
         return nil
     }
 
-    /// Places the bot's matched quota row first in the popover while preserving every other row.
+    /// Places the bot's matched quota row first, followed immediately by any sibling quota-group rows
+    /// belonging to the same account (e.g. Antigravity Gemini + Antigravity Claude & GPT), while
+    /// preserving the grouped order of every other row.
     static func orderedPopoverQuotas(selected: AIQuota.Row?, all: [AIQuota.Row]) -> [AIQuota.Row] {
         guard let selected else { return all }
-        return [selected] + all.filter { $0.id != selected.id }
+        let selectedKey = AIQuota.distinctAccountKey(for: selected)
+        let sameAccountSiblings = all.filter {
+            $0.id != selected.id && AIQuota.distinctAccountKey(for: $0) == selectedKey
+        }
+        let others = all.filter {
+            $0.id != selected.id && AIQuota.distinctAccountKey(for: $0) != selectedKey
+        }
+        return [selected] + sameAccountSiblings + others
     }
 
     /// Pure projection from explicit inputs (directly unit-testable without SwiftUI).

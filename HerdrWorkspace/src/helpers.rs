@@ -1509,9 +1509,18 @@ pub(crate) struct ReviewProgram {
 }
 
 impl ReviewProgram {
+    #[cfg(test)]
     pub(crate) fn bind(command: &str, agent: crate::runtimes::ModelAgent) -> Option<Self> {
         let (path, file) = REVIEW_BRIDGE.as_ref()?;
         Self::pin(command, agent, path, file)
+    }
+
+    pub(crate) fn bind_template(
+        template: &core::Template,
+        agent: crate::runtimes::ModelAgent,
+    ) -> Option<Self> {
+        let (path, file) = REVIEW_BRIDGE.as_ref()?;
+        Self::pin_with_template(&template.command, Some(&template.name), agent, path, file)
     }
 
     pub(crate) fn is_codex(&self) -> bool {
@@ -1529,8 +1538,19 @@ impl ReviewProgram {
         Ok((&self.argv, path.to_str().ok_or_else(blocked)?))
     }
 
+    #[cfg(test)]
     fn pin(
         command: &str,
+        agent: crate::runtimes::ModelAgent,
+        path: &std::path::Path,
+        file: &std::fs::File,
+    ) -> Option<Self> {
+        Self::pin_with_template(command, None, agent, path, file)
+    }
+
+    fn pin_with_template(
+        command: &str,
+        template_name: Option<&str>,
         agent: crate::runtimes::ModelAgent,
         path: &std::path::Path,
         file: &std::fs::File,
@@ -1538,7 +1558,12 @@ impl ReviewProgram {
         if !is_verified_review_agent(agent) {
             return None;
         }
-        let mut words = crate::runtimes::literal_words(command)?;
+        let mut words = crate::runtimes::literal_words(command)?.peekable();
+        if template_name.is_some_and(|name| crate::ai_accounts::model_agent(name) == Some(agent))
+            && !crate::runtimes::skip_managed_account_env(&mut words, agent, template_name)
+        {
+            return None;
+        }
         if words.next()? != path.to_str()? || path.canonicalize().ok()? != path {
             return None;
         }
@@ -1588,7 +1613,7 @@ fn bind_review_program(
     {
         return Err(REVIEW_UNVERIFIED.into());
     }
-    ReviewProgram::bind(&template.command, agent).ok_or_else(|| REVIEW_UNVERIFIED.into())
+    ReviewProgram::bind_template(template, agent).ok_or_else(|| REVIEW_UNVERIFIED.into())
 }
 
 /// Resolves the canonical publisher binary for a review wrapper launched from an ephemeral pinned
@@ -5344,6 +5369,148 @@ mod tests {
         let mut wrong_wrapper = codex_tpl.clone();
         wrong_wrapper.command = review_command("run-antigravity");
         assert!(bind_review_program(std::slice::from_ref(&wrong_wrapper), &wrong_wrapper, ModelTarget::Builtin(ModelAgent::Codex)).is_err());
+    }
+
+    #[test]
+    fn bind_review_program_accepts_managed_ai_accounts_and_rejects_untrusted_or_tampered_templates() {
+        use crate::runtimes::{ModelAgent, ModelTarget};
+        let (_scratch, history) = crate::bots::testing::journal(&["Jarvis"]);
+        let (_base_codex, catalog) = crate::bots::testing::codex_catalog(&history);
+
+        let managed = [
+            (
+                "swarmhub-agy-4a8dc985a444",
+                "SWARMHUB_MANAGED_ANTIGRAVITY_HOME",
+                "run-antigravity",
+                ModelAgent::Antigravity,
+                "gemini-3.1-pro-high",
+            ),
+            (
+                "swarmhub-codex-0123456789ab",
+                "SWARMHUB_MANAGED_CODEX_HOME",
+                "run-codex --workspace-approvals",
+                ModelAgent::Codex,
+                "gpt-5.4",
+            ),
+            (
+                "swarmhub-claude-fedcba987654",
+                "SWARMHUB_MANAGED_CLAUDE_HOME",
+                "run-claude --workspace-approvals --workspace-preview",
+                ModelAgent::Claude,
+                "sonnet",
+            ),
+        ];
+
+        for (name, home_var, wrapper, agent, model) in managed {
+            let tpl = core::Template {
+                name: name.into(),
+                command: format!(
+                    "{home_var}=L3RtcC9hY2NvdW50 SWARMHUB_AI_ACCOUNT_TEMPLATE={name} {}",
+                    review_command(wrapper)
+                ),
+                description: String::new(),
+                error: None,
+            };
+            assert!(
+                bind_review_program(std::slice::from_ref(&tpl), &tpl, ModelTarget::Builtin(agent)).is_ok(),
+                "{name}"
+            );
+            let tier = Tier { template: name.into(), model: model.into() };
+            assert!(
+                safe_review_candidate(&tier, std::slice::from_ref(&tpl), &catalog, &[], false).is_some(),
+                "{name}"
+            );
+
+            // Older managed projections without SWARMHUB_AI_ACCOUNT_TEMPLATE also pin cleanly.
+            let legacy = core::Template {
+                name: name.into(),
+                command: format!("{home_var}=L3RtcC9hY2NvdW50 {}", review_command(wrapper)),
+                description: String::new(),
+                error: None,
+            };
+            assert!(
+                bind_review_program(std::slice::from_ref(&legacy), &legacy, ModelTarget::Builtin(agent)).is_ok(),
+                "legacy {name}"
+            );
+
+            // Tool-review recognition works on managed templates with the canonical bridge name.
+            let tool_cmd = format!(
+                "{home_var}=L3RtcC9hY2NvdW50 SWARMHUB_AI_ACCOUNT_TEMPLATE={name} /opt/bin/swarmhub-herdr {wrapper}"
+            );
+            assert!(crate::runtimes::supports_tool_review(&tool_cmd), "tool_review {name}");
+        }
+
+        // Tampered managed templates (extra env overrides, wrong template label, wrong supplier home) are rejected.
+        let agy_name = "swarmhub-agy-4a8dc985a444";
+        let base_agy = review_command("run-antigravity");
+        for bad_cmd in [
+            format!("SWARMHUB_MANAGED_ANTIGRAVITY_HOME=abc SWARMHUB_LAUNCH_MODEL=other {base_agy}"),
+            format!("SWARMHUB_MANAGED_ANTIGRAVITY_HOME=abc SWARMHUB_AGY_BIN=/tmp/fake {base_agy}"),
+            format!("SWARMHUB_MANAGED_ANTIGRAVITY_HOME=abc PATH=/tmp {base_agy}"),
+            format!("SWARMHUB_MANAGED_CODEX_HOME=abc SWARMHUB_AI_ACCOUNT_TEMPLATE={agy_name} {base_agy}"),
+            format!("SWARMHUB_MANAGED_ANTIGRAVITY_HOME=abc SWARMHUB_AI_ACCOUNT_TEMPLATE=swarmhub-agy-999999999999 {base_agy}"),
+            format!("SWARMHUB_MANAGED_ANTIGRAVITY_HOME= {base_agy}"),
+        ] {
+            let bad = core::Template {
+                name: agy_name.into(),
+                command: bad_cmd.clone(),
+                description: String::new(),
+                error: None,
+            };
+            assert!(
+                bind_review_program(std::slice::from_ref(&bad), &bad, ModelTarget::Builtin(ModelAgent::Antigravity)).is_err(),
+                "{bad_cmd}"
+            );
+        }
+
+        // Managed env prefix on a stock or custom template name is still rejected.
+        for untrusted_name in ["swarmhub-antigravity", "custom-agy-template"] {
+            let untrusted = core::Template {
+                name: untrusted_name.into(),
+                command: format!(
+                    "SWARMHUB_MANAGED_ANTIGRAVITY_HOME=abc SWARMHUB_AI_ACCOUNT_TEMPLATE={agy_name} {base_agy}"
+                ),
+                description: String::new(),
+                error: None,
+            };
+            assert!(
+                bind_review_program(
+                    std::slice::from_ref(&untrusted),
+                    &untrusted,
+                    ModelTarget::Builtin(ModelAgent::Antigravity),
+                )
+                .is_err(),
+                "{untrusted_name}"
+            );
+        }
+
+        // Unverified managed suppliers (Gemini, OpenCode) and custom/untrusted templates are rejected.
+        let managed_gemini = core::Template {
+            name: "swarmhub-gemini-0123456789ab".into(),
+            command: format!(
+                "SWARMHUB_MANAGED_GEMINI_HOME=abc SWARMHUB_AI_ACCOUNT_TEMPLATE=swarmhub-gemini-0123456789ab {}",
+                review_command("run-gemini")
+            ),
+            description: String::new(),
+            error: None,
+        };
+        assert!(
+            bind_review_program(
+                std::slice::from_ref(&managed_gemini),
+                &managed_gemini,
+                ModelTarget::Builtin(ModelAgent::Gemini),
+            )
+            .is_err()
+        );
+        let custom = core::Template {
+            name: "custom-reviewer".into(),
+            command: "/usr/local/bin/custom-agent".into(),
+            description: String::new(),
+            error: None,
+        };
+        assert!(
+            bind_review_program(std::slice::from_ref(&custom), &custom, ModelTarget::Environment).is_err()
+        );
     }
 
     #[test]

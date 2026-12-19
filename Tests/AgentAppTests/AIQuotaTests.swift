@@ -403,3 +403,92 @@ func malformedManagedQuotaNeverMatchesDefault(prefix: String) {
     #expect(mixedRows.count == 8)
     #expect(AIQuota.distinctAccountCount(in: mixedRows) == 5)
 }
+
+@Test func aiQuotaFormatsAccountEmailsDeduplicatesIdenticalLabelAndResolvesLegacyTemplates() throws {
+    let server = HerdrServer(id: "m1", name: "mini-m1", kind: .ssh, address: "mini-m1")
+    let templates = [
+        HerdrClient.Template(
+            name: "swarmhub-agy-4a8dc985a444",
+            description: nil,
+            error: nil,
+            runtime: .init(
+                harness: "Antigravity CLI",
+                provider: "Google",
+                model: nil,
+                displayName: "Antigravity CLI (Apex)",
+                managedAccountId: "4a8dc985a444"
+            )
+        ),
+        HerdrClient.Template(
+            name: "swarmhub-agy-999999abcdef",
+            description: nil,
+            error: nil,
+            runtime: .init(
+                harness: "Antigravity CLI",
+                provider: "Google",
+                model: nil,
+                displayName: "Antigravity CLI (same@example.com)",
+                managedAccountId: "999999abcdef"
+            )
+        ),
+    ]
+
+    let feed = Data("""
+    [
+      {"provider":"Antigravity Gemini","account_email":"konrad@gmail.com","secondary":{"used_percent":20,"window_mins":10080},"updated_ms":100},
+      {"provider":"Antigravity Claude and GPT","template":"swarmhub-agy-4a8dc985a444","managed_account_id":"4a8dc985a444","account_email":"apexconsulting.bkk@gmail.com","secondary":{"used_percent":12,"window_mins":10080},"updated_ms":100},
+      {"provider":"Antigravity Claude and GPT","account_email":"konrad@gmail.com","secondary":{"used_percent":5,"window_mins":10080},"updated_ms":100},
+      {"provider":"Antigravity Gemini","template":"swarmhub-agy-4a8dc985a444","managed_account_id":"4a8dc985a444","account_email":"apexconsulting.bkk@gmail.com","secondary":{"used_percent":70,"window_mins":10080},"updated_ms":100},
+      {"provider":"Antigravity Gemini","template":"swarmhub-agy-999999abcdef","managed_account_id":"999999abcdef","account_email":"same@example.com","secondary":{"used_percent":10,"window_mins":10080},"updated_ms":100},
+      {"provider":"Codex","account_id":"9b626512-c590-4d67-9773-5573042f6233","account_email":"konrad@example.com","plan":"pro","secondary":{"used_percent":35,"window_mins":10080},"updated_ms":100}
+    ]
+    """.utf8)
+    let decoder = JSONDecoder()
+    decoder.keyDecodingStrategy = .convertFromSnakeCase
+    let rows = AIQuota.rows(try decoder.decode([AIQuota].self, from: feed), server: server, core: "core", templates: templates)
+    #expect(rows.count == 6)
+
+    // Deterministic grouping: Default Antigravity buckets adjacent, then Apex adjacent, then same@example.com, then Codex.
+    #expect(rows.map(\.id.provider) == [
+        "Antigravity Claude and GPT",
+        "Antigravity Gemini",
+        "Antigravity Claude and GPT",
+        "Antigravity Gemini",
+        "Antigravity Gemini",
+        "Codex",
+    ])
+    #expect(rows.map(\.id.template) == [
+        nil,
+        nil,
+        "swarmhub-agy-4a8dc985a444",
+        "swarmhub-agy-4a8dc985a444",
+        "swarmhub-agy-999999abcdef",
+        nil,
+    ])
+
+    // Default Antigravity shows "mini-m1 · Default (konrad@gmail.com)" when sibling accounts exist.
+    #expect(rows[0].displaySourceLabel(hasMultipleAccountsForProvider: true) == "mini-m1 · Default (konrad@gmail.com)")
+    // Older-server fallback resolves 4a8dc985a444 -> "Apex" from templates and combines with email.
+    #expect(rows[2].displaySourceLabel(hasMultipleAccountsForProvider: true) == "mini-m1 · Apex (apexconsulting.bkk@gmail.com)")
+    #expect(!rows[2].sourceLabel.contains("4a8dc985a444"))
+    // Identical label and email do not duplicate.
+    #expect(rows[4].displaySourceLabel(hasMultipleAccountsForProvider: true) == "mini-m1 · same@example.com")
+    // Single default Codex account shows its email instead of raw UUID.
+    #expect(rows[5].displaySourceLabel(hasMultipleAccountsForProvider: false) == "mini-m1 · konrad@example.com")
+    #expect(!rows[5].sourceLabel.contains("9b626512"))
+
+    // Legacy server without email for raw Codex UUID hides raw 36-char UUID cleanly.
+    let legacyCodex = AIQuota.rows([
+        AIQuota(provider: "Codex", accountId: "9b626512-c590-4d67-9773-5573042f6233", plan: "pro", updatedMs: 10)
+    ], server: server, core: "core")
+    #expect(legacyCodex[0].displaySourceLabel(hasMultipleAccountsForProvider: false) == "mini-m1 · Default")
+    #expect(legacyCodex[0].displaySourceLabel(hasMultipleAccountsForProvider: true, hasMultipleDefaultAccountsForProvider: true) == "mini-m1 · Account 9b626512")
+
+    // Popover ordering keeps active managed account's sibling Antigravity buckets adjacent at the top.
+    let apexGemini = rows[3]
+    let popoverOrdered = ComposerModelQuotaProjection.orderedPopoverQuotas(selected: apexGemini, all: rows)
+    #expect(popoverOrdered.prefix(2).map(\.id.template) == ["swarmhub-agy-4a8dc985a444", "swarmhub-agy-4a8dc985a444"])
+    #expect(popoverOrdered[0].id.provider == "Antigravity Gemini")
+    #expect(popoverOrdered[1].id.provider == "Antigravity Claude and GPT")
+    #expect(popoverOrdered[2].id.template == nil && popoverOrdered[3].id.template == nil)
+}

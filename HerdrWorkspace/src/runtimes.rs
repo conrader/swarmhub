@@ -649,26 +649,73 @@ fn assignment(word: &str) -> Option<(&str, &str)> {
     })
 }
 
+/// Skips leading environment assignments only when they match the verified managed AI account
+/// prefix for `agent` (and optional `template_name`), rejecting any other override.
+pub(crate) fn skip_managed_account_env<'a, I>(
+    words: &mut std::iter::Peekable<I>,
+    agent: ModelAgent,
+    template_name: Option<&str>,
+) -> bool
+where
+    I: Iterator<Item = &'a str>,
+{
+    let allow_managed =
+        template_name.is_none_or(|name| crate::ai_accounts::model_agent(name) == Some(agent));
+    let expected_home = crate::ai_accounts::managed_template_home(agent);
+    let mut seen_home = false;
+    let mut seen_template = false;
+    while let Some(&word) = words.peek() {
+        let Some((name, value)) = assignment(word) else {
+            break;
+        };
+        if !allow_managed {
+            return false;
+        }
+        if name == expected_home && !value.is_empty() && !seen_home {
+            seen_home = true;
+        } else if name == "SWARMHUB_AI_ACCOUNT_TEMPLATE"
+            && !seen_template
+            && crate::ai_accounts::model_agent(value) == Some(agent)
+            && template_name.is_none_or(|expected| value == expected)
+        {
+            seen_template = true;
+        } else {
+            return false;
+        }
+        words.next();
+    }
+    true
+}
+
+fn verified_wrapper_executable(command: &str) -> Option<(&str, ModelAgent)> {
+    let agent = model_agent(command)
+        .filter(|agent| matches!(agent, ModelAgent::Claude | ModelAgent::Codex | ModelAgent::Antigravity))?;
+    let mut words = literal_words(command)?.peekable();
+    if !skip_managed_account_env(&mut words, agent, None) {
+        return None;
+    }
+    let program = words.next()?;
+    if program.rsplit('/').next() != Some("swarmhub-herdr") {
+        return None;
+    }
+    Some((program, agent))
+}
+
 /// Only the standard Claude, Codex, and Antigravity wrappers can enforce per-call review. Catalog labels and shell wrappers are insufficient.
 pub(crate) fn supports_tool_review(command: &str) -> bool {
     tool_review_program(command).is_some()
 }
 
 pub(crate) fn tool_review_program(command: &str) -> Option<&'static str> {
-    if command.split_ascii_whitespace().next()?.rsplit('/').next()? != "swarmhub-herdr" {
-        return None;
-    }
-    model_agent(command)
-        .filter(|agent| matches!(agent, ModelAgent::Claude | ModelAgent::Codex | ModelAgent::Antigravity))
-        .map(ModelAgent::tag)
+    verified_wrapper_executable(command).map(|(_, agent)| agent.tag())
 }
 
 /// A reviewed role needs the running bridge's wrapper. A same-named executable is insufficient.
 pub(crate) fn review_wrapper(command: &str) -> bool {
-    if tool_review_program(command).is_none() {
+    let Some((program, _)) = verified_wrapper_executable(command) else {
         return false;
-    }
-    let Some(path) = command.split_ascii_whitespace().next().map(std::path::Path::new) else { return false };
+    };
+    let path = std::path::Path::new(program);
     path.is_absolute() && std::env::current_exe().ok().is_some_and(|exe|
         path.canonicalize().ok().zip(exe.canonicalize().ok()).is_some_and(|(path, exe)| path == exe))
 }

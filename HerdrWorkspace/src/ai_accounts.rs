@@ -147,6 +147,16 @@ pub(crate) fn model_agent(template: &str) -> Option<crate::runtimes::ModelAgent>
     parse_template(template).map(|(supplier, _)| supplier.agent)
 }
 
+pub(crate) fn managed_template_home(agent: crate::runtimes::ModelAgent) -> &'static str {
+    match agent {
+        crate::runtimes::ModelAgent::Codex => CODEX.template_home,
+        crate::runtimes::ModelAgent::Claude => CLAUDE.template_home,
+        crate::runtimes::ModelAgent::Antigravity => ANTIGRAVITY.template_home,
+        crate::runtimes::ModelAgent::Gemini => GEMINI.template_home,
+        crate::runtimes::ModelAgent::OpenCode => OPENCODE.template_home,
+    }
+}
+
 /// Core versions without a template environment map still execute literal assignment prefixes.
 /// Decode the path before the CLI or a Tokio runtime starts, including when Core was invoked directly.
 pub(crate) fn apply_template_home(program: &str) -> io::Result<()> {
@@ -262,6 +272,141 @@ const SHARED_HOME_ENTRIES: &[&str] = &[
     ".ssh", ".gitconfig", ".config", ".local", ".cargo", ".rustup", ".cache", "Library",
 ];
 
+const AGY_ONBOARDING_SEED: &str = "{\n  \"consumerOnboardingComplete\": true,\n  \"enterpriseOnboardingComplete\": true,\n  \"onboardingComplete\": true\n}\n";
+
+fn ensure_private_agy_dir(dir: &FilePath, strict: bool) -> io::Result<bool> {
+    use std::os::unix::fs::DirBuilderExt;
+    match fs::DirBuilder::new().mode(0o700).create(dir) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            if strict {
+                if !dir.symlink_metadata()?.is_dir() {
+                    return Err(io::Error::other("Unsafe managed Antigravity directory"));
+                }
+                Ok(true)
+            } else {
+                Ok(fs::metadata(dir).is_ok_and(|meta| meta.is_dir()))
+            }
+        }
+        Err(_) if !strict => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+/// Atomically create a private (`0600`) file only when absent; never clobbers an existing file.
+fn write_private_if_absent(
+    path: &FilePath,
+    content: &str,
+    reject_non_file: bool,
+) -> io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::PermissionsExt;
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_file() => return Ok(()),
+        Ok(_) if reject_non_file => {
+            return Err(io::Error::other("Unsafe managed Antigravity file"));
+        }
+        Ok(_) => return Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    let parent = path
+        .parent()
+        .ok_or_else(|| io::Error::other("Missing parent directory"))?;
+    let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+    tmp.as_file()
+        .set_permissions(fs::Permissions::from_mode(0o600))?;
+    tmp.write_all(content.as_bytes())?;
+    tmp.as_file().sync_all()?;
+    match fs::hard_link(tmp.path(), path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            if reject_non_file && !fs::symlink_metadata(path)?.is_file() {
+                return Err(io::Error::other("Unsafe managed Antigravity file"));
+            }
+            Ok(())
+        }
+        Err(e) => Err(e),
+    }
+}
+
+pub(crate) fn default_agy_trusted_workspaces(home: &FilePath) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    if home.is_absolute() {
+        paths.push(home.to_path_buf());
+    }
+    let agents = std::env::var_os("SWARMHUB_AGENT_CWD")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .unwrap_or_else(|| home.join("swarmhub-agents"));
+    if agents.is_absolute() && !paths.iter().any(|p| p == &agents) {
+        paths.push(agents);
+    }
+    paths
+}
+
+/// Seed Antigravity CLI onboarding and settings files when absent so shadow-HOME accounts
+/// do not stall on first-run theme/ToS prompts. Never clobbers existing files and omits
+/// `useG1Credits` so personal credit settings do not leak across accounts.
+pub(crate) fn seed_agy_cli_defaults(
+    root: &FilePath,
+    trusted: &[&FilePath],
+    strict: bool,
+) -> io::Result<()> {
+    if strict {
+        if !root.is_absolute() || !root.symlink_metadata()?.is_dir() {
+            return Err(io::Error::other("Unsafe managed Antigravity home"));
+        }
+    } else if !root.is_absolute() || !fs::metadata(root).is_ok_and(|meta| meta.is_dir()) {
+        return Ok(());
+    }
+    let gemini = root.join(".gemini");
+    if !ensure_private_agy_dir(&gemini, strict)? {
+        return Ok(());
+    }
+    let cli = gemini.join("antigravity-cli");
+    if !ensure_private_agy_dir(&cli, strict)? {
+        return Ok(());
+    }
+    let cache = cli.join("cache");
+    if !ensure_private_agy_dir(&cache, strict)? {
+        return Ok(());
+    }
+
+    write_private_if_absent(&cache.join("onboarding.json"), AGY_ONBOARDING_SEED, strict)?;
+
+    let mut trusted_workspaces = Vec::new();
+    for path in trusted {
+        if path.is_absolute()
+            && let Some(text) = path.to_str()
+            && !text.is_empty()
+            && !trusted_workspaces.iter().any(|existing| existing == text)
+        {
+            trusted_workspaces.push(text.to_owned());
+        }
+    }
+    let mut settings = serde_json::to_string_pretty(&json!({
+        "trustedWorkspaces": trusted_workspaces,
+    }))
+    .map_err(io::Error::other)?;
+    settings.push('\n');
+    write_private_if_absent(&cli.join("settings.json"), &settings, strict)?;
+    Ok(())
+}
+
+/// Pin `XDG_STATE_HOME` to the real home's `.local/state` when `isolate_agy` switches `HOME`
+/// to a long shadow directory, keeping `herdr-core` (`hc`) and `swarmhub-herdr` Unix domain
+/// socket paths within macOS's 103-byte `sockaddr_un.sun_path` limit.
+pub(crate) fn agy_shadow_xdg_state_home(
+    real_home: &FilePath,
+    existing_xdg_state_home: Option<&std::ffi::OsStr>,
+) -> Option<PathBuf> {
+    if existing_xdg_state_home.is_some_and(|v| !v.is_empty() && FilePath::new(v).is_absolute()) {
+        return None;
+    }
+    Some(real_home.join(".local/state"))
+}
+
 /// Link only known tools and settings. Never replace a file or redirect an existing link.
 pub(crate) fn prepare_agy_home(root: &FilePath, home: &FilePath) -> io::Result<()> {
     use std::os::unix::fs::{PermissionsExt, symlink};
@@ -310,6 +455,9 @@ pub(crate) fn prepare_agy_home(root: &FilePath, home: &FilePath) -> io::Result<(
             Err(e) => return Err(e),
         }
     }
+    let trusted_owned = default_agy_trusted_workspaces(home);
+    let trusted: Vec<&FilePath> = trusted_owned.iter().map(PathBuf::as_path).collect();
+    seed_agy_cli_defaults(root, &trusted, true)?;
     Ok(())
 }
 
@@ -322,11 +470,16 @@ pub(crate) fn isolate_agy() -> io::Result<()> {
     if cfg!(target_os = "macos") {
         let home = agy_real_home()?;
         prepare_agy_home(&root, &home)?;
+        let xdg_state_home =
+            agy_shadow_xdg_state_home(&home, std::env::var_os("XDG_STATE_HOME").as_deref());
         // Single-threaded CLI entry point, before Tokio or any other workers start.
         unsafe {
-            std::env::set_var("SWARMHUB_AGY_REAL_HOME", home);
-            std::env::set_var("HOME", root);
+            std::env::set_var("SWARMHUB_AGY_REAL_HOME", &home);
+            std::env::set_var("HOME", &root);
             std::env::set_var("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "1");
+            if let Some(state_home) = xdg_state_home {
+                std::env::set_var("XDG_STATE_HOME", state_home);
+            }
         }
         return Ok(());
     }
@@ -349,6 +502,9 @@ fn agy_mount_in(root: &FilePath, home: &FilePath) -> io::Result<Option<std::proc
     if !root.join(ANTIGRAVITY.config_name).symlink_metadata()?.is_file() {
         return Err(io::Error::other("Invalid managed Antigravity account"));
     }
+    let trusted_owned = default_agy_trusted_workspaces(home);
+    let trusted: Vec<&FilePath> = trusted_owned.iter().map(PathBuf::as_path).collect();
+    seed_agy_cli_defaults(root, &trusted, true)?;
     if let Err(e) = fs::DirBuilder::new().mode(0o700).create(&target)
         && e.kind() != io::ErrorKind::AlreadyExists { return Err(e); }
     let from = source.metadata()?;
@@ -792,6 +948,12 @@ fn create_credentials(dir: &FilePath, supplier: &Supplier) -> io::Result<()> {
         let setup = service::private_folder(&dir.join(".gemini")).and_then(|_| {
             if cfg!(target_os = "macos") {
                 prepare_agy_home(dir, &agy_real_home()?)?;
+            } else {
+                let trusted_owned = agy_real_home()
+                    .map(|home| default_agy_trusted_workspaces(&home))
+                    .unwrap_or_default();
+                let trusted: Vec<&FilePath> = trusted_owned.iter().map(PathBuf::as_path).collect();
+                seed_agy_cli_defaults(dir, &trusted, true)?;
             }
             Ok(())
         });
@@ -1190,7 +1352,7 @@ mod tests {
             assert!(!root.join(".secret").exists());
             assert!(!root.join(".gemini").is_symlink());
             assert!(!agy_signed_in(&root));
-            fs::create_dir(root.join(".gemini/antigravity-cli")).unwrap();
+            assert!(root.join(".gemini/antigravity-cli").is_dir());
             fs::write(root.join(token), name).unwrap();
             assert!(agy_signed_in(&root));
         }
@@ -1601,5 +1763,219 @@ mod tests {
         assert_eq!(env["CODEX_SQLITE_HOME"], env["CODEX_HOME"]);
         assert!(env["OPENAI_API_KEY"].is_empty());
         assert!(credential_dir(FilePath::new("/tmp/journal"), "swarmhub-codex").is_none());
+    }
+
+    #[test]
+    fn agy_prepare_and_create_seed_onboarding_and_settings_0600_without_g1_credits() {
+        let scratch = tempfile::tempdir().unwrap();
+        let home = scratch.path().join("host-home");
+        fs::create_dir(&home).unwrap();
+        let root = scratch.path().join("shadow-prepare");
+        service::private_folder(&root.join(".gemini")).unwrap();
+        fs::write(root.join(ANTIGRAVITY.config_name), "").unwrap();
+
+        prepare_agy_home(&root, &home).unwrap();
+
+        let mode = |path: &FilePath| fs::symlink_metadata(path).unwrap().permissions().mode() & 0o777;
+        let cli_dir = root.join(".gemini/antigravity-cli");
+        let cache_dir = cli_dir.join("cache");
+        let onboarding_path = cache_dir.join("onboarding.json");
+        let settings_path = cli_dir.join("settings.json");
+
+        assert_eq!(mode(&cli_dir), 0o700);
+        assert_eq!(mode(&cache_dir), 0o700);
+        assert_eq!(mode(&onboarding_path), 0o600);
+        assert_eq!(mode(&settings_path), 0o600);
+
+        let onboarding: Value =
+            serde_json::from_str(&fs::read_to_string(&onboarding_path).unwrap()).unwrap();
+        assert_eq!(
+            onboarding,
+            json!({
+                "consumerOnboardingComplete": true,
+                "enterpriseOnboardingComplete": true,
+                "onboardingComplete": true,
+            })
+        );
+
+        let settings: Value =
+            serde_json::from_str(&fs::read_to_string(&settings_path).unwrap()).unwrap();
+        assert!(settings.get("useG1Credits").is_none());
+        let trusted = settings["trustedWorkspaces"].as_array().unwrap();
+        assert!(trusted.iter().any(|v| v.as_str() == home.to_str()));
+
+        // Also verify create_credentials(&dir, &ANTIGRAVITY) seeds both files with 0600.
+        let created = scratch.path().join("shadow-created");
+        create_credentials(&created, &ANTIGRAVITY).unwrap();
+        let created_onboarding = created.join(".gemini/antigravity-cli/cache/onboarding.json");
+        let created_settings = created.join(".gemini/antigravity-cli/settings.json");
+        assert_eq!(mode(&created_onboarding), 0o600);
+        assert_eq!(mode(&created_settings), 0o600);
+        let parsed_created_onboarding: Value =
+            serde_json::from_str(&fs::read_to_string(&created_onboarding).unwrap()).unwrap();
+        assert_eq!(parsed_created_onboarding["onboardingComplete"], json!(true));
+        assert_eq!(
+            parsed_created_onboarding["consumerOnboardingComplete"],
+            json!(true)
+        );
+        assert_eq!(
+            parsed_created_onboarding["enterpriseOnboardingComplete"],
+            json!(true)
+        );
+        let parsed_created_settings: Value =
+            serde_json::from_str(&fs::read_to_string(&created_settings).unwrap()).unwrap();
+        assert!(parsed_created_settings.get("useG1Credits").is_none());
+        assert!(parsed_created_settings["trustedWorkspaces"].is_array());
+    }
+
+    #[test]
+    fn agy_seed_defensively_creates_when_absent_and_never_clobbers_existing() {
+        use std::os::unix::fs::symlink;
+
+        let scratch = tempfile::tempdir().unwrap();
+        let home = scratch.path().join("host");
+        let root = scratch.path().join("account");
+        fs::create_dir(&home).unwrap();
+        service::private_folder(&root.join(".gemini")).unwrap();
+        fs::write(root.join(ANTIGRAVITY.config_name), "").unwrap();
+
+        let onboarding_path = root.join(".gemini/antigravity-cli/cache/onboarding.json");
+        let settings_path = root.join(".gemini/antigravity-cli/settings.json");
+
+        // 1. Creates both when absent.
+        seed_agy_cli_defaults(&root, &[home.as_path()], false).unwrap();
+        assert!(onboarding_path.is_file());
+        assert!(settings_path.is_file());
+
+        // 2. Never clobbers existing files (even with custom values or false flags).
+        let custom_onboarding = "{\n  \"onboardingComplete\": false,\n  \"custom\": \"keep\"\n}\n";
+        let custom_settings = "{\n  \"trustedWorkspaces\": [\"/custom/ws\"],\n  \"useG1Credits\": true\n}\n";
+        fs::write(&onboarding_path, custom_onboarding).unwrap();
+        fs::write(&settings_path, custom_settings).unwrap();
+
+        seed_agy_cli_defaults(&root, &[home.as_path()], false).unwrap();
+        prepare_agy_home(&root, &home).unwrap();
+
+        assert_eq!(fs::read_to_string(&onboarding_path).unwrap(), custom_onboarding);
+        assert_eq!(fs::read_to_string(&settings_path).unwrap(), custom_settings);
+
+        // 3. Symlinked target is rejected in strict (managed shadow) mode, left untouched in non-strict mode.
+        let outside = scratch.path().join("outside.json");
+        fs::write(&outside, "{\"keep\":true}\n").unwrap();
+        fs::remove_file(&settings_path).unwrap();
+        symlink(&outside, &settings_path).unwrap();
+        assert!(seed_agy_cli_defaults(&root, &[home.as_path()], true).is_err());
+        assert!(prepare_agy_home(&root, &home).is_err());
+        seed_agy_cli_defaults(&root, &[home.as_path()], false).unwrap();
+        assert_eq!(fs::read_to_string(&outside).unwrap(), "{\"keep\":true}\n");
+    }
+
+    #[test]
+    fn agy_seed_follows_valid_symlinks_when_non_strict_and_rejects_in_strict_mode() {
+        use std::os::unix::fs::symlink;
+
+        let scratch = tempfile::tempdir().unwrap();
+        let real_home = scratch.path().join("real-home");
+        let symlink_home = scratch.path().join("symlink-home");
+        fs::create_dir(&real_home).unwrap();
+        symlink(&real_home, &symlink_home).unwrap();
+
+        // Symlinked $HOME: rejected in strict mode, followed in non-strict mode.
+        assert!(seed_agy_cli_defaults(&symlink_home, &[real_home.as_path()], true).is_err());
+        seed_agy_cli_defaults(&symlink_home, &[real_home.as_path()], false).unwrap();
+        assert!(real_home.join(".gemini/antigravity-cli/cache/onboarding.json").is_file());
+        assert!(real_home.join(".gemini/antigravity-cli/settings.json").is_file());
+
+        // Symlinked .gemini dir: rejected in strict mode, followed in non-strict mode.
+        let root_with_symlink_gemini = scratch.path().join("root-symlink-gemini");
+        let real_gemini = scratch.path().join("real-gemini");
+        fs::create_dir(&root_with_symlink_gemini).unwrap();
+        fs::create_dir(&real_gemini).unwrap();
+        symlink(&real_gemini, root_with_symlink_gemini.join(".gemini")).unwrap();
+
+        assert!(
+            seed_agy_cli_defaults(&root_with_symlink_gemini, &[real_home.as_path()], true).is_err()
+        );
+        seed_agy_cli_defaults(&root_with_symlink_gemini, &[real_home.as_path()], false).unwrap();
+        assert!(real_gemini.join("antigravity-cli/cache/onboarding.json").is_file());
+        assert!(real_gemini.join("antigravity-cli/settings.json").is_file());
+
+        // Dangling symlinks: rejected in strict mode, skipped cleanly in non-strict mode.
+        let dangling_root = scratch.path().join("dangling-root");
+        symlink(scratch.path().join("missing-target"), &dangling_root).unwrap();
+        assert!(seed_agy_cli_defaults(&dangling_root, &[real_home.as_path()], true).is_err());
+        seed_agy_cli_defaults(&dangling_root, &[real_home.as_path()], false).unwrap();
+
+        let root_with_dangling_gemini = scratch.path().join("root-dangling-gemini");
+        fs::create_dir(&root_with_dangling_gemini).unwrap();
+        symlink(
+            scratch.path().join("missing-gemini"),
+            root_with_dangling_gemini.join(".gemini"),
+        )
+        .unwrap();
+        assert!(
+            seed_agy_cli_defaults(&root_with_dangling_gemini, &[real_home.as_path()], true)
+                .is_err()
+        );
+        seed_agy_cli_defaults(&root_with_dangling_gemini, &[real_home.as_path()], false).unwrap();
+    }
+
+    #[test]
+    fn agy_shadow_home_pins_xdg_state_home_within_unix_socket_limit() {
+        const MACOS_SUN_PATH_LIMIT: usize = 103;
+
+        let real_home = FilePath::new("/Users/konradsierzputowski");
+        let shadow_home = real_home
+            .join(".local/state/swarmhub-herdr/ai-accounts/4a8dc985a444");
+
+        // Without XDG_STATE_HOME pinned, herdr-core's socket and holder socket under shadow HOME
+        // exceed macOS's 103-byte sockaddr_un.sun_path limit.
+        let unpinned_sock = shadow_home.join(".local/state/herdr-core/default/default.sock");
+        let unpinned_holder =
+            shadow_home.join(".local/state/herdr-core/default/default.holder.12345678.sock");
+        assert!(
+            unpinned_sock.as_os_str().len() > MACOS_SUN_PATH_LIMIT,
+            "expected unpinned shadow core socket ({}) to exceed {} bytes",
+            unpinned_sock.as_os_str().len(),
+            MACOS_SUN_PATH_LIMIT
+        );
+        assert!(
+            unpinned_holder.as_os_str().len() > MACOS_SUN_PATH_LIMIT,
+            "expected unpinned shadow holder socket ({}) to exceed {} bytes",
+            unpinned_holder.as_os_str().len(),
+            MACOS_SUN_PATH_LIMIT
+        );
+
+        // With XDG_STATE_HOME pinned to real_home/.local/state, both stay well within 103 bytes.
+        let pinned_state = agy_shadow_xdg_state_home(real_home, None).unwrap();
+        assert_eq!(pinned_state, real_home.join(".local/state"));
+        let pinned_sock = pinned_state.join("herdr-core/default/default.sock");
+        let pinned_holder = pinned_state.join("herdr-core/default/default.holder.12345678.sock");
+        assert!(
+            pinned_sock.as_os_str().len() <= MACOS_SUN_PATH_LIMIT,
+            "pinned core socket {} exceeds {} bytes",
+            pinned_sock.display(),
+            MACOS_SUN_PATH_LIMIT
+        );
+        assert!(
+            pinned_holder.as_os_str().len() <= MACOS_SUN_PATH_LIMIT,
+            "pinned holder socket {} exceeds {} bytes",
+            pinned_holder.display(),
+            MACOS_SUN_PATH_LIMIT
+        );
+
+        // Empty or relative XDG_STATE_HOME is replaced; valid absolute XDG_STATE_HOME is preserved.
+        assert_eq!(
+            agy_shadow_xdg_state_home(real_home, Some(std::ffi::OsStr::new(""))),
+            Some(real_home.join(".local/state"))
+        );
+        assert_eq!(
+            agy_shadow_xdg_state_home(real_home, Some(std::ffi::OsStr::new("relative/state"))),
+            Some(real_home.join(".local/state"))
+        );
+        assert_eq!(
+            agy_shadow_xdg_state_home(real_home, Some(std::ffi::OsStr::new("/tmp/custom-state"))),
+            None
+        );
     }
 }
