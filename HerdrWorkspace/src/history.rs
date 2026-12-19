@@ -1916,6 +1916,7 @@ pub(crate) fn migrations() -> &'static [&'static str] {
         include_str!("migrate-note-events-telemetry.sql"),
         include_str!("migrate-note-fts-polish-frontmatter.sql"),
         include_str!("migrate-dispatch-telemetry.sql"),
+        include_str!("migrate-bot-episodic-memory.sql"),
     ]
 }
 
@@ -2927,6 +2928,7 @@ fn publish_reply_with_links(
             [launch_key],
         )?;
         let _ = crate::bots::todos::on_helper_replied(db, launch_key, clean_text, reply_at);
+        let _ = crate::episodic_memory::ingest::ingest_journal_reply_by_id(db, reply_id);
         return Ok((true, Some(reply_id)));
     }
     let replay: Option<(i64, Option<i64>)> = match event_key {

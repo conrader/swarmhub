@@ -616,6 +616,9 @@ pub(crate) async fn rotate_if_due(
             SELECT id,?2,?3,?4 FROM journal WHERE launch_key=?1",
             params![key, bot.id, note, ctx.now],
         )?;
+        if claimed != 0 {
+            let _ = crate::episodic_memory::ingest::ingest_rotation_by_launch_key(ctx.db, key);
+        }
         Ok(claimed != 0)
     })?;
     if !claimed {

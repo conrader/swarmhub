@@ -40,6 +40,7 @@ mod gmail_oauth;
 mod google_oauth_broker;
 mod google_scopes;
 mod email_drafts;
+mod episodic_memory;
 mod events;
 mod fleet_notes;
 mod fleet_policy;
@@ -435,6 +436,7 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     tokio::spawn(ci_push::deliver(workspace.history.clone()));
     tokio::spawn(alerts::deliver(workspace.history.clone()));
     bots::start_serving(workspace.clone());
+    episodic_memory::start_serving(workspace.history.clone());
     triggers::start_serving(workspace.clone());
     gmail_integration::start_polling(workspace.clone());
     warm::start_sweeping(workspace.clone());

@@ -291,6 +291,7 @@ fn parse_embed_response(mode: EmbedMode, bytes: &[u8]) -> Result<Vec<Vec<f32>>, 
         EmbedMode::SbEmbed => {
             #[derive(Deserialize)]
             struct SbResp {
+                #[serde(alias = "embeddings")]
                 vectors: Vec<Vec<f32>>,
             }
             let parsed: SbResp = serde_json::from_slice(bytes)
