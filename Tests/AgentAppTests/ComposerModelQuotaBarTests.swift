@@ -870,6 +870,44 @@ import Testing
         try await withMountedBlock(legacyDetails, fixture: fixture, size: .init(width: 360, height: 420)) { host in
             let text = try await mountedText(host)
             #expect(!text.contains("Server Load"), "Expected Server Load hidden without telemetry, got: \(text)")
+            #expect(text.contains("3 accounts"), "Expected 3 distinct accounts badge, got: \(text)")
+        }
+
+        // 2 Antigravity quota-group rows for a single default account must NOT show a "2 accounts" badge.
+        let singleAgyRows = AIQuota.rows([
+            AIQuota(provider: "Antigravity Gemini", secondary: .init(usedPercent: 34, windowMins: 10_080), updatedMs: 100),
+            AIQuota(provider: "Antigravity Claude and GPT", secondary: .init(usedPercent: 10, windowMins: 10_080), updatedMs: 100),
+        ], server: server, core: "core")
+        let singleAgyDetails = AIQuotaDetails(quotas: singleAgyRows, serverName: server.name)
+        try await withMountedBlock(singleAgyDetails, fixture: fixture, size: .init(width: 360, height: 320)) { host in
+            let text = try await mountedText(host)
+            #expect(!text.contains("accounts"), "Expected single Antigravity account with 2 rows to hide accounts badge, got: \(text)")
+        }
+
+        // 4 Antigravity rows across 2 accounts (default + Work) must show "2 accounts", not "4 accounts".
+        let twoAgyRows = singleAgyRows + AIQuota.rows([
+            AIQuota(
+                provider: "Antigravity Gemini",
+                template: "swarmhub-agy-111111aaaaaa",
+                managedAccountId: "111111aaaaaa",
+                accountLabel: "Work",
+                secondary: .init(usedPercent: 78, windowMins: 10_080),
+                updatedMs: 200
+            ),
+            AIQuota(
+                provider: "Antigravity Claude and GPT",
+                template: "swarmhub-agy-111111aaaaaa",
+                managedAccountId: "111111aaaaaa",
+                accountLabel: "Work",
+                secondary: .init(usedPercent: 15, windowMins: 10_080),
+                updatedMs: 200
+            ),
+        ], server: server, core: "core")
+        let twoAgyDetails = AIQuotaDetails(quotas: twoAgyRows, serverName: server.name)
+        try await withMountedBlock(twoAgyDetails, fixture: fixture, size: .init(width: 360, height: 420)) { host in
+            let text = try await mountedText(host)
+            #expect(text.contains("2 accounts"), "Expected 2 distinct accounts badge for 4 Antigravity rows across 2 accounts, got: \(text)")
+            #expect(!text.contains("4 accounts"), "Must not double-count Antigravity quota groups, got: \(text)")
         }
     }
 }

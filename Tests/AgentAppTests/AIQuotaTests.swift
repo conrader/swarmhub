@@ -355,3 +355,51 @@ func malformedManagedQuotaNeverMatchesDefault(prefix: String) {
     let emptyDisplay = ServerLoadDisplay.project(snapshot: nil, fallbackServerName: "OlderHost")
     #expect(!emptyDisplay.isVisible)
 }
+
+@Test func aiQuotaDistinctAccountCountDeduplicatesAntigravityQuotaGroups() {
+    let studio = HerdrServer(id: "s1", name: "Studio", kind: .local, address: "")
+    let remote = HerdrServer(id: "s2", name: "Remote", kind: .ssh, address: "remote")
+
+    // 2 Antigravity rows (Gemini + Claude and GPT) for 1 default account -> 1 distinct account.
+    let singleAccountRows = AIQuota.rows([
+        AIQuota(provider: "Antigravity Gemini", secondary: .init(usedPercent: 30, windowMins: 10_080), updatedMs: 10),
+        AIQuota(provider: "Antigravity Claude and GPT", secondary: .init(usedPercent: 5, windowMins: 10_080), updatedMs: 10),
+    ], server: studio, core: "core")
+    #expect(singleAccountRows.count == 2)
+    #expect(AIQuota.distinctAccountCount(in: singleAccountRows) == 1)
+
+    // 4 Antigravity rows across 2 accounts (default + managed Work) -> 2 distinct accounts.
+    let twoAccountRows = AIQuota.rows([
+        AIQuota(provider: "Antigravity Gemini", secondary: .init(usedPercent: 30, windowMins: 10_080), updatedMs: 10),
+        AIQuota(provider: "Antigravity Claude and GPT", secondary: .init(usedPercent: 5, windowMins: 10_080), updatedMs: 10),
+        AIQuota(
+            provider: "Antigravity Gemini",
+            template: "swarmhub-agy-111111aaaaaa",
+            managedAccountId: "111111aaaaaa",
+            accountLabel: "Work",
+            secondary: .init(usedPercent: 70, windowMins: 10_080),
+            updatedMs: 20
+        ),
+        AIQuota(
+            provider: "Antigravity Claude and GPT",
+            template: "swarmhub-agy-111111aaaaaa",
+            managedAccountId: "111111aaaaaa",
+            accountLabel: "Work",
+            secondary: .init(usedPercent: 12, windowMins: 10_080),
+            updatedMs: 20
+        ),
+    ], server: studio, core: "core")
+    #expect(twoAccountRows.count == 4)
+    #expect(AIQuota.distinctAccountCount(in: twoAccountRows) == 2)
+
+    // Adding 2 Codex accounts on Studio + 1 Antigravity account on Remote (2 rows) -> 5 distinct accounts.
+    let mixedRows = twoAccountRows + AIQuota.rows([
+        AIQuota(provider: "Codex", accountId: "acct-a", secondary: .init(usedPercent: 20, windowMins: 10_080), updatedMs: 30),
+        AIQuota(provider: "Codex", accountId: "acct-b", secondary: .init(usedPercent: 40, windowMins: 10_080), updatedMs: 30),
+    ], server: studio, core: "core") + AIQuota.rows([
+        AIQuota(provider: "Antigravity Gemini", secondary: .init(usedPercent: 10, windowMins: 10_080), updatedMs: 40),
+        AIQuota(provider: "Antigravity Claude and GPT", secondary: .init(usedPercent: 2, windowMins: 10_080), updatedMs: 40),
+    ], server: remote, core: "core")
+    #expect(mixedRows.count == 8)
+    #expect(AIQuota.distinctAccountCount(in: mixedRows) == 5)
+}

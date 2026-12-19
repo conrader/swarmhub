@@ -48,8 +48,8 @@ struct AIQuotaFooter: View {
     let quotas: [AIQuota.Row]
     var selected: AIQuota.Selected? = nil
     var serverName: String? = nil
-    var initialServerLoad: ServerLoadSnapshot? = nil
-    var fallbackActivity: ServerActivity? = nil
+    var initialServerLoad: (@MainActor () -> ServerLoadSnapshot?)? = nil
+    var fallbackActivity: (@MainActor () -> ServerActivity?)? = nil
     var refreshServerLoad: (@Sendable () async -> ServerLoadSnapshot?)? = nil
     @State private var showing = false
 
@@ -125,8 +125,8 @@ struct AIQuotaFooter: View {
                 quotas: quotas,
                 activeRowID: selected?.row.id,
                 serverName: serverName,
-                initialServerLoad: initialServerLoad,
-                fallbackActivity: fallbackActivity,
+                initialServerLoad: initialServerLoad?(),
+                fallbackActivity: fallbackActivity?(),
                 refreshServerLoad: refreshServerLoad
             )
         }
@@ -149,15 +149,10 @@ struct AIQuotaDetails: View {
     private var multiAccountGroups: Set<String> {
         var counts: [String: Int] = [:]
         for entry in quotas {
-            let groupKey = "\(entry.id.server)|\(Self.providerGroup(entry.quota.provider))"
+            let groupKey = "\(entry.id.server)|\(AIQuota.providerGroup(for: entry.quota.provider))"
             counts[groupKey, default: 0] += 1
         }
         return Set(counts.compactMap { $0.value > 1 ? $0.key : nil })
-    }
-
-    private static func providerGroup(_ provider: String) -> String {
-        if provider.lowercased().hasPrefix("antigravity") { return "antigravity" }
-        return provider.lowercased()
     }
 
     private func hasMultipleAccounts(for entry: AIQuota.Row, in groups: Set<String>) -> Bool {
@@ -165,16 +160,18 @@ struct AIQuotaDetails: View {
             $0.id.server == entry.id.server && $0.id.provider == entry.id.provider
         }
         if sameProviderRows.count > 1 { return true }
-        let groupKey = "\(entry.id.server)|\(Self.providerGroup(entry.quota.provider))"
+        let entryGroup = AIQuota.providerGroup(for: entry.quota.provider)
+        let groupKey = "\(entry.id.server)|\(entryGroup)"
         return groups.contains(groupKey) && quotas.contains {
             $0.id.server == entry.id.server
-                && Self.providerGroup($0.quota.provider) == Self.providerGroup(entry.quota.provider)
+                && AIQuota.providerGroup(for: $0.quota.provider) == entryGroup
                 && $0.quota.template != entry.quota.template
         }
     }
 
     var body: some View {
         let groups = multiAccountGroups
+        let accountCount = AIQuota.distinctAccountCount(in: quotas)
         let loadDisplay = ServerLoadDisplay.project(
             snapshot: liveServerLoad ?? initialServerLoad,
             fallbackServerName: serverName,
@@ -186,8 +183,8 @@ struct AIQuotaDetails: View {
             HStack {
                 Text("AI usage limits").font(.headline).accessibilityAddTraits(.isHeader)
                 Spacer()
-                if quotas.count > 1 {
-                    Text("\(quotas.count) accounts")
+                if accountCount > 1 {
+                    Text("\(accountCount) accounts")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .monospacedDigit()
@@ -200,8 +197,8 @@ struct AIQuotaDetails: View {
                     quotaList(groups: groups)
                         .padding(.trailing, 4)
                 }
-                .frame(maxHeight: 340)
             }
+            .frame(maxHeight: 340)
 
             Text(AIQuota.footnote)
                 .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)

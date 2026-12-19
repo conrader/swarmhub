@@ -112,6 +112,34 @@ struct AIQuota: Decodable, Sendable, Equatable {
         }
     }
 
+    struct DistinctAccountKey: Hashable, Sendable {
+        let server: String
+        let providerGroup: String
+        let template: String?
+        let accountID: String?
+    }
+
+    static func providerGroup(for provider: String) -> String {
+        let lower = provider.lowercased()
+        if lower == "antigravity" || lower.hasPrefix("antigravity ") {
+            return "antigravity"
+        }
+        return lower
+    }
+
+    /// Counts distinct subscriptions/accounts represented across quota rows so providers with
+    /// multiple quota groups (such as Antigravity Gemini + Antigravity Claude and GPT) count once per account.
+    static func distinctAccountCount(in rows: [Row]) -> Int {
+        Set(rows.map { entry in
+            DistinctAccountKey(
+                server: entry.id.server,
+                providerGroup: providerGroup(for: entry.quota.provider),
+                template: entry.id.template,
+                accountID: entry.quota.managedAccountId ?? entry.id.account
+            )
+        }).count
+    }
+
     /// The bridge has already merged sparse updates. Take each row intact, including readings
     /// from older servers that identify only the provider.
     static func rows(_ readings: [AIQuota], server: HerdrServer, core: String?) -> [Row] {

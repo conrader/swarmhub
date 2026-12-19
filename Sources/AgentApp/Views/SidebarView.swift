@@ -334,8 +334,12 @@ private struct SidebarQuotaFooter: View {
                     quotas: quotas,
                     selected: store.selectedBotQuota(in: quotas),
                     serverName: server.name,
-                    initialServerLoad: store.herdrPolling.serverLoadByServer[server.id],
-                    fallbackActivity: store.herdrPolling.rosters.rostersByServer[server.id]?.activity(for: server),
+                    initialServerLoad: { [store, server] in
+                        store.herdrPolling.serverLoadByServer[server.id]
+                    },
+                    fallbackActivity: { [store, server] in
+                        store.herdrPolling.rosters.rostersByServer[server.id]?.activity(for: server)
+                    },
                     refreshServerLoad: { [store, server] in
                         guard let client = await MainActor.run(body: { try? store.herdrClient(for: server) }) else { return nil }
                         return try? await client.serverLoad()
