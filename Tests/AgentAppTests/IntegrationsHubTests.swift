@@ -749,6 +749,72 @@ struct IntegrationsHubTests {
         ])
     }
 
+    @Test func wechatPairingPollKeyChangesOnRefreshQREvenForSameAccountID() {
+        func wechatAccount(id: String, status: String, qr: String?, expiresMs: Int64?) -> IntegrationAccount {
+            let wc = HerdrWeChat.Account(
+                id: id,
+                mode: "browser_bridge",
+                label: "Personal",
+                corpId: nil,
+                agentId: nil,
+                appId: nil,
+                accountHandle: nil,
+                displayName: nil,
+                webhookUrl: nil,
+                webhookPath: "/api/integrations/wechat/accounts/\(id)/webhook",
+                status: status,
+                enabled: true,
+                ingestGroups: false,
+                lastConnectedMs: nil,
+                lastSyncMs: nil,
+                lastWebhookMs: nil,
+                lastError: nil,
+                createdMs: 1,
+                updatedMs: 2,
+                chatCount: 0,
+                messageCount: 0,
+                qr: qr,
+                qrExpiresMs: expiresMs,
+                bridgeUrl: nil,
+                sessionMode: "browser_box",
+                bridgeHasSession: false,
+                grants: [],
+                pendingDrafts: []
+            )
+            return IntegrationAccount(
+                id: wc.id,
+                name: wc.resolvedName,
+                enabled: wc.enabled,
+                updatedMs: wc.updatedMs,
+                elevatedAccess: false,
+                grants: [:],
+                wechat: wc
+            )
+        }
+
+        let initial = IntegrationsHubView.wechatPairingPollKey(for: [
+            wechatAccount(id: "wc_1", status: "pairing", qr: "https://login.weixin.qq.com/l/UUID1", expiresMs: 1000),
+        ])
+        let unchanged = IntegrationsHubView.wechatPairingPollKey(for: [
+            wechatAccount(id: "wc_1", status: "pairing", qr: "https://login.weixin.qq.com/l/UUID1", expiresMs: 1000),
+        ])
+        let refreshedQR = IntegrationsHubView.wechatPairingPollKey(for: [
+            wechatAccount(id: "wc_1", status: "pairing", qr: "https://login.weixin.qq.com/l/UUID2", expiresMs: 2000),
+        ])
+        let refreshedExpiryOnly = IntegrationsHubView.wechatPairingPollKey(for: [
+            wechatAccount(id: "wc_1", status: "pairing", qr: "https://login.weixin.qq.com/l/UUID1", expiresMs: 2500),
+        ])
+        let connected = IntegrationsHubView.wechatPairingPollKey(for: [
+            wechatAccount(id: "wc_1", status: "connected", qr: nil, expiresMs: nil),
+        ])
+
+        #expect(initial == ["wc_1:https://login.weixin.qq.com/l/UUID1:1000"])
+        #expect(initial == unchanged)
+        #expect(refreshedQR != initial)
+        #expect(refreshedExpiryOnly != initial)
+        #expect(connected.isEmpty)
+    }
+
     static func integrationResponse(accounts: [[String: Any]]) -> [String: Any] {
         [
             "accounts": accounts, "bots": [], "oauth_configured": true, "vault_configured": true,
