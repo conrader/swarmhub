@@ -751,7 +751,7 @@ async fn browser_box_keys_totp_and_passkey_routes() {
                 let msg: Value = serde_json::from_str(text.as_ref()).unwrap();
                 let id = msg["id"].clone();
                 match msg["method"].as_str() {
-                    Some("Target.setAutoAttach") => {
+                    Some("Target.setAutoAttach") if msg.get("sessionId").is_none() => {
                         let _ = ws.send(WsMessage::Text(json!({"id": id, "result": {}}).to_string().into())).await;
                         if msg.get("sessionId").is_some() {
                             continue;
@@ -1273,4 +1273,204 @@ async fn h264_streams_protocol_routing_legacy_fallback_and_control_parity() {
     vnc_ctrl.close(None).await.unwrap();
     drop(vnc_ctrl);
     r.until_released().await;
+}
+
+#[tokio::test]
+async fn iphone_webauthn_http_routes_full_ceremony_and_error_handling() {
+    let r = rig("box-iphone-wa", true).await;
+    let base = format!("/api/browser-boxes/{}/webauthn/iphone", r.bot);
+
+    // Unknown bot returns 404 on all 4 endpoints.
+    assert_eq!(
+        r.get("/api/browser-boxes/00000000-0000-0000-0000-000000000000/webauthn/iphone/status")
+            .await
+            .0,
+        404
+    );
+    assert_eq!(
+        r.post(
+            "/api/browser-boxes/00000000-0000-0000-0000-000000000000/webauthn/iphone/start",
+            json!({}),
+        )
+        .await
+        .0,
+        404
+    );
+
+    // Before box starts: status is idle, start returns 409, cancel is idempotent idle.
+    assert_eq!(r.get(&format!("{base}/status")).await, (200, json!({"state": "idle"})));
+    assert_eq!(r.post(&format!("{base}/start"), json!({})).await.0, 409);
+    assert_eq!(
+        r.post(&format!("{base}/cancel"), json!({})).await,
+        (200, json!({"ok": true, "state": "idle"}))
+    );
+
+    // Wire a mock CDP stream representing Chrome + our detached MV3 extension + 1 page tab.
+    let (client_tx, mut server_rx) = tokio::sync::mpsc::unbounded_channel::<Value>();
+    let (server_tx, client_rx) = tokio::sync::mpsc::unbounded_channel::<Value>();
+    let trigger_get_tx = server_tx.clone();
+    let once = std::sync::Mutex::new(Some(crate::browser_box::keys::CdpStream {
+        tx: client_tx,
+        rx: client_rx,
+        _guard: Box::new(()),
+    }));
+    let connector: crate::browser_box::keys::CdpConnect = Arc::new(move || {
+        let taken = once.lock().unwrap().take();
+        Box::pin(async move { taken.ok_or_else(|| "mock CDP ended".to_string()) })
+    });
+    let _ = r.w.browser_boxes.webauthn_connect.set(connector);
+
+    let completed_payloads: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
+    let completed_ref = completed_payloads.clone();
+    tokio::spawn(async move {
+        while let Some(msg) = server_rx.recv().await {
+            let id = msg.get("id").and_then(Value::as_u64);
+            match msg.get("method").and_then(Value::as_str) {
+                Some("Target.setAutoAttach") if msg.get("sessionId").is_none() => {
+                    let _ = server_tx.send(json!({ "id": id, "result": {} }));
+                    let _ = server_tx.send(json!({
+                        "method": "Target.attachedToTarget",
+                        "params": {
+                            "sessionId": "EXT1",
+                            "targetInfo": {
+                                "targetId": "EXT-T1",
+                                "type": "service_worker",
+                                "url": "chrome-extension://bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/background.js"
+                            }
+                        }
+                    }));
+                    let _ = server_tx.send(json!({
+                        "method": "Target.attachedToTarget",
+                        "params": {
+                            "sessionId": "S1",
+                            "targetInfo": {
+                                "targetId": "T1",
+                                "type": "page",
+                                "url": "https://idmsa.apple.com/signin"
+                            }
+                        }
+                    }));
+                }
+                Some("WebAuthn.addVirtualAuthenticator") => {
+                    let _ = server_tx.send(json!({ "id": id, "result": { "authenticatorId": "auth-1" } }));
+                }
+                Some("Runtime.evaluate") => {
+                    let expr = msg.pointer("/params/expression").and_then(Value::as_str).unwrap_or("");
+                    if expr.contains(".complete(") {
+                        completed_ref.lock().unwrap().push(expr.to_string());
+                    }
+                    let _ = server_tx.send(json!({
+                        "id": id,
+                        "result": { "result": { "value": { "ok": true, "attached": expr.contains(".attach()") } } }
+                    }));
+                }
+                _ => {
+                    if let Some(id) = id {
+                        let _ = server_tx.send(json!({ "id": id, "result": {} }));
+                    }
+                }
+            }
+        }
+    });
+
+    // Start the Browser Box so its authenticator supervisor attaches.
+    r.ticket(false).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while !r.w.browser_boxes.webauthn_active(&r.bot) {
+        assert!(tokio::time::Instant::now() < deadline, "webauthn never became active");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // 1) POST /start -> waiting_for_request
+    let (st, started) = r.post(&format!("{base}/start"), json!({})).await;
+    assert_eq!(st, 200, "{started}");
+    let ceremony_id = started["ceremony_id"].as_str().unwrap().to_string();
+    assert_eq!(started["state"], "waiting_for_request");
+    assert!(started["expires_at_ms"].as_i64().unwrap() > 0);
+
+    // Duplicate start while active -> 409
+    assert_eq!(r.post(&format!("{base}/start"), json!({})).await.0, 409);
+
+    // 2) Extension emits onGetRequest -> GET /status returns request_ready with exact schema
+    let req_details = "{\"challenge\":\"c1\",\"rpId\":\"apple.com\"}";
+    let _ = trigger_get_tx.send(json!({
+        "method": "Runtime.bindingCalled",
+        "sessionId": "EXT1",
+        "params": {
+            "name": "__swarmhubWebAuthnEvent",
+            "payload": json!({
+                "event": "get_request",
+                "request_id": 99,
+                "kind": "get",
+                "request_details_json": req_details,
+                "origin": "https://idmsa.apple.com",
+                "rp_id": "apple.com"
+            }).to_string()
+        }
+    }));
+    let mut ready_body = Value::Null;
+    for _ in 0..50 {
+        let (code, body) = r.get(&format!("{base}/status")).await;
+        assert_eq!(code, 200);
+        if body["state"] == "request_ready" {
+            ready_body = body;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(ready_body["ceremony_id"], ceremony_id);
+    assert_eq!(ready_body["request"]["request_id"], 99);
+    assert_eq!(ready_body["request"]["kind"], "get");
+    assert_eq!(ready_body["request"]["request_details_json"], req_details);
+    assert_eq!(ready_body["request"]["origin"], "https://idmsa.apple.com");
+    assert_eq!(ready_body["request"]["rp_id"], "apple.com");
+
+    // Malformed /complete body must return 400 and never echo assertion secret.
+    let bad_resp = r
+        .http
+        .post(r.url(&format!("{base}/complete")))
+        .bearer_auth(TOKEN)
+        .header("origin", r.origin())
+        .header("content-type", "application/json")
+        .body("{\"broken\":\"SUPER_SECRET_ASSERTION_BYTES")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_resp.status().as_u16(), 400);
+    let bad_text = bad_resp.text().await.unwrap();
+    assert!(!bad_text.contains("SUPER_SECRET_ASSERTION_BYTES"), "{bad_text}");
+
+    // 3) POST /complete with valid response_json -> 200 completed
+    let assertion = "{\"id\":\"cred-abc\",\"type\":\"public-key\"}";
+    let (comp_code, comp_body) = r
+        .post(
+            &format!("{base}/complete"),
+            json!({
+                "ceremony_id": ceremony_id,
+                "request_id": 99,
+                "response_json": assertion,
+            }),
+        )
+        .await;
+    assert_eq!(comp_code, 200, "{comp_body}");
+    assert_eq!(comp_body, json!({"ok": true, "state": "completed"}));
+    assert_eq!(completed_payloads.lock().unwrap().len(), 1);
+
+    let (st_after, body_after) = r.get(&format!("{base}/status")).await;
+    assert_eq!(st_after, 200);
+    assert_eq!(body_after["state"], "completed");
+
+    // 4) Start a second ceremony and cancel it cleanly.
+    let (st2, started2) = r.post(&format!("{base}/start"), json!({})).await;
+    assert_eq!(st2, 200, "{started2}");
+    let cid2 = started2["ceremony_id"].as_str().unwrap().to_string();
+    assert_eq!(
+        r.post(&format!("{base}/cancel"), json!({"ceremony_id": "wrong-ceremony"})).await.0,
+        409
+    );
+    let (cancel_code, cancel_body) = r
+        .post(&format!("{base}/cancel"), json!({"ceremony_id": cid2}))
+        .await;
+    assert_eq!(cancel_code, 200, "{cancel_body}");
+    assert_eq!(cancel_body, json!({"ok": true, "state": "cancelled"}));
 }

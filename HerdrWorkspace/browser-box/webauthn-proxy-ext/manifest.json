@@ -1,0 +1,12 @@
+{
+  "manifest_version": 3,
+  "name": "SwarmHub WebAuthn Proxy",
+  "version": "1.0.0",
+  "description": "Internal on-demand WebAuthn proxy for Browser Box iPhone passkey ceremonies.",
+  "permissions": [
+    "webAuthenticationProxy"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  }
+}

@@ -42,6 +42,22 @@ pub(crate) fn routes() -> Router<Workspace> {
             "/api/browser-boxes/{bot}/files/{name}",
             get(download_file).delete(delete_file),
         )
+        .route(
+            "/api/browser-boxes/{bot}/webauthn/iphone/start",
+            post(start_iphone_webauthn),
+        )
+        .route(
+            "/api/browser-boxes/{bot}/webauthn/iphone/status",
+            get(iphone_webauthn_status),
+        )
+        .route(
+            "/api/browser-boxes/{bot}/webauthn/iphone/complete",
+            post(complete_iphone_webauthn),
+        )
+        .route(
+            "/api/browser-boxes/{bot}/webauthn/iphone/cancel",
+            post(cancel_iphone_webauthn),
+        )
         .route("/api/bots/{bot}/browser-box/keys", get(list_keys))
         .route(
             "/api/bots/{bot}/browser-box/passkeys/{cred_id}",
@@ -605,6 +621,179 @@ async fn type_totp(
     Ok(match w.browser_boxes.type_totp(&bot, code.code).await {
         Ok(()) => Json(json!({"typed": true, "secondsRemaining": code.seconds_remaining})).into_response(),
         Err(why) => (StatusCode::CONFLICT, Json(json!({"error": why}))).into_response(),
+    })
+}
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct StartIphoneWebAuthnBody {
+    ttl_secs: Option<u64>,
+}
+
+fn deserialize_request_id<'de, D>(deserializer: D) -> Result<i64, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum RawId {
+        Int(i64),
+        Str(String),
+    }
+    match RawId::deserialize(deserializer)? {
+        RawId::Int(v) => Ok(v),
+        RawId::Str(s) => s
+            .trim()
+            .parse::<i64>()
+            .map_err(|_| serde::de::Error::custom("invalid request_id")),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CompleteIphoneWebAuthnBody {
+    ceremony_id: String,
+    #[serde(deserialize_with = "deserialize_request_id")]
+    request_id: i64,
+    response_json: Option<String>,
+    error: Option<keys::IphoneWebAuthnError>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct CancelIphoneWebAuthnBody {
+    ceremony_id: Option<String>,
+}
+
+async fn start_iphone_webauthn(
+    State(w): State<Workspace>,
+    Path(bot): Path<String>,
+    body: Bytes,
+) -> Result<Response, ApiError> {
+    let bot = known(&w, &bot)?;
+    let input = if body.iter().all(u8::is_ascii_whitespace) {
+        StartIphoneWebAuthnBody::default()
+    } else {
+        match serde_json::from_slice::<StartIphoneWebAuthnBody>(&body) {
+            Ok(parsed) => parsed,
+            Err(_) => {
+                return Ok((
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({"error": "Invalid WebAuthn iPhone start request."})),
+                )
+                    .into_response());
+            }
+        }
+    };
+    Ok(match w.browser_boxes.start_iphone_webauthn(&bot, input.ttl_secs).await {
+        Ok(started) => Json(started).into_response(),
+        Err(fail) => (
+            StatusCode::CONFLICT,
+            Json(json!({"error": fail.message, "state": fail.state})),
+        )
+            .into_response(),
+    })
+}
+
+async fn iphone_webauthn_status(
+    State(w): State<Workspace>,
+    Path(bot): Path<String>,
+) -> Result<Response, ApiError> {
+    let bot = known(&w, &bot)?;
+    let status = w.browser_boxes.iphone_webauthn_status(&bot).await;
+    Ok(Json(status).into_response())
+}
+
+/// Completes a pending iPhone WebAuthn request. Reads body as `Bytes` so parse errors never
+/// echo assertion signatures or authenticator data.
+async fn complete_iphone_webauthn(
+    State(w): State<Workspace>,
+    Path(bot): Path<String>,
+    body: Bytes,
+) -> Result<Response, ApiError> {
+    let bot = known(&w, &bot)?;
+    let bad = |why: &str| {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"ok": false, "error": why})),
+        )
+            .into_response()
+    };
+    let Ok(input) = serde_json::from_slice::<CompleteIphoneWebAuthnBody>(&body) else {
+        return Ok(bad("The WebAuthn completion request could not be read."));
+    };
+    drop(body);
+    if input.ceremony_id.trim().is_empty() {
+        return Ok(bad("ceremony_id is required."));
+    }
+    let payload = match (input.response_json, input.error) {
+        (Some(rj), None) => {
+            if rj.trim().is_empty() {
+                return Ok(bad("response_json cannot be empty."));
+            }
+            match serde_json::from_str::<serde_json::Value>(&rj) {
+                Ok(serde_json::Value::Object(_)) => keys::IphoneCompletePayload::ResponseJson(rj),
+                _ => return Ok(bad("response_json must be a JSON object.")),
+            }
+        }
+        (None, Some(err)) => {
+            if err.name.trim().is_empty() {
+                return Ok(bad("error.name is required."));
+            }
+            keys::IphoneCompletePayload::Error(err)
+        }
+        (Some(_), Some(_)) => {
+            return Ok(bad("Provide either response_json or error, not both."));
+        }
+        (None, None) => {
+            return Ok(bad("Provide either response_json or error."));
+        }
+    };
+    Ok(match w
+        .browser_boxes
+        .complete_iphone_webauthn(&bot, input.ceremony_id, input.request_id, payload)
+        .await
+    {
+        Ok(state) => Json(json!({"ok": true, "state": state})).into_response(),
+        Err(fail) => (
+            StatusCode::CONFLICT,
+            Json(json!({"ok": false, "state": fail.state, "error": fail.message})),
+        )
+            .into_response(),
+    })
+}
+
+async fn cancel_iphone_webauthn(
+    State(w): State<Workspace>,
+    Path(bot): Path<String>,
+    body: Bytes,
+) -> Result<Response, ApiError> {
+    let bot = known(&w, &bot)?;
+    let input = if body.iter().all(u8::is_ascii_whitespace) {
+        CancelIphoneWebAuthnBody::default()
+    } else {
+        match serde_json::from_slice::<CancelIphoneWebAuthnBody>(&body) {
+            Ok(parsed) => parsed,
+            Err(_) => {
+                return Ok((
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({"ok": false, "error": "Invalid WebAuthn cancel request."})),
+                )
+                    .into_response());
+            }
+        }
+    };
+    Ok(match w
+        .browser_boxes
+        .cancel_iphone_webauthn(&bot, input.ceremony_id)
+        .await
+    {
+        Ok(state) => Json(json!({"ok": true, "state": state})).into_response(),
+        Err(fail) => (
+            StatusCode::CONFLICT,
+            Json(json!({"ok": false, "state": fail.state, "error": fail.message})),
+        )
+            .into_response(),
     })
 }
 
