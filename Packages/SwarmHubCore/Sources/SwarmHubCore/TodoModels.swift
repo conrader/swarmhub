@@ -1,0 +1,512 @@
+import Foundation
+
+// MARK: - Live Checklist Steps
+
+/// Status of a single step in an agent's live turn checklist.
+public enum TodoStepStatus: String, Codable, Sendable, Equatable, Hashable {
+    case pending
+    case inProgress = "in_progress"
+    case done
+    case skipped
+    case failed
+
+    public init(from decoder: Decoder) throws {
+        let raw = try decoder.singleValueContainer().decode(String.self)
+        self = Self.parse(raw)
+    }
+
+    public static func parse(_ raw: String) -> TodoStepStatus {
+        TodoStepStatus(rawValue: raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()) ?? .pending
+    }
+
+    public var symbolName: String {
+        switch self {
+        case .pending: "circle"
+        case .inProgress: "circle.inset.filled"
+        case .done: "checkmark.circle.fill"
+        case .skipped: "minus.circle"
+        case .failed: "xmark.circle.fill"
+        }
+    }
+
+    public var label: String {
+        switch self {
+        case .pending: "Pending"
+        case .inProgress: "In progress"
+        case .done: "Done"
+        case .skipped: "Skipped"
+        case .failed: "Failed"
+        }
+    }
+
+    public var isDone: Bool { self == .done }
+    public var isInProgress: Bool { self == .inProgress }
+    public var isSkipped: Bool { self == .skipped }
+    public var isFailed: Bool { self == .failed }
+    public var isTerminal: Bool { self == .done || self == .skipped || self == .failed }
+}
+
+/// Typed live-turn checklist step decoded from `/api/history/.../draft`.
+public struct TodoStep: Codable, Sendable, Equatable, Hashable {
+    public typealias Status = TodoStepStatus
+
+    public let title: String
+    public let status: Status
+
+    public init(title: String, status: Status) {
+        self.title = title
+        self.status = status
+    }
+}
+
+public extension Array where Element == TodoStep {
+    var completedCount: Int { reduce(0) { $0 + ($1.status == .done ? 1 : 0) } }
+    var activeStep: TodoStep? { first { $0.status == .inProgress } ?? first { $0.status == .pending } }
+    var hasInProgress: Bool { contains { $0.status == .inProgress } }
+    var hasFailed: Bool { contains { $0.status == .failed } }
+    var allFinished: Bool { !isEmpty && allSatisfy { $0.status.isTerminal } }
+
+    /// Compact single-line summary for the collapsed checklist banner, e.g. `"2/4 · Build release"`.
+    var summaryLine: String {
+        let progress = "\(completedCount)/\(count)"
+        if let current = first(where: { $0.status == .inProgress }) {
+            return "\(progress) · \(current.title)"
+        }
+        if let failed = first(where: { $0.status == .failed }) {
+            return "\(progress) · \(failed.title)"
+        }
+        if let next = first(where: { $0.status == .pending }) {
+            return "\(progress) · \(next.title)"
+        }
+        if !isEmpty {
+            return "\(progress) · All done"
+        }
+        return progress
+    }
+}
+
+/// Wire-string live checklist step preserving the raw status string returned by HerdrWorkspace.
+public struct HerdrTodoStep: Codable, Sendable, Equatable, Hashable {
+    public typealias Status = TodoStepStatus
+
+    public let title: String
+    public let status: String
+
+    public init(title: String, status: String) {
+        self.title = title
+        self.status = status
+    }
+
+    public var parsedStatus: Status {
+        Status.parse(status)
+    }
+
+    public var isDone: Bool { parsedStatus == .done }
+    public var isInProgress: Bool { parsedStatus == .inProgress }
+    public var isSkipped: Bool { parsedStatus == .skipped }
+    public var isFailed: Bool { parsedStatus == .failed }
+}
+
+public extension Collection where Element == HerdrTodoStep {
+    var doneCount: Int { filter(\.isDone).count }
+    var totalCount: Int { count }
+    var activeTitle: String? { first(where: \.isInProgress)?.title }
+}
+
+/// Response from `GET /api/history/{core}/{address}/{created_ms}/draft`.
+public struct DraftPreview: Codable, Sendable, Equatable {
+    public struct Draft: Codable, Sendable, Equatable {
+        public let text: String
+
+        public init(text: String) {
+            self.text = text
+        }
+    }
+
+    public var draft: Draft?
+    public var steps: [TodoStep]
+
+    public enum CodingKeys: String, CodingKey {
+        case draft
+        case steps
+    }
+
+    public init(draft: Draft? = nil, steps: [TodoStep] = []) {
+        self.draft = draft
+        self.steps = steps
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        draft = try container.decodeIfPresent(Draft.self, forKey: .draft)
+        steps = try container.decodeIfPresent([TodoStep].self, forKey: .steps) ?? []
+    }
+}
+
+// MARK: - Tracked Per-Bot Todos
+
+/// A tracked per-bot task queue item (`bot_todos`), shared across macOS and iOS.
+/// Decodes identically under default snake_case `JSONDecoder` and `.convertFromSnakeCase`,
+/// and encodes canonical snake_case keys expected by HerdrWorkspace.
+public struct FleetBotTodo: Codable, Sendable, Equatable, Identifiable {
+    public enum Status: String, Sendable, Equatable {
+        case queued
+        case inProgress = "in_progress"
+        case inReview = "in_review"
+        case done
+        case failed
+        case dismissed
+    }
+
+    public enum Source: String, Sendable, Equatable {
+        case helper
+        case bot
+        case user
+    }
+
+    public let id: Int
+    public let botID: String
+    public let botName: String
+    public let title: String
+    public let status: String
+    public let source: String
+    public let helperLaunch: Int?
+    public let helperName: String?
+    public let eta: String?
+    public let detail: String?
+    public let createdMs: Int64
+    public let updatedMs: Int64
+    public let completedMs: Int64?
+    public let parentID: Int?
+    public let sortOrder: Int
+    public let dependsOn: [Int]
+    public let blockedBy: [Int]
+
+    public var parsedStatus: Status {
+        Status(rawValue: status.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()) ?? .queued
+    }
+
+    public var parsedSource: Source {
+        Source(rawValue: source.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()) ?? .user
+    }
+
+    public var isFailed: Bool { parsedStatus == .failed }
+    public var isInReview: Bool { parsedStatus == .inReview }
+    public var isInProgress: Bool { parsedStatus == .inProgress }
+    public var isQueued: Bool { parsedStatus == .queued }
+    public var isDone: Bool { parsedStatus == .done }
+    public var isDismissed: Bool { parsedStatus == .dismissed }
+    public var isOpen: Bool { isFailed || isInReview || isInProgress || isQueued }
+
+    public var isBlocked: Bool { isOpen && !blockedBy.isEmpty }
+    public var isReady: Bool { isQueued && blockedBy.isEmpty }
+    public var isApprovalGate: Bool { isInReview && parsedSource != .helper }
+
+    public var priorityRank: Int {
+        switch parsedStatus {
+        case .failed: 0
+        case .inReview: 1
+        case .inProgress: 2
+        case .queued: 3
+        case .done: 4
+        case .dismissed: 5
+        }
+    }
+
+    public var statusLabel: String {
+        switch parsedStatus {
+        case .failed: "Failed"
+        case .inReview: "In review"
+        case .inProgress: "In progress"
+        case .queued: "Queued"
+        case .done: "Done"
+        case .dismissed: "Dismissed"
+        }
+    }
+
+    public var symbolName: String {
+        switch parsedStatus {
+        case .failed: "exclamationmark.triangle.fill"
+        case .inReview: "checkmark.shield"
+        case .inProgress: parsedSource == .helper ? "bolt.circle.fill" : "circle.dotted"
+        case .queued: "tray"
+        case .done: "checkmark.circle.fill"
+        case .dismissed: "minus.circle"
+        }
+    }
+
+    public var mentionToken: String {
+        if let helperName = helperName?.trimmingCharacters(in: .whitespacesAndNewlines), !helperName.isEmpty {
+            return "#helper-\(helperName)"
+        }
+        return "#todo-\(id)"
+    }
+
+    public enum CodingKeys: String, CodingKey {
+        case id
+        case botID = "bot_id"
+        case botName = "bot_name"
+        case title
+        case status
+        case source
+        case helperLaunch = "helper_launch"
+        case helperName = "helper_name"
+        case eta
+        case detail
+        case createdMs = "created_ms"
+        case updatedMs = "updated_ms"
+        case completedMs = "completed_ms"
+        case parentID = "parent_id"
+        case sortOrder = "sort_order"
+        case dependsOn = "depends_on"
+        case blockedBy = "blocked_by"
+    }
+
+    public init(
+        id: Int,
+        botID: String,
+        botName: String,
+        title: String,
+        status: String,
+        source: String,
+        helperLaunch: Int? = nil,
+        helperName: String? = nil,
+        eta: String? = nil,
+        detail: String? = nil,
+        createdMs: Int64 = 0,
+        updatedMs: Int64 = 0,
+        completedMs: Int64? = nil,
+        parentID: Int? = nil,
+        sortOrder: Int = 0,
+        dependsOn: [Int] = [],
+        blockedBy: [Int] = []
+    ) {
+        self.id = id
+        self.botID = botID
+        self.botName = botName
+        self.title = title
+        self.status = status
+        self.source = source
+        self.helperLaunch = helperLaunch
+        self.helperName = helperName
+        self.eta = eta
+        self.detail = detail
+        self.createdMs = createdMs
+        self.updatedMs = updatedMs
+        self.completedMs = completedMs
+        self.parentID = parentID
+        self.sortOrder = sortOrder
+        self.dependsOn = dependsOn
+        self.blockedBy = blockedBy
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: WireKey.self)
+        id = try c.decodeWire(Int.self, "id")
+        botID = try c.decodeWire(String.self, "bot_id")
+        botName = try c.decodeWire(String.self, "bot_name")
+        title = try c.decodeWire(String.self, "title")
+        status = try c.decodeWireIfPresent(String.self, "status") ?? "queued"
+        source = try c.decodeWireIfPresent(String.self, "source") ?? "user"
+        helperLaunch = try c.decodeWireIfPresent(Int.self, "helper_launch")
+        helperName = try c.decodeWireIfPresent(String.self, "helper_name")
+        eta = try c.decodeWireIfPresent(String.self, "eta")
+        detail = try c.decodeWireIfPresent(String.self, "detail")
+        createdMs = try c.decodeWireIfPresent(Int64.self, "created_ms") ?? 0
+        updatedMs = try c.decodeWireIfPresent(Int64.self, "updated_ms") ?? 0
+        completedMs = try c.decodeWireIfPresent(Int64.self, "completed_ms")
+        parentID = try c.decodeWireIfPresent(Int.self, "parent_id")
+        sortOrder = try c.decodeWireIfPresent(Int.self, "sort_order") ?? 0
+        dependsOn = try c.decodeWireIfPresent([Int].self, "depends_on") ?? []
+        blockedBy = try c.decodeWireIfPresent([Int].self, "blocked_by") ?? []
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(id, forKey: .id)
+        try c.encode(botID, forKey: .botID)
+        try c.encode(botName, forKey: .botName)
+        try c.encode(title, forKey: .title)
+        try c.encode(status, forKey: .status)
+        try c.encode(source, forKey: .source)
+        try c.encodeIfPresent(helperLaunch, forKey: .helperLaunch)
+        try c.encodeIfPresent(helperName, forKey: .helperName)
+        try c.encodeIfPresent(eta, forKey: .eta)
+        try c.encodeIfPresent(detail, forKey: .detail)
+        try c.encode(createdMs, forKey: .createdMs)
+        try c.encode(updatedMs, forKey: .updatedMs)
+        try c.encodeIfPresent(completedMs, forKey: .completedMs)
+        try c.encodeIfPresent(parentID, forKey: .parentID)
+        try c.encode(sortOrder, forKey: .sortOrder)
+        try c.encode(dependsOn, forKey: .dependsOn)
+        try c.encode(blockedBy, forKey: .blockedBy)
+    }
+
+    /// Canonical priority ordering shared across macOS and iOS:
+    /// `failed` → `in_review` → `in_progress` → `queued` → `done` → `dismissed`.
+    public static func sorted(_ todos: [FleetBotTodo]) -> [FleetBotTodo] {
+        todos.sorted { lhs, rhs in
+            if lhs.priorityRank != rhs.priorityRank {
+                return lhs.priorityRank < rhs.priorityRank
+            }
+            if lhs.isQueued {
+                if lhs.createdMs != rhs.createdMs { return lhs.createdMs < rhs.createdMs }
+                return lhs.id < rhs.id
+            }
+            if lhs.updatedMs != rhs.updatedMs { return lhs.updatedMs > rhs.updatedMs }
+            return lhs.id > rhs.id
+        }
+    }
+}
+
+/// Response from `POST /api/bots/{id}/todos` and `PATCH /api/bots/{id}/todos/{todo_id}`.
+public struct BotTodoEnvelope: Codable, Sendable, Equatable {
+    public let todo: FleetBotTodo
+    public let unblocked: [FleetBotTodo]?
+
+    public init(todo: FleetBotTodo, unblocked: [FleetBotTodo]? = nil) {
+        self.todo = todo
+        self.unblocked = unblocked
+    }
+}
+
+/// Tracked-todos-only snapshot decoded from `GET /api/fleet/todos`.
+/// Ignores legacy `promises`/`handoffs` sections so obsolete concepts never leak into Todos UI.
+public struct FleetTodosSnapshot: Codable, Sendable, Equatable {
+    public var generatedMs: Int64
+    public var todos: [FleetBotTodo]
+
+    public enum CodingKeys: String, CodingKey {
+        case generatedMs = "generated_ms"
+        case todos
+    }
+
+    public init(generatedMs: Int64 = 0, todos: [FleetBotTodo] = []) {
+        self.generatedMs = generatedMs
+        self.todos = todos
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: WireKey.self)
+        generatedMs = try c.decodeWireIfPresent(Int64.self, "generated_ms") ?? 0
+        todos = try c.decodeWireIfPresent([FleetBotTodo].self, "todos") ?? []
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(generatedMs, forKey: .generatedMs)
+        try c.encode(todos, forKey: .todos)
+    }
+
+    public mutating func applyTodoUpdate(_ todo: FleetBotTodo, unblocked: [FleetBotTodo]) {
+        let changes = Dictionary((unblocked + [todo]).map { ($0.id, $0) }, uniquingKeysWith: { _, latest in latest })
+        todos = todos.compactMap { current in
+            guard let updated = changes[current.id], updated.updatedMs >= current.updatedMs else { return current }
+            return updated.isDismissed ? nil : updated
+        }
+    }
+
+    /// Older workspace servers also return internal helper lifecycle records; exclude them from user-facing Todos.
+    public var trackedTodos: [FleetBotTodo] { todos.filter { $0.parsedSource != .helper } }
+
+    /// Open tracked todos sorted by priority (`failed` → `in_review` → `in_progress` → `queued`).
+    public var openTrackedTodos: [FleetBotTodo] { FleetBotTodo.sorted(trackedTodos.filter(\.isOpen)) }
+
+    /// Badge count for the Todos tab: open tracked todos only.
+    public var openBadgeCount: Int { trackedTodos.filter(\.isOpen).count }
+
+    public var isEmpty: Bool { todos.isEmpty }
+
+    /// Structural equality ignoring `generatedMs` so repeat polls with unchanged items do not trigger view invalidation.
+    public func contentEquals(_ other: FleetTodosSnapshot) -> Bool {
+        todos == other.todos
+    }
+}
+
+/// A bot's visible todo forest. Missing parents and cycles are recovered as roots so steps stay visible.
+public struct BotTodoTree: Sendable {
+    public struct Node: Identifiable, Sendable {
+        public let todo: FleetBotTodo
+        public let children: [Node]
+        public var id: Int { todo.id }
+
+        public init(todo: FleetBotTodo, children: [Node]) {
+            self.todo = todo
+            self.children = children
+        }
+
+        public var descendants: [FleetBotTodo] { children.flatMap { [$0.todo] + $0.descendants } }
+        public var leaves: [FleetBotTodo] { children.isEmpty ? [todo] : children.flatMap(\.leaves) }
+
+        public var doneLeafCount: Int { leaves.filter(\.isDone).count }
+        public var totalLeafCount: Int { leaves.count }
+        public var readyCount: Int { descendants.filter(\.isReady).count }
+        public var blockedCount: Int { descendants.filter(\.isBlocked).count }
+        public var awaitingApprovalCount: Int { descendants.filter(\.isApprovalGate).count }
+        public var failedCount: Int { descendants.filter(\.isFailed).count }
+
+        public var hasActiveSteps: Bool {
+            descendants.contains { $0.isFailed || $0.isInReview || $0.isInProgress || $0.isReady }
+        }
+        public var hasOpenTodos: Bool { todo.isOpen || descendants.contains(where: \.isOpen) }
+    }
+
+    public let groups: [Node]
+    public let standalone: [FleetBotTodo]
+    public let byID: [Int: FleetBotTodo]
+    private let parentByID: [Int: Int]
+
+    public init(_ todos: [FleetBotTodo]) {
+        let lookup = Dictionary(todos.filter { $0.isOpen || $0.isDone }.map { ($0.id, $0) },
+                                uniquingKeysWith: { first, _ in first })
+        byID = lookup
+        let ordered = lookup.values.sorted {
+            ($0.sortOrder, $0.createdMs, $0.id) < ($1.sortOrder, $1.createdMs, $1.id)
+        }
+        let children = Dictionary(grouping: ordered, by: \.parentID)
+        var visited: Set<Int> = []
+        var parents: [Int: Int] = [:]
+        func build(_ todo: FleetBotTodo) -> Node? {
+            guard visited.insert(todo.id).inserted else { return nil }
+            let nodes = (children[todo.id] ?? []).compactMap(build)
+            for node in nodes { parents[node.id] = todo.id }
+            return Node(todo: todo, children: nodes)
+        }
+
+        // Traverse real roots first, then recover any components consisting of a cycle.
+        let roots = ordered.filter { todo in
+            todo.parentID.flatMap { lookup[$0] } == nil
+        }
+        var forest = roots.compactMap(build)
+        for todo in ordered where !visited.contains(todo.id) {
+            var ancestor = todo
+            var path: Set<Int> = []
+            while path.insert(ancestor.id).inserted, let parentID = ancestor.parentID, let parent = lookup[parentID] {
+                ancestor = parent
+            }
+            if let root = build(ancestor) {
+                forest.append(root)
+            }
+        }
+        let sortedRoots = forest.sorted {
+            ($0.todo.sortOrder, $0.todo.createdMs, $0.id) < ($1.todo.sortOrder, $1.todo.createdMs, $1.id)
+        }
+        groups = sortedRoots.filter { !$0.children.isEmpty }
+        standalone = sortedRoots.filter { $0.children.isEmpty }.map(\.todo)
+        parentByID = parents
+    }
+
+    public func breadcrumb(for todo: FleetBotTodo) -> String? {
+        var titles: [String] = []
+        var parent = parentByID[todo.id]
+        while let id = parent, let ancestor = byID[id] {
+            titles.append(ancestor.title)
+            parent = parentByID[id]
+        }
+        return titles.isEmpty ? nil : titles.reversed().joined(separator: " · ")
+    }
+
+    public func blockerTitles(for todo: FleetBotTodo) -> [String] {
+        todo.blockedBy.map { byID[$0]?.title ?? "#todo-\($0)" }
+    }
+}

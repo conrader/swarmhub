@@ -104,23 +104,7 @@ struct BotExchangeInfo: Equatable, Sendable {
 
     /// Parses `"From → To · Kind"` into its components (matching macOS `BotExchangeInfo.parseLegacyTitle`).
     static func parseLegacyTitle(_ title: String) -> (from: String, to: String, kind: String) {
-        let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
-        let routePart: String
-        let kindPart: String
-        if let dotRange = trimmed.range(of: " · ", options: .backwards) {
-            routePart = String(trimmed[..<dotRange.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
-            kindPart = String(trimmed[dotRange.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
-        } else {
-            routePart = trimmed
-            kindPart = ""
-        }
-
-        if let arrowRange = routePart.range(of: " → ") {
-            let from = String(routePart[..<arrowRange.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
-            let to = String(routePart[arrowRange.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
-            return (from, to, kindPart.lowercased())
-        }
-        return (routePart, "", kindPart.lowercased())
+        BotExchangePresentation.parseLegacyTitle(title)
     }
 
     /// Strips leading `"FIRST run: ... bot accept <id>\n"` wrapper on hand-off tasks, including when
@@ -374,85 +358,57 @@ struct BotExchangeInfo: Equatable, Sendable {
     }
 
     var kindLabel: String {
-        Self.displayKind(kind)
+        BotExchangePresentation.displayKind(kind)
     }
 
     static func displayKind(_ kind: String) -> String {
-        switch kind.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
-        case "ask": "Ask"
-        case "handoff", "hand-off": "Hand-off"
-        case "reply": "Reply"
-        case "decline": "Decline"
-        case "accept": "Accept"
-        case "tell": "Tell"
-        case "": ""
-        default: kind.capitalized
-        }
+        BotExchangePresentation.displayKind(kind)
     }
 
     var deliveryLabel: String {
-        Self.deliveryLabel(wakes: wakes)
+        BotExchangePresentation.deliveryLabel(wakes: wakes)
     }
 
     var deliverySymbol: String {
-        Self.deliverySymbol(wakes: wakes)
+        BotExchangePresentation.deliverySymbol(wakes: wakes)
     }
 
     static func deliveryLabel(wakes: Bool) -> String {
-        wakes ? "Wakes bot" : "For bot info"
+        BotExchangePresentation.deliveryLabel(wakes: wakes)
     }
 
     static func deliverySymbol(wakes: Bool) -> String {
-        wakes ? "bolt.fill" : "info.circle"
+        BotExchangePresentation.deliverySymbol(wakes: wakes)
     }
 
     var routeTitle: String {
-        if !from.isEmpty && !to.isEmpty { return "\(from) → \(to)" }
-        return !from.isEmpty ? from : to
+        BotExchangePresentation.routeTitle(from: from, to: to)
     }
 
-    static let summaryLength = 110
+    static let summaryLength = BotExchangePresentation.summaryLength
 
     var summary: String {
-        Self.firstSentence(of: body)
+        BotExchangePresentation.firstSentence(of: body)
     }
 
     /// The folded preview at several word-cut lengths, longest first (exact macOS `BotExchangeInfo.summaries`).
     var summaries: [String] {
-        var seen: Set<String> = []
-        return [Self.summaryLength, 90, 72, 56, 42, 30, 20]
-            .map { Self.firstSentence(of: body, limit: $0) }
-            .filter { !$0.isEmpty && seen.insert($0).inserted }
+        BotExchangePresentation.summaries(of: body)
     }
 
     /// First readable sentence cut at a word boundary, matching macOS `HerdrPassedOn.firstSentence`.
     static func firstSentence(of text: String, limit: Int = summaryLength) -> String {
-        let lines = text.split(whereSeparator: \.isNewline).map { $0.trimmingCharacters(in: .whitespaces) }
-        guard var line = lines.first(where: { line in line.contains { $0.isLetter || $0.isNumber } }) else { return "" }
-        line = line.replacingOccurrences(of: #"^(#{1,6}\s+|[-*+]\s+|>\s*|\d+[.)]\s+)"#, with: "", options: .regularExpression)
-        line = line.replacingOccurrences(of: #"(\*\*|__|`)"#, with: "", options: .regularExpression)
-        if line.count > limit / 2,
-           let sentence = line.range(of: #"^.{20,}?[.!?](?=\s+\S)"#, options: .regularExpression),
-           line[sentence].count <= limit {
-            return String(line[sentence])
-        }
-        guard line.count > limit else { return line }
-        let head = line.prefix(limit)
-        let cut = head.lastIndex(where: \.isWhitespace).map { head[..<$0] } ?? head
-        return cut.trimmingCharacters(in: CharacterSet(charactersIn: " ,;:-–—")) + "…"
+        BotExchangePresentation.firstSentence(of: text, limit: limit)
     }
 
     var accessibilityHeaderLabel: String {
-        var parts: [String] = []
-        if !from.isEmpty && !to.isEmpty {
-            parts.append("\(from) to \(to)")
-        } else if !routeTitle.isEmpty {
-            parts.append(routeTitle)
-        }
-        if !kindLabel.isEmpty { parts.append(kindLabel) }
-        parts.append(deliveryLabel)
-        if !summary.isEmpty { parts.append(summary) }
-        return parts.joined(separator: ". ")
+        BotExchangePresentation.accessibilityHeaderLabel(
+            from: from,
+            to: to,
+            kindLabel: kindLabel,
+            deliveryLabel: deliveryLabel,
+            summary: summary
+        )
     }
 }
 

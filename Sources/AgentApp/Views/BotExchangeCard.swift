@@ -69,103 +69,62 @@ struct BotExchangeInfo: Equatable, Sendable {
 
     /// Parses `"From → To · Kind"` into its components.
     static func parseLegacyTitle(_ title: String) -> (from: String, to: String, kind: String) {
-        let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
-        let routePart: String
-        let kindPart: String
-        if let dotRange = trimmed.range(of: " · ", options: .backwards) {
-            routePart = String(trimmed[..<dotRange.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
-            kindPart = String(trimmed[dotRange.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
-        } else {
-            routePart = trimmed
-            kindPart = ""
-        }
-
-        if let arrowRange = routePart.range(of: " → ") {
-            let from = String(routePart[..<arrowRange.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
-            let to = String(routePart[arrowRange.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
-            return (from, to, kindPart.lowercased())
-        }
-        return (routePart, "", kindPart.lowercased())
+        BotExchangePresentation.parseLegacyTitle(title)
     }
 
     var kindLabel: String {
-        Self.displayKind(kind)
+        BotExchangePresentation.displayKind(kind)
     }
 
     static func displayKind(_ kind: String) -> String {
-        switch kind.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
-        case "ask": "Ask"
-        case "handoff", "hand-off": "Hand-off"
-        case "reply": "Reply"
-        case "decline": "Decline"
-        case "accept": "Accept"
-        case "tell": "Tell"
-        case "": ""
-        default: kind.capitalized
-        }
+        BotExchangePresentation.displayKind(kind)
     }
 
     var deliveryLabel: String {
-        Self.deliveryLabel(wakes: wakes)
+        BotExchangePresentation.deliveryLabel(wakes: wakes)
     }
 
     var deliverySymbol: String {
-        Self.deliverySymbol(wakes: wakes)
+        BotExchangePresentation.deliverySymbol(wakes: wakes)
     }
 
     var deliveryTooltip: String {
-        Self.deliveryTooltip(wakes: wakes, recipient: to)
+        BotExchangePresentation.deliveryTooltip(wakes: wakes, recipient: to)
     }
 
     static func deliveryLabel(wakes: Bool) -> String {
-        wakes ? "Wakes bot" : "For bot info"
+        BotExchangePresentation.deliveryLabel(wakes: wakes)
     }
 
     static func deliverySymbol(wakes: Bool) -> String {
-        wakes ? "bolt.fill" : "info.circle"
+        BotExchangePresentation.deliverySymbol(wakes: wakes)
     }
 
     static func deliveryTooltip(wakes: Bool, recipient: String) -> String {
-        let target = recipient.trimmingCharacters(in: .whitespacesAndNewlines)
-        if wakes {
-            return target.isEmpty
-                ? "Wakes the receiving bot immediately to handle this"
-                : "Wakes \(target) immediately to handle this"
-        } else {
-            return target.isEmpty
-                ? "Shared for context — does not wake the receiving bot"
-                : "Shared for context — does not wake \(target)"
-        }
+        BotExchangePresentation.deliveryTooltip(wakes: wakes, recipient: recipient)
     }
 
     var routeTitle: String {
-        if !from.isEmpty && !to.isEmpty { return "\(from) → \(to)" }
-        return !from.isEmpty ? from : to
+        BotExchangePresentation.routeTitle(from: from, to: to)
     }
 
     var summary: String {
-        HerdrPassedOn.firstSentence(of: body)
+        BotExchangePresentation.firstSentence(of: body)
     }
 
     /// The folded preview at several word-cut lengths, longest first.
     var summaries: [String] {
-        var seen: Set<String> = []
-        return [HerdrPassedOn.summaryLength, 90, 72, 56, 42, 30, 20]
-            .map { HerdrPassedOn.firstSentence(of: body, limit: $0) }
-            .filter { !$0.isEmpty && seen.insert($0).inserted }
+        BotExchangePresentation.summaries(of: body)
     }
 
     var accessibilityHeaderLabel: String {
-        var parts: [String] = []
-        if !from.isEmpty && !to.isEmpty {
-            parts.append("\(from) to \(to)")
-        } else if !routeTitle.isEmpty {
-            parts.append(routeTitle)
-        }
-        if !kindLabel.isEmpty { parts.append(kindLabel) }
-        parts.append(deliveryLabel)
-        if !summary.isEmpty { parts.append(summary) }
-        return parts.joined(separator: ". ")
+        BotExchangePresentation.accessibilityHeaderLabel(
+            from: from,
+            to: to,
+            kindLabel: kindLabel,
+            deliveryLabel: deliveryLabel,
+            summary: summary
+        )
     }
 }
 

@@ -75,29 +75,8 @@ enum HerdrEmailDraft {
         }
     }
 
-    struct Draft: Codable, Equatable, Hashable, Sendable {
-        let to: String
-        let subject: String
-        let body: String
-
-        var recipients: [String] {
-            HerdrEmailDraft.parseRecipients(to)
-        }
-    }
-
-    struct Account: Codable, Equatable, Hashable, Identifiable, Sendable {
-        let id: String
-        let email: String
-        let label: String
-
-        var displayName: String {
-            let trimmed = label.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !trimmed.isEmpty, trimmed.caseInsensitiveCompare(email) != .orderedSame else {
-                return email
-            }
-            return "\(trimmed) (\(email))"
-        }
-    }
+    typealias Draft = EmailDraftPayload
+    typealias Account = EmailDraftAccount
 
     struct Staged: Decodable, Equatable, Hashable, Sendable {
         let draftId: String?
@@ -230,39 +209,8 @@ enum HerdrEmailDraft {
         }
     }
 
-    struct SendRequest: Encodable, Equatable, Sendable {
-        let revision: Int64
-        var accountId: String?
-        var to: [String]?
-        var subject: String?
-        var body: String?
-
-        init(
-            revision: Int64,
-            accountId: String? = nil,
-            to: [String]? = nil,
-            subject: String? = nil,
-            body: String? = nil
-        ) {
-            self.revision = revision
-            self.accountId = accountId
-            self.to = to
-            self.subject = subject
-            self.body = body
-        }
-
-        enum CodingKeys: String, CodingKey {
-            case revision
-            case accountId = "account_id"
-            case to
-            case subject
-            case body
-        }
-    }
-
-    struct DismissRequest: Encodable, Equatable, Sendable {
-        let revision: Int64
-    }
+    typealias SendRequest = EmailDraftSendRequest
+    typealias DismissRequest = EmailDraftDismissRequest
 
     struct Pending: Decodable, Equatable, Hashable, Identifiable, Sendable {
         let message: Int64
@@ -377,9 +325,7 @@ enum HerdrEmailDraft {
     }
 
     static func parseRecipients(_ raw: String) -> [String] {
-        raw.split(separator: ",")
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty }
+        EmailDraftPayload.parseRecipients(raw)
     }
 
     private static let pathSegmentAllowed = CharacterSet.urlPathAllowed.subtracting(CharacterSet(charactersIn: "/"))

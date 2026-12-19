@@ -10,7 +10,8 @@ let package = Package(
     platforms: [.macOS(.v14)],
     products: [.executable(name: "AgentApp", targets: ["AgentApp"])],
     dependencies: [
-        .package(url: "https://github.com/sparkle-project/Sparkle", exact: "2.10.0")
+        .package(url: "https://github.com/sparkle-project/Sparkle", exact: "2.10.0"),
+        .package(path: "Packages/SwarmHubCore")
     ],
     targets: [
         // Vendored, pinned BotAvatarsKit (MIT, see Vendor/BotAvatarsKit/VENDORED.md); Swift 5 mode, the app stays Swift 6.
@@ -21,16 +22,28 @@ let package = Package(
         ),
         .executableTarget(
             name: "AgentApp",
-            dependencies: ["BotAvatarsKit", .product(name: "Sparkle", package: "Sparkle")],
+            dependencies: [
+                "BotAvatarsKit",
+                .product(name: "SwarmHubCore", package: "SwarmHubCore"),
+                .product(name: "Sparkle", package: "Sparkle")
+            ],
             path: ".",
             // Output folders too: dist/ holds packaged .app bundles whose Sparkle nibs/lproj SwiftPM would treat as resources
             // (hidden .build* folders, incl. .build-release, are skipped by SwiftPM anyway). Guarded by PackageManifestTests.
-            exclude: ["Tests", "scripts", "Vendor", "dist", "Apps", "HerdrWorkspace", "README.md"] + otherDocs,
+            exclude: ["Tests", "scripts", "Vendor", "Packages", "dist", "Apps", "HerdrWorkspace", "README.md"] + otherDocs,
             sources: ["Sources/AgentApp"],
             resources: [.copy("Resources/Avatars"), .copy("Resources/Samples"), .copy("Resources/BrowserBox"), .copy("Resources/ChromeExtension"), .copy("Resources/OperationalApprovals.txt"), .copy("Resources/AppIcon/ThemeIcons"), .copy("docs/releases")],
             linkerSettings: [.unsafeFlags(["-Xlinker", "-rpath", "-Xlinker", "@executable_path/../Frameworks",
                                           "-Xlinker", "-rpath", "-Xlinker", "@executable_path"])]
         ),
-        .testTarget(name: "AgentAppTests", dependencies: ["AgentApp", "BotAvatarsKit"], path: "Tests/AgentAppTests")
+        .testTarget(
+            name: "AgentAppTests",
+            dependencies: [
+                "AgentApp",
+                "BotAvatarsKit",
+                .product(name: "SwarmHubCore", package: "SwarmHubCore")
+            ],
+            path: "Tests/AgentAppTests"
+        )
     ]
 )

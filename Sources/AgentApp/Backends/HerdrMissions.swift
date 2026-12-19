@@ -1,70 +1,9 @@
 import Foundation
 
 extension HerdrClient {
-    /// A mission the workspace keeps a bot working on in cycles (`bots/missions.rs`): a standing direction with
-    /// no end and no step limit, also while no app is open.
-    struct ServerMission: Decodable, Sendable, Equatable, Identifiable {
-        struct Metric: Decodable, Sendable, Equatable, Identifiable {
-            let name: String
-            let unit: String
-            let first: Double
-            let latest: Double
-            /// The newest reading that is at least a week old.
-            var weekAgo: Double? = nil
-            let readings: Int
-            var id: String { name }
-        }
-        let id: Int
-        let bot: String
-        let objective: String
-        /// `active` or `stopped` (older servers before v158 may still send `paused`).
-        let state: String
-        /// Legacy pause reason from older servers before v158.
-        var pause: String? = nil
-        let intervalSeconds: Int
-        var dailyBudgetUsd: Double? = nil
-        let spentTodayUsd: Double
-        let cycle: Int
-        let nextMs: Int64
-        /// A cycle is with the bot's agent now.
-        let running: Bool
-        /// Cycles in a row without a new result.
-        let stalls: Int
-        let missed: Int
-        let detail: String
-        let nextStep: String
-        var metrics: [Metric]? = nil
-        /// `main_directed` (woken by main bot) or `self_timer` (standalone periodic heartbeat).
-        var wakeMode: String? = nil
-        /// Last cycle value reported for auto-backoff: `productive`, `blocked` or `no_op`.
-        var lastCycleValue: String? = nil
-        var consecutiveLowValue: Int? = nil
-        var backoffUntilMs: Int64? = nil
-
-        var isLive: Bool { state != "stopped" }
-        var isOverBudget: Bool { dailyBudgetUsd.map { spentTodayUsd >= $0 } ?? false }
-        var effectiveWakeMode: String { wakeMode ?? "self_timer" }
-        var isMainDirected: Bool { effectiveWakeMode == "main_directed" }
-        func isBackedOff(now: Date) -> Bool {
-            guard let backoffUntilMs else { return false }
-            return Double(backoffUntilMs) / 1000 > now.timeIntervalSince1970
-        }
-    }
-
-    /// A line of a mission's journal.
-    struct MissionEntry: Decodable, Sendable, Equatable, Identifiable {
-        let id: Int
-        let cycle: Int
-        /// `did`, `learned`, `note`, `question`, `missed`, `signal` or `changed`.
-        let kind: String
-        let text: String
-        let atMs: Int64
-    }
-
-    struct MissionPage: Decodable, Sendable, Equatable {
-        let mission: ServerMission?
-        var journal: [MissionEntry]? = nil
-    }
+    typealias ServerMission = WorkspaceMission
+    typealias MissionEntry = MissionJournalEntry
+    typealias MissionPage = WorkspaceMissionPage
 
     enum MissionAction: String, Sendable, CaseIterable { case run, stop }
 

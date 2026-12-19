@@ -618,10 +618,7 @@ struct HerdrClient: Sendable {
         return try JSONDecoder().decode(T.self, from: data)
     }
 
-    struct BotTodoEnvelope: Decodable {
-        let todo: FleetBotTodo
-        let unblocked: [FleetBotTodo]?
-    }
+    typealias BotTodoEnvelope = SwarmHubCore.BotTodoEnvelope
 
     /// Creates a user-added todo for a bot (`POST /api/bots/{bot_id}/todos`).
     func createTodo(

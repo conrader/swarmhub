@@ -346,39 +346,15 @@ extension AppStore {
     // MARK: - Mention Builders
 
     static func sortedBotTodos(_ todos: [FleetBotTodo]) -> [FleetBotTodo] {
-        todos.sorted { lhs, rhs in
-            if lhs.priorityRank != rhs.priorityRank {
-                return lhs.priorityRank < rhs.priorityRank
-            }
-            if lhs.isQueued {
-                if lhs.createdMs != rhs.createdMs { return lhs.createdMs < rhs.createdMs }
-                return lhs.id < rhs.id
-            }
-            if lhs.updatedMs != rhs.updatedMs { return lhs.updatedMs > rhs.updatedMs }
-            return lhs.id > rhs.id
-        }
+        FleetBotTodo.sorted(todos)
     }
 
     static func todoStatusLabel(_ todo: FleetBotTodo) -> String {
-        switch todo.parsedStatus {
-        case .failed: "Failed"
-        case .inReview: "In review"
-        case .inProgress: "In progress"
-        case .queued: "Queued"
-        case .done: "Done"
-        case .dismissed: "Dismissed"
-        }
+        todo.statusLabel
     }
 
     static func todoSymbol(_ todo: FleetBotTodo) -> String {
-        switch todo.parsedStatus {
-        case .failed: "exclamationmark.triangle.fill"
-        case .inReview: "checkmark.shield"
-        case .inProgress: todo.parsedSource == .helper ? "bolt.circle.fill" : "circle.dotted"
-        case .queued: "tray"
-        case .done: "checkmark.circle.fill"
-        case .dismissed: "minus.circle"
-        }
+        todo.symbolName
     }
 
     static func makeTodoMention(

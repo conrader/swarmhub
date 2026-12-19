@@ -8,6 +8,8 @@
 
 /* Begin PBXBuildFile section */
 		A10000000000000000000062 /* BotAvatarsKit in Frameworks */ = {isa = PBXBuildFile; productRef = A10000000000000000000061 /* BotAvatarsKit */; };
+		A10000000000000000000065 /* SwarmHubCore in Frameworks */ = {isa = PBXBuildFile; productRef = A10000000000000000000064 /* SwarmHubCore */; };
+		A10000000000000000000067 /* SwarmHubCore in Frameworks */ = {isa = PBXBuildFile; productRef = A10000000000000000000066 /* SwarmHubCore */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -71,6 +73,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				A10000000000000000000062 /* BotAvatarsKit in Frameworks */,
+				A10000000000000000000065 /* SwarmHubCore in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -78,6 +81,7 @@
 			isa = PBXFrameworksBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				A10000000000000000000067 /* SwarmHubCore in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -129,6 +133,7 @@
 			name = SwarmHub;
 			packageProductDependencies = (
 				A10000000000000000000061 /* BotAvatarsKit */,
+				A10000000000000000000064 /* SwarmHubCore */,
 			);
 			productName = SwarmHub;
 			productReference = A10000000000000000000011 /* SwarmHub.app */;
@@ -151,6 +156,9 @@
 				A10000000000000000000004 /* SwarmHubTests */,
 			);
 			name = SwarmHubTests;
+			packageProductDependencies = (
+				A10000000000000000000066 /* SwarmHubCore */,
+			);
 			productName = SwarmHubTests;
 			productReference = A10000000000000000000021 /* SwarmHubTests.xctest */;
 			productType = "com.apple.product-type.bundle.unit-test";
@@ -194,6 +202,7 @@
 			);
 			packageReferences = (
 				A10000000000000000000060 /* XCLocalSwiftPackageReference "../../Vendor/BotAvatarsKit" */,
+				A10000000000000000000063 /* XCLocalSwiftPackageReference "../../Packages/SwarmHubCore" */,
 			);
 			mainGroup = A10000000000000000000002;
 			minimizedProjectReferenceProxies = 1;
@@ -445,6 +454,10 @@
 			isa = XCLocalSwiftPackageReference;
 			relativePath = ../../Vendor/BotAvatarsKit;
 		};
+		A10000000000000000000063 /* XCLocalSwiftPackageReference "../../Packages/SwarmHubCore" */ = {
+			isa = XCLocalSwiftPackageReference;
+			relativePath = ../../Packages/SwarmHubCore;
+		};
 /* End XCLocalSwiftPackageReference section */
 
 /* Begin XCSwiftPackageProductDependency section */
@@ -452,6 +465,16 @@
 			isa = XCSwiftPackageProductDependency;
 			package = A10000000000000000000060 /* XCLocalSwiftPackageReference "../../Vendor/BotAvatarsKit" */;
 			productName = BotAvatarsKit;
+		};
+		A10000000000000000000064 /* SwarmHubCore */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = A10000000000000000000063 /* XCLocalSwiftPackageReference "../../Packages/SwarmHubCore" */;
+			productName = SwarmHubCore;
+		};
+		A10000000000000000000066 /* SwarmHubCore */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = A10000000000000000000063 /* XCLocalSwiftPackageReference "../../Packages/SwarmHubCore" */;
+			productName = SwarmHubCore;
 		};
 /* End XCSwiftPackageProductDependency section */
 	};
