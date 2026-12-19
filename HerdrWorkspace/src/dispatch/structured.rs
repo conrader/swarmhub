@@ -794,10 +794,10 @@ struct Pending {
     // Only while waiting for turn/start. The value records interruption.
     early_completions: HashMap<String, bool>,
     marker: String,
+    acp_probe: Option<crate::antigravity_agent::AcpAcceptProbe>,
 }
 impl Pending {
-    fn record_accept(&self, db: &Connection) {
-        let accept_ms = self.claimed_at.elapsed().as_millis() as i64;
+    fn record_accept_ms(&self, db: &Connection, accept_ms: i64) {
         let _ = record_telemetry(
             db,
             &self.receipt.logical,
@@ -811,11 +811,14 @@ impl Pending {
         );
     }
     fn record_first_delta(&mut self, db: &Connection) {
+        let delta_ms = self.claimed_at.elapsed().as_millis() as i64;
+        self.record_first_delta_ms(db, delta_ms);
+    }
+    fn record_first_delta_ms(&mut self, db: &Connection, delta_ms: i64) {
         if self.first_delta_recorded {
             return;
         }
         self.first_delta_recorded = true;
-        let delta_ms = self.claimed_at.elapsed().as_millis() as i64;
         let _ = record_telemetry(
             db,
             &self.receipt.logical,
@@ -2041,6 +2044,7 @@ fn take(
         started: None,
         early_completions: HashMap::new(),
         marker,
+        acp_probe: None,
     }))
 }
 
@@ -2058,6 +2062,8 @@ async fn read_command(stream: &mut UnixStream) -> io::Result<Value> {
 const ACP_DRAFT_LIMIT: usize = 32 * 1024;
 const ACP_REPLY_LIMIT: usize = 2 * 1024 * 1024;
 const ACP_FEED_WAIT: Duration = Duration::from_millis(200);
+const ACP_PROBE_INITIAL_DELAY: Duration = Duration::from_millis(10);
+const ACP_PROBE_INTERVAL: Duration = Duration::from_millis(20);
 const MAX_INFLIGHT_APPROVALS: usize = 64;
 
 fn push_bounded(buf: &mut String, chunk: &str, limit: usize) -> bool {
@@ -2361,7 +2367,16 @@ pub(crate) async fn serve_with_mcp(
         std::env::var_os("SWARMHUB_APPROVAL_SOCKET").map(std::path::PathBuf::from);
     let only_swarmhub_mcp_servers =
         p == Protocol::Acp && acp_only_swarmhub_mcp_servers(mcp_servers);
-    serve_with_approval_socket(
+    let acp_transcript_home = if p == Protocol::Acp {
+        std::env::var_os("SWARMHUB_AGY_ROOT")
+            .filter(|v| !v.is_empty())
+            .or_else(|| std::env::var_os("HOME").filter(|v| !v.is_empty()))
+            .map(std::path::PathBuf::from)
+            .filter(|dir| dir.is_absolute())
+    } else {
+        None
+    };
+    serve_with_approval_socket_and_probe(
         wire,
         p,
         path,
@@ -2369,6 +2384,35 @@ pub(crate) async fn serve_with_mcp(
         session,
         approval_socket,
         only_swarmhub_mcp_servers,
+        acp_transcript_home,
+        ACP_PROBE_INITIAL_DELAY,
+        ACP_PROBE_INTERVAL,
+    )
+    .await
+}
+
+#[cfg(test)]
+pub(crate) async fn serve_with_acp_probe(
+    wire: impl Wire,
+    p: Protocol,
+    path: &Path,
+    key: &str,
+    session: &str,
+    acp_transcript_home: Option<std::path::PathBuf>,
+    acp_probe_initial: Duration,
+    acp_probe_interval: Duration,
+) -> Result<(), Error> {
+    serve_with_approval_socket_and_probe(
+        wire,
+        p,
+        path,
+        key,
+        session,
+        None,
+        false,
+        acp_transcript_home,
+        acp_probe_initial,
+        acp_probe_interval,
     )
     .await
 }
@@ -2381,6 +2425,34 @@ async fn serve_with_approval_socket(
     session: &str,
     approval_socket: Option<std::path::PathBuf>,
     only_swarmhub_mcp_servers: bool,
+) -> Result<(), Error> {
+    serve_with_approval_socket_and_probe(
+        wire,
+        p,
+        path,
+        key,
+        session,
+        approval_socket,
+        only_swarmhub_mcp_servers,
+        None,
+        ACP_PROBE_INITIAL_DELAY,
+        ACP_PROBE_INTERVAL,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn serve_with_approval_socket_and_probe(
+    wire: impl Wire,
+    p: Protocol,
+    path: &Path,
+    key: &str,
+    session: &str,
+    approval_socket: Option<std::path::PathBuf>,
+    only_swarmhub_mcp_servers: bool,
+    acp_transcript_home: Option<std::path::PathBuf>,
+    acp_probe_initial: Duration,
+    acp_probe_interval: Duration,
 ) -> Result<(), Error> {
     if session.is_empty() {
         return Err(invalid().into());
@@ -2410,6 +2482,9 @@ async fn serve_with_approval_socket(
         feed_path,
         approval_socket,
         only_swarmhub_mcp_servers,
+        acp_transcript_home,
+        acp_probe_initial,
+        acp_probe_interval,
     )
     .await;
     // The pinned session has a single writer. A fatal wire or protocol error
@@ -2446,6 +2521,9 @@ async fn run(
     feed_path: std::path::PathBuf,
     approval_socket: Option<std::path::PathBuf>,
     only_swarmhub_mcp_servers: bool,
+    acp_transcript_home: Option<std::path::PathBuf>,
+    acp_probe_initial: Duration,
+    acp_probe_interval: Duration,
 ) -> Result<(), Error> {
     // ACP reserves ids 3 and 4 for model and thought_level.
     let mut seq = if p == Protocol::Acp { 4 } else { 2 };
@@ -2457,6 +2535,7 @@ async fn run(
     let mut steer_deadline = None;
     let mut cancel: Option<(u64, UnixStream)> = None;
     let mut read_deadline = None;
+    let mut acp_probe_deadline: Option<Instant> = None;
     let (approval_tx, mut approval_rx) = tokio::sync::mpsc::channel::<Value>(MAX_INFLIGHT_APPROVALS);
     let mut approval_tasks = tokio::task::JoinSet::new();
     loop {
@@ -2468,6 +2547,29 @@ async fn run(
             _ = async { tokio::time::sleep_until(read_deadline.unwrap()).await }, if read_deadline.is_some() => {
                 cancel = None;
                 read_deadline = None;
+            }
+            _ = async { tokio::time::sleep_until(acp_probe_deadline.unwrap()).await }, if acp_probe_deadline.is_some() => {
+                acp_probe_deadline = None;
+                if p == Protocol::Acp
+                    && let Some(t) = active.as_mut()
+                    && t.receipt.phase != "acknowledged"
+                    && let Some(probe) = t.acp_probe.as_mut()
+                {
+                    if probe.observed() {
+                        let accept_ms = t.claimed_at.elapsed().as_millis() as i64;
+                        t.acp_probe = None;
+                        if !t.transcript_confirmed(db)? {
+                            let turn = t.id.to_string();
+                            if t.receipt.turn.is_none() {
+                                t.evidence(db, &turn, EvidenceKind::Acceptance, "accepted")?;
+                            }
+                            t.record_accept_ms(db, accept_ms);
+                            t.ack(db, &turn).await?;
+                        }
+                    } else {
+                        acp_probe_deadline = Some(Instant::now() + acp_probe_interval);
+                    }
+                }
             }
             Some(reply) = approval_rx.recv() => {
                 wire.write_frame(reply).await?;
@@ -2484,6 +2586,7 @@ async fn run(
                 seq+=1;
                 match f["op"].as_str(){
                     Some("submit") if active.is_none()=>{
+                        let text = f["text"].as_str().ok_or_else(invalid)?;
                         let mut pending = match take(db,p,key,session,&f,seq) {
                             Ok(Some(pending)) => pending,
                             Ok(None) => {
@@ -2492,8 +2595,21 @@ async fn run(
                             }
                             Err(_) => continue,
                         };
+                        if p == Protocol::Acp {
+                            pending.acp_probe = acp_transcript_home.as_deref().and_then(|home| {
+                                crate::antigravity_agent::AcpAcceptProbe::begin(
+                                    home.to_path_buf(),
+                                    session,
+                                    text,
+                                )
+                            });
+                        }
                         pending.client = Some(client);
-                        wire.write_frame(p.prompt(seq,session,f["text"].as_str().ok_or_else(invalid)?)).await?;
+                        wire.write_frame(p.prompt(seq,session,text)).await?;
+                        acp_probe_deadline = pending
+                            .acp_probe
+                            .is_some()
+                            .then(|| Instant::now() + acp_probe_initial);
                         active=Some(pending);
                     }
                     Some("interrupt") if active.as_ref().is_some_and(|t| f["target"] == t.receipt.logical) && cancel.is_none()=>{
@@ -2607,9 +2723,10 @@ async fn run(
                         // Explicit provider refusal is distinct from a local zero-write.
                         if let Some(mut c)=request.client.take(){let _=c.write_u8(STEER_REFUSED).await;}
                     } else if f["result"]["turnId"]==turn.as_str() {
+                        let accept_ms = request.claimed_at.elapsed().as_millis() as i64;
                         let token=format!("{turn}:steer:{}",request.id);
                         request.evidence(db,&token,EvidenceKind::Consumed,"steered")?;
-                        request.record_accept(db);
+                        request.record_accept_ms(db, accept_ms);
                         if let Some(mut c)=request.client.take(){let _=c.write_u8(1).await;}
                     }
                     // A mismatched response closes only the steer as uncertain.
@@ -2618,11 +2735,12 @@ async fn run(
                     continue
                 }
                 let Some(t)=active.as_mut() else{continue};
+                let frame_elapsed_ms = t.claimed_at.elapsed().as_millis() as i64;
+                if is_delta(p, &f, session, t.receipt.turn.as_deref()) {
+                    t.record_first_delta_ms(db, frame_elapsed_ms);
+                }
                 if p == Protocol::Acp {
                     acp_stream.on_frame(db, key, session, t.id, &f).await;
-                }
-                if is_delta(p, &f, session, t.receipt.turn.as_deref()) {
-                    t.record_first_delta(db);
                 }
                 if p == Protocol::Codex
                     && t.receipt.phase == "accepted"
@@ -2648,7 +2766,7 @@ async fn run(
                 let (turn, interrupted) = match p.event(&f,session,t.id){
                     Event::Accepted(turn)=>{
                         t.evidence(db,&turn,EvidenceKind::Acceptance,"accepted")?;
-                        t.record_accept(db);
+                        t.record_accept_ms(db, frame_elapsed_ms);
                         let completed = t.early_completions.remove(&turn);
                         t.early_completions.clear();
                         if let Some(interrupted) = completed {
@@ -2660,9 +2778,13 @@ async fn run(
                     }
                     Event::Started(turn) if t.receipt.phase != "acknowledged" => {
                         if p == Protocol::Acp {
+                            t.acp_probe = None;
+                            acp_probe_deadline = None;
                             if t.transcript_confirmed(db)? { continue; }
-                            t.evidence(db,&turn,EvidenceKind::Acceptance,"accepted")?;
-                            t.record_accept(db);
+                            if t.receipt.turn.is_none() {
+                                t.evidence(db,&turn,EvidenceKind::Acceptance,"accepted")?;
+                            }
+                            t.record_accept_ms(db, frame_elapsed_ms);
                         }
                         if t.receipt.turn.as_ref()==Some(&turn){t.ack(db,&turn).await?}
                         else if t.started.as_deref() == Some(turn.as_str()) {}
@@ -2670,6 +2792,8 @@ async fn run(
                         continue;
                     }
                     Event::Completed(turn) if p == Protocol::Acp => {
+                        t.acp_probe = None;
+                        acp_probe_deadline = None;
                         (turn, f["result"]["stopReason"]=="cancelled")
                     }
                     Event::Completed(turn) => {
@@ -2694,7 +2818,7 @@ async fn run(
                 {
                     t.evidence(db,&turn,EvidenceKind::Consumed,"completed")?;
                     if p == Protocol::Acp {
-                        t.record_accept(db);
+                        t.record_accept_ms(db, frame_elapsed_ms);
                     }
                 }
                 if p == Protocol::Codex {
@@ -2710,6 +2834,7 @@ async fn run(
                     let _=c.write_u8(1).await;
                 }
                 read_deadline = None;
+                acp_probe_deadline = None;
                 if let Some((_,mut c))=cancel.take() && (interrupted || p == Protocol::Codex) {
                     // "stopped" describes the terminal state, not who ended the turn.
                     let _=c.write_u8(1).await;
@@ -4487,6 +4612,7 @@ mod tests {
                 started: None,
                 early_completions: HashMap::new(),
                 marker: String::new(),
+                acp_probe: None,
             };
             pending
                 .evidence(&mut db, "real-turn-unit", EvidenceKind::Acceptance, "accepted")
@@ -4943,5 +5069,222 @@ mod tests {
             &cf_input,
             &["/protected/core-files".to_owned()],
         ));
+    }
+
+    #[tokio::test]
+    async fn agy_acp_accepts_on_verified_user_input_transcript_before_first_llm_delta_and_fails_closed() {
+        use std::io::Write;
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let session_id = "11111111-2222-3333-4444-555555555555";
+        let logs_dir = home
+            .join(".gemini/antigravity-cli/brain")
+            .join(session_id)
+            .join(".system_generated/logs");
+        std::fs::create_dir_all(&logs_dir).unwrap();
+        let transcript = logs_dir.join("transcript.jsonl");
+
+        let append_user_input = |step: i64, text: &str, status: &str, trailing_newline: bool| {
+            let mut f = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&transcript)
+                .unwrap();
+            let ts = chrono::DateTime::from_timestamp_millis(now())
+                .unwrap()
+                .format("%Y-%m-%dT%H:%M:%SZ")
+                .to_string();
+            let line = json!({
+                "step_index": step,
+                "source": "USER_EXPLICIT",
+                "type": "USER_INPUT",
+                "status": status,
+                "created_at": ts,
+                "content": format!("<USER_REQUEST>\n{text}\n</USER_REQUEST>"),
+            });
+            write!(f, "{line}{}", if trailing_newline { "\n" } else { "" }).unwrap();
+            f.flush().unwrap();
+        };
+
+        // Fail-closed unit checks on AcpAcceptProbe directly.
+        {
+            let mut probe = crate::antigravity_agent::AcpAcceptProbe::begin(
+                home.clone(),
+                session_id,
+                "exact prompt",
+            )
+            .unwrap();
+            // No file yet -> false.
+            assert!(!probe.observed());
+            // Wrong prompt hash -> false.
+            append_user_input(0, "wrong prompt", "DONE", true);
+            assert!(!probe.observed());
+            // Wrong status -> false.
+            append_user_input(1, "exact prompt", "PENDING", true);
+            assert!(!probe.observed());
+            // Partial non-newline line -> false.
+            append_user_input(2, "exact prompt", "DONE", false);
+            assert!(!probe.observed());
+            // Complete newline -> true.
+            std::fs::OpenOptions::new()
+                .append(true)
+                .open(&transcript)
+                .unwrap()
+                .write_all(b"\n")
+                .unwrap();
+            assert!(probe.observed());
+
+            // Identical consecutive prompt must NOT falsely match step 2 before step 3 is written.
+            let mut probe2 = crate::antigravity_agent::AcpAcceptProbe::begin(
+                home.clone(),
+                session_id,
+                "exact prompt",
+            )
+            .unwrap();
+            assert!(!probe2.observed());
+            append_user_input(3, "exact prompt", "DONE", true);
+            assert!(probe2.observed());
+        }
+
+        // End-to-end serve_with_acp_probe using production cadence (10ms initial / 20ms interval):
+        // agy writes USER_INPUT at ~25ms while first LLM chunk arrives at ~350ms.
+        // submit() must ACK and record claim_to_accept_ms well under 250ms while
+        // time_to_first_delta_ms still records the ~350ms LLM TTFT.
+        let history = History::open_at(&dir.path().join("workspace")).unwrap();
+        let (launch_task, key) = history
+            .start_launch("core", "bot", "bootstrap", None, "{}", "")
+            .unwrap()
+            .unwrap();
+        let a: Terminal = serde_json::from_value(json!({
+            "address": "t1", "created_ms": 12, "state": "live", "name": "bot",
+            "template": "antigravity", "labels": {"swarmhub.launch": key}
+        }))
+        .unwrap();
+        history.finish(launch_task, history::State::Sent, None, Some(&a)).unwrap();
+        Protocol::Acp.pin(&history.db().unwrap(), &key).unwrap();
+
+        let (out, mut frames) = mpsc::channel(8);
+        let (replies, input) = mpsc::channel(8);
+        let server = serve_with_acp_probe(
+            Fixture(out, input),
+            Protocol::Acp,
+            history.file(),
+            &key,
+            session_id,
+            Some(home.clone()),
+            ACP_PROBE_INITIAL_DELAY,
+            ACP_PROBE_INTERVAL,
+        );
+        let (t1, _) = history.start_task("core", &a, "warm prompt 1", None, false, &[]).unwrap();
+        let (t2, _) = history.start_task("core", &a, "warm prompt 1", None, false, &[]).unwrap();
+        let client = async {
+            bind(&history, &a, &key).await.unwrap();
+
+            // Turn 1: USER_INPUT written at 25ms, first LLM chunk delayed by 350ms.
+            let d1 = route(&history, &a, Some(t1)).unwrap().unwrap();
+            let provider = async {
+                let frame = frames.recv().await.unwrap();
+                assert_eq!(frame["method"], "session/prompt");
+                let id = frame["id"].as_u64().unwrap();
+                tokio::time::sleep(Duration::from_millis(25)).await;
+                append_user_input(4, "warm prompt 1", "DONE", true);
+                tokio::time::sleep(Duration::from_millis(325)).await;
+                replies
+                    .send(json!({
+                        "jsonrpc": "2.0",
+                        "method": "session/update",
+                        "params": {"sessionId": session_id, "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "hello"}}}
+                    }))
+                    .await
+                    .unwrap();
+                replies
+                    .send(json!({"jsonrpc": "2.0", "id": id, "result": {"stopReason": "end_turn"}}))
+                    .await
+                    .unwrap();
+            };
+            let submit_start = Instant::now();
+            let submit_fut = async {
+                let res = d1.submit(&a, "warm prompt 1", Some("idle")).await;
+                (res, submit_start.elapsed())
+            };
+            let ((res1, submit_elapsed), ()) = tokio::join!(submit_fut, provider);
+            res1.unwrap();
+            assert!(
+                submit_elapsed < Duration::from_millis(250),
+                "expected submit() to ACK via USER_INPUT before 350ms LLM delta, took {submit_elapsed:?}"
+            );
+
+            // Sync idle state after Turn 1 completes.
+            let probe = json!({"jsonrpc": "2.0", "id": 9001, "method": "probe"});
+            replies.send(probe.clone()).await.unwrap();
+            assert_eq!(frames.recv().await.unwrap(), Protocol::Acp.deny(&probe));
+
+            // Turn 2: identical prompt text immediately after Turn 1 must wait for step 5,
+            // then accept via USER_INPUT strictly before the delayed 350ms LLM delta.
+            let d2 = route(&history, &a, Some(t2)).unwrap().unwrap();
+            let provider2 = async {
+                let frame = frames.recv().await.unwrap();
+                let id = frame["id"].as_u64().unwrap();
+                tokio::time::sleep(Duration::from_millis(40)).await;
+                append_user_input(5, "warm prompt 1", "DONE", true);
+                tokio::time::sleep(Duration::from_millis(350)).await;
+                replies
+                    .send(json!({
+                        "jsonrpc": "2.0",
+                        "method": "session/update",
+                        "params": {"sessionId": session_id, "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "again"}}}
+                    }))
+                    .await
+                    .unwrap();
+                replies
+                    .send(json!({"jsonrpc": "2.0", "id": id, "result": {"stopReason": "end_turn"}}))
+                    .await
+                    .unwrap();
+            };
+            let submit2_start = Instant::now();
+            let submit2_fut = async {
+                let res = d2.submit(&a, "warm prompt 1", Some("idle")).await;
+                (res, submit2_start.elapsed())
+            };
+            let ((res2, submit2_elapsed), ()) = tokio::join!(submit2_fut, provider2);
+            res2.unwrap();
+            assert!(
+                submit2_elapsed >= Duration::from_millis(35),
+                "identical Turn 2 must not falsely accept before step 5 is written (elapsed={submit2_elapsed:?})"
+            );
+            drop(replies);
+        };
+        let (exit, ()) = timeout(Duration::from_secs(10), async { tokio::join!(server, client) })
+            .await
+            .unwrap();
+        assert!(exit.is_err());
+
+        let db = history.db().unwrap();
+        for (label, tid, max_accept, min_delta) in [
+            ("turn 1", t1, 250_i64, 300_i64),
+            ("turn 2", t2, 250_i64, 350_i64),
+        ] {
+            let (accept_ms, delta_ms): (Option<i64>, Option<i64>) = db
+                .query_row(
+                    "SELECT claim_to_accept_ms, time_to_first_delta_ms FROM dispatch_telemetry WHERE logical_delivery=?1",
+                    [format!("task:{tid}")],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap();
+            let accept_ms = accept_ms.unwrap_or_else(|| panic!("missing claim_to_accept_ms for {label}"));
+            let delta_ms = delta_ms.unwrap_or_else(|| panic!("missing time_to_first_delta_ms for {label}"));
+            assert!(
+                accept_ms < max_accept,
+                "expected {label} accept_ms < {max_accept}ms, got {accept_ms}ms"
+            );
+            assert!(
+                delta_ms >= min_delta,
+                "expected {label} delta_ms >= {min_delta}ms, got {delta_ms}ms"
+            );
+            assert!(
+                accept_ms < delta_ms,
+                "{label}: accept_ms ({accept_ms}ms) must precede first LLM delta ({delta_ms}ms)"
+            );
+        }
     }
 }

@@ -1182,3 +1182,522 @@ async fn structured_thousand_turn_fixture_confirms_999_per_mille_within_cutoff()
         assert_eq!(telemetry.by_backend[p.name()].samples, TURNS);
     }
 }
+
+async fn run_provider_thousand_turn_fixture(p: structured::Protocol) {
+    use super::structured::{Protocol, Wire, bind, route, serve_with_acp_probe};
+    use std::io::{self, Write};
+    use tokio::{
+        sync::mpsc::{self, Receiver, Sender},
+        time::{Duration, timeout},
+    };
+
+    struct ChannelWire(Sender<Value>, Receiver<Value>);
+    impl Wire for ChannelWire {
+        async fn send(&mut self, v: Value) -> io::Result<()> {
+            self.0.send(v).await.map_err(io::Error::other)
+        }
+        async fn recv(&mut self) -> io::Result<Value> {
+            self.1
+                .recv()
+                .await
+                .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidData))
+        }
+    }
+
+    const TURNS: usize = 1_000;
+    let dir = tempfile::tempdir().unwrap();
+    let history = history::History::open_at(&dir.path().join("workspace")).unwrap();
+    let (launch_task, key) = history
+        .start_launch("core", "bot", "bootstrap", None, "{}", "")
+        .unwrap()
+        .unwrap();
+    let (template, session_id) = match p {
+        Protocol::Codex => ("codex", "cdx-1000-session"),
+        Protocol::Acp => ("antigravity", "22222222-3333-4444-5555-666666666666"),
+    };
+    let a: Terminal = serde_json::from_value(json!({
+        "address": "t1",
+        "created_ms": 12,
+        "state": "live",
+        "name": "bot",
+        "template": template,
+        "labels": { "swarmhub.launch": key }
+    }))
+    .unwrap();
+    history
+        .finish(launch_task, history::State::Sent, None, Some(&a))
+        .unwrap();
+    p.pin(&history.db().unwrap(), &key).unwrap();
+
+    // For agy_acp, back the session with a real transcript file in a temp HOME so every
+    // warm turn exercises the real AcpAcceptProbe USER_INPUT verification path.
+    let acp_home = (p == Protocol::Acp).then(|| {
+        let home = dir.path().join("acp-home");
+        let logs = home
+            .join(".gemini/antigravity-cli/brain")
+            .join(session_id)
+            .join(".system_generated/logs");
+        std::fs::create_dir_all(&logs).unwrap();
+        home
+    });
+    let transcript_path = acp_home.as_ref().map(|home| {
+        home.join(".gemini/antigravity-cli/brain")
+            .join(session_id)
+            .join(".system_generated/logs/transcript.jsonl")
+    });
+    let append_acp_user_input = |step: i64, text: &str| {
+        let path = transcript_path.as_ref().unwrap();
+        let mut f = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .unwrap();
+        let ts = chrono::DateTime::from_timestamp_millis(history::now())
+            .unwrap()
+            .format("%Y-%m-%dT%H:%M:%SZ")
+            .to_string();
+        let line = json!({
+            "step_index": step,
+            "source": "USER_EXPLICIT",
+            "type": "USER_INPUT",
+            "status": "DONE",
+            "created_at": ts,
+            "content": format!("<USER_REQUEST>\n{text}\n</USER_REQUEST>"),
+        });
+        writeln!(f, "{line}").unwrap();
+        f.flush().unwrap();
+    };
+
+    let (out, mut frames) = mpsc::channel(32);
+    let (replies, input) = mpsc::channel(32);
+    let server = serve_with_acp_probe(
+        ChannelWire(out, input),
+        p,
+        history.file(),
+        &key,
+        session_id,
+        acp_home.clone(),
+        Duration::from_millis(1),
+        Duration::from_millis(1),
+    );
+
+    let mut fenced_tasks: Vec<i64> = Vec::new();
+    let mut steer_tasks: usize = 0;
+    let mut interrupt_turns: usize = 0;
+    let mut guard_rejections: usize = 0;
+
+    let client = async {
+        bind(&history, &a, &key).await.unwrap();
+        let mut confirmed = 0usize;
+        let mut acp_step: i64 = 0;
+
+        for i in 0..TURNS {
+            let marker = format!("[SwarmHub turn turn-{i}]");
+            let prompt = format!("{marker}\nwarm-turn-{i}");
+            let (task, _) = history
+                .start_task("core", &a, &prompt, None, false, &[])
+                .unwrap();
+            let direct = route(&history, &a, Some(task)).unwrap().unwrap();
+            let turn_name = format!("t-{i}");
+            let do_steer = i % 100 == 25;
+            let do_interrupt = i % 100 == 50;
+            let do_guard_reject = i % 200 == 75;
+            let do_fence_recovery = i % 250 == 125;
+
+            if do_guard_reject {
+                // Verify guard mismatch fails closed as not_sent without touching the wire.
+                let (bad_task, _) = history
+                    .start_task("core", &a, &format!("guard-mismatch-{i}"), None, false, &[])
+                    .unwrap();
+                let bad_direct = route(&history, &a, Some(bad_task)).unwrap().unwrap();
+                let Err(err) = bad_direct
+                    .submit(&a, &format!("guard-mismatch-{i}"), Some("working"))
+                    .await
+                else {
+                    panic!("expected status_mismatch rejection");
+                };
+                assert!(matches!(err, Failure::Rejected(ref kind, _) if kind == "status_mismatch"));
+                assert_eq!(
+                    attempts::latest(&history.db().unwrap(), &format!("task:{bad_task}"))
+                        .unwrap()
+                        .unwrap()
+                        .phase,
+                    "not_sent"
+                );
+                guard_rejections += 1;
+            }
+
+            if do_fence_recovery {
+                // Inject a stale prior-epoch in-flight attempt, advance writer epoch via
+                // init_startup (fencing it to uncertain), then confirm late-ACK reconciliation
+                // repairs it to acknowledged while the live session continues seamlessly under
+                // the new epoch.
+                let (stale_task, _) = history
+                    .start_task("core", &a, &format!("fenced-recovery-{i}"), None, false, &[])
+                    .unwrap();
+                let logical = format!("task:{stale_task}");
+                let at = history::now();
+                {
+                    let mut db = history::connection(history.file()).unwrap();
+                    let cur_epoch = attempts::current_epoch(&db).unwrap();
+                    let mut tx = db.transaction().unwrap();
+                    let sections = [attempts::Section {
+                        task: stale_task,
+                        outbox: None,
+                    }];
+                    let req = attempts::Request {
+                        logical: &logical,
+                        client_id: None,
+                        launch: &key,
+                        address: &a.address,
+                        created_ms: a.created_ms,
+                        backend: p.name(),
+                        epoch: cur_epoch,
+                        session: session_id,
+                        payload: b"stale-inflight",
+                        sections: &sections,
+                        deadline_ms: at + 60_000,
+                    };
+                    assert_eq!(
+                        attempts::enqueue(&mut tx, &req, at).unwrap(),
+                        attempts::Admission::Created
+                    );
+                    let r = attempts::latest(&tx, &logical).unwrap().unwrap();
+                    assert!(attempts::advance(&mut tx, &r, attempts::Change::Reserve, at).unwrap());
+                    let r = attempts::latest(&tx, &logical).unwrap().unwrap();
+                    assert!(attempts::advance(&mut tx, &r, attempts::Change::Intent, at).unwrap());
+                    tx.commit().unwrap();
+                }
+                let (_new_epoch, start_rep) = init_startup(&history, at + 1).unwrap();
+                assert!(start_rep.fenced >= 1);
+                let fenced_row = attempts::latest(&history.db().unwrap(), &logical)
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(fenced_row.phase, "uncertain");
+                assert_eq!(
+                    history
+                        .db()
+                        .unwrap()
+                        .query_row(
+                            "SELECT reason FROM dispatch_attempts WHERE logical_delivery=?1 AND attempt=?2",
+                            rusqlite::params![logical, fenced_row.attempt],
+                            |r| r.get::<_, Option<String>>(0),
+                        )
+                        .unwrap()
+                        .as_deref(),
+                    Some("fenced")
+                );
+                // Late reply receipt repairs fenced attempt cleanly.
+                {
+                    let db = history.db().unwrap();
+                    let reply_id: i64 = db
+                        .query_row(
+                            "INSERT INTO journal(core_id,address,created_ms,agent,kind,state,text,at_ms)
+                             VALUES('core','t1',12,'bot','reply','received','recovered',?1) RETURNING id",
+                            [at + 2],
+                            |r| r.get(0),
+                        )
+                        .unwrap();
+                    db.execute(
+                        "INSERT INTO task_reply_receipts(task, reply) VALUES(?1, ?2)",
+                        rusqlite::params![stale_task, reply_id],
+                    )
+                    .unwrap();
+                }
+                let rec = reconcile_once(&history, at + 3).unwrap();
+                assert_eq!(rec.late_acks, 1);
+                assert_eq!(
+                    attempts::latest(&history.db().unwrap(), &logical)
+                        .unwrap()
+                        .unwrap()
+                        .phase,
+                    "acknowledged"
+                );
+                fenced_tasks.push(stale_task);
+            }
+
+            if do_steer {
+                let (steer_task, _) = history
+                    .start_task("core", &a, &format!("steer-{i}"), None, false, &[])
+                    .unwrap();
+                let mut steer_direct = route(&history, &a, Some(steer_task)).unwrap().unwrap();
+                steer_direct.reference = Some(crate::CURRENT_TURN.into());
+
+                let step_for_turn = acp_step;
+                acp_step += 1;
+                let prompt_clone = prompt.clone();
+                let steer_flow = async {
+                    let frame = frames.recv().await.unwrap();
+                    let id = frame["id"].as_u64().unwrap();
+                    match p {
+                        Protocol::Codex => {
+                            replies
+                                .send(json!({"id": id, "result": {"turn": {"id": turn_name}}}))
+                                .await
+                                .unwrap();
+                            replies
+                                .send(json!({
+                                    "method": "turn/started",
+                                    "params": {"threadId": session_id, "turn": {"id": turn_name}}
+                                }))
+                                .await
+                                .unwrap();
+                            let steer_frame = frames.recv().await.unwrap();
+                            assert_eq!(steer_frame["method"], "turn/steer");
+                            replies
+                                .send(json!({"id": steer_frame["id"], "result": {"turnId": turn_name}}))
+                                .await
+                                .unwrap();
+                            replies
+                                .send(json!({
+                                    "method": "turn/completed",
+                                    "params": {"threadId": session_id, "turn": {"id": turn_name, "status": "completed"}}
+                                }))
+                                .await
+                                .unwrap();
+                        }
+                        Protocol::Acp => {
+                            append_acp_user_input(step_for_turn, &prompt_clone);
+                            // Wait for probe to accept, then emit delta + completion after steer check.
+                            tokio::time::sleep(Duration::from_millis(5)).await;
+                            replies
+                                .send(json!({
+                                    "jsonrpc": "2.0",
+                                    "method": "session/update",
+                                    "params": {"sessionId": session_id, "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "ok"}}}
+                                }))
+                                .await
+                                .unwrap();
+                            replies
+                                .send(json!({"jsonrpc": "2.0", "id": id, "result": {"stopReason": "end_turn"}}))
+                                .await
+                                .unwrap();
+                        }
+                    }
+                };
+                let client_flow = async {
+                    let res = direct.submit(&a, &prompt, Some("idle")).await.unwrap();
+                    assert_eq!(res.delivery.started, Some(true));
+                    match p {
+                        Protocol::Codex => {
+                            let sres = steer_direct.steer(&a, &format!("steer-{i}")).await.unwrap();
+                            assert_eq!(sres.delivery.started, Some(true));
+                        }
+                        Protocol::Acp => {
+                            let serr = steer_direct.steer(&a, &format!("steer-{i}")).await;
+                            assert!(matches!(serr, Err(Failure::Input(_))));
+                        }
+                    }
+                };
+                tokio::join!(client_flow, steer_flow);
+                confirmed += 1;
+                if p == Protocol::Codex {
+                    steer_tasks += 1;
+                }
+                let probe = json!({"jsonrpc": "2.0", "id": 910_000 + i, "method": "probe"});
+                replies.send(probe.clone()).await.unwrap();
+                assert_eq!(frames.recv().await.unwrap(), p.deny(&probe));
+                assert!(!direct.busy(&a).unwrap());
+                continue;
+            }
+
+            if do_interrupt {
+                let step_for_turn = acp_step;
+                acp_step += 1;
+                let prompt_clone = prompt.clone();
+                let interrupt_flow = async {
+                    let frame = frames.recv().await.unwrap();
+                    let id = frame["id"].as_u64().unwrap();
+                    match p {
+                        Protocol::Codex => {
+                            replies
+                                .send(json!({"id": id, "result": {"turn": {"id": turn_name}}}))
+                                .await
+                                .unwrap();
+                            replies
+                                .send(json!({
+                                    "method": "turn/started",
+                                    "params": {"threadId": session_id, "turn": {"id": turn_name}}
+                                }))
+                                .await
+                                .unwrap();
+                            let cancel_frame = frames.recv().await.unwrap();
+                            assert_eq!(cancel_frame["method"], "turn/interrupt");
+                            replies
+                                .send(json!({"id": cancel_frame["id"], "result": {}}))
+                                .await
+                                .unwrap();
+                            replies
+                                .send(json!({
+                                    "method": "turn/completed",
+                                    "params": {"threadId": session_id, "turn": {"id": turn_name, "status": "interrupted"}}
+                                }))
+                                .await
+                                .unwrap();
+                        }
+                        Protocol::Acp => {
+                            append_acp_user_input(step_for_turn, &prompt_clone);
+                            let cancel_frame = frames.recv().await.unwrap();
+                            assert_eq!(cancel_frame["method"], "session/cancel");
+                            replies
+                                .send(json!({"jsonrpc": "2.0", "id": id, "result": {"stopReason": "cancelled"}}))
+                                .await
+                                .unwrap();
+                        }
+                    }
+                };
+                let client_flow = async {
+                    let res = direct.submit(&a, &prompt, Some("idle")).await.unwrap();
+                    assert_eq!(res.delivery.started, Some(true));
+                    let stopped = direct.interrupt_turn(&a).await.unwrap();
+                    assert_eq!(stopped, "stopped");
+                };
+                tokio::join!(client_flow, interrupt_flow);
+                confirmed += 1;
+                interrupt_turns += 1;
+                assert!(!direct.busy(&a).unwrap());
+                continue;
+            }
+
+            // Standard warm turn / follow-up (including periodic out-of-order frames for Codex
+            // and transcript-verified USER_INPUT acceptance for agy_acp).
+            let out_of_order = i % 10 == 0;
+            let step_for_turn = acp_step;
+            acp_step += 1;
+            let prompt_clone = prompt.clone();
+            let respond = async {
+                let frame = frames.recv().await.unwrap();
+                let id = frame["id"].as_u64().unwrap();
+                match p {
+                    Protocol::Codex => {
+                        if out_of_order {
+                            replies
+                                .send(json!({
+                                    "method": "turn/started",
+                                    "params": {"threadId": session_id, "turn": {"id": turn_name}}
+                                }))
+                                .await
+                                .unwrap();
+                            replies
+                                .send(json!({
+                                    "method": "turn/completed",
+                                    "params": {"threadId": session_id, "turn": {"id": turn_name, "status": "completed"}}
+                                }))
+                                .await
+                                .unwrap();
+                            replies
+                                .send(json!({"id": id, "result": {"turn": {"id": turn_name}}}))
+                                .await
+                                .unwrap();
+                        } else {
+                            replies
+                                .send(json!({"id": id, "result": {"turn": {"id": turn_name}}}))
+                                .await
+                                .unwrap();
+                            replies
+                                .send(json!({
+                                    "method": "turn/started",
+                                    "params": {"threadId": session_id, "turn": {"id": turn_name}}
+                                }))
+                                .await
+                                .unwrap();
+                            if i % 25 == 0 {
+                                replies
+                                    .send(json!({
+                                        "method": "item/agentMessage/delta",
+                                        "params": {"threadId": session_id, "turnId": turn_name, "delta": "ok"}
+                                    }))
+                                    .await
+                                    .unwrap();
+                            }
+                            replies
+                                .send(json!({
+                                    "method": "turn/completed",
+                                    "params": {"threadId": session_id, "turn": {"id": turn_name, "status": "completed"}}
+                                }))
+                                .await
+                                .unwrap();
+                        }
+                    }
+                    Protocol::Acp => {
+                        if !out_of_order {
+                            append_acp_user_input(step_for_turn, &prompt_clone);
+                        }
+                        replies
+                            .send(json!({
+                                "jsonrpc": "2.0",
+                                "method": "session/update",
+                                "params": {"sessionId": session_id, "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "ok"}}}
+                            }))
+                            .await
+                            .unwrap();
+                        replies
+                            .send(json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {"stopReason": "end_turn"}
+                            }))
+                            .await
+                            .unwrap();
+                    }
+                }
+            };
+            let (res, ()) = tokio::join!(direct.submit(&a, &prompt, Some("idle")), respond);
+            if res.is_ok_and(|sent| sent.delivery.started == Some(true)) {
+                confirmed += 1;
+            }
+            if p == Protocol::Acp || !out_of_order {
+                let probe = json!({"jsonrpc": "2.0", "id": 920_000 + i, "method": "probe"});
+                replies.send(probe.clone()).await.unwrap();
+                assert_eq!(frames.recv().await.unwrap(), p.deny(&probe));
+            }
+        }
+        assert_eq!(confirmed, TURNS, "provider {} must confirm 1000/1000 turns", p.name());
+        assert_eq!(interrupt_turns, 10);
+        assert_eq!(guard_rejections, 5);
+        assert_eq!(fenced_tasks.len(), 4);
+        if p == Protocol::Codex {
+            assert_eq!(steer_tasks, 10);
+        }
+        drop(replies);
+    };
+
+    let (exit, ()) = timeout(Duration::from_secs(300), async {
+        tokio::join!(server, client)
+    })
+    .await
+    .unwrap();
+    assert!(exit.is_err());
+
+    let db = history.db().unwrap();
+    assert!(attempts::unresolved(&db, 100).unwrap().is_empty());
+    let counts: BTreeMap<String, i64> = attempts::phase_counts(&db).unwrap().into_iter().collect();
+    let expected_acked = (TURNS + steer_tasks + fenced_tasks.len()) as i64;
+    assert_eq!(counts.get("acknowledged").copied(), Some(expected_acked));
+    assert_eq!(counts.get("not_sent").copied(), Some(guard_rejections as i64));
+
+    let telemetry = attempts::telemetry_report(&db, TURNS + 100).unwrap();
+    let summary = &telemetry.by_backend[p.name()];
+    assert!(summary.claim_to_accept.count >= TURNS);
+    let p50 = summary.claim_to_accept.p50.unwrap();
+    let p95 = summary.claim_to_accept.p95.unwrap();
+    let p99 = summary.claim_to_accept.p99.unwrap();
+    let max = summary.claim_to_accept.max.unwrap();
+    eprintln!(
+        "[P1.2 1000-turn fixture] provider={} completed={TURNS}/{TURNS} steers={steer_tasks} interrupts={interrupt_turns} guard_rejections={guard_rejections} fenced_recoveries={} claim_to_accept_ms: p50={p50} p95={p95} p99={p99} max={max}",
+        p.name(),
+        fenced_tasks.len(),
+    );
+    assert!(p95 <= 1_000, "{} p95 claim_to_accept_ms={p95}ms exceeded 1000ms gate", p.name());
+    assert!(p99 <= 3_000, "{} p99 claim_to_accept_ms={p99}ms exceeded 3000ms gate", p.name());
+}
+
+#[tokio::test]
+async fn codex_rpc_thousand_turn_fixture_suite() {
+    run_provider_thousand_turn_fixture(structured::Protocol::Codex).await;
+}
+
+#[tokio::test]
+async fn agy_acp_thousand_turn_fixture_suite() {
+    run_provider_thousand_turn_fixture(structured::Protocol::Acp).await;
+}

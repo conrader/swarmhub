@@ -2026,6 +2026,73 @@ impl Dispatch {
     }
 }
 
+/// Lightweight, DB-free transcript acceptance probe owned by the `agy_acp` sole writer
+/// (`dispatch::structured::serve`). Proves that `agy acp --stdio` has received and durably
+/// committed this exact `session/prompt` turn as a complete `USER_INPUT` record
+/// (`source == "USER_EXPLICIT"`, `status == "DONE"`, exact SHA-256 prompt match, and
+/// `step_index` strictly greater than the pre-send cursor) before the first LLM token arrives.
+///
+/// Fails closed on any missing file, incomplete line, symlink mismatch, stale step, or hash mismatch.
+pub(crate) struct AcpAcceptProbe {
+    home: PathBuf,
+    session: String,
+    after_step: i64,
+    dispatched_ms: i64,
+    hash: String,
+    last_len: u64,
+}
+
+impl AcpAcceptProbe {
+    pub(crate) fn begin(home: PathBuf, session: &str, prompt: &str) -> Option<Self> {
+        if !valid_id(session) {
+            return None;
+        }
+        let after_step = snapshot_cursor(&home, session)?;
+        let last_len = compact_path(&home, session)
+            .and_then(|p| fs::metadata(p).ok())
+            .map(|m| m.len())
+            .unwrap_or(0);
+        Some(Self {
+            home,
+            session: session.to_owned(),
+            after_step,
+            dispatched_ms: history::now(),
+            hash: format!("{:x}", Sha256::digest(prompt)),
+            last_len,
+        })
+    }
+
+    pub(crate) fn observed(&mut self) -> bool {
+        let Some(path) = compact_path(&self.home, &self.session) else {
+            return false;
+        };
+        let Ok(meta) = fs::metadata(&path) else {
+            return false;
+        };
+        let len = meta.len();
+        if len == 0 || len == self.last_len {
+            return false;
+        }
+        let Some(log) = Transcript::read(&path, START_LIMIT).ok().flatten() else {
+            return false;
+        };
+        if !log.bytes.ends_with(b"\n") {
+            return false;
+        }
+        let Some(input) = turn_input(&log, i64::MAX, &path) else {
+            return false;
+        };
+        let matched = input.hash == self.hash
+            && input.at_ms <= history::now()
+            && input.at_ms >= self.dispatched_ms - 999
+            && input.index > self.after_step;
+        if !matched {
+            self.last_len = len;
+        }
+        matched
+    }
+}
+
 /// Proves that an Antigravity CLI dispatch never started on a terminal that has since exited.
 ///
 /// Safety invariant (fail-closed — returns `false` on any ambiguity so a started turn is never
