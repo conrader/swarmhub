@@ -48,7 +48,10 @@ struct ChatLine: Identifiable, Equatable, Sendable {
 /// replies without hidden blocks and report lines, and what the workspace typed by itself as short system lines.
 enum Transcript {
     static let firstTaskMarker = "\n\nMy first message:\n"
+    static let currentUserMessageMarker = "\n\nCurrent user message:\n"
     static let instructionsLead = "Standing instructions for this whole conversation:\n"
+    static let launchMessagePrefix = "Apply the standing_instructions in this JSON to the current_task: "
+    static let resultsHintFooter = "To share a finished file, move it into the folder named by the SWARMHUB_RESULTS environment variable after writing it. SwarmHub will add it to this conversation."
     static let deferredBotsLead = "Messages from other bots (no reply needed):"
     static let deferredNoticesLead = "SwarmHub notices (no reply needed):"
     static let givenBackLead = "Open hand-offs given back to you after your session ended (they need your report):"
@@ -207,17 +210,121 @@ enum Transcript {
         case body(String)
     }
 
+    private static let handoffLeads = [
+        "[SwarmHub handoff ",
+        "[SwarmHub chat handoff ",
+    ]
+
+    private static let preambleLeads = [
+        "Standing instructions",
+        "Standing operational approvals:",
+        "Choice cards for the person",
+        "Drafts for approval",
+        "Page drafts for review",
+        "SwarmHub team commands:",
+        "Merging and releasing:",
+        "For a model change, end with this block.",
+        "The person may be asking you to change which agent program or model",
+        "Offer sleep for idle/noisy peers",
+        "You are the main bot here.",
+        "You cannot create bots yourself:",
+        "Delegate a self-contained task in your shell",
+        "To message another bot on this server",
+        "Bots you can write to on this server right now:",
+        "About the person you work for (SwarmHub keeps this",
+        "SwarmHub keeps a short text about the person",
+        "Your workspace role is read-only document review.",
+        "swarmhub-herdr project list",
+        "[SwarmHub notes",
+        "[SwarmHub current state]",
+    ]
+
+    private static let currentUserMessageSeparators = [
+        "\n\nCurrent user message:\n",
+        "\r\n\r\nCurrent user message:\r\n",
+    ]
+
+    private static let envelopeSeparators = [
+        "\n\nMy first message:\n",
+        "\r\n\r\nMy first message:\r\n",
+    ] + currentUserMessageSeparators
+
+    private static func unwrapLaunchTaskJSON(_ text: String) -> String? {
+        guard text.hasPrefix(launchMessagePrefix) else { return nil }
+        let jsonPart = String(text.dropFirst(launchMessagePrefix.count))
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let data = jsonPart.data(using: .utf8),
+              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let currentTask = object["current_task"] as? String else { return nil }
+        return currentTask
+    }
+
+    private static func splitFirstEnvelopeSeparator(_ text: String) -> (prefix: String, payload: String)? {
+        var earliest: Range<String.Index>?
+        for separator in envelopeSeparators {
+            if let range = text.range(of: separator) {
+                if earliest == nil || range.lowerBound < earliest!.lowerBound {
+                    earliest = range
+                }
+            }
+        }
+        guard let earliest else { return nil }
+        return (String(text[..<earliest.lowerBound]), String(text[earliest.upperBound...]))
+    }
+
+    private static func splitLastSeparator(_ text: String, separators: [String]) -> (prefix: String, payload: String)? {
+        var latest: Range<String.Index>?
+        for separator in separators {
+            if let range = text.range(of: separator, options: .backwards) {
+                if latest == nil || range.upperBound > latest!.upperBound {
+                    latest = range
+                }
+            }
+        }
+        guard let latest else { return nil }
+        return (String(text[..<latest.lowerBound]), String(text[latest.upperBound...]))
+    }
+
     private static func unwrapTaskEnvelope(_ raw: String, id: String, at: Int64) -> UnwrappedTask {
         var text = raw
-        for _ in 0..<8 {
+        for _ in 0..<10 {
             let before = text
             text = BotExchangeInfo.stripFirstRunPrefix(text)
 
+            if let unwrapped = unwrapLaunchTaskJSON(text) {
+                text = unwrapped
+                continue
+            }
+
+            if handoffLeads.contains(where: { text.hasPrefix($0) }) {
+                if let split = splitLastSeparator(text, separators: currentUserMessageSeparators) {
+                    text = split.payload
+                    continue
+                }
+                return .standaloneSystem(ChatLine(id: id, role: .system, text: "Conversation handoff", atMs: at))
+            }
+
+            // Carry-over summary prepended on model switch (`quota_fallback.rs:906`).
+            // Check before `preambleLeads` so quoted markers inside the summary do not split prematurely.
+            if text.hasPrefix(carryOverLead) {
+                if let split = text.range(of: "\n\n---\n\n") {
+                    text = String(text[split.upperBound...])
+                    continue
+                } else {
+                    return .standaloneSystem(ChatLine(id: id, role: .system, text: "Carried-over conversation context", atMs: at))
+                }
+            }
+
+            if preambleLeads.contains(where: { text.hasPrefix($0) }),
+               let split = splitFirstEnvelopeSeparator(text) {
+                text = split.payload
+                continue
+            }
+
             if text.hasPrefix(instructionsLead) {
-                if let range = text.range(of: firstTaskMarker) {
-                    text = String(text[range.upperBound...])
-                } else if let next = stripStandingInstructionsToWorkspaceBlock(text) {
+                if let next = stripStandingInstructionsToWorkspaceBlock(text) {
                     text = next
+                    continue
                 }
             }
 
@@ -226,11 +333,23 @@ enum Transcript {
                 let parts = text.components(separatedBy: "\n\n")
                 if let firstBody = parts.indices.dropFirst().first(where: {
                     let part = parts[$0]
-                    return !part.isEmpty && !part.hasPrefix("-") && !part.hasPrefix(" ")
+                    return !part.isEmpty && !part.hasPrefix("-") && !part.hasPrefix(" ") && !part.hasPrefix("[Bot Memory:")
                 }) {
                     text = parts[firstBody...].joined(separator: "\n\n")
                 } else {
                     return .standaloneSystem(ChatLine(id: id, role: .system, text: "SwarmHub notes for this bot", atMs: at))
+                }
+            }
+
+            if text.hasPrefix("[Bot Memory:") {
+                let parts = text.components(separatedBy: "\n\n")
+                if let firstBody = parts.indices.dropFirst().first(where: {
+                    let part = parts[$0]
+                    return !part.isEmpty && !part.hasPrefix("-") && !part.hasPrefix(" ")
+                }) {
+                    text = parts[firstBody...].joined(separator: "\n\n")
+                } else {
+                    return .standaloneSystem(ChatLine(id: id, role: .system, text: "Bot memory", atMs: at))
                 }
             }
 
@@ -241,11 +360,6 @@ enum Transcript {
                 if !remainder.isEmpty {
                     text = remainder
                 }
-            }
-
-            // Carry-over summary prepended on model switch (`quota_fallback.rs:906`).
-            if text.hasPrefix(carryOverLead), let split = text.range(of: "\n\n---\n\n") {
-                text = String(text[split.upperBound...])
             }
 
             // Leading `[Standing Rules — follow on every turn] ... [/Standing Rules]` block (`playbooks.rs`).
@@ -422,13 +536,21 @@ enum Transcript {
 
     private static func stripTrailingWorkspaceFooters(_ text: String) -> String {
         var result = text
-        for _ in 0..<4 {
+        for _ in 0..<6 {
             let before = result
             result = stripTrailingTodoBlock(result)
             result = stripTrailingDynamicContextBlock(result)
+            result = stripTrailingResultsHint(result)
             if result == before { break }
         }
         return result
+    }
+
+    private static func stripTrailingResultsHint(_ text: String) -> String {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let marker = "\n\n" + resultsHintFooter
+        guard trimmed.hasSuffix(marker) else { return text }
+        return String(trimmed.dropLast(marker.count)).trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     private static func stripTrailingTodoBlock(_ text: String) -> String {
@@ -461,14 +583,25 @@ enum Transcript {
         let head = String(text[..<range.lowerBound])
         let afterMarker = String(text[range.upperBound...])
         guard afterMarker.isEmpty || afterMarker.hasPrefix("\n") else { return text }
-        if let nextParagraph = afterMarker.range(of: "\n\n") {
-            let tail = String(afterMarker[nextParagraph.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
-            if tail.isEmpty || tail.hasPrefix("Before finishing your turn, ") {
-                return head.trimmingCharacters(in: .whitespacesAndNewlines)
-            }
-            return head + "\n\n" + tail
+        // `[SwarmHub current state]` is appended at the tail of Turn 1 (optionally followed only by
+        // `Before finishing your turn, ...` or other workspace footers), and may span multiple paragraphs
+        // when standing mission / browser box notes contain blank lines.
+        let paragraphs = afterMarker.components(separatedBy: "\n\n").dropFirst()
+        let nonFooter = paragraphs.filter { paragraph in
+            let trimmed = paragraph.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { return false }
+            return !trimmed.hasPrefix("- ")
+                && !trimmed.hasPrefix("Before finishing your turn, ")
+                && !trimmed.hasPrefix("Standing mission")
+                && !trimmed.hasPrefix("Your standing mission")
+                && !trimmed.hasPrefix("Browser Box")
+                && !trimmed.hasPrefix(openTodosLead)
+                && !trimmed.hasPrefix(resultsHintFooter)
         }
-        return head.trimmingCharacters(in: .whitespacesAndNewlines)
+        if nonFooter.isEmpty {
+            return head.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        return head.trimmingCharacters(in: .whitespacesAndNewlines) + "\n\n" + nonFooter.joined(separator: "\n\n")
     }
 
     private static func parseTaskContent(_ raw: String, id: String, at: Int64, state: String, fileNames: [String], receiverName: String) -> [ChatLine] {
@@ -612,9 +745,12 @@ enum Transcript {
         }
         let prefixes = [
             "[SwarmHub notes",
+            "[SwarmHub handoff ",
+            "[SwarmHub chat handoff ",
             standingRulesLead,
             matchedPlaybookLead,
             "FIRST run: ",
+            launchMessagePrefix,
             carryOverLead,
             deliveryReadLead,
         ]

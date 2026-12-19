@@ -68,13 +68,14 @@ extension MobileStore {
             let text: String
             var attachments: [TaskAttachment] = []
             let atMs: Int64
-            let draftRevision: Int
+            var draftRevision: Int
             var delivery: MessageDelivery = .waiting
             var session: SessionRef?
             var taskID: Int?
             var baseline: Int?
             var reviewed = false
             var choiceLineID: String? = nil
+            var clearedDraft = false
             var tracksReceipt: Bool {
                 if session?.core == "", taskID == nil { return needsReview }
                 return session != nil && taskID != nil && !delivery.isFailure
@@ -85,12 +86,12 @@ extension MobileStore {
             }
 
             enum CodingKeys: String, CodingKey {
-                case id, text, attachments, atMs, draftRevision, delivery, session, taskID, baseline, reviewed, choiceLineID
+                case id, text, attachments, atMs, draftRevision, delivery, session, taskID, baseline, reviewed, choiceLineID, clearedDraft
             }
 
             init(id: String, text: String, attachments: [TaskAttachment] = [], atMs: Int64, draftRevision: Int,
                  delivery: MessageDelivery = .waiting, session: SessionRef? = nil, taskID: Int? = nil,
-                 baseline: Int? = nil, reviewed: Bool = false, choiceLineID: String? = nil) {
+                 baseline: Int? = nil, reviewed: Bool = false, choiceLineID: String? = nil, clearedDraft: Bool = false) {
                 self.id = id
                 self.text = text
                 self.attachments = attachments
@@ -102,6 +103,7 @@ extension MobileStore {
                 self.baseline = baseline
                 self.reviewed = reviewed
                 self.choiceLineID = choiceLineID
+                self.clearedDraft = clearedDraft
             }
 
             init(from decoder: Decoder) throws {
@@ -117,6 +119,7 @@ extension MobileStore {
                 baseline = try c.decodeIfPresent(Int.self, forKey: .baseline)
                 reviewed = try c.decodeIfPresent(Bool.self, forKey: .reviewed) ?? false
                 choiceLineID = try c.decodeIfPresent(String.self, forKey: .choiceLineID)
+                clearedDraft = try c.decodeIfPresent(Bool.self, forKey: .clearedDraft) ?? false
             }
         }
 
@@ -142,7 +145,7 @@ extension MobileStore {
         var readTarget: Int?
         var lastNoticeID: Int?
         var acknowledgedThrough = 0
-        private var latestPage: HistoryPage?
+        private(set) var latestPage: HistoryPage?
         private var ranges: [ClosedRange<Int>] = []
         // A disjoint tail (e.g. after a long absence) leaves its gap pageable too.
         var before: Int? { ranges.last(where: { $0.lowerBound != Int.min })?.lowerBound }
@@ -306,7 +309,6 @@ extension MobileStore {
         mutating func apply(_ page: HistoryPage, before cursor: Int? = nil) {
             if cursor == nil {
                 guard page != latestPage else { return }
-                latestPage = page
             }
             // The server returns rows oldest first. Its exclusive before cursor is the
             // oldest returned ID, or nil when the beginning of the session is known.
@@ -322,10 +324,12 @@ extension MobileStore {
                 }
             }
             ranges = merged
+            var itemsChanged = false
             for item in page.items {
                 // A late older read can overlap a newer poll, even for an item the
                 // transcript now hides. Only fill the part we didn't already know.
                 if cursor != nil, previousRanges.contains(where: { $0.contains(item.id) }) { continue }
+                if rawHistoryItems[item.id] == item { continue }
                 if let known = taskStates[item.id] {
                     if known == "sent", history[item.id]?.contains(where: { $0.localID != nil }) == true, item.state != "sent" { continue }
                     if known == "not_sent", item.state != "not_sent", item.state != "sent" { continue }
@@ -338,8 +342,15 @@ extension MobileStore {
                 history[item.id] = parsed.isEmpty ? nil : parsed
                 rawHistoryItems[item.id] = item
                 taskStates[item.id] = item.kind == "task" ? item.state : nil
+                itemsChanged = true
             }
-            rebuild()
+            let rangesChanged = ranges != previousRanges
+            if cursor == nil {
+                latestPage = page
+            }
+            if itemsChanged || rangesChanged {
+                rebuild()
+            }
         }
 
         /// Merges an incremental `after=<cursor>` delta response without rebuilding the transcript when nothing changed.
@@ -591,6 +602,25 @@ extension MobileStore {
             draft = ""
             draftAttachments = []
             draftRevision += 1
+        }
+
+        /// Restores the cleared composer draft when an immediate send fails or ends unconfirmed,
+        /// as long as the user has not started composing a newer draft in the meantime.
+        /// Updates the outbox item's `draftRevision` so a subsequent server receipt confirmation can
+        /// still clear the restored draft cleanly.
+        mutating func restoreDraftIfUnchanged(for itemID: String) {
+            guard let index = outbox.firstIndex(where: { $0.id == itemID }) else { return }
+            let item = outbox[index]
+            guard item.clearedDraft,
+                  item.choiceLineID == nil,
+                  item.draftRevision == draftRevision,
+                  draft.isEmpty,
+                  draftAttachments.isEmpty else { return }
+            draft = item.text
+            draftAttachments = item.attachments
+            draftRevision += 1
+            outbox[index].draftRevision = draftRevision
+            outbox[index].clearedDraft = false
         }
 
         mutating func rebuild() {

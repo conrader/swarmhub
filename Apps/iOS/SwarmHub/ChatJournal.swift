@@ -138,17 +138,25 @@ final class ChatJournalWriter: @unchecked Sendable {
             chat.draftRevision = draftRevision
             chat.choiceSubmissions = choiceSubmissions ?? [:]
             chat.dismissedSendFailures = dismissedSendFailures ?? []
+            var interruptedIDs: [String] = []
             chat.outbox = outbox.map { original in
                 guard interrupted else { return original }
                 var item = original
                 switch item.delivery {
-                case .waiting: item.delivery = .failed("Sending was interrupted before the request started.")
-                case .sending: item.delivery = .uncertain("The request may have started before the app closed.")
+                case .waiting:
+                    item.delivery = .failed("Sending was interrupted before the request started.")
+                    interruptedIDs.append(item.id)
+                case .sending:
+                    item.delivery = .uncertain("The request may have started before the app closed.")
+                    interruptedIDs.append(item.id)
                 default: break
                 }
                 return item
             }
             if interrupted {
+                for itemID in interruptedIDs.reversed() {
+                    chat.restoreDraftIfUnchanged(for: itemID)
+                }
                 let outboxIDs = Set(chat.outbox.map(\.id))
                 for (lineID, submission) in chat.choiceSubmissions where submission.phase == .submitting {
                     if let outboxID = submission.outboxID, outboxIDs.contains(outboxID) {
