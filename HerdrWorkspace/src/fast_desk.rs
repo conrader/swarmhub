@@ -1263,10 +1263,17 @@ async fn subscription_text(config: &FastDeskConfig, system: &str, user: &str) ->
     }
     static IN_FLIGHT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
     let _permit = IN_FLIGHT.try_acquire().ok()?;
-    let home = std::path::PathBuf::from(std::env::var_os("HOME")?);
+    let real_home = std::env::var_os("SWARMHUB_AGY_REAL_HOME")
+        .filter(|v| !v.is_empty())
+        .or_else(|| std::env::var_os("HOME"))
+        .map(std::path::PathBuf::from)?;
+    let account_home = std::env::var_os("SWARMHUB_AGY_ROOT")
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| real_home.clone());
     let configured = std::env::var_os("SWARMHUB_ANTIGRAVITY_BIN");
-    let binary = crate::service::subscription_antigravity(&home, configured.as_deref().map(Path::new))?;
-    let private_home = subscription_home(&home)?;
+    let binary = crate::service::subscription_antigravity(&real_home, configured.as_deref().map(Path::new))?;
+    let private_home = subscription_home(&account_home)?;
     let hooks = private_home.path().join(".gemini/config/hooks.json");
     std::fs::create_dir_all(hooks.parent()?).ok()?;
     std::fs::write(hooks, json!({
@@ -3243,7 +3250,13 @@ impl TaskStatus {
             // Unit tests drive the same scheduler with injected providers.
             // Never use a developer's real subscription in a route test.
             #[cfg(not(test))]
-            self.run_live(&w.history, &w.drafts, arrival, warm_subscription_quick_answer).await;
+            {
+                let bot_id = self.bot.clone();
+                self.run_live(&w.history, &w.drafts, arrival, move |path, prompt, budget, on_delta| {
+                    warm_subscription_quick_answer(path, Some(bot_id), prompt, budget, on_delta)
+                })
+                .await;
+            }
             #[cfg(test)]
             self.run(&w.history, &w.drafts, arrival, async |_,_| None).await;
         });
@@ -3643,9 +3656,17 @@ fn subscription_enabled(path: &Path, env: impl Fn(&str) -> Option<String>) -> bo
         // launchd can carry an explicit installer setting. Only accept the
         // native path subscription_text already pins, never another runner.
         && env("SWARMHUB_ANTIGRAVITY_BIN").is_none_or(|bin| {
-            bin.is_empty() || env("HOME").is_some_and(|home| {
-                crate::service::subscription_antigravity(Path::new(&home), Some(Path::new(&bin))).is_some()
-            })
+            bin.is_empty()
+                || env("SWARMHUB_AGY_REAL_HOME")
+                    .filter(|v| !v.is_empty())
+                    .or_else(|| env("HOME"))
+                    .is_some_and(|home| {
+                        crate::service::subscription_antigravity(
+                            Path::new(&home),
+                            Some(Path::new(&bin)),
+                        )
+                        .is_some()
+                    })
         })
         && [
             "SWARMHUB_FAST_DESK_GEMINI_API_KEY",
@@ -3849,11 +3870,199 @@ fn sanitize_quick_answer(raw: &str) -> String {
     trimmed[..end].trim_end().to_owned()
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SubscriptionAccount {
+    home: std::path::PathBuf,
+    managed: bool,
+}
+
+fn is_stock_antigravity_template(template: &str) -> bool {
+    template == crate::runtimes::ANTIGRAVITY_TEMPLATE || template == "antigravity"
+}
+
+fn managed_antigravity_account(
+    db: &Connection,
+    journal: &Path,
+    template: &str,
+) -> Option<SubscriptionAccount> {
+    if crate::ai_accounts::model_agent(template) != Some(ModelAgent::Antigravity) {
+        return None;
+    }
+    if !crate::ai_accounts::template_registered(db, template).unwrap_or(false) {
+        return None;
+    }
+    let dir = crate::ai_accounts::credential_dir(journal, template)?;
+    crate::ai_accounts::agy_signed_in(&dir).then_some(SubscriptionAccount {
+        home: dir,
+        managed: true,
+    })
+}
+
+fn resolve_subscription_account(
+    journal: &Path,
+    bot_id: Option<&str>,
+    real_home: &Path,
+    env: impl Fn(&str) -> Option<String>,
+) -> Option<SubscriptionAccount> {
+    let explicit_root = env("SWARMHUB_AGY_ROOT")
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from);
+    let default_account = || {
+        crate::ai_accounts::agy_signed_in(real_home).then(|| SubscriptionAccount {
+            home: real_home.to_path_buf(),
+            managed: false,
+        })
+    };
+    let explicit_account = |root: &Path| {
+        crate::ai_accounts::agy_signed_in(root).then(|| SubscriptionAccount {
+            home: root.to_path_buf(),
+            managed: true,
+        })
+    };
+
+    let db = crate::history::connect(journal, Duration::ZERO).ok();
+
+    // 1. Honor the target bot's effective template (including active quota fallback).
+    // If the bot is configured for a managed Antigravity account, fail closed rather
+    // than silently burning the default `$HOME` account.
+    if let (Some(db), Some(id)) = (db.as_ref(), bot_id)
+        && let Ok(Some(bot)) = bots::one(db, &id.to_ascii_lowercase())
+    {
+        let effective = bots::quota_fallback::launch_as(db, &bot).template;
+        if crate::ai_accounts::model_agent(&effective) == Some(ModelAgent::Antigravity) {
+            return managed_antigravity_account(db, journal, &effective);
+        }
+        if is_stock_antigravity_template(&effective) {
+            return match explicit_root.as_deref() {
+                Some(root) => explicit_account(root),
+                None => default_account(),
+            };
+        }
+    }
+
+    // 2. Honor an explicit SWARMHUB_AGY_ROOT environment override (fail closed).
+    if let Some(root) = explicit_root.as_deref() {
+        return explicit_account(root);
+    }
+
+    if let Some(db) = db.as_ref() {
+        // 3. Check workspace helper policy tiers (Easy -> Medium -> Hard).
+        if let Ok(policy) = crate::helpers::policy::Policy::load(journal) {
+            for difficulty in [
+                crate::helpers::policy::Difficulty::Easy,
+                crate::helpers::policy::Difficulty::Medium,
+                crate::helpers::policy::Difficulty::Hard,
+            ] {
+                if let Ok(tier) = policy.tier(difficulty) {
+                    if crate::ai_accounts::model_agent(&tier.template)
+                        == Some(ModelAgent::Antigravity)
+                    {
+                        return managed_antigravity_account(db, journal, &tier.template);
+                    }
+                    if is_stock_antigravity_template(&tier.template) {
+                        return default_account();
+                    }
+                }
+            }
+        }
+
+        // 4. Check the workspace's main bot, then any other bot configured on managed Antigravity.
+        if let Ok(all_bots) = bots::all(db) {
+            if let Some(main_bot) = all_bots.iter().find(|b| b.main) {
+                let effective = bots::quota_fallback::launch_as(db, main_bot).template;
+                if crate::ai_accounts::model_agent(&effective) == Some(ModelAgent::Antigravity) {
+                    return managed_antigravity_account(db, journal, &effective);
+                }
+                if is_stock_antigravity_template(&effective) {
+                    return default_account();
+                }
+            }
+            let any_stock = all_bots.iter().any(|b| {
+                is_stock_antigravity_template(&bots::quota_fallback::launch_as(db, b).template)
+            });
+            if !any_stock {
+                for b in &all_bots {
+                    let effective = bots::quota_fallback::launch_as(db, b).template;
+                    if crate::ai_accounts::model_agent(&effective) == Some(ModelAgent::Antigravity)
+                        && let Some(acct) = managed_antigravity_account(db, journal, &effective)
+                    {
+                        return Some(acct);
+                    }
+                }
+            }
+        }
+    }
+
+    // 5. Fall back to default $HOME if signed in, otherwise any signed-in managed Antigravity account.
+    if let Some(acct) = default_account() {
+        return Some(acct);
+    }
+    if let Some(db) = db.as_ref()
+        && let Ok(templates) = crate::ai_accounts::fallback_accounts(db, ModelAgent::Antigravity)
+    {
+        for template in templates {
+            if let Some(acct) = managed_antigravity_account(db, journal, &template) {
+                return Some(acct);
+            }
+        }
+    }
+    None
+}
+
+/// Stable cache key for a warm ACP worker's Antigravity account. Includes the home
+/// directory, managed/default mode, and OAuth token file metadata (length + mtime,
+/// never file contents) so switching accounts or re-signing-in restarts the warm worker.
+fn subscription_account_key(account: &SubscriptionAccount) -> String {
+    use std::fmt::Write;
+    let canon = account
+        .home
+        .canonicalize()
+        .unwrap_or_else(|_| account.home.clone());
+    let mut key = format!(
+        "{}:{}",
+        if account.managed { "managed" } else { "default" },
+        canon.display()
+    );
+    for name in crate::antigravity_agent::LOGIN_FILES
+        .into_iter()
+        .chain(std::iter::once(crate::antigravity_agent::UNIFIED_SESSION_MARKER))
+    {
+        let path = account.home.join(name);
+        match path.symlink_metadata() {
+            Ok(meta) if meta.is_file() => {
+                let mtime = meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0);
+                let _ = write!(&mut key, "|{name}:{}@{mtime}", meta.len());
+            }
+            _ => {
+                let _ = write!(&mut key, "|{name}:-");
+            }
+        }
+    }
+    key
+}
+
+#[cfg(test)]
 fn warm_acp_command(
     binary: &Path,
     workspace: &Path,
     private_home: &Path,
     temp_dir: &Path,
+    inherited: impl IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
+) -> tokio::process::Command {
+    warm_acp_command_for_account(binary, workspace, private_home, temp_dir, false, inherited)
+}
+
+fn warm_acp_command_for_account(
+    binary: &Path,
+    workspace: &Path,
+    private_home: &Path,
+    temp_dir: &Path,
+    managed_account: bool,
     inherited: impl IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
 ) -> tokio::process::Command {
     let mut command = tokio::process::Command::new(binary);
@@ -3865,10 +4074,12 @@ fn warm_acp_command(
         .stderr(std::process::Stdio::null())
         .kill_on_drop(true);
     // Preserve fix-p0-agy-oauth guards: isolated HOME with copied OAuth token files
-    // and BROWSER=/usr/bin/true so OAuth never pops a browser. On macOS, agy 1.6+
+    // and BROWSER=/usr/bin/true so OAuth never pops a browser. Managed Antigravity
+    // accounts always force file token storage (even on macOS) so agy reads the
+    // managed account's token file rather than falling back to macOS Keychain for
+    // the default system account. For the default unmanaged account on macOS, agy 1.6+
     // fails `session/new` with -32000 Authentication required when
-    // AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 is set, so only force file storage on
-    // non-macOS hosts (e.g. headless Linux) and clear any inherited value on macOS.
+    // AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 is set, so keep it unset there.
     command
         .env_clear()
         .envs(crate::quick_ack::environment(
@@ -3882,10 +4093,14 @@ fn warm_acp_command(
         .env("HOME", private_home)
         .env("AGY_RAW", "1")
         .env("BROWSER", "/usr/bin/true");
-    #[cfg(not(target_os = "macos"))]
-    command.env("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "1");
-    #[cfg(target_os = "macos")]
-    command.env_remove("AGY_CLI_FORCE_FILE_TOKEN_STORAGE");
+    if managed_account {
+        command.env("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "1");
+    } else {
+        #[cfg(not(target_os = "macos"))]
+        command.env("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "1");
+        #[cfg(target_os = "macos")]
+        command.env_remove("AGY_CLI_FORCE_FILE_TOKEN_STORAGE");
+    }
     command
 }
 
@@ -4042,6 +4257,7 @@ struct WarmAcpWorker {
     _workspace: tempfile::TempDir,
     workspace_path: String,
     binary: std::path::PathBuf,
+    account_key: String,
     next_id: u64,
     last_used: Instant,
 }
@@ -4129,15 +4345,16 @@ impl WarmAcpWorker {
     #[cfg(not(test))]
     async fn spawn_subscription(
         binary: &Path,
-        home: &Path,
+        account: &SubscriptionAccount,
+        account_key: String,
         deadline: Instant,
     ) -> Option<Self> {
         use tokio::io::AsyncBufReadExt;
-        if !crate::ai_accounts::agy_signed_in(home) {
+        if !crate::ai_accounts::agy_signed_in(&account.home) {
             eprintln!("[fast-desk] warm ACP spawn skipped: antigravity account not signed in");
             return None;
         }
-        let Some(private_home) = subscription_home(home) else {
+        let Some(private_home) = subscription_home(&account.home) else {
             eprintln!("[fast-desk] warm ACP spawn failed: could not prepare isolated subscription home");
             return None;
         };
@@ -4187,11 +4404,12 @@ impl WarmAcpWorker {
             eprintln!("[fast-desk] warm ACP spawn failed: non-UTF-8 workspace path");
             return None;
         };
-        let mut cmd = warm_acp_command(
+        let mut cmd = warm_acp_command_for_account(
             binary,
             &workspace_canon,
             private_home.path(),
             workspace.path(),
+            account.managed,
             std::env::vars_os(),
         );
         let mut child = match cmd.spawn() {
@@ -4211,6 +4429,7 @@ impl WarmAcpWorker {
             _workspace: workspace,
             workspace_path,
             binary: binary.to_path_buf(),
+            account_key,
             child,
             stdin,
             stdout,
@@ -4227,8 +4446,18 @@ impl WarmAcpWorker {
 
     #[cfg(test)]
     async fn spawn_custom(
+        cmd: tokio::process::Command,
+        binary: std::path::PathBuf,
+        deadline: Instant,
+    ) -> std::io::Result<Self> {
+        Self::spawn_custom_for_account(cmd, binary, String::new(), deadline).await
+    }
+
+    #[cfg(test)]
+    async fn spawn_custom_for_account(
         mut cmd: tokio::process::Command,
         binary: std::path::PathBuf,
+        account_key: String,
         deadline: Instant,
     ) -> std::io::Result<Self> {
         use tokio::io::AsyncBufReadExt;
@@ -4249,6 +4478,7 @@ impl WarmAcpWorker {
             _workspace: workspace,
             workspace_path,
             binary,
+            account_key,
             child,
             stdin,
             stdout,
@@ -4532,9 +4762,47 @@ impl WarmAcpPool {
         false
     }
 
+    fn invalidate_if_idle(&self) -> bool {
+        let Ok(mut slot) = self.worker.try_lock() else {
+            return false;
+        };
+        slot.take().is_some()
+    }
+
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
     async fn stream_with_spawn<F, Fut>(
         self: &std::sync::Arc<Self>,
         binary: &Path,
+        explicit_model: Option<&str>,
+        default_model: Option<&str>,
+        prompt: &QuickAnswerPrompt,
+        budget: QuickAnswerBudget,
+        on_delta: &mut (dyn FnMut(&str) + Send),
+        spawn: F,
+    ) -> Option<String>
+    where
+        F: FnOnce(Instant) -> Fut,
+        Fut: std::future::Future<Output = Option<WarmAcpWorker>>,
+    {
+        self.stream_with_account_spawn(
+            binary,
+            "",
+            explicit_model,
+            default_model,
+            prompt,
+            budget,
+            on_delta,
+            spawn,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn stream_with_account_spawn<F, Fut>(
+        self: &std::sync::Arc<Self>,
+        binary: &Path,
+        account_key: &str,
         explicit_model: Option<&str>,
         default_model: Option<&str>,
         prompt: &QuickAnswerPrompt,
@@ -4555,7 +4823,11 @@ impl WarmAcpPool {
                 .ok()?
         };
         let need_spawn = match slot.as_mut() {
-            Some(w) if w.binary == binary && w.last_used.elapsed() < self.idle_ttl => {
+            Some(w)
+                if w.binary == binary
+                    && w.account_key == account_key
+                    && w.last_used.elapsed() < self.idle_ttl =>
+            {
                 if w.is_alive() {
                     false
                 } else {
@@ -4615,9 +4887,20 @@ fn shared_warm_acp() -> &'static std::sync::Arc<WarmAcpPool> {
     POOL.get_or_init(|| std::sync::Arc::new(WarmAcpPool::new(WARM_ACP_IDLE_TTL)))
 }
 
+/// Drops any idle warm Fast Front Desk ACP worker immediately (for example, after a bot
+/// template or managed AI account change). An in-flight turn finishes cleanly and the
+/// next turn restarts on the new account key.
+pub(crate) fn invalidate_warm_acp() {
+    #[cfg(not(test))]
+    {
+        shared_warm_acp().invalidate_if_idle();
+    }
+}
+
 #[cfg(not(test))]
 async fn warm_subscription_quick_answer(
     path: std::path::PathBuf,
+    bot_id: Option<String>,
     prompt: QuickAnswerPrompt,
     budget: QuickAnswerBudget,
     mut on_delta: Box<dyn FnMut(&str) + Send>,
@@ -4626,27 +4909,38 @@ async fn warm_subscription_quick_answer(
     if !subscription_enabled(&path, env) {
         return None;
     }
-    let home = std::path::PathBuf::from(std::env::var_os("HOME")?);
-    if !crate::ai_accounts::agy_signed_in(&home) {
-        return None;
-    }
+    let real_home = std::env::var_os("SWARMHUB_AGY_REAL_HOME")
+        .filter(|v| !v.is_empty())
+        .or_else(|| std::env::var_os("HOME"))
+        .map(std::path::PathBuf::from)?;
     let configured = std::env::var_os("SWARMHUB_ANTIGRAVITY_BIN");
     let binary =
-        crate::service::subscription_antigravity(&home, configured.as_deref().map(Path::new))?;
+        crate::service::subscription_antigravity(&real_home, configured.as_deref().map(Path::new))?;
+    let account = resolve_subscription_account(&path, bot_id.as_deref(), &real_home, env)?;
+    let account_key = subscription_account_key(&account);
     let explicit_model = explicit_fast_desk_model(&path, env);
     let default_model = settings_or_catalog_antigravity_model(&path)
         .filter(|m| ModelAgent::Antigravity.accepts(m));
     let binary_for_spawn = binary.clone();
+    let account_for_spawn = account.clone();
+    let account_key_for_spawn = account_key.clone();
     shared_warm_acp()
-        .stream_with_spawn(
+        .stream_with_account_spawn(
             &binary,
+            &account_key,
             explicit_model.as_deref(),
             default_model.as_deref(),
             &prompt,
             budget,
             on_delta.as_mut(),
             |deadline| async move {
-                WarmAcpWorker::spawn_subscription(&binary_for_spawn, &home, deadline).await
+                WarmAcpWorker::spawn_subscription(
+                    &binary_for_spawn,
+                    &account_for_spawn,
+                    account_key_for_spawn,
+                    deadline,
+                )
+                .await
             },
         )
         .await
@@ -6103,5 +6397,217 @@ for raw in sys.stdin:
             .map(str::to_owned)
             .collect();
         assert_eq!(spawns.len(), 1, "busy follow-up must reuse the warm worker with 0 re-spawns");
+    }
+
+    #[test]
+    fn resolve_subscription_account_uses_managed_cred_dir_and_fails_closed() {
+        let (scratch, history) = crate::bots::testing::journal(&["Alpha", "Coder"]);
+        let journal = history.file();
+        let default_home = scratch.path().join("default-home");
+        let [unified, _legacy] = crate::antigravity_agent::LOGIN_FILES;
+        std::fs::create_dir_all(default_home.join(unified).parent().unwrap()).unwrap();
+        std::fs::write(default_home.join(unified), b"default-token").unwrap();
+
+        let acct_id = "4a8dc985a444";
+        let template = format!("swarmhub-agy-{acct_id}");
+        let cred_dir = crate::ai_accounts::credential_dir(journal, &template).unwrap();
+        std::fs::create_dir_all(cred_dir.join(".gemini/antigravity-cli")).unwrap();
+        {
+            let db = history.db().unwrap();
+            db.execute(
+                "INSERT INTO ai_accounts(id,program,label,template_name,cred_dir,created_ms)
+                 VALUES (?1,'antigravity','Managed',?2,?3,1000)",
+                params![acct_id, template, cred_dir.to_string_lossy().as_ref()],
+            )
+            .unwrap();
+            db.execute(
+                "UPDATE bots SET template=?1 WHERE id='alpha-id'",
+                [&template],
+            )
+            .unwrap();
+            db.execute(
+                "UPDATE bots SET template='swarmhub-codex' WHERE id='coder-id'",
+                [],
+            )
+            .unwrap();
+        }
+
+        // 1. Managed Antigravity bot with unsigned-in cred_dir MUST fail closed (never burn default $HOME).
+        assert_eq!(
+            resolve_subscription_account(journal, Some("alpha-id"), &default_home, |_| None),
+            None,
+            "unsigned-in managed Antigravity account must fail closed instead of falling back to default HOME"
+        );
+
+        // 2. Once signed in, resolves to managed cred_dir (not default $HOME).
+        std::fs::write(cred_dir.join(unified), b"managed-token").unwrap();
+        let resolved =
+            resolve_subscription_account(journal, Some("alpha-id"), &default_home, |_| None)
+                .expect("signed-in managed account must resolve");
+        assert_eq!(
+            resolved,
+            SubscriptionAccount {
+                home: cred_dir.clone(),
+                managed: true,
+            }
+        );
+
+        // 3. A non-Antigravity bot (Codex) inherits the workspace's managed Antigravity account
+        //    (from main bot / helper policy) instead of burning default $HOME.
+        let coder_resolved =
+            resolve_subscription_account(journal, Some("coder-id"), &default_home, |_| None)
+                .expect("codex bot should inherit workspace managed Antigravity account");
+        assert_eq!(
+            coder_resolved,
+            SubscriptionAccount {
+                home: cred_dir.clone(),
+                managed: true,
+            }
+        );
+
+        // 4. Explicit stock Antigravity bot still resolves to default $HOME (unmanaged).
+        history
+            .db()
+            .unwrap()
+            .execute(
+                "UPDATE bots SET template='swarmhub-antigravity' WHERE id='coder-id'",
+                [],
+            )
+            .unwrap();
+        let stock_resolved =
+            resolve_subscription_account(journal, Some("coder-id"), &default_home, |_| None)
+                .expect("stock Antigravity bot should resolve to default home");
+        assert_eq!(
+            stock_resolved,
+            SubscriptionAccount {
+                home: default_home.clone(),
+                managed: false,
+            }
+        );
+
+        // 5. Account key changes when switching between default and managed accounts, or when
+        //    the OAuth token file changes.
+        let k_default = subscription_account_key(&stock_resolved);
+        let k_managed = subscription_account_key(&resolved);
+        assert_ne!(k_default, k_managed);
+        std::fs::write(cred_dir.join(unified), b"managed-token-rotated-longer").unwrap();
+        assert_ne!(k_managed, subscription_account_key(&resolved));
+
+        // 6. Managed warm ACP command ALWAYS forces file token storage (even on macOS) so agy
+        //    never falls back to Keychain for the default system account.
+        let ws = tempfile::tempdir().unwrap();
+        let cmd = warm_acp_command_for_account(
+            Path::new("/usr/local/bin/agy"),
+            ws.path(),
+            &cred_dir,
+            ws.path(),
+            true,
+            [("PATH", "/usr/bin:/bin"), ("GEMINI_API_KEY", "secret")]
+                .into_iter()
+                .map(|(k, v)| (std::ffi::OsString::from(k), std::ffi::OsString::from(v))),
+        );
+        let envs: std::collections::HashMap<String, Option<String>> = cmd
+            .as_std()
+            .get_envs()
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().into_owned(),
+                    v.map(|val| val.to_string_lossy().into_owned()),
+                )
+            })
+            .collect();
+        assert_eq!(
+            envs.get("AGY_CLI_FORCE_FILE_TOKEN_STORAGE")
+                .and_then(|v| v.as_deref()),
+            Some("1"),
+            "managed warm ACP must force file token storage to isolate from macOS Keychain"
+        );
+        assert_eq!(envs.get("BROWSER").and_then(|v| v.as_deref()), Some("/usr/bin/true"));
+        assert!(envs.get("GEMINI_API_KEY").and_then(|v| v.as_deref()).is_none());
+    }
+
+    #[tokio::test]
+    async fn warm_acp_pool_restarts_worker_when_account_key_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let spawn_log = dir.path().join("spawns.log");
+        let script = dir.path().join("fake_agy_acct.py");
+        std::fs::write(
+            &script,
+            format!(
+                r#"import json, os, sys
+with open({:?}, "a") as f:
+    f.write(str(os.getpid()) + "\n")
+for line in sys.stdin:
+    msg = json.loads(line)
+    m = msg.get("method")
+    i = msg.get("id")
+    if m == "initialize":
+        print(json.dumps({{"jsonrpc":"2.0","id":i,"result":{{"protocolVersion":1}}}}), flush=True)
+    elif m == "session/new":
+        print(json.dumps({{"jsonrpc":"2.0","id":i,"result":{{"sessionId":"s1","configOptions":[]}}}}), flush=True)
+    elif m == "session/prompt":
+        print(json.dumps({{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"s1","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"Reply ok."}}}}}}}}), flush=True)
+        print(json.dumps({{"jsonrpc":"2.0","id":i,"result":{{}}}}), flush=True)
+"#,
+                spawn_log.to_string_lossy()
+            ),
+        )
+        .unwrap();
+
+        let pool = std::sync::Arc::new(WarmAcpPool::new(Duration::from_secs(30)));
+        let prompt = QuickAnswerPrompt {
+            system: "sys".into(),
+            user: "hi".into(),
+        };
+        let budget = QuickAnswerBudget {
+            cold_first_token: Duration::from_secs(5),
+            warm_first_token: Duration::from_secs(5),
+            stream_limit: Duration::from_secs(5),
+            lock_wait: Duration::from_secs(1),
+        };
+
+        for acct in ["default:/home/a", "default:/home/a", "managed:/state/4a8dc985a444", "managed:/state/4a8dc985a444"] {
+            let bin = script.clone();
+            let acct_owned = acct.to_owned();
+            let res = pool
+                .stream_with_account_spawn(
+                    &script,
+                    acct,
+                    None,
+                    None,
+                    &prompt,
+                    budget,
+                    &mut |_| {},
+                    |deadline| async move {
+                        let mut cmd = tokio::process::Command::new("python3");
+                        cmd.arg(&bin);
+                        WarmAcpWorker::spawn_custom_for_account(cmd, bin, acct_owned, deadline)
+                            .await
+                            .ok()
+                    },
+                )
+                .await;
+            assert_eq!(res.as_deref(), Some("Reply ok."));
+        }
+
+        let spawns: Vec<String> = std::fs::read_to_string(&spawn_log)
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(
+            spawns.len(),
+            2,
+            "warm ACP worker must be reused for same account key and restarted when account key changes"
+        );
+        assert_ne!(spawns[0], spawns[1]);
+        assert!(
+            pool.invalidate_if_idle(),
+            "invalidate_if_idle must drop an idle warm ACP worker"
+        );
+        assert!(
+            !pool.invalidate_if_idle(),
+            "second invalidate_if_idle must be a no-op once worker is dropped"
+        );
     }
 }

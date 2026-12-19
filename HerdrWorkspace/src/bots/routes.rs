@@ -687,10 +687,14 @@ pub(super) fn save(ctx: &super::Ctx<'_>, wanted: &Registration) -> rusqlite::Res
     {
         return Ok(Err(Refused::Invalid("This AI account no longer exists.".into())));
     }
-    let new = super::one(ctx.db, &wanted.id.to_ascii_lowercase())?.is_none();
+    let before = super::one(ctx.db, &wanted.id.to_ascii_lowercase())?;
+    let new = before.is_none();
     let browser = super::browser::holder_id(ctx)?;
     Ok(match super::register(ctx.db, wanted, ctx.now)? {
         Ok((bot, change)) => {
+            if before.as_ref().is_some_and(|old| old.template != bot.template) {
+                super::quota_fallback::clear_active_for_template_change(ctx.db, &bot.id)?;
+            }
             // A new main bot has the browser when nobody was given it.
             super::browser::moved(ctx, browser.as_deref())?;
             if change.messaging_off {
@@ -831,6 +835,10 @@ async fn update(State(w): State<Workspace>, Path(id): Path<String>, bytes: Bytes
         let mut wanted: Registration = update_registration(id, &bytes)?;
         verify_registration(&w, &mut wanted).await?;
         let bot = save_update(&w.history, &wanted)?;
+        if wanted.template.is_some() {
+            crate::fast_desk::invalidate_warm_acp();
+            desk::rotate_idle_templates_now(w.clone());
+        }
         desk::kick();
         let mut answer = json!({"bot":bot});
         if let Some(role) = wanted.verified_role {

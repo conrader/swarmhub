@@ -161,6 +161,10 @@ pub(crate) async fn answer(
     let browser_change = matches!(&ask, Ask::Browser { .. });
     let created_bot = matches!(&ask, Ask::Create { .. });
     let notify_change = matches!(&ask, Ask::RightsSet { .. } | Ask::SettingsSet { .. });
+    let template_changed = matches!(
+        &ask,
+        Ask::SettingsSet { edit, .. } if edit.template.is_some()
+    );
     let said = match ask {
         Ask::Create { .. } => super::attempt(&w.history, |ctx| perform(ctx, key, ask))
             .map_err(|_| STORAGE.to_owned())?,
@@ -222,6 +226,10 @@ pub(crate) async fn answer(
     }
     if notify_change && said.is_ok() {
         w.history.notify_changed();
+    }
+    if template_changed && said.is_ok() {
+        crate::fast_desk::invalidate_warm_acp();
+        rotate_idle_templates_now(w.clone());
     }
     if !sending || said.is_ok() {
         kick();
@@ -2386,7 +2394,12 @@ async fn resolve_bot_agent_for_person(
         return Ok(None);
     };
     if let Some(index) = agent_of(&w.history, core_id, &agents, &bot) {
-        return Ok(Some(agents.swap_remove(index)));
+        let candidate = agents.swap_remove(index);
+        if rotate_idle_if_template_mismatched(w, core_id, &bot, &candidate).await {
+            // Live terminal was idle on a stale template and has been retired; spawn fresh below.
+        } else {
+            return Ok(Some(candidate));
+        }
     }
     match start(w, &bot, None).await {
         Ok(agent) => Ok(Some(agent)),
@@ -2624,15 +2637,124 @@ async fn deliver_completion(w: &Workspace, item: &Waiting) {
     crate::deliver_completion(w, &hello.core.id, &agent, item.id, &item.bot, &item.text).await;
 }
 
-/// Bots moved off the retired Gemini CLI (`retired`): an idle Gemini CLI agent of theirs ends, so their next task
-/// starts Antigravity; their first Antigravity agent's carry-over mark goes once it had a task; and while this server
-/// has no Antigravity CLI each one's chat says so, once.
-async fn retired_gemini(w: &Workspace, agents: &[Terminal]) {
+/// Spawns a non-blocking background pass to retire any idle live bot terminal whose
+/// template differs from the bot's configured template (called immediately after
+/// `PATCH /api/bots/{id}` or `bot_settings_set` updates `template`).
+pub(crate) fn rotate_idle_templates_now(w: Workspace) {
+    tokio::spawn(async move {
+        let (Ok(hello), Ok(mut agents)) = (w.core.identify().await, w.core.agents().await) else {
+            return;
+        };
+        crate::dispatch::structured::reconcile_terminals(&w.history, &mut agents);
+        retired_gemini(&w, &hello.core.id, &agents).await;
+    });
+}
+
+fn effective_template_mismatch(
+    db: &rusqlite::Connection,
+    bot: &Bot,
+    agent: &Terminal,
+) -> Option<String> {
+    let actual = agent.template.as_deref()?;
+    let expected = super::quota_fallback::launch_as(db, bot).template;
+    if expected.is_empty() || actual == expected {
+        return None;
+    }
+    Some(expected)
+}
+
+/// Retires `agent` if its template differs from `bot`'s effective configured template, the
+/// replacement template is usable in Core, and `agent` is strictly idle (no active turn,
+/// helpers, approvals, or pending deliveries). Returns `true` if the terminal was ended.
+async fn rotate_idle_if_template_mismatched(
+    w: &Workspace,
+    core_id: &str,
+    bot: &Bot,
+    agent: &Terminal,
+) -> bool {
+    if agent.require_live().is_err() {
+        return false;
+    }
+    let Some(expected) = w
+        .history
+        .db()
+        .ok()
+        .and_then(|db| effective_template_mismatch(&db, bot, agent))
+    else {
+        return false;
+    };
+    if agent.status.as_ref().is_some_and(|status| {
+        matches!(status.state.as_str(), "working" | "running" | "blocked" | "error")
+    }) {
+        return false;
+    }
+    let Ok(templates) = w.core.templates().await else {
+        return false;
+    };
+    let catalog = crate::runtimes::Catalog::load(w.history.file());
+    if configured_template(&expected, &templates, &catalog).is_none() {
+        return false;
+    }
+    let _turn = crate::task_turn(w, &agent.address, agent.created_ms).await;
+    let Ok(mut agents) = w.core.agents().await else {
+        return false;
+    };
+    crate::dispatch::structured::reconcile_terminals(&w.history, &mut agents);
+    let Some(live) = agents.iter().find(|a| {
+        a.address == agent.address
+            && a.created_ms == agent.created_ms
+            && a.launch_key() == agent.launch_key()
+            && a.require_live().is_ok()
+    }) else {
+        return false;
+    };
+    let Some(key) = live.launch_key() else {
+        return false;
+    };
+    if live.status.as_ref().is_some_and(|status| {
+        matches!(status.state.as_str(), "working" | "running" | "blocked" | "error")
+    }) {
+        return false;
+    }
+    let latest_bot = match w.history.db().ok().and_then(|db| super::one(&db, &bot.id).ok().flatten()) {
+        Some(latest) => latest,
+        None => return false,
+    };
+    let still_mismatched = w
+        .history
+        .db()
+        .ok()
+        .and_then(|db| effective_template_mismatch(&db, &latest_bot, live))
+        .is_some_and(|exp| configured_template(&exp, &templates, &catalog).is_some());
+    if !still_mismatched
+        || !crate::rollover_idle(w, live).await
+        || crate::check_rollover(w, core_id, &agents, live, key).is_err()
+    {
+        return false;
+    }
+    if w.core.end(live).await.is_ok() {
+        w.drafts.clear_steps(key);
+        replaced_session(w, &latest_bot);
+        kick();
+        true
+    } else {
+        false
+    }
+}
+
+/// Reconciles live bot terminals against configured templates:
+/// 1. Ends idle retired Gemini CLI terminals so their next task starts Antigravity.
+/// 2. Ends idle live terminals whose template differs from the bot's effective configured
+///    template (never killing an actively working turn mid-flight), so the bot respawns on
+///    its new template/account immediately.
+/// 3. Clears retired-Gemini carry-over marks once the bot's fresh Antigravity agent has a task.
+async fn retired_gemini(w: &Workspace, core_id: &str, agents: &[Terminal]) {
     let live = |agent: &&Terminal| agent.require_live().is_ok();
     let idle = |agent: &Terminal| {
         agent.status.as_ref().is_none_or(|status| !matches!(status.state.as_str(), "working" | "running" | "blocked"))
     };
-    let mut ending = Vec::new();
+    let mut ending_retired = Vec::new();
+    let mut mismatched = Vec::new();
     let mut fresh = Vec::new();
     {
         let Ok(db) = w.history.db() else { return };
@@ -2641,18 +2763,39 @@ async fn retired_gemini(w: &Workspace, agents: &[Terminal]) {
             let Ok(Who::Bot(bot)) = super::of_launch(&db, key) else { continue };
             let retired = agent.template.as_deref().is_some_and(crate::runtimes::retired_name);
             if retired && !crate::runtimes::retired_name(&bot.template) && idle(agent) {
-                ending.push(agent);
-            } else if !retired && super::retired::carry_pending(&db, &bot.id)
-                && rules::newest_task(&db, key, None).ok().flatten().is_some()
-            {
-                fresh.push(bot.id.clone());
+                ending_retired.push((agent, bot));
+            } else {
+                if !retired
+                    && super::retired::carry_pending(&db, &bot.id)
+                    && rules::newest_task(&db, key, None).ok().flatten().is_some()
+                {
+                    fresh.push(bot.id.clone());
+                }
+                if !retired
+                    && idle(agent)
+                    && effective_template_mismatch(&db, &bot, agent).is_some()
+                {
+                    mismatched.push((agent, bot));
+                }
             }
         }
     }
-    for agent in ending.iter().copied() {
-        let _ = w.core.end(agent).await;
+    let mut rotated_any = false;
+    for (agent, bot) in ending_retired {
+        if w.core.end(agent).await.is_ok() {
+            if let Some(key) = agent.launch_key() {
+                w.drafts.clear_steps(key);
+            }
+            replaced_session(w, &bot);
+            rotated_any = true;
+        }
     }
-    if !ending.is_empty() {
+    for (agent, bot) in mismatched {
+        if rotate_idle_if_template_mismatched(w, core_id, &bot, agent).await {
+            rotated_any = true;
+        }
+    }
+    if rotated_any {
         kick();
     }
     if !w.history.db().is_ok_and(|db| super::retired::any(&db)) {
@@ -2999,6 +3142,9 @@ async fn deliver(w: &Workspace, item: &Waiting) -> Outcome {
         return Outcome::Deferred;
     }
     if !background_clear(w, &item.bot) { return Outcome::Preempted; }
+    if !working && rotate_idle_if_template_mismatched(w, &hello.core.id, &bot, &agent).await {
+        return Outcome::Rotated;
+    }
     if super::rotation::ready(&agent)
         && matches!(
             super::rotation::rotate_if_due(w, &hello.core.id, &agent).await,
@@ -4001,7 +4147,7 @@ async fn watch_at(w: &Workspace, seen: &mut Seen, at: i64) {
     if !back.is_empty() {
         kick();
     }
-    retired_gemini(w, &agents).await;
+    retired_gemini(w, &hello.core.id, &agents).await;
 
     // Recover Gemini CLI sessions stuck working after a cancelled/refused turn, or detect mid-session expired auth.
     for (idx, key, owned) in gemini_probes {
@@ -9610,6 +9756,153 @@ Done — finished background check-in.\n\
         assert!(
             crate::rollover_idle(&w, &legacy_terminal).await,
             "legacy warmed core launch with status=None must remain rollover-idle"
+        );
+        core_server.abort();
+    }
+
+    #[tokio::test]
+    async fn template_change_rotates_idle_terminal_without_killing_working_turn() {
+        use serde_json::json;
+        use std::sync::{Arc, Mutex};
+        let (scratch, history) = testing::journal(&["Alpha"]);
+        let key = testing::session(&history, "Alpha", "t1");
+        let bot = testing::bot(&history, "Alpha");
+        // Configure Alpha on "codex" while its existing live terminal is still on "antigravity".
+        history
+            .db()
+            .unwrap()
+            .execute("UPDATE bots SET template='codex' WHERE id=?1", [&bot.id])
+            .unwrap();
+
+        let terminals = Arc::new(Mutex::new(vec![json!({
+            "address": "t1",
+            "created_ms": 42,
+            "name": bot.agent_name,
+            "state": "live",
+            "template": "antigravity",
+            "turn": 1,
+            "status": {"state": "working", "app": "antigravity", "msg": ""},
+            "labels": {"swarmhub.workspace": "agent", "swarmhub.launch": key}
+        })]));
+        let killed = Arc::new(Mutex::new(Vec::new()));
+        let sends = Arc::new(Mutex::new(Vec::new()));
+        let core_sock = scratch.path().join("template-rotate-core.sock");
+        let core_server = spawn_mock_error_core(core_sock.clone(), terminals.clone(), killed.clone(), sends);
+        let w = test_workspace(&history, core_sock);
+        let mut seen = Seen::default();
+
+        // 1. While the terminal is actively working, watch_at must NEVER kill it mid-flight.
+        watch_at(&w, &mut seen, 10_000).await;
+        assert!(
+            killed.lock().unwrap().is_empty(),
+            "working terminal must never be killed mid-flight on template change"
+        );
+
+        // 2. Once the turn finishes and the terminal becomes idle, watch_at retires it cleanly
+        //    so the bot respawns on its newly configured template.
+        terminals.lock().unwrap()[0]["status"]["state"] = json!("idle");
+        watch_at(&w, &mut seen, 15_000).await;
+        assert_eq!(
+            killed.lock().unwrap().as_slice(),
+            &["t1"],
+            "idle terminal with mismatched template must be rotated"
+        );
+        core_server.abort();
+    }
+
+    #[tokio::test]
+    async fn bot_settings_set_template_rotates_idle_terminal_promptly_and_respects_quota_fallback() {
+        use serde_json::json;
+        use std::sync::{Arc, Mutex};
+        let (scratch, history) = testing::journal(&["Chief", "Worker"]);
+        let key_chief = testing::session(&history, "Chief", "t1");
+        let key_worker = testing::session(&history, "Worker", "t2");
+        let chief = testing::bot(&history, "Chief");
+        let worker = testing::bot(&history, "Worker");
+        {
+            let db = history.db().unwrap();
+            db.execute("UPDATE bots SET template='antigravity' WHERE id IN (?1,?2)", params![chief.id, worker.id])
+                .unwrap();
+        }
+        let terminals = Arc::new(Mutex::new(vec![
+            json!({
+                "address": "t1",
+                "created_ms": 42,
+                "name": chief.agent_name,
+                "state": "live",
+                "template": "antigravity",
+                "turn": 1,
+                "status": {"state": "working", "app": "antigravity", "msg": ""},
+                "labels": {"swarmhub.workspace": "agent", "swarmhub.launch": key_chief}
+            }),
+            json!({
+                "address": "t2",
+                "created_ms": 42,
+                "name": worker.agent_name,
+                "state": "live",
+                "template": "antigravity",
+                "turn": 1,
+                "status": {"state": "idle", "app": "antigravity", "msg": ""},
+                "labels": {"swarmhub.workspace": "agent", "swarmhub.launch": key_worker}
+            }),
+        ]));
+        let killed = Arc::new(Mutex::new(Vec::new()));
+        let sends = Arc::new(Mutex::new(Vec::new()));
+        let core_sock = scratch.path().join("settings-rotate-core.sock");
+        let core_server = spawn_mock_error_core(core_sock.clone(), terminals.clone(), killed.clone(), sends);
+        let w = test_workspace(&history, core_sock);
+
+        // Main bot changes Worker's template via bot_settings_set while Worker is idle.
+        let edit = super::super::admin::BotSettingsEdit {
+            template: Some("codex".into()),
+            ..Default::default()
+        };
+        let res = answer(&w, Ok("core".into()), &key_chief, Ask::SettingsSet { bot: "Worker".into(), edit }).await;
+        assert!(res.is_ok(), "bot_settings_set must succeed: {res:?}");
+
+        // Wait briefly for the spawned immediate rotation task to retire Worker's idle terminal.
+        for _ in 0..40 {
+            if !killed.lock().unwrap().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert_eq!(
+            killed.lock().unwrap().as_slice(),
+            &["t2"],
+            "bot_settings_set template change must promptly rotate the idle bot's terminal"
+        );
+
+        // Also verify quota_fallback: if Chief has an active quota fallback to "codex" and its
+        // live idle terminal is already on "codex", watch_at must NOT rotate it back to "antigravity".
+        {
+            let db = history.db().unwrap();
+            let fallback = serde_json::json!({
+                "from": {"template": "antigravity", "model": ""},
+                "to": {"template": "codex", "model": ""},
+                "provider": "Antigravity",
+                "since_ms": 1_000,
+                "until_ms": 9_999_999,
+                "reason": "quota",
+                "strikes": 1
+            });
+            db.execute(
+                "INSERT OR REPLACE INTO bot_state(key,value) VALUES (?1,?2)",
+                params![format!("quota_fallback:{}", chief.id), fallback.to_string()],
+            )
+            .unwrap();
+        }
+        {
+            let mut list = terminals.lock().unwrap();
+            list[0]["template"] = json!("codex");
+            list[0]["status"]["state"] = json!("idle");
+        }
+        let mut seen = Seen::default();
+        watch_at(&w, &mut seen, 20_000).await;
+        assert_eq!(
+            killed.lock().unwrap().as_slice(),
+            &["t2"],
+            "active quota_fallback terminal matching fallback target must not be rotated"
         );
         core_server.abort();
     }
