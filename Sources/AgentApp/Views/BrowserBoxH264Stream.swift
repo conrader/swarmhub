@@ -240,10 +240,8 @@ enum BrowserBoxH264Wire {
             return .videoAU(VideoAU(ptsMicros: pts, flags: flags, width: width, height: height, annexB: annexB))
 
         case FrameType.serverClipboard.rawValue:
-            guard let text = String(data: payload, encoding: .utf8) else {
-                throw WireError.invalidUTF8(type: type)
-            }
-            return .clipboard(text)
+            let bounded = payload.count > maxClipboardBytes ? payload.prefix(maxClipboardBytes) : payload
+            return .clipboard(String(decoding: bounded, as: UTF8.self))
 
         case FrameType.meta.rawValue:
             do {
@@ -415,7 +413,7 @@ final class H264AnnexBConverter {
         }
     }
 
-    /// Splits an Annex-B byte stream into raw NAL units (without start codes).
+    /// Splits an Annex-B byte stream into raw NAL units (without start codes or preceding `trailing_zero_8bits`).
     static func splitAnnexBNALUs(_ data: Data) -> [Data] {
         guard !data.isEmpty else { return [] }
         return data.withUnsafeBytes { rawBuf -> [Data] in
@@ -424,21 +422,24 @@ final class H264AnnexBConverter {
             var startCodeStarts: [Int] = []
             var startCodeEnds: [Int] = []
             var i = 0
-            while i + 2 < count {
-                if bytes[i] == 0 && bytes[i + 1] == 0 {
-                    if i + 3 < count && bytes[i + 2] == 0 && bytes[i + 3] == 1 {
-                        startCodeStarts.append(i)
-                        startCodeEnds.append(i + 4)
-                        i += 4
-                        continue
-                    } else if bytes[i + 2] == 1 {
-                        startCodeStarts.append(i)
-                        startCodeEnds.append(i + 3)
-                        i += 3
-                        continue
+            while i < count {
+                if bytes[i] == 0 {
+                    let zeroStart = i
+                    while i < count && bytes[i] == 0 {
+                        i += 1
                     }
+                    let zeroCount = i - zeroStart
+                    if zeroCount >= 2 && i < count && bytes[i] == 1 {
+                        // Consume the full run of zero bytes before 0x01 (3-byte 00 00 01,
+                        // 4-byte 00 00 00 01, or 4+ zero-byte sequences carrying trailing_zero_8bits)
+                        // so the preceding NALU never retains spurious trailing 0x00 bytes.
+                        startCodeStarts.append(zeroStart)
+                        startCodeEnds.append(i + 1)
+                        i += 1
+                    }
+                } else {
+                    i += 1
                 }
-                i += 1
             }
 
             guard !startCodeStarts.isEmpty else { return [] }
@@ -542,18 +543,19 @@ final class H264AnnexBConverter {
         }
 
         var formatChanged = false
-        var paramsUpdated = false
-        if let newSPS, newSPS != lastSPS {
-            lastSPS = newSPS
-            paramsUpdated = true
-        }
-        if let newPPS, newPPS != lastPPS {
-            lastPPS = newPPS
-            paramsUpdated = true
-        }
-        if (paramsUpdated || formatDescription == nil), let sps = lastSPS, let pps = lastPPS {
-            formatDescription = try Self.makeFormatDescription(sps: sps, pps: pps)
-            formatChanged = true
+        let candidateSPS = newSPS ?? lastSPS
+        let candidatePPS = newPPS ?? lastPPS
+        let paramsUpdated = (newSPS != nil && newSPS != lastSPS) || (newPPS != nil && newPPS != lastPPS)
+        if let sps = candidateSPS, let pps = candidatePPS {
+            if paramsUpdated || formatDescription == nil {
+                formatDescription = try Self.makeFormatDescription(sps: sps, pps: pps)
+                lastSPS = sps
+                lastPPS = pps
+                formatChanged = true
+            }
+        } else {
+            if let newSPS { lastSPS = newSPS }
+            if let newPPS { lastPPS = newPPS }
         }
 
         guard !slices.isEmpty, let formatDescription else { return nil }
@@ -593,7 +595,7 @@ final class H264AnnexBConverter {
             throw H264ConversionError.blockBufferFailed(copyStatus)
         }
 
-        let pts = CMTime(value: CMTimeValue(ptsMicros), timescale: 1_000_000)
+        let pts = CMTime(value: CMTimeValue(clamping: ptsMicros), timescale: 1_000_000)
         var timing = CMSampleTimingInfo(
             duration: .invalid,
             presentationTimeStamp: pts,
@@ -770,10 +772,14 @@ enum X11KeysymMapper {
     }
 
     /// Computes X11 modifier key transitions between `previous` and `current` `NSEvent.ModifierFlags`.
+    /// When `pressedModifiers` is provided, releasing a modifier flag emits releases for whichever
+    /// left/right keysym(s) of that pair are currently held, preventing stuck X11 modifiers on
+    /// overlapping left/right presses.
     static func modifierTransitions(
         previous: NSEvent.ModifierFlags,
         current: NSEvent.ModifierFlags,
-        keyCode: UInt16
+        keyCode: UInt16,
+        pressedModifiers: Set<UInt32>? = nil
     ) -> [ModifierTransition] {
         let pairs: [(flag: NSEvent.ModifierFlags, leftCode: UInt16, rightCode: UInt16, leftSym: UInt32, rightSym: UInt32)] = [
             (.shift, 0x38, 0x3C, shiftLeft, shiftRight),
@@ -786,8 +792,23 @@ enum X11KeysymMapper {
             let wasDown = previous.contains(pair.flag)
             let isDown = current.contains(pair.flag)
             if wasDown != isDown {
-                let sym = (keyCode == pair.rightCode) ? pair.rightSym : pair.leftSym
-                transitions.append(ModifierTransition(keysym: sym, down: isDown))
+                if isDown {
+                    let sym = (keyCode == pair.rightCode) ? pair.rightSym : pair.leftSym
+                    transitions.append(ModifierTransition(keysym: sym, down: true))
+                } else if let pressedModifiers {
+                    let heldForPair = [pair.leftSym, pair.rightSym].filter { pressedModifiers.contains($0) }
+                    if !heldForPair.isEmpty {
+                        for sym in heldForPair {
+                            transitions.append(ModifierTransition(keysym: sym, down: false))
+                        }
+                    } else {
+                        let sym = (keyCode == pair.rightCode) ? pair.rightSym : pair.leftSym
+                        transitions.append(ModifierTransition(keysym: sym, down: false))
+                    }
+                } else {
+                    let sym = (keyCode == pair.rightCode) ? pair.rightSym : pair.leftSym
+                    transitions.append(ModifierTransition(keysym: sym, down: false))
+                }
             }
         }
         return transitions
@@ -886,7 +907,8 @@ final class URLSessionBrowserBoxH264Socket: BrowserBoxH264Socket, @unchecked Sen
     }
 
     /// Invoked off the main actor as soon as each `CMSampleBuffer` is constructed, enabling zero-hop VideoToolbox enqueue.
-    var onSampleBuffer: (@Sendable (BrowserBoxH264Sample) -> Void)?
+    /// Returns `true` if the sample was accepted for rendering (counts as a delivered frame), or `false` if dropped/failed.
+    var onSampleBuffer: (@Sendable (BrowserBoxH264Sample) -> Bool)?
     var onMeta: ((BrowserBoxH264Wire.StreamMeta) -> Void)?
     var onFirstFrame: ((_ control: Bool, _ width: Int, _ height: Int) -> Void)?
     var onClipboard: ((String) -> Void)?
@@ -896,6 +918,7 @@ final class URLSessionBrowserBoxH264Socket: BrowserBoxH264Socket, @unchecked Sen
 
     private(set) var isConnected = false
     private(set) var isControl = false
+    private(set) var isPaused = false
     private(set) var hasReceivedFirstFrame = false
     private(set) var videoWidth = 1280
     private(set) var videoHeight = 800
@@ -907,7 +930,7 @@ final class URLSessionBrowserBoxH264Socket: BrowserBoxH264Socket, @unchecked Sen
     private var firstFrameTimerTask: Task<Void, Never>?
     private var pingTask: Task<Void, Never>?
     private var outboundContinuation: AsyncStream<Data>.Continuation?
-    private let converterResetFlag = OSAllocatedUnfairLock(initialState: false)
+    private var converterResetFlag: OSAllocatedUnfairLock<Bool>?
 
     deinit {
         receiveTask?.cancel()
@@ -922,9 +945,9 @@ final class URLSessionBrowserBoxH264Socket: BrowserBoxH264Socket, @unchecked Sen
         teardown(incrementGeneration: true)
         let currentGen = generation
         isControl = control
+        isPaused = paused
         hasReceivedFirstFrame = false
         isConnected = false
-        converterResetFlag.withLock { $0 = false }
 
         guard let request = BrowserBox.socketRequest(path: path, base: connection) else {
             onFallbackRequired?("Invalid H.264 stream address.")
@@ -934,15 +957,25 @@ final class URLSessionBrowserBoxH264Socket: BrowserBoxH264Socket, @unchecked Sen
         let ws = makeSocket(request)
         socket = ws
 
+        let resetFlag = OSAllocatedUnfairLock(initialState: false)
+        converterResetFlag = resetFlag
+
         let (outboundStream, continuation) = AsyncStream<Data>.makeStream()
         outboundContinuation = continuation
 
-        sendTask = Task.detached(priority: .userInitiated) {
+        sendTask = Task.detached(priority: .userInitiated) { [weak self] in
             for await frame in outboundStream {
                 if Task.isCancelled { break }
                 do {
                     try await ws.send(frame)
                 } catch {
+                    if Task.isCancelled { break }
+                    continuation.finish()
+                    ws.cancel(with: .abnormalClosure, reason: nil)
+                    await self?.handleSendFailed(
+                        generation: currentGen,
+                        errorDescription: error.localizedDescription
+                    )
                     break
                 }
             }
@@ -951,17 +984,11 @@ final class URLSessionBrowserBoxH264Socket: BrowserBoxH264Socket, @unchecked Sen
         ws.resume()
         if paused {
             continuation.yield(BrowserBoxH264Wire.encode(.pause(true)))
-        }
-
-        let timeout = firstFrameTimeout
-        firstFrameTimerTask = Task { [weak self] in
-            try? await Task.sleep(for: timeout)
-            guard !Task.isCancelled, let self, self.generation == currentGen, !self.hasReceivedFirstFrame else { return }
-            self.triggerFallback(generation: currentGen, reason: "Timed out waiting for first H.264 keyframe.")
+        } else {
+            armFirstFrameTimer(generation: currentGen)
         }
 
         let sampleHandler = onSampleBuffer
-        let resetFlag = converterResetFlag
         let expectedControl = control
 
         receiveTask = Task.detached(priority: .userInitiated) { [weak self] in
@@ -1005,8 +1032,10 @@ final class URLSessionBrowserBoxH264Socket: BrowserBoxH264Socket, @unchecked Sen
 
                                 do {
                                     if let sample = try converter.convert(au) {
-                                        sampleHandler?(sample)
-                                        if !deliveredFirstFrame {
+                                        if Task.isCancelled { return }
+                                        let accepted = sampleHandler?(sample) ?? true
+                                        if Task.isCancelled { return }
+                                        if accepted && !deliveredFirstFrame {
                                             deliveredFirstFrame = true
                                             await self?.handleFirstFrame(
                                                 control: effectiveControl,
@@ -1063,12 +1092,20 @@ final class URLSessionBrowserBoxH264Socket: BrowserBoxH264Socket, @unchecked Sen
 
     /// Marks the decoder converter to wait for the next IDR keyframe and requests one from the server.
     func requestRecoveryKeyframe() {
-        converterResetFlag.withLock { $0 = true }
+        converterResetFlag?.withLock { $0 = true }
         sendKeyframeRequest()
     }
 
     func sendPause(_ paused: Bool) {
+        let wasPaused = isPaused
+        isPaused = paused
         enqueueOutbound(.pause(paused))
+        if paused {
+            firstFrameTimerTask?.cancel()
+            firstFrameTimerTask = nil
+        } else if wasPaused && !hasReceivedFirstFrame && socket != nil {
+            armFirstFrameTimer(generation: generation)
+        }
     }
 
     func sendKeyframeRequest() {
@@ -1130,6 +1167,27 @@ final class URLSessionBrowserBoxH264Socket: BrowserBoxH264Socket, @unchecked Sen
         onPong?(timestampMicros)
     }
 
+    private func armFirstFrameTimer(generation: UInt64) {
+        firstFrameTimerTask?.cancel()
+        firstFrameTimerTask = nil
+        guard socket != nil, !hasReceivedFirstFrame, !isPaused, self.generation == generation else { return }
+        let timeout = firstFrameTimeout
+        firstFrameTimerTask = Task { [weak self] in
+            try? await Task.sleep(for: timeout)
+            guard !Task.isCancelled, let self, self.generation == generation, !self.hasReceivedFirstFrame, !self.isPaused else { return }
+            self.triggerFallback(generation: generation, reason: "Timed out waiting for first H.264 keyframe.")
+        }
+    }
+
+    private func handleSendFailed(generation: UInt64, errorDescription: String) {
+        guard self.generation == generation else { return }
+        handleSocketEnded(
+            generation: generation,
+            deliveredFirstFrame: hasReceivedFirstFrame,
+            errorDescription: errorDescription
+        )
+    }
+
     private func handleSocketEnded(generation: UInt64, deliveredFirstFrame: Bool, errorDescription: String) {
         guard self.generation == generation else { return }
         if !deliveredFirstFrame && !hasReceivedFirstFrame {
@@ -1170,8 +1228,10 @@ final class URLSessionBrowserBoxH264Socket: BrowserBoxH264Socket, @unchecked Sen
         outboundContinuation = nil
         sendTask?.cancel()
         sendTask = nil
+        converterResetFlag = nil
         socket?.cancel(with: .normalClosure, reason: nil)
         socket = nil
         isConnected = false
+        isPaused = false
     }
 }

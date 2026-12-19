@@ -35,6 +35,68 @@ private func requestJSON(_ request: URLRequest) -> [String: Any] {
     (request.bodyData.flatMap { try? JSONSerialization.jsonObject(with: $0) } as? [String: Any]) ?? [:]
 }
 
+/// Deterministic, thread-safe renderer mock so unit tests do not rely on real VideoToolbox accepting
+/// minimal synthetic H.264 slices (and can deterministically exercise backpressure / flush / failure paths).
+private final class MockVideoRenderer: BrowserBoxVideoRenderer, @unchecked Sendable {
+    private struct State {
+        var status: AVQueuedSampleBufferRenderingStatus = .rendering
+        var requiresFlushToResumeDecoding = false
+        var isReadyForMoreMediaData = true
+        var failOnNextEnqueue = false
+        var enqueuedCount = 0
+        var flushCount = 0
+        var flushRemovingImageCount = 0
+    }
+
+    private let lock = OSAllocatedUnfairLock(initialState: State())
+
+    var status: AVQueuedSampleBufferRenderingStatus {
+        get { lock.withLock { $0.status } }
+        set { lock.withLock { $0.status = newValue } }
+    }
+    var requiresFlushToResumeDecoding: Bool {
+        get { lock.withLock { $0.requiresFlushToResumeDecoding } }
+        set { lock.withLock { $0.requiresFlushToResumeDecoding = newValue } }
+    }
+    var isReadyForMoreMediaData: Bool {
+        get { lock.withLock { $0.isReadyForMoreMediaData } }
+        set { lock.withLock { $0.isReadyForMoreMediaData = newValue } }
+    }
+    var failOnNextEnqueue: Bool {
+        get { lock.withLock { $0.failOnNextEnqueue } }
+        set { lock.withLock { $0.failOnNextEnqueue = newValue } }
+    }
+    var enqueuedCount: Int { lock.withLock { $0.enqueuedCount } }
+    var flushCount: Int { lock.withLock { $0.flushCount } }
+    var flushRemovingImageCount: Int { lock.withLock { $0.flushRemovingImageCount } }
+
+    func enqueue(_ sampleBuffer: CMSampleBuffer) {
+        lock.withLock { state in
+            state.enqueuedCount += 1
+            if state.failOnNextEnqueue {
+                state.failOnNextEnqueue = false
+                state.status = .failed
+            }
+        }
+    }
+
+    func flush() {
+        lock.withLock { state in
+            state.flushCount += 1
+            state.status = .rendering
+            state.requiresFlushToResumeDecoding = false
+        }
+    }
+
+    func flushRemovingDisplayedImage() {
+        lock.withLock { state in
+            state.flushRemovingImageCount += 1
+            state.status = .rendering
+            state.requiresFlushToResumeDecoding = false
+        }
+    }
+}
+
 /// Controllable in-memory WebSocket transport for deterministic H.264 client & fallback tests.
 private final class MockH264Socket: BrowserBoxH264Socket, @unchecked Sendable {
     enum InboundItem: Sendable {
@@ -51,6 +113,7 @@ private final class MockH264Socket: BrowserBoxH264Socket, @unchecked Sendable {
     private struct State {
         var resumed = false
         var cancelled = false
+        var sendError: Error?
         var sentFrames: [Data] = []
     }
 
@@ -65,6 +128,10 @@ private final class MockH264Socket: BrowserBoxH264Socket, @unchecked Sendable {
     var resumed: Bool { lock.withLock { $0.resumed } }
     var cancelled: Bool { lock.withLock { $0.cancelled } }
     var sentFrames: [Data] { lock.withLock { $0.sentFrames } }
+    var sendError: Error? {
+        get { lock.withLock { $0.sendError } }
+        set { lock.withLock { $0.sendError = newValue } }
+    }
 
     func enqueueServerMessage(_ message: BrowserBoxH264Wire.ServerMessage) {
         inboundContinuation.yield(.data(BrowserBoxH264Wire.encode(message)))
@@ -96,6 +163,9 @@ private final class MockH264Socket: BrowserBoxH264Socket, @unchecked Sendable {
     }
 
     func send(_ data: Data) async throws {
+        if let err = lock.withLock({ $0.sendError }) {
+            throw err
+        }
         lock.withLock { $0.sentFrames.append(data) }
     }
 
@@ -490,6 +560,7 @@ private final class MockH264Socket: BrowserBoxH264Socket, @unchecked Sendable {
 @MainActor @Test func modelUsesNativeH264WithoutInstantiatingWebViewAndHandlesClipboardAndShortcuts() async throws {
     _ = NSApplication.shared
     let socketBox = OSAllocatedUnfairLock<MockH264Socket?>(initialState: nil)
+    let mockRenderer = MockVideoRenderer()
 
     let (c, host) = makeMockClient { request -> (Int, Any) in
         if request.httpMethod == "GET", request.url?.path == testBotPath {
@@ -504,6 +575,9 @@ private final class MockH264Socket: BrowserBoxH264Socket, @unchecked Sendable {
     let model = BrowserBoxModel(bot: testBot)
     model.client = { c }
     model.reachable = { _ in true }
+    model.viewer.makeNativeView = {
+        BrowserBoxNativeView(frame: .zero, renderer: mockRenderer)
+    }
     model.viewer.makeH264Client = {
         let client = BrowserBoxH264Client()
         client.makeSocket = { req in
@@ -558,6 +632,7 @@ private final class MockH264Socket: BrowserBoxH264Socket, @unchecked Sendable {
     }
     #expect(model.viewer.link == .controlling)
     #expect(!model.viewer.hasWebView)
+    #expect(mockRenderer.enqueuedCount == 1)
 
     // Inbound server CLIPBOARD updates NSPasteboard once and does not echo back
     mockSocket.enqueueServerMessage(.clipboard("copied-in-chrome"))
@@ -645,8 +720,12 @@ private final class MockH264Socket: BrowserBoxH264Socket, @unchecked Sendable {
     #expect(socketBox.withLock { $0 } != nil)
 
     // No keyframe arrives within 80ms -> automatically falls back to VNC with a fresh ticket!
-    let deadline = Date().addingTimeInterval(3)
-    while Date() < deadline && (!model.h264FallbackTriggered || !model.viewer.hasWebView) {
+    let deadline = Date().addingTimeInterval(5)
+    while Date() < deadline && (
+        !model.h264FallbackTriggered
+            || !model.viewer.hasWebView
+            || MockHTTPProtocol.recorded(host).filter { $0.httpMethod == "POST" }.count < 2
+    ) {
         try await Task.sleep(for: .milliseconds(20))
     }
 
@@ -698,8 +777,12 @@ private final class MockH264Socket: BrowserBoxH264Socket, @unchecked Sendable {
     let mockSocket = try #require(socketBox.withLock { $0 })
     mockSocket.fail(with: URLError(.badServerResponse))
 
-    let deadline = Date().addingTimeInterval(3)
-    while Date() < deadline && (!model.h264FallbackTriggered || !model.viewer.hasWebView) {
+    let deadline = Date().addingTimeInterval(5)
+    while Date() < deadline && (
+        !model.h264FallbackTriggered
+            || !model.viewer.hasWebView
+            || MockHTTPProtocol.recorded(host).filter { $0.httpMethod == "POST" }.count < 2
+    ) {
         try await Task.sleep(for: .milliseconds(20))
     }
 
@@ -798,4 +881,529 @@ private final class MockH264Socket: BrowserBoxH264Socket, @unchecked Sendable {
     #expect(!viewer.hasWebView)
 
     viewer.disconnect()
+}
+
+// MARK: - 7. Review-70 Regression Tests (Concerns #1-#9)
+
+@MainActor @Test func pausedH264ConnectDoesNotTimeoutUntilUnpaused() async throws {
+    let socketBox = OSAllocatedUnfairLock<MockH264Socket?>(initialState: nil)
+    let client = BrowserBoxH264Client()
+    client.firstFrameTimeout = .milliseconds(60)
+    client.makeSocket = { req in
+        let mock = MockH264Socket(request: req)
+        socketBox.withLock { $0 = mock }
+        return mock
+    }
+
+    var fallbackCount = 0
+    client.onFallbackRequired = { _ in fallbackCount += 1 }
+
+    // 1. Connecting paused must NOT arm firstFrameTimerTask
+    client.connect(
+        path: h264GoodTicket,
+        control: false,
+        connection: URL(string: "http://127.0.0.1:49152")!,
+        paused: true
+    )
+    try await Task.sleep(for: .milliseconds(140))
+    #expect(fallbackCount == 0)
+    #expect(client.isPaused)
+
+    // 2. Transitioning paused -> unpaused before first frame arms the timeout
+    client.sendPause(false)
+    let deadline = Date().addingTimeInterval(2)
+    while Date() < deadline && fallbackCount == 0 {
+        try await Task.sleep(for: .milliseconds(15))
+    }
+    #expect(fallbackCount == 1)
+
+    // 3. Calling sendPause(true) on an unpaused connect cancels firstFrameTimerTask before it fires
+    fallbackCount = 0
+    client.firstFrameTimeout = .milliseconds(120)
+    client.connect(
+        path: h264GoodTicket,
+        control: false,
+        connection: URL(string: "http://127.0.0.1:49152")!,
+        paused: false
+    )
+    client.sendPause(true)
+    try await Task.sleep(for: .milliseconds(220))
+    #expect(fallbackCount == 0)
+    client.disconnect()
+}
+
+@MainActor @Test func rendererBridgeNotReadyMarksAwaitingKeyframeAndDoesNotCountAsFirstFrame() async throws {
+    _ = NSApplication.shared
+    let converter = H264AnnexBConverter()
+    let idrSample = try #require(try converter.convert(BrowserBoxH264Wire.VideoAU(
+        ptsMicros: 1_000, flags: 0x01, width: 1280, height: 800,
+        annexB: annexB4([validSPS, validPPS, validIDRSlice])
+    )))
+    let pSample = try #require(try converter.convert(BrowserBoxH264Wire.VideoAU(
+        ptsMicros: 2_000, flags: 0x00, width: 1280, height: 800,
+        annexB: annexB4([validPSlice])
+    )))
+
+    let mockRenderer = MockVideoRenderer()
+    let bridge = BrowserBoxNativeView.RendererBridge(renderer: mockRenderer)
+
+    // When isReadyForMoreMediaData == false: must set awaitingKeyframe and return .needsKeyframe without enqueueing
+    mockRenderer.isReadyForMoreMediaData = false
+    #expect(bridge.enqueue(idrSample) == .needsKeyframe)
+    #expect(bridge.isAwaitingKeyframe)
+    #expect(mockRenderer.enqueuedCount == 0)
+
+    // Subsequent P-frame while awaitingKeyframe is dropped cleanly even once ready
+    mockRenderer.isReadyForMoreMediaData = true
+    #expect(bridge.enqueue(pSample) == .droppedAwaitingKeyframe)
+    #expect(bridge.isAwaitingKeyframe)
+    #expect(mockRenderer.enqueuedCount == 0)
+
+    // Fresh IDR recovers cleanly
+    #expect(bridge.enqueue(idrSample) == .enqueued(recovered: true))
+    #expect(!bridge.isAwaitingKeyframe)
+    #expect(mockRenderer.enqueuedCount == 1)
+
+    // End-to-end via BrowserBoxViewer: a dropped initial IDR must NOT transition link out of .opening
+    let socketBox = OSAllocatedUnfairLock<MockH264Socket?>(initialState: nil)
+    let endToEndRenderer = MockVideoRenderer()
+    endToEndRenderer.isReadyForMoreMediaData = false
+    let viewer = BrowserBoxViewer()
+    viewer.makeNativeView = { BrowserBoxNativeView(frame: .zero, renderer: endToEndRenderer) }
+    viewer.makeH264Client = {
+        let client = BrowserBoxH264Client()
+        client.firstFrameTimeout = .seconds(5)
+        client.makeSocket = { req in
+            let mock = MockH264Socket(request: req)
+            socketBox.withLock { $0 = mock }
+            return mock
+        }
+        return client
+    }
+
+    viewer.show(path: h264GoodTicket, control: false, connection: URL(string: "http://127.0.0.1:49152")!, transport: .h264)
+    let mockSocket = try #require(socketBox.withLock { $0 })
+    mockSocket.enqueueServerMessage(.videoAU(.init(
+        ptsMicros: 10_000, flags: 0x01, width: 1280, height: 800,
+        annexB: annexB4([validSPS, validPPS, validIDRSlice])
+    )))
+
+    // Wait for keyframeRequest caused by .needsKeyframe
+    let reqDeadline = Date().addingTimeInterval(2)
+    while Date() < reqDeadline && mockSocket.sentFrames.isEmpty {
+        try await Task.sleep(for: .milliseconds(15))
+    }
+    #expect(viewer.link == .opening(control: false))
+    #expect(endToEndRenderer.enqueuedCount == 0)
+
+    // Once ready, fresh IDR transitions cleanly to .watching
+    endToEndRenderer.isReadyForMoreMediaData = true
+    mockSocket.enqueueServerMessage(.videoAU(.init(
+        ptsMicros: 20_000, flags: 0x01, width: 1280, height: 800,
+        annexB: annexB4([validSPS, validPPS, validIDRSlice])
+    )))
+    let watchDeadline = Date().addingTimeInterval(2)
+    while Date() < watchDeadline && viewer.link != .watching {
+        try await Task.sleep(for: .milliseconds(15))
+    }
+    #expect(viewer.link == .watching)
+    #expect(endToEndRenderer.enqueuedCount == 1)
+    viewer.disconnect()
+}
+
+@MainActor @Test func viewerOpeningDisconnectsSupersededH264AndFlushesReusedNativeView() async throws {
+    _ = NSApplication.shared
+    let sockets = OSAllocatedUnfairLock<[MockH264Socket]>(initialState: [])
+    let mockRenderer = MockVideoRenderer()
+
+    let viewer = BrowserBoxViewer()
+    viewer.readPasteboard = { (nil, 0) }
+    viewer.writePasteboard = { _ in 0 }
+    viewer.makeNativeView = { BrowserBoxNativeView(frame: .zero, renderer: mockRenderer) }
+    viewer.makeH264Client = {
+        let client = BrowserBoxH264Client()
+        client.firstFrameTimeout = .seconds(10)
+        client.makeSocket = { req in
+            let mock = MockH264Socket(request: req)
+            sockets.withLock { $0.append(mock) }
+            return mock
+        }
+        return client
+    }
+
+    viewer.show(path: h264GoodTicket, control: false, connection: URL(string: "http://127.0.0.1:49152")!, transport: .h264)
+    let firstSocket = try #require(sockets.withLock { $0.first })
+    let flushesBeforeReuse = mockRenderer.flushCount
+
+    // opening(control:) immediately disconnects the active H.264 socket
+    viewer.opening(control: true)
+    #expect(firstSocket.cancelled)
+    #expect(viewer.link == .opening(control: true))
+
+    // Reusing existing _nativeView in showH264 flushes stale renderer state
+    viewer.show(path: h264GoodTicket, control: true, connection: URL(string: "http://127.0.0.1:49152")!, transport: .h264)
+    #expect(mockRenderer.flushCount == flushesBeforeReuse + 1)
+    viewer.disconnect()
+}
+
+@MainActor @Test func routineFlushDoesNotCountAsFailureAndRecoveryResetsCounter() async throws {
+    _ = NSApplication.shared
+    let socketBox = OSAllocatedUnfairLock<MockH264Socket?>(initialState: nil)
+    let mockRenderer = MockVideoRenderer()
+
+    let viewer = BrowserBoxViewer()
+    viewer.readPasteboard = { (nil, 0) }
+    viewer.writePasteboard = { _ in 0 }
+    viewer.makeNativeView = { BrowserBoxNativeView(frame: .zero, renderer: mockRenderer) }
+    viewer.makeH264Client = {
+        let client = BrowserBoxH264Client()
+        client.firstFrameTimeout = .seconds(10)
+        client.makeSocket = { req in
+            let mock = MockH264Socket(request: req)
+            socketBox.withLock { $0 = mock }
+            return mock
+        }
+        return client
+    }
+
+    viewer.show(path: h264GoodTicket, control: false, connection: URL(string: "http://127.0.0.1:49152")!, transport: .h264)
+    let mockSocket = try #require(socketBox.withLock { $0 })
+    let nativeView = try #require(viewer.activeScreenView as? BrowserBoxNativeView)
+
+    // Establish active watching stream
+    mockSocket.enqueueServerMessage(.videoAU(.init(
+        ptsMicros: 10_000, flags: 0x01, width: 1280, height: 800,
+        annexB: annexB4([validSPS, validPPS, validIDRSlice])
+    )))
+    let watchDeadline = Date().addingTimeInterval(2)
+    while Date() < watchDeadline && viewer.link != .watching {
+        try await Task.sleep(for: .milliseconds(15))
+    }
+    #expect(viewer.link == .watching)
+
+    // Repeated routine flush notifications (sleep/wake, GPU switch) must NEVER increment failures or trigger VNC fallback
+    for _ in 0..<5 {
+        nativeView.handleFlushRequiredNotification()
+    }
+    #expect(viewer.consecutiveDecodeFailures == 0)
+    #expect(viewer.transport == .h264)
+
+    // Recover from the flush first with a clean IDR
+    mockSocket.enqueueServerMessage(.videoAU(.init(
+        ptsMicros: 20_000, flags: 0x01, width: 1280, height: 800,
+        annexB: annexB4([validSPS, validPPS, validIDRSlice])
+    )))
+    let idrDeadline = Date().addingTimeInterval(2)
+    while Date() < idrDeadline && mockRenderer.enqueuedCount < 2 {
+        try await Task.sleep(for: .milliseconds(15))
+    }
+
+    // Single failed frame: enqueue sees .decodeFailed AND didFailToDecodeNotification fires -> counts ONCE (deduplicated)
+    mockRenderer.failOnNextEnqueue = true
+    mockSocket.enqueueServerMessage(.videoAU(.init(
+        ptsMicros: 30_000, flags: 0x00, width: 1280, height: 800,
+        annexB: annexB4([validPSlice])
+    )))
+    let failDeadline = Date().addingTimeInterval(2)
+    while Date() < failDeadline && viewer.consecutiveDecodeFailures < 1 {
+        try await Task.sleep(for: .milliseconds(15))
+    }
+    nativeView.handleDecodeFailureNotification() // Duplicate notification for same failed frame
+    #expect(viewer.consecutiveDecodeFailures == 1)
+    #expect(viewer.transport == .h264)
+
+    // Recovery keyframe enqueues cleanly -> resets consecutiveDecodeFailures back to 0!
+    mockSocket.enqueueServerMessage(.videoAU(.init(
+        ptsMicros: 40_000, flags: 0x01, width: 1280, height: 800,
+        annexB: annexB4([validSPS, validPPS, validIDRSlice])
+    )))
+    let recDeadline = Date().addingTimeInterval(2)
+    while Date() < recDeadline && viewer.consecutiveDecodeFailures != 0 {
+        try await Task.sleep(for: .milliseconds(15))
+    }
+    #expect(viewer.consecutiveDecodeFailures == 0)
+    #expect(viewer.transport == .h264)
+
+    viewer.disconnect()
+}
+
+@MainActor @Test func h264FallbackWhileHiddenControlClosesCleanlyWithoutWedgingInOpening() async throws {
+    _ = NSApplication.shared
+    let socketBox = OSAllocatedUnfairLock<MockH264Socket?>(initialState: nil)
+    let mockRenderer = MockVideoRenderer()
+
+    let (c, _) = makeMockClient { request -> (Int, Any) in
+        if request.httpMethod == "GET", request.url?.path == testBotPath {
+            return (200, ["state": "running", "streams": ["vnc", "h264"]])
+        }
+        if request.httpMethod == "POST", request.url?.path == testBotPath {
+            return (200, ["path": h264GoodTicket])
+        }
+        return (404, Data())
+    }
+
+    let model = BrowserBoxModel(bot: testBot)
+    model.client = { c }
+    model.reachable = { _ in true }
+    model.viewer.readPasteboard = { (nil, 0) }
+    model.viewer.writePasteboard = { _ in 0 }
+    model.viewer.makeNativeView = { BrowserBoxNativeView(frame: .zero, renderer: mockRenderer) }
+    model.viewer.makeH264Client = {
+        let client = BrowserBoxH264Client()
+        client.firstFrameTimeout = .seconds(10)
+        client.makeSocket = { req in
+            let mock = MockH264Socket(request: req)
+            socketBox.withLock { $0 = mock }
+            return mock
+        }
+        return client
+    }
+
+    // Open a live H.264 control session
+    model.attach()
+    await model.refresh()
+    await model.open(control: true)
+    let mockSocket = try #require(socketBox.withLock { $0 })
+    mockSocket.enqueueServerMessage(.meta(.init(width: 1280, height: 800, fps: 60, codec: "h264", control: true)))
+    mockSocket.enqueueServerMessage(.videoAU(.init(
+        ptsMicros: 10_000, flags: 0x01, width: 1280, height: 800,
+        annexB: annexB4([validSPS, validPPS, validIDRSlice])
+    )))
+    let ctrlDeadline = Date().addingTimeInterval(2)
+    while Date() < ctrlDeadline && model.viewer.link != .controlling {
+        try await Task.sleep(for: .milliseconds(15))
+    }
+    #expect(model.viewer.link == .controlling)
+
+    // Hide the view (now hidden == true, link stays .controlling while paused)
+    model.detach()
+    #expect(model.hidden)
+
+    // Trigger H.264 fallback while hidden with control == true (e.g. 3 decode failures or fallback callback)
+    model.viewer.h264Client?.onFallbackRequired?("Simulated fallback while hidden")
+
+    // Must close cleanly (.idle) with _nativeView unmounted — NEVER wedged in .opening!
+    #expect(model.h264FallbackTriggered)
+    #expect(model.viewer.link == .idle)
+    #expect(model.viewer.activeScreenView == nil)
+    model.close()
+}
+
+@Test func ptsMicrosClampsUInt64MaxAndMalformedServerClipboardIsNonFatal() throws {
+    // 1. UInt64.max ptsMicros clamps safely to Int64.max without trapping
+    let converter = H264AnnexBConverter()
+    let sample = try #require(try converter.convert(BrowserBoxH264Wire.VideoAU(
+        ptsMicros: UInt64.max,
+        flags: 0x01,
+        width: 1280,
+        height: 800,
+        annexB: annexB4([validSPS, validPPS, validIDRSlice])
+    )))
+    let pts = CMSampleBufferGetPresentationTimeStamp(sample.sampleBuffer)
+    #expect(pts.value == Int64.max)
+    #expect(pts.timescale == 1_000_000)
+
+    // 2. Non-UTF-8 server clipboard frame decodes lossily without throwing or aborting following video frames
+    let badClipboardFrame = BrowserBoxH264Wire.encodeFrame(
+        type: BrowserBoxH264Wire.FrameType.serverClipboard.rawValue,
+        payload: Data([0xFF, 0xFE, 0x41, 0x80])
+    )
+    let followUpPong = BrowserBoxH264Wire.encode(.pong(99))
+    var chunk = Data()
+    chunk.append(badClipboardFrame)
+    chunk.append(followUpPong)
+
+    var decoder = BrowserBoxH264Wire.FrameDecoder()
+    let messages = try decoder.decodeServerMessages(chunk)
+    #expect(messages.count == 2)
+    if case .clipboard(let text) = messages[0] {
+        #expect(text.contains("A"))
+    } else {
+        Issue.record("Expected lossily decoded clipboard message, got \(messages[0])")
+    }
+    #expect(messages[1] == .pong(99))
+
+    // 3. Oversized server clipboard payload is capped at maxClipboardBytes (512 KiB)
+    let oversizedPayload = Data(repeating: 0x61, count: BrowserBoxH264Wire.maxClipboardBytes + 1024)
+    let decoded = try BrowserBoxH264Wire.decodeServer(
+        type: BrowserBoxH264Wire.FrameType.serverClipboard.rawValue,
+        payload: oversizedPayload
+    )
+    if case .clipboard(let text) = decoded {
+        #expect(text.utf8.count == BrowserBoxH264Wire.maxClipboardBytes)
+    } else {
+        Issue.record("Expected capped clipboard message")
+    }
+}
+
+@Test func socketRequestBracketsIPv6LiteralsAndNormalizesDefaultPorts() throws {
+    let ipv6Loopback = try #require(BrowserBox.socketRequest(path: h264GoodTicket, base: URL(string: "http://[::1]:49152")!))
+    #expect(ipv6Loopback.url?.absoluteString == "ws://[::1]:49152" + h264GoodTicket)
+    #expect(ipv6Loopback.value(forHTTPHeaderField: "Host") == "[::1]:49152")
+    #expect(ipv6Loopback.value(forHTTPHeaderField: "Origin") == "http://[::1]:49152")
+
+    let ipv6DefaultHTTP = try #require(BrowserBox.socketRequest(path: h264GoodTicket, base: URL(string: "http://[::1]:80")!))
+    #expect(ipv6DefaultHTTP.value(forHTTPHeaderField: "Host") == "[::1]")
+    #expect(ipv6DefaultHTTP.value(forHTTPHeaderField: "Origin") == "http://[::1]")
+
+    let ipv6DefaultHTTPS = try #require(BrowserBox.socketRequest(path: h264GoodTicket, base: URL(string: "https://[::1]:443")!))
+    #expect(ipv6DefaultHTTPS.value(forHTTPHeaderField: "Host") == "[::1]")
+    #expect(ipv6DefaultHTTPS.value(forHTTPHeaderField: "Origin") == "https://[::1]")
+
+    let ipv4DefaultLoopback = try #require(BrowserBox.socketRequest(path: h264GoodTicket, base: URL(string: "http://127.0.0.1:80")!))
+    #expect(ipv4DefaultLoopback.value(forHTTPHeaderField: "Host") == "127.0.0.1")
+    #expect(ipv4DefaultLoopback.value(forHTTPHeaderField: "Origin") == "http://127.0.0.1")
+
+    let remoteDefaultHTTPS = try #require(BrowserBox.socketRequest(path: h264GoodTicket, base: URL(string: "https://sb.tail9861ea.ts.net:443")!))
+    #expect(remoteDefaultHTTPS.value(forHTTPHeaderField: "Host") == "sb.tail9861ea.ts.net")
+    #expect(remoteDefaultHTTPS.value(forHTTPHeaderField: "Origin") == "https://sb.tail9861ea.ts.net")
+}
+
+@MainActor @Test func overlappingLeftAndRightShiftReleasesTrackedKeysymCleanly() async throws {
+    _ = NSApplication.shared
+
+    // 1. Pure mapper test: left Shift pressed, right Shift final release -> emits shiftLeft UP
+    let release = X11KeysymMapper.modifierTransitions(
+        previous: [.shift],
+        current: [],
+        keyCode: 0x3C, // Right Shift keyCode
+        pressedModifiers: [X11KeysymMapper.shiftLeft]
+    )
+    #expect(release == [.init(keysym: X11KeysymMapper.shiftLeft, down: false)])
+
+    // 2. End-to-end BrowserBoxNativeView.flagsChanged test
+    let socketBox = OSAllocatedUnfairLock<MockH264Socket?>(initialState: nil)
+    let mockRenderer = MockVideoRenderer()
+    let viewer = BrowserBoxViewer()
+    viewer.readPasteboard = { (nil, 0) }
+    viewer.writePasteboard = { _ in 0 }
+    viewer.makeNativeView = { BrowserBoxNativeView(frame: .zero, renderer: mockRenderer) }
+    viewer.makeH264Client = {
+        let client = BrowserBoxH264Client()
+        client.firstFrameTimeout = .seconds(10)
+        client.makeSocket = { req in
+            let mock = MockH264Socket(request: req)
+            socketBox.withLock { $0 = mock }
+            return mock
+        }
+        return client
+    }
+
+    viewer.show(path: h264GoodTicket, control: true, connection: URL(string: "http://127.0.0.1:49152")!, transport: .h264)
+    let mockSocket = try #require(socketBox.withLock { $0 })
+    let nativeView = try #require(viewer.activeScreenView as? BrowserBoxNativeView)
+    mockSocket.enqueueServerMessage(.meta(.init(width: 1280, height: 800, fps: 60, codec: "h264", control: true)))
+    mockSocket.enqueueServerMessage(.videoAU(.init(
+        ptsMicros: 10_000, flags: 0x01, width: 1280, height: 800,
+        annexB: annexB4([validSPS, validPPS, validIDRSlice])
+    )))
+    let ctrlDeadline = Date().addingTimeInterval(5)
+    while Date() < ctrlDeadline && viewer.link != .controlling {
+        try await Task.sleep(for: .milliseconds(15))
+    }
+    #expect(viewer.link == .controlling)
+
+    let leftShiftDown = try #require(NSEvent.keyEvent(
+        with: .flagsChanged, location: .zero, modifierFlags: [.shift], timestamp: 0, windowNumber: 0,
+        context: nil, characters: "", charactersIgnoringModifiers: "", isARepeat: false, keyCode: 0x38
+    ))
+    let rightShiftDown = try #require(NSEvent.keyEvent(
+        with: .flagsChanged, location: .zero, modifierFlags: [.shift], timestamp: 0, windowNumber: 0,
+        context: nil, characters: "", charactersIgnoringModifiers: "", isARepeat: false, keyCode: 0x3C
+    ))
+    let leftShiftUp = try #require(NSEvent.keyEvent(
+        with: .flagsChanged, location: .zero, modifierFlags: [.shift], timestamp: 0, windowNumber: 0,
+        context: nil, characters: "", charactersIgnoringModifiers: "", isARepeat: false, keyCode: 0x38
+    ))
+    let rightShiftUp = try #require(NSEvent.keyEvent(
+        with: .flagsChanged, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: 0,
+        context: nil, characters: "", charactersIgnoringModifiers: "", isARepeat: false, keyCode: 0x3C
+    ))
+
+    nativeView.flagsChanged(with: leftShiftDown)
+    nativeView.flagsChanged(with: rightShiftDown)
+    nativeView.flagsChanged(with: leftShiftUp)
+    nativeView.flagsChanged(with: rightShiftUp)
+
+    let sendDeadline = Date().addingTimeInterval(2)
+    var sentKeys: [BrowserBoxH264Wire.ClientMessage] = []
+    while Date() < sendDeadline {
+        sentKeys = mockSocket.sentFrames.compactMap { data -> BrowserBoxH264Wire.ClientMessage? in
+            var dec = BrowserBoxH264Wire.FrameDecoder()
+            guard let raw = try? dec.append(data).first,
+                  let msg = try? BrowserBoxH264Wire.decodeClient(type: raw.type, payload: raw.payload),
+                  case .key = msg else { return nil }
+            return msg
+        }
+        if sentKeys.count >= 2 { break }
+        try await Task.sleep(for: .milliseconds(15))
+    }
+    #expect(sentKeys == [
+        .key(down: true, keysym: X11KeysymMapper.shiftLeft),
+        .key(down: false, keysym: X11KeysymMapper.shiftLeft)
+    ])
+    viewer.disconnect()
+}
+
+@MainActor @Test func annexBStripsTrailingZerosAndConverterCommitsAtomicallyAndSendErrorClosesSocket() async throws {
+    // 1. splitAnnexBNALUs strips trailing_zero_8bits before 4+ zero-byte start codes (00 00 00 00 01)
+    var streamWithTrailingZeros = Data()
+    streamWithTrailingZeros.append(contentsOf: [0x00, 0x00, 0x00, 0x01])
+    streamWithTrailingZeros.append(validSPS)
+    streamWithTrailingZeros.append(contentsOf: [0x00, 0x00, 0x00, 0x00, 0x01]) // 1 trailing_zero_8bits + 4-byte start code
+    streamWithTrailingZeros.append(validPPS)
+    streamWithTrailingZeros.append(contentsOf: [0x00, 0x00, 0x00, 0x00, 0x00, 0x01]) // 2 trailing_zero_8bits + 4-byte start code
+    streamWithTrailingZeros.append(validIDRSlice)
+
+    let nalus = H264AnnexBConverter.splitAnnexBNALUs(streamWithTrailingZeros)
+    #expect(nalus == [validSPS, validPPS, validIDRSlice])
+
+    // 2. H264AnnexBConverter only commits lastSPS/lastPPS AFTER makeFormatDescription succeeds
+    let converter = H264AnnexBConverter()
+    _ = try converter.convert(BrowserBoxH264Wire.VideoAU(
+        ptsMicros: 1_000, flags: 0x01, width: 1280, height: 800,
+        annexB: annexB4([validSPS, validPPS, validIDRSlice])
+    ))
+    #expect(converter.lastSPS == validSPS)
+    #expect(converter.lastPPS == validPPS)
+
+    let corruptSPS = Data([0x67]) // Too short -> CMVideoFormatDescriptionCreateFromH264ParameterSets fails
+    #expect(throws: Error.self) {
+        _ = try converter.convert(BrowserBoxH264Wire.VideoAU(
+            ptsMicros: 2_000, flags: 0x01, width: 1280, height: 800,
+            annexB: annexB4([corruptSPS, validPPS, validIDRSlice])
+        ))
+    }
+    #expect(converter.lastSPS == validSPS)
+    #expect(converter.lastPPS == validPPS)
+
+    // 3. sendTask error closes the socket and triggers fallback/disconnect cleanly
+    let socketBox = OSAllocatedUnfairLock<MockH264Socket?>(initialState: nil)
+    let client = BrowserBoxH264Client()
+    client.firstFrameTimeout = .seconds(10)
+    client.makeSocket = { req in
+        let mock = MockH264Socket(request: req)
+        mock.sendError = URLError(.networkConnectionLost)
+        socketBox.withLock { $0 = mock }
+        return mock
+    }
+
+    var fallbackReason: String?
+    client.onFallbackRequired = { reason in fallbackReason = reason }
+
+    client.connect(
+        path: h264GoodTicket,
+        control: false,
+        connection: URL(string: "http://127.0.0.1:49152")!,
+        paused: false
+    )
+    client.sendKeyframeRequest()
+
+    let deadline = Date().addingTimeInterval(2)
+    while Date() < deadline && fallbackReason == nil {
+        try await Task.sleep(for: .milliseconds(15))
+    }
+    #expect(fallbackReason != nil)
+    #expect(socketBox.withLock { $0?.cancelled } == true)
+    client.disconnect()
 }

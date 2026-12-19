@@ -57,6 +57,23 @@ enum VideoCoordinateMapper {
 
 // MARK: - Native VideoToolbox Display View
 
+/// Minimal abstraction over `AVSampleBufferVideoRenderer` so `RendererBridge` and
+/// `BrowserBoxNativeView` can be tested deterministically without real VideoToolbox side effects.
+protocol BrowserBoxVideoRenderer: AnyObject {
+    var status: AVQueuedSampleBufferRenderingStatus { get }
+    var requiresFlushToResumeDecoding: Bool { get }
+    var isReadyForMoreMediaData: Bool { get }
+    func enqueue(_ sampleBuffer: CMSampleBuffer)
+    func flush()
+    func flushRemovingDisplayedImage()
+}
+
+extension AVSampleBufferVideoRenderer: BrowserBoxVideoRenderer {
+    func flushRemovingDisplayedImage() {
+        flush(removingDisplayedImage: true, completionHandler: nil)
+    }
+}
+
 /// Native macOS hardware-decoded H.264 viewer hosting an `AVSampleBufferDisplayLayer` (VideoToolbox).
 /// Preserves all `BrowserBoxWebView` interaction semantics (first-mouse clicks, no window drag,
 /// Cmd+C/V/X/A bridge, clipboard sync on focus, double-click expand in watch mode, click ripples,
@@ -73,7 +90,7 @@ final class BrowserBoxNativeView: NSView, NSUserInterfaceValidations {
     private static let rightRippleFill = CGColor(srgbRed: 245.0 / 255.0, green: 158.0 / 255.0, blue: 11.0 / 255.0, alpha: 0.22)
 
     enum EnqueueResult: Equatable, Sendable {
-        case enqueued
+        case enqueued(recovered: Bool)
         case needsKeyframe
         case droppedAwaitingKeyframe
         case decodeFailed
@@ -82,54 +99,100 @@ final class BrowserBoxNativeView: NSView, NSUserInterfaceValidations {
     /// Thread-safe bridge allowing the H.264 receive loop to enqueue `CMSampleBuffer`s straight
     /// into `AVSampleBufferVideoRenderer` without hopping to the main thread per frame.
     final class RendererBridge: @unchecked Sendable {
-        private let renderer: AVSampleBufferVideoRenderer
-        private let stateLock = OSAllocatedUnfairLock(initialState: false) // awaitingKeyframe
+        private struct State {
+            var awaitingKeyframe = false
+            var enqueuedCount: UInt64 = 0
+            var lastReportedFailureEnqueuedCount: UInt64?
+        }
 
-        init(renderer: AVSampleBufferVideoRenderer) {
+        private let renderer: any BrowserBoxVideoRenderer
+        private let stateLock = OSAllocatedUnfairLock(initialState: State())
+
+        init(renderer: any BrowserBoxVideoRenderer) {
             self.renderer = renderer
         }
 
+        var isAwaitingKeyframe: Bool {
+            stateLock.withLock { $0.awaitingKeyframe }
+        }
+
         func enqueue(_ sample: BrowserBoxH264Sample) -> EnqueueResult {
-            stateLock.withLock { awaitingKeyframe in
-                if renderer.status == .failed || renderer.requiresFlushToResumeDecoding {
+            stateLock.withLock { state in
+                if renderer.status == .failed {
                     renderer.flush()
-                    awaitingKeyframe = true
+                    state.awaitingKeyframe = true
+                    let isNewFailure = state.lastReportedFailureEnqueuedCount != state.enqueuedCount
+                    state.lastReportedFailureEnqueuedCount = state.enqueuedCount
+                    if isNewFailure {
+                        return .decodeFailed
+                    }
+                    if !sample.isKeyframe {
+                        return .droppedAwaitingKeyframe
+                    }
+                } else if renderer.requiresFlushToResumeDecoding {
+                    renderer.flush()
+                    state.awaitingKeyframe = true
                     if !sample.isKeyframe {
                         return .needsKeyframe
                     }
                 }
-                if awaitingKeyframe {
+
+                let wasAwaitingKeyframe = state.awaitingKeyframe
+                if state.awaitingKeyframe {
                     if !sample.isKeyframe {
                         return .droppedAwaitingKeyframe
                     }
-                    awaitingKeyframe = false
+                    state.awaitingKeyframe = false
                 }
-                if renderer.isReadyForMoreMediaData {
-                    renderer.enqueue(sample.sampleBuffer)
+
+                guard renderer.isReadyForMoreMediaData else {
+                    state.awaitingKeyframe = true
+                    return .needsKeyframe
                 }
+
+                state.enqueuedCount &+= 1
+                renderer.enqueue(sample.sampleBuffer)
                 if renderer.status == .failed {
                     renderer.flush()
-                    awaitingKeyframe = true
+                    state.awaitingKeyframe = true
+                    state.lastReportedFailureEnqueuedCount = state.enqueuedCount
                     return .decodeFailed
                 }
-                return .enqueued
+                return .enqueued(recovered: wasAwaitingKeyframe)
             }
         }
 
-        func flush(removeImage: Bool) {
-            stateLock.withLock { awaitingKeyframe in
+        /// Flushes the renderer after `didFailToDecodeNotification` and returns `true` only if a failure
+        /// has not already been reported for the most recently enqueued frame.
+        func recordFailureNotification() -> Bool {
+            stateLock.withLock { state in
+                renderer.flush()
+                state.awaitingKeyframe = true
+                guard state.lastReportedFailureEnqueuedCount != state.enqueuedCount else {
+                    return false
+                }
+                state.lastReportedFailureEnqueuedCount = state.enqueuedCount
+                return true
+            }
+        }
+
+        func flush(removeImage: Bool, resetFailureTracking: Bool = false) {
+            stateLock.withLock { state in
                 if removeImage {
-                    renderer.flush(removingDisplayedImage: true, completionHandler: nil)
+                    renderer.flushRemovingDisplayedImage()
                 } else {
                     renderer.flush()
                 }
-                awaitingKeyframe = true
+                state.awaitingKeyframe = true
+                if resetFailureTracking {
+                    state.lastReportedFailureEnqueuedCount = nil
+                }
             }
         }
     }
 
     weak var viewer: BrowserBoxViewer?
-    var onKeyframeRequired: (() -> Void)?
+    var onKeyframeRequired: ((_ isFailure: Bool) -> Void)?
 
     let displayLayer = AVSampleBufferDisplayLayer()
     nonisolated let rendererBridge: RendererBridge
@@ -145,6 +208,12 @@ final class BrowserBoxNativeView: NSView, NSUserInterfaceValidations {
     private var trackingArea: NSTrackingArea?
     nonisolated(unsafe) private var decodeFailedObserver: NSObjectProtocol?
     nonisolated(unsafe) private var flushRequiredObserver: NSObjectProtocol?
+
+    init(frame frameRect: NSRect, renderer: any BrowserBoxVideoRenderer) {
+        rendererBridge = RendererBridge(renderer: renderer)
+        super.init(frame: frameRect)
+        setupLayer()
+    }
 
     override init(frame frameRect: NSRect) {
         rendererBridge = RendererBridge(renderer: displayLayer.sampleBufferRenderer)
@@ -183,7 +252,7 @@ final class BrowserBoxNativeView: NSView, NSUserInterfaceValidations {
             queue: .main
         ) { [weak self] _ in
             MainActor.assumeIsolated {
-                self?.recoverFromDecodeFailure()
+                self?.handleDecodeFailureNotification()
             }
         }
         flushRequiredObserver = NotificationCenter.default.addObserver(
@@ -193,14 +262,19 @@ final class BrowserBoxNativeView: NSView, NSUserInterfaceValidations {
         ) { [weak self] _ in
             MainActor.assumeIsolated {
                 guard let self, self.displayLayer.sampleBufferRenderer.requiresFlushToResumeDecoding else { return }
-                self.recoverFromDecodeFailure()
+                self.handleFlushRequiredNotification()
             }
         }
     }
 
-    private func recoverFromDecodeFailure() {
+    func handleDecodeFailureNotification() {
+        guard rendererBridge.recordFailureNotification() else { return }
+        onKeyframeRequired?(true)
+    }
+
+    func handleFlushRequiredNotification() {
         rendererBridge.flush(removeImage: false)
-        onKeyframeRequired?()
+        onKeyframeRequired?(false)
     }
 
     func updateVideoSize(width: Int, height: Int) {
@@ -212,11 +286,11 @@ final class BrowserBoxNativeView: NSView, NSUserInterfaceValidations {
     }
 
     func clearDisplay() {
-        rendererBridge.flush(removeImage: true)
+        rendererBridge.flush(removeImage: true, resetFailureTracking: true)
     }
 
-    func flushForRecovery() {
-        rendererBridge.flush(removeImage: false)
+    func flushForRecovery(resetFailureTracking: Bool = false) {
+        rendererBridge.flush(removeImage: false, resetFailureTracking: resetFailureTracking)
     }
 
     // MARK: Layout & Window Lifecycle
@@ -461,7 +535,8 @@ final class BrowserBoxNativeView: NSView, NSUserInterfaceValidations {
         let transitions = X11KeysymMapper.modifierTransitions(
             previous: lastModifierFlags,
             current: current,
-            keyCode: event.keyCode
+            keyCode: event.keyCode,
+            pressedModifiers: pressedModifiers
         )
         lastModifierFlags = current
         guard canSendControlInput else {

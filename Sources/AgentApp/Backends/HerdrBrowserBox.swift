@@ -123,16 +123,22 @@ enum BrowserBox {
     static func socketRequest(path: String, base: URL) -> URLRequest? {
         guard let wsURL = socketURL(path: path, base: base),
               let host = base.host, !host.isEmpty else { return nil }
-        let httpScheme = base.scheme?.lowercased() == "https" ? "https" : "http"
-        let isLoopback = HerdrClient.isLoopback(base)
+        let schemeLower = base.scheme?.lowercased() ?? "http"
+        let httpScheme = (schemeLower == "https" || schemeLower == "wss") ? "https" : "http"
+        let formattedHost: String
+        if host.contains(":"), !(host.hasPrefix("[") && host.hasSuffix("]")) {
+            formattedHost = "[\(host)]"
+        } else {
+            formattedHost = host
+        }
         let portSuffix: String
         if let port = base.port {
-            let isDefaultRemote = !isLoopback && ((httpScheme == "https" && port == 443) || (httpScheme == "http" && port == 80))
-            portSuffix = isDefaultRemote ? "" : ":\(port)"
+            let isDefaultPort = (httpScheme == "https" && port == 443) || (httpScheme == "http" && port == 80)
+            portSuffix = isDefaultPort ? "" : ":\(port)"
         } else {
             portSuffix = ""
         }
-        let authority = host + portSuffix
+        let authority = formattedHost + portSuffix
         var request = URLRequest(url: wsURL)
         request.setValue(authority, forHTTPHeaderField: "Host")
         request.setValue("\(httpScheme)://\(authority)", forHTTPHeaderField: "Origin")
