@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.8.239 (build 273)
+
+- Removes obsolete Promises and Handoffs sections from iOS Todos, adds one-tap approval for review items, and adds cross-platform parity tests and an iOS Simulator build gate to release preflight.
+- Decouples Antigravity ACP prompt acceptance confirmation from model first-token latency via verified user-input probing and adds 1,000-turn structured dispatch fixture suites per provider.
+- Pairs with workspace server 0.2.146 and iOS 0.8.239 (build 17).
+
 ## 0.8.238 (build 272)
 
 - Updates the pinned multi-arch Browser Box container image to ship the 60fps H.264 stream bridge and MV3 WebAuthn proxy extension.
