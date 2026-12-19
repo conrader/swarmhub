@@ -113,6 +113,8 @@ enum Palette {
     /// accents are brighter. Either reads at 4.5:1 on Clay, Sage and Graphite.
     static let onAccent: Pair = (0xFFFFFF, 0x111114)
     static let blue: Pair = (0x2563EB, 0x5B93FF)
+    /// High-contrast WhatsApp-style blue for read receipts (✓✓): >= 4.5:1 on both userBubble & chat in light & dark mode.
+    static let receiptReadBlue: Pair = (0x0060CC, 0x38BDF8)
     static let userBubble: Pair = (0xEEF3FC, 0x202B3E)
     static let clay: Pair = (0xB84A1E, 0xD97A3E), sage: Pair = (0x55784F, 0x7FA079)
     /// Graphite follows the text colour.

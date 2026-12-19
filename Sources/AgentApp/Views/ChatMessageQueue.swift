@@ -125,6 +125,9 @@ struct ChatQueuePresentation {
     private(set) var order: [UUID] = []
     private(set) var answerByQuestionID: [UUID: ChatMessage] = [:]
     private(set) var awaitingAnswerIDs: Set<UUID> = []
+    private(set) var coalescedFollowersByLeadID: [UUID: [ChatMessage]] = [:]
+    private(set) var coalescedHiddenIDs: Set<UUID> = []
+    private(set) var hasFollowingAssistantReplyByID: Set<UUID> = []
 
     init(_ messages: [ChatMessage]) {
         transcript.reserveCapacity(messages.count)
@@ -157,6 +160,10 @@ struct ChatQueuePresentation {
         if start < transcript.count {
             awaitingAnswerIDs = Set(transcript[start...].compactMap { $0.role == .user ? $0.id : nil })
         }
+        let coalesced = OutgoingBubbleCoalescer.project(transcript, answerByQuestionID: answerByQuestionID)
+        coalescedFollowersByLeadID = coalesced.followersByLeadID
+        coalescedHiddenIDs = coalesced.hiddenIDs
+        hasFollowingAssistantReplyByID = coalesced.hasFollowingAssistantReplyByID
     }
 }
 

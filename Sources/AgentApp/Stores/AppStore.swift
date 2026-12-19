@@ -996,6 +996,15 @@ import AppKit
         if bot.backend == .herdr, !validateHerdrDraft(user.modelText, attachments: attachments, bot: bot) { return false }
         return dispatch(user, bot: bot, conversation: conversation, waitWhenFull: waitWhenFull)
     }
+    /// Attaches a newly sent outgoing user message to the latest unread outgoing bubble so the bubble expands
+    /// immediately until it is read (blue ✓✓) or a bot reply appears after it.
+    func stampOutgoingBubbleGroupIfUnread(_ user: ChatMessage, in conversation: any Conversation) {
+        guard OutgoingMessageReceipt.isHumanOutgoing(user),
+              user.metadata[OutgoingMessageReceipt.attachedToKey] == nil,
+              let root = OutgoingBubbleCoalescer.unreadGroupRoot(in: conversation.messages, replyToID: user.replyToID) else { return }
+        user.metadata[OutgoingMessageReceipt.attachedToKey] = root
+    }
+
     /// Sends an already built user row: quote, goal handling, then steer, wait or start. `user` is not meant to be in
     /// `conversation.messages`: dispatch removes it first, whatever the outcome. A refusal leaves the rest of the
     /// conversation as it was.
@@ -1029,6 +1038,7 @@ import AppKit
             catch { presentError(error.localizedDescription, reason: .send, bot: bot); return false }
             captureAttachments(user, readers: [bot.id])
             pinSubmission(user, bot: bot)
+            stampOutgoingBubbleGroupIfUnread(user, in: bot)
             bot.messages.append(user)
             guard waitForTurn(user, in: bot, reason: "Draft on this Mac · awaiting workspace confirmation",
                               predecessor: .independent) else { return false }
@@ -1075,6 +1085,7 @@ import AppKit
             waiting.bubble.metadata[GoalKey.request] = request
             user.metadata[SteerKey.steer] = "goalContext"
             bot.goal = goal
+            stampOutgoingBubbleGroupIfUnread(user, in: conversation)
             conversation.messages.append(user)
             objectWillChange.send(); saveNow()
             return true
@@ -1088,6 +1099,7 @@ import AppKit
             turns.scheduledGoals.remove(goal.id)
             bot.goal = goal
         }
+        stampOutgoingBubbleGroupIfUnread(user, in: conversation)
         conversation.messages.append(user)
         let accepted: Bool
         let draftWait = activeTurn == nil ? nil : TurnWaitCopy.afterAnswer

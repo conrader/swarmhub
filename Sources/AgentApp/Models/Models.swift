@@ -198,6 +198,7 @@ final class ChatMessage: ObservableObject, Identifiable, Codable {
             if role == .user && oldValue != content { retireWorkspaceStatus() }
             if role == .assistant && !content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 workspaceQuestion?.retireWorkspaceStatus()
+                workspaceQuestion?.markReceiptRead()
             }
             savedCache = nil
             renderedReply = nil
@@ -251,7 +252,11 @@ final class ChatMessage: ObservableObject, Identifiable, Codable {
             contentRevision &+= 1
             historyPlacement = TranscriptHistory.placement(in: metadata)
             updateQueuedPlaceholderVisibility()
-            if oldValue[TurnWaitCopy.key] != metadata[TurnWaitCopy.key] { structureDidChange.send() }
+            if oldValue[TurnWaitCopy.key] != metadata[TurnWaitCopy.key]
+                || oldValue[OutgoingMessageReceipt.readKey] != metadata[OutgoingMessageReceipt.readKey]
+                || oldValue[OutgoingMessageReceipt.attachedToKey] != metadata[OutgoingMessageReceipt.attachedToKey] {
+                structureDidChange.send()
+            }
         }
     }
     @Published var reactions: [String] { didSet { savedCache = nil } }

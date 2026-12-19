@@ -265,7 +265,22 @@ struct GroupChatView: View {
 
     private func submit(_ value: String, items: [ChatAttachment], confirmed: [UUID]?) {
         viewport.latest() // Sending always returns to the newest, wherever the person was reading.
-        if store.send(text: value, attachments: items, to: group, recipientIDs: confirmed) { draft = ""; intake.items = [] }
+        ComposerSendCoordinator.submit(
+            text: value,
+            attachments: items,
+            clear: {
+                draft = ""
+                intake.items = []
+                store.drafts.set("", for: group.id)
+            },
+            dispatch: { text, attachments in
+                store.send(text: text, attachments: attachments, to: group, recipientIDs: confirmed)
+            },
+            restore: { text, attachments in
+                ComposerSendCoordinator.restoreIfEmpty(text: text, attachments: attachments, into: &draft, attachments: &intake.items)
+                if !draft.isEmpty { store.drafts.set(draft, for: group.id) }
+            }
+        )
     }
 }
 

@@ -56,6 +56,7 @@ extension AppStore {
         if burst.rows.isEmpty, usesWorkspaceQueue(bot) {
             pinSubmission(row, bot: bot)
         }
+        stampOutgoingBubbleGroupIfUnread(row, in: bot)
         bot.messages.append(row)
         burst.rows.append(row)
         burst.isComposingFollowUp = false

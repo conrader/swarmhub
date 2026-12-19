@@ -89,6 +89,11 @@ struct MessageRowView: View, @MainActor Equatable {
     var proposals: [HerdrCreationProposal]
     var isLastShown = false
     var botName: String = "your bot"
+    let coalescedMessages: [ChatMessage]
+    let coalescedRevisions: [Int]
+    let coalescedAnswerMessages: [ChatMessage]
+    let coalescedAnswerRevisions: [Int]
+    let hasFollowingAssistantReply: Bool
 
     @State private var showingReactions = false
     @State private var hovering = false
@@ -116,7 +121,10 @@ struct MessageRowView: View, @MainActor Equatable {
         reviewBot: Bot? = nil,
         proposals: [HerdrCreationProposal] = [],
         isLastShown: Bool = false,
-        botName: String = "your bot"
+        botName: String = "your bot",
+        coalescedMessages: [ChatMessage] = [],
+        coalescedAnswerMessages: [ChatMessage] = [],
+        hasFollowingAssistantReply: Bool = false
     ) {
         self.message = message
         self.messageRevision = message.contentRevision
@@ -136,6 +144,11 @@ struct MessageRowView: View, @MainActor Equatable {
         self.proposals = proposals
         self.isLastShown = isLastShown
         self.botName = botName
+        self.coalescedMessages = coalescedMessages
+        self.coalescedRevisions = coalescedMessages.map(\.contentRevision)
+        self.coalescedAnswerMessages = coalescedAnswerMessages
+        self.coalescedAnswerRevisions = coalescedAnswerMessages.map(\.contentRevision)
+        self.hasFollowingAssistantReply = hasFollowingAssistantReply
     }
 
     static func == (lhs: Self, rhs: Self) -> Bool {
@@ -155,6 +168,11 @@ struct MessageRowView: View, @MainActor Equatable {
             && lhs.proposals == rhs.proposals
             && lhs.isLastShown == rhs.isLastShown
             && lhs.botName == rhs.botName
+            && lhs.coalescedMessages.map(\.id) == rhs.coalescedMessages.map(\.id)
+            && lhs.coalescedRevisions == rhs.coalescedRevisions
+            && lhs.coalescedAnswerMessages.map(\.id) == rhs.coalescedAnswerMessages.map(\.id)
+            && lhs.coalescedAnswerRevisions == rhs.coalescedAnswerRevisions
+            && lhs.hasFollowingAssistantReply == rhs.hasFollowingAssistantReply
     }
 
     private var userBubbleFill: AnyShapeStyle {
@@ -273,7 +291,8 @@ struct MessageRowView: View, @MainActor Equatable {
                         Spacer(minLength: 4)
                     }
                 }
-                if !message.attachments.isEmpty { AttachmentThumbnails(attachments: message.attachments) }
+                let displayedAttachments = coalescedMessages.isEmpty ? message.attachments : allOutgoingMessages.flatMap(\.attachments)
+                if !displayedAttachments.isEmpty { AttachmentThumbnails(attachments: displayedAttachments) }
                 if let exchange = BotExchangeInfo(message: message) {
                     BotExchangeCard(info: exchange)
                 } else if showsQueue {
@@ -295,6 +314,7 @@ struct MessageRowView: View, @MainActor Equatable {
                 if mightHaveLiveUserStatus {
                     MessageLiveStatusSection(
                         message: message,
+                        lastBurstMessage: latestOutgoingMessage,
                         knownConversation: knownConversation,
                         mine: mine,
                         answerMessage: answerMessage,
@@ -348,10 +368,12 @@ struct MessageRowView: View, @MainActor Equatable {
             }
             .frame(maxWidth: .infinity, alignment: mine ? .trailing : .leading)
             .padding(.top, showsQueue ? 3 : mine ? 14 : 9)
-            .padding(.bottom, showsQueue ? 3 : 24)
+            .padding(.bottom, (showsQueue && !mine) ? 3 : 24)
             .overlay(alignment: mine ? .bottomTrailing : .bottomLeading) {
                 if revealed && offersActions && !showsQueue && !message.isHeldForBurst {
                     actions.focused($actionsFocused)
+                } else if let receipt = outgoingReceipt {
+                    outgoingTimestampAndReceipt(receipt)
                 }
             }
             .contentShape(Rectangle())
@@ -401,9 +423,33 @@ struct MessageRowView: View, @MainActor Equatable {
 
     private var showsHeading: Bool { message.role == .assistant && (author != nil || showsRemovedAuthor) }
 
+    private var allOutgoingMessages: [ChatMessage] {
+        coalescedMessages.isEmpty ? [message] : [message] + coalescedMessages
+    }
+
+    private var latestOutgoingMessage: ChatMessage {
+        coalescedMessages.last ?? message
+    }
+
+    private var outgoingReceipt: OutgoingMessageReceipt? {
+        guard mine else { return nil }
+        var answersByQuestion: [UUID: ChatMessage] = [:]
+        if let answerMessage { answersByQuestion[message.id] = answerMessage }
+        for answer in coalescedAnswerMessages {
+            for questionID in answer.answeredQuestionIDs where answersByQuestion[questionID] == nil {
+                answersByQuestion[questionID] = answer
+            }
+        }
+        return OutgoingMessageReceipt.resolve(
+            for: allOutgoingMessages,
+            answerByQuestionID: answersByQuestion,
+            hasFollowingAssistantReply: hasFollowingAssistantReply
+        )
+    }
+
     /// A reply that continued after the person's follow-ups sits below them, so it shows when it continued, not when
     /// its turn started.
-    private var shownDate: Date { MessageActionTimestamp.shownDate(for: message) }
+    private var shownDate: Date { MessageActionTimestamp.shownDate(for: mine ? latestOutgoingMessage : message) }
 
     private var timestampFormat: Date.FormatStyle {
         MessageActionTimestamp.formatStyle(for: shownDate)
@@ -440,13 +486,35 @@ struct MessageRowView: View, @MainActor Equatable {
     }
 
     private var actionTimestamp: some View {
-        Text(shownDate, format: timestampFormat)
-            .font(.caption2.monospacedDigit())
-            .foregroundStyle(AppColor.secondaryText)
-            .lineLimit(1)
-            .fixedSize()
-            .help(MessageActionTimestamp.tooltip(for: shownDate))
-            .accessibilityIdentifier("message.actionTimestamp")
+        HStack(spacing: 4) {
+            Text(shownDate, format: timestampFormat)
+                .font(.caption2.monospacedDigit())
+                .foregroundStyle(AppColor.secondaryText)
+                .lineLimit(1)
+                .fixedSize()
+                .help(MessageActionTimestamp.tooltip(for: shownDate))
+                .accessibilityIdentifier("message.actionTimestamp")
+            if let receipt = outgoingReceipt {
+                OutgoingReceiptView(receipt: receipt)
+                    .equatable()
+            }
+        }
+    }
+
+    private func outgoingTimestampAndReceipt(_ receipt: OutgoingMessageReceipt) -> some View {
+        HStack(spacing: 4) {
+            Text(shownDate, format: timestampFormat)
+                .font(.caption2.monospacedDigit())
+                .foregroundStyle(AppColor.secondaryText)
+                .lineLimit(1)
+                .fixedSize()
+                .help(MessageActionTimestamp.tooltip(for: shownDate))
+            OutgoingReceiptView(receipt: receipt)
+                .equatable()
+        }
+        .padding(.bottom, 4)
+        .accessibilityElement(children: .combine)
+        .accessibilityIdentifier("message.outgoingReceiptRow")
     }
 
     private var actionButtons: some View {
@@ -536,10 +604,21 @@ struct MessageRowView: View, @MainActor Equatable {
             if let helper = message.metadata[HelperGuidanceKey.helper] {
                 Label("Guidance for " + helper, systemImage: "arrow.turn.down.right").font(.caption).foregroundStyle(.secondary)
             }
-            if !message.content.isEmpty {
+            let textSegments = allOutgoingMessages.filter { !$0.content.isEmpty }
+            if !textSegments.isEmpty {
                 let style = UserBubbleStyle(message)
                 let bubble = style.shape
-                MessageBubbleLayout { UserMessageText(projection: message.userText) }
+                Group {
+                    if textSegments.count == 1, let single = textSegments.first {
+                        MessageBubbleLayout { UserMessageText(projection: single.userText) }
+                    } else {
+                        VStack(alignment: .leading, spacing: 6) {
+                            ForEach(textSegments) { segment in
+                                MessageBubbleLayout { UserMessageText(projection: segment.userText) }
+                            }
+                        }
+                    }
+                }
                     .font(.system(size: ReadingMetrics.typeSize)).lineSpacing(4)
                     .padding(.horizontal, 14).padding(.vertical, 10)
                     .background(userBubbleFill, in: bubble)
@@ -586,6 +665,7 @@ private struct MessageSteerCaptionBody: View {
 
 private struct MessageLiveStatusSection: View {
     @ObservedObject var message: ChatMessage
+    var lastBurstMessage: ChatMessage? = nil
     let knownConversation: (any Conversation)?
     let mine: Bool
     let answerMessage: ChatMessage?
@@ -594,7 +674,8 @@ private struct MessageLiveStatusSection: View {
 
     var body: some View {
         StoreAware { relay in
-            MessageLiveStatusSectionBody(store: relay.store, message: message, knownConversation: knownConversation,
+            MessageLiveStatusSectionBody(store: relay.store, message: message, lastBurstMessage: lastBurstMessage ?? message,
+                                         knownConversation: knownConversation,
                                          mine: mine, answerMessage: answerMessage, showsWaitingForAnswer: showsWaitingForAnswer, onJump: onJump)
         }
     }
@@ -603,6 +684,7 @@ private struct MessageLiveStatusSection: View {
 private struct MessageLiveStatusSectionBody: View {
     let store: AppStore
     @ObservedObject var message: ChatMessage
+    let lastBurstMessage: ChatMessage
     let knownConversation: (any Conversation)?
     let mine: Bool
     let answerMessage: ChatMessage?
@@ -613,7 +695,7 @@ private struct MessageLiveStatusSectionBody: View {
         let canSendAsNext = store.canSendAsNextMessage(message, in: knownConversation)
         let showsLiveDelivery = HerdrMessageDelivery(message)?.queuedTranscriptLine == nil
             && store.deliveryStatusLine(for: message, now: store.now()) != nil
-        let heldBurstBot = store.heldBurstBot(forLastRow: message)
+        let heldBurstBot = store.heldBurstBot(forLastRow: lastBurstMessage)
         if showsLiveDelivery || heldBurstBot != nil {
             HStack(spacing: 6) {
                 if showsLiveDelivery {

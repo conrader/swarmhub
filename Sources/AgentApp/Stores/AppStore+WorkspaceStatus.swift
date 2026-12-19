@@ -41,6 +41,11 @@ extension ChatMessage {
         // The first positive roster can confirm admission before the POST returns.
         if workspaceConfirmedAt == nil { workspaceConfirmedAt = .now }
         workspaceStatus = status
+        if status.state == "working" {
+            markReceiptRead()
+        } else if status.state == "steer_accepted" {
+            markReceiptDelivered()
+        }
         if workspaceLine != status.text { workspaceLine = status.text }
     }
 }
@@ -102,6 +107,7 @@ extension AppStore {
         captureAttachments(user, readers: [bot.id])
         pinSubmission(user, bot: bot)
         user.metadata[SteerKey.steer] = "sent"
+        stampOutgoingBubbleGroupIfUnread(user, in: bot)
         bot.messages.append(user)
         guard saveNow() == nil else { bot.messages.removeAll { $0 === user }; return false }
         turns.inFlightSteers.insert(user.id)

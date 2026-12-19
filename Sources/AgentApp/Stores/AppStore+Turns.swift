@@ -121,10 +121,16 @@ extension AppStore {
                 if row.metadata[TurnKey.agent] != agentStatus { row.metadata[TurnKey.agent] = agentStatus }
                 switch event {
                 case .token(let text):
+                    if !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        trigger(of: assistant, in: targetConversation)?.markReceiptRead()
+                    }
                     buffer.receive(text, replacing: false, row: row, at: now())
                     autosaveIfDue()
                     continue
                 case .replace(let text) where earlierParts.isEmpty:
+                    if !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        trigger(of: assistant, in: targetConversation)?.markReceiptRead()
+                    }
                     if pendingJournalCardInvalidation { invalidateCardsOnFlush = true }
                     buffer.receive(text, replacing: true, row: row, at: now())
                     autosaveIfDue()
@@ -196,6 +202,7 @@ extension AppStore {
                     addition.removeFirst(2)
                 }
                 if !addition.isEmpty {
+                    trigger(of: assistant, in: targetConversation)?.markReceiptRead()
                     row.applyStreamedText(addition, replacing: false, at: now())
                 } else if row.content.isEmpty {
                     row.lastTextAt = nil
@@ -232,6 +239,15 @@ extension AppStore {
                         }
                     }
                 }
+                if let status = HerdrTurnStatus(code: value) {
+                    switch status {
+                    case .personSent, .delivered, .blocked:
+                        trigger(of: assistant, in: targetConversation)?.markReceiptDelivered()
+                    case .working, .finishing:
+                        trigger(of: assistant, in: targetConversation)?.markReceiptRead()
+                    default: break
+                    }
+                }
                 if group == nil, let status = HerdrTurnStatus(code: value) {
                     switch status {
                     case .personQueued: updateHerdrDelivery(.queued, for: assistant, in: bot)
@@ -250,6 +266,7 @@ extension AppStore {
                 if herdrWaits(bot, in: group).waits != waited { objectWillChange.send() } else { chatChanged() }
             case .status(let value): if row.content.isEmpty { row.metadata["status"] = value }
             case .tool(let tool):
+                trigger(of: assistant, in: targetConversation)?.markReceiptRead()
                 if tool.name == "_thinking", tool.phase == .progress { row.lastTextAt = nil }
                 let owner: ChatMessage
                 if tool.phase != .started, let part = earlierParts.first(where: { part in
@@ -263,6 +280,7 @@ extension AppStore {
                 if owner !== row, activity.current == nil { activity.finish(at: now()) }
                 if activity.total > 0 { owner.activity = activity; chatChanged() }
             case .steps(let steps):
+                if !steps.isEmpty { trigger(of: assistant, in: targetConversation)?.markReceiptRead() }
                 if group == nil {
                     if steps.isEmpty {
                         if liveSteps[bot.id] != nil { liveSteps.removeValue(forKey: bot.id) }
@@ -309,6 +327,7 @@ extension AppStore {
                 }
             case .runActivity(let seconds, let tools): activitySummary = (seconds, tools)
             case .completed:
+                trigger(of: assistant, in: targetConversation)?.markReceiptRead()
                 if let finalJournal {
                     assistant.metadata["herdrJournal"] = finalJournal
                     lookupCaches.invalidateServerCards()
@@ -520,6 +539,9 @@ extension AppStore {
                 updateHerdrDelivery(outcome.ambiguous ? .unknown : .failed, for: assistant, in: bot)
             } else if outcome.state == .finished, herdrDelivery(for: assistant, in: bot) == .acknowledged {
                 updateHerdrDelivery(.delivered, for: assistant, in: bot)
+            }
+            if outcome.state == .finished {
+                trigger(of: assistant, in: conversation)?.markReceiptRead()
             }
         }
         if outcome.state == .finished, let herdr = activeBackend as? HerdrBackend,
