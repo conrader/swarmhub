@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.8.236 (build 270)
+
+- Adds FIDO2 "Sign in with iPhone" (caBLEv2) passkey authentication for Browser Box: native macOS CoreBluetooth initiator and QR sign-in sheet backed by a Browser Box MV3 WebAuthn proxy extension and workspace server ceremony coordinator.
+- Fixes email preview draft fences appearing as greyed-out Send cards in Needs Attention by excluding non-actionable email preview fences from open send cards and hiding disabled Send buttons.
+- Pairs with workspace server 0.2.143.
+
 ## 0.8.235 (build 269)
 
 - Adds 60fps hardware-accelerated H.264 Browser Box streaming in the native macOS viewer using VideoToolbox (`AVSampleBufferDisplayLayer`) with low-latency binary RFB mouse, scroll, keyboard, clipboard, and resize input.
