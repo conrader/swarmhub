@@ -1450,6 +1450,7 @@ private struct BrowserBoxExpandedOverlayBody: View {
     @ObservedObject private var model: BrowserBoxModel
     @ObservedObject private var viewer: BrowserBoxViewer
     @Environment(\.openWindow) private var openWindow
+    @State private var showIPhoneSignInSheet = false
 
     init(store: AppStore, request: BrowserBoxWindowRequest, server: HerdrServer, model: BrowserBoxModel) {
         self.store = store
@@ -1519,6 +1520,11 @@ private struct BrowserBoxExpandedOverlayBody: View {
         }
         .onChange(of: store.workspaceSelection.selectedGroup?.id) { _, groupID in
             if groupID != nil { store.collapseBrowserBox(ifShowing: request) }
+        }
+        .sheet(isPresented: $showIPhoneSignInSheet) {
+            BrowserBoxIPhoneSignInSheet(botName: request.botName, boxModel: model) {
+                showIPhoneSignInSheet = false
+            }
         }
         .accessibilityElement(children: .contain)
         .accessibilityLabel("Expanded Browser Box")
@@ -1592,6 +1598,18 @@ private struct BrowserBoxExpandedOverlayBody: View {
                 case .opening:
                     EmptyView()
                 }
+            }
+
+            if model.state == .running {
+                Button {
+                    showIPhoneSignInSheet = true
+                } label: {
+                    Label("Sign in with iPhone", systemImage: "iphone.radiowaves.left.and.right")
+                }
+                .buttonStyle(.appleSecondary)
+                .controlSize(.small)
+                .help("Authenticate a passkey prompt in Browser Box using your iPhone over Bluetooth")
+                .accessibilityIdentifier("browserBox.expanded.signInWithIPhone")
             }
 
             Button {
@@ -1772,6 +1790,7 @@ private struct BrowserBoxContentBody: View {
     @StateObject private var serverSwitch = BrowserBoxSwitch()
     @State private var importing: PasswordImport?
     @State private var showKeysSheet = false
+    @State private var showIPhoneSignInSheet = false
     @State private var importProblem: String?
     @State private var retrying = false
 
@@ -1846,6 +1865,9 @@ private struct BrowserBoxContentBody: View {
         }
         .sheet(isPresented: $showKeysSheet) {
             BrowserBoxKeysSheet(botName: botName, model: model) { showKeysSheet = false }
+        }
+        .sheet(isPresented: $showIPhoneSignInSheet) {
+            BrowserBoxIPhoneSignInSheet(botName: botName, boxModel: model) { showIPhoneSignInSheet = false }
         }
     }
 
@@ -1965,6 +1987,19 @@ private struct BrowserBoxContentBody: View {
                         .disabled(model.busy != nil)
                     }
                 }
+                if !chromeMode, state == .running {
+                    Button {
+                        showIPhoneSignInSheet = true
+                    } label: {
+                        Label("Sign in with iPhone", systemImage: "iphone.radiowaves.left.and.right")
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.appleSecondary)
+                    .controlSize(.small)
+                    .disabled(model.busy != nil)
+                    .help("Authenticate a passkey prompt in Browser Box using your iPhone over Bluetooth")
+                    .accessibilityIdentifier("browserBox.signInWithIPhone")
+                }
             } else {
                 HStack(spacing: 8) {
                     primaryActionButton(state: state, link: link, opening: opening)
@@ -1979,6 +2014,18 @@ private struct BrowserBoxContentBody: View {
                         .disabled(model.busy != nil)
                     }
                     Spacer(minLength: 4)
+                    if !chromeMode, state == .running {
+                        Button {
+                            showIPhoneSignInSheet = true
+                        } label: {
+                            Label("Sign in with iPhone", systemImage: "iphone.radiowaves.left.and.right")
+                        }
+                        .buttonStyle(.appleSecondary)
+                        .controlSize(.small)
+                        .disabled(model.busy != nil)
+                        .help("Authenticate a passkey prompt in Browser Box using your iPhone over Bluetooth")
+                        .accessibilityIdentifier("browserBox.signInWithIPhone")
+                    }
                     Button {
                         choosePasswordsFile()
                     } label: {

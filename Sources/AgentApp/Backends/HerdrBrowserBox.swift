@@ -82,7 +82,7 @@ struct BrowserBoxStatus: Equatable, Sendable, Decodable {
 
 enum BrowserBox {
     enum Failure: LocalizedError, Equatable {
-        case notOnServer, unknownBot, invalidTicket, importUnsupported, filesUnsupported, keysUnsupported
+        case notOnServer, unknownBot, invalidTicket, importUnsupported, filesUnsupported, keysUnsupported, iphoneWebAuthnUnsupported
         var errorDescription: String? {
             switch self {
             case .notOnServer: BrowserBoxState.unavailable.label
@@ -91,6 +91,7 @@ enum BrowserBox {
             case .importUnsupported: "This server’s SwarmHub is too old to import passwords."
             case .filesUnsupported: "This server’s SwarmHub is too old for Browser Box files."
             case .keysUnsupported: "This server’s SwarmHub is too old for Browser Box passkeys and 2FA."
+            case .iphoneWebAuthnUnsupported: "This server’s SwarmHub is too old for Sign in with iPhone."
             }
         }
     }
@@ -539,6 +540,201 @@ extension HerdrClient {
         struct Typed: Decodable { let typed: Bool? }
         let encoded = Self.encodedBoxFileName(totpId)
         let _: Typed = try await keysCall(request(botKeysPath(bot, "/totp/\(encoded)/type"), method: "POST", body: Data("{}".utf8)))
+    }
+
+    // MARK: Sign in with iPhone (WebAuthn Proxy + caBLEv2)
+
+    /// Preserves the exact JSON scalar type (`Int64` or `String`) of `request_id` when echoing back to `/complete`.
+    enum WebAuthnRequestID: Equatable, Hashable, Sendable, Codable {
+        case integer(Int64)
+        case string(String)
+
+        init(from decoder: Decoder) throws {
+            let container = try decoder.singleValueContainer()
+            if let intVal = try? container.decode(Int64.self) {
+                self = .integer(intVal)
+            } else if let strVal = try? container.decode(String.self) {
+                self = .string(strVal)
+            } else {
+                throw DecodingError.typeMismatch(
+                    WebAuthnRequestID.self,
+                    .init(codingPath: decoder.codingPath, debugDescription: "Expected integer or string request_id")
+                )
+            }
+        }
+
+        func encode(to encoder: Encoder) throws {
+            var container = encoder.singleValueContainer()
+            switch self {
+            case .integer(let v): try container.encode(v)
+            case .string(let s): try container.encode(s)
+            }
+        }
+
+        var jsonValue: Any {
+            switch self {
+            case .integer(let v): return NSNumber(value: v)
+            case .string(let s): return s
+            }
+        }
+    }
+
+    enum IPhoneWebAuthnCeremonyState: Equatable, Sendable {
+        case idle
+        case armed
+        case requestReady
+        case completed
+        case cancelled
+        case expired
+        case failed
+        case unknown(String)
+
+        init(server: String) {
+            switch server.lowercased() {
+            case "idle": self = .idle
+            case "armed", "waiting", "waiting_for_request", "pending": self = .armed
+            case "request_ready": self = .requestReady
+            case "completed": self = .completed
+            case "cancelled", "canceled": self = .cancelled
+            case "expired": self = .expired
+            case "failed", "error": self = .failed
+            default: self = .unknown(server)
+            }
+        }
+    }
+
+    struct IPhoneWebAuthnError: Equatable, Sendable, Codable {
+        let name: String
+        let message: String
+    }
+
+    struct IPhoneWebAuthnRequest: Decodable, Equatable, Sendable {
+        let requestId: WebAuthnRequestID
+        let kind: String
+        let requestDetailsJson: String
+        let origin: String
+        let rpId: String
+    }
+
+    struct IPhoneWebAuthnStartResponse: Decodable, Equatable, Sendable {
+        let ceremonyId: String
+        let state: IPhoneWebAuthnCeremonyState
+        let expiresAtMs: Int64
+
+        private enum CodingKeys: String, CodingKey {
+            case ceremonyId, state, expiresAtMs
+        }
+
+        init(ceremonyId: String, state: IPhoneWebAuthnCeremonyState, expiresAtMs: Int64) {
+            self.ceremonyId = ceremonyId
+            self.state = state
+            self.expiresAtMs = expiresAtMs
+        }
+
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            ceremonyId = try c.decode(String.self, forKey: .ceremonyId)
+            let rawState = try c.decodeIfPresent(String.self, forKey: .state) ?? "armed"
+            state = IPhoneWebAuthnCeremonyState(server: rawState)
+            expiresAtMs = try c.decodeIfPresent(Int64.self, forKey: .expiresAtMs) ?? 0
+        }
+    }
+
+    struct IPhoneWebAuthnStatusResponse: Decodable, Equatable, Sendable {
+        let ceremonyId: String?
+        let state: IPhoneWebAuthnCeremonyState
+        let expiresAtMs: Int64?
+        let request: IPhoneWebAuthnRequest?
+        let error: String?
+
+        private enum CodingKeys: String, CodingKey {
+            case ceremonyId, state, expiresAtMs, request, error
+        }
+
+        init(
+            ceremonyId: String? = nil,
+            state: IPhoneWebAuthnCeremonyState,
+            expiresAtMs: Int64? = nil,
+            request: IPhoneWebAuthnRequest? = nil,
+            error: String? = nil
+        ) {
+            self.ceremonyId = ceremonyId
+            self.state = state
+            self.expiresAtMs = expiresAtMs
+            self.request = request
+            self.error = error
+        }
+
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            ceremonyId = try c.decodeIfPresent(String.self, forKey: .ceremonyId)
+            let rawState = try c.decodeIfPresent(String.self, forKey: .state) ?? "idle"
+            state = IPhoneWebAuthnCeremonyState(server: rawState)
+            expiresAtMs = try c.decodeIfPresent(Int64.self, forKey: .expiresAtMs)
+            request = try c.decodeIfPresent(IPhoneWebAuthnRequest.self, forKey: .request)
+            if let strErr = try? c.decodeIfPresent(String.self, forKey: .error) {
+                error = strErr
+            } else if let objErr = try? c.decodeIfPresent(IPhoneWebAuthnError.self, forKey: .error) {
+                error = objErr.message.isEmpty ? objErr.name : objErr.message
+            } else {
+                error = nil
+            }
+        }
+    }
+
+    private struct IPhoneWebAuthnAck: Decodable {}
+
+    func startBrowserBoxIPhoneWebAuthn(bot: UUID) async throws -> IPhoneWebAuthnStartResponse {
+        try await boxCall(
+            request(boxPath(bot, "/webauthn/iphone/start"), method: "POST", body: Data("{}".utf8), timeout: 30),
+            missing: .iphoneWebAuthnUnsupported
+        )
+    }
+
+    func browserBoxIPhoneWebAuthnStatus(bot: UUID) async throws -> IPhoneWebAuthnStatusResponse {
+        try await boxCall(
+            request(boxPath(bot, "/webauthn/iphone/status"), method: "GET", body: nil, timeout: 15),
+            missing: .iphoneWebAuthnUnsupported
+        )
+    }
+
+    func completeBrowserBoxIPhoneWebAuthn(
+        bot: UUID,
+        ceremonyId: String,
+        requestId: WebAuthnRequestID,
+        responseJson: String? = nil,
+        error: IPhoneWebAuthnError? = nil
+    ) async throws {
+        var payload: [String: Any] = [
+            "ceremony_id": ceremonyId,
+            "request_id": requestId.jsonValue
+        ]
+        if let responseJson {
+            payload["response_json"] = responseJson
+        }
+        if let error {
+            payload["error"] = [
+                "name": error.name,
+                "message": error.message
+            ]
+        }
+        let body = try JSONSerialization.data(withJSONObject: payload)
+        let _: IPhoneWebAuthnAck = try await boxCall(
+            request(boxPath(bot, "/webauthn/iphone/complete"), method: "POST", body: body, timeout: 30),
+            missing: .iphoneWebAuthnUnsupported
+        )
+    }
+
+    func cancelBrowserBoxIPhoneWebAuthn(bot: UUID, ceremonyId: String? = nil) async throws {
+        var payload: [String: Any] = [:]
+        if let ceremonyId {
+            payload["ceremony_id"] = ceremonyId
+        }
+        let body = try JSONSerialization.data(withJSONObject: payload)
+        let _: IPhoneWebAuthnAck = try await boxCall(
+            request(boxPath(bot, "/webauthn/iphone/cancel"), method: "POST", body: body, timeout: 15),
+            missing: .iphoneWebAuthnUnsupported
+        )
     }
 }
 
