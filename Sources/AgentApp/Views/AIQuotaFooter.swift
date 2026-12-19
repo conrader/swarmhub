@@ -144,33 +144,29 @@ struct AIQuotaDetails: View {
     @AppStorage("accent") private var accent = AppTheme.defaultAccent
     @State private var liveServerLoad: ServerLoadSnapshot?
 
-    /// Providers that have more than one account on the same server (so a stock/default row
-    /// labels itself as "Default" alongside named managed accounts).
-    private var multiAccountGroups: Set<String> {
-        var counts: [String: Int] = [:]
-        for entry in quotas {
-            let groupKey = "\(entry.id.server)|\(AIQuota.providerGroup(for: entry.quota.provider))"
-            counts[groupKey, default: 0] += 1
+    private func hasMultipleAccounts(for entry: AIQuota.Row) -> Bool {
+        let entryGroup = AIQuota.providerGroup(for: entry.quota.provider)
+        let entryKey = AIQuota.distinctAccountKey(for: entry)
+        return quotas.contains { other in
+            other.id.server == entry.id.server
+                && AIQuota.providerGroup(for: other.quota.provider) == entryGroup
+                && AIQuota.distinctAccountKey(for: other) != entryKey
         }
-        return Set(counts.compactMap { $0.value > 1 ? $0.key : nil })
     }
 
-    private func hasMultipleAccounts(for entry: AIQuota.Row, in groups: Set<String>) -> Bool {
-        let sameProviderRows = quotas.filter {
-            $0.id.server == entry.id.server && $0.id.provider == entry.id.provider
-        }
-        if sameProviderRows.count > 1 { return true }
+    private func hasMultipleDefaultAccounts(for entry: AIQuota.Row) -> Bool {
         let entryGroup = AIQuota.providerGroup(for: entry.quota.provider)
-        let groupKey = "\(entry.id.server)|\(entryGroup)"
-        return groups.contains(groupKey) && quotas.contains {
-            $0.id.server == entry.id.server
-                && AIQuota.providerGroup(for: $0.quota.provider) == entryGroup
-                && $0.quota.template != entry.quota.template
-        }
+        let defaultKeys = Set(
+            quotas.filter { other in
+                other.id.server == entry.id.server
+                    && AIQuota.providerGroup(for: other.quota.provider) == entryGroup
+                    && !other.isManagedAccount
+            }.map(AIQuota.distinctAccountKey(for:))
+        )
+        return defaultKeys.count > 1
     }
 
     var body: some View {
-        let groups = multiAccountGroups
         let accountCount = AIQuota.distinctAccountCount(in: quotas)
         let loadDisplay = ServerLoadDisplay.project(
             snapshot: liveServerLoad ?? initialServerLoad,
@@ -192,9 +188,9 @@ struct AIQuotaDetails: View {
             }
 
             ViewThatFits(in: .vertical) {
-                quotaList(groups: groups)
+                quotaList()
                 ScrollView {
-                    quotaList(groups: groups)
+                    quotaList()
                         .padding(.trailing, 4)
                 }
             }
@@ -224,14 +220,15 @@ struct AIQuotaDetails: View {
         }
     }
 
-    private func quotaList(groups: Set<String>) -> some View {
+    private func quotaList() -> some View {
         VStack(alignment: .leading, spacing: 10) {
             ForEach(quotas) { entry in
                 let quota = entry.quota
                 let isActive = activeRowID != nil && entry.id == activeRowID
                 let windows = [quota.weekly, quota.shortWindow].compactMap { $0 }
                 let source = entry.displaySourceLabel(
-                    hasMultipleAccountsForProvider: hasMultipleAccounts(for: entry, in: groups)
+                    hasMultipleAccountsForProvider: hasMultipleAccounts(for: entry),
+                    hasMultipleDefaultAccountsForProvider: hasMultipleDefaultAccounts(for: entry)
                 )
                 VStack(alignment: .leading, spacing: 5) {
                     HStack(alignment: .firstTextBaseline, spacing: 6) {

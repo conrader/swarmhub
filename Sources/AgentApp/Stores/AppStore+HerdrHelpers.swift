@@ -574,7 +574,12 @@ extension AppStore {
             if workspace.botMessageQueue == true, gainedQueue || herdrHelperFailures[serverID, default: 0] > 0 {
                 reconcileSubmissions(on: activeServer)
             }
-            let rows = AIQuota.rows(workspace.aiQuota ?? [], server: activeServer, core: workspace.core)
+            let rows = AIQuota.rows(
+                workspace.aiQuota ?? [],
+                server: activeServer,
+                core: workspace.core,
+                templates: workspace.templates
+            )
             if herdrAIQuotas[activeServer.id] != rows { herdrAIQuotas[activeServer.id] = rows }
             if let load = workspace.serverLoad {
                 herdrPolling.serverLoadByServer[activeServer.id] = load

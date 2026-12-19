@@ -2249,6 +2249,38 @@ fn usage_command(home: Option<&Path>) -> std::process::Command {
     command
 }
 
+fn login_status_command(home: Option<&Path>) -> std::process::Command {
+    let mut command = agy_command(home);
+    command
+        .args(["login", "--status"])
+        .env("BROWSER", "/usr/bin/true");
+    command
+}
+
+/// Parses the non-secret signed-in email printed by `agy login --status`
+/// (e.g. `"Signed in as user@example.com (Google OAuth)."`).
+pub(crate) fn parse_agy_login_email(output: &str) -> Option<String> {
+    for line in output.lines() {
+        let trimmed = line.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        let Some(idx) = lower.find("signed in as ") else { continue };
+        let rest = &trimmed[idx + "signed in as ".len()..];
+        for token in rest.split_whitespace() {
+            let candidate = token.trim_matches(|c: char| matches!(c, '(' | ')' | '<' | '>' | '.' | ',' | ';' | ':' | '"' | '\''));
+            if crate::ai_quota::is_safe_email(candidate) {
+                return Some(candidate.to_owned());
+            }
+        }
+    }
+    None
+}
+
+fn read_login_email(command: std::process::Command, wait: std::time::Duration) -> Option<String> {
+    let text = run_bounded(command, wait).ok()?;
+    let output = std::str::from_utf8(&text).ok()?;
+    parse_agy_login_email(output)
+}
+
 /// `antigravity-usage`: runs `agy usage --json`, which reads the signed-in account's quota without a model call,
 /// and saves its groups for this launch's core (`ai_quota`). One attempt at a time, at most once a minute,
 /// whether the last one worked or not (`claim_antigravity`, beside the journal).
@@ -2266,7 +2298,8 @@ pub fn read_usage() -> Result<(), Error> {
     let command = usage_command(home.as_deref());
     let text = run_bounded(command, USAGE_WAIT)?;
     let usage: Value = serde_json::from_slice(&text)?;
-    crate::ai_quota::save_antigravity(&journal, &launch, &usage)
+    let email = read_login_email(login_status_command(home.as_deref()), std::time::Duration::from_secs(5));
+    crate::ai_quota::save_antigravity_with_email(&journal, &launch, &usage, email.as_deref())
 }
 
 const QUOTA_PROBE_STARTUP_DELAY: std::time::Duration = std::time::Duration::from_secs(5);
@@ -2275,6 +2308,7 @@ const QUOTA_PROBE_EVERY: std::time::Duration = std::time::Duration::from_secs(10
 /// sequential account probes never causes an account to skip every other 10-minute cycle.
 const QUOTA_PROBE_CLAIM_WINDOW_MS: i64 = 9 * 60 * 1_000;
 const QUOTA_PROBE_WAIT: std::time::Duration = std::time::Duration::from_secs(15);
+const LOGIN_STATUS_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Proactive zero-token Antigravity quota probe: refreshes both the default Antigravity subscription
 /// and all signed-in managed Antigravity accounts via `agy usage --json` so every connected account
@@ -2303,11 +2337,13 @@ async fn probe_all_accounts(workspace: &crate::Workspace) {
         {
             let claim = folder.join("antigravity-usage.claim");
             let command = usage_command(Some(&real_home));
-            let _ = probe_and_save_for_template(
+            let status_cmd = login_status_command(Some(&real_home));
+            let _ = probe_and_save_for_template_with_status(
                 &journal,
                 &core,
                 None,
                 command,
+                Some(status_cmd),
                 &claim,
                 now_ms,
                 QUOTA_PROBE_CLAIM_WINDOW_MS,
@@ -2321,12 +2357,14 @@ async fn probe_all_accounts(workspace: &crate::Workspace) {
             let Some(command) = managed_usage_command(&account.template_name, &account.cred_dir) else {
                 continue;
             };
+            let status_cmd = managed_login_status_command(&account.template_name, &account.cred_dir);
             let claim = account.cred_dir.join("antigravity-usage.claim");
-            let _ = probe_and_save_for_template(
+            let _ = probe_and_save_for_template_with_status(
                 &journal,
                 &core,
                 Some(&account.template_name),
                 command,
+                status_cmd,
                 &claim,
                 history::now(),
                 QUOTA_PROBE_CLAIM_WINDOW_MS,
@@ -2338,22 +2376,42 @@ async fn probe_all_accounts(workspace: &crate::Workspace) {
 }
 
 fn managed_usage_command(template: &str, cred_dir: &Path) -> Option<std::process::Command> {
-    let real_home = crate::ai_accounts::agy_real_home().ok()?;
-    if cfg!(target_os = "macos") {
-        return managed_usage_command_isolated_home(template, cred_dir, &real_home);
-    }
-    let mount = crate::ai_accounts::agy_mount(cred_dir).ok()?;
-    managed_usage_command_linux(template, cred_dir, &real_home, mount)
+    managed_agy_command(template, cred_dir, &["usage", "--json"])
 }
 
+fn managed_login_status_command(template: &str, cred_dir: &Path) -> Option<std::process::Command> {
+    managed_agy_command(template, cred_dir, &["login", "--status"])
+}
+
+fn managed_agy_command(template: &str, cred_dir: &Path, args: &[&str]) -> Option<std::process::Command> {
+    let real_home = crate::ai_accounts::agy_real_home().ok()?;
+    if cfg!(target_os = "macos") {
+        return managed_agy_command_isolated_home(template, cred_dir, &real_home, args);
+    }
+    let mount = crate::ai_accounts::agy_mount(cred_dir).ok()?;
+    managed_agy_command_linux(template, cred_dir, &real_home, mount, args)
+}
+
+#[cfg(test)]
 fn managed_usage_command_isolated_home(
     template: &str,
     cred_dir: &Path,
     real_home: &Path,
 ) -> Option<std::process::Command> {
+    managed_agy_command_isolated_home(template, cred_dir, real_home, &["usage", "--json"])
+}
+
+fn managed_agy_command_isolated_home(
+    template: &str,
+    cred_dir: &Path,
+    real_home: &Path,
+    args: &[&str],
+) -> Option<std::process::Command> {
     crate::ai_accounts::prepare_agy_home(cred_dir, real_home).ok()?;
-    let mut command = usage_command(Some(real_home));
+    let mut command = agy_command(Some(real_home));
     command
+        .args(args)
+        .env("BROWSER", "/usr/bin/true")
         .envs(crate::ai_accounts::environment(template, cred_dir))
         .env("HOME", cred_dir)
         .env("SWARMHUB_AGY_REAL_HOME", real_home)
@@ -2361,11 +2419,22 @@ fn managed_usage_command_isolated_home(
     Some(command)
 }
 
+#[cfg(test)]
 fn managed_usage_command_linux(
     template: &str,
     cred_dir: &Path,
     real_home: &Path,
     mount: Option<std::process::Command>,
+) -> Option<std::process::Command> {
+    managed_agy_command_linux(template, cred_dir, real_home, mount, &["usage", "--json"])
+}
+
+fn managed_agy_command_linux(
+    template: &str,
+    cred_dir: &Path,
+    real_home: &Path,
+    mount: Option<std::process::Command>,
+    args: &[&str],
 ) -> Option<std::process::Command> {
     // Fail closed when mount isolation is unavailable so default account quota can never be
     // misattributed to a managed account.
@@ -2373,7 +2442,7 @@ fn managed_usage_command_linux(
     let base = usage_command(Some(real_home));
     bwrap
         .arg(base.get_program())
-        .args(["usage", "--json"])
+        .args(args)
         .envs(crate::ai_accounts::environment(template, cred_dir))
         .env("BROWSER", "/usr/bin/true")
         .env("AGY_RAW", "1")
@@ -2382,12 +2451,30 @@ fn managed_usage_command_linux(
     Some(bwrap)
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn probe_and_save_for_template(
     journal: &Path,
     core: &str,
     template: Option<&str>,
     command: std::process::Command,
+    claim_file: &Path,
+    now_ms: i64,
+    every_ms: i64,
+    wait: std::time::Duration,
+) -> bool {
+    probe_and_save_for_template_with_status(
+        journal, core, template, command, None, claim_file, now_ms, every_ms, wait,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn probe_and_save_for_template_with_status(
+    journal: &Path,
+    core: &str,
+    template: Option<&str>,
+    command: std::process::Command,
+    status_command: Option<std::process::Command>,
     claim_file: &Path,
     now_ms: i64,
     every_ms: i64,
@@ -2402,7 +2489,15 @@ fn probe_and_save_for_template(
     let Ok(usage) = serde_json::from_slice::<Value>(&text) else {
         return false;
     };
-    crate::ai_quota::save_antigravity_for_template(journal, core, &usage, template).is_ok()
+    let email = status_command.and_then(|cmd| read_login_email(cmd, LOGIN_STATUS_WAIT.min(wait)));
+    crate::ai_quota::save_antigravity_for_template_with_email(
+        journal,
+        core,
+        &usage,
+        template,
+        email.as_deref(),
+    )
+    .is_ok()
 }
 
 /// Runs a command in its own process group and returns its output (up to 1 MiB). Past `wait` the whole group
@@ -8941,5 +9036,19 @@ Done.\n\
             "observed() must reject transcript.jsonl replaced with a dangling symlink"
         );
         assert_eq!(probe.last_len, initial_len);
+    }
+
+    #[test]
+    fn parse_agy_login_email_extracts_signed_in_email_safely() {
+        assert_eq!(
+            parse_agy_login_email("Signed in as apexconsulting.bkk@gmail.com (Google OAuth).\n").as_deref(),
+            Some("apexconsulting.bkk@gmail.com")
+        );
+        assert_eq!(
+            parse_agy_login_email("Signed in as <konrad@example.com>.").as_deref(),
+            Some("konrad@example.com")
+        );
+        assert_eq!(parse_agy_login_email("Not signed in."), None);
+        assert_eq!(parse_agy_login_email("Signed in as invalid-not-an-email"), None);
     }
 }

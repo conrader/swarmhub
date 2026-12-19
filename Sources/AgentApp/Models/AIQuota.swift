@@ -17,6 +17,7 @@ struct AIQuota: Decodable, Sendable, Equatable {
     var template: String? = nil
     var managedAccountId: String? = nil
     var accountLabel: String? = nil
+    var accountEmail: String? = nil
     var accountId: String? = nil
     var plan: String? = nil
     /// The shorter rolling window and the longer one, as the program names them.
@@ -93,20 +94,79 @@ struct AIQuota: Decodable, Sendable, Equatable {
         let workspaceName: String
         let quota: AIQuota
 
+        var isManagedAccount: Bool {
+            quota.template != nil || quota.managedAccountId != nil
+        }
+
+        private var trimmedLabel: String? {
+            let value = quota.accountLabel?.trimmingCharacters(in: .whitespacesAndNewlines)
+            return value?.isEmpty == false ? value : nil
+        }
+
+        private var trimmedEmail: String? {
+            let value = quota.accountEmail?.trimmingCharacters(in: .whitespacesAndNewlines)
+            return value?.isEmpty == false ? value : nil
+        }
+
         var accountDisplayLabel: String? {
-            if let label = quota.accountLabel?.trimmingCharacters(in: .whitespacesAndNewlines), !label.isEmpty {
+            if let label = trimmedLabel, let email = trimmedEmail {
+                if label.caseInsensitiveCompare(email) == .orderedSame {
+                    return label
+                }
+                return "\(label) (\(email))"
+            }
+            if let label = trimmedLabel {
                 return label
             }
-            return quota.managedAccountId ?? id.account
+            if let email = trimmedEmail {
+                return email
+            }
+            if let managedID = quota.managedAccountId?.trimmingCharacters(in: .whitespacesAndNewlines), !managedID.isEmpty {
+                return managedID
+            }
+            if let account = id.account?.trimmingCharacters(in: .whitespacesAndNewlines), !account.isEmpty {
+                if AIQuota.isRawUUID(account) {
+                    return "Account \(account.prefix(8))"
+                }
+                return account
+            }
+            return nil
         }
 
         var sourceLabel: String {
             [workspaceName, accountDisplayLabel].compactMap { $0 }.joined(separator: " · ")
         }
 
-        func displaySourceLabel(hasMultipleAccountsForProvider: Bool) -> String {
-            if accountDisplayLabel == nil && hasMultipleAccountsForProvider {
-                return "\(workspaceName) · Default"
+        func displaySourceLabel(
+            hasMultipleAccountsForProvider: Bool,
+            hasMultipleDefaultAccountsForProvider: Bool = false
+        ) -> String {
+            if !isManagedAccount {
+                if let label = trimmedLabel, let email = trimmedEmail {
+                    let combined = label.caseInsensitiveCompare(email) == .orderedSame
+                        ? label
+                        : "\(label) (\(email))"
+                    return "\(workspaceName) · \(combined)"
+                }
+                if let label = trimmedLabel {
+                    return "\(workspaceName) · \(label)"
+                }
+                if let email = trimmedEmail {
+                    if hasMultipleAccountsForProvider {
+                        return "\(workspaceName) · Default (\(email))"
+                    }
+                    return "\(workspaceName) · \(email)"
+                }
+                if let account = id.account?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   AIQuota.isRawUUID(account) {
+                    if !hasMultipleDefaultAccountsForProvider {
+                        return "\(workspaceName) · Default"
+                    }
+                    return "\(workspaceName) · Account \(account.prefix(8))"
+                }
+                if accountDisplayLabel == nil && hasMultipleAccountsForProvider {
+                    return "\(workspaceName) · Default"
+                }
             }
             return sourceLabel
         }
@@ -119,6 +179,15 @@ struct AIQuota: Decodable, Sendable, Equatable {
         let accountID: String?
     }
 
+    static func distinctAccountKey(for entry: Row) -> DistinctAccountKey {
+        DistinctAccountKey(
+            server: entry.id.server,
+            providerGroup: providerGroup(for: entry.quota.provider),
+            template: entry.id.template,
+            accountID: entry.quota.managedAccountId ?? entry.id.account
+        )
+    }
+
     static func providerGroup(for provider: String) -> String {
         let lower = provider.lowercased()
         if lower == "antigravity" || lower.hasPrefix("antigravity ") {
@@ -127,31 +196,120 @@ struct AIQuota: Decodable, Sendable, Equatable {
         return lower
     }
 
+    /// True for canonical 36-character UUID strings (e.g. raw Codex account IDs).
+    static func isRawUUID(_ value: String) -> Bool {
+        let s = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard s.count == 36 else { return false }
+        let parts = s.split(separator: "-", omittingEmptySubsequences: false)
+        guard parts.count == 5,
+              parts[0].count == 8, parts[1].count == 4, parts[2].count == 4,
+              parts[3].count == 4, parts[4].count == 12 else { return false }
+        return parts.allSatisfy { part in
+            part.unicodeScalars.allSatisfy { scalar in
+                (48...57).contains(scalar.value)
+                    || (65...70).contains(scalar.value)
+                    || (97...102).contains(scalar.value)
+            }
+        }
+    }
+
+    private static func managedHexID(fromTemplate template: String?) -> String? {
+        guard let template, template.hasPrefix("swarmhub-"),
+              let dash = template.lastIndex(of: "-") else { return nil }
+        let suffix = String(template[template.index(after: dash)...])
+        guard isManagedHexID(suffix) else { return nil }
+        return suffix
+    }
+
+    private static func isManagedHexID(_ value: String) -> Bool {
+        value.count == 12 && value.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) }
+    }
+
+    /// Extracts the human-readable account label from a managed template's `display_name`
+    /// (e.g. `"Antigravity CLI (Work)"` -> `"Work"`).
+    static func accountLabel(fromTemplateDisplayName displayName: String?) -> String? {
+        guard let raw = displayName?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+            return nil
+        }
+        let prefixes = [
+            "Antigravity CLI (",
+            "Antigravity (",
+            "Claude Code (",
+            "Claude (",
+            "Codex (",
+            "Gemini CLI (",
+            "OpenCode (",
+        ]
+        if raw.hasSuffix(")"), let prefix = prefixes.first(where: { raw.hasPrefix($0) }) {
+            let inner = String(raw.dropFirst(prefix.count).dropLast()).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !inner.isEmpty { return inner }
+        }
+        return raw
+    }
+
     /// Counts distinct subscriptions/accounts represented across quota rows so providers with
     /// multiple quota groups (such as Antigravity Gemini + Antigravity Claude and GPT) count once per account.
     static func distinctAccountCount(in rows: [Row]) -> Int {
-        Set(rows.map { entry in
-            DistinctAccountKey(
-                server: entry.id.server,
-                providerGroup: providerGroup(for: entry.quota.provider),
-                template: entry.id.template,
-                accountID: entry.quota.managedAccountId ?? entry.id.account
-            )
-        }).count
+        Set(rows.map(distinctAccountKey(for:))).count
     }
 
     /// The bridge has already merged sparse updates. Take each row intact, including readings
-    /// from older servers that identify only the provider.
-    static func rows(_ readings: [AIQuota], server: HerdrServer, core: String?) -> [Row] {
+    /// from older servers that identify only the provider. When talking to older servers that omit
+    /// `account_label`, resolves managed account labels from `templates` so raw 12-hex IDs never leak.
+    static func rows(
+        _ readings: [AIQuota],
+        server: HerdrServer,
+        core: String?,
+        templates: [HerdrClient.Template] = []
+    ) -> [Row] {
+        var labelByTemplate: [String: String] = [:]
+        var labelByManagedID: [String: String] = [:]
+        for template in templates {
+            guard let label = accountLabel(fromTemplateDisplayName: template.runtime?.displayName) else { continue }
+            let managedID = template.runtime?.managedAccountId ?? managedHexID(fromTemplate: template.name)
+            if let managedID, !managedID.isEmpty {
+                labelByTemplate[template.name] = label
+                labelByManagedID[managedID] = label
+            }
+        }
+
         var newest: [Row.ID: Row] = [:]
-        for quota in readings {
+        for var quota in readings {
+            let existingLabel = quota.accountLabel?.trimmingCharacters(in: .whitespacesAndNewlines)
+            if existingLabel == nil || existingLabel?.isEmpty == true {
+                let resolved = quota.template.flatMap { labelByTemplate[$0] }
+                    ?? quota.managedAccountId.flatMap { labelByManagedID[$0] }
+                    ?? managedHexID(fromTemplate: quota.template).flatMap { labelByManagedID[$0] }
+                    ?? quota.accountId.flatMap { isManagedHexID($0) ? labelByManagedID[$0] : nil }
+                if let resolved {
+                    quota.accountLabel = resolved
+                }
+            }
             let id = Row.ID(server: server.id, core: core, provider: quota.provider, account: quota.accountId, template: quota.template)
             if let prior = newest[id], prior.quota.updatedMs >= quota.updatedMs { continue }
             newest[id] = Row(id: id, workspaceName: server.name, quota: quota)
         }
-        return newest.values.sorted {
-            ($0.id.provider, $0.accountDisplayLabel ?? "", $0.id.template ?? "", $0.id.account ?? "")
-                < ($1.id.provider, $1.accountDisplayLabel ?? "", $1.id.template ?? "", $1.id.account ?? "")
+
+        // Group deterministically by provider family, then default vs managed account, then account identity,
+        // so all buckets of the same account (e.g. Antigravity Claude & GPT + Antigravity Gemini) stay adjacent.
+        return newest.values.sorted { lhs, rhs in
+            let lKey = (
+                providerGroup(for: lhs.id.provider),
+                lhs.isManagedAccount ? 1 : 0,
+                (lhs.accountDisplayLabel ?? "").lowercased(),
+                lhs.id.template ?? "",
+                lhs.quota.managedAccountId ?? lhs.id.account ?? "",
+                lhs.id.provider
+            )
+            let rKey = (
+                providerGroup(for: rhs.id.provider),
+                rhs.isManagedAccount ? 1 : 0,
+                (rhs.accountDisplayLabel ?? "").lowercased(),
+                rhs.id.template ?? "",
+                rhs.quota.managedAccountId ?? rhs.id.account ?? "",
+                rhs.id.provider
+            )
+            return lKey < rKey
         }
     }
 
