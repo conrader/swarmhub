@@ -688,6 +688,8 @@ impl Runtime {
             "SWARMHUB_SECRET_VIEW".to_string(),
             "SWARMHUB_SECRET_CONTROL".to_string(),
             "SWARMHUB_SECRET_TOOL".to_string(),
+            "SWARMHUB_SECRET_VIEW_H264".to_string(),
+            "SWARMHUB_SECRET_CONTROL_H264".to_string(),
             "SWARMHUB_BOX_HOST=box".to_string(),
         ];
         if !deny.is_empty() {
@@ -706,11 +708,18 @@ impl Runtime {
 
     /// The environment `run_door` must be executed with (see `exec_with_env`).
     pub(crate) fn door_env(secrets: &Secrets) -> Vec<(OsString, OsString)> {
-        vec![
+        let mut env = vec![
             ("SWARMHUB_SECRET_VIEW".into(), secrets.view.clone().into()),
             ("SWARMHUB_SECRET_CONTROL".into(), secrets.control.clone().into()),
             ("SWARMHUB_SECRET_TOOL".into(), secrets.tool.clone().into()),
-        ]
+        ];
+        if let Some(view_h264) = &secrets.view_h264 {
+            env.push(("SWARMHUB_SECRET_VIEW_H264".into(), view_h264.clone().into()));
+        }
+        if let Some(control_h264) = &secrets.control_h264 {
+            env.push(("SWARMHUB_SECRET_CONTROL_H264".into(), control_h264.clone().into()));
+        }
+        env
     }
 
     /// Step 2: the running door joins the bot's internal network as `door`.
@@ -1066,6 +1075,8 @@ mod tests {
             view: "a".repeat(64),
             control: "b".repeat(64),
             tool: "c".repeat(64),
+            view_h264: Some("d".repeat(64)),
+            control_h264: Some("e".repeat(64)),
         }
     }
 
@@ -1294,13 +1305,21 @@ mod tests {
         let owner = owner();
         let s = secrets();
         let a = strs(&rt(Kind::Docker).create_door(&owner, IMG, &[], ""));
-        for secret in [&s.view, &s.control, &s.tool] {
-            assert!(!a.iter().any(|x| x.contains(secret.as_str())));
+        for secret in [
+            s.view.as_str(),
+            s.control.as_str(),
+            s.tool.as_str(),
+            s.view_h264.as_deref().unwrap(),
+            s.control_h264.as_deref().unwrap(),
+        ] {
+            assert!(!a.iter().any(|x| x.contains(secret)));
         }
         for name in [
             "SWARMHUB_SECRET_VIEW",
             "SWARMHUB_SECRET_CONTROL",
             "SWARMHUB_SECRET_TOOL",
+            "SWARMHUB_SECRET_VIEW_H264",
+            "SWARMHUB_SECRET_CONTROL_H264",
         ] {
             let at = a.iter().position(|x| x == name).expect(name);
             assert_eq!(a[at - 1], "-e");
@@ -1315,7 +1334,7 @@ mod tests {
         let program = script(
             dir.path(),
             "docker",
-            "echo \"$SWARMHUB_SECRET_VIEW $SWARMHUB_SECRET_CONTROL $SWARMHUB_SECRET_TOOL\"",
+            "echo \"$SWARMHUB_SECRET_VIEW $SWARMHUB_SECRET_CONTROL $SWARMHUB_SECRET_TOOL $SWARMHUB_SECRET_VIEW_H264 $SWARMHUB_SECRET_CONTROL_H264\"",
         );
         let r = Runtime {
             kind: Kind::Docker,
@@ -1330,7 +1349,17 @@ mod tests {
         };
         let s = secrets();
         let out = r.exec_with_env(os(&["run"]), Runtime::door_env(&s)).await.unwrap();
-        assert_eq!(out.trim(), format!("{} {} {}", s.view, s.control, s.tool));
+        assert_eq!(
+            out.trim(),
+            format!(
+                "{} {} {} {} {}",
+                s.view,
+                s.control,
+                s.tool,
+                s.view_h264.as_deref().unwrap(),
+                s.control_h264.as_deref().unwrap()
+            )
+        );
     }
 
     #[test]

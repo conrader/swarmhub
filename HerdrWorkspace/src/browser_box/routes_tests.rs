@@ -172,7 +172,7 @@ impl Rig {
 async fn status_says_off_until_enabled() {
     let r = rig("box-status", false).await;
     let path = format!("/api/browser-boxes/{}", r.bot);
-    assert_eq!(r.get(&path).await, (200, json!({"state":"off","runtime":null})));
+    assert_eq!(r.get(&path).await, (200, json!({"state":"off","runtime":null,"streams":["vnc","h264"]})));
     // Opening the desktop of an off box says why, as a sentence the page can show.
     assert_eq!(
         r.post(&path, json!({"control":false})).await,
@@ -180,10 +180,10 @@ async fn status_says_off_until_enabled() {
     );
     crate::browser_box::runtime::initialize_workspace(r.w.history.file().parent().unwrap()).unwrap();
     save(r.w.history.file().parent().unwrap(), &Settings { enabled: true, rootful_ok: true, daemon: crate::browser_box::runtime::fixture_daemon(), ..Settings::default() }).unwrap();
-    assert_eq!(r.get(&path).await, (200, json!({"state":"stopped","runtime":null})));
+    assert_eq!(r.get(&path).await, (200, json!({"state":"stopped","runtime":null,"streams":["vnc","h264"]})));
     // Opening the desktop is a first use: it starts the box.
     r.ticket(false).await;
-    assert_eq!(r.get(&path).await, (200, json!({"state":"running","runtime":"docker","can_resume":true})));
+    assert_eq!(r.get(&path).await, (200, json!({"state":"running","runtime":"docker","streams":["vnc","h264"],"can_resume":true})));
     assert_eq!(r.post(&format!("{path}/stop"), json!({})).await, (200, json!({"state":"stopped"})));
     assert_eq!(r.get(&path).await.1["state"], "stopped");
 }
@@ -1155,4 +1155,122 @@ async fn release_handoff_endpoint_requires_auth_and_status_exposes_active_handof
         .await
         .unwrap();
     assert_eq!(empty_body_resp.status().as_u16(), 200);
+}
+
+#[tokio::test]
+async fn h264_streams_protocol_routing_legacy_fallback_and_control_parity() {
+    assert_eq!(crate::browser_box::advertised_streams_from(None), &["vnc", "h264"]);
+    assert_eq!(crate::browser_box::advertised_streams_from(Some("1")), &["vnc", "h264"]);
+    assert_eq!(crate::browser_box::advertised_streams_from(Some("0")), &["vnc"]);
+    assert!(crate::browser_box::h264_enabled_from(None));
+    assert!(!crate::browser_box::h264_enabled_from(Some("0")));
+
+    let r = rig("box-h264", true).await;
+    let path = format!("/api/browser-boxes/{}", r.bot);
+
+    // Status advertises both vnc and h264 by default.
+    let (code, status) = r.get(&path).await;
+    assert_eq!(code, 200);
+    assert_eq!(status["streams"], json!(["vnc", "h264"]));
+
+    // Unknown protocol is rejected with 422.
+    assert_eq!(
+        r.post(&path, json!({"control": false, "protocol": "webrtc"})).await.0,
+        422
+    );
+
+    // Start the box via default (omitted) protocol -> starts box with 5 secrets.
+    let vnc_view = r.ticket(false).await;
+    assert!(r.upgrade(&vnc_view).await.is_ok());
+    let (_, secrets) = r.w.browser_boxes.running(&r.bot).unwrap();
+    assert!(secrets.view_h264.is_some());
+    assert!(secrets.control_h264.is_some());
+
+    // Replace the door listener with a recording spy so we verify the exact secret knocked per protocol/control.
+    let knocks = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let spy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let spy_port = spy.local_addr().unwrap().port();
+    let knocks_srv = knocks.clone();
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = spy.accept().await {
+            let knocks = knocks_srv.clone();
+            tokio::spawn(async move {
+                let (read, mut write) = stream.into_split();
+                let mut read = BufReader::new(read);
+                let mut line = String::new();
+                if read.read_line(&mut line).await.is_ok() {
+                    knocks.lock().unwrap().push(line.trim_end().to_string());
+                    let _ = write.write_all(b"OK\n").await;
+                    let mut sink = [0u8; 64];
+                    while matches!(tokio::io::AsyncReadExt::read(&mut read, &mut sink).await, Ok(n) if n > 0) {}
+                }
+            });
+        }
+    });
+    r.w.browser_boxes.running.lock().unwrap().get_mut(&r.bot).unwrap().port = spy_port;
+
+    // 1) protocol: "h264", control: false -> knocks with view_h264 secret.
+    let (code, body) = r.post(&path, json!({"control": false, "protocol": "h264"})).await;
+    assert_eq!(code, 200, "{body}");
+    let h264_view = r.upgrade(body["path"].as_str().unwrap()).await.expect("h264 view connects");
+    assert_eq!(
+        knocks.lock().unwrap().last().map(String::as_str),
+        Some(format!("SWARMHUB {}", secrets.view_h264.as_deref().unwrap()).as_str())
+    );
+    assert!(!crate::desktop::controlled(&r.key()));
+    drop(h264_view);
+
+    // 2) protocol: "h264", control: true -> knocks with control_h264 secret and acquires CONTROLLERS lock.
+    let (code, body) = r.post(&path, json!({"control": true, "protocol": "h264"})).await;
+    assert_eq!(code, 200, "{body}");
+    let mut h264_ctrl = r.upgrade(body["path"].as_str().unwrap()).await.expect("h264 control connects");
+    assert_eq!(
+        knocks.lock().unwrap().last().map(String::as_str),
+        Some(format!("SWARMHUB {}", secrets.control_h264.as_deref().unwrap()).as_str())
+    );
+    assert!(crate::desktop::controlled(&r.key()));
+
+    // Holding H.264 control blocks both a second H.264 controller AND a VNC controller with 409.
+    let (_, h264_second) = r.post(&path, json!({"control": true, "protocol": "h264"})).await;
+    assert_eq!(r.upgrade(h264_second["path"].as_str().unwrap()).await.err(), Some(409));
+    let vnc_second = r.ticket(true).await;
+    assert_eq!(r.upgrade(&vnc_second).await.err(), Some(409));
+
+    // Closing H.264 control releases lock, bumps handback_seq, and queues BOX_HANDBACK_NOTICE.
+    let seq_before = crate::desktop::handback_seq(&r.key());
+    h264_ctrl.close(None).await.unwrap();
+    drop(h264_ctrl);
+    r.until_released().await;
+    assert!(crate::desktop::handback_seq(&r.key()) > seq_before);
+
+    // Bot take_back terminates an active H.264 control session and exposes note on GET status.
+    let (_, body2) = r.post(&path, json!({"control": true, "protocol": "h264"})).await;
+    let _h264_ctrl2 = r.upgrade(body2["path"].as_str().unwrap()).await.expect("h264 control reconnects");
+    assert!(crate::desktop::take_back(&r.key(), "Bot took the browser back.".into()));
+    r.until_released().await;
+    assert_eq!(r.get(&path).await.1["note"], json!("Bot took the browser back."));
+
+    // 3) Older running door without H.264 secrets: H.264 upgrade returns 409 cleanly without leaking control,
+    //    while VNC upgrade still works.
+    {
+        let mut map = r.w.browser_boxes.running.lock().unwrap();
+        let running = map.get_mut(&r.bot).unwrap();
+        running.secrets.view_h264 = None;
+        running.secrets.control_h264 = None;
+    }
+    let seq_legacy = crate::desktop::handback_seq(&r.key());
+    let (_, legacy_h264) = r.post(&path, json!({"control": true, "protocol": "h264"})).await;
+    assert_eq!(r.upgrade(legacy_h264["path"].as_str().unwrap()).await.err(), Some(409));
+    assert!(!crate::desktop::controlled(&r.key()));
+    assert_eq!(crate::desktop::handback_seq(&r.key()), seq_legacy);
+
+    let vnc_fallback = r.ticket(true).await;
+    let mut vnc_ctrl = r.upgrade(&vnc_fallback).await.expect("VNC fallback still works");
+    assert_eq!(
+        knocks.lock().unwrap().last().map(String::as_str),
+        Some(format!("SWARMHUB {}", secrets.control).as_str())
+    );
+    vnc_ctrl.close(None).await.unwrap();
+    drop(vnc_ctrl);
+    r.until_released().await;
 }
