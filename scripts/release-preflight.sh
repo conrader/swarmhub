@@ -10,7 +10,7 @@
 # (SWARMHUB_PREFLIGHT_SWIFT=release builds the app's release configuration instead; slower).
 #
 #   SWARMHUB_PREFLIGHT_SKIP      checks to leave out, comma-separated: version, scripts, resources, privacy, image,
-#                                cargo, swift, tree (e.g. "cargo,swift" for the quick checks only)
+#                                cargo, swift, ios, tree (e.g. "cargo,swift,ios" for the quick checks only)
 #   SWARMHUB_PREFLIGHT_BASE      what the privacy check compares with (default: the newest v* tag, the last release)
 #   SWARMHUB_PRIVATE_TERMS       a file of private words (host names, people, places), one per line, that must not
 #                                be published; default ~/.config/swarmhub/private-terms. The list stays out of the
@@ -330,8 +330,41 @@ if [[ -n "$SWIFT_PID" ]]; then
   fi
 fi
 
+# iOS simulator build guardrail: catches cross-platform breakage on macOS hosts with Xcode iOS SDK installed.
+if wanted ios; then
+  if [[ "$(uname -s)" != Darwin ]]; then
+    skip "ios: the iOS app builds only on a Mac."
+  elif [[ ! -d "$ROOT_DIR/Apps/iOS/SwarmHub.xcodeproj" ]]; then
+    skip "ios: Apps/iOS/SwarmHub.xcodeproj not found."
+  elif ! command -v xcodebuild >/dev/null 2>&1 || ! xcrun --sdk iphonesimulator --show-sdk-path >/dev/null 2>&1; then
+    skip "ios: Xcode iOS Simulator SDK is not installed here."
+  else
+    IOS_DERIVED_DATA="${SWARMHUB_PREFLIGHT_IOS_DERIVED_DATA:-}"
+    if [[ -z "$IOS_DERIVED_DATA" ]]; then
+      if [[ -n "${SWARMHUB_BUILD_CACHE_DIR:-}" ]]; then
+        IOS_DERIVED_DATA="$SWARMHUB_BUILD_CACHE_DIR/ios-derived-data"
+      else
+        IOS_DERIVED_DATA="$LOGS/ios-derived-data"
+      fi
+    fi
+    ios_build() {
+      xcodebuild -project "$ROOT_DIR/Apps/iOS/SwarmHub.xcodeproj" \
+        -scheme SwarmHub \
+        -destination 'generic/platform=iOS Simulator' \
+        -derivedDataPath "$IOS_DERIVED_DATA" \
+        CODE_SIGNING_ALLOWED=NO \
+        build-for-testing
+    }
+    if timed_build ios ios_build; then
+      ok "ios: xcodebuild build-for-testing (iOS Simulator)"
+    else
+      fail "ios: xcodebuild build-for-testing failed: $(first_error "$LOGS/ios.log")"
+    fi
+  fi
+fi
+
 printf 'timing: checks=%ss' "$CHECKS_SECONDS"
-for stage in cargo swift bench; do
+for stage in cargo swift bench ios; do
   if [[ -f "$LOGS/$stage.seconds" ]]; then
     printf ' %s=%ss' "$stage" "$(cat "$LOGS/$stage.seconds")"
   fi
