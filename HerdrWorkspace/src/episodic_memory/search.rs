@@ -81,23 +81,49 @@ impl BotVectorIndex {
             + self.f16_data.len() * std::mem::size_of::<u16>()
     }
 
+    #[cfg(test)]
     pub(crate) fn load(db: &Connection, bot_id: &str) -> rusqlite::Result<Self> {
+        Self::load_with_dim(db, bot_id, None)
+    }
+
+    pub(crate) fn load_for_dim(
+        db: &Connection,
+        bot_id: &str,
+        expected_dim: usize,
+    ) -> rusqlite::Result<Self> {
+        Self::load_with_dim(db, bot_id, Some(expected_dim))
+    }
+
+    fn load_with_dim(
+        db: &Connection,
+        bot_id: &str,
+        expected_dim: Option<usize>,
+    ) -> rusqlite::Result<Self> {
+        if expected_dim == Some(0) {
+            return Ok(Self {
+                dim: 0,
+                episode_ids: Vec::new(),
+                f16_data: Vec::new(),
+            });
+        }
+        let dim_sql = expected_dim.map(|d| d as i64);
         let mut stmt = db.prepare_cached(
             "SELECT c.episode_id, c.dim, c.vector
              FROM bot_episode_chunks c
              JOIN bot_episodes e ON e.id = c.episode_id
              WHERE c.bot_id = ?1 AND e.bot_id = ?1
                AND e.archived_ms IS NULL AND e.embed_state != 'skipped_secret'
+               AND (?2 IS NULL OR c.dim = ?2)
              ORDER BY c.episode_id ASC, c.chunk_index ASC",
         )?;
-        let rows = stmt.query_map([bot_id], |r| {
+        let rows = stmt.query_map(params![bot_id, dim_sql], |r| {
             Ok((
                 r.get::<_, i64>(0)?,
                 r.get::<_, i64>(1)?.max(0) as usize,
                 r.get::<_, Vec<u8>>(2)?,
             ))
         })?;
-        let mut dim: usize = 0;
+        let mut dim: usize = expected_dim.unwrap_or(0);
         let mut episode_ids = Vec::new();
         let mut f16_data = Vec::new();
         for row in rows {
@@ -161,6 +187,7 @@ pub(crate) struct BoundedVectorLru {
     max_bytes: usize,
     total_bytes: usize,
     tick: u64,
+    generations: HashMap<String, u64>,
     entries: HashMap<String, (u64, BotVectorIndex)>,
 }
 
@@ -170,6 +197,7 @@ impl BoundedVectorLru {
             max_bytes,
             total_bytes: 0,
             tick: 0,
+            generations: HashMap::new(),
             entries: HashMap::new(),
         }
     }
@@ -184,14 +212,37 @@ impl BoundedVectorLru {
         self.entries.len()
     }
 
-    pub(crate) fn get(&mut self, bot_id: &str) -> Option<BotVectorIndex> {
+    pub(crate) fn generation(&self, bot_id: &str) -> u64 {
+        self.generations.get(bot_id).copied().unwrap_or(0)
+    }
+
+    pub(crate) fn get_for_dim(
+        &mut self,
+        bot_id: &str,
+        expected_dim: usize,
+    ) -> Option<BotVectorIndex> {
         self.tick = self.tick.wrapping_add(1);
         let t = self.tick;
-        if let Some((last_used, idx)) = self.entries.get_mut(bot_id) {
+        if let Some((last_used, idx)) = self.entries.get_mut(bot_id)
+            && idx.dim == expected_dim
+        {
             *last_used = t;
             return Some(idx.clone());
         }
         None
+    }
+
+    pub(crate) fn put_if_generation(
+        &mut self,
+        bot_id: String,
+        expected_gen: u64,
+        index: BotVectorIndex,
+    ) -> bool {
+        if self.generation(&bot_id) != expected_gen {
+            return false;
+        }
+        self.put(bot_id, index);
+        true
     }
 
     pub(crate) fn put(&mut self, bot_id: String, index: BotVectorIndex) {
@@ -222,6 +273,8 @@ impl BoundedVectorLru {
     }
 
     pub(crate) fn invalidate(&mut self, bot_id: &str) {
+        let generation = self.generations.entry(bot_id.to_owned()).or_insert(0);
+        *generation = generation.wrapping_add(1);
         if let Some((_, old)) = self.entries.remove(bot_id) {
             self.total_bytes = self.total_bytes.saturating_sub(old.byte_size());
         }
@@ -239,15 +292,24 @@ pub(crate) fn invalidate_bot_cache(bot_id: &str) {
     }
 }
 
-fn get_or_load_bot_vectors(db: &Connection, bot_id: &str) -> rusqlite::Result<BotVectorIndex> {
-    if let Ok(mut cache) = global_vector_cache().lock()
-        && let Some(hit) = cache.get(bot_id)
+fn get_or_load_bot_vectors(
+    db: &Connection,
+    bot_id: &str,
+    expected_dim: usize,
+) -> rusqlite::Result<BotVectorIndex> {
+    let observed_gen = if let Ok(mut cache) = global_vector_cache().lock() {
+        if let Some(hit) = cache.get_for_dim(bot_id, expected_dim) {
+            return Ok(hit);
+        }
+        Some(cache.generation(bot_id))
+    } else {
+        None
+    };
+    let loaded = BotVectorIndex::load_for_dim(db, bot_id, expected_dim)?;
+    if let Some(generation) = observed_gen
+        && let Ok(mut cache) = global_vector_cache().lock()
     {
-        return Ok(hit);
-    }
-    let loaded = BotVectorIndex::load(db, bot_id)?;
-    if let Ok(mut cache) = global_vector_cache().lock() {
-        cache.put(bot_id.to_owned(), loaded.clone());
+        cache.put_if_generation(bot_id.to_owned(), generation, loaded.clone());
     }
     Ok(loaded)
 }
@@ -619,7 +681,7 @@ pub(crate) fn search_sync_on_db(
     let fts_ids = lexical_candidates(db, bot_id, &tokens, kind_sql, since_ms, candidate_cap)?;
 
     let vec_ids: Vec<i64> = if let Some(qv) = query_vec {
-        let index = get_or_load_bot_vectors(db, bot_id)?;
+        let index = get_or_load_bot_vectors(db, bot_id, qv.len())?;
         index
             .cosine_scores(qv)
             .into_iter()
@@ -681,11 +743,12 @@ pub(crate) fn search_sync_on_db(
     }
 
     // Allocate snippet character budgets strictly within `cmd.max_chars`.
-    let per_hit_budget = (cmd.max_chars / scored.len()).max(120);
+    let total_hits = scored.len();
+    let per_hit_budget = (cmd.max_chars / total_hits).max(120);
     let mut remaining = cmd.max_chars;
-    let mut hits = Vec::with_capacity(scored.len());
+    let mut hits = Vec::with_capacity(total_hits);
     for (idx, (rec, score, evidence)) in scored.into_iter().enumerate() {
-        let slots_left = (cmd.limit.min(hits.capacity()) - idx).max(1);
+        let slots_left = (total_hits - idx).max(1);
         let budget = per_hit_budget.min(remaining / slots_left).max(80).min(remaining);
         let snippet = extract_snippet(&rec.body, &tokens, budget);
         remaining = remaining.saturating_sub(snippet.chars().count());

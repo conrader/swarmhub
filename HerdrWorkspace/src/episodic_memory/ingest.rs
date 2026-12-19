@@ -435,6 +435,21 @@ fn find_paired_task(
         return Ok(Some((first_id, clip_chars(&combined, MAX_USER_CHARS), origin)));
     }
 
+    // Secondary: explicit `answers_task` column (used by threaded answers in `publish_thread_answer`).
+    let answered: Option<(i64, String, Option<String>)> = db
+        .query_row(
+            "SELECT t.id, t.text, t.task_origin
+             FROM journal r
+             JOIN journal t ON t.id = r.answers_task
+             WHERE r.id = ?1 AND r.answers_task IS NOT NULL",
+            [reply_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    if let Some((tid, txt, origin)) = answered {
+        return Ok(Some((tid, distill_task_text(&txt), origin)));
+    }
+
     // Fallback: preceding sent task on the same launch session.
     let fallback: Option<(i64, String, Option<String>)> = match (address, created_ms) {
         (Some(addr), Some(created)) => db
@@ -466,7 +481,8 @@ fn find_paired_task(
     Ok(fallback.map(|(id, txt, origin)| (id, distill_task_text(&txt), origin)))
 }
 
-/// Live hook called right after a bot reply commits in `history::publish_reply_with_links`.
+/// Live hook called right after a bot reply commits in `history::publish_reply_with_links`
+/// or `history::publish_thread_answer`.
 /// Fast synchronous SQLite write (`<2ms`, zero HTTP calls), best-effort and strictly gated to pilot bots.
 pub(crate) fn ingest_journal_reply_by_id(
     db: &Connection,
@@ -475,13 +491,14 @@ pub(crate) fn ingest_journal_reply_by_id(
     if !is_feature_enabled() {
         return Ok(None);
     }
-    ingest_journal_reply_inner(db, reply_id, false, DEFAULT_MAX_BOT_STORAGE_BYTES)
+    ingest_journal_reply_inner(db, reply_id, false, None, DEFAULT_MAX_BOT_STORAGE_BYTES)
 }
 
 pub(crate) fn ingest_journal_reply_inner(
     db: &Connection,
     reply_id: i64,
     ignore_pilot_gate: bool,
+    allowed_bot_ids: Option<&std::collections::HashSet<String>>,
     max_bot_bytes: usize,
 ) -> rusqlite::Result<Option<i64>> {
     let row: Option<(
@@ -537,6 +554,11 @@ pub(crate) fn ingest_journal_reply_inner(
     let Some(bot) = bot else {
         return Ok(None);
     };
+    if let Some(allowed) = allowed_bot_ids
+        && !allowed.contains(&bot.id)
+    {
+        return Ok(None);
+    }
     if !ignore_pilot_gate && !is_pilot_bot(&bot) {
         return Ok(None);
     }
@@ -703,45 +725,25 @@ pub(crate) fn backfill_recent_days(
 
     let target_ids: std::collections::HashSet<String> =
         target_bots.iter().map(|b| b.id.clone()).collect();
-    let target_agents: std::collections::HashSet<String> =
-        target_bots.iter().map(|b| b.agent_name.clone()).collect();
     if target_ids.is_empty() {
         return Ok(report);
     }
 
     // 1. Backfill `turn_pair` replies within lookback window.
-    let reply_ids: Vec<(i64, String)> = {
+    // Target bot membership is checked inside `ingest_journal_reply_inner` AFTER resolving the
+    // real `bot_id` (via `reply_for` or `bots::of_agent`) and BEFORE any insert/eviction/notify.
+    let reply_ids: Vec<i64> = {
         let mut stmt = db.prepare(
-            "SELECT id, agent FROM journal
+            "SELECT id FROM journal
              WHERE kind = 'reply' AND state = 'received' AND at_ms >= ?1
              ORDER BY id ASC",
         )?;
-        stmt.query_map([cutoff], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?
+        stmt.query_map([cutoff], |r| r.get::<_, i64>(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?
     };
-    for (reply_id, agent) in reply_ids {
-        // Fast pre-filter by agent name or suffix before deeper lookup.
-        let maybe_match = target_agents.contains(&agent)
-            || target_bots
-                .iter()
-                .any(|b| agent.contains('-') && b.agent_name.ends_with(agent.rsplit('-').next().unwrap_or("")));
-        if !maybe_match {
-            continue;
-        }
-        match ingest_journal_reply_inner(db, reply_id, true, max_bot_bytes)? {
-            Some(ep_id) => {
-                // Verify inserted episode belongs to a target bot (defensive against suffix collisions).
-                let ep_bot: Option<String> = db
-                    .query_row("SELECT bot_id FROM bot_episodes WHERE id = ?1", [ep_id], |r| {
-                        r.get(0)
-                    })
-                    .optional()?;
-                if ep_bot.as_deref().is_some_and(|id| target_ids.contains(id)) {
-                    report.turn_pairs_inserted += 1;
-                } else {
-                    let _ = db.execute("DELETE FROM bot_episodes WHERE id = ?1", [ep_id]);
-                }
-            }
+    for reply_id in reply_ids {
+        match ingest_journal_reply_inner(db, reply_id, true, Some(&target_ids), max_bot_bytes)? {
+            Some(_) => report.turn_pairs_inserted += 1,
             None => report.skipped_or_existing += 1,
         }
     }

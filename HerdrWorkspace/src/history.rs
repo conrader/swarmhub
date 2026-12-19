@@ -2235,6 +2235,7 @@ pub fn publish_thread_answer(
         let _ = record_reply_boundary_on(&db, id, task);
         let _ = clear_active_task_up_to_on(&db, launch, task);
         crate::bots::circuit_breaker::threaded_reply(&db, launch, task, at, id, text);
+        let _ = crate::episodic_memory::ingest::ingest_journal_reply_by_id(&db, id);
         crate::live_reply::notify_reply(path, launch);
         crate::bots::desk::kick();
     }
@@ -2956,6 +2957,13 @@ fn publish_reply_with_links(
         .map(|bound| existing_after_id.map_or(bound, |after_id| bound.min(after_id)));
         if let Some(bound) = bound {
             clear_active_task_up_to_on(db, launch_key, bound)?;
+        }
+        if !clean_text.trim().is_empty()
+            && !matches!(source, crate::helpers::STOPPED_SOURCE | crate::helpers::CLOSED_SOURCE)
+        {
+            // Idempotent via `source_journal_id` UNIQUE index; guarantees replies committed via
+            // replay/dedup paths are never missed without double-ingesting.
+            let _ = crate::episodic_memory::ingest::ingest_journal_reply_by_id(db, existing_reply_id);
         }
     }
     Ok((replay.is_some(), None))

@@ -16,7 +16,10 @@ use crate::{
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::{net::IpAddr, path::PathBuf};
+use std::{
+    net::{Ipv4Addr, Ipv6Addr},
+    path::PathBuf,
+};
 
 /// Default Phase 0/1 pilot cohort (existing `500k/300k/10m` rotation thresholds unchanged).
 pub(crate) const DEFAULT_PILOT_BOTS: &[&str] = &["Oskar", "Leon", "SwarmHub", "RunStage"];
@@ -116,59 +119,62 @@ pub(crate) fn prompt_note_for_bot(bot: &Bot) -> Option<&'static str> {
     is_pilot_bot(bot).then_some(PILOT_PROMPT_NOTE)
 }
 
+fn has_valid_domain_prefix(domain: &str, suffix: &str) -> bool {
+    let Some(prefix) = domain.strip_suffix(suffix) else {
+        return false;
+    };
+    if prefix.is_empty() {
+        return false;
+    }
+    prefix.split('.').all(|label| {
+        !label.is_empty()
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    })
+}
+
 /// Validates that an embedding endpoint URL points ONLY to loopback, Tailscale (`100.64.0.0/10`,
 /// `fd7a:115c:a1e0::/48`, `.ts.net`), RFC1918 private LAN, or `.local` — strictly blocking
 /// public cloud / PAYG APIs by construction.
 pub(crate) fn is_allowed_local_or_tailscale_url(url: &str) -> bool {
-    let trimmed = url.trim();
-    let rest = if let Some(r) = trimmed.strip_prefix("http://") {
-        r
-    } else if let Some(r) = trimmed.strip_prefix("https://") {
-        r
-    } else {
+    let Ok(parsed) = reqwest::Url::parse(url.trim()) else {
         return false;
     };
-    let authority = rest.split('/').next().unwrap_or("");
-    if authority.is_empty() || authority.contains('@') {
+    if !matches!(parsed.scheme(), "http" | "https") {
         return false;
     }
-    let host = if let Some(bracketed) = authority.strip_prefix('[') {
-        let Some((ip_part, after)) = bracketed.split_once(']') else {
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return false;
+    }
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    if host.is_empty() {
+        return false;
+    }
+    if let Some(v6_str) = host.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+        let Ok(v6) = v6_str.parse::<Ipv6Addr>() else {
             return false;
         };
-        if !after.is_empty() && !after.starts_with(':') {
-            return false;
-        }
-        ip_part
-    } else {
-        authority.split(':').next().unwrap_or("")
-    };
-    let host_lower = host.trim().to_ascii_lowercase();
-    if host_lower.is_empty() {
-        return false;
+        let segs = v6.segments();
+        return v6.is_loopback()
+            || (segs[0] == 0xfd7a && segs[1] == 0x115c && segs[2] == 0xa1e0)
+            || (segs[0] & 0xfe00) == 0xfc00;
     }
-    if host_lower == "localhost"
-        || host_lower.ends_with(".localhost")
-        || host_lower.ends_with(".ts.net")
-        || host_lower.ends_with(".local")
-    {
-        return true;
+    if let Ok(v4) = host.parse::<Ipv4Addr>() {
+        let octets = v4.octets();
+        return v4.is_loopback()
+            || v4.is_private()
+            || (octets[0] == 100 && (64..=127).contains(&octets[1]));
     }
-    match host_lower.parse::<IpAddr>() {
-        Ok(IpAddr::V4(v4)) => {
-            let octets = v4.octets();
-            v4.is_loopback()
-                || v4.is_private()
-                || (octets[0] == 100 && (64..=127).contains(&octets[1]))
-        }
-        Ok(IpAddr::V6(v6)) => {
-            let segs = v6.segments();
-            v6.is_loopback()
-                || (segs[0] == 0xfd7a && segs[1] == 0x115c && segs[2] == 0xa1e0)
-                || (segs[0] & 0xfe00) == 0xfc00
-        }
-        Err(_) => false,
-    }
+    let domain = host.to_ascii_lowercase();
+    domain == "localhost"
+        || has_valid_domain_prefix(&domain, ".localhost")
+        || has_valid_domain_prefix(&domain, ".ts.net")
+        || has_valid_domain_prefix(&domain, ".local")
 }
 
 /// Episode kind filter for `memory_search`.

@@ -2,7 +2,7 @@ use super::*;
 use crate::{
     bots::Bot,
     history::{self, History},
-    project_notes::embedder::{EmbedMode, HttpEmbedder},
+    project_notes::embedder::{EmbedError, EmbedFuture, EmbedMode, Embedder, HttpEmbedder, encode_f16_le},
 };
 use rusqlite::{Connection, params};
 use serde_json::{Value, json};
@@ -213,7 +213,7 @@ fn ingestion_distills_envelopes_strips_raw_tool_logs_and_redacts_secrets() {
         Some(launch_id),
     );
 
-    let ep_id = ingest::ingest_journal_reply_inner(&db, reply_id, false, DEFAULT_MAX_BOT_STORAGE_BYTES)
+    let ep_id = ingest::ingest_journal_reply_inner(&db, reply_id, false, None, DEFAULT_MAX_BOT_STORAGE_BYTES)
         .unwrap()
         .expect("distilled turn_pair ingested");
 
@@ -262,7 +262,7 @@ fn ingestion_distills_envelopes_strips_raw_tool_logs_and_redacts_secrets() {
         Some(launch_id),
     );
     assert_eq!(
-        ingest::ingest_journal_reply_inner(&db, short_reply, false, DEFAULT_MAX_BOT_STORAGE_BYTES)
+        ingest::ingest_journal_reply_inner(&db, short_reply, false, None, DEFAULT_MAX_BOT_STORAGE_BYTES)
             .unwrap(),
         None
     );
@@ -287,7 +287,7 @@ fn ingestion_distills_envelopes_strips_raw_tool_logs_and_redacts_secrets() {
         Some(sys_task),
     );
     assert_eq!(
-        ingest::ingest_journal_reply_inner(&db, sys_reply, false, DEFAULT_MAX_BOT_STORAGE_BYTES)
+        ingest::ingest_journal_reply_inner(&db, sys_reply, false, None, DEFAULT_MAX_BOT_STORAGE_BYTES)
             .unwrap(),
         None
     );
@@ -343,7 +343,7 @@ fn ingestion_distills_envelopes_strips_raw_tool_logs_and_redacts_secrets() {
         Some(helper_launch),
     );
     assert_eq!(
-        ingest::ingest_journal_reply_inner(&db, helper_reply, false, DEFAULT_MAX_BOT_STORAGE_BYTES)
+        ingest::ingest_journal_reply_inner(&db, helper_reply, false, None, DEFAULT_MAX_BOT_STORAGE_BYTES)
             .unwrap(),
         None
     );
@@ -846,7 +846,10 @@ fn url_policy_blocks_payg_and_existing_rotation_thresholds_remain_unchanged() {
     // Local + Tailscale allowed (including live serwerdmt /embed endpoint).
     assert!(is_allowed_local_or_tailscale_url("http://127.0.0.1:11434/api/embed"));
     assert!(is_allowed_local_or_tailscale_url("http://localhost:11434/api/embed"));
+    assert!(is_allowed_local_or_tailscale_url("http://sub.localhost:11434/api/embed"));
+    assert!(is_allowed_local_or_tailscale_url("http://mini-m4.local:11434/api/embed"));
     assert!(is_allowed_local_or_tailscale_url("http://[::1]:11434/api/embed"));
+    assert!(is_allowed_local_or_tailscale_url("http://[fd7a:115c:a1e0::1]:11434/api/embed"));
     assert!(is_allowed_local_or_tailscale_url("http://100.75.3.41:8209/embed"));
     assert!(is_allowed_local_or_tailscale_url("http://100.106.213.49:11434/api/embed"));
     assert!(is_allowed_local_or_tailscale_url("https://mini-m4.tail1234.ts.net/api/embed"));
@@ -857,14 +860,30 @@ fn url_policy_blocks_payg_and_existing_rotation_thresholds_remain_unchanged() {
     assert_eq!(embed::detect_embed_mode("http://127.0.0.1:11434/api/embed"), EmbedMode::Ollama);
     assert_eq!(embed::detect_embed_mode("http://127.0.0.1:8080/v1/embeddings"), EmbedMode::OpenAi);
 
-    // PAYG / public cloud endpoints strictly blocked!
+    // PAYG / public cloud endpoints, URL tricks (`?`/`#`), empty labels, schemes, and credentials strictly blocked!
     for forbidden in [
         "https://api.openai.com/v1/embeddings",
+        "https://api.openai.com?x=.ts.net",
+        "https://api.openai.com?x=.local",
+        "https://api.openai.com#.local",
+        "https://api.openai.com#.ts.net",
+        "https://api.openai.com/.ts.net",
+        "https://.ts.net/api/embed",
+        "https://..ts.net/api/embed",
+        "https://foo..ts.net/api/embed",
+        "https://.local/api/embed",
+        "https://.localhost/api/embed",
+        "https://-bad.ts.net/api/embed",
         "https://generativelanguage.googleapis.com/v1beta/models/embedding-001:embedContent",
         "https://us-central1-aiplatform.googleapis.com/v1/projects/x",
         "https://api.cohere.ai/v1/embed",
         "https://8.8.8.8/api/embed",
         "http://user:pass@127.0.0.1:11434/api/embed",
+        "http://user@127.0.0.1:11434/api/embed",
+        "http://:pass@127.0.0.1:11434/api/embed",
+        "http://api.openai.com@127.0.0.1:11434/api/embed",
+        "ftp://127.0.0.1:11434/api/embed",
+        "file:///etc/passwd",
     ] {
         assert!(!is_allowed_local_or_tailscale_url(forbidden), "must block {forbidden}");
         assert!(embed::resolve_embed_url(Some(forbidden), None).is_err());
@@ -1010,4 +1029,502 @@ async fn sb_embed_endpoint_contract_passage_and_query_kinds_work_end_to_end() {
     assert_eq!(resp.hits.len(), 1);
     assert_eq!(resp.hits[0].evidence, "semantic");
     assert!(resp.hits[0].snippet.contains("Photonic shader"));
+}
+
+struct MutatingMockEmbedder {
+    history: History,
+    delete_ep: i64,
+    archive_ep: i64,
+}
+
+impl Embedder for MutatingMockEmbedder {
+    fn model(&self) -> &str {
+        "bge-m3"
+    }
+
+    fn embed_batch<'a>(&'a self, texts: &'a [String], _is_query: bool) -> EmbedFuture<'a> {
+        let history = self.history.clone();
+        let delete_ep = self.delete_ep;
+        let archive_ep = self.archive_ep;
+        let count = texts.len();
+        Box::pin(async move {
+            // Simulate concurrent eviction/deletion and archiving while HTTP embed is in flight.
+            let db = history.db().map_err(|_| EmbedError::Unavailable("db".into()))?;
+            let _ = db.execute("DELETE FROM bot_episodes WHERE id = ?1", [delete_ep]);
+            let _ = db.execute(
+                "UPDATE bot_episodes SET archived_ms = 123456 WHERE id = ?1",
+                [archive_ep],
+            );
+            Ok(vec![vec![1.0f32, 0.0, 0.0, 0.0]; count])
+        })
+    }
+}
+
+#[tokio::test]
+async fn drain_one_batch_redacts_title_secrets_and_deletes_stale_chunks() {
+    let _serial = embed_test_lock().lock().await;
+    let (_dir, history) = temp_history();
+    let ep_id: i64 = {
+        let db = history.db().unwrap();
+        insert_bot(&db, "bot-oskar", "Oskar", "reactor-c6a4a9");
+        // Insert directly with a secret in `title` (detectable by `secret_mask::mask`) and clean body.
+        db.execute(
+            "INSERT INTO bot_episodes (
+                bot_id, kind, created_ms, last_accessed_ms, title, body, body_hash, embed_state
+             ) VALUES ('bot-oskar', 'turn_pair', 1000, 1000, ?1, ?2, 'hash-title-secret', 'pending')",
+            params![
+                "Deploy note hasło: SuperSecretTitlePass99!",
+                "Routine clean body with no secrets at all for deployment checklist."
+            ],
+        )
+        .unwrap();
+        let id = db.last_insert_rowid();
+        // Plant a pre-existing chunk to prove secret redaction cleans `bot_episode_chunks` too.
+        db.execute(
+            "INSERT INTO bot_episode_chunks (
+                episode_id, bot_id, chunk_index, byte_start, byte_end, input_hash, model, dim, vector
+             ) VALUES (?1, 'bot-oskar', 0, 0, 10, 'h', 'bge-m3', 4, ?2)",
+            params![id, encode_f16_le(&[1.0, 0.0, 0.0, 0.0])],
+        )
+        .unwrap();
+        id
+    };
+
+    let saw_keep_alive = Arc::new(AtomicBool::new(false));
+    let call_count = Arc::new(AtomicUsize::new(0));
+    let mock_url = spawn_mock_ollama_server(4, saw_keep_alive, call_count.clone()).await;
+    let emb = HttpEmbedder::new(
+        mock_url,
+        "bge-m3",
+        EmbedMode::Ollama,
+        Duration::from_secs(2),
+        Duration::from_secs(5),
+    )
+    .unwrap();
+
+    let stats = embed::drain_one_batch(&history, &emb, 12, DEFAULT_MAX_BOT_STORAGE_BYTES)
+        .await
+        .unwrap();
+    assert_eq!(stats.skipped_secret, 1);
+    assert_eq!(stats.episodes_embedded, 0);
+    assert_eq!(call_count.load(Ordering::SeqCst), 0, "must never send secret title to embedder");
+
+    let db = history.db().unwrap();
+    let (state, title, body): (String, String, String) = db
+        .query_row(
+            "SELECT embed_state, title, body FROM bot_episodes WHERE id = ?1",
+            [ep_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(state, "skipped_secret");
+    assert_eq!(title, "[REDACTED_SECRET]");
+    assert_eq!(body, "[REDACTED_SECRET]");
+
+    let chunks_left: i64 = db
+        .query_row(
+            "SELECT COUNT(*) FROM bot_episode_chunks WHERE episode_id = ?1",
+            [ep_id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(chunks_left, 0);
+
+    let fts_left: i64 = db
+        .query_row(
+            "SELECT COUNT(*) FROM bot_episodes_fts WHERE bot_episodes_fts MATCH '\"SuperSecretTitlePass99\"'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(fts_left, 0);
+}
+
+#[tokio::test]
+async fn drain_one_batch_skips_concurrently_deleted_or_archived_episodes_without_failing_batch() {
+    let _serial = embed_test_lock().lock().await;
+    let (_dir, history) = temp_history();
+    let (ep_del, ep_arch, ep_keep) = {
+        let db = history.db().unwrap();
+        insert_bot(&db, "bot-oskar", "Oskar", "reactor-c6a4a9");
+        let e1 = ingest::insert_episode(
+            &db,
+            "bot-oskar",
+            "turn_pair",
+            None,
+            None,
+            Some("user"),
+            1_000,
+            None,
+            "Episode deleted in flight",
+            "First episode body that will be concurrently deleted during HTTP embedding.",
+            DEFAULT_MAX_BOT_STORAGE_BYTES,
+        )
+        .unwrap()
+        .unwrap();
+        let e2 = ingest::insert_episode(
+            &db,
+            "bot-oskar",
+            "turn_pair",
+            None,
+            None,
+            Some("user"),
+            2_000,
+            None,
+            "Episode archived in flight",
+            "Second episode body that will be concurrently archived during HTTP embedding.",
+            DEFAULT_MAX_BOT_STORAGE_BYTES,
+        )
+        .unwrap()
+        .unwrap();
+        let e3 = ingest::insert_episode(
+            &db,
+            "bot-oskar",
+            "turn_pair",
+            None,
+            None,
+            Some("user"),
+            3_000,
+            None,
+            "Episode surviving batch",
+            "Third episode body that must commit cleanly even when siblings disappear.",
+            DEFAULT_MAX_BOT_STORAGE_BYTES,
+        )
+        .unwrap()
+        .unwrap();
+        (e1, e2, e3)
+    };
+
+    let emb = MutatingMockEmbedder {
+        history: history.clone(),
+        delete_ep: ep_del,
+        archive_ep: ep_arch,
+    };
+    let stats = embed::drain_one_batch(&history, &emb, 12, DEFAULT_MAX_BOT_STORAGE_BYTES)
+        .await
+        .unwrap();
+    assert!(stats.embed_error.is_none());
+    assert_eq!(stats.episodes_embedded, 1);
+    assert_eq!(stats.chunks_embedded, 1);
+
+    let db = history.db().unwrap();
+    let keep_state: String = db
+        .query_row("SELECT embed_state FROM bot_episodes WHERE id = ?1", [ep_keep], |r| r.get(0))
+        .unwrap();
+    assert_eq!(keep_state, "embedded");
+
+    let arch_state: String = db
+        .query_row("SELECT embed_state FROM bot_episodes WHERE id = ?1", [ep_arch], |r| r.get(0))
+        .unwrap();
+    assert_eq!(arch_state, "pending", "archived episode must not be transitioned to embedded");
+
+    let keep_chunks: i64 = db
+        .query_row(
+            "SELECT COUNT(*) FROM bot_episode_chunks WHERE episode_id = ?1",
+            [ep_keep],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(keep_chunks, 1);
+
+    let stale_chunks: i64 = db
+        .query_row(
+            "SELECT COUNT(*) FROM bot_episode_chunks WHERE episode_id IN (?1, ?2)",
+            params![ep_del, ep_arch],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(stale_chunks, 0);
+}
+
+#[test]
+fn worker_wait_plan_enforces_backoff_without_notify_and_backlog_pacing() {
+    assert_eq!(
+        embed::plan_worker_wait(1, true, false),
+        embed::WorkerWait::Backoff(embed::backoff_duration(1))
+    );
+    assert_eq!(
+        embed::plan_worker_wait(3, true, true),
+        embed::WorkerWait::Backoff(embed::backoff_duration(3))
+    );
+    assert!(matches!(
+        embed::plan_worker_wait(0, true, true),
+        embed::WorkerWait::YieldRetry(d) if d < Duration::from_secs(2)
+    ));
+    assert!(matches!(
+        embed::plan_worker_wait(0, true, false),
+        embed::WorkerWait::BacklogPace(d) if d <= Duration::from_millis(500)
+    ));
+    assert!(matches!(
+        embed::plan_worker_wait(0, false, false),
+        embed::WorkerWait::Idle(d) if d == Duration::from_secs(5 * 60)
+    ));
+}
+
+#[test]
+fn backfill_recent_days_leaves_non_target_bot_untouched_and_captures_renamed_target_bot() {
+    let (_dir, history) = temp_history();
+    let db = history.db().unwrap();
+    let now_ms = 1_750_000_000_000_i64;
+    let recent_ms = now_ms - 2 * 86_400_000;
+
+    // `oskar-c6a4a9`.ends_with("a9") is true — reproduces the old brittle trailing-suffix collision
+    // against non-target `infra-a9`!
+    insert_bot(&db, "id-oskar", "Oskar", "oskar-c6a4a9");
+    insert_bot(&db, "id-infra", "Infra", "infra-a9");
+
+    // Pre-populate non-target `Infra` with one episode right under a tight per-bot storage cap.
+    let tight_cap = 1_100;
+    let infra_existing = ingest::insert_episode(
+        &db,
+        "id-infra",
+        "turn_pair",
+        None,
+        None,
+        Some("user"),
+        recent_ms - 10_000,
+        None,
+        "Existing Infra episode",
+        &format!("Pre-existing Infra memory that must NEVER be evicted {}", "x".repeat(450)),
+        tight_cap,
+    )
+    .unwrap()
+    .unwrap();
+
+    // Non-target `Infra` has a recent reply whose suffix collides with `oskar-c6a4a9`.
+    let l_infra = insert_launch(
+        &db,
+        "lk-infra-a9",
+        "c",
+        "t1",
+        1,
+        "infra-a9",
+        "Infra task",
+        recent_ms,
+    );
+    insert_reply(
+        &db,
+        "lk-infra-a9",
+        "c",
+        "t1",
+        1,
+        "infra-a9",
+        &format!("Long Infra reply that would evict existing row if ingested {}", "y".repeat(500)),
+        recent_ms + 500,
+        Some(l_infra),
+    );
+
+    // Target `Oskar` has a reply recorded under its pre-rename agent name (`reactor-c6a4a9`),
+    // which resolves to `id-oskar` via `bots::of_launch` -> `bots::of_agent`.
+    let l_oskar_old_name = insert_launch(
+        &db,
+        "lk-oskar-renamed",
+        "c",
+        "t2",
+        2,
+        "reactor-c6a4a9",
+        "Oskar task before bot rename",
+        recent_ms,
+    );
+    insert_reply(
+        &db,
+        "lk-oskar-renamed",
+        "c",
+        "t2",
+        2,
+        "reactor-c6a4a9",
+        "Oskar reply under pre-rename agent name that must still be backfilled.",
+        recent_ms + 500,
+        Some(l_oskar_old_name),
+    );
+
+    // Backfill ONLY Oskar with the tight storage cap.
+    let report = ingest::backfill_recent_days(&db, now_ms, 14, Some("Oskar"), false, tight_cap)
+        .unwrap();
+    assert_eq!(report.bots_scanned, 1);
+    assert_eq!(report.turn_pairs_inserted, 1);
+
+    // Non-target `Infra`'s pre-existing episode MUST survive untouched (zero eviction, zero inserts).
+    let infra_eps: Vec<i64> = db
+        .prepare("SELECT id FROM bot_episodes WHERE bot_id = 'id-infra' ORDER BY id ASC")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(infra_eps, vec![infra_existing]);
+
+    // Target `Oskar` captured the renamed-bot reply.
+    let oskar_eps: i64 = db
+        .query_row("SELECT COUNT(*) FROM bot_episodes WHERE bot_id = 'id-oskar'", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(oskar_eps, 1);
+}
+
+#[test]
+fn mixed_dimension_vector_search_and_cache_generation_guard() {
+    let (_dir, history) = temp_history();
+    let db = history.db().unwrap();
+    let now_ms = 1_750_000_000_000_i64;
+    insert_bot(&db, "bot-dim", "Oskar", "reactor-dim");
+
+    // Older episode embedded with legacy 4-dim model.
+    let ep_old = ingest::insert_episode(
+        &db,
+        "bot-dim",
+        "turn_pair",
+        None,
+        None,
+        Some("user"),
+        now_ms - 10_000,
+        None,
+        "Legacy 4-dim episode",
+        "Alpha archival record encoded with an older four-dimensional model.",
+        DEFAULT_MAX_BOT_STORAGE_BYTES,
+    )
+    .unwrap()
+    .unwrap();
+    // Newer episode embedded with new 8-dim model.
+    let ep_new = ingest::insert_episode(
+        &db,
+        "bot-dim",
+        "turn_pair",
+        None,
+        None,
+        Some("user"),
+        now_ms - 5_000,
+        None,
+        "New 8-dim episode",
+        "Photonic calibration note encoded with an eight-dimensional model.",
+        DEFAULT_MAX_BOT_STORAGE_BYTES,
+    )
+    .unwrap()
+    .unwrap();
+
+    db.execute(
+        "INSERT INTO bot_episode_chunks (
+            episode_id, bot_id, chunk_index, byte_start, byte_end, input_hash, model, dim, vector
+         ) VALUES (?1, 'bot-dim', 0, 0, 20, 'h4', 'old-4d', 4, ?2)",
+        params![ep_old, encode_f16_le(&[1.0, 0.0, 0.0, 0.0])],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO bot_episode_chunks (
+            episode_id, bot_id, chunk_index, byte_start, byte_end, input_hash, model, dim, vector
+         ) VALUES (?1, 'bot-dim', 0, 0, 20, 'h8', 'bge-m3', 8, ?2)",
+        params![ep_new, encode_f16_le(&[0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])],
+    )
+    .unwrap();
+    db.execute(
+        "UPDATE bot_episodes SET embed_state = 'embedded' WHERE id IN (?1, ?2)",
+        params![ep_old, ep_new],
+    )
+    .unwrap();
+    search::invalidate_bot_cache("bot-dim");
+
+    // Query with 8-dim vector (zero lexical overlap) MUST find `ep_new` despite older 4-dim row!
+    let cmd = SearchCommand::parse_mcp(&json!({"query": "zzzznomatch"})).unwrap();
+    let q8 = [0.0f32, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+    let hits8 = search::search_sync_on_db(&db, "bot-dim", &cmd, Some(&q8), now_ms).unwrap();
+    assert_eq!(hits8.len(), 1);
+    assert_eq!(hits8[0].episode_id, ep_new);
+    assert_eq!(hits8[0].evidence, "semantic");
+
+    // Query with 4-dim vector MUST find `ep_old` cleanly (dimension-aware cache lookup).
+    let q4 = [1.0f32, 0.0, 0.0, 0.0];
+    let hits4 = search::search_sync_on_db(&db, "bot-dim", &cmd, Some(&q4), now_ms).unwrap();
+    assert_eq!(hits4.len(), 1);
+    assert_eq!(hits4[0].episode_id, ep_old);
+
+    // Monotonic generation counter prevents a stale read snapshot from overwriting an invalidation.
+    let mut cache = search::BoundedVectorLru::new(1024 * 1024);
+    let gen_before = cache.generation("bot-dim");
+    let stale_snapshot = search::BotVectorIndex::load_for_dim(&db, "bot-dim", 8).unwrap();
+    cache.invalidate("bot-dim");
+    assert!(
+        !cache.put_if_generation("bot-dim".into(), gen_before, stale_snapshot.clone()),
+        "stale snapshot must be rejected after concurrent invalidation"
+    );
+    assert_eq!(cache.len(), 0);
+    let gen_after = cache.generation("bot-dim");
+    assert!(cache.put_if_generation("bot-dim".into(), gen_after, stale_snapshot));
+    assert_eq!(cache.len(), 1);
+}
+
+#[test]
+fn live_reply_hooks_ingest_publish_reply_replay_and_thread_answer_without_duplicates() {
+    let (_dir, history) = temp_history();
+    let db = history.db().unwrap();
+    insert_bot(&db, "id-oskar", "Oskar", "reactor-c6a4a9");
+    let launch_id = insert_launch(
+        &db,
+        "lk-live-1",
+        "core1",
+        "t1",
+        100,
+        "reactor-c6a4a9",
+        "Please summarize the quarterly Reactor roadmap milestones.",
+        1_700_000_000_000,
+    );
+
+    // 1. Live reply with event_key ingests once.
+    assert!(
+        history::publish_reply_on(
+            &db,
+            "lk-live-1",
+            "Agent",
+            "Quarterly Reactor roadmap milestones are locked for Q4 delivery.",
+            Some("ev-live-1"),
+        )
+        .unwrap()
+    );
+    // 2. Duplicate event_key replay path must NOT double-ingest.
+    assert!(
+        history::publish_reply_on(
+            &db,
+            "lk-live-1",
+            "Agent",
+            "Quarterly Reactor roadmap milestones are locked for Q4 delivery.",
+            Some("ev-live-1"),
+        )
+        .unwrap()
+    );
+    let count_after_replay: i64 = db
+        .query_row("SELECT COUNT(*) FROM bot_episodes WHERE bot_id = 'id-oskar'", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(count_after_replay, 1);
+
+    // 3. Threaded answer (`publish_thread_answer`) also live-ingests and pairs with `answers_task`.
+    db.execute(
+        "INSERT INTO journal (core_id, address, created_ms, agent, kind, state, text, task_origin, at_ms, in_reply_to, thread_reply_token)
+         VALUES ('core1', 't1', 100, 'reactor-c6a4a9', 'task', 'sent', 'What is the Reactor SLA target?', 'user', 1700000010000, ?1, 'tok-sla-1')",
+        [launch_id],
+    )
+    .unwrap();
+    let threaded_task_id = db.last_insert_rowid();
+    drop(db);
+
+    assert!(
+        history::publish_thread_answer(
+            history.file(),
+            "lk-live-1",
+            "tok-sla-1",
+            "The Reactor SLA target is 99.95% monthly uptime across all regions.",
+        )
+        .unwrap()
+    );
+
+    let db = history.db().unwrap();
+    let count_after_thread: i64 = db
+        .query_row("SELECT COUNT(*) FROM bot_episodes WHERE bot_id = 'id-oskar'", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(count_after_thread, 2);
+    let paired_task: Option<i64> = db
+        .query_row(
+            "SELECT source_task_id FROM bot_episodes WHERE bot_id = 'id-oskar' ORDER BY id DESC LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(paired_task, Some(threaded_task_id));
 }

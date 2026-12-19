@@ -49,6 +49,8 @@ pub(crate) const MIN_WARM_FLUSH_CHUNKS: usize = 12;
 pub(crate) const EPISODIC_INDEX_EMBED_TIMEOUT: Duration = Duration::from_secs(20);
 
 const DRAIN_INTERVAL: Duration = Duration::from_secs(5 * 60);
+const BACKLOG_PACE_DELAY: Duration = Duration::from_millis(300);
+const FOREGROUND_YIELD_RETRY_DELAY: Duration = Duration::from_millis(500);
 const MAX_SMALL_QUEUE_WAIT: Duration = Duration::from_secs(30 * 60);
 const STARTUP_BACKFILL_DELAY: Duration = Duration::from_secs(15);
 const BASE_BACKOFF_SECS: u64 = 60;
@@ -213,6 +215,7 @@ pub(crate) struct DrainStats {
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) skipped_secret: usize,
     pub(crate) yielded_to_foreground: bool,
+    pub(crate) has_more: bool,
     pub(crate) embed_error: Option<EmbedError>,
 }
 
@@ -248,8 +251,9 @@ fn prepare_pending_batch(
     let mut secret_episode_ids = Vec::new();
 
     for (ep_id, bot_id, kind, title, body) in candidates {
-        // Re-check secret invariants before ever touching the embedder.
+        // Re-check secret invariants on BOTH title and body before ever touching the embedder.
         if !secret_scan::find(&title).is_empty()
+            || secret_mask::mask(&title) != title
             || !secret_scan::find(&body).is_empty()
             || secret_mask::mask(&body) != body
         {
@@ -337,21 +341,56 @@ pub(crate) async fn drain_one_batch(
     if !secret_ep_ids.is_empty() {
         let history_sec = history.clone();
         let sec_ids = secret_ep_ids.clone();
-        let _ = tokio::task::spawn_blocking(move || {
-            let db = history_sec.db()?;
+        let remaining_after_sec = tokio::task::spawn_blocking(move || -> Result<bool, String> {
+            let mut db = history_sec
+                .db()
+                .map_err(|_| "Could not open SQLite for episodic secret redaction.".to_owned())?;
+            let tx = db
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .map_err(|e| format!("Failed to start secret redaction tx: {e}"))?;
+            let mut touched_bots = std::collections::HashSet::new();
             for ep_id in sec_ids {
-                let _ = db.execute(
-                    "UPDATE bot_episodes SET embed_state = 'skipped_secret', body = '[REDACTED_SECRET]' WHERE id = ?1",
+                let bot_id: Option<String> = tx
+                    .query_row(
+                        "SELECT bot_id FROM bot_episodes WHERE id = ?1",
+                        [ep_id],
+                        |r| r.get(0),
+                    )
+                    .ok();
+                let _ = tx.execute(
+                    "DELETE FROM bot_episode_chunks WHERE episode_id = ?1",
                     [ep_id],
                 );
+                let _ = tx.execute(
+                    "UPDATE bot_episodes
+                     SET embed_state = 'skipped_secret',
+                         title = '[REDACTED_SECRET]',
+                         body = '[REDACTED_SECRET]'
+                     WHERE id = ?1",
+                    [ep_id],
+                );
+                if let Some(bid) = bot_id {
+                    touched_bots.insert(bid);
+                }
             }
-            Ok::<_, crate::history::StoreError>(())
+            tx.commit()
+                .map_err(|e| format!("Failed to commit secret redaction tx: {e}"))?;
+            for bot_id in touched_bots {
+                search::invalidate_bot_cache(&bot_id);
+            }
+            Ok(pending_count(&db).unwrap_or(0) > 0)
         })
-        .await;
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .unwrap_or(false);
+        stats.has_more = remaining_after_sec;
     }
 
     if prepared_chunks.is_empty() && ready_ep_ids.is_empty() {
-        PENDING_EPISODES_HINT.store(0, Ordering::Release);
+        if !stats.has_more {
+            PENDING_EPISODES_HINT.store(0, Ordering::Release);
+        }
         return Ok(stats);
     }
 
@@ -389,62 +428,97 @@ pub(crate) async fn drain_one_batch(
 
     let history_commit = history.clone();
     let model_commit = model.clone();
-    let ep_count = ready_ep_ids.len();
-    let chunk_count = prepared_chunks.len();
-    tokio::task::spawn_blocking(move || -> Result<(), String> {
-        let mut db = history_commit
-            .db()
-            .map_err(|_| "Could not open SQLite for episodic vector commit.".to_owned())?;
-        let tx = db
-            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-            .map_err(|e| format!("Failed to start episodic embed tx: {e}"))?;
+    let (ep_count, chunk_count, has_more) =
+        tokio::task::spawn_blocking(move || -> Result<(usize, usize, bool), String> {
+            let mut db = history_commit
+                .db()
+                .map_err(|_| "Could not open SQLite for episodic vector commit.".to_owned())?;
+            let tx = db
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .map_err(|e| format!("Failed to start episodic embed tx: {e}"))?;
 
-        let mut touched_bots = std::collections::HashSet::new();
-        for (chunk, vec) in prepared_chunks.iter().zip(vectors.iter()) {
-            let dim = vec.len() as i64;
-            let blob = encode_f16_le(vec);
-            tx.execute(
-                "INSERT OR REPLACE INTO bot_episode_chunks (
-                    episode_id, bot_id, chunk_index, byte_start, byte_end,
-                    input_hash, model, dim, vector
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-                params![
-                    chunk.episode_id,
-                    chunk.bot_id,
-                    chunk.chunk_index as i64,
-                    chunk.byte_start as i64,
-                    chunk.byte_end as i64,
-                    chunk.input_hash,
-                    model_commit,
-                    dim,
-                    blob,
-                ],
-            )
-            .map_err(|e| format!("Failed to store episodic chunk vector: {e}"))?;
-            touched_bots.insert(chunk.bot_id.clone());
-        }
-        for ep_id in &ready_ep_ids {
-            tx.execute(
-                "UPDATE bot_episodes SET embed_state = 'embedded' WHERE id = ?1 AND embed_state = 'pending'",
-                [ep_id],
-            )
-            .map_err(|e| format!("Failed to update episodic embed_state: {e}"))?;
-        }
-        for bot_id in &touched_bots {
-            let _ = ingest::enforce_bot_storage_cap(&tx, bot_id, max_bot_bytes);
-        }
-        tx.commit()
-            .map_err(|e| format!("Failed to commit episodic vectors: {e}"))?;
-        for bot_id in &touched_bots {
-            search::invalidate_bot_cache(bot_id);
-        }
-        Ok(())
-    })
-    .await
-    .map_err(|_| "Episodic commit task panicked.".to_owned())??;
+            // Re-verify every episode inside the write transaction so concurrent deletion,
+            // LRU eviction, archiving, or secret redaction never fails the rest of the batch.
+            let mut active_episodes = std::collections::HashSet::new();
+            {
+                let mut check_stmt = tx
+                    .prepare_cached(
+                        "SELECT 1 FROM bot_episodes
+                         WHERE id = ?1 AND embed_state = 'pending' AND archived_ms IS NULL",
+                    )
+                    .map_err(|e| format!("Failed to prepare episodic state check: {e}"))?;
+                for &ep_id in &ready_ep_ids {
+                    if check_stmt
+                        .exists([ep_id])
+                        .map_err(|e| format!("Failed to re-check episode {ep_id}: {e}"))?
+                    {
+                        active_episodes.insert(ep_id);
+                    }
+                }
+            }
+
+            let mut touched_bots = std::collections::HashSet::new();
+            let mut committed_chunks = 0usize;
+            for (chunk, vec) in prepared_chunks.iter().zip(vectors.iter()) {
+                if !active_episodes.contains(&chunk.episode_id) {
+                    continue;
+                }
+                let dim = vec.len() as i64;
+                let blob = encode_f16_le(vec);
+                tx.execute(
+                    "INSERT OR REPLACE INTO bot_episode_chunks (
+                        episode_id, bot_id, chunk_index, byte_start, byte_end,
+                        input_hash, model, dim, vector
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                    params![
+                        chunk.episode_id,
+                        chunk.bot_id,
+                        chunk.chunk_index as i64,
+                        chunk.byte_start as i64,
+                        chunk.byte_end as i64,
+                        chunk.input_hash,
+                        model_commit,
+                        dim,
+                        blob,
+                    ],
+                )
+                .map_err(|e| format!("Failed to store episodic chunk vector: {e}"))?;
+                touched_bots.insert(chunk.bot_id.clone());
+                committed_chunks += 1;
+            }
+            let mut committed_episodes = 0usize;
+            for &ep_id in &ready_ep_ids {
+                if !active_episodes.contains(&ep_id) {
+                    continue;
+                }
+                let updated = tx
+                    .execute(
+                        "UPDATE bot_episodes SET embed_state = 'embedded'
+                         WHERE id = ?1 AND embed_state = 'pending' AND archived_ms IS NULL",
+                        [ep_id],
+                    )
+                    .map_err(|e| format!("Failed to update episodic embed_state: {e}"))?;
+                if updated > 0 {
+                    committed_episodes += 1;
+                }
+            }
+            for bot_id in &touched_bots {
+                let _ = ingest::enforce_bot_storage_cap(&tx, bot_id, max_bot_bytes);
+            }
+            tx.commit()
+                .map_err(|e| format!("Failed to commit episodic vectors: {e}"))?;
+            for bot_id in &touched_bots {
+                search::invalidate_bot_cache(bot_id);
+            }
+            let has_more = pending_count(&db).unwrap_or(0) > 0;
+            Ok((committed_episodes, committed_chunks, has_more))
+        })
+        .await
+        .map_err(|_| "Episodic commit task panicked.".to_owned())??;
 
     stats.episodes_embedded = ep_count;
     stats.chunks_embedded = chunk_count;
+    stats.has_more = has_more;
     PENDING_EPISODES_HINT.fetch_sub(
         PENDING_EPISODES_HINT.load(Ordering::Acquire).min(ep_count),
         Ordering::AcqRel,
@@ -469,6 +543,35 @@ pub(crate) fn backoff_duration(consecutive_failures: u32) -> Duration {
     let shift = (consecutive_failures - 1).min(6);
     let secs = BASE_BACKOFF_SECS.saturating_mul(1u64 << shift).min(MAX_BACKOFF_SECS);
     Duration::from_secs(secs)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WorkerWait {
+    /// Sleep full exponential backoff without listening to `worker_notify()` so new episodes
+    /// cannot bypass backoff and hammer an unreachable embed server.
+    Backoff(Duration),
+    /// Brief pause after yielding to a foreground `memory_search` query.
+    YieldRetry(Duration),
+    /// Gentle inter-batch pacing while draining an active backlog (e.g. 14-day backfill).
+    BacklogPace(Duration),
+    /// Idle sleep waiting on either `DRAIN_INTERVAL` or `worker_notify()`.
+    Idle(Duration),
+}
+
+pub(crate) fn plan_worker_wait(
+    consecutive_failures: u32,
+    draining_backlog: bool,
+    yielded_recently: bool,
+) -> WorkerWait {
+    if consecutive_failures > 0 {
+        WorkerWait::Backoff(backoff_duration(consecutive_failures))
+    } else if yielded_recently {
+        WorkerWait::YieldRetry(FOREGROUND_YIELD_RETRY_DELAY)
+    } else if draining_backlog {
+        WorkerWait::BacklogPace(BACKLOG_PACE_DELAY)
+    } else {
+        WorkerWait::Idle(DRAIN_INTERVAL)
+    }
 }
 
 /// Spawns the single background worker handling:
@@ -499,21 +602,39 @@ pub(crate) fn start_background_worker(history: History) {
         .await;
 
         let mut consecutive_failures: u32 = 0;
+        let h_init = history.clone();
+        let initial_pending = tokio::task::spawn_blocking(move || {
+            h_init.read_snapshot(pending_count).unwrap_or(0)
+        })
+        .await
+        .unwrap_or(0);
+        let mut draining_backlog = initial_pending >= MIN_WARM_FLUSH_CHUNKS;
+        let mut yielded_recently = false;
         let mut last_flush = tokio::time::Instant::now();
         let mut last_prune = tokio::time::Instant::now();
 
         loop {
-            let sleep_dur = if consecutive_failures > 0 {
-                backoff_duration(consecutive_failures)
-            } else {
-                DRAIN_INTERVAL
-            };
-            tokio::select! {
-                _ = tokio::time::sleep(sleep_dur) => {}
-                _ = worker_notify().notified() => {}
+            match plan_worker_wait(consecutive_failures, draining_backlog, yielded_recently) {
+                WorkerWait::Backoff(dur) => {
+                    tokio::time::sleep(dur).await;
+                }
+                WorkerWait::YieldRetry(dur) => {
+                    tokio::time::sleep(dur).await;
+                    yielded_recently = false;
+                }
+                WorkerWait::BacklogPace(dur) => {
+                    tokio::time::sleep(dur).await;
+                }
+                WorkerWait::Idle(dur) => {
+                    tokio::select! {
+                        _ = tokio::time::sleep(dur) => {}
+                        _ = worker_notify().notified() => {}
+                    }
+                }
             }
 
             if !is_feature_enabled() {
+                draining_backlog = false;
                 continue;
             }
 
@@ -535,10 +656,12 @@ pub(crate) fn start_background_worker(history: History) {
 
             let Some(emb) = configured_embedder() else {
                 // FTS5-only mode (`SWARMHUB_EPISODIC_EMBED_URL=off` or invalid/non-local).
+                draining_backlog = false;
                 continue;
             };
 
-            // Avoid thrashing cold Ollama model loads for tiny queues unless max wait elapsed.
+            // Avoid thrashing cold Ollama model loads for tiny queues unless max wait elapsed
+            // or we are actively draining a warm backlog.
             let h_cnt = history.clone();
             let pending = tokio::task::spawn_blocking(move || {
                 h_cnt.read_snapshot(pending_count).unwrap_or(0)
@@ -546,9 +669,13 @@ pub(crate) fn start_background_worker(history: History) {
             .await
             .unwrap_or(0);
             if pending == 0 {
+                draining_backlog = false;
                 continue;
             }
-            if pending < MIN_WARM_FLUSH_CHUNKS && last_flush.elapsed() < MAX_SMALL_QUEUE_WAIT {
+            if !draining_backlog
+                && pending < MIN_WARM_FLUSH_CHUNKS
+                && last_flush.elapsed() < MAX_SMALL_QUEUE_WAIT
+            {
                 continue;
             }
 
@@ -558,13 +685,21 @@ pub(crate) fn start_background_worker(history: History) {
                 Ok(stats) => {
                     if stats.embed_error.is_some() {
                         consecutive_failures = consecutive_failures.saturating_add(1);
-                    } else if !stats.yielded_to_foreground {
+                        draining_backlog = false;
+                    } else if stats.yielded_to_foreground {
+                        yielded_recently = true;
+                    } else {
                         consecutive_failures = 0;
                         last_flush = tokio::time::Instant::now();
+                        let made_progress = stats.chunks_embedded > 0
+                            || stats.episodes_embedded > 0
+                            || stats.skipped_secret > 0;
+                        draining_backlog = made_progress && stats.has_more;
                     }
                 }
                 Err(_) => {
                     consecutive_failures = consecutive_failures.saturating_add(1);
+                    draining_backlog = false;
                 }
             }
         }
