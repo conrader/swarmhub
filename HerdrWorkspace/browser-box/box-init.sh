@@ -178,15 +178,16 @@ pids+=($!)
 export SWARMHUB_BOX_IP="$BOX_IP"
 export SWARMHUB_DOOR_IP="$DOOR_IP"
 run_stream_bridge() {
-  local started child="" backoff=1
+  local started child="" backoff=1 rc=0
   trap '[ -n "$child" ] && kill "$child" 2>/dev/null; wait 2>/dev/null; exit 0' TERM INT
   while :; do
     started=$SECONDS
     node --no-warnings /opt/swarmhub/stream-bridge.mjs &
     child=$!
-    wait "$child"
+    rc=0
+    wait "$child" || rc=$?
     child=""
-    echo "box-init: stream-bridge exited ($?), restarting in ${backoff}s" >&2
+    echo "box-init: stream-bridge exited ($rc), restarting in ${backoff}s" >&2
     if (( SECONDS - started < 10 )); then
       backoff=$(( backoff < 30 ? backoff * 2 : 30 ))
     else
@@ -194,7 +195,7 @@ run_stream_bridge() {
     fi
     sleep "$backoff" &
     child=$!
-    wait "$child"
+    wait "$child" || true
     child=""
   done
 }

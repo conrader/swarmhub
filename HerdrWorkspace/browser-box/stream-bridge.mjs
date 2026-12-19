@@ -9,6 +9,7 @@ import { spawn } from "node:child_process";
 import dns from "node:dns/promises";
 import { networkInterfaces } from "node:os";
 import { pathToFileURL } from "node:url";
+import zlib from "node:zlib";
 
 export const MSG = Object.freeze({
   // Server -> Client
@@ -28,6 +29,14 @@ export const MSG = Object.freeze({
 export const HEADER_LEN = 5;
 export const MAX_CLIPBOARD_BYTES = 512 * 1024;
 export const BACKPRESSURE_BYTES = 256 * 1024;
+export const MAX_STALLED_BYTES = 4 * BACKPRESSURE_BYTES;
+export const RFB_PSEUDO_EXTENDED_CLIPBOARD = -1063131698; // 0xC0A1E5CE
+export const EXT_CLIP_FORMAT_TEXT = 1 << 0;
+export const EXT_CLIP_ACTION_CAPS = 1 << 24;
+export const EXT_CLIP_ACTION_REQUEST = 1 << 25;
+export const EXT_CLIP_ACTION_PEEK = 1 << 26;
+export const EXT_CLIP_ACTION_NOTIFY = 1 << 27;
+export const EXT_CLIP_ACTION_PROVIDE = 1 << 28;
 const MAX_RFB_CUT_TEXT_BYTES = 4 * 1024 * 1024;
 const START_CODE_4 = Buffer.from([0x00, 0x00, 0x00, 0x01]);
 
@@ -219,6 +228,7 @@ export class AccessUnitAssembler {
     this.sps = null;
     this.pps = null;
     this.lastKeyframeAu = null;
+    this.hasNonKeyframeSinceIdr = false;
     this.currentNals = [];
     this.currentHasVcl = false;
     this.currentIsIdr = false;
@@ -306,6 +316,9 @@ export class AccessUnitAssembler {
     const isKeyframe = this.currentIsIdr;
     if (isKeyframe) {
       this.lastKeyframeAu = data;
+      this.hasNonKeyframeSinceIdr = false;
+    } else if (this.lastKeyframeAu) {
+      this.hasNonKeyframeSinceIdr = true;
     }
     this.currentNals = [];
     this.currentHasVcl = false;
@@ -324,6 +337,7 @@ export class AccessUnitAssembler {
     this.sps = null;
     this.pps = null;
     this.lastKeyframeAu = null;
+    this.hasNonKeyframeSinceIdr = false;
     this.currentNals = [];
     this.currentHasVcl = false;
     this.currentIsIdr = false;
@@ -372,22 +386,103 @@ export function encodeRfbPointer(x, y, buttonMask) {
   return buf;
 }
 
+export function utf8ToLatin1(data, maxBytes = MAX_CLIPBOARD_BYTES) {
+  const str = Buffer.isBuffer(data) ? data.toString("utf8") : String(data);
+  const bytes = [];
+  for (const ch of str) {
+    if (bytes.length >= maxBytes) break;
+    const code = ch.codePointAt(0);
+    bytes.push(code <= 0xff ? code : 0x3f);
+  }
+  return Buffer.from(bytes);
+}
+
+export function latin1ToUtf8(buf, maxBytes = MAX_CLIPBOARD_BYTES) {
+  const utf8 = Buffer.from(buf.toString("latin1"), "utf8");
+  return utf8.length > maxBytes ? truncateUtf8(utf8, maxBytes) : utf8;
+}
+
+export function encodeRfbSetEncodings(encodings) {
+  const buf = Buffer.allocUnsafe(4 + encodings.length * 4);
+  buf[0] = 2; // SetEncodings
+  buf[1] = 0;
+  buf.writeUInt16BE(encodings.length, 2);
+  for (let i = 0; i < encodings.length; i++) {
+    buf.writeInt32BE(encodings[i], 4 + i * 4);
+  }
+  return buf;
+}
+
 export function encodeRfbClientCutText(data) {
-  const raw = Buffer.isBuffer(data) ? data : Buffer.from(String(data), "utf8");
-  const capped = raw.length > MAX_CLIPBOARD_BYTES ? truncateUtf8(raw, MAX_CLIPBOARD_BYTES) : raw;
-  const buf = Buffer.allocUnsafe(8 + capped.length);
+  const latin1 = utf8ToLatin1(data, MAX_CLIPBOARD_BYTES);
+  const buf = Buffer.allocUnsafe(8 + latin1.length);
   buf[0] = 6; // ClientCutText
   buf[1] = 0;
   buf[2] = 0;
   buf[3] = 0;
-  buf.writeUInt32BE(capped.length, 4);
-  if (capped.length > 0) capped.copy(buf, 8);
+  buf.writeUInt32BE(latin1.length, 4);
+  if (latin1.length > 0) latin1.copy(buf, 8);
   return buf;
+}
+
+export function encodeRfbExtendedClipboard(body) {
+  const buf = Buffer.allocUnsafe(8 + body.length);
+  buf[0] = 6; // ClientCutText (extended when length < 0)
+  buf[1] = 0;
+  buf[2] = 0;
+  buf[3] = 0;
+  buf.writeInt32BE(-body.length, 4);
+  if (body.length > 0) body.copy(buf, 8);
+  return buf;
+}
+
+export function encodeRfbExtendedClipboardCaps() {
+  const body = Buffer.allocUnsafe(8);
+  const flags =
+    (EXT_CLIP_ACTION_CAPS |
+      EXT_CLIP_ACTION_REQUEST |
+      EXT_CLIP_ACTION_PEEK |
+      EXT_CLIP_ACTION_NOTIFY |
+      EXT_CLIP_ACTION_PROVIDE |
+      EXT_CLIP_FORMAT_TEXT) >>>
+    0;
+  body.writeUInt32BE(flags, 0);
+  // 0 = request Notify/Request handshake rather than unsolicited Provide
+  body.writeUInt32BE(0, 4);
+  return encodeRfbExtendedClipboard(body);
+}
+
+export function encodeRfbExtendedClipboardNotify(formats) {
+  const body = Buffer.allocUnsafe(4);
+  body.writeUInt32BE((EXT_CLIP_ACTION_NOTIFY | (formats & 0xffff)) >>> 0, 0);
+  return encodeRfbExtendedClipboard(body);
+}
+
+export function encodeRfbExtendedClipboardRequest(formats) {
+  const body = Buffer.allocUnsafe(4);
+  body.writeUInt32BE((EXT_CLIP_ACTION_REQUEST | (formats & 0xffff)) >>> 0, 0);
+  return encodeRfbExtendedClipboard(body);
+}
+
+export function encodeRfbExtendedClipboardProvide(data) {
+  const str = Buffer.isBuffer(data) ? data.toString("utf8") : String(data);
+  const normalized = str.replace(/\r\n|\r|\n/g, "\r\n");
+  const textBytes = truncateUtf8(Buffer.from(normalized, "utf8"), MAX_CLIPBOARD_BYTES);
+  const uncompressed = Buffer.allocUnsafe(4 + textBytes.length + 1);
+  uncompressed.writeUInt32BE(textBytes.length + 1, 0);
+  textBytes.copy(uncompressed, 4);
+  uncompressed[4 + textBytes.length] = 0;
+  const deflated = zlib.deflateSync(uncompressed);
+  const body = Buffer.allocUnsafe(4 + deflated.length);
+  body.writeUInt32BE((EXT_CLIP_ACTION_PROVIDE | EXT_CLIP_FORMAT_TEXT) >>> 0, 0);
+  deflated.copy(body, 4);
+  return encodeRfbExtendedClipboard(body);
 }
 
 /**
  * Persistent local RFB 3.8 client to Xvnc (:5901) used by the control port (:5904).
- * Negotiates SecurityTypes=None, sets ClientInit shared=1, NEVER sends FramebufferUpdateRequest
+ * Negotiates SecurityTypes=None, sets ClientInit shared=1, advertises ExtendedClipboard UTF-8
+ * (with Latin-1 fallback for legacy RFB 3.8 servers), NEVER sends FramebufferUpdateRequest
  * (so Xvnc sends 0 pixels), forwards PointerEvent/KeyEvent/ClientCutText, and relays ServerCutText.
  */
 export class RfbClient {
@@ -405,6 +500,10 @@ export class RfbClient {
     this.pending = [];
     this.reconnectTimer = null;
     this.backoff = reconnectDelayMs;
+    this.extClipEnabled = false;
+    this.extClipServerFormats = 0;
+    this.extClipServerActions = 0;
+    this.localClipboardText = null;
   }
 
   start() {
@@ -415,6 +514,10 @@ export class RfbClient {
   close() {
     this.closed = true;
     this.ready = false;
+    this.extClipEnabled = false;
+    this.extClipServerFormats = 0;
+    this.extClipServerActions = 0;
+    this.localClipboardText = null;
     this.pending = [];
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer);
@@ -435,7 +538,19 @@ export class RfbClient {
   }
 
   sendClipboard(data) {
-    this._send(encodeRfbClientCutText(data));
+    const text = Buffer.isBuffer(data) ? data.toString("utf8") : String(data);
+    this.localClipboardText = text;
+    if (this.extClipEnabled && (this.extClipServerFormats & EXT_CLIP_FORMAT_TEXT) !== 0) {
+      if ((this.extClipServerActions & EXT_CLIP_ACTION_NOTIFY) !== 0) {
+        this._send(encodeRfbExtendedClipboardNotify(EXT_CLIP_FORMAT_TEXT));
+        return;
+      }
+      if ((this.extClipServerActions & EXT_CLIP_ACTION_PROVIDE) !== 0) {
+        this._send(encodeRfbExtendedClipboardProvide(text));
+        return;
+      }
+    }
+    this._send(encodeRfbClientCutText(text));
   }
 
   _send(msg) {
@@ -452,6 +567,9 @@ export class RfbClient {
     if (this.closed) return;
     this.state = "version";
     this.ready = false;
+    this.extClipEnabled = false;
+    this.extClipServerFormats = 0;
+    this.extClipServerActions = 0;
     this.buf = Buffer.alloc(0);
     const sock = net.connect(this.port, this.host);
     this.socket = sock;
@@ -462,6 +580,9 @@ export class RfbClient {
       if (this.socket === sock) {
         this.socket = null;
         this.ready = false;
+        this.extClipEnabled = false;
+        this.extClipServerFormats = 0;
+        this.extClipServerActions = 0;
         this.state = "idle";
         this.buf = Buffer.alloc(0);
         this._scheduleReconnect();
@@ -478,6 +599,84 @@ export class RfbClient {
       this._connect();
     }, delay);
     if (this.reconnectTimer.unref) this.reconnectTimer.unref();
+  }
+
+  _handleExtendedClipboard(sock, body) {
+    if (body.length < 4) return;
+    const flags = body.readUInt32BE(0);
+    const formats = flags & 0xffff;
+    const actions = (flags & 0xff000000) >>> 0;
+
+    if ((actions & EXT_CLIP_ACTION_CAPS) !== 0) {
+      let formatCount = 0;
+      for (let i = 0; i <= 15; i++) {
+        if ((formats & (1 << i)) !== 0) formatCount++;
+      }
+      if (body.length < 4 + formatCount * 4) return;
+      this.extClipServerFormats = formats;
+      this.extClipServerActions = actions;
+      this.extClipEnabled = (formats & EXT_CLIP_FORMAT_TEXT) !== 0;
+      if (!sock.destroyed && sock.writable) {
+        sock.write(encodeRfbExtendedClipboardCaps());
+      }
+    } else if (actions === EXT_CLIP_ACTION_REQUEST) {
+      if (
+        (formats & EXT_CLIP_FORMAT_TEXT) !== 0 &&
+        this.localClipboardText !== null &&
+        (this.extClipServerActions & EXT_CLIP_ACTION_PROVIDE) !== 0 &&
+        !sock.destroyed &&
+        sock.writable
+      ) {
+        sock.write(encodeRfbExtendedClipboardProvide(this.localClipboardText));
+      }
+    } else if (actions === EXT_CLIP_ACTION_PEEK) {
+      if ((this.extClipServerActions & EXT_CLIP_ACTION_NOTIFY) !== 0 && !sock.destroyed && sock.writable) {
+        sock.write(
+          encodeRfbExtendedClipboardNotify(this.localClipboardText !== null ? EXT_CLIP_FORMAT_TEXT : 0),
+        );
+      }
+    } else if (actions === EXT_CLIP_ACTION_NOTIFY) {
+      if (
+        (formats & EXT_CLIP_FORMAT_TEXT) !== 0 &&
+        (this.extClipServerActions & EXT_CLIP_ACTION_REQUEST) !== 0 &&
+        !sock.destroyed &&
+        sock.writable
+      ) {
+        sock.write(encodeRfbExtendedClipboardRequest(EXT_CLIP_FORMAT_TEXT));
+      }
+    } else if (actions === EXT_CLIP_ACTION_PROVIDE) {
+      if ((formats & EXT_CLIP_FORMAT_TEXT) === 0) return;
+      let inflated;
+      try {
+        inflated = zlib.inflateSync(body.subarray(4), { maxOutputLength: MAX_RFB_CUT_TEXT_BYTES });
+      } catch {
+        return;
+      }
+      let offset = 0;
+      let textSlice = null;
+      for (let i = 0; i <= 15; i++) {
+        const format = 1 << i;
+        if ((formats & format) === 0) continue;
+        if (offset + 4 > inflated.length) break;
+        const size = inflated.readUInt32BE(offset);
+        offset += 4;
+        if (offset + size > inflated.length) break;
+        if (format === EXT_CLIP_FORMAT_TEXT) {
+          textSlice = inflated.subarray(offset, offset + size);
+          break;
+        }
+        offset += size;
+      }
+      if (textSlice !== null) {
+        if (textSlice.length > 0 && textSlice[textSlice.length - 1] === 0) {
+          textSlice = textSlice.subarray(0, textSlice.length - 1);
+        }
+        const text = textSlice.toString("utf8").replace(/\r\n/g, "\n");
+        const capped = truncateUtf8(Buffer.from(text, "utf8"), MAX_CLIPBOARD_BYTES);
+        this.localClipboardText = null;
+        this.onClipboard(capped);
+      }
+    }
   }
 
   _onData(sock, chunk) {
@@ -532,6 +731,8 @@ export class RfbClient {
         this.state = "ready";
         this.ready = true;
         this.backoff = this.reconnectDelayMs;
+        // Advertise ExtendedClipboard (UTF-8) without ever requesting framebuffer updates.
+        sock.write(encodeRfbSetEncodings([RFB_PSEUDO_EXTENDED_CLIPBOARD]));
         if (this.pending.length > 0) {
           const queued = this.pending;
           this.pending = [];
@@ -544,18 +745,30 @@ export class RfbClient {
           // Bell (1 byte)
           this.buf = Buffer.from(this.buf.subarray(1));
         } else if (type === 3) {
-          // ServerCutText: [u8 3][3 pad][u32be length][text]
+          // ServerCutText: [u8 3][3 pad][i32be length][body]
+          // length >= 0: legacy RFB 3.8 Latin-1 text; length < 0: ExtendedClipboard payload.
           if (this.buf.length < 8) return;
-          const textLen = this.buf.readUInt32BE(4);
-          if (textLen > MAX_RFB_CUT_TEXT_BYTES) {
-            sock.destroy();
-            return;
+          const signedLen = this.buf.readInt32BE(4);
+          if (signedLen >= 0) {
+            if (signedLen > MAX_RFB_CUT_TEXT_BYTES) {
+              sock.destroy();
+              return;
+            }
+            if (this.buf.length < 8 + signedLen) return;
+            const raw = Buffer.from(this.buf.subarray(8, 8 + signedLen));
+            this.buf = Buffer.from(this.buf.subarray(8 + signedLen));
+            this.onClipboard(latin1ToUtf8(raw, MAX_CLIPBOARD_BYTES));
+          } else {
+            const extLen = -signedLen;
+            if (extLen < 4 || extLen > MAX_RFB_CUT_TEXT_BYTES) {
+              sock.destroy();
+              return;
+            }
+            if (this.buf.length < 8 + extLen) return;
+            const body = Buffer.from(this.buf.subarray(8, 8 + extLen));
+            this.buf = Buffer.from(this.buf.subarray(8 + extLen));
+            this._handleExtendedClipboard(sock, body);
           }
-          if (this.buf.length < 8 + textLen) return;
-          const text = Buffer.from(this.buf.subarray(8, 8 + textLen));
-          this.buf = Buffer.from(this.buf.subarray(8 + textLen));
-          const capped = text.length > MAX_CLIPBOARD_BYTES ? truncateUtf8(text, MAX_CLIPBOARD_BYTES) : text;
-          this.onClipboard(capped);
         } else if (type === 1) {
           // SetColourMapEntries: [u8 1][u8 pad][u16be first][u16be num][num * 6 bytes]
           if (this.buf.length < 6) return;
@@ -592,7 +805,9 @@ export function createStreamBridge(options = {}) {
   const fps = options.fps ?? 60;
   const display = normalizeDisplay(options.display ?? process.env.DISPLAY ?? ":1.0");
   const backpressureBytes = options.backpressureBytes ?? BACKPRESSURE_BYTES;
+  const maxStalledBytes = options.maxStalledBytes ?? backpressureBytes * 4;
   const killTimeoutMs = options.killTimeoutMs ?? 2000;
+  const closeKillTimeoutMs = options.closeKillTimeoutMs ?? Math.min(killTimeoutMs, 1000);
   const restartDelayMs = options.restartDelayMs ?? 500;
   const spawnEncoder =
     options.spawnEncoder ??
@@ -602,9 +817,10 @@ export function createStreamBridge(options = {}) {
   const clients = new Set();
   let closed = false;
   let encoder = null;
-  let encoderBaseUs = 0n;
+  const bridgeBaseUs = nowUs();
+  let lastPtsUs = 0n;
   let restartTimer = null;
-  const stoppingTimers = new Set();
+  const stoppingEntries = new Set();
 
   const assembler = new AccessUnitAssembler(({ data, isKeyframe }) => {
     broadcastAu(data, isKeyframe);
@@ -636,8 +852,26 @@ export function createStreamBridge(options = {}) {
   }
 
   function currentPtsUs() {
-    const delta = nowUs() - encoderBaseUs;
-    return delta >= 0n ? delta : 0n;
+    const delta = nowUs() - bridgeBaseUs;
+    const candidate = delta >= 0n ? delta : 0n;
+    if (candidate < lastPtsUs) {
+      return lastPtsUs;
+    }
+    lastPtsUs = candidate;
+    return candidate;
+  }
+
+  function isClientBackpressured(client) {
+    const queued = client.socket.writableLength;
+    if (queued > maxStalledBytes) {
+      client.socket.destroy();
+      return true;
+    }
+    if (queued > backpressureBytes) {
+      client.dropUntilIdr = true;
+      return true;
+    }
+    return false;
   }
 
   function broadcastAu(annexB, isKeyframe) {
@@ -646,15 +880,17 @@ export function createStreamBridge(options = {}) {
     for (const client of clients) {
       if (client.paused || client.socket.destroyed || !client.socket.writable) continue;
       if (isKeyframe) {
+        if (isClientBackpressured(client)) continue;
         client.awaitingKeyframe = false;
         client.dropUntilIdr = false;
         client.socket.write(frame);
       } else {
-        if (client.awaitingKeyframe || client.dropUntilIdr) continue;
-        if (client.socket.writableLength > backpressureBytes) {
-          client.dropUntilIdr = true;
+        if (client.socket.writableLength > maxStalledBytes) {
+          client.socket.destroy();
           continue;
         }
+        if (client.awaitingKeyframe || client.dropUntilIdr) continue;
+        if (isClientBackpressured(client)) continue;
         client.socket.write(frame);
       }
     }
@@ -664,6 +900,9 @@ export function createStreamBridge(options = {}) {
     if (!assembler.lastKeyframeAu || client.paused || client.socket.destroyed || !client.socket.writable) {
       return false;
     }
+    if (isClientBackpressured(client)) {
+      return false;
+    }
     const frame = encodeVideoAu({
       ptsUs: currentPtsUs(),
       isKeyframe: true,
@@ -671,8 +910,12 @@ export function createStreamBridge(options = {}) {
       height,
       annexB: assembler.lastKeyframeAu,
     });
-    client.awaitingKeyframe = false;
-    client.dropUntilIdr = false;
+    if (!assembler.hasNonKeyframeSinceIdr) {
+      client.awaitingKeyframe = false;
+      client.dropUntilIdr = false;
+    } else {
+      client.awaitingKeyframe = true;
+    }
     client.socket.write(frame);
     return true;
   }
@@ -684,7 +927,6 @@ export function createStreamBridge(options = {}) {
       restartTimer = null;
     }
     assembler.reset();
-    encoderBaseUs = nowUs();
     const args = buildFfmpegArgs({ display, width, height, fps });
     const proc = spawnEncoder(args);
     encoder = proc;
@@ -714,7 +956,7 @@ export function createStreamBridge(options = {}) {
     proc.on("error", onEnd);
   }
 
-  function stopEncoder() {
+  function stopEncoder(timeoutMs = killTimeoutMs, { refTimer = false } = {}) {
     if (restartTimer) {
       clearTimeout(restartTimer);
       restartTimer = null;
@@ -723,27 +965,63 @@ export function createStreamBridge(options = {}) {
     if (!proc) return;
     encoder = null;
     assembler.reset();
-    let exited = false;
-    const done = () => {
-      exited = true;
-      clearTimeout(killTimer);
-      stoppingTimers.delete(killTimer);
+
+    let settled = false;
+    let keepRef = refTimer;
+    let killTimer = null;
+    let resolveDone = null;
+    const donePromise = new Promise((resolve) => {
+      resolveDone = resolve;
+    });
+
+    const cleanup = () => {
+      if (settled) return;
+      settled = true;
+      if (killTimer) {
+        clearTimeout(killTimer);
+        killTimer = null;
+      }
+      proc.removeListener("exit", cleanup);
+      proc.removeListener("error", cleanup);
+      stoppingEntries.delete(entry);
+      resolveDone();
     };
-    proc.once("exit", done);
-    proc.once("error", done);
+
+    const forceKill = () => {
+      if (settled) return;
+      if (killTimer) {
+        clearTimeout(killTimer);
+        killTimer = null;
+      }
+      try {
+        proc.kill("SIGKILL");
+      } catch {}
+      const finalTimer = setTimeout(cleanup, 50);
+      if (!keepRef && finalTimer.unref) finalTimer.unref();
+      killTimer = finalTimer;
+    };
+
+    const entry = {
+      donePromise,
+      ensureDeadline(maxMs) {
+        if (settled) return;
+        keepRef = true;
+        if (killTimer) clearTimeout(killTimer);
+        killTimer = setTimeout(forceKill, maxMs);
+      },
+    };
+    stoppingEntries.add(entry);
+
+    proc.once("exit", cleanup);
+    proc.once("error", cleanup);
     try {
       proc.kill("SIGTERM");
-    } catch {}
-    const killTimer = setTimeout(() => {
-      stoppingTimers.delete(killTimer);
-      if (!exited) {
-        try {
-          proc.kill("SIGKILL");
-        } catch {}
-      }
-    }, killTimeoutMs);
-    if (killTimer.unref) killTimer.unref();
-    stoppingTimers.add(killTimer);
+    } catch {
+      cleanup();
+      return;
+    }
+    killTimer = setTimeout(forceKill, timeoutMs);
+    if (!keepRef && killTimer.unref) killTimer.unref();
   }
 
   function syncEncoder() {
@@ -842,6 +1120,31 @@ export function createStreamBridge(options = {}) {
   const viewServer = net.createServer((socket) => handleConnection(socket, false));
   const controlServer = net.createServer((socket) => handleConnection(socket, true));
 
+  function listenServer(server, port, host, label) {
+    return new Promise((resolve, reject) => {
+      const onError = (err) => {
+        server.removeListener("listening", onListening);
+        reject(err);
+      };
+      const onListening = () => {
+        server.removeListener("error", onError);
+        server.on("error", (err) => {
+          console.error(`stream-bridge: ${label} server error:`, err?.message || err);
+        });
+        resolve();
+      };
+      server.once("error", onError);
+      server.once("listening", onListening);
+      server.listen(port, host);
+    });
+  }
+
+  function closeServerIfListening(server) {
+    return server.listening
+      ? new Promise((resolve) => server.close(() => resolve()))
+      : Promise.resolve();
+  }
+
   return {
     viewServer,
     controlServer,
@@ -859,29 +1162,34 @@ export function createStreamBridge(options = {}) {
       if (!doorIp) {
         throw new Error("stream-bridge: DOOR_IP must be configured");
       }
-      await Promise.all([
-        new Promise((resolve, reject) => {
-          viewServer.once("error", reject);
-          viewServer.listen(viewPort, boxIp, () => resolve());
-        }),
-        new Promise((resolve, reject) => {
-          controlServer.once("error", reject);
-          controlServer.listen(controlPort, boxIp, () => resolve());
-        }),
+      const results = await Promise.allSettled([
+        listenServer(viewServer, viewPort, boxIp, "view"),
+        listenServer(controlServer, controlPort, boxIp, "control"),
       ]);
+      const failed = results.find((r) => r.status === "rejected");
+      if (failed) {
+        await Promise.all([
+          closeServerIfListening(viewServer),
+          closeServerIfListening(controlServer),
+        ]);
+        throw failed.reason;
+      }
       rfb?.start();
     },
     async close() {
       closed = true;
-      stopEncoder();
-      for (const t of stoppingTimers) clearTimeout(t);
-      stoppingTimers.clear();
+      stopEncoder(closeKillTimeoutMs, { refTimer: true });
+      for (const entry of stoppingEntries) {
+        entry.ensureDeadline(closeKillTimeoutMs);
+      }
       rfb?.close();
       for (const client of clients) client.socket.destroy();
       clients.clear();
+      const pendingStops = Array.from(stoppingEntries, (e) => e.donePromise);
       await Promise.all([
-        new Promise((resolve) => viewServer.close(() => resolve())),
-        new Promise((resolve) => controlServer.close(() => resolve())),
+        ...pendingStops,
+        closeServerIfListening(viewServer),
+        closeServerIfListening(controlServer),
       ]);
     },
   };
