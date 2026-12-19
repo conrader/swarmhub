@@ -451,6 +451,13 @@ fn apply_account_auth(
             if cfg!(target_os = "macos") {
                 let home = crate::ai_accounts::agy_real_home().ok()?;
                 crate::ai_accounts::prepare_agy_home(dir, &home).ok()?;
+                command.env("SWARMHUB_AGY_REAL_HOME", &home);
+                if let Some(state_home) = crate::ai_accounts::agy_shadow_xdg_state_home(
+                    &home,
+                    std::env::var_os("XDG_STATE_HOME").as_deref(),
+                ) {
+                    command.env("XDG_STATE_HOME", state_home);
+                }
             } else {
                 let mut mount = crate::ai_accounts::agy_mount(dir).ok()??;
                 mount

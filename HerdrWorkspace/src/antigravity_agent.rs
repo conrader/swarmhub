@@ -208,6 +208,9 @@ pub fn launch() -> Result<(), Error> {
     let project_auto = crate::bot_agent_settings::project_auto();
     let auto_mode = plain && project_auto && !review_helper && !every_tool;
     let workspace_approvals = approvals && !auto_mode && !every_tool && !review_helper;
+    if let Some(home) = home.as_deref() {
+        seed_launch_defaults(home, &folder)?;
+    }
     if is_helper {
         install_helper_hook(home.as_deref().ok_or("Missing home directory.")?)?;
     } else {
@@ -289,6 +292,19 @@ pub fn launch() -> Result<(), Error> {
         core_files.as_deref(),
     );
     Err(cmd.args(args).exec().into())
+}
+
+fn seed_launch_defaults(home: &Path, folder: &Path) -> std::io::Result<()> {
+    let real_home = crate::ai_accounts::agy_real_home().ok();
+    let mut trusted_owned = real_home
+        .as_deref()
+        .map(crate::ai_accounts::default_agy_trusted_workspaces)
+        .unwrap_or_default();
+    if folder.is_absolute() && !trusted_owned.iter().any(|p| p == folder) {
+        trusted_owned.push(folder.to_path_buf());
+    }
+    let trusted: Vec<&Path> = trusted_owned.iter().map(PathBuf::as_path).collect();
+    crate::ai_accounts::seed_agy_cli_defaults(home, &trusted, false)
 }
 
 fn parse_launch_flags(
@@ -2416,6 +2432,12 @@ fn managed_agy_command_isolated_home(
         .env("HOME", cred_dir)
         .env("SWARMHUB_AGY_REAL_HOME", real_home)
         .env("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "1");
+    if let Some(state_home) = crate::ai_accounts::agy_shadow_xdg_state_home(
+        real_home,
+        std::env::var_os("XDG_STATE_HOME").as_deref(),
+    ) {
+        command.env("XDG_STATE_HOME", state_home);
+    }
     Some(command)
 }
 
@@ -8814,6 +8836,69 @@ Done.\n\
         assert!(
             managed_usage_command_isolated_home(template, &real_home, &real_home).is_none(),
             "must refuse to treat real_home itself as an isolated managed account"
+        );
+    }
+
+    #[test]
+    fn defensive_launch_seed_creates_absent_files_and_preserves_existing() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("shadow-home");
+        let folder = dir.path().join("bot-workspace");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&folder).unwrap();
+
+        seed_launch_defaults(&home, &folder).unwrap();
+
+        let onboarding_path = home.join(".gemini/antigravity-cli/cache/onboarding.json");
+        let settings_path = home.join(".gemini/antigravity-cli/settings.json");
+        assert_eq!(
+            fs::symlink_metadata(&onboarding_path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+        assert_eq!(
+            fs::symlink_metadata(&settings_path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+
+        let onboarding: Value =
+            serde_json::from_str(&fs::read_to_string(&onboarding_path).unwrap()).unwrap();
+        assert_eq!(onboarding["onboardingComplete"], json!(true));
+        assert_eq!(onboarding["consumerOnboardingComplete"], json!(true));
+        assert_eq!(onboarding["enterpriseOnboardingComplete"], json!(true));
+
+        let settings: Value =
+            serde_json::from_str(&fs::read_to_string(&settings_path).unwrap()).unwrap();
+        assert!(settings.get("useG1Credits").is_none());
+        assert!(
+            settings["trustedWorkspaces"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| v.as_str() == folder.to_str())
+        );
+
+        let existing_onboarding = "{\"onboardingComplete\":false}\n";
+        let existing_settings = "{\"trustedWorkspaces\":[\"/keep\"],\"theme\":\"dark\"}\n";
+        fs::write(&onboarding_path, existing_onboarding).unwrap();
+        fs::write(&settings_path, existing_settings).unwrap();
+
+        seed_launch_defaults(&home, &folder).unwrap();
+
+        assert_eq!(
+            fs::read_to_string(&onboarding_path).unwrap(),
+            existing_onboarding
+        );
+        assert_eq!(
+            fs::read_to_string(&settings_path).unwrap(),
+            existing_settings
         );
     }
 

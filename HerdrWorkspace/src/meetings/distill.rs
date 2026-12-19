@@ -241,6 +241,12 @@ fn cli_prompt_command_with_agy_root(
                 crate::ai_accounts::prepare_agy_home(root, &home)
                     .map_err(|e| format!("managed Antigravity home error: {e}"))?;
                 cmd.env("SWARMHUB_AGY_REAL_HOME", &home);
+                if let Some(state_home) = crate::ai_accounts::agy_shadow_xdg_state_home(
+                    &home,
+                    std::env::var_os("XDG_STATE_HOME").as_deref(),
+                ) {
+                    cmd.env("XDG_STATE_HOME", state_home);
+                }
             } else if let Some(mut mount) = crate::ai_accounts::agy_mount(root)
                 .map_err(|e| format!("managed Antigravity mount error: {e}"))?
             {
