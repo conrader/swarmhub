@@ -2685,14 +2685,14 @@ fn resolve_bot_grant(
 }
 
 fn attach_reconnecting_status(mut payload: Value, grant: &ResolvedGrant) -> String {
-    if grant.account_status == "reconnecting"
-        && let Some(obj) = payload.as_object_mut()
-    {
-        obj.insert("status".into(), json!("reconnecting"));
-        obj.insert(
-            "note".into(),
-            json!("Account is temporarily reconnecting; serving cached SQLite history."),
-        );
+    if grant.account_status == "reconnecting" {
+        if let Some(obj) = payload.as_object_mut() {
+            obj.insert("status".into(), json!("reconnecting"));
+            obj.insert(
+                "note".into(),
+                json!("Account is temporarily reconnecting; serving cached SQLite history."),
+            );
+        }
     }
     payload.to_string()
 }
