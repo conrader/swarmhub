@@ -5,7 +5,7 @@
 //!   default `http://127.0.0.1:11434/api/embed`; `off`/`none`/`disabled`/`false` disables).
 //! - Rejects any non-local / non-Tailscale URL (zero PAYG cloud APIs).
 //! - NEVER sends `keep_alive` to Ollama (preserves `OLLAMA_KEEP_ALIVE=20m`).
-//! - Max concurrency = 1, bounded batch size (`<= 32` chunks, default `24`).
+//! - Max concurrency = 1, bounded batch size (`<= 6` chunks, default `4`, `<= ~6,000` chars).
 //! - Immediately yields when any foreground `memory_search` query is active.
 //! - Exponential backoff when embed server is unreachable; FTS5-only stays 100% live.
 
@@ -42,11 +42,17 @@ pub(crate) const DEFAULT_QUERY_TIMEOUT: Duration = Duration::from_millis(1500);
 const MIN_QUERY_TIMEOUT_MS: u64 = 200;
 const MAX_QUERY_TIMEOUT_MS: u64 = 15_000;
 
-/// Bounded batch sizing (`8..=16`, default `12`, concurrency = 1) for shared CPU mutex safety.
-pub(crate) const DEFAULT_BATCH_CHUNKS: usize = 12;
-pub(crate) const MAX_BATCH_CHUNKS: usize = 16;
+/// Bounded batch sizing (`1..=6` chunks, default `4`, `<= ~6,000` chars, concurrency = 1) so an
+/// in-flight batch on `mini-m4` Ollama (`-np 1`) completes in ~350–500ms instead of queueing
+/// foreground `memory_search` queries for seconds during backfill drain.
+pub(crate) const DEFAULT_BATCH_CHUNKS: usize = 4;
+pub(crate) const MAX_BATCH_CHUNKS: usize = 6;
+pub(crate) const MAX_BATCH_CHARS: usize = 6_000;
 pub(crate) const MIN_WARM_FLUSH_CHUNKS: usize = 12;
 pub(crate) const EPISODIC_INDEX_EMBED_TIMEOUT: Duration = Duration::from_secs(20);
+/// Enforce the per-bot `<= 32 MiB` storage cap every N committed embed batches per bot (and at
+/// drain completion) rather than scanning all episodes inside every 4-chunk write transaction.
+pub(crate) const STORAGE_CAP_ENFORCE_EVERY_N_BATCHES: u64 = 10;
 
 const DRAIN_INTERVAL: Duration = Duration::from_secs(5 * 60);
 const BACKLOG_PACE_DELAY: Duration = Duration::from_millis(300);
@@ -60,6 +66,8 @@ static ACTIVE_FOREGROUND_QUERIES: AtomicUsize = AtomicUsize::new(0);
 static PENDING_EPISODES_HINT: AtomicUsize = AtomicUsize::new(0);
 static WORKER_NOTIFY: OnceLock<Notify> = OnceLock::new();
 static WORKER_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+static BOT_STORAGE_CAP_COUNTERS: OnceLock<std::sync::Mutex<std::collections::HashMap<String, u64>>> =
+    OnceLock::new();
 
 fn worker_notify() -> &'static Notify {
     WORKER_NOTIFY.get_or_init(Notify::new)
@@ -67,6 +75,46 @@ fn worker_notify() -> &'static Notify {
 
 fn worker_lock() -> &'static Mutex<()> {
     WORKER_LOCK.get_or_init(|| Mutex::new(()))
+}
+
+fn bot_storage_cap_counters() -> &'static std::sync::Mutex<std::collections::HashMap<String, u64>> {
+    BOT_STORAGE_CAP_COUNTERS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+/// Inspects whether `ingest::enforce_bot_storage_cap` should run for `bot_id` on the current
+/// batch without mutating `BOT_STORAGE_CAP_COUNTERS` (so a rolled-back transaction leaves the
+/// counter untouched). Call `record_storage_cap_batch_committed` only after `tx.commit()` succeeds.
+pub(crate) fn should_enforce_storage_cap_for_bot(bot_id: &str, force_on_drain_end: bool) -> bool {
+    if force_on_drain_end {
+        return true;
+    }
+    let Ok(map) = bot_storage_cap_counters().lock() else {
+        return true;
+    };
+    let current = map.get(bot_id).copied().unwrap_or(0);
+    current.saturating_add(1) >= STORAGE_CAP_ENFORCE_EVERY_N_BATCHES
+}
+
+/// Updates `BOT_STORAGE_CAP_COUNTERS` after a batch transaction commits.
+/// When the storage cap was enforced (or the bot's drain ended), removes `bot_id` from the map
+/// so idle or deleted bot keys are not retained indefinitely; otherwise increments its counter.
+pub(crate) fn record_storage_cap_batch_committed(bot_id: &str, enforced_or_drain_end: bool) {
+    let Ok(mut map) = bot_storage_cap_counters().lock() else {
+        return;
+    };
+    if enforced_or_drain_end {
+        map.remove(bot_id);
+    } else {
+        let count = map.entry(bot_id.to_owned()).or_insert(0);
+        *count = count.saturating_add(1);
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn reset_storage_cap_counter_for_bot(bot_id: &str) {
+    if let Ok(mut map) = bot_storage_cap_counters().lock() {
+        map.remove(bot_id);
+    }
 }
 
 /// RAII guard tracking active foreground `memory_search` queries so the background embedder yields.
@@ -247,6 +295,7 @@ fn prepare_pending_batch(
         .collect::<rusqlite::Result<Vec<_>>>()?;
 
     let mut chunks = Vec::new();
+    let mut batch_chars = 0usize;
     let mut ready_episode_ids = Vec::new();
     let mut secret_episode_ids = Vec::new();
 
@@ -265,11 +314,13 @@ fn prepare_pending_batch(
             ready_episode_ids.push(ep_id);
             continue;
         }
-        // Keep episodes intact within a single batch unless a single episode alone exceeds max_chunks.
+        // Keep episodes intact within a single batch unless a single episode alone exceeds
+        // `max_chunks` or `MAX_BATCH_CHARS` (always allowing at least 1 chunk/episode).
         if !chunks.is_empty() && chunks.len() + raw_chunks.len() > max_chunks {
             break;
         }
         let mut ep_chunks = Vec::with_capacity(raw_chunks.len());
+        let mut ep_chars = 0usize;
         let mut ep_has_secret = false;
         for (idx, rc) in raw_chunks.into_iter().enumerate() {
             let slice = body.get(rc.byte_start..rc.byte_end).unwrap_or("").trim();
@@ -282,6 +333,7 @@ fn prepare_pending_batch(
             }
             let embed_text = format!("{} ({}) > {}\n\n{}", title.trim(), kind, rc.heading.trim(), slice);
             let input_hash = chunker::chunk_input_hash(model, &embed_text);
+            ep_chars += embed_text.chars().count();
             ep_chunks.push(PreparedChunk {
                 episode_id: ep_id,
                 bot_id: bot_id.clone(),
@@ -296,9 +348,17 @@ fn prepare_pending_batch(
             secret_episode_ids.push(ep_id);
             continue;
         }
+        if !chunks.is_empty()
+            && !ep_chunks.is_empty()
+            && (chunks.len() + ep_chunks.len() > max_chunks
+                || batch_chars + ep_chars > MAX_BATCH_CHARS)
+        {
+            break;
+        }
+        batch_chars += ep_chars;
         ready_episode_ids.push(ep_id);
         chunks.extend(ep_chunks);
-        if chunks.len() >= max_chunks {
+        if chunks.len() >= max_chunks || batch_chars >= MAX_BATCH_CHARS {
             break;
         }
     }
@@ -502,15 +562,28 @@ pub(crate) async fn drain_one_batch(
                     committed_episodes += 1;
                 }
             }
+            let mut bot_cap_outcomes: Vec<(String, bool)> = Vec::with_capacity(touched_bots.len());
             for bot_id in &touched_bots {
-                let _ = ingest::enforce_bot_storage_cap(&tx, bot_id, max_bot_bytes);
+                let bot_has_pending: bool = tx
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM bot_episodes WHERE bot_id = ?1 AND embed_state = 'pending' AND archived_ms IS NULL)",
+                        [bot_id.as_str()],
+                        |r| r.get(0),
+                    )
+                    .unwrap_or(false);
+                let enforced = should_enforce_storage_cap_for_bot(bot_id, !bot_has_pending);
+                if enforced {
+                    let _ = ingest::enforce_bot_storage_cap(&tx, bot_id, max_bot_bytes);
+                }
+                bot_cap_outcomes.push((bot_id.clone(), enforced));
             }
             tx.commit()
                 .map_err(|e| format!("Failed to commit episodic vectors: {e}"))?;
-            for bot_id in &touched_bots {
+            for (bot_id, enforced) in &bot_cap_outcomes {
+                record_storage_cap_batch_committed(bot_id, *enforced);
                 search::invalidate_bot_cache(bot_id);
             }
-            let has_more = pending_count(&db).unwrap_or(0) > 0;
+            let has_more = has_pending_episodes(&db).unwrap_or(false);
             Ok((committed_episodes, committed_chunks, has_more))
         })
         .await
@@ -524,6 +597,14 @@ pub(crate) async fn drain_one_batch(
         Ordering::AcqRel,
     );
     Ok(stats)
+}
+
+fn has_pending_episodes(db: &Connection) -> rusqlite::Result<bool> {
+    db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM bot_episodes WHERE embed_state = 'pending' AND archived_ms IS NULL)",
+        [],
+        |r| r.get(0),
+    )
 }
 
 fn pending_count(db: &Connection) -> rusqlite::Result<usize> {

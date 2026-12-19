@@ -788,6 +788,17 @@ pub(crate) fn backfill_recent_days(
     }
 
     report.expired_pruned = prune_expired_episodes(db, now_ms, DEFAULT_RETENTION_DAYS)?;
+
+    let inserted = report.turn_pairs_inserted + report.rotations_inserted;
+    if inserted > 0 {
+        if let Err(err) = db.execute(
+            "INSERT INTO bot_episodes_fts(bot_episodes_fts) VALUES('optimize')",
+            [],
+        ) {
+            eprintln!("SwarmHub episodic memory: FTS5 optimize after backfill failed: {err}");
+        }
+    }
+
     Ok(report)
 }
 

@@ -351,7 +351,19 @@ pub(crate) fn tokenize_query(query: &str) -> Vec<String> {
     deduped
 }
 
-fn fts_match_expr(tokens: &[String], joiner: &str) -> Option<String> {
+pub(crate) const RUN_FTS_ARM_SQL: &str = "SELECT e.id
+         FROM bot_episodes_fts f
+         CROSS JOIN bot_episodes e ON e.id = f.rowid
+         WHERE bot_episodes_fts MATCH ?1
+           AND e.bot_id = ?2
+           AND e.archived_ms IS NULL
+           AND e.embed_state != 'skipped_secret'
+           AND (?3 IS NULL OR e.kind = ?3)
+           AND (?4 IS NULL OR e.created_ms >= ?4)
+         ORDER BY bm25(bot_episodes_fts, 0.0, 2.0, 1.0) ASC, e.created_ms DESC
+         LIMIT ?5";
+
+pub(crate) fn fts_match_expr(tokens: &[String], joiner: &str) -> Option<String> {
     if tokens.is_empty() {
         return None;
     }
@@ -359,7 +371,11 @@ fn fts_match_expr(tokens: &[String], joiner: &str) -> Option<String> {
         .iter()
         .map(|t| {
             let escaped = t.replace('"', "\"\"");
-            format!("\"{escaped}\"*")
+            if t.chars().count() >= 3 {
+                format!("\"{escaped}\"*")
+            } else {
+                format!("\"{escaped}\"")
+            }
         })
         .collect();
     Some(parts.join(joiner))
@@ -373,19 +389,10 @@ fn run_fts_arm(
     since_ms: Option<i64>,
     cap: usize,
 ) -> rusqlite::Result<Vec<i64>> {
-    let mut stmt = db.prepare_cached(
-        "SELECT e.id
-         FROM bot_episodes_fts f
-         JOIN bot_episodes e ON e.id = f.rowid
-         WHERE bot_episodes_fts MATCH ?1
-           AND e.bot_id = ?2
-           AND e.archived_ms IS NULL
-           AND e.embed_state != 'skipped_secret'
-           AND (?3 IS NULL OR e.kind = ?3)
-           AND (?4 IS NULL OR e.created_ms >= ?4)
-         ORDER BY bm25(bot_episodes_fts, 0.0, 2.0, 1.0) ASC, e.created_ms DESC
-         LIMIT ?5",
-    )?;
+    // CROSS JOIN forces SQLite (bundled with ENABLE_STAT4 and no sqlite_stat1/stat4 on
+    // bot_episodes) to scan bot_episodes_fts ONCE as the outer loop and probe bot_episodes
+    // by INTEGER PRIMARY KEY (`rowid=?`), preventing join-order inversion.
+    let mut stmt = db.prepare_cached(RUN_FTS_ARM_SQL)?;
     let rows = stmt
         .query_map(
             params![fts_expr, bot_id, kind_sql, since_ms, cap as i64],
@@ -769,4 +776,147 @@ pub(crate) fn search_sync_on_db(
         }
     }
     Ok(hits)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::history::History;
+    use tempfile::TempDir;
+
+    #[test]
+    fn fts_match_expr_omits_prefix_wildcard_for_short_tokens() {
+        let tokens = tokenize_query("mini m4 in 5s Łódź");
+        assert_eq!(tokens, vec!["mini", "m4", "in", "5s", "lódź"]);
+        assert_eq!(
+            fts_match_expr(&tokens, " AND ").as_deref(),
+            Some("\"mini\"* AND \"m4\" AND \"in\" AND \"5s\" AND \"lódź\"*")
+        );
+        assert_eq!(
+            fts_match_expr(&tokens, " OR ").as_deref(),
+            Some("\"mini\"* OR \"m4\" OR \"in\" OR \"5s\" OR \"lódź\"*")
+        );
+        // 3-char boundary keeps `*`; 1-digit and 2-char tokens (including multi-byte UTF-8) stay exact quoted.
+        let boundary = tokenize_query("cpu 4 db ok óź");
+        assert_eq!(boundary, vec!["cpu", "4", "db", "ok", "óź"]);
+        assert_eq!(
+            fts_match_expr(&boundary, " AND ").as_deref(),
+            Some("\"cpu\"* AND \"4\" AND \"db\" AND \"ok\" AND \"óź\"")
+        );
+        assert_eq!(fts_match_expr(&[], " AND "), None);
+    }
+
+    #[test]
+    fn run_fts_arm_query_plan_scans_fts5_outer_and_searches_episodes_by_rowid() {
+        let dir = TempDir::new().expect("tempdir");
+        let history = History::open_at(&dir.path().join("data")).expect("open history");
+        let db = history.db().expect("db");
+
+        for (id, name, agent) in [
+            ("bot-oskar", "Oskar", "reactor-c6a4a9"),
+            ("bot-leon", "Leon", "dmt-801d2d"),
+            ("bot-swarmhub", "SwarmHub", "swarmhub-a65582"),
+        ] {
+            db.execute(
+                "INSERT INTO bots (id, name, agent_name, template, model, instructions, created_ms, updated_ms)
+                 VALUES (?1, ?2, ?3, 'claude', 'sonnet', 'be helpful', 1000, 1000)",
+                params![id, name, agent],
+            )
+            .expect("insert bot");
+        }
+
+        // Populate realistic multi-bot corpus without ANALYZE (matching production where
+        // sqlite_stat1/stat4 has no entries for bot_episodes).
+        let now_ms = 1_750_000_000_000_i64;
+        for i in 0..240_i64 {
+            let bot_id = match i % 3 {
+                0 => "bot-oskar",
+                1 => "bot-leon",
+                _ => "bot-swarmhub",
+            };
+            let kind = if i % 10 == 0 {
+                "rotation_summary"
+            } else {
+                "turn_pair"
+            };
+            let title = if i % 15 == 0 {
+                format!("Mini M4 Ollama latency audit #{i}")
+            } else {
+                format!("Routine release check #{i}")
+            };
+            let body = if i % 15 == 0 {
+                format!(
+                    "Measured memory_search FTS5 query latency on mini m4 host during backfill batch #{i}."
+                )
+            } else {
+                format!(
+                    "Checked workspace queue and confirmed normal status for iteration #{i} across pilot bots."
+                )
+            };
+            ingest::insert_episode(
+                &db,
+                bot_id,
+                kind,
+                None,
+                None,
+                Some("user"),
+                now_ms - i * 60_000,
+                None,
+                &title,
+                &body,
+                crate::episodic_memory::DEFAULT_MAX_BOT_STORAGE_BYTES,
+            )
+            .expect("insert episode");
+        }
+
+        let tokens = tokenize_query("mini m4 latency");
+        let expr = fts_match_expr(&tokens, " AND ").expect("fts expr");
+        assert_eq!(expr, "\"mini\"* AND \"m4\" AND \"latency\"*");
+
+        let explain_sql = format!("EXPLAIN QUERY PLAN {RUN_FTS_ARM_SQL}");
+        let mut stmt = db.prepare(&explain_sql).expect("prepare EXPLAIN QUERY PLAN");
+        let plan_rows: Vec<String> = stmt
+            .query_map(
+                params![expr, "bot-oskar", Option::<&str>::None, Option::<i64>::None, 30_i64],
+                |r| r.get::<_, String>(3),
+            )
+            .expect("query EXPLAIN QUERY PLAN")
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .expect("collect plan");
+
+        eprintln!("EXPLAIN QUERY PLAN for RUN_FTS_ARM_SQL:");
+        for (idx, line) in plan_rows.iter().enumerate() {
+            eprintln!("  [{idx}] {line}");
+        }
+
+        let fts_scan_idx = plan_rows
+            .iter()
+            .position(|line| {
+                let upper = line.to_ascii_uppercase();
+                upper.contains("SCAN F VIRTUAL TABLE") || upper.contains("BOT_EPISODES_FTS")
+            })
+            .unwrap_or_else(|| {
+                panic!("Expected FTS5 outer scan in EXPLAIN QUERY PLAN, got: {plan_rows:?}")
+            });
+        let ep_search_idx = plan_rows
+            .iter()
+            .position(|line| {
+                line.to_ascii_uppercase()
+                    .contains("SEARCH E USING INTEGER PRIMARY KEY")
+            })
+            .unwrap_or_else(|| {
+                panic!(
+                    "Expected INTEGER PRIMARY KEY probe on bot_episodes in EXPLAIN QUERY PLAN, got: {plan_rows:?}"
+                )
+            });
+
+        assert!(
+            fts_scan_idx < ep_search_idx,
+            "Join-order inversion detected! FTS5 scan (idx {fts_scan_idx}) must precede bot_episodes rowid lookup (idx {ep_search_idx}). Plan: {plan_rows:?}"
+        );
+
+        // Verify the query actually executes and returns only bot-oskar's matching rows.
+        let hits = run_fts_arm(&db, "bot-oskar", &expr, None, None, 30).expect("run_fts_arm");
+        assert_eq!(hits.len(), 16, "expected 16 matching bot-oskar episodes (i = 0,15,...,225)");
+    }
 }
