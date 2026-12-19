@@ -433,7 +433,12 @@ struct ComposerModelQuotaBar: View {
                 .chromeProbe("composer_model")
                 .layoutPriority(2)
             Spacer(minLength: 6)
-            quotaControl(projection.quota, popoverQuotas: popoverQuotas)
+            quotaControl(
+                projection.quota,
+                popoverQuotas: popoverQuotas,
+                activeRowID: projection.matchedRow?.id,
+                server: server
+            )
                 .chromeProbe("composer_quota")
                 .layoutPriority(1)
         }
@@ -563,7 +568,9 @@ struct ComposerModelQuotaBar: View {
     @ViewBuilder
     private func quotaControl(
         _ state: ComposerModelQuotaProjection.QuotaState,
-        popoverQuotas: [AIQuota.Row]
+        popoverQuotas: [AIQuota.Row],
+        activeRowID: AIQuota.Row.ID?,
+        server: HerdrServer
     ) -> some View {
         let shape = RoundedRectangle(cornerRadius: 5, style: .continuous)
         let helpText = state.tooltip(hasOtherQuotas: !popoverQuotas.isEmpty)
@@ -585,7 +592,17 @@ struct ComposerModelQuotaBar: View {
                 .accessibilityValue(state.accessibilityValue)
                 .accessibilityIdentifier("composer.quota")
                 .popover(isPresented: $showingQuotaDetails, arrowEdge: .top) {
-                    AIQuotaDetails(quotas: popoverQuotas)
+                    AIQuotaDetails(
+                        quotas: popoverQuotas,
+                        activeRowID: activeRowID,
+                        serverName: server.name,
+                        initialServerLoad: store.herdrPolling.serverLoadByServer[server.id],
+                        fallbackActivity: store.herdrPolling.rosters.rostersByServer[server.id]?.activity(for: server),
+                        refreshServerLoad: { [store, server] in
+                            guard let client = await MainActor.run(body: { try? store.herdrClient(for: server) }) else { return nil }
+                            return try? await client.serverLoad()
+                        }
+                    )
                 }
             }
         } else {

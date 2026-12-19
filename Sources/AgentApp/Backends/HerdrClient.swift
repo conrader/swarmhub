@@ -218,6 +218,8 @@ struct HerdrClient: Sendable {
         var remoteHosts: [String]? = nil
         /// The AI accounts' usage limits this server's agents reported (`AIQuota`); nil from an older server.
         var aiQuota: [AIQuota]? = nil
+        /// Optional live server load telemetry (`ServerLoadSnapshot`); nil from an older server.
+        var serverLoad: ServerLoadSnapshot? = nil
         var codexTurnSteer: Bool? = nil
         var terminalTurnSteer: Bool? = nil
         /// The server takes a steer into an agent's turn in progress that the app did not start (`steerCurrentTurn`).
@@ -485,13 +487,12 @@ struct HerdrClient: Sendable {
         }
     }
 
-    private struct ServerLoad: Decodable {
-        let oneMinuteLoadAverage: Double?
+    func serverLoad() async throws -> ServerLoadSnapshot {
+        try await get("/api/server-load", timeout: 10)
     }
 
     func serverLoadAverage() async throws -> Double? {
-        let reading: ServerLoad = try await get("/api/server-load", timeout: 10)
-        return reading.oneMinuteLoadAverage
+        try await serverLoad().oneMinuteLoadAverage
     }
 
     /// The workspace as the app uses it: an older server still lists the retired Gemini CLI (`HerdrRetiredProgram`).

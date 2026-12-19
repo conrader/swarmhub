@@ -411,13 +411,13 @@ impl Supplier {
 #[derive(Clone, Debug, Serialize)]
 pub(crate) struct Account {
     pub id: String,
-    program: String,
-    label: String,
+    pub program: String,
+    pub label: String,
     pub template_name: String,
     #[serde(skip)]
     pub cred_dir: PathBuf,
     created_ms: i64,
-    sign_in_status: &'static str,
+    pub sign_in_status: &'static str,
 }
 
 fn inventory_status(program: &str, dir: &FilePath) -> &'static str {
@@ -475,6 +475,44 @@ pub(crate) fn template_registered(db: &Connection, template: &str) -> rusqlite::
 
 pub(crate) fn codex_accounts(journal: &FilePath) -> rusqlite::Result<Vec<Account>> {
     accounts(&history::connection(journal)?, CODEX.program)
+}
+
+pub(crate) fn antigravity_accounts(journal: &FilePath) -> rusqlite::Result<Vec<Account>> {
+    accounts(&history::connection(journal)?, ANTIGRAVITY.program)
+}
+
+/// All configured managed accounts across providers, in creation order.
+/// Returns empty when the `ai_accounts` table is absent (minimal unit test DBs).
+pub(crate) fn all_accounts(db: &Connection) -> rusqlite::Result<Vec<Account>> {
+    let mut query = match db.prepare(
+        "SELECT id,program,label,template_name,cred_dir,created_ms FROM ai_accounts ORDER BY created_ms,id",
+    ) {
+        Ok(q) => q,
+        Err(rusqlite::Error::SqliteFailure(_, Some(ref msg))) if msg.contains("no such table") => {
+            return Ok(Vec::new());
+        }
+        Err(err) => return Err(err),
+    };
+    query
+        .query_map([], |row| {
+            let program: String = row.get(1)?;
+            let cred_dir = PathBuf::from(row.get::<_, String>(4)?);
+            let sign_in_status = if program == "opencode" {
+                "unreported"
+            } else {
+                inventory_status(&program, &cred_dir)
+            };
+            Ok(Account {
+                id: row.get(0)?,
+                program,
+                label: row.get(2)?,
+                template_name: row.get(3)?,
+                sign_in_status,
+                cred_dir,
+                created_ms: row.get(5)?,
+            })
+        })?
+        .collect()
 }
 
 pub(crate) async fn add_account_support(inventory: &mut Value) {

@@ -2182,6 +2182,130 @@ pub fn read_usage() -> Result<(), Error> {
     crate::ai_quota::save_antigravity(&journal, &launch, &usage)
 }
 
+const QUOTA_PROBE_STARTUP_DELAY: std::time::Duration = std::time::Duration::from_secs(5);
+const QUOTA_PROBE_EVERY: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+const QUOTA_PROBE_EVERY_MS: i64 = 10 * 60 * 1_000;
+const QUOTA_PROBE_WAIT: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// Proactive zero-token Antigravity quota probe: refreshes both the default Antigravity subscription
+/// and all signed-in managed Antigravity accounts via `agy usage --json` so every connected account
+/// appears in `/api/workspace`'s `ai_quota` even before a bot runs a turn on it.
+pub(crate) fn start_quota_probe(workspace: crate::Workspace) {
+    tokio::spawn(async move {
+        tokio::time::sleep(QUOTA_PROBE_STARTUP_DELAY).await;
+        let mut interval = tokio::time::interval(QUOTA_PROBE_EVERY);
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            interval.tick().await;
+            probe_all_accounts(&workspace).await;
+        }
+    });
+}
+
+async fn probe_all_accounts(workspace: &crate::Workspace) {
+    let Ok(hello) = workspace.core.identify().await else {
+        return;
+    };
+    let journal = workspace.history.file().to_path_buf();
+    let core = hello.core.id;
+    let _ = tokio::task::spawn_blocking(move || {
+        let now_ms = history::now();
+        if let Ok(real_home) = crate::ai_accounts::agy_real_home()
+            && crate::ai_accounts::agy_signed_in(&real_home)
+            && let Some(folder) = journal.parent()
+        {
+            let claim = folder.join("antigravity-usage.claim");
+            let command = usage_command(Some(&real_home));
+            let _ = probe_and_save_for_template(
+                &journal,
+                &core,
+                None,
+                command,
+                &claim,
+                now_ms,
+                QUOTA_PROBE_EVERY_MS,
+                QUOTA_PROBE_WAIT,
+            );
+        }
+        for account in crate::ai_accounts::antigravity_accounts(&journal).unwrap_or_default() {
+            if !crate::ai_accounts::agy_signed_in(&account.cred_dir) {
+                continue;
+            }
+            let Some(command) = managed_usage_command(&account.template_name, &account.cred_dir) else {
+                continue;
+            };
+            let claim = account.cred_dir.join("antigravity-usage.claim");
+            let _ = probe_and_save_for_template(
+                &journal,
+                &core,
+                Some(&account.template_name),
+                command,
+                &claim,
+                history::now(),
+                QUOTA_PROBE_EVERY_MS,
+                QUOTA_PROBE_WAIT,
+            );
+        }
+    })
+    .await;
+}
+
+fn managed_usage_command(template: &str, cred_dir: &Path) -> Option<std::process::Command> {
+    let real_home = crate::ai_accounts::agy_real_home().ok()?;
+    if cfg!(target_os = "macos") {
+        crate::ai_accounts::prepare_agy_home(cred_dir, &real_home).ok()?;
+        let mut command = usage_command(Some(&real_home));
+        command
+            .envs(crate::ai_accounts::environment(template, cred_dir))
+            .env("HOME", cred_dir)
+            .env("SWARMHUB_AGY_REAL_HOME", &real_home)
+            .env("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "1");
+        return Some(command);
+    }
+    let base = usage_command(Some(&real_home));
+    match crate::ai_accounts::agy_mount(cred_dir).ok()? {
+        Some(mut bwrap) => {
+            bwrap
+                .arg(base.get_program())
+                .args(["usage", "--json"])
+                .envs(crate::ai_accounts::environment(template, cred_dir))
+                .env("BROWSER", "/usr/bin/true")
+                .env("AGY_RAW", "1")
+                .env("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "1")
+                .env_remove(crate::TOKEN_ENV);
+            Some(bwrap)
+        }
+        None => {
+            let mut command = base;
+            command.envs(crate::ai_accounts::environment(template, cred_dir));
+            Some(command)
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn probe_and_save_for_template(
+    journal: &Path,
+    core: &str,
+    template: Option<&str>,
+    command: std::process::Command,
+    claim_file: &Path,
+    now_ms: i64,
+    every_ms: i64,
+    wait: std::time::Duration,
+) -> bool {
+    let Some(_claim) = crate::ai_quota::claim_antigravity(claim_file, now_ms, every_ms) else {
+        return false;
+    };
+    let Ok(text) = run_bounded(command, wait) else {
+        return false;
+    };
+    let Ok(usage) = serde_json::from_slice::<Value>(&text) else {
+        return false;
+    };
+    crate::ai_quota::save_antigravity_for_template(journal, core, &usage, template).is_ok()
+}
+
 /// Runs a command in its own process group and returns its output (up to 1 MiB). Past `wait` the whole group
 /// is ended, and the output is given up on even if a leftover holds the pipe open.
 fn run_bounded(mut command: std::process::Command, wait: std::time::Duration) -> Result<Vec<u8>, Error> {
@@ -8356,5 +8480,62 @@ Done.\n\
             .unwrap();
         assert_eq!(after_step, -1);
         assert_eq!(prompt_hash, format!("{:x}", Sha256::digest("Cold launch prompt")));
+    }
+
+    #[test]
+    fn quota_probe_saves_default_and_managed_antigravity_accounts_with_backoff() {
+        let (dir, history) = crate::bots::testing::journal(&["Agent"]);
+        let script = dir.path().join("fake-agy");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\nprintf '%s\\n' '{\"status\":\"SUCCESS\",\"command\":{\"name\":\"usage\",\"data\":{\"groups\":[{\"name\":\"Gemini Models\",\"buckets\":[{\"window\":\"weekly\",\"remaining_fraction\":0.42,\"reset_time\":\"2099-01-01T00:00:00Z\"},{\"window\":\"5h\",\"remaining_fraction\":0.80,\"reset_time\":\"2099-01-01T00:00:00Z\"}]}]}}}'\n",
+        ).unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let default_claim = dir.path().join("default.claim");
+        let managed_claim = dir.path().join("managed.claim");
+        let managed_template = "swarmhub-agy-aabbcc112233";
+
+        assert!(probe_and_save_for_template(
+            history.file(),
+            "core-probe",
+            None,
+            std::process::Command::new(&script),
+            &default_claim,
+            10_000,
+            600_000,
+            std::time::Duration::from_secs(5),
+        ));
+        assert!(probe_and_save_for_template(
+            history.file(),
+            "core-probe",
+            Some(managed_template),
+            std::process::Command::new(&script),
+            &managed_claim,
+            10_000,
+            600_000,
+            std::time::Duration::from_secs(5),
+        ));
+        // Claim backoff skips immediate repeat probe.
+        assert!(!probe_and_save_for_template(
+            history.file(),
+            "core-probe",
+            Some(managed_template),
+            std::process::Command::new(&script),
+            &managed_claim,
+            20_000,
+            600_000,
+            std::time::Duration::from_secs(5),
+        ));
+
+        let db = history.db().unwrap();
+        let rows = crate::ai_quota::readings(&db, "core-probe").unwrap();
+        assert_eq!(rows.len(), 2);
+        let default_row = rows.iter().find(|r| r.template.is_none()).unwrap();
+        let managed_row = rows.iter().find(|r| r.template.as_deref() == Some(managed_template)).unwrap();
+        assert_eq!(default_row.provider, "Antigravity Gemini");
+        assert_eq!(default_row.secondary.as_ref().unwrap().used_percent, 58);
+        assert_eq!(managed_row.managed_account_id.as_deref(), Some("aabbcc112233"));
+        assert_eq!(managed_row.secondary.as_ref().unwrap().used_percent, 58);
     }
 }

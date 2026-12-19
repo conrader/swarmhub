@@ -798,4 +798,78 @@ import Testing
             #expect(wideText.contains("36% used"), "Expected wide quota label in wide bar, got: \(wideText)")
         }
     }
+
+    @Test func quotaPopoverRendersAllConnectedSubscriptionsActiveBadgeAndServerLoad() async throws {
+        let fixture = ServerFixture { _ in (404, [:]) }
+        let server = fixture.store.theHerdrServer
+        let rows = AIQuota.rows([
+            AIQuota(
+                provider: "Antigravity Gemini",
+                secondary: .init(usedPercent: 34, windowMins: 10_080),
+                updatedMs: 100
+            ),
+            AIQuota(
+                provider: "Antigravity Gemini",
+                template: "swarmhub-agy-111111aaaaaa",
+                managedAccountId: "111111aaaaaa",
+                accountLabel: "Work",
+                secondary: .init(usedPercent: 78, windowMins: 10_080),
+                updatedMs: 200
+            ),
+            AIQuota(
+                provider: "Codex",
+                accountId: "acct-codex",
+                plan: "pro",
+                secondary: .init(usedPercent: 52, windowMins: 10_080),
+                updatedMs: 300
+            ),
+        ], server: server, core: "core")
+        let active = try #require(rows.first { $0.id.template == "swarmhub-agy-111111aaaaaa" })
+        let ordered = ComposerModelQuotaProjection.orderedPopoverQuotas(selected: active, all: rows)
+        let snapshot = ServerLoadSnapshot(
+            oneMinuteLoadAverage: 1.5,
+            fiveMinuteLoadAverage: 1.2,
+            fifteenMinuteLoadAverage: 0.9,
+            cpuCores: 10,
+            memoryTotalBytes: 17_179_869_184,
+            memoryUsedBytes: 8_589_934_592,
+            coreRssBytes: 67_108_864,
+            activeBots: 3,
+            activeHelpers: 2,
+            hostname: "host-m4.local"
+        )
+
+        let details = AIQuotaDetails(
+            quotas: ordered,
+            activeRowID: active.id,
+            serverName: server.name,
+            initialServerLoad: snapshot
+        )
+        try await withMountedBlock(details, fixture: fixture, size: .init(width: 360, height: 480)) { host in
+            let text = try await mountedText(host)
+            #expect(text.contains("Current bot"), "Expected active account highlight, got: \(text)")
+            #expect(text.contains("Antigravity Gemini"), "Expected full provider title without truncation, got: \(text)")
+            #expect(text.contains("Work"), "Expected managed Antigravity Work label, got: \(text)")
+            #expect(text.contains("Default"), "Expected default Antigravity label alongside Work, got: \(text)")
+            #expect(text.contains("Codex"), "Expected Codex account in popover, got: \(text)")
+            #expect(text.contains("Server Load"), "Expected Server Load section, got: \(text)")
+            #expect(text.contains("host-m4.local"), "Expected hostname, got: \(text)")
+            #expect(text.contains("1.50 / 1.20 / 0.90"), "Expected CPU load averages, got: \(text)")
+            #expect(text.contains("Core 64 MB"), "Expected core RSS, got: \(text)")
+            #expect(text.contains("3 bots") && text.contains("2 helpers"), "Expected active bots/helpers, got: \(text)")
+        }
+
+        // Graceful degradation: when server returns no load snapshot and no fallback activity, omit Server Load.
+        let legacyDetails = AIQuotaDetails(
+            quotas: ordered,
+            activeRowID: active.id,
+            serverName: server.name,
+            initialServerLoad: nil,
+            fallbackActivity: nil
+        )
+        try await withMountedBlock(legacyDetails, fixture: fixture, size: .init(width: 360, height: 420)) { host in
+            let text = try await mountedText(host)
+            #expect(!text.contains("Server Load"), "Expected Server Load hidden without telemetry, got: \(text)")
+        }
+    }
 }

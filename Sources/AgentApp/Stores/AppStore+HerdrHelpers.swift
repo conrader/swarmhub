@@ -576,6 +576,9 @@ extension AppStore {
             }
             let rows = AIQuota.rows(workspace.aiQuota ?? [], server: activeServer, core: workspace.core)
             if herdrAIQuotas[activeServer.id] != rows { herdrAIQuotas[activeServer.id] = rows }
+            if let load = workspace.serverLoad {
+                herdrPolling.serverLoadByServer[activeServer.id] = load
+            }
         }
         let group = herdrBots(on: activeServer).filter { !$0.isReadOnlyArchive }
         var results: [HerdrHelperParent: HelperPollResult] = [:]

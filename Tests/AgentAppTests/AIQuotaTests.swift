@@ -265,3 +265,93 @@ func malformedManagedQuotaNeverMatchesDefault(prefix: String) {
                                  modelID: nil, modelLabel: nil) == nil)
     }
 }
+
+@Test func aiQuotaDecodesAccountLabelAndResetCountdownForMultipleSubscriptions() throws {
+    let server = HerdrServer(id: "s1", name: "Studio", kind: .local, address: "")
+    let feed = Data("""
+    [{"provider":"Antigravity Gemini","secondary":{"used_percent":30,"window_mins":10080,"resets_at":1800100000},"updated_ms":100},
+     {"provider":"Antigravity Gemini","template":"swarmhub-agy-111111aaaaaa","managed_account_id":"111111aaaaaa","account_label":"Work","secondary":{"used_percent":72,"window_mins":10080,"resets_at":1800200000},"updated_ms":200},
+     {"provider":"Codex","template":"swarmhub-codex-222222bbbbbb","managed_account_id":"222222bbbbbb","account_label":"Team","plan":"pro","primary":{"used_percent":14,"window_mins":300},"secondary":{"used_percent":55,"window_mins":10080},"updated_ms":300},
+     {"provider":"Claude","account_id":"acct-c","plan":"Max","secondary":{"used_percent":40,"window_mins":10080},"updated_ms":400}]
+    """.utf8)
+    let decoder = JSONDecoder()
+    decoder.keyDecodingStrategy = .convertFromSnakeCase
+    let rows = AIQuota.rows(try decoder.decode([AIQuota].self, from: feed), server: server, core: "core")
+    #expect(rows.count == 4)
+
+    let defaultAgy = try #require(rows.first { $0.id.provider == "Antigravity Gemini" && $0.id.template == nil })
+    let workAgy = try #require(rows.first { $0.id.template == "swarmhub-agy-111111aaaaaa" })
+    let teamCodex = try #require(rows.first { $0.id.template == "swarmhub-codex-222222bbbbbb" })
+
+    #expect(workAgy.sourceLabel == "Studio · Work")
+    #expect(teamCodex.sourceLabel == "Studio · Team")
+    #expect(defaultAgy.displaySourceLabel(hasMultipleAccountsForProvider: true) == "Studio · Default")
+    #expect(defaultAgy.displaySourceLabel(hasMultipleAccountsForProvider: false) == "Studio")
+
+    let now = Date(timeIntervalSince1970: 1_800_000_000)
+    #expect(AIQuota.resetCountdown(to: now.addingTimeInterval(2 * 86_400 + 5 * 3_600), now: now) == "in 2d 5h")
+    #expect(AIQuota.resetCountdown(to: now.addingTimeInterval(3 * 3_600 + 15 * 60), now: now) == "in 3h 15m")
+    #expect(AIQuota.resetCountdown(to: now.addingTimeInterval(42 * 60), now: now) == "in 42m")
+    #expect(AIQuota.resetCountdown(to: now.addingTimeInterval(30), now: now) == "in <1m")
+    #expect(AIQuota.resetCountdown(to: now.addingTimeInterval(-10), now: now) == nil)
+}
+
+@Test func serverLoadSnapshotDecodesFullAndLegacyPayloadsAndDegradesGracefully() async throws {
+    let bridge = MockHTTPProtocol.serve { request in
+        guard request.url?.path == "/api/server-load", request.httpMethod == "GET" else { return (404, [:]) }
+        switch request.value(forHTTPHeaderField: "Authorization") {
+        case "Bearer full":
+            return (200, [
+                "one_minute_load_average": 2.5,
+                "five_minute_load_average": 1.8,
+                "fifteen_minute_load_average": 1.2,
+                "cpu_cores": 10,
+                "memory_total_bytes": 25_769_803_776,
+                "memory_used_bytes": 12_884_901_888,
+                "core_rss_bytes": 50_331_648,
+                "active_bots": 2,
+                "active_helpers": 1,
+                "hostname": "mini-test.local",
+            ])
+        case "Bearer legacy":
+            return (200, ["one_minute_load_average": 0.75])
+        default:
+            return (404, [:])
+        }
+    }
+    let baseURL = try #require(URL(string: "http://\(bridge.host)"))
+    let fullClient = HerdrClient(baseURL: baseURL, token: "full", session: bridge.session)
+    let legacyClient = HerdrClient(baseURL: baseURL, token: "legacy", session: bridge.session)
+
+    let full = try await fullClient.serverLoad()
+    #expect(full.hostname == "mini-test.local")
+    #expect(full.cpuCores == 10)
+    #expect(full.cpuLoadPercent == 25)
+    #expect(full.memoryUsedPercent == 50)
+    #expect(full.activeBots == 2 && full.activeHelpers == 1)
+
+    let fullDisplay = ServerLoadDisplay.project(snapshot: full, fallbackServerName: "Studio")
+    #expect(fullDisplay.isVisible)
+    #expect(fullDisplay.hostLabel == "mini-test.local")
+    #expect(fullDisplay.cpuLine == "2.50 / 1.80 / 1.20 · 25% (10c)")
+    #expect(fullDisplay.memoryLine == "12.0 GB / 24.0 GB (50%) · Core 48 MB")
+    #expect(fullDisplay.activityLine == "2 bots · 1 helper")
+
+    // Older server that only sends one_minute_load_average degrades cleanly and uses fallback activity.
+    let legacy = try await legacyClient.serverLoad()
+    let legacyDisplay = ServerLoadDisplay.project(
+        snapshot: legacy,
+        fallbackServerName: "OlderHost",
+        fallbackActiveBots: 1,
+        fallbackActiveHelpers: 0
+    )
+    #expect(legacyDisplay.isVisible)
+    #expect(legacyDisplay.hostLabel == "OlderHost")
+    #expect(legacyDisplay.cpuLine == "1m 0.75")
+    #expect(legacyDisplay.memoryLine == nil)
+    #expect(legacyDisplay.activityLine == "1 bot · 0 helpers")
+
+    // Absent telemetry and absent fallback omits the Server Load section cleanly.
+    let emptyDisplay = ServerLoadDisplay.project(snapshot: nil, fallbackServerName: "OlderHost")
+    #expect(!emptyDisplay.isVisible)
+}

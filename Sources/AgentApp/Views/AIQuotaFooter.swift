@@ -47,6 +47,10 @@ struct QuotaServerLoad: View {
 struct AIQuotaFooter: View {
     let quotas: [AIQuota.Row]
     var selected: AIQuota.Selected? = nil
+    var serverName: String? = nil
+    var initialServerLoad: ServerLoadSnapshot? = nil
+    var fallbackActivity: ServerActivity? = nil
+    var refreshServerLoad: (@Sendable () async -> ServerLoadSnapshot?)? = nil
     @State private var showing = false
 
     private var helpText: String {
@@ -116,34 +120,179 @@ struct AIQuotaFooter: View {
         .help(helpText)
         .accessibilityLabel("AI usage limits")
         .accessibilityValue(accessibilityValueText)
-        .popover(isPresented: $showing, arrowEdge: .top) { AIQuotaDetails(quotas: quotas) }
+        .popover(isPresented: $showing, arrowEdge: .top) {
+            AIQuotaDetails(
+                quotas: quotas,
+                activeRowID: selected?.row.id,
+                serverName: serverName,
+                initialServerLoad: initialServerLoad,
+                fallbackActivity: fallbackActivity,
+                refreshServerLoad: refreshServerLoad
+            )
+        }
     }
 }
 
 struct AIQuotaDetails: View {
     let quotas: [AIQuota.Row]
+    var activeRowID: AIQuota.Row.ID? = nil
+    var serverName: String? = nil
+    var initialServerLoad: ServerLoadSnapshot? = nil
+    var fallbackActivity: ServerActivity? = nil
+    var refreshServerLoad: (@Sendable () async -> ServerLoadSnapshot?)? = nil
+
+    @AppStorage("accent") private var accent = AppTheme.defaultAccent
+    @State private var liveServerLoad: ServerLoadSnapshot?
+
+    /// Providers that have more than one account on the same server (so a stock/default row
+    /// labels itself as "Default" alongside named managed accounts).
+    private var multiAccountGroups: Set<String> {
+        var counts: [String: Int] = [:]
+        for entry in quotas {
+            let groupKey = "\(entry.id.server)|\(Self.providerGroup(entry.quota.provider))"
+            counts[groupKey, default: 0] += 1
+        }
+        return Set(counts.compactMap { $0.value > 1 ? $0.key : nil })
+    }
+
+    private static func providerGroup(_ provider: String) -> String {
+        if provider.lowercased().hasPrefix("antigravity") { return "antigravity" }
+        return provider.lowercased()
+    }
+
+    private func hasMultipleAccounts(for entry: AIQuota.Row, in groups: Set<String>) -> Bool {
+        let sameProviderRows = quotas.filter {
+            $0.id.server == entry.id.server && $0.id.provider == entry.id.provider
+        }
+        if sameProviderRows.count > 1 { return true }
+        let groupKey = "\(entry.id.server)|\(Self.providerGroup(entry.quota.provider))"
+        return groups.contains(groupKey) && quotas.contains {
+            $0.id.server == entry.id.server
+                && Self.providerGroup($0.quota.provider) == Self.providerGroup(entry.quota.provider)
+                && $0.quota.template != entry.quota.template
+        }
+    }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            Text("AI usage limits").font(.headline).accessibilityAddTraits(.isHeader)
-            ForEach(quotas) { entry in
-                let quota = entry.quota
-                VStack(alignment: .leading, spacing: 5) {
-                    HStack {
-                        Text([quota.provider, quota.planLabel].compactMap { $0 }.joined(separator: " · ")).font(.callout.weight(.medium))
-                        Spacer()
-                        Text("as of \(quota.updated.formatted(.relative(presentation: .named)))").font(.caption).foregroundStyle(.secondary)
-                    }
-                    Text(entry.sourceLabel).font(.caption).textSelection(.enabled)
-                    ForEach(Array([quota.weekly, quota.shortWindow].compactMap { $0 }.enumerated()), id: \.offset) { _, window in
-                        row(window)
-                    }
+        let groups = multiAccountGroups
+        let loadDisplay = ServerLoadDisplay.project(
+            snapshot: liveServerLoad ?? initialServerLoad,
+            fallbackServerName: serverName,
+            fallbackActiveBots: fallbackActivity?.agents,
+            fallbackActiveHelpers: fallbackActivity?.helpers
+        )
+
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Text("AI usage limits").font(.headline).accessibilityAddTraits(.isHeader)
+                Spacer()
+                if quotas.count > 1 {
+                    Text("\(quotas.count) accounts")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .monospacedDigit()
                 }
             }
+
+            ViewThatFits(in: .vertical) {
+                quotaList(groups: groups)
+                ScrollView {
+                    quotaList(groups: groups)
+                        .padding(.trailing, 4)
+                }
+                .frame(maxHeight: 340)
+            }
+
             Text(AIQuota.footnote)
                 .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+
+            if loadDisplay.isVisible {
+                Divider()
+                serverLoadSection(loadDisplay)
+            }
         }
-        .padding(16).frame(width: 300)
+        .padding(16)
+        .frame(width: 332)
+        .task {
+            guard let refreshServerLoad else { return }
+            let clock = ContinuousClock()
+            while !Task.isCancelled {
+                let nextPoll = clock.now + .seconds(15)
+                if let fresh = await refreshServerLoad(), !Task.isCancelled {
+                    liveServerLoad = fresh
+                }
+                do { try await clock.sleep(until: nextPoll) }
+                catch { return }
+            }
+        }
+    }
+
+    private func quotaList(groups: Set<String>) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            ForEach(quotas) { entry in
+                let quota = entry.quota
+                let isActive = activeRowID != nil && entry.id == activeRowID
+                let windows = [quota.weekly, quota.shortWindow].compactMap { $0 }
+                let source = entry.displaySourceLabel(
+                    hasMultipleAccountsForProvider: hasMultipleAccounts(for: entry, in: groups)
+                )
+                VStack(alignment: .leading, spacing: 5) {
+                    HStack(alignment: .firstTextBaseline, spacing: 6) {
+                        Text([quota.provider, quota.planLabel].compactMap { $0 }.joined(separator: " · "))
+                            .font(.callout.weight(.medium))
+                            .lineLimit(1)
+                            .layoutPriority(1)
+                        Spacer(minLength: 4)
+                        if quota.updatedMs > 0 {
+                            Text("as of \(quota.updated.formatted(.relative(presentation: .named)))")
+                                .font(.caption2).foregroundStyle(.secondary)
+                        } else {
+                            Text("Awaiting reading")
+                                .font(.caption2).foregroundStyle(.secondary)
+                        }
+                    }
+                    HStack(spacing: 6) {
+                        Text(source)
+                            .font(.caption)
+                            .foregroundStyle(isActive ? .primary : .secondary)
+                            .textSelection(.enabled)
+                        if isActive {
+                            Text("Current bot")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(AppTheme.accentColor(for: accent))
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 1)
+                                .background(AppTheme.accentColor(for: accent).opacity(0.14), in: Capsule())
+                                .fixedSize()
+                        }
+                    }
+                    if windows.isEmpty {
+                        Text("Connected — awaiting first usage reading")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        ForEach(Array(windows.enumerated()), id: \.offset) { _, window in
+                            row(window)
+                        }
+                    }
+                }
+                .padding(isActive ? 8 : 0)
+                .background(
+                    isActive
+                        ? RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .fill(AppTheme.accentColor(for: accent).opacity(0.08))
+                        : nil
+                )
+                .overlay(
+                    isActive
+                        ? RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .strokeBorder(AppTheme.accentColor(for: accent).opacity(0.28), lineWidth: 1)
+                        : nil
+                )
+                .accessibilityElement(children: .contain)
+                .accessibilityIdentifier(isActive ? "quota.popover.activeAccount" : "quota.popover.account")
+            }
+        }
     }
 
     private func row(_ window: AIQuota.Window) -> some View {
@@ -156,9 +305,57 @@ struct AIQuotaDetails: View {
             }
             AIQuotaMeter(percent: window.usedPercent)
             if let reset = window.resetDate {
-                Text("Resets \(reset.formatted(.dateTime.weekday(.abbreviated).hour().minute()))")
+                let resetAt = reset.formatted(.dateTime.weekday(.abbreviated).hour().minute())
+                let countdown = AIQuota.resetCountdown(to: reset).map { " · \($0)" } ?? ""
+                Text("Resets \(resetAt)\(countdown)")
                     .font(.caption2).foregroundStyle(.secondary)
             }
+        }
+    }
+
+    private func serverLoadSection(_ display: ServerLoadDisplay) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(alignment: .firstTextBaseline) {
+                Text("Server Load")
+                    .font(.subheadline.weight(.semibold))
+                    .accessibilityAddTraits(.isHeader)
+                Spacer()
+                if let host = display.hostLabel {
+                    Text(host)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .textSelection(.enabled)
+                }
+            }
+            if let cpu = display.cpuLine {
+                serverLoadMetric(label: "CPU", value: cpu)
+            }
+            if let memory = display.memoryLine {
+                serverLoadMetric(label: "Memory", value: memory)
+            }
+            if let activity = display.activityLine {
+                serverLoadMetric(label: "Active", value: activity)
+            }
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("quota.popover.serverLoad")
+    }
+
+    private func serverLoadMetric(label: String, value: String) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
+            Text(label)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .frame(width: 50, alignment: .leading)
+            Text(value)
+                .font(.caption)
+                .monospacedDigit()
+                .foregroundStyle(.primary)
+                .frame(maxWidth: .infinity, alignment: .trailing)
+                .lineLimit(1)
+                .minimumScaleFactor(0.85)
         }
     }
 }

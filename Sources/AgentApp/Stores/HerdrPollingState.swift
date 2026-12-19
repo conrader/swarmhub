@@ -81,6 +81,9 @@ import Observation
     private(set) var helperReads: [HerdrHelperParent: HerdrHelperRead] = [:]
     private(set) var helperGroupNames: [HerdrHelperParent: String] = [:]
     private(set) var liveSteps: [UUID: [HerdrTodoStep]] = [:]
+    /// Latest server load snapshot per server ID from `/api/workspace`. Kept non-observable so periodic
+    /// load fluctuations never invalidate `ComposerModelQuotaBar` or `SidebarView`; popovers read and refresh it.
+    var serverLoadByServer: [String: ServerLoadSnapshot] = [:]
 
     let quotas = QuotaBox()
     let rosters = RosterBox()
