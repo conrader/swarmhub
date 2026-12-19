@@ -202,12 +202,20 @@ struct CrossPlatformParityTests {
         }
         for required in [
             "groupedOpenSections()",
-            "isBlocked",
-            "isApprovalGate",
-            "Button(\"Approve\"",
+            "SharedTodoRowView",
+            "SharedTodoSectionHeader",
+            "SharedEmptyTodosView",
             "store.updateTodo(",
         ] {
             #expect(iosView.contains(required), "iOS FleetTodosView.swift missing tracked-todo feature '\(required)'")
+        }
+        let sharedTodoViews = try readRepoFile("Packages/SwarmHubUI/Sources/SwarmHubUI/SharedTodoViews.swift")
+        for required in [
+            "isBlocked",
+            "isApprovalGate",
+            "Button(\"Approve\"",
+        ] {
+            #expect(sharedTodoViews.contains(required), "SwarmHubUI SharedTodoViews.swift missing tracked-todo feature '\(required)'")
         }
 
         let domainHelpers = try readRepoFile("Packages/SwarmHubCore/Sources/SwarmHubCore/DomainStateHelpers.swift")
@@ -301,5 +309,68 @@ struct CrossPlatformParityTests {
                 #expect(!text.contains(forbidden), "SwarmHubCore/\(file.lastPathComponent) must stay pure Swift (found \(forbidden))")
             }
         }
+    }
+
+    @Test func bothMacOSAndIOSConsumePureSwiftUISwarmHubUIAndShareComponents() throws {
+        let rootManifest = try readRepoFile("Package.swift")
+        let iosProject = try readRepoFile("Apps/iOS/SwarmHub.xcodeproj/project.pbxproj")
+
+        // Root Package.swift wires Packages/SwarmHubUI into both AgentApp and AgentAppTests.
+        #expect(rootManifest.contains(#".package(path: "Packages/SwarmHubUI")"#))
+        let swarmHubUIProductMatches = rootManifest.components(separatedBy: #".product(name: "SwarmHubUI", package: "SwarmHubUI")"#).count - 1
+        #expect(swarmHubUIProductMatches >= 2, "Root Package.swift must link SwarmHubUI on both AgentApp and AgentAppTests")
+
+        // iOS project links SwarmHubUI ONLY on SwarmHub app target (not duplicated on SwarmHubTests).
+        #expect(iosProject.contains("relativePath = ../../Packages/SwarmHubUI;"))
+        #expect(iosProject.contains("productName = SwarmHubUI;"))
+        let iosFrameworksLinkCount = iosProject.components(separatedBy: "SwarmHubUI in Frameworks").count - 1
+        #expect(iosFrameworksLinkCount == 2, "SwarmHubUI in Frameworks should appear only once in PBXBuildFile and once in SwarmHub app Frameworks build phase (not SwarmHubTests)")
+
+        if let testsTargetRange = iosProject.range(of: "name = SwarmHubTests;") {
+            let suffix = String(iosProject[testsTargetRange.lowerBound...])
+            if let endRange = suffix.range(of: "productType =") {
+                let testsTargetBlock = String(suffix[..<endRange.upperBound])
+                #expect(!testsTargetBlock.contains("SwarmHubUI"), "SwarmHubTests must not duplicate static linkage on SwarmHubUI")
+                #expect(!testsTargetBlock.contains("SwarmHubCore"), "SwarmHubTests must not duplicate static linkage on SwarmHubCore")
+            }
+        }
+
+        // SwarmHubUI must stay pure SwiftUI + Foundation (no AppKit or UIKit imports).
+        let uiSourcesDir = Self.repoRoot.appendingPathComponent("Packages/SwarmHubUI/Sources/SwarmHubUI")
+        let uiFiles = try FileManager.default.contentsOfDirectory(at: uiSourcesDir, includingPropertiesForKeys: nil)
+            .filter { $0.pathExtension == "swift" }
+        #expect(!uiFiles.isEmpty)
+        for file in uiFiles {
+            let text = try String(contentsOf: file, encoding: .utf8)
+            for forbidden in ["import AppKit", "import UIKit"] {
+                #expect(!text.contains(forbidden), "SwarmHubUI/\(file.lastPathComponent) must stay pure SwiftUI + Foundation (found \(forbidden))")
+            }
+        }
+
+        // Both macOS and iOS FleetTodosView, BotExchangeCard, and Playbook views import/use SwarmHubUI components.
+        let macTodosView = try readRepoFile("Sources/AgentApp/Views/FleetTodosView.swift")
+        let macBotTodosPanel = try readRepoFile("Sources/AgentApp/Views/BotTodosPanel.swift")
+        let iosTodosView = try readRepoFile("Apps/iOS/SwarmHub/FleetTodosView.swift")
+        let macExchangeCard = try readRepoFile("Sources/AgentApp/Views/BotExchangeCard.swift")
+        let iosExchangeCard = try readRepoFile("Apps/iOS/SwarmHub/BotExchangeCard.swift")
+        let macPlaybooksPanel = try readRepoFile("Sources/AgentApp/Views/BotPlaybooksPanel.swift")
+        let iosPlaybooksSheet = try readRepoFile("Apps/iOS/SwarmHub/BotRulesPlaybooksSheet.swift")
+
+        for (path, source, requiredTokens) in [
+            ("Sources/AgentApp/Views/FleetTodosView.swift", macTodosView, ["import SwarmHubUI", "SharedTodoRowView", "SharedTodoSectionHeader", "SharedEmptyTodosView"]),
+            ("Sources/AgentApp/Views/BotTodosPanel.swift", macBotTodosPanel, ["import SwarmHubUI", "SharedTodoSectionHeader", "SharedTodoTreeRow", "SharedTodoStatusBadge"]),
+            ("Apps/iOS/SwarmHub/FleetTodosView.swift", iosTodosView, ["import SwarmHubUI", "SharedTodoRowView", "SharedTodoSectionHeader", "SharedEmptyTodosView"]),
+            ("Sources/AgentApp/Views/BotExchangeCard.swift", macExchangeCard, ["import SwarmHubUI", "SharedBotExchangeCard", "SharedBotExchangeDeliveryBadge", "SharedBotExchangeFallbackAvatar"]),
+            ("Apps/iOS/SwarmHub/BotExchangeCard.swift", iosExchangeCard, ["import SwarmHubUI", "SharedBotExchangeCard", "SharedBotExchangeDeliveryBadge", "SharedBotExchangeFallbackAvatar"]),
+            ("Sources/AgentApp/Views/BotPlaybooksPanel.swift", macPlaybooksPanel, ["import SwarmHubUI", "SharedPlaybookRowView", "SharedPlaybookSectionHeader"]),
+            ("Apps/iOS/SwarmHub/BotRulesPlaybooksSheet.swift", iosPlaybooksSheet, ["import SwarmHubUI", "SharedPlaybookRowView", "SharedPlaybookSectionHeader"]),
+        ] {
+            for token in requiredTokens {
+                #expect(source.contains(token), "\(path) must use shared SwarmHubUI token '\(token)'")
+            }
+        }
+
+        // Duplicated private iOS todo row struct must be removed now that SharedTodoRowView is shared.
+        #expect(!iosTodosView.contains("struct BotTodoRow"))
     }
 }

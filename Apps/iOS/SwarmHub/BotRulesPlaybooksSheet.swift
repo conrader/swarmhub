@@ -1,3 +1,4 @@
+import SwarmHubUI
 import SwiftUI
 
 /// Native iOS sheet for viewing, adding, editing, and toggling Standing Rules & Playbooks for a bot.
@@ -40,8 +41,6 @@ struct BotRulesPlaybooksSheet: View {
 
     private var standingRules: [BotPlaybook] { partition.standingRules }
     private var conditionalPlaybooks: [BotPlaybook] { partition.conditionalPlaybooks }
-    private var overBudget: Bool { partition.overBudget }
-    private var budgetSummary: String { partition.budgetSummary }
 
     var body: some View {
         NavigationStack {
@@ -102,13 +101,7 @@ struct BotRulesPlaybooksSheet: View {
                             }
                         }
                     } header: {
-                        HStack {
-                            Label("Standing Rules", systemImage: "pin.fill")
-                            Spacer()
-                            Text(budgetSummary)
-                                .font(.caption2.monospacedDigit())
-                                .foregroundStyle(overBudget ? Color.orange : .secondary)
-                        }
+                        SharedPlaybookSectionHeader(.standingRules(partition, compactBudget: true))
                     } footer: {
                         Text("Always included on every turn (up to 3 active rules / 3.0 KiB total). Never evicted by keyword playbooks.")
                     }
@@ -124,7 +117,7 @@ struct BotRulesPlaybooksSheet: View {
                             }
                         }
                     } header: {
-                        Label("Playbooks", systemImage: "book.closed")
+                        SharedPlaybookSectionHeader(.playbooks(count: nil))
                     }
                 }
             }
@@ -167,55 +160,27 @@ struct BotRulesPlaybooksSheet: View {
     }
 
     private func row(for item: BotPlaybook) -> some View {
-        HStack(alignment: .top, spacing: 12) {
-            Button {
+        SharedPlaybookRowView(
+            playbook: item,
+            showSlug: false,
+            showStatusPill: false,
+            bodyPreviewLineLimit: 2,
+            showKeywordPills: true,
+            onSelect: {
                 editor = EditorTarget(playbook: item, defaultAlways: item.isStandingRule)
-            } label: {
-                VStack(alignment: .leading, spacing: 4) {
-                    HStack(spacing: 6) {
-                        Text(item.title)
-                            .font(.body.weight(.semibold))
-                            .foregroundStyle(.primary)
-                        if item.isFleet {
-                            Text("Fleet")
-                                .font(.caption2.weight(.semibold))
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 2)
-                                .background(Color.accentColor.opacity(0.14), in: Capsule())
-                                .foregroundStyle(Color.accentColor)
-                        }
+            },
+            trailing: {
+                Toggle("", isOn: Binding(
+                    get: { item.enabled },
+                    set: { next in
+                        Task { await toggle(item, enabled: next) }
                     }
-                    Text(item.bodyMd)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(2)
-                    HStack(spacing: 8) {
-                        Text(item.triggerSummary)
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                        if item.isStandingRule {
-                            Text("\(item.bodyByteCount) B")
-                                .font(.caption2.monospacedDigit())
-                                .foregroundStyle(.tertiary)
-                        }
-                    }
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .contentShape(Rectangle())
+                ))
+                .labelsHidden()
+                .disabled(saving)
+                .accessibilityLabel("Enable \(item.title)")
             }
-            .buttonStyle(.plain)
-
-            Toggle("", isOn: Binding(
-                get: { item.enabled },
-                set: { next in
-                    Task { await toggle(item, enabled: next) }
-                }
-            ))
-            .labelsHidden()
-            .disabled(saving)
-            .accessibilityLabel("Enable \(item.title)")
-        }
+        )
         .padding(.vertical, 2)
     }
 

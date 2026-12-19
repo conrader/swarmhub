@@ -1,3 +1,4 @@
+import SwarmHubUI
 import SwiftUI
 
 struct BotPlaybooksPanel: View {
@@ -82,7 +83,6 @@ private struct BotPlaybooksContent: View {
     private var standingRules: [BotPlaybook] { partition.standingRules }
     private var conditionalPlaybooks: [BotPlaybook] { partition.conditionalPlaybooks }
     private var activeStandingRules: [BotPlaybook] { partition.activeStandingRules }
-    private var standingRulesBudgetText: String { partition.budgetRatioText }
     private var standingRulesOverBudget: Bool { partition.overBudget }
 
     var body: some View {
@@ -92,7 +92,7 @@ private struct BotPlaybooksContent: View {
                 PlaybooksHeading(expanded: $expanded)
                 if let playbooks {
                     if !activeStandingRules.isEmpty {
-                        Text("\(activeStandingRules.count) \(activeStandingRules.count == 1 ? "rule" : "rules")")
+                        Text(SharedPlaybookPresentation.standingRuleCountLabel(activeStandingRules.count))
                             .font(.caption2.monospacedDigit().weight(.semibold))
                             .foregroundStyle(standingRulesOverBudget ? Color.orange : Color.accentColor)
                             .padding(.horizontal, 6)
@@ -157,16 +157,7 @@ private struct BotPlaybooksContent: View {
 
                 if !standingRules.isEmpty {
                     VStack(alignment: .leading, spacing: 6) {
-                        HStack(spacing: 6) {
-                            Label("Standing Rules", systemImage: "pin.fill")
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(.secondary)
-                            Spacer(minLength: 4)
-                            Text("\(activeStandingRules.count)/\(BotPlaybookDraft.standingRuleMaxCount) · \(standingRulesBudgetText)")
-                                .font(.caption2.monospacedDigit())
-                                .foregroundStyle(standingRulesOverBudget ? Color.orange : .secondary)
-                                .help("Up to \(BotPlaybookDraft.standingRuleMaxCount) active Standing Rules / 3.0 KiB total are always injected on every turn.")
-                        }
+                        SharedPlaybookSectionHeader(.standingRules(partition, compactBudget: false))
                         ForEach(standingRules) { playbook in
                             card(for: playbook)
                         }
@@ -175,15 +166,7 @@ private struct BotPlaybooksContent: View {
 
                 if !conditionalPlaybooks.isEmpty {
                     VStack(alignment: .leading, spacing: 6) {
-                        HStack(spacing: 6) {
-                            Label("Playbooks", systemImage: "book.closed")
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(.secondary)
-                            Spacer(minLength: 4)
-                            Text("\(conditionalPlaybooks.count)")
-                                .font(.caption2.monospacedDigit())
-                                .foregroundStyle(.secondary)
-                        }
+                        SharedPlaybookSectionHeader(.playbooks(count: conditionalPlaybooks.count))
                         ForEach(conditionalPlaybooks) { playbook in
                             card(for: playbook)
                         }
@@ -300,71 +283,37 @@ private struct PlaybookCard: View {
     let verify: () -> Void
     let toggleEnabled: () -> Void
 
-    private var statusColor: Color {
-        if !playbook.enabled { return .secondary }
-        if playbook.isStandingRule { return .accentColor }
-        if playbook.isUnverified || playbook.stale { return .orange }
-        return .green
-    }
-
     var body: some View {
-        VStack(alignment: .leading, spacing: 7) {
-            Text(verbatim: playbook.title).font(.subheadline.weight(.semibold))
-            Text(verbatim: playbook.slug).font(.caption.monospaced()).foregroundStyle(.secondary)
-                .textSelection(.enabled)
-            HStack(spacing: 4) {
-                pill(playbook.statusLabel, color: statusColor)
-                if playbook.isFleet { pill("Fleet", color: .accentColor) }
-                if playbook.isStandingRule {
-                    pill("\(playbook.bodyByteCount) B", color: .secondary)
-                }
-            }
-            if !playbook.isStandingRule && !playbook.triggers.keywords.isEmpty {
-                ScrollView(.horizontal) {
-                    HStack(spacing: 4) {
-                        ForEach(Array(playbook.triggers.keywords.enumerated()), id: \.offset) { _, keyword in
-                            pill(keyword, color: .secondary)
-                        }
+        SharedPlaybookRowView(
+            playbook: playbook,
+            showSlug: true,
+            showStatusPill: true,
+            showKeywordPills: true,
+            footer: {
+                DisclosureGroup(SharedPlaybookPresentation.bodySectionTitle(for: playbook), isExpanded: $showingSteps) {
+                    if showingSteps {
+                        ProseBlock(text: playbook.bodyMd)
+                            .textSelection(.enabled)
+                            .padding(.top, 6)
                     }
                 }
-                .scrollIndicators(.hidden)
-                .help(playbook.triggerSummary)
-            } else {
-                Text(playbook.triggerSummary).font(.caption).foregroundStyle(.secondary).lineLimit(2)
-            }
+                .font(.callout)
 
-            DisclosureGroup(playbook.isStandingRule ? "Rule text" : "Steps", isExpanded: $showingSteps) {
-                if showingSteps {
-                    ProseBlock(text: playbook.bodyMd)
-                        .textSelection(.enabled)
-                        .padding(.top, 6)
+                HStack(spacing: 1) {
+                    Button("Edit", action: edit)
+                    if !playbook.isStandingRule {
+                        Button("Verify", action: verify)
+                            .disabled(!playbook.enabled)
+                            .help("Mark this playbook verified today")
+                    }
+                    Button(playbook.enabled ? "Disable" : "Enable", action: toggleEnabled)
                 }
+                .buttonStyle(.appleGhost)
+                .controlSize(.small)
+                .disabled(!canEdit)
             }
-            .font(.callout)
-
-            HStack(spacing: 1) {
-                Button("Edit", action: edit)
-                if !playbook.isStandingRule {
-                    Button("Verify", action: verify)
-                        .disabled(!playbook.enabled)
-                        .help("Mark this playbook verified today")
-                }
-                Button(playbook.enabled ? "Disable" : "Enable", action: toggleEnabled)
-            }
-            .buttonStyle(.appleGhost)
-            .controlSize(.small)
-            .disabled(!canEdit)
-        }
+        )
         .inspectorCard()
-        .accessibilityElement(children: .contain)
-    }
-
-    private func pill(_ text: String, color: Color) -> some View {
-        Text(verbatim: text)
-            .font(.caption2.weight(.semibold))
-            .foregroundStyle(color)
-            .padding(.horizontal, 6).padding(.vertical, 2)
-            .background(color.opacity(0.12), in: Capsule())
     }
 }
 

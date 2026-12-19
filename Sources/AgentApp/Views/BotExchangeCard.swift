@@ -1,3 +1,4 @@
+import SwarmHubUI
 import SwiftUI
 
 /// Structured representation of an inter-bot exchange message rendered in chat or Team Activity.
@@ -138,29 +139,7 @@ struct BotExchangeDeliveryBadge: View {
     var recipient: String = ""
 
     var body: some View {
-        let label = BotExchangeInfo.deliveryLabel(wakes: wakes)
-        let symbol = BotExchangeInfo.deliverySymbol(wakes: wakes)
-        let tooltip = BotExchangeInfo.deliveryTooltip(wakes: wakes, recipient: recipient)
-        HStack(spacing: 3) {
-            Image(systemName: symbol)
-                .font(.system(size: 9, weight: wakes ? .bold : .semibold))
-            Text(label)
-                .font(.caption2.weight(wakes ? .semibold : .medium))
-                .lineLimit(1)
-        }
-        .foregroundStyle(wakes ? AppColor.caution : AppColor.secondaryText)
-        .padding(.horizontal, 6)
-        .padding(.vertical, 2)
-        .background(
-            Capsule().fill(wakes ? AppColor.caution.opacity(0.16) : Color.primary.opacity(0.06))
-        )
-        .overlay(
-            Capsule().strokeBorder(wakes ? AppColor.caution.opacity(0.35) : AppColor.separator, lineWidth: 0.75)
-        )
-        .fixedSize()
-        .help(tooltip)
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel(label)
+        SharedBotExchangeDeliveryBadge(wakes: wakes, recipient: recipient)
     }
 }
 
@@ -204,156 +183,31 @@ private struct BotExchangeFold: View {
     let sender: Bot?
     let receiver: Bot?
     @ObservedObject var folds: ChatFolds
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var isOpen: Bool { folds.state.isOpen(info.id) }
     private var senderColours: BotTint { sender?.colours ?? .app }
 
     var body: some View {
-        let open = isOpen
-        let shape = RoundedRectangle(cornerRadius: 14, style: .continuous)
-        VStack(alignment: .leading, spacing: 8) {
-            Button {
-                withAnimation(reduceMotion ? nil : .easeOut(duration: 0.18)) {
-                    folds.state.toggle(info.id)
-                }
-            } label: {
-                header(open: open)
-            }
-            .buttonStyle(.plain)
-            .help(open ? PassedOnCopy.fold : PassedOnCopy.unfold)
-            .accessibilityElement(children: .ignore)
-            .accessibilityLabel(info.accessibilityHeaderLabel)
-            .accessibilityValue(open ? PassedOnCopy.unfolded : PassedOnCopy.folded)
-            .accessibilityHint(open ? PassedOnCopy.fold : PassedOnCopy.unfold)
-            .accessibilityAddTraits(.isButton)
-            .accessibilityIdentifier("chat.bot_exchange")
-
-            if open, !info.body.isEmpty {
-                Text(PassedOnCopy.styled(info.body))
-                    .font(.callout)
-                    .lineSpacing(2)
-                    .foregroundStyle(.primary)
-                    .textSelection(.enabled)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .padding(.leading, PassedOnMetrics.face + PassedOnMetrics.gap)
-                    .padding(.trailing, 6)
-                    .padding(.bottom, 2)
-                    .transition(.opacity)
-            }
-        }
-        .padding(.leading, info.wakes ? 14 : 10)
-        .padding(.trailing, 10)
-        .padding(.vertical, 8)
-        .frame(maxWidth: PassedOnMetrics.width, alignment: .leading)
-        .background(cardBackground(open: open), in: shape)
-        .background(AppColor.card, in: shape)
-        .overlay(alignment: .leading) {
-            if info.wakes {
-                Capsule()
-                    .fill(AppColor.caution)
-                    .frame(width: 3)
-                    .padding(.vertical, 8)
-                    .padding(.leading, 5)
-                    .accessibilityHidden(true)
-            }
-        }
-        .overlay(
-            shape.strokeBorder(
-                info.wakes ? AppColor.caution.opacity(0.45) : AppColor.separator,
-                lineWidth: 1
-            )
-        )
-    }
-
-    private func cardBackground(open: Bool) -> Color {
-        if info.wakes {
-            return AppColor.caution.opacity(0.08)
-        }
-        return Color.clear
-    }
-
-    private func header(open: Bool) -> some View {
-        HStack(alignment: .center, spacing: PassedOnMetrics.gap) {
+        SharedBotExchangeCard(
+            from: info.from,
+            to: info.to,
+            kindLabel: info.kindLabel,
+            wakes: info.wakes,
+            summary: info.summary,
+            summaries: info.summaries,
+            bodyText: info.body,
+            styledBody: PassedOnCopy.styled(info.body),
+            accessibilityHeaderLabel: info.accessibilityHeaderLabel,
+            senderColor: sender?.colours.ink,
+            receiverColor: receiver?.colours.ink,
+            isOpen: isOpen,
+            onToggle: { folds.state.toggle(info.id) }
+        ) {
             if let sender {
-                BotAvatar(bot: sender, size: PassedOnMetrics.face)
+                BotAvatar(bot: sender, size: SharedBotExchangeMetrics.avatarSize)
             } else {
-                Image(systemName: info.wakes ? "bolt.horizontal.circle" : "arrow.left.arrow.right")
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(info.wakes ? AppColor.caution : senderColours.ink)
-                    .frame(width: PassedOnMetrics.face, height: PassedOnMetrics.face)
-                    .background(
-                        Circle().fill(info.wakes ? AppColor.caution.opacity(0.16) : Color.primary.opacity(0.07))
-                    )
-                    .accessibilityHidden(true)
+                SharedBotExchangeFallbackAvatar(wakes: info.wakes, tint: senderColours.ink)
             }
-
-            VStack(alignment: .leading, spacing: 3) {
-                HStack(alignment: .center, spacing: 6) {
-                    routeView
-                    if !info.kindLabel.isEmpty {
-                        Text(info.kindLabel)
-                            .font(.caption2.weight(.medium))
-                            .foregroundStyle(AppColor.secondaryText)
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 2)
-                            .background(Capsule().fill(Color.primary.opacity(0.06)))
-                            .fixedSize()
-                    }
-                    BotExchangeDeliveryBadge(wakes: info.wakes, recipient: info.to)
-                }
-
-                if !open, !info.summary.isEmpty {
-                    ViewThatFits(in: .horizontal) {
-                        ForEach(info.summaries, id: \.self) { line in
-                            Text(line)
-                                .font(.callout)
-                                .foregroundStyle(info.wakes ? .primary : AppColor.secondaryText)
-                                .lineLimit(1)
-                                .fixedSize()
-                        }
-                        Text(info.summaries.last ?? "")
-                            .font(.callout)
-                            .foregroundStyle(info.wakes ? .primary : AppColor.secondaryText)
-                            .lineLimit(1)
-                            .truncationMode(.tail)
-                    }
-                }
-            }
-
-            Spacer(minLength: 6)
-
-            Image(systemName: "chevron.right")
-                .font(.system(size: 11, weight: .bold))
-                .foregroundStyle(info.wakes ? AppColor.caution : AppColor.secondaryText)
-                .rotationEffect(.degrees(open ? 90 : 0))
-                .frame(width: 22, height: 22)
-                .background(
-                    Circle().fill(info.wakes ? AppColor.caution.opacity(0.14) : Color.primary.opacity(0.06))
-                )
-                .accessibilityHidden(true)
-        }
-        .contentShape(Rectangle())
-    }
-
-    @ViewBuilder
-    private var routeView: some View {
-        if !info.from.isEmpty && !info.to.isEmpty {
-            HStack(spacing: 4) {
-                Text(info.from)
-                    .foregroundStyle(sender?.colours.ink ?? .primary)
-                Text("→")
-                    .foregroundStyle(AppColor.secondaryText)
-                Text(info.to)
-                    .foregroundStyle(receiver?.colours.ink ?? .primary)
-            }
-            .font(.caption.weight(.semibold))
-            .lineLimit(1)
-        } else {
-            Text(info.routeTitle)
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(sender?.colours.ink ?? .primary)
-                .lineLimit(1)
         }
     }
 }

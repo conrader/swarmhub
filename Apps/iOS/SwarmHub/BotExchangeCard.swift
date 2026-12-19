@@ -1,4 +1,5 @@
 import Foundation
+import SwarmHubUI
 import SwiftUI
 import UIKit
 
@@ -402,14 +403,9 @@ struct BotExchangeInfo: Equatable, Sendable {
     }
 }
 
-/// Visual tokens matching macOS `AppColor` / `Palette` / `BotTint` for pixel-accurate `BotExchangeCard` styling on iOS.
+/// Avatar ink helpers matching macOS `BotTint` for `BotExchangeCardView` on iOS.
+/// Card surface, caution, separator, and text tokens come from shared `SwarmHubPalette` (`SwarmHubUI`).
 enum BotExchangePalette {
-    static let card = adaptive(light: 0xF8F9FB, dark: 0x17171D)
-    static let separator = adaptive(light: 0xDCDDE0, dark: 0x303037)
-    static let secondaryText = adaptive(light: 0x494D57, dark: 0xB4B7C2)
-    static let caution = adaptive(light: 0x9A5B0A, dark: 0xE8B25C)
-    static let fallbackInk = adaptive(light: 0x5C5F4C, dark: 0x8C8F78)
-
     static func adaptive(light: UInt32, dark: UInt32) -> Color {
         Color(uiColor: UIColor { traits in
             let hex = traits.userInterfaceStyle == .dark ? dark : light
@@ -466,39 +462,16 @@ struct BotExchangePartyLook: Equatable, Sendable {
 }
 
 /// Compact pill clearly distinguishing wake-up inter-bot messages from passive informational ones.
-/// Matches macOS `BotExchangeDeliveryBadge`.
+/// Delegates to `SharedBotExchangeDeliveryBadge` (`SwarmHubUI`).
 struct BotExchangeDeliveryBadge: View, Equatable {
     let wakes: Bool
 
     var body: some View {
-        let label = BotExchangeInfo.deliveryLabel(wakes: wakes)
-        let symbol = BotExchangeInfo.deliverySymbol(wakes: wakes)
-        HStack(spacing: 3) {
-            Image(systemName: symbol)
-                .font(.system(size: 9, weight: wakes ? .bold : .semibold))
-            Text(label)
-                .font(.caption2.weight(wakes ? .semibold : .medium))
-                .lineLimit(1)
-        }
-        .foregroundStyle(wakes ? BotExchangePalette.caution : BotExchangePalette.secondaryText)
-        .padding(.horizontal, 6)
-        .padding(.vertical, 2)
-        .background(
-            Capsule().fill(wakes ? BotExchangePalette.caution.opacity(0.16) : Color.primary.opacity(0.06))
-        )
-        .overlay(
-            Capsule().strokeBorder(
-                wakes ? BotExchangePalette.caution.opacity(0.35) : BotExchangePalette.separator,
-                lineWidth: 0.75
-            )
-        )
-        .fixedSize()
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel(label)
+        SharedBotExchangeDeliveryBadge(wakes: wakes)
     }
 }
 
-/// Collapsible native iOS card for inter-bot exchanges in chat history, matching macOS `BotExchangeCard`.
+/// Collapsible native iOS card for inter-bot exchanges in chat history, backed by `SharedBotExchangeCard` (`SwarmHubUI`).
 struct BotExchangeCardView: View, Equatable {
     let info: BotExchangeInfo
     let time: String
@@ -506,12 +479,6 @@ struct BotExchangeCardView: View, Equatable {
     let receiver: BotExchangePartyLook?
     let isOpen: Bool
     let toggle: () -> Void
-
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-
-    private static let avatarSize: CGFloat = 28
-    private static let headerGap: CGFloat = 10
-    private static let maxCardWidth: CGFloat = 560
 
     nonisolated static func == (lhs: BotExchangeCardView, rhs: BotExchangeCardView) -> Bool {
         lhs.info == rhs.info
@@ -530,167 +497,32 @@ struct BotExchangeCardView: View, Equatable {
     }
 
     var body: some View {
-        let shape = RoundedRectangle(cornerRadius: 14, style: .continuous)
-        VStack(alignment: .leading, spacing: 3) {
-            VStack(alignment: .leading, spacing: 0) {
-                Button {
-                    withAnimation(reduceMotion ? nil : .easeOut(duration: 0.18)) {
-                        toggle()
-                    }
-                } label: {
-                    header
-                        .padding(.leading, info.wakes ? 14 : 10)
-                        .padding(.trailing, 10)
-                        .padding(.vertical, 8)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityElement(children: .ignore)
-                .accessibilityLabel(info.accessibilityHeaderLabel)
-                .accessibilityValue(isOpen ? "Unfolded" : "Folded")
-                .accessibilityHint(isOpen ? "Fold the message" : "Show the whole message")
-                .accessibilityAddTraits(.isButton)
-                .accessibilityIdentifier("chat.bot_exchange")
-
-                if isOpen, !info.body.isEmpty {
-                    Text(TranscriptRenderCache.inlineMarkdown(info.body))
-                        .font(.callout)
-                        .lineSpacing(2)
-                        .foregroundStyle(.primary)
-                        .textSelection(.enabled)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .padding(.leading, Self.avatarSize + Self.headerGap + (info.wakes ? 14 : 10))
-                        .padding(.trailing, 16)
-                        .padding(.bottom, 10)
-                        .transition(.opacity)
-                }
-            }
-            .frame(maxWidth: Self.maxCardWidth, alignment: .leading)
-            .background(info.wakes ? BotExchangePalette.caution.opacity(0.08) : Color.clear, in: shape)
-            .background(BotExchangePalette.card, in: shape)
-            .overlay(alignment: .leading) {
-                if info.wakes {
-                    Capsule()
-                        .fill(BotExchangePalette.caution)
-                        .frame(width: 3)
-                        .padding(.vertical, 8)
-                        .padding(.leading, 5)
-                        .allowsHitTesting(false)
-                        .accessibilityHidden(true)
-                }
-            }
-            .overlay(
-                shape.strokeBorder(
-                    info.wakes ? BotExchangePalette.caution.opacity(0.45) : BotExchangePalette.separator,
-                    lineWidth: 1
-                )
-                .allowsHitTesting(false)
-            )
-
-            if !time.isEmpty {
-                Text(time)
-                    .font(.caption2)
-                    .foregroundStyle(.tertiary)
-                    .monospacedDigit()
-                    .padding(.leading, 4)
-            }
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-    }
-
-    private var header: some View {
-        HStack(alignment: .center, spacing: Self.headerGap) {
+        SharedBotExchangeCard(
+            from: info.from,
+            to: info.to,
+            kindLabel: info.kindLabel,
+            wakes: info.wakes,
+            summary: info.summary,
+            summaries: info.summaries,
+            bodyText: info.body,
+            styledBody: TranscriptRenderCache.inlineMarkdown(info.body),
+            accessibilityHeaderLabel: info.accessibilityHeaderLabel,
+            senderColor: senderInk,
+            receiverColor: receiverInk,
+            timestamp: time,
+            isOpen: isOpen,
+            onToggle: toggle
+        ) {
             if let sender {
-                BotMark(botID: sender.botID, avatar: sender.avatar, size: Self.avatarSize, working: false)
-            } else {
-                Image(systemName: info.wakes ? "bolt.horizontal.circle" : "arrow.left.arrow.right")
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(info.wakes ? BotExchangePalette.caution : BotExchangePalette.fallbackInk)
-                    .frame(width: Self.avatarSize, height: Self.avatarSize)
-                    .background(
-                        Circle().fill(info.wakes ? BotExchangePalette.caution.opacity(0.16) : Color.primary.opacity(0.07))
-                    )
-                    .accessibilityHidden(true)
-            }
-
-            VStack(alignment: .leading, spacing: 3) {
-                ViewThatFits(in: .horizontal) {
-                    HStack(alignment: .center, spacing: 6) {
-                        routeView.fixedSize(horizontal: true, vertical: false)
-                        badgesView
-                    }
-                    VStack(alignment: .leading, spacing: 3) {
-                        routeView
-                        badgesView
-                    }
-                }
-
-                if !isOpen, !info.summary.isEmpty {
-                    ViewThatFits(in: .horizontal) {
-                        ForEach(info.summaries, id: \.self) { line in
-                            Text(line)
-                                .font(.callout)
-                                .foregroundStyle(info.wakes ? AnyShapeStyle(.primary) : AnyShapeStyle(BotExchangePalette.secondaryText))
-                                .lineLimit(1)
-                                .fixedSize()
-                        }
-                        Text(info.summaries.last ?? "")
-                            .font(.callout)
-                            .foregroundStyle(info.wakes ? AnyShapeStyle(.primary) : AnyShapeStyle(BotExchangePalette.secondaryText))
-                            .lineLimit(1)
-                            .truncationMode(.tail)
-                    }
-                }
-            }
-
-            Spacer(minLength: 6)
-
-            Image(systemName: "chevron.right")
-                .font(.system(size: 11, weight: .bold))
-                .foregroundStyle(info.wakes ? BotExchangePalette.caution : BotExchangePalette.secondaryText)
-                .rotationEffect(.degrees(isOpen ? 90 : 0))
-                .frame(width: 22, height: 22)
-                .background(
-                    Circle().fill(info.wakes ? BotExchangePalette.caution.opacity(0.14) : Color.primary.opacity(0.06))
+                BotMark(
+                    botID: sender.botID,
+                    avatar: sender.avatar,
+                    size: SharedBotExchangeMetrics.avatarSize,
+                    working: false
                 )
-                .accessibilityHidden(true)
-        }
-    }
-
-    @ViewBuilder
-    private var badgesView: some View {
-        HStack(alignment: .center, spacing: 5) {
-            if !info.kindLabel.isEmpty {
-                Text(info.kindLabel)
-                    .font(.caption2.weight(.medium))
-                    .foregroundStyle(BotExchangePalette.secondaryText)
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 2)
-                    .background(Capsule().fill(Color.primary.opacity(0.06)))
-                    .fixedSize()
+            } else {
+                SharedBotExchangeFallbackAvatar(wakes: info.wakes)
             }
-            BotExchangeDeliveryBadge(wakes: info.wakes)
-        }
-    }
-
-    @ViewBuilder
-    private var routeView: some View {
-        if !info.from.isEmpty && !info.to.isEmpty {
-            HStack(spacing: 4) {
-                Text(info.from)
-                    .foregroundStyle(senderInk)
-                Text("→")
-                    .foregroundStyle(BotExchangePalette.secondaryText)
-                Text(info.to)
-                    .foregroundStyle(receiverInk)
-            }
-            .font(.caption.weight(.semibold))
-            .lineLimit(1)
-        } else {
-            Text(info.routeTitle)
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(senderInk)
-                .lineLimit(1)
         }
     }
 }

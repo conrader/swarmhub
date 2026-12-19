@@ -11,7 +11,8 @@ let package = Package(
     products: [.executable(name: "AgentApp", targets: ["AgentApp"])],
     dependencies: [
         .package(url: "https://github.com/sparkle-project/Sparkle", exact: "2.10.0"),
-        .package(path: "Packages/SwarmHubCore")
+        .package(path: "Packages/SwarmHubCore"),
+        .package(path: "Packages/SwarmHubUI")
     ],
     targets: [
         // Vendored, pinned BotAvatarsKit (MIT, see Vendor/BotAvatarsKit/VENDORED.md); Swift 5 mode, the app stays Swift 6.
@@ -25,6 +26,7 @@ let package = Package(
             dependencies: [
                 "BotAvatarsKit",
                 .product(name: "SwarmHubCore", package: "SwarmHubCore"),
+                .product(name: "SwarmHubUI", package: "SwarmHubUI"),
                 .product(name: "Sparkle", package: "Sparkle")
             ],
             path: ".",
@@ -41,7 +43,8 @@ let package = Package(
             dependencies: [
                 "AgentApp",
                 "BotAvatarsKit",
-                .product(name: "SwarmHubCore", package: "SwarmHubCore")
+                .product(name: "SwarmHubCore", package: "SwarmHubCore"),
+                .product(name: "SwarmHubUI", package: "SwarmHubUI")
             ],
             path: "Tests/AgentAppTests"
         )
