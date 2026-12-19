@@ -203,16 +203,33 @@ impl Request {
                         }
                     }
                 }
-                if self.matches(w, &agent)? {
-                    return Ok(agent);
-                }
-                // Validate the replacement before retiring a usable launch. Re-read the exact
-                // incarnation under the same lock used by task delivery and /end-if-idle.
-                let templates = w
-                    .core
-                    .templates()
-                    .await
-                    .map_err(|_| hold("Waiting for model information."))?;
+                let explicit_match = self.matches(w, &agent)?;
+                let templates = if explicit_match {
+                    let configured_mismatch = self.template.is_none()
+                        && !bot.template.is_empty()
+                        && agent
+                            .template
+                            .as_deref()
+                            .is_some_and(|actual| actual != bot.template);
+                    if !configured_mismatch {
+                        return Ok(agent);
+                    }
+                    let Ok(templates) = w.core.templates().await else {
+                        return Ok(agent);
+                    };
+                    let catalog = crate::runtimes::Catalog::load(w.history.file());
+                    if super::bot_template(&bot, &templates, &catalog).is_none() {
+                        return Ok(agent);
+                    }
+                    templates
+                } else {
+                    // Validate the replacement before retiring a usable launch. Re-read the exact
+                    // incarnation under the same lock used by task delivery and /end-if-idle.
+                    w.core
+                        .templates()
+                        .await
+                        .map_err(|_| hold("Waiting for model information."))?
+                };
                 let catalog = crate::runtimes::Catalog::load(w.history.file());
                 let target = super::bot_template(&bot, &templates, &catalog)
                     .ok_or_else(|| hold("Waiting for the selected template."))?;
@@ -240,7 +257,11 @@ impl Request {
                 let key = live
                     .launch_key()
                     .ok_or_else(|| hold("Waiting for the launch identity."))?;
-                if self.matches(w, live)?
+                let live_matches = self.matches(w, live)?
+                    && (self.template.is_some()
+                        || bot.template.is_empty()
+                        || live.template.as_deref().is_none_or(|actual| actual == bot.template));
+                if live_matches
                     || !crate::rollover_idle(w, live).await
                     || crate::check_rollover(w, core, &agents, live, key).is_err()
                 {
@@ -248,13 +269,14 @@ impl Request {
                         "Model switch waiting for work, helpers or approvals to finish.",
                     ));
                 }
-                self.current(w, task)?;
+                let current_bot = self.current(w, task)?;
                 self.begin_effects(w, task)?;
                 w.core
                     .end(live)
                     .await
                     .map_err(|_| hold("Waiting for the current session to end."))?;
                 w.drafts.clear_steps(key);
+                super::replaced_session(w, &current_bot);
                 Err(hold("Starting the selected model."))
             }
         }
