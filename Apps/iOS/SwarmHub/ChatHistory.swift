@@ -145,7 +145,7 @@ extension MobileStore {
         var readTarget: Int?
         var lastNoticeID: Int?
         var acknowledgedThrough = 0
-        private var latestPage: HistoryPage?
+        private(set) var latestPage: HistoryPage?
         private var ranges: [ClosedRange<Int>] = []
         // A disjoint tail (e.g. after a long absence) leaves its gap pageable too.
         var before: Int? { ranges.last(where: { $0.lowerBound != Int.min })?.lowerBound }
@@ -345,7 +345,7 @@ extension MobileStore {
                 itemsChanged = true
             }
             let rangesChanged = ranges != previousRanges
-            if cursor == nil && (itemsChanged || rangesChanged || latestPage == nil) {
+            if cursor == nil {
                 latestPage = page
             }
             if itemsChanged || rangesChanged {

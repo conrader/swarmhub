@@ -213,7 +213,6 @@ enum Transcript {
     private static let handoffLeads = [
         "[SwarmHub handoff ",
         "[SwarmHub chat handoff ",
-        "SwarmHub handoff",
     ]
 
     private static let preambleLeads = [
@@ -236,20 +235,19 @@ enum Transcript {
         "SwarmHub keeps a short text about the person",
         "Your workspace role is read-only document review.",
         "swarmhub-herdr project list",
-        "[SwarmHub handoff ",
-        "[SwarmHub chat handoff ",
-        "SwarmHub handoff",
         "[SwarmHub notes",
         "[SwarmHub current state]",
-        "The chat so far, carried over from your previous session",
+    ]
+
+    private static let currentUserMessageSeparators = [
+        "\n\nCurrent user message:\n",
+        "\r\n\r\nCurrent user message:\r\n",
     ]
 
     private static let envelopeSeparators = [
         "\n\nMy first message:\n",
         "\r\n\r\nMy first message:\r\n",
-        "\n\nCurrent user message:\n",
-        "\r\n\r\nCurrent user message:\r\n",
-    ]
+    ] + currentUserMessageSeparators
 
     private static func unwrapLaunchTaskJSON(_ text: String) -> String? {
         guard text.hasPrefix(launchMessagePrefix) else { return nil }
@@ -274,6 +272,19 @@ enum Transcript {
         return (String(text[..<earliest.lowerBound]), String(text[earliest.upperBound...]))
     }
 
+    private static func splitLastSeparator(_ text: String, separators: [String]) -> (prefix: String, payload: String)? {
+        var latest: Range<String.Index>?
+        for separator in separators {
+            if let range = text.range(of: separator, options: .backwards) {
+                if latest == nil || range.upperBound > latest!.upperBound {
+                    latest = range
+                }
+            }
+        }
+        guard let latest else { return nil }
+        return (String(text[..<latest.lowerBound]), String(text[latest.upperBound...]))
+    }
+
     private static func unwrapTaskEnvelope(_ raw: String, id: String, at: Int64) -> UnwrappedTask {
         var text = raw
         for _ in 0..<10 {
@@ -283,6 +294,25 @@ enum Transcript {
             if let unwrapped = unwrapLaunchTaskJSON(text) {
                 text = unwrapped
                 continue
+            }
+
+            if handoffLeads.contains(where: { text.hasPrefix($0) }) {
+                if let split = splitLastSeparator(text, separators: currentUserMessageSeparators) {
+                    text = split.payload
+                    continue
+                }
+                return .standaloneSystem(ChatLine(id: id, role: .system, text: "Conversation handoff", atMs: at))
+            }
+
+            // Carry-over summary prepended on model switch (`quota_fallback.rs:906`).
+            // Check before `preambleLeads` so quoted markers inside the summary do not split prematurely.
+            if text.hasPrefix(carryOverLead) {
+                if let split = text.range(of: "\n\n---\n\n") {
+                    text = String(text[split.upperBound...])
+                    continue
+                } else {
+                    return .standaloneSystem(ChatLine(id: id, role: .system, text: "Carried-over conversation context", atMs: at))
+                }
             }
 
             if preambleLeads.contains(where: { text.hasPrefix($0) }),
@@ -296,10 +326,6 @@ enum Transcript {
                     text = next
                     continue
                 }
-            }
-
-            if handoffLeads.contains(where: { text.hasPrefix($0) }) {
-                return .standaloneSystem(ChatLine(id: id, role: .system, text: "Conversation handoff", atMs: at))
             }
 
             // The workspace's standing notes go before the first thing it types to a new agent: show what follows them.
@@ -333,15 +359,6 @@ enum Transcript {
                 let remainder = String(text[split.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
                 if !remainder.isEmpty {
                     text = remainder
-                }
-            }
-
-            // Carry-over summary prepended on model switch (`quota_fallback.rs:906`).
-            if text.hasPrefix(carryOverLead) {
-                if let split = text.range(of: "\n\n---\n\n") {
-                    text = String(text[split.upperBound...])
-                } else {
-                    return .standaloneSystem(ChatLine(id: id, role: .system, text: "Carried-over conversation context", atMs: at))
                 }
             }
 
@@ -530,9 +547,10 @@ enum Transcript {
     }
 
     private static func stripTrailingResultsHint(_ text: String) -> String {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         let marker = "\n\n" + resultsHintFooter
-        guard text.hasSuffix(marker) else { return text }
-        return String(text.dropLast(marker.count)).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.hasSuffix(marker) else { return text }
+        return String(trimmed.dropLast(marker.count)).trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     private static func stripTrailingTodoBlock(_ text: String) -> String {
@@ -729,7 +747,6 @@ enum Transcript {
             "[SwarmHub notes",
             "[SwarmHub handoff ",
             "[SwarmHub chat handoff ",
-            "SwarmHub handoff",
             standingRulesLead,
             matchedPlaybookLead,
             "FIRST run: ",
