@@ -147,6 +147,16 @@ pub(crate) fn model_agent(template: &str) -> Option<crate::runtimes::ModelAgent>
     parse_template(template).map(|(supplier, _)| supplier.agent)
 }
 
+pub(crate) fn managed_template_home(agent: crate::runtimes::ModelAgent) -> &'static str {
+    match agent {
+        crate::runtimes::ModelAgent::Codex => CODEX.template_home,
+        crate::runtimes::ModelAgent::Claude => CLAUDE.template_home,
+        crate::runtimes::ModelAgent::Antigravity => ANTIGRAVITY.template_home,
+        crate::runtimes::ModelAgent::Gemini => GEMINI.template_home,
+        crate::runtimes::ModelAgent::OpenCode => OPENCODE.template_home,
+    }
+}
+
 /// Core versions without a template environment map still execute literal assignment prefixes.
 /// Decode the path before the CLI or a Tokio runtime starts, including when Core was invoked directly.
 pub(crate) fn apply_template_home(program: &str) -> io::Result<()> {
