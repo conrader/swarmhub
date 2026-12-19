@@ -2120,7 +2120,7 @@ fn workspace_roster(
         (
             person_profile::effective_timezone(&db).map_err(StoreError::from)?,
             effective_remote_hosts_with_db(&db),
-            ai_quota::readings(&db, &hello.core.id).map_err(StoreError::from)?,
+            ai_quota::readings_for_workspace(&db, &hello.core.id).map_err(StoreError::from)?,
             bots::all(&db).map_err(StoreError::from)?.into_iter().map(|bot| json!({
                 "id":bot.id, "agent_name":bot.agent_name, "template":bot.template, "model":bot.model
             })).collect::<Vec<_>>(),
