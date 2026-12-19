@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.8.241 (build 275)
+
+- Brings Antigravity ACP (`agy_acp`) tool approvals into full policy parity with `auto_mode`, `review_every_tool`, and `command_reviewer`, adding fail-closed database error handling, `core_files` protection, `toolCall.kind == "execute"` alignment, and `reject_once` denial recovery so denied tool calls let the agent recover instead of aborting the entire turn.
+- Adds file-token unified-session marker support for Fast Front Desk managed Antigravity accounts, fixing `-32000 Authentication required` errors when running warm ACP turns on managed accounts.
+- Pairs with workspace server 0.2.147.
+
 ## 0.8.240 (build 274)
 
 - Unifies macOS and iOS domain models, wire codecs, workspace endpoints, API client helpers, and domain state logic into a shared `Packages/SwarmHubCore` Swift package covering Todos, Bot Exchange cards, Playbooks & Standing Rules, Missions, and Email Drafts.
