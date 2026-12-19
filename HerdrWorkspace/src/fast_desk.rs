@@ -1176,15 +1176,16 @@ fn subscription_home(home: &Path) -> Option<tempfile::TempDir> {
     if !copied {
         return None;
     }
-    let marker = crate::antigravity_agent::UNIFIED_SESSION_MARKER;
-    let marker_source = home.join(marker);
-    if marker_source
-        .symlink_metadata()
-        .is_ok_and(|meta| meta.is_file() && meta.len() <= 64 * 1024)
-    {
-        let marker_dest = private_home.path().join(marker);
-        std::fs::create_dir_all(marker_dest.parent()?).ok()?;
-        std::fs::copy(marker_source, marker_dest).ok()?;
+    for marker in crate::antigravity_agent::UNIFIED_SESSION_MARKERS {
+        let marker_source = home.join(marker);
+        if marker_source
+            .symlink_metadata()
+            .is_ok_and(|meta| meta.is_file() && meta.len() <= 64 * 1024)
+        {
+            let marker_dest = private_home.path().join(marker);
+            std::fs::create_dir_all(marker_dest.parent()?).ok()?;
+            std::fs::copy(marker_source, marker_dest).ok()?;
+        }
     }
     Some(private_home)
 }
@@ -2803,10 +2804,12 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let [unified, legacy] = crate::antigravity_agent::LOGIN_FILES;
         let marker = crate::antigravity_agent::UNIFIED_SESSION_MARKER;
+        let file_marker = crate::antigravity_agent::FILE_STORAGE_UNIFIED_SESSION_MARKER;
         std::fs::create_dir_all(home.path().join(unified).parent().unwrap()).unwrap();
         std::fs::write(home.path().join(unified), b"new").unwrap();
         std::fs::write(home.path().join(legacy), b"old").unwrap();
         std::fs::write(home.path().join(marker), b"").unwrap();
+        std::fs::write(home.path().join(file_marker), b"").unwrap();
 
         let isolated = subscription_home(home.path()).unwrap();
         assert_eq!(std::fs::read(isolated.path().join(unified)).unwrap(), b"new");
@@ -2814,6 +2817,10 @@ mod tests {
         let marker_meta = std::fs::symlink_metadata(isolated.path().join(marker)).unwrap();
         assert!(marker_meta.is_file());
         assert_eq!(marker_meta.len(), 0);
+        let file_marker_meta =
+            std::fs::symlink_metadata(isolated.path().join(file_marker)).unwrap();
+        assert!(file_marker_meta.is_file());
+        assert_eq!(file_marker_meta.len(), 0);
     }
 
     #[test]
@@ -4025,7 +4032,7 @@ fn subscription_account_key(account: &SubscriptionAccount) -> String {
     );
     for name in crate::antigravity_agent::LOGIN_FILES
         .into_iter()
-        .chain(std::iter::once(crate::antigravity_agent::UNIFIED_SESSION_MARKER))
+        .chain(crate::antigravity_agent::UNIFIED_SESSION_MARKERS)
     {
         let path = account.home.join(name);
         match path.symlink_metadata() {

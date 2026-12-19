@@ -86,7 +86,31 @@ impl Protocol {
         let id = &f["id"];
         match (self, f["method"].as_str()) {
             (Self::Acp, Some("session/request_permission")) => {
-                json!({"jsonrpc":"2.0","id":id,"result":{"outcome":{"outcome":"cancelled"}}})
+                let option_id = f["params"]["options"].as_array().and_then(|opts| {
+                    opts.iter()
+                        .find_map(|opt| {
+                            let kind = opt["kind"].as_str()?;
+                            let oid = opt["optionId"].as_str().filter(|s| !s.is_empty())?;
+                            (kind == "reject_once").then_some(oid)
+                        })
+                        .or_else(|| {
+                            opts.iter().find_map(|opt| {
+                                let oid = opt["optionId"].as_str().filter(|s| !s.is_empty())?;
+                                let kind = opt["kind"].as_str().unwrap_or_default();
+                                (oid == "reject_once" && kind.is_empty()).then_some(oid)
+                            })
+                        })
+                });
+                match option_id {
+                    Some(oid) => json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {"outcome": {"outcome": "selected", "optionId": oid}}
+                    }),
+                    None => {
+                        json!({"jsonrpc":"2.0","id":id,"result":{"outcome":{"outcome":"cancelled"}}})
+                    }
+                }
             }
             (
                 Self::Codex,
@@ -1853,41 +1877,112 @@ fn env_every_tool() -> bool {
     std::env::var(crate::agent::TOOL_REVIEW_ENV).as_deref() == Ok("1")
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct AcpApprovalPolicy {
+    pub auto_mode: bool,
+    pub every_tool: bool,
+    pub only_swarmhub_mcp_servers: bool,
+    pub command_reviewer_enabled: bool,
+}
+
+fn is_acp_command_tool(f: &Value, tool: &str, input: &Value) -> bool {
+    let lower = tool.trim().to_ascii_lowercase();
+    let head = lower
+        .split(|c: char| c.is_whitespace() || c == ':' || c == '_')
+        .next()
+        .unwrap_or("");
+    if matches!(
+        lower.as_str(),
+        "run_command"
+            | "run_shell_command"
+            | "execute_command"
+            | "shell_command"
+            | "bash"
+            | "sh"
+            | "zsh"
+            | "shell"
+            | "exec"
+            | "execute"
+            | "terminal"
+            | "command"
+            | "command_execution"
+            | "local_shell"
+    ) || lower.starts_with("run_command")
+        || lower.starts_with("run_shell")
+        || lower.starts_with("execute_command")
+        || matches!(head, "bash" | "shell" | "terminal")
+    {
+        return true;
+    }
+    if f["params"]["toolCall"]["kind"]
+        .as_str()
+        .is_some_and(|k| k.eq_ignore_ascii_case("execute"))
+    {
+        return true;
+    }
+    input
+        .as_object()
+        .is_some_and(|o| o.contains_key("CommandLine") || o.contains_key("command"))
+}
+
+fn effective_acp_policy(
+    db: &Connection,
+    key: &str,
+    base: AcpApprovalPolicy,
+) -> AcpApprovalPolicy {
+    let settings = crate::bot_agent_settings::for_launch(db, key).ok();
+    let every_tool =
+        base.every_tool || settings.as_ref().is_some_and(|s| s.review_every_tool);
+    let auto_mode =
+        base.auto_mode && !every_tool && settings.as_ref().is_none_or(|s| s.auto_mode);
+    let command_reviewer_enabled = base.command_reviewer_enabled
+        || settings.as_ref().is_some_and(|s| {
+            s.command_reviewer != crate::command_reviewer::Model::Off
+                || s.reviewer_bot_id.is_some()
+        });
+    AcpApprovalPolicy {
+        auto_mode,
+        every_tool,
+        only_swarmhub_mcp_servers: base.only_swarmhub_mcp_servers,
+        command_reviewer_enabled,
+    }
+}
+
 fn should_auto_approve_acp_request(
     p: Protocol,
     f: &Value,
     tool: &str,
     input: &Value,
-    every_tool: bool,
-    only_swarmhub_mcp_servers: bool,
+    policy: AcpApprovalPolicy,
 ) -> bool {
-    if p != Protocol::Acp {
+    if p != Protocol::Acp || policy.every_tool {
         return false;
     }
-    safe_acp_swarmhub_mcp_tool(f, tool, input, every_tool, only_swarmhub_mcp_servers).is_some()
-}
-
-fn fast_handle_request(
-    p: Protocol,
-    f: &Value,
-    socket: Option<&Path>,
-    only_swarmhub_mcp_servers: bool,
-) -> Option<Value> {
-    fast_handle_request_with_policy(
-        p,
+    if safe_acp_swarmhub_mcp_tool(
         f,
-        socket,
-        env_every_tool(),
-        only_swarmhub_mcp_servers,
+        tool,
+        input,
+        policy.every_tool,
+        policy.only_swarmhub_mcp_servers,
     )
+    .is_some()
+    {
+        return true;
+    }
+    if !policy.auto_mode {
+        return false;
+    }
+    if policy.command_reviewer_enabled && is_acp_command_tool(f, tool, input) {
+        return false;
+    }
+    true
 }
 
-fn fast_handle_request_with_policy(
+fn fast_handle_request_with_acp_policy(
     p: Protocol,
     f: &Value,
     socket: Option<&Path>,
-    every_tool: bool,
-    only_swarmhub_mcp_servers: bool,
+    policy: AcpApprovalPolicy,
 ) -> Option<Value> {
     let Some((_provider, tool, cwd, input)) = approval_query(p, f) else {
         return Some(p.deny(f));
@@ -1898,14 +1993,7 @@ fn fast_handle_request_with_policy(
     if denies_readonly_core_files_frame(p, f, &tool, &cwd, &input, &protected) {
         return Some(p.deny(f));
     }
-    if should_auto_approve_acp_request(
-        p,
-        f,
-        &tool,
-        &input,
-        every_tool,
-        only_swarmhub_mcp_servers,
-    ) {
+    if should_auto_approve_acp_request(p, f, &tool, &input, policy) {
         return Some(approval_response(p, f, Some(b'A')));
     }
     if socket.is_none() {
@@ -1914,33 +2002,35 @@ fn fast_handle_request_with_policy(
     None
 }
 
-async fn respond_request(
+#[cfg(test)]
+fn fast_handle_request_with_policy(
     p: Protocol,
-    key: &str,
-    f: &Value,
-    socket: Option<&Path>,
-    only_swarmhub_mcp_servers: bool,
-) -> Value {
-    respond_request_with_policy(
-        p,
-        key,
-        f,
-        socket,
-        env_every_tool(),
-        only_swarmhub_mcp_servers,
-    )
-    .await
-}
-
-async fn respond_request_with_policy(
-    p: Protocol,
-    key: &str,
     f: &Value,
     socket: Option<&Path>,
     every_tool: bool,
     only_swarmhub_mcp_servers: bool,
+) -> Option<Value> {
+    fast_handle_request_with_acp_policy(
+        p,
+        f,
+        socket,
+        AcpApprovalPolicy {
+            auto_mode: false,
+            every_tool,
+            only_swarmhub_mcp_servers,
+            command_reviewer_enabled: false,
+        },
+    )
+}
+
+async fn respond_request_with_acp_policy(
+    p: Protocol,
+    key: &str,
+    f: &Value,
+    socket: Option<&Path>,
+    policy: AcpApprovalPolicy,
 ) -> Value {
-    let Some((provider, tool, cwd, input)) = approval_query(p, f) else {
+    let Some((mut provider, tool, cwd, input)) = approval_query(p, f) else {
         return p.deny(f);
     };
     let protected = crate::service::core_files_directory()
@@ -1949,19 +2039,15 @@ async fn respond_request_with_policy(
     if denies_readonly_core_files_frame(p, f, &tool, &cwd, &input, &protected) {
         return p.deny(f);
     }
-    if should_auto_approve_acp_request(
-        p,
-        f,
-        &tool,
-        &input,
-        every_tool,
-        only_swarmhub_mcp_servers,
-    ) {
+    if should_auto_approve_acp_request(p, f, &tool, &input, policy) {
         return approval_response(p, f, Some(b'A'));
     }
     let Some(sock) = socket.map(Path::to_path_buf) else {
         return p.deny(f);
     };
+    if p == Protocol::Acp && !policy.every_tool {
+        provider = crate::approvals::Provider::AntigravityAcp;
+    }
     let key = key.to_owned();
     let decision = tokio::task::spawn_blocking(move || {
         crate::approvals::ask_rpc_at(&sock, &key, provider, &tool, &cwd, &input)
@@ -1972,6 +2058,30 @@ async fn respond_request_with_policy(
     .ok()
     .flatten();
     approval_response(p, f, decision)
+}
+
+#[cfg(test)]
+async fn respond_request_with_policy(
+    p: Protocol,
+    key: &str,
+    f: &Value,
+    socket: Option<&Path>,
+    every_tool: bool,
+    only_swarmhub_mcp_servers: bool,
+) -> Value {
+    respond_request_with_acp_policy(
+        p,
+        key,
+        f,
+        socket,
+        AcpApprovalPolicy {
+            auto_mode: false,
+            every_tool,
+            only_swarmhub_mcp_servers,
+            command_reviewer_enabled: false,
+        },
+    )
+    .await
 }
 
 // Claim exactly one handoff of the committed intent. Even replaying the
@@ -2348,21 +2458,28 @@ pub(crate) async fn serve(
     key: &str,
     session: &str,
 ) -> Result<(), Error> {
-    serve_with_mcp(wire, p, path, key, session, &[]).await
+    serve_with_acp_policy(wire, p, path, key, session, &[], false).await
 }
 
-pub(crate) async fn serve_with_mcp(
+pub(crate) async fn serve_with_acp_policy(
     wire: impl Wire,
     p: Protocol,
     path: &Path,
     key: &str,
     session: &str,
     mcp_servers: &[Value],
+    auto_mode: bool,
 ) -> Result<(), Error> {
     let approval_socket =
         std::env::var_os("SWARMHUB_APPROVAL_SOCKET").map(std::path::PathBuf::from);
-    let only_swarmhub_mcp_servers =
-        p == Protocol::Acp && acp_only_swarmhub_mcp_servers(mcp_servers);
+    let every_tool = env_every_tool();
+    let base_policy = AcpApprovalPolicy {
+        auto_mode: p == Protocol::Acp && auto_mode && !every_tool,
+        every_tool,
+        only_swarmhub_mcp_servers: p == Protocol::Acp
+            && acp_only_swarmhub_mcp_servers(mcp_servers),
+        command_reviewer_enabled: false,
+    };
     let acp_transcript_home = if p == Protocol::Acp {
         std::env::var_os("SWARMHUB_AGY_ROOT")
             .filter(|v| !v.is_empty())
@@ -2379,7 +2496,7 @@ pub(crate) async fn serve_with_mcp(
         key,
         session,
         approval_socket,
-        only_swarmhub_mcp_servers,
+        base_policy,
         acp_transcript_home,
         ACP_PROBE_INITIAL_DELAY,
         ACP_PROBE_INTERVAL,
@@ -2406,7 +2523,7 @@ pub(crate) async fn serve_with_acp_probe(
         key,
         session,
         None,
-        false,
+        AcpApprovalPolicy::default(),
         acp_transcript_home,
         acp_probe_initial,
         acp_probe_interval,
@@ -2431,7 +2548,10 @@ async fn serve_with_approval_socket(
         key,
         session,
         approval_socket,
-        only_swarmhub_mcp_servers,
+        AcpApprovalPolicy {
+            only_swarmhub_mcp_servers,
+            ..AcpApprovalPolicy::default()
+        },
         None,
         ACP_PROBE_INITIAL_DELAY,
         ACP_PROBE_INTERVAL,
@@ -2447,7 +2567,7 @@ async fn serve_with_approval_socket_and_probe(
     key: &str,
     session: &str,
     approval_socket: Option<std::path::PathBuf>,
-    only_swarmhub_mcp_servers: bool,
+    base_policy: AcpApprovalPolicy,
     acp_transcript_home: Option<std::path::PathBuf>,
     acp_probe_initial: Duration,
     acp_probe_interval: Duration,
@@ -2479,7 +2599,7 @@ async fn serve_with_approval_socket_and_probe(
         path.to_path_buf(),
         feed_path,
         approval_socket,
-        only_swarmhub_mcp_servers,
+        base_policy,
         acp_transcript_home,
         acp_probe_initial,
         acp_probe_interval,
@@ -2518,7 +2638,7 @@ async fn run(
     db_path: std::path::PathBuf,
     feed_path: std::path::PathBuf,
     approval_socket: Option<std::path::PathBuf>,
-    only_swarmhub_mcp_servers: bool,
+    base_policy: AcpApprovalPolicy,
     acp_transcript_home: Option<std::path::PathBuf>,
     acp_probe_initial: Duration,
     acp_probe_interval: Duration,
@@ -2657,9 +2777,17 @@ async fn run(
                     }
                 };
                 if f.get("method").is_some() && f.get("id").is_some() {
-                    if let Some(reply) =
-                        fast_handle_request(p, &f, approval_socket.as_deref(), only_swarmhub_mcp_servers)
-                    {
+                    let policy = if p == Protocol::Acp {
+                        effective_acp_policy(db, key, base_policy)
+                    } else {
+                        base_policy
+                    };
+                    if let Some(reply) = fast_handle_request_with_acp_policy(
+                        p,
+                        &f,
+                        approval_socket.as_deref(),
+                        policy,
+                    ) {
                         wire.write_frame(reply).await?;
                     } else if approval_tasks.len() >= MAX_INFLIGHT_APPROVALS {
                         wire.write_frame(p.deny(&f)).await?;
@@ -2669,12 +2797,12 @@ async fn run(
                         let sock = approval_socket.clone();
                         let frame = f;
                         approval_tasks.spawn(async move {
-                            let reply = respond_request(
+                            let reply = respond_request_with_acp_policy(
                                 p,
                                 &key,
                                 &frame,
                                 sock.as_deref(),
-                                only_swarmhub_mcp_servers,
+                                policy,
                             )
                             .await;
                             let _ = tx.send(reply).await;
@@ -3619,12 +3747,12 @@ mod tests {
             respond_request_with_policy(Protocol::Acp, "launch-1", &acp_perm, Some(&sock), false, true).await,
             json!({"jsonrpc": "2.0", "id": 22, "result": {"outcome": {"outcome": "selected", "optionId": "allow-1"}}})
         );
-        // 5. ACP denied (b'D') -> fail closed (cancelled)
+        // 5. ACP denied (b'D') -> selects reject_once option so the agent can recover instead of cancelling the turn
         assert_eq!(
             respond_request_with_policy(Protocol::Acp, "launch-1", &acp_perm, Some(&sock), false, true).await,
-            json!({"jsonrpc": "2.0", "id": 22, "result": {"outcome": {"outcome": "cancelled"}}})
+            json!({"jsonrpc": "2.0", "id": 22, "result": {"outcome": {"outcome": "selected", "optionId": "deny-1"}}})
         );
-        // ACP approved decision with no allow option in params -> fail closed (cancelled)
+        // ACP approved decision with no allow option in params -> fail closed via reject_once when offered
         let acp_no_allow = json!({
             "jsonrpc": "2.0",
             "id": 23,
@@ -3637,10 +3765,10 @@ mod tests {
         });
         assert_eq!(
             approval_response(Protocol::Acp, &acp_no_allow, Some(b'A')),
-            json!({"jsonrpc": "2.0", "id": 23, "result": {"outcome": {"outcome": "cancelled"}}})
+            json!({"jsonrpc": "2.0", "id": 23, "result": {"outcome": {"outcome": "selected", "optionId": "deny-1"}}})
         );
 
-        // ACP approved decision with ONLY allow_always option -> fail closed (cancelled); NEVER select allow_always.
+        // ACP approved decision with ONLY allow_always option -> fail closed via reject_once; NEVER select allow_always.
         let acp_only_always = json!({
             "jsonrpc": "2.0",
             "id": 24,
@@ -3656,7 +3784,40 @@ mod tests {
         });
         assert_eq!(
             approval_response(Protocol::Acp, &acp_only_always, Some(b'A')),
-            json!({"jsonrpc": "2.0", "id": 24, "result": {"outcome": {"outcome": "cancelled"}}})
+            json!({"jsonrpc": "2.0", "id": 24, "result": {"outcome": {"outcome": "selected", "optionId": "deny-1"}}})
+        );
+        // ACP deny with NO reject_once option falls back to cancelled.
+        let acp_no_reject = json!({
+            "jsonrpc": "2.0",
+            "id": 26,
+            "method": "session/request_permission",
+            "params": {
+                "cwd": "/tmp/ws",
+                "toolCall": {"title": "write_file", "rawInput": {}},
+                "options": [
+                    {"optionId": "always-1", "kind": "allow_always"},
+                    {"optionId": "once-1", "kind": "allow_once"}
+                ]
+            }
+        });
+        assert_eq!(
+            Protocol::Acp.deny(&acp_no_reject),
+            json!({"jsonrpc": "2.0", "id": 26, "result": {"outcome": {"outcome": "cancelled"}}})
+        );
+        // ACP deny matches optionId == "reject_once" when kind is omitted.
+        let acp_reject_by_id = json!({
+            "jsonrpc": "2.0",
+            "id": 27,
+            "method": "session/request_permission",
+            "params": {
+                "cwd": "/tmp/ws",
+                "toolCall": {"title": "write_file", "rawInput": {}},
+                "options": [{"optionId": "reject_once"}]
+            }
+        });
+        assert_eq!(
+            Protocol::Acp.deny(&acp_reject_by_id),
+            json!({"jsonrpc": "2.0", "id": 27, "result": {"outcome": {"outcome": "selected", "optionId": "reject_once"}}})
         );
         // ACP approved decision with allow_always listed before allow_once -> MUST pick allow_once.
         let acp_always_and_once = json!({
@@ -5066,6 +5227,173 @@ mod tests {
             &cf_input,
             &["/protected/core-files".to_owned()],
         ));
+    }
+
+    #[tokio::test]
+    async fn acp_auto_mode_and_review_every_tool_and_command_reviewer_parity() {
+        use std::io::{Read, Write};
+        let std_opts = || {
+            json!([
+                {"optionId": "once-1", "kind": "allow_once"},
+                {"optionId": "always-1", "kind": "allow_always"},
+                {"optionId": "deny-1", "kind": "reject_once"}
+            ])
+        };
+        let make_frame = |id: u64, title: &str, kind: &str, raw_input: Value| {
+            json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "session/request_permission",
+                "params": {
+                    "sessionId": "acp-auto",
+                    "cwd": "/tmp/bot-workspace",
+                    "toolCall": {"title": title, "kind": kind, "rawInput": raw_input},
+                    "options": std_opts()
+                }
+            })
+        };
+
+        let auto_policy = AcpApprovalPolicy {
+            auto_mode: true,
+            every_tool: false,
+            only_swarmhub_mcp_servers: true,
+            command_reviewer_enabled: false,
+        };
+        let every_tool_policy = AcpApprovalPolicy {
+            auto_mode: true,
+            every_tool: true,
+            only_swarmhub_mcp_servers: true,
+            command_reviewer_enabled: false,
+        };
+        let ask_policy = AcpApprovalPolicy {
+            auto_mode: false,
+            every_tool: false,
+            only_swarmhub_mcp_servers: true,
+            command_reviewer_enabled: false,
+        };
+        let reviewer_policy = AcpApprovalPolicy {
+            auto_mode: true,
+            every_tool: false,
+            only_swarmhub_mcp_servers: true,
+            command_reviewer_enabled: true,
+        };
+
+        let read_frame = make_frame(1, "read_file", "read", json!({"Path": "/tmp/bot-workspace/a.rs"}));
+        let write_frame = make_frame(2, "write_file", "edit", json!({"Path": "/tmp/bot-workspace/a.rs"}));
+        let cmd_frame = make_frame(3, "Run command: git status", "execute", json!({"CommandLine": "git status"}));
+
+        // 1. auto_mode=true, !every_tool, !command_reviewer -> auto-approves all permitted tools via allow_once!
+        for frame in [&read_frame, &write_frame, &cmd_frame] {
+            assert_eq!(
+                respond_request_with_acp_policy(Protocol::Acp, "launch-1", frame, None, auto_policy).await,
+                json!({"jsonrpc": "2.0", "id": frame["id"], "result": {"outcome": {"outcome": "selected", "optionId": "once-1"}}})
+            );
+            assert_eq!(
+                fast_handle_request_with_acp_policy(Protocol::Acp, frame, None, auto_policy),
+                Some(json!({"jsonrpc": "2.0", "id": frame["id"], "result": {"outcome": {"outcome": "selected", "optionId": "once-1"}}}))
+            );
+        }
+
+        // 2. review_every_tool=true -> NEVER auto-approves (even if auto_mode=true), rejects via reject_once when no socket!
+        for frame in [&read_frame, &write_frame, &cmd_frame] {
+            assert_eq!(
+                respond_request_with_acp_policy(Protocol::Acp, "launch-1", frame, None, every_tool_policy).await,
+                json!({"jsonrpc": "2.0", "id": frame["id"], "result": {"outcome": {"outcome": "selected", "optionId": "deny-1"}}})
+            );
+        }
+
+        // 3. auto_mode=false (Ask mode) -> routes non-MCP tools to approval.sock with Provider::AntigravityAcp;
+        //    every_tool=true routes with Provider::AntigravityTool.
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("approvals.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        let captured = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let cap_bg = captured.clone();
+        let server = std::thread::spawn(move || {
+            for reply in [b'A', b'D', b'D'] {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut len = [0u8; 4];
+                stream.read_exact(&mut len).unwrap();
+                let mut buf = vec![0u8; u32::from_le_bytes(len) as usize];
+                stream.read_exact(&mut buf).unwrap();
+                let req: Value = serde_json::from_slice(&buf).unwrap();
+                cap_bg
+                    .lock()
+                    .unwrap()
+                    .push(req["provider"].as_str().unwrap_or("").to_owned());
+                stream.write_all(&[reply]).unwrap();
+            }
+        });
+
+        // Ask mode -> AntigravityAcp -> b'A' -> allow_once
+        assert_eq!(
+            respond_request_with_acp_policy(Protocol::Acp, "launch-1", &write_frame, Some(&sock), ask_policy).await,
+            json!({"jsonrpc": "2.0", "id": 2, "result": {"outcome": {"outcome": "selected", "optionId": "once-1"}}})
+        );
+        // every_tool=true -> AntigravityTool -> b'D' -> reject_once
+        assert_eq!(
+            respond_request_with_acp_policy(Protocol::Acp, "launch-1", &write_frame, Some(&sock), every_tool_policy).await,
+            json!({"jsonrpc": "2.0", "id": 2, "result": {"outcome": {"outcome": "selected", "optionId": "deny-1"}}})
+        );
+        // auto_mode=true + command_reviewer_enabled=true -> command tool routes to approval.sock (AntigravityAcp),
+        // while non-command tools (read_file, write_file) still auto-approve!
+        assert_eq!(
+            respond_request_with_acp_policy(Protocol::Acp, "launch-1", &read_frame, Some(&sock), reviewer_policy).await,
+            json!({"jsonrpc": "2.0", "id": 1, "result": {"outcome": {"outcome": "selected", "optionId": "once-1"}}})
+        );
+        assert_eq!(
+            respond_request_with_acp_policy(Protocol::Acp, "launch-1", &cmd_frame, Some(&sock), reviewer_policy).await,
+            json!({"jsonrpc": "2.0", "id": 3, "result": {"outcome": {"outcome": "selected", "optionId": "deny-1"}}})
+        );
+        server.join().unwrap();
+        assert_eq!(
+            *captured.lock().unwrap(),
+            vec!["antigravity_acp", "antigravity_tool", "antigravity_acp"]
+        );
+
+        // 4. effective_acp_policy narrows launch auto_mode using bot_agent_settings in DB.
+        let (_jdir, history) = crate::bots::testing::journal(&["NetROAS"]);
+        let launch_key = crate::bots::testing::session(&history, "NetROAS", "t1");
+        let bot = crate::bots::testing::bot(&history, "NetROAS");
+        {
+            let db = history.db().unwrap();
+            // Autonomous NetROAS: auto_mode=1, autonomy='full', command_reviewer='off', review_every_tool=0
+            db.execute(
+                "INSERT INTO bot_agent_settings(bot, auto_mode, autonomy, command_reviewer, review_every_tool)
+                 VALUES (?1, 1, 'full', 'off', 0)",
+                params![bot.id],
+            )
+            .unwrap();
+            let eff = effective_acp_policy(&db, &launch_key, auto_policy);
+            assert!(eff.auto_mode && !eff.every_tool && !eff.command_reviewer_enabled);
+
+            // Turning on command_reviewer propagates immediately.
+            db.execute(
+                "UPDATE bot_agent_settings SET command_reviewer='sonnet' WHERE bot=?1",
+                params![bot.id],
+            )
+            .unwrap();
+            let eff = effective_acp_policy(&db, &launch_key, auto_policy);
+            assert!(eff.auto_mode && !eff.every_tool && eff.command_reviewer_enabled);
+
+            // Turning on review_every_tool disables auto_mode immediately.
+            db.execute(
+                "UPDATE bot_agent_settings SET review_every_tool=1 WHERE bot=?1",
+                params![bot.id],
+            )
+            .unwrap();
+            let eff = effective_acp_policy(&db, &launch_key, auto_policy);
+            assert!(!eff.auto_mode && eff.every_tool);
+
+            // Turning off auto_mode in DB disables auto_mode even if launched with base auto_mode=true.
+            db.execute(
+                "UPDATE bot_agent_settings SET review_every_tool=0, auto_mode=0 WHERE bot=?1",
+                params![bot.id],
+            )
+            .unwrap();
+            let eff = effective_acp_policy(&db, &launch_key, auto_policy);
+            assert!(!eff.auto_mode && !eff.every_tool);
+        }
     }
 
     #[tokio::test]

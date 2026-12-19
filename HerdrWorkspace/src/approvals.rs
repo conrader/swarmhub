@@ -382,6 +382,7 @@ pub enum Provider {
     CodexTool,
     OpenCode,
     Antigravity,
+    AntigravityAcp,
     AntigravityTool,
 }
 
@@ -391,13 +392,58 @@ impl Provider {
             Self::Claude | Self::ClaudeTool => "Claude Code",
             Self::Codex | Self::CodexTool => "Codex",
             Self::OpenCode => "OpenCode",
-            Self::Antigravity | Self::AntigravityTool => "Antigravity CLI",
+            Self::Antigravity | Self::AntigravityAcp | Self::AntigravityTool => "Antigravity CLI",
         }
     }
 
     fn is_every_tool(self) -> bool {
         matches!(self, Self::ClaudeTool | Self::CodexTool | Self::AntigravityTool)
     }
+}
+
+fn is_antigravity_command_tool(tool: &str, input_json: &str) -> bool {
+    let lower = tool.trim().to_ascii_lowercase();
+    let head = lower
+        .split(|c: char| c.is_whitespace() || c == ':' || c == '_')
+        .next()
+        .unwrap_or("");
+    if matches!(
+        lower.as_str(),
+        "run_command"
+            | "run_shell_command"
+            | "execute_command"
+            | "shell_command"
+            | "bash"
+            | "sh"
+            | "zsh"
+            | "shell"
+            | "exec"
+            | "execute"
+            | "terminal"
+            | "command"
+            | "command_execution"
+            | "local_shell"
+    ) || lower.starts_with("run_command")
+        || lower.starts_with("run_shell")
+        || lower.starts_with("execute_command")
+        || matches!(head, "bash" | "shell" | "terminal")
+    {
+        return true;
+    }
+    serde_json::from_str::<serde_json::Value>(input_json)
+        .ok()
+        .and_then(|v| {
+            let obj = v.as_object()?;
+            Some(
+                obj.contains_key("CommandLine")
+                    || obj.contains_key("command")
+                    || obj
+                        .get("kind")
+                        .and_then(serde_json::Value::as_str)
+                        .is_some_and(|k| k.eq_ignore_ascii_case("execute")),
+            )
+        })
+        .unwrap_or(false)
 }
 
 #[derive(Clone, Copy, Deserialize)]
@@ -616,7 +662,15 @@ async fn serve_hook(w: Workspace, mut stream: UnixStream) {
         Ok(Ok(request)) if supported(&request) => request,
         _ => return,
     };
-    let every_tool = request.provider.is_every_tool();
+    let launch = request.key.clone();
+    let launch_settings = w
+        .history
+        .db()
+        .ok()
+        .and_then(|db| crate::bot_agent_settings::for_launch(&db, &launch).ok());
+    let every_tool = request.provider.is_every_tool()
+        || (matches!(request.provider, Provider::AntigravityAcp)
+            && launch_settings.as_ref().is_some_and(|s| s.review_every_tool));
     let confirmed = matches!(request.provider, Provider::OpenCode);
     let session = request
         .native_session
@@ -633,10 +687,10 @@ async fn serve_hook(w: Workspace, mut stream: UnixStream) {
     } else {
         None
     };
-    let launch = request.key.clone();
     if every_tool && !launch_live(&w, &launch).await { return }
-    let antigravity_command = (request.tool == "run_command"
-        && matches!(request.provider, Provider::Antigravity))
+    let antigravity_command = (!every_tool
+        && matches!(request.provider, Provider::Antigravity | Provider::AntigravityAcp)
+        && is_antigravity_command_tool(&request.tool, request.input.get()))
     .then(|| normalize_antigravity_command(request.input.get()))
     .flatten();
     let command = if let Some(normalized) = antigravity_command.as_deref() {
@@ -694,13 +748,23 @@ async fn serve_hook(w: Workspace, mut stream: UnixStream) {
         None
     };
     let auto_approve = automatic.is_some() || helper_auto.is_some();
-    let reviewer = if !auto_approve && matches!(request.provider, Provider::Codex) && request.tool == "Bash" {
-        w.history.db().ok().and_then(|db| crate::bot_agent_settings::for_launch(&db, &launch).ok())
-            .and_then(|s| crate::command_reviewer::Advice::pending(s.command_reviewer, s.reviewer_bot_id))
-    } else { None };
+    let is_reviewable_command = (matches!(request.provider, Provider::Codex)
+        && request.tool == "Bash")
+        || (matches!(
+            request.provider,
+            Provider::Antigravity | Provider::AntigravityAcp | Provider::AntigravityTool
+        ) && is_antigravity_command_tool(&request.tool, request.input.get()));
+    let reviewer = if !auto_approve && is_reviewable_command {
+        launch_settings.and_then(|s| {
+            crate::command_reviewer::Advice::pending(s.command_reviewer, s.reviewer_bot_id)
+        })
+    } else {
+        None
+    };
     let review_input = reviewer.clone().map(|model| (model, json!({
         "tool": request.tool, "working_directory": request.cwd, "arguments": request.input
     }).to_string()));
+    let is_acp_rpc = matches!(request.provider, Provider::AntigravityAcp);
     let registered = match register(&w, request, every_tool, read.is_some(), command.is_some(), auto_approve, reviewer) {
         Ok(Some(id)) => id,
         _ => return,
@@ -730,7 +794,7 @@ async fn serve_hook(w: Workspace, mut stream: UnixStream) {
             _ = stream.read_u8() => Decision::Terminal,
             reply = timeout(WAIT, answer) => match reply {
                 Ok(Ok(choice)) => choice,
-                _ if every_tool => Decision::Deny,
+                _ if every_tool || is_acp_rpc => Decision::Deny,
                 _ => Decision::Terminal,
             },
             result = review => result,
@@ -966,9 +1030,10 @@ fn valid_tool_name(tool: &str) -> bool {
 
 fn supported(request: &HookRequest) -> bool {
     let permitted = match request.provider {
-        Provider::ClaudeTool | Provider::CodexTool | Provider::AntigravityTool => {
-            valid_tool_name(&request.tool)
-        }
+        Provider::ClaudeTool
+        | Provider::CodexTool
+        | Provider::AntigravityAcp
+        | Provider::AntigravityTool => valid_tool_name(&request.tool),
         Provider::Claude => matches!(
             request.tool.as_str(),
             "Bash"
@@ -2025,7 +2090,17 @@ mod helper_auto_tests {
             native_session: None,
         };
         assert_eq!(Provider::Antigravity.name(), "Antigravity CLI");
+        assert_eq!(Provider::AntigravityAcp.name(), "Antigravity CLI");
         assert_eq!(Provider::AntigravityTool.name(), "Antigravity CLI");
+        assert!(!Provider::AntigravityAcp.is_every_tool());
+
+        // AntigravityAcp accepts any normalized ACP tool name and identifies command tools for command_reviewer.
+        assert!(supported(&req(Provider::AntigravityAcp, "read_file", r#"{"Path":"/tmp/a"}"#)));
+        assert!(supported(&req(Provider::AntigravityAcp, "run_command", r#"{"CommandLine":"ls"}"#)));
+        assert!(!supported(&req(Provider::AntigravityAcp, "", r#"{}"#)));
+        assert!(is_antigravity_command_tool("run_command", r#"{"CommandLine":"ls"}"#));
+        assert!(is_antigravity_command_tool("Run_command:_git_status", r#"{"kind":"execute"}"#));
+        assert!(!is_antigravity_command_tool("read_file", r#"{"Path":"/tmp/a"}"#));
 
         // AntigravityTool accepts every valid tool name (matching ClaudeTool) and rejects empty/bad names.
         assert!(supported(&req(Provider::AntigravityTool, "read_file", r#"{"Path":"/tmp/a"}"#)));
