@@ -2692,7 +2692,10 @@ async fn rotate_idle_if_template_mismatched(
         return false;
     };
     let catalog = crate::runtimes::Catalog::load(w.history.file());
-    if configured_template(&expected, &templates, &catalog).is_none() {
+    let Some(resolved) = configured_template(&expected, &templates, &catalog) else {
+        return false;
+    };
+    if agent.template.as_deref() == Some(resolved.name.as_str()) {
         return false;
     }
     let _turn = crate::task_turn(w, &agent.address, agent.created_ms).await;
@@ -2725,7 +2728,8 @@ async fn rotate_idle_if_template_mismatched(
         .db()
         .ok()
         .and_then(|db| effective_template_mismatch(&db, &latest_bot, live))
-        .is_some_and(|exp| configured_template(&exp, &templates, &catalog).is_some());
+        .and_then(|exp| configured_template(&exp, &templates, &catalog))
+        .is_some_and(|resolved| live.template.as_deref() != Some(resolved.name.as_str()));
     if !still_mismatched
         || !crate::rollover_idle(w, live).await
         || crate::check_rollover(w, core_id, &agents, live, key).is_err()
@@ -2829,6 +2833,16 @@ pub(crate) fn configured_template<'a>(
             .iter()
             .filter(usable)
             .find(|template| template.name == name)
+            .or_else(|| {
+                (!name.starts_with("swarmhub-"))
+                    .then(|| format!("swarmhub-{name}"))
+                    .and_then(|prefixed| {
+                        templates
+                            .iter()
+                            .filter(usable)
+                            .find(|template| template.name == prefixed)
+                    })
+            })
     }
 }
 
@@ -9904,6 +9918,173 @@ Done — finished background check-in.\n\
             &["t2"],
             "active quota_fallback terminal matching fallback target must not be rotated"
         );
+        core_server.abort();
+    }
+
+    #[tokio::test]
+    async fn template_alias_and_quota_fallback_do_not_trigger_false_mismatch_or_rotation() {
+        use serde_json::json;
+        use std::sync::{Arc, Mutex};
+        use tokio::{
+            io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+            net::UnixListener,
+        };
+
+        let (scratch, history) = testing::journal(&["Chief"]);
+        let key_chief = testing::session(&history, "Chief", "t1");
+        let mut chief = testing::bot(&history, "Chief");
+        {
+            let db = history.db().unwrap();
+            db.execute(
+                "UPDATE bots SET template='antigravity' WHERE id=?1",
+                params![chief.id],
+            )
+            .unwrap();
+            chief = crate::bots::one(&db, &chief.id).unwrap().unwrap();
+        }
+
+        let terminals = Arc::new(Mutex::new(vec![json!({
+            "address": "t1",
+            "created_ms": 42,
+            "name": chief.agent_name,
+            "state": "live",
+            "template": "swarmhub-antigravity",
+            "turn": 1,
+            "status": {"state": "idle", "app": "antigravity", "msg": ""},
+            "labels": {"swarmhub.workspace": "agent", "swarmhub.launch": key_chief}
+        })]));
+        let killed = Arc::new(Mutex::new(Vec::<String>::new()));
+        let core_sock = scratch.path().join("alias-core.sock");
+        let listener = UnixListener::bind(&core_sock).unwrap();
+        let terminals_srv = terminals.clone();
+        let killed_srv = killed.clone();
+        let core_server = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let terminals = terminals_srv.clone();
+                let killed = killed_srv.clone();
+                tokio::spawn(async move {
+                    let (reader, mut writer) = stream.into_split();
+                    let mut lines = BufReader::new(reader).lines();
+                    while let Ok(Some(line)) = lines.next_line().await {
+                        let req: serde_json::Value = serde_json::from_str(&line).unwrap();
+                        let id = req["id"].clone();
+                        let method = req["method"].as_str().unwrap_or("");
+                        let result = match method {
+                            "hello" => json!({
+                                "generation": 1,
+                                "version": "test",
+                                "core": {"id": "core"},
+                                "methods": [
+                                    "templates.list", "terminal.get", "terminal.list",
+                                    "terminal.kill"
+                                ]
+                            }),
+                            "templates.list" => json!({"templates": [
+                                {"name": "swarmhub-antigravity", "description": "test"},
+                                {"name": "swarmhub-codex", "description": "test"}
+                            ]}),
+                            "terminal.list" => json!({"terminals": terminals.lock().unwrap().clone()}),
+                            "terminal.get" => {
+                                let addr = req["params"]["terminal"].as_str().unwrap_or("");
+                                terminals
+                                    .lock()
+                                    .unwrap()
+                                    .iter()
+                                    .find(|t| t["address"].as_str() == Some(addr))
+                                    .cloned()
+                                    .unwrap_or_else(|| json!({"address": addr, "state": "ended"}))
+                            }
+                            "terminal.kill" => {
+                                let addr = req["params"]["terminal"].as_str().unwrap_or("").to_owned();
+                                killed.lock().unwrap().push(addr.clone());
+                                json!({"address": addr, "state": "ended"})
+                            }
+                            _ => json!({}),
+                        };
+                        let resp = json!({"jsonrpc": "2.0", "id": id, "result": result});
+                        writer
+                            .write_all(format!("{resp}\n").as_bytes())
+                            .await
+                            .unwrap();
+                    }
+                });
+            }
+        });
+        let w = test_workspace(&history, core_sock);
+
+        // 1. Legacy alias "antigravity" resolves to Core's "swarmhub-antigravity": must not rotate.
+        let agent: Terminal = serde_json::from_value(terminals.lock().unwrap()[0].clone()).unwrap();
+        assert!(
+            !rotate_idle_if_template_mismatched(&w, "core", &chief, &agent).await,
+            "alias template resolving to live.template must not rotate"
+        );
+        assert!(killed.lock().unwrap().is_empty());
+
+        // 2. person_message::Request::resolve must accept the live "swarmhub-antigravity" terminal.
+        let task_id = {
+            let db = history.db().unwrap();
+            db.execute(
+                "INSERT INTO journal(core_id,agent,kind,state,text,at_ms,task_origin)
+                 VALUES('core',?1,'task','pending','hello',1000,'user')",
+                params![chief.agent_name],
+            )
+            .unwrap();
+            let id = db.last_insert_rowid();
+            db.execute(
+                "INSERT INTO person_pending(task,bot,core_id,address,created_ms,prompt,created_at_ms,bot_message,state)
+                 VALUES(?1,?2,'core','t1',42,'hello',1000,1,'pending')",
+                params![id, chief.id],
+            )
+            .unwrap();
+            id
+        };
+        let req = person_message::Request::load(&w, task_id).unwrap().unwrap();
+        let resolved = req.resolve(&w, "core", task_id).await;
+        assert!(
+            resolved.is_ok(),
+            "person_message must accept alias-resolved live terminal: {:?}",
+            resolved.err().map(|_| "held")
+        );
+        assert!(killed.lock().unwrap().is_empty());
+
+        // 3. Active quota_fallback to alias "codex" while live terminal is "swarmhub-codex":
+        //    neither rotate_idle_if_template_mismatched nor person_message::Request::resolve may kill it.
+        {
+            let db = history.db().unwrap();
+            let fallback = json!({
+                "from": {"template": "antigravity", "model": ""},
+                "to": {"template": "codex", "model": ""},
+                "provider": "Antigravity",
+                "preference": "Continue",
+                "since_ms": 1_000,
+                "until_ms": 9_999_999,
+                "reason": "quota",
+                "strikes": 1
+            });
+            db.execute(
+                "INSERT OR REPLACE INTO bot_state(key,value) VALUES (?1,?2)",
+                params![format!("quota_fallback:{}", chief.id), fallback.to_string()],
+            )
+            .unwrap();
+        }
+        {
+            let mut list = terminals.lock().unwrap();
+            list[0]["template"] = json!("swarmhub-codex");
+        }
+        let codex_agent: Terminal =
+            serde_json::from_value(terminals.lock().unwrap()[0].clone()).unwrap();
+        assert!(
+            !rotate_idle_if_template_mismatched(&w, "core", &chief, &codex_agent).await,
+            "active quota_fallback alias resolving to live.template must not rotate"
+        );
+        let req_fallback = person_message::Request::load(&w, task_id).unwrap().unwrap();
+        let resolved_fallback = req_fallback.resolve(&w, "core", task_id).await;
+        assert!(
+            resolved_fallback.is_ok(),
+            "person_message must accept quota_fallback alias-resolved live terminal"
+        );
+        assert!(killed.lock().unwrap().is_empty());
+
         core_server.abort();
     }
 }

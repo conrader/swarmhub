@@ -209,7 +209,7 @@ pub fn launch() -> Result<(), Error> {
     let auto_mode = plain && project_auto && !review_helper && !every_tool;
     let workspace_approvals = approvals && !auto_mode && !every_tool && !review_helper;
     if let Some(home) = home.as_deref() {
-        seed_launch_defaults(home, &folder)?;
+        let _ = seed_launch_defaults(home, &folder);
     }
     if is_helper {
         install_helper_hook(home.as_deref().ok_or("Missing home directory.")?)?;

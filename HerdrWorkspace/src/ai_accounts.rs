@@ -274,16 +274,21 @@ const SHARED_HOME_ENTRIES: &[&str] = &[
 
 const AGY_ONBOARDING_SEED: &str = "{\n  \"consumerOnboardingComplete\": true,\n  \"enterpriseOnboardingComplete\": true,\n  \"onboardingComplete\": true\n}\n";
 
-fn ensure_private_agy_dir(dir: &FilePath) -> io::Result<()> {
+fn ensure_private_agy_dir(dir: &FilePath, strict: bool) -> io::Result<bool> {
     use std::os::unix::fs::DirBuilderExt;
     match fs::DirBuilder::new().mode(0o700).create(dir) {
-        Ok(()) => Ok(()),
+        Ok(()) => Ok(true),
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-            if !dir.symlink_metadata()?.is_dir() {
-                return Err(io::Error::other("Unsafe managed Antigravity directory"));
+            if strict {
+                if !dir.symlink_metadata()?.is_dir() {
+                    return Err(io::Error::other("Unsafe managed Antigravity directory"));
+                }
+                Ok(true)
+            } else {
+                Ok(fs::metadata(dir).is_ok_and(|meta| meta.is_dir()))
             }
-            Ok(())
         }
+        Err(_) if !strict => Ok(false),
         Err(e) => Err(e),
     }
 }
@@ -348,15 +353,25 @@ pub(crate) fn seed_agy_cli_defaults(
     trusted: &[&FilePath],
     strict: bool,
 ) -> io::Result<()> {
-    if !root.is_absolute() || !root.symlink_metadata()?.is_dir() {
-        return Err(io::Error::other("Unsafe managed Antigravity home"));
+    if strict {
+        if !root.is_absolute() || !root.symlink_metadata()?.is_dir() {
+            return Err(io::Error::other("Unsafe managed Antigravity home"));
+        }
+    } else if !root.is_absolute() || !fs::metadata(root).is_ok_and(|meta| meta.is_dir()) {
+        return Ok(());
     }
     let gemini = root.join(".gemini");
-    ensure_private_agy_dir(&gemini)?;
+    if !ensure_private_agy_dir(&gemini, strict)? {
+        return Ok(());
+    }
     let cli = gemini.join("antigravity-cli");
-    ensure_private_agy_dir(&cli)?;
+    if !ensure_private_agy_dir(&cli, strict)? {
+        return Ok(());
+    }
     let cache = cli.join("cache");
-    ensure_private_agy_dir(&cache)?;
+    if !ensure_private_agy_dir(&cache, strict)? {
+        return Ok(());
+    }
 
     write_private_if_absent(&cache.join("onboarding.json"), AGY_ONBOARDING_SEED, strict)?;
 
@@ -1853,6 +1868,56 @@ mod tests {
         assert!(prepare_agy_home(&root, &home).is_err());
         seed_agy_cli_defaults(&root, &[home.as_path()], false).unwrap();
         assert_eq!(fs::read_to_string(&outside).unwrap(), "{\"keep\":true}\n");
+    }
+
+    #[test]
+    fn agy_seed_follows_valid_symlinks_when_non_strict_and_rejects_in_strict_mode() {
+        use std::os::unix::fs::symlink;
+
+        let scratch = tempfile::tempdir().unwrap();
+        let real_home = scratch.path().join("real-home");
+        let symlink_home = scratch.path().join("symlink-home");
+        fs::create_dir(&real_home).unwrap();
+        symlink(&real_home, &symlink_home).unwrap();
+
+        // Symlinked $HOME: rejected in strict mode, followed in non-strict mode.
+        assert!(seed_agy_cli_defaults(&symlink_home, &[real_home.as_path()], true).is_err());
+        seed_agy_cli_defaults(&symlink_home, &[real_home.as_path()], false).unwrap();
+        assert!(real_home.join(".gemini/antigravity-cli/cache/onboarding.json").is_file());
+        assert!(real_home.join(".gemini/antigravity-cli/settings.json").is_file());
+
+        // Symlinked .gemini dir: rejected in strict mode, followed in non-strict mode.
+        let root_with_symlink_gemini = scratch.path().join("root-symlink-gemini");
+        let real_gemini = scratch.path().join("real-gemini");
+        fs::create_dir(&root_with_symlink_gemini).unwrap();
+        fs::create_dir(&real_gemini).unwrap();
+        symlink(&real_gemini, root_with_symlink_gemini.join(".gemini")).unwrap();
+
+        assert!(
+            seed_agy_cli_defaults(&root_with_symlink_gemini, &[real_home.as_path()], true).is_err()
+        );
+        seed_agy_cli_defaults(&root_with_symlink_gemini, &[real_home.as_path()], false).unwrap();
+        assert!(real_gemini.join("antigravity-cli/cache/onboarding.json").is_file());
+        assert!(real_gemini.join("antigravity-cli/settings.json").is_file());
+
+        // Dangling symlinks: rejected in strict mode, skipped cleanly in non-strict mode.
+        let dangling_root = scratch.path().join("dangling-root");
+        symlink(scratch.path().join("missing-target"), &dangling_root).unwrap();
+        assert!(seed_agy_cli_defaults(&dangling_root, &[real_home.as_path()], true).is_err());
+        seed_agy_cli_defaults(&dangling_root, &[real_home.as_path()], false).unwrap();
+
+        let root_with_dangling_gemini = scratch.path().join("root-dangling-gemini");
+        fs::create_dir(&root_with_dangling_gemini).unwrap();
+        symlink(
+            scratch.path().join("missing-gemini"),
+            root_with_dangling_gemini.join(".gemini"),
+        )
+        .unwrap();
+        assert!(
+            seed_agy_cli_defaults(&root_with_dangling_gemini, &[real_home.as_path()], true)
+                .is_err()
+        );
+        seed_agy_cli_defaults(&root_with_dangling_gemini, &[real_home.as_path()], false).unwrap();
     }
 
     #[test]

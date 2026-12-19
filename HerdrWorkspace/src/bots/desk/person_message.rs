@@ -103,14 +103,7 @@ impl Request {
         Ok(bot)
     }
 
-    fn matches(&self, w: &Workspace, agent: &Terminal) -> Result<bool, Hold> {
-        if self
-            .template
-            .as_ref()
-            .is_some_and(|t| Some(t) != agent.template.as_ref())
-        {
-            return Ok(false);
-        }
+    fn matches_model(&self, w: &Workspace, agent: &Terminal) -> Result<bool, Hold> {
         let Some(model) = self.model.as_deref().filter(|m| !m.is_empty()) else {
             return Ok(true);
         };
@@ -130,6 +123,19 @@ impl Request {
             )
             .map_err(|_| hold("Waiting for model information."))?;
         Ok(actual.as_deref() == (model != "@provider-default").then_some(model))
+    }
+
+    fn matches(&self, w: &Workspace, agent: &Terminal) -> Result<bool, Hold> {
+        if self.template.as_deref().is_some_and(|t| {
+            agent.template.as_deref().is_none_or(|actual| {
+                actual != t
+                    && (t.starts_with("swarmhub-")
+                        || actual.strip_prefix("swarmhub-") != Some(t))
+            })
+        }) {
+            return Ok(false);
+        }
+        self.matches_model(w, agent)
     }
 
     pub(super) fn begin_effects(&self, w: &Workspace, task: i64) -> Result<(), Hold> {
@@ -203,14 +209,22 @@ impl Request {
                         }
                     }
                 }
+                let effective_bot = if self.template.is_none() {
+                    w.history
+                        .reader()
+                        .ok()
+                        .map_or_else(|| bot.clone(), |db| bots::quota_fallback::launch_as(&db, &bot))
+                } else {
+                    bot.clone()
+                };
                 let explicit_match = self.matches(w, &agent)?;
                 let templates = if explicit_match {
                     let configured_mismatch = self.template.is_none()
-                        && !bot.template.is_empty()
+                        && !effective_bot.template.is_empty()
                         && agent
                             .template
                             .as_deref()
-                            .is_some_and(|actual| actual != bot.template);
+                            .is_some_and(|actual| actual != effective_bot.template);
                     if !configured_mismatch {
                         return Ok(agent);
                     }
@@ -218,7 +232,11 @@ impl Request {
                         return Ok(agent);
                     };
                     let catalog = crate::runtimes::Catalog::load(w.history.file());
-                    if super::bot_template(&bot, &templates, &catalog).is_none() {
+                    let Some(resolved) = super::bot_template(&effective_bot, &templates, &catalog)
+                    else {
+                        return Ok(agent);
+                    };
+                    if agent.template.as_deref() == Some(resolved.name.as_str()) {
                         return Ok(agent);
                     }
                     templates
@@ -231,7 +249,7 @@ impl Request {
                         .map_err(|_| hold("Waiting for model information."))?
                 };
                 let catalog = crate::runtimes::Catalog::load(w.history.file());
-                let target = super::bot_template(&bot, &templates, &catalog)
+                let target = super::bot_template(&effective_bot, &templates, &catalog)
                     .ok_or_else(|| hold("Waiting for the selected template."))?;
                 if self.model.as_deref().is_some_and(|m| {
                     !m.is_empty() && m != "@provider-default"
@@ -257,10 +275,16 @@ impl Request {
                 let key = live
                     .launch_key()
                     .ok_or_else(|| hold("Waiting for the launch identity."))?;
-                let live_matches = self.matches(w, live)?
-                    && (self.template.is_some()
-                        || bot.template.is_empty()
-                        || live.template.as_deref().is_none_or(|actual| actual == bot.template));
+                let template_matches = if self.template.is_some() {
+                    live.template.as_deref() == Some(target.name.as_str())
+                } else {
+                    effective_bot.template.is_empty()
+                        || live
+                            .template
+                            .as_deref()
+                            .is_none_or(|actual| actual == target.name)
+                };
+                let live_matches = template_matches && self.matches_model(w, live)?;
                 if live_matches
                     || !crate::rollover_idle(w, live).await
                     || crate::check_rollover(w, core, &agents, live, key).is_err()
