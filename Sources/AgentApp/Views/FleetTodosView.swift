@@ -1,3 +1,4 @@
+import SwarmHubUI
 import SwiftUI
 
 struct FleetTodosView: View {
@@ -15,7 +16,7 @@ struct FleetTodosView: View {
     @State private var approvingTodos: Set<String> = []
     @State private var actionError: String?
 
-    private struct ScopedItem<Item: Identifiable>: Identifiable {
+    private struct ScopedItem<Item: Identifiable & Sendable>: Identifiable, Sendable {
         let server: HerdrServer
         let item: Item
         var id: String { "\(server.id):\(item.id)" }
@@ -176,14 +177,12 @@ struct FleetTodosView: View {
                         }
                     } else {
                         let lookup = todoLookupByServer
-                        let sections = Dictionary(grouping: todos) { $0.item.priorityRank }
-                        ForEach(sections.keys.sorted(), id: \.self) { rank in
-                            if let rows = sections[rank], let first = rows.first?.item {
-                                sectionHeader(AppStore.todoStatusLabel(first), count: rows.count, symbol: AppStore.todoSymbol(first))
-                                ForEach(rows) { scoped in
-                                    let parent = scoped.item.parentID.flatMap { lookup[scoped.server.id]?[$0] }
-                                    botTodoRow(scoped, parent: parent)
-                                }
+                        let sections = FleetTodoGrouping.group(todos) { $0.item }
+                        ForEach(sections) { section in
+                            sectionHeader(section.statusLabel, count: section.items.count, symbol: section.symbolName)
+                            ForEach(section.items) { scoped in
+                                let parent = scoped.item.parentID.flatMap { lookup[scoped.server.id]?[$0] }
+                                botTodoRow(scoped, parent: parent)
                             }
                         }
                     }
@@ -209,86 +208,30 @@ struct FleetTodosView: View {
     }
 
     private func emptyState(symbol: String, title: String, detail: String) -> some View {
-        VStack(spacing: 8) {
-            Image(systemName: symbol)
-                .font(.system(size: 28))
-                .foregroundStyle(.secondary)
-            Text(title)
-                .font(.headline)
-            Text(detail)
-                .font(.callout)
-                .foregroundStyle(.secondary)
-                .multilineTextAlignment(.center)
-                .frame(maxWidth: 360)
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .padding(24)
+        SharedEmptyTodosView(symbol: symbol, title: title, detail: detail)
     }
 
     private func sectionHeader(_ title: String, count: Int, symbol: String) -> some View {
-        HStack(spacing: 6) {
-            Image(systemName: symbol)
-                .font(.callout.weight(.semibold))
-                .foregroundStyle(.secondary)
-                .accessibilityHidden(true)
-            Text(title)
-                .font(.headline)
-            Text("\(count)")
-                .font(.callout.monospacedDigit())
-                .foregroundStyle(.secondary)
-        }
-        .padding(.top, 4)
-        .accessibilityElement(children: .combine)
-        .accessibilityAddTraits(.isHeader)
+        SharedTodoSectionHeader(title: title, count: count, symbol: symbol)
+            .padding(.top, 4)
     }
 
     private func botTodoRow(_ scoped: ScopedItem<FleetBotTodo>, parent: FleetBotTodo?) -> some View {
-        let todo = scoped.item
-        let title = parent.map { "\($0.title) · \(todo.title)" } ?? todo.title
-        let rowID = "todos.botTodo.\(scoped.id)"
-        return HStack(alignment: .top, spacing: 8) {
-            Image(systemName: todo.isBlocked ? "lock.fill" : AppStore.todoSymbol(todo))
-                .foregroundStyle(todo.isApprovalGate ? AppColor.caution : .secondary)
-                .accessibilityHidden(true)
-            VStack(alignment: .leading, spacing: 4) {
-                Text(verbatim: title)
-                    .font(.subheadline.weight(.medium))
-                    .accessibilityLabel("\(title), \(AppStore.todoStatusLabel(todo))")
-                Text(verbatim: todo.botName)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                if todo.isBlocked {
-                    let references = todo.blockedBy.map { "#todo-\($0)" }.joined(separator: ", ")
-                    Text("Blocked · After \(references)")
-                        .font(.caption2.weight(.semibold))
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2)
-                        .background(Color.secondary.opacity(0.12), in: Capsule())
-                        .lineLimit(1)
-                        .help("Blocked. After \(references)")
-                        .accessibilityIdentifier("\(rowID).blocked")
-                }
-                if todo.isApprovalGate, let detail = todo.detail, !detail.isEmpty {
-                    Text(verbatim: detail)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
+        SharedTodoRowView(
+            todo: scoped.item,
+            parent: parent,
+            rowIdentifier: "todos.botTodo.\(scoped.id)",
+            approving: approvingTodos.contains(scoped.id),
+            highlightAllStatuses: false,
+            showETA: true,
+            showFailedDetail: false,
+            borderedApproveButton: false,
+            onApprove: {
+                Task { await approveTodo(scoped) }
             }
-            Spacer(minLength: 4)
-            if todo.isApprovalGate {
-                Button("Approve", systemImage: "checkmark") {
-                    Task { await approveTodo(scoped) }
-                }
-                .controlSize(.small)
-                .disabled(approvingTodos.contains(scoped.id))
-                .accessibilityLabel("Approve \(title)")
-                .accessibilityIdentifier("\(rowID).approve")
-            }
-        }
+        )
         .padding(10)
         .background(AppColor.raised, in: RoundedRectangle(cornerRadius: 8))
-        .accessibilityElement(children: .contain)
-        .accessibilityIdentifier(rowID)
     }
 
     private func approveTodo(_ scoped: ScopedItem<FleetBotTodo>) async {

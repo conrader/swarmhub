@@ -1,3 +1,4 @@
+import SwarmHubUI
 import SwiftUI
 
 /// Compact, scannable right-panel Todos view for a single bot (used in `InfoPanel` for `.todos`).
@@ -552,21 +553,8 @@ private struct InspectorTodosContent: View {
     }
 
     private func sectionHeader(_ title: String, count: Int, symbol: String, tint: Color = .secondary) -> some View {
-        HStack(spacing: 5) {
-            Image(systemName: symbol)
-                .font(.caption2.weight(.semibold))
-                .foregroundStyle(tint)
-                .accessibilityHidden(true)
-            Text(title)
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(tint)
-            Text("\(count)")
-                .font(.caption2.monospacedDigit())
-                .foregroundStyle(tint == .secondary ? AnyShapeStyle(.tertiary) : AnyShapeStyle(tint.opacity(0.8)))
-        }
-        .padding(.top, 2)
-        .accessibilityElement(children: .combine)
-        .accessibilityAddTraits(.isHeader)
+        SharedTodoSectionHeader(title: title, count: count, symbol: symbol, tint: tint, compact: true)
+            .padding(.top, 2)
     }
 
     private struct AttentionTodo: Identifiable {
@@ -665,26 +653,7 @@ private struct InspectorTodosContent: View {
                             .accessibilityHidden(true)
                     }
                 } label: {
-                    VStack(alignment: .leading, spacing: 4) {
-                        HStack(spacing: 5) {
-                            Text(verbatim: "#\(node.todo.id) \(node.todo.title)")
-                                .font(.caption.weight(.semibold))
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                            badge("\(node.doneLeafCount)/\(node.totalLeafCount)", color: Color.accentColor)
-                                .accessibilityHidden(true)
-                        }
-                        if showsBotTag {
-                            Text(verbatim: node.todo.botName)
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
-                        }
-                        ProgressView(value: Double(node.doneLeafCount), total: Double(node.totalLeafCount))
-                            .progressViewStyle(.linear)
-                            .controlSize(.mini)
-                            .accessibilityHidden(true)
-                    }
-                    .accessibilityLabel(showsBotTag ? "\(node.todo.botName), \(node.todo.title)" : node.todo.title)
-                    .accessibilityValue("\(node.doneLeafCount) of \(node.totalLeafCount) steps done")
+                    SharedTodoTreeRow(node: node, showsBotTag: showsBotTag)
                 }
                 .accessibilityIdentifier("\(rowID).disclosure")
 
@@ -1018,34 +987,8 @@ private struct InspectorTodosContent: View {
         .accessibilityLabel(accessibilityLabel)
     }
 
-    @ViewBuilder private func todoIcon(_ todo: FleetBotTodo) -> some View {
-        switch todo.parsedStatus {
-        case .failed:
-            Image(systemName: "exclamationmark.triangle.fill")
-                .foregroundStyle(AppColor.failure)
-        case .inReview:
-            Image(systemName: "checkmark.shield.fill")
-                .foregroundStyle(AppColor.caution)
-        case .inProgress:
-            if todo.parsedSource == .helper {
-                Image(systemName: "bolt.circle.fill")
-                    .foregroundStyle(Color.accentColor)
-                    .symbolEffect(.pulse, options: .repeating, isActive: !reduceMotion)
-            } else {
-                Image(systemName: "circle.dotted")
-                    .foregroundStyle(Color.accentColor)
-                    .symbolEffect(.pulse, options: .repeating, isActive: !reduceMotion)
-            }
-        case .queued:
-            Image(systemName: todo.isBlocked ? "lock.fill" : "circle")
-                .foregroundStyle(.secondary)
-        case .done:
-            Image(systemName: "checkmark.circle.fill")
-                .foregroundStyle(AppColor.good)
-        case .dismissed:
-            Image(systemName: "minus.circle")
-                .foregroundStyle(.secondary)
-        }
+    private func todoIcon(_ todo: FleetBotTodo) -> some View {
+        SharedTodoStatusBadge(todo: todo, highlightAllStatuses: true, animateInProgress: true, font: .caption)
     }
 
     private func mentionButton(_ item: TodoMentionItem) -> some View {

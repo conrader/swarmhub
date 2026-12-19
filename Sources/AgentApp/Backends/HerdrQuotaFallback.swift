@@ -51,7 +51,9 @@ struct HerdrFallbackModel: Codable, Sendable, Equatable { var template: String; 
 
 extension HerdrClient {
     /// The whole directory: heavier than the feed the app polls, so read only to settle a decision, and briefly.
-    func teamDirectory(timeout: TimeInterval = Self.requestSeconds) async throws -> HerdrTeamDirectory { try await get("/api/bots", timeout: timeout) }
+    func teamDirectory(timeout: TimeInterval = Self.requestSeconds) async throws -> HerdrTeamDirectory {
+        try await snakeCaseCoreAPI.botDirectory(timeout: timeout, as: HerdrTeamDirectory.self)
+    }
 
     /// What `POST /api/bots/{id}` answers, as far as the fallback switch reads it.
     struct QuotaFallbackAnswer: Decodable { struct Saved: Decodable { let id: String; let fallback: Bool? }; let bot: Saved }

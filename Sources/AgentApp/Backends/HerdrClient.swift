@@ -561,84 +561,36 @@ struct HerdrClient: Sendable {
 
     /// Global fleet todos across all bots on this workspace server (`GET /api/fleet/todos`).
     func fleetTodos() async throws -> FleetTodosResponse {
-        let (data, status) = try await raw(request("/api/fleet/todos", method: "GET", body: nil))
-        guard (200..<300).contains(status) else { throw Self.failure(status: status, body: data) }
-        return try JSONDecoder().decode(FleetTodosResponse.self, from: data.isEmpty ? Data("{}".utf8) : data)
+        try await coreAPI.fleetTodos(as: FleetTodosResponse.self)
     }
 
-    private struct PlaybooksEnvelope: Decodable { let playbooks: [BotPlaybook] }
-    private struct PlaybookEnvelope: Decodable { let playbook: BotPlaybook }
-    private struct VerifyPlaybookBody: Encodable { let fleet: Bool }
-    private struct EnablePlaybookBody: Encodable { let enabled: Bool; let fleet: Bool }
-
     func listPlaybooks(botID: String) async throws -> [BotPlaybook] {
-        let envelope: PlaybooksEnvelope = try await playbookResponse(playbookPath(botID: botID))
-        return envelope.playbooks
+        try await coreAPI.listPlaybooks(botID: botID)
     }
 
     func upsertPlaybook(botID: String, draft: BotPlaybookDraft) async throws -> BotPlaybook {
-        let envelope: PlaybookEnvelope = try await playbookResponse(
-            playbookPath(botID: botID), method: "POST", body: JSONEncoder().encode(draft)
-        )
-        return envelope.playbook
+        try await coreAPI.upsertPlaybook(botID: botID, draft: draft)
     }
 
     func verifyPlaybook(botID: String, slug: String, isFleet: Bool = false) async throws -> BotPlaybook {
-        let body = VerifyPlaybookBody(fleet: isFleet)
-        let envelope: PlaybookEnvelope = try await playbookResponse(
-            playbookPath(botID: botID, slug: slug) + "/verify", method: "POST", body: JSONEncoder().encode(body)
-        )
-        return envelope.playbook
+        try await coreAPI.verifyPlaybook(botID: botID, slug: slug, isFleet: isFleet)
     }
 
     func setPlaybookEnabled(botID: String, slug: String, enabled: Bool, isFleet: Bool = false) async throws -> BotPlaybook {
-        let body = EnablePlaybookBody(enabled: enabled, fleet: isFleet)
-        let envelope: PlaybookEnvelope = try await playbookResponse(
-            playbookPath(botID: botID, slug: slug), method: "PATCH", body: JSONEncoder().encode(body)
-        )
-        return envelope.playbook
+        try await coreAPI.setPlaybookEnabled(botID: botID, slug: slug, enabled: enabled, isFleet: isFleet)
     }
 
-    private func playbookPath(botID: String, slug: String? = nil) throws -> String {
-        let allowed = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_~")
-        guard !botID.isEmpty, let bot = botID.addingPercentEncoding(withAllowedCharacters: allowed) else {
-            throw Failure.invalidURL
-        }
-        let base = "/api/bots/\(bot)/playbooks"
-        guard let slug else { return base }
-        guard !slug.isEmpty, let key = slug.addingPercentEncoding(withAllowedCharacters: allowed) else {
-            throw Failure.invalidURL
-        }
-        return base + "/" + key
-    }
-
-    private func playbookResponse<T: Decodable>(_ path: String, method: String = "GET", body: Data? = nil) async throws -> T {
-        let (data, status) = try await raw(request(path, method: method, body: body))
-        guard (200..<300).contains(status) else { throw Self.failure(status: status, body: data) }
-        return try JSONDecoder().decode(T.self, from: data)
-    }
-
-    struct BotTodoEnvelope: Decodable {
-        let todo: FleetBotTodo
-        let unblocked: [FleetBotTodo]?
-    }
+    typealias BotTodoEnvelope = SwarmHubCore.BotTodoEnvelope
 
     /// Creates a user-added todo for a bot (`POST /api/bots/{bot_id}/todos`).
     func createTodo(
         botID: String, title: String, status: String = "queued", eta: String? = nil,
         parentID: Int? = nil, dependsOn: [Int]? = nil, detail: String? = nil
     ) async throws -> FleetBotTodo {
-        var body: [String: Any] = ["title": title, "status": status]
-        if let parentID { body["parent_id"] = parentID }
-        if let dependsOn { body["depends_on"] = dependsOn }
-        if let detail { body["detail"] = detail }
-        if let eta = eta?.trimmingCharacters(in: .whitespacesAndNewlines), !eta.isEmpty {
-            body["eta"] = eta
-        }
-        let encoded = try JSONSerialization.data(withJSONObject: body)
-        let (data, statusCode) = try await raw(request("/api/bots/\(botID)/todos", method: "POST", body: encoded))
-        guard (200..<300).contains(statusCode) else { throw Self.failure(status: statusCode, body: data) }
-        return try JSONDecoder().decode(BotTodoEnvelope.self, from: data).todo
+        try await coreAPI.createTodo(
+            botID: botID, title: title, status: status, eta: eta,
+            parentID: parentID, dependsOn: dependsOn, detail: detail
+        ).todo
     }
 
     /// Transitions a bot todo (`PATCH /api/bots/{bot_id}/todos/{id}`).
@@ -653,26 +605,25 @@ struct HerdrClient: Sendable {
     func updateTodoWithDependencies(
         botID: String, todoID: Int, status: String, detail: String? = nil, eta: String? = nil, force: Bool? = nil
     ) async throws -> BotTodoEnvelope {
-        var body: [String: Any] = ["status": status]
-        if let force { body["force"] = force }
-        if let detail = detail?.trimmingCharacters(in: .whitespacesAndNewlines), !detail.isEmpty {
-            body["detail"] = detail
-        }
-        if let eta = eta?.trimmingCharacters(in: .whitespacesAndNewlines), !eta.isEmpty {
-            body["eta"] = eta
-        }
-        return try await patchTodo(botID: botID, todoID: todoID, body: body)
+        try await coreAPI.updateTodo(
+            botID: botID, todoID: todoID, status: status, detail: detail, eta: eta, force: force
+        )
     }
 
     func renameTodo(botID: String, todoID: Int, title: String) async throws -> FleetBotTodo {
-        try await patchTodo(botID: botID, todoID: todoID, body: ["title": title]).todo
+        try await coreAPI.renameTodo(botID: botID, todoID: todoID, title: title).todo
     }
 
-    private func patchTodo(botID: String, todoID: Int, body: [String: Any]) async throws -> BotTodoEnvelope {
-        let encoded = try JSONSerialization.data(withJSONObject: body)
-        let (data, statusCode) = try await raw(request("/api/bots/\(botID)/todos/\(todoID)", method: "PATCH", body: encoded))
-        guard (200..<300).contains(statusCode) else { throw Self.failure(status: statusCode, body: data) }
-        return try JSONDecoder().decode(BotTodoEnvelope.self, from: data)
+    func dismissTodo(botID: String, todoID: Int, force: Bool? = nil) async throws -> BotTodoEnvelope {
+        try await coreAPI.dismissTodo(botID: botID, todoID: todoID, force: force)
+    }
+
+    func teamHistory(after cursor: Int64, limit: Int = 200, includePerson: Bool = true) async throws -> TeamPage {
+        try await snakeCaseCoreAPI.botHistory(after: cursor, limit: limit, includePerson: includePerson, as: TeamPage.self)
+    }
+
+    func markBotRead(_ bot: UUID, through: Int) async throws {
+        try await snakeCaseCoreAPI.markBotRead(botID: bot.uuidString.lowercased(), through: through)
     }
 
     /// `projects`: the ids of the projects on other servers the new agent may use (`HerdrProjects.swift`). The bridge
@@ -2101,5 +2052,35 @@ struct HerdrClient: Sendable {
         let decoded = try decoder.decode(T.self, from: data.isEmpty ? Data("{}".utf8) : data)
         if let workspace = decoded as? Workspace { onWorkspaceLoaded?(workspace) }
         return decoded
+    }
+}
+
+extension HerdrClient: SwarmHubHTTPTransport {
+    /// Shared `SwarmHubCore` API client using default JSON keys (matching explicit snake_case `CodingKeys`).
+    var coreAPI: SwarmHubAPIClient<HerdrClient> {
+        SwarmHubAPIClient(transport: self, convertFromSnakeCase: false)
+    }
+
+    /// Shared `SwarmHubCore` API client using `.convertFromSnakeCase` (matching `HerdrClient.send`).
+    var snakeCaseCoreAPI: SwarmHubAPIClient<HerdrClient> {
+        SwarmHubAPIClient(transport: self, convertFromSnakeCase: true)
+    }
+
+    func execute(_ endpoint: SwarmHubEndpoint) async throws -> SwarmHubHTTPResponse {
+        let req = try request(
+            endpoint.path,
+            method: endpoint.method.rawValue,
+            body: endpoint.body,
+            timeout: endpoint.timeout ?? Self.requestSeconds
+        )
+        let (data, status) = try await raw(req)
+        guard (200..<300).contains(status) else {
+            throw Self.failure(status: status, body: data)
+        }
+        return SwarmHubHTTPResponse(data: data, statusCode: status)
+    }
+
+    func mapEndpointError(_ error: SwarmHubEndpointError) -> Error {
+        Failure.invalidURL
     }
 }
