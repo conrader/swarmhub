@@ -2,8 +2,9 @@ import Foundation
 import Testing
 @testable import AgentApp
 
-/// Needs Attention lists every card that waits for the person on every bot: choices, messages to send
-/// (WhatsApp, email), Page drafts and inferred questions, as well as approvals read from each bot's server.
+/// Needs Attention lists every card that waits for the person on every bot: choices, actionable non-email draft
+/// messages to send (WhatsApp, Slack, …; email uses server-backed `propose-email` drafts), Page drafts and inferred
+/// questions, as well as approvals read from each bot's server.
 @Suite(.serialized) @MainActor struct NeedsAttentionCardsTests {
     private static let whatsApp = """
     I drafted the reply.
@@ -77,23 +78,25 @@ import Testing
         let marker = ChatMessage(role: .assistant, content: "Which one should I order?\n\n<!-- choices -->\n1. Oak\n2. Pine")
         let multiple = ChatMessage(role: .assistant, content: "```choices-multiple\nWhich rooms?\n- Kitchen\n- Hall\n- Attic\n```")
         let message = ChatMessage(role: .assistant, content: Self.whatsApp)
+        let slack = ChatMessage(role: .assistant, content: "```draft\nchannel: Slack\nto: #launch\n\nHi team.\n```")
         let email = ChatMessage(role: .assistant, content: "```email\nto: maya@example.com\nsubject: Launch\n\nHi Maya.\n```")
         let page = ChatMessage(role: .assistant, content: "```page-draft\n{\"title\":\"Move-in guide\",\"markdown\":\"Keys are at the desk.\"}\n```")
         let inferred = ChatMessage(role: .assistant, content: "The quote is ready. Should I accept it?")
-        bot.messages = [marker, multiple, message, email, page, inferred]
+        bot.messages = [marker, multiple, message, slack, email, page, inferred]
         let listed = try #require(cards(store)["Kinds"])
         #expect(listed.map(\.kind) == [.inferredChoice, .pageDraft, .message, .message, .multipleChoice, .choice])
-        #expect(listed.map(\.messageID) == [inferred, page, email, message, multiple, marker].map(\.id))
+        #expect(listed.map(\.messageID) == [inferred, page, slack, message, multiple, marker].map(\.id))
         #expect(listed[3].title == "WhatsApp to Anna: Hi Anna, the van comes at 9 tomorrow.")
-        #expect(listed[2].title.hasPrefix("Email to maya@example.com"))
+        #expect(listed[2].title == "Slack to #launch: Hi team.")
+        #expect(!listed.contains { $0.messageID == email.id })
         #expect(listed[5].title == "Which one should I order?" && listed[1].title == "Move-in guide")
 
         // A sent message and an approved Page draft clear their cards. Once the person writes, every choice is stale;
-        // the unsent email still waits.
+        // the unsent actionable draft still waits while preview-only email fences stay excluded.
         message.metadata["draftSent.1"] = "1"
         page.metadata["pageReview.0"] = "approve"
         bot.messages.append(ChatMessage(role: .user, content: "Yes", replyToID: inferred.id))
-        #expect(try #require(cards(store)["Kinds"]).map(\.messageID) == [email.id])
+        #expect(try #require(cards(store)["Kinds"]).map(\.messageID) == [slack.id])
     }
 
     /// Only recent choices: a choice counts until the person next writes in that chat; a draft waits until it is sent.
