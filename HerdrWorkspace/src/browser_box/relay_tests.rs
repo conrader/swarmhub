@@ -2098,7 +2098,7 @@ async fn upload_rejects_oversized_file_directory_and_invalid_name() {
     c.send(upload_call(2, &["huge.bin"])).await;
     let reply = c.recv().await;
     assert_eq!(reply["result"]["isError"], true, "{reply}");
-    assert!(text_of(&reply).contains("50 MB"), "{reply}");
+    assert!(text_of(&reply).contains("250 MB"), "{reply}");
 
     c.send(upload_call(3, &["folder"])).await;
     let reply = c.recv().await;

@@ -2455,7 +2455,7 @@ pub(crate) struct Imported {
     pub updated: usize,
 }
 
-pub(crate) const MAX_FILE_BYTES: usize = 50 * 1024 * 1024;
+pub(crate) const MAX_FILE_BYTES: usize = 250 * 1024 * 1024;
 pub(crate) const MAX_TOTAL_FILES_BYTES: u64 = 512 * 1024 * 1024;
 
 pub(crate) fn valid_box_filename(name: &str) -> bool {
