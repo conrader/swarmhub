@@ -34,38 +34,14 @@ struct BotRulesPlaybooksSheet: View {
         var defaultAlways: Bool
     }
 
-    private var standingRules: [BotPlaybook] {
-        (playbooks ?? []).filter(\.isStandingRule)
+    private var partition: BotPlaybookPartition {
+        BotPlaybookPartition(playbooks ?? [])
     }
 
-    private var conditionalPlaybooks: [BotPlaybook] {
-        (playbooks ?? []).filter { !$0.isStandingRule }
-    }
-
-    private var activeStandingRules: [BotPlaybook] {
-        standingRules.filter(\.enabled)
-    }
-
-    private var usedBytes: Int {
-        activeStandingRules.reduce(0) { $0 + $1.bodyByteCount }
-    }
-
-    private var overBudget: Bool {
-        usedBytes > BotPlaybookDraft.standingRuleBudgetBytes
-            || activeStandingRules.count > BotPlaybookDraft.standingRuleMaxCount
-    }
-
-    private var budgetSummary: String {
-        let usedKB = Double(usedBytes) / 1024.0
-        let capKB = Double(BotPlaybookDraft.standingRuleBudgetBytes) / 1024.0
-        return String(
-            format: "%d/%d active · %.1f / %.1f KiB",
-            activeStandingRules.count,
-            BotPlaybookDraft.standingRuleMaxCount,
-            usedKB,
-            capKB
-        )
-    }
+    private var standingRules: [BotPlaybook] { partition.standingRules }
+    private var conditionalPlaybooks: [BotPlaybook] { partition.conditionalPlaybooks }
+    private var overBudget: Bool { partition.overBudget }
+    private var budgetSummary: String { partition.budgetSummary }
 
     var body: some View {
         NavigationStack {
@@ -311,13 +287,7 @@ struct BotRulesPlaybooksSheet: View {
     }
 
     private func apply(_ updated: BotPlaybook) {
-        var list = playbooks ?? []
-        if let index = list.firstIndex(where: { $0.id == updated.id }) {
-            list[index] = updated
-        } else {
-            list.append(updated)
-        }
-        playbooks = list
+        playbooks = BotPlaybookPartition.applying(updated, to: playbooks ?? [])
     }
 }
 

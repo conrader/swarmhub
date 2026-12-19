@@ -14,9 +14,7 @@ struct FleetTodosView: View {
 
     private var openTodos: [FleetBotTodo] { snapshot.openTrackedTodos }
 
-    private var todoLookup: [Int: FleetBotTodo] {
-        Dictionary(snapshot.trackedTodos.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
-    }
+    private var todoLookup: [Int: FleetBotTodo] { snapshot.todoLookup }
 
     private func approve(_ todo: FleetBotTodo) {
         guard approvingTodoIDs.insert(todo.id).inserted else { return }
@@ -29,7 +27,7 @@ struct FleetTodosView: View {
     var body: some View {
         let todos = openTodos
         let lookup = todoLookup
-        let grouped = Dictionary(grouping: todos, by: \.priorityRank)
+        let sections = snapshot.groupedOpenSections()
 
         NavigationStack {
             List {
@@ -41,31 +39,29 @@ struct FleetTodosView: View {
                     }
                 }
 
-                ForEach(grouped.keys.sorted(), id: \.self) { rank in
-                    if let rows = grouped[rank], let first = rows.first {
-                        Section {
-                            ForEach(rows) { todo in
-                                let parent = todo.parentID.flatMap { lookup[$0] }
-                                BotTodoRow(
-                                    todo: todo,
-                                    parent: parent,
-                                    approving: approvingTodoIDs.contains(todo.id),
-                                    onOpenBot: { openBot(todo.botID) },
-                                    onApprove: { approve(todo) }
-                                )
-                            }
-                        } header: {
-                            HStack(spacing: 6) {
-                                Image(systemName: first.symbolName)
-                                    .accessibilityHidden(true)
-                                Text(first.statusLabel)
-                                Text("\(rows.count)")
-                                    .monospacedDigit()
-                                    .foregroundStyle(.secondary)
-                            }
-                            .accessibilityElement(children: .combine)
-                            .accessibilityAddTraits(.isHeader)
+                ForEach(sections) { section in
+                    Section {
+                        ForEach(section.items) { todo in
+                            let parent = todo.parentID.flatMap { lookup[$0] }
+                            BotTodoRow(
+                                todo: todo,
+                                parent: parent,
+                                approving: approvingTodoIDs.contains(todo.id),
+                                onOpenBot: { openBot(todo.botID) },
+                                onApprove: { approve(todo) }
+                            )
                         }
+                    } header: {
+                        HStack(spacing: 6) {
+                            Image(systemName: section.symbolName)
+                                .accessibilityHidden(true)
+                            Text(section.statusLabel)
+                            Text("\(section.items.count)")
+                                .monospacedDigit()
+                                .foregroundStyle(.secondary)
+                        }
+                        .accessibilityElement(children: .combine)
+                        .accessibilityAddTraits(.isHeader)
                     }
                 }
             }
@@ -100,7 +96,7 @@ private struct BotTodoRow: View {
     let onApprove: () -> Void
 
     private var displayTitle: String {
-        parent.map { "\($0.title) · \(todo.title)" } ?? todo.title
+        todo.displayTitle(parent: parent)
     }
 
     private var iconColor: Color {
@@ -143,9 +139,8 @@ private struct BotTodoRow: View {
                         }
                     }
 
-                    if todo.isBlocked {
-                        let references = todo.blockedBy.map { "#todo-\($0)" }.joined(separator: ", ")
-                        Text("Blocked · After \(references)")
+                    if let blockedText = todo.blockedReferencesText {
+                        Text(blockedText)
                             .font(.caption2.weight(.semibold))
                             .foregroundStyle(.secondary)
                             .padding(.horizontal, 7)

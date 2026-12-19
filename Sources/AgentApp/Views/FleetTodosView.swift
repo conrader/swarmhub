@@ -15,7 +15,7 @@ struct FleetTodosView: View {
     @State private var approvingTodos: Set<String> = []
     @State private var actionError: String?
 
-    private struct ScopedItem<Item: Identifiable>: Identifiable {
+    private struct ScopedItem<Item: Identifiable & Sendable>: Identifiable, Sendable {
         let server: HerdrServer
         let item: Item
         var id: String { "\(server.id):\(item.id)" }
@@ -176,14 +176,12 @@ struct FleetTodosView: View {
                         }
                     } else {
                         let lookup = todoLookupByServer
-                        let sections = Dictionary(grouping: todos) { $0.item.priorityRank }
-                        ForEach(sections.keys.sorted(), id: \.self) { rank in
-                            if let rows = sections[rank], let first = rows.first?.item {
-                                sectionHeader(AppStore.todoStatusLabel(first), count: rows.count, symbol: AppStore.todoSymbol(first))
-                                ForEach(rows) { scoped in
-                                    let parent = scoped.item.parentID.flatMap { lookup[scoped.server.id]?[$0] }
-                                    botTodoRow(scoped, parent: parent)
-                                }
+                        let sections = FleetTodoGrouping.group(todos) { $0.item }
+                        ForEach(sections) { section in
+                            sectionHeader(section.statusLabel, count: section.items.count, symbol: section.symbolName)
+                            ForEach(section.items) { scoped in
+                                let parent = scoped.item.parentID.flatMap { lookup[scoped.server.id]?[$0] }
+                                botTodoRow(scoped, parent: parent)
                             }
                         }
                     }
@@ -244,7 +242,7 @@ struct FleetTodosView: View {
 
     private func botTodoRow(_ scoped: ScopedItem<FleetBotTodo>, parent: FleetBotTodo?) -> some View {
         let todo = scoped.item
-        let title = parent.map { "\($0.title) · \(todo.title)" } ?? todo.title
+        let title = todo.displayTitle(parent: parent)
         let rowID = "todos.botTodo.\(scoped.id)"
         return HStack(alignment: .top, spacing: 8) {
             Image(systemName: todo.isBlocked ? "lock.fill" : AppStore.todoSymbol(todo))
@@ -257,15 +255,14 @@ struct FleetTodosView: View {
                 Text(verbatim: todo.botName)
                     .font(.caption)
                     .foregroundStyle(.secondary)
-                if todo.isBlocked {
-                    let references = todo.blockedBy.map { "#todo-\($0)" }.joined(separator: ", ")
-                    Text("Blocked · After \(references)")
+                if let blockedText = todo.blockedReferencesText {
+                    Text(blockedText)
                         .font(.caption2.weight(.semibold))
                         .padding(.horizontal, 6)
                         .padding(.vertical, 2)
                         .background(Color.secondary.opacity(0.12), in: Capsule())
                         .lineLimit(1)
-                        .help("Blocked. After \(references)")
+                        .help(blockedText.replacingOccurrences(of: " · ", with: ". "))
                         .accessibilityIdentifier("\(rowID).blocked")
                 }
                 if todo.isApprovalGate, let detail = todo.detail, !detail.isEmpty {

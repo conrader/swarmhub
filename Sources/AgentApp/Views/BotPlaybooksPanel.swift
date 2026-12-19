@@ -75,32 +75,15 @@ private struct BotPlaybooksContent: View {
 
     private var canEdit: Bool { panelVisible && !loading && !saving && !unavailable && playbooks != nil }
 
-    private var standingRules: [BotPlaybook] {
-        (playbooks ?? []).filter(\.isStandingRule)
+    private var partition: BotPlaybookPartition {
+        BotPlaybookPartition(playbooks ?? [])
     }
 
-    private var conditionalPlaybooks: [BotPlaybook] {
-        (playbooks ?? []).filter { !$0.isStandingRule }
-    }
-
-    private var activeStandingRules: [BotPlaybook] {
-        standingRules.filter(\.enabled)
-    }
-
-    private var standingRulesUsedBytes: Int {
-        activeStandingRules.reduce(0) { $0 + $1.bodyByteCount }
-    }
-
-    private var standingRulesBudgetText: String {
-        let usedKB = Double(standingRulesUsedBytes) / 1024.0
-        let capKB = Double(BotPlaybookDraft.standingRuleBudgetBytes) / 1024.0
-        return String(format: "%.1f / %.1f KiB", usedKB, capKB)
-    }
-
-    private var standingRulesOverBudget: Bool {
-        standingRulesUsedBytes > BotPlaybookDraft.standingRuleBudgetBytes
-            || activeStandingRules.count > BotPlaybookDraft.standingRuleMaxCount
-    }
+    private var standingRules: [BotPlaybook] { partition.standingRules }
+    private var conditionalPlaybooks: [BotPlaybook] { partition.conditionalPlaybooks }
+    private var activeStandingRules: [BotPlaybook] { partition.activeStandingRules }
+    private var standingRulesBudgetText: String { partition.budgetRatioText }
+    private var standingRulesOverBudget: Bool { partition.overBudget }
 
     var body: some View {
         let load = LoadKey(serverID: server.id, botID: botID, panelVisible: panelVisible, refresh: refresh)
@@ -305,13 +288,7 @@ private struct BotPlaybooksContent: View {
     }
 
     private func apply(_ playbook: BotPlaybook) {
-        var items = playbooks ?? []
-        if let index = items.firstIndex(where: { $0.id == playbook.id }) {
-            items[index] = playbook
-        } else {
-            items.append(playbook)
-        }
-        playbooks = items
+        playbooks = BotPlaybookPartition.applying(playbook, to: playbooks ?? [])
     }
 }
 

@@ -67,6 +67,10 @@ enum HerdrEmailDraft {
             return "\(encodedCore)/\(encodedAddress)/\(createdMs)"
         }
 
+        var workspaceSessionRef: WorkspaceSessionRef {
+            WorkspaceSessionRef(core: core, address: address, createdMs: Int64(clamping: createdMs))
+        }
+
         func encode(to encoder: Encoder) throws {
             var c = encoder.container(keyedBy: CodingKeys.self)
             try c.encode(core, forKey: .core)
@@ -328,22 +332,24 @@ enum HerdrEmailDraft {
         EmailDraftPayload.parseRecipients(raw)
     }
 
-    private static let pathSegmentAllowed = CharacterSet.urlPathAllowed.subtracting(CharacterSet(charactersIn: "/"))
-
     static func pathComponent(_ value: String) throws -> String {
-        guard !value.isEmpty,
-              value != ".",
-              value != "..",
-              let encoded = value.addingPercentEncoding(withAllowedCharacters: pathSegmentAllowed) else {
+        do {
+            return try SwarmHubWire.validatedPathSegment(value)
+        } catch {
             throw HerdrClient.Failure.invalidURL
         }
-        return encoded
     }
 
     static func draftPath(session: Session, message: Int64, suffix: String = "") throws -> String {
-        let core = try pathComponent(session.core)
-        let address = try pathComponent(session.address)
-        return "/api/history/\(core)/\(address)/\(session.createdMs)/email-drafts/\(message)\(suffix)"
+        do {
+            return try SwarmHubEndpoint.emailDraftPath(
+                session: session.workspaceSessionRef,
+                message: message,
+                suffix: suffix
+            )
+        } catch {
+            throw HerdrClient.Failure.invalidURL
+        }
     }
 }
 
@@ -410,8 +416,12 @@ enum HerdrEmailDraft {
 
 extension HerdrClient {
     func emailDraft(session: HerdrEmailDraft.Session, message: Int64) async throws -> HerdrEmailDraft.Suggestion {
-        let path = try HerdrEmailDraft.draftPath(session: session, message: message)
-        return try await get(path, timeout: 15)
+        try await snakeCaseCoreAPI.emailDraft(
+            session: session.workspaceSessionRef,
+            message: message,
+            timeout: 15,
+            as: HerdrEmailDraft.Suggestion.self
+        )
     }
 
     func sendEmailDraft(
@@ -419,9 +429,13 @@ extension HerdrClient {
         message: Int64,
         request payload: HerdrEmailDraft.SendRequest
     ) async throws -> HerdrEmailDraft.Suggestion {
-        let path = try HerdrEmailDraft.draftPath(session: session, message: message, suffix: "/send")
-        let body = try JSONEncoder().encode(payload)
-        return try await send(request(path, method: "POST", body: body, timeout: 35))
+        try await snakeCaseCoreAPI.sendEmailDraft(
+            session: session.workspaceSessionRef,
+            message: message,
+            request: payload,
+            timeout: 35,
+            as: HerdrEmailDraft.Suggestion.self
+        )
     }
 
     func sendEmailDraft(
@@ -451,13 +465,14 @@ extension HerdrClient {
         message: Int64,
         revision: Int64
     ) async throws -> HerdrEmailDraft.Suggestion {
-        let path = try HerdrEmailDraft.draftPath(session: session, message: message, suffix: "/dismiss")
-        let body = try JSONEncoder().encode(HerdrEmailDraft.DismissRequest(revision: revision))
-        let (data, status) = try await raw(request(path, method: "POST", body: body, timeout: 15))
-        guard (200..<300).contains(status) else { throw Self.failure(status: status, body: data) }
-        let decoder = JSONDecoder()
-        decoder.keyDecodingStrategy = .convertFromSnakeCase
-        if let suggestion = try? decoder.decode(HerdrEmailDraft.Suggestion.self, from: data) {
+        let response = try await snakeCaseCoreAPI.dismissEmailDraftResponse(
+            session: session.workspaceSessionRef,
+            message: message,
+            revision: revision,
+            timeout: 15
+        )
+        let decoder = SwarmHubWire.makeSnakeCaseDecoder()
+        if let suggestion = try? decoder.decode(HerdrEmailDraft.Suggestion.self, from: response.data) {
             return suggestion
         }
         if let refreshed = try? await emailDraft(session: session, message: message) {
@@ -467,15 +482,10 @@ extension HerdrClient {
     }
 
     func pendingEmailDrafts(bot: String? = nil) async throws -> [HerdrEmailDraft.Pending] {
-        var path = "/api/email-drafts/pending"
-        if let bot = bot?.trimmingCharacters(in: .whitespacesAndNewlines), !bot.isEmpty {
-            var components = URLComponents()
-            components.path = path
-            components.queryItems = [URLQueryItem(name: "bot", value: bot)]
-            guard let encoded = components.string else { throw Failure.invalidURL }
-            path = encoded
-        }
-        let response: HerdrEmailDraft.PendingResponse = try await get(path, timeout: 15)
-        return response.drafts
+        try await snakeCaseCoreAPI.pendingEmailDrafts(
+            bot: bot,
+            timeout: 15,
+            as: HerdrEmailDraft.Pending.self
+        )
     }
 }

@@ -197,13 +197,4 @@ struct HerdrPassedOn: Equatable, Sendable {
 /// Which cards of one chat are unfolded. A message between bots is folded when it is drawn, an old one and a new
 /// one alike; a click unfolds it and another folds it again. This is kept while the chat is on screen, and never
 /// saved: the next time the chat opens, every card is folded.
-struct FoldState: Equatable, Sendable {
-    private(set) var open: Set<UUID> = []
-
-    init(open: Set<UUID> = []) { self.open = open }
-
-    func isOpen(_ id: UUID) -> Bool { open.contains(id) }
-    mutating func toggle(_ id: UUID) { if open.contains(id) { open.remove(id) } else { open.insert(id) } }
-    /// Another chat is shown: its cards start folded.
-    mutating func foldAll() { open = [] }
-}
+typealias FoldState = BotExchangeFoldState<UUID>

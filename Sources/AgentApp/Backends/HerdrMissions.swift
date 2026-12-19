@@ -7,111 +7,65 @@ extension HerdrClient {
 
     enum MissionAction: String, Sendable, CaseIterable { case run, stop }
 
-    private struct MissionAnswer: Decodable { let mission: ServerMission? }
-    private struct MissionKept: Decodable { let kept: Bool }
-
     func mission(for bot: UUID) async throws -> MissionPage {
-        try await get("/api/bots/\(bot.uuidString.lowercased())/mission")
+        try await snakeCaseCoreAPI.mission(botID: bot.uuidString.lowercased())
     }
 
     /// Sets the bot's mission, or changes the one it has: its journal and metrics stay.
     func setMission(_ objective: String, intervalSeconds: Int?, dailyBudgetUSD: Double?, noBudget: Bool = false, wakeMode: String? = nil, for bot: UUID) async throws -> ServerMission? {
-        var body: [String: Any] = ["objective": objective]
-        if let intervalSeconds { body["interval_seconds"] = intervalSeconds }
-        if let dailyBudgetUSD { body["daily_budget_usd"] = dailyBudgetUSD }
-        if noBudget { body["no_budget"] = true }
-        if let wakeMode { body["wake_mode"] = wakeMode }
-        let answer: MissionAnswer = try await post("/api/bots/\(bot.uuidString.lowercased())/mission", body)
-        return answer.mission
+        try await snakeCaseCoreAPI.setMission(
+            botID: bot.uuidString.lowercased(),
+            objective: objective,
+            intervalSeconds: intervalSeconds,
+            dailyBudgetUSD: dailyBudgetUSD,
+            noBudget: noBudget,
+            wakeMode: wakeMode
+        )
     }
 
     func plantChiefMission(_ objective: String, chief: UUID, reason: String, for bot: UUID) async throws -> ServerMission? {
-        let answer: MissionAnswer = try await post("/api/bots/\(bot.uuidString.lowercased())/mission/plant", [
-            "objective": objective, "chief": chief.uuidString.lowercased(), "reason": reason
-        ])
-        return answer.mission
+        try await snakeCaseCoreAPI.plantMission(
+            botID: bot.uuidString.lowercased(),
+            objective: objective,
+            chiefID: chief.uuidString.lowercased(),
+            reason: reason
+        )
     }
 
     func changeMission(_ action: MissionAction, for bot: UUID) async throws -> ServerMission? {
-        let answer: MissionAnswer = try await post("/api/bots/\(bot.uuidString.lowercased())/mission/\(action.rawValue)", [:])
-        return answer.mission
+        try await snakeCaseCoreAPI.changeMission(botID: bot.uuidString.lowercased(), rawAction: action.rawValue)
     }
 
     func noteMission(_ text: String, for bot: UUID) async throws {
-        let _: MissionKept = try await post("/api/bots/\(bot.uuidString.lowercased())/mission/note", ["text": text])
+        try await snakeCaseCoreAPI.noteMission(botID: bot.uuidString.lowercased(), text: text)
+    }
+
+    @discardableResult
+    func rateMission(_ value: String, note: String? = nil, for bot: UUID) async throws -> ServerMission? {
+        try await snakeCaseCoreAPI.rateMission(botID: bot.uuidString.lowercased(), value: value, note: note)
     }
 }
 
 /// How a mission reads in the app.
 enum MissionCopy {
     /// The rhythms the app offers; the server takes any between 15 minutes and 7 days.
-    static let rhythms = [1_800, 3_600, 7_200, 14_400, 28_800, 43_200, 86_400]
-    static let defaultRhythm = 14_400
-    static let objectiveLimit = 2_000
+    static let rhythms = MissionPresentation.rhythms
+    static let defaultRhythm = MissionPresentation.defaultRhythm
+    static let objectiveLimit = MissionPresentation.objectiveLimit
     static let prompt = "The lasting direction this bot works on, for example “Make the app known among Mac developers”."
     static let explanation = "A mission has no end and no step limit. The server brings the bot back to it in cycles, around the clock, also while SwarmHub is closed. The bot keeps a journal and its numbers, and may change the mission when your interest calls for it: you are told."
 
-    static func span(_ seconds: Int) -> String {
-        if seconds >= 86_400, seconds % 86_400 == 0 { return seconds == 86_400 ? "day" : "\(seconds / 86_400) days" }
-        if seconds >= 3_600, seconds % 3_600 == 0 { return seconds == 3_600 ? "hour" : "\(seconds / 3_600) hours" }
-        return seconds >= 60 ? "\(seconds / 60) minutes" : "\(seconds) seconds"
-    }
-
-    static func rhythm(_ seconds: Int) -> String { "Every " + span(seconds) }
+    static func span(_ seconds: Int) -> String { MissionPresentation.span(seconds) }
+    static func rhythm(_ seconds: Int) -> String { MissionPresentation.rhythm(seconds) }
 
     /// "in 2 h", "in 25 min", "now".
-    static func until(_ nextMs: Int64, now: Date) -> String {
-        let seconds = Int(Double(nextMs) / 1000 - now.timeIntervalSince1970)
-        if seconds < 60 { return "now" }
-        if seconds < 3_600 { return "in \(seconds / 60) min" }
-        if seconds < 86_400 { return "in \((seconds + 1_800) / 3_600) h" }
-        return "in \((seconds + 43_200) / 86_400) d"
-    }
+    static func until(_ nextMs: Int64, now: Date) -> String { MissionPresentation.until(nextMs, now: now) }
 
-    static let wakeModes = ["main_directed", "self_timer"]
-
-    static func wakeMode(_ mode: String) -> String {
-        switch mode {
-        case "main_directed": "Main-directed"
-        case "self_timer": "Self-timer"
-        default: mode.replacingOccurrences(of: "_", with: " ").capitalized
-        }
-    }
-
-    static func cycleValue(_ value: String) -> String {
-        switch value {
-        case "productive": "Productive"
-        case "blocked": "Blocked"
-        case "no_op": "No-op"
-        default: value.replacingOccurrences(of: "_", with: " ").capitalized
-        }
-    }
-
-    static func backoffSummary(_ mission: HerdrClient.ServerMission, now: Date) -> String? {
-        guard mission.isBackedOff(now: now), let untilMs = mission.backoffUntilMs else { return nil }
-        let count = mission.consecutiveLowValue ?? 0
-        if count > 1 {
-            return "Backoff \(until(untilMs, now: now)) (\(count)× low-value)"
-        }
-        return "Backoff \(until(untilMs, now: now))"
-    }
-
-    static func cadenceSummary(_ mission: HerdrClient.ServerMission, now: Date) -> String? {
-        var parts: [String] = []
-        if let mode = mission.wakeMode {
-            parts.append(wakeMode(mode))
-        }
-        if let value = mission.lastCycleValue {
-            parts.append("Last: \(cycleValue(value))")
-        }
-        if mission.isOverBudget {
-            parts.append("Daily budget reached")
-        }
-        if let backoff = backoffSummary(mission, now: now) {
-            parts.append(backoff)
-        }
-        return parts.isEmpty ? nil : parts.joined(separator: " · ")
-    }
+    static let wakeModes = MissionPresentation.wakeModes
+    static func wakeMode(_ mode: String) -> String { MissionPresentation.wakeMode(mode) }
+    static func cycleValue(_ value: String) -> String { MissionPresentation.cycleValue(value) }
+    static func backoffSummary(_ mission: HerdrClient.ServerMission, now: Date) -> String? { MissionPresentation.backoffSummary(mission, now: now) }
+    static func cadenceSummary(_ mission: HerdrClient.ServerMission, now: Date) -> String? { MissionPresentation.cadenceSummary(mission, now: now) }
 
     static func status(_ mission: HerdrClient.ServerMission, now: Date) -> String {
         if mission.state == "stopped" { return "Stopped" }
@@ -133,37 +87,13 @@ enum MissionCopy {
         return mission.cycle == 0 ? "Starting" : "Active · cycle \(mission.cycle) · next \(until(mission.nextMs, now: now))"
     }
 
-    static func number(_ value: Double) -> String {
-        value == value.rounded() && abs(value) < 1e15 ? String(format: "%.0f", value) : String(format: "%.2f", value)
-    }
+    static func number(_ value: Double) -> String { MissionPresentation.number(value) }
 
     /// "GitHub stars: 15 stars (12 a week ago)".
-    static func metric(_ metric: HerdrClient.ServerMission.Metric) -> String {
-        let unit = metric.unit.isEmpty ? "" : " " + metric.unit
-        let before = metric.weekAgo.map { " (\(number($0)) a week ago)" }
-            ?? (metric.readings > 1 && metric.first != metric.latest ? " (\(number(metric.first)) at the start)" : "")
-        return "\(metric.name): \(number(metric.latest))\(unit)\(before)"
-    }
+    static func metric(_ metric: HerdrClient.ServerMission.Metric) -> String { MissionPresentation.metric(metric) }
 
-    static func kind(_ kind: String) -> String {
-        switch kind {
-        case "did": "Did"
-        case "learned": "Learned"
-        case "note": "Note"
-        case "question": "Question"
-        case "missed": "Missed"
-        case "signal": "Arrived"
-        case "changed": "Changed"
-        case "skipped_all_quiet": "Skipped (quiet)"
-        default: kind.capitalized
-        }
-    }
+    static func kind(_ kind: String) -> String { MissionPresentation.kind(kind) }
 
     /// A daily budget as typed: empty means none, nil means it is not an amount.
-    static func budget(_ input: String) -> Double?? {
-        let text = input.trimmingCharacters(in: .whitespaces).replacingOccurrences(of: ",", with: ".")
-        if text.isEmpty { return .some(nil) }
-        guard text.wholeMatch(of: #/[0-9]+(?:\.[0-9]{1,2})?/#) != nil, let usd = Double(text), usd > 0, usd <= 10_000 else { return nil }
-        return .some(usd)
-    }
+    static func budget(_ input: String) -> Double?? { MissionPresentation.budget(input) }
 }

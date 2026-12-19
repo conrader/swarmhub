@@ -91,21 +91,15 @@ struct MissionView: View {
 
 enum MissionText {
     static func span(_ seconds: Int) -> String {
-        if seconds >= 86_400, seconds % 86_400 == 0 { return seconds == 86_400 ? "day" : "\(seconds / 86_400) days" }
-        if seconds >= 3_600, seconds % 3_600 == 0 { return seconds == 3_600 ? "hour" : "\(seconds / 3_600) hours" }
-        return "\(max(1, seconds / 60)) minutes"
+        MissionPresentation.span(seconds, clampSubMinuteToOneMinute: true)
     }
 
     static func until(_ ms: Int64, now: Date) -> String {
-        let seconds = Int(Double(ms) / 1000 - now.timeIntervalSince1970)
-        if seconds < 60 { return "now" }
-        if seconds < 3_600 { return "in \(seconds / 60) min" }
-        if seconds < 86_400 { return "in \((seconds + 1_800) / 3_600) h" }
-        return "in \((seconds + 43_200) / 86_400) d"
+        MissionPresentation.until(ms, now: now)
     }
 
     static func rhythm(_ mission: Mission) -> String {
-        mission.isMainDirected ? "Main-directed" : "Every " + span(mission.intervalSeconds)
+        MissionPresentation.rhythm(mission)
     }
 
     static func status(_ mission: Mission, now: Date) -> String {
@@ -133,25 +127,14 @@ enum MissionText {
     }
 
     static func number(_ value: Double) -> String {
-        value == value.rounded() && abs(value) < 1e15 ? String(format: "%.0f", value) : String(format: "%.2f", value)
+        MissionPresentation.number(value)
     }
 
     static func metric(_ metric: Mission.Metric) -> String {
-        let unit = metric.unit.isEmpty ? "" : " " + metric.unit
-        let week = metric.weekAgo.map { " (\(number($0)) a week ago)" } ?? ""
-        return number(metric.latest) + unit + week
+        MissionPresentation.metricValue(metric, includeStartFallback: false)
     }
 
     static func kind(_ kind: String) -> String {
-        switch kind {
-        case "did": "Did"
-        case "learned": "Learned"
-        case "note": "Note"
-        case "question": "Question"
-        case "missed": "Missed"
-        case "signal": "Arrived"
-        case "changed": "Changed"
-        default: kind.capitalized
-        }
+        MissionPresentation.kind(kind)
     }
 }

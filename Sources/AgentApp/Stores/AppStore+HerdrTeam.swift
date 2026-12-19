@@ -511,7 +511,7 @@ extension AppStore {
         var attemptedServerBotImport = false
         repeat {
             let revision = sleepRevision[server.id, default: 0]
-            let page: HerdrClient.TeamPage = try await client.get("/api/bots/history?after=\(cursor)&limit=200&include_person=1")
+            let page: HerdrClient.TeamPage = try await client.teamHistory(after: Int64(cursor), limit: 200, includePerson: true)
             if let revisions = page.botRevisions {
                 teamFeedRevisions[server.id] = revisions
                 teamLegacyServers.remove(server.id)
@@ -657,7 +657,7 @@ extension AppStore {
         if let bot = selectedBot, showsDirectChat(bot), bot.backend == .herdr, herdrServer(for: bot) == server, isIdle(bot), readThrough > 0 {
             let readKey = "herdrTeamRead.\(server.id).\(bot.id)"
             if readThrough > defaults.integer(forKey: readKey) {
-                let _: HerdrClient.TeamOK = try await client.post("/api/bots/\(bot.id.uuidString.lowercased())/read", ["through": readThrough])
+                try await client.markBotRead(bot.id, through: readThrough)
                 defaults.set(readThrough, forKey: readKey)
             }
         }

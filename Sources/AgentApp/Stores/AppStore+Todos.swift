@@ -125,13 +125,8 @@ extension AppStore {
     /// Matches a server todo's `botID` / `botName` against a local `Bot`.
     /// When `botID` is a valid UUID, exact UUID equality is authoritative so bots with duplicate names never collide.
     func todoMatchesBot(_ bot: Bot, botID: String, botName: String) -> Bool {
-        if let uuid = UUID(uuidString: botID) {
-            return uuid == bot.id
-        }
-        if botID.caseInsensitiveCompare(bot.id.uuidString) == .orderedSame {
-            return true
-        }
-        return !botName.isEmpty && botName.caseInsensitiveCompare(bot.name) == .orderedSame
+        FleetBotTodo(id: 0, botID: botID, botName: botName, title: "", status: "queued", source: "user")
+            .matchesBot(id: bot.id.uuidString, name: bot.name)
     }
 
     /// Merged live steps for `bot`: prefers in-flight streamed `liveSteps[bot.id]`, falling back to `fleetTodosByServer`.

@@ -201,7 +201,7 @@ struct CrossPlatformParityTests {
             #expect(!iosView.contains(forbidden), "Obsolete Todos UI '\(forbidden)' must not exist in iOS FleetTodosView.swift")
         }
         for required in [
-            "priorityRank",
+            "groupedOpenSections()",
             "isBlocked",
             "isApprovalGate",
             "Button(\"Approve\"",
@@ -210,10 +210,62 @@ struct CrossPlatformParityTests {
             #expect(iosView.contains(required), "iOS FleetTodosView.swift missing tracked-todo feature '\(required)'")
         }
 
-        // iOS API & App wiring parity.
-        #expect(iosAPI.contains("/api/bots/\\(Self.segment(botID))/todos/\\(todoID)"))
-        #expect(iosAPI.contains("method: \"PATCH\""))
+        let domainHelpers = try readRepoFile("Packages/SwarmHubCore/Sources/SwarmHubCore/DomainStateHelpers.swift")
+        #expect(domainHelpers.contains("priorityRank"))
+
+        // iOS API & App wiring parity: both macOS and iOS route tracked-todo mutations through SwarmHubCore.
+        let coreEndpoints = try readRepoFile("Packages/SwarmHubCore/Sources/SwarmHubCore/SwarmHubEndpoint.swift")
+        #expect(coreEndpoints.contains("/api/bots/\\(bot)/todos/\\(todoID)"))
+        #expect(coreEndpoints.contains("method: .patch"))
+        #expect(iosAPI.contains("coreAPI.updateTodo("))
+        #expect(macClient.contains("coreAPI.updateTodo("))
         #expect(iosApp.contains(".badge(store.fleetTodos.openBadgeCount)"))
+    }
+
+    @Test func bothMacOSAndIOSUseSharedSwarmHubCoreTransportAndDomainStateHelpers() throws {
+        let iosAPI = try readRepoFile("Apps/iOS/SwarmHub/WorkspaceAPI.swift")
+        let macClient = try readRepoFile("Sources/AgentApp/Backends/HerdrClient.swift")
+        let macMissions = try readRepoFile("Sources/AgentApp/Backends/HerdrMissions.swift")
+        let macEmailDraft = try readRepoFile("Sources/AgentApp/Backends/HerdrEmailDraft.swift")
+        let macPlaybooksPanel = try readRepoFile("Sources/AgentApp/Views/BotPlaybooksPanel.swift")
+        let iosPlaybooksSheet = try readRepoFile("Apps/iOS/SwarmHub/BotRulesPlaybooksSheet.swift")
+        let macTodosView = try readRepoFile("Sources/AgentApp/Views/FleetTodosView.swift")
+        let iosTodosView = try readRepoFile("Apps/iOS/SwarmHub/FleetTodosView.swift")
+        let iosMissionView = try readRepoFile("Apps/iOS/SwarmHub/MissionView.swift")
+
+        // Both transports conform to SwarmHubHTTPTransport and delegate to SwarmHubAPIClient.
+        #expect(macClient.contains("extension HerdrClient: SwarmHubHTTPTransport"))
+        #expect(iosAPI.contains("extension WorkspaceAPI: SwarmHubHTTPTransport"))
+        for requiredCall in [
+            "coreAPI.fleetTodos(",
+            "coreAPI.listPlaybooks(",
+            "coreAPI.upsertPlaybook(",
+            "coreAPI.verifyPlaybook(",
+            "coreAPI.setPlaybookEnabled(",
+            "coreAPI.createTodo(",
+            "coreAPI.updateTodo(",
+            "coreAPI.dismissTodo(",
+        ] {
+            #expect(macClient.contains(requiredCall), "macOS HerdrClient must delegate \(requiredCall) to SwarmHubCore")
+            #expect(iosAPI.contains(requiredCall), "iOS WorkspaceAPI must delegate \(requiredCall) to SwarmHubCore")
+        }
+
+        #expect(macMissions.contains("snakeCaseCoreAPI.mission("))
+        #expect(macMissions.contains("MissionPresentation."))
+        #expect(iosMissionView.contains("MissionPresentation."))
+        #expect(iosAPI.contains("coreAPI.mission("))
+        #expect(macEmailDraft.contains("snakeCaseCoreAPI.emailDraft("))
+        #expect(macEmailDraft.contains("snakeCaseCoreAPI.sendEmailDraft("))
+        #expect(macEmailDraft.contains("snakeCaseCoreAPI.pendingEmailDrafts("))
+        #expect(iosAPI.contains("coreAPI.emailDraft("))
+        #expect(iosAPI.contains("coreAPI.sendEmailDraft("))
+        #expect(iosAPI.contains("coreAPI.pendingEmailDrafts("))
+
+        // Both apps share Playbook partitioning and Todo grouping helpers from SwarmHubCore.
+        #expect(macPlaybooksPanel.contains("BotPlaybookPartition"))
+        #expect(iosPlaybooksSheet.contains("BotPlaybookPartition"))
+        #expect(macTodosView.contains("FleetTodoGrouping.group("))
+        #expect(iosTodosView.contains("snapshot.groupedOpenSections()"))
     }
 
     @Test func iosPreservesLegitimateExchangeRotationAndMeetingHandoffFeatures() throws {

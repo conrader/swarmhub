@@ -6,10 +6,7 @@ import UIKit
 /// Mirrors macOS `BotExchangeInfo` (`Sources/AgentApp/Views/BotExchangeCard.swift`)
 /// and `HerdrPassedOn` (`Sources/AgentApp/Backends/HerdrPassedOn.swift`).
 struct BotExchangeInfo: Equatable, Sendable {
-    struct DedupeKey: Hashable, Sendable {
-        let exchangeID: Int
-        let isReply: Bool
-    }
+    typealias DedupeKey = BotExchangeDedupeKey
 
     let from: String
     let fromID: String?
@@ -73,14 +70,7 @@ struct BotExchangeInfo: Equatable, Sendable {
     /// Canonical keys used to deduplicate an exchange present in both the session journal
     /// (`/api/history/...`) and the bot feed (`/api/bots/history`).
     var dedupeKeys: [DedupeKey] {
-        var keys: [DedupeKey] = []
-        if let exchangeID {
-            keys.append(DedupeKey(exchangeID: exchangeID, isReply: isReply))
-        }
-        if isReply, let aboutID {
-            keys.append(DedupeKey(exchangeID: aboutID, isReply: true))
-        }
-        return keys
+        BotExchangeDedupeKey.keys(exchangeID: exchangeID, aboutID: aboutID, isReply: isReply)
     }
 
     /// Returns a copy with `to` filled in when the journal row didn't carry the receiver name.

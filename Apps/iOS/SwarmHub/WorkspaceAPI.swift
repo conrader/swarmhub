@@ -119,7 +119,7 @@ struct WorkspaceAPI: Sendable {
 
     /// `codejobs`: with the code jobs on the server's hosts, which the list counts as work like the Mac.
     func workspace(codejobs: Bool = false) async throws -> Workspace { try await get(codejobs ? "/api/workspace?codejobs=true" : "/api/workspace") }
-    func bots() async throws -> Directory { try await get("/api/bots") }
+    func bots() async throws -> Directory { try await coreAPI.botDirectory() }
     func profiles() async throws -> [Profile] { try await get("/api/profiles") }
 
     func history(
@@ -144,13 +144,13 @@ struct WorkspaceAPI: Sendable {
     }
 
     func botHistory(bot: String, after: Int64? = nil, limit: Int = 200, compact: Bool = true) async throws -> BotHistory {
-        var path = "/api/bots/history?limit=\(limit)"
-        if !bot.isEmpty {
-            path += "&bot=\(Self.segment(bot))"
-            if compact { path += "&compact=1" }
-        }
-        if let after { path += "&after=\(after)" }
-        return try await get(path)
+        try await coreAPI.botHistory(
+            bot: bot.isEmpty ? nil : bot,
+            after: after,
+            limit: limit,
+            compact: compact,
+            as: BotHistory.self
+        )
     }
 
     /// The Mac's sidebar arrangement, or nil from a workspace that keeps none (an older one answers 404).
@@ -170,23 +170,16 @@ struct WorkspaceAPI: Sendable {
         try await get("/api/agents/\(Self.segment(agent.address))/\(agent.createdMs)/helpers", timeout: 8)
     }
 
-    func mission(bot: String) async throws -> MissionPage { try await get("/api/bots/\(Self.segment(bot))/mission?limit=60") }
+    func mission(bot: String) async throws -> MissionPage { try await coreAPI.mission(botID: bot, limit: 60) }
     /// Which bot holds the server's Browser Box (`GET /api/browser-box/bot`); a server without the route has none.
-    func browserBot() async throws -> BrowserHolder { try await get("/api/browser-box/bot") }
+    func browserBot() async throws -> BrowserHolder { try await coreAPI.browserBoxBot() }
     func approvals() async throws -> Approvals { try await get("/api/approvals?pending_only=true") }
-    func fleetTodos() async throws -> FleetTodosSnapshot { try await get("/api/fleet/todos") }
+    func fleetTodos() async throws -> FleetTodosSnapshot { try await coreAPI.fleetTodos() }
 
     // MARK: Email Drafts
 
-    private struct PendingEmailDraftsEnvelope: Decodable { let drafts: [PendingEmailDraft] }
-    private struct DismissEmailDraftAck: Decodable { let dismissed: Bool }
-
-    private static func emailDraftPath(session: SessionRef, message: Int64, suffix: String = "") -> String {
-        "/api/history/\(Self.segment(session.core))/\(Self.segment(session.address))/\(session.createdMs)/email-drafts/\(message)\(suffix)"
-    }
-
     func emailDraft(session: SessionRef, message: Int64) async throws -> EmailDraftSuggestion {
-        try await get(Self.emailDraftPath(session: session, message: message))
+        try await coreAPI.emailDraft(session: session, message: message, as: EmailDraftSuggestion.self)
     }
 
     func sendEmailDraft(
@@ -205,9 +198,12 @@ struct WorkspaceAPI: Sendable {
             subject: subject,
             body: body
         )
-        let encoded = try JSONEncoder().encode(payload)
-        return try await send(
-            request(Self.emailDraftPath(session: session, message: message, suffix: "/send"), method: "POST", body: encoded, timeout: 60)
+        return try await coreAPI.sendEmailDraft(
+            session: session,
+            message: message,
+            request: payload,
+            timeout: 60,
+            as: EmailDraftSuggestion.self
         )
     }
 
@@ -216,28 +212,24 @@ struct WorkspaceAPI: Sendable {
         message: Int64,
         revision: Int64
     ) async throws -> EmailDraftSuggestion {
-        let payload = EmailDraftDismissRequest(revision: revision)
-        let encoded = try JSONEncoder().encode(payload)
-        let (data, _) = try await response(
-            for: request(Self.emailDraftPath(session: session, message: message, suffix: "/dismiss"), method: "POST", body: encoded, timeout: 20)
+        let response = try await coreAPI.dismissEmailDraftResponse(
+            session: session,
+            message: message,
+            revision: revision,
+            timeout: 20
         )
-        if let suggestion = try? Self.decoder.decode(EmailDraftSuggestion.self, from: data) {
+        if let suggestion = try? Self.decoder.decode(EmailDraftSuggestion.self, from: response.data) {
             return suggestion
         }
-        if let ack = try? Self.decoder.decode(DismissEmailDraftAck.self, from: data), ack.dismissed {
+        if let ack = try? Self.decoder.decode(EmailDraftDismissAck.self, from: response.data), ack.dismissed {
             return EmailDraftSuggestion(state: EmailDraftState.dismissed.rawValue, revision: revision + 1)
         }
         throw Failure.undecodable
     }
 
     func pendingEmailDrafts(bot: String? = nil) async throws -> [PendingEmailDraft] {
-        var path = "/api/email-drafts/pending"
-        if let bot = bot?.trimmingCharacters(in: .whitespacesAndNewlines), !bot.isEmpty {
-            path += "?bot=\(Self.queryValue(bot))"
-        }
         do {
-            let envelope: PendingEmailDraftsEnvelope = try await get(path)
-            return envelope.drafts
+            return try await coreAPI.pendingEmailDrafts(bot: bot, as: PendingEmailDraft.self)
         } catch Failure.http(404, _) {
             return []
         }
@@ -255,35 +247,26 @@ struct WorkspaceAPI: Sendable {
 
     // MARK: Standing Rules & Playbooks
 
-    private struct PlaybooksEnvelope: Decodable { let playbooks: [BotPlaybook] }
-    private struct PlaybookEnvelope: Decodable { let playbook: BotPlaybook }
-
     func listPlaybooks(botID: String) async throws -> [BotPlaybook] {
-        let envelope: PlaybooksEnvelope = try await get("/api/bots/\(Self.segment(botID))/playbooks")
-        return envelope.playbooks
+        try await coreAPI.listPlaybooks(botID: botID)
     }
 
     func upsertPlaybook(botID: String, draft: BotPlaybookDraft) async throws -> BotPlaybook {
-        let body = try JSONEncoder().encode(draft)
-        let envelope: PlaybookEnvelope = try await send(
-            request("/api/bots/\(Self.segment(botID))/playbooks", method: "POST", body: body)
-        )
-        return envelope.playbook
+        try await coreAPI.upsertPlaybook(botID: botID, draft: draft)
+    }
+
+    func verifyPlaybook(botID: String, slug: String, isFleet: Bool = false) async throws -> BotPlaybook {
+        try await coreAPI.verifyPlaybook(botID: botID, slug: slug, isFleet: isFleet)
     }
 
     func setPlaybookEnabled(botID: String, slug: String, enabled: Bool, isFleet: Bool = false) async throws -> BotPlaybook {
-        let payload: [String: Any] = ["enabled": enabled, "fleet": isFleet]
-        let body = try JSONSerialization.data(withJSONObject: payload)
-        let envelope: PlaybookEnvelope = try await send(
-            request("/api/bots/\(Self.segment(botID))/playbooks/\(Self.segment(slug))", method: "PATCH", body: body)
-        )
-        return envelope.playbook
+        try await coreAPI.setPlaybookEnabled(botID: botID, slug: slug, enabled: enabled, isFleet: isFleet)
     }
 
     // MARK: Acting
 
     func markRead(bot: String, through: Int) async throws {
-        let _: Empty = try await post("/api/bots/\(Self.segment(bot))/read", json: ["through": through])
+        try await coreAPI.markBotRead(botID: bot, through: through)
     }
 
     func decide(approval id: String, _ decision: String) async throws {
@@ -391,7 +374,28 @@ struct WorkspaceAPI: Sendable {
     }
 
     func changeMission(bot: String, _ action: String) async throws {
-        let _: Empty = try await post("/api/bots/\(Self.segment(bot))/mission/\(action)", json: [String: String]())
+        _ = try await coreAPI.changeMission(botID: bot, rawAction: action)
+    }
+
+    /// Creates a user-added todo for a bot (`POST /api/bots/{id}/todos`).
+    func createTodo(
+        botID: String,
+        title: String,
+        status: String = "queued",
+        eta: String? = nil,
+        parentID: Int? = nil,
+        dependsOn: [Int]? = nil,
+        detail: String? = nil
+    ) async throws -> BotTodoEnvelope {
+        try await coreAPI.createTodo(
+            botID: botID,
+            title: title,
+            status: status,
+            eta: eta,
+            parentID: parentID,
+            dependsOn: dependsOn,
+            detail: detail
+        )
     }
 
     /// Transitions a tracked bot todo (`PATCH /api/bots/{id}/todos/{todo_id}`).
@@ -403,15 +407,18 @@ struct WorkspaceAPI: Sendable {
         eta: String? = nil,
         force: Bool? = nil
     ) async throws -> BotTodoEnvelope {
-        var body: [String: Any] = ["status": status]
-        if let force { body["force"] = force }
-        if let detail = detail?.trimmingCharacters(in: .whitespacesAndNewlines), !detail.isEmpty {
-            body["detail"] = detail
-        }
-        if let eta = eta?.trimmingCharacters(in: .whitespacesAndNewlines), !eta.isEmpty {
-            body["eta"] = eta
-        }
-        return try await patch("/api/bots/\(Self.segment(botID))/todos/\(todoID)", json: body)
+        try await coreAPI.updateTodo(
+            botID: botID,
+            todoID: todoID,
+            status: status,
+            detail: detail,
+            eta: eta,
+            force: force
+        )
+    }
+
+    func dismissTodo(botID: String, todoID: Int, force: Bool? = nil) async throws -> BotTodoEnvelope {
+        try await coreAPI.dismissTodo(botID: botID, todoID: todoID, force: force)
     }
 
     enum InterruptOutcome: String, Sendable, Equatable {
@@ -431,6 +438,31 @@ struct WorkspaceAPI: Sendable {
         case "still_working": return .stillWorking
         default: return .unconfirmed
         }
+    }
+}
+
+extension WorkspaceAPI: SwarmHubHTTPTransport {
+    var coreAPI: SwarmHubAPIClient<WorkspaceAPI> {
+        SwarmHubAPIClient(transport: self, convertFromSnakeCase: true)
+    }
+
+    func execute(_ endpoint: SwarmHubEndpoint) async throws -> SwarmHubHTTPResponse {
+        let req = request(
+            endpoint.path,
+            method: endpoint.method.rawValue,
+            body: endpoint.body,
+            timeout: endpoint.timeout ?? 20
+        )
+        let (data, status) = try await response(for: req)
+        return SwarmHubHTTPResponse(data: data, statusCode: status)
+    }
+
+    func mapEndpointError(_ error: SwarmHubEndpointError) -> Error {
+        Failure.badAddress
+    }
+
+    func mapDecodingError(_ error: Error) -> Error {
+        Failure.undecodable
     }
 }
 
