@@ -608,4 +608,56 @@ struct WeChatIntegrationTests {
         #expect(!pending.isInFlight)
         #expect(!pending.canDismiss)
     }
+
+    @Test("WeChat ConnectReadiness enables 1-click Personal connect and collapses custom bridge when built-in bridge is ready")
+    func connectReadinessEvaluatesZeroConfigAndFallback() {
+        let zeroConfig = HerdrWeChat.ConnectReadiness.evaluate(
+            mode: .browserBridge,
+            bridgeReady: true,
+            bridgeHint: nil
+        )
+        #expect(zeroConfig.canSubmit)
+        #expect(zeroConfig.collapsesAdvancedBridge)
+        #expect(!zeroConfig.showsBridgeHint)
+
+        let zeroConfigSaving = HerdrWeChat.ConnectReadiness.evaluate(
+            mode: .browserBridge,
+            bridgeReady: true,
+            bridgeHint: nil,
+            saving: true
+        )
+        #expect(!zeroConfigSaving.canSubmit)
+
+        let fallbackEmpty = HerdrWeChat.ConnectReadiness.evaluate(
+            mode: .browserBridge,
+            bridgeReady: false,
+            bridgeHint: "Configure custom bridge URL",
+            bridgeUrl: "  "
+        )
+        #expect(!fallbackEmpty.canSubmit)
+        #expect(!fallbackEmpty.collapsesAdvancedBridge)
+        #expect(fallbackEmpty.showsBridgeHint)
+
+        let fallbackCustomUrl = HerdrWeChat.ConnectReadiness.evaluate(
+            mode: .browserBridge,
+            bridgeReady: false,
+            bridgeHint: "Configure custom bridge URL",
+            bridgeUrl: "http://127.0.0.1:8792"
+        )
+        #expect(fallbackCustomUrl.canSubmit)
+        #expect(!fallbackCustomUrl.collapsesAdvancedBridge)
+        #expect(fallbackCustomUrl.showsBridgeHint)
+
+        let wecomReady = HerdrWeChat.ConnectReadiness.evaluate(
+            mode: .wecom,
+            bridgeReady: true,
+            bridgeHint: nil,
+            corpId: "ww123",
+            agentIdText: "1000002",
+            corpSecret: "secret123"
+        )
+        #expect(wecomReady.canSubmit)
+        #expect(!wecomReady.collapsesAdvancedBridge)
+        #expect(!wecomReady.showsBridgeHint)
+    }
 }

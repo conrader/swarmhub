@@ -106,6 +106,13 @@ private struct IntegrationsHubContent: View {
 
     private var working: Bool { refreshing || busy || flow != nil }
 
+    private var wechatPairingIDs: [String] {
+        (listings[.wechat]?.accounts ?? [])
+            .compactMap { $0.wechat }
+            .filter(\.isPairing)
+            .map(\.id)
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             header.padding(.horizontal, 28).padding(.vertical, 22)
@@ -132,6 +139,20 @@ private struct IntegrationsHubContent: View {
         }
         .task(id: flow) {
             if let flow { await watch(flow) }
+        }
+        .task(id: wechatPairingIDs) {
+            guard !wechatPairingIDs.isEmpty else { return }
+            let deadline = ContinuousClock.now + .seconds(300)
+            while ContinuousClock.now < deadline {
+                do { try await Task.sleep(for: .seconds(2)) } catch { return }
+                guard !Task.isCancelled, isCurrentServer, let api = try? client() else { return }
+                if let listing = try? await api.integrationAccounts(.wechat), isCurrentServer {
+                    record(listing, for: .wechat)
+                    if !listing.accounts.contains(where: { $0.wechat?.isPairing == true }) {
+                        return
+                    }
+                }
+            }
         }
         .sheet(isPresented: $showOAuthSetup) {
             let google = listings[.gmail] ?? listings[.drive] ?? listings[.calendar]
@@ -560,6 +581,10 @@ private struct IntegrationsHubContent: View {
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
                                     .textSelection(.enabled)
+                            } else {
+                                Text("Bridge: Built-in local QR bridge")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
                             }
                             if let sessionMode = wechat.sessionMode, !sessionMode.isEmpty {
                                 Text("Session mode: \(sessionMode)\(wechat.bridgeHasSession ? " (session active)" : "")")
@@ -568,7 +593,11 @@ private struct IntegrationsHubContent: View {
                             }
                         }
                         if let error = wechat.lastError, !error.isEmpty {
-                            Text(error).font(.caption).foregroundStyle(.orange)
+                            Text(error)
+                                .font(.caption)
+                                .foregroundStyle(.orange)
+                                .fixedSize(horizontal: false, vertical: true)
+                                .textSelection(.enabled)
                         }
                     } else if let whatsapp = account.whatsapp {
                         status(whatsapp.statusLabel, color: whatsapp.isConnected ? .green : .secondary)
@@ -640,17 +669,40 @@ private struct IntegrationsHubContent: View {
             }
 
             if let wechat = account.wechat {
-                if wechat.isPairing, let qr = wechat.qr, let image = HerdrWeChat.qrImage(from: qr) {
+                if wechat.isPairing {
                     VStack(alignment: .leading, spacing: 8) {
-                        Text("Scan with WeChat").font(.subheadline.weight(.semibold))
-                        Text("Open WeChat on your phone and scan this QR code to pair your Personal Browser Box session.")
-                            .font(.caption).foregroundStyle(.secondary)
-                        Image(nsImage: image)
-                            .interpolation(.none)
-                            .resizable().scaledToFit()
-                            .frame(width: 164, height: 164)
-                            .padding(12).background(.white, in: RoundedRectangle(cornerRadius: 8))
-                            .accessibilityLabel("WeChat pairing QR code")
+                        HStack(spacing: 8) {
+                            Text("Scan with WeChat").font(.subheadline.weight(.semibold))
+                            ProgressView().controlSize(.mini)
+                            Spacer()
+                            Button("Refresh QR") {
+                                perform(.wechat) {
+                                    _ = try await $0.wechatConnect(accountId: wechat.id)
+                                }
+                            }
+                            .controlSize(.small)
+                            .disabled(working)
+                        }
+                        Text("Open WeChat on your phone, scan this QR code, and tap Confirm to connect your personal WeChat session.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                        if let qr = wechat.qr, let image = HerdrWeChat.qrImage(from: qr) {
+                            Image(nsImage: image)
+                                .interpolation(.none)
+                                .resizable().scaledToFit()
+                                .frame(width: 164, height: 164)
+                                .padding(12).background(.white, in: RoundedRectangle(cornerRadius: 8))
+                                .accessibilityLabel("WeChat pairing QR code")
+                        } else {
+                            HStack(spacing: 8) {
+                                ProgressView().controlSize(.small)
+                                Text("Preparing WeChat QR code…")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                            .padding(.vertical, 8)
+                        }
                     }
                     .padding(12)
                     .background(.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 10))
@@ -2107,6 +2159,7 @@ private struct WeChatConnectSheet: View {
     @State private var sessionMode = "browser_box"
     @State private var sessionToken = ""
     @State private var ingestGroups = true
+    @State private var showAdvancedBridge = false
     @State private var saving = false
     @State private var error: String?
 
@@ -2116,20 +2169,22 @@ private struct WeChatConnectSheet: View {
         return value
     }
 
-    private var canSubmit: Bool {
-        guard !saving else { return false }
-        switch mode {
-        case .wecom:
-            return !corpId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                && parsedAgentId != nil
-                && !corpSecret.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        case .officialAccount:
-            return !appId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                && !appSecret.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        case .browserBridge:
-            return bridgeReady || !bridgeUrl.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        }
+    private var readiness: HerdrWeChat.ConnectReadiness {
+        HerdrWeChat.ConnectReadiness.evaluate(
+            mode: mode,
+            bridgeReady: bridgeReady,
+            bridgeHint: bridgeHint,
+            corpId: corpId,
+            agentIdText: agentIdText,
+            corpSecret: corpSecret,
+            appId: appId,
+            appSecret: appSecret,
+            bridgeUrl: bridgeUrl,
+            saving: saving
+        )
     }
+
+    private var canSubmit: Bool { readiness.canSubmit }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -2146,6 +2201,7 @@ private struct WeChatConnectSheet: View {
                 Text("Vault isn’t configured on this workspace; WeChat credentials will be stored encrypted locally on the server.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
 
             switch mode {
@@ -2153,10 +2209,12 @@ private struct WeChatConnectSheet: View {
                 Text("Connect a WeCom (Enterprise WeChat) application using its Corp ID, Agent ID, and Corp Secret.")
                     .font(.callout)
                     .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
                 if !wecomReady {
                     Text("WeCom setup isn’t reported ready on this workspace; check server configuration if connection fails.")
                         .font(.caption)
                         .foregroundStyle(.orange)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
                 TextField("Corp ID (e.g. ww…)", text: $corpId)
                 TextField("Agent ID (e.g. 1000002)", text: $agentIdText)
@@ -2168,10 +2226,12 @@ private struct WeChatConnectSheet: View {
                 Text("Connect a WeChat Official Account using its AppID and AppSecret from the WeChat MP console.")
                     .font(.callout)
                     .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
                 if !officialAccountReady {
                     Text("Official Account setup isn’t reported ready on this workspace; check server configuration if connection fails.")
                         .font(.caption)
                         .foregroundStyle(.orange)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
                 TextField("AppID (e.g. wx…)", text: $appId)
                 SecureField("AppSecret", text: $appSecret)
@@ -2181,34 +2241,62 @@ private struct WeChatConnectSheet: View {
                 TextField("Display name (optional)", text: $displayName)
                 TextField("Public webhook URL (optional, https://…)", text: $webhookUrl)
             case .browserBridge:
-                Text("Connect a personal WeChat account through a Browser Box bridge service.")
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
-                if !bridgeReady, let hint = bridgeHint, !hint.isEmpty {
-                    Text(hint)
-                        .font(.caption)
+                if readiness.collapsesAdvancedBridge {
+                    Text("Connect your personal WeChat account with a QR code using SwarmHub’s built-in local bridge. Click Connect to generate a live QR code.")
+                        .font(.callout)
                         .foregroundStyle(.secondary)
-                        .padding(10)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 8))
-                        .textSelection(.enabled)
+                        .fixedSize(horizontal: false, vertical: true)
+                    TextField("Label (optional)", text: $label)
+                    DisclosureGroup("Advanced (custom bridge)", isExpanded: $showAdvancedBridge) {
+                        VStack(alignment: .leading, spacing: 10) {
+                            TextField("Custom Bridge URL (optional, e.g. http://127.0.0.1:8792)", text: $bridgeUrl)
+                            SecureField("Bridge token (optional)", text: $bridgeToken)
+                            Picker("Session mode", selection: $sessionMode) {
+                                Text("Browser Box").tag("browser_box")
+                                Text("QR code").tag("qr")
+                                Text("Cookie").tag("cookie")
+                                Text("Auto").tag("auto")
+                            }
+                            SecureField("Session token (optional)", text: $sessionToken)
+                        }
+                        .padding(.top, 6)
+                    }
+                    .font(.callout)
+                } else {
+                    Text("Connect a personal WeChat account through a Browser Box bridge service.")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    if readiness.showsBridgeHint, let hint = bridgeHint, !hint.isEmpty {
+                        Text(hint)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .padding(10)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 8))
+                            .textSelection(.enabled)
+                    }
+                    TextField("Label (optional)", text: $label)
+                    TextField("Bridge URL (e.g. http://127.0.0.1:8792)", text: $bridgeUrl)
+                    SecureField("Bridge token (optional)", text: $bridgeToken)
+                    Picker("Session mode", selection: $sessionMode) {
+                        Text("Browser Box").tag("browser_box")
+                        Text("QR code").tag("qr")
+                        Text("Cookie").tag("cookie")
+                        Text("Auto").tag("auto")
+                    }
+                    SecureField("Session token (optional)", text: $sessionToken)
                 }
-                TextField("Label (optional)", text: $label)
-                TextField("Bridge URL (e.g. http://127.0.0.1:8792)", text: $bridgeUrl)
-                SecureField("Bridge token (optional)", text: $bridgeToken)
-                Picker("Session mode", selection: $sessionMode) {
-                    Text("Browser Box").tag("browser_box")
-                    Text("QR code").tag("qr")
-                    Text("Cookie").tag("cookie")
-                    Text("Auto").tag("auto")
-                }
-                SecureField("Session token (optional)", text: $sessionToken)
             }
 
             Toggle("Ingest group chats", isOn: $ingestGroups)
 
             if let error {
-                Text(error).font(.callout).foregroundStyle(.orange)
+                Text(error)
+                    .font(.callout)
+                    .foregroundStyle(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
             }
 
             HStack {

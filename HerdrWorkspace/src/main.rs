@@ -63,6 +63,7 @@ mod helpers;
 mod history;
 mod line_integration;
 mod line_runtime;
+mod wechat_bridge;
 mod wechat_integration;
 mod wechat_runtime;
 mod history_http;

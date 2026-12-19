@@ -1278,7 +1278,7 @@ pub(crate) async fn connect_browser_bridge_account(
         ));
     }
 
-    if config.bridge_url.is_some() || WeChatManager::default_bridge_url().is_some() {
+    if config.bridge_url.is_some() || mgr.bridge_ready() {
         mgr.start_poller(&account_id, vault.cloned());
     }
     history.notify_changed();
@@ -1715,7 +1715,7 @@ async fn list_accounts_http(State(w): State<Workspace>) -> Response {
         }
     };
     let bots = list_workspace_bots(&db);
-    let bridge_ready = WeChatManager::default_bridge_url().is_some();
+    let bridge_ready = mgr.bridge_ready();
     Json(AccountsResponse {
         accounts,
         bots,
@@ -2175,7 +2175,7 @@ async fn patch_account_http(
         }
         if (body.enabled == Some(true) || (next_enabled && body.bridge_url.is_some()))
             && effective_bridge_cfg.bridge_url.is_none()
-            && WeChatManager::default_bridge_url().is_none()
+            && !mgr.bridge_ready()
         {
             return json_error(StatusCode::BAD_REQUEST, BROWSER_BRIDGE_HINT);
         }
@@ -3095,7 +3095,7 @@ async fn connect_account_http(State(w): State<Workspace>, Path(id): Path<String>
                     "Could not update WeChat bridge status.",
                 );
             }
-            if cfg.bridge_url.is_some() || WeChatManager::default_bridge_url().is_some() {
+            if cfg.bridge_url.is_some() || mgr.bridge_ready() {
                 mgr.start_poller(&id, w.vault.clone());
             }
             w.history.notify_changed();
@@ -7033,6 +7033,7 @@ mod tests {
         }
 
         if std::env::var("SWARMHUB_WECHAT_BRIDGE_URL").is_err() {
+            mgr.set_builtin_bridge_enabled(false);
             let mut p_enable_no_url = empty_patch();
             p_enable_no_url.enabled = Some(true);
             let resp = patch_account_http(
@@ -7042,6 +7043,7 @@ mod tests {
             )
             .await;
             assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+            mgr.set_builtin_bridge_enabled(true);
         }
 
         // SSRF bridge_url rejected with 400
@@ -7813,6 +7815,7 @@ mod tests {
             .unwrap();
         }
         if std::env::var("SWARMHUB_WECHAT_BRIDGE_URL").is_err() {
+            mgr.set_builtin_bridge_enabled(false);
             let mut p_mut = empty_patch();
             p_mut.bridge_token = Some("should_not_persist".into());
             p_mut.enabled = Some(true);
@@ -7829,6 +7832,7 @@ mod tests {
                 }
                 _ => panic!("unexpected secret variant"),
             }
+            mgr.set_builtin_bridge_enabled(true);
         }
 
         // 4) Patching bridge_url on an ALREADY-enabled browser_bridge (without passing enabled)
@@ -7849,14 +7853,206 @@ mod tests {
         assert!(mgr.has_active_poller(br_id));
         mgr.stop_poller(br_id);
 
-        // 5) bridge_ready reflects ONLY SWARMHUB_WECHAT_BRIDGE_URL, not per-account bridge_url
+        // 5) bridge_ready is true by default via built-in QR bridge; when disabled, reflects ONLY SWARMHUB_WECHAT_BRIDGE_URL
+        {
+            let resp = list_accounts_http(State(ws.clone())).await;
+            assert_eq!(resp.status(), StatusCode::OK);
+            let body = axum::body::to_bytes(resp.into_body(), 1024 * 64).await.unwrap();
+            let parsed: Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(parsed["bridge_ready"], json!(true));
+            assert!(parsed["bridge_hint"].is_null());
+        }
         if std::env::var("SWARMHUB_WECHAT_BRIDGE_URL").is_err() {
+            mgr.set_builtin_bridge_enabled(false);
             let resp = list_accounts_http(State(ws.clone())).await;
             assert_eq!(resp.status(), StatusCode::OK);
             let body = axum::body::to_bytes(resp.into_body(), 1024 * 64).await.unwrap();
             let parsed: Value = serde_json::from_slice(&body).unwrap();
             assert_eq!(parsed["bridge_ready"], json!(false));
+            assert!(parsed["bridge_hint"].as_str().is_some());
+            mgr.set_builtin_bridge_enabled(true);
         }
+    }
+
+    #[tokio::test]
+    async fn zero_config_builtin_wechat_bridge_end_to_end_connect_pair_sync_and_draft_send() {
+        let (_dir, history) = test_history();
+        let mock_base_holder: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
+        let mbh = Arc::clone(&mock_base_holder);
+        let poll_step = Arc::new(AtomicUsize::new(0));
+        let ps = Arc::clone(&poll_step);
+        let sent_texts: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let st = Arc::clone(&sent_texts);
+
+        let mock_app = AxumRouter::new()
+            .route(
+                "/jslogin",
+                axum_get(|| async {
+                    r#"window.QRLogin.code = 200; window.QRLogin.uuid = "E2E_UUID_9000";"#
+                }),
+            )
+            .route(
+                "/cgi-bin/mmwebwx-bin/login",
+                axum_get(move || {
+                    let ps = Arc::clone(&ps);
+                    let mbh = Arc::clone(&mbh);
+                    async move {
+                        if ps.fetch_add(1, Ordering::SeqCst) == 0 {
+                            "window.code=201;".to_owned()
+                        } else {
+                            let base = mbh.lock().unwrap().clone();
+                            format!(
+                                r#"window.code=200;window.redirect_uri="{base}/cgi-bin/mmwebwx-bin/webwxnewloginpage?ticket=e2e";"#
+                            )
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/cgi-bin/mmwebwx-bin/webwxnewloginpage",
+                axum_get(|| async {
+                    r#"<error><ret>0</ret><message></message><skey>@crypt_e2e</skey><wxsid>sid_e2e</wxsid><wxuin>55555</wxuin><pass_ticket>pt_e2e</pass_ticket></error>"#
+                }),
+            )
+            .route(
+                "/cgi-bin/mmwebwx-bin/webwxinit",
+                axum_post(|| async {
+                    Json(json!({
+                        "BaseResponse": { "Ret": 0, "ErrMsg": "" },
+                        "User": { "UserName": "@konrad_self", "NickName": "Konrad" },
+                        "SyncKey": { "Count": 1, "List": [{ "Key": 1, "Val": 1 }] },
+                        "ContactList": [
+                            { "UserName": "@bob_wx", "NickName": "Bob", "RemarkName": "" }
+                        ]
+                    }))
+                }),
+            )
+            .route(
+                "/cgi-bin/mmwebwx-bin/webwxstatusnotify",
+                axum_post(|| async { Json(json!({ "BaseResponse": { "Ret": 0 } })) }),
+            )
+            .route(
+                "/cgi-bin/mmwebwx-bin/webwxgetcontact",
+                axum_get(|| async {
+                    Json(json!({ "BaseResponse": { "Ret": 0 }, "MemberList": [] }))
+                }),
+            )
+            .route(
+                "/cgi-bin/mmwebwx-bin/webwxsync",
+                axum_post(|| async {
+                    Json(json!({
+                        "BaseResponse": { "Ret": 0, "ErrMsg": "" },
+                        "SyncCheckKey": { "Count": 1, "List": [{ "Key": 1, "Val": 2 }] },
+                        "AddMsgList": [
+                            {
+                                "MsgId": "e2e_msg_1",
+                                "MsgType": 1,
+                                "FromUserName": "@bob_wx",
+                                "ToUserName": "@konrad_self",
+                                "Content": "Are we shipping today?",
+                                "CreateTime": 1700001000
+                            }
+                        ]
+                    }))
+                }),
+            )
+            .route(
+                "/cgi-bin/mmwebwx-bin/webwxsendmsg",
+                axum_post(move |Json(val): Json<Value>| {
+                    let st = Arc::clone(&st);
+                    async move {
+                        if let Some(content) = val["Msg"]["Content"].as_str() {
+                            st.lock().unwrap().push(content.to_owned());
+                        }
+                        Json(json!({
+                            "BaseResponse": { "Ret": 0, "ErrMsg": "" },
+                            "MsgID": "e2e_sent_1"
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/cgi-bin/mmwebwx-bin/webwxlogout",
+                axum_post(|| async { Json(json!({ "ok": true })) }),
+            );
+
+        let mock_base = spawn_mock_server(mock_app).await;
+        *mock_base_holder.lock().unwrap() = mock_base.clone();
+
+        let mgr = WeChatManager::with_upstream(
+            history.clone(),
+            "http://127.0.0.1:1",
+            "http://127.0.0.1:1",
+            crate::wechat_bridge::WeChatUpstreamConfig::for_mock(&mock_base),
+        );
+        register_manager_for_test(&history, Arc::clone(&mgr));
+        let ws = test_workspace(&history);
+
+        // 1) list_accounts reports bridge_ready == true with zero manual config
+        let list_resp = list_accounts_http(State(ws.clone())).await;
+        assert_eq!(list_resp.status(), StatusCode::OK);
+        let list_val: Value = serde_json::from_slice(
+            &axum::body::to_bytes(list_resp.into_body(), 1024 * 64)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(list_val["bridge_ready"], json!(true));
+        assert!(list_val["bridge_hint"].is_null());
+
+        // 2) Connect Personal account with bridge_url = None -> immediately returns live QR!
+        let acct = connect_browser_bridge_account(
+            &history,
+            None,
+            &mgr,
+            Some("Zero-Config WeChat"),
+            None,
+            None,
+            Some("browser_box"),
+            None,
+            true,
+        )
+        .await
+        .unwrap();
+        mgr.stop_poller(&acct.id);
+        assert_eq!(acct.status, "pairing");
+        assert!(acct.bridge_url.is_none());
+        assert_eq!(
+            acct.qr.as_deref(),
+            Some("https://login.weixin.qq.com/l/E2E_UUID_9000")
+        );
+
+        // 3) Poll until built-in bridge transitions to connected
+        for _ in 0..40 {
+            let _ = mgr.poll_bridge_once(&acct.id, None).await;
+            if mgr
+                .live_state(&acct.id)
+                .is_some_and(|s| s.status == "connected")
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        assert_eq!(
+            mgr.live_state(&acct.id).map(|s| s.status).as_deref(),
+            Some("connected")
+        );
+
+        // 4) Sync pulls message from built-in bridge into SQLite
+        let synced = mgr.sync_bridge_once(&acct.id, None).await.unwrap();
+        assert_eq!(synced.synced_messages, 1);
+
+        // 5) Send delivers through built-in bridge
+        let msg_id = mgr
+            .send_message_for_account(&acct.id, None, "@bob_wx", "Yes, shipping now!", None)
+            .await
+            .unwrap();
+        assert_eq!(msg_id, "e2e_sent_1");
+        assert_eq!(sent_texts.lock().unwrap().as_slice(), &["Yes, shipping now!"]);
+
+        // 6) Disconnect cleans up
+        let disc = disconnect_account_http(State(ws.clone()), Path(acct.id.clone())).await;
+        assert_eq!(disc.status(), StatusCode::OK);
     }
 
     #[tokio::test]

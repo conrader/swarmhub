@@ -18,6 +18,7 @@ use crate::{
     history::{History, now},
     triggers,
     vault::Vault,
+    wechat_bridge::{BuiltInWeChatBridge, WeChatUpstreamConfig, delete_persisted_session},
 };
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 use ring::{
@@ -35,10 +36,13 @@ use std::{
     io::Write,
     os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, OnceLock},
+    sync::{
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
-use tokio::sync::watch;
+use tokio::sync::{OnceCell, watch};
 
 pub(crate) const DEFAULT_WECOM_API_BASE: &str = "https://qyapi.weixin.qq.com";
 pub(crate) const DEFAULT_OFFICIAL_API_BASE: &str = "https://api.weixin.qq.com";
@@ -47,11 +51,12 @@ const MASTER_KEY_FILE: &str = ".master.key";
 const HTTP_CONNECT_TIMEOUT_SECS: u64 = 10;
 const HTTP_REQUEST_TIMEOUT_SECS: u64 = 20;
 const BRIDGE_POLL_INTERVAL_SECS: u64 = 15;
+const BRIDGE_PAIRING_POLL_INTERVAL_SECS: u64 = 2;
 const DEFAULT_TOKEN_EXPIRES_SECS: i64 = 7200;
 const TOKEN_EXPIRY_MARGIN_SECS: i64 = 120;
 
 pub(crate) const BROWSER_BRIDGE_HINT: &str =
-    "WeCom (Enterprise WeChat) and WeChat Official Accounts work natively via API credentials and signed callbacks. Personal WeChat accounts use the Browser Box bridge (configure a bridge URL or SWARMHUB_WECHAT_BRIDGE_URL) for QR pairing, live sync, and sending.";
+    "WeCom (Enterprise WeChat) and WeChat Official Accounts work natively via API credentials and signed callbacks. Personal WeChat accounts use the built-in local QR bridge (or an optional custom Bridge URL / SWARMHUB_WECHAT_BRIDGE_URL) for QR pairing, live sync, and sending.";
 
 static MANAGERS: OnceLock<Mutex<HashMap<PathBuf, Arc<WeChatManager>>>> = OnceLock::new();
 
@@ -269,7 +274,7 @@ pub(crate) fn verify_callback_signature(
     constant_time_eq(expected.as_bytes(), provided.as_bytes())
 }
 
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
     }
@@ -630,7 +635,7 @@ fn ensure_secrets_dir(dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn load_or_create_local_key(dir: &Path) -> Result<LessSafeKey, String> {
+pub(crate) fn load_or_create_local_key(dir: &Path) -> Result<LessSafeKey, String> {
     ensure_secrets_dir(dir)?;
     let key_path = dir.join(MASTER_KEY_FILE);
     let raw: [u8; 32] = match fs::read(&key_path) {
@@ -1140,6 +1145,9 @@ pub(crate) struct WeChatManager {
     pollers: Mutex<HashMap<String, watch::Sender<bool>>>,
     sync_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     live: Mutex<HashMap<String, LiveState>>,
+    builtin_bridge_enabled: AtomicBool,
+    builtin_bridge: OnceCell<Arc<BuiltInWeChatBridge>>,
+    builtin_upstream: WeChatUpstreamConfig,
 }
 
 impl WeChatManager {
@@ -1147,6 +1155,20 @@ impl WeChatManager {
         history: History,
         wecom_api_base: impl Into<String>,
         official_api_base: impl Into<String>,
+    ) -> Arc<Self> {
+        Self::with_upstream(
+            history,
+            wecom_api_base,
+            official_api_base,
+            WeChatUpstreamConfig::production(),
+        )
+    }
+
+    pub(crate) fn with_upstream(
+        history: History,
+        wecom_api_base: impl Into<String>,
+        official_api_base: impl Into<String>,
+        builtin_upstream: WeChatUpstreamConfig,
     ) -> Arc<Self> {
         let http = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(HTTP_CONNECT_TIMEOUT_SECS))
@@ -1164,6 +1186,9 @@ impl WeChatManager {
             pollers: Mutex::new(HashMap::new()),
             sync_locks: Mutex::new(HashMap::new()),
             live: Mutex::new(HashMap::new()),
+            builtin_bridge_enabled: AtomicBool::new(true),
+            builtin_bridge: OnceCell::new(),
+            builtin_upstream,
         })
     }
 
@@ -1181,6 +1206,44 @@ impl WeChatManager {
             .ok()
             .map(|s| s.trim().trim_end_matches('/').to_owned())
             .filter(|s| !s.is_empty())
+    }
+
+    pub(crate) fn bridge_ready(&self) -> bool {
+        Self::default_bridge_url().is_some()
+            || self.builtin_bridge_enabled.load(Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_builtin_bridge_enabled(&self, enabled: bool) {
+        self.builtin_bridge_enabled.store(enabled, Ordering::SeqCst);
+    }
+
+    async fn ensure_builtin_bridge(&self) -> Result<Arc<BuiltInWeChatBridge>, String> {
+        self.builtin_bridge
+            .get_or_try_init(|| async {
+                BuiltInWeChatBridge::start(
+                    secrets_dir(&self.history),
+                    self.builtin_upstream.clone(),
+                )
+                .await
+            })
+            .await
+            .map(Arc::clone)
+    }
+
+    async fn resolve_bridge_target(
+        &self,
+        config: &BridgeConfig,
+        account_bridge_token: Option<&str>,
+    ) -> Result<(String, Option<String>), String> {
+        if let Some(url) = config.bridge_url.clone().or_else(Self::default_bridge_url) {
+            return Ok((url, account_bridge_token.map(str::to_owned)));
+        }
+        if self.builtin_bridge_enabled.load(Ordering::Relaxed) {
+            let bridge = self.ensure_builtin_bridge().await?;
+            return Ok((bridge.base_url(), Some(bridge.bearer_token().to_owned())));
+        }
+        Err(BROWSER_BRIDGE_HINT.to_owned())
     }
 
     pub(crate) fn live_state(&self, account_id: &str) -> Option<LiveState> {
@@ -1586,82 +1649,95 @@ impl WeChatManager {
         config: &BridgeConfig,
         secret: &AccountSecret,
     ) -> BridgeStartOutcome {
-        let bridge_url = config
-            .bridge_url
-            .clone()
-            .or_else(Self::default_bridge_url);
-        let outcome = if let Some(bridge_url) = bridge_url {
-            let (bridge_token, session_token) = match secret {
-                AccountSecret::BrowserBridge {
-                    bridge_token,
-                    session_token,
-                } => (bridge_token.clone(), session_token.clone()),
-                AccountSecret::Wecom { .. } | AccountSecret::OfficialAccount { .. } => (None, None),
-            };
-            let url = format!(
-                "{}/sessions/{account_id}/start",
-                bridge_url.trim_end_matches('/')
-            );
-            let payload_str = serde_json::to_string(&json!({
-                "session_mode": config.session_mode,
-                "session_token": session_token,
-            }))
-            .unwrap_or_else(|_| "{}".to_owned());
-            let mut req = self
-                .http
-                .post(&url)
-                .header(reqwest::header::CONTENT_TYPE, "application/json")
-                .body(payload_str);
-            if let Some(tok) = bridge_token.as_deref().filter(|s| !s.is_empty()) {
-                req = req.bearer_auth(tok);
-            }
-            match req.send().await {
-                Ok(resp) if resp.status().is_success() => {
-                    if let Ok(body_text) = resp.text().await
-                        && let Ok(val) = serde_json::from_str::<Value>(&body_text)
-                    {
-                        BridgeStartOutcome {
-                            status: val["status"].as_str().unwrap_or("pairing").to_owned(),
-                            qr: val["qr"].as_str().map(str::to_owned),
-                            qr_expires_ms: val["qr_expires_ms"].as_i64(),
-                            display_name: val["display_name"].as_str().map(str::to_owned),
-                            account_handle: val["wxid"]
-                                .as_str()
-                                .or_else(|| val["account_handle"].as_str())
-                                .or_else(|| val["user_id"].as_str())
-                                .map(str::to_owned),
-                            last_error: val["error"].as_str().map(str::to_owned),
+        let (account_bridge_token, session_token) = match secret {
+            AccountSecret::BrowserBridge {
+                bridge_token,
+                session_token,
+            } => (bridge_token.clone(), session_token.clone()),
+            AccountSecret::Wecom { .. } | AccountSecret::OfficialAccount { .. } => (None, None),
+        };
+        let outcome = match self
+            .resolve_bridge_target(config, account_bridge_token.as_deref())
+            .await
+        {
+            Ok((bridge_url, bridge_token)) => {
+                let url = format!(
+                    "{}/sessions/{account_id}/start",
+                    bridge_url.trim_end_matches('/')
+                );
+                let payload_str = serde_json::to_string(&json!({
+                    "session_mode": config.session_mode,
+                    "session_token": session_token,
+                }))
+                .unwrap_or_else(|_| "{}".to_owned());
+                let mut req = self
+                    .http
+                    .post(&url)
+                    .header(reqwest::header::CONTENT_TYPE, "application/json")
+                    .body(payload_str);
+                if let Some(tok) = bridge_token.as_deref().filter(|s| !s.is_empty()) {
+                    req = req.bearer_auth(tok);
+                }
+                match req.send().await {
+                    Ok(resp) if resp.status().is_success() => {
+                        if let Ok(body_text) = resp.text().await
+                            && let Ok(val) = serde_json::from_str::<Value>(&body_text)
+                        {
+                            BridgeStartOutcome {
+                                status: val["status"].as_str().unwrap_or("pairing").to_owned(),
+                                qr: val["qr"].as_str().map(str::to_owned),
+                                qr_expires_ms: val["qr_expires_ms"].as_i64(),
+                                display_name: val["display_name"].as_str().map(str::to_owned),
+                                account_handle: val["wxid"]
+                                    .as_str()
+                                    .or_else(|| val["account_handle"].as_str())
+                                    .or_else(|| val["user_id"].as_str())
+                                    .map(str::to_owned),
+                                last_error: val["error"].as_str().map(str::to_owned),
+                            }
+                        } else {
+                            BridgeStartOutcome {
+                                status: "error".into(),
+                                qr: None,
+                                qr_expires_ms: None,
+                                display_name: None,
+                                account_handle: None,
+                                last_error: Some("WeChat bridge returned unreadable JSON.".into()),
+                            }
                         }
-                    } else {
+                    }
+                    Ok(resp) => {
+                        let status = resp.status();
+                        let err_msg = resp
+                            .text()
+                            .await
+                            .ok()
+                            .and_then(|t| {
+                                serde_json::from_str::<Value>(&t)
+                                    .ok()
+                                    .and_then(|v| v["error"].as_str().map(str::to_owned))
+                            })
+                            .unwrap_or_else(|| format!("WeChat bridge returned HTTP {status}."));
                         BridgeStartOutcome {
                             status: "error".into(),
                             qr: None,
                             qr_expires_ms: None,
                             display_name: None,
                             account_handle: None,
-                            last_error: Some("WeChat bridge returned unreadable JSON.".into()),
+                            last_error: Some(err_msg),
                         }
                     }
+                    Err(err) => BridgeStartOutcome {
+                        status: "disconnected".into(),
+                        qr: None,
+                        qr_expires_ms: None,
+                        display_name: None,
+                        account_handle: None,
+                        last_error: Some(format!("Could not reach WeChat bridge: {err}")),
+                    },
                 }
-                Ok(resp) => BridgeStartOutcome {
-                    status: "error".into(),
-                    qr: None,
-                    qr_expires_ms: None,
-                    display_name: None,
-                    account_handle: None,
-                    last_error: Some(format!("WeChat bridge returned HTTP {}.", resp.status())),
-                },
-                Err(err) => BridgeStartOutcome {
-                    status: "disconnected".into(),
-                    qr: None,
-                    qr_expires_ms: None,
-                    display_name: None,
-                    account_handle: None,
-                    last_error: Some(format!("Could not reach WeChat bridge: {err}")),
-                },
             }
-        } else {
-            BridgeStartOutcome {
+            Err(err) => BridgeStartOutcome {
                 status: if config.has_session {
                     "disconnected".into()
                 } else {
@@ -1671,8 +1747,8 @@ impl WeChatManager {
                 qr_expires_ms: None,
                 display_name: None,
                 account_handle: None,
-                last_error: Some(BROWSER_BRIDGE_HINT.to_owned()),
-            }
+                last_error: Some(err),
+            },
         };
         self.set_live_state(
             account_id,
@@ -1692,19 +1768,15 @@ impl WeChatManager {
         config: &BridgeConfig,
         bridge_token: Option<&str>,
     ) -> Result<BridgeStartOutcome, String> {
-        let Some(bridge_url) = config
-            .bridge_url
-            .clone()
-            .or_else(Self::default_bridge_url)
-        else {
-            return Err(BROWSER_BRIDGE_HINT.to_owned());
-        };
+        let (bridge_url, resolved_token) = self
+            .resolve_bridge_target(config, bridge_token)
+            .await?;
         let url = format!(
             "{}/sessions/{account_id}/status",
             bridge_url.trim_end_matches('/')
         );
         let mut req = self.http.get(&url);
-        if let Some(tok) = bridge_token.filter(|s| !s.is_empty()) {
+        if let Some(tok) = resolved_token.as_deref().filter(|s| !s.is_empty()) {
             req = req.bearer_auth(tok);
         }
         let resp = req
@@ -1808,14 +1880,7 @@ impl WeChatManager {
             .as_deref()
             .and_then(|raw| serde_json::from_str(raw).ok())
             .unwrap_or_default();
-        let Some(bridge_url) = config
-            .bridge_url
-            .clone()
-            .or_else(Self::default_bridge_url)
-        else {
-            return Err(BROWSER_BRIDGE_HINT.to_owned());
-        };
-        let bridge_token = if let Some(ref key) = vault_key {
+        let account_bridge_token = if let Some(ref key) = vault_key {
             load_account_secret(&self.history, vault, key)?
                 .and_then(|sec| match sec {
                     AccountSecret::BrowserBridge { bridge_token, .. } => bridge_token,
@@ -1824,6 +1889,9 @@ impl WeChatManager {
         } else {
             None
         };
+        let (bridge_url, bridge_token) = self
+            .resolve_bridge_target(&config, account_bridge_token.as_deref())
+            .await?;
 
         let url = format!(
             "{}/sessions/{account_id}/sync",
@@ -1843,7 +1911,11 @@ impl WeChatManager {
             .await
             .map_err(|err| format!("Could not read WeChat bridge sync response: {err}"))?;
         if !status.is_success() {
-            return Err(format!("WeChat bridge sync returned HTTP {status}."));
+            let detail = serde_json::from_str::<Value>(&text)
+                .ok()
+                .and_then(|v| v["error"].as_str().map(str::to_owned))
+                .unwrap_or_else(|| format!("WeChat bridge sync returned HTTP {status}."));
+            return Err(detail);
         }
         let val: Value = serde_json::from_str(&text)
             .map_err(|_| "WeChat bridge sync returned unreadable JSON.".to_owned())?;
@@ -1985,13 +2057,10 @@ impl WeChatManager {
         text: &str,
         reply_to: Option<&str>,
     ) -> Result<String, SendError> {
-        let Some(bridge_url) = config
-            .bridge_url
-            .clone()
-            .or_else(Self::default_bridge_url)
-        else {
-            return Err(SendError::NotSent(BROWSER_BRIDGE_HINT.to_owned()));
-        };
+        let (bridge_url, resolved_token) = self
+            .resolve_bridge_target(config, bridge_token)
+            .await
+            .map_err(SendError::NotSent)?;
         let url = format!(
             "{}/sessions/{account_id}/send",
             bridge_url.trim_end_matches('/')
@@ -2009,7 +2078,7 @@ impl WeChatManager {
             .post(&url)
             .header(reqwest::header::CONTENT_TYPE, "application/json")
             .body(payload_str);
-        if let Some(tok) = bridge_token.filter(|s| !s.is_empty()) {
+        if let Some(tok) = resolved_token.as_deref().filter(|s| !s.is_empty()) {
             req = req.bearer_auth(tok);
         }
         let resp = match req.send().await {
@@ -2061,11 +2130,16 @@ impl WeChatManager {
         config: &BridgeConfig,
         bridge_token: Option<&str>,
     ) {
-        let Some(bridge_url) = config
-            .bridge_url
-            .clone()
-            .or_else(Self::default_bridge_url)
-        else {
+        let target = if let Some(url) = config.bridge_url.clone().or_else(Self::default_bridge_url)
+        {
+            Some((url, bridge_token.map(str::to_owned)))
+        } else if let Some(bridge) = self.builtin_bridge.get() {
+            Some((bridge.base_url(), Some(bridge.bearer_token().to_owned())))
+        } else {
+            delete_persisted_session(&secrets_dir(&self.history), account_id);
+            None
+        };
+        let Some((bridge_url, resolved_token)) = target else {
             return;
         };
         let url = format!(
@@ -2073,7 +2147,7 @@ impl WeChatManager {
             bridge_url.trim_end_matches('/')
         );
         let mut req = self.http.post(&url);
-        if let Some(tok) = bridge_token.filter(|s| !s.is_empty()) {
+        if let Some(tok) = resolved_token.as_deref().filter(|s| !s.is_empty()) {
             req = req.bearer_auth(tok);
         }
         let _ = req.send().await;
@@ -2385,7 +2459,14 @@ impl WeChatManager {
                     match res {
                         Ok(false) => break,
                         Ok(true) => {
-                            backoff_secs = BRIDGE_POLL_INTERVAL_SECS;
+                            let is_pairing = mgr
+                                .live_state(&id)
+                                .is_some_and(|s| s.status == "pairing");
+                            backoff_secs = if is_pairing {
+                                BRIDGE_PAIRING_POLL_INTERVAL_SECS
+                            } else {
+                                BRIDGE_POLL_INTERVAL_SECS
+                            };
                         }
                         Err(_) => {
                             backoff_secs = (backoff_secs * 2).min(120);
@@ -2446,7 +2527,7 @@ impl WeChatManager {
                 .as_deref()
                 .and_then(|raw| serde_json::from_str(raw).ok())
                 .unwrap_or_default();
-            if cfg.bridge_url.is_some() || Self::default_bridge_url().is_some() {
+            if cfg.bridge_url.is_some() || self.bridge_ready() {
                 self.start_poller(&id, vault.clone());
             }
         }

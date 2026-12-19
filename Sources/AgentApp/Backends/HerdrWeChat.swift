@@ -303,6 +303,50 @@ enum HerdrWeChat {
         }
     }
 
+    struct ConnectReadiness: Equatable, Sendable {
+        let canSubmit: Bool
+        let collapsesAdvancedBridge: Bool
+        let showsBridgeHint: Bool
+
+        static func evaluate(
+            mode: Mode,
+            bridgeReady: Bool,
+            bridgeHint: String?,
+            corpId: String = "",
+            agentIdText: String = "",
+            corpSecret: String = "",
+            appId: String = "",
+            appSecret: String = "",
+            bridgeUrl: String = "",
+            saving: Bool = false
+        ) -> ConnectReadiness {
+            let trimmedBridgeUrl = bridgeUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+            let canSubmit: Bool
+            if saving {
+                canSubmit = false
+            } else {
+                switch mode {
+                case .wecom:
+                    let parsedAgentId = Int64(agentIdText.trimmingCharacters(in: .whitespacesAndNewlines))
+                    canSubmit = !corpId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                        && (parsedAgentId ?? 0) > 0
+                        && !corpSecret.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                case .officialAccount:
+                    canSubmit = !appId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                        && !appSecret.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                case .browserBridge:
+                    canSubmit = bridgeReady || !trimmedBridgeUrl.isEmpty
+                }
+            }
+            let hasHint = !(bridgeHint?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+            return ConnectReadiness(
+                canSubmit: canSubmit,
+                collapsesAdvancedBridge: mode == .browserBridge && bridgeReady,
+                showsBridgeHint: mode == .browserBridge && !bridgeReady && hasHint
+            )
+        }
+    }
+
     struct AccountsResponse: Codable, Equatable, Sendable {
         let accounts: [Account]
         let bots: [String]
