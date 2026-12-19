@@ -1008,3 +1008,185 @@ fn supervision_unit_templates_render_cleanly() {
     assert!(unit.contains("UMask=0077"));
     assert!(unit.contains("KillMode=process"));
 }
+
+#[tokio::test]
+async fn attach_stream_frame_reading_survives_concurrent_pty_burst_and_split_writes() {
+    use super::protocol::{
+        ClientStreamFrame, MAX_FRAME_BYTES, RpcRequest, RpcResponse, read_frame_line, write_frame,
+    };
+    use tokio::io::{AsyncWriteExt, BufReader};
+    use tokio::net::UnixStream;
+
+    let holder = TestHolder::start(HolderConfig::default()).await;
+    let mut ctl = HolderClient::connect(&holder.socket, "burst-ctl", Some(1))
+        .await
+        .unwrap();
+
+    // Child produces a continuous high-frequency PTY burst in the background while
+    // reading input lines from stdin and echoing them with a distinctive prefix.
+    let script = r#"
+        (i=0; while [ $i -lt 400 ]; do printf 'BURST_%04d\n' "$i"; i=$((i+1)); done) &
+        while IFS= read -r line; do
+            printf 'GOT:%s\n' "$line"
+            if [ "$line" = "DONE" ]; then break; fi
+        done
+        wait
+    "#;
+    let spawned = ctl
+        .spawn(&spawn_req(
+            "burst-cancel-safe",
+            SessionMode::Pty { cols: 80, rows: 24 },
+            script,
+        ))
+        .await
+        .unwrap();
+    let sid = spawned.session.session_id.clone();
+    let cap = spawned.session.capability.clone().unwrap();
+
+    // Connect raw socket so we can drip client frames in split chunks while the PTY bursts.
+    let raw = UnixStream::connect(&holder.socket).await.unwrap();
+    let (read_half, mut write_half) = raw.into_split();
+    let mut reader = BufReader::new(read_half);
+
+    // 1. Complete hello + session.attach over raw socket.
+    write_frame(
+        &mut write_half,
+        &RpcRequest {
+            id: 1,
+            method: "hello".into(),
+            params: json!({
+                "protocol_min": PROTOCOL_MIN,
+                "protocol_max": PROTOCOL_CURRENT,
+                "client_name": "burst-raw-attach",
+                "writer_epoch": 1,
+            }),
+        },
+    )
+    .await
+    .unwrap();
+    let hello_line = read_frame_line(&mut reader, MAX_FRAME_BYTES)
+        .await
+        .unwrap()
+        .unwrap();
+    let hello_resp: RpcResponse = serde_json::from_str(&hello_line).unwrap();
+    assert!(hello_resp.ok);
+
+    write_frame(
+        &mut write_half,
+        &RpcRequest {
+            id: 2,
+            method: "session.attach".into(),
+            params: json!({
+                "session_id": sid,
+                "capability": cap,
+                "observe": false,
+                "from_pty_cursor": 0,
+                "after_event_seq": 0,
+            }),
+        },
+    )
+    .await
+    .unwrap();
+    let attach_line = read_frame_line(&mut reader, MAX_FRAME_BYTES)
+        .await
+        .unwrap()
+        .unwrap();
+    let attach_resp: RpcResponse = serde_json::from_str(&attach_line).unwrap();
+    assert!(attach_resp.ok);
+
+    // 2. Concurrently drip fragmented Input & Resize frames across small writes while
+    // reading server frames so PTY wakeups constantly fire mid-frame.
+    let writer_task = tokio::spawn(async move {
+        let mut frames: Vec<Vec<u8>> = Vec::new();
+        for n in 1..=8 {
+            let resize = ClientStreamFrame::Resize {
+                cols: 80 + n as u16,
+                rows: 24 + n as u16,
+            };
+            let mut r_bytes = serde_json::to_vec(&resize).unwrap();
+            r_bytes.push(b'\n');
+            frames.push(r_bytes);
+
+            let msg = format!("MSG_{n}\n");
+            let input = ClientStreamFrame::Input {
+                data_b64: STANDARD.encode(msg.as_bytes()),
+            };
+            let mut i_bytes = serde_json::to_vec(&input).unwrap();
+            i_bytes.push(b'\n');
+            frames.push(i_bytes);
+        }
+        let done = ClientStreamFrame::Input {
+            data_b64: STANDARD.encode(b"DONE\n"),
+        };
+        let mut d_bytes = serde_json::to_vec(&done).unwrap();
+        d_bytes.push(b'\n');
+        frames.push(d_bytes);
+
+        for frame_bytes in frames {
+            // Split each frame into 3 pieces with tiny pauses to force partial reads during PTY bursts.
+            let c1 = frame_bytes.len() / 3;
+            let c2 = (frame_bytes.len() * 2) / 3;
+            write_half.write_all(&frame_bytes[..c1]).await.unwrap();
+            write_half.flush().await.unwrap();
+            tokio::time::sleep(Duration::from_millis(2)).await;
+            write_half.write_all(&frame_bytes[c1..c2]).await.unwrap();
+            write_half.flush().await.unwrap();
+            tokio::time::sleep(Duration::from_millis(2)).await;
+            write_half.write_all(&frame_bytes[c2..]).await.unwrap();
+            write_half.flush().await.unwrap();
+        }
+        write_half
+    });
+
+    let mut pty_text = String::new();
+    let mut resize_events = 0usize;
+    let mut saw_exited = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+    while tokio::time::Instant::now() < deadline {
+        let Ok(Ok(Some(line))) = tokio::time::timeout(
+            Duration::from_millis(300),
+            read_frame_line(&mut reader, MAX_FRAME_BYTES),
+        )
+        .await
+        else {
+            if saw_exited {
+                break;
+            }
+            continue;
+        };
+        let frame: ServerStreamFrame = serde_json::from_str(&line).unwrap();
+        match frame {
+            ServerStreamFrame::Error { error } => {
+                panic!("unexpected attach stream error (frame corruption?): {error:?}");
+            }
+            ServerStreamFrame::PtyData { data_b64, .. } => {
+                let bytes = STANDARD.decode(&data_b64).unwrap();
+                pty_text.push_str(&String::from_utf8_lossy(&bytes));
+            }
+            ServerStreamFrame::Event { event } => match event.kind {
+                EventKind::Resized { .. } => resize_events += 1,
+                EventKind::Exited { .. } => {
+                    saw_exited = true;
+                    break;
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+
+    let _write_half = writer_task.await.unwrap();
+    assert!(saw_exited, "expected child to receive DONE and exit");
+    assert_eq!(resize_events, 8, "expected all 8 split Resize frames processed");
+    for n in 1..=8 {
+        let needle = format!("GOT:MSG_{n}");
+        assert!(
+            pty_text.contains(&needle),
+            "missing echoed input {needle} in PTY stream"
+        );
+    }
+
+    ctl.reap(&sid, &cap, true).await.unwrap();
+    ctl.detach().await.unwrap();
+    holder.stop().await;
+}

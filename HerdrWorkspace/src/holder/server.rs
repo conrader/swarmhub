@@ -178,40 +178,33 @@ impl HolderServer {
                                 return Ok(());
                             }
                         };
-                        let active_epoch = {
+                        let epoch_result: Result<u64, RpcError> = {
                             let mut st = self.state.write().await;
                             if let Some(requested_epoch) = hello.writer_epoch {
                                 if requested_epoch == 0 {
-                                    write_frame(
-                                        &mut write_half,
-                                        &RpcResponse::err(
-                                            req.id,
-                                            RpcError::invalid_params("writer_epoch must be >= 1"),
-                                        ),
-                                    )
-                                    .await?;
-                                    return Ok(());
+                                    Err(RpcError::invalid_params("writer_epoch must be >= 1"))
+                                } else if requested_epoch < st.writer_epoch {
+                                    Err(RpcError::stale_writer_epoch(
+                                        Some(requested_epoch),
+                                        st.writer_epoch,
+                                    ))
+                                } else {
+                                    st.writer_epoch = requested_epoch;
+                                    conn_writer_epoch = Some(requested_epoch);
+                                    Ok(st.writer_epoch)
                                 }
-                                if requested_epoch < st.writer_epoch {
-                                    write_frame(
-                                        &mut write_half,
-                                        &RpcResponse::err(
-                                            req.id,
-                                            RpcError::stale_writer_epoch(
-                                                Some(requested_epoch),
-                                                st.writer_epoch,
-                                            ),
-                                        ),
-                                    )
-                                    .await?;
-                                    return Ok(());
-                                }
-                                st.writer_epoch = requested_epoch;
-                                conn_writer_epoch = Some(requested_epoch);
                             } else {
                                 conn_writer_epoch = None;
+                                Ok(st.writer_epoch)
                             }
-                            st.writer_epoch
+                        };
+                        let active_epoch = match epoch_result {
+                            Ok(epoch) => epoch,
+                            Err(err) => {
+                                write_frame(&mut write_half, &RpcResponse::err(req.id, err))
+                                    .await?;
+                                return Ok(());
+                            }
                         };
                         negotiated_version = Some(version);
                         let resp = HelloResponse {
@@ -286,7 +279,7 @@ impl HolderServer {
                                 session,
                                 attach_req,
                                 conn_writer_epoch,
-                                &mut reader,
+                                reader,
                                 &mut write_half,
                             )
                             .await;
@@ -570,12 +563,39 @@ impl HolderServer {
         session: Arc<ManagedSession>,
         req: AttachRequest,
         conn_writer_epoch: Option<u64>,
-        reader: &mut BufReader<tokio::net::unix::OwnedReadHalf>,
+        mut reader: BufReader<tokio::net::unix::OwnedReadHalf>,
         writer: &mut tokio::net::unix::OwnedWriteHalf,
     ) -> io::Result<()> {
+        struct AbortOnDrop(tokio::task::JoinHandle<()>);
+        impl Drop for AbortOnDrop {
+            fn drop(&mut self) {
+                self.0.abort();
+            }
+        }
+
         // Subscribe BEFORE snapshotting so zero bytes/events are lost between replay and live mode.
         let mut pty_rx = session.subscribe_pty();
         let mut event_rx = session.subscribe_events();
+
+        // Spawn a dedicated reader task so `read_frame_line` is never cancelled mid-frame
+        // by `tokio::select!` wakeups from PTY/event notifications.
+        let (client_tx, mut client_rx) = tokio::sync::mpsc::channel::<io::Result<String>>(64);
+        let _reader_guard = AbortOnDrop(tokio::spawn(async move {
+            loop {
+                match read_frame_line(&mut reader, MAX_FRAME_BYTES).await {
+                    Ok(Some(line)) => {
+                        if client_tx.send(Ok(line)).await.is_err() {
+                            break;
+                        }
+                    }
+                    Ok(None) => break,
+                    Err(err) => {
+                        let _ = client_tx.send(Err(err)).await;
+                        break;
+                    }
+                }
+            }
+        }));
 
         let is_pty = matches!(session.mode, SessionMode::Pty { .. });
         let mut pty_cursor: Option<u64> = if is_pty {
@@ -668,47 +688,49 @@ impl HolderServer {
         )
         .await?;
 
-        // 3. Live streaming loop: drains any bytes/events arrived during replay immediately.
+        // 3. Live streaming loop: mark watch channels seen BEFORE reading from ring/spool
+        // so any update published during read/write triggers the next `changed()` wakeup.
         loop {
-            if let Some(cursor) = pty_cursor
-                && *pty_rx.borrow() > cursor
-            {
-                let mut cur = cursor;
-                while let Ok(slice) = session.read_pty(cur, DEFAULT_PTY_READ_MAX_BYTES) {
-                    if slice.gap_bytes > 0 {
+            if let Some(cursor) = pty_cursor {
+                let latest_pty = *pty_rx.borrow_and_update();
+                if latest_pty > cursor {
+                    let mut cur = cursor;
+                    while let Ok(slice) = session.read_pty(cur, DEFAULT_PTY_READ_MAX_BYTES) {
+                        if slice.gap_bytes > 0 {
+                            write_frame(
+                                writer,
+                                &ServerStreamFrame::PtyGap {
+                                    requested_cursor: cur,
+                                    resumed_offset: slice.start_offset,
+                                    gap_bytes: slice.gap_bytes,
+                                },
+                            )
+                            .await?;
+                        }
+                        if slice.data.is_empty() {
+                            cur = slice.next_cursor;
+                            break;
+                        }
                         write_frame(
                             writer,
-                            &ServerStreamFrame::PtyGap {
-                                requested_cursor: cur,
-                                resumed_offset: slice.start_offset,
-                                gap_bytes: slice.gap_bytes,
+                            &ServerStreamFrame::PtyData {
+                                offset: slice.start_offset,
+                                next_cursor: slice.next_cursor,
+                                data_b64: STANDARD.encode(&slice.data),
                             },
                         )
                         .await?;
-                    }
-                    if slice.data.is_empty() {
                         cur = slice.next_cursor;
-                        break;
+                        if cur >= slice.end_offset {
+                            break;
+                        }
                     }
-                    write_frame(
-                        writer,
-                        &ServerStreamFrame::PtyData {
-                            offset: slice.start_offset,
-                            next_cursor: slice.next_cursor,
-                            data_b64: STANDARD.encode(&slice.data),
-                        },
-                    )
-                    .await?;
-                    cur = slice.next_cursor;
-                    if cur >= slice.end_offset {
-                        break;
-                    }
+                    pty_cursor = Some(cur);
                 }
-                pty_cursor = Some(cur);
-                let _ = pty_rx.borrow_and_update();
             }
 
-            if *event_rx.borrow() > event_cursor {
+            let latest_event = *event_rx.borrow_and_update();
+            if latest_event > event_cursor {
                 loop {
                     let replay = session.replay_events(event_cursor, DEFAULT_REPLAY_LIMIT);
                     if replay.gap_events > 0 {
@@ -734,7 +756,6 @@ impl HolderServer {
                         break;
                     }
                 }
-                let _ = event_rx.borrow_and_update();
             }
 
             tokio::select! {
@@ -748,14 +769,15 @@ impl HolderServer {
                         break;
                     }
                 }
-                line_res = read_frame_line(reader, MAX_FRAME_BYTES) => {
-                    match line_res? {
+                maybe_line = client_rx.recv() => {
+                    match maybe_line {
                         None => {
                             // Client dropped connection: child stays alive and untouched.
                             return Ok(());
                         }
-                        Some(line) if line.trim().is_empty() => continue,
-                        Some(line) => {
+                        Some(Err(err)) => return Err(err),
+                        Some(Ok(line)) if line.trim().is_empty() => continue,
+                        Some(Ok(line)) => {
                             let frame: ClientStreamFrame = match serde_json::from_str(&line) {
                                 Ok(f) => f,
                                 Err(e) => {

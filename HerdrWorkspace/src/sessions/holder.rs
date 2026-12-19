@@ -4,13 +4,13 @@
 
 use super::{Launch, SessionBackend};
 use crate::{
-    core::{Core, Failure, LaunchEnv, LaunchSource, Output, StagedFile, Terminal},
+    core::{Core, Failure, FirstMessage, LaunchEnv, LaunchSource, Output, StagedFile, Terminal},
     history::History,
     holder::{
         client::{AttachedStream, ClientError, HolderClient},
         protocol::{
-            AttachRequest, EventKind, MAX_PTY_READ_BYTES, MAX_REPLAY_LIMIT, SessionInfo,
-            SessionMode, SessionState, SpawnRequest,
+            AttachRequest, EventKind, MAX_INPUT_BYTES, MAX_PTY_READ_BYTES, MAX_REPLAY_LIMIT,
+            SessionInfo, SessionMode, SessionState, SpawnRequest,
         },
     },
 };
@@ -32,6 +32,7 @@ use tokio::sync::RwLock;
 
 pub(crate) const WORKSPACE_SESSION_BACKEND_ENV: &str = "SWARMHUB_SESSION_BACKEND";
 pub(crate) const WORKSPACE_HOLDER_STRICT_ENV: &str = "SWARMHUB_HOLDER_STRICT";
+const END_SESSION_SIGTERM_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -513,43 +514,123 @@ impl HolderBackend {
     async fn resolve_command(
         &self,
         source: &LaunchSource,
-    ) -> Result<(String, String, Vec<String>, Option<String>), Failure> {
+        env: &LaunchEnv<'_>,
+    ) -> Result<PreparedLaunch, Failure> {
         let current_exe = std::env::current_exe()
             .ok()
             .and_then(|p| p.into_os_string().into_string().ok())
             .unwrap_or_else(|| "swarmhub-herdr".into());
         match source {
-            LaunchSource::DirectOpenCode(template, command) => Ok((
-                template.clone(),
-                "/bin/sh".into(),
-                vec!["-c".into(), command.clone()],
-                None,
-            )),
+            LaunchSource::DirectOpenCode(template, command) => {
+                let mut labels = BTreeMap::new();
+                labels.insert("swarmhub.direct-template".into(), template.clone());
+                Ok(PreparedLaunch {
+                    template: template.clone(),
+                    program: "/bin/sh".into(),
+                    args: vec!["-c".into(), command.clone()],
+                    task: None,
+                    extra_labels: labels,
+                    extra_env: BTreeMap::new(),
+                    publisher_override: None,
+                })
+            }
             LaunchSource::Review(template, program, task) => {
-                let (argv, _) = program.checked_argv()?;
+                crate::person_profile::validate_prompt(task)?;
+                let (argv, publisher) = program.checked_argv()?;
                 let Some((prog, rest)) = argv.split_first() else {
                     return Err(Failure::Input("Review program argv was empty."));
                 };
-                Ok((template.clone(), prog.clone(), rest.to_vec(), Some(task.clone())))
+                let mut labels = BTreeMap::new();
+                labels.insert("swarmhub.review-template".into(), template.clone());
+                Ok(PreparedLaunch {
+                    template: template.clone(),
+                    program: prog.clone(),
+                    args: rest.to_vec(),
+                    task: Some(task.clone()),
+                    extra_labels: labels,
+                    extra_env: BTreeMap::new(),
+                    publisher_override: Some(publisher.to_owned()),
+                })
             }
             LaunchSource::Template(template, task)
             | LaunchSource::CodexHelper(template, task) => {
+                crate::person_profile::validate_prompt(task)?;
                 let (prog, args) = self
                     .resolve_template_argv(template, &current_exe)
                     .await?;
-                Ok((template.clone(), prog, args, Some(task.clone())))
+                Ok(PreparedLaunch {
+                    template: template.clone(),
+                    program: prog,
+                    args,
+                    task: Some(task.clone()),
+                    extra_labels: BTreeMap::new(),
+                    extra_env: BTreeMap::new(),
+                    publisher_override: None,
+                })
             }
-            LaunchSource::Warm(template) | LaunchSource::FixtureWarm { template, .. } => {
+            LaunchSource::Warm(template) => {
                 let (prog, args) = self
                     .resolve_template_argv(template, &current_exe)
                     .await?;
-                Ok((template.clone(), prog, args, None))
+                Ok(PreparedLaunch {
+                    template: template.clone(),
+                    program: prog,
+                    args,
+                    task: None,
+                    extra_labels: BTreeMap::new(),
+                    extra_env: BTreeMap::new(),
+                    publisher_override: None,
+                })
             }
+            LaunchSource::FixtureWarm { .. } => Err(Failure::Rejected(
+                "holder_fixture_unsupported".into(),
+                "Holder backend does not run Core fixture launches.".into(),
+            )),
             LaunchSource::Reviewed { role, task } => {
-                let (prog, args) = self
+                if !env.review_every_tool || env.auto_mode || role.command_sha256.is_empty() {
+                    return Err(Failure::Input(crate::bot_agent_settings::ROLE_UNAVAILABLE));
+                }
+                if let Some(t) = task.as_deref() {
+                    crate::person_profile::validate_prompt(t)?;
+                }
+                let (prog, mut args) = self
                     .resolve_template_argv(&role.template, &current_exe)
                     .await?;
-                Ok((role.template.clone(), prog, args, task.clone()))
+                // Ensure built-in wrapper commands run with workspace approvals enabled for Reviewed roles.
+                if prog == current_exe
+                    && let Some(sub) = args.first().map(String::as_str)
+                    && matches!(sub, "run-claude" | "run-codex" | "run-antigravity" | "run-opencode")
+                    && !args.iter().any(|a| a == "--workspace-approvals")
+                {
+                    args.push("--workspace-approvals".into());
+                }
+                let mut labels = BTreeMap::new();
+                labels.insert(
+                    crate::core::REVIEWED_LABEL.into(),
+                    role.command_sha256.clone(),
+                );
+                labels.insert("swarmhub.reviewed-core".into(), role.core.clone());
+                labels.insert("swarmhub.reviewed-bot".into(), role.bot.clone());
+                labels.insert("swarmhub.reviewed-program".into(), role.program.clone());
+
+                let mut extra_env = BTreeMap::new();
+                extra_env.insert("SWARMHUB_REVIEWED_CORE".into(), role.core.clone());
+                extra_env.insert("SWARMHUB_REVIEWED_BOT".into(), role.bot.clone());
+                extra_env.insert("SWARMHUB_REVIEWED_PROGRAM".into(), role.program.clone());
+                extra_env.insert(
+                    "SWARMHUB_REVIEWED_COMMAND_SHA256".into(),
+                    role.command_sha256.clone(),
+                );
+
+                Ok(PreparedLaunch {
+                    template: role.template.clone(),
+                    program: prog,
+                    args,
+                    task: task.clone(),
+                    extra_labels: labels,
+                    extra_env,
+                    publisher_override: None,
+                })
             }
         }
     }
@@ -587,9 +668,147 @@ impl HolderBackend {
         ))
     }
 
+    async fn spawn_prepared(
+        &self,
+        name: String,
+        prepared: PreparedLaunch,
+        env: &LaunchEnv<'_>,
+        mode: SessionMode,
+    ) -> Result<Terminal, Failure> {
+        if !crate::core::valid_name(&name) || !crate::core::valid_name(&prepared.template) {
+            return Err(Failure::Input(
+                "Use 1–32 lowercase letters, digits, dots, dashes or underscores for the agent and template names.",
+            ));
+        }
+
+        let mut env_map = build_holder_env(env, &prepared.template);
+        // Apply managed AI account credentials just like Core::launch.
+        let managed_dir =
+            crate::ai_accounts::credential_dir(Path::new(env.journal), &prepared.template);
+        let _account_guard = if let Some(dir) = managed_dir {
+            let guard = crate::ai_accounts::MUTATION.lock().await;
+            if !dir.is_dir() {
+                return Err(Failure::Input("This AI account no longer exists."));
+            }
+            for (k, v) in crate::ai_accounts::environment(&prepared.template, &dir) {
+                env_map.insert(k.to_owned(), v);
+            }
+            env_map.insert(
+                "SWARMHUB_AI_ACCOUNT_TEMPLATE".into(),
+                prepared.template.clone(),
+            );
+            Some(guard)
+        } else {
+            None
+        };
+        for (k, v) in prepared.extra_env {
+            env_map.insert(k, v);
+        }
+        if let Some(publisher) = prepared.publisher_override {
+            env_map.insert("SWARMHUB_PUBLISHER".into(), publisher);
+        }
+
+        let mut labels = prepared.extra_labels;
+        labels.insert("swarmhub.name".into(), name.clone());
+        labels.insert("swarmhub.template".into(), prepared.template);
+        labels
+            .entry("swarmhub.workspace".into())
+            .or_insert_with(|| "agent".into());
+        labels
+            .entry("swarmhub.launch".into())
+            .or_insert_with(|| env.key.to_owned());
+        labels.insert("swarmhub.backend".into(), "holder".into());
+        if let Some((_, kid)) = &env.vault_session {
+            labels.insert("swarmhub.vault_kid".into(), (*kid).to_owned());
+        }
+        if let Some(helper) = &env.helper {
+            labels.insert("swarmhub.helper_parent".into(), helper.parent.to_owned());
+        }
+
+        let cwd = env
+            .helper
+            .as_ref()
+            .and_then(|h| h.cwd)
+            .or(env.workspace)
+            .map(str::to_owned);
+
+        let req = SpawnRequest {
+            launch_key: env.key.to_owned(),
+            program: prepared.program,
+            args: prepared.args,
+            cwd,
+            env: env_map,
+            clear_env: false,
+            mode,
+            labels,
+            pty_ring_bytes: None,
+            spool_max_events: None,
+            spool_max_bytes: None,
+        };
+        let mut client = self.connect_writer().await?;
+        let resp = client.spawn(&req).await.map_err(map_client_error)?;
+
+        self.registry.write().await.upsert(resp.session.clone());
+        self.persist_launch(&resp.session)?;
+        let mut terminal = session_info_to_terminal(&resp.session);
+
+        // Deliver initial task prompt faithfully via holder `session.input` instead of dropping it.
+        if let Some(task) = prepared.task {
+            let cap = resp
+                .session
+                .capability
+                .clone()
+                .or(self.cached_capability(&resp.session.session_id).await);
+            if let Some(cap) = cap {
+                let mut payload = task.into_bytes();
+                match mode {
+                    SessionMode::Pty { .. } => {
+                        if !payload.ends_with(b"\r") && !payload.ends_with(b"\n") {
+                            payload.push(b'\r');
+                        }
+                    }
+                    SessionMode::Pipe => {
+                        if !payload.ends_with(b"\n") {
+                            payload.push(b'\n');
+                        }
+                    }
+                }
+                let mut delivery_err: Option<String> = None;
+                for chunk in payload.chunks(MAX_INPUT_BYTES) {
+                    if let Err(err) = client
+                        .send_input(&resp.session.session_id, &cap, chunk)
+                        .await
+                    {
+                        delivery_err = Some(format!("Holder initial task delivery failed: {err}"));
+                        break;
+                    }
+                }
+                terminal.first_message = Some(match delivery_err {
+                    None => FirstMessage {
+                        sent: true,
+                        reason: None,
+                    },
+                    Some(reason) => FirstMessage {
+                        sent: false,
+                        reason: Some(reason),
+                    },
+                });
+            } else {
+                terminal.first_message = Some(FirstMessage {
+                    sent: false,
+                    reason: Some("Missing holder session capability for initial task delivery.".into()),
+                });
+            }
+        }
+
+        let _ = client.detach().await;
+        Ok(terminal)
+    }
+
     /// Launch via `HolderBackend` when canary-selected, falling back cleanly to `Core`
-    /// with an explicit diagnostic warning when the holder socket is unavailable and
-    /// `policy.strict == false`, or returning a structured error when `policy.strict == true`.
+    /// with an explicit diagnostic warning when the holder socket is unavailable (or a
+    /// launch option is unsupported by holder) and `policy.strict == false`, or returning
+    /// a structured error when `policy.strict == true`.
     pub(crate) async fn launch_with_canary(
         &self,
         core: &Core,
@@ -604,40 +823,24 @@ impl HolderBackend {
         }
         let launch_key = env.key.to_owned();
         let mode = self.resolve_mode(&source, &launch_key);
-        let (template, program, args, _task) = match self.resolve_command(&source).await {
+        let prepared = match self.resolve_command(&source, &env).await {
             Ok(resolved) => resolved,
-            Err(err) if !policy.strict => {
+            Err(Failure::Rejected(code, msg))
+                if !policy.strict
+                    && matches!(
+                        code.as_str(),
+                        "holder_template_unresolved" | "holder_fixture_unsupported"
+                    ) =>
+            {
                 self.fallback_to_core_count.fetch_add(1, Ordering::Relaxed);
                 eprintln!(
-                    "session_backend=holder command resolution failed ({err:?}); falling back to core for bot={bot:?} launch_key={launch_key}"
+                    "session_backend=holder command resolution failed ({code}: {msg}); falling back to core for bot={bot:?} launch_key={launch_key}"
                 );
                 return core.launch_session(name, source, env).await;
             }
             Err(err) => return Err(err),
         };
-        let env_map = build_holder_env(&env);
-        let mut labels = BTreeMap::new();
-        labels.insert("swarmhub.name".into(), name.clone());
-        labels.insert("swarmhub.template".into(), template);
-        let cwd = env
-            .helper
-            .as_ref()
-            .and_then(|h| h.cwd)
-            .or(env.workspace)
-            .map(str::to_owned);
-        match self
-            .spawn_direct(
-                name.clone(),
-                launch_key.clone(),
-                program,
-                args,
-                cwd,
-                env_map,
-                mode,
-                labels,
-            )
-            .await
-        {
+        match self.spawn_prepared(name.clone(), prepared, &env, mode).await {
             Ok(terminal) => Ok(terminal),
             Err(Failure::Unreachable) if !policy.strict => {
                 self.fallback_to_core_count.fetch_add(1, Ordering::Relaxed);
@@ -658,6 +861,16 @@ impl HolderBackend {
             Err(other) => Err(other),
         }
     }
+}
+
+struct PreparedLaunch {
+    template: String,
+    program: String,
+    args: Vec<String>,
+    task: Option<String>,
+    extra_labels: BTreeMap<String, String>,
+    extra_env: BTreeMap<String, String>,
+    publisher_override: Option<String>,
 }
 
 impl SessionBackend for HolderBackend {
@@ -695,28 +908,8 @@ impl SessionBackend for HolderBackend {
         env: LaunchEnv<'_>,
     ) -> Result<Terminal, Failure> {
         let mode = self.resolve_mode(&source, env.key);
-        let (template, program, args, _task) = self.resolve_command(&source).await?;
-        let env_map = build_holder_env(&env);
-        let mut labels = BTreeMap::new();
-        labels.insert("swarmhub.name".into(), name.clone());
-        labels.insert("swarmhub.template".into(), template);
-        let cwd = env
-            .helper
-            .as_ref()
-            .and_then(|h| h.cwd)
-            .or(env.workspace)
-            .map(str::to_owned);
-        self.spawn_direct(
-            name,
-            env.key.to_owned(),
-            program,
-            args,
-            cwd,
-            env_map,
-            mode,
-            labels,
-        )
-        .await
+        let prepared = self.resolve_command(&source, &env).await?;
+        self.spawn_prepared(name, prepared, &env, mode).await
     }
 
     async fn attach(
@@ -770,12 +963,10 @@ impl SessionBackend for HolderBackend {
             session_id: session_id.clone(),
             capability,
             observe,
-            from_pty_cursor: if observe { None } else { Some(0) },
-            after_event_seq: if matches!(info.mode, SessionMode::Pipe) {
-                Some(0)
-            } else {
-                None
-            },
+            // Replay buffered PTY history even when observe=true, and replay spooled events
+            // (including Exited) for all sessions so attaching to an already-exited PTY emits `end`.
+            from_pty_cursor: matches!(info.mode, SessionMode::Pty { .. }).then_some(0),
+            after_event_seq: Some(0),
         };
         let (session, stream) = client.into_attach(&req).await.map_err(client_err_to_io)?;
         Ok(HolderAttachment { session, stream })
@@ -843,7 +1034,9 @@ impl SessionBackend for HolderBackend {
                     .map_err(map_client_error)?;
                 let raw = STANDARD.decode(&read.data_b64).unwrap_or_default();
                 let text = String::from_utf8_lossy(&raw).into_owned();
-                Output::new(text, Some(!read.truncated && read.gap_bytes == 0))
+                let complete =
+                    !read.truncated && read.gap_bytes == 0 && read.next_cursor >= read.end_offset;
+                Output::new(text, Some(complete))
             }
             SessionMode::Pipe => {
                 let replay = client
@@ -864,7 +1057,10 @@ impl SessionBackend for HolderBackend {
                         _ => {}
                     }
                 }
-                Output::new(text, Some(!replay.truncated && replay.gap_events == 0))
+                let complete = !replay.truncated
+                    && replay.gap_events == 0
+                    && replay.next_seq >= replay.latest_seq;
+                Output::new(text, Some(complete))
             }
         };
         let _ = client.detach().await;
@@ -891,13 +1087,33 @@ impl SessionBackend for HolderBackend {
                     "Missing holder capability for session.".into(),
                 )
             })?;
+        let mut force_reap = false;
         if info.state == SessionState::Running {
             let _ = client.signal(&session_id, &cap, "SIGTERM", Some(true)).await;
+            let deadline = tokio::time::Instant::now() + END_SESSION_SIGTERM_GRACE;
+            loop {
+                match client.get(&session_id).await {
+                    Ok(current) if current.state == SessionState::Exited => break,
+                    Ok(_) => {}
+                    Err(_) => break,
+                }
+                if tokio::time::Instant::now() >= deadline {
+                    force_reap = true;
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            }
         }
-        let reaped = client
-            .reap(&session_id, &cap, true)
-            .await
-            .map_err(map_client_error)?;
+        let reaped = match client.reap(&session_id, &cap, force_reap).await {
+            Ok(reaped) => reaped,
+            Err(ClientError::Rpc(ref err)) if !force_reap && err.code == "session_running" => {
+                client
+                    .reap(&session_id, &cap, true)
+                    .await
+                    .map_err(map_client_error)?
+            }
+            Err(err) => return Err(map_client_error(err)),
+        };
         let _ = client.detach().await;
         self.registry.write().await.remove(&session_id);
 
@@ -909,10 +1125,11 @@ impl SessionBackend for HolderBackend {
     }
 }
 
-fn build_holder_env(env: &LaunchEnv<'_>) -> BTreeMap<String, String> {
+fn build_holder_env(env: &LaunchEnv<'_>, template: &str) -> BTreeMap<String, String> {
     let mut map = BTreeMap::new();
     map.insert("SWARMHUB_JOURNAL".into(), env.journal.to_owned());
     map.insert("SWARMHUB_LAUNCH_KEY".into(), env.key.to_owned());
+    map.insert("SWARMHUB_AI_ACCOUNT_TEMPLATE".into(), String::new());
     map.insert(
         "SWARMHUB_APPROVAL_SOCKET".into(),
         env.approval_socket.to_owned(),
@@ -925,17 +1142,53 @@ fn build_holder_env(env: &LaunchEnv<'_>) -> BTreeMap<String, String> {
         crate::bot_agent_settings::AUTO_ENV.into(),
         if env.auto_mode { "1" } else { "" }.into(),
     );
-    if let Some(results) = env.results {
-        map.insert("SWARMHUB_RESULTS".into(), results.to_owned());
-    }
-    if let Some(first_task) = env.opencode_first_task {
-        map.insert(
-            crate::opencode_agent::first_task::ENV.into(),
-            first_task.to_owned(),
-        );
-    }
+    map.insert(
+        crate::runtimes::MODEL_ENV.into(),
+        env.model
+            .and_then(crate::runtimes::LaunchModel::builtin)
+            .unwrap_or_default()
+            .to_owned(),
+    );
+    map.insert(
+        crate::runtimes::CUSTOM_MODEL_ENV.into(),
+        env.model
+            .and_then(crate::runtimes::LaunchModel::environment)
+            .unwrap_or_default()
+            .to_owned(),
+    );
+    map.insert(
+        crate::runtimes::EFFORT_ENV.into(),
+        env.effort.unwrap_or_default().to_owned(),
+    );
+    map.insert(
+        "SWARMHUB_RESULTS".into(),
+        env.results.unwrap_or_default().to_owned(),
+    );
+    map.insert(
+        crate::opencode_agent::first_task::ENV.into(),
+        env.opencode_first_task.unwrap_or_default().to_owned(),
+    );
+    map.insert(
+        crate::helpers::SPOOL_ENV.into(),
+        crate::helpers::spool_directory()
+            .and_then(|folder| folder.into_os_string().into_string().ok())
+            .unwrap_or_default(),
+    );
     if let Some((session, _)) = &env.vault_session {
         map.insert(crate::vault::SESSION_ENV.into(), session.clone());
+    }
+    if let Some(helper) = &env.helper {
+        map.insert("SWARMHUB_HELPER_PARENT".into(), helper.parent.to_owned());
+    }
+    if let Some((path, override_name, executable)) = crate::service::stock_ai_environment(template)
+    {
+        map.insert("PATH".into(), path.clone());
+        map.insert(crate::service::AGENT_PATH_ENV.into(), path);
+        map.insert(override_name.to_owned(), executable);
+    } else if let Ok(path) = std::env::var(crate::service::AGENT_PATH_ENV)
+        && !path.is_empty()
+    {
+        map.insert("PATH".into(), path);
     }
     if let Ok(exe) = std::env::current_exe()
         && let Some(path) = exe.to_str()
@@ -1315,5 +1568,322 @@ mod tests {
         assert_eq!(listed.len(), 1);
         assert_eq!(listed["bot-1"].session_backend, SessionBackendKind::Holder);
         assert!(listed["bot-1"].strict);
+    }
+
+    #[tokio::test]
+    async fn holder_launch_propagates_prompt_model_effort_helper_and_reviewed_role() {
+        use crate::{
+            bot_agent_settings::ReviewedRole,
+            core::HelperOf,
+            runtimes::LaunchModel,
+        };
+
+        let (_hdir, sock, shutdown) = start_test_holder().await;
+        let (_jdir, history) = crate::bots::testing::journal(&["BotProp"]);
+        let work_dir = tempfile::tempdir().unwrap();
+        let work_canon = work_dir.path().canonicalize().unwrap();
+        let backend = HolderBackend::new(sock.clone(), 1, "ws-prop", Some(history.clone()));
+
+        let inspect_script = r#"
+            IFS= read -r task_line
+            printf 'TASK=%s\n' "$task_line"
+            printf 'MODEL=%s\n' "$SWARMHUB_LAUNCH_MODEL"
+            printf 'CUSTOM=%s\n' "$SWARMHUB_MODEL_ID"
+            printf 'EFFORT=%s\n' "$SWARMHUB_EFFORT"
+            printf 'HELPER=%s\n' "$SWARMHUB_HELPER_PARENT"
+            printf 'PWD=%s\n' "$(pwd)"
+            printf 'REV_CORE=%s\n' "$SWARMHUB_REVIEWED_CORE"
+            printf 'REV_BOT=%s\n' "$SWARMHUB_REVIEWED_BOT"
+            printf 'REV_PROG=%s\n' "$SWARMHUB_REVIEWED_PROGRAM"
+            printf 'REV_SHA=%s\n' "$SWARMHUB_REVIEWED_COMMAND_SHA256"
+            printf 'DONE_INSPECT\n'
+            sleep 5
+        "#;
+        backend
+            .register_template_command(
+                "prop-tpl",
+                vec!["/bin/sh".into(), "-c".into(), inspect_script.into()],
+            )
+            .await;
+
+        // 1. Template launch with prompt + builtin model + effort + helper (parent & cwd) + vault_session.
+        let model_builtin = LaunchModel::Builtin("gpt-5-codex".into());
+        let term = backend
+            .launch_session(
+                "prop-agent".into(),
+                LaunchSource::Template("prop-tpl".into(), "deliver-this-prompt".into()),
+                LaunchEnv {
+                    auto_mode: false,
+                    review_every_tool: false,
+                    key: "lk-prop-1",
+                    journal: history.file().to_str().unwrap(),
+                    approval_socket: "/tmp/appr.sock",
+                    vault_session: Some(("vtok-1".into(), "kid-9")),
+                    model: Some(&model_builtin),
+                    effort: Some("high"),
+                    results: Some("/tmp/res"),
+                    opencode_first_task: None,
+                    helper: Some(HelperOf {
+                        parent: "parent-term-7",
+                        cwd: Some(work_canon.to_str().unwrap()),
+                    }),
+                    workspace: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(
+            term.first_message.as_ref().is_some_and(|m| m.sent),
+            "expected first_message.sent == true"
+        );
+        assert_eq!(term.vault_kid(), Some("kid-9"));
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let out = loop {
+            let obs = backend.observe(&term).await.unwrap();
+            if obs.text.contains("DONE_INSPECT") {
+                break obs;
+            }
+            assert!(tokio::time::Instant::now() < deadline, "timed out waiting for inspect output: {}", obs.text);
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        };
+        assert!(out.text.contains("TASK=deliver-this-prompt"), "missing task prompt: {}", out.text);
+        assert!(out.text.contains("MODEL=gpt-5-codex"), "missing model: {}", out.text);
+        assert!(out.text.contains("EFFORT=high"), "missing effort: {}", out.text);
+        assert!(out.text.contains("HELPER=parent-term-7"), "missing helper parent: {}", out.text);
+        assert!(
+            out.text.contains(&format!("PWD={}", work_canon.display())),
+            "missing helper cwd: {}",
+            out.text
+        );
+        let _ = backend.end_session(&term).await;
+
+        // 2. Reviewed role launch: must reject when !review_every_tool or auto_mode == true,
+        // and faithfully propagate role + custom model + prompt when valid.
+        let role = ReviewedRole {
+            core: "core-id-42".into(),
+            bot: "bot-reviewed".into(),
+            template: "prop-tpl".into(),
+            program: "claude".into(),
+            command_sha256: "abcdef0123456789".into(),
+        };
+        let denied = backend
+            .launch_session(
+                "rev-denied".into(),
+                LaunchSource::Reviewed {
+                    role: role.clone(),
+                    task: Some("should-not-run".into()),
+                },
+                LaunchEnv {
+                    auto_mode: true,
+                    review_every_tool: true,
+                    key: "lk-rev-deny",
+                    journal: history.file().to_str().unwrap(),
+                    approval_socket: "",
+                    vault_session: None,
+                    model: None,
+                    effort: None,
+                    results: None,
+                    opencode_first_task: None,
+                    helper: None,
+                    workspace: None,
+                },
+            )
+            .await;
+        assert!(matches!(denied, Err(Failure::Input(_))));
+
+        let model_custom = LaunchModel::Environment("custom-model-x".into());
+        let rev_term = backend
+            .launch_session(
+                "rev-agent".into(),
+                LaunchSource::Reviewed {
+                    role: role.clone(),
+                    task: Some("reviewed-task-42".into()),
+                },
+                LaunchEnv {
+                    auto_mode: false,
+                    review_every_tool: true,
+                    key: "lk-rev-ok",
+                    journal: history.file().to_str().unwrap(),
+                    approval_socket: "",
+                    vault_session: None,
+                    model: Some(&model_custom),
+                    effort: Some("medium"),
+                    results: None,
+                    opencode_first_task: None,
+                    helper: None,
+                    workspace: Some(work_canon.to_str().unwrap()),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(rev_term.reviewed_command(), Some("abcdef0123456789"));
+        assert!(rev_term.first_message.as_ref().is_some_and(|m| m.sent));
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let rev_out = loop {
+            let obs = backend.observe(&rev_term).await.unwrap();
+            if obs.text.contains("DONE_INSPECT") {
+                break obs;
+            }
+            assert!(tokio::time::Instant::now() < deadline, "timed out waiting for reviewed output");
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        };
+        assert!(rev_out.text.contains("TASK=reviewed-task-42"), "missing reviewed task: {}", rev_out.text);
+        assert!(rev_out.text.contains("CUSTOM=custom-model-x"), "missing custom model: {}", rev_out.text);
+        assert!(rev_out.text.contains("EFFORT=medium"), "missing effort: {}", rev_out.text);
+        assert!(rev_out.text.contains("REV_CORE=core-id-42"), "missing reviewed core: {}", rev_out.text);
+        assert!(rev_out.text.contains("REV_BOT=bot-reviewed"), "missing reviewed bot: {}", rev_out.text);
+        assert!(rev_out.text.contains("REV_PROG=claude"), "missing reviewed program: {}", rev_out.text);
+        assert!(rev_out.text.contains("REV_SHA=abcdef0123456789"), "missing reviewed sha: {}", rev_out.text);
+
+        let _ = backend.end_session(&rev_term).await;
+        let _ = shutdown.send(true);
+    }
+
+    #[tokio::test]
+    async fn end_session_waits_sigterm_grace_period_before_sigkill() {
+        let (_hdir, sock, shutdown) = start_test_holder().await;
+        let (_jdir, history) = crate::bots::testing::journal(&["Grace"]);
+        let marker_dir = tempfile::tempdir().unwrap();
+        let marker = marker_dir.path().join("clean-shutdown.txt");
+        let backend = HolderBackend::new(sock.clone(), 1, "ws-grace", Some(history.clone()));
+
+        let script = format!(
+            "trap 'sleep 0.15; printf clean-term > \"{}\"; exit 0' TERM; printf 'TRAP-READY\\n'; while true; do sleep 0.1; done",
+            marker.display()
+        );
+        let term = backend
+            .spawn_direct(
+                "grace-child".into(),
+                "lk-grace-1".into(),
+                "/bin/sh".into(),
+                vec!["-c".into(), script],
+                None,
+                BTreeMap::new(),
+                SessionMode::Pty { cols: 80, rows: 24 },
+                BTreeMap::new(),
+            )
+            .await
+            .unwrap();
+
+        // Wait until trap is armed.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            let obs = backend.observe(&term).await.unwrap();
+            if obs.text.contains("TRAP-READY") {
+                break;
+            }
+            assert!(tokio::time::Instant::now() < deadline, "trap did not arm");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        let ended = backend.end_session(&term).await.unwrap();
+        assert_eq!(ended.state, "exited");
+        assert_eq!(ended.exit_code, Some(0), "expected clean exit code 0, got reason={:?}", ended.reason);
+        assert_eq!(ended.reason.as_deref(), Some("exited"));
+        assert_eq!(fs::read_to_string(&marker).unwrap(), "clean-term");
+
+        let _ = shutdown.send(true);
+    }
+
+    #[tokio::test]
+    async fn observe_marks_large_unread_pty_and_pipe_output_incomplete() {
+        let (_hdir, sock, shutdown) = start_test_holder().await;
+        let (_jdir, history) = crate::bots::testing::journal(&["Obs"]);
+        let backend = HolderBackend::new(sock.clone(), 2, "ws-obs", Some(history.clone()));
+
+        // 1. PTY ring larger than MAX_PTY_READ_BYTES with zero ring eviction (`truncated == false && gap_bytes == 0`),
+        //    yet `next_cursor < end_offset` because total bytes exceed MAX_PTY_READ_BYTES!
+        let mut hclient = HolderClient::connect(&sock, "obs-setup", Some(1))
+            .await
+            .unwrap();
+        let pty_target_kb = (MAX_PTY_READ_BYTES / 1024) + 32;
+        let pty_spawn = hclient
+            .spawn(&SpawnRequest {
+                launch_key: "lk-obs-pty".into(),
+                program: "/bin/sh".into(),
+                args: vec![
+                    "-c".into(),
+                    format!("dd if=/dev/zero bs=1024 count={pty_target_kb} 2>/dev/null | tr '\\0' 'A'; sleep 10"),
+                ],
+                cwd: None,
+                env: BTreeMap::new(),
+                clear_env: false,
+                mode: SessionMode::Pty { cols: 80, rows: 24 },
+                labels: BTreeMap::from([("swarmhub.name".into(), "obs-pty".into())]),
+                pty_ring_bytes: Some(MAX_PTY_READ_BYTES + 128 * 1024),
+                spool_max_events: None,
+                spool_max_bytes: None,
+            })
+            .await
+            .unwrap();
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let info = hclient.get(&pty_spawn.session.session_id).await.unwrap();
+            if info
+                .pty_cursor
+                .as_ref()
+                .is_some_and(|c| c.end_offset > MAX_PTY_READ_BYTES as u64)
+            {
+                assert_eq!(info.pty_cursor.as_ref().unwrap().dropped_bytes, 0);
+                break;
+            }
+            assert!(tokio::time::Instant::now() < deadline, "timed out waiting for >MAX_PTY_READ_BYTES");
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+
+        // 2. Pipe session with > MAX_REPLAY_LIMIT events retained without spool eviction (`gap_events == 0`),
+        //    yet `next_seq < latest_seq`!
+        let pipe_spawn = hclient
+            .spawn(&SpawnRequest {
+                launch_key: "lk-obs-pipe".into(),
+                program: "/bin/sleep".into(),
+                args: vec!["10".into()],
+                cwd: None,
+                env: BTreeMap::new(),
+                clear_env: false,
+                mode: SessionMode::Pipe,
+                labels: BTreeMap::from([("swarmhub.name".into(), "obs-pipe".into())]),
+                pty_ring_bytes: None,
+                spool_max_events: Some(MAX_REPLAY_LIMIT + 100),
+                spool_max_bytes: Some(crate::holder::protocol::MAX_SPOOL_BYTES),
+            })
+            .await
+            .unwrap();
+        let pipe_cap = pipe_spawn.session.capability.clone().unwrap();
+        for i in 0..(MAX_REPLAY_LIMIT + 5) {
+            hclient
+                .push_event(&pipe_spawn.session.session_id, &pipe_cap, "s", json!(i))
+                .await
+                .unwrap();
+        }
+        hclient.detach().await.unwrap();
+
+        backend.recover_startup().await.unwrap();
+        let pty_term = backend
+            .get(&pty_spawn.session.session_id, pty_spawn.session.created_ms)
+            .await
+            .unwrap();
+        let pty_obs = backend.observe(&pty_term).await.unwrap();
+        assert!(
+            !pty_obs.is_complete(),
+            "PTY output exceeding MAX_PTY_READ_BYTES must report complete=false"
+        );
+
+        let pipe_term = backend
+            .get(&pipe_spawn.session.session_id, pipe_spawn.session.created_ms)
+            .await
+            .unwrap();
+        let pipe_obs = backend.observe(&pipe_term).await.unwrap();
+        assert!(
+            !pipe_obs.is_complete(),
+            "Pipe output exceeding MAX_REPLAY_LIMIT must report complete=false"
+        );
+
+        let _ = backend.end_session(&pty_term).await;
+        let _ = backend.end_session(&pipe_term).await;
+        let _ = shutdown.send(true);
     }
 }

@@ -544,7 +544,8 @@ async fn holder_survives_20_upgrades_and_5_rollbacks_without_loss_or_zombies() {
     assert_eq!(expected_heartbeats.len(), 20 + 5 * 2);
 
     let pty_text = String::from_utf8_lossy(&pty_stream_bytes);
-    let pty_ticks: Vec<u64> = pty_text
+    let pty_complete = pty_text.rfind('\n').map_or("", |pos| &pty_text[..pos]);
+    let pty_ticks: Vec<u64> = pty_complete
         .lines()
         .filter_map(|line| line.trim().strip_prefix("PTY_TICK_"))
         .filter_map(|num| num.parse::<u64>().ok())
@@ -563,7 +564,8 @@ async fn holder_survives_20_upgrades_and_5_rollbacks_without_loss_or_zombies() {
     }
 
     let pipe_text = String::from_utf8_lossy(&pipe_stdout_bytes);
-    let pipe_ticks: Vec<u64> = pipe_text
+    let pipe_complete = pipe_text.rfind('\n').map_or("", |pos| &pipe_text[..pos]);
+    let pipe_ticks: Vec<u64> = pipe_complete
         .lines()
         .filter_map(|line| line.trim().strip_prefix("PIPE_TICK_"))
         .filter_map(|num| num.parse::<u64>().ok())

@@ -1664,67 +1664,98 @@ mod tests {
         );
 
         // 3. Command execution via Local ProjectTransport (no Core calls!).
-        let ran = answer(
-            &w,
-            Ok("core".into()),
-            &key,
-            Ask::Run {
-                project: "localrepo".into(),
-                command: vec!["/bin/cat".into(), "hello.txt".into()],
-                seconds: Some(10),
-            },
-            None,
-        )
-        .await
-        .unwrap();
-        assert_eq!(ran.exit, Some(0));
-        assert_eq!(ran.text, "line1\nline2-edited\n");
-
-        // Raw shell interpreter is rejected on Local transport.
-        let shell_denied = answer(
-            &w,
-            Ok("core".into()),
-            &key,
-            Ask::Run {
-                project: "localrepo".into(),
-                command: vec!["/bin/sh".into(), "-c".into(), "echo nope".into()],
-                seconds: Some(5),
-            },
-            None,
-        )
-        .await;
-        assert!(shell_denied.is_err());
-
-        // 4. Detached-job parity on Local (complete + cancel with zero zombies).
-        let state_dir = w.history.file().parent().unwrap();
-        let local = Local::pin(root_canon.to_str().unwrap(), state_dir).unwrap();
-        let job = local
-            .spawn_detached(
-                Program::Argv(&["/bin/cat".into(), "hello.txt".into()]),
-                10,
+        // On Linux with bwrap, commands execute inside the isolated namespace;
+        // on non-Linux hosts (e.g. macOS), Local fails closed rather than running unsandboxed.
+        if cfg!(target_os = "linux") && std::path::Path::new("/usr/bin/bwrap").is_file() {
+            let ran = answer(
+                &w,
+                Ok("core".into()),
+                &key,
+                Ask::Run {
+                    project: "localrepo".into(),
+                    command: vec!["/bin/cat".into(), "hello.txt".into()],
+                    seconds: Some(10),
+                },
+                None,
             )
+            .await
             .unwrap();
-        let (st, out) = job.wait().await.unwrap();
-        assert_eq!(st, "exited");
-        assert_eq!(out.code, Some(0));
-        assert_eq!(
-            STANDARD.decode(&out.stdout).unwrap(),
-            b"line1\nline2-edited\n"
-        );
+            assert_eq!(ran.exit, Some(0));
+            assert_eq!(ran.text, "line1\nline2-edited\n");
 
-        let sleeper = local
-            .spawn_detached(
-                Program::Argv(&["/bin/sleep".into(), "30".into()]),
-                30,
+            // Raw shell interpreter is rejected on Local transport.
+            let shell_denied = answer(
+                &w,
+                Ok("core".into()),
+                &key,
+                Ask::Run {
+                    project: "localrepo".into(),
+                    command: vec!["/bin/sh".into(), "-c".into(), "echo nope".into()],
+                    seconds: Some(5),
+                },
+                None,
             )
-            .unwrap();
-        let sleeper_pid = sleeper.pid;
-        assert_eq!(sleeper.status(), "running");
-        sleeper.cancel();
-        let (st, _out) = sleeper.wait().await.unwrap();
-        assert_eq!(st, "cancelled");
-        // Verify process is reaped (zero zombies).
-        assert_eq!(unsafe { libc::kill(sleeper_pid as libc::pid_t, 0) }, -1);
+            .await;
+            assert!(shell_denied.is_err());
+
+            // 4. Detached-job parity on Local (complete + cancel with zero zombies).
+            let state_dir = w.history.file().parent().unwrap();
+            let local = Local::pin(root_canon.to_str().unwrap(), state_dir).unwrap();
+            let job = local
+                .spawn_detached(
+                    Program::Argv(&["/bin/cat".into(), "hello.txt".into()]),
+                    10,
+                )
+                .unwrap();
+            let (st, out) = job.wait().await.unwrap();
+            assert_eq!(st, "exited");
+            assert_eq!(out.code, Some(0));
+            assert_eq!(
+                STANDARD.decode(&out.stdout).unwrap(),
+                b"line1\nline2-edited\n"
+            );
+
+            let sleeper = local
+                .spawn_detached(
+                    Program::Argv(&["/bin/sleep".into(), "30".into()]),
+                    30,
+                )
+                .unwrap();
+            let sleeper_pid = sleeper.pid;
+            assert_eq!(sleeper.status(), "running");
+            sleeper.cancel();
+            let (st, _out) = sleeper.wait().await.unwrap();
+            assert_eq!(st, "cancelled");
+            // Verify process is reaped (zero zombies).
+            assert_eq!(unsafe { libc::kill(sleeper_pid as libc::pid_t, 0) }, -1);
+        } else {
+            let denied = answer(
+                &w,
+                Ok("core".into()),
+                &key,
+                Ask::Run {
+                    project: "localrepo".into(),
+                    command: vec!["/bin/cat".into(), "hello.txt".into()],
+                    seconds: Some(10),
+                },
+                None,
+            )
+            .await;
+            assert!(
+                denied.is_err(),
+                "Local command execution must fail closed when Linux bwrap isolation is unavailable"
+            );
+            let state_dir = w.history.file().parent().unwrap();
+            let local = Local::pin(root_canon.to_str().unwrap(), state_dir).unwrap();
+            let det_err = local
+                .spawn_detached(
+                    Program::Argv(&["/bin/cat".into(), "hello.txt".into()]),
+                    10,
+                )
+                .err()
+                .expect("spawn_detached must fail closed without Linux isolation");
+            assert!(det_err.to_string().contains("local isolation unavailable"));
+        }
 
         // 5. Verify ZERO connections ever touched the Core Unix socket!
         assert!(

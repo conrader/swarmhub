@@ -547,9 +547,7 @@ impl Local {
             process::Stdio,
         };
         use tokio::io::AsyncReadExt;
-        if (!cfg!(target_os = "linux") && !cfg!(target_os = "macos"))
-            || (!cfg!(test) && unsafe { libc::geteuid() } == 0)
-        {
+        if !cfg!(target_os = "linux") || (!cfg!(test) && unsafe { libc::geteuid() } == 0) {
             return Err("local isolation unavailable".into());
         }
         let Program::Argv(argv) = program else {
@@ -558,48 +556,26 @@ impl Local {
         let argv = self.0.command(Some(argv.to_vec()), None)?;
         let root = self.locked()?;
         let fd = root.as_raw_fd();
-        let mut cmd = if cfg!(target_os = "linux") {
-            let mut c = tokio::process::Command::new("/usr/bin/bwrap");
-            c.env_clear()
-                .env("PATH", "/usr/bin:/bin")
-                .args(jobs::sandbox_args("/project").into_iter().skip(1))
-                .args(&argv);
-            // SAFETY: root remains live through spawn. Only async-signal-safe fd operations in child.
-            unsafe {
-                c.pre_exec(move || {
-                    if libc::dup2(fd, 3) < 0 || libc::fcntl(3, libc::F_SETFD, 0) < 0 {
-                        return Err(std::io::Error::last_os_error());
-                    }
-                    Ok(())
-                });
-            }
-            c
-        } else {
-            let mut c = tokio::process::Command::new(&argv[0]);
-            c.env_clear()
-                .env("PATH", "/usr/bin:/bin")
-                .args(&argv[1..]);
-            // SAFETY: root remains live through spawn. `fchdir` and `setsid` are async-signal-safe.
-            unsafe {
-                c.pre_exec(move || {
-                    if libc::fchdir(fd) < 0 {
-                        return Err(std::io::Error::last_os_error());
-                    }
-                    if libc::setsid() < 0 {
-                        return Err(std::io::Error::last_os_error());
-                    }
-                    Ok(())
-                });
-            }
-            c
-        };
-        cmd.stdin(Stdio::null())
+        let mut cmd = tokio::process::Command::new("/usr/bin/bwrap");
+        cmd.env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .args(jobs::sandbox_args("/project").into_iter().skip(1))
+            .args(argv)
+            .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
+        // SAFETY: root remains live through spawn. Only async-signal-safe fd operations in child.
+        unsafe {
+            cmd.pre_exec(move || {
+                if libc::dup2(fd, 3) < 0 || libc::fcntl(3, libc::F_SETFD, 0) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
         let start = Instant::now();
         let mut child = cmd.spawn()?;
-        let child_pid = child.id();
         async fn capture(
             mut pipe: impl tokio::io::AsyncRead + Unpin,
         ) -> std::io::Result<(String, bool)> {
@@ -626,16 +602,11 @@ impl Local {
         match tokio::time::timeout(Duration::from_secs(seconds), wait).await {
             Ok(r) => Ok(r?),
             Err(_) => {
-                if !cfg!(target_os = "linux")
-                    && let Some(pid) = child_pid
-                {
-                    // SAFETY: child called `setsid()`, so its PGID equals its PID.
-                    unsafe {
-                        libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
-                    }
+                // Only signal if the child has not already been reaped (`child.id()` is `None` once reaped).
+                if child.id().is_some() {
+                    let _ = child.kill().await;
+                    let _ = child.wait().await;
                 }
-                let _ = child.kill().await;
-                let _ = child.wait().await;
                 Ok(Ran {
                     code: None,
                     signal: None,
@@ -650,23 +621,18 @@ impl Local {
     }
 
     /// Spawn a detached background job directly inside the pinned project root
-    /// (zero Core/hc subprocesses), returning a handle supporting status, wait,
-    /// and process-group cancellation with bounded output capture.
+    /// using Linux bwrap isolation, returning a handle supporting status, wait,
+    /// and cancellation with bounded output capture. Fails closed when local
+    /// isolation is unavailable (e.g. non-Linux hosts).
     #[allow(dead_code)]
     pub(crate) fn spawn_detached(
         &self,
         program: Program<'_>,
         seconds: u64,
     ) -> Result<LocalDetachedJob> {
-        use std::{
-            os::{fd::AsRawFd, unix::process::ExitStatusExt},
-            process::Stdio,
-        };
-        use tokio::io::AsyncReadExt;
+        use std::{os::fd::AsRawFd, process::Stdio};
 
-        if (!cfg!(target_os = "linux") && !cfg!(target_os = "macos"))
-            || (!cfg!(test) && unsafe { libc::geteuid() } == 0)
-        {
+        if !cfg!(target_os = "linux") || (!cfg!(test) && unsafe { libc::geteuid() } == 0) {
             return Err("local isolation unavailable".into());
         }
         let Program::Argv(argv) = program else {
@@ -675,113 +641,121 @@ impl Local {
         let argv = self.0.command(Some(argv.to_vec()), None)?;
         let root = self.locked()?;
         let fd = root.as_raw_fd();
-        let mut cmd = if cfg!(target_os = "linux") {
-            let mut c = tokio::process::Command::new("/usr/bin/bwrap");
-            c.env_clear()
-                .env("PATH", "/usr/bin:/bin")
-                .args(jobs::sandbox_args("/project").into_iter().skip(1))
-                .args(&argv);
-            unsafe {
-                c.pre_exec(move || {
-                    if libc::dup2(fd, 3) < 0 || libc::fcntl(3, libc::F_SETFD, 0) < 0 {
-                        return Err(std::io::Error::last_os_error());
-                    }
-                    Ok(())
-                });
-            }
-            c
-        } else {
-            let mut c = tokio::process::Command::new(&argv[0]);
-            c.env_clear()
-                .env("PATH", "/usr/bin:/bin")
-                .args(&argv[1..]);
-            unsafe {
-                c.pre_exec(move || {
-                    if libc::fchdir(fd) < 0 {
-                        return Err(std::io::Error::last_os_error());
-                    }
-                    if libc::setsid() < 0 {
-                        return Err(std::io::Error::last_os_error());
-                    }
-                    Ok(())
-                });
-            }
-            c
-        };
-        cmd.stdin(Stdio::null())
+        let mut cmd = tokio::process::Command::new("/usr/bin/bwrap");
+        cmd.env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .args(jobs::sandbox_args("/project").into_iter().skip(1))
+            .args(&argv)
+            .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        let mut child = cmd.spawn()?;
-        let pid = child.id().ok_or("detached local job missing pid")?;
-        let out = child.stdout.take().unwrap();
-        let err = child.stderr.take().unwrap();
-        let job_id = jobs::token()?;
-        let (cancel_tx, mut cancel_rx) = tokio::sync::watch::channel(false);
-        let state = Arc::new(std::sync::Mutex::new(LocalDetachedState {
-            status: "running".into(),
-            result: None,
-        }));
-        let state_bg = Arc::clone(&state);
-        let start = Instant::now();
-        let task = tokio::spawn(async move {
-            let _keep_root = root;
-            async fn capture(
-                mut pipe: impl tokio::io::AsyncRead + Unpin,
-            ) -> std::io::Result<(String, bool)> {
-                let mut data = Vec::new();
-                (&mut pipe).take(256 * 1024).read_to_end(&mut data).await?;
-                let extra = tokio::io::copy(&mut pipe, &mut tokio::io::sink()).await?;
-                Ok((STANDARD.encode(data), extra != 0))
-            }
-            let out_task = tokio::spawn(capture(out));
-            let err_task = tokio::spawn(capture(err));
-            let (final_status, timed_out, exit_code, signal) = tokio::select! {
-                res = child.wait() => {
-                    match res {
-                        Ok(st) => ("exited", false, st.code(), st.signal()),
-                        Err(_) => ("exited", false, None, None),
-                    }
+        // SAFETY: root remains live through spawn. Only async-signal-safe fd operations in child.
+        unsafe {
+            cmd.pre_exec(move || {
+                if libc::dup2(fd, 3) < 0 || libc::fcntl(3, libc::F_SETFD, 0) < 0 {
+                    return Err(std::io::Error::last_os_error());
                 }
-                _ = tokio::time::sleep(Duration::from_secs(seconds.max(1))) => {
-                    if !cfg!(target_os = "linux") {
-                        unsafe { libc::kill(-(pid as libc::pid_t), libc::SIGKILL); }
-                    }
-                    let _ = child.kill().await;
-                    let st = child.wait().await.ok();
-                    ("timed_out", true, st.and_then(|s| s.code()), st.and_then(|s| s.signal()))
-                }
-                _ = cancel_rx.changed() => {
-                    if !cfg!(target_os = "linux") {
-                        unsafe { libc::kill(-(pid as libc::pid_t), libc::SIGKILL); }
-                    }
-                    let _ = child.kill().await;
-                    let st = child.wait().await.ok();
-                    ("cancelled", false, st.and_then(|s| s.code()), st.and_then(|s| s.signal()))
-                }
-            };
-            let (stdout, a) = out_task.await.ok().and_then(std::result::Result::ok).unwrap_or_default();
-            let (stderr, b) = err_task.await.ok().and_then(std::result::Result::ok).unwrap_or_default();
-            let ran = Ran {
-                code: exit_code,
-                signal,
-                stdout,
-                stderr,
-                truncated: a || b,
-                timed_out,
-                ms: start.elapsed().as_millis() as u64,
-            };
-            let mut guard = state_bg.lock().unwrap_or_else(|e| e.into_inner());
-            guard.status = final_status.into();
-            guard.result = Some(ran);
-        });
-        Ok(LocalDetachedJob {
-            job_id,
-            pid,
-            cancel_tx,
-            state,
-            task,
-        })
+                Ok(())
+            });
+        }
+        let child = cmd.spawn()?;
+        supervise_detached_child(child, Some(root), seconds)
     }
+}
+
+fn supervise_detached_child(
+    mut child: tokio::process::Child,
+    keep_root: Option<fs::File>,
+    seconds: u64,
+) -> Result<LocalDetachedJob> {
+    use std::os::unix::process::ExitStatusExt;
+    use tokio::io::AsyncReadExt;
+
+    let pid = child.id().ok_or("detached local job missing pid")?;
+    let out = child.stdout.take().ok_or("detached local job missing stdout")?;
+    let err = child.stderr.take().ok_or("detached local job missing stderr")?;
+    let job_id = jobs::token()?;
+    let (cancel_tx, mut cancel_rx) = tokio::sync::watch::channel(false);
+    let state = Arc::new(std::sync::Mutex::new(LocalDetachedState {
+        status: "running".into(),
+        result: None,
+    }));
+    let state_bg = Arc::clone(&state);
+    let start = Instant::now();
+    let task = tokio::spawn(async move {
+        let _keep_root = keep_root;
+        async fn capture(
+            mut pipe: impl tokio::io::AsyncRead + Unpin,
+        ) -> std::io::Result<(String, bool)> {
+            let mut data = Vec::new();
+            (&mut pipe).take(256 * 1024).read_to_end(&mut data).await?;
+            let extra = tokio::io::copy(&mut pipe, &mut tokio::io::sink()).await?;
+            Ok((STANDARD.encode(data), extra != 0))
+        }
+        // Only resolve when `cancel()` explicitly sets the watch value to `true`.
+        // Dropping `LocalDetachedJob` / `cancel_tx` closes the channel (`Err(RecvError)`),
+        // which must NEVER cancel or kill a detached job.
+        async fn wait_cancelled(rx: &mut tokio::sync::watch::Receiver<bool>) {
+            loop {
+                if *rx.borrow_and_update() {
+                    return;
+                }
+                match rx.changed().await {
+                    Ok(()) => continue,
+                    Err(_) => std::future::pending::<()>().await,
+                }
+            }
+        }
+        let out_task = tokio::spawn(capture(out));
+        let err_task = tokio::spawn(capture(err));
+        let (final_status, timed_out, exit_code, signal) = tokio::select! {
+            res = child.wait() => {
+                match res {
+                    Ok(st) => ("exited", false, st.code(), st.signal()),
+                    Err(_) => ("exited", false, None, None),
+                }
+            }
+            _ = tokio::time::sleep(Duration::from_secs(seconds.max(1))) => {
+                let st = if child.id().is_some() {
+                    let _ = child.kill().await;
+                    child.wait().await.ok()
+                } else {
+                    None
+                };
+                ("timed_out", true, st.and_then(|s| s.code()), st.and_then(|s| s.signal()))
+            }
+            () = wait_cancelled(&mut cancel_rx) => {
+                let st = if child.id().is_some() {
+                    let _ = child.kill().await;
+                    child.wait().await.ok()
+                } else {
+                    None
+                };
+                ("cancelled", false, st.and_then(|s| s.code()), st.and_then(|s| s.signal()))
+            }
+        };
+        let (stdout, a) = out_task.await.ok().and_then(std::result::Result::ok).unwrap_or_default();
+        let (stderr, b) = err_task.await.ok().and_then(std::result::Result::ok).unwrap_or_default();
+        let ran = Ran {
+            code: exit_code,
+            signal,
+            stdout,
+            stderr,
+            truncated: a || b,
+            timed_out,
+            ms: start.elapsed().as_millis() as u64,
+        };
+        let mut guard = state_bg.lock().unwrap_or_else(|e| e.into_inner());
+        guard.status = final_status.into();
+        guard.result = Some(ran);
+    });
+    Ok(LocalDetachedJob {
+        job_id,
+        pid,
+        cancel_tx,
+        state,
+        task,
+    })
 }
 
 struct LocalDetachedState {
@@ -818,5 +792,92 @@ impl LocalDetachedJob {
         let status = guard.status.clone();
         let ran = guard.result.take().ok_or("detached job produced no result")?;
         Ok((status, ran))
+    }
+}
+
+#[cfg(test)]
+mod local_tests {
+    use super::*;
+    use std::process::Stdio;
+
+    #[tokio::test]
+    async fn dropping_detached_job_handle_lets_child_finish_cleanly() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("detached-done.txt");
+        let mut cmd = tokio::process::Command::new("/bin/sh");
+        cmd.arg("-c")
+            .arg(format!(
+                "sleep 0.25; printf 'finished-ok' > '{}'",
+                marker.display()
+            ))
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let child = cmd.spawn().unwrap();
+        let job = supervise_detached_child(child, None, 10).unwrap();
+        let state = Arc::clone(&job.state);
+        assert_eq!(job.status(), "running");
+
+        // Dropping the handle drops `cancel_tx`; the detached child must keep running and finish.
+        drop(job);
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let status = state.lock().unwrap().status.clone();
+            if status != "running" {
+                assert_eq!(status, "exited");
+                let res = state.lock().unwrap().result.as_ref().unwrap().code;
+                assert_eq!(res, Some(0));
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "detached job did not finish after handle drop"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert_eq!(fs::read_to_string(&marker).unwrap(), "finished-ok");
+    }
+
+    #[tokio::test]
+    async fn explicit_cancel_stops_detached_job_and_reaps_child() {
+        let mut cmd = tokio::process::Command::new("/bin/sleep");
+        cmd.arg("30")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let child = cmd.spawn().unwrap();
+        let job = supervise_detached_child(child, None, 30).unwrap();
+        let pid = job.pid;
+        assert_eq!(job.status(), "running");
+        job.cancel();
+        let (status, _ran) = job.wait().await.unwrap();
+        assert_eq!(status, "cancelled");
+        assert_eq!(unsafe { libc::kill(pid as libc::pid_t, 0) }, -1);
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    #[tokio::test]
+    async fn local_run_and_detached_fail_closed_without_linux_isolation() {
+        let proj = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let root = proj.path().canonicalize().unwrap();
+        let local = Local::pin(root.to_str().unwrap(), state.path()).unwrap();
+
+        let argv = ["/bin/echo".to_owned(), "hello".to_owned()];
+        let run_err = local.run(Program::Argv(&argv), 5).await.err().unwrap();
+        assert!(
+            run_err.to_string().contains("local isolation unavailable"),
+            "unexpected run error: {run_err}"
+        );
+
+        let det_err = local
+            .spawn_detached(Program::Argv(&argv), 5)
+            .err()
+            .unwrap();
+        assert!(
+            det_err.to_string().contains("local isolation unavailable"),
+            "unexpected spawn_detached error: {det_err}"
+        );
     }
 }

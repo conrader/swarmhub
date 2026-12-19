@@ -417,9 +417,12 @@ async fn session_holder(
         return;
     }
 
+    let initial_state = attachment.session.state;
+    let initial_exit_code = attachment.session.exit_code;
     let (mut out, mut input) = ws.split();
     let (mut h_reader, mut h_writer) = attachment.stream.into_split();
     let uncredited = AtomicU32::new(0);
+    let credit_notify = tokio::sync::Notify::new();
 
     let inbound = async {
         while let Some(Ok(message)) = input.next().await {
@@ -442,8 +445,10 @@ async fn session_holder(
                     match control {
                         Control::Credit { bytes } if bytes != 0 => {
                             let mut count = uncredited.load(Ordering::Acquire);
+                            let mut invalid = false;
                             loop {
                                 let Some(remaining) = count.checked_sub(bytes) else {
+                                    invalid = true;
                                     break;
                                 };
                                 match uncredited.compare_exchange_weak(
@@ -452,9 +457,15 @@ async fn session_holder(
                                     Ordering::AcqRel,
                                     Ordering::Acquire,
                                 ) {
-                                    Ok(_) => break,
+                                    Ok(_) => {
+                                        credit_notify.notify_waiters();
+                                        break;
+                                    }
                                     Err(actual) => count = actual,
                                 }
+                            }
+                            if invalid {
+                                break;
                             }
                         }
                         Control::Resize { cols, rows } if valid_size(cols, rows) => {
@@ -474,6 +485,7 @@ async fn session_holder(
     };
 
     let outbound = async {
+        use crate::holder::protocol::{EventKind, ServerStreamFrame, SessionState};
         loop {
             match h_reader.next_frame().await {
                 Ok(Some(ServerStreamFrame::PtyData { data_b64, .. })) => {
@@ -483,19 +495,8 @@ async fn session_holder(
                     if payload.is_empty() {
                         continue;
                     }
-                    let size = payload.len() as u32;
-                    if size > WINDOW
-                        || uncredited.fetch_add(size, Ordering::AcqRel) > WINDOW - size
+                    if !send_credited_binary(&mut out, &uncredited, &credit_notify, &payload).await
                     {
-                        let _ = out
-                            .send(notice(
-                                "error",
-                                "Session holder exceeded the terminal's output window.",
-                            ))
-                            .await;
-                        break;
-                    }
-                    if out.send(Message::Binary(payload.into())).await.is_err() {
                         break;
                     }
                 }
@@ -503,7 +504,13 @@ async fn session_holder(
                     EventKind::PipeOutput { data_b64, .. } => {
                         if let Ok(payload) = STANDARD.decode(&data_b64)
                             && !payload.is_empty()
-                            && out.send(Message::Binary(payload.into())).await.is_err()
+                            && !send_credited_binary(
+                                &mut out,
+                                &uncredited,
+                                &credit_notify,
+                                &payload,
+                            )
+                            .await
                         {
                             break;
                         }
@@ -528,10 +535,18 @@ async fn session_holder(
                     let _ = out.send(notice("error", &error.message)).await;
                     break;
                 }
+                Ok(Some(ServerStreamFrame::ReplayComplete { .. })) => {
+                    if initial_state == SessionState::Exited {
+                        let text = match initial_exit_code {
+                            Some(code) => format!("The terminal ended with exit code {code}."),
+                            None => "Session holder closed the terminal stream.".into(),
+                        };
+                        let _ = out.send(notice("end", &text)).await;
+                        break;
+                    }
+                }
                 Ok(Some(
-                    ServerStreamFrame::PtyGap { .. }
-                    | ServerStreamFrame::EventGap { .. }
-                    | ServerStreamFrame::ReplayComplete { .. },
+                    ServerStreamFrame::PtyGap { .. } | ServerStreamFrame::EventGap { .. },
                 )) => {}
                 Ok(None) | Err(_) => {
                     let _ = out
@@ -547,6 +562,42 @@ async fn session_holder(
     };
 
     tokio::select! { () = inbound => {}, () = outbound => {} }
+}
+
+async fn send_credited_binary(
+    out: &mut futures_util::stream::SplitSink<WebSocket, Message>,
+    uncredited: &AtomicU32,
+    credit_notify: &tokio::sync::Notify,
+    payload: &[u8],
+) -> bool {
+    let mut offset = 0usize;
+    while offset < payload.len() {
+        let chunk_len = loop {
+            // Register notification BEFORE inspecting `uncredited` so we never miss a credit wakeup.
+            let notified = credit_notify.notified();
+            let current = uncredited.load(Ordering::Acquire);
+            let avail = WINDOW.saturating_sub(current) as usize;
+            if avail > 0 {
+                let take = avail.min(payload.len() - offset);
+                match uncredited.compare_exchange_weak(
+                    current,
+                    current + take as u32,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => break take,
+                    Err(_) => continue,
+                }
+            }
+            notified.await;
+        };
+        let chunk = payload[offset..offset + chunk_len].to_vec();
+        if out.send(Message::Binary(chunk.into())).await.is_err() {
+            return false;
+        }
+        offset += chunk_len;
+    }
+    true
 }
 
 fn notice(kind: &str, message: &str) -> Message {
@@ -797,6 +848,293 @@ mod holder_attach_tests {
                 .await
                 .is_err()
         );
+        let _ = backend.end_session(&term).await;
+        srv.abort();
+        let _ = htx.send(true);
+    }
+
+    #[tokio::test]
+    async fn websocket_attach_backpressure_handles_buffered_output_exceeding_window() {
+        use crate::holder::{client::HolderClient, protocol::SpawnRequest};
+
+        let hdir = tempfile::Builder::new()
+            .prefix("shld-ws-bp-")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let hsock = hdir.path().join("st").join("h.sock");
+        let hlistener = bind_private_socket(&hsock).unwrap();
+        let hserver = HolderServer::new(HolderConfig::default()).unwrap();
+        let (htx, hrx) = watch::channel(false);
+        tokio::spawn(async move {
+            let _ = hserver.serve(hlistener, hrx).await;
+        });
+
+        // Spawn PTY with 512 KiB ring and emit > 320 KiB (> WINDOW = 256 KiB) BEFORE attaching.
+        let mut hclient = HolderClient::connect(&hsock, "bp-test", Some(1))
+            .await
+            .unwrap();
+        let spawned = hclient
+            .spawn(&SpawnRequest {
+                launch_key: "lk-ws-bp-1".into(),
+                program: "/bin/sh".into(),
+                args: vec![
+                    "-c".into(),
+                    "dd if=/dev/zero bs=1024 count=320 2>/dev/null | tr '\\0' 'X'; printf '\\nBP-DONE\\n'; sleep 10".into(),
+                ],
+                cwd: None,
+                env: BTreeMap::new(),
+                clear_env: false,
+                mode: SessionMode::Pty { cols: 80, rows: 24 },
+                labels: BTreeMap::from([("swarmhub.name".into(), "ws-bp".into())]),
+                pty_ring_bytes: Some(512 * 1024),
+                spool_max_events: None,
+                spool_max_bytes: None,
+            })
+            .await
+            .unwrap();
+        let sid = spawned.session.session_id.clone();
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let info = hclient.get(&sid).await.unwrap();
+            if info
+                .pty_cursor
+                .is_some_and(|c| c.end_offset > WINDOW as u64 + 1024)
+            {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for >WINDOW PTY output"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        hclient.detach().await.unwrap();
+
+        let (_jdir, history) = crate::bots::testing::journal(&["Main"]);
+        let backend = HolderBackend::new(hsock.clone(), 2, "ws-bp", Some(history.clone()));
+        backend.recover_startup().await.unwrap();
+        set_holder_for_test(&history, backend.clone());
+
+        let core_sock = hdir.path().join("unused-core.sock");
+        let mut w = crate::steer_turn_tests::test_workspace(core_sock, history);
+        w.token = "b".repeat(64);
+        let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = tcp.local_addr().unwrap().port();
+        w.port = port;
+        let app = routes().with_state(w.clone());
+        let srv = tokio::spawn(async move { axum::serve(tcp, app).await.unwrap() });
+
+        let url = format!(
+            "ws://127.0.0.1:{port}/attach/{}/{}",
+            spawned.session.session_id, spawned.session.created_ms
+        );
+        let mut req = url.into_client_request().unwrap();
+        req.headers_mut()
+            .insert("Origin", format!("http://127.0.0.1:{port}").parse().unwrap());
+        let (mut ws, _) = tokio_tungstenite::connect_async(req).await.unwrap();
+        ws.send(WsMsg::Text(
+            json!({
+                "observe": true,
+                "token": w.token,
+                "cols": 80,
+                "rows": 24,
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+
+        let ready = timeout(Duration::from_secs(5), ws.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let ready_json: Value = serde_json::from_str(ready.to_text().unwrap()).unwrap();
+        assert_eq!(ready_json["type"], "ready");
+
+        let mut total_bytes = 0usize;
+        let mut tail = String::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+        while tokio::time::Instant::now() < deadline {
+            let msg = timeout(Duration::from_secs(2), ws.next())
+                .await
+                .expect("timed out waiting for backpressured chunk")
+                .expect("ws closed early")
+                .unwrap();
+            match msg {
+                WsMsg::Binary(bytes) => {
+                    total_bytes += bytes.len();
+                    let s = String::from_utf8_lossy(&bytes);
+                    tail.push_str(&s);
+                    if tail.len() > 256 {
+                        tail = tail.split_off(tail.len() - 256);
+                    }
+                    ws.send(WsMsg::Text(
+                        json!({"type": "credit", "bytes": bytes.len() as u32})
+                            .to_string()
+                            .into(),
+                    ))
+                    .await
+                    .unwrap();
+                    if tail.contains("BP-DONE") {
+                        break;
+                    }
+                }
+                WsMsg::Text(t) => {
+                    panic!("unexpected text frame during >WINDOW replay: {t}");
+                }
+                _ => {}
+            }
+        }
+        assert!(
+            total_bytes > WINDOW as usize,
+            "expected >WINDOW ({WINDOW}) bytes, got {total_bytes}"
+        );
+        assert!(
+            tail.contains("BP-DONE"),
+            "missing BP-DONE sentinel in tail: {tail:?}"
+        );
+
+        let _ = ws.close(None).await;
+        let term = backend
+            .get(&spawned.session.session_id, spawned.session.created_ms)
+            .await
+            .unwrap();
+        let _ = backend.end_session(&term).await;
+        srv.abort();
+        let _ = htx.send(true);
+    }
+
+    #[tokio::test]
+    async fn websocket_attach_to_exited_pty_replays_history_and_emits_end() {
+        let hdir = tempfile::Builder::new()
+            .prefix("shld-ws-ex-")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let hsock = hdir.path().join("st").join("h.sock");
+        let hlistener = bind_private_socket(&hsock).unwrap();
+        let hserver = HolderServer::new(HolderConfig::default()).unwrap();
+        let (htx, hrx) = watch::channel(false);
+        tokio::spawn(async move {
+            let _ = hserver.serve(hlistener, hrx).await;
+        });
+
+        let (_jdir, history) = crate::bots::testing::journal(&["Main"]);
+        let backend = HolderBackend::new(hsock.clone(), 1, "ws-exited", Some(history.clone()));
+        let term = backend
+            .spawn_direct(
+                "ws-exited-pty".into(),
+                "lk-ws-exited-1".into(),
+                "/bin/sh".into(),
+                vec![
+                    "-c".into(),
+                    "printf 'EXITED-PTY-HISTORY\\n'; exit 42".into(),
+                ],
+                None,
+                BTreeMap::new(),
+                SessionMode::Pty { cols: 80, rows: 24 },
+                BTreeMap::new(),
+            )
+            .await
+            .unwrap();
+        set_holder_for_test(&history, backend.clone());
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let current = backend.get(&term.address, term.created_ms).await.unwrap();
+            if current.state == "exited" {
+                assert_eq!(current.exit_code, Some(42));
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "PTY child did not exit in time"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+
+        let core_sock = hdir.path().join("unused-core.sock");
+        let mut w = crate::steer_turn_tests::test_workspace(core_sock, history);
+        w.token = "c".repeat(64);
+        let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = tcp.local_addr().unwrap().port();
+        w.port = port;
+        let app = routes().with_state(w.clone());
+        let srv = tokio::spawn(async move { axum::serve(tcp, app).await.unwrap() });
+
+        let url = format!(
+            "ws://127.0.0.1:{port}/attach/{}/{}",
+            term.address, term.created_ms
+        );
+        let mut req = url.into_client_request().unwrap();
+        req.headers_mut()
+            .insert("Origin", format!("http://127.0.0.1:{port}").parse().unwrap());
+        let (mut ws, _) = tokio_tungstenite::connect_async(req).await.unwrap();
+        ws.send(WsMsg::Text(
+            json!({
+                "observe": true,
+                "token": w.token,
+                "cols": 80,
+                "rows": 24,
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+
+        let ready = timeout(Duration::from_secs(5), ws.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let ready_json: Value = serde_json::from_str(ready.to_text().unwrap()).unwrap();
+        assert_eq!(ready_json["type"], "ready");
+
+        let mut collected = String::new();
+        let mut saw_end = None;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while tokio::time::Instant::now() < deadline {
+            let msg = timeout(Duration::from_secs(2), ws.next())
+                .await
+                .expect("attaching to already-exited PTY hung instead of emitting end")
+                .expect("ws closed before end")
+                .unwrap();
+            match msg {
+                WsMsg::Binary(bytes) => {
+                    collected.push_str(&String::from_utf8_lossy(&bytes));
+                    ws.send(WsMsg::Text(
+                        json!({"type": "credit", "bytes": bytes.len() as u32})
+                            .to_string()
+                            .into(),
+                    ))
+                    .await
+                    .unwrap();
+                }
+                WsMsg::Text(text) => {
+                    let v: Value = serde_json::from_str(&text).unwrap();
+                    if v["type"] == "end" {
+                        saw_end = Some(v["message"].as_str().unwrap_or_default().to_owned());
+                        break;
+                    }
+                    panic!("unexpected text frame: {text}");
+                }
+                _ => {}
+            }
+        }
+        assert!(
+            collected.contains("EXITED-PTY-HISTORY"),
+            "expected replayed PTY output under observe=true, got {collected:?}"
+        );
+        let end_msg = saw_end.expect("expected end frame for already-exited PTY session");
+        assert!(
+            end_msg.contains("exit code 42"),
+            "expected exit code 42 in end notice, got {end_msg:?}"
+        );
+
+        let _ = ws.close(None).await;
         let _ = backend.end_session(&term).await;
         srv.abort();
         let _ = htx.send(true);
