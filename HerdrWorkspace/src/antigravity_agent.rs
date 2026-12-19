@@ -2048,10 +2048,22 @@ impl AcpAcceptProbe {
             return None;
         }
         let after_step = snapshot_cursor(&home, session)?;
-        let last_len = compact_path(&home, session)
-            .and_then(|p| fs::metadata(p).ok())
-            .map(|m| m.len())
-            .unwrap_or(0);
+        let last_len = match transcript_path(&home, session) {
+            Some(path) => match fs::symlink_metadata(&path) {
+                Ok(meta) => {
+                    if meta.file_type().is_symlink()
+                        || !meta.file_type().is_file()
+                        || path.canonicalize().ok().as_ref() != Some(&path)
+                    {
+                        return None;
+                    }
+                    meta.len()
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => 0,
+                Err(_) => return None,
+            },
+            None => 0,
+        };
         Some(Self {
             home,
             session: session.to_owned(),
@@ -2066,24 +2078,32 @@ impl AcpAcceptProbe {
         let Some(path) = compact_path(&self.home, &self.session) else {
             return false;
         };
-        let Ok(meta) = fs::metadata(&path) else {
+        let Ok(meta) = fs::symlink_metadata(&path) else {
             return false;
         };
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            return false;
+        }
         let len = meta.len();
         if len == 0 || len == self.last_len {
             return false;
         }
         let Some(log) = Transcript::read(&path, START_LIMIT).ok().flatten() else {
+            self.last_len = len;
             return false;
         };
         if !log.bytes.ends_with(b"\n") {
             return false;
         }
         let Some(input) = turn_input(&log, i64::MAX, &path) else {
+            self.last_len = len;
             return false;
         };
+        let now = history::now();
+        if input.at_ms > now {
+            return false;
+        }
         let matched = input.hash == self.hash
-            && input.at_ms <= history::now()
             && input.at_ms >= self.dispatched_ms - 999
             && input.index > self.after_step;
         if !matched {
@@ -8700,5 +8720,226 @@ Done.\n\
             managed_usage_command_isolated_home(template, &real_home, &real_home).is_none(),
             "must refuse to treat real_home itself as an isolated managed account"
         );
+    }
+
+    #[test]
+    fn acp_accept_probe_caches_last_len_on_none_turn_input_and_read_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let session_id = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+        let logs_dir = home
+            .join(".gemini/antigravity-cli/brain")
+            .join(session_id)
+            .join(LOGS);
+        fs::create_dir_all(&logs_dir).unwrap();
+        let transcript = logs_dir.join("transcript.jsonl");
+
+        let mut probe = AcpAcceptProbe::begin(home.clone(), session_id, "target prompt").unwrap();
+        assert_eq!(probe.last_len, 0);
+
+        // 1. Complete newline-terminated line where turn_input returns None (non-USER_INPUT / PENDING).
+        let now_ts = chrono::DateTime::from_timestamp_millis(history::now())
+            .unwrap()
+            .format("%Y-%m-%dT%H:%M:%S%.3fZ")
+            .to_string();
+        let non_matching_line = json!({
+            "step_index": 0,
+            "source": "USER_EXPLICIT",
+            "type": "USER_INPUT",
+            "status": "PENDING",
+            "created_at": now_ts,
+            "content": "<USER_REQUEST>\ntarget prompt\n</USER_REQUEST>",
+        });
+        fs::write(&transcript, format!("{non_matching_line}\n")).unwrap();
+        let len_after_pending = fs::symlink_metadata(&transcript).unwrap().len();
+        assert!(!probe.observed());
+        assert_eq!(
+            probe.last_len, len_after_pending,
+            "must cache last_len when complete newline record yields turn_input == None"
+        );
+
+        // 2. Complete newline-terminated invalid/oversized line (> START_LIMIT) where turn_input returns None.
+        let oversized = format!("{{\"garbage\":\"{}\"}}\n", "x".repeat(START_LIMIT as usize + 64));
+        fs::OpenOptions::new()
+            .append(true)
+            .open(&transcript)
+            .unwrap()
+            .write_all(oversized.as_bytes())
+            .unwrap();
+        let len_after_oversized = fs::symlink_metadata(&transcript).unwrap().len();
+        assert!(len_after_oversized > len_after_pending);
+        assert!(!probe.observed());
+        assert_eq!(
+            probe.last_len, len_after_oversized,
+            "must cache last_len when >START_LIMIT line yields turn_input == None"
+        );
+
+        // 3. When Transcript::read fails (e.g. unreadable file permissions), must cache last_len
+        //    so unchanged length does not trigger 50x/sec synchronous re-reads.
+        fs::OpenOptions::new()
+            .append(true)
+            .open(&transcript)
+            .unwrap()
+            .write_all(b"{}\n")
+            .unwrap();
+        let len_unreadable = fs::symlink_metadata(&transcript).unwrap().len();
+        assert!(len_unreadable > len_after_oversized);
+        fs::set_permissions(&transcript, fs::Permissions::from_mode(0o000)).unwrap();
+        let observed_unreadable = probe.observed();
+        fs::set_permissions(&transcript, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(!observed_unreadable);
+        assert_eq!(
+            probe.last_len, len_unreadable,
+            "must cache last_len when Transcript::read returns Err/None"
+        );
+
+        // 4. Once the file grows with a valid matching USER_INPUT record, observed() succeeds.
+        let valid_line = json!({
+            "step_index": 1,
+            "source": "USER_EXPLICIT",
+            "type": "USER_INPUT",
+            "status": "DONE",
+            "created_at": now_ts,
+            "content": "<USER_REQUEST>\ntarget prompt\n</USER_REQUEST>",
+        });
+        fs::OpenOptions::new()
+            .append(true)
+            .open(&transcript)
+            .unwrap()
+            .write_all(format!("{valid_line}\n").as_bytes())
+            .unwrap();
+        assert!(probe.observed());
+    }
+
+    #[test]
+    fn acp_accept_probe_does_not_cache_last_len_when_input_timestamp_is_in_future() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let session_id = "bbbbbbbb-cccc-dddd-eeee-ffffffffffff";
+        let logs_dir = home
+            .join(".gemini/antigravity-cli/brain")
+            .join(session_id)
+            .join(LOGS);
+        fs::create_dir_all(&logs_dir).unwrap();
+        let transcript = logs_dir.join("transcript.jsonl");
+
+        let mut probe = AcpAcceptProbe::begin(home.clone(), session_id, "clock skew prompt").unwrap();
+        assert_eq!(probe.last_len, 0);
+
+        let future_ms = history::now() + 120;
+        let future_ts = chrono::DateTime::from_timestamp_millis(future_ms)
+            .unwrap()
+            .format("%Y-%m-%dT%H:%M:%S%.3fZ")
+            .to_string();
+        let line = json!({
+            "step_index": 0,
+            "source": "USER_EXPLICIT",
+            "type": "USER_INPUT",
+            "status": "DONE",
+            "created_at": future_ts,
+            "content": "<USER_REQUEST>\nclock skew prompt\n</USER_REQUEST>",
+        });
+        fs::write(&transcript, format!("{line}\n")).unwrap();
+        let file_len = fs::symlink_metadata(&transcript).unwrap().len();
+        assert!(file_len > 0);
+
+        // While input.at_ms > now, observed() must return false and NOT cache self.last_len.
+        assert!(!probe.observed());
+        assert_eq!(
+            probe.last_len, 0,
+            "must NOT cache last_len when input.at_ms > now"
+        );
+
+        // Wait until history::now() catches up; the exact same unchanged file must now match.
+        while history::now() < future_ms {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(
+            probe.observed(),
+            "unchanged file must succeed once history::now() catches up to input.at_ms"
+        );
+    }
+
+    #[test]
+    fn acp_accept_probe_rejects_symlinks_in_begin_and_observed() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let session_id = "cccccccc-dddd-eeee-ffff-000000000000";
+        let logs_dir = home
+            .join(".gemini/antigravity-cli/brain")
+            .join(session_id)
+            .join(LOGS);
+        fs::create_dir_all(&logs_dir).unwrap();
+        let transcript = logs_dir.join("transcript.jsonl");
+
+        let now_ts = chrono::DateTime::from_timestamp_millis(history::now())
+            .unwrap()
+            .format("%Y-%m-%dT%H:%M:%S%.3fZ")
+            .to_string();
+        let make_line = |step: i64, text: &str| {
+            format!(
+                "{}\n",
+                json!({
+                    "step_index": step,
+                    "source": "USER_EXPLICIT",
+                    "type": "USER_INPUT",
+                    "status": "DONE",
+                    "created_at": now_ts,
+                    "content": format!("<USER_REQUEST>\n{text}\n</USER_REQUEST>"),
+                })
+            )
+        };
+
+        // 1. Valid symlink to an external transcript file -> begin() fails closed (None).
+        let external = dir.path().join("external.jsonl");
+        fs::write(&external, make_line(0, "symlink prompt")).unwrap();
+        symlink(&external, &transcript).unwrap();
+        assert!(
+            AcpAcceptProbe::begin(home.clone(), session_id, "symlink prompt").is_none(),
+            "begin() must reject symlinked transcript.jsonl"
+        );
+        fs::remove_file(&transcript).unwrap();
+
+        // 2. Dangling symlink -> begin() fails closed (None).
+        let missing_target = dir.path().join("does-not-exist.jsonl");
+        symlink(&missing_target, &transcript).unwrap();
+        assert!(
+            AcpAcceptProbe::begin(home.clone(), session_id, "symlink prompt").is_none(),
+            "begin() must reject dangling symlinked transcript.jsonl"
+        );
+        fs::remove_file(&transcript).unwrap();
+
+        // 3. Regular file at begin(), then swapped to a valid symlink -> observed() fails closed.
+        fs::write(&transcript, make_line(0, "prior prompt")).unwrap();
+        let initial_len = fs::symlink_metadata(&transcript).unwrap().len();
+        let mut probe = AcpAcceptProbe::begin(home.clone(), session_id, "swapped prompt").unwrap();
+        assert_eq!(probe.last_len, initial_len);
+
+        fs::write(
+            &external,
+            format!("{}{}", make_line(0, "prior prompt"), make_line(1, "swapped prompt")),
+        )
+        .unwrap();
+        fs::remove_file(&transcript).unwrap();
+        symlink(&external, &transcript).unwrap();
+        assert!(
+            !probe.observed(),
+            "observed() must reject transcript.jsonl replaced with a symlink"
+        );
+        assert_eq!(
+            probe.last_len, initial_len,
+            "observed() must not cache symlink target length"
+        );
+
+        // 4. Replaced with a dangling symlink -> observed() fails closed.
+        fs::remove_file(&transcript).unwrap();
+        symlink(&missing_target, &transcript).unwrap();
+        assert!(
+            !probe.observed(),
+            "observed() must reject transcript.jsonl replaced with a dangling symlink"
+        );
+        assert_eq!(probe.last_len, initial_len);
     }
 }

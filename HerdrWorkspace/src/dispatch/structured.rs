@@ -810,10 +810,6 @@ impl Pending {
             now(),
         );
     }
-    fn record_first_delta(&mut self, db: &Connection) {
-        let delta_ms = self.claimed_at.elapsed().as_millis() as i64;
-        self.record_first_delta_ms(db, delta_ms);
-    }
     fn record_first_delta_ms(&mut self, db: &Connection, delta_ms: i64) {
         if self.first_delta_recorded {
             return;
@@ -2392,6 +2388,7 @@ pub(crate) async fn serve_with_mcp(
 }
 
 #[cfg(test)]
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn serve_with_acp_probe(
     wire: impl Wire,
     p: Protocol,
@@ -2417,6 +2414,7 @@ pub(crate) async fn serve_with_acp_probe(
     .await
 }
 
+#[cfg(test)]
 async fn serve_with_approval_socket(
     wire: impl Wire,
     p: Protocol,
@@ -2793,7 +2791,6 @@ async fn run(
                     }
                     Event::Completed(turn) if p == Protocol::Acp => {
                         t.acp_probe = None;
-                        acp_probe_deadline = None;
                         (turn, f["result"]["stopReason"]=="cancelled")
                     }
                     Event::Completed(turn) => {
@@ -2822,7 +2819,7 @@ async fn run(
                     }
                 }
                 if p == Protocol::Codex {
-                    t.record_first_delta(db);
+                    t.record_first_delta_ms(db, frame_elapsed_ms);
                 }
                 if p == Protocol::Acp {
                     acp_stream.on_complete(db, key, session, &t.receipt.logical, &turn, &f["result"]);
@@ -5180,15 +5177,18 @@ mod tests {
         let client = async {
             bind(&history, &a, &key).await.unwrap();
 
-            // Turn 1: USER_INPUT written at 25ms, first LLM chunk delayed by 350ms.
+            // Turn 1: USER_INPUT written at 25ms, first LLM chunk delayed by 475ms.
             let d1 = route(&history, &a, Some(t1)).unwrap().unwrap();
+            let delta1_sent = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let delta1_sent_provider = delta1_sent.clone();
             let provider = async {
                 let frame = frames.recv().await.unwrap();
                 assert_eq!(frame["method"], "session/prompt");
                 let id = frame["id"].as_u64().unwrap();
                 tokio::time::sleep(Duration::from_millis(25)).await;
                 append_user_input(4, "warm prompt 1", "DONE", true);
-                tokio::time::sleep(Duration::from_millis(325)).await;
+                tokio::time::sleep(Duration::from_millis(450)).await;
+                delta1_sent_provider.store(true, std::sync::atomic::Ordering::SeqCst);
                 replies
                     .send(json!({
                         "jsonrpc": "2.0",
@@ -5205,13 +5205,14 @@ mod tests {
             let submit_start = Instant::now();
             let submit_fut = async {
                 let res = d1.submit(&a, "warm prompt 1", Some("idle")).await;
-                (res, submit_start.elapsed())
+                let sent_before_ack = delta1_sent.load(std::sync::atomic::Ordering::SeqCst);
+                (res, submit_start.elapsed(), sent_before_ack)
             };
-            let ((res1, submit_elapsed), ()) = tokio::join!(submit_fut, provider);
+            let ((res1, submit_elapsed, sent_before_ack), ()) = tokio::join!(submit_fut, provider);
             res1.unwrap();
             assert!(
-                submit_elapsed < Duration::from_millis(250),
-                "expected submit() to ACK via USER_INPUT before 350ms LLM delta, took {submit_elapsed:?}"
+                !sent_before_ack && submit_elapsed < Duration::from_millis(400),
+                "expected submit() to ACK via USER_INPUT before 475ms LLM delta (delta_sent={sent_before_ack}, took {submit_elapsed:?})"
             );
 
             // Sync idle state after Turn 1 completes.
