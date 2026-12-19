@@ -233,10 +233,18 @@ public struct SwarmHubEndpoint: Sendable, Equatable {
         defaultTimeout: TimeInterval = 20,
         additionalHeaders: [String: String] = [:]
     ) throws -> URLRequest {
+        guard path.hasPrefix("/"), !path.hasPrefix("//") else {
+            throw SwarmHubEndpointError.invalidURL(path)
+        }
         let baseString = baseURL.absoluteString.hasSuffix("/")
             ? String(baseURL.absoluteString.dropLast())
             : baseURL.absoluteString
-        guard let url = URL(string: baseString + path), url.host?.isEmpty == false else {
+        guard let url = URL(string: baseString + path),
+              let baseScheme = baseURL.scheme?.lowercased(), !baseScheme.isEmpty,
+              let baseHost = baseURL.host?.lowercased(), !baseHost.isEmpty,
+              url.scheme?.lowercased() == baseScheme,
+              url.host?.lowercased() == baseHost,
+              url.port == baseURL.port else {
             throw SwarmHubEndpointError.invalidURL(path)
         }
         var req = URLRequest(url: url, timeoutInterval: timeout ?? defaultTimeout)
@@ -409,7 +417,7 @@ public struct SwarmHubEndpoint: Sendable, Equatable {
     ) throws -> SwarmHubEndpoint {
         var queryItems = ["limit=\(limit)"]
         if let bot, !bot.isEmpty {
-            let encoded = try SwarmHubWire.validatedPathSegment(bot)
+            let encoded = SwarmHubWire.queryValue(bot)
             queryItems.append("bot=\(encoded)")
             if compact { queryItems.append("compact=1") }
         }

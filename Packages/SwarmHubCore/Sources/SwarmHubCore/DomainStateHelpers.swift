@@ -60,7 +60,7 @@ public extension FleetBotTodo {
         if let todoUUID = UUID(uuidString: botID) {
             return UUID(uuidString: targetID) == todoUUID
         }
-        if botID.caseInsensitiveCompare(targetID) == .orderedSame {
+        if !botID.isEmpty, !targetID.isEmpty, botID.caseInsensitiveCompare(targetID) == .orderedSame {
             return true
         }
         return !botName.isEmpty && botName.caseInsensitiveCompare(targetName) == .orderedSame

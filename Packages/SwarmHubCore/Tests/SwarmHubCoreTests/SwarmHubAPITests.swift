@@ -61,6 +61,27 @@ struct SwarmHubAPITests {
         #expect(req.value(forHTTPHeaderField: "X-SwarmHub-App") == "test")
     }
 
+    @Test func urlRequestRejectsRelativeAndHostOverridePathsWithoutLeakingBearerToken() throws {
+        let baseURL = try #require(URL(string: "https://host.ts.net:8444/"))
+        for craftedPath in ["@attacker.example/api", ".attacker.example/api", "//attacker.example/api", "api/fleet/todos"] {
+            let endpoint = SwarmHubEndpoint(method: .get, path: craftedPath)
+            #expect(throws: SwarmHubEndpointError.invalidURL(craftedPath)) {
+                _ = try endpoint.urlRequest(baseURL: baseURL, bearerToken: "secret-tok")
+            }
+        }
+    }
+
+    @Test func botHistoryPercentEncodesQueryDelimitersAndAllowsDots() throws {
+        let injected = try SwarmHubEndpoint.botHistory(bot: "a&compact=1+x=y", limit: 50)
+        #expect(injected.path == "/api/bots/history?limit=50&bot=a%26compact%3D1%2Bx%3Dy")
+
+        let dot = try SwarmHubEndpoint.botHistory(bot: ".", limit: 10)
+        #expect(dot.path == "/api/bots/history?limit=10&bot=.")
+
+        let doubleDot = try SwarmHubEndpoint.botHistory(bot: "..", limit: 10)
+        #expect(doubleDot.path == "/api/bots/history?limit=10&bot=..")
+    }
+
     // MARK: - Todos API
 
     @Test func apiClientRoundTripsFleetAndBotTodoEndpoints() async throws {
@@ -359,5 +380,56 @@ struct SwarmHubAPITests {
         #expect(MissionPresentation.budget("") == .some(nil))
         #expect(MissionPresentation.budget("0") == nil)
         #expect(MissionPresentation.kind("skipped_all_quiet") == "Skipped (quiet)")
+    }
+
+    @Test func fleetBotTodoMatchesBotRequiresNonEmptyIDsBeforeIDMatch() {
+        let emptyIDTodo = FleetBotTodo(
+            id: 99,
+            botID: "",
+            botName: "Alpha",
+            title: "Task",
+            status: "queued",
+            source: "bot",
+            createdMs: 1,
+            updatedMs: 1
+        )
+        #expect(emptyIDTodo.matchesBot(id: "", name: "Beta") == false)
+        #expect(emptyIDTodo.matchesBot(id: "", name: "alpha") == true)
+    }
+
+    @Test func apiClientDecodesPlaybooksInSnakeCaseModeAndFleetTodosInDefaultMode() async throws {
+        let row = #"{"slug":"s24","title":"S24","body_md":"Steps","bot_id":"bot-1","is_fleet":true,"enabled":true}"#
+        let todoJSON = """
+        {"id":42,"bot_id":"bot-1","bot_name":"Builder","title":"Ship Phase 1B","status":"in_review","source":"bot","created_ms":100,"updated_ms":200}
+        """
+        let transport = MockSwarmHubTransport { endpoint in
+            switch (endpoint.method, endpoint.path) {
+            case (.get, "/api/bots/bot-1/playbooks"):
+                return SwarmHubHTTPResponse(data: Data(#"{"playbooks":[\#(row)]}"#.utf8))
+            case (.post, "/api/bots/bot-1/playbooks"):
+                return SwarmHubHTTPResponse(data: Data(#"{"playbook":\#(row)}"#.utf8), statusCode: 201)
+            case (.get, "/api/fleet/todos"):
+                return SwarmHubHTTPResponse(data: Data(#"{"generated_ms":999,"todos":[\#(todoJSON)]}"#.utf8))
+            default:
+                Issue.record("Unexpected route: \(endpoint.method.rawValue) \(endpoint.path)")
+                return SwarmHubHTTPResponse(data: Data(), statusCode: 404)
+            }
+        }
+
+        let iosClient = SwarmHubAPIClient(transport: transport, convertFromSnakeCase: true)
+        let listed = try await iosClient.listPlaybooks(botID: "bot-1")
+        #expect(listed.map(\.slug) == ["s24"])
+        #expect(listed.first?.bodyMd == "Steps")
+        #expect(listed.first?.isFleet == true)
+        let saved = try await iosClient.upsertPlaybook(botID: "bot-1", draft: BotPlaybookDraft(slug: "s24", title: "S24", bodyMd: "Steps", fleet: true))
+        #expect(saved.botID == "bot-1")
+        #expect(saved.isFleet)
+
+        let macClient = SwarmHubAPIClient(transport: transport, convertFromSnakeCase: false)
+        let snapshot = try await macClient.fleetTodos()
+        #expect(snapshot.generatedMs == 999)
+        #expect(snapshot.todos.first?.id == 42)
+        #expect(snapshot.todos.first?.botID == "bot-1")
+        #expect(snapshot.todos.first?.botName == "Builder")
     }
 }
