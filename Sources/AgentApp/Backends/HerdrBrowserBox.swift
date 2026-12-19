@@ -44,6 +44,42 @@ enum BrowserBoxState: Equatable, Sendable {
     var canOpen: Bool { [.stopped, .running, .starting].contains(self) }
 }
 
+/// The box's status returned by `GET /api/browser-boxes/{bot}`.
+struct BrowserBoxStatus: Equatable, Sendable, Decodable {
+    let state: BrowserBoxState
+    let note: String?
+    let canResume: Bool
+    /// Stream protocols advertised by the server (e.g. `["vnc", "h264"]`).
+    /// When omitted by older servers, treat as `["vnc"]`.
+    let streams: [String]?
+
+    private enum CodingKeys: String, CodingKey {
+        case state, note, canResume, streams
+    }
+
+    init(state: BrowserBoxState, note: String? = nil, canResume: Bool = false, streams: [String]? = nil) {
+        self.state = state
+        self.note = note
+        self.canResume = canResume
+        self.streams = streams
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let rawState = try c.decodeIfPresent(String.self, forKey: .state) ?? ""
+        state = BrowserBoxState(server: rawState)
+        note = try c.decodeIfPresent(String.self, forKey: .note)
+        canResume = (try c.decodeIfPresent(Bool.self, forKey: .canResume)) == true
+        streams = try c.decodeIfPresent([String].self, forKey: .streams)
+    }
+
+    /// Advertised stream protocols (`["vnc"]` when omitted by older servers).
+    var availableStreams: [String] { streams ?? ["vnc"] }
+
+    /// Whether the server advertises the native H.264 stream.
+    var supportsH264: Bool { streams?.contains("h264") == true }
+}
+
 enum BrowserBox {
     enum Failure: LocalizedError, Equatable {
         case notOnServer, unknownBot, invalidTicket, importUnsupported, filesUnsupported, keysUnsupported
@@ -80,6 +116,33 @@ enum BrowserBox {
         parts.path = path
         parts.query = nil; parts.fragment = nil
         return parts.url
+    }
+
+    /// WebSocket upgrade request for `/desktop/session/<ticket>` with matching `Origin` and `Host` headers
+    /// required by the bridge on loopback (direct or SSH forward) and direct HTTPS (e.g. Tailscale Serve).
+    static func socketRequest(path: String, base: URL) -> URLRequest? {
+        guard let wsURL = socketURL(path: path, base: base),
+              let host = base.host, !host.isEmpty else { return nil }
+        let schemeLower = base.scheme?.lowercased() ?? "http"
+        let httpScheme = (schemeLower == "https" || schemeLower == "wss") ? "https" : "http"
+        let formattedHost: String
+        if host.contains(":"), !(host.hasPrefix("[") && host.hasSuffix("]")) {
+            formattedHost = "[\(host)]"
+        } else {
+            formattedHost = host
+        }
+        let portSuffix: String
+        if let port = base.port {
+            let isDefaultPort = (httpScheme == "https" && port == 443) || (httpScheme == "http" && port == 80)
+            portSuffix = isDefaultPort ? "" : ":\(port)"
+        } else {
+            portSuffix = ""
+        }
+        let authority = formattedHost + portSuffix
+        var request = URLRequest(url: wsURL)
+        request.setValue(authority, forHTTPHeaderField: "Host")
+        request.setValue("\(httpScheme)://\(authority)", forHTTPHeaderField: "Origin")
+        return request
     }
 
     /// The bridge accepts the screen's WebSocket on its loopback address (directly or through the app's SSH
@@ -239,28 +302,33 @@ extension HerdrClient {
         return try decoder.decode(T.self, from: data.isEmpty ? Data("{}".utf8) : data)
     }
 
-    private struct BoxState: Decodable { let state: String?; let note: String?; let canResume: Bool? }
+    private struct BoxState: Decodable { let state: String? }
     private struct BoxProblem: Decodable { let error: String }
 
     func browserBoxState(bot: UUID) async throws -> BrowserBoxState { try await browserBoxStatus(bot: bot).state }
 
-    /// The box's state, and the server's note when a bot ended the person's take-over ("Jarvis took the browser back.").
-    func browserBoxStatus(bot: UUID) async throws -> (state: BrowserBoxState, note: String?, canResume: Bool) {
+    /// The box's status: state, optional take-back note, resume capability, and advertised stream protocols.
+    func browserBoxStatus(bot: UUID) async throws -> BrowserBoxStatus {
         do {
-            let answer: BoxState = try await boxCall(request(boxPath(bot), method: "GET", body: nil), missing: .notOnServer)
-            return (BrowserBoxState(server: answer.state ?? ""), answer.note, answer.canResume == true)
+            return try await boxCall(request(boxPath(bot), method: "GET", body: nil), missing: .notOnServer)
         } catch BrowserBox.Failure.notOnServer {
-            return (.unavailable, nil, false)
+            return BrowserBoxStatus(state: .unavailable)
         } catch BrowserBox.Failure.unknownBot {
-            return (.unknownBot, nil, false)
+            return BrowserBoxStatus(state: .unknownBot)
         }
     }
 
     /// A single-use ticket for the box's screen (view-only, or with keyboard and mouse). Starts a stopped box first.
-    func browserBoxTicket(bot: UUID, control: Bool, existingOnly: Bool = false) async throws -> String {
+    func browserBoxTicket(
+        bot: UUID,
+        control: Bool,
+        existingOnly: Bool = false,
+        protocol streamProtocol: String? = nil
+    ) async throws -> String {
         struct Ticket: Decodable { let path: String? }
-        var options = ["control": control]
+        var options: [String: Any] = ["control": control]
         if existingOnly { options["existing_only"] = true }
+        if let streamProtocol { options["protocol"] = streamProtocol }
         let body = try JSONSerialization.data(withJSONObject: options)
         let answer: Ticket = try await boxCall(request(boxPath(bot), method: "POST", body: body, timeout: BrowserBox.startSeconds),
                                                missing: .notOnServer)
