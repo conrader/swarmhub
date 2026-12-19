@@ -30,7 +30,7 @@ use tokio::{
 };
 
 const READER_DRAIN_TIMEOUT: Duration = Duration::from_millis(300);
-const INPUT_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
+const INPUT_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 const PIPE_READ_CHUNK: usize = 16 * 1024;
 const PTY_READ_CHUNK: usize = 8 * 1024;
 
@@ -500,6 +500,17 @@ impl ManagedSession {
         rt.event_spool.replay_from(after_seq, limit)
     }
 
+    pub(crate) fn replay_events_budgeted(
+        &self,
+        after_seq: u64,
+        limit: usize,
+        max_bytes: usize,
+    ) -> SpoolReplay {
+        let rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
+        rt.event_spool
+            .replay_from_budgeted(after_seq, limit, max_bytes)
+    }
+
     pub(crate) fn push_structured_event(&self, stream: String, payload: serde_json::Value) -> u64 {
         let mut rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
         let ev = rt
@@ -545,7 +556,7 @@ impl ManagedSession {
                                 if Instant::now() >= deadline {
                                     return Err(RpcError::io_error("PTY input write timed out"));
                                 }
-                                tokio::time::sleep(Duration::from_millis(5)).await;
+                                tokio::time::sleep(Duration::from_millis(1)).await;
                             }
                             _ => {
                                 return Err(RpcError::io_error(format!(
@@ -643,6 +654,9 @@ impl ManagedSession {
             return true;
         }
         let notified = self.exit_notify.notified();
+        tokio::pin!(notified);
+        // Register waiter BEFORE the second state check so a concurrent `notify_waiters()` cannot be missed.
+        notified.as_mut().enable();
         if self.state() == SessionState::Exited {
             return true;
         }

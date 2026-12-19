@@ -431,6 +431,7 @@ impl HolderBackend {
     }
 
     /// Direct spawn helper for interactive PTY, sign-in, or ACP/app-server Pipe sessions.
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn spawn_direct(
         &self,
@@ -587,7 +588,11 @@ impl HolderBackend {
                 "Holder backend does not run Core fixture launches.".into(),
             )),
             LaunchSource::Reviewed { role, task } => {
-                if !env.review_every_tool || env.auto_mode || role.command_sha256.is_empty() {
+                if !env.review_every_tool
+                    || env.auto_mode
+                    || role.command_sha256.is_empty()
+                    || role.program.is_empty()
+                {
                     return Err(Failure::Input(crate::bot_agent_settings::ROLE_UNAVAILABLE));
                 }
                 if let Some(t) = task.as_deref() {
@@ -599,16 +604,48 @@ impl HolderBackend {
                 // Ensure built-in wrapper commands run with workspace approvals enabled for Reviewed roles.
                 if prog == current_exe
                     && let Some(sub) = args.first().map(String::as_str)
-                    && matches!(sub, "run-claude" | "run-codex" | "run-antigravity" | "run-opencode")
+                    && wrapper_program_for_subcommand(sub).is_some()
                     && !args.iter().any(|a| a == "--workspace-approvals")
                 {
                     args.push("--workspace-approvals".into());
                 }
+                // Verify resolved executable/program and command digest match `role` BEFORE
+                // stamping REVIEWED_LABEL (fail closed on any mismatch).
+                if prog == current_exe {
+                    let resolved_program = args
+                        .first()
+                        .map(String::as_str)
+                        .and_then(wrapper_program_for_subcommand);
+                    if resolved_program != Some(role.program.as_str()) {
+                        return Err(Failure::Rejected(
+                            "reviewed_command_mismatch".into(),
+                            format!(
+                                "Resolved reviewed program {resolved_program:?} does not match expected role program '{}'.",
+                                role.program
+                            ),
+                        ));
+                    }
+                } else if cfg!(not(test)) {
+                    return Err(Failure::Rejected(
+                        "reviewed_command_mismatch".into(),
+                        "Reviewed role must execute the verified workspace wrapper executable."
+                            .into(),
+                    ));
+                }
+                let resolved_command = format_argv_command(&prog, &args);
+                let actual_sha256 =
+                    crate::bot_agent_settings::ReviewedRole::command_digest(&resolved_command);
+                if actual_sha256 != role.command_sha256 {
+                    return Err(Failure::Rejected(
+                        "reviewed_command_mismatch".into(),
+                        format!(
+                            "Resolved command digest {actual_sha256} does not match expected reviewed role digest {}.",
+                            role.command_sha256
+                        ),
+                    ));
+                }
                 let mut labels = BTreeMap::new();
-                labels.insert(
-                    crate::core::REVIEWED_LABEL.into(),
-                    role.command_sha256.clone(),
-                );
+                labels.insert(crate::core::REVIEWED_LABEL.into(), actual_sha256.clone());
                 labels.insert("swarmhub.reviewed-core".into(), role.core.clone());
                 labels.insert("swarmhub.reviewed-bot".into(), role.bot.clone());
                 labels.insert("swarmhub.reviewed-program".into(), role.program.clone());
@@ -617,10 +654,7 @@ impl HolderBackend {
                 extra_env.insert("SWARMHUB_REVIEWED_CORE".into(), role.core.clone());
                 extra_env.insert("SWARMHUB_REVIEWED_BOT".into(), role.bot.clone());
                 extra_env.insert("SWARMHUB_REVIEWED_PROGRAM".into(), role.program.clone());
-                extra_env.insert(
-                    "SWARMHUB_REVIEWED_COMMAND_SHA256".into(),
-                    role.command_sha256.clone(),
-                );
+                extra_env.insert("SWARMHUB_REVIEWED_COMMAND_SHA256".into(), actual_sha256);
 
                 Ok(PreparedLaunch {
                     template: role.template.clone(),
@@ -752,8 +786,11 @@ impl HolderBackend {
         self.persist_launch(&resp.session)?;
         let mut terminal = session_info_to_terminal(&resp.session);
 
-        // Deliver initial task prompt faithfully via holder `session.input` instead of dropping it.
-        if let Some(task) = prepared.task {
+        // Deliver initial task prompt faithfully via holder `session.input` instead of dropping it,
+        // but never re-inject it on an idempotent retry (`resp.already_existed == true`).
+        if !resp.already_existed
+            && let Some(task) = prepared.task
+        {
             let cap = resp
                 .session
                 .capability
@@ -1226,14 +1263,36 @@ pub(crate) fn session_info_to_terminal(info: &SessionInfo) -> Terminal {
     )
 }
 
+fn wrapper_program_for_subcommand(sub: &str) -> Option<&'static str> {
+    match sub {
+        "run-claude" => Some("claude"),
+        "run-codex" => Some("codex"),
+        "run-antigravity" => Some("antigravity"),
+        "run-opencode" => Some("opencode"),
+        "run-gemini" => Some("gemini"),
+        _ => None,
+    }
+}
+
+fn format_argv_command(program: &str, args: &[String]) -> String {
+    let mut out = String::from(program);
+    for arg in args {
+        out.push(' ');
+        out.push_str(arg);
+    }
+    out
+}
+
 fn map_client_error(err: ClientError) -> Failure {
     match err {
+        ClientError::Io(e) if e.kind() == io::ErrorKind::PermissionDenied => Failure::Rejected(
+            "holder_permission_denied".into(),
+            format!("Refused holder socket due to security/permission check: {e}"),
+        ),
         ClientError::Io(e)
             if matches!(
                 e.kind(),
-                io::ErrorKind::NotFound
-                    | io::ErrorKind::ConnectionRefused
-                    | io::ErrorKind::PermissionDenied
+                io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
             ) =>
         {
             Failure::Unreachable
@@ -1659,13 +1718,15 @@ mod tests {
         let _ = backend.end_session(&term).await;
 
         // 2. Reviewed role launch: must reject when !review_every_tool or auto_mode == true,
-        // and faithfully propagate role + custom model + prompt when valid.
+        // and faithfully propagate role + custom model + prompt when valid and digest matches.
+        let expected_digest =
+            ReviewedRole::command_digest(&format!("/bin/sh -c {inspect_script}"));
         let role = ReviewedRole {
             core: "core-id-42".into(),
             bot: "bot-reviewed".into(),
             template: "prop-tpl".into(),
             program: "claude".into(),
-            command_sha256: "abcdef0123456789".into(),
+            command_sha256: expected_digest.clone(),
         };
         let denied = backend
             .launch_session(
@@ -1717,7 +1778,7 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(rev_term.reviewed_command(), Some("abcdef0123456789"));
+        assert_eq!(rev_term.reviewed_command(), Some(expected_digest.as_str()));
         assert!(rev_term.first_message.as_ref().is_some_and(|m| m.sent));
 
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
@@ -1735,7 +1796,11 @@ mod tests {
         assert!(rev_out.text.contains("REV_CORE=core-id-42"), "missing reviewed core: {}", rev_out.text);
         assert!(rev_out.text.contains("REV_BOT=bot-reviewed"), "missing reviewed bot: {}", rev_out.text);
         assert!(rev_out.text.contains("REV_PROG=claude"), "missing reviewed program: {}", rev_out.text);
-        assert!(rev_out.text.contains("REV_SHA=abcdef0123456789"), "missing reviewed sha: {}", rev_out.text);
+        assert!(
+            rev_out.text.contains(&format!("REV_SHA={expected_digest}")),
+            "missing reviewed sha: {}",
+            rev_out.text
+        );
 
         let _ = backend.end_session(&rev_term).await;
         let _ = shutdown.send(true);
@@ -1885,5 +1950,386 @@ mod tests {
         let _ = backend.end_session(&pty_term).await;
         let _ = backend.end_session(&pipe_term).await;
         let _ = shutdown.send(true);
+    }
+
+    #[tokio::test]
+    async fn idempotent_spawn_retry_does_not_reinject_initial_task() {
+        let (_hdir, sock, shutdown) = start_test_holder().await;
+        let (_jdir, history) = crate::bots::testing::journal(&["Idem"]);
+        let backend = HolderBackend::new(sock.clone(), 1, "ws-idem", Some(history.clone()));
+
+        let count_script = r#"
+            count=0
+            while IFS= read -r line; do
+                if [ "$line" = "STOP_NOW" ]; then
+                    break
+                fi
+                count=$((count + 1))
+                printf 'LINE_%d=%s\n' "$count" "$line"
+            done
+            printf 'TOTAL_LINES=%d\n' "$count"
+        "#;
+        backend
+            .register_template_command(
+                "idem-tpl",
+                vec!["/bin/sh".into(), "-c".into(), count_script.into()],
+            )
+            .await;
+
+        let make_env = || LaunchEnv {
+            auto_mode: false,
+            review_every_tool: false,
+            key: "lk-idem-once",
+            journal: history.file().to_str().unwrap(),
+            approval_socket: "",
+            vault_session: None,
+            model: None,
+            effort: None,
+            results: None,
+            opencode_first_task: None,
+            helper: None,
+            workspace: None,
+        };
+
+        // First spawn injects initial task once.
+        let term1 = backend
+            .launch_session(
+                "idem-agent".into(),
+                LaunchSource::Template("idem-tpl".into(), "first-only-prompt".into()),
+                make_env(),
+            )
+            .await
+            .unwrap();
+        assert!(term1.first_message.as_ref().is_some_and(|m| m.sent));
+
+        // Idempotent retry with the same launch_key must return the same session WITHOUT re-injecting the prompt.
+        let term2 = backend
+            .launch_session(
+                "idem-agent".into(),
+                LaunchSource::Template("idem-tpl".into(), "first-only-prompt".into()),
+                make_env(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(term2.address, term1.address);
+        assert_eq!(term2.created_ms, term1.created_ms);
+        assert!(
+            term2.first_message.is_none(),
+            "idempotent retry should not re-inject initial task"
+        );
+
+        // Send STOP_NOW directly via holder client and verify only 1 prompt line was received.
+        let cap = backend.cached_capability(&term1.address).await.unwrap();
+        let mut hclient = HolderClient::connect(&sock, "idem-check", Some(1))
+            .await
+            .unwrap();
+        hclient
+            .send_input(&term1.address, &cap, b"STOP_NOW\r")
+            .await
+            .unwrap();
+        hclient.detach().await.unwrap();
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let obs = loop {
+            let obs = backend.observe(&term1).await.unwrap();
+            if obs.text.contains("TOTAL_LINES=") {
+                break obs;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for TOTAL_LINES: {:?}",
+                obs.text
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        };
+        assert!(
+            obs.text.contains("LINE_1=first-only-prompt"),
+            "missing first prompt line: {}",
+            obs.text
+        );
+        assert!(
+            obs.text.contains("TOTAL_LINES=1"),
+            "expected exactly 1 prompt line (no duplicate injection), got: {}",
+            obs.text
+        );
+        assert!(
+            !obs.text.contains("LINE_2="),
+            "unexpected duplicate prompt injection: {}",
+            obs.text
+        );
+
+        let _ = backend.end_session(&term1).await;
+        let _ = shutdown.send(true);
+    }
+
+    #[tokio::test]
+    async fn reviewed_role_refuses_hash_or_program_mismatch_and_supports_run_gemini() {
+        use crate::bot_agent_settings::ReviewedRole;
+
+        let dir = tempfile::tempdir().unwrap();
+        let (_jdir, history) = crate::bots::testing::journal(&["RevCheck"]);
+        let backend = HolderBackend::new(
+            dir.path().join("unused-holder.sock"),
+            1,
+            "ws-revcheck",
+            Some(history.clone()),
+        );
+        let env = LaunchEnv {
+            auto_mode: false,
+            review_every_tool: true,
+            key: "lk-rev-check",
+            journal: history.file().to_str().unwrap(),
+            approval_socket: "",
+            vault_session: None,
+            model: None,
+            effort: None,
+            results: None,
+            opencode_first_task: None,
+            helper: None,
+            workspace: None,
+        };
+
+        let current_exe = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.into_os_string().into_string().ok())
+            .unwrap_or_else(|| "swarmhub-herdr".into());
+
+        // 1. run-gemini receives --workspace-approvals and succeeds when program + sha256 match.
+        let gemini_cmd = format!("{current_exe} run-gemini --workspace-approvals");
+        let gemini_sha = ReviewedRole::command_digest(&gemini_cmd);
+        let gemini_role = ReviewedRole {
+            core: "core-1".into(),
+            bot: "bot-gemini".into(),
+            template: "swarmhub-gemini".into(),
+            program: "gemini".into(),
+            command_sha256: gemini_sha.clone(),
+        };
+        let prepared = backend
+            .resolve_command(
+                &LaunchSource::Reviewed {
+                    role: gemini_role.clone(),
+                    task: Some("check gemini".into()),
+                },
+                &env,
+            )
+            .await
+            .expect("matching run-gemini reviewed role should resolve");
+        assert_eq!(prepared.program, current_exe);
+        assert_eq!(
+            prepared.args,
+            vec!["run-gemini".to_owned(), "--workspace-approvals".to_owned()]
+        );
+        assert_eq!(
+            prepared
+                .extra_labels
+                .get(crate::core::REVIEWED_LABEL)
+                .map(String::as_str),
+            Some(gemini_sha.as_str())
+        );
+
+        // 2. Wrong command_sha256 must fail closed (refused, never stamped).
+        let bad_sha_role = ReviewedRole {
+            command_sha256: "0".repeat(64),
+            ..gemini_role.clone()
+        };
+        let bad_sha_res = backend
+            .resolve_command(
+                &LaunchSource::Reviewed {
+                    role: bad_sha_role,
+                    task: None,
+                },
+                &env,
+            )
+            .await;
+        assert!(
+            matches!(bad_sha_res, Err(Failure::Rejected(ref code, _)) if code == "reviewed_command_mismatch"),
+            "expected reviewed_command_mismatch for bad sha256, got {:?}",
+            bad_sha_res.err()
+        );
+
+        // 3. Digest computed WITHOUT --workspace-approvals must also fail closed.
+        let no_approvals_sha = ReviewedRole::command_digest(&format!("{current_exe} run-gemini"));
+        let stale_role = ReviewedRole {
+            command_sha256: no_approvals_sha,
+            ..gemini_role.clone()
+        };
+        let stale_res = backend
+            .resolve_command(
+                &LaunchSource::Reviewed {
+                    role: stale_role,
+                    task: None,
+                },
+                &env,
+            )
+            .await;
+        assert!(
+            matches!(stale_res, Err(Failure::Rejected(ref code, _)) if code == "reviewed_command_mismatch"),
+            "expected reviewed_command_mismatch for digest missing --workspace-approvals, got {:?}",
+            stale_res.err()
+        );
+
+        // 4. Program mismatch (template resolves to run-gemini, role.program says claude) must fail closed.
+        let bad_prog_role = ReviewedRole {
+            program: "claude".into(),
+            ..gemini_role
+        };
+        let bad_prog_res = backend
+            .resolve_command(
+                &LaunchSource::Reviewed {
+                    role: bad_prog_role,
+                    task: None,
+                },
+                &env,
+            )
+            .await;
+        assert!(
+            matches!(bad_prog_res, Err(Failure::Rejected(ref code, _)) if code == "reviewed_command_mismatch"),
+            "expected reviewed_command_mismatch for program mismatch, got {:?}",
+            bad_prog_res.err()
+        );
+    }
+
+    #[tokio::test]
+    async fn observe_handles_over_1mib_spooled_pipe_events_without_dropping_socket() {
+        let (_hdir, sock, shutdown) = start_test_holder().await;
+        let (_jdir, history) = crate::bots::testing::journal(&["LargeSpool"]);
+        let backend = HolderBackend::new(sock.clone(), 2, "ws-large-spool", Some(history.clone()));
+
+        let mut hclient = HolderClient::connect(&sock, "spool-setup", Some(1))
+            .await
+            .unwrap();
+        let spawned = hclient
+            .spawn(&SpawnRequest {
+                launch_key: "lk-large-spool-1".into(),
+                program: "/bin/sleep".into(),
+                args: vec!["15".into()],
+                cwd: None,
+                env: BTreeMap::new(),
+                clear_env: false,
+                mode: SessionMode::Pipe,
+                labels: BTreeMap::from([("swarmhub.name".into(), "large-spool".into())]),
+                pty_ring_bytes: None,
+                spool_max_events: Some(4096),
+                spool_max_bytes: Some(crate::holder::protocol::MAX_SPOOL_BYTES),
+            })
+            .await
+            .unwrap();
+        let sid = spawned.session.session_id.clone();
+        let cap = spawned.session.capability.clone().unwrap();
+
+        // Push > 1.2 MiB of structured events (32 * 40 KiB = 1.28 MiB > MAX_FRAME_BYTES = 1 MiB).
+        let big_payload = "E".repeat(40 * 1024);
+        for i in 0..32u32 {
+            hclient
+                .push_event(&sid, &cap, "bulk", json!({ "idx": i, "data": big_payload }))
+                .await
+                .unwrap();
+        }
+
+        // Verify direct replay_events pages cleanly across batches on the SAME socket without dropping it.
+        let batch1 = hclient
+            .replay_events(&sid, 0, Some(MAX_REPLAY_LIMIT))
+            .await
+            .expect("first replay_events batch must fit under MAX_FRAME_BYTES");
+        assert!(batch1.truncated, "expected byte-budget truncation on batch1");
+        assert!(!batch1.events.is_empty());
+        assert!(batch1.next_seq < batch1.latest_seq);
+
+        let batch2 = hclient
+            .replay_events(&sid, batch1.next_seq, Some(MAX_REPLAY_LIMIT))
+            .await
+            .expect("second replay_events batch must succeed on the same connection");
+        assert!(!batch2.events.is_empty());
+        assert_eq!(batch2.next_seq, batch2.latest_seq);
+        assert!(!batch2.truncated);
+        hclient.detach().await.unwrap();
+
+        // Confirm HolderBackend::observe() succeeds cleanly (no socket drop / protocol error)
+        // and reports incomplete because the replay batch was truncated by the frame budget.
+        backend.recover_startup().await.unwrap();
+        let term = backend
+            .get(&sid, spawned.session.created_ms)
+            .await
+            .unwrap();
+        let obs = backend
+            .observe(&term)
+            .await
+            .expect("observe() must succeed on >1 MiB spooled pipe events");
+        assert!(!obs.text.is_empty());
+        assert!(!obs.is_complete());
+
+        let _ = backend.end_session(&term).await;
+        let _ = shutdown.send(true);
+    }
+
+    #[tokio::test]
+    async fn permission_denied_is_surfaced_and_never_masked_as_fallback() {
+        use std::os::unix::fs::PermissionsExt;
+
+        // 1. Direct unit check on map_client_error.
+        let mapped = map_client_error(ClientError::Io(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "unsafe socket permissions",
+        )));
+        assert!(
+            matches!(mapped, Failure::Rejected(ref code, _) if code == "holder_permission_denied"),
+            "PermissionDenied must map to non-fallback Rejection, got {mapped:?}"
+        );
+
+        // 2. End-to-end launch_with_canary with strict=false against a symlinked/unsafe socket
+        //    must fail closed with holder_permission_denied and NEVER fall back to Core.
+        let dir = tempfile::Builder::new()
+            .prefix("shld-perm-")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let unsafe_dir = dir.path().join("open");
+        fs::create_dir(&unsafe_dir).unwrap();
+        fs::set_permissions(&unsafe_dir, fs::Permissions::from_mode(0o755)).unwrap();
+        let unsafe_sock = unsafe_dir.join("h.sock");
+        // Bind raw unix listener in 0755 dir so verify_socket_permissions returns PermissionDenied.
+        let _raw_listener = std::os::unix::net::UnixListener::bind(&unsafe_sock).unwrap();
+
+        let (_jdir, history) = crate::bots::testing::journal(&["PermBot"]);
+        let backend = HolderBackend::new(unsafe_sock, 1, "ws-perm", Some(history.clone()));
+        backend
+            .register_template_command("perm-tpl", vec!["/bin/true".into()])
+            .await;
+        let core = Core(dir.path().join("unused-core.sock"));
+        let res = backend
+            .launch_with_canary(
+                &core,
+                BotSessionBackend {
+                    session_backend: SessionBackendKind::Holder,
+                    strict: false,
+                },
+                Some("perm-bot"),
+                "perm-bot".into(),
+                LaunchSource::Warm("perm-tpl".into()),
+                LaunchEnv {
+                    auto_mode: false,
+                    review_every_tool: false,
+                    key: "lk-perm-1",
+                    journal: history.file().to_str().unwrap(),
+                    approval_socket: "",
+                    vault_session: None,
+                    model: None,
+                    effort: None,
+                    results: None,
+                    opencode_first_task: None,
+                    helper: None,
+                    workspace: None,
+                },
+            )
+            .await;
+        assert!(
+            matches!(res, Err(Failure::Rejected(ref code, _)) if code == "holder_permission_denied"),
+            "expected holder_permission_denied refusal without fallback, got {:?}",
+            res.err()
+        );
+        assert_eq!(
+            backend.fallback_count(),
+            0,
+            "PermissionDenied must never increment fallback_to_core_count"
+        );
     }
 }

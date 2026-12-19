@@ -69,12 +69,15 @@ pub(crate) fn verify_private_dir(dir: &Path, expected_uid: u32) -> io::Result<()
 /// Verify that `socket_path` is a real Unix socket (not a symlink) inside a
 /// private 0700 directory, owned by `expected_uid`, with exact mode `0600`.
 pub(crate) fn verify_socket_permissions(socket_path: &Path, expected_uid: u32) -> io::Result<()> {
+    // Stat the socket path first without following symlinks so a genuinely missing socket
+    // surfaces `NotFound` (unreachable) instead of being misreported as a parent-dir
+    // permission error, while any existing socket/file/symlink enforces full 0700+0600 checks.
+    let meta = fs::symlink_metadata(socket_path)?;
     let parent = socket_path.parent().ok_or_else(|| {
         io::Error::new(io::ErrorKind::InvalidInput, "socket path must have a parent directory")
     })?;
     verify_private_dir(parent, expected_uid)?;
 
-    let meta = fs::symlink_metadata(socket_path)?;
     if !meta.file_type().is_socket() {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,

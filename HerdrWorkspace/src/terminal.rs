@@ -31,7 +31,7 @@ const RESIZE: u8 = 3;
 const FOCUS: u8 = 4;
 const MAX_FRAME: usize = 16 * 1024 * 1024;
 const WINDOW: u32 = 256 * 1024;
-const WS_INPUT_LIMIT: usize = 64 * 1024;
+const WS_INPUT_LIMIT: usize = 1024 * 1024;
 
 pub fn routes() -> Router<Workspace> {
     Router::new()
@@ -378,8 +378,6 @@ async fn session_holder(
     connect: Connect,
     mut ws: WebSocket,
 ) {
-    use crate::holder::protocol::{EventKind, ServerStreamFrame};
-
     let holder = crate::sessions::holder_for(&w.history);
     let attached = timeout(
         Duration::from_secs(8),
@@ -425,13 +423,21 @@ async fn session_holder(
     let credit_notify = tokio::sync::Notify::new();
 
     let inbound = async {
+        use crate::holder::protocol::MAX_INPUT_BYTES;
         while let Some(Ok(message)) = input.next().await {
             match message {
                 Message::Binary(bytes) if !bytes.is_empty() => {
                     if connect.observe {
                         break;
                     }
-                    if h_writer.send_input(&bytes).await.is_err() {
+                    let mut failed = false;
+                    for chunk in bytes.chunks(MAX_INPUT_BYTES) {
+                        if h_writer.send_input(chunk).await.is_err() {
+                            failed = true;
+                            break;
+                        }
+                    }
+                    if failed {
                         break;
                     }
                 }
@@ -573,8 +579,11 @@ async fn send_credited_binary(
     let mut offset = 0usize;
     while offset < payload.len() {
         let chunk_len = loop {
-            // Register notification BEFORE inspecting `uncredited` so we never miss a credit wakeup.
+            // Pin and enable the waiter BEFORE inspecting `uncredited` so a concurrent
+            // `credit_notify.notify_waiters()` can never be lost.
             let notified = credit_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             let current = uncredited.load(Ordering::Acquire);
             let avail = WINDOW.saturating_sub(current) as usize;
             if avail > 0 {
@@ -1132,6 +1141,152 @@ mod holder_attach_tests {
         assert!(
             end_msg.contains("exit code 42"),
             "expected exit code 42 in end notice, got {end_msg:?}"
+        );
+
+        let _ = ws.close(None).await;
+        let _ = backend.end_session(&term).await;
+        srv.abort();
+        let _ = htx.send(true);
+    }
+
+    #[tokio::test]
+    async fn websocket_attach_chunks_large_binary_input_exceeding_max_input_bytes() {
+        use crate::holder::protocol::MAX_INPUT_BYTES;
+
+        let hdir = tempfile::Builder::new()
+            .prefix("shld-ws-in-")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let hsock = hdir.path().join("st").join("h.sock");
+        let hlistener = bind_private_socket(&hsock).unwrap();
+        let hserver = HolderServer::new(HolderConfig::default()).unwrap();
+        let (htx, hrx) = watch::channel(false);
+        tokio::spawn(async move {
+            let _ = hserver.serve(hlistener, hrx).await;
+        });
+
+        let payload_len = MAX_INPUT_BYTES + 45_056; // 300 KiB > 256 KiB
+        let (_jdir, history) = crate::bots::testing::journal(&["Main"]);
+        let backend = HolderBackend::new(hsock.clone(), 1, "ws-large-in", Some(history.clone()));
+        let term = backend
+            .spawn_direct(
+                "ws-large-in".into(),
+                "lk-ws-large-in-1".into(),
+                "/bin/sh".into(),
+                vec![
+                    "-c".into(),
+                    format!(
+                        "stty raw -echo; printf 'RAW_READY\\n'; bytes=$(head -c {payload_len} | wc -c | tr -d ' '); printf 'GOT_BYTES:%s\\n' \"$bytes\"; sleep 2"
+                    ),
+                ],
+                None,
+                BTreeMap::new(),
+                SessionMode::Pty { cols: 80, rows: 24 },
+                BTreeMap::new(),
+            )
+            .await
+            .unwrap();
+        set_holder_for_test(&history, backend.clone());
+
+        let core_sock = hdir.path().join("unused-core.sock");
+        let mut w = crate::steer_turn_tests::test_workspace(core_sock, history);
+        w.token = "d".repeat(64);
+        let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = tcp.local_addr().unwrap().port();
+        w.port = port;
+        let app = routes().with_state(w.clone());
+        let srv = tokio::spawn(async move { axum::serve(tcp, app).await.unwrap() });
+
+        let url = format!(
+            "ws://127.0.0.1:{port}/attach/{}/{}",
+            term.address, term.created_ms
+        );
+        let mut req = url.into_client_request().unwrap();
+        req.headers_mut()
+            .insert("Origin", format!("http://127.0.0.1:{port}").parse().unwrap());
+        let (mut ws, _) = tokio_tungstenite::connect_async(req).await.unwrap();
+        ws.send(WsMsg::Text(
+            json!({
+                "observe": false,
+                "token": w.token,
+                "cols": 80,
+                "rows": 24,
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+
+        let ready = timeout(Duration::from_secs(5), ws.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let ready_json: Value = serde_json::from_str(ready.to_text().unwrap()).unwrap();
+        assert_eq!(ready_json["type"], "ready");
+
+        // Wait until the PTY switches to raw -echo before sending the >256 KiB paste.
+        let mut collected = String::new();
+        let ready_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while !collected.contains("RAW_READY") && tokio::time::Instant::now() < ready_deadline {
+            let msg = timeout(Duration::from_secs(2), ws.next())
+                .await
+                .expect("timed out waiting for RAW_READY")
+                .expect("ws closed before RAW_READY")
+                .unwrap();
+            if let WsMsg::Binary(bytes) = msg {
+                collected.push_str(&String::from_utf8_lossy(&bytes));
+                ws.send(WsMsg::Text(
+                    json!({"type": "credit", "bytes": bytes.len() as u32})
+                        .to_string()
+                        .into(),
+                ))
+                .await
+                .unwrap();
+            }
+        }
+        assert!(collected.contains("RAW_READY"), "missing RAW_READY: {collected:?}");
+
+        // Send a single >256 KiB binary WebSocket message; session_holder must chunk it cleanly.
+        let large_paste = vec![b'P'; payload_len];
+        ws.send(WsMsg::Binary(large_paste.into())).await.unwrap();
+
+        let expected = format!("GOT_BYTES:{payload_len}");
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while tokio::time::Instant::now() < deadline {
+            let msg = timeout(Duration::from_secs(8), ws.next())
+                .await
+                .expect("timed out waiting for chunked input echo")
+                .expect("ws closed early")
+                .unwrap();
+            match msg {
+                WsMsg::Binary(bytes) => {
+                    collected.push_str(&String::from_utf8_lossy(&bytes));
+                    ws.send(WsMsg::Text(
+                        json!({"type": "credit", "bytes": bytes.len() as u32})
+                            .to_string()
+                            .into(),
+                    ))
+                    .await
+                    .unwrap();
+                    if collected.contains(&expected) {
+                        break;
+                    }
+                }
+                WsMsg::Text(text) => {
+                    let v: Value = serde_json::from_str(&text).unwrap();
+                    if v["type"] == "end" {
+                        break;
+                    }
+                    panic!("unexpected text frame during >256 KiB input: {text}");
+                }
+                _ => {}
+            }
+        }
+        assert!(
+            collected.contains(&expected),
+            "expected {expected:?} in output, got {collected:?}"
         );
 
         let _ = ws.close(None).await;

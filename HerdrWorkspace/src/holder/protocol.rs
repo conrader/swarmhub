@@ -35,6 +35,9 @@ pub(crate) const DEFAULT_PTY_READ_MAX_BYTES: usize = 64 * 1024;
 pub(crate) const MAX_PTY_READ_BYTES: usize = 512 * 1024;
 pub(crate) const DEFAULT_REPLAY_LIMIT: usize = 256;
 pub(crate) const MAX_REPLAY_LIMIT: usize = 4096;
+/// Conservative serialized byte budget for a single `session.replay_events` response batch,
+/// leaving generous headroom below `MAX_FRAME_BYTES` (1 MiB) for the JSON-RPC envelope.
+pub(crate) const MAX_REPLAY_RESPONSE_BYTES: usize = 768 * 1024;
 
 /// Supported protocol range advertised by a holder server or client.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -603,30 +606,32 @@ pub(crate) enum ClientStreamFrame {
     Detach,
 }
 
-/// Read one newline-delimited frame without allocating past `max_bytes`.
+/// Read one newline-delimited frame without allocating past `max_bytes` of payload.
 /// Returns `Ok(None)` on clean EOF before any bytes are read.
 pub(crate) async fn read_frame_line<R: AsyncRead + Unpin>(
     reader: &mut BufReader<R>,
     max_bytes: usize,
 ) -> io::Result<Option<String>> {
     let mut buf = Vec::new();
-    let limit = max_bytes.saturating_add(1) as u64;
+    // Allow up to 2 extra bytes for the trailing `\n` (or `\r\n`) delimiter so a payload
+    // of exact length `max_bytes` written by `write_frame` is always accepted.
+    let limit = max_bytes.saturating_add(2) as u64;
     let mut limited = reader.take(limit);
     let n = limited.read_until(b'\n', &mut buf).await?;
     if n == 0 {
         return Ok(None);
-    }
-    if buf.len() > max_bytes {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("frame exceeds {max_bytes} bytes"),
-        ));
     }
     if buf.last() == Some(&b'\n') {
         buf.pop();
         if buf.last() == Some(&b'\r') {
             buf.pop();
         }
+    }
+    if buf.len() > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("frame exceeds {max_bytes} bytes"),
+        ));
     }
     let text = String::from_utf8(buf)
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "frame is not valid UTF-8"))?;

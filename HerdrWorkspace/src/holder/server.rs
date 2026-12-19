@@ -7,7 +7,8 @@ use super::{
     protocol::{
         AttachRequest, AttachResponse, ClientStreamFrame, DEFAULT_PTY_READ_MAX_BYTES,
         DEFAULT_REPLAY_LIMIT, GetRequest, HelloRequest, HelloResponse, ListResponse,
-        MAX_FRAME_BYTES, MAX_INPUT_BYTES, MAX_PTY_READ_BYTES, MAX_REPLAY_LIMIT, ProtocolRange,
+        MAX_FRAME_BYTES, MAX_INPUT_BYTES, MAX_PTY_READ_BYTES, MAX_REPLAY_LIMIT,
+        MAX_REPLAY_RESPONSE_BYTES, ProtocolRange,
         PushEventRequest, PushEventResponse, ReadPtyRequest, ReadPtyResponse, ReapRequest,
         ReapResponse, ReplayEventsRequest, ReplayEventsResponse, ResizeRequest, ResizeResponse,
         RpcError, RpcRequest, RpcResponse, SendInputRequest, SendInputResponse, ServerStreamFrame,
@@ -428,7 +429,11 @@ impl HolderServer {
                     .limit
                     .unwrap_or(DEFAULT_REPLAY_LIMIT)
                     .clamp(1, MAX_REPLAY_LIMIT);
-                let replay = session.replay_events(req.after_seq, limit);
+                let replay = session.replay_events_budgeted(
+                    req.after_seq,
+                    limit,
+                    MAX_REPLAY_RESPONSE_BYTES,
+                );
                 let resp = ReplayEventsResponse {
                     session_id: req.session_id,
                     events: replay.events,
@@ -438,7 +443,15 @@ impl HolderServer {
                     gap_events: replay.gap_events,
                     truncated: replay.truncated,
                 };
-                Ok(serde_json::to_value(resp).unwrap_or(Value::Null))
+                let value = serde_json::to_value(&resp).unwrap_or(Value::Null);
+                let encoded_len = serde_json::to_vec(&value).map_or(usize::MAX, |v| v.len());
+                // Leave headroom for the JSON-RPC response envelope so `write_frame` never drops the socket.
+                if encoded_len > MAX_FRAME_BYTES.saturating_sub(512) {
+                    return Err(RpcError::internal(format!(
+                        "single replayed event exceeds maximum frame size ({MAX_FRAME_BYTES} bytes)"
+                    )));
+                }
+                Ok(value)
             }
             "session.input" => {
                 self.is_active_writer(conn_writer_epoch).await?;

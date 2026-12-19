@@ -198,6 +198,18 @@ impl EventSpool {
     /// Replay up to `limit` events with `seq > after_seq`.
     /// Reports an explicit gap whenever `after_seq + 1` precedes the oldest retained sequence.
     pub(crate) fn replay_from(&self, after_seq: u64, limit: usize) -> SpoolReplay {
+        self.replay_from_budgeted(after_seq, limit, usize::MAX)
+    }
+
+    /// Replay up to `limit` events with `seq > after_seq`, stopping once adding another
+    /// serialized event would exceed `max_bytes` (always returning at least 1 event if available).
+    /// Sets `truncated = true` whenever a gap occurred or the batch stopped due to `max_bytes`.
+    pub(crate) fn replay_from_budgeted(
+        &self,
+        after_seq: u64,
+        limit: usize,
+        max_bytes: usize,
+    ) -> SpoolReplay {
         let latest = self.latest_seq();
         let earliest = self.earliest_seq();
         if self.entries.is_empty() {
@@ -222,18 +234,26 @@ impl EventSpool {
             };
         }
         let wanted = after_seq.saturating_add(1);
-        let (gap_events, truncated) = if wanted < earliest {
+        let (gap_events, mut truncated) = if wanted < earliest {
             (earliest - wanted, true)
         } else {
             (0, false)
         };
-        let events: Vec<SpooledEvent> = self
-            .entries
-            .iter()
-            .filter(|(ev, _)| ev.seq > after_seq)
-            .take(limit)
-            .map(|(ev, _)| ev.clone())
-            .collect();
+        let mut events = Vec::new();
+        let mut used_bytes = 0usize;
+        for (ev, ev_bytes) in self.entries.iter().filter(|(ev, _)| ev.seq > after_seq) {
+            if events.len() >= limit {
+                break;
+            }
+            // Account for the comma separator in the JSON array (`+ 1` per entry).
+            let entry_cost = ev_bytes.saturating_add(1);
+            if !events.is_empty() && used_bytes.saturating_add(entry_cost) > max_bytes {
+                truncated = true;
+                break;
+            }
+            used_bytes = used_bytes.saturating_add(entry_cost);
+            events.push(ev.clone());
+        }
         let next_seq = events
             .last()
             .map_or(after_seq.max(earliest.saturating_sub(1)), |ev| ev.seq);

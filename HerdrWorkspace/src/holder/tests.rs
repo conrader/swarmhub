@@ -1190,3 +1190,95 @@ async fn attach_stream_frame_reading_survives_concurrent_pty_burst_and_split_wri
     ctl.detach().await.unwrap();
     holder.stop().await;
 }
+
+#[tokio::test]
+async fn frame_roundtrip_accepts_exact_max_frame_bytes_and_rejects_one_byte_over() {
+    use super::protocol::{MAX_FRAME_BYTES, read_frame_line, write_frame};
+    use tokio::io::{AsyncWriteExt, BufReader};
+
+    // Build a JSON string payload whose exact serialized length is MAX_FRAME_BYTES.
+    // serde_json serializes a plain ASCII string as `"` + chars + `"` (overhead = 2 bytes).
+    let exact_str = "x".repeat(MAX_FRAME_BYTES - 2);
+    let exact_bytes = serde_json::to_vec(&exact_str).unwrap();
+    assert_eq!(exact_bytes.len(), MAX_FRAME_BYTES);
+
+    let (mut client_w, server_r) = tokio::io::duplex(MAX_FRAME_BYTES + 1024);
+    let exact_clone = exact_str.clone();
+    let writer = tokio::spawn(async move {
+        write_frame(&mut client_w, &exact_clone).await.unwrap();
+        // Follow immediately with a small second frame to confirm framing stays aligned.
+        write_frame(&mut client_w, &"ok").await.unwrap();
+        client_w.shutdown().await.unwrap();
+    });
+
+    let mut reader = BufReader::new(server_r);
+    let line1 = read_frame_line(&mut reader, MAX_FRAME_BYTES)
+        .await
+        .expect("exact MAX_FRAME_BYTES payload written by write_frame must be accepted")
+        .expect("expected first frame");
+    assert_eq!(line1.len(), MAX_FRAME_BYTES);
+    let decoded1: String = serde_json::from_str(&line1).unwrap();
+    assert_eq!(decoded1, exact_str);
+
+    let line2 = read_frame_line(&mut reader, MAX_FRAME_BYTES)
+        .await
+        .expect("second frame after exact boundary frame must parse cleanly")
+        .expect("expected second frame");
+    assert_eq!(line2, "\"ok\"");
+    assert_eq!(
+        read_frame_line(&mut reader, MAX_FRAME_BYTES).await.unwrap(),
+        None
+    );
+    writer.await.unwrap();
+
+    // MAX_FRAME_BYTES + 1 must be rejected by both write_frame and read_frame_line.
+    let over_str = "y".repeat(MAX_FRAME_BYTES - 1);
+    assert_eq!(
+        serde_json::to_vec(&over_str).unwrap().len(),
+        MAX_FRAME_BYTES + 1
+    );
+    let mut sink = Vec::new();
+    let write_err = write_frame(&mut sink, &over_str).await.unwrap_err();
+    assert_eq!(write_err.kind(), std::io::ErrorKind::InvalidData);
+
+    let mut raw_over = vec![b'z'; MAX_FRAME_BYTES + 1];
+    raw_over.push(b'\n');
+    let mut over_reader = BufReader::new(&raw_over[..]);
+    let read_err = read_frame_line(&mut over_reader, MAX_FRAME_BYTES)
+        .await
+        .unwrap_err();
+    assert_eq!(read_err.kind(), std::io::ErrorKind::InvalidData);
+}
+
+#[test]
+fn event_spool_budgeted_replay_caps_batch_and_returns_at_least_one_event() {
+    let mut spool = EventSpool::new(32, 1024 * 1024);
+    let e1 = spool.push(
+        EventKind::StructuredFrame {
+            stream: "s".into(),
+            payload: json!("a".repeat(500)),
+        },
+        1,
+    );
+    let e2 = spool.push(
+        EventKind::StructuredFrame {
+            stream: "s".into(),
+            payload: json!("b".repeat(500)),
+        },
+        2,
+    );
+    // Budget smaller than a single event: must still return at least 1 event and set truncated=true
+    // because e2 could not fit.
+    let r1 = spool.replay_from_budgeted(0, 32, 100);
+    assert_eq!(r1.events.len(), 1);
+    assert_eq!(r1.events[0].seq, e1.seq);
+    assert_eq!(r1.next_seq, e1.seq);
+    assert!(r1.truncated);
+
+    // Next batch returns the final event cleanly with truncated=false.
+    let r2 = spool.replay_from_budgeted(r1.next_seq, 32, 100);
+    assert_eq!(r2.events.len(), 1);
+    assert_eq!(r2.events[0].seq, e2.seq);
+    assert_eq!(r2.next_seq, e2.seq);
+    assert!(!r2.truncated);
+}
