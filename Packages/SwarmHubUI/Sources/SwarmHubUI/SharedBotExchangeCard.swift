@@ -128,7 +128,7 @@ public struct SharedBotExchangeCard<AvatarContent: View>: View {
     public let summary: String
     public let summaries: [String]
     public let bodyText: String
-    public let styledBody: AttributedString?
+    public let styledBody: (() -> AttributedString)?
     public let accessibilityHeaderLabel: String
     public let senderColor: Color?
     public let receiverColor: Color?
@@ -147,7 +147,7 @@ public struct SharedBotExchangeCard<AvatarContent: View>: View {
         summary: String,
         summaries: [String],
         bodyText: String,
-        styledBody: AttributedString? = nil,
+        styledBody: (() -> AttributedString)? = nil,
         accessibilityHeaderLabel: String,
         senderColor: Color? = nil,
         receiverColor: Color? = nil,
@@ -178,7 +178,7 @@ public struct SharedBotExchangeCard<AvatarContent: View>: View {
         let card = VStack(alignment: .leading, spacing: 0) {
             toggleButton
             if isOpen, !bodyText.isEmpty {
-                Text(styledBody ?? SharedBotExchangeCopy.styledBody(bodyText))
+                Text(styledBody?() ?? SharedBotExchangeCopy.styledBody(bodyText))
                     .font(.callout)
                     .lineSpacing(2)
                     .foregroundStyle(.primary)
@@ -229,6 +229,7 @@ public struct SharedBotExchangeCard<AvatarContent: View>: View {
             .frame(maxWidth: .infinity, alignment: .leading)
         } else {
             card
+                .frame(maxWidth: .infinity, alignment: .leading)
         }
     }
 

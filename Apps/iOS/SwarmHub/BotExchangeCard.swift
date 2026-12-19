@@ -505,7 +505,7 @@ struct BotExchangeCardView: View, Equatable {
             summary: info.summary,
             summaries: info.summaries,
             bodyText: info.body,
-            styledBody: TranscriptRenderCache.inlineMarkdown(info.body),
+            styledBody: { TranscriptRenderCache.inlineMarkdown(info.body) },
             accessibilityHeaderLabel: info.accessibilityHeaderLabel,
             senderColor: senderInk,
             receiverColor: receiverInk,

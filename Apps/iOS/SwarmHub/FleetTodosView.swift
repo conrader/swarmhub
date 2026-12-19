@@ -62,7 +62,8 @@ struct FleetTodosView: View {
                         SharedTodoSectionHeader(
                             title: section.statusLabel,
                             count: section.items.count,
-                            symbol: section.symbolName
+                            symbol: section.symbolName,
+                            listSectionStyle: true
                         )
                     }
                 }

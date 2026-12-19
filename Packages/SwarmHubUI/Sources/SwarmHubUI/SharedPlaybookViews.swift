@@ -264,7 +264,8 @@ public struct SharedPlaybookRowView<Trailing: View, Footer: View>: View {
                     .lineLimit(bodyPreviewLineLimit)
             }
 
-            if showKeywordPills {
+            // Never nest a horizontal ScrollView inside a Button; fall back to non-scrolling summary when onSelect is set.
+            if showKeywordPills, onSelect == nil {
                 if !showSlug && playbook.isStandingRule {
                     HStack(spacing: 8) {
                         SharedPlaybookTriggerPills(

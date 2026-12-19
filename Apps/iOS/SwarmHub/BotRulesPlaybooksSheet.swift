@@ -165,7 +165,7 @@ struct BotRulesPlaybooksSheet: View {
             showSlug: false,
             showStatusPill: false,
             bodyPreviewLineLimit: 2,
-            showKeywordPills: true,
+            showKeywordPills: false,
             onSelect: {
                 editor = EditorTarget(playbook: item, defaultAlways: item.isStandingRule)
             },

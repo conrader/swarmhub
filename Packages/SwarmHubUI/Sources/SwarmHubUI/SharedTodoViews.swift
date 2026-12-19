@@ -160,35 +160,54 @@ public struct SharedTodoSectionHeader: View {
     public let tint: Color?
     public let compact: Bool
 
+    public let listSectionStyle: Bool
+
     public init(
         title: String,
         count: Int,
         symbol: String,
         tint: Color? = nil,
-        compact: Bool = false
+        compact: Bool = false,
+        listSectionStyle: Bool = false
     ) {
         self.title = title
         self.count = count
         self.symbol = symbol
         self.tint = tint
         self.compact = compact
+        self.listSectionStyle = listSectionStyle
     }
 
     public var body: some View {
-        HStack(spacing: compact ? 5 : 6) {
-            Image(systemName: symbol)
-                .font(compact ? .caption2.weight(.semibold) : .callout.weight(.semibold))
-                .foregroundStyle(tint ?? .secondary)
-                .accessibilityHidden(true)
-            Text(title)
-                .font(compact ? .caption.weight(.semibold) : .headline)
-                .foregroundStyle(tint.map { AnyShapeStyle($0) } ?? AnyShapeStyle(.primary))
-            Text("\(count)")
-                .font(compact ? .caption2.monospacedDigit() : .callout.monospacedDigit())
-                .foregroundStyle(countStyle)
+        if listSectionStyle {
+            HStack(spacing: 5) {
+                Image(systemName: symbol)
+                    .foregroundStyle(tint ?? .secondary)
+                    .accessibilityHidden(true)
+                Text(title)
+                    .foregroundStyle(tint.map { AnyShapeStyle($0) } ?? AnyShapeStyle(.secondary))
+                Text("\(count)")
+                    .monospacedDigit()
+                    .foregroundStyle(countStyle)
+            }
+            .accessibilityElement(children: .combine)
+            .accessibilityAddTraits(.isHeader)
+        } else {
+            HStack(spacing: compact ? 5 : 6) {
+                Image(systemName: symbol)
+                    .font(compact ? .caption2.weight(.semibold) : .callout.weight(.semibold))
+                    .foregroundStyle(tint ?? .secondary)
+                    .accessibilityHidden(true)
+                Text(title)
+                    .font(compact ? .caption.weight(.semibold) : .headline)
+                    .foregroundStyle(tint.map { AnyShapeStyle($0) } ?? AnyShapeStyle(.primary))
+                Text("\(count)")
+                    .font(compact ? .caption2.monospacedDigit() : .callout.monospacedDigit())
+                    .foregroundStyle(countStyle)
+            }
+            .accessibilityElement(children: .combine)
+            .accessibilityAddTraits(.isHeader)
         }
-        .accessibilityElement(children: .combine)
-        .accessibilityAddTraits(.isHeader)
     }
 
     private var countStyle: AnyShapeStyle {
@@ -255,14 +274,14 @@ public struct SharedTodoRowView: View {
             if let onTap {
                 Button(action: onTap) {
                     detailsColumn
+                        .frame(maxWidth: .infinity, alignment: .leading)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
             } else {
                 detailsColumn
+                    .frame(maxWidth: .infinity, alignment: .leading)
             }
-
-            Spacer(minLength: 4)
 
             if todo.isApprovalGate, let onApprove {
                 approveButton(action: onApprove)

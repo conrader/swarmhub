@@ -196,7 +196,7 @@ private struct BotExchangeFold: View {
             summary: info.summary,
             summaries: info.summaries,
             bodyText: info.body,
-            styledBody: PassedOnCopy.styled(info.body),
+            styledBody: { PassedOnCopy.styled(info.body) },
             accessibilityHeaderLabel: info.accessibilityHeaderLabel,
             senderColor: sender?.colours.ink,
             receiverColor: receiver?.colours.ink,
