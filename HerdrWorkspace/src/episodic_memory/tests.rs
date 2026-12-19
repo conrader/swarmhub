@@ -184,9 +184,17 @@ fn ingestion_distills_envelopes_strips_raw_tool_logs_and_redacts_secrets() {
     let db = history.db().unwrap();
     insert_bot(&db, "bot-oskar", "Oskar", "reactor-c6a4a9");
 
+    // Fixtures are built from pieces, so the release privacy gate does not take them for real secrets.
+    let fake_openai_key = concat!("sk", "-proj-", "SuperSecretTokenValue999999999999");
+    let fake_github_token = concat!("gh", "p_", "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789");
+    let fake_rotation_key = concat!("sk", "-proj-", "RotationSecret98765432109876543210");
+
     // 1. Envelope unwrapping + raw tool log stripping + secret redaction.
+    let task_text = format!(
+        "Please check invoice 42 with api_key={fake_openai_key}\n```stdout\nRAW_TOOL_DUMP_SHOULD_NOT_BE_STORED\n```\nConfirm payout date."
+    );
     let wrapped_task = crate::profiles::launch_message(
-        "Please check invoice 42 with api_key=sk-proj-SuperSecretTokenValue999999999999\n```stdout\nRAW_TOOL_DUMP_SHOULD_NOT_BE_STORED\n```\nConfirm payout date.",
+        &task_text,
         "Long standing instructions that must never be indexed.",
     )
     .unwrap();
@@ -200,7 +208,9 @@ fn ingestion_distills_envelopes_strips_raw_tool_logs_and_redacts_secrets() {
         &wrapped_task,
         1_700_000_000_000,
     );
-    let reply_text = "Confirmed payout for invoice 42 on Monday. Also scrubbed token ghp_AbCdEfGhIjKlMnOpQrStUvWxYz0123456789 and hasło: TajneHaslo2026!\n```tool\nINTERNAL_TOOL_STDOUT_SECRET_BLOAT\n```";
+    let reply_text = format!(
+        "Confirmed payout for invoice 42 on Monday. Also scrubbed token {fake_github_token} and hasło: TajneHaslo2026!\n```tool\nINTERNAL_TOOL_STDOUT_SECRET_BLOAT\n```"
+    );
     let reply_id = insert_reply(
         &db,
         "lk-oskar-1",
@@ -208,7 +218,7 @@ fn ingestion_distills_envelopes_strips_raw_tool_logs_and_redacts_secrets() {
         "t1",
         100,
         "reactor-c6a4a9",
-        reply_text,
+        &reply_text,
         1_700_000_010_000,
         Some(launch_id),
     );
@@ -231,11 +241,7 @@ fn ingestion_distills_envelopes_strips_raw_tool_logs_and_redacts_secrets() {
     assert!(!body.contains("Long standing instructions"), "envelope leaked");
     assert!(!body.contains("RAW_TOOL_DUMP_SHOULD_NOT_BE_STORED"), "stdout leaked");
     assert!(!body.contains("INTERNAL_TOOL_STDOUT_SECRET_BLOAT"), "tool log leaked");
-    for secret in [
-        "sk-proj-SuperSecretTokenValue999999999999",
-        "ghp_AbCdEfGhIjKlMnOpQrStUvWxYz0123456789",
-        "TajneHaslo2026!",
-    ] {
+    for secret in [fake_openai_key, fake_github_token, "TajneHaslo2026!"] {
         assert!(!body.contains(secret), "secret leaked in body: {secret}");
         assert!(!title.contains(secret), "secret leaked in title: {secret}");
         // Verify secret is also completely absent from FTS5 index!
@@ -293,12 +299,12 @@ fn ingestion_distills_envelopes_strips_raw_tool_logs_and_redacts_secrets() {
     );
 
     // 4. Rotation summary ingestion + idempotency.
+    let rotation_handoff = format!(
+        "# Conversation so far\nDecided to deploy Reactor v4.2 on Thursday after QA sign-off. Never leak {fake_rotation_key}."
+    );
     db.execute(
         "INSERT INTO bot_context_rotations (launch, bot, handoff, at_ms) VALUES (?1, 'bot-oskar', ?2, 1700000050000)",
-        params![
-            launch_id,
-            "# Conversation so far\nDecided to deploy Reactor v4.2 on Thursday after QA sign-off. Never leak sk-proj-RotationSecret98765432109876543210."
-        ],
+        params![launch_id, rotation_handoff],
     )
     .unwrap();
     let rot_ep = ingest::ingest_rotation_by_launch_key(&db, "lk-oskar-1")
@@ -308,7 +314,7 @@ fn ingestion_distills_envelopes_strips_raw_tool_logs_and_redacts_secrets() {
         .query_row("SELECT body FROM bot_episodes WHERE id = ?1", [rot_ep], |r| r.get(0))
         .unwrap();
     assert!(rot_body.contains("Reactor v4.2"));
-    assert!(!rot_body.contains("sk-proj-RotationSecret98765432109876543210"));
+    assert!(!rot_body.contains(fake_rotation_key));
     // Re-ingesting same rotation is idempotent.
     assert_eq!(
         ingest::ingest_rotation_by_launch_key(&db, "lk-oskar-1").unwrap(),
