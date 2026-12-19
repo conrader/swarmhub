@@ -1509,6 +1509,7 @@ pub(crate) struct ReviewProgram {
 }
 
 impl ReviewProgram {
+    #[cfg(test)]
     pub(crate) fn bind(command: &str, agent: crate::runtimes::ModelAgent) -> Option<Self> {
         let (path, file) = REVIEW_BRIDGE.as_ref()?;
         Self::pin(command, agent, path, file)
@@ -1537,6 +1538,7 @@ impl ReviewProgram {
         Ok((&self.argv, path.to_str().ok_or_else(blocked)?))
     }
 
+    #[cfg(test)]
     fn pin(
         command: &str,
         agent: crate::runtimes::ModelAgent,
