@@ -769,11 +769,17 @@ impl BridgeManager {
         if account_id.is_empty() || sanitize_account_id(account_id) != account_id {
             return Err("Invalid WhatsApp account ID.".into());
         }
-        let retired: bool = self.history.db().map_err(|_| "Could not open WhatsApp history.")?
-            .query_row("SELECT status='logged_out' FROM whatsapp_accounts WHERE id=?1",
-                [account_id], |r| r.get(0))
+        let (existing_status, existing_jid, existing_phone): (String, Option<String>, Option<String>) = self
+            .history
+            .db()
+            .map_err(|_| "Could not open WhatsApp history.")?
+            .query_row(
+                "SELECT status, jid, phone_number FROM whatsapp_accounts WHERE id=?1",
+                [account_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
             .map_err(|_| "Could not verify WhatsApp account.")?;
-        if retired {
+        if existing_status == "logged_out" {
             return Err("This account was retired. Connect a new account instead.".into());
         }
         self.stop_supervisor(account_id);
@@ -785,20 +791,33 @@ impl BridgeManager {
             return Err(reason);
         }
 
+        let has_creds = auth_dir.join("creds.json").exists();
+        let has_identity = existing_jid.as_deref().is_some_and(|s| !s.trim().is_empty())
+            || existing_phone.as_deref().is_some_and(|s| !s.trim().is_empty());
+        let initial_status = if has_identity || has_creds {
+            "reconnecting"
+        } else {
+            "pairing"
+        };
+
         {
             let db = self.history.db().map_err(|_| "Could not open WhatsApp history.")?;
             if !matches!(db.execute(
-                "UPDATE whatsapp_accounts SET enabled=1, status='pairing', last_error=NULL, updated_ms=?2 WHERE id=?1",
-                params![account_id, now()],
+                "UPDATE whatsapp_accounts SET enabled=1, status=?2, last_error=NULL, updated_ms=?3 WHERE id=?1",
+                params![account_id, initial_status, now()],
             ), Ok(1)) {
-                return Err("Could not prepare WhatsApp account for pairing.".into());
+                return Err(if initial_status == "reconnecting" {
+                    "Could not prepare WhatsApp account for reconnection.".into()
+                } else {
+                    "Could not prepare WhatsApp account for pairing.".into()
+                });
             }
         }
         let (stop_tx, stop_rx) = oneshot::channel();
         {
             let mut guard = self.accounts.lock().unwrap_or_else(|e| e.into_inner());
             let rt = guard.entry(account_id.to_owned()).or_default();
-            rt.state.status = "pairing".into();
+            rt.state.status = initial_status.into();
             rt.state.last_error = None;
             rt.state.qr = None;
             rt.state.reconnect_attempts = 0;

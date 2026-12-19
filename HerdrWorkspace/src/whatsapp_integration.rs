@@ -2667,13 +2667,34 @@ fn resolve_bot_grant(
             selected.account_label, selected.account_id, selected.account_status
         ));
     }
-    if selected.account_status != "connected" {
+    let allowed_status = match capability {
+        RequiredCapability::Read => {
+            matches!(selected.account_status.as_str(), "connected" | "reconnecting")
+        }
+        RequiredCapability::Draft | RequiredCapability::DirectSend => {
+            selected.account_status == "connected"
+        }
+    };
+    if !allowed_status {
         return Err(format!(
             "WhatsApp account '{}' ({}) is currently {} (not connected); retry shortly.",
             selected.account_label, selected.account_id, selected.account_status
         ));
     }
     Ok(selected)
+}
+
+fn attach_reconnecting_status(mut payload: Value, grant: &ResolvedGrant) -> String {
+    if grant.account_status == "reconnecting"
+        && let Some(obj) = payload.as_object_mut()
+    {
+        obj.insert("status".into(), json!("reconnecting"));
+        obj.insert(
+            "note".into(),
+            json!("Account is temporarily reconnecting; serving cached SQLite history."),
+        );
+    }
+    payload.to_string()
 }
 
 fn chat_is_group(db: &Connection, account_id: &str, chat_jid: &str) -> bool {
@@ -3275,12 +3296,14 @@ pub(crate) async fn execute_bot_command_for_launch(
                 .collect::<rusqlite::Result<Vec<_>>>()
                 .map_err(|_| "Could not decode WhatsApp chats.".to_owned())?;
 
-            Ok(json!({
-                "account_id": grant.account_id,
-                "account_label": grant.account_label,
-                "chats": rows,
-            })
-            .to_string())
+            Ok(attach_reconnecting_status(
+                json!({
+                    "account_id": grant.account_id,
+                    "account_label": grant.account_label,
+                    "chats": rows,
+                }),
+                &grant,
+            ))
         }
         Command::Search {
             account_id,
@@ -3315,12 +3338,14 @@ pub(crate) async fn execute_bot_command_for_launch(
                 limit,
             )?;
 
-            Ok(json!({
-                "account_id": grant.account_id,
-                "query": query.trim(),
-                "matches": hits,
-            })
-            .to_string())
+            Ok(attach_reconnecting_status(
+                json!({
+                    "account_id": grant.account_id,
+                    "query": query.trim(),
+                    "matches": hits,
+                }),
+                &grant,
+            ))
         }
         Command::Read {
             account_id,
@@ -3373,13 +3398,15 @@ pub(crate) async fn execute_bot_command_for_launch(
                 .map_err(|_| "Could not decode WhatsApp messages.".to_owned())?;
             messages.reverse();
 
-            Ok(json!({
-                "account_id": grant.account_id,
-                "chat_jid": chat_jid,
-                "chat_name": chat_name,
-                "messages": messages,
-            })
-            .to_string())
+            Ok(attach_reconnecting_status(
+                json!({
+                    "account_id": grant.account_id,
+                    "chat_jid": chat_jid,
+                    "chat_name": chat_name,
+                    "messages": messages,
+                }),
+                &grant,
+            ))
         }
         Command::Draft {
             account_id,
@@ -8531,8 +8558,27 @@ mod tests {
         assert!(!err.contains("Permission denied"), "misleading permission error: {err}");
         assert!(err.contains("reconnecting"), "{err}");
 
-        // Implicit account lookup during reconnect also reports transient status, not missing grant.
+        // Implicit account lookup for outbound Draft during reconnect also reports transient status, not missing grant.
         let err_implicit = execute_bot_command(
+            &history,
+            &bridge,
+            &comms,
+            Command::Draft {
+                account_id: None,
+                chat_jid: "15550002222@s.whatsapp.net".into(),
+                recipient_name: Some("Alice".into()),
+                body: "Sample update".into(),
+                reply_to: None,
+                mode: None,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(!err_implicit.contains("Permission denied"), "misleading permission error: {err_implicit}");
+        assert!(err_implicit.contains("reconnecting"), "{err_implicit}");
+
+        // Read-only Chats succeeds from cached SQLite while reconnecting (with non-blocking status note).
+        let chats_raw = execute_bot_command(
             &history,
             &bridge,
             &comms,
@@ -8542,9 +8588,10 @@ mod tests {
             },
         )
         .await
-        .unwrap_err();
-        assert!(!err_implicit.contains("Permission denied"), "misleading permission error: {err_implicit}");
-        assert!(err_implicit.contains("reconnecting"), "{err_implicit}");
+        .unwrap();
+        let chats_json: Value = serde_json::from_str(&chats_raw).unwrap();
+        assert_eq!(chats_json["account_id"], account_id);
+        assert_eq!(chats_json["status"], "reconnecting");
 
         // Meanwhile an ungranted bot STILL gets "Permission denied".
         let stranger = make_bot("NoAccessBot");
@@ -8560,6 +8607,185 @@ mod tests {
         .await
         .unwrap_err();
         assert!(denied.contains("Permission denied"), "{denied}");
+    }
+
+    #[tokio::test]
+    async fn linked_account_restart_reports_reconnecting_and_serves_cached_reads() {
+        let (_dir, history) = test_history();
+        let factory = MockTransportFactory::new();
+        let bridge = BridgeManager::with_factory(history.clone(), factory);
+
+        let linked_id = "acct-wa-linked-restart";
+        let unlinked_id = "acct-wa-unlinked-pair";
+        let chat_jid = "15550003333@s.whatsapp.net";
+        {
+            let db = history.db().unwrap();
+            insert_account(&db, linked_id, true, true);
+            db.execute(
+                "UPDATE whatsapp_accounts
+                 SET jid = '15550001111:1@s.whatsapp.net',
+                     phone_number = '+15550001111',
+                     status = 'connected'
+                 WHERE id = ?1",
+                [linked_id],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO whatsapp_chats (account_id, jid, name, is_group, last_message_ms, unread_count)
+                 VALUES (?1, ?2, 'Alice', 0, 1700000001000, 1)",
+                params![linked_id, chat_jid],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO whatsapp_messages
+                    (account_id, id, chat_jid, sender_jid, sender_name, from_me, body, media_type, timestamp_ms)
+                 VALUES (?1, 'msg-cached-1', ?2, ?2, 'Alice', 0, 'Quarterly budget ready', NULL, 1700000001000)",
+                params![linked_id, chat_jid],
+            )
+            .unwrap();
+            set_grant(&db, linked_id, "Comms", "read_send", true);
+
+            // Brand-new unlinked account (no jid, no phone, no creds.json).
+            insert_account(&db, unlinked_id, true, true);
+            set_grant(&db, unlinked_id, "UnlinkedBot", "read_send", true);
+        }
+
+        // Restarting an already-linked account must set status='reconnecting', NEVER 'pairing'.
+        bridge.start_enabled_accounts();
+        assert_eq!(
+            bridge.live_state(linked_id).unwrap().status,
+            "reconnecting",
+            "linked account restarting must report 'reconnecting', not 'pairing'"
+        );
+        {
+            let db = history.db().unwrap();
+            let db_status: String = db
+                .query_row(
+                    "SELECT status FROM whatsapp_accounts WHERE id = ?1",
+                    [linked_id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(db_status, "reconnecting");
+        }
+
+        // Brand-new unlinked account connect must still report 'pairing'.
+        bridge.connect(unlinked_id).unwrap();
+        assert_eq!(bridge.live_state(unlinked_id).unwrap().status, "pairing");
+
+        let comms = make_bot("Comms");
+
+        // Read-only tools succeed from cached SQLite while reconnecting.
+        let chats_val: Value = serde_json::from_str(
+            &execute_bot_command(
+                &history,
+                &bridge,
+                &comms,
+                Command::Chats {
+                    account_id: Some(linked_id.into()),
+                    limit: Some(10),
+                },
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(chats_val["status"], "reconnecting");
+        assert_eq!(chats_val["chats"].as_array().unwrap().len(), 1);
+        assert_eq!(chats_val["chats"][0]["name"], "Alice");
+
+        let search_val: Value = serde_json::from_str(
+            &execute_bot_command(
+                &history,
+                &bridge,
+                &comms,
+                Command::Search {
+                    account_id: Some(linked_id.into()),
+                    query: "Quarterly budget".into(),
+                    chat_jid: None,
+                    limit: Some(10),
+                },
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(search_val["status"], "reconnecting");
+        assert_eq!(search_val["matches"].as_array().unwrap().len(), 1);
+        assert_eq!(search_val["matches"][0]["body"], "Quarterly budget ready");
+
+        let read_val: Value = serde_json::from_str(
+            &execute_bot_command(
+                &history,
+                &bridge,
+                &comms,
+                Command::Read {
+                    account_id: Some(linked_id.into()),
+                    chat_jid: chat_jid.into(),
+                    limit: Some(10),
+                },
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(read_val["status"], "reconnecting");
+        assert_eq!(read_val["messages"].as_array().unwrap().len(), 1);
+        assert_eq!(read_val["messages"][0]["body"], "Quarterly budget ready");
+
+        // Outbound send still fails closed while reconnecting.
+        let send_err = execute_bot_command(
+            &history,
+            &bridge,
+            &comms,
+            Command::Send {
+                account_id: Some(linked_id.into()),
+                chat_jid: chat_jid.into(),
+                recipient_name: None,
+                body: "Thanks!".into(),
+                reply_to: None,
+                file_path: None,
+                filename: None,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(send_err.contains("reconnecting"), "{send_err}");
+        assert!(send_err.contains("not connected"), "{send_err}");
+
+        // Unlinked pairing account still fails cleanly for read-only and send tools.
+        let unlinked_bot = make_bot("UnlinkedBot");
+        let pair_read_err = execute_bot_command(
+            &history,
+            &bridge,
+            &unlinked_bot,
+            Command::Chats {
+                account_id: Some(unlinked_id.into()),
+                limit: Some(10),
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(pair_read_err.contains("not paired yet"), "{pair_read_err}");
+        assert!(pair_read_err.contains("pairing"), "{pair_read_err}");
+
+        let pair_send_err = execute_bot_command(
+            &history,
+            &bridge,
+            &unlinked_bot,
+            Command::Send {
+                account_id: Some(unlinked_id.into()),
+                chat_jid: chat_jid.into(),
+                recipient_name: None,
+                body: "Hi".into(),
+                reply_to: None,
+                file_path: None,
+                filename: None,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(pair_send_err.contains("not paired yet"), "{pair_send_err}");
     }
 
     #[test]
