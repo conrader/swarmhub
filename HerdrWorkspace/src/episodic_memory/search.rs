@@ -796,12 +796,12 @@ mod tests {
             fts_match_expr(&tokens, " OR ").as_deref(),
             Some("\"mini\"* OR \"m4\" OR \"in\" OR \"5s\" OR \"lódź\"*")
         );
-        // 3-char boundary keeps `*`; 1-digit and 2-char tokens stay exact quoted.
-        let boundary = tokenize_query("cpu 4 db ok");
-        assert_eq!(boundary, vec!["cpu", "4", "db", "ok"]);
+        // 3-char boundary keeps `*`; 1-digit and 2-char tokens (including multi-byte UTF-8) stay exact quoted.
+        let boundary = tokenize_query("cpu 4 db ok óź");
+        assert_eq!(boundary, vec!["cpu", "4", "db", "ok", "óź"]);
         assert_eq!(
             fts_match_expr(&boundary, " AND ").as_deref(),
-            Some("\"cpu\"* AND \"4\" AND \"db\" AND \"ok\"")
+            Some("\"cpu\"* AND \"4\" AND \"db\" AND \"ok\" AND \"óź\"")
         );
         assert_eq!(fts_match_expr(&[], " AND "), None);
     }

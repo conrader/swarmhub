@@ -81,24 +81,32 @@ fn bot_storage_cap_counters() -> &'static std::sync::Mutex<std::collections::Has
     BOT_STORAGE_CAP_COUNTERS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
 }
 
-/// Throttles `ingest::enforce_bot_storage_cap` during multi-batch backlog drains to once every
-/// `STORAGE_CAP_ENFORCE_EVERY_N_BATCHES` committed batches per bot, while always enforcing when a
-/// drain completes (`force_on_drain_end`).
+/// Inspects whether `ingest::enforce_bot_storage_cap` should run for `bot_id` on the current
+/// batch without mutating `BOT_STORAGE_CAP_COUNTERS` (so a rolled-back transaction leaves the
+/// counter untouched). Call `record_storage_cap_batch_committed` only after `tx.commit()` succeeds.
 pub(crate) fn should_enforce_storage_cap_for_bot(bot_id: &str, force_on_drain_end: bool) -> bool {
-    let Ok(mut map) = bot_storage_cap_counters().lock() else {
-        return true;
-    };
-    let count = map.entry(bot_id.to_owned()).or_insert(0);
     if force_on_drain_end {
-        *count = 0;
         return true;
     }
-    *count = count.saturating_add(1);
-    if *count >= STORAGE_CAP_ENFORCE_EVERY_N_BATCHES {
-        *count = 0;
-        true
+    let Ok(map) = bot_storage_cap_counters().lock() else {
+        return true;
+    };
+    let current = map.get(bot_id).copied().unwrap_or(0);
+    current.saturating_add(1) >= STORAGE_CAP_ENFORCE_EVERY_N_BATCHES
+}
+
+/// Updates `BOT_STORAGE_CAP_COUNTERS` after a batch transaction commits.
+/// When the storage cap was enforced (or the bot's drain ended), removes `bot_id` from the map
+/// so idle or deleted bot keys are not retained indefinitely; otherwise increments its counter.
+pub(crate) fn record_storage_cap_batch_committed(bot_id: &str, enforced_or_drain_end: bool) {
+    let Ok(mut map) = bot_storage_cap_counters().lock() else {
+        return;
+    };
+    if enforced_or_drain_end {
+        map.remove(bot_id);
     } else {
-        false
+        let count = map.entry(bot_id.to_owned()).or_insert(0);
+        *count = count.saturating_add(1);
     }
 }
 
@@ -554,15 +562,25 @@ pub(crate) async fn drain_one_batch(
                     committed_episodes += 1;
                 }
             }
-            let queue_empty = !has_pending_episodes(&tx).unwrap_or(true);
+            let mut bot_cap_outcomes: Vec<(String, bool)> = Vec::with_capacity(touched_bots.len());
             for bot_id in &touched_bots {
-                if should_enforce_storage_cap_for_bot(bot_id, queue_empty) {
+                let bot_has_pending: bool = tx
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM bot_episodes WHERE bot_id = ?1 AND embed_state = 'pending' AND archived_ms IS NULL)",
+                        [bot_id.as_str()],
+                        |r| r.get(0),
+                    )
+                    .unwrap_or(false);
+                let enforced = should_enforce_storage_cap_for_bot(bot_id, !bot_has_pending);
+                if enforced {
                     let _ = ingest::enforce_bot_storage_cap(&tx, bot_id, max_bot_bytes);
                 }
+                bot_cap_outcomes.push((bot_id.clone(), enforced));
             }
             tx.commit()
                 .map_err(|e| format!("Failed to commit episodic vectors: {e}"))?;
-            for bot_id in &touched_bots {
+            for (bot_id, enforced) in &bot_cap_outcomes {
+                record_storage_cap_batch_committed(bot_id, *enforced);
                 search::invalidate_bot_cache(bot_id);
             }
             let has_more = has_pending_episodes(&db).unwrap_or(false);

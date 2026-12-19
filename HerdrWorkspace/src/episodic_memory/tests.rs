@@ -1693,7 +1693,9 @@ async fn embed_batch_enforces_smaller_chunk_and_char_caps_while_allowing_single_
 async fn drain_one_batch_throttles_storage_cap_enforcement_and_enforces_at_interval_and_drain_end() {
     let _serial = embed_test_lock().lock().await;
 
-    // 1. Pure throttle counter cadence: 9 false, 10th true, drain-end forces true & resets counter.
+    // 1. Pure throttle counter cadence: 9 false, 10th true, drain-end forces true & removes key.
+    //    Checking without committing (`should_enforce_storage_cap_for_bot` alone) must not mutate
+    //    the counter.
     let probe_bot = "bot-throttle-probe";
     embed::reset_storage_cap_counter_for_bot(probe_bot);
     for batch in 1..embed::STORAGE_CAP_ENFORCE_EVERY_N_BATCHES {
@@ -1701,16 +1703,24 @@ async fn drain_one_batch_throttles_storage_cap_enforcement_and_enforces_at_inter
             !embed::should_enforce_storage_cap_for_bot(probe_bot, false),
             "batch {batch} should be throttled"
         );
+        // Repeated un-committed checks must not advance the counter.
+        assert!(
+            !embed::should_enforce_storage_cap_for_bot(probe_bot, false),
+            "uncommitted check on batch {batch} must not mutate counter"
+        );
+        embed::record_storage_cap_batch_committed(probe_bot, false);
     }
     assert!(
         embed::should_enforce_storage_cap_for_bot(probe_bot, false),
         "Nth batch must enforce storage cap"
     );
+    embed::record_storage_cap_batch_committed(probe_bot, true);
     assert!(!embed::should_enforce_storage_cap_for_bot(probe_bot, false));
     assert!(
         embed::should_enforce_storage_cap_for_bot(probe_bot, true),
-        "drain completion must always enforce storage cap and reset counter"
+        "drain completion must always enforce storage cap"
     );
+    embed::record_storage_cap_batch_committed(probe_bot, true);
     assert!(!embed::should_enforce_storage_cap_for_bot(probe_bot, false));
 
     let saw_keep_alive = Arc::new(AtomicBool::new(false));
@@ -1824,6 +1834,112 @@ async fn drain_one_batch_throttles_storage_cap_enforcement_and_enforces_at_inter
         assert!(
             bytes <= end_cap,
             "drain completion must enforce cap: {bytes} > {end_cap}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn drain_one_batch_enforces_storage_cap_per_bot_when_bot_a_finishes_before_bot_b() {
+    let _serial = embed_test_lock().lock().await;
+
+    let saw_keep_alive = Arc::new(AtomicBool::new(false));
+    let call_count = Arc::new(AtomicUsize::new(0));
+    let mock_url = spawn_mock_ollama_server(8, saw_keep_alive, call_count).await;
+    let emb = HttpEmbedder::new(
+        mock_url,
+        "bge-m3",
+        EmbedMode::Ollama,
+        Duration::from_secs(2),
+        Duration::from_secs(5),
+    )
+    .unwrap();
+
+    let bot_a = "bot-multibot-a";
+    let bot_b = "bot-multibot-b";
+    embed::reset_storage_cap_counter_for_bot(bot_a);
+    embed::reset_storage_cap_counter_for_bot(bot_b);
+
+    let (_dir, history) = temp_history();
+    let tight_cap = 1_600;
+    {
+        let db = history.db().unwrap();
+        insert_bot(&db, bot_a, "BotA", "reactor-mba");
+        insert_bot(&db, bot_b, "BotB", "reactor-mbb");
+        // Insert 3 episodes for Bot A (created_ms 1000..3000) and 3 for Bot B (4000..6000).
+        for i in 0..3_i64 {
+            ingest::insert_episode(
+                &db,
+                bot_a,
+                "turn_pair",
+                None,
+                None,
+                Some("user"),
+                1_000 + i * 1_000,
+                None,
+                &format!("Bot A ep #{i}"),
+                &format!("Bot A payload {i} {}", "a".repeat(520)),
+                DEFAULT_MAX_BOT_STORAGE_BYTES,
+            )
+            .unwrap();
+        }
+        for i in 0..3_i64 {
+            ingest::insert_episode(
+                &db,
+                bot_b,
+                "turn_pair",
+                None,
+                None,
+                Some("user"),
+                4_000 + i * 1_000,
+                None,
+                &format!("Bot B ep #{i}"),
+                &format!("Bot B payload {i} {}", "b".repeat(520)),
+                DEFAULT_MAX_BOT_STORAGE_BYTES,
+            )
+            .unwrap();
+        }
+    }
+
+    // Batch 1 (max_chunks = 4): embeds all 3 of Bot A + 1 of Bot B.
+    // Global queue still has 2 pending episodes for Bot B (`has_more == true`),
+    // but Bot A has 0 pending episodes and must receive drain-end cap enforcement immediately.
+    let stats_1 = embed::drain_one_batch(&history, &emb, 4, tight_cap)
+        .await
+        .unwrap();
+    assert_eq!(stats_1.episodes_embedded, 4);
+    assert!(stats_1.has_more);
+    {
+        let db = history.db().unwrap();
+        let bytes_a = ingest::bot_storage_bytes(&db, bot_a).unwrap();
+        assert!(
+            bytes_a <= tight_cap,
+            "Bot A finished its last pending episode and must be capped immediately: {bytes_a} > {tight_cap}"
+        );
+        let rows_b: i64 = db
+            .query_row(
+                "SELECT COUNT(*) FROM bot_episodes WHERE bot_id = ?1",
+                [bot_b],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            rows_b, 3,
+            "Bot B still has pending episodes and must remain throttled on batch 1"
+        );
+    }
+
+    // Batch 2: finishes Bot B's remaining 2 episodes; Bot B now gets drain-end cap enforcement.
+    let stats_2 = embed::drain_one_batch(&history, &emb, 4, tight_cap)
+        .await
+        .unwrap();
+    assert_eq!(stats_2.episodes_embedded, 2);
+    assert!(!stats_2.has_more);
+    {
+        let db = history.db().unwrap();
+        let bytes_b = ingest::bot_storage_bytes(&db, bot_b).unwrap();
+        assert!(
+            bytes_b <= tight_cap,
+            "Bot B finished its last pending episode and must be capped: {bytes_b} > {tight_cap}"
         );
     }
 }
