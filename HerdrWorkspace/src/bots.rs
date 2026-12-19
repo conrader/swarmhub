@@ -531,8 +531,8 @@ pub(crate) enum Refused {
     Invalid(String),
     /// A field the request changes was changed on the server since the app read the bot: the bot as it is now.
     Conflict(Box<Bot>),
-    /// A client that never read the bot (`base_revision` 0) sent a bot that was removed on the server: it stays
-    /// removed. The bot as it was.
+    /// A revisioned registration (`base_revision` set) targeted a bot that was removed on the server: it stays
+    /// removed rather than being recreated or failing a batch with missing required fields. The bot as it was.
     Removed(Box<Bot>),
 }
 
@@ -614,7 +614,7 @@ pub(crate) fn register(
         }
     }
     let before = one(db, &id)?;
-    if before.is_none() && wanted.base_revision == Some(0) {
+    if before.is_none() && wanted.base_revision.is_some() {
         let removed = db
             .prepare_cached(&format!("SELECT {BOT} FROM bots WHERE id=?1 AND removed_ms IS NOT NULL"))?
             .query_row([&id], read_bot)
@@ -1781,6 +1781,18 @@ mod tests {
         match register(&db, &unread, 4_000).unwrap() {
             Err(Refused::Removed(bot)) => assert_eq!(bot.id, "infra-id"),
             other => panic!("expected the bot to stay removed, got {other:?}"),
+        }
+        // A partial update with a stale positive base_revision (e.g. notes sync without `name`) must also
+        // report `Refused::Removed` rather than failing the whole batch with `Refused::Invalid(NAME_SHAPE)`.
+        let stale_partial = Registration {
+            id: "infra-id".into(),
+            instructions: Some("Updated notes.".into()),
+            base_revision: Some(1),
+            ..Default::default()
+        };
+        match register(&db, &stale_partial, 4_500).unwrap() {
+            Err(Refused::Removed(bot)) => assert_eq!(bot.id, "infra-id"),
+            other => panic!("expected stale partial update to report Removed, got {other:?}"),
         }
         assert!(one(&db, "infra-id").unwrap().is_none());
         // A registration without a base restores it, as before.

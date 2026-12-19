@@ -717,4 +717,160 @@ struct TeamSyncTests {
         #expect(try await store.ensureTeam(server))
         #expect(reads.read().count == readsAfterInitial)
     }
+
+    @MainActor @Test func coldLaunchReadsDirectoryToImportServerBotsAndSkipServerRemovedBots() async throws {
+        let jarvis = Bot(name: "Jarvis", persona: "Coordinate.", backend: .herdr)
+        let removedTmp = Bot(name: "BenchFastV3Tmp", persona: "Benchmark.", backend: .herdr)
+        let carMemoryID = UUID()
+        let jarvisKey = jarvis.id.uuidString.lowercased()
+        let removedKey = removedTmp.id.uuidString.lowercased()
+        let carKey = carMemoryID.uuidString.lowercased()
+        let postedIDs = LockedTrace()
+        let jarvisRow: @Sendable () -> [String: Any] = {
+            [
+                "id": jarvisKey, "name": "Jarvis", "agent_name": "jarvis-123456",
+                "template": "t", "model": "m", "instructions": "Coordinate.",
+                "projects": [], "main": true, "takes_messages": true,
+                "takes_initiative": true, "notifications": true, "revision": 1
+            ]
+        }
+        let carRow: @Sendable () -> [String: Any] = {
+            [
+                "id": carKey, "name": "CarMemory", "agent_name": "carmemory-dbed53",
+                "template": "t", "model": "m", "instructions": "Build CarMemory.",
+                "projects": [], "main": false, "takes_messages": true,
+                "takes_initiative": true, "notifications": true, "revision": 1
+            ]
+        }
+        let (store, server, _) = store { request in
+            switch (request.httpMethod, request.url?.path) {
+            case (_, "/api/workspace"): return (200, ["core": "c", "agents": [], "templates": []])
+            case ("GET", "/api/bots"): return (200, ["bots": [jarvisRow(), carRow()]])
+            case ("POST", "/api/bots"):
+                let bots = (Self.object(request.bodyData)?["bots"] as? [[String: Any]]) ?? []
+                for row in bots { if let id = row["id"] as? String { postedIDs.add(id) } }
+                return (200, ["bots": [jarvisRow(), carRow()]])
+            default: return (404, [:])
+            }
+        }
+        store.bots = [jarvis, removedTmp]
+        // Simulate cold launch: UserDefaults has stale synced copies for Jarvis + removedTmp,
+        // while in-memory teamFeedRevisions is empty (nil).
+        let staleCopies: [String: TeamSync.Copy] = [
+            jarvisKey: TeamSync.Copy(member: HerdrClient.TeamMember(
+                id: jarvisKey, name: "Jarvis", agentName: "jarvis-123456", template: "t", model: "m",
+                instructions: "Coordinate.", projects: [], main: true, takesMessages: true,
+                takesInitiative: true, notifications: true, revision: 1
+            )),
+            removedKey: TeamSync.Copy(member: HerdrClient.TeamMember(
+                id: removedKey, name: "BenchFastV3Tmp", agentName: "bench-123456", template: "t", model: "m",
+                instructions: "Benchmark.", projects: [], main: false, takesMessages: true,
+                takesInitiative: true, notifications: true, revision: 1
+            ))
+        ]
+        TeamSync.save(staleCopies, in: store.defaults, server: server.id)
+        store.aboutYou = "Updated notes triggering partial sync."
+
+        #expect(try await store.ensureTeam(server))
+        // Must have read /api/bots on cold launch: CarMemory imported, and removedTmp marked removed and never POSTed.
+        #expect(store.bots.contains { $0.id == carMemoryID && $0.name == "CarMemory" })
+        #expect(TeamSync.copies(in: store.defaults, server: server.id)[removedKey]?.removed == true)
+        #expect(!postedIDs.read().contains(removedKey))
+    }
+
+    @MainActor @Test func syncTeamStillImportsHistoryAndServerBotsWhenRegistrationFails() async throws {
+        let jarvis = Bot(name: "Jarvis", persona: "Coordinate.", backend: .herdr)
+        let swarmhub = Bot(name: "SwarmHub", persona: "Build.", backend: .herdr)
+        let carMemoryID = UUID()
+        let jarvisKey = jarvis.id.uuidString.lowercased()
+        let swarmhubKey = swarmhub.id.uuidString.lowercased()
+        let carKey = carMemoryID.uuidString.lowercased()
+        let jarvisRow: @Sendable () -> [String: Any] = {
+            [
+                "id": jarvisKey, "name": "Jarvis", "agent_name": "jarvis-123456",
+                "template": "t", "model": "m", "instructions": "Coordinate.",
+                "projects": [], "main": true, "takes_messages": true,
+                "takes_initiative": true, "notifications": true, "revision": 1
+            ]
+        }
+        let swarmhubRow: @Sendable () -> [String: Any] = {
+            [
+                "id": swarmhubKey, "name": "SwarmHub", "agent_name": "swarmhub-123456",
+                "template": "t", "model": "m", "instructions": "Build.",
+                "projects": [], "main": false, "takes_messages": true,
+                "takes_initiative": true, "notifications": true, "revision": 1
+            ]
+        }
+        let carRow: @Sendable () -> [String: Any] = {
+            [
+                "id": carKey, "name": "CarMemory", "agent_name": "carmemory-dbed53",
+                "template": "t", "model": "m", "instructions": "Build CarMemory.",
+                "projects": [], "main": false, "takes_messages": true,
+                "takes_initiative": true, "notifications": true, "revision": 1
+            ]
+        }
+        let (store, server, _) = store { request in
+            switch (request.httpMethod, request.url?.path) {
+            case (_, "/api/workspace"): return (200, ["core": "c", "agents": [], "templates": []])
+            case ("GET", "/api/bots"): return (200, ["bots": [jarvisRow(), swarmhubRow(), carRow()]])
+            case ("POST", "/api/bots"):
+                // Simulate a hard 422 failure during team registration batch write.
+                return (422, ["error": "This bot could not be saved: stale-id (Send a bot name of 1 to 40 characters.)"])
+            case ("GET", "/api/bots/history"):
+                return (200, [
+                    "items": [
+                        [
+                            "id": 38247,
+                            "bot": jarvisKey,
+                            "kind": "message",
+                            "code": "ask",
+                            "text": "Urgent UX check (#10769)",
+                            "at_ms": 1797697719757,
+                            "unread": false,
+                            "notify": false,
+                            "message": [
+                                "id": 10769,
+                                "kind": "ask",
+                                "state": "answered",
+                                "text": "Urgent UX check (#10769)",
+                                "wakes": true,
+                                "from": ["id": jarvisKey, "name": "Jarvis"],
+                                "to": ["id": swarmhubKey, "name": "SwarmHub"]
+                            ]
+                        ],
+                        [
+                            "id": 38248,
+                            "bot": swarmhubKey,
+                            "kind": "message",
+                            "code": "ask",
+                            "text": "Urgent UX check (#10769)",
+                            "at_ms": 1797697719757,
+                            "unread": false,
+                            "notify": false,
+                            "message": [
+                                "id": 10769,
+                                "kind": "ask",
+                                "state": "answered",
+                                "text": "Urgent UX check (#10769)",
+                                "wakes": true,
+                                "from": ["id": jarvisKey, "name": "Jarvis"],
+                                "to": ["id": swarmhubKey, "name": "SwarmHub"]
+                            ]
+                        ]
+                    ],
+                    "more": false,
+                    "bot_revisions": [jarvisKey: 1, swarmhubKey: 1, carKey: 1]
+                ])
+            default: return (404, [:])
+            }
+        }
+        store.bots = [jarvis, swarmhub]
+
+        await store.syncTeam(server)
+        // Registration error is recorded, but history + server-created bot import MUST still succeed.
+        #expect(store.teamErrors[server.id] != nil)
+        #expect(store.bots.contains { $0.id == carMemoryID && $0.name == "CarMemory" })
+        #expect(jarvis.messages.contains { $0.metadata["herdrExchangeID"] == "10769" })
+        #expect(swarmhub.messages.contains { $0.metadata["herdrExchangeID"] == "10769" })
+    }
 }
