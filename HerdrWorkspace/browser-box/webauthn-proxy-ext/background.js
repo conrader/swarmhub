@@ -55,7 +55,25 @@ function normalizeRequestId(value) {
 
 function createWebAuthnProxyController(proxyApi, emitEvent) {
   let attached = false;
+  let browserAttached = false;
+  let pendingDetaches = 0;
+  let opGeneration = 0;
+  let opQueue = Promise.resolve();
   const pendingRequestIds = new Set();
+
+  function enqueueOp(fn) {
+    const next = opQueue.then(fn, fn);
+    // Keep the queue settled so one rejected operation never stalls subsequent operations.
+    opQueue = next.then(
+      () => {},
+      () => {},
+    );
+    return next;
+  }
+
+  function isAcceptingEvents() {
+    return attached && pendingDetaches === 0;
+  }
 
   function emit(payload) {
     if (typeof emitEvent !== "function") return;
@@ -67,7 +85,7 @@ function createWebAuthnProxyController(proxyApi, emitEvent) {
   }
 
   function handleGetRequest(requestInfo) {
-    if (!attached) return;
+    if (!isAcceptingEvents()) return;
     const requestId = normalizeRequestId(requestInfo?.requestId);
     if (requestId === null) return;
     pendingRequestIds.add(requestId);
@@ -83,6 +101,7 @@ function createWebAuthnProxyController(proxyApi, emitEvent) {
   }
 
   function handleRequestCanceled(requestIdOrObj) {
+    if (!isAcceptingEvents()) return;
     const requestId = normalizeRequestId(
       typeof requestIdOrObj === "object" && requestIdOrObj !== null
         ? requestIdOrObj.requestId
@@ -97,7 +116,7 @@ function createWebAuthnProxyController(proxyApi, emitEvent) {
   }
 
   function handleIsUvpaaRequest(requestInfo) {
-    if (!attached || !proxyApi?.completeIsUvpaaRequest) return;
+    if (!isAcceptingEvents() || !proxyApi?.completeIsUvpaaRequest) return;
     const requestId = normalizeRequestId(requestInfo?.requestId);
     if (requestId === null) return;
     Promise.resolve(
@@ -109,7 +128,7 @@ function createWebAuthnProxyController(proxyApi, emitEvent) {
   }
 
   function handleCreateRequest(requestInfo) {
-    if (!attached || !proxyApi?.completeCreateRequest) return;
+    if (!isAcceptingEvents() || !proxyApi?.completeCreateRequest) return;
     const requestId = normalizeRequestId(requestInfo?.requestId);
     if (requestId === null) return;
     Promise.resolve(
@@ -139,7 +158,9 @@ function createWebAuthnProxyController(proxyApi, emitEvent) {
     }
   }
 
-  async function detach() {
+  async function detachCore() {
+    // Mark detached immediately before awaiting any abort calls so no new events fire during teardown.
+    attached = false;
     const toAbort = Array.from(pendingRequestIds);
     pendingRequestIds.clear();
     for (const requestId of toAbort) {
@@ -161,39 +182,79 @@ function createWebAuthnProxyController(proxyApi, emitEvent) {
       try {
         await proxyApi.detach();
       } catch (err) {
-        if (attached) {
+        if (browserAttached) {
           const msg = err && typeof err.message === "string" ? err.message : "";
           // Idempotent detach: ignore already-detached errors.
           if (!/not attached/i.test(msg)) {
+            browserAttached = false;
             attached = false;
             throw err;
           }
         }
       }
     }
+    browserAttached = false;
     attached = false;
     return { ok: true, attached: false };
   }
 
-  async function attach() {
-    if (!proxyApi?.attach) {
-      return { ok: false, error: "chrome.webAuthenticationProxy API is unavailable." };
-    }
-    if (attached) {
-      return { ok: true, attached: true, alreadyAttached: true };
-    }
-    await proxyApi.attach();
-    attached = true;
-    return { ok: true, attached: true };
+  function detach() {
+    // Synchronously suppress new events and supersede any in-flight attach() before queuing teardown.
+    opGeneration += 1;
+    pendingDetaches += 1;
+    attached = false;
+    return enqueueOp(async () => {
+      try {
+        return await detachCore();
+      } finally {
+        pendingDetaches = Math.max(0, pendingDetaches - 1);
+      }
+    });
   }
 
-  async function complete(details) {
+  function attach() {
+    if (!proxyApi?.attach) {
+      return Promise.resolve({
+        ok: false,
+        error: "chrome.webAuthenticationProxy API is unavailable.",
+      });
+    }
+    const gen = ++opGeneration;
+    return enqueueOp(async () => {
+      if (gen !== opGeneration || pendingDetaches > 0) {
+        return {
+          ok: false,
+          attached: false,
+          error: "WebAuthn proxy attach cancelled by detach.",
+        };
+      }
+      if (attached && browserAttached) {
+        return { ok: true, attached: true, alreadyAttached: true };
+      }
+      await proxyApi.attach();
+      browserAttached = true;
+      if (gen !== opGeneration || pendingDetaches > 0) {
+        return {
+          ok: false,
+          attached: false,
+          error: "WebAuthn proxy attach cancelled by detach.",
+        };
+      }
+      attached = true;
+      return { ok: true, attached: true };
+    });
+  }
+
+  function complete(details) {
     if (!proxyApi?.completeGetRequest) {
-      return { ok: false, error: "chrome.webAuthenticationProxy API is unavailable." };
+      return Promise.resolve({
+        ok: false,
+        error: "chrome.webAuthenticationProxy API is unavailable.",
+      });
     }
     const requestId = normalizeRequestId(details?.requestId ?? details?.request_id);
     if (requestId === null) {
-      return { ok: false, error: "Invalid WebAuthn requestId." };
+      return Promise.resolve({ ok: false, error: "Invalid WebAuthn requestId." });
     }
     const hasError = details?.error && typeof details.error === "object";
     const responseJson =
@@ -203,7 +264,10 @@ function createWebAuthnProxyController(proxyApi, emitEvent) {
           ? details.response_json
           : null;
     if (!hasError && (!responseJson || responseJson.length === 0)) {
-      return { ok: false, error: "Either responseJson or error must be provided." };
+      return Promise.resolve({
+        ok: false,
+        error: "Either responseJson or error must be provided.",
+      });
     }
 
     const payload = hasError
@@ -225,29 +289,34 @@ function createWebAuthnProxyController(proxyApi, emitEvent) {
           responseJson,
         };
 
-    pendingRequestIds.delete(requestId);
-    let completionError = null;
-    try {
-      await proxyApi.completeGetRequest(payload);
-    } catch (err) {
-      completionError = err instanceof Error ? err.message : String(err);
-    } finally {
+    opGeneration += 1;
+    return enqueueOp(async () => {
+      attached = false;
+      pendingRequestIds.delete(requestId);
+      let completionError = null;
       try {
-        await detach();
-      } catch {
-        attached = false;
+        await proxyApi.completeGetRequest(payload);
+      } catch (err) {
+        completionError = err instanceof Error ? err.message : String(err);
+      } finally {
+        try {
+          await detachCore();
+        } catch {
+          browserAttached = false;
+          attached = false;
+        }
       }
-    }
-    if (completionError !== null) {
-      return { ok: false, attached: false, error: completionError };
-    }
-    return { ok: true, attached: false };
+      if (completionError !== null) {
+        return { ok: false, attached: false, error: completionError };
+      }
+      return { ok: true, attached: false };
+    });
   }
 
   function ready() {
     return {
       ok: true,
-      attached,
+      attached: attached || browserAttached,
       pendingCount: pendingRequestIds.size,
       version: 1,
     };

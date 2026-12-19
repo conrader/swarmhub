@@ -1282,21 +1282,31 @@ pub(crate) struct IphoneOpFailure {
     pub(crate) message: String,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum IphoneTransitionKind {
+    Start,
+    Complete,
+    Cancel,
+}
+
 enum IphoneStartPhase {
     WaitingForExtLoad {
         ceremony_id: String,
         expires_at_ms: i64,
+        deadline_ms: i64,
         reply: oneshot::Sender<Result<IphoneCeremonyStarted, IphoneOpFailure>>,
     },
     DisablingVirtualAuth {
         ceremony_id: String,
         expires_at_ms: i64,
+        deadline_ms: i64,
         remaining: usize,
         reply: oneshot::Sender<Result<IphoneCeremonyStarted, IphoneOpFailure>>,
     },
     AttachingProxy {
         ceremony_id: String,
         expires_at_ms: i64,
+        deadline_ms: i64,
         reply: oneshot::Sender<Result<IphoneCeremonyStarted, IphoneOpFailure>>,
     },
 }
@@ -1307,6 +1317,30 @@ impl IphoneStartPhase {
             Self::WaitingForExtLoad { ceremony_id, .. }
             | Self::DisablingVirtualAuth { ceremony_id, .. }
             | Self::AttachingProxy { ceremony_id, .. } => ceremony_id,
+        }
+    }
+
+    fn expires_at_ms(&self) -> i64 {
+        match self {
+            Self::WaitingForExtLoad { expires_at_ms, .. }
+            | Self::DisablingVirtualAuth { expires_at_ms, .. }
+            | Self::AttachingProxy { expires_at_ms, .. } => *expires_at_ms,
+        }
+    }
+
+    fn deadline_ms(&self) -> i64 {
+        match self {
+            Self::WaitingForExtLoad { deadline_ms, .. }
+            | Self::DisablingVirtualAuth { deadline_ms, .. }
+            | Self::AttachingProxy { deadline_ms, .. } => *deadline_ms,
+        }
+    }
+
+    fn reply_is_closed(&self) -> bool {
+        match self {
+            Self::WaitingForExtLoad { reply, .. }
+            | Self::DisablingVirtualAuth { reply, .. }
+            | Self::AttachingProxy { reply, .. } => reply.is_closed(),
         }
     }
 
@@ -1321,17 +1355,35 @@ impl IphoneStartPhase {
 }
 
 struct IphoneCompletePhase {
+    ceremony_id: String,
     final_state: IphoneCeremonyState,
     error_note: Option<String>,
+    deadline_ms: i64,
     reply: oneshot::Sender<Result<IphoneCeremonyState, IphoneOpFailure>>,
 }
 
 struct IphoneCancelPhase {
-    reply: oneshot::Sender<Result<IphoneCeremonyState, IphoneOpFailure>>,
+    cancel_id: u64,
+    ceremony_id: Option<String>,
+    deadline_ms: i64,
+    waiters: Vec<oneshot::Sender<Result<IphoneCeremonyState, IphoneOpFailure>>>,
+}
+
+impl IphoneCancelPhase {
+    fn all_waiters_closed(&self) -> bool {
+        self.waiters.iter().all(oneshot::Sender::is_closed)
+    }
+
+    fn finish(self, result: Result<IphoneCeremonyState, IphoneOpFailure>) {
+        for waiter in self.waiters {
+            let _ = waiter.send(result.clone());
+        }
+    }
 }
 
 struct OriginProbeBatch {
     ceremony_id: String,
+    request_seq: u64,
     request: IphoneWebAuthnRequest,
     remaining: usize,
     candidates: Vec<(String, bool, bool, String)>, // (session_id, visible, focused, origin)
@@ -1360,15 +1412,26 @@ enum PendingRequest {
     },
     DisableVirtualAuth {
         session_id: String,
+        ceremony_id: String,
     },
     ProbeProxyExt {
         session_id: String,
     },
-    LoadProxyExtension,
-    AttachProxyExt,
-    CompleteProxyExt,
-    DetachProxyExtForCancel,
+    LoadProxyExtension {
+        ceremony_id: String,
+    },
+    AttachProxyExt {
+        ceremony_id: String,
+    },
+    CompleteProxyExt {
+        ceremony_id: String,
+    },
+    DetachProxyExtForCancel {
+        cancel_id: u64,
+    },
     DetachProxyExtForExpire,
+    DetachProxyExtOnReconnect,
+    DetachProxyExtBestEffort,
     ProbeOrigin {
         batch_id: u64,
         session_id: String,
@@ -1437,6 +1500,9 @@ pub(crate) enum CoordinatorCmd {
         ceremony_id: Option<String>,
         reply: oneshot::Sender<Result<IphoneCeremonyState, IphoneOpFailure>>,
     },
+    AbortTimedOutTransition {
+        kind: IphoneTransitionKind,
+    },
 }
 
 pub(crate) struct WebAuthnCoordinator {
@@ -1444,6 +1510,9 @@ pub(crate) struct WebAuthnCoordinator {
     bot: String,
     next_id: u64,
     next_batch: u64,
+    next_cancel_id: u64,
+    latest_request_seq: u64,
+    op_timeout: Duration,
     targets_ready: bool,
     sessions: HashMap<String, PageSession>,
     session_order: Vec<String>,
@@ -1452,6 +1521,7 @@ pub(crate) struct WebAuthnCoordinator {
     probes: HashMap<u64, FocusProbeBatch>,
     page_probes: HashMap<u64, PageProbeBatch>,
     origin_probes: HashMap<u64, OriginProbeBatch>,
+    active_request_target: Option<(String, i64, u64)>,
     known_replayed: HashMap<String, HashSet<String>>, // session_id -> set of credentialIds already added
     proxy_ext_session: Option<String>,
     virtual_webauthn_paused: bool,
@@ -1468,6 +1538,9 @@ impl WebAuthnCoordinator {
             bot,
             next_id: 1,
             next_batch: 1,
+            next_cancel_id: 1,
+            latest_request_seq: 0,
+            op_timeout: IPHONE_OP_TIMEOUT,
             targets_ready: false,
             sessions: HashMap::new(),
             session_order: Vec::new(),
@@ -1476,6 +1549,7 @@ impl WebAuthnCoordinator {
             probes: HashMap::new(),
             page_probes: HashMap::new(),
             origin_probes: HashMap::new(),
+            active_request_target: None,
             known_replayed: HashMap::new(),
             proxy_ext_session: None,
             virtual_webauthn_paused: false,
@@ -1486,16 +1560,49 @@ impl WebAuthnCoordinator {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_op_timeout(&mut self, timeout: Duration) {
+        self.op_timeout = timeout;
+    }
+
     pub(crate) fn ceremony_status(&self) -> IphoneCeremonyStatus {
         self.ceremony.clone()
     }
 
     pub(crate) fn active_ceremony_expires_at_ms(&self) -> Option<i64> {
+        if self.complete_phase.is_some() || self.cancel_phase.is_some() {
+            return None;
+        }
         self.ceremony
             .state
             .is_active()
             .then_some(self.ceremony.expires_at_ms)
             .flatten()
+    }
+
+    pub(crate) fn next_phase_deadline_ms(&self) -> Option<i64> {
+        [
+            self.start_phase.as_ref().map(IphoneStartPhase::deadline_ms),
+            self.complete_phase.as_ref().map(|p| p.deadline_ms),
+            self.cancel_phase.as_ref().map(|p| p.deadline_ms),
+        ]
+        .into_iter()
+        .flatten()
+        .min()
+    }
+
+    pub(crate) fn next_timer_deadline_ms(&self) -> Option<i64> {
+        [
+            self.active_ceremony_expires_at_ms(),
+            self.next_phase_deadline_ms(),
+        ]
+        .into_iter()
+        .flatten()
+        .min()
+    }
+
+    fn phase_deadline_ms(&self) -> i64 {
+        now_ms().saturating_add(i64::try_from(self.op_timeout.as_millis()).unwrap_or(10_000))
     }
 
     fn alloc_id(&mut self) -> u64 {
@@ -1725,19 +1832,30 @@ impl WebAuthnCoordinator {
                         }
                     }
                 }
-                PendingRequest::DisableVirtualAuth { .. } => {
-                    if let Some(IphoneStartPhase::DisablingVirtualAuth {
-                        ceremony_id,
-                        expires_at_ms,
-                        mut remaining,
-                        reply,
-                    }) = self.start_phase.take()
+                PendingRequest::DisableVirtualAuth {
+                    ceremony_id: req_ceremony_id,
+                    ..
+                } => {
+                    let matches_phase = matches!(
+                        &self.start_phase,
+                        Some(IphoneStartPhase::DisablingVirtualAuth { ceremony_id, .. })
+                            if ceremony_id == &req_ceremony_id
+                    );
+                    if matches_phase
+                        && let Some(IphoneStartPhase::DisablingVirtualAuth {
+                            ceremony_id,
+                            expires_at_ms,
+                            deadline_ms,
+                            mut remaining,
+                            reply,
+                        }) = self.start_phase.take()
                     {
                         remaining = remaining.saturating_sub(1);
                         if remaining == 0 {
                             self.proceed_start_attach_proxy(
                                 ceremony_id,
                                 expires_at_ms,
+                                deadline_ms,
                                 reply,
                                 &mut out,
                             );
@@ -1745,6 +1863,7 @@ impl WebAuthnCoordinator {
                             self.start_phase = Some(IphoneStartPhase::DisablingVirtualAuth {
                                 ceremony_id,
                                 expires_at_ms,
+                                deadline_ms,
                                 remaining,
                                 reply,
                             });
@@ -1752,61 +1871,146 @@ impl WebAuthnCoordinator {
                     }
                 }
                 PendingRequest::ProbeProxyExt { session_id } => {
-                    let ok = Self::extract_eval_ok(msg).is_ok();
-                    if ok {
-                        self.proxy_ext_session = Some(session_id);
-                        if let Some(IphoneStartPhase::WaitingForExtLoad {
-                            ceremony_id,
-                            expires_at_ms,
-                            reply,
-                        }) = self.start_phase.take()
+                    match Self::extract_eval_ok(msg) {
+                        Ok(()) => {
+                            self.proxy_ext_session = Some(session_id.clone());
+                            let ext_attached = msg
+                                .pointer("/result/result/value/attached")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false);
+                            if let Some(IphoneStartPhase::WaitingForExtLoad {
+                                ceremony_id,
+                                expires_at_ms,
+                                deadline_ms,
+                                reply,
+                            }) = self.start_phase.take()
+                            {
+                                self.proceed_start_disable_virtual_auth(
+                                    ceremony_id,
+                                    expires_at_ms,
+                                    deadline_ms,
+                                    reply,
+                                    &mut out,
+                                );
+                            } else if ext_attached
+                                && !self.ceremony.state.is_active()
+                                && self.start_phase.is_none()
+                                && self.complete_phase.is_none()
+                                && self.cancel_phase.is_none()
+                            {
+                                // After a transient CDP reconnect, the MV3 extension may still be
+                                // attached from a defunct ceremony. Detach immediately so virtual
+                                // CTAP2 passkeys are never intercepted or hung.
+                                let (eval_id, eval_msg) = self.send_cmd(
+                                    Some(&session_id),
+                                    "Runtime.evaluate",
+                                    json!({
+                                        "expression": "globalThis.__swarmhubWebAuthnProxy.detach()",
+                                        "returnByValue": true,
+                                        "awaitPromise": true
+                                    }),
+                                );
+                                self.pending
+                                    .insert(eval_id, PendingRequest::DetachProxyExtOnReconnect);
+                                out.push(eval_msg);
+                            }
+                        }
+                        Err(why) => {
+                            if let Some(IphoneStartPhase::WaitingForExtLoad {
+                                ceremony_id,
+                                expires_at_ms,
+                                reply,
+                                ..
+                            }) = self.start_phase.take()
+                            {
+                                self.pending.retain(|_, req| {
+                                    !matches!(
+                                        req,
+                                        PendingRequest::LoadProxyExtension { ceremony_id: cid }
+                                            if cid == &ceremony_id
+                                    )
+                                });
+                                self.restore_virtual_webauthn(&mut out);
+                                self.ceremony = IphoneCeremonyStatus {
+                                    ceremony_id: Some(ceremony_id),
+                                    state: IphoneCeremonyState::Error,
+                                    expires_at_ms: Some(expires_at_ms),
+                                    request: None,
+                                    error: Some(why.clone()),
+                                };
+                                let _ = reply.send(Err(IphoneOpFailure {
+                                    state: IphoneCeremonyState::Error,
+                                    message: why,
+                                }));
+                            }
+                            let (_, detach_msg) = self.send_cmd(
+                                None,
+                                "Target.detachFromTarget",
+                                json!({ "sessionId": session_id }),
+                            );
+                            out.push(detach_msg);
+                        }
+                    }
+                }
+                PendingRequest::LoadProxyExtension {
+                    ceremony_id: req_ceremony_id,
+                } => {
+                    let matches_waiting = matches!(
+                        &self.start_phase,
+                        Some(IphoneStartPhase::WaitingForExtLoad { ceremony_id, .. })
+                            if ceremony_id == &req_ceremony_id
+                    );
+                    if matches_waiting {
+                        if let Some(err) = msg.get("error") {
+                            if let Some(phase) = self.start_phase.take() {
+                                self.restore_virtual_webauthn(&mut out);
+                                let detail = err["message"]
+                                    .as_str()
+                                    .unwrap_or("extension load failed");
+                                phase.fail(IphoneOpFailure {
+                                    state: self.ceremony.state,
+                                    message: format!(
+                                        "WebAuthn proxy extension is not loaded in this Browser Box ({detail})."
+                                    ),
+                                });
+                            }
+                        } else if self.proxy_ext_session.is_some()
+                            && let Some(IphoneStartPhase::WaitingForExtLoad {
+                                ceremony_id,
+                                expires_at_ms,
+                                deadline_ms,
+                                reply,
+                            }) = self.start_phase.take()
                         {
                             self.proceed_start_disable_virtual_auth(
                                 ceremony_id,
                                 expires_at_ms,
+                                deadline_ms,
                                 reply,
                                 &mut out,
                             );
                         }
                     }
                 }
-                PendingRequest::LoadProxyExtension => {
-                    if let Some(err) = msg.get("error") {
-                        if let Some(phase) = self.start_phase.take() {
-                            let detail = err["message"]
-                                .as_str()
-                                .unwrap_or("extension load failed");
-                            phase.fail(IphoneOpFailure {
-                                state: self.ceremony.state,
-                                message: format!(
-                                    "WebAuthn proxy extension is not loaded in this Browser Box ({detail})."
-                                ),
-                            });
-                        }
-                    } else if self.proxy_ext_session.is_some()
-                        && let Some(IphoneStartPhase::WaitingForExtLoad {
+                PendingRequest::AttachProxyExt {
+                    ceremony_id: req_ceremony_id,
+                } => {
+                    let matches_phase = matches!(
+                        &self.start_phase,
+                        Some(IphoneStartPhase::AttachingProxy { ceremony_id, .. })
+                            if ceremony_id == &req_ceremony_id
+                    );
+                    if matches_phase
+                        && let Some(IphoneStartPhase::AttachingProxy {
                             ceremony_id,
                             expires_at_ms,
                             reply,
+                            ..
                         }) = self.start_phase.take()
-                    {
-                        self.proceed_start_disable_virtual_auth(
-                            ceremony_id,
-                            expires_at_ms,
-                            reply,
-                            &mut out,
-                        );
-                    }
-                }
-                PendingRequest::AttachProxyExt => {
-                    if let Some(IphoneStartPhase::AttachingProxy {
-                        ceremony_id,
-                        expires_at_ms,
-                        reply,
-                    }) = self.start_phase.take()
                     {
                         match Self::extract_eval_ok(msg) {
                             Ok(()) => {
+                                self.active_request_target = None;
                                 self.ceremony = IphoneCeremonyStatus {
                                     ceremony_id: Some(ceremony_id.clone()),
                                     state: IphoneCeremonyState::WaitingForRequest,
@@ -1823,6 +2027,7 @@ impl WebAuthnCoordinator {
                             Err(why) => {
                                 // Unconditionally restore virtual WebAuthn when attach fails.
                                 self.restore_virtual_webauthn(&mut out);
+                                self.active_request_target = None;
                                 self.ceremony = IphoneCeremonyStatus {
                                     ceremony_id: Some(ceremony_id),
                                     state: IphoneCeremonyState::Error,
@@ -1838,42 +2043,62 @@ impl WebAuthnCoordinator {
                         }
                     }
                 }
-                PendingRequest::CompleteProxyExt => {
-                    // Unconditionally restore virtual WebAuthn after completion attempt.
-                    self.restore_virtual_webauthn(&mut out);
-                    self.ceremony.request = None;
-                    if let Some(phase) = self.complete_phase.take() {
-                        match Self::extract_eval_ok(msg) {
-                            Ok(()) => {
-                                self.ceremony.state = phase.final_state;
-                                self.ceremony.error = phase.error_note;
-                                let _ = phase.reply.send(Ok(phase.final_state));
-                            }
-                            Err(why) => {
-                                self.ceremony.state = IphoneCeremonyState::Error;
-                                self.ceremony.error = Some(why.clone());
-                                let _ = phase.reply.send(Err(IphoneOpFailure {
-                                    state: IphoneCeremonyState::Error,
-                                    message: why,
-                                }));
+                PendingRequest::CompleteProxyExt {
+                    ceremony_id: req_ceremony_id,
+                } => {
+                    if self
+                        .complete_phase
+                        .as_ref()
+                        .is_some_and(|p| p.ceremony_id == req_ceremony_id)
+                    {
+                        // Unconditionally restore virtual WebAuthn after completion attempt.
+                        self.restore_virtual_webauthn(&mut out);
+                        self.ceremony.request = None;
+                        self.active_request_target = None;
+                        if let Some(phase) = self.complete_phase.take() {
+                            match Self::extract_eval_ok(msg) {
+                                Ok(()) => {
+                                    self.ceremony.state = phase.final_state;
+                                    self.ceremony.error = phase.error_note;
+                                    let _ = phase.reply.send(Ok(phase.final_state));
+                                }
+                                Err(why) => {
+                                    self.ceremony.state = IphoneCeremonyState::Error;
+                                    self.ceremony.error = Some(why.clone());
+                                    let _ = phase.reply.send(Err(IphoneOpFailure {
+                                        state: IphoneCeremonyState::Error,
+                                        message: why,
+                                    }));
+                                }
                             }
                         }
                     }
                 }
-                PendingRequest::DetachProxyExtForCancel => {
-                    // Unconditionally restore virtual WebAuthn on cancel.
-                    self.restore_virtual_webauthn(&mut out);
-                    self.ceremony.state = IphoneCeremonyState::Cancelled;
-                    self.ceremony.request = None;
-                    self.ceremony.error = None;
-                    if let Some(phase) = self.cancel_phase.take() {
-                        let _ = phase.reply.send(Ok(IphoneCeremonyState::Cancelled));
+                PendingRequest::DetachProxyExtForCancel { cancel_id } => {
+                    if self
+                        .cancel_phase
+                        .as_ref()
+                        .is_some_and(|p| p.cancel_id == cancel_id)
+                    {
+                        // Unconditionally restore virtual WebAuthn on cancel.
+                        self.restore_virtual_webauthn(&mut out);
+                        self.ceremony.state = IphoneCeremonyState::Cancelled;
+                        self.ceremony.request = None;
+                        self.ceremony.error = None;
+                        self.active_request_target = None;
+                        if let Some(phase) = self.cancel_phase.take() {
+                            phase.finish(Ok(IphoneCeremonyState::Cancelled));
+                        }
                     }
                 }
                 PendingRequest::DetachProxyExtForExpire => {
-                    // Unconditionally restore virtual WebAuthn on timeout/expiry.
-                    self.restore_virtual_webauthn(&mut out);
+                    // Unconditionally restore virtual WebAuthn on timeout/expiry unless a newer ceremony started.
+                    if !self.ceremony.state.is_active() && self.start_phase.is_none() {
+                        self.restore_virtual_webauthn(&mut out);
+                    }
                 }
+                PendingRequest::DetachProxyExtOnReconnect
+                | PendingRequest::DetachProxyExtBestEffort => {}
                 PendingRequest::ProbeOrigin {
                     batch_id,
                     session_id,
@@ -2058,33 +2283,40 @@ impl WebAuthnCoordinator {
                 let target_info = &params["targetInfo"];
                 let target_type = target_info["type"].as_str().unwrap_or("");
                 let url = target_info["url"].as_str().unwrap_or("");
-                if target_type == "service_worker"
-                    && url.starts_with("chrome-extension://")
-                    && url.ends_with("/background.js")
-                {
-                    let (_, enable_runtime) =
-                        self.send_cmd(Some(sid), "Runtime.enable", json!({}));
-                    let (_, add_binding) = self.send_cmd(
-                        Some(sid),
-                        "Runtime.addBinding",
-                        json!({ "name": WEBAUTHN_PROXY_BINDING }),
+                if target_type == "service_worker" {
+                    if url.starts_with("chrome-extension://") && url.ends_with("/background.js") {
+                        let (_, enable_runtime) =
+                            self.send_cmd(Some(sid), "Runtime.enable", json!({}));
+                        let (_, add_binding) = self.send_cmd(
+                            Some(sid),
+                            "Runtime.addBinding",
+                            json!({ "name": WEBAUTHN_PROXY_BINDING }),
+                        );
+                        let (probe_id, probe_msg) = self.send_cmd(
+                            Some(sid),
+                            "Runtime.evaluate",
+                            json!({
+                                "expression": "globalThis.__swarmhubWebAuthnProxy ? globalThis.__swarmhubWebAuthnProxy.ready() : { ok: false }",
+                                "returnByValue": true,
+                                "awaitPromise": true
+                            }),
+                        );
+                        self.pending.insert(
+                            probe_id,
+                            PendingRequest::ProbeProxyExt {
+                                session_id: sid.to_string(),
+                            },
+                        );
+                        return vec![enable_runtime, add_binding, probe_msg];
+                    }
+                    // Detach third-party / non-extension service workers immediately so they are
+                    // not leaked or prevented from idle-suspending.
+                    let (_, detach_msg) = self.send_cmd(
+                        None,
+                        "Target.detachFromTarget",
+                        json!({ "sessionId": sid }),
                     );
-                    let (probe_id, probe_msg) = self.send_cmd(
-                        Some(sid),
-                        "Runtime.evaluate",
-                        json!({
-                            "expression": "globalThis.__swarmhubWebAuthnProxy ? globalThis.__swarmhubWebAuthnProxy.ready() : { ok: false }",
-                            "returnByValue": true,
-                            "awaitPromise": true
-                        }),
-                    );
-                    self.pending.insert(
-                        probe_id,
-                        PendingRequest::ProbeProxyExt {
-                            session_id: sid.to_string(),
-                        },
-                    );
-                    return vec![enable_runtime, add_binding, probe_msg];
+                    return vec![detach_msg];
                 }
                 if !matches!(target_type, "page" | "iframe") || url.starts_with("devtools://") {
                     return out;
@@ -2174,6 +2406,7 @@ impl WebAuthnCoordinator {
                     if self.proxy_ext_session.as_deref() == Some(sid) {
                         self.proxy_ext_session = None;
                         self.origin_probes.clear();
+                        self.active_request_target = None;
                         let had_ceremony = self.ceremony.state.is_active()
                             || self.start_phase.is_some()
                             || self.complete_phase.is_some()
@@ -2194,7 +2427,7 @@ impl WebAuthnCoordinator {
                                 }));
                             }
                             if let Some(phase) = self.cancel_phase.take() {
-                                let _ = phase.reply.send(Ok(IphoneCeremonyState::Cancelled));
+                                phase.finish(Ok(IphoneCeremonyState::Cancelled));
                                 self.ceremony.state = IphoneCeremonyState::Cancelled;
                                 self.ceremony.request = None;
                                 self.ceremony.error = None;
@@ -2210,10 +2443,13 @@ impl WebAuthnCoordinator {
                                 PendingRequest::ProbeProxyExt { session_id } if session_id == sid
                             ) && !matches!(
                                 req,
-                                PendingRequest::AttachProxyExt
-                                    | PendingRequest::CompleteProxyExt
-                                    | PendingRequest::DetachProxyExtForCancel
+                                PendingRequest::AttachProxyExt { .. }
+                                    | PendingRequest::CompleteProxyExt { .. }
+                                    | PendingRequest::DetachProxyExtForCancel { .. }
                                     | PendingRequest::DetachProxyExtForExpire
+                                    | PendingRequest::DetachProxyExtOnReconnect
+                                    | PendingRequest::DetachProxyExtBestEffort
+                                    | PendingRequest::ProbeOrigin { .. }
                             )
                         });
                         return out;
@@ -2232,6 +2468,12 @@ impl WebAuthnCoordinator {
                     let mut affected_page_batches = Vec::new();
                     let mut affected_origin_batches = Vec::new();
                     let mut detached_disable_count = 0usize;
+                    let active_disable_cid = match &self.start_phase {
+                        Some(IphoneStartPhase::DisablingVirtualAuth { ceremony_id, .. }) => {
+                            Some(ceremony_id.clone())
+                        }
+                        _ => None,
+                    };
                     self.pending.retain(|_, req| match req {
                         PendingRequest::ProbeFocus {
                             batch_id,
@@ -2255,10 +2497,13 @@ impl WebAuthnCoordinator {
                             affected_origin_batches.push(*batch_id);
                             false
                         }
-                        PendingRequest::DisableVirtualAuth { session_id }
-                            if session_id == sid =>
-                        {
-                            detached_disable_count += 1;
+                        PendingRequest::DisableVirtualAuth {
+                            session_id,
+                            ceremony_id,
+                        } if session_id == sid => {
+                            if active_disable_cid.as_deref() == Some(ceremony_id.as_str()) {
+                                detached_disable_count += 1;
+                            }
                             false
                         }
                         PendingRequest::AddVirtualAuth { session_id }
@@ -2274,6 +2519,7 @@ impl WebAuthnCoordinator {
                         && let Some(IphoneStartPhase::DisablingVirtualAuth {
                             ceremony_id,
                             expires_at_ms,
+                            deadline_ms,
                             mut remaining,
                             reply,
                         }) = self.start_phase.take()
@@ -2283,6 +2529,7 @@ impl WebAuthnCoordinator {
                             self.proceed_start_attach_proxy(
                                 ceremony_id,
                                 expires_at_ms,
+                                deadline_ms,
                                 reply,
                                 &mut out,
                             );
@@ -2290,6 +2537,7 @@ impl WebAuthnCoordinator {
                             self.start_phase = Some(IphoneStartPhase::DisablingVirtualAuth {
                                 ceremony_id,
                                 expires_at_ms,
+                                deadline_ms,
                                 remaining,
                                 reply,
                             });
@@ -2576,6 +2824,8 @@ impl WebAuthnCoordinator {
                 }
             }
             CoordinatorCmd::StartIphoneCeremony { ttl_ms, reply } => {
+                let timed_out_msgs = self.check_phase_timeouts();
+                out.extend(timed_out_msgs);
                 let expired_msgs = self.check_ceremony_expiry();
                 out.extend(expired_msgs);
                 if self.start_phase.is_some()
@@ -2610,10 +2860,12 @@ impl WebAuthnCoordinator {
                 };
                 let expires_at_ms =
                     now_ms().saturating_add(i64::try_from(ttl_ms).unwrap_or(120_000));
+                let deadline_ms = self.phase_deadline_ms();
                 if self.proxy_ext_session.is_some() {
                     self.proceed_start_disable_virtual_auth(
                         ceremony_id,
                         expires_at_ms,
+                        deadline_ms,
                         reply,
                         &mut out,
                     );
@@ -2623,17 +2875,24 @@ impl WebAuthnCoordinator {
                         "Extensions.loadUnpacked",
                         json!({ "path": WEBAUTHN_PROXY_EXT_PATH }),
                     );
-                    self.pending
-                        .insert(load_id, PendingRequest::LoadProxyExtension);
+                    self.pending.insert(
+                        load_id,
+                        PendingRequest::LoadProxyExtension {
+                            ceremony_id: ceremony_id.clone(),
+                        },
+                    );
                     self.start_phase = Some(IphoneStartPhase::WaitingForExtLoad {
                         ceremony_id,
                         expires_at_ms,
+                        deadline_ms,
                         reply,
                     });
                     out.push(load_msg);
                 }
             }
             CoordinatorCmd::GetIphoneCeremonyStatus { reply } => {
+                let timed_out_msgs = self.check_phase_timeouts();
+                out.extend(timed_out_msgs);
                 let expired_msgs = self.check_ceremony_expiry();
                 out.extend(expired_msgs);
                 let _ = reply.send(self.ceremony.clone());
@@ -2644,6 +2903,8 @@ impl WebAuthnCoordinator {
                 payload,
                 reply,
             } => {
+                let timed_out_msgs = self.check_phase_timeouts();
+                out.extend(timed_out_msgs);
                 let expired_msgs = self.check_ceremony_expiry();
                 out.extend(expired_msgs);
                 if self.ceremony.state == IphoneCeremonyState::Expired
@@ -2693,6 +2954,7 @@ impl WebAuthnCoordinator {
                     self.restore_virtual_webauthn(&mut out);
                     self.ceremony.state = IphoneCeremonyState::Error;
                     self.ceremony.request = None;
+                    self.active_request_target = None;
                     let msg = "WebAuthn proxy extension is not connected.".to_string();
                     self.ceremony.error = Some(msg.clone());
                     let _ = reply.send(Err(IphoneOpFailure {
@@ -2733,17 +2995,58 @@ impl WebAuthnCoordinator {
                         "awaitPromise": true
                     }),
                 );
-                self.pending.insert(eval_id, PendingRequest::CompleteProxyExt);
+                self.pending.insert(
+                    eval_id,
+                    PendingRequest::CompleteProxyExt {
+                        ceremony_id: ceremony_id.clone(),
+                    },
+                );
                 self.complete_phase = Some(IphoneCompletePhase {
+                    ceremony_id,
                     final_state,
                     error_note,
+                    deadline_ms: self.phase_deadline_ms(),
                     reply,
                 });
                 out.push(eval_msg);
             }
             CoordinatorCmd::CancelIphoneCeremony { ceremony_id, reply } => {
+                let timed_out_msgs = self.check_phase_timeouts();
+                out.extend(timed_out_msgs);
                 let expired_msgs = self.check_ceremony_expiry();
                 out.extend(expired_msgs);
+                if let Some(ref mut cancel_phase) = self.cancel_phase {
+                    if let Some(ref wanted) = ceremony_id
+                        && cancel_phase.ceremony_id.as_deref() != Some(wanted.as_str())
+                    {
+                        let _ = reply.send(Err(IphoneOpFailure {
+                            state: self.ceremony.state,
+                            message: "Ceremony ID does not match the active ceremony.".into(),
+                        }));
+                        return out;
+                    }
+                    // Coalesce concurrent cancel callers onto the in-flight detach rather than
+                    // overwriting cancel_phase and dropping the first waiter.
+                    cancel_phase.waiters.push(reply);
+                    return out;
+                }
+                if let Some(ref complete_phase) = self.complete_phase {
+                    if let Some(ref wanted) = ceremony_id
+                        && complete_phase.ceremony_id != *wanted
+                    {
+                        let _ = reply.send(Err(IphoneOpFailure {
+                            state: self.ceremony.state,
+                            message: "Ceremony ID does not match the active ceremony.".into(),
+                        }));
+                        return out;
+                    }
+                    let _ = reply.send(Err(IphoneOpFailure {
+                        state: self.ceremony.state,
+                        message: "WebAuthn iPhone ceremony completion is already in progress."
+                            .into(),
+                    }));
+                    return out;
+                }
                 if let Some(phase) = self.start_phase.take() {
                     if let Some(ref wanted) = ceremony_id
                         && phase.ceremony_id() != wanted
@@ -2756,28 +3059,28 @@ impl WebAuthnCoordinator {
                         return out;
                     }
                     let cid = phase.ceremony_id().to_string();
+                    self.pending.retain(|_, req| {
+                        !matches!(
+                            req,
+                            PendingRequest::LoadProxyExtension { ceremony_id }
+                                | PendingRequest::DisableVirtualAuth { ceremony_id, .. }
+                                | PendingRequest::AttachProxyExt { ceremony_id }
+                                if ceremony_id == &cid
+                        )
+                    });
                     phase.fail(IphoneOpFailure {
                         state: IphoneCeremonyState::Cancelled,
                         message: "WebAuthn iPhone ceremony cancelled.".into(),
                     });
-                    self.ceremony.ceremony_id = Some(cid);
+                    self.ceremony.ceremony_id = Some(cid.clone());
                     self.ceremony.request = None;
                     self.ceremony.error = None;
+                    self.active_request_target = None;
                     self.origin_probes.clear();
+                    self.pending
+                        .retain(|_, req| !matches!(req, PendingRequest::ProbeOrigin { .. }));
                     if let Some(ext_sid) = self.proxy_ext_session.clone() {
-                        let (eval_id, eval_msg) = self.send_cmd(
-                            Some(&ext_sid),
-                            "Runtime.evaluate",
-                            json!({
-                                "expression": "globalThis.__swarmhubWebAuthnProxy.detach()",
-                                "returnByValue": true,
-                                "awaitPromise": true
-                            }),
-                        );
-                        self.pending
-                            .insert(eval_id, PendingRequest::DetachProxyExtForCancel);
-                        self.cancel_phase = Some(IphoneCancelPhase { reply });
-                        out.push(eval_msg);
+                        self.begin_cancel_detach(Some(cid), &ext_sid, reply, &mut out);
                     } else {
                         self.restore_virtual_webauthn(&mut out);
                         self.ceremony.state = IphoneCeremonyState::Cancelled;
@@ -2801,21 +3104,13 @@ impl WebAuthnCoordinator {
                     }));
                     return out;
                 }
+                self.active_request_target = None;
                 self.origin_probes.clear();
+                self.pending
+                    .retain(|_, req| !matches!(req, PendingRequest::ProbeOrigin { .. }));
                 if let Some(ext_sid) = self.proxy_ext_session.clone() {
-                    let (eval_id, eval_msg) = self.send_cmd(
-                        Some(&ext_sid),
-                        "Runtime.evaluate",
-                        json!({
-                            "expression": "globalThis.__swarmhubWebAuthnProxy.detach()",
-                            "returnByValue": true,
-                            "awaitPromise": true
-                        }),
-                    );
-                    self.pending
-                        .insert(eval_id, PendingRequest::DetachProxyExtForCancel);
-                    self.cancel_phase = Some(IphoneCancelPhase { reply });
-                    out.push(eval_msg);
+                    let active_cid = self.ceremony.ceremony_id.clone();
+                    self.begin_cancel_detach(active_cid, &ext_sid, reply, &mut out);
                 } else {
                     self.restore_virtual_webauthn(&mut out);
                     self.ceremony.state = IphoneCeremonyState::Cancelled;
@@ -2824,6 +3119,44 @@ impl WebAuthnCoordinator {
                     let _ = reply.send(Ok(IphoneCeremonyState::Cancelled));
                 }
             }
+            CoordinatorCmd::AbortTimedOutTransition { kind } => match kind {
+                IphoneTransitionKind::Start => {
+                    if self
+                        .start_phase
+                        .as_ref()
+                        .is_some_and(IphoneStartPhase::reply_is_closed)
+                    {
+                        self.abort_start_phase(
+                            "Timed out starting iPhone WebAuthn ceremony.",
+                            &mut out,
+                        );
+                    }
+                }
+                IphoneTransitionKind::Complete => {
+                    if self
+                        .complete_phase
+                        .as_ref()
+                        .is_some_and(|p| p.reply.is_closed())
+                    {
+                        self.abort_complete_phase(
+                            "Timed out completing iPhone WebAuthn ceremony.",
+                            &mut out,
+                        );
+                    }
+                }
+                IphoneTransitionKind::Cancel => {
+                    if self
+                        .cancel_phase
+                        .as_ref()
+                        .is_some_and(IphoneCancelPhase::all_waiters_closed)
+                    {
+                        self.abort_cancel_phase(
+                            "Timed out cancelling iPhone WebAuthn ceremony.",
+                            &mut out,
+                        );
+                    }
+                }
+            },
         }
         out
     }
@@ -2886,10 +3219,171 @@ impl WebAuthnCoordinator {
         host == rp || host.ends_with(&format!(".{rp}"))
     }
 
+    fn begin_cancel_detach(
+        &mut self,
+        ceremony_id: Option<String>,
+        ext_sid: &str,
+        reply: oneshot::Sender<Result<IphoneCeremonyState, IphoneOpFailure>>,
+        out: &mut Vec<Value>,
+    ) {
+        self.next_cancel_id += 1;
+        let cancel_id = self.next_cancel_id;
+        let (eval_id, eval_msg) = self.send_cmd(
+            Some(ext_sid),
+            "Runtime.evaluate",
+            json!({
+                "expression": "globalThis.__swarmhubWebAuthnProxy.detach()",
+                "returnByValue": true,
+                "awaitPromise": true
+            }),
+        );
+        self.pending.insert(
+            eval_id,
+            PendingRequest::DetachProxyExtForCancel { cancel_id },
+        );
+        self.cancel_phase = Some(IphoneCancelPhase {
+            cancel_id,
+            ceremony_id,
+            deadline_ms: self.phase_deadline_ms(),
+            waiters: vec![reply],
+        });
+        out.push(eval_msg);
+    }
+
+    fn send_best_effort_detach(&mut self, out: &mut Vec<Value>) {
+        if let Some(ext_sid) = self.proxy_ext_session.clone() {
+            let (eval_id, eval_msg) = self.send_cmd(
+                Some(&ext_sid),
+                "Runtime.evaluate",
+                json!({
+                    "expression": "globalThis.__swarmhubWebAuthnProxy.detach()",
+                    "returnByValue": true,
+                    "awaitPromise": true
+                }),
+            );
+            self.pending
+                .insert(eval_id, PendingRequest::DetachProxyExtBestEffort);
+            out.push(eval_msg);
+        }
+    }
+
+    fn abort_start_phase(&mut self, reason: &str, out: &mut Vec<Value>) {
+        let Some(phase) = self.start_phase.take() else {
+            return;
+        };
+        let cid = phase.ceremony_id().to_string();
+        let expires_at_ms = phase.expires_at_ms();
+        let was_attaching = matches!(&phase, IphoneStartPhase::AttachingProxy { .. });
+        self.pending.retain(|_, req| {
+            !matches!(
+                req,
+                PendingRequest::LoadProxyExtension { ceremony_id }
+                    | PendingRequest::DisableVirtualAuth { ceremony_id, .. }
+                    | PendingRequest::AttachProxyExt { ceremony_id }
+                    if ceremony_id == &cid
+            )
+        });
+        if was_attaching {
+            self.send_best_effort_detach(out);
+        }
+        self.restore_virtual_webauthn(out);
+        self.active_request_target = None;
+        self.origin_probes.clear();
+        self.pending
+            .retain(|_, req| !matches!(req, PendingRequest::ProbeOrigin { .. }));
+        self.ceremony = IphoneCeremonyStatus {
+            ceremony_id: Some(cid),
+            state: IphoneCeremonyState::Error,
+            expires_at_ms: Some(expires_at_ms),
+            request: None,
+            error: Some(reason.to_string()),
+        };
+        phase.fail(IphoneOpFailure {
+            state: IphoneCeremonyState::Error,
+            message: reason.to_string(),
+        });
+    }
+
+    fn abort_complete_phase(&mut self, reason: &str, out: &mut Vec<Value>) {
+        let Some(phase) = self.complete_phase.take() else {
+            return;
+        };
+        let cid = phase.ceremony_id.clone();
+        self.pending.retain(|_, req| {
+            !matches!(req, PendingRequest::CompleteProxyExt { ceremony_id } if ceremony_id == &cid)
+        });
+        self.send_best_effort_detach(out);
+        self.restore_virtual_webauthn(out);
+        self.active_request_target = None;
+        self.origin_probes.clear();
+        self.pending
+            .retain(|_, req| !matches!(req, PendingRequest::ProbeOrigin { .. }));
+        self.ceremony.state = IphoneCeremonyState::Error;
+        self.ceremony.request = None;
+        self.ceremony.error = Some(reason.to_string());
+        let _ = phase.reply.send(Err(IphoneOpFailure {
+            state: IphoneCeremonyState::Error,
+            message: reason.to_string(),
+        }));
+    }
+
+    fn abort_cancel_phase(&mut self, reason: &str, out: &mut Vec<Value>) {
+        let Some(phase) = self.cancel_phase.take() else {
+            return;
+        };
+        let cancel_id = phase.cancel_id;
+        self.pending.retain(|_, req| {
+            !matches!(req, PendingRequest::DetachProxyExtForCancel { cancel_id: id } if *id == cancel_id)
+        });
+        self.restore_virtual_webauthn(out);
+        self.active_request_target = None;
+        self.origin_probes.clear();
+        self.pending
+            .retain(|_, req| !matches!(req, PendingRequest::ProbeOrigin { .. }));
+        self.ceremony.state = IphoneCeremonyState::Error;
+        self.ceremony.request = None;
+        self.ceremony.error = Some(reason.to_string());
+        phase.finish(Err(IphoneOpFailure {
+            state: IphoneCeremonyState::Error,
+            message: reason.to_string(),
+        }));
+    }
+
+    pub(crate) fn check_phase_timeouts(&mut self) -> Vec<Value> {
+        self.check_phase_timeouts_at(now_ms())
+    }
+
+    pub(crate) fn check_phase_timeouts_at(&mut self, now: i64) -> Vec<Value> {
+        let mut out = Vec::new();
+        if self
+            .start_phase
+            .as_ref()
+            .is_some_and(|p| now >= p.deadline_ms())
+        {
+            self.abort_start_phase("Timed out starting iPhone WebAuthn ceremony.", &mut out);
+        }
+        if self
+            .complete_phase
+            .as_ref()
+            .is_some_and(|p| now >= p.deadline_ms)
+        {
+            self.abort_complete_phase("Timed out completing iPhone WebAuthn ceremony.", &mut out);
+        }
+        if self
+            .cancel_phase
+            .as_ref()
+            .is_some_and(|p| now >= p.deadline_ms)
+        {
+            self.abort_cancel_phase("Timed out cancelling iPhone WebAuthn ceremony.", &mut out);
+        }
+        out
+    }
+
     fn proceed_start_disable_virtual_auth(
         &mut self,
         ceremony_id: String,
         expires_at_ms: i64,
+        deadline_ms: i64,
         reply: oneshot::Sender<Result<IphoneCeremonyStarted, IphoneOpFailure>>,
         out: &mut Vec<Value>,
     ) {
@@ -2908,7 +3402,7 @@ impl WebAuthnCoordinator {
             .cloned()
             .collect();
         if sids.is_empty() {
-            self.proceed_start_attach_proxy(ceremony_id, expires_at_ms, reply, out);
+            self.proceed_start_attach_proxy(ceremony_id, expires_at_ms, deadline_ms, reply, out);
             return;
         }
         let remaining = sids.len();
@@ -2917,13 +3411,19 @@ impl WebAuthnCoordinator {
                 session.authenticator_id = None;
             }
             let (id, msg) = self.send_cmd(Some(&sid), "WebAuthn.disable", json!({}));
-            self.pending
-                .insert(id, PendingRequest::DisableVirtualAuth { session_id: sid });
+            self.pending.insert(
+                id,
+                PendingRequest::DisableVirtualAuth {
+                    session_id: sid,
+                    ceremony_id: ceremony_id.clone(),
+                },
+            );
             out.push(msg);
         }
         self.start_phase = Some(IphoneStartPhase::DisablingVirtualAuth {
             ceremony_id,
             expires_at_ms,
+            deadline_ms,
             remaining,
             reply,
         });
@@ -2933,6 +3433,7 @@ impl WebAuthnCoordinator {
         &mut self,
         ceremony_id: String,
         expires_at_ms: i64,
+        deadline_ms: i64,
         reply: oneshot::Sender<Result<IphoneCeremonyStarted, IphoneOpFailure>>,
         out: &mut Vec<Value>,
     ) {
@@ -2961,10 +3462,16 @@ impl WebAuthnCoordinator {
                 "awaitPromise": true
             }),
         );
-        self.pending.insert(eval_id, PendingRequest::AttachProxyExt);
+        self.pending.insert(
+            eval_id,
+            PendingRequest::AttachProxyExt {
+                ceremony_id: ceremony_id.clone(),
+            },
+        );
         self.start_phase = Some(IphoneStartPhase::AttachingProxy {
             ceremony_id,
             expires_at_ms,
+            deadline_ms,
             reply,
         });
         out.push(eval_msg);
@@ -3007,13 +3514,19 @@ impl WebAuthnCoordinator {
 
     pub(crate) fn check_ceremony_expiry(&mut self) -> Vec<Value> {
         let mut out = Vec::new();
+        if self.complete_phase.is_some() || self.cancel_phase.is_some() {
+            return out;
+        }
         let Some(exp_ms) = self.active_ceremony_expires_at_ms() else {
             return out;
         };
         if now_ms() < exp_ms {
             return out;
         }
+        self.active_request_target = None;
         self.origin_probes.clear();
+        self.pending
+            .retain(|_, req| !matches!(req, PendingRequest::ProbeOrigin { .. }));
         self.ceremony.state = IphoneCeremonyState::Expired;
         self.ceremony.request = None;
         self.ceremony.error = None;
@@ -3047,9 +3560,15 @@ impl WebAuthnCoordinator {
             "get_request" => {
                 let expired_msgs = self.check_ceremony_expiry();
                 out.extend(expired_msgs);
-                if !self.ceremony.state.is_active() {
+                if !self.ceremony.state.is_active()
+                    || self.complete_phase.is_some()
+                    || self.cancel_phase.is_some()
+                {
                     return;
                 }
+                let Some(ceremony_id) = self.ceremony.ceremony_id.clone() else {
+                    return;
+                };
                 let Some(request_id) = val.get("request_id").and_then(Value::as_i64) else {
                     return;
                 };
@@ -3089,6 +3608,14 @@ impl WebAuthnCoordinator {
                     origin,
                     rp_id,
                 };
+                // Supersede any older in-flight origin probes so an out-of-order probe response
+                // can never overwrite this newer get_request.
+                self.latest_request_seq += 1;
+                let request_seq = self.latest_request_seq;
+                self.active_request_target = Some((ceremony_id.clone(), request_id, request_seq));
+                self.origin_probes.clear();
+                self.pending
+                    .retain(|_, req| !matches!(req, PendingRequest::ProbeOrigin { .. }));
                 if !req.origin.is_empty() {
                     self.ceremony.request = Some(req);
                     self.ceremony.state = IphoneCeremonyState::RequestReady;
@@ -3108,9 +3635,8 @@ impl WebAuthnCoordinator {
                     self.ceremony.state = IphoneCeremonyState::RequestReady;
                     return;
                 }
-                let Some(ceremony_id) = self.ceremony.ceremony_id.clone() else {
-                    return;
-                };
+                self.ceremony.request = None;
+                self.ceremony.state = IphoneCeremonyState::WaitingForRequest;
                 let batch_id = self.next_batch;
                 self.next_batch += 1;
                 let remaining = active.len();
@@ -3118,6 +3644,7 @@ impl WebAuthnCoordinator {
                     batch_id,
                     OriginProbeBatch {
                         ceremony_id,
+                        request_seq,
                         request: req,
                         remaining,
                         candidates: Vec::with_capacity(remaining),
@@ -3149,6 +3676,13 @@ impl WebAuthnCoordinator {
                 self.origin_probes
                     .retain(|_, b| b.request.request_id != request_id);
                 if self
+                    .active_request_target
+                    .as_ref()
+                    .is_some_and(|(_, rid, _)| *rid == request_id)
+                {
+                    self.active_request_target = None;
+                }
+                if self
                     .ceremony
                     .request
                     .as_ref()
@@ -3166,8 +3700,18 @@ impl WebAuthnCoordinator {
 
     fn finalize_origin_probe_batch(&mut self, mut batch: OriginProbeBatch) {
         if !self.ceremony.state.is_active()
+            || self.complete_phase.is_some()
+            || self.cancel_phase.is_some()
             || self.ceremony.ceremony_id.as_deref() != Some(batch.ceremony_id.as_str())
         {
+            return;
+        }
+        let matches_latest = self.active_request_target.as_ref().is_some_and(|(cid, rid, seq)| {
+            cid == &batch.ceremony_id
+                && *rid == batch.request.request_id
+                && *seq == batch.request_seq
+        });
+        if !matches_latest {
             return;
         }
         let rp_id = batch.request.rp_id.clone();
@@ -3305,6 +3849,7 @@ impl WebAuthnCoordinator {
             let _ = batch.reply.send(Err(reason.to_string()));
         }
         self.origin_probes.clear();
+        self.active_request_target = None;
         let had_ceremony = self.ceremony.state.is_active()
             || self.start_phase.is_some()
             || self.complete_phase.is_some()
@@ -3322,7 +3867,7 @@ impl WebAuthnCoordinator {
             }));
         }
         if let Some(phase) = self.cancel_phase.take() {
-            let _ = phase.reply.send(Ok(IphoneCeremonyState::Cancelled));
+            phase.finish(Ok(IphoneCeremonyState::Cancelled));
             self.ceremony.state = IphoneCeremonyState::Cancelled;
             self.ceremony.request = None;
             self.ceremony.error = None;
@@ -3505,6 +4050,12 @@ pub(crate) struct AuthenticatorHandle {
     ceremony_status: Arc<Mutex<IphoneCeremonyStatus>>,
 }
 
+pub(crate) struct PendingIphoneOp<T> {
+    rx: oneshot::Receiver<Result<T, IphoneOpFailure>>,
+    cmd_tx: mpsc::UnboundedSender<CoordinatorCmd>,
+    kind: IphoneTransitionKind,
+}
+
 impl AuthenticatorHandle {
     pub(crate) fn is_active(&self) -> bool {
         *self.active.borrow()
@@ -3552,8 +4103,7 @@ impl AuthenticatorHandle {
     pub(crate) fn request_start_iphone_ceremony(
         &self,
         ttl_ms: u64,
-    ) -> Result<oneshot::Receiver<Result<IphoneCeremonyStarted, IphoneOpFailure>>, IphoneOpFailure>
-    {
+    ) -> Result<PendingIphoneOp<IphoneCeremonyStarted>, IphoneOpFailure> {
         let (tx, rx) = oneshot::channel();
         self.cmd_tx
             .send(CoordinatorCmd::StartIphoneCeremony { ttl_ms, reply: tx })
@@ -3561,7 +4111,11 @@ impl AuthenticatorHandle {
                 state: self.cached_iphone_ceremony_status().state,
                 message: "Browser Box Chrome CDP session is not connected.".to_string(),
             })?;
-        Ok(rx)
+        Ok(PendingIphoneOp {
+            rx,
+            cmd_tx: self.cmd_tx.clone(),
+            kind: IphoneTransitionKind::Start,
+        })
     }
 
     pub(crate) fn request_iphone_ceremony_status(
@@ -3579,8 +4133,7 @@ impl AuthenticatorHandle {
         ceremony_id: String,
         request_id: i64,
         payload: IphoneCompletePayload,
-    ) -> Result<oneshot::Receiver<Result<IphoneCeremonyState, IphoneOpFailure>>, IphoneOpFailure>
-    {
+    ) -> Result<PendingIphoneOp<IphoneCeremonyState>, IphoneOpFailure> {
         let (tx, rx) = oneshot::channel();
         self.cmd_tx
             .send(CoordinatorCmd::CompleteIphoneCeremony {
@@ -3593,14 +4146,17 @@ impl AuthenticatorHandle {
                 state: self.cached_iphone_ceremony_status().state,
                 message: "Browser Box Chrome CDP session is not connected.".to_string(),
             })?;
-        Ok(rx)
+        Ok(PendingIphoneOp {
+            rx,
+            cmd_tx: self.cmd_tx.clone(),
+            kind: IphoneTransitionKind::Complete,
+        })
     }
 
     pub(crate) fn request_cancel_iphone_ceremony(
         &self,
         ceremony_id: Option<String>,
-    ) -> Result<oneshot::Receiver<Result<IphoneCeremonyState, IphoneOpFailure>>, IphoneOpFailure>
-    {
+    ) -> Result<PendingIphoneOp<IphoneCeremonyState>, IphoneOpFailure> {
         let (tx, rx) = oneshot::channel();
         self.cmd_tx
             .send(CoordinatorCmd::CancelIphoneCeremony {
@@ -3611,7 +4167,11 @@ impl AuthenticatorHandle {
                 state: self.cached_iphone_ceremony_status().state,
                 message: "Browser Box Chrome CDP session is not connected.".to_string(),
             })?;
-        Ok(rx)
+        Ok(PendingIphoneOp {
+            rx,
+            cmd_tx: self.cmd_tx.clone(),
+            kind: IphoneTransitionKind::Cancel,
+        })
     }
 
     #[cfg(test)]
@@ -3622,18 +4182,30 @@ impl AuthenticatorHandle {
 }
 
 pub(crate) async fn await_start_iphone_ceremony(
-    rx: oneshot::Receiver<Result<IphoneCeremonyStarted, IphoneOpFailure>>,
+    pending: PendingIphoneOp<IphoneCeremonyStarted>,
 ) -> Result<IphoneCeremonyStarted, IphoneOpFailure> {
-    tokio::time::timeout(IPHONE_OP_TIMEOUT, rx)
-        .await
-        .map_err(|_| IphoneOpFailure {
-            state: IphoneCeremonyState::Error,
-            message: "Timed out starting iPhone WebAuthn ceremony.".to_string(),
-        })?
-        .map_err(|_| IphoneOpFailure {
+    await_start_iphone_ceremony_with_timeout(pending, IPHONE_OP_TIMEOUT).await
+}
+
+pub(crate) async fn await_start_iphone_ceremony_with_timeout(
+    pending: PendingIphoneOp<IphoneCeremonyStarted>,
+    timeout: Duration,
+) -> Result<IphoneCeremonyStarted, IphoneOpFailure> {
+    let PendingIphoneOp { rx, cmd_tx, kind } = pending;
+    match tokio::time::timeout(timeout, rx).await {
+        Ok(Ok(res)) => res,
+        Ok(Err(_)) => Err(IphoneOpFailure {
             state: IphoneCeremonyState::Error,
             message: "Browser Box Chrome CDP session disconnected.".to_string(),
-        })?
+        }),
+        Err(_) => {
+            let _ = cmd_tx.send(CoordinatorCmd::AbortTimedOutTransition { kind });
+            Err(IphoneOpFailure {
+                state: IphoneCeremonyState::Error,
+                message: "Timed out starting iPhone WebAuthn ceremony.".to_string(),
+            })
+        }
+    }
 }
 
 pub(crate) async fn await_iphone_ceremony_status(
@@ -3648,18 +4220,30 @@ pub(crate) async fn await_iphone_ceremony_status(
 }
 
 pub(crate) async fn await_iphone_ceremony_state(
-    rx: oneshot::Receiver<Result<IphoneCeremonyState, IphoneOpFailure>>,
+    pending: PendingIphoneOp<IphoneCeremonyState>,
 ) -> Result<IphoneCeremonyState, IphoneOpFailure> {
-    tokio::time::timeout(IPHONE_OP_TIMEOUT, rx)
-        .await
-        .map_err(|_| IphoneOpFailure {
-            state: IphoneCeremonyState::Error,
-            message: "Timed out updating iPhone WebAuthn ceremony.".to_string(),
-        })?
-        .map_err(|_| IphoneOpFailure {
+    await_iphone_ceremony_state_with_timeout(pending, IPHONE_OP_TIMEOUT).await
+}
+
+pub(crate) async fn await_iphone_ceremony_state_with_timeout(
+    pending: PendingIphoneOp<IphoneCeremonyState>,
+    timeout: Duration,
+) -> Result<IphoneCeremonyState, IphoneOpFailure> {
+    let PendingIphoneOp { rx, cmd_tx, kind } = pending;
+    match tokio::time::timeout(timeout, rx).await {
+        Ok(Ok(res)) => res,
+        Ok(Err(_)) => Err(IphoneOpFailure {
             state: IphoneCeremonyState::Error,
             message: "Browser Box Chrome CDP session disconnected.".to_string(),
-        })?
+        }),
+        Err(_) => {
+            let _ = cmd_tx.send(CoordinatorCmd::AbortTimedOutTransition { kind });
+            Err(IphoneOpFailure {
+                state: IphoneCeremonyState::Error,
+                message: "Timed out updating iPhone WebAuthn ceremony.".to_string(),
+            })
+        }
+    }
 }
 
 pub(crate) async fn await_type_totp(
@@ -3709,6 +4293,15 @@ pub(crate) fn spawn_authenticator(
     bot: String,
     connector: CdpConnect,
 ) -> AuthenticatorHandle {
+    spawn_authenticator_with_op_timeout(data, bot, connector, IPHONE_OP_TIMEOUT)
+}
+
+pub(crate) fn spawn_authenticator_with_op_timeout(
+    data: PathBuf,
+    bot: String,
+    connector: CdpConnect,
+    op_timeout: Duration,
+) -> AuthenticatorHandle {
     let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<CoordinatorCmd>();
     let (stop_tx, mut stop_rx) = oneshot::channel::<()>();
     let (active_tx, active) = watch::channel(false);
@@ -3750,6 +4343,7 @@ pub(crate) fn spawn_authenticator(
                 _guard,
             } = stream;
             let mut coord = WebAuthnCoordinator::new(data.clone(), bot.clone());
+            coord.op_timeout = op_timeout;
             // Preserve terminal ceremony status across transient CDP reconnects while always
             // starting virtual WebAuthn unpaused on the fresh Chrome connection.
             {
@@ -3767,8 +4361,9 @@ pub(crate) fn spawn_authenticator(
                 }
             }
             loop {
-                let expiry_sleep = coord.active_ceremony_expires_at_ms().map(|exp_ms| {
-                    let rem_ms = u64::try_from(exp_ms.saturating_sub(now_ms()).max(0)).unwrap_or(0);
+                let timer_sleep = coord.next_timer_deadline_ms().map(|deadline_ms| {
+                    let rem_ms =
+                        u64::try_from(deadline_ms.saturating_sub(now_ms()).max(0)).unwrap_or(0);
                     tokio::time::sleep(Duration::from_millis(rem_ms))
                 });
                 tokio::select! {
@@ -3778,12 +4373,17 @@ pub(crate) fn spawn_authenticator(
                         return;
                     }
                     _ = async {
-                        if let Some(sleep) = expiry_sleep {
+                        if let Some(sleep) = timer_sleep {
                             sleep.await;
                         } else {
                             std::future::pending::<()>().await;
                         }
                     } => {
+                        for out in coord.check_phase_timeouts() {
+                            if tx.send(out).is_err() {
+                                break;
+                            }
+                        }
                         for out in coord.check_ceremony_expiry() {
                             if tx.send(out).is_err() {
                                 break;

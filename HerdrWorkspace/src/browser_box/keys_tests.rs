@@ -244,13 +244,15 @@ fn cdp_coordinator_lifecycle_replay_cross_tab_sync_and_removal() {
     assert_eq!(init[0]["method"], "Target.setAutoAttach");
     assert_eq!(init[0]["params"]["flatten"], true);
 
-    // Non-page targets (like service_worker or devtools://) are ignored.
-    assert!(coord
-        .on_cdp_message(&json!({
-            "method": "Target.attachedToTarget",
-            "params": {"sessionId": "sw1", "targetInfo": {"targetId": "T0", "type": "service_worker", "url": "https://stripe.com/sw.js"}}
-        }))
-        .is_empty());
+    // Non-extension website service workers are immediately detached so they are not leaked;
+    // devtools:// pages are ignored.
+    let sw_out = coord.on_cdp_message(&json!({
+        "method": "Target.attachedToTarget",
+        "params": {"sessionId": "sw1", "targetInfo": {"targetId": "T0", "type": "service_worker", "url": "https://stripe.com/sw.js"}}
+    }));
+    assert_eq!(sw_out.len(), 1);
+    assert_eq!(sw_out[0]["method"], "Target.detachFromTarget");
+    assert_eq!(sw_out[0]["params"]["sessionId"], "sw1");
     assert!(coord
         .on_cdp_message(&json!({
             "method": "Target.attachedToTarget",
@@ -1681,5 +1683,582 @@ async fn iphone_ceremony_auto_expires_on_ttl_and_restores_virtual_webauthn() {
     .await;
     assert_eq!(st.state, IphoneCeremonyState::Expired);
     assert_eq!(st.ceremony_id.as_deref(), Some(started.ceremony_id.as_str()));
+    drop(handle);
+}
+
+#[test]
+fn non_extension_service_worker_is_immediately_detached() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut coord = WebAuthnCoordinator::new(dir.path().to_path_buf(), "ana".into());
+
+    // Website service worker must immediately trigger Target.detachFromTarget.
+    let website_sw = coord.on_cdp_message(&json!({
+        "method": "Target.attachedToTarget",
+        "params": {
+            "sessionId": "SW-SITE-1",
+            "targetInfo": {
+                "targetId": "T-SW-1",
+                "type": "service_worker",
+                "url": "https://app.example.com/sw.js"
+            }
+        }
+    }));
+    assert_eq!(website_sw.len(), 1);
+    assert_eq!(website_sw[0]["method"], "Target.detachFromTarget");
+    assert!(website_sw[0].get("sessionId").is_none());
+    assert_eq!(website_sw[0]["params"]["sessionId"], "SW-SITE-1");
+    assert!(coord.proxy_ext_session.is_none());
+
+    // Unrelated extension service worker with a different script path is also detached.
+    let other_ext_sw = coord.on_cdp_message(&json!({
+        "method": "Target.attachedToTarget",
+        "params": {
+            "sessionId": "SW-OTHER-EXT",
+            "targetInfo": {
+                "targetId": "T-SW-2",
+                "type": "service_worker",
+                "url": "chrome-extension://bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/worker.js"
+            }
+        }
+    }));
+    assert_eq!(other_ext_sw.len(), 1);
+    assert_eq!(other_ext_sw[0]["method"], "Target.detachFromTarget");
+    assert_eq!(other_ext_sw[0]["params"]["sessionId"], "SW-OTHER-EXT");
+    assert!(coord.proxy_ext_session.is_none());
+}
+
+#[test]
+fn reconnect_with_proxy_extension_still_attached_immediately_detaches() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut coord = WebAuthnCoordinator::new(dir.path().to_path_buf(), "ana".into());
+
+    let msgs = coord.on_cdp_message(&json!({
+        "method": "Target.attachedToTarget",
+        "params": {
+            "sessionId": "EXT-RECONN",
+            "targetInfo": {
+                "targetId": "EXT-T1",
+                "type": "service_worker",
+                "url": "chrome-extension://abcdefghijklmnopabcdefghijklmnop/background.js"
+            }
+        }
+    }));
+    let probe_id = msgs[2]["id"].as_u64().unwrap();
+    let after_probe = coord.on_cdp_message(&json!({
+        "id": probe_id,
+        "result": { "result": { "value": { "ok": true, "attached": true, "pendingCount": 1, "version": 1 } } }
+    }));
+    assert_eq!(after_probe.len(), 1);
+    assert_eq!(after_probe[0]["sessionId"], "EXT-RECONN");
+    assert_eq!(after_probe[0]["method"], "Runtime.evaluate");
+    assert!(
+        after_probe[0]["params"]["expression"]
+            .as_str()
+            .unwrap()
+            .contains(".detach()"),
+        "must detach stale extension immediately after CDP reconnect: {after_probe:?}"
+    );
+    assert_eq!(coord.ceremony_status().state, IphoneCeremonyState::Idle);
+    assert_eq!(coord.proxy_ext_session.as_deref(), Some("EXT-RECONN"));
+}
+
+#[test]
+fn probe_proxy_ext_failure_and_late_load_error_do_not_lock_up_or_kill_newer_ceremony() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut coord = WebAuthnCoordinator::new(dir.path().to_path_buf(), "ana".into());
+    coord.on_cdp_message(&json!({
+        "method": "Target.attachedToTarget",
+        "params": {"sessionId": "S1", "targetInfo": {"targetId": "T1", "type": "page", "url": "https://example.com"}}
+    }));
+
+    // 1) Start while extension is not attached -> enters WaitingForExtLoad.
+    let (tx1, mut rx1) = oneshot::channel();
+    let load_cmds = coord.on_command(CoordinatorCmd::StartIphoneCeremony {
+        ttl_ms: 60_000,
+        reply: tx1,
+    });
+    assert_eq!(load_cmds.len(), 1);
+    assert_eq!(load_cmds[0]["method"], "Extensions.loadUnpacked");
+    let load_id_1 = load_cmds[0]["id"].as_u64().unwrap();
+
+    // Extension attaches, but ProbeProxyExt returns ok: false -> must fail start cleanly, clear
+    // start_phase, detach the bad SW, and restore virtual WebAuthn if paused.
+    coord.virtual_webauthn_paused = true;
+    let ext_attach = coord.on_cdp_message(&json!({
+        "method": "Target.attachedToTarget",
+        "params": {
+            "sessionId": "EXT-BAD",
+            "targetInfo": {
+                "targetId": "EXT-T-BAD",
+                "type": "service_worker",
+                "url": "chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/background.js"
+            }
+        }
+    }));
+    let probe_id_bad = ext_attach[2]["id"].as_u64().unwrap();
+    let probe_fail_out = coord.on_cdp_message(&json!({
+        "id": probe_id_bad,
+        "result": { "result": { "value": { "ok": false, "error": "init failed" } } }
+    }));
+    assert!(rx1.try_recv().unwrap().is_err(), "WaitingForExtLoad must fail cleanly on ProbeProxyExt ok:false");
+    assert!(coord.start_phase.is_none());
+    assert!(!coord.virtual_webauthn_paused);
+    assert!(probe_fail_out.iter().any(|m| m["method"] == "WebAuthn.enable"));
+    assert!(probe_fail_out.iter().any(|m| m["method"] == "Target.detachFromTarget"));
+
+    // 2) Start a NEW ceremony #2 while late LoadProxyExtension error from #1 is still in flight.
+    let (tx2, mut rx2) = oneshot::channel();
+    let load_cmds_2 = coord.on_command(CoordinatorCmd::StartIphoneCeremony {
+        ttl_ms: 60_000,
+        reply: tx2,
+    });
+    assert_eq!(load_cmds_2.len(), 1);
+    assert_eq!(load_cmds_2[0]["method"], "Extensions.loadUnpacked");
+
+    // Late error from ceremony #1's Extensions.loadUnpacked must NOT kill ceremony #2!
+    let late_err_out = coord.on_cdp_message(&json!({
+        "id": load_id_1,
+        "error": { "message": "already loaded" }
+    }));
+    assert!(late_err_out.is_empty());
+    assert!(coord.start_phase.is_some());
+    assert!(rx2.try_recv().is_err(), "ceremony #2 must still be waiting");
+
+    // Now the real extension attaches and probes ok -> ceremony #2 proceeds and succeeds.
+    let ext_attach_2 = coord.on_cdp_message(&json!({
+        "method": "Target.attachedToTarget",
+        "params": {
+            "sessionId": "EXT-GOOD",
+            "targetInfo": {
+                "targetId": "EXT-T-GOOD",
+                "type": "service_worker",
+                "url": "chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/background.js"
+            }
+        }
+    }));
+    let probe_id_good = ext_attach_2[2]["id"].as_u64().unwrap();
+    let dis_cmds = coord.on_cdp_message(&json!({
+        "id": probe_id_good,
+        "result": { "result": { "value": { "ok": true, "attached": false, "pendingCount": 0, "version": 1 } } }
+    }));
+    assert_eq!(dis_cmds.len(), 1);
+    assert_eq!(dis_cmds[0]["method"], "WebAuthn.disable");
+    // Late error from ceremony #2's own LoadProxyExtension after advancing to DisablingVirtualAuth
+    // must also be ignored because start_phase is no longer WaitingForExtLoad!
+    let load_id_2 = load_cmds_2[0]["id"].as_u64().unwrap();
+    assert!(coord
+        .on_cdp_message(&json!({ "id": load_id_2, "error": { "message": "already loaded" } }))
+        .is_empty());
+    let att_cmds = coord.on_cdp_message(&json!({ "id": dis_cmds[0]["id"].as_u64().unwrap(), "result": {} }));
+    coord.on_cdp_message(&json!({
+        "id": att_cmds[0]["id"].as_u64().unwrap(),
+        "result": { "result": { "value": { "ok": true, "attached": true } } }
+    }));
+    let started2 = rx2.try_recv().unwrap().unwrap();
+    assert_eq!(started2.state, IphoneCeremonyState::WaitingForRequest);
+}
+
+#[test]
+fn concurrent_cancel_coalescing_complete_conflict_and_expiry_skip() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut coord = WebAuthnCoordinator::new(dir.path().to_path_buf(), "ana".into());
+    attach_mock_proxy_extension(&mut coord, "EXT1");
+    coord.on_cdp_message(&json!({
+        "method": "Target.attachedToTarget",
+        "params": {"sessionId": "S1", "targetInfo": {"targetId": "T1", "type": "page", "url": "https://example.com"}}
+    }));
+
+    // Start ceremony #1 and deliver a get_request.
+    let (tx1, mut rx1) = oneshot::channel();
+    let dis = coord.on_command(CoordinatorCmd::StartIphoneCeremony { ttl_ms: 60_000, reply: tx1 });
+    let att = coord.on_cdp_message(&json!({ "id": dis[0]["id"].as_u64().unwrap(), "result": {} }));
+    coord.on_cdp_message(&json!({
+        "id": att[0]["id"].as_u64().unwrap(),
+        "result": { "result": { "value": { "ok": true, "attached": true } } }
+    }));
+    let started1 = rx1.try_recv().unwrap().unwrap();
+
+    // Two concurrent CancelIphoneCeremony calls -> only ONE detach() sent; BOTH waiters succeed.
+    let (c1_tx, mut c1_rx) = oneshot::channel();
+    let (c2_tx, mut c2_rx) = oneshot::channel();
+    let det1 = coord.on_command(CoordinatorCmd::CancelIphoneCeremony {
+        ceremony_id: Some(started1.ceremony_id.clone()),
+        reply: c1_tx,
+    });
+    assert_eq!(det1.len(), 1);
+    assert!(det1[0]["params"]["expression"].as_str().unwrap().contains(".detach()"));
+
+    // Force ceremony expiry timestamp into the past while cancel_phase is in flight -> expiry skipped.
+    coord.ceremony.expires_at_ms = Some(now_ms() - 10_000);
+    assert!(coord.active_ceremony_expires_at_ms().is_none());
+    assert!(coord.check_ceremony_expiry().is_empty());
+
+    let det2 = coord.on_command(CoordinatorCmd::CancelIphoneCeremony {
+        ceremony_id: Some(started1.ceremony_id.clone()),
+        reply: c2_tx,
+    });
+    assert!(det2.is_empty(), "second cancel must coalesce onto in-flight detach");
+    assert!(c1_rx.try_recv().is_err(), "first waiter must NOT be dropped");
+
+    let restored = coord.on_cdp_message(&json!({
+        "id": det1[0]["id"].as_u64().unwrap(),
+        "result": { "result": { "value": { "ok": true, "attached": false } } }
+    }));
+    assert_eq!(c1_rx.try_recv().unwrap().unwrap(), IphoneCeremonyState::Cancelled);
+    assert_eq!(c2_rx.try_recv().unwrap().unwrap(), IphoneCeremonyState::Cancelled);
+    assert!(restored.iter().any(|m| m["method"] == "WebAuthn.enable"));
+
+    // Start ceremony #2, deliver get_request, begin complete_phase -> cancel must reject cleanly
+    // without racing detach() against CompleteProxyExt, and expiry must be skipped during complete.
+    let (tx2, mut rx2) = oneshot::channel();
+    let dis2 = coord.on_command(CoordinatorCmd::StartIphoneCeremony { ttl_ms: 60_000, reply: tx2 });
+    let att2 = coord.on_cdp_message(&json!({ "id": dis2[0]["id"].as_u64().unwrap(), "result": {} }));
+    coord.on_cdp_message(&json!({
+        "id": att2[0]["id"].as_u64().unwrap(),
+        "result": { "result": { "value": { "ok": true, "attached": true } } }
+    }));
+    let started2 = rx2.try_recv().unwrap().unwrap();
+    coord.on_cdp_message(&json!({
+        "method": "Runtime.bindingCalled",
+        "sessionId": "EXT1",
+        "params": {
+            "name": WEBAUTHN_PROXY_BINDING,
+            "payload": json!({
+                "event": "get_request",
+                "request_id": 77,
+                "kind": "get",
+                "request_details_json": "{\"rpId\":\"example.com\"}",
+                "origin": "https://example.com",
+                "rp_id": "example.com"
+            }).to_string()
+        }
+    }));
+
+    let (comp_tx, mut comp_rx) = oneshot::channel();
+    let comp_cmds = coord.on_command(CoordinatorCmd::CompleteIphoneCeremony {
+        ceremony_id: started2.ceremony_id.clone(),
+        request_id: 77,
+        payload: IphoneCompletePayload::ResponseJson("{\"id\":\"ok\"}".into()),
+        reply: comp_tx,
+    });
+    assert_eq!(comp_cmds.len(), 1);
+
+    // Expiry is skipped while complete_phase is in flight.
+    coord.ceremony.expires_at_ms = Some(now_ms() - 10_000);
+    assert!(coord.active_ceremony_expires_at_ms().is_none());
+    assert!(coord.check_ceremony_expiry().is_empty());
+
+    // Cancel during complete_phase is rejected cleanly with no detach() sent.
+    let (cancel_during_comp_tx, mut cancel_during_comp_rx) = oneshot::channel();
+    let cancel_out = coord.on_command(CoordinatorCmd::CancelIphoneCeremony {
+        ceremony_id: Some(started2.ceremony_id.clone()),
+        reply: cancel_during_comp_tx,
+    });
+    assert!(cancel_out.is_empty(), "must not send detach() while CompleteProxyExt is in flight");
+    assert!(cancel_during_comp_rx.try_recv().unwrap().is_err());
+
+    // CompleteProxyExt finishes cleanly and restores virtual WebAuthn.
+    let comp_restored = coord.on_cdp_message(&json!({
+        "id": comp_cmds[0]["id"].as_u64().unwrap(),
+        "result": { "result": { "value": { "ok": true, "attached": false } } }
+    }));
+    assert_eq!(comp_rx.try_recv().unwrap().unwrap(), IphoneCeremonyState::Completed);
+    assert!(comp_restored.iter().any(|m| m["method"] == "WebAuthn.enable"));
+}
+
+#[test]
+fn out_of_order_origin_probe_cannot_overwrite_newer_get_request() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut coord = WebAuthnCoordinator::new(dir.path().to_path_buf(), "ana".into());
+    attach_mock_proxy_extension(&mut coord, "EXT1");
+    coord.on_cdp_message(&json!({
+        "method": "Target.attachedToTarget",
+        "params": {"sessionId": "S1", "targetInfo": {"targetId": "T1", "type": "page", "url": "https://a.example.com"}}
+    }));
+
+    let (tx, mut rx) = oneshot::channel();
+    let dis = coord.on_command(CoordinatorCmd::StartIphoneCeremony { ttl_ms: 60_000, reply: tx });
+    let att = coord.on_cdp_message(&json!({ "id": dis[0]["id"].as_u64().unwrap(), "result": {} }));
+    coord.on_cdp_message(&json!({
+        "id": att[0]["id"].as_u64().unwrap(),
+        "result": { "result": { "value": { "ok": true, "attached": true } } }
+    }));
+    let started = rx.try_recv().unwrap().unwrap();
+
+    // First get_request (id=10, empty origin) triggers origin probe batch #1.
+    let probe1 = coord.on_cdp_message(&json!({
+        "method": "Runtime.bindingCalled",
+        "sessionId": "EXT1",
+        "params": {
+            "name": WEBAUTHN_PROXY_BINDING,
+            "payload": json!({
+                "event": "get_request",
+                "request_id": 10,
+                "kind": "get",
+                "request_details_json": "{\"rpId\":\"old.example.com\"}",
+                "origin": "",
+                "rp_id": "old.example.com"
+            }).to_string()
+        }
+    }));
+    assert_eq!(probe1.len(), 1);
+    let probe1_id = probe1[0]["id"].as_u64().unwrap();
+
+    // Newer get_request (id=20, empty origin) arrives before probe1 completes -> supersedes batch #1.
+    let probe2 = coord.on_cdp_message(&json!({
+        "method": "Runtime.bindingCalled",
+        "sessionId": "EXT1",
+        "params": {
+            "name": WEBAUTHN_PROXY_BINDING,
+            "payload": json!({
+                "event": "get_request",
+                "request_id": 20,
+                "kind": "get",
+                "request_details_json": "{\"rpId\":\"new.example.com\"}",
+                "origin": "",
+                "rp_id": "new.example.com"
+            }).to_string()
+        }
+    }));
+    assert_eq!(probe2.len(), 1);
+    let probe2_id = probe2[0]["id"].as_u64().unwrap();
+
+    // Probe2 finishes first -> request_id 20 becomes active.
+    coord.on_cdp_message(&json!({
+        "id": probe2_id,
+        "result": { "result": { "value": { "visible": true, "focused": true, "origin": "https://new.example.com" } } }
+    }));
+    assert_eq!(coord.ceremony_status().request.as_ref().unwrap().request_id, 20);
+
+    // Late probe1 response arrives out of order -> must be ignored!
+    coord.on_cdp_message(&json!({
+        "id": probe1_id,
+        "result": { "result": { "value": { "visible": true, "focused": true, "origin": "https://old.example.com" } } }
+    }));
+    let req = coord.ceremony_status().request.unwrap();
+    assert_eq!(req.request_id, 20);
+    assert_eq!(req.origin, "https://new.example.com");
+
+    // Direct stale finalize_origin_probe_batch guard also refuses stale batch.
+    coord.finalize_origin_probe_batch(OriginProbeBatch {
+        ceremony_id: started.ceremony_id,
+        request_seq: 1,
+        request: IphoneWebAuthnRequest {
+            request_id: 10,
+            kind: "get".into(),
+            request_details_json: "{}".into(),
+            origin: "".into(),
+            rp_id: "old.example.com".into(),
+        },
+        remaining: 0,
+        candidates: vec![("S1".into(), true, true, "https://old.example.com".into())],
+    });
+    assert_eq!(coord.ceremony_status().request.as_ref().unwrap().request_id, 20);
+}
+
+#[tokio::test]
+async fn phase_timeout_recovery_clears_stuck_phases_and_restores_virtual_webauthn() {
+    // 1) Pure state-machine coordinator deadline recovery for start_phase, complete_phase, and cancel_phase.
+    let dir = tempfile::tempdir().unwrap();
+    let mut coord = WebAuthnCoordinator::new(dir.path().to_path_buf(), "ana".into());
+    coord.set_op_timeout(Duration::from_millis(50));
+    attach_mock_proxy_extension(&mut coord, "EXT1");
+    coord.on_cdp_message(&json!({
+        "method": "Target.attachedToTarget",
+        "params": {"sessionId": "S1", "targetInfo": {"targetId": "T1", "type": "page", "url": "https://example.com"}}
+    }));
+
+    // Stuck in AttachingProxy -> deadline fires -> restores virtual WebAuthn + best-effort detach.
+    let (tx_s, mut rx_s) = oneshot::channel();
+    let dis = coord.on_command(CoordinatorCmd::StartIphoneCeremony { ttl_ms: 60_000, reply: tx_s });
+    let _att = coord.on_cdp_message(&json!({ "id": dis[0]["id"].as_u64().unwrap(), "result": {} }));
+    let start_deadline = coord.next_phase_deadline_ms().unwrap();
+    let out_s = coord.check_phase_timeouts_at(start_deadline + 1);
+    assert!(rx_s.try_recv().unwrap().is_err());
+    assert!(coord.start_phase.is_none());
+    assert!(!coord.virtual_webauthn_paused);
+    assert!(out_s.iter().any(|m| m["method"] == "WebAuthn.enable"));
+    assert!(out_s.iter().any(|m| m.pointer("/params/expression").and_then(Value::as_str).is_some_and(|e| e.contains(".detach()"))));
+
+    // Stuck in complete_phase -> deadline fires -> restores virtual WebAuthn + clears complete_phase.
+    let (tx_s2, mut rx_s2) = oneshot::channel();
+    let dis2 = coord.on_command(CoordinatorCmd::StartIphoneCeremony { ttl_ms: 60_000, reply: tx_s2 });
+    let att2 = coord.on_cdp_message(&json!({ "id": dis2[0]["id"].as_u64().unwrap(), "result": {} }));
+    coord.on_cdp_message(&json!({
+        "id": att2[0]["id"].as_u64().unwrap(),
+        "result": { "result": { "value": { "ok": true, "attached": true } } }
+    }));
+    let started2 = rx_s2.try_recv().unwrap().unwrap();
+    coord.on_cdp_message(&json!({
+        "method": "Runtime.bindingCalled",
+        "sessionId": "EXT1",
+        "params": {
+            "name": WEBAUTHN_PROXY_BINDING,
+            "payload": json!({
+                "event": "get_request",
+                "request_id": 88,
+                "kind": "get",
+                "request_details_json": "{\"rpId\":\"example.com\"}",
+                "origin": "https://example.com",
+                "rp_id": "example.com"
+            }).to_string()
+        }
+    }));
+    let (tx_c, mut rx_c) = oneshot::channel();
+    let _comp = coord.on_command(CoordinatorCmd::CompleteIphoneCeremony {
+        ceremony_id: started2.ceremony_id,
+        request_id: 88,
+        payload: IphoneCompletePayload::ResponseJson("{\"id\":\"ok\"}".into()),
+        reply: tx_c,
+    });
+    let comp_deadline = coord.next_phase_deadline_ms().unwrap();
+    let out_c = coord.check_phase_timeouts_at(comp_deadline + 1);
+    assert!(rx_c.try_recv().unwrap().is_err());
+    assert!(coord.complete_phase.is_none());
+    assert!(!coord.virtual_webauthn_paused);
+    assert!(out_c.iter().any(|m| m["method"] == "WebAuthn.enable"));
+
+    // Stuck in cancel_phase -> deadline fires -> restores virtual WebAuthn + fails cancel waiters.
+    let (tx_s3, mut rx_s3) = oneshot::channel();
+    let dis3 = coord.on_command(CoordinatorCmd::StartIphoneCeremony { ttl_ms: 60_000, reply: tx_s3 });
+    let att3 = coord.on_cdp_message(&json!({ "id": dis3[0]["id"].as_u64().unwrap(), "result": {} }));
+    coord.on_cdp_message(&json!({
+        "id": att3[0]["id"].as_u64().unwrap(),
+        "result": { "result": { "value": { "ok": true, "attached": true } } }
+    }));
+    let started3 = rx_s3.try_recv().unwrap().unwrap();
+    let (tx_k, mut rx_k) = oneshot::channel();
+    let _canc = coord.on_command(CoordinatorCmd::CancelIphoneCeremony {
+        ceremony_id: Some(started3.ceremony_id),
+        reply: tx_k,
+    });
+    let cancel_deadline = coord.next_phase_deadline_ms().unwrap();
+    let out_k = coord.check_phase_timeouts_at(cancel_deadline + 1);
+    assert!(rx_k.try_recv().unwrap().is_err());
+    assert!(coord.cancel_phase.is_none());
+    assert!(!coord.virtual_webauthn_paused);
+    assert!(out_k.iter().any(|m| m["method"] == "WebAuthn.enable"));
+
+    // 2) Async supervisor test: hung attach() triggers caller timeout -> AbortTimedOutTransition ->
+    // coordinator clears stuck start_phase and restores virtual WebAuthn, then a new start succeeds!
+    let (client_tx, mut server_rx) = mpsc::unbounded_channel::<Value>();
+    let (server_tx, client_rx) = mpsc::unbounded_channel::<Value>();
+    let once = Arc::new(Mutex::new(Some(CdpStream {
+        tx: client_tx,
+        rx: client_rx,
+        _guard: Box::new(()),
+    })));
+    let connector: CdpConnect = Arc::new(move || {
+        let taken = once.lock().unwrap().take();
+        Box::pin(async move { taken.ok_or_else(|| "one-shot test stream ended".to_string()) })
+    });
+
+    let restored_after_timeout = Arc::new(tokio::sync::Notify::new());
+    let restored_tx = restored_after_timeout.clone();
+    tokio::spawn(async move {
+        let mut attach_attempts = 0usize;
+        let mut saw_disable = false;
+        while let Some(msg) = server_rx.recv().await {
+            let id = msg.get("id").and_then(Value::as_u64);
+            match msg.get("method").and_then(Value::as_str) {
+                Some("Target.setAutoAttach") if msg.get("sessionId").is_none() => {
+                    let _ = server_tx.send(json!({ "id": id, "result": {} }));
+                    let _ = server_tx.send(json!({
+                        "method": "Target.attachedToTarget",
+                        "params": {
+                            "sessionId": "EXT1",
+                            "targetInfo": {
+                                "targetId": "EXT-T1",
+                                "type": "service_worker",
+                                "url": "chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/background.js"
+                            }
+                        }
+                    }));
+                    let _ = server_tx.send(json!({
+                        "method": "Target.attachedToTarget",
+                        "params": {
+                            "sessionId": "S1",
+                            "targetInfo": {
+                                "targetId": "T1",
+                                "type": "page",
+                                "url": "https://example.com"
+                            }
+                        }
+                    }));
+                }
+                Some("WebAuthn.enable") => {
+                    let _ = server_tx.send(json!({ "id": id, "result": {} }));
+                    if saw_disable {
+                        restored_tx.notify_one();
+                    }
+                }
+                Some("WebAuthn.addVirtualAuthenticator") => {
+                    let _ = server_tx.send(json!({ "id": id, "result": { "authenticatorId": "auth-1" } }));
+                }
+                Some("WebAuthn.disable") => {
+                    saw_disable = true;
+                    let _ = server_tx.send(json!({ "id": id, "result": {} }));
+                }
+                Some("Runtime.evaluate") => {
+                    let expr = msg.pointer("/params/expression").and_then(Value::as_str).unwrap_or("");
+                    if expr.contains(".attach()") {
+                        attach_attempts += 1;
+                        if attach_attempts == 1 {
+                            // Intentionally hang the first attach() to simulate a stuck phase!
+                            continue;
+                        }
+                        let _ = server_tx.send(json!({
+                            "id": id,
+                            "result": { "result": { "value": { "ok": true, "attached": true } } }
+                        }));
+                    } else {
+                        let _ = server_tx.send(json!({
+                            "id": id,
+                            "result": { "result": { "value": { "ok": true, "attached": false } } }
+                        }));
+                    }
+                }
+                _ => {
+                    if let Some(id) = id {
+                        let _ = server_tx.send(json!({ "id": id, "result": {} }));
+                    }
+                }
+            }
+        }
+    });
+
+    let handle = spawn_authenticator_with_op_timeout(
+        dir.path().to_path_buf(),
+        "ana".into(),
+        connector,
+        Duration::from_secs(30),
+    );
+    let mut active = handle.subscribe_active();
+    tokio::time::timeout(Duration::from_secs(3), active.wait_for(|v| *v))
+        .await
+        .unwrap()
+        .unwrap();
+
+    // Caller times out after 60ms -> notifies coordinator -> clears start_phase & restores WebAuthn!
+    let err = await_start_iphone_ceremony_with_timeout(
+        handle.request_start_iphone_ceremony(60_000).unwrap(),
+        Duration::from_millis(60),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.state, IphoneCeremonyState::Error);
+
+    tokio::time::timeout(Duration::from_secs(3), restored_after_timeout.notified())
+        .await
+        .expect("caller timeout must restore virtual WebAuthn");
+
+    // A fresh ceremony can immediately start and succeed (not permanently locked up!).
+    let started = await_start_iphone_ceremony_with_timeout(
+        handle.request_start_iphone_ceremony(60_000).unwrap(),
+        Duration::from_secs(3),
+    )
+    .await
+    .unwrap();
+    assert_eq!(started.state, IphoneCeremonyState::WaitingForRequest);
     drop(handle);
 }

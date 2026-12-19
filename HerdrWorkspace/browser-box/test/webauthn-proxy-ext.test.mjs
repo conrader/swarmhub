@@ -235,3 +235,148 @@ test("parseRequestMetadata and normalizeRequestId handle malformed input safely"
   assert.equal(normalizeRequestId("abc"), null);
   assert.equal(normalizeRequestId(null), null);
 });
+
+test("detach() called while attach() is in flight serializes and guarantees detached end state", async () => {
+  let resolveAttach;
+  const attachStarted = new Promise((resolve) => {
+    resolveAttach = resolve;
+  });
+  let finishAttach;
+  const attachGate = new Promise((resolve) => {
+    finishAttach = resolve;
+  });
+
+  const api = makeFakeProxyApi({
+    async attach() {
+      resolveAttach();
+      await attachGate;
+    },
+  });
+  const events = [];
+  const ctrl = createWebAuthnProxyController(api, (raw) => events.push(JSON.parse(raw)));
+  ctrl.registerListeners();
+
+  const attachPromise = ctrl.attach();
+  await attachStarted;
+
+  // Call detach() while chrome.webAuthenticationProxy.attach() is still pending.
+  const detachPromise = ctrl.detach();
+  assert.equal(ctrl.isAttached(), false, "must immediately suppress attached state on detach");
+
+  // Any get_request arriving during the race must be ignored.
+  api.listeners.onGetRequest[0]({
+    requestId: 300,
+    requestDetailsJson: JSON.stringify({ rpId: "example.com" }),
+  });
+  assert.equal(events.length, 0);
+
+  finishAttach();
+  const [attachRes, detachRes] = await Promise.all([attachPromise, detachPromise]);
+  assert.equal(attachRes.ok, false);
+  assert.equal(attachRes.attached, false);
+  assert.deepEqual(detachRes, { ok: true, attached: false });
+  assert.equal(ctrl.isAttached(), false);
+  assert.equal(ctrl.ready().attached, false);
+  assert.deepEqual(
+    api.calls.map((c) => c.op),
+    ["attach", "detach"],
+  );
+});
+
+test("detach() immediately marks detached before awaiting abort loops so onGetRequest cannot emit mid-detach", async () => {
+  let abortInFlight;
+  const abortStarted = new Promise((resolve) => {
+    abortInFlight = resolve;
+  });
+  let finishAbort;
+  const abortGate = new Promise((resolve) => {
+    finishAbort = resolve;
+  });
+
+  const api = makeFakeProxyApi({
+    async completeGetRequest() {
+      abortInFlight();
+      await abortGate;
+    },
+  });
+  const events = [];
+  const ctrl = createWebAuthnProxyController(api, (raw) => events.push(JSON.parse(raw)));
+  ctrl.registerListeners();
+  await ctrl.attach();
+
+  api.listeners.onGetRequest[0]({
+    requestId: 401,
+    requestDetailsJson: JSON.stringify({ rpId: "example.com" }),
+  });
+  assert.equal(events.length, 1);
+
+  const detachPromise = ctrl.detach();
+  assert.equal(ctrl.isAttached(), false, "attached must be false synchronously on detach()");
+  await abortStarted;
+
+  // A new onGetRequest firing while detach() is awaiting abort of 401 must NOT be emitted or tracked.
+  api.listeners.onGetRequest[0]({
+    requestId: 402,
+    requestDetailsJson: JSON.stringify({ rpId: "example.com" }),
+  });
+  assert.equal(events.length, 1);
+  assert.equal(ctrl.pendingCount(), 0);
+
+  finishAbort();
+  const res = await detachPromise;
+  assert.deepEqual(res, { ok: true, attached: false });
+  assert.equal(ctrl.isAttached(), false);
+  assert.equal(ctrl.ready().attached, false);
+});
+
+test("attach() -> detach() -> attach() and complete() + detach() serialize cleanly without deadlock", async () => {
+  let firstAttachStarted;
+  const startedPromise = new Promise((resolve) => {
+    firstAttachStarted = resolve;
+  });
+  let releaseFirstAttach;
+  let attachCount = 0;
+  const api = makeFakeProxyApi({
+    async attach() {
+      attachCount += 1;
+      if (attachCount === 1) {
+        firstAttachStarted();
+        await new Promise((resolve) => {
+          releaseFirstAttach = resolve;
+        });
+      }
+    },
+  });
+  const ctrl = createWebAuthnProxyController(api, () => {});
+  ctrl.registerListeners();
+
+  const p1 = ctrl.attach();
+  await startedPromise;
+  const p2 = ctrl.detach();
+  const p3 = ctrl.attach();
+  releaseFirstAttach();
+
+  const [r1, r2, r3] = await Promise.all([p1, p2, p3]);
+  assert.equal(r1.ok, false);
+  assert.deepEqual(r2, { ok: true, attached: false });
+  assert.deepEqual(r3, { ok: true, attached: true });
+  assert.equal(ctrl.isAttached(), true);
+  assert.deepEqual(
+    api.calls.map((c) => c.op),
+    ["attach", "detach", "attach"],
+  );
+
+  // Concurrent complete() and detach() serialize cleanly without deadlock.
+  api.listeners.onGetRequest[0]({
+    requestId: 501,
+    requestDetailsJson: JSON.stringify({ rpId: "apple.com" }),
+  });
+  const [compRes, detRes] = await Promise.all([
+    ctrl.complete({ requestId: 501, responseJson: '{"id":"ok"}' }),
+    ctrl.detach(),
+  ]);
+  assert.deepEqual(compRes, { ok: true, attached: false });
+  assert.deepEqual(detRes, { ok: true, attached: false });
+  assert.equal(ctrl.isAttached(), false);
+  assert.equal(ctrl.ready().attached, false);
+});
