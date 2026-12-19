@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.8.237 (build 271)
+
+- Adds a built-in zero-config Personal WeChat QR bridge in the workspace server so Personal WeChat connects directly by scanning a QR code without external bridge setup, and updates the Connect WeChat sheet UX with live QR status polling and fallback handling.
+- Expands the composer weekly quota popover to display all connected AI subscriptions (including managed Antigravity quota probing) alongside live Server Load metrics.
+- Pairs with workspace server 0.2.144.
+
 ## 0.8.236 (build 270)
 
 - Adds FIDO2 "Sign in with iPhone" (caBLEv2) passkey authentication for Browser Box: native macOS CoreBluetooth initiator and QR sign-in sheet backed by a Browser Box MV3 WebAuthn proxy extension and workspace server ceremony coordinator.
