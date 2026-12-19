@@ -328,10 +328,24 @@ private struct SidebarQuotaFooter: View {
                 let box = store.herdrPolling.botBox(for: bot.id)
                 return (box.presenceRevision, box.reading)
             }
+            let server = store.theHerdrServer
             HStack(spacing: 0) {
-                AIQuotaFooter(quotas: quotas, selected: store.selectedBotQuota(in: quotas))
+                AIQuotaFooter(
+                    quotas: quotas,
+                    selected: store.selectedBotQuota(in: quotas),
+                    serverName: server.name,
+                    initialServerLoad: { [store, server] in
+                        store.herdrPolling.serverLoadByServer[server.id]
+                    },
+                    fallbackActivity: { [store, server] in
+                        store.herdrPolling.rosters.rostersByServer[server.id]?.activity(for: server)
+                    },
+                    refreshServerLoad: { [store, server] in
+                        guard let client = await MainActor.run(body: { try? store.herdrClient(for: server) }) else { return nil }
+                        return try? await client.serverLoad()
+                    }
+                )
                 if isVisible {
-                    let server = store.theHerdrServer
                     QuotaServerLoad(server: server).id(server)
                 }
             }.font(.caption).foregroundStyle(.secondary)

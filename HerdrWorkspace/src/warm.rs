@@ -446,7 +446,7 @@ fn mark(history: &History, launch: i64, column: &str) -> Result<(), StoreError> 
 #[derive(Serialize, Default, Debug, PartialEq)]
 pub(crate) struct Start {
     /// A task sent now is typed at once. `false` for a blocked terminal or a warm program that has not reported yet.
-    ready: bool,
+    pub(crate) ready: bool,
     /// Started without a task, and none has reached it yet.
     pub(crate) warm: bool,
     /// When the workspace ends this warm agent unless a task is sent first.

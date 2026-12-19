@@ -2182,6 +2182,142 @@ pub fn read_usage() -> Result<(), Error> {
     crate::ai_quota::save_antigravity(&journal, &launch, &usage)
 }
 
+const QUOTA_PROBE_STARTUP_DELAY: std::time::Duration = std::time::Duration::from_secs(5);
+const QUOTA_PROBE_EVERY: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+/// Slightly shorter than `QUOTA_PROBE_EVERY` (9m vs 10m) so runtime or clock jitter across
+/// sequential account probes never causes an account to skip every other 10-minute cycle.
+const QUOTA_PROBE_CLAIM_WINDOW_MS: i64 = 9 * 60 * 1_000;
+const QUOTA_PROBE_WAIT: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// Proactive zero-token Antigravity quota probe: refreshes both the default Antigravity subscription
+/// and all signed-in managed Antigravity accounts via `agy usage --json` so every connected account
+/// appears in `/api/workspace`'s `ai_quota` even before a bot runs a turn on it.
+pub(crate) fn start_quota_probe(workspace: crate::Workspace) {
+    tokio::spawn(async move {
+        tokio::time::sleep(QUOTA_PROBE_STARTUP_DELAY).await;
+        loop {
+            probe_all_accounts(&workspace).await;
+            tokio::time::sleep(QUOTA_PROBE_EVERY).await;
+        }
+    });
+}
+
+async fn probe_all_accounts(workspace: &crate::Workspace) {
+    let Ok(hello) = workspace.core.identify().await else {
+        return;
+    };
+    let journal = workspace.history.file().to_path_buf();
+    let core = hello.core.id;
+    let _ = tokio::task::spawn_blocking(move || {
+        let now_ms = history::now();
+        if let Ok(real_home) = crate::ai_accounts::agy_real_home()
+            && crate::ai_accounts::agy_signed_in(&real_home)
+            && let Some(folder) = journal.parent()
+        {
+            let claim = folder.join("antigravity-usage.claim");
+            let command = usage_command(Some(&real_home));
+            let _ = probe_and_save_for_template(
+                &journal,
+                &core,
+                None,
+                command,
+                &claim,
+                now_ms,
+                QUOTA_PROBE_CLAIM_WINDOW_MS,
+                QUOTA_PROBE_WAIT,
+            );
+        }
+        for account in crate::ai_accounts::antigravity_accounts(&journal).unwrap_or_default() {
+            if !crate::ai_accounts::agy_signed_in(&account.cred_dir) {
+                continue;
+            }
+            let Some(command) = managed_usage_command(&account.template_name, &account.cred_dir) else {
+                continue;
+            };
+            let claim = account.cred_dir.join("antigravity-usage.claim");
+            let _ = probe_and_save_for_template(
+                &journal,
+                &core,
+                Some(&account.template_name),
+                command,
+                &claim,
+                history::now(),
+                QUOTA_PROBE_CLAIM_WINDOW_MS,
+                QUOTA_PROBE_WAIT,
+            );
+        }
+    })
+    .await;
+}
+
+fn managed_usage_command(template: &str, cred_dir: &Path) -> Option<std::process::Command> {
+    let real_home = crate::ai_accounts::agy_real_home().ok()?;
+    if cfg!(target_os = "macos") {
+        return managed_usage_command_isolated_home(template, cred_dir, &real_home);
+    }
+    let mount = crate::ai_accounts::agy_mount(cred_dir).ok()?;
+    managed_usage_command_linux(template, cred_dir, &real_home, mount)
+}
+
+fn managed_usage_command_isolated_home(
+    template: &str,
+    cred_dir: &Path,
+    real_home: &Path,
+) -> Option<std::process::Command> {
+    crate::ai_accounts::prepare_agy_home(cred_dir, real_home).ok()?;
+    let mut command = usage_command(Some(real_home));
+    command
+        .envs(crate::ai_accounts::environment(template, cred_dir))
+        .env("HOME", cred_dir)
+        .env("SWARMHUB_AGY_REAL_HOME", real_home)
+        .env("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "1");
+    Some(command)
+}
+
+fn managed_usage_command_linux(
+    template: &str,
+    cred_dir: &Path,
+    real_home: &Path,
+    mount: Option<std::process::Command>,
+) -> Option<std::process::Command> {
+    // Fail closed when mount isolation is unavailable so default account quota can never be
+    // misattributed to a managed account.
+    let mut bwrap = mount?;
+    let base = usage_command(Some(real_home));
+    bwrap
+        .arg(base.get_program())
+        .args(["usage", "--json"])
+        .envs(crate::ai_accounts::environment(template, cred_dir))
+        .env("BROWSER", "/usr/bin/true")
+        .env("AGY_RAW", "1")
+        .env("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "1")
+        .env_remove(crate::TOKEN_ENV);
+    Some(bwrap)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn probe_and_save_for_template(
+    journal: &Path,
+    core: &str,
+    template: Option<&str>,
+    command: std::process::Command,
+    claim_file: &Path,
+    now_ms: i64,
+    every_ms: i64,
+    wait: std::time::Duration,
+) -> bool {
+    let Some(_claim) = crate::ai_quota::claim_antigravity(claim_file, now_ms, every_ms) else {
+        return false;
+    };
+    let Ok(text) = run_bounded(command, wait) else {
+        return false;
+    };
+    let Ok(usage) = serde_json::from_slice::<Value>(&text) else {
+        return false;
+    };
+    crate::ai_quota::save_antigravity_for_template(journal, core, &usage, template).is_ok()
+}
+
 /// Runs a command in its own process group and returns its output (up to 1 MiB). Past `wait` the whole group
 /// is ended, and the output is given up on even if a leftover holds the pipe open.
 fn run_bounded(mut command: std::process::Command, wait: std::time::Duration) -> Result<Vec<u8>, Error> {
@@ -8356,5 +8492,146 @@ Done.\n\
             .unwrap();
         assert_eq!(after_step, -1);
         assert_eq!(prompt_hash, format!("{:x}", Sha256::digest("Cold launch prompt")));
+    }
+
+    #[test]
+    fn quota_probe_saves_default_and_managed_antigravity_accounts_with_backoff() {
+        let (dir, history) = crate::bots::testing::journal(&["Agent"]);
+        let script = dir.path().join("fake-agy");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\nprintf '%s\\n' '{\"status\":\"SUCCESS\",\"command\":{\"name\":\"usage\",\"data\":{\"groups\":[{\"name\":\"Gemini Models\",\"buckets\":[{\"window\":\"weekly\",\"remaining_fraction\":0.42,\"reset_time\":\"2099-01-01T00:00:00Z\"},{\"window\":\"5h\",\"remaining_fraction\":0.80,\"reset_time\":\"2099-01-01T00:00:00Z\"}]}]}}}'\n",
+        ).unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let default_claim = dir.path().join("default.claim");
+        let managed_claim = dir.path().join("managed.claim");
+        let managed_template = "swarmhub-agy-aabbcc112233";
+
+        // Claim backoff window must stay strictly shorter than the periodic probe interval so
+        // jitter across sequential account probes cannot skip every other 10-minute cycle.
+        assert!(QUOTA_PROBE_CLAIM_WINDOW_MS < QUOTA_PROBE_EVERY.as_millis() as i64);
+
+        assert!(probe_and_save_for_template(
+            history.file(),
+            "core-probe",
+            None,
+            std::process::Command::new(&script),
+            &default_claim,
+            10_000,
+            QUOTA_PROBE_CLAIM_WINDOW_MS,
+            std::time::Duration::from_secs(5),
+        ));
+        assert!(probe_and_save_for_template(
+            history.file(),
+            "core-probe",
+            Some(managed_template),
+            std::process::Command::new(&script),
+            &managed_claim,
+            10_000,
+            QUOTA_PROBE_CLAIM_WINDOW_MS,
+            std::time::Duration::from_secs(5),
+        ));
+        // Claim backoff skips repeat probe before the 9-minute claim window elapses.
+        assert!(!probe_and_save_for_template(
+            history.file(),
+            "core-probe",
+            Some(managed_template),
+            std::process::Command::new(&script),
+            &managed_claim,
+            10_000 + QUOTA_PROBE_CLAIM_WINDOW_MS - 1,
+            QUOTA_PROBE_CLAIM_WINDOW_MS,
+            std::time::Duration::from_secs(5),
+        ));
+        // Once the 9-minute claim window has elapsed (well before the 10-minute cycle), the
+        // next pass succeeds even with negative clock/runtime jitter.
+        assert!(probe_and_save_for_template(
+            history.file(),
+            "core-probe",
+            Some(managed_template),
+            std::process::Command::new(&script),
+            &managed_claim,
+            10_000 + QUOTA_PROBE_CLAIM_WINDOW_MS,
+            QUOTA_PROBE_CLAIM_WINDOW_MS,
+            std::time::Duration::from_secs(5),
+        ));
+
+        let db = history.db().unwrap();
+        let rows = crate::ai_quota::readings(&db, "core-probe").unwrap();
+        assert_eq!(rows.len(), 2);
+        let default_row = rows.iter().find(|r| r.template.is_none()).unwrap();
+        let managed_row = rows.iter().find(|r| r.template.as_deref() == Some(managed_template)).unwrap();
+        assert_eq!(default_row.provider, "Antigravity Gemini");
+        assert_eq!(default_row.secondary.as_ref().unwrap().used_percent, 58);
+        assert_eq!(managed_row.managed_account_id.as_deref(), Some("aabbcc112233"));
+        assert_eq!(managed_row.secondary.as_ref().unwrap().used_percent, 58);
+    }
+
+    #[test]
+    fn quota_probe_managed_usage_command_enforces_isolation_and_fails_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let real_home = dir.path().join("real-home");
+        let cred_dir = dir.path().join("managed-agy");
+        std::fs::create_dir_all(&real_home).unwrap();
+        std::fs::DirBuilder::new().mode(0o700).create(&cred_dir).unwrap();
+        std::fs::DirBuilder::new().mode(0o700).create(cred_dir.join(".gemini")).unwrap();
+        std::fs::write(cred_dir.join(".swarmhub-antigravity"), "").unwrap();
+
+        let template = "swarmhub-agy-aabbcc112233";
+
+        // Linux path: when agy_mount returns Ok(None), fail closed (return None) rather than
+        // falling back to running agy against real_home with unisolated HOME.
+        assert!(
+            managed_usage_command_linux(template, &cred_dir, &real_home, None).is_none(),
+            "Linux managed probe must fail closed when mount isolation is unavailable"
+        );
+
+        // Linux path: when bwrap mount is present, wrap `agy usage --json` with isolated env.
+        let bwrap = std::process::Command::new("/usr/bin/bwrap");
+        let wrapped = managed_usage_command_linux(template, &cred_dir, &real_home, Some(bwrap))
+            .expect("bwrap mount should produce a managed usage command");
+        assert_eq!(wrapped.get_program(), std::ffi::OsStr::new("/usr/bin/bwrap"));
+        let args: Vec<&std::ffi::OsStr> = wrapped.get_args().collect();
+        assert!(args.ends_with(&[std::ffi::OsStr::new("usage"), std::ffi::OsStr::new("--json")]));
+        let envs: std::collections::HashMap<&std::ffi::OsStr, Option<&std::ffi::OsStr>> =
+            wrapped.get_envs().collect();
+        assert_eq!(
+            envs.get(std::ffi::OsStr::new("AGY_CLI_FORCE_FILE_TOKEN_STORAGE")),
+            Some(&Some(std::ffi::OsStr::new("1")))
+        );
+        assert_eq!(
+            envs.get(std::ffi::OsStr::new("AGY_RAW")),
+            Some(&Some(std::ffi::OsStr::new("1")))
+        );
+        assert_eq!(
+            envs.get(std::ffi::OsStr::new("SWARMHUB_AGY_ROOT")),
+            Some(&Some(cred_dir.as_os_str()))
+        );
+        assert_eq!(
+            envs.get(std::ffi::OsStr::new(crate::TOKEN_ENV)),
+            Some(&None)
+        );
+
+        // Isolated HOME path (macOS): isolates HOME to cred_dir and refuses unsafe/unprepared dirs.
+        let isolated = managed_usage_command_isolated_home(template, &cred_dir, &real_home)
+            .expect("prepared managed cred_dir should build an isolated command");
+        let isolated_envs: std::collections::HashMap<&std::ffi::OsStr, Option<&std::ffi::OsStr>> =
+            isolated.get_envs().collect();
+        assert_eq!(
+            isolated_envs.get(std::ffi::OsStr::new("HOME")),
+            Some(&Some(cred_dir.as_os_str()))
+        );
+        assert_eq!(
+            isolated_envs.get(std::ffi::OsStr::new("SWARMHUB_AGY_REAL_HOME")),
+            Some(&Some(real_home.as_os_str()))
+        );
+        assert_eq!(
+            isolated_envs.get(std::ffi::OsStr::new("AGY_CLI_FORCE_FILE_TOKEN_STORAGE")),
+            Some(&Some(std::ffi::OsStr::new("1")))
+        );
+        assert!(
+            managed_usage_command_isolated_home(template, &real_home, &real_home).is_none(),
+            "must refuse to treat real_home itself as an isolated managed account"
+        );
     }
 }

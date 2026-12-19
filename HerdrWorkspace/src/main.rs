@@ -8,6 +8,7 @@ mod daemon_log;
 mod activity;
 mod ai_accounts;
 mod ai_quota;
+mod server_load;
 mod ai_sign_in;
 mod agent;
 mod agent_fifo;
@@ -417,6 +418,7 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
         );
     }
     antigravity_agent::start_step_polling(workspace.clone());
+    antigravity_agent::start_quota_probe(workspace.clone());
     codex_agent::start_quota_probe(workspace.clone());
     if let Err(error) = drive_access::listen(workspace.clone()) {
         eprintln!("SwarmHub agent access to Drive is unavailable: {error}");
@@ -1978,15 +1980,83 @@ impl<'a> AgentView<'a> {
 }
 
 fn one_minute_load() -> Option<f64> {
-    let mut load = 0.0_f64;
-    // SAFETY: getloadavg writes at most one double into this writable slot.
-    let count = unsafe { libc::getloadavg(&mut load, 1) };
-    (count == 1 && load.is_finite() && load >= 0.0).then_some(load)
+    server_load::one_minute_load()
 }
 
-async fn server_load() -> Json<serde_json::Value> {
-    let average = one_minute_load();
-    Json(json!({ "one_minute_load_average": average }))
+fn count_active_views(agents: &[AgentView<'_>]) -> (usize, usize) {
+    let mut bots = 0usize;
+    let mut helpers = 0usize;
+    for agent in agents {
+        let is_working = agent.terminal.state == "live"
+            && agent
+                .terminal
+                .status
+                .as_ref()
+                .is_some_and(|status| status.state == "working")
+            && !agent.start.warm
+            && agent.start.ready;
+        if !is_working {
+            continue;
+        }
+        if agent.parent.is_some() {
+            helpers += 1;
+        } else {
+            bots += 1;
+        }
+    }
+    (bots, helpers)
+}
+
+async fn active_counts_fast(w: &Workspace) -> Option<(usize, usize)> {
+    let (hello, terminals) = tokio::time::timeout(
+        std::time::Duration::from_millis(150),
+        async { tokio::try_join!(w.core.identify(), w.core.list()) },
+    )
+    .await
+    .ok()?
+    .ok()?;
+    let history = w.history.clone();
+    tokio::task::spawn_blocking(move || {
+        let parents = helpers::parents(&history, &hello.core.id, &terminals).ok()?;
+        let mut bots = 0usize;
+        let mut helpers_count = 0usize;
+        for terminal in &terminals {
+            if terminal.state != "live"
+                || !terminal
+                    .status
+                    .as_ref()
+                    .is_some_and(|status| status.state == "working")
+            {
+                continue;
+            }
+            let start = warm::Start::of(&history, terminal);
+            if start.warm || !start.ready {
+                continue;
+            }
+            if terminal
+                .launch_key()
+                .and_then(|key| parents.get(key))
+                .and_then(|entry| entry.as_ref())
+                .is_some()
+            {
+                helpers_count += 1;
+            } else {
+                bots += 1;
+            }
+        }
+        Some((bots, helpers_count))
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+async fn server_load(State(w): State<Workspace>) -> Json<serde_json::Value> {
+    let counts = active_counts_fast(&w).await;
+    let payload = tokio::task::spawn_blocking(move || server_load::snapshot(counts))
+        .await
+        .unwrap_or_default();
+    Json(serde_json::to_value(payload).unwrap_or_else(|_| json!({ "one_minute_load_average": null })))
 }
 
 #[derive(Default, Deserialize)]
@@ -2056,6 +2126,7 @@ fn workspace_roster(
             })).collect::<Vec<_>>(),
         )
     };
+    let active_counts = count_active_views(&agents);
     let mut roster = json!({"timezone":timezone,"version":hello.version,"core":hello.core.id,"bridge":update::info(),"agents":agents,"templates":templates,
                "demo":std::env::var("SWARMHUB_DEMO").as_deref() == Ok("1"),
                "runtime_catalog_warning":catalog.warning,
@@ -2065,6 +2136,7 @@ fn workspace_roster(
                "workspace_root":core::bot_workspace_root().ok().flatten(),"terminal_attach":hello.supports("terminal.attach"),
                "connected_files":w.connected_files.is_some() || w.drive_files.as_ref().is_some_and(drive_files::Drive::connected)});
     roster["ai_quota"] = json!(ai_quota);
+    roster["server_load"] = json!(server_load::snapshot(Some(active_counts)));
     roster["bot_targets"] = json!(bot_targets);
     roster["task_statuses"] = json!(fast_desk::statuses(
         &*w.history.reader().map_err(StoreError::from)?, None, Some(w),

@@ -35,6 +35,8 @@ pub(crate) struct Quota {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub managed_account_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plan: Option<String>,
     /// The shorter rolling window (Codex: five hours) and the longer one (Codex: a week), as the program names them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -264,6 +266,7 @@ fn merge_claude(current: Option<&Quota>, who: &ClaudeAccount, limits: &Value, no
         account_id: account.map(str::to_owned),
         template: earlier.and_then(|q| q.template.clone()),
         managed_account_id: earlier.and_then(|q| q.managed_account_id.clone()),
+        account_label: earlier.and_then(|q| q.account_label.clone()),
         plan: who.plan.clone().or_else(|| earlier.and_then(|q| q.plan.clone())),
         primary: primary.or_else(|| still(earlier.and_then(|q| q.primary.as_ref()))),
         secondary: secondary.or_else(|| still(earlier.and_then(|q| q.secondary.as_ref()))),
@@ -413,6 +416,30 @@ pub(crate) fn save_antigravity(journal: &Path, launch: &str, usage: &Value) -> R
     Ok(())
 }
 
+/// Saves every quota group of one `agy usage --json` probe directly under `core_id` (optionally scoped
+/// to a managed Antigravity template such as `swarmhub-agy-<id>`).
+pub(crate) fn save_antigravity_for_template(
+    journal: &Path,
+    core: &str,
+    usage: &Value,
+    template: Option<&str>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let readings = antigravity_readings(usage, crate::history::now());
+    if readings.is_empty() {
+        return Ok(());
+    }
+    let mut db = crate::history::queued_writer(journal)?;
+    for quota in readings {
+        merge_reading(
+            &mut db,
+            &key(&quota.provider, None),
+            |_| Ok((core.to_owned(), template.map(str::to_owned))),
+            |_| Some(quota.clone()),
+        )?;
+    }
+    Ok(())
+}
+
 /// Cross-core fallback readings whose reset times have all passed by more than this are dropped.
 const CROSS_CORE_RESET_GRACE_MS: i64 = 24 * 3_600_000;
 
@@ -473,6 +500,50 @@ fn readings_at(db: &Connection, core: &str, now_ms: i64) -> rusqlite::Result<Vec
         }
     }
     let mut ordered: Vec<(String, Quota)> = by_account.into_values().map(|(k, _, q)| (k, q)).collect();
+    let managed_accounts = crate::ai_accounts::all_accounts(db).unwrap_or_default();
+    if !managed_accounts.is_empty() {
+        let labels_by_template: std::collections::HashMap<&str, &str> = managed_accounts
+            .iter()
+            .map(|account| (account.template_name.as_str(), account.label.as_str()))
+            .collect();
+        for (_, quota) in &mut ordered {
+            if quota.account_label.is_none()
+                && let Some(template) = quota.template.as_deref()
+                && let Some(label) = labels_by_template.get(template)
+            {
+                quota.account_label = Some((*label).to_owned());
+            }
+        }
+        let represented: std::collections::HashSet<String> = ordered
+            .iter()
+            .filter_map(|(_, quota)| quota.template.clone())
+            .collect();
+        for account in &managed_accounts {
+            if account.sign_in_status == "signed_out"
+                || represented.contains(&account.template_name)
+            {
+                continue;
+            }
+            let Some(provider) = (match account.program.as_str() {
+                "antigravity" => Some("Antigravity"),
+                "codex" => Some("Codex"),
+                "claude" => Some("Claude"),
+                _ => None,
+            }) else {
+                continue;
+            };
+            ordered.push((
+                format!("managed:{}:{provider}", account.template_name),
+                Quota {
+                    provider: provider.to_owned(),
+                    template: Some(account.template_name.clone()),
+                    managed_account_id: Some(account.id.clone()),
+                    account_label: Some(account.label.clone()),
+                    ..Quota::default()
+                },
+            ));
+        }
+    }
     ordered.sort_by(|a, b| a.0.cmp(&b.0));
     Ok(ordered.into_iter().map(|(_, q)| q).collect())
 }
@@ -981,6 +1052,7 @@ mod tests {
             account_id: Some("acct-1".into()),
             template: None,
             managed_account_id: None,
+            account_label: None,
             plan: Some("plus".into()),
             primary: Some(Window { used_percent: 20, window_mins: Some(FIVE_HOURS), resets_at: Some(future_reset_s) }),
             secondary: None,
@@ -992,6 +1064,7 @@ mod tests {
             account_id: Some("acct-1".into()),
             template: None,
             managed_account_id: None,
+            account_label: None,
             plan: Some("pro".into()),
             primary: Some(Window { used_percent: 35, window_mins: Some(FIVE_HOURS), resets_at: Some(future_reset_s) }),
             secondary: Some(Window { used_percent: 50, window_mins: Some(WEEK), resets_at: Some(future_reset_s + 86_400) }),
@@ -1014,6 +1087,7 @@ mod tests {
             account_id: Some("acct-1".into()),
             template: None,
             managed_account_id: None,
+            account_label: None,
             plan: Some("pro".into()),
             primary: Some(Window { used_percent: 42, window_mins: Some(FIVE_HOURS), resets_at: Some(future_reset_s) }),
             secondary: None,
@@ -1039,6 +1113,7 @@ mod tests {
             account_id: Some("expired".into()),
             template: None,
             managed_account_id: None,
+            account_label: None,
             plan: Some("pro".into()),
             primary: Some(Window { used_percent: 80, window_mins: Some(FIVE_HOURS), resets_at: Some(now_s - 24 * 3_600 - 60) }),
             secondary: None,
@@ -1051,6 +1126,7 @@ mod tests {
             account_id: Some("recent".into()),
             template: None,
             managed_account_id: None,
+            account_label: None,
             plan: Some("pro".into()),
             primary: Some(Window { used_percent: 15, window_mins: Some(FIVE_HOURS), resets_at: Some(now_s - 3_600) }),
             secondary: None,
@@ -1063,6 +1139,7 @@ mod tests {
             account_id: Some("claude-old".into()),
             template: None,
             managed_account_id: None,
+            account_label: None,
             plan: Some("Max".into()),
             primary: Some(Window { used_percent: 10, window_mins: Some(FIVE_HOURS), resets_at: Some(now_s + 3_600) }),
             secondary: None,
@@ -1075,6 +1152,7 @@ mod tests {
             account_id: Some("undated-old".into()),
             template: None,
             managed_account_id: None,
+            account_label: None,
             plan: Some("plus".into()),
             primary: Some(Window { used_percent: 5, window_mins: Some(FIVE_HOURS), resets_at: None }),
             secondary: None,
@@ -1128,6 +1206,7 @@ mod tests {
             account_id: None,
             template: None,
             managed_account_id: None,
+            account_label: None,
             plan: Some("plus".into()),
             primary: Some(Window { used_percent: 10, window_mins: Some(FIVE_HOURS), resets_at: Some(future_reset_s) }),
             secondary: None,
@@ -1139,6 +1218,7 @@ mod tests {
             account_id: None,
             template: None,
             managed_account_id: None,
+            account_label: None,
             plan: Some("pro".into()),
             primary: Some(Window { used_percent: 55, window_mins: Some(FIVE_HOURS), resets_at: Some(future_reset_s) }),
             secondary: None,
@@ -1184,5 +1264,67 @@ mod tests {
         // Reset timestamp already in the past -> no longer tight.
         save_group(0.05, 0.05, "2020-01-01T00:00:00Z");
         assert!(!antigravity_claude_tight(&db, now_ms).unwrap());
+    }
+
+    #[test]
+    fn readings_include_account_labels_and_all_connected_managed_accounts() {
+        let (dir, history) = crate::bots::testing::journal(&["Agent"]);
+        let db = history.db().unwrap();
+
+        // Create two signed-in managed Antigravity accounts (one probed, one awaiting probe)
+        // plus one signed-out managed Antigravity account (should not appear).
+        let mk_agy = |name: &str, signed_in: bool| {
+            let root = dir.path().join(name);
+            let cli = root.join(".gemini").join("antigravity-cli");
+            std::fs::create_dir_all(&cli).unwrap();
+            if signed_in {
+                std::fs::write(cli.join("antigravity-oauth-token-unified"), "tok").unwrap();
+            }
+            root
+        };
+        let agy_work_dir = mk_agy("agy-work", true);
+        let agy_spare_dir = mk_agy("agy-spare", true);
+        let agy_signed_out_dir = mk_agy("agy-out", false);
+
+        db.execute(
+            "INSERT INTO ai_accounts (id,program,label,template_name,cred_dir,created_ms) VALUES
+             ('111111aaaaaa','antigravity','Work','swarmhub-agy-111111aaaaaa',?1,100),
+             ('222222bbbbbb','antigravity','Spare','swarmhub-agy-222222bbbbbb',?2,200),
+             ('333333cccccc','antigravity','LoggedOut','swarmhub-agy-333333cccccc',?3,300)",
+            params![
+                agy_work_dir.to_string_lossy(),
+                agy_spare_dir.to_string_lossy(),
+                agy_signed_out_dir.to_string_lossy(),
+            ],
+        ).unwrap();
+
+        let usage: Value = serde_json::from_str(AGY_USAGE).unwrap();
+        // Default Antigravity + managed Work Antigravity have readings; Spare has not been probed yet.
+        save_antigravity_for_template(history.file(), "core", &usage, None).unwrap();
+        save_antigravity_for_template(history.file(), "core", &usage, Some("swarmhub-agy-111111aaaaaa")).unwrap();
+
+        let all = readings(&db, "core").unwrap();
+        // 2 default groups + 2 Work groups + 1 connected Spare awaiting reading = 5 (signed-out omitted).
+        assert_eq!(all.len(), 5, "{all:?}");
+        assert!(all.iter().all(|q| q.account_label.as_deref() != Some("LoggedOut")));
+
+        let work_rows: Vec<_> = all.iter().filter(|q| q.template.as_deref() == Some("swarmhub-agy-111111aaaaaa")).collect();
+        assert_eq!(work_rows.len(), 2);
+        assert!(work_rows.iter().all(|q| q.account_label.as_deref() == Some("Work")));
+        assert!(work_rows.iter().all(|q| q.managed_account_id.as_deref() == Some("111111aaaaaa")));
+
+        let spare_rows: Vec<_> = all.iter().filter(|q| q.template.as_deref() == Some("swarmhub-agy-222222bbbbbb")).collect();
+        assert_eq!(spare_rows.len(), 1);
+        assert_eq!(spare_rows[0].provider, "Antigravity");
+        assert_eq!(spare_rows[0].account_label.as_deref(), Some("Spare"));
+        assert_eq!(spare_rows[0].updated_ms, 0);
+
+        // Once Spare is probed, the placeholder is replaced by its real quota group readings.
+        save_antigravity_for_template(history.file(), "core", &usage, Some("swarmhub-agy-222222bbbbbb")).unwrap();
+        let after = readings(&db, "core").unwrap();
+        assert_eq!(after.len(), 6);
+        let spare_after: Vec<_> = after.iter().filter(|q| q.template.as_deref() == Some("swarmhub-agy-222222bbbbbb")).collect();
+        assert_eq!(spare_after.len(), 2);
+        assert!(spare_after.iter().all(|q| q.account_label.as_deref() == Some("Spare") && q.updated_ms > 0));
     }
 }

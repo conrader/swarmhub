@@ -16,6 +16,7 @@ struct AIQuota: Decodable, Sendable, Equatable {
     let provider: String
     var template: String? = nil
     var managedAccountId: String? = nil
+    var accountLabel: String? = nil
     var accountId: String? = nil
     var plan: String? = nil
     /// The shorter rolling window and the longer one, as the program names them.
@@ -61,6 +62,25 @@ struct AIQuota: Decodable, Sendable, Equatable {
         return "\(mins)-minute"
     }
 
+    /// Formats a concise countdown ("in 2d 5h", "in 45m", "in <1m") for a future reset date, or nil if past.
+    static func resetCountdown(to resetDate: Date, now: Date = Date()) -> String? {
+        let remaining = Int(resetDate.timeIntervalSince(now))
+        guard remaining > 0 else { return nil }
+        let days = remaining / 86_400
+        let hours = (remaining % 86_400) / 3_600
+        let minutes = (remaining % 3_600) / 60
+        if days > 0 {
+            return hours > 0 ? "in \(days)d \(hours)h" : "in \(days)d"
+        }
+        if hours > 0 {
+            return minutes > 0 ? "in \(hours)h \(minutes)m" : "in \(hours)h"
+        }
+        if minutes > 0 {
+            return "in \(minutes)m"
+        }
+        return "in <1m"
+    }
+
     struct Row: Identifiable, Equatable, Sendable {
         struct ID: Hashable, Sendable {
             let server: String
@@ -73,9 +93,51 @@ struct AIQuota: Decodable, Sendable, Equatable {
         let workspaceName: String
         let quota: AIQuota
 
-        var sourceLabel: String {
-            [workspaceName, quota.managedAccountId ?? id.account].compactMap { $0 }.joined(separator: " · ")
+        var accountDisplayLabel: String? {
+            if let label = quota.accountLabel?.trimmingCharacters(in: .whitespacesAndNewlines), !label.isEmpty {
+                return label
+            }
+            return quota.managedAccountId ?? id.account
         }
+
+        var sourceLabel: String {
+            [workspaceName, accountDisplayLabel].compactMap { $0 }.joined(separator: " · ")
+        }
+
+        func displaySourceLabel(hasMultipleAccountsForProvider: Bool) -> String {
+            if accountDisplayLabel == nil && hasMultipleAccountsForProvider {
+                return "\(workspaceName) · Default"
+            }
+            return sourceLabel
+        }
+    }
+
+    struct DistinctAccountKey: Hashable, Sendable {
+        let server: String
+        let providerGroup: String
+        let template: String?
+        let accountID: String?
+    }
+
+    static func providerGroup(for provider: String) -> String {
+        let lower = provider.lowercased()
+        if lower == "antigravity" || lower.hasPrefix("antigravity ") {
+            return "antigravity"
+        }
+        return lower
+    }
+
+    /// Counts distinct subscriptions/accounts represented across quota rows so providers with
+    /// multiple quota groups (such as Antigravity Gemini + Antigravity Claude and GPT) count once per account.
+    static func distinctAccountCount(in rows: [Row]) -> Int {
+        Set(rows.map { entry in
+            DistinctAccountKey(
+                server: entry.id.server,
+                providerGroup: providerGroup(for: entry.quota.provider),
+                template: entry.id.template,
+                accountID: entry.quota.managedAccountId ?? entry.id.account
+            )
+        }).count
     }
 
     /// The bridge has already merged sparse updates. Take each row intact, including readings
@@ -88,7 +150,8 @@ struct AIQuota: Decodable, Sendable, Equatable {
             newest[id] = Row(id: id, workspaceName: server.name, quota: quota)
         }
         return newest.values.sorted {
-            ($0.id.provider, $0.id.account ?? "") < ($1.id.provider, $1.id.account ?? "")
+            ($0.id.provider, $0.accountDisplayLabel ?? "", $0.id.template ?? "", $0.id.account ?? "")
+                < ($1.id.provider, $1.accountDisplayLabel ?? "", $1.id.template ?? "", $1.id.account ?? "")
         }
     }
 
