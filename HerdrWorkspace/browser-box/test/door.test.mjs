@@ -107,6 +107,45 @@ test("gate refuses a first line over 80 bytes", async () => {
   rig.close();
 });
 
+test("gate routes optional view_h264 and control_h264 secrets and rejects empty secret when unset", async (t) => {
+  const h264Secrets = {
+    ...secrets,
+    view_h264: "e".repeat(64),
+    control_h264: "f".repeat(64),
+  };
+  const backends = {};
+  const ports = {};
+  for (const name of ["view", "control", "tool", "view_h264", "control_h264"]) {
+    backends[name] = await listen((s) => {
+      s.write(`hello-${name}\n`);
+      s.on("error", () => {});
+    });
+    ports[name] = backends[name].address().port;
+  }
+  const frontWith = await listen((s) => gate(s, h264Secrets, { host: "127.0.0.1", ports }));
+  const frontWithout = await listen((s) => gate(s, secrets, { host: "127.0.0.1", ports }));
+  t.after(() => [frontWith, frontWithout, ...Object.values(backends)].forEach((s) => s.close()));
+
+  for (const name of ["view_h264", "control_h264"]) {
+    const c = net.connect(frontWith.address().port, "127.0.0.1");
+    c.write(`SWARMHUB ${h264Secrets[name]}\n`);
+    const got = await new Promise((resolve) => {
+      let buf = "";
+      c.on("data", (d) => {
+        buf += d;
+        if (buf.includes(`hello-${name}\n`)) resolve(buf);
+      });
+    });
+    assert.equal(got, `OK\nhello-${name}\n`);
+    c.destroy();
+  }
+
+  // Without optional h264 secrets configured, an empty secret line must still be rejected.
+  const empty = net.connect(frontWithout.address().port, "127.0.0.1");
+  empty.write("SWARMHUB \n");
+  assert.equal(await readAll(empty), "");
+});
+
 for (const ip of ["127.0.0.1", "10.1.2.3", "172.20.0.1", "192.168.1.5", "169.254.169.254", "100.100.1.1", "::1", "fd00::1", "fe80::1", "::ffff:10.0.0.1"])
   test(`proxy refuses ${ip}`, () => assert.equal(allowedAddress(ip), false));
 

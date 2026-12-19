@@ -46,6 +46,7 @@ const TICKET_AGE: Duration = Duration::from_secs(20);
 /// The ticket request prepares the box. Connecting verifies that exact box.
 const BOX_WAIT: Duration = Duration::from_secs(10);
 const LIMIT: usize = 64 * 1024;
+const H264_LIMIT: usize = 512 * 1024;
 pub(crate) const BOX_HANDBACK_NOTICE: &str =
     "[From SwarmHub] The person handed back control of the Browser Box. You can continue your browser actions now.";
 static TICKETS: Mutex<Vec<Grant>> = Mutex::new(Vec::new());
@@ -108,6 +109,7 @@ pub(crate) enum Target {
         bot: String,
         door: Vec<u8>,
         handback: u64,
+        protocol: browser_box::StreamProtocol,
     },
 }
 
@@ -399,7 +401,24 @@ async fn upgrade(
         return StatusCode::TOO_MANY_REQUESTS.into_response();
     };
     let (core, id, created) = match grant.screen {
-        Target::Box { bot, door, handback } => return open_box(w, door, handback, bot, grant.control, viewer, websocket).await,
+        Target::Box {
+            bot,
+            door,
+            handback,
+            protocol,
+        } => {
+            return open_box(
+                w,
+                door,
+                handback,
+                bot,
+                grant.control,
+                protocol,
+                viewer,
+                websocket,
+            )
+            .await;
+        }
         Target::Agent { core, id, created } => (core, id, created),
     };
     let Ok(Ok(path)) = timeout(
@@ -430,13 +449,39 @@ async fn upgrade(
         })
 }
 
+fn box_service(protocol: browser_box::StreamProtocol, control: bool) -> Service {
+    match (protocol, control) {
+        (browser_box::StreamProtocol::Vnc, false) => Service::View,
+        (browser_box::StreamProtocol::Vnc, true) => Service::Control,
+        (browser_box::StreamProtocol::H264, false) => Service::ViewH264,
+        (browser_box::StreamProtocol::H264, true) => Service::ControlH264,
+    }
+}
+
+fn box_read_limit(protocol: browser_box::StreamProtocol) -> usize {
+    match protocol {
+        browser_box::StreamProtocol::Vnc => LIMIT,
+        browser_box::StreamProtocol::H264 => H264_LIMIT,
+    }
+}
+
+fn box_ws_limit(protocol: browser_box::StreamProtocol) -> usize {
+    match protocol {
+        browser_box::StreamProtocol::Vnc => LIMIT,
+        // Allow a 512 KiB clipboard payload plus the 5-byte binary frame header in one WS message.
+        browser_box::StreamProtocol::H264 => H264_LIMIT + 16,
+    }
+}
+
 /// The box's screen through its door, while the bot still exists; held as a watcher for the socket's life.
+#[allow(clippy::too_many_arguments)]
 async fn open_box(
     w: Workspace,
     door: Vec<u8>,
     handback: u64,
     bot: String,
     control: bool,
+    protocol: browser_box::StreamProtocol,
     viewer: SemaphorePermit<'static>,
     websocket: WebSocketUpgrade,
 ) -> Response {
@@ -456,19 +501,22 @@ async fn open_box(
     } else {
         None
     };
-    let service = if control.is_some() { Service::Control } else { Service::View };
+    let service = box_service(protocol, control.is_some());
     let Ok(Ok((stream, watching))) = timeout(BOX_WAIT, browser_box::connect_screen(&w, &bot, service, &door)).await else {
         return StatusCode::CONFLICT.into_response();
     };
+    let read_limit = box_read_limit(protocol);
+    let ws_limit = box_ws_limit(protocol);
     websocket
-        .max_message_size(LIMIT)
-        .max_frame_size(LIMIT)
+        .max_message_size(ws_limit)
+        .max_frame_size(ws_limit)
         .on_upgrade(move |socket| async move {
             let _held = (viewer, watching);
-            run_box_session(w, bot, key, control, socket, stream).await;
+            run_box_session_with_limit(w, bot, key, control, socket, stream, read_limit).await;
         })
 }
 
+#[cfg(test)]
 async fn run_box_session<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     w: Workspace,
     bot: String,
@@ -477,6 +525,18 @@ async fn run_box_session<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     socket: WebSocket,
     stream: S,
 ) {
+    run_box_session_with_limit(w, bot, key, control, socket, stream, LIMIT).await;
+}
+
+async fn run_box_session_with_limit<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
+    w: Workspace,
+    bot: String,
+    key: String,
+    control: Option<Control>,
+    socket: WebSocket,
+    stream: S,
+    read_limit: usize,
+) {
     match control {
         // A bot taking the browser back closes the person's control connection.
         Some(mut control) => {
@@ -484,7 +544,7 @@ async fn run_box_session<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
             let person_handed_back = tokio::select! {
                 biased;
                 _ = control.released() => false,
-                _ = transport(socket, stream) => true,
+                _ = transport_with_limit(socket, stream, read_limit) => true,
             };
             // Release control before notifying so the bot's very next browser call never hits PAUSED.
             drop(control);
@@ -503,7 +563,7 @@ async fn run_box_session<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
                 .await;
             }
         }
-        None => transport(socket, stream).await,
+        None => transport_with_limit(socket, stream, read_limit).await,
     }
 }
 
@@ -518,10 +578,18 @@ async fn transport<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     socket: WebSocket,
     stream: S,
 ) {
+    transport_with_limit(socket, stream, LIMIT).await;
+}
+
+async fn transport_with_limit<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
+    socket: WebSocket,
+    stream: S,
+    limit: usize,
+) {
     let (mut from_vnc, mut to_vnc) = tokio::io::split(stream);
     let (mut to_browser, mut from_browser) = socket.split();
     let export = async {
-        let mut data = vec![0; LIMIT];
+        let mut data = vec![0; limit];
         loop {
             let count = from_vnc.read(&mut data).await?;
             if count == 0 {
@@ -720,12 +788,143 @@ mod tests {
 
     #[test]
     fn a_box_ticket_is_consumed_once() {
-        let path = issue(Target::Box { bot: "ana".into(), door: vec![1], handback: 0 }, true).unwrap();
+        let path = issue(
+            Target::Box {
+                bot: "ana".into(),
+                door: vec![1],
+                handback: 0,
+                protocol: browser_box::StreamProtocol::Vnc,
+            },
+            true,
+        )
+        .unwrap();
         let ticket = path.strip_prefix("/desktop/session/").unwrap();
         let grant = consume_ticket(ticket).unwrap();
         assert!(grant.control);
-        assert!(matches!(grant.screen, Target::Box { ref bot, .. } if bot == "ana"));
+        assert!(matches!(
+            grant.screen,
+            Target::Box {
+                ref bot,
+                protocol: browser_box::StreamProtocol::Vnc,
+                ..
+            } if bot == "ana"
+        ));
         assert!(consume_ticket(ticket).is_none());
+    }
+
+    #[test]
+    fn h264_protocol_maps_to_h264_services_and_512k_limits() {
+        assert_eq!(box_service(browser_box::StreamProtocol::Vnc, false), Service::View);
+        assert_eq!(box_service(browser_box::StreamProtocol::Vnc, true), Service::Control);
+        assert_eq!(box_service(browser_box::StreamProtocol::H264, false), Service::ViewH264);
+        assert_eq!(box_service(browser_box::StreamProtocol::H264, true), Service::ControlH264);
+        assert_eq!(box_read_limit(browser_box::StreamProtocol::Vnc), LIMIT);
+        assert_eq!(box_read_limit(browser_box::StreamProtocol::H264), H264_LIMIT);
+        assert!(box_ws_limit(browser_box::StreamProtocol::H264) >= H264_LIMIT);
+
+        let path = issue(
+            Target::Box {
+                bot: "h264-bot".into(),
+                door: vec![2],
+                handback: 7,
+                protocol: browser_box::StreamProtocol::H264,
+            },
+            false,
+        )
+        .unwrap();
+        let ticket = path.strip_prefix("/desktop/session/").unwrap();
+        let grant = consume_ticket(ticket).unwrap();
+        assert!(!grant.control);
+        assert!(matches!(
+            grant.screen,
+            Target::Box {
+                ref bot,
+                handback: 7,
+                protocol: browser_box::StreamProtocol::H264,
+                ..
+            } if bot == "h264-bot"
+        ));
+    }
+
+    #[tokio::test]
+    async fn h264_transport_relays_large_frames_and_preserves_handback_lifecycle() {
+        let (_dir, w) = test_workspace(&["operator-h264"]);
+        let bot = crate::bots::testing::id_of("operator-h264");
+        let key = Screen::Box { bot: bot.clone() }.key();
+
+        let control = acquire(key.clone()).unwrap();
+        let (mine, theirs) = duplex(512 * 1024);
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        let slot = std::sync::Arc::new(Mutex::new(Some((theirs, Some(control), done_tx))));
+        let w_srv = w.clone();
+        let bot_srv = bot.clone();
+        let key_srv = key.clone();
+        let app: Router = Router::new().route(
+            "/",
+            get(move |ws: WebSocketUpgrade| {
+                let (stream, control, done_tx) = slot.lock().unwrap().take().unwrap();
+                let w = w_srv.clone();
+                let bot = bot_srv.clone();
+                let key = key_srv.clone();
+                async move {
+                    let ws_limit = box_ws_limit(browser_box::StreamProtocol::H264);
+                    let read_limit = box_read_limit(browser_box::StreamProtocol::H264);
+                    ws.max_message_size(ws_limit)
+                        .max_frame_size(ws_limit)
+                        .on_upgrade(move |socket| async move {
+                            run_box_session_with_limit(w, bot, key, control, socket, stream, read_limit).await;
+                            let _ = done_tx.send(());
+                        })
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let (mut client, _) = tokio_tungstenite::client_async("ws://localhost/", tcp)
+            .await
+            .unwrap();
+        let (mut box_read, mut box_write) = tokio::io::split(mine);
+
+        // Send a >64 KiB payload (e.g. 200 KiB keyframe AU) server -> client.
+        let big_au = vec![0x5au8; 200 * 1024];
+        let writer = tokio::spawn({
+            let payload = big_au.clone();
+            async move { box_write.write_all(&payload).await.unwrap() }
+        });
+        let mut received = Vec::with_capacity(big_au.len());
+        while received.len() < big_au.len() {
+            let Some(Ok(Wire::Binary(chunk))) = client.next().await else {
+                panic!("expected binary video chunk");
+            };
+            received.extend_from_slice(&chunk);
+        }
+        writer.await.unwrap();
+        assert_eq!(received.len(), big_au.len());
+
+        // Send a >64 KiB clipboard frame (e.g. 128 KiB) client -> server.
+        let big_clip = vec![0x61u8; 128 * 1024];
+        client.send(Wire::Binary(big_clip.clone().into())).await.unwrap();
+        let mut got_clip = vec![0u8; big_clip.len()];
+        box_read.read_exact(&mut got_clip).await.unwrap();
+        assert_eq!(got_clip, big_clip);
+
+        // Closing the control H.264 session releases CONTROLLERS and queues BOX_HANDBACK_NOTICE.
+        let _ = client.close(None).await;
+        drop(client);
+        timeout(Duration::from_secs(5), done_rx).await.unwrap().unwrap();
+        assert!(!controlled(&key));
+        assert_eq!(pending_notes(&w, &bot), vec![BOX_HANDBACK_NOTICE]);
+
+        // Also verify take_back works identically for H.264 sessions.
+        let control2 = acquire(key.clone()).unwrap();
+        let (_client2, _box2, done2) =
+            spawn_box_session(w.clone(), bot.clone(), key.clone(), Some(control2)).await;
+        assert!(take_back(&key, "Bot reclaimed H264 control.".into()));
+        timeout(Duration::from_secs(5), done2).await.unwrap().unwrap();
+        assert!(!controlled(&key));
+        assert_eq!(note(&key).as_deref(), Some("Bot reclaimed H264 control."));
     }
 
     fn test_workspace(names: &[&str]) -> (tempfile::TempDir, Workspace) {

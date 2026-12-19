@@ -42,12 +42,44 @@ pub(crate) const IMAGE: &str = env!("SWARMHUB_BROWSER_IMAGE");
 
 const SETTINGS_FILE: &str = "browser-box.json";
 
-/// The three secrets shared by the door and the box, made fresh for every start.
+/// The secrets shared by the door and the box, made fresh for every start.
+/// `view_h264` and `control_h264` are optional for backward compatibility when reattaching
+/// to an older running door started before H.264 streaming was added.
 #[derive(Clone)]
 pub(crate) struct Secrets {
     pub view: String,
     pub control: String,
     pub tool: String,
+    pub view_h264: Option<String>,
+    pub control_h264: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum StreamProtocol {
+    #[default]
+    Vnc,
+    H264,
+}
+
+pub(crate) fn h264_enabled_from(value: Option<&str>) -> bool {
+    value != Some("0")
+}
+
+pub(crate) fn h264_enabled() -> bool {
+    h264_enabled_from(std::env::var("SWARMHUB_BROWSER_H264").ok().as_deref())
+}
+
+pub(crate) fn advertised_streams_from(value: Option<&str>) -> &'static [&'static str] {
+    if h264_enabled_from(value) {
+        &["vnc", "h264"]
+    } else {
+        &["vnc"]
+    }
+}
+
+pub(crate) fn advertised_streams() -> &'static [&'static str] {
+    advertised_streams_from(std::env::var("SWARMHUB_BROWSER_H264").ok().as_deref())
 }
 
 #[derive(Serialize, Deserialize, Default, Clone, Debug, PartialEq)]
@@ -302,7 +334,7 @@ impl Secrets {
             .to_vec()
     }
 
-    /// Three fresh secrets, 64 hex characters each.
+    /// Fresh secrets, 64 hex characters each.
     pub(crate) fn generate() -> Result<Self, String> {
         let random = SystemRandom::new();
         let one = || -> Result<String, String> {
@@ -316,24 +348,30 @@ impl Secrets {
             view: one()?,
             control: one()?,
             tool: one()?,
+            view_h264: Some(one()?),
+            control_h264: Some(one()?),
         })
     }
 
-    fn of(&self, service: Service) -> &str {
+    pub(crate) fn of(&self, service: Service) -> Option<&str> {
         match service {
-            Service::View => &self.view,
-            Service::Control => &self.control,
-            Service::Tool => &self.tool,
+            Service::View => Some(&self.view),
+            Service::Control => Some(&self.control),
+            Service::Tool => Some(&self.tool),
+            Service::ViewH264 => self.view_h264.as_deref(),
+            Service::ControlH264 => self.control_h264.as_deref(),
         }
     }
 }
 
-/// Which of the door's three listeners a connection is for; each has its own secret.
-#[derive(Clone, Copy, Debug, PartialEq)]
+/// Which of the door's listeners a connection is for; each has its own secret.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Service {
     View,
     Control,
     Tool,
+    ViewH264,
+    ControlH264,
 }
 
 /// Default automatic expiry TTL for soft `WaitingForPerson` handoffs (15 minutes).
@@ -1426,12 +1464,17 @@ impl Boxes {
         service: Service,
     ) -> Result<TcpStream, String> {
         let (port, secrets) = self.ensure(data, bot).await?;
-        if let Ok(stream) = knock(port, secrets.of(service)).await {
+        if let Some(secret) = secrets.of(service)
+            && let Ok(stream) = knock(port, secret).await
+        {
             return Ok(stream);
         }
         self.stop_if_current(data, bot, &secrets).await?;
         let (port, secrets) = self.ensure(data, bot).await?;
-        match knock(port, secrets.of(service)).await {
+        let secret = secrets
+            .of(service)
+            .ok_or_else(|| "Requested stream service is not available on this Browser Box.".to_string())?;
+        match knock(port, secret).await {
             Ok(stream) => Ok(stream),
             Err(why) => {
                 // The box just started does not answer either: it is stopped, not left running untracked.
@@ -2495,7 +2538,10 @@ pub(crate) async fn connect_screen(
     }) {
         return Err(HELD_UNAVAILABLE.into());
     }
-    let stream = knock(port, secrets.of(service)).await?;
+    let secret = secrets
+        .of(service)
+        .ok_or_else(|| "H.264 stream is not available on this Browser Box.".to_string())?;
+    let stream = knock(port, secret).await?;
     Ok((stream, boxes.viewer(bot)))
 }
 

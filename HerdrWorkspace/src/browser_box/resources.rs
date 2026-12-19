@@ -328,16 +328,20 @@ impl Runtime {
             return Err(missing());
         }
         let env = door["Config"]["Env"].as_array().ok_or_else(missing)?;
-        let read = |key: &str| {
-            env.iter().filter_map(Value::as_str)
+        let read_opt = |key: &str| {
+            env.iter()
+                .filter_map(Value::as_str)
                 .find_map(|s| s.strip_prefix(key))
                 .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
-                .map(str::to_owned).ok_or_else(missing)
+                .map(str::to_owned)
         };
+        let read = |key: &str| read_opt(key).ok_or_else(missing);
         Ok(super::Secrets {
             view: read("SWARMHUB_SECRET_VIEW=")?,
             control: read("SWARMHUB_SECRET_CONTROL=")?,
             tool: read("SWARMHUB_SECRET_TOOL=")?,
+            view_h264: read_opt("SWARMHUB_SECRET_VIEW_H264="),
+            control_h264: read_opt("SWARMHUB_SECRET_CONTROL_H264="),
         })
     }
 
@@ -768,5 +772,54 @@ mod tests {
             assert!(rt.prepare_resources(&owner).await.is_err(), "{invalid}");
             fs::write(path, original).unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn held_secrets_accepts_older_doors_without_h264_secrets_and_new_doors_with_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = crate::browser_box::lifecycle_tests::fake_cli(dir.path(), 1234, "");
+        let rt = super::super::find(&[bin]).await.unwrap();
+        let owner = Owner::new(&dir.path().join("data"), "ana").unwrap();
+        rt.prepare_resources(&owner).await.unwrap();
+
+        let full = crate::browser_box::Secrets::generate().unwrap();
+        let door_id = rt
+            .exec_with_env(rt.create_door(&owner, "image", &[], ""), Runtime::door_env(&full))
+            .await
+            .unwrap();
+        rt.exec(os(&["start", door_id.trim()])).await.unwrap();
+        let box_id = rt
+            .exec(rt.create_box(&owner, "image", &crate::browser_box::runtime::Locale::default()))
+            .await
+            .unwrap();
+        rt.exec(os(&["start", box_id.trim()])).await.unwrap();
+
+        // New door has all 5 secrets.
+        let got = rt.held_secrets(&owner).await.unwrap();
+        assert_eq!(got.view, full.view);
+        assert_eq!(got.control, full.control);
+        assert_eq!(got.tool, full.tool);
+        assert_eq!(got.view_h264, full.view_h264);
+        assert_eq!(got.control_h264, full.control_h264);
+
+        // Simulate an older running door whose Config.Env only has VIEW/CONTROL/TOOL.
+        let door_path = fake_object(dir.path(), "container", &owner.door_name());
+        let mut obj: Value = serde_json::from_slice(&fs::read(&door_path).unwrap()).unwrap();
+        obj["Config"]["Env"] = json!([
+            format!("SWARMHUB_SECRET_VIEW={}", full.view),
+            format!("SWARMHUB_SECRET_CONTROL={}", full.control),
+            format!("SWARMHUB_SECRET_TOOL={}", full.tool),
+        ]);
+        fs::write(&door_path, obj.to_string()).unwrap();
+
+        let legacy = rt.held_secrets(&owner).await.unwrap();
+        assert_eq!(legacy.view, full.view);
+        assert_eq!(legacy.control, full.control);
+        assert_eq!(legacy.tool, full.tool);
+        assert_eq!(legacy.view_h264, None);
+        assert_eq!(legacy.control_h264, None);
+        assert_eq!(legacy.of(crate::browser_box::Service::ViewH264), None);
+        assert_eq!(legacy.of(crate::browser_box::Service::ControlH264), None);
+        assert_eq!(legacy.of(crate::browser_box::Service::View), Some(full.view.as_str()));
     }
 }

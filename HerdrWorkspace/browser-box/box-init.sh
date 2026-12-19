@@ -173,6 +173,34 @@ X0tigervnc -display :1 -rfbport 5900 -interface "$BOX_IP" -UseIPv6=0 \
   -FrameRate=30 &
 pids+=($!)
 
+# H.264 stream bridge (:5903 view-only, :5904 control) runs in a supervised loop that never exits on
+# failure, so any stream-bridge/ffmpeg error leaves Xvnc and the VNC fallback untouched.
+export SWARMHUB_BOX_IP="$BOX_IP"
+export SWARMHUB_DOOR_IP="$DOOR_IP"
+run_stream_bridge() {
+  local started child="" backoff=1
+  trap '[ -n "$child" ] && kill "$child" 2>/dev/null; wait 2>/dev/null; exit 0' TERM INT
+  while :; do
+    started=$SECONDS
+    node --no-warnings /opt/swarmhub/stream-bridge.mjs &
+    child=$!
+    wait "$child"
+    child=""
+    echo "box-init: stream-bridge exited ($?), restarting in ${backoff}s" >&2
+    if (( SECONDS - started < 10 )); then
+      backoff=$(( backoff < 30 ? backoff * 2 : 30 ))
+    else
+      backoff=1
+    fi
+    sleep "$backoff" &
+    child=$!
+    wait "$child"
+    child=""
+  done
+}
+run_stream_bridge &
+pids+=($!)
+
 # The tool port opens only once Chrome answers on its DevTools port: the bridge counts the box as
 # started when the tool port answers, and a first call before Chrome listens would fail.
 chrome_up=""

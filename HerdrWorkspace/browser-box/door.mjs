@@ -12,7 +12,7 @@ import { pathToFileURL } from "node:url";
 
 const MAX_LINE = 80;
 const GATE_TIMEOUT_MS = 5000;
-const DEFAULT_PORTS = { view: 5900, control: 5901, tool: 5902 };
+const DEFAULT_PORTS = { view: 5900, control: 5901, tool: 5902, view_h264: 5903, control_h264: 5904 };
 
 function same(a, b) {
   const x = Buffer.from(a);
@@ -51,10 +51,13 @@ export function gate(socket, secrets, options = {}) {
     if (!line.startsWith(prefix)) return socket.destroy();
     const given = line.slice(prefix.length);
     let service = null;
-    for (const name of ["view", "control", "tool"]) {
-      if (same(given, secrets[name] ?? "") && service === null) service = name;
+    for (const name of ["view", "control", "tool", "view_h264", "control_h264"]) {
+      const expected = secrets[name];
+      if (typeof expected === "string" && expected.length > 0 && same(given, expected) && service === null) {
+        service = name;
+      }
     }
-    if (service === null) return socket.destroy();
+    if (service === null || !ports[service]) return socket.destroy();
     socket.pause();
     const upstream = net.connect(ports[service], host);
     upstream.on("error", () => socket.destroy());
@@ -400,6 +403,12 @@ if (import.meta.url === pathToFileURL(process.argv[1] ?? "").href) {
   if (Object.values(secrets).some((s) => s.length < 32)) {
     console.error("door: SWARMHUB_SECRET_VIEW/CONTROL/TOOL must be set");
     process.exit(1);
+  }
+  if ((process.env.SWARMHUB_SECRET_VIEW_H264 ?? "").length >= 32) {
+    secrets.view_h264 = process.env.SWARMHUB_SECRET_VIEW_H264;
+  }
+  if ((process.env.SWARMHUB_SECRET_CONTROL_H264 ?? "").length >= 32) {
+    secrets.control_h264 = process.env.SWARMHUB_SECRET_CONTROL_H264;
   }
   await startProxy(3128, await waitForPair());
   net.createServer((s) => gate(s, secrets)).listen(7000, "0.0.0.0");
