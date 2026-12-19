@@ -52,6 +52,9 @@ struct WebAuthnGetRequestOptions: Equatable, Sendable {
             throw CableCTAP2Error.invalidRequestDetails("Missing WebAuthn challenge.")
         }
 
+        if let rawRpId = raw["rpId"], !(rawRpId is NSNull), !(rawRpId is String) {
+            throw CableCTAP2Error.invalidRequestDetails("Malformed relying party ID (rpId).")
+        }
         let rpId = ((raw["rpId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap {
             $0.isEmpty ? nil : $0
         } ?? fallbackRpId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
@@ -60,14 +63,35 @@ struct WebAuthnGetRequestOptions: Equatable, Sendable {
         }
 
         var descriptors: [CredentialDescriptor] = []
-        if let allowList = raw["allowCredentials"] as? [[String: Any]] {
-            for item in allowList {
-                guard let idStr = item["id"] as? String,
+        if let rawAllowCredentials = raw["allowCredentials"], !(rawAllowCredentials is NSNull) {
+            guard let allowList = rawAllowCredentials as? [Any] else {
+                throw CableCTAP2Error.invalidRequestDetails("Malformed allowCredentials list.")
+            }
+            for element in allowList {
+                guard let item = element as? [String: Any],
+                      let idStr = item["id"] as? String,
+                      !idStr.isEmpty,
                       let rawId = CableBase64URL.decode(idStr), !rawId.isEmpty else {
-                    continue
+                    throw CableCTAP2Error.invalidRequestDetails("Malformed credential descriptor in allowCredentials.")
                 }
-                let type = (item["type"] as? String) ?? "public-key"
-                let transports = (item["transports"] as? [String]) ?? []
+                let type: String
+                if let rawType = item["type"], !(rawType is NSNull) {
+                    guard let typeStr = rawType as? String, !typeStr.isEmpty else {
+                        throw CableCTAP2Error.invalidRequestDetails("Malformed credential type in allowCredentials.")
+                    }
+                    type = typeStr
+                } else {
+                    type = "public-key"
+                }
+                let transports: [String]
+                if let rawTransports = item["transports"], !(rawTransports is NSNull) {
+                    guard let transportList = rawTransports as? [String] else {
+                        throw CableCTAP2Error.invalidRequestDetails("Malformed credential transports in allowCredentials.")
+                    }
+                    transports = transportList
+                } else {
+                    transports = []
+                }
                 descriptors.append(CredentialDescriptor(type: type, rawId: rawId, transports: transports))
             }
         }
@@ -87,7 +111,8 @@ struct WebAuthnGetRequestOptions: Equatable, Sendable {
         var crossOrigin = false
         if let extensions = raw["extensions"] as? [String: Any],
            let rdc = extensions["remoteDesktopClientOverride"] as? [String: Any] {
-            if let origin = rdc["origin"] as? String, !origin.isEmpty {
+            if let origin = (rdc["origin"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !origin.isEmpty {
                 overrideOrigin = origin
             }
             if let sameOrigin = rdc["sameOriginWithAncestors"] as? Bool {
@@ -104,6 +129,123 @@ struct WebAuthnGetRequestOptions: Equatable, Sendable {
             remoteDesktopOriginOverride: overrideOrigin,
             crossOrigin: crossOrigin
         )
+    }
+}
+
+/// Validates WebAuthn origin and RP ID agreement per W3C WebAuthn §5.1.2 / §7.1.
+enum WebAuthnOriginValidator {
+    /// Common multi-label public suffixes that must never be accepted as a registrable RP ID.
+    private static let multiLabelPublicSuffixes: Set<String> = [
+        "co.uk", "org.uk", "gov.uk", "ac.uk", "me.uk", "net.uk", "sch.uk",
+        "com.au", "net.au", "org.au", "edu.au", "gov.au",
+        "co.jp", "ne.jp", "or.jp", "go.jp", "ac.jp", "ed.jp", "gr.jp",
+        "com.br", "net.br", "org.br", "gov.br",
+        "co.nz", "net.nz", "org.nz", "govt.nz",
+        "com.cn", "net.cn", "org.cn", "gov.cn",
+        "co.kr", "or.kr", "ne.kr", "go.kr",
+        "co.in", "net.in", "org.in", "gov.in",
+        "com.mx", "com.sg", "com.tw", "com.hk", "co.za", "com.tr", "com.ar", "com.pl",
+        "github.io", "appspot.com", "herokuapp.com", "pages.dev", "workers.dev",
+        "vercel.app", "netlify.app", "web.app", "firebaseapp.com"
+    ]
+
+    /// Canonicalizes an RP ID for case-insensitive domain comparison.
+    static func canonicalizeRpId(_ rpId: String) -> String {
+        rpId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    }
+
+    /// Returns true if two RP IDs agree canonically (case-insensitively).
+    static func rpIdsMatch(_ lhs: String, _ rhs: String) -> Bool {
+        let a = canonicalizeRpId(lhs)
+        let b = canonicalizeRpId(rhs)
+        return !a.isEmpty && a == b
+    }
+
+    /// Returns true if `domain` is a syntactically valid DNS host / RP ID (not an IP address, no scheme/port/path).
+    static func isValidDomain(_ domain: String) -> Bool {
+        guard !domain.isEmpty, domain.count <= 253 else { return false }
+        guard !domain.hasPrefix("."), !domain.hasSuffix(".") else { return false }
+        let labels = domain.split(separator: ".", omittingEmptySubsequences: false)
+        guard !labels.isEmpty else { return false }
+
+        var allNumericLabels = true
+        for label in labels {
+            guard !label.isEmpty, label.count <= 63 else { return false }
+            guard !label.hasPrefix("-"), !label.hasSuffix("-") else { return false }
+            var labelAllDigits = true
+            for scalar in label.unicodeScalars {
+                let isDigit = scalar.value >= 0x30 && scalar.value <= 0x39
+                let isLower = scalar.value >= 0x61 && scalar.value <= 0x7A
+                let isUpper = scalar.value >= 0x41 && scalar.value <= 0x5A
+                let isHyphen = scalar.value == 0x2D
+                guard isDigit || isLower || isUpper || isHyphen else {
+                    return false
+                }
+                if !isDigit {
+                    labelAllDigits = false
+                }
+            }
+            if !labelAllDigits {
+                allNumericLabels = false
+            }
+        }
+        // Reject IPv4 literals (e.g. 127.0.0.1) and all-numeric TLDs.
+        return !allNumericLabels
+    }
+
+    /// Validates that `origin` is a valid WebAuthn origin (`https://` or `http(s)://localhost`)
+    /// whose host matches `rpId` by exact host or registrable domain suffix.
+    static func validate(origin rawOrigin: String, matchesRpId rawRpId: String) -> Bool {
+        let origin = rawOrigin.trimmingCharacters(in: .whitespacesAndNewlines)
+        let rpId = canonicalizeRpId(rawRpId)
+        guard !origin.isEmpty, !origin.hasSuffix(":"), isValidDomain(rpId) else { return false }
+
+        for scalar in origin.unicodeScalars where scalar.value <= 0x20 || scalar.value == 0x7F {
+            return false
+        }
+
+        guard let components = URLComponents(string: origin),
+              let scheme = components.scheme?.lowercased(),
+              let rawHost = components.host, !rawHost.isEmpty else {
+            return false
+        }
+
+        guard components.user == nil,
+              components.password == nil,
+              components.path.isEmpty,
+              components.query == nil,
+              components.fragment == nil else {
+            return false
+        }
+        if let port = components.port, !(1...65535).contains(port) {
+            return false
+        }
+
+        let host = rawHost.lowercased()
+        guard isValidDomain(host) else { return false }
+
+        let isLocalhost = host == "localhost" || host.hasSuffix(".localhost")
+        switch scheme {
+        case "https":
+            break
+        case "http":
+            guard isLocalhost else { return false }
+        default:
+            return false
+        }
+
+        if multiLabelPublicSuffixes.contains(rpId) {
+            return false
+        }
+
+        if host == rpId {
+            return rpId.contains(".") || rpId == "localhost"
+        }
+
+        guard rpId.contains(".") || rpId == "localhost" else {
+            return false
+        }
+        return host.hasSuffix("." + rpId)
     }
 }
 

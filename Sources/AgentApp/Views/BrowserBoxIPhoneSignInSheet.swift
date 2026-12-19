@@ -5,20 +5,37 @@ import SwiftUI
 
 /// Renders a crisp high-contrast `FIDO:/...` QR code via CoreImage `CIQRCodeGenerator`.
 enum CableQRCodeRenderer {
+    private final class SharedResources: @unchecked Sendable {
+        let ciContext = CIContext(options: nil)
+        let cache: NSCache<NSString, NSImage> = {
+            let cache = NSCache<NSString, NSImage>()
+            cache.countLimit = 8
+            return cache
+        }()
+    }
+
+    private static let shared = SharedResources()
+
     static func image(for uri: String, scale: CGFloat = 10) -> NSImage? {
         guard !uri.isEmpty else { return nil }
+        let cacheKey = "\(scale.bitPattern):\(uri)" as NSString
+        if let cached = shared.cache.object(forKey: cacheKey) {
+            return cached
+        }
         let filter = CIFilter.qrCodeGenerator()
         filter.message = Data(uri.utf8)
         // Low/Medium ECC keeps the QR version compact for fast iPhone Camera scanning.
         filter.correctionLevel = "L"
         guard let output = filter.outputImage?.transformed(by: CGAffineTransform(scaleX: scale, y: scale)),
-              let cgImage = CIContext().createCGImage(output, from: output.extent) else {
+              let cgImage = shared.ciContext.createCGImage(output, from: output.extent) else {
             return nil
         }
-        return NSImage(
+        let image = NSImage(
             cgImage: cgImage,
             size: NSSize(width: output.extent.width / 2, height: output.extent.height / 2)
         )
+        shared.cache.setObject(image, forKey: cacheKey)
+        return image
     }
 }
 
@@ -75,9 +92,15 @@ enum CableQRCodeRenderer {
 
     private var expiresAt: Date?
     private var activeRequest: HerdrClient.IPhoneWebAuthnRequest?
+    private(set) var cachedQRImage: NSImage?
     private var pollTask: Task<Void, Never>?
     private var countdownTask: Task<Void, Never>?
     private var cableTask: Task<Void, Never>?
+    private var retryTask: Task<Void, Never>?
+    private var autoDismissTask: Task<Void, Never>?
+    private var inFlightCancelTask: Task<Void, Never>?
+    private var generation: UInt64 = 0
+    private var isDismissed = false
     private var cancelSentForCeremony = false
     private var didCompleteSuccessfully = false
 
@@ -135,10 +158,14 @@ enum CableQRCodeRenderer {
     }
 
     func start() {
+        isDismissed = false
+        generation &+= 1
         stopBackgroundTasks()
+        inFlightCancelTask = nil
         cancelSentForCeremony = false
         didCompleteSuccessfully = false
         activeRequest = nil
+        cachedQRImage = nil
         bluetoothActionHint = nil
         ceremonyId = nil
         secondsRemaining = Int(Self.defaultTimeoutSeconds)
@@ -150,15 +177,20 @@ enum CableQRCodeRenderer {
     }
 
     func retry() {
-        Task { [weak self] in
+        guard !isDismissed else { return }
+        stopBackgroundTasks()
+        retryTask = Task { [weak self] in
             guard let self else { return }
             await self.cancelIfNeeded()
+            guard !Task.isCancelled, !self.isDismissed else { return }
+            self.retryTask = nil
             self.start()
         }
     }
 
     /// Always called when the sheet is dismissed or cancelled by the user.
     func dismiss() {
+        isDismissed = true
         stopBackgroundTasks()
         let shouldCancel = !didCompleteSuccessfully
         if shouldCancel {
@@ -172,6 +204,7 @@ enum CableQRCodeRenderer {
     }
 
     func cancelAndWait() async {
+        isDismissed = true
         stopBackgroundTasks()
         if !didCompleteSuccessfully {
             if case .failed = phase {} else if phase != .completed {
@@ -306,9 +339,20 @@ enum CableQRCodeRenderer {
             return
         }
 
-        let effectiveOrigin = !request.origin.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            ? request.origin
-            : (options.remoteDesktopOriginOverride ?? "")
+        let trimmedRequestRpId = request.rpId.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedRequestRpId.isEmpty,
+           !WebAuthnOriginValidator.rpIdsMatch(trimmedRequestRpId, options.rpId) {
+            await failCeremony(
+                message: "Relying party ID mismatch between browser request (\(trimmedRequestRpId)) and WebAuthn options (\(options.rpId)).",
+                reportToServer: true,
+                webAuthnErrorName: "SecurityError"
+            )
+            return
+        }
+
+        let trimmedRequestOrigin = request.origin.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedOverrideOrigin = options.remoteDesktopOriginOverride?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let effectiveOrigin = !trimmedRequestOrigin.isEmpty ? trimmedRequestOrigin : trimmedOverrideOrigin
         guard !effectiveOrigin.isEmpty else {
             await failCeremony(
                 message: "The browser did not provide a verified site origin for this passkey request.",
@@ -318,12 +362,20 @@ enum CableQRCodeRenderer {
             return
         }
 
-        let effectiveRpId = !request.rpId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            ? request.rpId
-            : options.rpId
+        guard WebAuthnOriginValidator.validate(origin: effectiveOrigin, matchesRpId: options.rpId) else {
+            await failCeremony(
+                message: "The passkey request origin (\(effectiveOrigin)) is not valid for relying party \(options.rpId).",
+                reportToServer: true,
+                webAuthnErrorName: "SecurityError"
+            )
+            return
+        }
+
         let qrSession = makeQRSession()
+        cachedQRImage = CableQRCodeRenderer.image(for: qrSession.qrURI)
+        // Always display the exact options.rpId passed to CTAP2 in the anti-phishing UI.
         phase = .requestReady(
-            rpId: effectiveRpId,
+            rpId: options.rpId,
             origin: effectiveOrigin,
             qrURI: qrSession.qrURI,
             progress: .scanningBLE
@@ -391,6 +443,7 @@ enum CableQRCodeRenderer {
             phase = .completed
             scheduleAutoDismiss()
         } catch {
+            guard !Task.isCancelled else { return }
             await failCeremony(
                 message: "Passkey verified, but Browser Box rejected the completion: \(error.localizedDescription)",
                 reportToServer: false
@@ -403,19 +456,44 @@ enum CableQRCodeRenderer {
         reportToServer: Bool,
         webAuthnErrorName: String = "NotAllowedError"
     ) async {
+        let failedGeneration = generation
+        let failedCeremonyId = ceremonyId
+        let failedRequest = activeRequest
         stopBackgroundTasks()
         phase = .failed(message)
-        if reportToServer, let ceremonyId, let request = activeRequest {
-            let errObj = HerdrClient.IPhoneWebAuthnError(name: webAuthnErrorName, message: message)
-            try? await submitCompletion(ceremonyId, request.requestId, nil, errObj)
+        // Run completion/cancel reporting in a fresh uncancelled task so cancelling the
+        // calling poll/cable/countdown task via stopBackgroundTasks() cannot abort URLSession.
+        let cleanupTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            if reportToServer, let failedCeremonyId, let failedRequest {
+                let errObj = HerdrClient.IPhoneWebAuthnError(name: webAuthnErrorName, message: message)
+                try? await self.submitCompletion(failedCeremonyId, failedRequest.requestId, nil, errObj)
+            }
+            if self.generation == failedGeneration {
+                await self.cancelIfNeeded()
+            }
         }
-        await cancelIfNeeded()
+        await cleanupTask.value
     }
 
     private func cancelIfNeeded() async {
-        guard !didCompleteSuccessfully, !cancelSentForCeremony else { return }
+        guard !didCompleteSuccessfully else { return }
+        if let existing = inFlightCancelTask {
+            await existing.value
+            return
+        }
+        guard !cancelSentForCeremony else { return }
         cancelSentForCeremony = true
-        try? await sendCancel(ceremonyId)
+        let id = ceremonyId
+        let task = Task { @MainActor [weak self] in
+            guard let self else { return }
+            try? await self.sendCancel(id)
+        }
+        inFlightCancelTask = task
+        await task.value
+        if inFlightCancelTask == task {
+            inFlightCancelTask = nil
+        }
     }
 
     private func startCountdown() {
@@ -451,9 +529,15 @@ enum CableQRCodeRenderer {
     }
 
     private func scheduleAutoDismiss() {
-        Task { [weak self] in
+        autoDismissTask?.cancel()
+        autoDismissTask = Task { [weak self] in
             guard let self else { return }
-            try? await Task.sleep(for: self.autoDismissDelay)
+            do {
+                try await Task.sleep(for: self.autoDismissDelay)
+            } catch {
+                return
+            }
+            guard !Task.isCancelled, !self.isDismissed else { return }
             self.onAutoDismiss?()
         }
     }
@@ -462,6 +546,8 @@ enum CableQRCodeRenderer {
         pollTask?.cancel(); pollTask = nil
         countdownTask?.cancel(); countdownTask = nil
         cableTask?.cancel(); cableTask = nil
+        retryTask?.cancel(); retryTask = nil
+        autoDismissTask?.cancel(); autoDismissTask = nil
     }
 
     nonisolated static func formattedCountdown(_ totalSeconds: Int) -> String {
@@ -605,7 +691,7 @@ struct BrowserBoxIPhoneSignInSheet: View {
                 .padding(10)
                 .background(AppColor.raised, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
 
-                if let qrImage = CableQRCodeRenderer.image(for: qrURI) {
+                if let qrImage = model.cachedQRImage ?? CableQRCodeRenderer.image(for: qrURI) {
                     Image(nsImage: qrImage)
                         .interpolation(.none)
                         .resizable()

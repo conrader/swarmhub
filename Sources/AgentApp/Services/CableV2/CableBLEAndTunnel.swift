@@ -80,6 +80,7 @@ final class CableBLEAdvertScanner: NSObject, CBCentralManagerDelegate, @unchecke
         var eidKey: Data?
         var seenAdverts: Set<Data> = []
         var continuation: CheckedContinuation<CableEID.DecryptedEID, Error>?
+        var cancelled = false // Monotonic: once set, never reset.
         var stopped = false
     }
 
@@ -113,25 +114,36 @@ final class CableBLEAdvertScanner: NSObject, CBCentralManagerDelegate, @unchecke
     }
 
     func waitForMatchingAdvert(eidKey: Data) async throws -> CableEID.DecryptedEID {
-        // Check TCC authorization up front before creating CBCentralManager when already denied.
-        switch CBCentralManager.authorization {
-        case .denied, .restricted:
-            throw CableV2Error.bluetoothUnauthorized
-        default:
-            break
-        }
-
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
-                lock.withLock { state in
+                let shouldCancel = lock.withLock { state -> Bool in
+                    if state.cancelled || state.stopped || Task.isCancelled {
+                        state.cancelled = true
+                        state.stopped = true
+                        return true
+                    }
                     state.eidKey = eidKey
                     state.seenAdverts.removeAll()
                     state.continuation = continuation
-                    state.stopped = false
+                    return false
                 }
+                if shouldCancel {
+                    continuation.resume(throwing: CableV2Error.cancelled)
+                    return
+                }
+
+                // Check TCC authorization up front before creating CBCentralManager when already denied.
+                switch CBCentralManager.authorization {
+                case .denied, .restricted:
+                    self.stop(with: CableV2Error.bluetoothUnauthorized)
+                    return
+                default:
+                    break
+                }
+
                 queue.async { [weak self] in
                     guard let self else { return }
-                    let alreadyStopped = self.lock.withLock { $0.stopped }
+                    let alreadyStopped = self.lock.withLock { $0.stopped || $0.cancelled }
                     guard !alreadyStopped else { return }
                     let manager = CBCentralManager(
                         delegate: self,
@@ -143,12 +155,15 @@ final class CableBLEAdvertScanner: NSObject, CBCentralManagerDelegate, @unchecke
                 }
             }
         } onCancel: {
-            self.stop(with: CableV2Error.cancelled)
+            self.stop(with: CableV2Error.cancelled, markCancelled: true)
         }
     }
 
-    func stop(with error: Error? = nil) {
+    func stop(with error: Error? = nil, markCancelled: Bool = false) {
         let cont: CheckedContinuation<CableEID.DecryptedEID, Error>? = lock.withLock { state in
+            if markCancelled {
+                state.cancelled = true
+            }
             state.stopped = true
             let c = state.continuation
             state.continuation = nil
@@ -253,6 +268,7 @@ final class URLSessionCableTunnelTransport: NSObject, CableTunnelTransport, URLS
         var task: URLSessionWebSocketTask?
         var session: URLSession?
         var openContinuation: CheckedContinuation<Void, Error>?
+        var cancelled = false // Monotonic: once set, never reset.
         var closed = false
     }
 
@@ -267,55 +283,112 @@ final class URLSessionCableTunnelTransport: NSObject, CableTunnelTransport, URLS
 
         try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                let preCancelled = lock.withLock { state -> Bool in
+                    if state.cancelled || state.closed || Task.isCancelled {
+                        state.cancelled = true
+                        state.closed = true
+                        return true
+                    }
+                    return false
+                }
+                if preCancelled {
+                    continuation.resume(throwing: CableV2Error.cancelled)
+                    return
+                }
+
                 let session = URLSession(configuration: config, delegate: self, delegateQueue: nil)
                 let task = session.webSocketTask(with: url, protocols: [subprotocol])
-                lock.withLock { state in
+
+                let accepted = lock.withLock { state -> Bool in
+                    if state.cancelled || state.closed || Task.isCancelled {
+                        state.cancelled = true
+                        state.closed = true
+                        return false
+                    }
                     state.session = session
                     state.task = task
                     state.openContinuation = continuation
-                    state.closed = false
+                    return true
+                }
+                guard accepted else {
+                    session.invalidateAndCancel()
+                    continuation.resume(throwing: CableV2Error.cancelled)
+                    return
                 }
                 task.resume()
             }
         } onCancel: {
-            Task { await self.close() }
+            self.cancelAndClose()
         }
     }
 
     func send(_ data: Data) async throws {
-        guard let task = lock.withLock({ $0.task }) else {
-            throw CableV2Error.tunnelClosedUnexpectedly
-        }
-        do {
-            try await task.send(.data(data))
-        } catch {
-            throw CableV2Error.tunnelConnectionFailed(error.localizedDescription)
+        try await withTaskCancellationHandler {
+            if Task.isCancelled {
+                throw CableV2Error.cancelled
+            }
+            guard let task = lock.withLock({ state -> URLSessionWebSocketTask? in
+                guard !state.closed && !state.cancelled else { return nil }
+                return state.task
+            }) else {
+                throw (Task.isCancelled || lock.withLock { $0.cancelled })
+                    ? CableV2Error.cancelled
+                    : CableV2Error.tunnelClosedUnexpectedly
+            }
+            do {
+                try await task.send(.data(data))
+            } catch {
+                if Task.isCancelled || lock.withLock({ $0.cancelled }) {
+                    throw CableV2Error.cancelled
+                }
+                throw CableV2Error.tunnelConnectionFailed(error.localizedDescription)
+            }
+        } onCancel: {
+            self.cancelAndClose()
         }
     }
 
     func receive() async throws -> Data {
-        guard let task = lock.withLock({ $0.task }) else {
-            throw CableV2Error.tunnelClosedUnexpectedly
-        }
-        do {
-            let message = try await task.receive()
-            switch message {
-            case .data(let data):
-                return data
-            case .string(let text):
-                return Data(text.utf8)
-            @unknown default:
+        try await withTaskCancellationHandler {
+            if Task.isCancelled {
+                throw CableV2Error.cancelled
+            }
+            guard let task = lock.withLock({ state -> URLSessionWebSocketTask? in
+                guard !state.closed && !state.cancelled else { return nil }
+                return state.task
+            }) else {
+                throw (Task.isCancelled || lock.withLock { $0.cancelled })
+                    ? CableV2Error.cancelled
+                    : CableV2Error.tunnelClosedUnexpectedly
+            }
+            do {
+                let message = try await task.receive()
+                switch message {
+                case .data(let data):
+                    return data
+                case .string(let text):
+                    return Data(text.utf8)
+                @unknown default:
+                    throw CableV2Error.tunnelClosedUnexpectedly
+                }
+            } catch let err as CableV2Error {
+                throw err
+            } catch {
+                if Task.isCancelled || lock.withLock({ $0.cancelled }) {
+                    throw CableV2Error.cancelled
+                }
                 throw CableV2Error.tunnelClosedUnexpectedly
             }
-        } catch let err as CableV2Error {
-            throw err
-        } catch {
-            throw CableV2Error.tunnelClosedUnexpectedly
+        } onCancel: {
+            self.cancelAndClose()
         }
     }
 
-    func close() async {
+    private func closeSync(markCancelled: Bool) {
         let (task, session, openCont) = lock.withLock { state -> (URLSessionWebSocketTask?, URLSession?, CheckedContinuation<Void, Error>?) in
+            if markCancelled {
+                state.cancelled = true
+            }
             state.closed = true
             let t = state.task
             let s = state.session
@@ -330,6 +403,14 @@ final class URLSessionCableTunnelTransport: NSObject, CableTunnelTransport, URLS
         session?.invalidateAndCancel()
     }
 
+    private func cancelAndClose() {
+        closeSync(markCancelled: true)
+    }
+
+    func close() async {
+        closeSync(markCancelled: false)
+    }
+
     func urlSession(_ session: URLSession, webSocketTask: URLSessionWebSocketTask, didOpenWithProtocol protocol: String?) {
         let cont = lock.withLock { state -> CheckedContinuation<Void, Error>? in
             let c = state.openContinuation
@@ -340,11 +421,16 @@ final class URLSessionCableTunnelTransport: NSObject, CableTunnelTransport, URLS
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
-        let cont = lock.withLock { state -> CheckedContinuation<Void, Error>? in
+        let (cont, sessionToInvalidate) = lock.withLock { state -> (CheckedContinuation<Void, Error>?, URLSession?) in
+            state.closed = true
             let c = state.openContinuation
+            let s = state.session
             state.openContinuation = nil
-            return c
+            state.task = nil
+            state.session = nil
+            return (c, s)
         }
+        (sessionToInvalidate ?? session).invalidateAndCancel()
         if let cont {
             if let error {
                 cont.resume(throwing: CableV2Error.tunnelConnectionFailed(error.localizedDescription))
@@ -411,11 +497,11 @@ enum CableV2Session {
             throw CableV2Error.invalidTunnelURL
         }
 
-        onProgress(.connectingTunnel(domain: domain))
-        try await transport.connect(url: connectURL, subprotocol: CableTunnelServer.webSocketSubprotocol)
         defer {
             Task { await transport.close() }
         }
+        onProgress(.connectingTunnel(domain: domain))
+        try await transport.connect(url: connectURL, subprotocol: CableTunnelServer.webSocketSubprotocol)
 
         onProgress(.handshaking)
         let psk = CableKeyDerivation.derivePSK(qrSecret: qrSession.qrSecret, decryptedEID: decryptedEID.plaintext)

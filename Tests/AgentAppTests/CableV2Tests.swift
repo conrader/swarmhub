@@ -765,8 +765,12 @@ private final class SimulatedIPhoneTunnelTransport: CableTunnelTransport, @unche
     model.pollInterval = .milliseconds(5)
     model.start()
 
-    for _ in 0..<60 {
-        if case .failed = model.phase { break }
+    for _ in 0..<80 {
+        if case .failed = model.phase,
+           reportedError.withLock({ $0 != nil }),
+           !cancelIds.withLock({ $0.isEmpty }) {
+            break
+        }
         try await Task.sleep(for: .milliseconds(10))
     }
 
@@ -806,4 +810,483 @@ private final class SimulatedIPhoneTunnelTransport: CableTunnelTransport, @unche
     #expect(dismissCancels.withLock { $0 } == ["cer-dismiss"])
     #expect(BrowserBoxIPhoneSignInModel.formattedCountdown(120) == "2:00")
     #expect(BrowserBoxIPhoneSignInModel.formattedCountdown(5) == "0:05")
+}
+
+// MARK: - Review-7 Hardening Regression Tests
+
+@MainActor @Test func failCeremonyRunsServerCallbacksInUncancelledTaskOnErrorAndTimeout() async throws {
+    // 1. Error inside cableTask: submitCompletion and sendCancel must run with !Task.isCancelled.
+    let errorCompletionCancelled = LockBox<Bool?>(nil)
+    let errorCancelCancelled = LockBox<Bool?>(nil)
+    let req = HerdrClient.IPhoneWebAuthnRequest(
+        requestId: .integer(101),
+        kind: "get",
+        requestDetailsJson: "{\"challenge\":\"Y2hhbA\",\"rpId\":\"apple.com\"}",
+        origin: "https://idmsa.apple.com",
+        rpId: "apple.com"
+    )
+
+    let errorModel = BrowserBoxIPhoneSignInModel(
+        startCeremony: {
+            HerdrClient.IPhoneWebAuthnStartResponse(ceremonyId: "cer-err-uncancelled", state: .armed, expiresAtMs: 0)
+        },
+        fetchStatus: {
+            HerdrClient.IPhoneWebAuthnStatusResponse(ceremonyId: "cer-err-uncancelled", state: .requestReady, request: req)
+        },
+        submitCompletion: { _, _, _, error in
+            #expect(error != nil)
+            errorCompletionCancelled.withLock { $0 = Task.isCancelled }
+        },
+        sendCancel: { _ in
+            errorCancelCancelled.withLock { $0 = Task.isCancelled }
+        },
+        runCableAssertion: { _, _, _, _ in
+            throw CableV2Error.bluetoothPoweredOff
+        }
+    )
+    errorModel.pollInterval = .milliseconds(5)
+    errorModel.start()
+
+    for _ in 0..<80 {
+        if errorCompletionCancelled.withLock({ $0 != nil }) && errorCancelCancelled.withLock({ $0 != nil }) {
+            break
+        }
+        try await Task.sleep(for: .milliseconds(10))
+    }
+
+    #expect(errorCompletionCancelled.withLock { $0 } == false)
+    #expect(errorCancelCancelled.withLock { $0 } == false)
+
+    // 2. Timeout triggered from countdownTask while cableTask is waiting:
+    //    both submitCompletion and sendCancel must observe !Task.isCancelled.
+    let timeoutCompletionCancelled = LockBox<Bool?>(nil)
+    let timeoutCancelCancelled = LockBox<Bool?>(nil)
+    let fakeNow = LockBox(Date(timeIntervalSince1970: 1_760_000_000))
+    let cableStarted = LockBox(false)
+
+    let timeoutModel = BrowserBoxIPhoneSignInModel(
+        startCeremony: {
+            // Expires 30s after fakeNow (within the 5..600s server expiry window).
+            let expMs = Int64(fakeNow.withLock { $0 }.addingTimeInterval(30).timeIntervalSince1970 * 1000)
+            return HerdrClient.IPhoneWebAuthnStartResponse(ceremonyId: "cer-timeout", state: .armed, expiresAtMs: expMs)
+        },
+        fetchStatus: {
+            HerdrClient.IPhoneWebAuthnStatusResponse(ceremonyId: "cer-timeout", state: .requestReady, request: req)
+        },
+        submitCompletion: { _, _, _, error in
+            #expect(error?.name == "NotAllowedError")
+            timeoutCompletionCancelled.withLock { $0 = Task.isCancelled }
+        },
+        sendCancel: { id in
+            #expect(id == "cer-timeout")
+            timeoutCancelCancelled.withLock { $0 = Task.isCancelled }
+        },
+        runCableAssertion: { _, _, _, _ in
+            cableStarted.withLock { $0 = true }
+            try await Task.sleep(for: .seconds(30))
+            return ""
+        }
+    )
+    timeoutModel.now = { fakeNow.withLock { $0 } }
+    timeoutModel.pollInterval = .milliseconds(5)
+    timeoutModel.countdownInterval = .milliseconds(10)
+    timeoutModel.start()
+
+    for _ in 0..<80 {
+        if cableStarted.withLock({ $0 }) { break }
+        try await Task.sleep(for: .milliseconds(5))
+    }
+    #expect(cableStarted.withLock { $0 } == true)
+
+    // Advance clock past expiry so countdownTask triggers failCeremony.
+    fakeNow.withLock { $0 = $0.addingTimeInterval(40) }
+
+    for _ in 0..<80 {
+        if timeoutCompletionCancelled.withLock({ $0 != nil }) && timeoutCancelCancelled.withLock({ $0 != nil }) {
+            break
+        }
+        try await Task.sleep(for: .milliseconds(10))
+    }
+
+    if case .failed(let msg) = timeoutModel.phase {
+        #expect(msg.localizedCaseInsensitiveContains("timed out"))
+    } else {
+        Issue.record("Expected timeout failure, got \(timeoutModel.phase)")
+    }
+    #expect(timeoutCompletionCancelled.withLock { $0 } == false)
+    #expect(timeoutCancelCancelled.withLock { $0 } == false)
+}
+
+private final class FailingConnectTransport: CableTunnelTransport, @unchecked Sendable {
+    private let lock = OSAllocatedUnfairLock(initialState: false)
+    var didClose: Bool { lock.withLock { $0 } }
+
+    func connect(url: URL, subprotocol: String) async throws {
+        throw CableV2Error.tunnelConnectionFailed("simulated connect failure")
+    }
+    func send(_ data: Data) async throws {}
+    func receive() async throws -> Data { Data() }
+    func close() async {
+        lock.withLock { $0 = true }
+    }
+}
+
+@Test func preCancelledBLEAndTunnelFailFastWithCancelledAndFailedConnectClosesTransport() async throws {
+    // 1. Pre-cancelled BLE scanner resumes immediately with CableV2Error.cancelled.
+    let scanner = CableBLEAdvertScanner()
+    let bleTask = Task<CableEID.DecryptedEID, Error> {
+        withUnsafeCurrentTask { $0?.cancel() }
+        return try await scanner.waitForMatchingAdvert(eidKey: Data(repeating: 1, count: 64))
+    }
+    await #expect(throws: CableV2Error.cancelled) {
+        _ = try await bleTask.value
+    }
+
+    // 2. Pre-cancelled URLSessionCableTunnelTransport.connect/send/receive fail immediately with cancelled.
+    let transport = URLSessionCableTunnelTransport()
+    let connectURL = try #require(URL(string: "wss://cable.auth.com/cable/connect/010203/00112233445566778899AABBCCDDEEFF"))
+    let connectTask = Task<Void, Error> {
+        withUnsafeCurrentTask { $0?.cancel() }
+        try await transport.connect(url: connectURL, subprotocol: CableTunnelServer.webSocketSubprotocol)
+    }
+    await #expect(throws: CableV2Error.cancelled) {
+        try await connectTask.value
+    }
+    let sendTask = Task<Void, Error> {
+        withUnsafeCurrentTask { $0?.cancel() }
+        try await transport.send(Data([1, 2, 3]))
+    }
+    await #expect(throws: CableV2Error.cancelled) {
+        try await sendTask.value
+    }
+    let recvTask = Task<Data, Error> {
+        withUnsafeCurrentTask { $0?.cancel() }
+        return try await transport.receive()
+    }
+    await #expect(throws: CableV2Error.cancelled) {
+        _ = try await recvTask.value
+    }
+
+    // 3. Failing transport.connect still invokes defer { transport.close() }.
+    let qrSession = CableQR.QRSession()
+    let components = CableEID.Components(
+        nonce: Data(repeating: 0x11, count: 10),
+        routingID: Data([0x01, 0x02, 0x03]),
+        tunnelServerDomain: 1
+    )
+    let plaintextEID = try #require(CableEID.encodeComponents(components))
+    let decrypted = CableEID.DecryptedEID(plaintext: plaintextEID, components: components)
+    let failingTransport = FailingConnectTransport()
+    let options = try WebAuthnGetRequestOptions.parse(
+        requestDetailsJSON: "{\"challenge\":\"YWJj\",\"rpId\":\"apple.com\"}"
+    )
+
+    await #expect(throws: CableV2Error.tunnelConnectionFailed("simulated connect failure")) {
+        _ = try await CableV2Session.runGetAssertionOverTunnel(
+            qrSession: qrSession,
+            decryptedEID: decrypted,
+            options: options,
+            origin: "https://idmsa.apple.com",
+            transport: failingTransport,
+            onProgress: { _ in }
+        )
+    }
+    for _ in 0..<40 {
+        if failingTransport.didClose { break }
+        try await Task.sleep(for: .milliseconds(5))
+    }
+    #expect(failingTransport.didClose == true)
+}
+
+@Test func webAuthnOriginAndRpIdValidationAndMalformedAllowCredentials() throws {
+    // Origin / rpId validation rules
+    #expect(WebAuthnOriginValidator.validate(origin: "https://apple.com", matchesRpId: "apple.com"))
+    #expect(WebAuthnOriginValidator.validate(origin: "https://idmsa.apple.com", matchesRpId: "apple.com"))
+    #expect(WebAuthnOriginValidator.validate(origin: "https://idmsa.apple.com:8443", matchesRpId: "Apple.COM"))
+    #expect(WebAuthnOriginValidator.validate(origin: "  https://sub.bank.co.uk  ", matchesRpId: "bank.co.uk"))
+    #expect(WebAuthnOriginValidator.validate(origin: "http://localhost:3000", matchesRpId: "localhost"))
+    #expect(WebAuthnOriginValidator.validate(origin: "http://app.localhost:8080", matchesRpId: "localhost"))
+    #expect(WebAuthnOriginValidator.validate(origin: "https://localhost", matchesRpId: "localhost"))
+
+    // Rejections (fail closed)
+    #expect(!WebAuthnOriginValidator.validate(origin: "http://apple.com", matchesRpId: "apple.com"))
+    #expect(!WebAuthnOriginValidator.validate(origin: "https://evil.com", matchesRpId: "apple.com"))
+    #expect(!WebAuthnOriginValidator.validate(origin: "https://evilapple.com", matchesRpId: "apple.com"))
+    #expect(!WebAuthnOriginValidator.validate(origin: "https://apple.com.evil.com", matchesRpId: "apple.com"))
+    #expect(!WebAuthnOriginValidator.validate(origin: "https://evil.com", matchesRpId: "com"))
+    #expect(!WebAuthnOriginValidator.validate(origin: "https://evil.co.uk", matchesRpId: "co.uk"))
+    #expect(!WebAuthnOriginValidator.validate(origin: "https://apple.com/login", matchesRpId: "apple.com"))
+    #expect(!WebAuthnOriginValidator.validate(origin: "https://apple.com?x=1", matchesRpId: "apple.com"))
+    #expect(!WebAuthnOriginValidator.validate(origin: "https://apple.com#hash", matchesRpId: "apple.com"))
+    #expect(!WebAuthnOriginValidator.validate(origin: "https://user@apple.com", matchesRpId: "apple.com"))
+    #expect(!WebAuthnOriginValidator.validate(origin: "javascript:alert(1)", matchesRpId: "apple.com"))
+    #expect(!WebAuthnOriginValidator.validate(origin: "file:///etc/passwd", matchesRpId: "localhost"))
+    #expect(!WebAuthnOriginValidator.validate(origin: "https://127.0.0.1", matchesRpId: "127.0.0.1"))
+
+    // Case-insensitive rpId agreement
+    #expect(WebAuthnOriginValidator.rpIdsMatch("apple.com", "Apple.COM"))
+    #expect(!WebAuthnOriginValidator.rpIdsMatch("apple.com", "evil.com"))
+
+    // Malformed allowCredentials must fail closed instead of silently degrading to empty discoverable request.
+    let badEntryPayloads = [
+        "{\"challenge\":\"Y2hhbA\",\"rpId\":\"apple.com\",\"allowCredentials\":\"not-an-array\"}",
+        "{\"challenge\":\"Y2hhbA\",\"rpId\":\"apple.com\",\"allowCredentials\":[\"not-a-dict\"]}",
+        "{\"challenge\":\"Y2hhbA\",\"rpId\":\"apple.com\",\"allowCredentials\":[{\"type\":\"public-key\"}]}",
+        "{\"challenge\":\"Y2hhbA\",\"rpId\":\"apple.com\",\"allowCredentials\":[{\"type\":\"public-key\",\"id\":\"\"}]}",
+        "{\"challenge\":\"Y2hhbA\",\"rpId\":\"apple.com\",\"allowCredentials\":[{\"type\":\"public-key\",\"id\":\"!!!\"}]}",
+        "{\"challenge\":\"Y2hhbA\",\"rpId\":\"apple.com\",\"allowCredentials\":[{\"type\":\"public-key\",\"id\":\"AQID\"},{\"type\":\"public-key\",\"id\":\"!!!\"}]}",
+        "{\"challenge\":\"Y2hhbA\",\"rpId\":\"apple.com\",\"allowCredentials\":[{\"type\":123,\"id\":\"AQID\"}]}",
+        "{\"challenge\":\"Y2hhbA\",\"rpId\":\"apple.com\",\"allowCredentials\":[{\"type\":\"public-key\",\"id\":\"AQID\",\"transports\":\"hybrid\"}]}"
+    ]
+    for payload in badEntryPayloads {
+        #expect(throws: CableCTAP2Error.self) {
+            _ = try WebAuthnGetRequestOptions.parse(requestDetailsJSON: payload)
+        }
+    }
+
+    // Empty allowCredentials array remains valid (legitimate discoverable passkey request).
+    let emptyAllow = try WebAuthnGetRequestOptions.parse(
+        requestDetailsJSON: "{\"challenge\":\"Y2hhbA\",\"rpId\":\"apple.com\",\"allowCredentials\":[]}"
+    )
+    #expect(emptyAllow.allowCredentials.isEmpty)
+}
+
+@MainActor @Test func iphoneSignInModelRejectsRpIdMismatchAndInvalidOriginAndDisplaysOptionsRpId() async throws {
+    // 1. Mismatch between request.rpId and options.rpId fails closed with SecurityError and never runs caBLE.
+    let mismatchReported = LockBox<HerdrClient.IPhoneWebAuthnError?>(nil)
+    let mismatchCableRan = LockBox(false)
+    let mismatchReq = HerdrClient.IPhoneWebAuthnRequest(
+        requestId: .integer(11),
+        kind: "get",
+        requestDetailsJson: "{\"challenge\":\"Y2hhbA\",\"rpId\":\"evil.com\"}",
+        origin: "https://idmsa.apple.com",
+        rpId: "apple.com"
+    )
+    let mismatchModel = BrowserBoxIPhoneSignInModel(
+        startCeremony: {
+            HerdrClient.IPhoneWebAuthnStartResponse(ceremonyId: "cer-mismatch", state: .armed, expiresAtMs: 0)
+        },
+        fetchStatus: {
+            HerdrClient.IPhoneWebAuthnStatusResponse(ceremonyId: "cer-mismatch", state: .requestReady, request: mismatchReq)
+        },
+        submitCompletion: { _, _, _, error in
+            mismatchReported.withLock { $0 = error }
+        },
+        sendCancel: { _ in },
+        runCableAssertion: { _, _, _, _ in
+            mismatchCableRan.withLock { $0 = true }
+            return ""
+        }
+    )
+    mismatchModel.pollInterval = .milliseconds(5)
+    mismatchModel.start()
+
+    for _ in 0..<80 {
+        if case .failed = mismatchModel.phase,
+           mismatchReported.withLock({ $0 != nil }) {
+            break
+        }
+        try await Task.sleep(for: .milliseconds(10))
+    }
+    #expect(mismatchCableRan.withLock { $0 } == false)
+    #expect(mismatchReported.withLock { $0?.name } == "SecurityError")
+
+    // 2. Fallback remoteDesktopClientOverride origin with http:// (non-localhost) fails closed.
+    let badOriginReported = LockBox<HerdrClient.IPhoneWebAuthnError?>(nil)
+    let badOriginReq = HerdrClient.IPhoneWebAuthnRequest(
+        requestId: .integer(12),
+        kind: "get",
+        requestDetailsJson: "{\"challenge\":\"Y2hhbA\",\"rpId\":\"apple.com\",\"extensions\":{\"remoteDesktopClientOverride\":{\"origin\":\"http://apple.com\"}}}",
+        origin: "   ",
+        rpId: "apple.com"
+    )
+    let badOriginModel = BrowserBoxIPhoneSignInModel(
+        startCeremony: {
+            HerdrClient.IPhoneWebAuthnStartResponse(ceremonyId: "cer-bad-origin", state: .armed, expiresAtMs: 0)
+        },
+        fetchStatus: {
+            HerdrClient.IPhoneWebAuthnStatusResponse(ceremonyId: "cer-bad-origin", state: .requestReady, request: badOriginReq)
+        },
+        submitCompletion: { _, _, _, error in
+            badOriginReported.withLock { $0 = error }
+        },
+        sendCancel: { _ in },
+        runCableAssertion: { _, _, _, _ in "" }
+    )
+    badOriginModel.pollInterval = .milliseconds(5)
+    badOriginModel.start()
+
+    for _ in 0..<80 {
+        if case .failed = badOriginModel.phase,
+           badOriginReported.withLock({ $0 != nil }) {
+            break
+        }
+        try await Task.sleep(for: .milliseconds(10))
+    }
+    #expect(badOriginReported.withLock { $0?.name } == "SecurityError")
+
+    // 3. Case-insensitively matching rpIds succeed, origin is trimmed, and UI displays exact options.rpId.
+    let observedOrigin = LockBox<String?>(nil)
+    let observedPhaseRpId = LockBox<String?>(nil)
+    let observedPhaseOrigin = LockBox<String?>(nil)
+    let casedReq = HerdrClient.IPhoneWebAuthnRequest(
+        requestId: .integer(13),
+        kind: "get",
+        requestDetailsJson: "{\"challenge\":\"Y2hhbA\",\"rpId\":\"Apple.COM\"}",
+        origin: "  https://idmsa.apple.com  ",
+        rpId: "apple.com"
+    )
+    var casedModelRef: BrowserBoxIPhoneSignInModel?
+    let casedModel = BrowserBoxIPhoneSignInModel(
+        startCeremony: {
+            HerdrClient.IPhoneWebAuthnStartResponse(ceremonyId: "cer-cased", state: .armed, expiresAtMs: 0)
+        },
+        fetchStatus: {
+            HerdrClient.IPhoneWebAuthnStatusResponse(ceremonyId: "cer-cased", state: .requestReady, request: casedReq)
+        },
+        submitCompletion: { _, _, _, _ in },
+        sendCancel: { _ in },
+        runCableAssertion: { _, options, origin, _ in
+            observedOrigin.withLock { $0 = origin }
+            let phase = await MainActor.run { casedModelRef?.phase }
+            if case .requestReady(let uiRpId, let uiOrigin, _, _) = phase {
+                observedPhaseRpId.withLock { $0 = uiRpId }
+                observedPhaseOrigin.withLock { $0 = uiOrigin }
+            }
+            #expect(options.rpId == "Apple.COM")
+            return "{\"id\":\"ok\"}"
+        }
+    )
+    casedModelRef = casedModel
+    casedModel.pollInterval = .milliseconds(5)
+    casedModel.autoDismissDelay = .milliseconds(5)
+    casedModel.start()
+
+    for _ in 0..<60 {
+        if casedModel.phase == .completed { break }
+        try await Task.sleep(for: .milliseconds(10))
+    }
+    #expect(casedModel.phase == .completed)
+    #expect(observedOrigin.withLock { $0 } == "https://idmsa.apple.com")
+    #expect(observedPhaseOrigin.withLock { $0 } == "https://idmsa.apple.com")
+    #expect(observedPhaseRpId.withLock { $0 } == "Apple.COM")
+}
+
+@MainActor @Test func retryIsCancelledOnDismissAndDeduplicatesDoubleClick() async throws {
+    // 1. Dismissing while retry()'s cancelIfNeeded() is in flight must not start a zombie ceremony.
+    let startCount = LockBox(0)
+    let cancelStarted = LockBox(false)
+    let cancelContinuation = LockBox<CheckedContinuation<Void, Never>?>(nil)
+
+    let model = BrowserBoxIPhoneSignInModel(
+        startCeremony: {
+            startCount.withLock { $0 += 1 }
+            return HerdrClient.IPhoneWebAuthnStartResponse(ceremonyId: "cer-retry-1", state: .armed, expiresAtMs: 0)
+        },
+        fetchStatus: {
+            HerdrClient.IPhoneWebAuthnStatusResponse(ceremonyId: "cer-retry-1", state: .armed)
+        },
+        submitCompletion: { _, _, _, _ in },
+        sendCancel: { _ in
+            #expect(!Task.isCancelled)
+            cancelStarted.withLock { $0 = true }
+            await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+                cancelContinuation.withLock { $0 = cont }
+            }
+        },
+        runCableAssertion: { _, _, _, _ in "" }
+    )
+    model.pollInterval = .milliseconds(50)
+    model.start()
+
+    for _ in 0..<40 {
+        if model.phase == .waitingForPageTrigger { break }
+        try await Task.sleep(for: .milliseconds(5))
+    }
+    #expect(startCount.withLock { $0 } == 1)
+
+    // Trigger retry(), wait for sendCancel to suspend, then dismiss() before cancel finishes.
+    model.retry()
+    for _ in 0..<40 {
+        if cancelStarted.withLock({ $0 }) { break }
+        try await Task.sleep(for: .milliseconds(5))
+    }
+    #expect(cancelStarted.withLock { $0 } == true)
+
+    model.dismiss()
+    // Release the pending /cancel call.
+    cancelContinuation.withLock { cont in
+        cont?.resume()
+        cont = nil
+    }
+    try await Task.sleep(for: .milliseconds(50))
+
+    // Must NOT have started a second ceremony after dismiss!
+    #expect(startCount.withLock { $0 } == 1)
+    #expect(model.phase == .cancelled)
+
+    // 2. Double-clicking retry() while sendCancel is in flight starts only one new ceremony.
+    let doubleStartCount = LockBox(0)
+    let doubleCancelStarted = LockBox(false)
+    let doubleCancelCont = LockBox<CheckedContinuation<Void, Never>?>(nil)
+
+    let doubleModel = BrowserBoxIPhoneSignInModel(
+        startCeremony: {
+            let n = doubleStartCount.withLock { count -> Int in
+                count += 1
+                return count
+            }
+            return HerdrClient.IPhoneWebAuthnStartResponse(ceremonyId: "cer-dbl-\(n)", state: .armed, expiresAtMs: 0)
+        },
+        fetchStatus: {
+            HerdrClient.IPhoneWebAuthnStatusResponse(ceremonyId: "cer-dbl", state: .armed)
+        },
+        submitCompletion: { _, _, _, _ in },
+        sendCancel: { _ in
+            doubleCancelStarted.withLock { $0 = true }
+            await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+                doubleCancelCont.withLock { $0 = cont }
+            }
+        },
+        runCableAssertion: { _, _, _, _ in "" }
+    )
+    doubleModel.pollInterval = .milliseconds(50)
+    doubleModel.start()
+    for _ in 0..<40 {
+        if doubleModel.phase == .waitingForPageTrigger { break }
+        try await Task.sleep(for: .milliseconds(5))
+    }
+    #expect(doubleStartCount.withLock { $0 } == 1)
+
+    doubleModel.retry()
+    for _ in 0..<40 {
+        if doubleCancelStarted.withLock({ $0 }) { break }
+        try await Task.sleep(for: .milliseconds(5))
+    }
+    // Second click while cancel is still pending.
+    doubleModel.retry()
+
+    doubleCancelCont.withLock { cont in
+        cont?.resume()
+        cont = nil
+    }
+
+    for _ in 0..<40 {
+        if doubleStartCount.withLock({ $0 }) >= 2 && doubleModel.phase == .waitingForPageTrigger { break }
+        try await Task.sleep(for: .milliseconds(10))
+    }
+    try await Task.sleep(for: .milliseconds(40))
+    #expect(doubleStartCount.withLock { $0 } == 2)
+    doubleModel.dismiss()
+}
+
+@Test func qrCodeRendererReusesCachedImageForSameURI() throws {
+    let uri1 = "FIDO:/12345678901234567890"
+    let uri2 = "FIDO:/99999999999999999999"
+    let first = try #require(CableQRCodeRenderer.image(for: uri1))
+    let second = try #require(CableQRCodeRenderer.image(for: uri1))
+    let other = try #require(CableQRCodeRenderer.image(for: uri2))
+
+    #expect(first === second)
+    #expect(first !== other)
 }
