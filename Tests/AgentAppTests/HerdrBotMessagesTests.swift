@@ -538,6 +538,14 @@ private final class SlowClock: @unchecked Sendable {
     #expect(store.pendingHerdrBots(for: jarvis).isEmpty && script.heard("Runner").isEmpty)
 }
 
+private func queryValue(_ name: String, in request: URLRequest) -> String? {
+    request.url
+        .flatMap { URLComponents(url: $0, resolvingAgainstBaseURL: false) }?
+        .queryItems?
+        .first(where: { $0.name == name })?
+        .value
+}
+
 @MainActor @Test func registeredTeamRecoversHistoryWithoutDuplicatingALiveReplyOrReplayingAHandoff() async throws {
     let store = AppStore(storeURL: temporaryStore(), autoStart: false, keyStore: InMemoryKeyStore(), defaults: isolatedDefaults())
     let bot = Bot(name: "Jarvis", backend: .herdr)
@@ -553,7 +561,7 @@ private final class SlowClock: @unchecked Sendable {
                 ["id":2, "bot":id, "kind":"said", "journal":51, "text":"Reviewer confirmed the failure.", "at_ms":2000, "unread":true, "notify":false],
                 ["id":3, "bot":id, "kind":"said", "code":"direct_followup", "journal":52, "text":"Background task finished.", "at_ms":1500, "unread":true, "notify":false],
                 ["id":4, "bot":id, "kind":"said", "journal":53, "text":"[SILENT]", "at_ms":2200, "unread":true, "notify":false]]
-            return (200, ["items":request.url?.query?.hasPrefix("after=0&") == true ? entries : [], "more":false])
+            return (200, ["items": queryValue("after", in: request) == "0" ? entries : [], "more": false])
         case "/api/bots/\(id)/read": return (200, ["ok":true])
         default: return (404, [:])
         }
@@ -599,7 +607,7 @@ private final class SlowClock: @unchecked Sendable {
                 ["id": 1, "bot": jarvisID, "kind": "said", "journal": 70, "text": "Jarvis answer in flight.", "at_ms": 1000, "unread": true, "notify": false],
                 ["id": 2, "bot": legalID, "kind": "said", "journal": 71, "text": "Legal finished background check.", "at_ms": 1100, "unread": true, "notify": false]
             ]
-            let after = request.url?.query?.hasPrefix("after=0&") == true ? 0 : 2
+            let after = queryValue("after", in: request) == "0" ? 0 : 2
             return (200, ["items": all.filter { ($0["id"] as? Int ?? 0) > after }, "more": false])
         default: return (404, [:])
         }
