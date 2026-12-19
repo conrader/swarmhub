@@ -118,6 +118,7 @@ struct BotExchangeInfo: Equatable, Sendable {
             "SwarmHub notices (no reply needed):\n",
             "Open hand-offs given back to you after your session ended (they need your report):\n",
             "Read the full task with MCP bot_delivery_read",
+            Transcript.launchMessagePrefix,
         ]
         if workspaceStarts.contains(where: { rest.hasPrefix($0) }) {
             return rest
@@ -183,8 +184,7 @@ struct BotExchangeInfo: Equatable, Sendable {
         // 4. [Open hand-off, from SwarmHub] You were working on hand-off #<id> from <From>: <body>
         if inside == "Open hand-off, from SwarmHub" {
             let trimmedRest = afterBracket.trimmingCharacters(in: .whitespacesAndNewlines)
-            if let regex = try? NSRegularExpression(pattern: #"^You were working on hand-off #(\d+) from ([^:\n]+):\s*([\s\S]*)$"#),
-               let match = regex.firstMatch(in: trimmedRest, range: NSRange(trimmedRest.startIndex..., in: trimmedRest)),
+            if let match = Self.openHandoffRegex.firstMatch(in: trimmedRest, range: NSRange(trimmedRest.startIndex..., in: trimmedRest)),
                let idRange = Range(match.range(at: 1), in: trimmedRest),
                let fromRange = Range(match.range(at: 2), in: trimmedRest),
                let bodyRange = Range(match.range(at: 3), in: trimmedRest) {
@@ -206,8 +206,7 @@ struct BotExchangeInfo: Equatable, Sendable {
         // 5. [From SwarmHub] <From> declined your <ask|hand-off> #<id>. Its reason: <reason>
         if inside == "From SwarmHub" {
             let trimmedRest = afterBracket.trimmingCharacters(in: .whitespacesAndNewlines)
-            if let regex = try? NSRegularExpression(pattern: #"^([^\n]+?) declined your (ask|hand-off|handoff) #(\d+)\.\s*Its reason:\s*([\s\S]*)$"#),
-               let match = regex.firstMatch(in: trimmedRest, range: NSRange(trimmedRest.startIndex..., in: trimmedRest)),
+            if let match = Self.declineRegex.firstMatch(in: trimmedRest, range: NSRange(trimmedRest.startIndex..., in: trimmedRest)),
                let fromRange = Range(match.range(at: 1), in: trimmedRest),
                let idRange = Range(match.range(at: 3), in: trimmedRest),
                let reasonRange = Range(match.range(at: 4), in: trimmedRest) {
@@ -259,13 +258,18 @@ struct BotExchangeInfo: Equatable, Sendable {
         return stripped.isEmpty ? nil : stripped
     }
 
+    private static let openHandoffRegex = try! NSRegularExpression(pattern: #"^You were working on hand-off #(\d+) from ([^:\n]+):\s*([\s\S]*)$"#)
+    private static let declineRegex = try! NSRegularExpression(pattern: #"^([^\n]+?) declined your (ask|hand-off|handoff) #(\d+)\.\s*Its reason:\s*([\s\S]*)$"#)
+    private static let messageHeaderSuffixRegex = try! NSRegularExpression(pattern: #"^(ask|tell|hand-off|handoff|accept|reply|decline)\s+#(\d+)$"#, options: .caseInsensitive)
+    private static let askReplySuffixRegex = try! NSRegularExpression(pattern: #"^to your ask\s+#(\d+)$"#, options: .caseInsensitive)
+    private static let handoffReplySuffixRegex = try! NSRegularExpression(pattern: #"^on your hand-off\s+#(\d+)$"#, options: .caseInsensitive)
+
     private static func parseMessageHeaderSuffix(_ afterBracket: String) -> (kind: String, id: Int?, body: String) {
         let lines = afterBracket.components(separatedBy: "\n")
         let firstLine = lines.first?.trimmingCharacters(in: .whitespaces) ?? ""
         let remainder = lines.dropFirst().joined(separator: "\n")
 
-        if let regex = try? NSRegularExpression(pattern: #"^(ask|tell|hand-off|handoff|accept|reply|decline)\s+#(\d+)$"#, options: .caseInsensitive),
-           let match = regex.firstMatch(in: firstLine, range: NSRange(firstLine.startIndex..., in: firstLine)),
+        if let match = Self.messageHeaderSuffixRegex.firstMatch(in: firstLine, range: NSRange(firstLine.startIndex..., in: firstLine)),
            let kindRange = Range(match.range(at: 1), in: firstLine),
            let idRange = Range(match.range(at: 2), in: firstLine) {
             return (String(firstLine[kindRange]), Int(firstLine[idRange]), remainder)
@@ -281,8 +285,12 @@ struct BotExchangeInfo: Equatable, Sendable {
         let firstLine = lines.first?.trimmingCharacters(in: .whitespaces) ?? ""
         let remainder = lines.dropFirst().joined(separator: "\n")
 
-        let escaped = NSRegularExpression.escapedPattern(for: marker)
-        if let regex = try? NSRegularExpression(pattern: #"^\#(escaped)\s+#(\d+)$"#, options: .caseInsensitive),
+        let regex: NSRegularExpression? = switch marker {
+        case "to your ask": Self.askReplySuffixRegex
+        case "on your hand-off": Self.handoffReplySuffixRegex
+        default: try? NSRegularExpression(pattern: #"^\#(NSRegularExpression.escapedPattern(for: marker))\s+#(\d+)$"#, options: .caseInsensitive)
+        }
+        if let regex,
            let match = regex.firstMatch(in: firstLine, range: NSRange(firstLine.startIndex..., in: firstLine)),
            let idRange = Range(match.range(at: 1), in: firstLine) {
             return (Int(firstLine[idRange]), remainder)

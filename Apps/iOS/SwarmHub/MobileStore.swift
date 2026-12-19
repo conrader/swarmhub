@@ -841,22 +841,48 @@ import SwiftUI
         authoritativeSession(for: bot) ?? chats[bot.id]?.session
     }
 
+    /// Synchronously restores a single bot's cached history from disk if not yet loaded,
+    /// so opening a bot chat at launch renders immediately without waiting for the rest of the fleet cache.
+    private func restoreCachedChatIfNeeded(for bot: Bot, in connection: UUID) {
+        guard connection == connectionID else { return }
+        if let existing = chats[bot.id], existing.loaded { return }
+        guard let saved = historyCache?.loadBotIfNeeded(bot.id) else { return }
+        if let authoritative = authoritativeSession(for: bot), authoritative != saved.session {
+            return
+        }
+        var chat = chats[bot.id] ?? Chat()
+        guard chat.session == nil || chat.session == saved.session else { return }
+        chat.botName = bot.name
+        chat.applyCached(saved)
+        chats[bot.id] = chat
+        syncChatListState()
+    }
+
     /// Immediately switches a stale cached chat to a newer known `liveSession` or `bot.latestSession` at T=0s
     /// so old session messages never flash while the fresh history request is in flight.
     @discardableResult
     func reconcileSessionIfNeeded(for bot: Bot, in connection: UUID) -> SessionRef? {
         guard connection == connectionID else { return nil }
+        restoreCachedChatIfNeeded(for: bot, in: connection)
         guard let target = authoritativeSession(for: bot) else { return chats[bot.id]?.session }
-        if var chat = chats[bot.id], chat.session != target {
-            chatReads[bot.id] = nil
-            noticeReads[bot.id] = nil
-            backfilledSessions.removeValue(forKey: bot.id)
-            chatSessionGeneration[bot.id, default: 0] &+= 1
+        if var chat = chats[bot.id] {
+            if chat.session != target {
+                chatReads[bot.id] = nil
+                noticeReads[bot.id] = nil
+                backfilledSessions.removeValue(forKey: bot.id)
+                chatSessionGeneration[bot.id, default: 0] &+= 1
+                chat.botName = bot.name
+                chat.select(target)
+                chat.loaded = false
+                chat.clearStopProblem()
+                chat.problem = nil
+                chats[bot.id] = chat
+                syncChatListState()
+            }
+        } else {
+            var chat = Chat()
             chat.botName = bot.name
             chat.select(target)
-            chat.loaded = false
-            chat.clearStopProblem()
-            chat.problem = nil
             chats[bot.id] = chat
             syncChatListState()
         }
@@ -1736,9 +1762,16 @@ import SwiftUI
         var chat = chats[bot.id] ?? Chat()
         guard let journal, chat.canSend(message, attachments: attachments) else { return nil }
         chat.clearStopProblem()
+        var clearedDraft = false
+        if choiceLineID == nil && chat.draft == message && chat.draftAttachments == attachments {
+            chat.draft = ""
+            chat.draftAttachments = []
+            chat.draftRevision += 1
+            clearedDraft = true
+        }
         let item = Chat.Outgoing(id: "local" + UUID().uuidString, text: message, attachments: attachments,
                                  atMs: Int64(Date.now.timeIntervalSince1970 * 1000), draftRevision: chat.draftRevision,
-                                 choiceLineID: choiceLineID)
+                                 choiceLineID: choiceLineID, clearedDraft: clearedDraft)
         if let choiceLineID {
             let option = chat.choiceSubmissions[choiceLineID]?.option ?? Transcript.splitAnswerQuote(message)?.body ?? message
             chat.choiceSubmissions[choiceLineID] = Chat.ChoiceSubmission(option: option, phase: .submitting, outboxID: item.id, error: nil)
@@ -1749,6 +1782,7 @@ import SwiftUI
         chats[bot.id] = chat
         guard save(chat, for: bot.id) else {
             chat.outbox[chat.outbox.count - 1].delivery = .failed("The iPhone could not save this send.")
+            chat.restoreDraftIfUnchanged(for: item.id)
             chat.rebuild()
             chats[bot.id] = chat
             syncChatListState()
@@ -1776,7 +1810,11 @@ import SwiftUI
             latest.outbox[index].taskID = receipt.taskID
             latest.outbox[index].delivery = receipt.delivery
             latest.outbox[index].baseline = receipt.baseline
-            if receipt.delivery == .accepted || (receipt.delivery == .queued && receipt.taskID != nil) { latest.clearAcknowledgedDraft(item) }
+            if receipt.delivery == .accepted || (receipt.delivery == .queued && receipt.taskID != nil) {
+                latest.clearAcknowledgedDraft(latest.outbox[index])
+            } else {
+                latest.restoreDraftIfUnchanged(for: item.id)
+            }
             latest.rebuild()
             if active {
                 chats[bot.id] = latest

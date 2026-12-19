@@ -85,6 +85,28 @@ final class ChatHistoryCacheWriter: @unchecked Sendable {
         }
     }
 
+    func loadBotSynchronously(_ botID: String, directory: URL) -> ChatHistoryCache.SavedBot? {
+        let target = ChatHistoryCache.botFile(for: botID, in: directory).standardizedFileURL
+        if let pending = lock.withLock({ pendingByFile[target] }) {
+            switch pending {
+            case .save(let pendingBotID, let saved) where pendingBotID == botID:
+                return saved
+            case .remove:
+                return nil
+            default:
+                break
+            }
+        }
+        // Cache files are written atomically, so reading this single bot's file directly
+        // avoids blocking behind a full-directory background `loadAll` on `queue`.
+        guard let data = try? Data(contentsOf: target),
+              let envelope = try? JSONDecoder().decode(StoredBotEnvelope.self, from: data),
+              envelope.botID == botID else {
+            return nil
+        }
+        return envelope.saved
+    }
+
     func drainSynchronously() {
         queue.sync {}
     }
@@ -236,6 +258,18 @@ final class ChatHistoryCacheWriter: @unchecked Sendable {
         for (botID, saved) in decoded where !locallyWrittenBotIDs.contains(botID) {
             entries[botID] = saved
         }
+    }
+
+    /// Fast single-bot disk read so opening a bot chat at launch renders its cached messages
+    /// immediately without waiting for every other bot's cache file to decode.
+    func loadBotIfNeeded(_ botID: String) -> SavedBot? {
+        if let existing = entries[botID] { return existing }
+        if loaded || locallyWrittenBotIDs.contains(botID) { return nil }
+        guard let saved = writer.loadBotSynchronously(botID, directory: directory) else { return nil }
+        if !locallyWrittenBotIDs.contains(botID) {
+            entries[botID] = saved
+        }
+        return entries[botID]
     }
 
     func save(_ snapshot: SavedBot?, for botID: String) {

@@ -1809,3 +1809,116 @@ func defaultMidTurnSteerFallsBackToEnqueueOnceOnTurnEnded(status: Int) async thr
         #expect(item.taskID == 92)
     }
 }
+
+@MainActor @Test func immediateSendClearsDraftBeforeNetworkAndRestoresOnlyOnFailureIfUnchanged() async throws {
+    let photo = TaskAttachment(name: "clip.jpg", mime: "image/jpeg", data: Data([9, 8, 7]))
+    let f = ChatFixture()
+    let api = try #require(f.store.api)
+    let workspace = try WorkspaceAPI.decoder.decode(Workspace.self, from: Data(
+        #"{"core":"core-1","bot_message_queue":true,"agents":[{"address":"t1","name":"alpha","state":"live","created_ms":123,"status":{"state":"idle"}}],"templates":[]}"#.utf8))
+    f.store.activate(api, workspace: workspace)
+    f.store.bots = [chatBot]
+
+    // 1. Successful send clears draft & attachments synchronously before POST finishes.
+    f.store.setDraft("ship it", attachments: [photo], for: chatBot, in: f.connection)
+    let write = try #require(f.store.submit("ship it", attachments: [photo], to: chatBot, in: f.connection))
+    #expect(f.store.chats["a"]?.draft == "")
+    #expect(f.store.chats["a"]?.draftAttachments.isEmpty == true)
+    #expect(f.store.chats["a"]?.lines.last?.text == "ship it")
+    #expect(f.store.chats["a"]?.lines.last?.pending == true)
+    let enqueue = try await f.next("/api/bots/a/messages/with-files")
+    enqueue.finish(#"{"queued":true,"task_id":101}"#, status: 202)
+    await write.value
+    #expect(f.store.chats["a"]?.draft == "")
+    #expect(f.store.chats["a"]?.draftAttachments.isEmpty == true)
+
+    // 2. Failed send restores cleared draft & attachments when user has not typed a new draft.
+    f.store.setDraft("retry me", attachments: [photo], for: chatBot, in: f.connection)
+    let failing = try #require(f.store.submit("retry me", attachments: [photo], to: chatBot, in: f.connection))
+    #expect(f.store.chats["a"]?.draft == "")
+    #expect(f.store.chats["a"]?.draftAttachments.isEmpty == true)
+    let failReq = try await f.next("/api/bots/a/messages/with-files")
+    failReq.finish(#"{"error":"Agent unavailable","outcome":"not_sent"}"#, status: 409)
+    await failing.value
+    #expect(f.store.chats["a"]?.draft == "retry me")
+    #expect(f.store.chats["a"]?.draftAttachments == [photo])
+
+    // 3. Failed send does NOT overwrite a newer draft composed while the send was in flight.
+    f.store.setDraft("first try", attachments: [], for: chatBot, in: f.connection)
+    let failing2 = try #require(f.store.submit("first try", to: chatBot, in: f.connection))
+    #expect(f.store.chats["a"]?.draft == "")
+    f.store.setDraft("newer message", for: chatBot, in: f.connection)
+    let failReq2 = try await f.next("/api/bots/a/messages")
+    failReq2.finish(#"{"error":"Agent unavailable","outcome":"not_sent"}"#, status: 409)
+    await failing2.value
+    #expect(f.store.chats["a"]?.draft == "newer message")
+}
+
+@Test func transcriptUnwrapsLaunchJSONAndHandoffEnvelopesWithoutGiantBlueBubble() {
+    // 1. JSON launch envelope (`profiles.rs::launch_message`)
+    let launchJSON = Transcript.launchMessagePrefix + #"{"standing_instructions":"You are a helpful bot with long standing instructions.","current_task":"[SwarmHub message #42]\nQuick question"}"#
+    let launchLines = Transcript.tasks(launchJSON, id: "h1", at: 1000, state: "sent")
+    #expect(launchLines.count == 1)
+    #expect(launchLines.first?.role == .person)
+    #expect(launchLines.first?.text == "Quick question")
+
+    // 2. Chat handoff preamble followed by `Current user message:`
+    let handoff = """
+    Standing instructions for this whole conversation:
+    Long persona instructions.
+
+    My first message:
+    [SwarmHub chat handoff abc123 r1-2] You are continuing a conversation this bot already had.
+
+    ## task
+    Earlier turn
+
+    Current user message:
+    What is the status?
+
+    [SwarmHub current state]
+    - Other bots here now: "Beta".
+
+    Standing mission: Ship v2.
+    """
+    let handoffLines = Transcript.tasks(handoff, id: "h2", at: 2000, state: "sent")
+    #expect(handoffLines.count == 1)
+    #expect(handoffLines.first?.role == .person)
+    #expect(handoffLines.first?.text == "What is the status?")
+
+    // 3. Standalone conversation handoff without a user message must render as system, never a blue bubble.
+    let standaloneHandoff = "[SwarmHub chat handoff abc123 r1-2] You are continuing a conversation this bot already had.\n\n## task\nEarlier turn"
+    let handoffOnlyLines = Transcript.tasks(standaloneHandoff, id: "h3", at: 3000, state: "sent")
+    #expect(handoffOnlyLines.count == 1)
+    #expect(handoffOnlyLines.first?.role == .system)
+    #expect(handoffOnlyLines.first?.text == "Conversation handoff")
+}
+
+@MainActor @Test func reconcileSessionLoadsSingleBotCacheSynchronouslyBeforeFullCacheLoad() throws {
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent("swarmhub-fast-cache-\(UUID().uuidString)", isDirectory: true)
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let api = WorkspaceAPI(base: URL(string: "https://example.invalid")!, token: "tok")
+    let cacheFile = ChatHistoryCache.file(for: api, directory: dir)
+    let session = SessionRef(core: "c1", address: "t1", createdMs: 55)
+    let bot = Bot(id: "fast-bot", name: "Fast", agentName: "fast", main: false, template: "", model: "", instructions: "", latestSession: session)
+
+    // Seed cache on disk via a separate writer instance and flush synchronously.
+    let seedCache = ChatHistoryCache(file: cacheFile)
+    seedCache.save(ChatHistoryCache.SavedBot(
+        session: session,
+        botName: "Fast",
+        items: [HistoryPage.Item(id: 7, kind: "reply", state: "saved", text: "Instant reply", atMs: 7000)],
+        before: nil,
+        notices: [],
+        readTarget: nil
+    ), for: bot.id)
+    seedCache.flush()
+
+    // Reopen MobileStore and immediately open the bot without awaiting `waitForHistoryCacheLoad()`.
+    let store = MobileStore(api: api, journalDirectory: dir)
+    store.bots = [bot]
+    let resolved = store.reconcileSessionIfNeeded(for: bot, in: store.connectionID)
+    #expect(resolved == session)
+    #expect(store.chats[bot.id]?.loaded == true)
+    #expect(store.chats[bot.id]?.lines.map(\.text) == ["Instant reply"])
+}

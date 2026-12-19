@@ -20,9 +20,10 @@ struct SSEParser: Sendable {
         guard !chunk.isEmpty else { return [] }
         buffer.append(chunk)
         var frames: [Frame] = []
-        while let newlineIndex = buffer.firstIndex(of: 0x0A) {
-            var lineBytes = buffer[buffer.startIndex..<newlineIndex]
-            buffer = Data(buffer[buffer.index(after: newlineIndex)...])
+        var cursor = buffer.startIndex
+        while let newlineIndex = buffer[cursor...].firstIndex(of: 0x0A) {
+            var lineBytes = buffer[cursor..<newlineIndex]
+            cursor = buffer.index(after: newlineIndex)
             if lineBytes.last == 0x0D {
                 lineBytes = lineBytes.dropLast()
             }
@@ -52,6 +53,13 @@ struct SSEParser: Sendable {
                 default:
                     break
                 }
+            }
+        }
+        if cursor > buffer.startIndex {
+            if cursor >= buffer.endIndex {
+                buffer.removeAll(keepingCapacity: true)
+            } else {
+                buffer = Data(buffer[cursor...])
             }
         }
         return frames
