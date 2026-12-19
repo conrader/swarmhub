@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.8.238 (build 272)
+
+- Updates the pinned multi-arch Browser Box container image to ship the 60fps H.264 stream bridge and MV3 WebAuthn proxy extension.
+- Raises the Browser Box per-file staging and upload limit from 50 MB to 250 MB.
+- Pairs with workspace server 0.2.145.
+
 ## 0.8.237 (build 271)
 
 - Adds a built-in zero-config Personal WeChat QR bridge in the workspace server so Personal WeChat connects directly by scanning a QR code without external bridge setup, and updates the Connect WeChat sheet UX with live QR status polling and fallback handling.
