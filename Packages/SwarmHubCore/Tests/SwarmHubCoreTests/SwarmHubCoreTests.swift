@@ -246,6 +246,12 @@ struct SwarmHubCoreTests {
         #expect(BotPlaybookDraft.slugify("  Podpis / Zaufany — Żółć! ") == "podpis-zaufany-zolc")
         #expect(BotPlaybookTriggers.parseKeywords("A, B\nC") == ["A", "B", "C"])
         #expect(BotPlaybookTriggers.parseLines(" one \n\n two ") == ["one", "two"])
+
+        let emptyDraft = BotPlaybookDraft()
+        #expect(emptyDraft.bodyMd == "")
+        let decodedEmptyDraft = try SwarmHubWire.makeDecoder().decode(BotPlaybookDraft.self, from: Data("{}".utf8))
+        #expect(decodedEmptyDraft.bodyMd == "")
+        #expect(BotPlaybookDraft.template.contains("## Canonical State"))
     }
 
     // MARK: - Workspace Summary, Missions & Email Drafts

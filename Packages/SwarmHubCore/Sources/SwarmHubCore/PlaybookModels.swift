@@ -181,7 +181,7 @@ public struct BotPlaybookDraft: Codable, Sendable, Equatable {
         title: String = "",
         triggers: BotPlaybookTriggers = BotPlaybookTriggers(),
         priority: Int = 50,
-        bodyMd: String = Self.template,
+        bodyMd: String = "",
         staleAfterD: Int = 14,
         fleet: Bool = false
     ) {
@@ -200,7 +200,7 @@ public struct BotPlaybookDraft: Codable, Sendable, Equatable {
         title = try c.decodeWireIfPresent(String.self, "title") ?? ""
         triggers = try c.decodeWireIfPresent(BotPlaybookTriggers.self, "triggers") ?? .init()
         priority = try c.decodeWireIfPresent(Int.self, "priority") ?? 50
-        bodyMd = try c.decodeWireIfPresent(String.self, "body_md") ?? Self.template
+        bodyMd = try c.decodeWireIfPresent(String.self, "body_md") ?? ""
         staleAfterD = try c.decodeWireIfPresent(Int.self, "stale_after_d") ?? 14
         fleet = try c.decodeWireIfPresent(Bool.self, "fleet") ?? false
     }
