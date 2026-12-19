@@ -845,6 +845,12 @@ fn backfill_14_days_idempotency_and_4_pilot_bot_prompt_gating() {
         .query_row("SELECT COUNT(*) FROM bot_episodes WHERE bot_id = 'id-infra'", [], |r| r.get(0))
         .unwrap();
     assert_eq!(infra_eps, 0);
+
+    // FTS5 index remains intact and searchable after post-backfill `optimize`.
+    let bf_cmd = SearchCommand::parse_mcp(&json!({"query": "Q4 budget allocation"})).unwrap();
+    let bf_hits = search::search_sync_on_db(&db, "id-oskar", &bf_cmd, None, now_ms).unwrap();
+    assert_eq!(bf_hits.len(), 1);
+    assert!(bf_hits[0].snippet.contains("Q4 budget"));
 }
 
 #[test]
@@ -1533,4 +1539,291 @@ fn live_reply_hooks_ingest_publish_reply_replay_and_thread_answer_without_duplic
         )
         .unwrap();
     assert_eq!(paired_task, Some(threaded_task_id));
+}
+
+#[tokio::test]
+async fn embed_batch_enforces_smaller_chunk_and_char_caps_while_allowing_single_large_episode() {
+    let _serial = embed_test_lock().lock().await;
+    assert_eq!(embed::DEFAULT_BATCH_CHUNKS, 4);
+    assert_eq!(embed::MAX_BATCH_CHUNKS, 6);
+    assert_eq!(embed::MAX_BATCH_CHARS, 6_000);
+
+    let saw_keep_alive = Arc::new(AtomicBool::new(false));
+    let call_count = Arc::new(AtomicUsize::new(0));
+    let mock_url = spawn_mock_ollama_server(8, saw_keep_alive, call_count).await;
+    let emb = HttpEmbedder::new(
+        mock_url,
+        "bge-m3",
+        EmbedMode::Ollama,
+        Duration::from_secs(2),
+        Duration::from_secs(5),
+    )
+    .unwrap();
+
+    // 1. Chunk count cap: 12 short episodes -> DEFAULT_BATCH_CHUNKS embeds 4, clamped MAX embeds 6.
+    {
+        let (_dir, history) = temp_history();
+        {
+            let db = history.db().unwrap();
+            insert_bot(&db, "bot-cap-chunks", "Oskar", "reactor-cap1");
+            for i in 0..12_i64 {
+                ingest::insert_episode(
+                    &db,
+                    "bot-cap-chunks",
+                    "turn_pair",
+                    None,
+                    None,
+                    Some("user"),
+                    1_000 + i * 1_000,
+                    None,
+                    &format!("Short episode #{i}"),
+                    &format!("Compact turn body number {i} covering deployment checklist."),
+                    DEFAULT_MAX_BOT_STORAGE_BYTES,
+                )
+                .unwrap();
+            }
+        }
+        let s1 = embed::drain_one_batch(
+            &history,
+            &emb,
+            embed::DEFAULT_BATCH_CHUNKS,
+            DEFAULT_MAX_BOT_STORAGE_BYTES,
+        )
+        .await
+        .unwrap();
+        assert_eq!(s1.episodes_embedded, 4);
+        assert_eq!(s1.chunks_embedded, 4);
+        assert!(s1.has_more);
+
+        // Passing 24 must clamp to MAX_BATCH_CHUNKS = 6.
+        let s2 = embed::drain_one_batch(&history, &emb, 24, DEFAULT_MAX_BOT_STORAGE_BYTES)
+            .await
+            .unwrap();
+        assert_eq!(s2.episodes_embedded, 6);
+        assert_eq!(s2.chunks_embedded, 6);
+        assert!(s2.has_more);
+
+        // Remaining 2 drain cleanly.
+        let s3 = embed::drain_one_batch(
+            &history,
+            &emb,
+            embed::DEFAULT_BATCH_CHUNKS,
+            DEFAULT_MAX_BOT_STORAGE_BYTES,
+        )
+        .await
+        .unwrap();
+        assert_eq!(s3.episodes_embedded, 2);
+        assert!(!s3.has_more);
+    }
+
+    // 2. Character cap (~6000 chars): 3 medium episodes (~3,500 chars each, ~2-3 chunks each) ->
+    //    only 1 episode fits under MAX_BATCH_CHARS (adding 2nd would exceed 6,000 chars).
+    {
+        let (_dir, history) = temp_history();
+        {
+            let db = history.db().unwrap();
+            insert_bot(&db, "bot-cap-chars", "Oskar", "reactor-cap2");
+            let para = "Alpha bravo charlie delta echo foxtrot golf hotel india juliet. ".repeat(14); // ~896 chars
+            let medium_body = format!("{para}\n\n{para}\n\n{para}\n\n{para}"); // ~3,590 chars
+            for i in 0..3_i64 {
+                ingest::insert_episode(
+                    &db,
+                    "bot-cap-chars",
+                    "turn_pair",
+                    None,
+                    None,
+                    Some("user"),
+                    1_000 + i * 1_000,
+                    None,
+                    &format!("Medium episode #{i}"),
+                    &format!("Episode {i}:\n\n{medium_body}"),
+                    DEFAULT_MAX_BOT_STORAGE_BYTES,
+                )
+                .unwrap();
+            }
+        }
+        let s1 = embed::drain_one_batch(
+            &history,
+            &emb,
+            embed::MAX_BATCH_CHUNKS,
+            DEFAULT_MAX_BOT_STORAGE_BYTES,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            s1.episodes_embedded, 1,
+            "second ~3.6k-char episode must wait so batch stays <= 6000 chars"
+        );
+        assert!(s1.chunks_embedded >= 2 && s1.chunks_embedded <= 4);
+        assert!(s1.has_more);
+    }
+
+    // 3. Single oversized episode (> MAX_BATCH_CHARS) is STILL allowed so the queue never stalls.
+    {
+        let (_dir, history) = temp_history();
+        {
+            let db = history.db().unwrap();
+            insert_bot(&db, "bot-cap-large", "Oskar", "reactor-cap3");
+            let para = "Oversized diagnostic summary line for single-episode progress. ".repeat(16);
+            let huge_body = format!("{para}\n\n{para}\n\n{para}\n\n{para}\n\n{para}\n\n{para}\n\n{para}");
+            assert!(huge_body.chars().count() > embed::MAX_BATCH_CHARS);
+            db.execute(
+                "INSERT INTO bot_episodes (
+                    bot_id, kind, created_ms, last_accessed_ms, title, body, body_hash, embed_state
+                 ) VALUES ('bot-cap-large', 'rotation_summary', 1000, 1000, 'Large rotation', ?1, 'hash-huge', 'pending')",
+                [huge_body],
+            )
+            .unwrap();
+        }
+        let s = embed::drain_one_batch(
+            &history,
+            &emb,
+            embed::DEFAULT_BATCH_CHUNKS,
+            DEFAULT_MAX_BOT_STORAGE_BYTES,
+        )
+        .await
+        .unwrap();
+        assert_eq!(s.episodes_embedded, 1);
+        assert!(s.chunks_embedded >= 1);
+        assert!(!s.has_more);
+    }
+}
+
+#[tokio::test]
+async fn drain_one_batch_throttles_storage_cap_enforcement_and_enforces_at_interval_and_drain_end() {
+    let _serial = embed_test_lock().lock().await;
+
+    // 1. Pure throttle counter cadence: 9 false, 10th true, drain-end forces true & resets counter.
+    let probe_bot = "bot-throttle-probe";
+    embed::reset_storage_cap_counter_for_bot(probe_bot);
+    for batch in 1..embed::STORAGE_CAP_ENFORCE_EVERY_N_BATCHES {
+        assert!(
+            !embed::should_enforce_storage_cap_for_bot(probe_bot, false),
+            "batch {batch} should be throttled"
+        );
+    }
+    assert!(
+        embed::should_enforce_storage_cap_for_bot(probe_bot, false),
+        "Nth batch must enforce storage cap"
+    );
+    assert!(!embed::should_enforce_storage_cap_for_bot(probe_bot, false));
+    assert!(
+        embed::should_enforce_storage_cap_for_bot(probe_bot, true),
+        "drain completion must always enforce storage cap and reset counter"
+    );
+    assert!(!embed::should_enforce_storage_cap_for_bot(probe_bot, false));
+
+    let saw_keep_alive = Arc::new(AtomicBool::new(false));
+    let call_count = Arc::new(AtomicUsize::new(0));
+    let mock_url = spawn_mock_ollama_server(8, saw_keep_alive, call_count).await;
+    let emb = HttpEmbedder::new(
+        mock_url,
+        "bge-m3",
+        EmbedMode::Ollama,
+        Duration::from_secs(2),
+        Duration::from_secs(5),
+    )
+    .unwrap();
+
+    // 2. Multi-batch drain: 12 pending episodes (~750 B each = ~9,000 B total).
+    //    With batch_chunks=1 and tight_cap=3,200 B:
+    //    - Batches 1..9 (`has_more=true`) skip storage-cap enforcement (all 12 rows remain).
+    //    - Batch 10 (`STORAGE_CAP_ENFORCE_EVERY_N_BATCHES`) enforces cap (bytes <= tight_cap).
+    let bot_id = "bot-throttle-e2e";
+    embed::reset_storage_cap_counter_for_bot(bot_id);
+    let (_dir, history) = temp_history();
+    let tight_cap = 3_200;
+    {
+        let db = history.db().unwrap();
+        insert_bot(&db, bot_id, "Oskar", "reactor-thr1");
+        for i in 0..12_i64 {
+            ingest::insert_episode(
+                &db,
+                bot_id,
+                "turn_pair",
+                None,
+                None,
+                Some("user"),
+                1_000 + i * 1_000,
+                None,
+                &format!("Throttle ep #{i}"),
+                &format!("Throttle payload {i} {}", "z".repeat(520)),
+                DEFAULT_MAX_BOT_STORAGE_BYTES,
+            )
+            .unwrap();
+        }
+    }
+
+    for batch in 1..embed::STORAGE_CAP_ENFORCE_EVERY_N_BATCHES {
+        let stats = embed::drain_one_batch(&history, &emb, 1, tight_cap)
+            .await
+            .unwrap();
+        assert_eq!(stats.episodes_embedded, 1);
+        assert!(stats.has_more);
+        let db = history.db().unwrap();
+        let rows: i64 = db
+            .query_row(
+                "SELECT COUNT(*) FROM bot_episodes WHERE bot_id = ?1",
+                [bot_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            rows, 12,
+            "batch {batch} must not run storage cap eviction while throttled"
+        );
+    }
+
+    // 10th batch fires storage cap enforcement inside the write tx.
+    let stats_10 = embed::drain_one_batch(&history, &emb, 1, tight_cap)
+        .await
+        .unwrap();
+    assert_eq!(stats_10.episodes_embedded, 1);
+    {
+        let db = history.db().unwrap();
+        let bytes = ingest::bot_storage_bytes(&db, bot_id).unwrap();
+        assert!(
+            bytes <= tight_cap,
+            "10th batch must enforce cap: {bytes} > {tight_cap}"
+        );
+    }
+
+    // 3. Small burst finishing in <10 batches still enforces storage cap at drain completion (!has_more).
+    let end_bot = "bot-throttle-drain-end";
+    embed::reset_storage_cap_counter_for_bot(end_bot);
+    let (_dir2, history2) = temp_history();
+    let end_cap = 1_600;
+    {
+        let db = history2.db().unwrap();
+        insert_bot(&db, end_bot, "Oskar", "reactor-thr2");
+        for i in 0..3_i64 {
+            ingest::insert_episode(
+                &db,
+                end_bot,
+                "turn_pair",
+                None,
+                None,
+                Some("user"),
+                1_000 + i * 1_000,
+                None,
+                &format!("End ep #{i}"),
+                &format!("Drain end payload {i} {}", "q".repeat(520)),
+                DEFAULT_MAX_BOT_STORAGE_BYTES,
+            )
+            .unwrap();
+        }
+    }
+    let end_stats = embed::drain_one_batch(&history2, &emb, embed::DEFAULT_BATCH_CHUNKS, end_cap)
+        .await
+        .unwrap();
+    assert_eq!(end_stats.episodes_embedded, 3);
+    assert!(!end_stats.has_more);
+    {
+        let db = history2.db().unwrap();
+        let bytes = ingest::bot_storage_bytes(&db, end_bot).unwrap();
+        assert!(
+            bytes <= end_cap,
+            "drain completion must enforce cap: {bytes} > {end_cap}"
+        );
+    }
 }
