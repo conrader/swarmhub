@@ -19,6 +19,11 @@ enum MessageDelivery: Codable, Equatable, Sendable {
         return false
     }
 
+    var isUncertain: Bool {
+        if case .uncertain = self { return true }
+        return false
+    }
+
     var isConfirmedFailure: Bool {
         if case .failed(let reason) = self { return reason != Self.recoveredDraft }
         return false

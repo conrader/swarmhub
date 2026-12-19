@@ -5,6 +5,7 @@ struct ChatTranscriptView: View {
     var connection: UUID? = nil
     var draftIsEmpty: Bool? = nil
     var heldBurst: MobileStore.HeldBurst? = nil
+    var readSignal: OutgoingReadSignal = OutgoingReadSignal()
     let loadOlder: () -> Void
     let answer: (String, ChatLine.Choices, String) -> Bool
     var restore: ((String, [TaskAttachment]) -> Void)? = nil
@@ -42,8 +43,17 @@ struct ChatTranscriptView: View {
         }
     }
 
+    private func resolvedEntryID(forJournalID id: Int, in displayEntries: [CoalescedTimelineEntry]) -> String? {
+        if let entry = displayEntries.first(where: { $0.journalIDs.contains(id) && $0.line?.role == .person })
+            ?? displayEntries.first(where: { $0.journalIDs.contains(id) }) {
+            return entry.id
+        }
+        return chat.entryID(forJournalID: id)
+    }
+
     private func jumpToJournalID(_ id: Int) {
-        if let entryID = chat.entryID(forJournalID: id) {
+        let displayEntries = chat.displayEntries(readSignal: readSignal)
+        if let entryID = resolvedEntryID(forJournalID: id, in: displayEntries) {
             pendingJumpJournalID = nil
             pendingJumpPagesRemaining = 0
             scrollToAndHighlight(entryID)
@@ -129,7 +139,8 @@ struct ChatTranscriptView: View {
                 let isDraftEmpty = (draftIsEmpty ?? chat.draft.isEmpty) && chat.draftAttachments.isEmpty
                 let outboxByID = chat.outbox.isEmpty ? [:] : Dictionary(chat.outbox.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
                 let awaitingAnswerIDs = chat.awaitingAnswerEntryIDs()
-                ForEach(chat.entries) { entry in
+                let displayEntries = chat.displayEntries(readSignal: readSignal)
+                ForEach(displayEntries) { entry in
                     VStack(alignment: .leading, spacing: 0) {
                         if let day = entry.dayTitle {
                             DayLine(title: day).equatable()
@@ -145,7 +156,7 @@ struct ChatTranscriptView: View {
                                      review: item?.needsReview == true ? { allowAnotherSend?(line.displayID) } : nil,
                                      dismissFailure: chat.showsSendFailureBadge(for: line) ? dismissSendFailure : nil,
                                      isHighlighted: highlightedEntryID == entry.id,
-                                     isAwaitingAnswer: awaitingAnswerIDs.contains(entry.id),
+                                     isAwaitingAnswer: entry.displayIDs.contains(where: { awaitingAnswerIDs.contains($0) }),
                                      choiceState: line.choices != nil ? chat.choiceState(for: line.id) : .open(),
                                      onJump: { jumpToJournalID($0) },
                                      exchangeSender: exchangeSender,
@@ -154,6 +165,8 @@ struct ChatTranscriptView: View {
                                      toggleExchange: { toggleExchange(line.displayID) },
                                      emailDraftSession: chat.session,
                                      emailDraftConnection: connection,
+                                     coalescedTexts: entry.coalescedTexts,
+                                     receiptStatus: entry.receipt,
                                      choose: { option, choices in answer(option, choices, line.id) })
                                 .equatable()
                                 .accessibilityFocused($focusedLine, equals: line.displayID)
@@ -198,7 +211,8 @@ struct ChatTranscriptView: View {
         }
         .onChange(of: chat.lastOlderPage) {
             if let targetID = pendingJumpJournalID {
-                if let entryID = chat.entryID(forJournalID: targetID) {
+                let displayEntries = chat.displayEntries(readSignal: readSignal)
+                if let entryID = resolvedEntryID(forJournalID: targetID, in: displayEntries) {
                     pendingJumpJournalID = nil
                     pendingJumpPagesRemaining = 0
                     page.saved = nil

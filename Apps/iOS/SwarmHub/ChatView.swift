@@ -224,6 +224,7 @@ struct ChatView: View {
                                        connection: connection,
                                        draftIsEmpty: draft.isEmpty && pendingPhotos.isEmpty,
                                        heldBurst: heldBurst,
+                                       readSignal: store.outgoingReadSignal(for: bot, in: connection),
                                        loadOlder: { Task { await store.loadOlder(bot, in: connection) } },
                                        answer: { option, choices, lineID in
                                            store.submitChoice(option, to: choices, on: lineID, from: bot, in: connection) != nil
@@ -596,15 +597,20 @@ struct HeldBurstView: View, Equatable {
             if !burst.attachments.isEmpty {
                 AttachmentThumbnailGrid(attachments: burst.attachments, opacity: 0.65)
             }
-            ForEach(Array(burst.lines.enumerated()), id: \.offset) { _, text in
-                Text(text)
-                    .textSelection(.enabled)
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 8)
-                    .background(Color.accentColor.opacity(0.45), in: RoundedRectangle(cornerRadius: 16))
-                    .foregroundStyle(.white)
+            if !burst.lines.isEmpty {
+                VStack(alignment: .leading, spacing: 6) {
+                    ForEach(Array(burst.lines.enumerated()), id: \.offset) { _, text in
+                        Text(text)
+                            .textSelection(.enabled)
+                    }
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .background(Color.accentColor.opacity(0.68), in: RoundedRectangle(cornerRadius: 16))
+                .foregroundStyle(.white)
             }
             HStack(spacing: 10) {
+                OutgoingReceiptTicksView(status: .pending).equatable()
                 Text(statusText)
                     .font(.caption)
                     .foregroundStyle(.secondary)
@@ -664,6 +670,7 @@ struct AttachmentThumbnailGrid: View, Equatable {
                         .padding(.vertical, 6)
                         .background(Color.accentColor.opacity(0.45), in: RoundedRectangle(cornerRadius: 12))
                         .foregroundStyle(.white)
+                        .opacity(opacity)
                 }
             }
         }
@@ -694,6 +701,8 @@ struct LineView: View, Equatable {
     let toggleExchange: (() -> Void)?
     let emailDraftSession: SessionRef?
     let emailDraftConnection: UUID?
+    let coalescedTexts: [String]
+    let receiptStatus: OutgoingReceiptStatus?
     @State private var showsReview = false
     @State private var localExchangeOpen = false
     let choose: (String, ChatLine.Choices) -> Bool
@@ -707,6 +716,7 @@ struct LineView: View, Equatable {
          exchangeSender: BotExchangePartyLook? = nil, exchangeReceiver: BotExchangePartyLook? = nil,
          exchangeOpen: Bool = false, toggleExchange: (() -> Void)? = nil,
          emailDraftSession: SessionRef? = nil, emailDraftConnection: UUID? = nil,
+         coalescedTexts: [String] = [], receiptStatus: OutgoingReceiptStatus? = nil,
          choose: @escaping (String, ChatLine.Choices) -> Bool) {
         self.line = line
         self.time = time
@@ -730,6 +740,8 @@ struct LineView: View, Equatable {
         self.toggleExchange = toggleExchange
         self.emailDraftSession = emailDraftSession
         self.emailDraftConnection = emailDraftConnection
+        self.coalescedTexts = coalescedTexts
+        self.receiptStatus = receiptStatus
         self.choose = choose
     }
 
@@ -751,6 +763,34 @@ struct LineView: View, Equatable {
             && lhs.exchangeOpen == rhs.exchangeOpen
             && lhs.emailDraftSession == rhs.emailDraftSession
             && lhs.emailDraftConnection == rhs.emailDraftConnection
+            && lhs.coalescedTexts == rhs.coalescedTexts
+            && lhs.receiptStatus == rhs.receiptStatus
+    }
+
+    static func isVisuallyPending(line: ChatLine, receiptStatus: OutgoingReceiptStatus?) -> Bool {
+        if let receiptStatus {
+            return receiptStatus == .pending
+        }
+        return line.pending
+    }
+
+    static func attachmentThumbnailOpacity(line: ChatLine, receiptStatus: OutgoingReceiptStatus?) -> Double {
+        isVisuallyPending(line: line, receiptStatus: receiptStatus) ? 0.72 : 1.0
+    }
+
+    static func attachmentChipOpacity(line: ChatLine, receiptStatus: OutgoingReceiptStatus?) -> Double {
+        isVisuallyPending(line: line, receiptStatus: receiptStatus) ? 0.55 : 0.78
+    }
+
+    static func visibleAttachmentNames(for line: ChatLine) -> [String] {
+        guard !line.attachmentNames.isEmpty else { return [] }
+        guard !line.attachments.isEmpty else { return line.attachmentNames }
+        var covered = Set<String>()
+        for attachment in line.attachments {
+            covered.insert(attachment.name.lowercased())
+            covered.insert(attachment.uploadName.lowercased())
+        }
+        return line.attachmentNames.filter { !covered.contains($0.lowercased()) }
     }
 
     private var stamp: some View {
@@ -799,30 +839,49 @@ struct LineView: View, Equatable {
                         .frame(maxWidth: .infinity).multilineTextAlignment(.center).padding(.vertical, 2)
                 }
             case .person:
+                let bubbleOpacity: Double = {
+                    if let receiptStatus {
+                        return receiptStatus == .pending ? 0.68 : 0.92
+                    }
+                    return line.pending ? 0.55 : 0.92
+                }()
+                let thumbnailOpacity = Self.attachmentThumbnailOpacity(line: line, receiptStatus: receiptStatus)
+                let chipOpacity = Self.attachmentChipOpacity(line: line, receiptStatus: receiptStatus)
+                let visibleAttachmentNames = Self.visibleAttachmentNames(for: line)
                 VStack(alignment: .trailing, spacing: 3) {
                     if let answering = line.answering {
                         Text("In reply to “\(answering)”").font(.caption2).foregroundStyle(.secondary).lineLimit(2)
                     }
                     if !line.attachments.isEmpty {
-                        AttachmentThumbnailGrid(attachments: line.attachments, opacity: line.pending ? 0.65 : 1.0)
-                    } else if !line.attachmentNames.isEmpty {
+                        AttachmentThumbnailGrid(attachments: line.attachments, opacity: thumbnailOpacity)
+                    }
+                    if !visibleAttachmentNames.isEmpty {
                         HStack(spacing: 6) {
-                            ForEach(Array(line.attachmentNames.enumerated()), id: \.offset) { _, name in
+                            ForEach(Array(visibleAttachmentNames.enumerated()), id: \.offset) { _, name in
                                 Label(name, systemImage: "photo")
                                     .font(.caption)
                                     .padding(.horizontal, 10).padding(.vertical, 6)
-                                    .background(Color.accentColor.opacity(line.pending ? 0.45 : 0.75), in: RoundedRectangle(cornerRadius: 12))
+                                    .background(Color.accentColor.opacity(chipOpacity), in: RoundedRectangle(cornerRadius: 12))
                                     .foregroundStyle(.white)
                             }
                         }
                     }
-                    if !line.text.isEmpty {
+                    if coalescedTexts.count > 1 {
+                        VStack(alignment: .leading, spacing: 6) {
+                            ForEach(Array(coalescedTexts.enumerated()), id: \.offset) { _, segment in
+                                Text(segment).textSelection(.enabled)
+                            }
+                        }
+                        .padding(.horizontal, 12).padding(.vertical, 8)
+                        .background(Color.accentColor.opacity(bubbleOpacity), in: RoundedRectangle(cornerRadius: 16))
+                        .foregroundStyle(.white)
+                    } else if !line.text.isEmpty {
                         Text(line.text).textSelection(.enabled)
                             .padding(.horizontal, 12).padding(.vertical, 8)
-                            .background(Color.accentColor.opacity(line.pending ? 0.45 : 0.9), in: RoundedRectangle(cornerRadius: 16))
+                            .background(Color.accentColor.opacity(bubbleOpacity), in: RoundedRectangle(cornerRadius: 16))
                             .foregroundStyle(.white)
                     }
-                    if let delivery = line.delivery {
+                    if let delivery = line.delivery, delivery.isFailure || delivery.isUncertain {
                         if delivery.isConfirmedFailure {
                             Label(delivery.label, systemImage: "exclamationmark.circle.fill")
                                 .font(.caption).foregroundStyle(.red)
@@ -844,23 +903,23 @@ struct LineView: View, Equatable {
                             Button("Dismiss failure badge") { dismissFailure(line.displayID) }.font(.footnote)
                         }
                     }
-                    if let answerID = line.answerID {
-                        if let onJump {
-                            Button { onJump(answerID) } label: {
-                                Text("Jump to answer ↓")
-                                    .font(.caption2)
-                                    .foregroundStyle(.secondary)
-                            }
-                            .buttonStyle(.plain)
-                            .accessibilityIdentifier("line.jumpToAnswer")
+                    if let answerID = line.answerID, let onJump {
+                        Button { onJump(answerID) } label: {
+                            Text("Jump to answer ↓")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
                         }
-                    } else if isAwaitingAnswer && !line.pending && line.delivery == nil {
-                        Text("Waiting for answer")
-                            .font(.caption2)
-                            .foregroundStyle(.tertiary)
-                            .accessibilityIdentifier("line.waitingForAnswer")
+                        .buttonStyle(.plain)
+                        .accessibilityIdentifier("line.jumpToAnswer")
                     }
-                    if !time.isEmpty { stamp }
+                    if !time.isEmpty || receiptStatus != nil {
+                        HStack(spacing: 4) {
+                            if !time.isEmpty { stamp }
+                            if let receiptStatus {
+                                OutgoingReceiptTicksView(status: receiptStatus).equatable()
+                            }
+                        }
+                    }
                 }
                 .frame(maxWidth: .infinity, alignment: .trailing).padding(.leading, 40)
             case .bot:

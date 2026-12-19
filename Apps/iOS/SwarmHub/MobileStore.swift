@@ -932,6 +932,24 @@ import SwiftUI
         return agent.status?.state == "working" || agent.status?.state == "blocked" || agent.ready == false
     }
 
+    /// Live-turn read cues for outgoing message receipts, derived from existing SSE and workspace state.
+    func outgoingReadSignal(for bot: Bot, in connection: UUID) -> OutgoingReadSignal {
+        guard connection == connectionID,
+              let displayedSession = chats[bot.id]?.session,
+              let activeSession = authoritativeSession(for: bot),
+              displayedSession == activeSession else {
+            return OutgoingReadSignal()
+        }
+        let hasDraft = !(liveDrafts[bot.id]?.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+        let hasTools = !(liveTools[bot.id]?.isEmpty ?? true)
+        let hasSteps = !(liveSteps[bot.id]?.isEmpty ?? true)
+        let activeTask = workspace.flatMap { Self.liveAgent(of: bot, in: $0)?.activeHumanTask }
+        return OutgoingReadSignal(
+            botBeganResponding: hasDraft || hasTools || hasSteps,
+            activeHumanTask: activeTask
+        )
+    }
+
     private func clearIdleStopProblems(in connection: UUID) {
         guard connection == connectionID else { return }
         for bot in bots {
