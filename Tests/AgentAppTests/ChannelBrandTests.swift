@@ -182,8 +182,98 @@ struct ChannelBrandTests {
         let brand = ChannelBrand.detect(channel: draft.channel, from: draft.from, isEmail: draft.isEmail)
         #expect(brand.isEmailChannel)
         #expect(draft.isEmail)
+        let control = DraftCardSendControl.resolve(store: store, message: source, target: target, index: 0,
+                                                   email: draft.isEmail, inbound: draft.isInbound)
+        #expect(!control.canEdit)
+        #expect(!control.canSend)
+        #expect(OpenCardIndex().cards(in: bot.messages, revision: 1).isEmpty)
+        #expect(store.attentionCache.openCards(in: .bot(bot)).isEmpty)
         #expect(!store.performCardAction(target: target, sourceID: source.id, index: 0, expected: block))
         #expect(source.metadata["draftSent.0"] == nil)
+    }
+
+    @MainActor @Test func emailPreviewDraftFenceIsExcludedFromNeedsAttentionAndHidesDisabledSendButton() async throws {
+        let fixture = ServerFixture { _ in (503, [:]) }
+        let store = fixture.store
+        let source = ChatMessage(role: .assistant, content: """
+        Once you approve the draft below, I will send it with attachments.
+
+        ```draft
+        channel: Email
+        from: sender@example.com
+        to: support@example.com
+        subject: Re: Support update
+
+        Hi team, please find the requested details attached.
+        ```
+        """)
+        let bot = Bot(name: "Admin", backend: .herdr, messages: [source])
+        store.bots = [bot]
+        store.setHerdrServer(fixture.server.id, for: bot)
+        let target = ConversationActionTarget.bot(botID: bot.id)
+        let blocks = ChatCardParser.parseVisibleReply(source.content)
+        guard blocks.indices.contains(1), case .draft(let draft) = blocks[1] else {
+            Issue.record("Expected email draft fence at block 1")
+            return
+        }
+
+        #expect(draft.isEmail)
+        #expect(OpenCardIndex().cards(in: bot.messages, revision: 1).isEmpty)
+        #expect(store.attentionCache.openCards(in: .bot(bot)).isEmpty)
+        #expect(store.attentionCache.snapshot([:]).count == 0)
+
+        let control = DraftCardSendControl.resolve(store: store, message: source, target: target, index: 1,
+                                                   email: draft.isEmail, inbound: draft.isInbound)
+        #expect(!control.canEdit)
+        #expect(!control.canSend)
+        #expect(control.status == "Preview only — signed workspace approval required")
+
+        let view = DraftCardView(message: source, target: target, index: 1, draft: draft, shownContent: source.content)
+        try await withMountedBlock(view.environmentObject(store), fixture: fixture) { host in
+            let text = try await mountedText(host)
+            #expect(text.contains("Email preview"))
+            #expect(text.contains("Preview only"))
+            #expect(text.contains("signed workspace approval required"))
+            #expect(text.contains("Copy"))
+            #expect(!text.contains("Send"))
+            #expect(!text.contains("Edit"))
+        }
+    }
+
+    @MainActor @Test func questionWithEmailPreviewDraftFenceProducesZeroOpenCards() {
+        let store = AppStore(storeURL: temporaryStore(), autoStart: false, keyStore: InMemoryKeyStore(), defaults: isolatedDefaults())
+        let questionAfterFence = ChatMessage(role: .assistant, content: """
+        ```draft
+        channel: Email
+        from: sender@example.com
+        to: support@example.com
+        subject: Re: Support update
+
+        Hi team, please find the requested details attached.
+        ```
+
+        Should I send this email?
+        """)
+        let questionBeforeFence = ChatMessage(role: .assistant, content: """
+        Should I send this email?
+
+        ```draft
+        channel: Email
+        from: sender@example.com
+        to: support@example.com
+        subject: Re: Support update
+
+        Hi team, please find the requested details attached.
+        ```
+        """)
+        let bot = Bot(name: "Admin", backend: .herdr, messages: [questionAfterFence, questionBeforeFence])
+        store.bots = [bot]
+
+        let openCards = OpenCardIndex().cards(in: bot.messages, revision: 1)
+        #expect(openCards.isEmpty)
+        #expect(!openCards.contains { $0.kind == .message || $0.kind == .inferredChoice })
+        #expect(store.attentionCache.openCards(in: .bot(bot)).isEmpty)
+        #expect(store.attentionCache.snapshot([:]).count == 0)
     }
 
     @Test func standaloneLeadingFromLineWithoutHeaderBlockStaysInBody() {

@@ -240,9 +240,13 @@ import Testing
         #expect(entry.note.contains("draft_only") && entry.note.contains("read_draft"))
         #expect(entry.note.contains("bot card withdraw ID WHY") && entry.note.contains("bot card list"))
         let fence = try #require(entry.note.range(of: "```draft"))
-        #expect(ChatCardParser.parse(String(entry.note[fence.lowerBound...])) == [
-            .draft(.init(to: "maya@example.com", subject: "Launch update", body: "Hi Maya, we're ready to launch.", channel: "Email")),
+        let parsed = ChatCardParser.parse(String(entry.note[fence.lowerBound...]))
+        #expect(parsed == [
+            .draft(.init(to: "#launch", body: "Hi team, we're ready to launch.", channel: "Slack")),
         ])
+        if case .draft(let example)? = parsed.first {
+            #expect(!example.isEmail)
+        }
         #expect(HerdrClient.notes(reminder: nil, once: backend.notes, tasks: [HerdrBackend.choiceNote]) == [entry.note])
         #expect(HerdrClient.notes(reminder: nil, once: backend.notes, tasks: [HerdrBackend.choiceNote, entry.note]).isEmpty)
     }

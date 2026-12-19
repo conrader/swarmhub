@@ -939,9 +939,12 @@ struct DraftCardSendControl: Equatable {
             let status = closure == .answered ? "Sent" : closure.reason(now: store.now())
             return Self(canEdit: false, canSend: false, buttonTitle: title, status: status, closure: closure)
         }
+        if email {
+            return Self(canEdit: false, canSend: false, buttonTitle: "Send",
+                        status: "Preview only — signed workspace approval required")
+        }
         let enabled = destination.map { store.canSendDraft(message, at: index, bot: $0.0, in: $0.1) } ?? false
-        return Self(canEdit: enabled, canSend: enabled && !email, buttonTitle: "Send",
-                    status: email ? "Signed workspace approval required" : nil)
+        return Self(canEdit: enabled, canSend: enabled, buttonTitle: "Send", status: nil)
     }
 }
 
@@ -1010,8 +1013,9 @@ private struct DraftCardViewBody: View {
         let current = self.current
         let brand = ChannelBrand.detect(channel: current.channel, from: current.from, isEmail: current.isEmail)
         let isInbound = draft.isInbound || current.isInbound
+        let isEmailPreview = draft.isEmail || current.isEmail
         let sendControl = DraftCardSendControl.resolve(store: store, message: message, target: target, index: index,
-                                                       email: draft.isEmail || current.isEmail, inbound: isInbound)
+                                                       email: isEmailPreview, inbound: isInbound)
         let channelDetail = channelDetail(current, brand: brand)
         let editing = isEditing && sendControl.canEdit
         let dimmedClosed = sendControl.closure != nil && sendControl.closure != .answered
@@ -1106,7 +1110,7 @@ private struct DraftCardViewBody: View {
                 }
                 Spacer()
                 CopyButton(text: current.copyText, subject: "draft", iconOnly: false)
-                if !isInbound && sendControl.closure == nil {
+                if !isInbound && !isEmailPreview && sendControl.closure == nil {
                     if sendControl.canSend && brand.isKnownIntegration {
                         Button(sendControl.buttonTitle, action: send)
                             .buttonStyle(BrandedSendButtonStyle(background: brand.buttonBackground))

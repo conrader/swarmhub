@@ -1,8 +1,9 @@
 import Combine
 import Foundation
 
-/// A card in a chat that waits for the person: a question with choice buttons, a draft message to send
-/// (WhatsApp, email, …), a Page draft to approve, or a question the app turned into choice buttons.
+/// A card in a chat that waits for the person: a question with choice buttons, an actionable non-email draft message
+/// to send (WhatsApp, Slack, …; email uses server-backed `propose-email` drafts), a Page draft to approve, or a
+/// question the app turned into choice buttons.
 struct OpenCard: Identifiable, Equatable {
     enum Kind: String, CaseIterable {
         case choice, multipleChoice, message, pageDraft, inferredChoice
@@ -163,7 +164,8 @@ final class OpenCardIndex {
                 case .draft(let draft):
                     guard !draft.isInbound else { break }
                     cards += 1
-                    let channel = draft.channel ?? (draft.isEmail ? "Email" : "Message")
+                    guard !draft.isEmail else { break }
+                    let channel = draft.channel ?? "Message"
                     let recipient = draft.to.map { " to " + $0 } ?? ""
                     result.append(Candidate(kind: .message, key: "draftSent.\(index)", binary: false,
                                             title: short(channel + recipient + ": " + draft.body)))
