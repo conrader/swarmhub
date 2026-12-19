@@ -100,15 +100,34 @@ extension AppStore {
     }
 
     func syncTeam(_ server: HerdrServer) async {
+        var ensureError: Error?
+        let ready: Bool
         do {
-            guard try await ensureTeam(server), let client = try? herdrClient(for: server) else { return }
-            try await importTeamHistory(client, server: server)
-            if teamErrors[server.id] != nil { teamErrors[server.id] = nil }
-            await syncSidebarLayout(server)
+            ready = try await ensureTeam(server)
         } catch {
-            let reason = error.localizedDescription
-            if teamErrors[server.id] != reason { teamErrors[server.id] = reason }
+            ensureError = error
+            ready = true
         }
+        guard ready, let client = try? herdrClient(for: server) else {
+            if let ensureError {
+                let reason = ensureError.localizedDescription
+                if teamErrors[server.id] != reason { teamErrors[server.id] = reason }
+            }
+            return
+        }
+        var historyError: Error?
+        do {
+            try await importTeamHistory(client, server: server)
+        } catch {
+            historyError = error
+        }
+        if let err = ensureError ?? historyError {
+            let reason = err.localizedDescription
+            if teamErrors[server.id] != reason { teamErrors[server.id] = reason }
+        } else if teamErrors[server.id] != nil {
+            teamErrors[server.id] = nil
+        }
+        await syncSidebarLayout(server)
     }
 
     private func teamSyncSignature(_ local: [Bot], on server: HerdrServer) -> Int {
@@ -193,6 +212,39 @@ extension AppStore {
             var answer: HerdrClient.TeamSyncAnswer?
             // Each batch answers for its own bots: a bot refused in an earlier batch is not in the last answer.
             var conflicts: [HerdrClient.TeamSyncAnswer.Conflict] = []
+            @MainActor func applyWriteAnswer() -> Bool {
+                guard changes != nil, answer != nil else { return false }
+                // A bot removed on the server that this Mac sent stays removed there.
+                let gone = conflicts.filter { $0.removed == true }
+                if !gone.isEmpty {
+                    var copies = TeamSync.copies(in: defaults, server: server.id)
+                    for conflict in gone {
+                        copies[conflict.id] = TeamSync.Copy(member: conflict.bot, removed: true)
+                        if let bot = local.first(where: { $0.id.uuidString.lowercased() == conflict.id }) {
+                            showTeamSyncNotice("Removed on the server: \(bot.name)", for: bot)
+                        }
+                    }
+                    TeamSync.save(copies, in: defaults, server: server.id)
+                }
+                if let bots = answer?.bots, bots.allSatisfy({ $0.revision != nil }) {
+                    teamFeedRevisions[server.id] = Dictionary(
+                        bots.compactMap { bot in bot.revision.map { (bot.id.lowercased(), $0) } },
+                        uniquingKeysWith: { _, latest in latest }
+                    )
+                    let after = absorbTeam(bots, complete: true, into: settledLocal, on: server, resolved: resolved)
+                    if !after.imported.isEmpty {
+                        settledLocal += after.imported
+                        settledIDs.formUnion(after.imported.map { $0.id.uuidString.lowercased() })
+                        planned = (try? teamMembers(settledLocal, on: server, copies: TeamSync.copies(in: defaults, server: server.id))) ?? planned
+                        syncedSig = teamSyncSignature(settledLocal, on: server)
+                    }
+                    return !after.send.isEmpty
+                } else {
+                    // A server that answers without revisions keeps none: from now on every bot goes whole, as before.
+                    teamLegacyServers.insert(server.id)
+                    return false
+                }
+            }
             for (index, batch) in batches.enumerated() {
                 // On a lost response the bridge may have committed. Remember which local IDs
                 // might need explicit removal, without enabling coordinated chat for them yet.
@@ -222,41 +274,18 @@ extension AppStore {
                         savePendingMembers(outstanding, key: pendingKey)
                     default: break
                     }
+                    _ = applyWriteAnswer()
                     throw failure
+                } catch {
+                    _ = applyWriteAnswer()
+                    throw error
                 }
                 // Even on the next attempt, a 404 after an acknowledged upsert is a sync error.
                 if index == 0 && owned.isEmpty { defaults.set(true, forKey: partialKey) }
             }
             // The directory after the last write is the server's copy of every bot: take in what it changed, and keep
             // what a conflict refused to send again on the new base in the next round.
-            var unsent = false
-            if changes != nil, answer != nil {
-                // A bot removed on the server that this Mac sent without having read it stays removed there.
-                let gone = conflicts.filter { $0.removed == true }
-                if !gone.isEmpty {
-                    var copies = TeamSync.copies(in: defaults, server: server.id)
-                    for conflict in gone {
-                        copies[conflict.id] = TeamSync.Copy(member: conflict.bot, removed: true)
-                        if let bot = local.first(where: { $0.id.uuidString.lowercased() == conflict.id }) {
-                            showTeamSyncNotice("Removed on the server: \(bot.name)", for: bot)
-                        }
-                    }
-                    TeamSync.save(copies, in: defaults, server: server.id)
-                }
-                if let bots = answer?.bots, bots.allSatisfy({ $0.revision != nil }) {
-                    let after = absorbTeam(bots, complete: true, into: settledLocal, on: server, resolved: resolved)
-                    if !after.imported.isEmpty {
-                        settledLocal += after.imported
-                        settledIDs.formUnion(after.imported.map { $0.id.uuidString.lowercased() })
-                        planned = (try? teamMembers(settledLocal, on: server, copies: TeamSync.copies(in: defaults, server: server.id))) ?? planned
-                        syncedSig = teamSyncSignature(settledLocal, on: server)
-                    }
-                    unsent = !after.send.isEmpty
-                } else {
-                    // A server that answers without revisions keeps none: from now on every bot goes whole, as before.
-                    teamLegacyServers.insert(server.id)
-                }
-            }
+            let unsent = applyWriteAnswer()
             var forgotten = Set<String>()
             for removed in removals.sorted() {
                 // A restore or move can change local membership while the upserts are in flight.
@@ -331,11 +360,11 @@ extension AppStore {
     }
 
     /// The server changed a bot since the app last read it, has a new bot this Mac does not have yet,
-    /// or the app has never read one of its local bots.
+    /// has not been read yet in this app launch, or the app has never read one of its local bots.
     private func teamNeedsRead(_ server: HerdrServer, ids: Set<String>) -> Bool {
         let copies = TeamSync.copies(in: defaults, server: server.id)
         if ids.contains(where: { copies[$0] == nil }) { return true }
-        guard let feed = teamFeedRevisions[server.id] else { return false }
+        guard let feed = teamFeedRevisions[server.id] else { return !ids.isEmpty }
         if hasUnknownServerBots(on: server, revisions: feed) { return true }
         return ids.contains { id in
             copies[id]?.removed != true && (feed[id].map { $0 > (copies[id]?.member.revision ?? 0) } ?? true)
@@ -353,6 +382,10 @@ extension AppStore {
             teamLegacyServers.insert(server.id)
             return nil
         }
+        teamFeedRevisions[server.id] = Dictionary(
+            read.bots.compactMap { bot in bot.revision.map { (bot.id.lowercased(), $0) } },
+            uniquingKeysWith: { _, latest in latest }
+        )
         return (read.bots, true)
     }
 
