@@ -670,6 +670,7 @@ struct AttachmentThumbnailGrid: View, Equatable {
                         .padding(.vertical, 6)
                         .background(Color.accentColor.opacity(0.45), in: RoundedRectangle(cornerRadius: 12))
                         .foregroundStyle(.white)
+                        .opacity(opacity)
                 }
             }
         }
@@ -766,6 +767,32 @@ struct LineView: View, Equatable {
             && lhs.receiptStatus == rhs.receiptStatus
     }
 
+    static func isVisuallyPending(line: ChatLine, receiptStatus: OutgoingReceiptStatus?) -> Bool {
+        if let receiptStatus {
+            return receiptStatus == .pending
+        }
+        return line.pending
+    }
+
+    static func attachmentThumbnailOpacity(line: ChatLine, receiptStatus: OutgoingReceiptStatus?) -> Double {
+        isVisuallyPending(line: line, receiptStatus: receiptStatus) ? 0.72 : 1.0
+    }
+
+    static func attachmentChipOpacity(line: ChatLine, receiptStatus: OutgoingReceiptStatus?) -> Double {
+        isVisuallyPending(line: line, receiptStatus: receiptStatus) ? 0.55 : 0.78
+    }
+
+    static func visibleAttachmentNames(for line: ChatLine) -> [String] {
+        guard !line.attachmentNames.isEmpty else { return [] }
+        guard !line.attachments.isEmpty else { return line.attachmentNames }
+        var covered = Set<String>()
+        for attachment in line.attachments {
+            covered.insert(attachment.name.lowercased())
+            covered.insert(attachment.uploadName.lowercased())
+        }
+        return line.attachmentNames.filter { !covered.contains($0.lowercased()) }
+    }
+
     private var stamp: some View {
         Text(time).font(.caption2).foregroundStyle(.tertiary).monospacedDigit()
     }
@@ -818,19 +845,23 @@ struct LineView: View, Equatable {
                     }
                     return line.pending ? 0.55 : 0.92
                 }()
+                let thumbnailOpacity = Self.attachmentThumbnailOpacity(line: line, receiptStatus: receiptStatus)
+                let chipOpacity = Self.attachmentChipOpacity(line: line, receiptStatus: receiptStatus)
+                let visibleAttachmentNames = Self.visibleAttachmentNames(for: line)
                 VStack(alignment: .trailing, spacing: 3) {
                     if let answering = line.answering {
                         Text("In reply to “\(answering)”").font(.caption2).foregroundStyle(.secondary).lineLimit(2)
                     }
                     if !line.attachments.isEmpty {
-                        AttachmentThumbnailGrid(attachments: line.attachments, opacity: receiptStatus == .pending ? 0.72 : 1.0)
-                    } else if !line.attachmentNames.isEmpty {
+                        AttachmentThumbnailGrid(attachments: line.attachments, opacity: thumbnailOpacity)
+                    }
+                    if !visibleAttachmentNames.isEmpty {
                         HStack(spacing: 6) {
-                            ForEach(Array(line.attachmentNames.enumerated()), id: \.offset) { _, name in
+                            ForEach(Array(visibleAttachmentNames.enumerated()), id: \.offset) { _, name in
                                 Label(name, systemImage: "photo")
                                     .font(.caption)
                                     .padding(.horizontal, 10).padding(.vertical, 6)
-                                    .background(Color.accentColor.opacity(receiptStatus == .pending ? 0.55 : 0.78), in: RoundedRectangle(cornerRadius: 12))
+                                    .background(Color.accentColor.opacity(chipOpacity), in: RoundedRectangle(cornerRadius: 12))
                                     .foregroundStyle(.white)
                             }
                         }

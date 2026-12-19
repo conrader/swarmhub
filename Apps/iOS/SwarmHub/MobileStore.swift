@@ -934,7 +934,12 @@ import SwiftUI
 
     /// Live-turn read cues for outgoing message receipts, derived from existing SSE and workspace state.
     func outgoingReadSignal(for bot: Bot, in connection: UUID) -> OutgoingReadSignal {
-        guard connection == connectionID else { return OutgoingReadSignal() }
+        guard connection == connectionID,
+              let displayedSession = chats[bot.id]?.session,
+              let activeSession = authoritativeSession(for: bot),
+              displayedSession == activeSession else {
+            return OutgoingReadSignal()
+        }
         let hasDraft = !(liveDrafts[bot.id]?.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
         let hasTools = !(liveTools[bot.id]?.isEmpty ?? true)
         let hasSteps = !(liveSteps[bot.id]?.isEmpty ?? true)

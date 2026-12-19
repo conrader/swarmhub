@@ -34,6 +34,8 @@ struct ChatLine: Identifiable, Equatable, Sendable {
     var emailDraftState: String? = nil
     /// Server message/journal ID for a server-backed email draft card.
     var messageID: Int? = nil
+    /// All journal row IDs of user messages answered by this bot reply, when reported as a batch.
+    var replyToIDs: [Int] = []
     var displayID: String { localID ?? id }
 
     struct Choices: Equatable, Sendable {
@@ -136,6 +138,7 @@ enum Transcript {
             }
         case "reply":
             let replyToID = item.replyToId ?? item.replyToIds?.first
+            let replyToIDs = item.replyToIds ?? []
             if let draftState = item.emailDraft?.trimmingCharacters(in: .whitespacesAndNewlines), !draftState.isEmpty {
                 let (parsedText, choices) = reply(item.text)
                 let cleanedText = parsedText == "An email draft was suggested." ? "" : parsedText
@@ -149,13 +152,15 @@ enum Transcript {
                     replyToID: replyToID,
                     replyToExcerpt: item.replyToExcerpt,
                     emailDraftState: draftState,
-                    messageID: item.id
+                    messageID: item.id,
+                    replyToIDs: replyToIDs
                 )]
             }
             let (text, choices) = reply(item.text)
             guard !text.isEmpty || choices != nil else { return [] }
             return [ChatLine(id: id, role: .bot, text: text, atMs: item.atMs, choices: choices,
-                             journalID: item.id, replyToID: replyToID, replyToExcerpt: item.replyToExcerpt)]
+                             journalID: item.id, replyToID: replyToID, replyToExcerpt: item.replyToExcerpt,
+                             replyToIDs: replyToIDs)]
         default:
             return []
         }
@@ -848,7 +853,8 @@ enum Transcript {
                     replyToID: only.replyToID, replyToExcerpt: only.replyToExcerpt,
                     answerID: only.answerID, attachments: only.attachments,
                     attachmentNames: only.attachmentNames, exchange: only.exchange,
-                    emailDraftState: only.emailDraftState, messageID: only.messageID
+                    emailDraftState: only.emailDraftState, messageID: only.messageID,
+                    replyToIDs: only.replyToIDs
                 )
             }
             return [only]
@@ -872,7 +878,8 @@ enum Transcript {
                 replyToID: line.replyToID, replyToExcerpt: line.replyToExcerpt,
                 answerID: line.answerID, attachments: line.attachments,
                 attachmentNames: line.attachmentNames, exchange: line.exchange,
-                emailDraftState: line.emailDraftState, messageID: line.messageID
+                emailDraftState: line.emailDraftState, messageID: line.messageID,
+                replyToIDs: line.replyToIDs
             )
         }
     }
