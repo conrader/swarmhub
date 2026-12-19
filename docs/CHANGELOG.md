@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.8.244 (build 278)
+
+- Adds WhatsApp-style outgoing message receipts (`✓` sent, `✓✓` delivered, blue `✓✓` read) and unread-bubble coalescing to macOS desktop chat, keeping the composer live while messages are queued or burst-held and cleanly coalescing consecutive unread outgoing bubbles with preserved selection, copy, and attachment rendering.
+- Adds WhatsApp-style outgoing message receipts (`✓` sent, `✓✓` delivered, blue `✓✓` read) and unread-bubble coalescing to iOS chat with session-scoped receipt tracking, clean turn-boundary transitions, and coalesced attachment handling.
+- Pairs with workspace server 0.2.149 (unchanged) and iOS 0.8.244 (build 20).
+
 ## 0.8.243 (build 277)
 
 - Fixes episodic `memory_search` FTS5 join inversion (`CROSS JOIN`) and guards short-token prefix wildcards so full-text search stays fast at scale, shrinks the embedding batcher to 4 chunks / 6k chars for lower latency, enforces per-bot storage caps after each drain commit, and optimizes the FTS5 index after backfill.
