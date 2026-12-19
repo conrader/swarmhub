@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.8.240 (build 274)
+
+- Unifies macOS and iOS domain models, wire codecs, workspace endpoints, API client helpers, and domain state logic into a shared `Packages/SwarmHubCore` Swift package covering Todos, Bot Exchange cards, Playbooks & Standing Rules, Missions, and Email Drafts.
+- Introduces a shared `Packages/SwarmHubUI` SwiftUI package with unified Todo, Playbook, and Bot Exchange components and theming across macOS and iOS, removing nearly 2,700 duplicate lines of platform-specific code while keeping behavior and presentation consistent.
+- Expands cross-platform parity guardrails and package test suites across `SwarmHubCore`, `SwarmHubUI`, macOS `AgentAppTests`, and iOS `SwarmHubTests` to prevent future macOS/iOS drift.
+- Pairs with workspace server 0.2.146 (unchanged) and iOS 0.8.240 (build 18).
+
 ## 0.8.239 (build 273)
 
 - Removes obsolete Promises and Handoffs sections from iOS Todos, adds one-tap approval for review items, and adds cross-platform parity tests and an iOS Simulator build gate to release preflight.
