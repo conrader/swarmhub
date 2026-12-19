@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.8.243 (build 277)
+
+- Fixes episodic `memory_search` FTS5 join inversion (`CROSS JOIN`) and guards short-token prefix wildcards so full-text search stays fast at scale, shrinks the embedding batcher to 4 chunks / 6k chars for lower latency, enforces per-bot storage caps after each drain commit, and optimizes the FTS5 index after backfill.
+- Improves iOS chat UX with fast single-bot cache restore, immediate SSE streaming on open, an O(N) `SSEParser` and `latestPage` polling fast path, structured JSON/handoff/carry-over prompt-envelope unwrapping (eliminating raw JSON blue bubbles), and immediate composer clearing on send with safe failure restore.
+- Pairs with workspace server 0.2.149 and iOS 0.8.243 (build 19).
+
 ## 0.8.242 (build 276)
 
 - Adds Phase 0/1 per-bot Episodic Memory pilot (`user_version` 172: `bot_episodes`, FTS5 index, and `chunks` tables) with distilled journal and session-rotation ingestion guarded by `secret_scan` and `secret_mask`, `<=32 MiB/bot` LRU eviction, an async local/Tailscale `bge-m3` embedding batcher via `SWARMHUB_EPISODIC_EMBED_URL` with FTS5 fallback, caller-scoped `memory_search` MCP tool and CLI, plus 14-day backfill and a Turn 1 prompt note for the 4 pilot bots (`Oskar`, `Leon`, `SwarmHub`, `RunStage`) while keeping `500k/300k/10m` session rotation thresholds unchanged.
