@@ -75,6 +75,12 @@ CREATE TABLE IF NOT EXISTS bot_turn_transports (
     turn_transport TEXT NOT NULL DEFAULT 'core'
         CHECK(turn_transport IN ('core','codex_rpc','agy_acp'))
 );
+CREATE TABLE IF NOT EXISTS bot_session_backends (
+    bot TEXT PRIMARY KEY,
+    session_backend TEXT NOT NULL DEFAULT 'core'
+        CHECK(session_backend IN ('core','holder')),
+    strict INTEGER NOT NULL DEFAULT 0 CHECK(strict IN (0, 1))
+);
 CREATE TABLE IF NOT EXISTS structured_launches (
     launch_key TEXT PRIMARY KEY,
     turn_transport TEXT NOT NULL CHECK(turn_transport IN ('codex_rpc','agy_acp')),

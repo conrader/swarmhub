@@ -212,6 +212,10 @@ pub struct Output {
 }
 
 impl Output {
+    pub(crate) fn new(text: String, complete: Option<bool>) -> Self {
+        Self { text, complete }
+    }
+
     pub(crate) fn is_complete(&self) -> bool {
         self.complete != Some(false)
     }
@@ -2197,6 +2201,44 @@ impl Terminal {
             Ok(())
         } else {
             Err(Failure::Input("This agent process is not running."))
+        }
+    }
+
+    pub(crate) fn from_holder(
+        address: String,
+        created_ms: u64,
+        pid: u32,
+        live: bool,
+        exit_code: Option<i32>,
+        reason: Option<String>,
+        cols: Option<u16>,
+        rows: Option<u16>,
+        name: Option<String>,
+        template: Option<String>,
+        launch_key: String,
+        mut extra_labels: BTreeMap<String, String>,
+    ) -> Self {
+        extra_labels.insert(LABEL.into(), LABEL_VALUE.into());
+        extra_labels.insert(LAUNCH_LABEL.into(), launch_key);
+        extra_labels.insert("swarmhub.backend".into(), "holder".into());
+        Self {
+            cols,
+            rows,
+            address,
+            name,
+            state: if live { "live".into() } else { "exited".into() },
+            status: None,
+            status_ms: None,
+            pid: Some(pid),
+            template,
+            created_ms,
+            exit_code,
+            reason,
+            first_message: None,
+            reported: false,
+            turn: 0,
+            labels: extra_labels,
+            keep: false,
         }
     }
 }

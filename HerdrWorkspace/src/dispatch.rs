@@ -115,6 +115,8 @@ pub(crate) fn status_snapshot(db: &rusqlite::Connection) -> rusqlite::Result<ser
     let unresolved = attempts::unresolved(db, 100)?;
     let telemetry_report = attempts::telemetry_report(db, 10_000)?;
     let bot_turn_transports = structured::list_bot_transports(db)?;
+    let bot_session_backends = crate::sessions::list_bot_session_backends(db)?;
+    let project_transports = crate::projects::list_project_transports(db)?;
     let writer_epoch = attempts::current_epoch(db)?;
     Ok(serde_json::json!({
         "writer_epoch": writer_epoch,
@@ -122,16 +124,26 @@ pub(crate) fn status_snapshot(db: &rusqlite::Connection) -> rusqlite::Result<ser
         "unresolved": unresolved,
         "telemetry_report": telemetry_report,
         "bot_turn_transports": bot_turn_transports,
+        "bot_session_backends": bot_session_backends,
+        "project_transports": project_transports,
     }))
 }
 
 const DISPATCH_USAGE: &str = "Structured dispatch operator controls:
   swarmhub-herdr dispatch status
-      Inspect phase counts, unresolved attempts, latency percentiles, and bot transport overrides.
+      Inspect phase counts, unresolved attempts, latency percentiles, bot transports, session backends, and project transports.
   swarmhub-herdr dispatch transport <BOT>
       Show the configured turn transport for a bot (core, codex_rpc, or agy_acp).
   swarmhub-herdr dispatch transport <BOT> <core|codex_rpc|agy_acp>
-      Set a bot's turn transport override for future launches.";
+      Set a bot's turn transport override for future launches.
+  swarmhub-herdr dispatch session-backend <BOT>
+      Show the configured session backend for a bot (core or holder).
+  swarmhub-herdr dispatch session-backend <BOT> <core|holder> [--strict]
+      Set a bot's session backend override for future launches.
+  swarmhub-herdr dispatch project-transport <PROJECT_ID>
+      Show the configured project transport (core, local, or node).
+  swarmhub-herdr dispatch project-transport <PROJECT_ID> <core|local>
+      Set a project's transport binding to core or local.";
 
 #[derive(Debug, PartialEq, Eq)]
 enum DispatchCli {
@@ -139,6 +151,10 @@ enum DispatchCli {
     Status,
     GetTransport { bot: String },
     SetTransport { bot: String, transport: String },
+    GetSessionBackend { bot: String },
+    SetSessionBackend { bot: String, backend: String, strict: bool },
+    GetProjectTransport { project_id: i64 },
+    SetProjectTransport { project_id: i64, transport: String },
 }
 
 fn parse_cli_args(args: &[String]) -> Result<DispatchCli, String> {
@@ -157,6 +173,47 @@ fn parse_cli_args(args: &[String]) -> Result<DispatchCli, String> {
             }
             Ok(DispatchCli::SetTransport {
                 bot: args[1].clone(),
+                transport: transport.to_owned(),
+            })
+        }
+        Some("session-backend") if args.len() == 2 => Ok(DispatchCli::GetSessionBackend {
+            bot: args[1].clone(),
+        }),
+        Some("session-backend") if args.len() == 3 || (args.len() == 4 && args[3] == "--strict") => {
+            let backend = args[2].trim();
+            if !crate::sessions::valid_session_backend_name(backend) {
+                return Err(format!(
+                    "Invalid session backend '{backend}'. Choose one of: core, holder."
+                ));
+            }
+            let strict = args.len() == 4;
+            if backend == "core" && strict {
+                return Err("--strict is only valid with session backend 'holder'.".into());
+            }
+            Ok(DispatchCli::SetSessionBackend {
+                bot: args[1].clone(),
+                backend: backend.to_owned(),
+                strict,
+            })
+        }
+        Some("project-transport") if args.len() == 2 => {
+            let project_id = args[1]
+                .parse::<i64>()
+                .map_err(|_| format!("Invalid project id '{}'.", args[1]))?;
+            Ok(DispatchCli::GetProjectTransport { project_id })
+        }
+        Some("project-transport") if args.len() == 3 => {
+            let project_id = args[1]
+                .parse::<i64>()
+                .map_err(|_| format!("Invalid project id '{}'.", args[1]))?;
+            let transport = args[2].trim();
+            if !matches!(transport, "core" | "local") {
+                return Err(format!(
+                    "Invalid project transport '{transport}'. Choose one of: core, local."
+                ));
+            }
+            Ok(DispatchCli::SetProjectTransport {
+                project_id,
                 transport: transport.to_owned(),
             })
         }
@@ -190,6 +247,11 @@ fn validate_bot_path_segment(id: &str) -> Result<String, String> {
 fn bot_transport_url(origin: &str, id: &str) -> Result<String, String> {
     let safe_id = validate_bot_path_segment(id)?;
     Ok(format!("{origin}/api/bots/{safe_id}/turn-transport"))
+}
+
+fn bot_session_backend_url(origin: &str, id: &str) -> Result<String, String> {
+    let safe_id = validate_bot_path_segment(id)?;
+    Ok(format!("{origin}/api/bots/{safe_id}/session-backend"))
 }
 
 async fn resolve_bot_id(
@@ -284,6 +346,50 @@ pub(crate) fn cli() -> Result<(), Box<dyn std::error::Error>> {
                     .send()
                     .await?
             }
+            DispatchCli::GetSessionBackend { bot } => {
+                let id = resolve_bot_id(&client, &origin, &token, &bot).await?;
+                let url = bot_session_backend_url(&origin, &id)?;
+                client.get(url).bearer_auth(&token).send().await?
+            }
+            DispatchCli::SetSessionBackend {
+                bot,
+                backend,
+                strict,
+            } => {
+                let id = resolve_bot_id(&client, &origin, &token, &bot).await?;
+                let url = bot_session_backend_url(&origin, &id)?;
+                client
+                    .post(url)
+                    .header(reqwest::header::ORIGIN, &origin)
+                    .header(reqwest::header::CONTENT_TYPE, "application/json")
+                    .bearer_auth(&token)
+                    .body(
+                        serde_json::json!({ "session_backend": backend, "strict": strict })
+                            .to_string(),
+                    )
+                    .send()
+                    .await?
+            }
+            DispatchCli::GetProjectTransport { project_id } => {
+                client
+                    .get(format!("{origin}/api/projects/{project_id}/transport"))
+                    .bearer_auth(&token)
+                    .send()
+                    .await?
+            }
+            DispatchCli::SetProjectTransport {
+                project_id,
+                transport,
+            } => {
+                client
+                    .post(format!("{origin}/api/projects/{project_id}/transport"))
+                    .header(reqwest::header::ORIGIN, &origin)
+                    .header(reqwest::header::CONTENT_TYPE, "application/json")
+                    .bearer_auth(&token)
+                    .body(serde_json::json!({ "project_transport": transport }).to_string())
+                    .send()
+                    .await?
+            }
         };
         let status = response.status();
         let bytes = response.bytes().await?;
@@ -303,8 +409,8 @@ pub(crate) fn cli() -> Result<(), Box<dyn std::error::Error>> {
 /// Fence prior-epoch attempts synchronously at startup and spawn the periodic
 /// reconciler for expired cutoffs and late reply-receipt ACKs.
 /// Fails closed if startup epoch fencing fails so the workspace never runs unfenced.
-pub(crate) fn start_reconciling(history: crate::history::History) -> rusqlite::Result<()> {
-    init_startup(&history, crate::history::now())?;
+pub(crate) fn start_reconciling(history: crate::history::History) -> rusqlite::Result<i64> {
+    let (epoch, _) = init_startup(&history, crate::history::now())?;
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(RECONCILE_INTERVAL);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -318,7 +424,7 @@ pub(crate) fn start_reconciling(history: crate::history::History) -> rusqlite::R
             .await;
         }
     });
-    Ok(())
+    Ok(epoch)
 }
 
 #[cfg(test)]
@@ -450,6 +556,42 @@ mod tests {
         }
         assert!(parse_cli_args(&s(&["transport", "jarvis", "invalid"])).is_err());
         assert!(parse_cli_args(&s(&["status", "extra"])).is_err());
+        assert_eq!(
+            parse_cli_args(&s(&["session-backend", "jarvis"])).unwrap(),
+            DispatchCli::GetSessionBackend {
+                bot: "jarvis".into()
+            }
+        );
+        assert_eq!(
+            parse_cli_args(&s(&["session-backend", "jarvis", "holder"])).unwrap(),
+            DispatchCli::SetSessionBackend {
+                bot: "jarvis".into(),
+                backend: "holder".into(),
+                strict: false
+            }
+        );
+        assert_eq!(
+            parse_cli_args(&s(&["session-backend", "jarvis", "holder", "--strict"])).unwrap(),
+            DispatchCli::SetSessionBackend {
+                bot: "jarvis".into(),
+                backend: "holder".into(),
+                strict: true
+            }
+        );
+        assert!(parse_cli_args(&s(&["session-backend", "jarvis", "core", "--strict"])).is_err());
+        assert!(parse_cli_args(&s(&["session-backend", "jarvis", "bogus"])).is_err());
+        assert_eq!(
+            parse_cli_args(&s(&["project-transport", "42"])).unwrap(),
+            DispatchCli::GetProjectTransport { project_id: 42 }
+        );
+        assert_eq!(
+            parse_cli_args(&s(&["project-transport", "42", "local"])).unwrap(),
+            DispatchCli::SetProjectTransport {
+                project_id: 42,
+                transport: "local".into()
+            }
+        );
+        assert!(parse_cli_args(&s(&["project-transport", "42", "invalid"])).is_err());
     }
 
     #[test]
