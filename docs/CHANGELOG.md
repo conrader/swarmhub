@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.8.246 (build 280)
+
+- Adds the upgrade-surviving session holder daemon and opt-in `HolderBackend` canary in the workspace server (`swarmhub-herdr`), keeping PTY sessions alive across server restarts and upgrades with authenticated Unix-socket control, ring-buffered terminal replay, WebSocket attach, local `ProjectTransport` parity, and a 20-upgrade/5-rollback soak test suite.
+- Fixes `HerdrBotMessagesTests` to parse the `after` query parameter independent of URL query parameter ordering.
+- Pairs with workspace server 0.2.151.
+
 ## 0.8.245 (build 279)
 
 - Fixes a workspace bot-sync deadlock where a stale revisioned registration targeting a server-removed bot returned HTTP 422 and blocked team synchronization: the workspace server now consistently returns `Refused::Removed` for any revisioned update to a removed bot instead of failing the batch on missing required fields.
