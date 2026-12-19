@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.8.245 (build 279)
+
+- Fixes a workspace bot-sync deadlock where a stale revisioned registration targeting a server-removed bot returned HTTP 422 and blocked team synchronization: the workspace server now consistently returns `Refused::Removed` for any revisioned update to a removed bot instead of failing the batch on missing required fields.
+- Updates macOS team sync to read the server bot directory on cold launch, apply partial write responses and removed-bot conflicts even when a later registration batch fails, and keep history import and sidebar layout sync running in `syncTeam` rather than starving on registration errors.
+- Pairs with workspace server 0.2.150.
+
 ## 0.8.244 (build 278)
 
 - Adds WhatsApp-style outgoing message receipts (`✓` sent, `✓✓` delivered, blue `✓✓` read) and unread-bubble coalescing to macOS desktop chat, keeping the composer live while messages are queued or burst-held and cleanly coalescing consecutive unread outgoing bubbles with preserved selection, copy, and attachment rendering.
