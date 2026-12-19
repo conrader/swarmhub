@@ -1120,7 +1120,11 @@ pub(crate) fn approval_query(
                     obj.entry("title".to_owned()).or_insert_with(|| json!(title));
                 }
                 if let Some(kind) = raw_kind {
-                    obj.entry("kind".to_owned()).or_insert_with(|| json!(kind));
+                    if kind.eq_ignore_ascii_case("execute") {
+                        obj.insert("kind".to_owned(), json!(kind));
+                    } else {
+                        obj.entry("kind".to_owned()).or_insert_with(|| json!(kind));
+                    }
                 }
             }
             Some((Provider::AntigravityTool, tool, cwd, input))
@@ -1930,21 +1934,30 @@ fn effective_acp_policy(
     key: &str,
     base: AcpApprovalPolicy,
 ) -> AcpApprovalPolicy {
-    let settings = crate::bot_agent_settings::for_launch(db, key).ok();
-    let every_tool =
-        base.every_tool || settings.as_ref().is_some_and(|s| s.review_every_tool);
-    let auto_mode =
-        base.auto_mode && !every_tool && settings.as_ref().is_none_or(|s| s.auto_mode);
-    let command_reviewer_enabled = base.command_reviewer_enabled
-        || settings.as_ref().is_some_and(|s| {
-            s.command_reviewer != crate::command_reviewer::Model::Off
-                || s.reviewer_bot_id.is_some()
-        });
-    AcpApprovalPolicy {
-        auto_mode,
-        every_tool,
-        only_swarmhub_mcp_servers: base.only_swarmhub_mcp_servers,
-        command_reviewer_enabled,
+    match crate::bot_agent_settings::for_launch(db, key) {
+        Ok(settings) => {
+            let every_tool = base.every_tool || settings.review_every_tool;
+            let auto_mode = base.auto_mode && !every_tool && settings.auto_mode;
+            let command_reviewer_enabled = base.command_reviewer_enabled
+                || settings.command_reviewer != crate::command_reviewer::Model::Off
+                || settings.reviewer_bot_id.is_some();
+            AcpApprovalPolicy {
+                auto_mode,
+                every_tool,
+                only_swarmhub_mcp_servers: base.only_swarmhub_mcp_servers,
+                command_reviewer_enabled,
+            }
+        }
+        Err(err) => {
+            eprintln!("SwarmHub could not load bot settings for ACP policy ({key}): {err}");
+            // Fail closed on DB / lookup error: disable auto_mode and require approval.
+            AcpApprovalPolicy {
+                auto_mode: false,
+                every_tool: true,
+                only_swarmhub_mcp_servers: base.only_swarmhub_mcp_servers,
+                command_reviewer_enabled: true,
+            }
+        }
     }
 }
 
@@ -5394,6 +5407,95 @@ mod tests {
             let eff = effective_acp_policy(&db, &launch_key, auto_policy);
             assert!(!eff.auto_mode && !eff.every_tool);
         }
+    }
+
+    #[test]
+    fn effective_acp_policy_fails_closed_on_db_error() {
+        let bad_db = rusqlite::Connection::open_in_memory().unwrap();
+        let auto_policy = AcpApprovalPolicy {
+            auto_mode: true,
+            every_tool: false,
+            only_swarmhub_mcp_servers: true,
+            command_reviewer_enabled: false,
+        };
+        let eff = effective_acp_policy(&bad_db, "launch-1", auto_policy);
+        assert!(!eff.auto_mode);
+        assert!(eff.every_tool);
+        assert!(eff.command_reviewer_enabled);
+    }
+
+    #[tokio::test]
+    async fn acp_execute_kind_with_arbitrary_title_aligns_across_rpc_boundary() {
+        use std::io::{Read, Write};
+        let frame = json!({
+            "jsonrpc": "2.0",
+            "id": 99,
+            "method": "session/request_permission",
+            "params": {
+                "options": [
+                    {"optionId": "once-1", "kind": "allow_once"},
+                    {"optionId": "deny-1", "kind": "reject_once"}
+                ],
+                "toolCall": {
+                    "title": "Custom Step",
+                    "kind": "execute",
+                    "rawInput": {"target": "prod", "kind": "other"}
+                }
+            }
+        });
+        let (_provider, tool, _cwd, input) = approval_query(Protocol::Acp, &frame).unwrap();
+        assert_eq!(tool, "Custom_Step");
+        assert!(is_acp_command_tool(&frame, &tool, &input));
+
+        let reviewer_policy = AcpApprovalPolicy {
+            auto_mode: true,
+            every_tool: false,
+            only_swarmhub_mcp_servers: true,
+            command_reviewer_enabled: true,
+        };
+        assert!(!should_auto_approve_acp_request(
+            Protocol::Acp,
+            &frame,
+            &tool,
+            &input,
+            reviewer_policy
+        ));
+
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("approvals.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        let captured = std::sync::Arc::new(std::sync::Mutex::new(None::<Value>));
+        let cap_bg = captured.clone();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut len = [0u8; 4];
+            stream.read_exact(&mut len).unwrap();
+            let mut buf = vec![0u8; u32::from_le_bytes(len) as usize];
+            stream.read_exact(&mut buf).unwrap();
+            *cap_bg.lock().unwrap() = Some(serde_json::from_slice(&buf).unwrap());
+            stream.write_all(&[b'D']).unwrap();
+        });
+
+        let reply = respond_request_with_acp_policy(
+            Protocol::Acp,
+            "launch-1",
+            &frame,
+            Some(&sock),
+            reviewer_policy,
+        )
+        .await;
+        server.join().unwrap();
+        assert_eq!(
+            reply,
+            json!({"jsonrpc": "2.0", "id": 99, "result": {"outcome": {"outcome": "selected", "optionId": "deny-1"}}})
+        );
+
+        let req = captured.lock().unwrap().take().unwrap();
+        assert_eq!(req["provider"], "antigravity_acp");
+        let req_tool = req["tool"].as_str().unwrap();
+        let req_input = req["input"].to_string();
+        assert!(crate::approvals::is_antigravity_command_tool(req_tool, &req_input));
+        assert!(!crate::approvals::is_verified_antigravity_shell_tool(req_tool));
     }
 
     #[tokio::test]

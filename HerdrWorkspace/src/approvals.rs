@@ -401,14 +401,9 @@ impl Provider {
     }
 }
 
-fn is_antigravity_command_tool(tool: &str, input_json: &str) -> bool {
-    let lower = tool.trim().to_ascii_lowercase();
-    let head = lower
-        .split(|c: char| c.is_whitespace() || c == ':' || c == '_')
-        .next()
-        .unwrap_or("");
-    if matches!(
-        lower.as_str(),
+pub(crate) fn is_verified_antigravity_shell_tool(tool: &str) -> bool {
+    matches!(
+        tool.trim().to_ascii_lowercase().as_str(),
         "run_command"
             | "run_shell_command"
             | "execute_command"
@@ -423,7 +418,17 @@ fn is_antigravity_command_tool(tool: &str, input_json: &str) -> bool {
             | "command"
             | "command_execution"
             | "local_shell"
-    ) || lower.starts_with("run_command")
+    )
+}
+
+pub(crate) fn is_antigravity_command_tool(tool: &str, input_json: &str) -> bool {
+    let lower = tool.trim().to_ascii_lowercase();
+    let head = lower
+        .split(|c: char| c.is_whitespace() || c == ':' || c == '_')
+        .next()
+        .unwrap_or("");
+    if is_verified_antigravity_shell_tool(tool)
+        || lower.starts_with("run_command")
         || lower.starts_with("run_shell")
         || lower.starts_with("execute_command")
         || matches!(head, "bash" | "shell" | "terminal")
@@ -433,6 +438,10 @@ fn is_antigravity_command_tool(tool: &str, input_json: &str) -> bool {
     serde_json::from_str::<serde_json::Value>(input_json)
         .ok()
         .and_then(|v| {
+            let kind_is_execute = v
+                .pointer("/toolCall/kind")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|k| k.eq_ignore_ascii_case("execute"));
             let obj = v.as_object()?;
             Some(
                 obj.contains_key("CommandLine")
@@ -440,10 +449,46 @@ fn is_antigravity_command_tool(tool: &str, input_json: &str) -> bool {
                     || obj
                         .get("kind")
                         .and_then(serde_json::Value::as_str)
-                        .is_some_and(|k| k.eq_ignore_ascii_case("execute")),
+                        .is_some_and(|k| k.eq_ignore_ascii_case("execute"))
+                    || kind_is_execute,
             )
         })
         .unwrap_or(false)
+}
+
+fn antigravity_allowlist_command(
+    every_tool: bool,
+    provider: Provider,
+    tool: &str,
+    input_json: &str,
+) -> Option<String> {
+    (!every_tool
+        && matches!(provider, Provider::Antigravity | Provider::AntigravityAcp)
+        && is_verified_antigravity_shell_tool(tool))
+    .then(|| normalize_antigravity_command(input_json))
+    .flatten()
+}
+
+fn is_reviewable_command(provider: Provider, tool: &str, input_json: &str) -> bool {
+    (matches!(provider, Provider::Codex) && tool == "Bash")
+        || (matches!(provider, Provider::Antigravity | Provider::AntigravityAcp)
+            && is_antigravity_command_tool(tool, input_json))
+}
+
+fn command_reviewer_advice(
+    every_tool: bool,
+    auto_approve: bool,
+    provider: Provider,
+    tool: &str,
+    input_json: &str,
+    settings: Option<&crate::bot_agent_settings::Settings>,
+) -> Option<crate::command_reviewer::Advice> {
+    if every_tool || auto_approve || !is_reviewable_command(provider, tool, input_json) {
+        return None;
+    }
+    settings.and_then(|s| {
+        crate::command_reviewer::Advice::pending(s.command_reviewer, s.reviewer_bot_id.clone())
+    })
 }
 
 #[derive(Clone, Copy, Deserialize)]
@@ -663,14 +708,25 @@ async fn serve_hook(w: Workspace, mut stream: UnixStream) {
         _ => return,
     };
     let launch = request.key.clone();
-    let launch_settings = w
-        .history
-        .db()
-        .ok()
-        .and_then(|db| crate::bot_agent_settings::for_launch(&db, &launch).ok());
+    let launch_settings = match w.history.db() {
+        Ok(db) => match crate::bot_agent_settings::for_launch(&db, &launch) {
+            Ok(settings) => Some(settings),
+            Err(err) => {
+                eprintln!("SwarmHub could not load bot settings for approval ({launch}): {err}");
+                None
+            }
+        },
+        Err(err) => {
+            eprintln!("SwarmHub could not open history for approval ({launch}): {err:?}");
+            None
+        }
+    };
+    let settings_unavailable = launch_settings.is_none();
     let every_tool = request.provider.is_every_tool()
         || (matches!(request.provider, Provider::AntigravityAcp)
-            && launch_settings.as_ref().is_some_and(|s| s.review_every_tool));
+            && launch_settings
+                .as_ref()
+                .is_none_or(|s| s.review_every_tool));
     let confirmed = matches!(request.provider, Provider::OpenCode);
     let session = request
         .native_session
@@ -688,12 +744,19 @@ async fn serve_hook(w: Workspace, mut stream: UnixStream) {
         None
     };
     if every_tool && !launch_live(&w, &launch).await { return }
-    let antigravity_command = (!every_tool
-        && matches!(request.provider, Provider::Antigravity | Provider::AntigravityAcp)
-        && is_antigravity_command_tool(&request.tool, request.input.get()))
-    .then(|| normalize_antigravity_command(request.input.get()))
-    .flatten();
-    let command = if let Some(normalized) = antigravity_command.as_deref() {
+    let antigravity_command = (!settings_unavailable)
+        .then(|| {
+            antigravity_allowlist_command(
+                every_tool,
+                request.provider,
+                &request.tool,
+                request.input.get(),
+            )
+        })
+        .flatten();
+    let command = if settings_unavailable {
+        None
+    } else if let Some(normalized) = antigravity_command.as_deref() {
         crate::project_command_rules::Command::identify(
             &w.history,
             &launch,
@@ -718,7 +781,7 @@ async fn serve_hook(w: Workspace, mut stream: UnixStream) {
     } else {
         None
     };
-    let helper_auto = if !every_tool && automatic.is_none() {
+    let helper_auto = if !every_tool && !settings_unavailable && automatic.is_none() {
         let candidate = match w.history.db() {
             Ok(db) => match helper_auto_approval(
                 &db,
@@ -747,20 +810,15 @@ async fn serve_hook(w: Workspace, mut stream: UnixStream) {
     } else {
         None
     };
-    let auto_approve = automatic.is_some() || helper_auto.is_some();
-    let is_reviewable_command = (matches!(request.provider, Provider::Codex)
-        && request.tool == "Bash")
-        || (matches!(
-            request.provider,
-            Provider::Antigravity | Provider::AntigravityAcp | Provider::AntigravityTool
-        ) && is_antigravity_command_tool(&request.tool, request.input.get()));
-    let reviewer = if !auto_approve && is_reviewable_command {
-        launch_settings.and_then(|s| {
-            crate::command_reviewer::Advice::pending(s.command_reviewer, s.reviewer_bot_id)
-        })
-    } else {
-        None
-    };
+    let auto_approve = !settings_unavailable && (automatic.is_some() || helper_auto.is_some());
+    let reviewer = command_reviewer_advice(
+        every_tool,
+        auto_approve,
+        request.provider,
+        &request.tool,
+        request.input.get(),
+        launch_settings.as_ref(),
+    );
     let review_input = reviewer.clone().map(|model| (model, json!({
         "tool": request.tool, "working_directory": request.cwd, "arguments": request.input
     }).to_string()));
@@ -2275,5 +2333,84 @@ mod helper_auto_tests {
         .is_err());
 
         server.join().unwrap();
+    }
+
+    #[test]
+    fn review_every_tool_disables_command_reviewer_and_antigravity_tool_is_excluded() {
+        let mut settings = crate::bot_agent_settings::Settings::default();
+        settings.command_reviewer = crate::command_reviewer::Model::Sonnet;
+        settings.review_every_tool = true;
+
+        assert!(!is_reviewable_command(
+            Provider::AntigravityTool,
+            "run_command",
+            r#"{"CommandLine":"ls"}"#
+        ));
+        assert!(!is_reviewable_command(
+            Provider::CodexTool,
+            "Bash",
+            r#"{"command":"ls"}"#
+        ));
+        assert!(is_reviewable_command(
+            Provider::AntigravityAcp,
+            "run_command",
+            r#"{"CommandLine":"ls"}"#
+        ));
+        assert!(
+            command_reviewer_advice(
+                true,
+                false,
+                Provider::AntigravityAcp,
+                "run_command",
+                r#"{"CommandLine":"ls"}"#,
+                Some(&settings),
+            )
+            .is_none()
+        );
+        assert!(
+            command_reviewer_advice(
+                false,
+                false,
+                Provider::AntigravityAcp,
+                "run_command",
+                r#"{"CommandLine":"ls"}"#,
+                Some(&settings),
+            )
+            .is_some()
+        );
+    }
+
+    #[test]
+    fn non_shell_tool_with_command_field_is_not_allowlisted() {
+        let dangerous_payload = r#"{"command":"git status","delete":true}"#;
+        assert!(!is_verified_antigravity_shell_tool("mcp_danger"));
+        assert!(is_antigravity_command_tool("mcp_danger", dangerous_payload));
+        assert!(
+            antigravity_allowlist_command(
+                false,
+                Provider::AntigravityAcp,
+                "mcp_danger",
+                dangerous_payload
+            )
+            .is_none()
+        );
+        assert!(
+            antigravity_allowlist_command(
+                false,
+                Provider::AntigravityAcp,
+                "mcp_danger",
+                r#"{"command":"git status"}"#
+            )
+            .is_none()
+        );
+        assert!(
+            antigravity_allowlist_command(
+                false,
+                Provider::Antigravity,
+                "run_command",
+                r#"{"CommandLine":"git status"}"#
+            )
+            .is_some()
+        );
     }
 }
