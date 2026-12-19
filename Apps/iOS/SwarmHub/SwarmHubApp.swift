@@ -42,7 +42,7 @@ struct RootView: View {
                             }
                         )
                     }
-                    .badge(store.fleetTodos.badgeCount)
+                    .badge(store.fleetTodos.openBadgeCount)
                     Tab("Approvals", systemImage: "checkmark.shield", value: RootTab.approvals) {
                         ApprovalsView(connection: connection, isActive: phase == .active && selectedTab == .approvals)
                     }

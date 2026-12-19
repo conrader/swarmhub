@@ -2257,13 +2257,14 @@ import SwiftUI
         }
     }
 
-    func closePromise(_ promise: FleetTodosSnapshot.Promise, in connection: UUID) async {
+    func updateTodo(_ todo: FleetBotTodo, status: String, in connection: UUID) async {
         guard let api = api(for: connection) else { return }
         do {
-            try await api.closePromise(botID: promise.botId, promiseID: promise.id, state: "done")
+            let envelope = try await api.updateTodo(botID: todo.botID, todoID: todo.id, status: status)
             guard connection == connectionID else { return }
-            fleetTodos.promises.removeAll { $0.id == promise.id && $0.botId == promise.botId }
+            fleetTodos.applyTodoUpdate(envelope.todo, unblocked: envelope.unblocked ?? [])
             if fleetTodosProblem != nil { fleetTodosProblem = nil }
+            await refreshFleetTodos(in: connection)
         } catch {
             guard connection == connectionID else { return }
             fleetTodosProblem = error.localizedDescription

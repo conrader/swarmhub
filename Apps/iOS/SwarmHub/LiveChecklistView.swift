@@ -70,7 +70,7 @@ struct LiveChecklistView: View {
     }
 }
 
-/// Single step row with SF Symbol status indicator, shared by `LiveChecklistView` and `FleetTodosView`.
+/// Single step row with SF Symbol status indicator for `LiveChecklistView`.
 struct TodoStepRow: View, Equatable {
     let step: TodoStep
 

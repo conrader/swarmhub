@@ -103,6 +103,11 @@ struct WorkspaceAPI: Sendable {
         return try await send(request(path, method: "POST", body: body, timeout: timeout), as: type)
     }
 
+    func patch<T: Decodable>(_ path: String, json: Any, timeout: TimeInterval = 20, as type: T.Type = T.self) async throws -> T {
+        let body = try JSONSerialization.data(withJSONObject: json, options: [.fragmentsAllowed])
+        return try await send(request(path, method: "PATCH", body: body, timeout: timeout), as: type)
+    }
+
     private struct ErrorBody: Decodable {
         let error: String
         let kind: String?
@@ -399,8 +404,24 @@ struct WorkspaceAPI: Sendable {
         let _: Empty = try await post("/api/bots/\(Self.segment(bot))/mission/\(action)", json: [String: String]())
     }
 
-    func closePromise(botID: String, promiseID: Int, state: String = "done") async throws {
-        let _: Empty = try await post("/api/bots/\(Self.segment(botID))/promises/\(promiseID)/close", json: ["state": state])
+    /// Transitions a tracked bot todo (`PATCH /api/bots/{id}/todos/{todo_id}`).
+    func updateTodo(
+        botID: String,
+        todoID: Int,
+        status: String,
+        detail: String? = nil,
+        eta: String? = nil,
+        force: Bool? = nil
+    ) async throws -> BotTodoEnvelope {
+        var body: [String: Any] = ["status": status]
+        if let force { body["force"] = force }
+        if let detail = detail?.trimmingCharacters(in: .whitespacesAndNewlines), !detail.isEmpty {
+            body["detail"] = detail
+        }
+        if let eta = eta?.trimmingCharacters(in: .whitespacesAndNewlines), !eta.isEmpty {
+            body["eta"] = eta
+        }
+        return try await patch("/api/bots/\(Self.segment(botID))/todos/\(todoID)", json: body)
     }
 
     enum InterruptOutcome: String, Sendable, Equatable {

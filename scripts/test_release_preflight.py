@@ -297,6 +297,43 @@ chmod +x "$target/swarmhub-herdr"
             self.assertIn("SKIP  image: " , out)
             self.assertIn(says, out)
 
+    def test_ios_gate_runs_when_sdk_is_present_and_skips_when_absent_or_skipped(self):
+        (self.root / "Apps/iOS/SwarmHub.xcodeproj").mkdir(parents=True)
+        (self.root / "Apps/iOS/SwarmHub.xcodeproj/project.pbxproj").write_text("// stub\n")
+        self.commit()
+        self.fake("uname", 'echo Darwin\n')
+        self.fake("xcrun", 'echo "/Applications/Xcode.app/Contents/Developer/Platforms/iPhoneSimulator.platform/Developer/SDKs/iPhoneSimulator.sdk"\n')
+        self.fake("xcodebuild", 'printf "%s\\n" "$*" > "$HOME/xcodebuild-args"; exit 0\n')
+
+        code, failures, out = self.run_preflight(SWARMHUB_PREFLIGHT_SKIP="scripts,resources,swift,cargo")
+        self.assertEqual((code, failures), (0, []), out)
+        self.assertIn("ok    ios: xcodebuild build-for-testing (iOS Simulator)", out)
+        self.assertRegex(out, r"timing: checks=\d+s ios=\d+s total=\d+s")
+        args = (Path(self.scratch.name) / "xcodebuild-args").read_text()
+        self.assertIn("-scheme SwarmHub", args)
+        self.assertIn("generic/platform=iOS Simulator", args)
+        self.assertIn("build-for-testing", args)
+
+        # Skip via SWARMHUB_PREFLIGHT_SKIP=ios
+        code, failures, out = self.run_preflight(SWARMHUB_PREFLIGHT_SKIP="scripts,resources,swift,cargo,ios")
+        self.assertEqual((code, failures), (0, []), out)
+        self.assertIn("SKIP  ios: left out by SWARMHUB_PREFLIGHT_SKIP", out)
+
+        # Skip cleanly when iOS Simulator SDK is absent (e.g. CommandLineTools-only Mac)
+        self.fake("xcrun", "exit 1\n")
+        code, failures, out = self.run_preflight(SWARMHUB_PREFLIGHT_SKIP="scripts,resources,swift,cargo")
+        self.assertEqual((code, failures), (0, []), out)
+        self.assertIn("SKIP  ios: Xcode iOS Simulator SDK is not installed here.", out)
+
+        # Report failure cleanly when xcodebuild fails
+        self.fake("xcrun", 'echo "/SDK"\n')
+        self.fake("xcodebuild", "echo 'Apps/iOS/SwarmHub/FleetTodosView.swift:12:5: error: cannot find foo in scope'; exit 65\n")
+        code, failures, out = self.run_preflight(SWARMHUB_PREFLIGHT_SKIP="scripts,resources,swift,cargo")
+        self.assertEqual(code, 1, out)
+        self.assertEqual(failures, [
+            "FAIL  ios: xcodebuild build-for-testing failed: Apps/iOS/SwarmHub/FleetTodosView.swift:12:5: error: cannot find foo in scope"
+        ], out)
+
 
 if __name__ == "__main__":
     unittest.main()

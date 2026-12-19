@@ -62,13 +62,6 @@ extension AppStore {
         }
     }
 
-    /// Marks an open promise done on `server` and refreshes its fleet todos snapshot.
-    func closePromise(_ promise: FleetPromiseTodo, on server: HerdrServer) async throws {
-        let client = try herdrClient(for: server)
-        try await client.closePromise(botID: promise.botID, promiseID: promise.id, state: "done")
-        _ = await refreshFleetTodos(for: server, afterMutation: true)
-    }
-
     /// Creates a queued (or in_progress) todo for `botID` on `server` with zero LLM tokens and refreshes the snapshot.
     @discardableResult
     func createTodo(
