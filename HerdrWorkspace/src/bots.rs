@@ -1242,6 +1242,12 @@ pub(crate) fn launch_dynamic_note(
         }
         note.push_str(&wa_hint);
     }
+    if let Some(ep_hint) = crate::episodic_memory::prompt_note_for_bot(&bot) {
+        if !note.is_empty() {
+            note.push('\n');
+        }
+        note.push_str(ep_hint);
+    }
     if let Some(mem) = memory::compact_for_launch(&db, &bot.id)? {
         if !note.is_empty() {
             note.push_str("\n\n");

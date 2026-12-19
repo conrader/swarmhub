@@ -184,6 +184,7 @@ pub(crate) enum Ask {
     Playbook { scope: Option<String>, command: super::playbooks::Command },
     DeliveryRead { id: i64 },
     ProjectNote { command: crate::project_notes::Command },
+    MemorySearch { command: crate::episodic_memory::SearchCommand },
     Gcal { command: Box<crate::gcal_integration::GcalCommand> },
     Gdrive { command: crate::gdrive_integration::Command },
     Whatsapp { command: crate::whatsapp_integration::Command },

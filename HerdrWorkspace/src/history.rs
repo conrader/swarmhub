@@ -1916,6 +1916,7 @@ pub(crate) fn migrations() -> &'static [&'static str] {
         include_str!("migrate-note-events-telemetry.sql"),
         include_str!("migrate-note-fts-polish-frontmatter.sql"),
         include_str!("migrate-dispatch-telemetry.sql"),
+        include_str!("migrate-bot-episodic-memory.sql"),
     ]
 }
 
@@ -2234,6 +2235,7 @@ pub fn publish_thread_answer(
         let _ = record_reply_boundary_on(&db, id, task);
         let _ = clear_active_task_up_to_on(&db, launch, task);
         crate::bots::circuit_breaker::threaded_reply(&db, launch, task, at, id, text);
+        let _ = crate::episodic_memory::ingest::ingest_journal_reply_by_id(&db, id);
         crate::live_reply::notify_reply(path, launch);
         crate::bots::desk::kick();
     }
@@ -2927,6 +2929,7 @@ fn publish_reply_with_links(
             [launch_key],
         )?;
         let _ = crate::bots::todos::on_helper_replied(db, launch_key, clean_text, reply_at);
+        let _ = crate::episodic_memory::ingest::ingest_journal_reply_by_id(db, reply_id);
         return Ok((true, Some(reply_id)));
     }
     let replay: Option<(i64, Option<i64>)> = match event_key {
@@ -2954,6 +2957,13 @@ fn publish_reply_with_links(
         .map(|bound| existing_after_id.map_or(bound, |after_id| bound.min(after_id)));
         if let Some(bound) = bound {
             clear_active_task_up_to_on(db, launch_key, bound)?;
+        }
+        if !clean_text.trim().is_empty()
+            && !matches!(source, crate::helpers::STOPPED_SOURCE | crate::helpers::CLOSED_SOURCE)
+        {
+            // Idempotent via `source_journal_id` UNIQUE index; guarantees replies committed via
+            // replay/dedup paths are never missed without double-ingesting.
+            let _ = crate::episodic_memory::ingest::ingest_journal_reply_by_id(db, existing_reply_id);
         }
     }
     Ok((replay.is_some(), None))

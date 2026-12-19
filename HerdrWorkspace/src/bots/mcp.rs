@@ -46,7 +46,7 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
             Ok(message) => handle_message_with_caps_resolver(
                 &message,
                 tools_enabled,
-                &|| session_gmail_caps(launch_key.as_deref()),
+                &|| session_tool_caps(launch_key.as_deref()),
                 &dispatch,
             ),
             Err(_) => Some(rpc_error(Value::Null, -32700, "Parse error: expected a JSON-RPC 2.0 object.")),
@@ -163,18 +163,21 @@ fn has_launch_key(key: Option<&str>) -> bool {
     key.is_some_and(|key| !key.is_empty())
 }
 
-fn session_gmail_caps(launch_key: Option<&str>) -> (bool, bool) {
+fn session_tool_caps(launch_key: Option<&str>) -> (bool, bool, bool) {
     let Some(launch) = launch_key.filter(|k| !k.is_empty()) else {
-        return (false, false);
+        return (false, false, false);
     };
+    let episodic_remote = crate::episodic_memory::is_feature_enabled();
     let Some(path) = std::env::var_os("SWARMHUB_JOURNAL").filter(|p| !p.is_empty()) else {
         // Remote spool sessions without local DB access rely on server-side grant enforcement.
-        return (true, true);
+        return (true, true, episodic_remote);
     };
     let Ok(db) = crate::history::connection(std::path::Path::new(&path)) else {
-        return (true, true);
+        return (true, true, episodic_remote);
     };
-    crate::gmail_integration::gmail_mcp_caps_for_launch(&db, launch)
+    let (gmail_read, gmail_send) = crate::gmail_integration::gmail_mcp_caps_for_launch(&db, launch);
+    let episodic = crate::episodic_memory::mcp_enabled_for_launch(&db, launch);
+    (gmail_read, gmail_send, episodic)
 }
 
 /// Handles one parsed JSON-RPC 2.0 message. Returns `None` for notifications (no `id`).
@@ -198,7 +201,7 @@ pub(super) fn handle_message_with_gmail_caps(
     handle_message_with_caps_resolver(
         message,
         tools_enabled,
-        &|| (include_gmail_read, include_gmail_send),
+        &|| (include_gmail_read, include_gmail_send, true),
         exec,
     )
 }
@@ -206,7 +209,7 @@ pub(super) fn handle_message_with_gmail_caps(
 fn handle_message_with_caps_resolver(
     message: &Value,
     tools_enabled: bool,
-    gmail_caps: &dyn Fn() -> (bool, bool),
+    tool_caps: &dyn Fn() -> (bool, bool, bool),
     exec: &dyn Fn(Action) -> Result<String, String>,
 ) -> Option<Value> {
     let id = message.get("id").cloned();
@@ -244,10 +247,16 @@ fn handle_message_with_caps_resolver(
             rpc_result(id, tool_err("SwarmHub MCP tools require an enabled SwarmHub launch.".into()))
         }
         "tools/list" => {
-            let (include_gmail_read, include_gmail_send) = gmail_caps();
+            let (include_gmail_read, include_gmail_send, include_episodic_memory) = tool_caps();
             rpc_result(
                 id,
-                json!({ "tools": tool_definitions_for(include_gmail_read, include_gmail_send) }),
+                json!({
+                    "tools": tool_definitions_for(
+                        include_gmail_read,
+                        include_gmail_send,
+                        include_episodic_memory,
+                    )
+                }),
             )
         }
         "tools/call" => {
@@ -457,6 +466,9 @@ fn parse_tool_call(name: &str, args: &Value) -> Result<Action, String> {
         "note_search" | "note_get" | "note_propose" | "note_list" | "note_delta"
         | "note_context_pack" => cli::Ask::ProjectNote {
             command: crate::project_notes::Command::parse(name, args)?,
+        },
+        "memory_search" => cli::Ask::MemorySearch {
+            command: crate::episodic_memory::SearchCommand::parse_mcp(args)?,
         },
         "gcal_calendars" | "gcal_events" | "gcal_freebusy" | "gcal_create_event"
         | "gcal_update_event" | "gcal_delete_event" => cli::Ask::Gcal {
@@ -1261,7 +1273,11 @@ fn parse_tool_call(name: &str, args: &Value) -> Result<Action, String> {
     Ok(Action::Bot(ask))
 }
 
-fn tool_definitions_for(include_gmail_read: bool, include_gmail_send: bool) -> Value {
+fn tool_definitions_for(
+    include_gmail_read: bool,
+    include_gmail_send: bool,
+    include_episodic_memory: bool,
+) -> Value {
     let todo_reference =
         json!({"oneOf": [{"type": "string", "minLength": 1}, {"type": "integer", "minimum": 1}]});
     let mut tools = json!([
@@ -2262,6 +2278,12 @@ fn tool_definitions_for(include_gmail_read: bool, include_gmail_send: bool) -> V
         }
     ]);
     tools.as_array_mut().unwrap().extend(crate::project_notes::definitions());
+    if include_episodic_memory {
+        tools
+            .as_array_mut()
+            .unwrap()
+            .extend(crate::episodic_memory::mcp_definitions());
+    }
     tools.as_array_mut().unwrap().extend(crate::gcal_integration::mcp_definitions());
     tools.as_array_mut().unwrap().extend(crate::gdrive_integration::tool_definitions());
     tools.as_array_mut().unwrap().extend(crate::gmail_integration::mcp_definitions_for_caps(
@@ -2277,7 +2299,7 @@ fn tool_definitions_for(include_gmail_read: bool, include_gmail_send: bool) -> V
 
 #[cfg(test)]
 fn tool_definitions() -> Value {
-    tool_definitions_for(true, true)
+    tool_definitions_for(true, true, true)
 }
 
 #[cfg(test)]
@@ -2430,7 +2452,7 @@ mod tests {
         )
         .unwrap();
         let tools = listed["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 109);
+        assert_eq!(tools.len(), 110);
 
         let listed_draft_only = handle_message_with_gmail_caps(
             &json!({"jsonrpc":"2.0","id":22,"method":"tools/list"}),
@@ -2446,7 +2468,7 @@ mod tests {
             .iter()
             .map(|t| t["name"].as_str().unwrap())
             .collect();
-        assert_eq!(draft_names.len(), 104);
+        assert_eq!(draft_names.len(), 105);
         for omitted in ["gmail_search", "gmail_read", "gmail_thread", "gmail_wait_code", "gmail_send"] {
             assert!(!draft_names.contains(&omitted), "expected {omitted} omitted for draft_only");
         }
@@ -2465,7 +2487,7 @@ mod tests {
             .iter()
             .map(|t| t["name"].as_str().unwrap())
             .collect();
-        assert_eq!(send_only_names.len(), 105);
+        assert_eq!(send_only_names.len(), 106);
         assert!(send_only_names.contains(&"gmail_send"));
         for omitted in ["gmail_search", "gmail_read", "gmail_thread", "gmail_wait_code"] {
             assert!(!send_only_names.contains(&omitted), "expected {omitted} omitted for send_only");
@@ -2521,6 +2543,7 @@ mod tests {
             "note_list",
             "note_delta",
             "note_context_pack",
+            "memory_search",
             "bot_list",
             "inbox_list",
             "inbox_approve",
@@ -3360,7 +3383,7 @@ mod tests {
         let calls = AtomicUsize::new(0);
         let resolver = || {
             calls.fetch_add(1, Ordering::SeqCst);
-            (false, true)
+            (false, true, true)
         };
         let noop = |_: Action| Ok("ok".into());
 

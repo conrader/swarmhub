@@ -130,6 +130,7 @@ pub fn run(command: &OsStr) -> Result<(), Box<dyn std::error::Error>> {
         Some("helper") => crate::helpers::cli::run(),
         Some("project") => crate::projects::cli::run(),
         Some("notes") => crate::project_notes::cli(),
+        Some("memory") => crate::episodic_memory::cli(),
         Some("gcal") => crate::gcal_integration::cli(),
         Some("whatsapp") => crate::whatsapp_integration::cli(),
         Some("telegram") => crate::telegram_integration::cli(),
@@ -168,6 +169,7 @@ pub fn run(command: &OsStr) -> Result<(), Box<dyn std::error::Error>> {
             println!("{}", crate::helpers::cli::USAGE);
             println!("{}", crate::projects::cli::USAGE);
             println!("{}", crate::project_notes::CLI_USAGE);
+            println!("{}", crate::episodic_memory::CLI_USAGE);
             println!("{}", crate::gcal_integration::CLI_USAGE);
             println!("{}", crate::gdrive_integration::CLI_USAGE);
             println!("{}", crate::whatsapp_integration::CLI_USAGE);

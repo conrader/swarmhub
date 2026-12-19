@@ -1,7 +1,7 @@
 //! Project Library. Only approved revisions are inputs to retrieval. The operator uses the
 //! workspace bearer API. Bot commands run inside the desk's authenticated launch transaction.
-mod chunker;
-mod embedder;
+pub(crate) mod chunker;
+pub(crate) mod embedder;
 mod frontmatter;
 mod links;
 mod retrieval;

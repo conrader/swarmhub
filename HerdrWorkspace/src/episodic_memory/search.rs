@@ -1,0 +1,772 @@
+//! Caller-scoped hybrid retrieval (`memory_search`) combining FTS5 BM25 + `bge-m3` cosine
+//! similarity via RRF + 14-day recency decay, backed by a bounded `<= 32 MiB` global `f16` LRU
+//! vector cache (guaranteeing persistent RSS delta `<= +40 MiB` and zero cross-bot leakage).
+
+use super::{
+    CONFLICT_RULE, DEFAULT_VECTOR_CACHE_MAX_BYTES, SearchCommand, embed::ForegroundQueryGuard,
+    ingest,
+};
+use crate::{
+    history::History,
+    project_notes::embedder::{Embedder, f16_to_f32},
+};
+use chrono::{DateTime, Utc};
+use rusqlite::{Connection, params};
+use serde::Serialize;
+use std::{
+    collections::HashMap,
+    sync::{Mutex, OnceLock},
+    time::Instant,
+};
+
+const RRF_K: f64 = 60.0;
+const WEIGHT_FTS: f64 = 1.15;
+const WEIGHT_VEC: f64 = 1.0;
+const RECENCY_FLOOR: f64 = 0.35;
+const RECENCY_WEIGHT: f64 = 0.65;
+const RECENCY_HALF_LIFE_DAYS: f64 = 14.0;
+const MS_PER_DAY: f64 = 86_400_000.0;
+
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct VectorCoverage {
+    pub(crate) indexed: usize,
+    pub(crate) total: usize,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct SearchMeta {
+    pub(crate) layer: &'static str,
+    pub(crate) authority: &'static str,
+    pub(crate) conflict_rule: &'static str,
+    pub(crate) bot_id: String,
+    pub(crate) degraded: Vec<String>,
+    pub(crate) vector_coverage: VectorCoverage,
+    pub(crate) latency_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct SearchHit {
+    pub(crate) episode_id: i64,
+    pub(crate) kind: String,
+    pub(crate) created_at: String,
+    pub(crate) age: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) task_origin: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) source_journal_id: Option<i64>,
+    pub(crate) title: String,
+    pub(crate) snippet: String,
+    pub(crate) score: f64,
+    pub(crate) evidence: &'static str,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct SearchResponse {
+    pub(crate) hits: Vec<SearchHit>,
+    pub(crate) meta: SearchMeta,
+}
+
+/// Compact per-bot `f16` vector index (`2,048 B` per 1024-dim chunk — half the RAM of `f32`).
+#[derive(Debug, Clone)]
+pub(crate) struct BotVectorIndex {
+    dim: usize,
+    episode_ids: Vec<i64>,
+    /// Flat row-major IEEE-754 `f16` values (`episode_ids.len() * dim`).
+    f16_data: Vec<u16>,
+}
+
+impl BotVectorIndex {
+    pub(crate) fn byte_size(&self) -> usize {
+        self.episode_ids.len() * std::mem::size_of::<i64>()
+            + self.f16_data.len() * std::mem::size_of::<u16>()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn load(db: &Connection, bot_id: &str) -> rusqlite::Result<Self> {
+        Self::load_with_dim(db, bot_id, None)
+    }
+
+    pub(crate) fn load_for_dim(
+        db: &Connection,
+        bot_id: &str,
+        expected_dim: usize,
+    ) -> rusqlite::Result<Self> {
+        Self::load_with_dim(db, bot_id, Some(expected_dim))
+    }
+
+    fn load_with_dim(
+        db: &Connection,
+        bot_id: &str,
+        expected_dim: Option<usize>,
+    ) -> rusqlite::Result<Self> {
+        if expected_dim == Some(0) {
+            return Ok(Self {
+                dim: 0,
+                episode_ids: Vec::new(),
+                f16_data: Vec::new(),
+            });
+        }
+        let dim_sql = expected_dim.map(|d| d as i64);
+        let mut stmt = db.prepare_cached(
+            "SELECT c.episode_id, c.dim, c.vector
+             FROM bot_episode_chunks c
+             JOIN bot_episodes e ON e.id = c.episode_id
+             WHERE c.bot_id = ?1 AND e.bot_id = ?1
+               AND e.archived_ms IS NULL AND e.embed_state != 'skipped_secret'
+               AND (?2 IS NULL OR c.dim = ?2)
+             ORDER BY c.episode_id ASC, c.chunk_index ASC",
+        )?;
+        let rows = stmt.query_map(params![bot_id, dim_sql], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, i64>(1)?.max(0) as usize,
+                r.get::<_, Vec<u8>>(2)?,
+            ))
+        })?;
+        let mut dim: usize = expected_dim.unwrap_or(0);
+        let mut episode_ids = Vec::new();
+        let mut f16_data = Vec::new();
+        for row in rows {
+            let (ep_id, row_dim, blob) = row?;
+            if row_dim == 0 || blob.len() != row_dim * 2 {
+                continue;
+            }
+            if dim == 0 {
+                dim = row_dim;
+            } else if row_dim != dim {
+                continue;
+            }
+            episode_ids.push(ep_id);
+            f16_data.reserve(dim);
+            for chunk in blob.chunks_exact(2) {
+                f16_data.push(u16::from_le_bytes([chunk[0], chunk[1]]));
+            }
+        }
+        Ok(Self {
+            dim,
+            episode_ids,
+            f16_data,
+        })
+    }
+
+    /// Scans cosine similarity (dot product over unit-normalized vectors), returning max score per `episode_id`.
+    pub(crate) fn cosine_scores(&self, query: &[f32]) -> Vec<(i64, f32)> {
+        if self.dim == 0 || query.len() != self.dim || self.episode_ids.is_empty() {
+            return Vec::new();
+        }
+        let mut best: HashMap<i64, f32> = HashMap::new();
+        for (idx, &ep_id) in self.episode_ids.iter().enumerate() {
+            let start = idx * self.dim;
+            let row = &self.f16_data[start..start + self.dim];
+            let mut dot = 0.0f32;
+            for (&q, &h) in query.iter().zip(row.iter()) {
+                dot += q * f16_to_f32(h);
+            }
+            if dot.is_finite() {
+                best.entry(ep_id)
+                    .and_modify(|cur| {
+                        if dot > *cur {
+                            *cur = dot;
+                        }
+                    })
+                    .or_insert(dot);
+            }
+        }
+        let mut scored: Vec<(i64, f32)> = best.into_iter().collect();
+        scored.sort_by(|a, b| {
+            b.1.partial_cmp(&a.1)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| b.0.cmp(&a.0))
+        });
+        scored
+    }
+}
+
+/// Bounded global LRU vector cache (`<= 32 MiB` across all bots).
+pub(crate) struct BoundedVectorLru {
+    max_bytes: usize,
+    total_bytes: usize,
+    tick: u64,
+    generations: HashMap<String, u64>,
+    entries: HashMap<String, (u64, BotVectorIndex)>,
+}
+
+impl BoundedVectorLru {
+    pub(crate) fn new(max_bytes: usize) -> Self {
+        Self {
+            max_bytes,
+            total_bytes: 0,
+            tick: 0,
+            generations: HashMap::new(),
+            entries: HashMap::new(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn total_bytes(&self) -> usize {
+        self.total_bytes
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub(crate) fn generation(&self, bot_id: &str) -> u64 {
+        self.generations.get(bot_id).copied().unwrap_or(0)
+    }
+
+    pub(crate) fn get_for_dim(
+        &mut self,
+        bot_id: &str,
+        expected_dim: usize,
+    ) -> Option<BotVectorIndex> {
+        self.tick = self.tick.wrapping_add(1);
+        let t = self.tick;
+        if let Some((last_used, idx)) = self.entries.get_mut(bot_id)
+            && idx.dim == expected_dim
+        {
+            *last_used = t;
+            return Some(idx.clone());
+        }
+        None
+    }
+
+    pub(crate) fn put_if_generation(
+        &mut self,
+        bot_id: String,
+        expected_gen: u64,
+        index: BotVectorIndex,
+    ) -> bool {
+        if self.generation(&bot_id) != expected_gen {
+            return false;
+        }
+        self.put(bot_id, index);
+        true
+    }
+
+    pub(crate) fn put(&mut self, bot_id: String, index: BotVectorIndex) {
+        let size = index.byte_size();
+        if let Some((_, old)) = self.entries.remove(&bot_id) {
+            self.total_bytes = self.total_bytes.saturating_sub(old.byte_size());
+        }
+        // If a single bot exceeds the global RAM budget on its own, stream without retaining in RAM.
+        if size > self.max_bytes {
+            return;
+        }
+        while self.total_bytes + size > self.max_bytes {
+            let Some(victim) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, (used, _))| *used)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            if let Some((_, evicted)) = self.entries.remove(&victim) {
+                self.total_bytes = self.total_bytes.saturating_sub(evicted.byte_size());
+            }
+        }
+        self.tick = self.tick.wrapping_add(1);
+        self.total_bytes += size;
+        self.entries.insert(bot_id, (self.tick, index));
+    }
+
+    pub(crate) fn invalidate(&mut self, bot_id: &str) {
+        let generation = self.generations.entry(bot_id.to_owned()).or_insert(0);
+        *generation = generation.wrapping_add(1);
+        if let Some((_, old)) = self.entries.remove(bot_id) {
+            self.total_bytes = self.total_bytes.saturating_sub(old.byte_size());
+        }
+    }
+}
+
+fn global_vector_cache() -> &'static Mutex<BoundedVectorLru> {
+    static CACHE: OnceLock<Mutex<BoundedVectorLru>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(BoundedVectorLru::new(DEFAULT_VECTOR_CACHE_MAX_BYTES)))
+}
+
+pub(crate) fn invalidate_bot_cache(bot_id: &str) {
+    if let Ok(mut cache) = global_vector_cache().lock() {
+        cache.invalidate(bot_id);
+    }
+}
+
+fn get_or_load_bot_vectors(
+    db: &Connection,
+    bot_id: &str,
+    expected_dim: usize,
+) -> rusqlite::Result<BotVectorIndex> {
+    let observed_gen = if let Ok(mut cache) = global_vector_cache().lock() {
+        if let Some(hit) = cache.get_for_dim(bot_id, expected_dim) {
+            return Ok(hit);
+        }
+        Some(cache.generation(bot_id))
+    } else {
+        None
+    };
+    let loaded = BotVectorIndex::load_for_dim(db, bot_id, expected_dim)?;
+    if let Some(generation) = observed_gen
+        && let Ok(mut cache) = global_vector_cache().lock()
+    {
+        cache.put_if_generation(bot_id.to_owned(), generation, loaded.clone());
+    }
+    Ok(loaded)
+}
+
+/// Exact spec Section 1 recency decay factor: `0.35 + 0.65 * 2^(-delta_t / 14d)`.
+pub(crate) fn recency_decay(now_ms: i64, created_ms: i64) -> f64 {
+    let age_days = ((now_ms - created_ms).max(0) as f64) / MS_PER_DAY;
+    RECENCY_FLOOR + RECENCY_WEIGHT * 2.0_f64.powf(-age_days / RECENCY_HALF_LIFE_DAYS)
+}
+
+/// Folds Polish `ł`/`Ł` -> `l` and extracts clean alphanumeric tokens for safe FTS5 matching.
+pub(crate) fn tokenize_query(query: &str) -> Vec<String> {
+    let folded = query.replace(['ł', 'Ł'], "l");
+    let mut tokens = Vec::new();
+    let mut cur = String::new();
+    for ch in folded.chars() {
+        if ch.is_alphanumeric() {
+            for lc in ch.to_lowercase() {
+                cur.push(lc);
+            }
+        } else if !cur.is_empty() {
+            if cur.chars().count() >= 2 || cur.chars().all(|c| c.is_ascii_digit()) {
+                tokens.push(std::mem::take(&mut cur));
+            } else {
+                cur.clear();
+            }
+        }
+    }
+    if !cur.is_empty() && (cur.chars().count() >= 2 || cur.chars().all(|c| c.is_ascii_digit())) {
+        tokens.push(cur);
+    }
+    // Deduplicate while preserving order.
+    let mut deduped = Vec::new();
+    for t in tokens {
+        if !deduped.contains(&t) {
+            deduped.push(t);
+        }
+    }
+    deduped
+}
+
+fn fts_match_expr(tokens: &[String], joiner: &str) -> Option<String> {
+    if tokens.is_empty() {
+        return None;
+    }
+    let parts: Vec<String> = tokens
+        .iter()
+        .map(|t| {
+            let escaped = t.replace('"', "\"\"");
+            format!("\"{escaped}\"*")
+        })
+        .collect();
+    Some(parts.join(joiner))
+}
+
+fn run_fts_arm(
+    db: &Connection,
+    bot_id: &str,
+    fts_expr: &str,
+    kind_sql: Option<&str>,
+    since_ms: Option<i64>,
+    cap: usize,
+) -> rusqlite::Result<Vec<i64>> {
+    let mut stmt = db.prepare_cached(
+        "SELECT e.id
+         FROM bot_episodes_fts f
+         JOIN bot_episodes e ON e.id = f.rowid
+         WHERE bot_episodes_fts MATCH ?1
+           AND e.bot_id = ?2
+           AND e.archived_ms IS NULL
+           AND e.embed_state != 'skipped_secret'
+           AND (?3 IS NULL OR e.kind = ?3)
+           AND (?4 IS NULL OR e.created_ms >= ?4)
+         ORDER BY bm25(bot_episodes_fts, 0.0, 2.0, 1.0) ASC, e.created_ms DESC
+         LIMIT ?5",
+    )?;
+    let rows = stmt
+        .query_map(
+            params![fts_expr, bot_id, kind_sql, since_ms, cap as i64],
+            |r| r.get::<_, i64>(0),
+        )?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
+}
+
+fn lexical_candidates(
+    db: &Connection,
+    bot_id: &str,
+    tokens: &[String],
+    kind_sql: Option<&str>,
+    since_ms: Option<i64>,
+    cap: usize,
+) -> rusqlite::Result<Vec<i64>> {
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    if let Some(and_expr) = fts_match_expr(tokens, " AND ") {
+        for id in run_fts_arm(db, bot_id, &and_expr, kind_sql, since_ms, cap)? {
+            if seen.insert(id) {
+                out.push(id);
+            }
+        }
+    }
+    if tokens.len() >= 2
+        && out.len() < cap
+        && let Some(or_expr) = fts_match_expr(tokens, " OR ")
+    {
+        for id in run_fts_arm(db, bot_id, &or_expr, kind_sql, since_ms, cap)? {
+            if seen.insert(id) {
+                out.push(id);
+                if out.len() >= cap {
+                    break;
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+#[derive(Debug, Clone)]
+struct EpisodeRecord {
+    id: i64,
+    kind: String,
+    source_journal_id: Option<i64>,
+    task_origin: Option<String>,
+    created_ms: i64,
+    title: String,
+    body: String,
+}
+
+fn load_episodes_for_bot(
+    db: &Connection,
+    bot_id: &str,
+    ids: &[i64],
+    kind_sql: Option<&str>,
+    since_ms: Option<i64>,
+) -> rusqlite::Result<HashMap<i64, EpisodeRecord>> {
+    let mut map = HashMap::new();
+    let mut stmt = db.prepare_cached(
+        "SELECT id, kind, source_journal_id, task_origin, created_ms, title, body
+         FROM bot_episodes
+         WHERE id = ?1 AND bot_id = ?2
+           AND archived_ms IS NULL AND embed_state != 'skipped_secret'
+           AND (?3 IS NULL OR kind = ?3)
+           AND (?4 IS NULL OR created_ms >= ?4)",
+    )?;
+    for &id in ids {
+        if let Some(rec) = stmt
+            .query_row(params![id, bot_id, kind_sql, since_ms], |r| {
+                Ok(EpisodeRecord {
+                    id: r.get(0)?,
+                    kind: r.get(1)?,
+                    source_journal_id: r.get(2)?,
+                    task_origin: r.get(3)?,
+                    created_ms: r.get(4)?,
+                    title: r.get(5)?,
+                    body: r.get(6)?,
+                })
+            })
+            .ok()
+        {
+            map.insert(id, rec);
+        }
+    }
+    Ok(map)
+}
+
+fn vector_coverage_for_bot(db: &Connection, bot_id: &str) -> rusqlite::Result<VectorCoverage> {
+    let (total, indexed): (i64, i64) = db.query_row(
+        "SELECT COUNT(*),
+                SUM(CASE WHEN embed_state = 'embedded' THEN 1 ELSE 0 END)
+         FROM bot_episodes
+         WHERE bot_id = ?1 AND archived_ms IS NULL AND embed_state != 'skipped_secret'",
+        [bot_id],
+        |r| Ok((r.get(0)?, r.get::<_, Option<i64>>(1)?.unwrap_or(0))),
+    )?;
+    Ok(VectorCoverage {
+        indexed: indexed.max(0) as usize,
+        total: total.max(0) as usize,
+    })
+}
+
+fn format_iso_utc(ms: i64) -> String {
+    DateTime::<Utc>::from_timestamp_millis(ms)
+        .map(|dt| dt.format("%Y-%m-%dT%H:%M:%SZ").to_string())
+        .unwrap_or_else(|| "1970-01-01T00:00:00Z".to_owned())
+}
+
+fn format_age(now_ms: i64, created_ms: i64) -> String {
+    let delta_secs = ((now_ms - created_ms).max(0) / 1000) as u64;
+    if delta_secs < 60 {
+        format!("{delta_secs}s ago")
+    } else if delta_secs < 3600 {
+        format!("{}m ago", delta_secs / 60)
+    } else if delta_secs < 86_400 {
+        format!("{}h ago", delta_secs / 3600)
+    } else {
+        format!("{}d ago", delta_secs / 86_400)
+    }
+}
+
+/// Extracts a compact, query-centered snippet within `max_chars` UTF-8 characters.
+fn extract_snippet(body: &str, tokens: &[String], max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    let body_trimmed = body.trim();
+    if body_trimmed.chars().count() <= max_chars {
+        return body_trimmed.to_owned();
+    }
+    // Locate first matching query token (case/diacritic folded) to center the window.
+    let lower = body_trimmed.replace(['ł', 'Ł'], "l").to_lowercase();
+    let match_byte = tokens
+        .iter()
+        .filter_map(|t| lower.find(t.as_str()))
+        .min();
+
+    let chars: Vec<(usize, char)> = body_trimmed.char_indices().collect();
+    let total_chars = chars.len();
+    let center_char = match_byte
+        .map(|b| {
+            // Approximate char index safely (fold preserves most char counts; clamp to bounds).
+            body_trimmed
+                .char_indices()
+                .take_while(|(idx, _)| *idx < b)
+                .count()
+                .min(total_chars.saturating_sub(1))
+        })
+        .unwrap_or(0);
+
+    let lead = max_chars / 4;
+    let start_char = center_char.saturating_sub(lead);
+    let end_char = (start_char + max_chars).min(total_chars);
+    let start_char = if end_char == total_chars {
+        total_chars.saturating_sub(max_chars)
+    } else {
+        start_char
+    };
+
+    let start_byte = chars.get(start_char).map(|(b, _)| *b).unwrap_or(0);
+    let end_byte = chars
+        .get(end_char)
+        .map(|(b, _)| *b)
+        .unwrap_or(body_trimmed.len());
+    let mut slice = body_trimmed[start_byte..end_byte].trim().to_owned();
+    if start_char > 0 {
+        slice.insert(0, '…');
+    }
+    if end_char < total_chars {
+        slice.push('…');
+    }
+    ingest::clip_chars(&slice, max_chars)
+}
+
+/// Updates `last_accessed_ms` for retrieved episodes so LRU eviction preserves hot memories.
+pub(crate) fn touch_accessed(
+    db: &Connection,
+    bot_id: &str,
+    episode_ids: &[i64],
+    now_ms: i64,
+) -> rusqlite::Result<()> {
+    let mut stmt = db.prepare_cached(
+        "UPDATE bot_episodes SET last_accessed_ms = ?1 WHERE id = ?2 AND bot_id = ?3",
+    )?;
+    for &ep_id in episode_ids {
+        let _ = stmt.execute(params![now_ms, ep_id, bot_id]);
+    }
+    Ok(())
+}
+
+/// Executes caller-scoped hybrid episodic search for `bot_id`.
+/// Query embedding (when enabled and vectors exist) runs strictly outside SQLite locks;
+/// gracefully degrades to FTS5 BM25 when embedder is unset, disabled, timed out, or unreachable.
+pub(crate) async fn search_for_bot(
+    history: &History,
+    bot_id: &str,
+    cmd: &SearchCommand,
+    emb: Option<&dyn Embedder>,
+    now_ms: i64,
+) -> Result<SearchResponse, String> {
+    let started = Instant::now();
+    let _fg_guard = ForegroundQueryGuard::enter();
+    cmd.validate()?;
+
+    let h_cov = history.clone();
+    let bot_cov = bot_id.to_owned();
+    let coverage = tokio::task::spawn_blocking(move || {
+        h_cov.read_snapshot(|db| vector_coverage_for_bot(db, &bot_cov))
+    })
+    .await
+    .map_err(|_| "Episodic search coverage check failed.".to_owned())?
+    .map_err(|_| "Could not read episodic memory coverage.".to_owned())?;
+
+    let mut degraded: Vec<String> = Vec::new();
+    let query_vec: Option<Vec<f32>> = if coverage.indexed == 0 {
+        None
+    } else if let Some(embedder) = emb {
+        let q = vec![cmd.query.trim().to_owned()];
+        match embedder.embed_batch(&q, true).await {
+            Ok(mut vecs) if vecs.len() == 1 => Some(vecs.remove(0)),
+            Ok(_) => {
+                degraded.push("embed_unavailable".to_owned());
+                None
+            }
+            Err(err) => {
+                degraded.push(err.degraded_code().to_owned());
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    let h_search = history.clone();
+    let bot_owned = bot_id.to_owned();
+    let cmd_clone = cmd.clone();
+    let hits = tokio::task::spawn_blocking(move || {
+        h_search.read_snapshot(|db| {
+            search_sync_on_db(db, &bot_owned, &cmd_clone, query_vec.as_deref(), now_ms)
+        })
+    })
+    .await
+    .map_err(|_| "Episodic search task failed.".to_owned())?
+    .map_err(|e| format!("Episodic search failed: {e}"))?;
+
+    // Best-effort async LRU touch (never blocks search latency).
+    if !hits.is_empty() {
+        let h_touch = history.clone();
+        let bot_touch = bot_id.to_owned();
+        let hit_ids: Vec<i64> = hits.iter().map(|h| h.episode_id).collect();
+        tokio::spawn(async move {
+            let _ = tokio::task::spawn_blocking(move || {
+                if let Ok(db) = h_touch.db() {
+                    let _ = touch_accessed(&db, &bot_touch, &hit_ids, now_ms);
+                }
+            })
+            .await;
+        });
+    }
+
+    Ok(SearchResponse {
+        hits,
+        meta: SearchMeta {
+            layer: "episodic",
+            authority: "non_canonical_working_memory",
+            conflict_rule: CONFLICT_RULE,
+            bot_id: bot_id.to_owned(),
+            degraded,
+            vector_coverage: coverage,
+            latency_ms: started.elapsed().as_millis() as u64,
+        },
+    })
+}
+
+/// Core SQLite + hybrid RRF + recency-decay search scoped strictly to `bot_id`.
+pub(crate) fn search_sync_on_db(
+    db: &Connection,
+    bot_id: &str,
+    cmd: &SearchCommand,
+    query_vec: Option<&[f32]>,
+    now_ms: i64,
+) -> rusqlite::Result<Vec<SearchHit>> {
+    let kind_sql = cmd.kind.as_sql_kind();
+    let since_ms = cmd
+        .since_days
+        .map(|days| now_ms.saturating_sub((days as i64).saturating_mul(86_400_000)));
+    let candidate_cap = (cmd.limit * 6).max(24);
+    let tokens = tokenize_query(&cmd.query);
+
+    let fts_ids = lexical_candidates(db, bot_id, &tokens, kind_sql, since_ms, candidate_cap)?;
+
+    let vec_ids: Vec<i64> = if let Some(qv) = query_vec {
+        let index = get_or_load_bot_vectors(db, bot_id, qv.len())?;
+        index
+            .cosine_scores(qv)
+            .into_iter()
+            .filter(|(_, sim)| *sim > 0.15)
+            .take(candidate_cap)
+            .map(|(ep_id, _)| ep_id)
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    let mut fts_ranks: HashMap<i64, usize> = HashMap::new();
+    for (idx, id) in fts_ids.iter().enumerate() {
+        fts_ranks.entry(*id).or_insert(idx + 1);
+    }
+    let mut vec_ranks: HashMap<i64, usize> = HashMap::new();
+    for (idx, id) in vec_ids.iter().enumerate() {
+        vec_ranks.entry(*id).or_insert(idx + 1);
+    }
+
+    let mut all_ids: Vec<i64> = fts_ranks
+        .keys()
+        .chain(vec_ranks.keys())
+        .copied()
+        .collect();
+    all_ids.sort_unstable();
+    all_ids.dedup();
+    if all_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let records = load_episodes_for_bot(db, bot_id, &all_ids, kind_sql, since_ms)?;
+    let mut scored: Vec<(EpisodeRecord, f64, &'static str)> = Vec::with_capacity(records.len());
+    for (ep_id, rec) in records {
+        let f_rank = fts_ranks.get(&ep_id).copied();
+        let v_rank = vec_ranks.get(&ep_id).copied();
+        let rrf = f_rank.map_or(0.0, |r| WEIGHT_FTS / (RRF_K + r as f64))
+            + v_rank.map_or(0.0, |r| WEIGHT_VEC / (RRF_K + r as f64));
+        let score = rrf * recency_decay(now_ms, rec.created_ms);
+        let evidence = match (f_rank, v_rank) {
+            (Some(_), Some(_)) => "hybrid",
+            (Some(_), None) => "lexical",
+            (None, Some(_)) => "semantic",
+            (None, None) => continue,
+        };
+        scored.push((rec, score, evidence));
+    }
+
+    scored.sort_by(|a, b| {
+        b.1.partial_cmp(&a.1)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| b.0.created_ms.cmp(&a.0.created_ms))
+            .then_with(|| b.0.id.cmp(&a.0.id))
+    });
+    scored.truncate(cmd.limit);
+
+    if scored.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    // Allocate snippet character budgets strictly within `cmd.max_chars`.
+    let total_hits = scored.len();
+    let per_hit_budget = (cmd.max_chars / total_hits).max(120);
+    let mut remaining = cmd.max_chars;
+    let mut hits = Vec::with_capacity(total_hits);
+    for (idx, (rec, score, evidence)) in scored.into_iter().enumerate() {
+        let slots_left = (total_hits - idx).max(1);
+        let budget = per_hit_budget.min(remaining / slots_left).max(80).min(remaining);
+        let snippet = extract_snippet(&rec.body, &tokens, budget);
+        remaining = remaining.saturating_sub(snippet.chars().count());
+        hits.push(SearchHit {
+            episode_id: rec.id,
+            kind: rec.kind,
+            created_at: format_iso_utc(rec.created_ms),
+            age: format_age(now_ms, rec.created_ms),
+            task_origin: rec.task_origin,
+            source_journal_id: rec.source_journal_id,
+            title: rec.title,
+            snippet,
+            score: (score * 10_000.0).round() / 10_000.0,
+            evidence,
+        });
+        if remaining == 0 {
+            break;
+        }
+    }
+    Ok(hits)
+}

@@ -1,0 +1,707 @@
+//! Async throttled `bge-m3` embedding batcher for Layer 2 episodic memory.
+//!
+//! Protects `mini-m1` (8 GiB RAM, RSI `#4`/`#2`/`#95`):
+//! - Reads `SWARMHUB_EPISODIC_EMBED_URL` (falling back to `SWARMHUB_NOTE_EMBED_URL`,
+//!   default `http://127.0.0.1:11434/api/embed`; `off`/`none`/`disabled`/`false` disables).
+//! - Rejects any non-local / non-Tailscale URL (zero PAYG cloud APIs).
+//! - NEVER sends `keep_alive` to Ollama (preserves `OLLAMA_KEEP_ALIVE=20m`).
+//! - Max concurrency = 1, bounded batch size (`<= 32` chunks, default `24`).
+//! - Immediately yields when any foreground `memory_search` query is active.
+//! - Exponential backoff when embed server is unreachable; FTS5-only stays 100% live.
+
+use super::{
+    DEFAULT_BACKFILL_DAYS, DEFAULT_MAX_BOT_STORAGE_BYTES, DEFAULT_RETENTION_DAYS, ENV_EMBED_MODEL,
+    ENV_EMBED_QUERY_TIMEOUT_MS, ENV_EMBED_URL, ingest, is_allowed_local_or_tailscale_url,
+    is_feature_enabled, search,
+};
+use crate::{
+    history::{self, History},
+    project_notes::{
+        chunker,
+        embedder::{
+            DEFAULT_EMBED_MODEL, DEFAULT_EMBED_URL, EmbedError, EmbedMode, Embedder, HttpEmbedder,
+            encode_f16_le,
+        },
+        secret_scan,
+    },
+    secret_mask,
+};
+use rusqlite::{Connection, params};
+use std::{
+    sync::{
+        OnceLock,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
+use tokio::sync::{Mutex, Notify};
+
+/// Default foreground query embed timeout (`1500ms` so `memory_search` stays well under `p95 < 800ms`
+/// when healthy and fails over rapidly to FTS5 if Ollama stalls).
+pub(crate) const DEFAULT_QUERY_TIMEOUT: Duration = Duration::from_millis(1500);
+const MIN_QUERY_TIMEOUT_MS: u64 = 200;
+const MAX_QUERY_TIMEOUT_MS: u64 = 15_000;
+
+/// Bounded batch sizing (`8..=16`, default `12`, concurrency = 1) for shared CPU mutex safety.
+pub(crate) const DEFAULT_BATCH_CHUNKS: usize = 12;
+pub(crate) const MAX_BATCH_CHUNKS: usize = 16;
+pub(crate) const MIN_WARM_FLUSH_CHUNKS: usize = 12;
+pub(crate) const EPISODIC_INDEX_EMBED_TIMEOUT: Duration = Duration::from_secs(20);
+
+const DRAIN_INTERVAL: Duration = Duration::from_secs(5 * 60);
+const BACKLOG_PACE_DELAY: Duration = Duration::from_millis(300);
+const FOREGROUND_YIELD_RETRY_DELAY: Duration = Duration::from_millis(500);
+const MAX_SMALL_QUEUE_WAIT: Duration = Duration::from_secs(30 * 60);
+const STARTUP_BACKFILL_DELAY: Duration = Duration::from_secs(15);
+const BASE_BACKOFF_SECS: u64 = 60;
+const MAX_BACKOFF_SECS: u64 = 30 * 60;
+
+static ACTIVE_FOREGROUND_QUERIES: AtomicUsize = AtomicUsize::new(0);
+static PENDING_EPISODES_HINT: AtomicUsize = AtomicUsize::new(0);
+static WORKER_NOTIFY: OnceLock<Notify> = OnceLock::new();
+static WORKER_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+
+fn worker_notify() -> &'static Notify {
+    WORKER_NOTIFY.get_or_init(Notify::new)
+}
+
+fn worker_lock() -> &'static Mutex<()> {
+    WORKER_LOCK.get_or_init(|| Mutex::new(()))
+}
+
+/// RAII guard tracking active foreground `memory_search` queries so the background embedder yields.
+pub(crate) struct ForegroundQueryGuard;
+
+impl ForegroundQueryGuard {
+    pub(crate) fn enter() -> Self {
+        ACTIVE_FOREGROUND_QUERIES.fetch_add(1, Ordering::AcqRel);
+        Self
+    }
+}
+
+impl Drop for ForegroundQueryGuard {
+    fn drop(&mut self) {
+        ACTIVE_FOREGROUND_QUERIES.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+pub(crate) fn foreground_query_active() -> bool {
+    ACTIVE_FOREGROUND_QUERIES.load(Ordering::Acquire) > 0
+}
+
+/// Non-blocking signal from ingestion when a new pending episode is committed.
+pub(crate) fn notify_pending_episode() {
+    let count = PENDING_EPISODES_HINT.fetch_add(1, Ordering::AcqRel) + 1;
+    if count >= MIN_WARM_FLUSH_CHUNKS {
+        worker_notify().notify_one();
+    }
+}
+
+pub(crate) fn detect_embed_mode(url: &str) -> EmbedMode {
+    let trimmed = url.trim_end_matches('/');
+    if trimmed.ends_with("/api/embed") {
+        EmbedMode::Ollama
+    } else if trimmed.ends_with("/v1/embeddings") {
+        EmbedMode::OpenAi
+    } else {
+        EmbedMode::SbEmbed
+    }
+}
+
+pub(crate) fn resolve_query_timeout(raw: Option<&str>) -> Duration {
+    let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return DEFAULT_QUERY_TIMEOUT;
+    };
+    match trimmed.parse::<u64>() {
+        Ok(0) | Err(_) => DEFAULT_QUERY_TIMEOUT,
+        Ok(ms) => Duration::from_millis(ms.clamp(MIN_QUERY_TIMEOUT_MS, MAX_QUERY_TIMEOUT_MS)),
+    }
+}
+
+/// Pure env resolver for episodic embedding URL (allows unit testing without mutating global env).
+/// - Explicitly disabled (`off|none|disabled|false|""`) -> `Ok(None)`
+/// - Non-local / non-Tailscale URL -> `Err(reason)` (enforcing zero PAYG APIs)
+/// - Valid local/Tailscale URL -> `Ok(Some(url))`
+pub(crate) fn resolve_embed_url(
+    episodic_url: Option<&str>,
+    note_url: Option<&str>,
+) -> Result<Option<String>, String> {
+    let raw = match episodic_url {
+        Some(v) => v.trim(),
+        None => match note_url {
+            Some(v) => v.trim(),
+            None => DEFAULT_EMBED_URL,
+        },
+    };
+    if raw.is_empty()
+        || matches!(
+            raw.to_ascii_lowercase().as_str(),
+            "off" | "none" | "disabled" | "false" | "0"
+        )
+    {
+        return Ok(None);
+    }
+    if !is_allowed_local_or_tailscale_url(raw) {
+        return Err(format!(
+            "Refused non-local/non-Tailscale episodic embed URL `{raw}` (PAYG cloud APIs are forbidden)."
+        ));
+    }
+    Ok(Some(raw.to_owned()))
+}
+
+/// Constructs an `HttpEmbedder` for episodic memory without setting `keep_alive`
+/// (preserving local Ollama's `OLLAMA_KEEP_ALIVE=20m`).
+pub(crate) fn build_embedder_from_vars(
+    episodic_url: Option<&str>,
+    note_url: Option<&str>,
+    model_env: Option<&str>,
+    timeout_env: Option<&str>,
+) -> Option<HttpEmbedder> {
+    let url = match resolve_embed_url(episodic_url, note_url) {
+        Ok(Some(u)) => u,
+        Ok(None) => return None,
+        Err(msg) => {
+            eprintln!("SwarmHub episodic memory: {msg}");
+            return None;
+        }
+    };
+    let model = model_env
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(DEFAULT_EMBED_MODEL)
+        .to_owned();
+    let mode = detect_embed_mode(&url);
+    let query_timeout = resolve_query_timeout(timeout_env);
+    // Notice: keep_alive is deliberately left `None` so Ollama's OLLAMA_KEEP_ALIVE=20m is never overridden.
+    HttpEmbedder::new(url, model, mode, query_timeout, EPISODIC_INDEX_EMBED_TIMEOUT).ok()
+}
+
+/// Process-wide configured episodic embedder (cached via `OnceLock`).
+pub(crate) fn configured_embedder() -> Option<&'static HttpEmbedder> {
+    static EMBEDDER: OnceLock<Option<HttpEmbedder>> = OnceLock::new();
+    EMBEDDER
+        .get_or_init(|| {
+            let ep = std::env::var(ENV_EMBED_URL).ok();
+            let note = std::env::var("SWARMHUB_NOTE_EMBED_URL").ok();
+            let model = std::env::var(ENV_EMBED_MODEL)
+                .ok()
+                .or_else(|| std::env::var("SWARMHUB_NOTE_EMBED_MODEL").ok());
+            let timeout = std::env::var(ENV_EMBED_QUERY_TIMEOUT_MS).ok();
+            build_embedder_from_vars(
+                ep.as_deref(),
+                note.as_deref(),
+                model.as_deref(),
+                timeout.as_deref(),
+            )
+        })
+        .as_ref()
+}
+
+#[derive(Debug, Clone)]
+struct PreparedChunk {
+    episode_id: i64,
+    bot_id: String,
+    chunk_index: usize,
+    byte_start: usize,
+    byte_end: usize,
+    embed_text: String,
+    input_hash: String,
+}
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct DrainStats {
+    pub(crate) episodes_embedded: usize,
+    pub(crate) chunks_embedded: usize,
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) skipped_secret: usize,
+    pub(crate) yielded_to_foreground: bool,
+    pub(crate) has_more: bool,
+    pub(crate) embed_error: Option<EmbedError>,
+}
+
+/// Selects up to `batch_chunks` pending chunks across pending episodes, performing a final
+/// fail-closed secret re-check on every chunk before returning them for HTTP embedding.
+fn prepare_pending_batch(
+    db: &Connection,
+    model: &str,
+    batch_chunks: usize,
+) -> rusqlite::Result<(Vec<PreparedChunk>, Vec<i64>, Vec<i64>)> {
+    let max_chunks = batch_chunks.clamp(1, MAX_BATCH_CHUNKS);
+    let mut stmt = db.prepare_cached(
+        "SELECT id, bot_id, kind, title, body
+         FROM bot_episodes
+         WHERE embed_state = 'pending' AND archived_ms IS NULL
+         ORDER BY created_ms ASC, id ASC
+         LIMIT ?1",
+    )?;
+    let candidates: Vec<(i64, String, String, String, String)> = stmt
+        .query_map([max_chunks as i64], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+
+    let mut chunks = Vec::new();
+    let mut ready_episode_ids = Vec::new();
+    let mut secret_episode_ids = Vec::new();
+
+    for (ep_id, bot_id, kind, title, body) in candidates {
+        // Re-check secret invariants on BOTH title and body before ever touching the embedder.
+        if !secret_scan::find(&title).is_empty()
+            || secret_mask::mask(&title) != title
+            || !secret_scan::find(&body).is_empty()
+            || secret_mask::mask(&body) != body
+        {
+            secret_episode_ids.push(ep_id);
+            continue;
+        }
+        let raw_chunks = chunker::chunk_body(&body);
+        if raw_chunks.is_empty() {
+            ready_episode_ids.push(ep_id);
+            continue;
+        }
+        // Keep episodes intact within a single batch unless a single episode alone exceeds max_chunks.
+        if !chunks.is_empty() && chunks.len() + raw_chunks.len() > max_chunks {
+            break;
+        }
+        let mut ep_chunks = Vec::with_capacity(raw_chunks.len());
+        let mut ep_has_secret = false;
+        for (idx, rc) in raw_chunks.into_iter().enumerate() {
+            let slice = body.get(rc.byte_start..rc.byte_end).unwrap_or("").trim();
+            if slice.is_empty() {
+                continue;
+            }
+            if !secret_scan::find(slice).is_empty() || secret_mask::mask(slice) != slice {
+                ep_has_secret = true;
+                break;
+            }
+            let embed_text = format!("{} ({}) > {}\n\n{}", title.trim(), kind, rc.heading.trim(), slice);
+            let input_hash = chunker::chunk_input_hash(model, &embed_text);
+            ep_chunks.push(PreparedChunk {
+                episode_id: ep_id,
+                bot_id: bot_id.clone(),
+                chunk_index: idx,
+                byte_start: rc.byte_start,
+                byte_end: rc.byte_end,
+                embed_text,
+                input_hash,
+            });
+        }
+        if ep_has_secret {
+            secret_episode_ids.push(ep_id);
+            continue;
+        }
+        ready_episode_ids.push(ep_id);
+        chunks.extend(ep_chunks);
+        if chunks.len() >= max_chunks {
+            break;
+        }
+    }
+
+    Ok((chunks, ready_episode_ids, secret_episode_ids))
+}
+
+/// Runs one bounded, concurrency-1 batch drain of pending episodes against `embedder`.
+/// Never holds SQLite locks during HTTP calls, yields immediately if a foreground query is active,
+/// and enforces the per-bot `max_bot_bytes` storage cap after writing vectors.
+pub(crate) async fn drain_one_batch(
+    history: &History,
+    embedder: &dyn Embedder,
+    batch_chunks: usize,
+    max_bot_bytes: usize,
+) -> Result<DrainStats, String> {
+    let _guard = worker_lock().lock().await;
+    if foreground_query_active() {
+        return Ok(DrainStats {
+            yielded_to_foreground: true,
+            ..Default::default()
+        });
+    }
+
+    let model = embedder.model().to_owned();
+    let history_prep = history.clone();
+    let model_prep = model.clone();
+    let (prepared_chunks, ready_ep_ids, secret_ep_ids) = tokio::task::spawn_blocking(move || {
+        history_prep.read_snapshot(|db| prepare_pending_batch(db, &model_prep, batch_chunks))
+    })
+    .await
+    .map_err(|_| "Background embed preparation task failed.".to_owned())?
+    .map_err(|e| format!("Failed to prepare episodic embed batch: {e}"))?;
+
+    let mut stats = DrainStats {
+        skipped_secret: secret_ep_ids.len(),
+        ..Default::default()
+    };
+
+    if !secret_ep_ids.is_empty() {
+        let history_sec = history.clone();
+        let sec_ids = secret_ep_ids.clone();
+        let remaining_after_sec = tokio::task::spawn_blocking(move || -> Result<bool, String> {
+            let mut db = history_sec
+                .db()
+                .map_err(|_| "Could not open SQLite for episodic secret redaction.".to_owned())?;
+            let tx = db
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .map_err(|e| format!("Failed to start secret redaction tx: {e}"))?;
+            let mut touched_bots = std::collections::HashSet::new();
+            for ep_id in sec_ids {
+                let bot_id: Option<String> = tx
+                    .query_row(
+                        "SELECT bot_id FROM bot_episodes WHERE id = ?1",
+                        [ep_id],
+                        |r| r.get(0),
+                    )
+                    .ok();
+                let _ = tx.execute(
+                    "DELETE FROM bot_episode_chunks WHERE episode_id = ?1",
+                    [ep_id],
+                );
+                let _ = tx.execute(
+                    "UPDATE bot_episodes
+                     SET embed_state = 'skipped_secret',
+                         title = '[REDACTED_SECRET]',
+                         body = '[REDACTED_SECRET]'
+                     WHERE id = ?1",
+                    [ep_id],
+                );
+                if let Some(bid) = bot_id {
+                    touched_bots.insert(bid);
+                }
+            }
+            tx.commit()
+                .map_err(|e| format!("Failed to commit secret redaction tx: {e}"))?;
+            for bot_id in touched_bots {
+                search::invalidate_bot_cache(&bot_id);
+            }
+            Ok(pending_count(&db).unwrap_or(0) > 0)
+        })
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .unwrap_or(false);
+        stats.has_more = remaining_after_sec;
+    }
+
+    if prepared_chunks.is_empty() && ready_ep_ids.is_empty() {
+        if !stats.has_more {
+            PENDING_EPISODES_HINT.store(0, Ordering::Release);
+        }
+        return Ok(stats);
+    }
+
+    // Re-check foreground query immediately prior to HTTP call.
+    if foreground_query_active() {
+        stats.yielded_to_foreground = true;
+        return Ok(stats);
+    }
+
+    let texts: Vec<String> = prepared_chunks
+        .iter()
+        .map(|c| c.embed_text.clone())
+        .collect();
+
+    let vectors = if texts.is_empty() {
+        Vec::new()
+    } else {
+        match embedder.embed_batch(&texts, false).await {
+            Ok(vecs) => vecs,
+            Err(err) => {
+                stats.embed_error = Some(err);
+                return Ok(stats);
+            }
+        }
+    };
+
+    if vectors.len() != prepared_chunks.len() {
+        stats.embed_error = Some(EmbedError::Unavailable(format!(
+            "embedder vector count mismatch: got {}, expected {}",
+            vectors.len(),
+            prepared_chunks.len()
+        )));
+        return Ok(stats);
+    }
+
+    let history_commit = history.clone();
+    let model_commit = model.clone();
+    let (ep_count, chunk_count, has_more) =
+        tokio::task::spawn_blocking(move || -> Result<(usize, usize, bool), String> {
+            let mut db = history_commit
+                .db()
+                .map_err(|_| "Could not open SQLite for episodic vector commit.".to_owned())?;
+            let tx = db
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .map_err(|e| format!("Failed to start episodic embed tx: {e}"))?;
+
+            // Re-verify every episode inside the write transaction so concurrent deletion,
+            // LRU eviction, archiving, or secret redaction never fails the rest of the batch.
+            let mut active_episodes = std::collections::HashSet::new();
+            {
+                let mut check_stmt = tx
+                    .prepare_cached(
+                        "SELECT 1 FROM bot_episodes
+                         WHERE id = ?1 AND embed_state = 'pending' AND archived_ms IS NULL",
+                    )
+                    .map_err(|e| format!("Failed to prepare episodic state check: {e}"))?;
+                for &ep_id in &ready_ep_ids {
+                    if check_stmt
+                        .exists([ep_id])
+                        .map_err(|e| format!("Failed to re-check episode {ep_id}: {e}"))?
+                    {
+                        active_episodes.insert(ep_id);
+                    }
+                }
+            }
+
+            let mut touched_bots = std::collections::HashSet::new();
+            let mut committed_chunks = 0usize;
+            for (chunk, vec) in prepared_chunks.iter().zip(vectors.iter()) {
+                if !active_episodes.contains(&chunk.episode_id) {
+                    continue;
+                }
+                let dim = vec.len() as i64;
+                let blob = encode_f16_le(vec);
+                tx.execute(
+                    "INSERT OR REPLACE INTO bot_episode_chunks (
+                        episode_id, bot_id, chunk_index, byte_start, byte_end,
+                        input_hash, model, dim, vector
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                    params![
+                        chunk.episode_id,
+                        chunk.bot_id,
+                        chunk.chunk_index as i64,
+                        chunk.byte_start as i64,
+                        chunk.byte_end as i64,
+                        chunk.input_hash,
+                        model_commit,
+                        dim,
+                        blob,
+                    ],
+                )
+                .map_err(|e| format!("Failed to store episodic chunk vector: {e}"))?;
+                touched_bots.insert(chunk.bot_id.clone());
+                committed_chunks += 1;
+            }
+            let mut committed_episodes = 0usize;
+            for &ep_id in &ready_ep_ids {
+                if !active_episodes.contains(&ep_id) {
+                    continue;
+                }
+                let updated = tx
+                    .execute(
+                        "UPDATE bot_episodes SET embed_state = 'embedded'
+                         WHERE id = ?1 AND embed_state = 'pending' AND archived_ms IS NULL",
+                        [ep_id],
+                    )
+                    .map_err(|e| format!("Failed to update episodic embed_state: {e}"))?;
+                if updated > 0 {
+                    committed_episodes += 1;
+                }
+            }
+            for bot_id in &touched_bots {
+                let _ = ingest::enforce_bot_storage_cap(&tx, bot_id, max_bot_bytes);
+            }
+            tx.commit()
+                .map_err(|e| format!("Failed to commit episodic vectors: {e}"))?;
+            for bot_id in &touched_bots {
+                search::invalidate_bot_cache(bot_id);
+            }
+            let has_more = pending_count(&db).unwrap_or(0) > 0;
+            Ok((committed_episodes, committed_chunks, has_more))
+        })
+        .await
+        .map_err(|_| "Episodic commit task panicked.".to_owned())??;
+
+    stats.episodes_embedded = ep_count;
+    stats.chunks_embedded = chunk_count;
+    stats.has_more = has_more;
+    PENDING_EPISODES_HINT.fetch_sub(
+        PENDING_EPISODES_HINT.load(Ordering::Acquire).min(ep_count),
+        Ordering::AcqRel,
+    );
+    Ok(stats)
+}
+
+fn pending_count(db: &Connection) -> rusqlite::Result<usize> {
+    let n: i64 = db.query_row(
+        "SELECT COUNT(*) FROM bot_episodes WHERE embed_state = 'pending' AND archived_ms IS NULL",
+        [],
+        |r| r.get(0),
+    )?;
+    Ok(n.max(0) as usize)
+}
+
+/// Computes bounded exponential backoff duration for consecutive embed failures.
+pub(crate) fn backoff_duration(consecutive_failures: u32) -> Duration {
+    if consecutive_failures == 0 {
+        return Duration::ZERO;
+    }
+    let shift = (consecutive_failures - 1).min(6);
+    let secs = BASE_BACKOFF_SECS.saturating_mul(1u64 << shift).min(MAX_BACKOFF_SECS);
+    Duration::from_secs(secs)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WorkerWait {
+    /// Sleep full exponential backoff without listening to `worker_notify()` so new episodes
+    /// cannot bypass backoff and hammer an unreachable embed server.
+    Backoff(Duration),
+    /// Brief pause after yielding to a foreground `memory_search` query.
+    YieldRetry(Duration),
+    /// Gentle inter-batch pacing while draining an active backlog (e.g. 14-day backfill).
+    BacklogPace(Duration),
+    /// Idle sleep waiting on either `DRAIN_INTERVAL` or `worker_notify()`.
+    Idle(Duration),
+}
+
+pub(crate) fn plan_worker_wait(
+    consecutive_failures: u32,
+    draining_backlog: bool,
+    yielded_recently: bool,
+) -> WorkerWait {
+    if consecutive_failures > 0 {
+        WorkerWait::Backoff(backoff_duration(consecutive_failures))
+    } else if yielded_recently {
+        WorkerWait::YieldRetry(FOREGROUND_YIELD_RETRY_DELAY)
+    } else if draining_backlog {
+        WorkerWait::BacklogPace(BACKLOG_PACE_DELAY)
+    } else {
+        WorkerWait::Idle(DRAIN_INTERVAL)
+    }
+}
+
+/// Spawns the single background worker handling:
+/// 1. Idempotent startup 14-day pilot backfill (after short delay, never blocking boot).
+/// 2. Periodic + threshold-triggered `bge-m3` batch embedding with foreground yield & backoff.
+/// 3. Periodic 90-day TTL pruning.
+pub(crate) fn start_background_worker(history: History) {
+    tokio::spawn(async move {
+        tokio::time::sleep(STARTUP_BACKFILL_DELAY).await;
+        if !is_feature_enabled() {
+            return;
+        }
+
+        // One-time idempotent 14-day startup backfill for pilot bots.
+        let h_bf = history.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            if let Ok(db) = h_bf.db() {
+                let _ = ingest::backfill_recent_days(
+                    &db,
+                    history::now(),
+                    DEFAULT_BACKFILL_DAYS,
+                    None,
+                    false,
+                    DEFAULT_MAX_BOT_STORAGE_BYTES,
+                );
+            }
+        })
+        .await;
+
+        let mut consecutive_failures: u32 = 0;
+        let h_init = history.clone();
+        let initial_pending = tokio::task::spawn_blocking(move || {
+            h_init.read_snapshot(pending_count).unwrap_or(0)
+        })
+        .await
+        .unwrap_or(0);
+        let mut draining_backlog = initial_pending >= MIN_WARM_FLUSH_CHUNKS;
+        let mut yielded_recently = false;
+        let mut last_flush = tokio::time::Instant::now();
+        let mut last_prune = tokio::time::Instant::now();
+
+        loop {
+            match plan_worker_wait(consecutive_failures, draining_backlog, yielded_recently) {
+                WorkerWait::Backoff(dur) => {
+                    tokio::time::sleep(dur).await;
+                }
+                WorkerWait::YieldRetry(dur) => {
+                    tokio::time::sleep(dur).await;
+                    yielded_recently = false;
+                }
+                WorkerWait::BacklogPace(dur) => {
+                    tokio::time::sleep(dur).await;
+                }
+                WorkerWait::Idle(dur) => {
+                    tokio::select! {
+                        _ = tokio::time::sleep(dur) => {}
+                        _ = worker_notify().notified() => {}
+                    }
+                }
+            }
+
+            if !is_feature_enabled() {
+                draining_backlog = false;
+                continue;
+            }
+
+            // Periodic 90-day TTL cleanup (at most once every 6 hours).
+            if last_prune.elapsed() >= Duration::from_secs(6 * 3600) {
+                let h_prune = history.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    if let Ok(db) = h_prune.db() {
+                        let _ = ingest::prune_expired_episodes(
+                            &db,
+                            history::now(),
+                            DEFAULT_RETENTION_DAYS,
+                        );
+                    }
+                })
+                .await;
+                last_prune = tokio::time::Instant::now();
+            }
+
+            let Some(emb) = configured_embedder() else {
+                // FTS5-only mode (`SWARMHUB_EPISODIC_EMBED_URL=off` or invalid/non-local).
+                draining_backlog = false;
+                continue;
+            };
+
+            // Avoid thrashing cold Ollama model loads for tiny queues unless max wait elapsed
+            // or we are actively draining a warm backlog.
+            let h_cnt = history.clone();
+            let pending = tokio::task::spawn_blocking(move || {
+                h_cnt.read_snapshot(pending_count).unwrap_or(0)
+            })
+            .await
+            .unwrap_or(0);
+            if pending == 0 {
+                draining_backlog = false;
+                continue;
+            }
+            if !draining_backlog
+                && pending < MIN_WARM_FLUSH_CHUNKS
+                && last_flush.elapsed() < MAX_SMALL_QUEUE_WAIT
+            {
+                continue;
+            }
+
+            match drain_one_batch(&history, emb, DEFAULT_BATCH_CHUNKS, DEFAULT_MAX_BOT_STORAGE_BYTES)
+                .await
+            {
+                Ok(stats) => {
+                    if stats.embed_error.is_some() {
+                        consecutive_failures = consecutive_failures.saturating_add(1);
+                        draining_backlog = false;
+                    } else if stats.yielded_to_foreground {
+                        yielded_recently = true;
+                    } else {
+                        consecutive_failures = 0;
+                        last_flush = tokio::time::Instant::now();
+                        let made_progress = stats.chunks_embedded > 0
+                            || stats.episodes_embedded > 0
+                            || stats.skipped_secret > 0;
+                        draining_backlog = made_progress && stats.has_more;
+                    }
+                }
+                Err(_) => {
+                    consecutive_failures = consecutive_failures.saturating_add(1);
+                    draining_backlog = false;
+                }
+            }
+        }
+    });
+}
