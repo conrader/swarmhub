@@ -2501,7 +2501,7 @@ mod tests {
         )
         .unwrap();
         let tools = listed["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 110);
+        assert_eq!(tools.len(), 115);
 
         let listed_draft_only = handle_message_with_gmail_caps(
             &json!({"jsonrpc":"2.0","id":22,"method":"tools/list"}),
@@ -2517,7 +2517,7 @@ mod tests {
             .iter()
             .map(|t| t["name"].as_str().unwrap())
             .collect();
-        assert_eq!(draft_names.len(), 105);
+        assert_eq!(draft_names.len(), 110);
         for omitted in ["gmail_search", "gmail_read", "gmail_thread", "gmail_wait_code", "gmail_send"] {
             assert!(!draft_names.contains(&omitted), "expected {omitted} omitted for draft_only");
         }
@@ -2536,7 +2536,7 @@ mod tests {
             .iter()
             .map(|t| t["name"].as_str().unwrap())
             .collect();
-        assert_eq!(send_only_names.len(), 106);
+        assert_eq!(send_only_names.len(), 111);
         assert!(send_only_names.contains(&"gmail_send"));
         for omitted in ["gmail_search", "gmail_read", "gmail_thread", "gmail_wait_code"] {
             assert!(!send_only_names.contains(&omitted), "expected {omitted} omitted for send_only");
@@ -3354,11 +3354,6 @@ mod tests {
         ));
         let send = parse_tool_call(
             "wechat_send",
-            "messenger_chats",
-            "messenger_search",
-            "messenger_read",
-            "messenger_draft",
-            "messenger_send",
             &json!({"chat_id": "wxid_alice01", "body": "Shipped", "account_id": "wc1"}),
         )
         .unwrap();

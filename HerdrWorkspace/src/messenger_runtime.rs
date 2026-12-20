@@ -71,13 +71,6 @@ pub(crate) fn manager_for(history: &History) -> Arc<MessengerManager> {
         .clone()
 }
 
-#[cfg(test)]
-pub(crate) fn register_manager_for_test(history: &History, mgr: Arc<MessengerManager>) {
-    let registry = MANAGERS.get_or_init(|| Mutex::new(HashMap::new()));
-    let mut guard = registry.lock().unwrap_or_else(|e| e.into_inner());
-    guard.insert(history.file().to_path_buf(), mgr);
-}
-
 pub(crate) fn random_hex_id() -> String {
     let mut bytes = [0u8; 12];
     if SystemRandom::new().fill(&mut bytes).is_err() {
@@ -689,13 +682,12 @@ fn forward_message_to_triggers(
         )? {
             continue;
         }
-        if let Some((_, did_wake)) =
+        if let Some((_, kept)) =
             triggers::fire_event(ctx, trigger.id, &dedupe_key, "normal", &summary, &payload)?
+            && kept
         {
             fired += 1;
-            if did_wake {
-                woke = true;
-            }
+            woke = true;
         }
     }
     Ok((fired, woke))
@@ -879,11 +871,6 @@ impl MessengerManager {
     pub(crate) fn bridge_ready(&self) -> bool {
         Self::default_bridge_url().is_some()
             || self.builtin_bridge_enabled.load(Ordering::Relaxed)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn set_builtin_bridge_enabled(&self, enabled: bool) {
-        self.builtin_bridge_enabled.store(enabled, Ordering::SeqCst);
     }
 
     async fn ensure_builtin_bridge(&self) -> Result<Arc<BuiltInMessengerBridge>, String> {

@@ -292,20 +292,26 @@ pub(crate) fn normalize_thread_id(raw: &str) -> Result<String, String> {
     if trimmed.is_empty() {
         return Err("Messenger chat_id cannot be empty.".to_owned());
     }
-    let extracted = if let Some(idx) = trimmed.find("/messages/e2ee/t/") {
-        &trimmed[idx + "/messages/e2ee/t/".len()..]
+    let clean = if let Some(idx) = trimmed.find("/messages/e2ee/t/") {
+        trimmed[idx + "/messages/e2ee/t/".len()..]
+            .split(['?', '#', '/'])
+            .next()
+            .unwrap_or("")
+            .trim()
     } else if let Some(idx) = trimmed.find("/messages/t/") {
-        &trimmed[idx + "/messages/t/".len()..]
+        trimmed[idx + "/messages/t/".len()..]
+            .split(['?', '#', '/'])
+            .next()
+            .unwrap_or("")
+            .trim()
     } else {
         trimmed
     };
-    let clean = extracted
-        .split(['?', '#', '/'])
-        .next()
-        .unwrap_or("")
-        .trim();
     if clean.is_empty()
         || clean.len() > 128
+        || clean == "."
+        || clean == ".."
+        || clean.contains("..")
         || !clean
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
@@ -344,12 +350,6 @@ pub(crate) fn deterministic_message_id(
 // ---------------------------------------------------------------------------
 // CDP RPC client over `browser_box::keys::CdpStream`
 // ---------------------------------------------------------------------------
-
-#[derive(Clone)]
-pub(crate) enum CdpTarget {
-    BrowserBox { data_dir: PathBuf, bot_id: String },
-    WebsocketUrl(String),
-}
 
 pub(crate) type CustomCdpConnector = Arc<
     dyn Fn(
@@ -965,7 +965,7 @@ async fn start_session_http(
         .and_then(|e| e.target_id.clone())
         .or_else(|| persisted.as_ref().and_then(|p| p.target_id.clone()));
 
-    let gen = state.next_generation();
+    let generation = state.next_generation();
     match probe_session_over_cdp(
         &state.config,
         cdp_url.as_deref(),
@@ -976,7 +976,7 @@ async fn start_session_http(
     {
         Ok((target_id, probe)) => {
             let rec = SessionRecord {
-                generation: gen,
+                generation,
                 browser_bot_id: browser_bot_id.clone(),
                 cdp_url: cdp_url.clone(),
                 target_id: Some(target_id.clone()),
@@ -1012,7 +1012,7 @@ async fn start_session_http(
         }
         Err(err) => {
             let rec = SessionRecord {
-                generation: gen,
+                generation,
                 browser_bot_id,
                 cdp_url,
                 target_id: preferred_target,
@@ -1796,6 +1796,10 @@ mod tests {
         assert!(bridge.base_url().starts_with("http://127.0.0.1:"));
 
         let http = reqwest::Client::new();
+        async fn read_json(resp: reqwest::Response) -> Value {
+            let bytes = resp.bytes().await.unwrap();
+            serde_json::from_slice(&bytes).unwrap()
+        }
 
         // 1. Missing/wrong bearer token must be rejected with 401.
         let unauth = http
@@ -1806,16 +1810,15 @@ mod tests {
         assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
 
         // 2. Start session while logged out -> needs_login + needs_take_control.
-        let started: Value = http
+        let started_resp = http
             .post(format!("{}/sessions/fb1/start", bridge.base_url()))
             .bearer_auth(bridge.bearer_token())
-            .json(&json!({ "browser_bot_id": "bot-1" }))
+            .header("content-type", "application/json")
+            .body(serde_json::to_vec(&json!({ "browser_bot_id": "bot-1" })).unwrap())
             .send()
             .await
-            .unwrap()
-            .json()
-            .await
             .unwrap();
+        let started: Value = read_json(started_resp).await;
         assert_eq!(started["status"], "needs_login");
         assert_eq!(started["needs_take_control"], true);
 
@@ -1827,60 +1830,59 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(sync_lo.status(), StatusCode::CONFLICT);
-        let sync_lo_json: Value = sync_lo.json().await.unwrap();
+        let sync_lo_json: Value = read_json(sync_lo).await;
         assert_eq!(sync_lo_json["code"], "needs_login");
 
         // 3. Transition to E2EE PIN prompt -> status reports needs_pin, send returns 409 needs_pin.
         behavior.lock().unwrap().probe_state = "needs_pin".to_owned();
-        let st_pin: Value = http
+        let st_pin_resp = http
             .get(format!("{}/sessions/fb1/status", bridge.base_url()))
             .bearer_auth(bridge.bearer_token())
             .send()
             .await
-            .unwrap()
-            .json()
-            .await
             .unwrap();
+        let st_pin: Value = read_json(st_pin_resp).await;
         assert_eq!(st_pin["status"], "needs_pin");
         assert_eq!(st_pin["needs_take_control"], true);
 
         let send_pin = http
             .post(format!("{}/sessions/fb1/send", bridge.base_url()))
             .bearer_auth(bridge.bearer_token())
-            .json(&json!({ "chat_id": "1000012345", "text": "Hi!" }))
+            .header("content-type", "application/json")
+            .body(serde_json::to_vec(&json!({ "chat_id": "1000012345", "text": "Hi!" })).unwrap())
             .send()
             .await
             .unwrap();
         assert_eq!(send_pin.status(), StatusCode::CONFLICT);
-        let send_pin_json: Value = send_pin.json().await.unwrap();
+        let send_pin_json: Value = read_json(send_pin).await;
         assert_eq!(send_pin_json["code"], "needs_pin");
 
         // 4. Transition to connected -> sync returns chats & messages, send types into composer.
         behavior.lock().unwrap().probe_state = "connected".to_owned();
-        let synced: Value = http
+        let synced_resp = http
             .post(format!("{}/sessions/fb1/sync", bridge.base_url()))
             .bearer_auth(bridge.bearer_token())
             .send()
             .await
-            .unwrap()
-            .json()
-            .await
             .unwrap();
+        let synced: Value = read_json(synced_resp).await;
         assert_eq!(synced["status"], "connected");
         assert_eq!(synced["chats"].as_array().unwrap().len(), 1);
         assert_eq!(synced["messages"][0]["id"], "mid_alice_1");
         assert_eq!(synced["messages"][0]["body"], "Hey, are we still on for 3pm?");
 
-        let sent: Value = http
+        let sent_resp = http
             .post(format!("{}/sessions/fb1/send", bridge.base_url()))
             .bearer_auth(bridge.bearer_token())
-            .json(&json!({ "chat_id": "1000012345", "text": "Yes, see you at 3!" }))
+            .header("content-type", "application/json")
+            .body(
+                serde_json::to_vec(&json!({ "chat_id": "1000012345", "text": "Yes, see you at 3!" }))
+                    .unwrap(),
+            )
             .send()
             .await
-            .unwrap()
-            .json()
-            .await
             .unwrap();
+        let sent: Value = read_json(sent_resp).await;
         assert_eq!(sent["ok"], true);
         assert!(sent["message_id"].as_str().unwrap().starts_with("fbm_out_"));
         assert_eq!(
@@ -1897,35 +1899,32 @@ mod tests {
         let not_found = http
             .post(format!("{}/sessions/fb1/send", bridge.base_url()))
             .bearer_auth(bridge.bearer_token())
-            .json(&json!({ "chat_id": "9999999", "text": "Hello?" }))
+            .header("content-type", "application/json")
+            .body(serde_json::to_vec(&json!({ "chat_id": "9999999", "text": "Hello?" })).unwrap())
             .send()
             .await
             .unwrap();
         assert_eq!(not_found.status(), StatusCode::NOT_FOUND);
-        let nf_json: Value = not_found.json().await.unwrap();
+        let nf_json: Value = read_json(not_found).await;
         assert_eq!(nf_json["code"], "thread_not_found");
 
         // 6. Logout clears session and persisted metadata.
-        let logged_out: Value = http
+        let logged_out_resp = http
             .post(format!("{}/sessions/fb1/logout", bridge.base_url()))
             .bearer_auth(bridge.bearer_token())
             .send()
             .await
-            .unwrap()
-            .json()
-            .await
             .unwrap();
+        let logged_out: Value = read_json(logged_out_resp).await;
         assert_eq!(logged_out["status"], "disconnected");
 
-        let st_after: Value = http
+        let st_after_resp = http
             .get(format!("{}/sessions/fb1/status", bridge.base_url()))
             .bearer_auth(bridge.bearer_token())
             .send()
             .await
-            .unwrap()
-            .json()
-            .await
             .unwrap();
+        let st_after: Value = read_json(st_after_resp).await;
         assert_eq!(st_after["status"], "disconnected");
 
         bridge.shutdown();

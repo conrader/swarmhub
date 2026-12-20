@@ -841,7 +841,7 @@ enum GrantColumns {
 }
 
 /// Every integration permission table keyed by `bot_name` instead of `bots.id`.
-const INTEGRATION_GRANT_TABLES: [(&str, GrantColumns); 7] = [
+const INTEGRATION_GRANT_TABLES: [(&str, GrantColumns); 8] = [
     ("whatsapp_bot_grants", GrantColumns::WithGroups),
     ("gmail_bot_grants", GrantColumns::Basic),
     ("gdrive_bot_grants", GrantColumns::Basic),
@@ -853,7 +853,7 @@ const INTEGRATION_GRANT_TABLES: [(&str, GrantColumns); 7] = [
 ];
 
 /// Draft tables keyed by `bot_name` where active (`pending`/`approved`) rows trigger bot notifications.
-const INTEGRATION_DRAFT_TABLES: [&str; 4] = [
+const INTEGRATION_DRAFT_TABLES: [&str; 5] = [
     "whatsapp_outbound_drafts",
     "telegram_drafts",
     "line_drafts",

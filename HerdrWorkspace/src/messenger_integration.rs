@@ -19,7 +19,7 @@ use crate::{
         MessengerManager, SendError, delete_account_secret, load_account_secret, manager_for,
         random_hex_id, save_account_secret, upsert_message_row, vault_key_for_account,
     },
-    road::{self, Action},
+    helpers::{Action, cli as road},
     vault::Vault,
 };
 use axum::{
@@ -2822,9 +2822,18 @@ pub(crate) async fn bot_command_async(
             .history
             .db()
             .map_err(|_| "Could not open workspace history.".to_owned())?;
-        bots::of_launch(&db, key)
-            .map_err(|_| "Could not identify calling bot.".to_owned())?
-            .ok_or_else(|| "Calling session is not associated with a registered bot.".to_owned())?
+        match bots::of_launch(&db, key).map_err(|_| "Could not verify bot identity.".to_owned())? {
+            bots::Who::Bot(bot) => *bot,
+            bots::Who::Helper => {
+                return Err(
+                    "Helpers cannot access Facebook Messenger tools directly. Report back to your parent bot."
+                        .into(),
+                );
+            }
+            bots::Who::Nobody => {
+                return Err("Only registered SwarmHub bots can use Facebook Messenger tools.".into());
+            }
+        }
     };
     let mgr = manager_for(&w.history);
     execute_bot_command_for_launch(&w.history, w.vault.as_ref(), &mgr, &bot, Some(key), command)
