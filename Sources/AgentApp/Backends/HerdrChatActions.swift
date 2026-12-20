@@ -51,6 +51,24 @@ struct HerdrPublishedResult: Identifiable, Codable, Sendable, Equatable {
         excerpt = page.excerpt
     }
 
+    init?(publication: HerdrClient.TeamPage.Publication) {
+        guard publication.id > 0 else { return nil }
+        switch publication.kind {
+        case "file":
+            kind = .file
+            pageID = nil
+            revision = nil
+        case "page" where (publication.pageId ?? 0) > 0:
+            kind = .page
+            pageID = publication.pageId
+            revision = publication.revision
+        default:
+            return nil
+        }
+        id = publication.id
+        title = publication.title.isEmpty ? (kind == .file ? "Published file" : "Published Page") : publication.title
+    }
+
     init?(_ row: HerdrClient.Item) {
         guard row.id > 0 else { return nil }
         switch row.kind {

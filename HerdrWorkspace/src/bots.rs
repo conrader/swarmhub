@@ -422,14 +422,14 @@ pub(crate) enum Who {
 }
 
 pub(crate) fn of_launch(db: &Connection, key: &str) -> rusqlite::Result<Who> {
-    let launch: Option<(i64, String)> = db
+    let launch: Option<(i64, String, Option<String>)> = db
         .query_row(
-            "SELECT id,agent FROM journal WHERE launch_key=?1",
+            "SELECT id,agent,parent_bot_id FROM journal WHERE launch_key=?1",
             [key],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
         .optional()?;
-    let Some((launch, agent)) = launch else {
+    let Some((launch, agent, parent_bot_id)) = launch else {
         return Ok(Who::Nobody);
     };
     let helper: bool = db.query_row(
@@ -439,6 +439,22 @@ pub(crate) fn of_launch(db: &Connection, key: &str) -> rusqlite::Result<Who> {
     )?;
     if helper {
         return Ok(Who::Helper);
+    }
+    // Authoritative match via bots.noted_launch handles renamed bots even when agent_name diverged.
+    if let Some(bot) = db
+        .prepare_cached(&format!(
+            "SELECT {BOT} FROM bots WHERE noted_launch=?1 AND removed_ms IS NULL LIMIT 1"
+        ))?
+        .query_row([key], read_bot)
+        .optional()?
+    {
+        return Ok(Who::Bot(Box::new(bot)));
+    }
+    // Non-helper launch with explicit parent_bot_id (e.g., workspace-bound session after rename).
+    if let Some(ref pid) = parent_bot_id
+        && let Some(bot) = one(db, pid)?
+    {
+        return Ok(Who::Bot(Box::new(bot)));
     }
     Ok(of_agent(db, &agent)?.map_or(Who::Nobody, |bot| Who::Bot(Box::new(bot))))
 }

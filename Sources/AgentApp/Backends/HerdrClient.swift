@@ -252,24 +252,31 @@ struct HerdrClient: Sendable {
         let id: Int; let kind: String; let text: String
         var state: String? = nil, detail: String? = nil
         struct Quote: Decodable, Sendable, Equatable { let id: Int }
+        struct FileRef: Decodable, Sendable, Equatable { let id: Int; let name: String; let bytes: Int }
         var answerTo: Quote?, replyTo: Quote?
         var replyToId: Int? = nil
         var replyToExcerpt: String? = nil
         var replyToIds: [Int]? = nil
         var answerId: Int? = nil
+        var isUserMessage: Bool? = nil
         var clientMessageId: String? = nil
+        var files: [FileRef]? = nil
         var atMs: Int64?
         var codexModel: String?, codexRerouted: Bool?
         var pageId: Int?, pageRevision: Int?
         var memoryProposal: String?
         var emailDraft: String? = nil
-        enum CodingKeys: CodingKey { case id, kind, text, state, detail, pageId, pageRevision, memoryProposal, emailDraft, answerTo, replyTo, replyToId, replyToExcerpt, replyToIds, answerId, atMs, codexModel, codexRerouted, clientMessageId }
+        enum CodingKeys: CodingKey { case id, kind, text, state, detail, pageId, pageRevision, memoryProposal, emailDraft, answerTo, replyTo, replyToId, replyToExcerpt, replyToIds, answerId, isUserMessage, files, atMs, codexModel, codexRerouted, clientMessageId }
         init(id: Int, kind: String, text: String, state: String? = nil, detail: String? = nil, memoryProposal: String? = nil,
              emailDraft: String? = nil,
-             replyToId: Int? = nil, replyToExcerpt: String? = nil, replyToIds: [Int]? = nil, answerId: Int? = nil) {
+             replyToId: Int? = nil, replyToExcerpt: String? = nil, replyToIds: [Int]? = nil, answerId: Int? = nil,
+             isUserMessage: Bool? = nil, clientMessageId: String? = nil, files: [FileRef]? = nil, atMs: Int64? = nil,
+             pageId: Int? = nil, pageRevision: Int? = nil) {
             self.id = id; self.kind = kind; self.text = text; self.state = state; self.detail = detail
             self.memoryProposal = memoryProposal; self.emailDraft = emailDraft
             self.replyToId = replyToId; self.replyToExcerpt = replyToExcerpt; self.replyToIds = replyToIds; self.answerId = answerId
+            self.isUserMessage = isUserMessage; self.clientMessageId = clientMessageId; self.files = files
+            self.atMs = atMs; self.pageId = pageId; self.pageRevision = pageRevision
         }
         init(from decoder: Decoder) throws {
             let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -281,7 +288,9 @@ struct HerdrClient: Sendable {
             replyToExcerpt = try? c.decodeIfPresent(String.self, forKey: .replyToExcerpt)
             replyToIds = try? c.decodeIfPresent([Int].self, forKey: .replyToIds)
             answerId = try? c.decodeIfPresent(Int.self, forKey: .answerId)
+            isUserMessage = try? c.decodeIfPresent(Bool.self, forKey: .isUserMessage)
             clientMessageId = try? c.decodeIfPresent(String.self, forKey: .clientMessageId)
+            files = try? c.decodeIfPresent([FileRef].self, forKey: .files)
             atMs = try c.decodeIfPresent(Int64.self, forKey: .atMs)
             codexModel = try c.decodeIfPresent(String.self, forKey: .codexModel)
             codexRerouted = try c.decodeIfPresent(Bool.self, forKey: .codexRerouted)
@@ -536,9 +545,36 @@ struct HerdrClient: Sendable {
         }
     }
 
-    struct HistoryPage: Decodable { let items: [Item]; let before: Int? }
-    func historyPage(core: String, address: String, createdMs: UInt64, before: Int? = nil) async throws -> HistoryPage {
-        try await get("/api/history/\(core)/\(address)/\(createdMs)" + (before.map { "?before=\($0)" } ?? ""))
+    struct HistoryPage: Decodable { let items: [Item]; let before: Int?; var more: Bool? = nil }
+    func historyPage(core: String, address: String, createdMs: UInt64, before: Int? = nil, after: Int? = nil, limit: Int? = nil, markup: Bool? = nil) async throws -> HistoryPage {
+        var query: [String] = []
+        if let before { query.append("before=\(before)") }
+        if let after { query.append("after=\(after)") }
+        if let limit { query.append("limit=\(limit)") }
+        if let markup { query.append("markup=\(markup ? 1 : 0)") }
+        let suffix = query.isEmpty ? "" : "?" + query.joined(separator: "&")
+        return try await get("/api/history/\(core)/\(address)/\(createdMs)\(suffix)")
+    }
+
+    struct BotJournalSession: Codable, Sendable, Equatable {
+        let core: String
+        let address: String
+        let createdMs: UInt64
+    }
+
+    struct BotJournalPage: Decodable, Sendable {
+        let session: BotJournalSession?
+        let items: [Item]
+        let before: Int?
+        var more: Bool? = nil
+    }
+
+    func botJournal(botID: UUID, before: Int? = nil, after: Int? = nil, limit: Int = 60) async throws -> BotJournalPage {
+        var query: [String] = ["limit=\(max(1, min(limit, 100)))", "markup=0"]
+        if let before { query.append("before=\(before)") }
+        if let after { query.append("after=\(after)") }
+        let path = "/api/bots/\(botID.uuidString.lowercased())/journal?\(query.joined(separator: "&"))"
+        return try await get(path)
     }
 
     func history(core: String, address: String, createdMs: UInt64) async throws -> [Item] {

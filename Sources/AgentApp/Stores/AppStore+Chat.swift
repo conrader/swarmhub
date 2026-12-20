@@ -106,6 +106,9 @@ extension AppStore {
                 botID: bot.id,
                 botName: bot.name
             )
+            if helper == nil {
+                scheduleJournalReconcile(for: bot)
+            }
         }
     }
 

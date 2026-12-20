@@ -321,6 +321,16 @@ import AppKit
     var teamFeedRevisions: [String: [String: Int64]] = [:]
     /// Servers without bot revisions: the app sends them every bot whole, as before.
     var teamLegacyServers: Set<String> = []
+    /// Cached authoritative latest session per bot from `GET /api/bots` (fallback when `/api/bots/{id}/journal` is absent).
+    var botLatestSessions: [UUID: HerdrClient.BotJournalSession] = [:]
+    /// Servers whose active bot has run its initial cold-start journal reconciliation in this app launch.
+    var journalReconciledOnStart: Set<String> = []
+    /// In-flight non-blocking journal reconciliation tasks keyed by `bot.id`.
+    var journalReconcileTasks: [UUID: Task<Void, Never>] = [:]
+    /// Last successful journal reconciliation time per `bot.id` (throttles rapid bot switches).
+    var journalReconciledAt: [UUID: Date] = [:]
+    /// Servers that returned 404 for `GET /api/bots/{id}/journal`, falling back to `latest_session` + `/api/history/...`.
+    var botJournalEndpointUnsupported: Set<String> = []
     /// What a bot's settings say about its sync with the server: an edit the person made while the server changed the
     /// same setting was kept (`TeamSync.keptNotice`), until the server takes it; or the bot was removed on the server.
     @Published var teamSyncNotices: [UUID: (text: String, at: Date)] = [:]

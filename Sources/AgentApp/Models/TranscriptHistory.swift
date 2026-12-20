@@ -58,13 +58,19 @@ enum TranscriptHistory {
         for (i, saved) in rows.enumerated() {
             if let key = saved.metadata["herdrTeamEntry"], let id = sequence(key[...]) {
                 let precedes: Bool
-                if followup {
-                    precedes = saved.createdAt > row.createdAt
-                } else if row.role == .user, let journal, let savedJournal = firstJournal(in: saved) {
+                if row.role == .user, let journal, let savedJournal = firstJournal(in: saved) {
                     if saved.role != .user {
                         precedes = savedJournal >= journal
                     } else {
                         precedes = savedJournal > journal || (savedJournal == journal && id > entry)
+                    }
+                } else if followup {
+                    if saved.createdAt != row.createdAt {
+                        precedes = saved.createdAt > row.createdAt
+                    } else if let journal, let savedJournal = firstJournal(in: saved) {
+                        precedes = savedJournal > journal
+                    } else {
+                        precedes = false
                     }
                 } else {
                     precedes = id > entry

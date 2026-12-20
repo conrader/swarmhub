@@ -25,6 +25,13 @@ extension HerdrClient {
     struct TeamPage: Decodable {
         typealias Party = BotExchangeParty
         typealias Exchange = BotExchange
+        struct Publication: Decodable, Sendable, Equatable {
+            let id: Int
+            let kind: String
+            let title: String
+            var pageId: Int? = nil
+            var revision: Int? = nil
+        }
         struct Entry: Decodable {
             let id: Int
             let bot, kind, text: String
@@ -32,6 +39,7 @@ extension HerdrClient {
             let unread, notify: Bool
             var code: String? = nil
             var page: RoutinePage? = nil
+            var publications: [Publication]? = nil
             let journal: Int?
             let message: Exchange?
             var replyToId: Int? = nil
@@ -41,6 +49,7 @@ extension HerdrClient {
         }
         let items: [Entry]
         let more: Bool
+        var maxId: Int? = nil
         var sleepingBots: [String]? = nil
         /// Every bot's newest goal, from a workspace that keeps goals itself. An older workspace sends none.
         var goals: [ServerGoal]? = nil
@@ -130,8 +139,32 @@ extension HerdrClient {
 
     struct TeamOK: Decodable {}
 
-    /// The bots as `GET /api/bots` lists them.
-    struct TeamDirectoryRead: Decodable { let bots: [TeamMember] }
+    /// The bots as `GET /api/bots` lists them, plus each bot's optional `latest_session` metadata
+    /// decoded separately so `TeamMember`'s `Equatable` / `POST /api/bots` wire shape stays unchanged.
+    struct TeamDirectoryRead: Decodable {
+        let bots: [TeamMember]
+        let latestSessions: [String: BotJournalSession]
+
+        private struct BotSessionRow: Decodable {
+            let id: String
+            let latestSession: BotJournalSession?
+        }
+
+        private enum CodingKeys: String, CodingKey { case bots }
+
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            bots = try c.decode([TeamMember].self, forKey: .bots)
+            let rows = (try? c.decode([BotSessionRow].self, forKey: .bots)) ?? []
+            var sessions: [String: BotJournalSession] = [:]
+            for row in rows {
+                if let session = row.latestSession {
+                    sessions[row.id.lowercased()] = session
+                }
+            }
+            latestSessions = sessions
+        }
+    }
 
     /// What `POST /api/bots` answers: the directory after the write, and each bot refused because a field it
     /// changes was changed on the server too, with the server's copy. An older server answers neither.

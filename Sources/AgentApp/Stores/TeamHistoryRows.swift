@@ -40,9 +40,9 @@ struct TeamHistoryRows {
     }
 
     /// The first row of the chat with this entry or holding this journal id.
-    mutating func existing(in bot: Bot, entry: String, journal: String?) -> ChatMessage? {
+    mutating func existing(in bot: Bot, entry: String?, journal: String?) -> ChatMessage? {
         let rows = rows(of: bot)
-        let byEntry = rows.entries[entry], byJournal = journal.flatMap { rows.journals[$0] }
+        let byEntry = entry.flatMap { rows.entries[$0] }, byJournal = journal.flatMap { rows.journals[$0] }
         if let byEntry, let byJournal, byEntry !== byJournal {
             // Both found, on different rows: the earlier one, as a scan from the start would find.
             return bot.messages.first { $0 === byEntry || $0 === byJournal }
@@ -52,9 +52,9 @@ struct TeamHistoryRows {
 
     /// The first row for a mirrored `kind == "person"` entry, matched by `herdrTeamEntry`,
     /// `herdrTaskID`/`herdrJournal`, or `clientMessageId` (case-insensitive UUID match on `.user` rows).
-    mutating func existingPerson(in bot: Bot, entry: String, journal: String?, clientMessageId: String?) -> ChatMessage? {
+    mutating func existingPerson(in bot: Bot, entry: String?, journal: String?, clientMessageId: String?) -> ChatMessage? {
         let rows = rows(of: bot)
-        if let byEntry = rows.entries[entry] { return byEntry }
+        if let entry, let byEntry = rows.entries[entry] { return byEntry }
         if let journal, let byTask = rows.userTasks[journal] { return byTask }
         if let clientID = clientMessageId?.trimmingCharacters(in: .whitespacesAndNewlines), !clientID.isEmpty,
            let byClient = rows.userIDs[clientID.lowercased()] {

@@ -2792,7 +2792,30 @@ pub(crate) fn on_reply(
         entry(ctx, &bot.id, "said", prose, About { journal: Some(reply), ..About::default() }, true, true)?;
         return goal_news(ctx);
     }
-    if !ours || quiet || visible.is_empty() && blocks::blocks(text).is_empty() {
+    if quiet || (visible.is_empty() && blocks::blocks(text).is_empty()) {
+        return goal_news(ctx);
+    }
+    if !ours {
+        // Mirror direct replies to tracked person messages (e.g. mobile / cross-device sends via
+        // POST /api/bots/{id}/messages or recorded person messages) into `bot_history` with the
+        // reply's `journal` id so desktop clients that did not stream the turn receive them, while
+        // the sending Mac deduplicates cleanly by `herdrJournal`.
+        if is_tracked_person_reply(db, &bot.id, key, reply, &tasks)? {
+            let reply_at: i64 = db
+                .query_row("SELECT at_ms FROM journal WHERE id=?1", [reply], |r| r.get(0))
+                .optional()?
+                .unwrap_or(ctx.now);
+            let blocking = notes::blocks_work(text);
+            db.execute(
+                "INSERT INTO bot_history (bot,kind,text,at_ms,unread,notify,code,journal)
+                 SELECT ?1,'said',?2,?3,1,
+                        ?4 AND coalesce((SELECT notifications FROM bots WHERE id=?1),1),
+                        ?5,?6
+                 WHERE EXISTS (SELECT 1 FROM bots WHERE id=?1 AND removed_ms IS NULL)
+                   AND NOT EXISTS (SELECT 1 FROM bot_history WHERE journal=?6 AND kind='said')",
+                params![bot.id, text, reply_at, blocking, PERSON_REPLY_CODE, reply],
+            )?;
+        }
         return goal_news(ctx);
     }
     let newest = newest.expect("a turn of ours has a typed task");
@@ -2938,6 +2961,72 @@ fn view(db: &Connection, message: Message) -> MessageView {
 /// projected as JSON `kind = "person"` when clients opt in via `include_person=1`.
 pub(crate) const PERSON_MESSAGE_CODE: &str = "person_message";
 
+/// `bot_history.code` for direct bot replies to tracked person messages (e.g. mobile sends via
+/// `POST /api/bots/{id}/messages`), mirrored into `bot_history` so all devices stay in sync.
+pub(crate) const PERSON_REPLY_CODE: &str = "person_reply";
+
+/// True when `reply` on non-group launch `key` answers a tracked person message (present in
+/// `person_pending` or mirrored as `person_message` in `bot_history`) and is not yet in `bot_history`.
+fn is_tracked_person_reply(
+    db: &Connection,
+    bot_id: &str,
+    launch_key: &str,
+    reply: i64,
+    tasks: &[i64],
+) -> rusqlite::Result<bool> {
+    let in_group: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM group_members WHERE launch_key=?1)",
+        [launch_key],
+        |row| row.get(0),
+    )?;
+    if in_group {
+        return Ok(false);
+    }
+    let eligible_reply: bool = db.query_row(
+        "SELECT EXISTS(
+             SELECT 1 FROM journal
+             WHERE id=?1 AND kind='reply' AND answers_task IS NULL AND in_reply_to IS NULL
+         ) AND NOT EXISTS(
+             SELECT 1 FROM bot_history WHERE journal=?1 AND kind='said'
+         )",
+        [reply],
+        |row| row.get(0),
+    )?;
+    if !eligible_reply {
+        return Ok(false);
+    }
+    let linked_tracked: bool = db.query_row(
+        "SELECT EXISTS(
+             SELECT 1 FROM journal r
+             WHERE r.id=?1 AND r.reply_to_id IS NOT NULL
+               AND (EXISTS(SELECT 1 FROM person_pending p WHERE p.bot=?2 AND p.task=r.reply_to_id)
+                 OR EXISTS(SELECT 1 FROM bot_history h WHERE h.bot=?2 AND h.code=?3 AND h.journal=r.reply_to_id))
+         ) OR EXISTS(
+             SELECT 1 FROM journal_reply_links l
+             WHERE l.reply_id=?1
+               AND (EXISTS(SELECT 1 FROM person_pending p WHERE p.bot=?2 AND p.task=l.task_id)
+                 OR EXISTS(SELECT 1 FROM bot_history h WHERE h.bot=?2 AND h.code=?3 AND h.journal=l.task_id))
+         )",
+        params![reply, bot_id, PERSON_MESSAGE_CODE],
+        |row| row.get(0),
+    )?;
+    if linked_tracked {
+        return Ok(true);
+    }
+    let mut check_task = db.prepare_cached(
+        "SELECT EXISTS(SELECT 1 FROM person_pending p WHERE p.bot=?1 AND p.task=?2)
+             OR EXISTS(SELECT 1 FROM bot_history h WHERE h.bot=?1 AND h.code=?3 AND h.journal=?2)",
+    )?;
+    for task in tasks.iter().rev() {
+        if check_task.query_row(params![bot_id, task, PERSON_MESSAGE_CODE], |row| {
+            row.get::<_, bool>(0)
+        })? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 fn is_internal_task_text(text: &str) -> bool {
     let trimmed = text.trim_start();
     if super::rotation::background_marker(trimmed).is_some() {
@@ -3070,6 +3159,87 @@ pub(crate) fn delete_person_message(db: &Connection, task_id: i64) -> rusqlite::
     )
 }
 
+/// A published file or workspace page artifact produced in the same turn as a `said` reply.
+#[derive(Serialize)]
+pub(crate) struct Publication {
+    pub id: i64,
+    pub kind: String,
+    pub title: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub page_id: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub revision: Option<i64>,
+}
+
+fn publications_for_reply(db: &Connection, journal_id: i64) -> rusqlite::Result<Vec<Publication>> {
+    let Some((reply_for, core_id, address, created_ms)) = db
+        .prepare_cached(
+            "SELECT reply_for, core_id, address, created_ms FROM journal WHERE id=?1 AND kind='reply'",
+        )?
+        .query_row([journal_id], |row| {
+            Ok((
+                row.get::<_, Option<String>>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, Option<String>>(2)?,
+                row.get::<_, Option<i64>>(3)?,
+            ))
+        })
+        .optional()?
+    else {
+        return Ok(Vec::new());
+    };
+    let after_id: i64 = db
+        .prepare_cached(
+            "SELECT coalesce(max(p.id), 0)
+             FROM journal p
+             WHERE p.id < ?1
+               AND ((?2 IS NOT NULL AND (p.launch_key = ?2 OR p.reply_for = ?2))
+                    OR (?3 != '' AND ?4 IS NOT NULL AND ?5 IS NOT NULL
+                        AND p.core_id = ?3 AND p.address = ?4 AND p.created_ms = ?5))
+               AND ((p.kind = 'task' AND p.state != 'not_sent'
+                     AND p.detail IS NOT 'fast_desk_direct' AND p.detail IS NOT 'fast_desk_action')
+                    OR (p.kind = 'reply' AND p.answers_task IS NULL
+                        AND p.detail IS NOT 'fast_desk' AND p.detail IS NOT 'quota_choice'
+                        AND trim(p.text) != ''))",
+        )?
+        .query_row(
+            params![journal_id, reply_for, core_id, address, created_ms],
+            |row| row.get(0),
+        )?;
+    let mut stmt = db.prepare_cached(
+        "SELECT a.id,
+                CASE WHEN a.page_id IS NOT NULL THEN 'page' ELSE 'file' END,
+                CASE WHEN a.page_id IS NOT NULL THEN coalesce(wp.title, NULLIF(a.detail, ''), 'Published Page')
+                     ELSE coalesce(NULLIF(a.detail, ''), 'Published file') END,
+                a.page_id,
+                CASE WHEN a.page_id IS NOT NULL THEN coalesce(wp.revision, a.page_revision)
+                     ELSE a.page_revision END
+         FROM journal a
+         LEFT JOIN workspace_pages wp ON wp.id = a.page_id
+         WHERE a.id > ?1 AND a.id < ?2
+           AND a.kind = 'artifact'
+           AND ((?3 IS NOT NULL AND a.reply_for = ?3)
+                OR (?4 != '' AND ?5 IS NOT NULL AND ?6 IS NOT NULL
+                    AND a.core_id = ?4 AND a.address = ?5 AND a.created_ms = ?6))
+         ORDER BY a.id ASC",
+    )?;
+    let rows = stmt
+        .query_map(
+            params![after_id, journal_id, reply_for, core_id, address, created_ms],
+            |row| {
+                Ok(Publication {
+                    id: row.get(0)?,
+                    kind: row.get(1)?,
+                    title: row.get(2)?,
+                    page_id: row.get(3)?,
+                    revision: row.get(4)?,
+                })
+            },
+        )?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
+}
+
 /// One line of a bot's history.
 #[derive(Serialize)]
 pub(crate) struct Entry {
@@ -3089,6 +3259,8 @@ pub(crate) struct Entry {
     pub journal: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub page: Option<crate::routines::ResultPage>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub publications: Option<Vec<Publication>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub checkin: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -3170,6 +3342,7 @@ pub(crate) fn entries(db: &Connection, lines: &Lines<'_>) -> rusqlite::Result<Ve
                         code: row.get(7)?,
                         journal: row.get(8)?,
                         page: None,
+                        publications: None,
                         final_status_work: row.get(12)?,
                         final_status_by: row.get(13)?,
                         checkin: row.get(9)?,
@@ -3225,8 +3398,8 @@ pub(crate) fn entries(db: &Connection, lines: &Lines<'_>) -> rusqlite::Result<Ve
                 }
                 entry.message = Some(view(db, about));
             }
-            if let Some(journal_id) = entry.journal
-                && let Some((reply_to_id, task_text)) = db
+            if let Some(journal_id) = entry.journal {
+                let linked = db
                     .prepare_cached(
                         "SELECT j.reply_to_id, t.text
                          FROM journal j
@@ -3237,9 +3410,29 @@ pub(crate) fn entries(db: &Connection, lines: &Lines<'_>) -> rusqlite::Result<Ve
                         Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
                     })
                     .optional()?
-            {
-                entry.reply_to_id = Some(reply_to_id);
-                entry.reply_to_excerpt = Some(crate::history::preview_excerpt(&task_text, 180));
+                    .or(
+                        db.prepare_cached(
+                            "SELECT l.task_id, t.text
+                             FROM journal_reply_links l
+                             JOIN journal t ON t.id = l.task_id
+                             WHERE l.reply_id = ?1
+                             ORDER BY l.task_id ASC LIMIT 1",
+                        )?
+                        .query_row([journal_id], |row| {
+                            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+                        })
+                        .optional()?,
+                    );
+                if let Some((reply_to_id, task_text)) = linked {
+                    entry.reply_to_id = Some(reply_to_id);
+                    entry.reply_to_excerpt = Some(crate::history::preview_excerpt(&task_text, 180));
+                }
+                if entry.kind == "said" {
+                    let pubs = publications_for_reply(db, journal_id)?;
+                    if !pubs.is_empty() {
+                        entry.publications = Some(pubs);
+                    }
+                }
             }
             Ok(entry)
         })

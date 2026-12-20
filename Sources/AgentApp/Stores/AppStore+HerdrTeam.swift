@@ -116,8 +116,9 @@ extension AppStore {
             return
         }
         var historyError: Error?
+        var cursorReset = false
         do {
-            try await importTeamHistory(client, server: server)
+            cursorReset = try await importTeamHistory(client, server: server)
         } catch {
             historyError = error
         }
@@ -126,6 +127,15 @@ extension AppStore {
             if teamErrors[server.id] != reason { teamErrors[server.id] = reason }
         } else if teamErrors[server.id] != nil {
             teamErrors[server.id] = nil
+        }
+        if historyError == nil {
+            let firstSync = journalReconciledOnStart.insert(server.id).inserted
+            if (firstSync || cursorReset),
+               let active = selectedBot,
+               active.backend == .herdr,
+               herdrServer(for: active) == server {
+                scheduleJournalReconcile(for: active, force: cursorReset)
+            }
         }
         await syncSidebarLayout(server)
     }
@@ -378,6 +388,7 @@ extension AppStore {
     private func teamDirectory(_ server: HerdrServer, client: HerdrClient, ids: Set<String>) async -> (bots: [HerdrClient.TeamMember], complete: Bool)? {
         let synced = (TeamSync.copies(in: defaults, server: server.id).values.map(\.member), false)
         guard teamNeedsRead(server, ids: ids), let read: HerdrClient.TeamDirectoryRead = try? await client.get("/api/bots") else { return synced }
+        cacheLatestSessions(read.latestSessions)
         guard read.bots.allSatisfy({ $0.revision != nil }) else {
             teamLegacyServers.insert(server.id)
             return nil
@@ -387,6 +398,14 @@ extension AppStore {
             uniquingKeysWith: { _, latest in latest }
         )
         return (read.bots, true)
+    }
+
+    func cacheLatestSessions(_ sessions: [String: HerdrClient.BotJournalSession]) {
+        for (idString, session) in sessions {
+            if let uuid = UUID(uuidString: idString) {
+                botLatestSessions[uuid] = session
+            }
+        }
     }
 
     /// Takes the server's copies in: imports server-created bots not yet on this Mac (unless locally removed),
@@ -537,14 +556,23 @@ extension AppStore {
         return (try HerdrClient.teamChangeBatches(changes), resolved)
     }
 
-    private func importTeamHistory(_ client: HerdrClient, server: HerdrServer) async throws {
+    @discardableResult
+    private func importTeamHistory(_ client: HerdrClient, server: HerdrServer) async throws -> Bool {
         let key = "herdrTeamCursor.\(server.id)"
         var cursor = defaults.integer(forKey: key)
         var selectedRead = cursor
         var attemptedServerBotImport = false
+        var attemptedCursorReset = false
         repeat {
             let revision = sleepRevision[server.id, default: 0]
             let page: HerdrClient.TeamPage = try await client.teamHistory(after: Int64(cursor), limit: 200, includePerson: true)
+            if !attemptedCursorReset, let serverMaxId = page.maxId, serverMaxId < cursor {
+                attemptedCursorReset = true
+                cursor = 0
+                selectedRead = 0
+                defaults.set(0, forKey: key)
+                continue
+            }
             if let revisions = page.botRevisions {
                 teamFeedRevisions[server.id] = revisions
                 teamLegacyServers.remove(server.id)
@@ -568,20 +596,47 @@ extension AppStore {
             // One lookup per page: the server's bots by id, and each chat's rows by entry and journal id.
             var rowIndex = TeamHistoryRows()
             var serverBots: [String: Bot] = [:], indexedBots = -1
-            for item in page.items {
-                if indexedBots != bots.count {
-                    serverBots = [:]
-                    for bot in bots where bot.backend == .herdr && herdrServer(for: bot) == server {
-                        let id = bot.id.uuidString.lowercased()
-                        if serverBots[id] == nil { serverBots[id] = bot }
-                    }
-                    indexedBots = bots.count
+            func rebuildServerBots() {
+                serverBots = [:]
+                for bot in bots where bot.backend == .herdr && herdrServer(for: bot) == server {
+                    let id = bot.id.uuidString.lowercased()
+                    if serverBots[id] == nil { serverBots[id] = bot }
                 }
+                indexedBots = bots.count
+            }
+            for item in page.items {
+                if indexedBots != bots.count { rebuildServerBots() }
                 if Self.isHiddenTeamHistory(kind: item.kind, code: item.code, text: item.text) {
                     if !held { cursor = item.id }
                     continue
                 }
-                if let bot = serverBots[item.bot] {
+                let botKey = item.bot.lowercased()
+                var resolvedBot = serverBots[botKey]
+                if resolvedBot == nil {
+                    let removedLocally = removedBots[server.id]?.contains(botKey) == true
+                        || TeamSync.copies(in: defaults, server: server.id)[botKey]?.removed == true
+                    let knownActive = page.botRevisions ?? teamFeedRevisions[server.id]
+                    let knownAbsentFromServer = knownActive != nil && knownActive?[botKey] == nil
+                    if !removedLocally && !knownAbsentFromServer {
+                        if !attemptedServerBotImport {
+                            attemptedServerBotImport = true
+                            _ = try? await ensureTeam(server)
+                            rebuildServerBots()
+                            resolvedBot = serverBots[botKey]
+                        }
+                        if resolvedBot == nil {
+                            let refreshedActive = page.botRevisions ?? teamFeedRevisions[server.id]
+                            let absentNow = refreshedActive != nil && refreshedActive?[botKey] == nil
+                            if !absentNow {
+                                // Do not advance the cursor past an active server bot that has not been
+                                // imported locally yet; retry after ensureTeam brings the bot in.
+                                held = true
+                                continue
+                            }
+                        }
+                    }
+                }
+                if let bot = resolvedBot {
                     if item.kind == "said", !isIdle(bot) { held = true; continue }
                     let entry = "\(server.id):\(item.id)"
                     // The server sent a card's default for the person: shown as their answer to that card.
@@ -600,22 +655,22 @@ extension AppStore {
                         continue
                     }
                     let existing = rowIndex.existing(in: bot, entry: entry, journal: journal)
-                    let publication = item.journal.flatMap { id in
-                        item.page.map { page in
-                            let time = item.code == "routine_result" ? Date(timeIntervalSince1970: Double(item.atMs) / 1000) : nil
-                            return HerdrPublishedResult(page: page, journalID: id, routineAt: time)
+                    var itemPublications: [HerdrPublishedResult] = []
+                    if let id = item.journal, let pageResult = item.page {
+                        let time = item.code == "routine_result" ? Date(timeIntervalSince1970: Double(item.atMs) / 1000) : nil
+                        itemPublications.append(HerdrPublishedResult(page: pageResult, journalID: id, routineAt: time))
+                    }
+                    if let pubs = item.publications {
+                        for pub in pubs {
+                            if let converted = HerdrPublishedResult(publication: pub) {
+                                itemPublications.append(converted)
+                            }
                         }
                     }
-                    let followup = item.code == "direct_followup" || item.code == "routine_result"
+                    let followup = item.code == "direct_followup" || item.code == "routine_result" || item.code == "person_reply"
                     if let row = existing {
-                        if let publication, row.publishedResults?.serverID == server.id || row.publishedResults == nil {
-                            var results = row.publishedResults ?? HerdrReplyResults(serverID: server.id, items: [])
-                            if !results.items.contains(where: { $0.pageID == publication.pageID && $0.revision == publication.revision && $0.excerpt != nil }) {
-                                results.items.removeAll { $0.pageID == publication.pageID && $0.revision == publication.revision }
-                                results.items.append(publication)
-                                row.publishedResults = results
-                                changed = true
-                            }
+                        if !itemPublications.isEmpty, Self.mergePublishedResults(itemPublications, serverID: server.id, onto: row) {
+                            changed = true
                         }
                         if item.kind == "said",
                            Self.applyHerdrReplyCorrelation(to: row, replyToId: item.replyToId, replyToExcerpt: item.replyToExcerpt, serverID: server.id, in: bot.messages) {
@@ -626,6 +681,28 @@ extension AppStore {
                                                            on: row, replyToId: item.replyToId, serverID: server.id, in: bot.messages)
                             if reconcileUncertainSteers(in: bot) { changed = true }
                         }
+                    } else if item.kind == "said",
+                              let replyToId = item.replyToId,
+                              let placeholder = Self.matchingEmptyReceiptPlaceholder(forTaskID: replyToId, serverID: server.id, in: bot.messages) {
+                        placeholder.content = item.text
+                        placeholder.isStreaming = false
+                        placeholder.turnState = .finished
+                        placeholder.deliveryReceipt = nil
+                        placeholder.metadata["herdrTeamEntry"] = entry
+                        if let journal { placeholder.metadata["herdrJournal"] = journal }
+                        for key in [TurnKey.why, TurnKey.agent, TurnKey.ambiguous, TurnKey.reconnecting, "status", HerdrMessageDelivery.runtimeWarningKey] {
+                            placeholder.metadata[key] = nil
+                        }
+                        if !itemPublications.isEmpty {
+                            _ = Self.mergePublishedResults(itemPublications, serverID: server.id, onto: placeholder)
+                        }
+                        Self.applyHerdrReplyCorrelation(to: placeholder, replyToId: replyToId, replyToExcerpt: item.replyToExcerpt, serverID: server.id, in: bot.messages)
+                        Self.recordHerdrReplyTimestamp(Date(timeIntervalSince1970: Double(item.atMs) / 1000),
+                                                       on: placeholder, replyToId: replyToId, serverID: server.id, in: bot.messages)
+                        rowIndex.updated(placeholder, in: bot)
+                        bot.recoverGoalResult(in: placeholder)
+                        _ = reconcileUncertainSteers(in: bot)
+                        changed = true
                     } else {
                         var metadata = ["herdrTeamEntry": entry]
                         if let journal { metadata["herdrJournal"] = journal }
@@ -644,8 +721,8 @@ extension AppStore {
                         if item.kind == "said" {
                             Self.applyHerdrReplyCorrelation(to: row, replyToId: item.replyToId, replyToExcerpt: item.replyToExcerpt, serverID: server.id, in: bot.messages)
                         }
-                        if let publication {
-                            row.publishedResults = HerdrReplyResults(serverID: server.id, items: [publication])
+                        if !itemPublications.isEmpty {
+                            _ = Self.mergePublishedResults(itemPublications, serverID: server.id, onto: row)
                         }
                         let revisionBefore = bot.historyRevision
                         TranscriptHistory.insert(row, into: &bot.messages, server: server.id, entry: item.id,
@@ -681,7 +758,7 @@ extension AppStore {
             // After the page's replies are in: each card's state goes on its reply row.
             if applyServerCards(page.cards, on: server) { changed = true }
             if changed || turns.saveFailing { await saveNowAsync() }
-            guard !turns.saveFailing else { return }
+            guard !turns.saveFailing else { return attemptedCursorReset }
             if cursor != before { defaults.set(cursor, forKey: key) }
             if goalCheck { sendQueuedNextMessage() }
             if held || !page.more || cursor != page.items.last?.id { break }
@@ -694,6 +771,7 @@ extension AppStore {
                 defaults.set(readThrough, forKey: readKey)
             }
         }
+        return attemptedCursorReset
     }
 
     /// History lines that are never shown: routine remediation and session rotation successes are not chat messages.

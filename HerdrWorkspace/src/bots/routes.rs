@@ -44,6 +44,7 @@ pub(crate) fn routes() -> Router<Workspace> {
         .route("/api/bots/{id}/remove", post(remove))
         .route("/api/bots/{id}/stop", post(stop))
         .route("/api/bots/{id}/read", post(read))
+        .route("/api/bots/{id}/journal", get(bot_journal))
         .route("/api/bots/{id}/playbooks", get(list_playbooks).post(upsert_playbook))
         .route("/api/bots/{id}/playbooks/{slug}/verify", post(verify_playbook))
         .route("/api/bots/{id}/playbooks/{slug}", patch(toggle_playbook))
@@ -318,6 +319,28 @@ fn agents_by_bot(
     if bots.is_empty() {
         return Ok(map);
     }
+    // Include the agent name from each bot's authoritative `noted_launch`, covering renamed bots
+    // whose live session still runs under an earlier agent_name (even if its suffix diverged).
+    let mut noted_stmt = db.prepare_cached(
+        "SELECT j.agent FROM journal j
+         WHERE j.launch_key = ?1
+           AND NOT EXISTS (SELECT 1 FROM helpers h WHERE h.launch = j.id)
+         LIMIT 1",
+    )?;
+    for bot in bots {
+        if let Some(ref launch_key) = bot.noted_launch {
+            use rusqlite::OptionalExtension;
+            if let Some(agent) = noted_stmt
+                .query_row([launch_key], |row| row.get::<_, String>(0))
+                .optional()?
+            {
+                let list = map.entry(bot.id.clone()).or_default();
+                if !list.contains(&agent) {
+                    list.push(agent);
+                }
+            }
+        }
+    }
     // Single indexed scan over `journal_parent_bot` for all non-helper rows with an explicit `parent_bot_id`.
     let mut by_parent_stmt = db.prepare_cached(
         "SELECT DISTINCT j.parent_bot_id, j.agent FROM journal j
@@ -502,14 +525,35 @@ fn newest_session_for_agent(
     .optional()
 }
 
-/// The bot's newest non-helper session, returned as `latest_session` on `GET /api/bots`
-/// so clients can resolve the current session without an extra `/api/profiles` round-trip.
-fn latest_session(
+/// Resolves the bot's newest non-helper session `(id, core, address, created_ms)` across its
+/// authoritative `noted_launch` and all candidate `journal.agent` names.
+fn latest_session_tuple(
     db: &rusqlite::Connection,
     bot: &Bot,
     agents: &[String],
-) -> rusqlite::Result<Option<Value>> {
+) -> rusqlite::Result<Option<(i64, String, String, u64)>> {
+    use rusqlite::OptionalExtension;
     let mut best: Option<(i64, String, String, u64)> = None;
+    if let Some(ref launch_key) = bot.noted_launch {
+        if let Some(row) = db
+            .prepare_cached(
+                "SELECT j.id, j.core_id, j.address, j.created_ms
+                 FROM journal j
+                 WHERE j.launch_key = ?1
+                   AND j.address IS NOT NULL
+                   AND j.created_ms IS NOT NULL
+                   AND NOT EXISTS (SELECT 1 FROM helpers h WHERE h.launch = j.id)
+                   AND NOT EXISTS (SELECT 1 FROM warm_launches w WHERE w.launch = j.id AND w.first_task_ms IS NULL)
+                 LIMIT 1",
+            )?
+            .query_row([launch_key], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+            })
+            .optional()?
+        {
+            best = Some(row);
+        }
+    }
     let fallback = std::slice::from_ref(&bot.agent_name);
     for agent in if agents.is_empty() { fallback } else { agents } {
         if let Some(row) = newest_session_for_agent(db, agent, &bot.id)? {
@@ -518,7 +562,17 @@ fn latest_session(
             }
         }
     }
-    Ok(best.map(|(_, core, address, created_ms)| {
+    Ok(best)
+}
+
+/// The bot's newest non-helper session, returned as `latest_session` on `GET /api/bots`
+/// so clients can resolve the current session without an extra `/api/profiles` round-trip.
+fn latest_session(
+    db: &rusqlite::Connection,
+    bot: &Bot,
+    agents: &[String],
+) -> rusqlite::Result<Option<Value>> {
+    Ok(latest_session_tuple(db, bot, agents)?.map(|(_, core, address, created_ms)| {
         json!({"core": core, "address": address, "created_ms": created_ms})
     }))
 }
@@ -1054,7 +1108,8 @@ fn history_payload(db: &rusqlite::Connection, query: &HistoryQuery) -> rusqlite:
     }
     if compact {
         let cards = super::card_life::feed_for_bot(db, bot.as_deref().unwrap_or_default(), crate::history::now())?;
-        return Ok(json!({"items": items, "more": more, "cards": cards}));
+        let max_id: i64 = db.query_row("SELECT coalesce(max(id), 0) FROM bot_history", [], |row| row.get(0))?;
+        return Ok(json!({"items": items, "more": more, "cards": cards, "max_id": max_id}));
     }
     // Every bot's newest goal comes with the feed the app already reads, so the app shows a goal the
     // workspace advanced while it was closed without asking again.
@@ -1067,8 +1122,78 @@ fn history_payload(db: &rusqlite::Connection, query: &HistoryQuery) -> rusqlite:
     let revisions = revisions(&bots);
     // Every card's state, so the app greys out the ones that no longer hold (`card_life`).
     let cards = super::card_life::feed(db, crate::history::now())?;
-    Ok(json!({"items":items,"more":more,"goals":goals,"missions":missions,"sleeping_bots":sleeping,
+    let max_id: i64 = db.query_row("SELECT coalesce(max(id), 0) FROM bot_history", [], |row| row.get(0))?;
+    Ok(json!({"items":items,"more":more,"max_id":max_id,"goals":goals,"missions":missions,"sleeping_bots":sleeping,
             "quota_fallbacks":fallbacks,"bot_revisions":revisions,"cards":cards}))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BotJournalQuery {
+    before: Option<i64>,
+    after: Option<i64>,
+    limit: Option<usize>,
+    #[serde(default)]
+    markup: Option<String>,
+}
+
+async fn bot_journal(
+    State(w): State<Workspace>,
+    Path(id): Path<String>,
+    Query(query): Query<BotJournalQuery>,
+) -> Response {
+    let want_markup = query
+        .markup
+        .as_deref()
+        .is_some_and(|v| !v.is_empty() && v != "0" && !v.eq_ignore_ascii_case("false"));
+    let limit = query.limit.unwrap_or(60).clamp(1, 100);
+    let id = id.to_ascii_lowercase();
+    match crate::history_http::read(&w.history, move |db| {
+        bot_journal_payload(db, &id, query.before, query.after, limit, want_markup)
+    })
+    .await
+    {
+        Ok(Some(body)) => Json(body).into_response(),
+        Ok(None) => unknown().into_response(),
+        Err(err) => err.into_response(),
+    }
+}
+
+fn bot_journal_payload(
+    db: &rusqlite::Connection,
+    bot_id: &str,
+    before: Option<i64>,
+    after: Option<i64>,
+    limit: usize,
+    want_markup: bool,
+) -> rusqlite::Result<Option<Value>> {
+    let Some(bot) = super::one(db, bot_id)? else {
+        return Ok(None);
+    };
+    let bots = super::all(db)?;
+    let agents_map = agents_by_bot(db, &bots)?;
+    let agents = agents_map.get(&bot.id).map(Vec::as_slice).unwrap_or(&[]);
+    let Some((_, core, address, created_ms)) = latest_session_tuple(db, &bot, agents)? else {
+        return Ok(Some(json!({
+            "session": null,
+            "items": [],
+            "before": null,
+            "more": false
+        })));
+    };
+    let page = crate::history::History::page_from_with_options(
+        db,
+        &core,
+        &address,
+        created_ms,
+        before,
+        after,
+        limit,
+    )?;
+    let page = if want_markup { page.with_markup() } else { page };
+    let mut body = serde_json::to_value(page).unwrap_or_else(|_| json!({"items": [], "before": null}));
+    body["session"] = json!({"core": core, "address": address, "created_ms": created_ms});
+    Ok(Some(body))
 }
 
 /// Each bot's revision, so the app reads the directory again only after a bot was changed on the server.
@@ -4550,5 +4675,238 @@ mod tests {
         assert!(saw_cards, "expected incremental cards SSE event");
         workspace.approvals.clear_test_pending(500);
         workspace.approvals.clear_test_pending(501);
+    }
+
+    #[test]
+    fn mobile_bot_message_reply_and_artifact_sync_into_bot_history_without_duplicates() {
+        let (scratch, history) = testing::journal(&["Jarvis"]);
+        let key = testing::session(&history, "Jarvis", "t7");
+        let jarvis = testing::bot(&history, "Jarvis");
+
+        // Mobile sends a prompt via POST /api/bots/{id}/messages.
+        let msg: crate::Message = serde_json::from_value(json!({
+            "text": "Generate the weekly report",
+            "client_message_id": "ios-mobile-msg-1"
+        }))
+        .unwrap();
+        let task_id = crate::bot_messages::admit(&history, &jarvis.id, msg, &[]).unwrap();
+
+        // Bind task to the live session and publish an artifact + reply.
+        let (artifact_id, reply_id): (i64, i64) = {
+            let db = history.db().unwrap();
+            db.execute(
+                "UPDATE journal SET core_id='core', address='t7', created_ms=42, state='sent' WHERE id=?1",
+                [task_id],
+            )
+            .unwrap();
+            db.execute(
+                "UPDATE person_pending SET state='delivered', address='t7', created_ms=42 WHERE task=?1",
+                [task_id],
+            )
+            .unwrap();
+            let artifact_id: i64 = db
+                .query_row(
+                    "INSERT INTO journal (reply_for, core_id, address, created_ms, agent, kind, state, text, detail, at_ms)
+                     SELECT launch_key, core_id, address, created_ms, agent, 'artifact', 'saved', '', 'weekly-report.pdf', 5000
+                     FROM journal WHERE launch_key=?1 RETURNING id",
+                    [&key],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            crate::history::publish_reply_on(&db, &key, "Agent", "Here is the weekly report.", None)
+                .unwrap();
+            let reply_id: i64 = db
+                .query_row(
+                    "SELECT max(id) FROM journal WHERE reply_for=?1 AND kind='reply'",
+                    [&key],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            db.execute(
+                "UPDATE journal SET reply_to_id=?1 WHERE id=?2",
+                params![task_id, reply_id],
+            )
+            .unwrap();
+            (artifact_id, reply_id)
+        };
+
+        let workspace = crate::steer_turn_tests::test_workspace(
+            scratch.path().join("core.sock"),
+            history.clone(),
+        );
+        // Repeated read_replies ticks must mirror the reply exactly once (strict dedup).
+        desk::read_replies(&workspace).unwrap();
+        desk::read_replies(&workspace).unwrap();
+        {
+            let db = history.db().unwrap();
+            // Even resetting cursors and re-running read_replies must never duplicate the reply.
+            db.execute(
+                "DELETE FROM bot_state WHERE key IN ('reply_cursor', 'direct_followup_cursor')",
+                [],
+            )
+            .unwrap();
+        }
+        desk::read_replies(&workspace).unwrap();
+
+        let db = history.reader().unwrap();
+        let payload = history_payload(
+            &db,
+            &HistoryQuery {
+                bot: None,
+                kind: None,
+                after: Some(0),
+                before: None,
+                limit: Some(50),
+                include_person: Some("1".into()),
+                compact: None,
+            },
+        )
+        .unwrap();
+        let items = payload["items"].as_array().unwrap();
+        assert_eq!(items.len(), 2, "expected 1 person prompt + 1 mirrored reply, got {items:?}");
+        assert_eq!(items[0]["kind"], "person");
+        assert_eq!(items[0]["journal"], task_id);
+        assert_eq!(items[0]["client_message_id"], "ios-mobile-msg-1");
+        assert_eq!(items[0]["text"], "Generate the weekly report");
+
+        assert_eq!(items[1]["kind"], "said");
+        assert_eq!(items[1]["code"], rules::PERSON_REPLY_CODE);
+        assert_eq!(items[1]["journal"], reply_id);
+        assert_eq!(items[1]["reply_to_id"], task_id);
+        assert_eq!(items[1]["text"], "Here is the weekly report.");
+        let pubs = items[1]["publications"].as_array().unwrap();
+        assert_eq!(pubs.len(), 1);
+        assert_eq!(pubs[0]["id"], artifact_id);
+        assert_eq!(pubs[0]["kind"], "file");
+        assert_eq!(pubs[0]["title"], "weekly-report.pdf");
+        assert_eq!(payload["max_id"], items[1]["id"]);
+    }
+
+    #[test]
+    fn renamed_bot_with_diverged_agent_name_resolves_via_noted_launch_in_replies_and_journal() {
+        let (scratch, history) = testing::journal(&["RunStage"]);
+        let bot_id = testing::id_of("RunStage");
+        let launch_key = "af7ae9c4112233445566778899aabbcc";
+
+        // Simulate live RunStage divergence: bots.agent_name is 'runstage-custom', while journal rows
+        // and the live terminal still run under 'deapi-studio-legacy', linked via bots.noted_launch.
+        let (task_id, artifact_id, reply_id): (i64, i64, i64) = {
+            let db = history.db().unwrap();
+            db.execute(
+                "UPDATE bots SET agent_name='runstage-custom', noted_launch=?2 WHERE id=?1",
+                params![&bot_id, launch_key],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO journal (launch_key, core_id, address, created_ms, agent, kind, state, text, at_ms)
+                 VALUES (?1, 'core-1', 't7r2', 9000, 'deapi-studio-legacy', 'task', 'sent', 'Boot session', 9000)",
+                [launch_key],
+            )
+            .unwrap();
+            drop(db);
+
+            let msg: crate::Message = serde_json::from_value(json!({
+                "text": "Render the preview clip",
+                "client_message_id": "ios-runstage-1"
+            }))
+            .unwrap();
+            let task_id = crate::bot_messages::admit(&history, &bot_id, msg, &[]).unwrap();
+
+            let db = history.db().unwrap();
+            db.execute(
+                "UPDATE journal SET core_id='core-1', address='t7r2', created_ms=9000, agent='deapi-studio-legacy', state='sent' WHERE id=?1",
+                [task_id],
+            )
+            .unwrap();
+            db.execute(
+                "UPDATE person_pending SET state='delivered', core_id='core-1', address='t7r2', created_ms=9000 WHERE task=?1",
+                [task_id],
+            )
+            .unwrap();
+            let artifact_id: i64 = db
+                .query_row(
+                    "INSERT INTO journal (reply_for, core_id, address, created_ms, agent, kind, state, text, detail, at_ms)
+                     VALUES (?1, 'core-1', 't7r2', 9000, 'deapi-studio-legacy', 'artifact', 'saved', '', 'preview.mp4', 9100)
+                     RETURNING id",
+                    [launch_key],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            crate::history::publish_reply_on(&db, launch_key, "Agent", "Preview clip rendered.", None)
+                .unwrap();
+            let reply_id: i64 = db
+                .query_row(
+                    "SELECT max(id) FROM journal WHERE reply_for=?1 AND kind='reply'",
+                    [launch_key],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            db.execute(
+                "UPDATE journal SET reply_to_id=?1 WHERE id=?2",
+                params![task_id, reply_id],
+            )
+            .unwrap();
+            (task_id, artifact_id, reply_id)
+        };
+
+        // 1. of_launch resolves the renamed bot via noted_launch despite diverged agent_name.
+        {
+            let db = history.reader().unwrap();
+            let who = super::super::of_launch(&db, launch_key).unwrap();
+            assert!(matches!(who, super::super::Who::Bot(b) if b.id == bot_id), "got {who:?}");
+        }
+
+        // 2. read_replies mirrors the reply + artifact into bot_history under RunStage's bot_id.
+        let workspace = crate::steer_turn_tests::test_workspace(
+            scratch.path().join("core.sock"),
+            history.clone(),
+        );
+        desk::read_replies(&workspace).unwrap();
+
+        let db = history.reader().unwrap();
+        let hist = history_payload(
+            &db,
+            &HistoryQuery {
+                bot: Some(bot_id.clone()),
+                kind: None,
+                after: Some(0),
+                before: None,
+                limit: Some(50),
+                include_person: Some("1".into()),
+                compact: None,
+            },
+        )
+        .unwrap();
+        let h_items = hist["items"].as_array().unwrap();
+        assert_eq!(h_items.len(), 2, "got {h_items:?}");
+        assert_eq!(h_items[1]["kind"], "said");
+        assert_eq!(h_items[1]["journal"], reply_id);
+        assert_eq!(h_items[1]["publications"][0]["id"], artifact_id);
+
+        // 3. GET /api/bots directory reports latest_session for the renamed bot.
+        let dir = directory(&db).unwrap();
+        let rs = dir["bots"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|b| b["id"] == bot_id)
+            .unwrap();
+        assert_eq!(
+            rs["latest_session"],
+            json!({"core": "core-1", "address": "t7r2", "created_ms": 9000})
+        );
+
+        // 4. GET /api/bots/{id}/journal returns the authoritative session tail with prompt, artifact, and reply.
+        let journal_page = bot_journal_payload(&db, &bot_id, None, None, 60, false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            journal_page["session"],
+            json!({"core": "core-1", "address": "t7r2", "created_ms": 9000})
+        );
+        let j_items = journal_page["items"].as_array().unwrap();
+        assert!(j_items.iter().any(|i| i["id"] == task_id && i["kind"] == "task" && i["is_user_message"] == true));
+        assert!(j_items.iter().any(|i| i["id"] == artifact_id && i["kind"] == "artifact" && i["detail"] == "preview.mp4"));
+        assert!(j_items.iter().any(|i| i["id"] == reply_id && i["kind"] == "reply" && i["reply_to_id"] == task_id));
     }
 }
