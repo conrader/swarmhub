@@ -22,6 +22,7 @@ import Testing
             turnState: .finished
         )
         bot.messages = [liveUser, liveReply]
+        let liveUserID = liveUser.id.uuidString
 
         let http = MockHTTPProtocol.serve { request in
             switch request.url?.path {
@@ -42,7 +43,7 @@ import Testing
                         "at_ms": 1_700_000_001_000,
                         "unread": false,
                         "notify": false,
-                        "client_message_id": liveUser.id.uuidString
+                        "client_message_id": liveUserID
                     ],
                     [
                         "id": 11,
@@ -141,6 +142,7 @@ import Testing
         let store = AppStore(storeURL: temporaryStore(), autoStart: false, keyStore: InMemoryKeyStore(), defaults: defaults)
         let knownBot = Bot(name: "Jarvis", backend: .herdr)
         let knownID = knownBot.id.uuidString.lowercased()
+        let knownAgentName = knownBot.herdrAgentName
         let missingUUID = UUID()
         let missingID = missingUUID.uuidString.lowercased()
         let removedID = UUID().uuidString.lowercased()
@@ -160,7 +162,7 @@ import Testing
                 }
                 return (200, ["bots": [
                     [
-                        "id": knownID, "name": "Jarvis", "agent_name": knownBot.herdrAgentName,
+                        "id": knownID, "name": "Jarvis", "agent_name": knownAgentName,
                         "template": "t", "model": "m", "instructions": "", "projects": [],
                         "main": true, "takes_messages": true, "takes_initiative": true,
                         "notifications": true, "revision": 1

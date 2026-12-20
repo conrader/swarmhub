@@ -4853,7 +4853,7 @@ mod tests {
         {
             let db = history.reader().unwrap();
             let who = super::super::of_launch(&db, launch_key).unwrap();
-            assert!(matches!(who, super::super::Who::Bot(b) if b.id == bot_id), "got {who:?}");
+            assert!(matches!(who, super::super::Who::Bot(ref b) if b.id == bot_id), "got {who:?}");
         }
 
         // 2. read_replies mirrors the reply + artifact into bot_history under RunStage's bot_id.
