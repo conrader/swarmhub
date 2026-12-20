@@ -327,10 +327,11 @@ enum BrowserBoxPasswordEntry {
         guard trimmed.rangeOfCharacter(from: .whitespacesAndNewlines) == nil else {
             throw ValidationError.invalidURL
         }
-        let hasExplicitScheme = trimmed.contains("://")
+        let explicitSchemeRange = trimmed.range(of: #"^[A-Za-z][A-Za-z0-9+.-]*://"#, options: .regularExpression)
+        let hasExplicitScheme = explicitSchemeRange != nil
         let candidate: String
-        if hasExplicitScheme {
-            candidate = trimmed
+        if let explicitSchemeRange {
+            candidate = trimmed[explicitSchemeRange].lowercased() + trimmed[explicitSchemeRange.upperBound...]
         } else if let colon = trimmed.firstIndex(of: ":"),
                   !trimmed[..<colon].contains("."),
                   !trimmed[..<colon].contains("/") {

@@ -493,9 +493,9 @@ struct BrowserBoxHolderTarget: Equatable, Sendable {
                 return BrowserBoxHolderTarget(botID: uuid, botName: "Browser Box")
             }
             return nil
-        case .bot(nil):
+        case .bot(nil), nil:
             return nil
-        case .everyBot, nil:
+        case .everyBot:
             if let main = liveBots.first(where: isMain) {
                 return BrowserBoxHolderTarget(botID: main.id, botName: main.name)
             }
@@ -708,6 +708,13 @@ private struct HerdrVaultEntrySheet: View {
         .onDisappear { value = "" }
     }
 
+    private enum SaveError: LocalizedError {
+        case browserBoxUnavailable
+        var errorDescription: String? {
+            "Browser Box password saving is unavailable."
+        }
+    }
+
     private func save() {
         guard !busy else { return }
         let submittedName = name
@@ -737,7 +744,7 @@ private struct HerdrVaultEntrySheet: View {
                 browserBoxHolder: holder,
                 saveVault: commit,
                 saveBrowserBox: { botID, login in
-                    guard let saveBrowserBox else { return 0 }
+                    guard let saveBrowserBox else { throw SaveError.browserBoxUnavailable }
                     return try await saveBrowserBox(botID, login)
                 }
             )

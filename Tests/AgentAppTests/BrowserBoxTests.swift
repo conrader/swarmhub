@@ -305,6 +305,20 @@ empty,https://empty.test/,someone,,
     )
     #expect(local.url == "http://localhost:3000/login")
 
+    let upperScheme = try BrowserBoxPasswordEntry.validatedRow(
+        url: "HTTPS://example.com/login",
+        username: "ada",
+        password: "pw"
+    )
+    #expect(upperScheme.url == "https://example.com/login")
+
+    let schemelessWithQueryScheme = try BrowserBoxPasswordEntry.validatedRow(
+        url: "example.com/login?next=https://app.example.com",
+        username: "ada",
+        password: "pw"
+    )
+    #expect(schemelessWithQueryScheme.url == "https://example.com/login?next=https://app.example.com")
+
     #expect(throws: BrowserBoxPasswordEntry.ValidationError.emptyURL) {
         try BrowserBoxPasswordEntry.validatedRow(url: "   ", username: "ada", password: "pw")
     }

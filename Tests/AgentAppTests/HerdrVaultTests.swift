@@ -113,12 +113,19 @@ import Testing
     )
     #expect(nobody == nil)
 
-    let fallbackMain = BrowserBoxHolderTarget.resolve(
+    let unloaded = BrowserBoxHolderTarget.resolve(
         holder: nil,
         bots: bots,
         isMain: { $0.id == mainBot.id }
     )
-    #expect(fallbackMain == BrowserBoxHolderTarget(botID: mainBot.id, botName: "Jarvis"))
+    #expect(unloaded == nil)
+
+    let everyBotMain = BrowserBoxHolderTarget.resolve(
+        holder: .everyBot,
+        bots: bots,
+        isMain: { $0.id == mainBot.id }
+    )
+    #expect(everyBotMain == BrowserBoxHolderTarget(botID: mainBot.id, botName: "Jarvis"))
 
     let noMain = BrowserBoxHolderTarget.resolve(
         holder: .everyBot,
