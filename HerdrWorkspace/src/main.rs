@@ -2132,7 +2132,7 @@ fn workspace_roster(
         .filter(|(terminal, helper)| helper.is_none() || terminal.state == "live")
         .map(|(terminal, helper)| AgentView::new(w, &hello, terminal, helper.cloned().flatten()))
         .collect();
-    let (timezone, remote_hosts, ai_quota, bot_targets) = {
+    let (timezone, remote_hosts, ai_quota, bot_targets, bot_efforts) = {
         let db = w.history.reader().map_err(StoreError::from)?;
         (
             person_profile::effective_timezone(&db).map_err(StoreError::from)?,
@@ -2141,6 +2141,7 @@ fn workspace_roster(
             bots::all(&db).map_err(StoreError::from)?.into_iter().map(|bot| json!({
                 "id":bot.id, "agent_name":bot.agent_name, "template":bot.template, "model":bot.model
             })).collect::<Vec<_>>(),
+            bot_agent_settings::workspace_efforts(&db).map_err(StoreError::from)?,
         )
     };
     let active_counts = count_active_views(&agents);
@@ -2155,6 +2156,7 @@ fn workspace_roster(
     roster["ai_quota"] = json!(ai_quota);
     roster["server_load"] = json!(server_load::snapshot(Some(active_counts)));
     roster["bot_targets"] = json!(bot_targets);
+    roster["bot_reasoning_efforts"] = json!(bot_efforts);
     roster["task_statuses"] = json!(fast_desk::statuses(
         &*w.history.reader().map_err(StoreError::from)?, None, Some(w),
     ).map_err(StoreError::from)?);

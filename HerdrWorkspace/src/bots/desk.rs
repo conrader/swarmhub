@@ -165,8 +165,9 @@ pub(crate) async fn answer(
         &ask,
         Ask::SettingsSet { edit, .. } if edit.template.is_some()
     );
+    let templates = effort_templates(w, &ask).await;
     let said = match ask {
-        Ask::Create { .. } => super::attempt(&w.history, |ctx| perform(ctx, key, ask))
+        Ask::Create { .. } => super::attempt(&w.history, |ctx| perform(ctx, key, ask, &templates))
             .map_err(|_| STORAGE.to_owned())?,
         Ask::FinalStatus { id, text } => {
             // A history-only command has no delivery for the desk to process.
@@ -220,7 +221,7 @@ pub(crate) async fn answer(
             .await
             .map_err(|_| STORAGE.to_owned())?
         }
-        _ => super::write(&w.history, |ctx| perform(ctx, key, ask))
+        _ => super::write(&w.history, |ctx| perform(ctx, key, ask, &templates))
             .map_err(|_| STORAGE.to_owned())?,
     };
     if created_bot && said.is_ok() {
@@ -243,7 +244,16 @@ pub(crate) async fn answer(
     said
 }
 
-fn guidance(ctx: &super::Ctx<'_>, actor: Option<&Bot>, ask: Ask) -> rusqlite::Result<Result<String, String>> {
+/// Read Core before opening the write transaction, only when setting an effort override.
+async fn effort_templates(w: &Workspace, ask: &Ask) -> Vec<crate::core::Template> {
+    if matches!(ask, Ask::SettingsSet { edit, .. } if edit.effort.needs_validation()) {
+        w.core.templates().await.unwrap_or_default()
+    } else {
+        Vec::new()
+    }
+}
+
+fn guidance(ctx: &super::Ctx<'_>, actor: Option<&Bot>, ask: Ask, templates: &[crate::core::Template]) -> rusqlite::Result<Result<String, String>> {
     let lookup = |name: &str| -> rusqlite::Result<Option<Bot>> {
         if let Some(target) = super::one(ctx.db, name)? {
             return Ok(Some(target));
@@ -267,7 +277,7 @@ fn guidance(ctx: &super::Ctx<'_>, actor: Option<&Bot>, ask: Ask) -> rusqlite::Re
             super::admin::rights_set(ctx, actor, &provider, &target, &access, account.as_deref(), allow_groups)?
         }
         Ask::SettingsShow { bot: target } => super::admin::settings_show(ctx, actor, target.as_deref())?,
-        Ask::SettingsSet { bot: target, edit } => super::admin::settings_set(ctx, actor, &target, edit)?,
+        Ask::SettingsSet { bot: target, edit } => super::admin::settings_set(ctx, actor, &target, edit, templates)?,
         Ask::Playbook { scope, command } => {
             let scope = match scope.as_deref() {
                 None => match actor {
@@ -296,7 +306,8 @@ pub(super) async fn person_guidance(
         return Ok(axum::Json(Ok(report)));
     }
     let notify_change = matches!(&ask, Ask::RightsSet { .. } | Ask::SettingsSet { .. });
-    let result = super::write(&w.history, |ctx| guidance(ctx, None, ask))?;
+    let templates = effort_templates(&w, &ask).await;
+    let result = super::write(&w.history, |ctx| guidance(ctx, None, ask, &templates))?;
     if notify_change && result.is_ok() {
         w.history.notify_changed();
     }
@@ -305,7 +316,7 @@ pub(super) async fn person_guidance(
 
 /// What a command of the agent with this launch key does, as rows. A helper and an agent of no registered bot
 /// are refused here, whatever they ask.
-fn perform(ctx: &super::Ctx<'_>, key: &str, ask: Ask) -> rusqlite::Result<Result<String, String>> {
+fn perform(ctx: &super::Ctx<'_>, key: &str, ask: Ask, templates: &[crate::core::Template]) -> rusqlite::Result<Result<String, String>> {
     let bot = match super::of_launch(ctx.db, key)? {
         Who::Bot(bot) => *bot,
         Who::Helper => return Ok(Err(HELPER.to_owned())),
@@ -319,7 +330,7 @@ fn perform(ctx: &super::Ctx<'_>, key: &str, ask: Ask) -> rusqlite::Result<Result
             | Ask::RightsSet { .. }
             | Ask::SettingsShow { .. }
             | Ask::SettingsSet { .. }
-            | Ask::Playbook { .. }) => guidance(ctx, Some(&bot), ask)?,
+            | Ask::Playbook { .. }) => guidance(ctx, Some(&bot), ask, templates)?,
         Ask::Breaker { .. } => Err("Breaker inspection requires the operator's workspace credentials.".into()),
         Ask::List => Ok(rules::list_text(ctx, &bot)?),
         Ask::Create { request } => super::create::create(ctx, &bot, *request)?,
@@ -4733,7 +4744,7 @@ mod tests {
         assert!(!all && text.contains("bot_delivery_read") && text.contains(&bot.instructions));
         let other = testing::session(&history, "B", "t2");
         for (launch, allowed) in [(&key, true), (&other, false)] {
-            let read = testing::at(&history, now(), &Default::default(), |ctx| perform(ctx, launch, Ask::DeliveryRead {id}));
+            let read = testing::at(&history, now(), &Default::default(), |ctx| perform(ctx, launch, Ask::DeliveryRead {id}, &[]));
             assert_eq!(read.ok(), allowed.then(|| request.clone()));
         }
         assert!(first_outbox_task(&history, &key, full, &"x".repeat(crate::core::MAX_TASK_BYTES+1),
@@ -4827,7 +4838,7 @@ mod tests {
         drop(db);
         let set = Settings::default();
         let data = history.file().parent().unwrap();
-        let run = |key: &str, ask: Ask| testing::at(&history, 1_794_830_400_000, &set, |ctx| perform(ctx, key, ask));
+        let run = |key: &str, ask: Ask| testing::at(&history, 1_794_830_400_000, &set, |ctx| perform(ctx, key, ask, &[]));
 
         // Non-main bot is refused and leaves holder unchanged.
         assert_eq!(run(&shop, Ask::Browser { to: Some("Shop".into()) }).unwrap_err(), crate::bots::browser::MAIN_ONLY);
@@ -4894,7 +4905,7 @@ mod tests {
         }
         let set = Settings::default();
         let run = |key: &str, ask: Ask| {
-            testing::at(&history, 1_794_830_400_000, &set, |ctx| perform(ctx, key, ask))
+            testing::at(&history, 1_794_830_400_000, &set, |ctx| perform(ctx, key, ask, &[]))
         };
 
         let grant = || Ask::RightsSet {
@@ -4939,7 +4950,7 @@ mod tests {
             testing::session(&history, "Infra", "t8"),
         );
         let set = Settings::default();
-        let run = |key: &str, ask: Ask| testing::at(&history, 1_794_830_400_000, &set, |ctx| perform(ctx, key, ask));
+        let run = |key: &str, ask: Ask| testing::at(&history, 1_794_830_400_000, &set, |ctx| perform(ctx, key, ask, &[]));
         let put = || Ask::FleetNoteSet { key: "model".into(), text: "Use gpt-6.2-sol".into() };
         let only = "Only the main bot or the person can change fleet notes.";
         assert_eq!(run(&infra, put()).unwrap_err(), only);
@@ -4983,7 +4994,7 @@ mod tests {
         };
         let run = |key: &str, ask: Ask| {
             testing::at(&history, 1_794_830_400_000, &set, |ctx| {
-                perform(ctx, key, ask)
+                perform(ctx, key, ask, &[])
             })
         };
         let send = |kind: &str| Ask::Send {
@@ -8701,7 +8712,7 @@ Done — finished background check-in.\n\
             ..Settings::default()
         };
         let run = |now_ms: i64, key: &str, ask: Ask| {
-            testing::at(&history, now_ms, &set, |ctx| perform(ctx, key, ask))
+            testing::at(&history, now_ms, &set, |ctx| perform(ctx, key, ask, &[]))
         };
         let send_handoff = |now_ms: i64, text: &str| {
             // Start a fresh person-owned turn for Jarvis so each hand-off starts its own work.
@@ -9844,6 +9855,30 @@ Done — finished background check-in.\n\
             "idle terminal with mismatched template must be rotated"
         );
         core_server.abort();
+    }
+
+    #[tokio::test]
+    async fn codex_effort_command_checks_the_workspace_default_before_writing() {
+        let (scratch, history) = testing::journal(&["Chief", "Worker"]);
+        let key = testing::session(&history, "Worker", "t1");
+        history.db().unwrap().execute("UPDATE bots SET template='' WHERE id='worker-id'", []).unwrap();
+        // Mock Core lists the beta template first. Launch prefers the usable non-beta template.
+        std::fs::write(history.file().with_file_name("runtime-catalog.json"), r#"{
+            "antigravity":{"harness":"Antigravity CLI"},
+            "codex":{"harness":"Codex","models":[
+                {"id":"a","label":"A","provider":"OpenAI","supported_efforts":["low"]}]}
+        }"#).unwrap();
+        let socket = scratch.path().join("effort.sock");
+        let core = spawn_mock_error_core(socket.clone(), Default::default(), Default::default(), Default::default());
+        let w = test_workspace(&history, socket);
+        let patch = |level: &str| Ask::SettingsSet {
+            bot: "Worker".into(),
+            edit: serde_json::from_value(serde_json::json!({"reasoning_effort": level})).unwrap(),
+        };
+        let rejected = answer(&w, Ok("core".into()), &key, patch("high")).await.unwrap_err();
+        assert!(rejected.contains("supported by this bot"), "{rejected}");
+        answer(&w, Ok("core".into()), &key, patch("low")).await.unwrap();
+        core.abort();
     }
 
     #[tokio::test]

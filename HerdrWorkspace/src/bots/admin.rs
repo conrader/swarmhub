@@ -22,7 +22,7 @@ pub(crate) const SETTINGS_READ_MAIN_ONLY: &str =
     "Only the main bot can inspect another bot's settings.";
 
 /// Partial update to a bot's row settings (`bots`) and agent settings (`bot_agent_settings`).
-/// Unspecified (`None`) fields are never overwritten.
+/// Omitted fields are preserved, except that changing templates resets an omitted model.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct BotSettingsEdit {
@@ -414,13 +414,14 @@ pub(crate) fn settings_show(
         .expect("settings view serializes")))
 }
 
-/// Patches a bot's row settings (`bots`) and/or agent settings (`bot_agent_settings`) without
-/// clobbering unspecified fields. Self-service edits are restricted to Codex effort.
+/// Patches a bot's row settings (`bots`) and/or agent settings (`bot_agent_settings`).
+/// Self-service edits are restricted to Codex effort.
 pub(crate) fn settings_set(
     ctx: &Ctx<'_>,
     actor: Option<&Bot>,
     bot: &str,
-    edit: BotSettingsEdit,
+    mut edit: BotSettingsEdit,
+    templates: &[crate::core::Template],
 ) -> rusqlite::Result<Result<String, String>> {
     if edit.is_empty() {
         return Ok(Err("Provide at least one setting to update.".into()));
@@ -435,9 +436,13 @@ pub(crate) fn settings_set(
     {
         return Ok(Err(SETTINGS_MAIN_ONLY.into()));
     }
+    // A model ID belongs to its template. Save the same default we validate on a switch.
+    if edit.model.is_none() && edit.template.as_deref().is_some_and(|t| t.trim() != target.template) {
+        edit.model = Some(String::new());
+    }
     // Validate agent settings BEFORE any DB mutation so validation failures leave zero writes.
     if edit.effort != EffortPatch::default()
-        && let Err(reason) = edit.effort.validate(ctx.db, &target.id, edit.template.as_deref(), edit.model.as_deref())?
+        && let Err(reason) = edit.effort.validate(ctx.db, &target.id, edit.template.as_deref(), edit.model.as_deref(), templates)?
     {
         return Ok(Err(reason.into()));
     }
@@ -718,6 +723,7 @@ mod tests {
                     sleeping: Some(true),
                     ..Default::default()
                 },
+                &[],
             )
         })
         .unwrap()
@@ -761,6 +767,50 @@ mod tests {
     }
 
     #[test]
+    fn codex_effort_validates_the_new_template_and_saves_the_same_model() {
+        let (_scratch, history) = testing::journal(&["Shop"]);
+        std::fs::write(history.file().with_file_name("runtime-catalog.json"), r#"{
+            "codex":{"harness":"Codex","models":[
+                {"id":"a","label":"A","provider":"OpenAI","supported_efforts":["low"]},
+                {"id":"b","label":"B","provider":"OpenAI","supported_efforts":["high"]}]}
+        }"#).unwrap();
+        let templates = [crate::core::Template {
+            name: "codex".into(), description: "Codex".into(), error: None,
+            command: "/usr/bin/swarmhub-herdr run-codex".into(),
+        }];
+        let apply = |body: Value| {
+            let edit = serde_json::from_value(body).unwrap();
+            write(&history, |ctx| settings_set(ctx, None, "Shop", edit, &templates)).unwrap()
+        };
+        let efforts = || bot_agent_settings::workspace_efforts(&history.db().unwrap()).unwrap();
+        history.db().unwrap().execute_batch("UPDATE bots SET template='claude', model='sonnet'").unwrap();
+        let before = testing::bot(&history, "Shop");
+        assert!(apply(json!({"template":"codex","reasoning_effort":"high"})).is_err());
+        assert_eq!(testing::bot(&history, "Shop").revision, before.revision);
+        assert!(efforts().is_empty());
+
+        apply(json!({"template":"codex","reasoning_effort":"low"})).unwrap();
+        let switched = testing::bot(&history, "Shop");
+        assert_eq!(switched.template, "codex");
+        assert_eq!(switched.model, "");
+        assert_eq!(efforts()[&switched.id].as_str(), "low");
+
+        apply(json!({"model":"b","reasoning_effort":"high"})).unwrap();
+        assert!(apply(json!({"template":"codex","reasoning_effort":"low"})).is_err());
+        assert_eq!(testing::bot(&history, "Shop").model, "b");
+        apply(json!({"reasoning_effort":null})).unwrap();
+        assert!(efforts().is_empty());
+
+        history.db().unwrap().execute_batch(r#"
+            UPDATE bots SET template='claude', model='sonnet';
+            INSERT OR REPLACE INTO bot_state(key,value) VALUES ('settings','{"default_models":{"codex":"b"}}');
+        "#).unwrap();
+        assert!(apply(json!({"template":"codex","reasoning_effort":"low"})).is_err());
+        apply(json!({"template":"codex","model":"a","reasoning_effort":"low"})).unwrap();
+        assert_eq!(testing::bot(&history, "Shop").model, "a");
+    }
+
+    #[test]
     fn main_bot_reads_and_patches_settings_without_clobbering_and_bumps_revision() {
         let (_scratch, history) = testing::journal(&["Jarvis", "Shop"]);
         let jarvis = testing::bot(&history, "Jarvis");
@@ -790,6 +840,7 @@ mod tests {
                     fallback: Some(false),
                     ..Default::default()
                 },
+                &[],
             )
         })
         .unwrap()
@@ -876,6 +927,7 @@ mod tests {
                     autonomy: Some("reckless".into()),
                     ..Default::default()
                 },
+                &[],
             )
         })
         .unwrap()
@@ -892,6 +944,7 @@ mod tests {
                     context_rotation_tokens: Some(ContextRotationValue::Tokens(500)),
                     ..Default::default()
                 },
+                &[],
             )
         })
         .unwrap()
@@ -909,6 +962,7 @@ mod tests {
                     review_every_tool: Some(true),
                     ..Default::default()
                 },
+                &[],
             )
         })
         .unwrap()
@@ -1122,6 +1176,7 @@ mod tests {
                     instructions: Some("Unauthorized edit".into()),
                     ..Default::default()
                 },
+                &[],
             )
         })
         .unwrap()
@@ -1137,6 +1192,7 @@ mod tests {
                     instructions: Some("Always verify vendor invoice totals before paying.".into()),
                     ..Default::default()
                 },
+                &[],
             )
         })
         .unwrap()

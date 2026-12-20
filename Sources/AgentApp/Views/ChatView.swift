@@ -273,7 +273,7 @@ struct PooledChatView: View {
                 UISmokeProbe.renderedChats.insert(bot.id)
                 // The chat is on screen: its agent is started ahead of the first message when it has none.
                 if bot.backend == .herdr, store.launchWorkEnabled {
-                    Task { await store.refreshHerdrAgentReading(for: bot) }
+                    Task { await store.refreshChatModel(for: bot) }
                     let server = store.herdrServer(for: bot)
                     if store.fleetTodosByServer[server.id] == nil {
                         Task { await store.refreshFleetTodos(for: server) }
@@ -295,7 +295,7 @@ struct PooledChatView: View {
                         UISmokeProbe.renderedChats.insert(bot.id)
                         if isTransition {
                             if bot.backend == .herdr, store.launchWorkEnabled {
-                                Task { await store.refreshHerdrAgentReading(for: bot) }
+                                Task { await store.refreshChatModel(for: bot) }
                                 Task { await store.herdrChatShown(bot) }
                             }
                             store.refreshSuggestion(for: bot, opened: true)

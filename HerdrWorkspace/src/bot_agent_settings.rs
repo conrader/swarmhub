@@ -43,13 +43,17 @@ impl EffortPatch {
         }
     }
 
+    pub(crate) fn needs_validation(&self) -> bool {
+        matches!(self.reasoning_effort, Some(Some(_)))
+            || matches!(self.helper_reasoning_effort, Some(Some(_)))
+    }
+
     /// Validate before any bot row mutations, including a model change in the same patch.
     pub(crate) fn validate(
         &self, db: &Connection, bot: &str, template: Option<&str>, model: Option<&str>,
+        templates: &[crate::core::Template],
     ) -> rusqlite::Result<Result<(), &'static str>> {
-        if !matches!(self.reasoning_effort, Some(Some(_)))
-            && !matches!(self.helper_reasoning_effort, Some(Some(_)))
-        {
+        if !self.needs_validation() {
             return Ok(Ok(()));
         }
         let Some(path) = db.path().filter(|p| !p.is_empty()).map(std::path::Path::new) else {
@@ -57,17 +61,26 @@ impl EffortPatch {
         };
         let catalog = Catalog::load(path);
         let target = bots::one(db, bot)?;
-        let template = template.or_else(|| target.as_ref().map(|b| b.template.as_str()))
-            .unwrap_or("").trim();
+        let stored = target.as_ref().map_or("", |b| b.template.as_str());
+        let requested = template.unwrap_or(stored).trim();
+        // Core's first usable non-beta template is the workspace default. The catalog
+        // alone cannot tell us Core's order, availability, or short-name aliases.
+        let resolved = bots::desk::configured_template(requested, templates, &catalog);
+        let template = resolved.map_or(requested, |t| t.name.as_str());
         let defaults = bots::Settings::load(db)?.default_models;
-        let model = model.or_else(|| target.as_ref().map(|b| b.model.as_str()))
+        let fleet = resolved.and_then(|t| bots::desk::fleet_default(t, &catalog, &defaults));
+        let model = model.or_else(|| target.as_ref().filter(|b| b.template == requested).map(|b| b.model.as_str()))
             .map(str::trim)
             .filter(|m| !m.is_empty())
-            .or_else(|| defaults.get("codex").map(String::as_str))
+            .or(fleet.as_deref())
+            .or_else(|| defaults.get("codex").filter(|_| resolved.is_none()).map(String::as_str))
             .or_else(|| catalog.codex_default_model(template))
             .unwrap_or("");
+        let supports_bot = |level: &CodexEffort| {
+            (!template.is_empty() || target.is_none()) && catalog.supports_effort(template, model, level.as_str())
+        };
         if let Some(Some(level)) = &self.reasoning_effort
-            && !catalog.supports_effort(template, model, level.as_str())
+            && !supports_bot(level)
         {
             return Ok(Err("Choose a reasoning effort supported by this bot's Codex model."));
         }
@@ -78,7 +91,7 @@ impl EffortPatch {
             } else if let Ok(policy) = helpers::policy::Policy::load(path) {
                 policy.tiers().all(|(_, tier)| supports(tier))
             } else {
-                catalog.supports_effort(template, model, level.as_str())
+                supports_bot(level)
             };
             if !valid {
                 return Ok(Err("Choose a reasoning effort supported by the selected Codex helper models."));
@@ -99,6 +112,14 @@ impl EffortPatch {
                 self.reasoning_effort.is_some(), self.helper_reasoning_effort.is_some()],
         )
     }
+}
+
+/// One sparse snapshot for the workspace poll, including bots without running sessions.
+pub(crate) fn workspace_efforts(db: &Connection) -> rusqlite::Result<std::collections::BTreeMap<String, CodexEffort>> {
+    db.prepare_cached(
+        "SELECT bot, reasoning_effort FROM bot_agent_settings JOIN bots ON bots.id=bot
+         WHERE bots.removed_ms IS NULL AND reasoning_effort IS NOT NULL",
+    )?.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?.collect()
 }
 
 #[derive(Serialize)]
@@ -765,6 +786,10 @@ async fn save(
             return Err(Failure::Input("Choose another Claude bot on this workspace.").into());
         }
         w.core.templates().await?
+    } else if matches!(&body, Edit::Effort(edit) if edit.needs_validation())
+        || matches!(&body, Edit::Model(edit) if choice.is_none() && matches!(edit.helper_reasoning_effort, Some(Some(_))))
+    {
+        w.core.templates().await.unwrap_or_default()
     } else {
         Vec::new()
     };
@@ -794,7 +819,7 @@ async fn save(
         }
         match &body {
             Edit::Effort(edit) => {
-                edit.validate(&tx, &bot, None, None).map_err(StoreError::from)?.map_err(Failure::Input)?;
+                edit.validate(&tx, &bot, None, None, &templates).map_err(StoreError::from)?.map_err(Failure::Input)?;
                 edit.save(&tx, &bot)
             }
             Edit::GuardedAutonomy(edit) => {
@@ -889,7 +914,7 @@ async fn save(
                 helper_reasoning_effort: edit.helper_reasoning_effort.clone(),
                 ..Default::default()
             };
-            patch.validate(&tx, &bot, None, None).map_err(StoreError::from)?.map_err(Failure::Input)?;
+            patch.validate(&tx, &bot, None, None, &templates).map_err(StoreError::from)?.map_err(Failure::Input)?;
             patch.save(&tx, &bot).map_err(StoreError::from)?;
         }
         for agent in existing {
@@ -1355,8 +1380,9 @@ mod tests {
                 assert_eq!(call["method"], "templates.list");
                 let response = json!({
                     "jsonrpc": "2.0", "id": call["id"],
-                    "result": {"templates": [{"name": "claude", "description": "Claude", "command": "/usr/bin/swarmhub-herdr run-claude"},
-                        {"name":"codex","description":"Codex","command":"/usr/bin/swarmhub-herdr run-codex"}]}
+                    "result": {"templates": [{"name": "offline", "description": "Unavailable", "error": "missing"},
+                        {"name":"codex","description":"Codex","command":"/usr/bin/swarmhub-herdr run-codex"},
+                        {"name": "claude", "description": "Claude", "command": "/usr/bin/swarmhub-herdr run-claude"}]}
                 });
                 stream.write_all(format!("{response}\n").as_bytes()).await.unwrap();
             }
@@ -1419,6 +1445,16 @@ mod tests {
                 {"id":"a","label":"A","provider":"OpenAI","supported_efforts":["low","persistent"],"default_effort":"low"},
                 {"id":"b","label":"B","provider":"OpenAI","supported_efforts":["low","ultra"]}]}
         }"#).unwrap();
+        // A bot with no template uses Core's first usable template, even before its first session.
+        history.db().unwrap().execute("UPDATE bots SET template='',model='' WHERE id=?1", [&bot_id]).unwrap();
+        for body in [json!({"reasoning_effort":"ultra"}), json!({"helper_reasoning_effort":"ultra"})] {
+            assert_eq!(post_json(&client, &url, body).await.status(), reqwest::StatusCode::UNPROCESSABLE_ENTITY);
+        }
+        let inherited = post_json(&client, &url, json!({"reasoning_effort":"persistent"})).await;
+        assert_eq!(inherited.status(), reqwest::StatusCode::OK);
+        history.db().unwrap().execute("UPDATE bots SET model='b' WHERE id=?1", [&bot_id]).unwrap();
+        assert_eq!(post_json(&client, &url, json!({"reasoning_effort":"persistent"})).await.status(),
+            reqwest::StatusCode::UNPROCESSABLE_ENTITY);
         history.db().unwrap().execute("UPDATE bots SET template='codex',model='a' WHERE id=?1", [&bot_id]).unwrap();
         let saved = post_json(&client, &url, json!({"reasoning_effort":"persistent","helper_reasoning_effort":"low"})).await;
         assert_eq!(saved.status(), reqwest::StatusCode::OK);

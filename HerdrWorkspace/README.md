@@ -508,6 +508,8 @@ A helper is an ordinary session: its replies, tool activity, terminal and histor
 
 `GET /api/bot-agent-settings/{bot}` and `GET /api/helper-policy` advertise `supports_reasoning_effort`. To set independent overrides, post either or both fields to the bot endpoint. For example, `{"reasoning_effort":"high","helper_reasoning_effort":"medium"}` takes effect on the next Codex launch and the next ordinary Codex helper respectively. An omitted field stays unchanged. Send JSON `null` to clear it. The literal token `none` selects that effort when supported. A launch via `POST /api/agents` can set `reasoning_effort` for the selected Codex model for just that session, overriding the saved preference.
 
+`GET /api/workspace` includes `bot_reasoning_efforts`, a map from registered bot IDs to saved overrides. A bot missing from the map uses Default (Auto). Older bridges may omit the map. Changing a bot’s template with `bot_settings_set` or the CLI without specifying a model clears the old model and validates the effort against the new default.
+
 Bots can use `bot_settings_show` and `bot_settings_set` with these same fields or run
 
 ```sh

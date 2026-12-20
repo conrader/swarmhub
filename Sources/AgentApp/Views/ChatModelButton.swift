@@ -75,7 +75,7 @@ struct ChatModelChoicesContent: View {
                 catch { failure = error.localizedDescription }
             }
         } label: {
-            if let saved = box.codexEffort, saved.server == server, saved.level == value {
+            if box.selectsCodexEffort(value, on: server) {
                 Label(title, systemImage: "checkmark")
             } else { Text(title) }
         }

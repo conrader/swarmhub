@@ -609,6 +609,11 @@ extension AppStore {
         var groupNames: [HerdrHelperParent: String] = [:]
         let usableTemplates = workspace?.templates.filter { $0.error == nil } ?? []
         for bot in group {
+            if let efforts = workspace?.botReasoningEfforts {
+                herdrPolling.botBox(for: bot.id).recordCodexEffort(
+                    efforts[bot.id.uuidString.lowercased()], on: activeServer, readStarted: started
+                )
+            }
             let direct = workspace.flatMap { client?.liveAgent(named: bot.herdrAgentName, in: $0) }
             if let workspace, HerdrAgentPresence.matchesAfterAutoPopulate(previousPresence[bot.id], herdrAgentPresence[bot.id]) {
                 let nextTemplate = herdrTemplate(for: bot)

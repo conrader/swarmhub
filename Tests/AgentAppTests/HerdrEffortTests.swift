@@ -133,3 +133,55 @@ private func effortBody(_ request: URLRequest) -> [String: Any] {
     let paths = MockHTTPProtocol.recorded(bridge.host).compactMap { $0.url?.path }
     #expect(paths.filter { $0 == "/api/bot-agent-settings/\(bot.id.uuidString.lowercased())" }.count == 2)
 }
+
+@Test func codexEffortIntersectsOnlyTiersThatReportOptions() {
+    typealias Model = HerdrClient.Template.Model
+    let unknown = Model(id: "unknown", label: nil)
+    let empty = Model(id: "empty", label: nil, supportedEfforts: [])
+    let a = Model(id: "a", label: nil, supportedEfforts: ["future", "low", "other", "low"])
+    let b = Model(id: "b", label: nil, supportedEfforts: ["low", "future"])
+    #expect(HerdrEffortOptions(models: [unknown, a, empty, b]).levels == ["future", "low"])
+    #expect(HerdrEffortOptions(models: [empty, b, unknown]).levels == ["low", "future"])
+    #expect(HerdrEffortOptions(models: [unknown, empty]).levels.isEmpty)
+    #expect(HerdrEffortOptions(models: [a, unknown, Model(id: "c", label: nil, supportedEfforts: ["high"])]).levels.isEmpty)
+}
+
+@MainActor @Test func codexEffortChatLoadsBeforeInspectorAndTracksWorkspaceUpdates() async throws {
+    let store = AppStore(storeURL: temporaryStore(), autoStart: false, keyStore: InMemoryKeyStore(), defaults: isolatedDefaults())
+    let bot = Bot(name: "Builder", backend: .herdr)
+    let id = bot.id.uuidString.lowercased()
+    let bridge = MockHTTPProtocol.serve { request in
+        switch request.url?.path {
+        case "/api/workspace":
+            let polls = MockHTTPProtocol.recorded(request.url?.host ?? "").filter { $0.url?.query == "helper_parents=true" }.count
+            return (200, [
+                "agents": [], "helper_session_parents": [], "archived_helper_parents": [],
+                "templates": [["name": "personal", "model_agent": "Codex", "models": [
+                    ["id": "a", "supported_efforts": ["future", "low"]]
+                ]]],
+                "bot_reasoning_efforts": polls == 1 ? [id: "future"] : [:]
+            ] as [String: Any])
+        case "/api/bot-agent-settings/\(id)":
+            return (200, ["auto_mode": true, "supports_reasoning_effort": true, "reasoning_effort": NSNull()] as [String: Any])
+        default: return (404, [:])
+        }
+    }
+    let server = HerdrServer(id: HerdrServer.defaultID, name: "Test", kind: .address, address: "http://\(bridge.host)")
+    store.saveHerdrServer(server, token: "t")
+    store.herdrClientSetup = { $0.session = bridge.session }
+    store.bots = [bot]
+    store.setHerdrServer(server.id, for: bot)
+    let box = store.herdrPolling.botBox(for: bot.id)
+    #expect(!box.selectsCodexEffort(nil, on: server))
+    await store.refreshChatModel(for: bot)
+    #expect(box.selectsCodexEffort(nil, on: server))
+    await store.refreshHerdrHelpers(on: server.id)
+    #expect(box.selectsCodexEffort("future", on: server))
+    #expect(!box.selectsCodexEffort(nil, on: server))
+    await store.refreshHerdrHelpers(on: server.id)
+    #expect(box.selectsCodexEffort(nil, on: server))
+    let stale = ContinuousClock.now
+    box.recordCodexEffort("low", on: server)
+    box.recordCodexEffort(nil, on: server, readStarted: stale)
+    #expect(box.selectsCodexEffort("low", on: server))
+}

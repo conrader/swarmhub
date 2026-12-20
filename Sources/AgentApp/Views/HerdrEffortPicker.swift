@@ -7,13 +7,15 @@ struct HerdrEffortOptions: Equatable, Sendable {
 
     init(models: [HerdrClient.Template.Model]) {
         // With server settings by difficulty a single override must work for every Codex tier.
-        let first = models.first
+        // An older model without a list imposes no restriction (Catalog.supports_effort).
+        let constraints = models.compactMap(\.supportedEfforts).filter { !$0.isEmpty }
         var seen = Set<String>()
-        levels = (first?.supportedEfforts ?? []).filter { level in
+        levels = (constraints.first ?? []).filter { level in
             !level.isEmpty && seen.insert(level).inserted &&
-                models.dropFirst().allSatisfy { $0.supportedEfforts?.contains(level) == true }
+                constraints.dropFirst().allSatisfy { $0.contains(level) }
         }
-        defaultLevel = models.allSatisfy { $0.defaultEffort == first?.defaultEffort } ? first?.defaultEffort : nil
+        let first = models.first?.defaultEffort
+        defaultLevel = models.allSatisfy { $0.defaultEffort == first } ? first : nil
     }
 
     static func selected(program: String?, model: String, offered: [HerdrClient.Template.Model]) -> HerdrClient.Template.Model? {
@@ -87,10 +89,7 @@ struct HerdrBotEffortPicker: View {
     private func load() async {
         if let preset { settings = preset; return }
         do {
-            let result = try await store.herdrClient(for: server).botAgentSettings(for: bot.id)
-            try Task.checkCancellation()
-            settings = result
-            if !box.savingCodexEffort { box.codexEffort = (server, result.reasoningEffort) }
+            settings = try await store.loadCodexEffort(for: bot, on: server)
             problem = ""
         } catch is CancellationError { return }
         catch HerdrClient.Failure.http(404, _) { return }

@@ -2031,7 +2031,7 @@ mod tests {
             let decoded = serde_json::from_value::<Ask>(wire).unwrap();
             assert_eq!(decoded, cmd);
             let result = write(&history, |ctx| match decoded {
-                Ask::SettingsSet { bot, edit } => admin::settings_set(ctx, Some(&worker), &bot, edit),
+                Ask::SettingsSet { bot, edit } => admin::settings_set(ctx, Some(&worker), &bot, edit, &[]),
                 Ask::SettingsShow { bot } => admin::settings_show(ctx, Some(&worker), bot.as_deref()),
                 _ => panic!(),
             }).unwrap().unwrap();

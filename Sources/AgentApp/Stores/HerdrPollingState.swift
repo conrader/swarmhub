@@ -23,8 +23,25 @@ import Observation
         /// Current runtime/model reading of this bot's agent.
         var reading: HerdrAgentReading?
         /// Shared by the model inspector and chat menu, scoped to this bot on its current server.
-        var codexEffort: (server: HerdrServer, level: String?)?
+        /// A nil snapshot is unknown. A snapshot with a nil level selects Default (Auto).
+        private(set) var codexEffort: (server: HerdrServer, level: String?)?
         var savingCodexEffort = false
+        @ObservationIgnored private var effortUpdated: ContinuousClock.Instant?
+
+        func selectsCodexEffort(_ level: String?, on server: HerdrServer) -> Bool {
+            guard let codexEffort else { return false }
+            return codexEffort.server == server && codexEffort.level == level
+        }
+
+        /// A poll or inspector read started before a successful save must not undo it.
+        func recordCodexEffort(_ level: String?, on server: HerdrServer, readStarted: ContinuousClock.Instant? = nil) {
+            if let readStarted {
+                guard !savingCodexEffort, effortUpdated.map({ $0 <= readStarted }) ?? true else { return }
+            }
+            effortUpdated = readStarted ?? .now
+            if !selectsCodexEffort(level, on: server) { codexEffort = (server, level) }
+        }
+
         /// Incremented when any `herdrHelpers`, `herdrHelperReads`, or `helperGroupNames` entry
         /// belonging to this bot changes.
         var helpersRevision: UInt64 = 0

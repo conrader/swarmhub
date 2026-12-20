@@ -497,8 +497,8 @@ mod tests {
         let patch: crate::bot_agent_settings::EffortPatch =
             serde_json::from_value(json!({"reasoning_effort":"persistent"})).unwrap();
         let db = history.db().unwrap();
-        assert!(patch.validate(&db, "main-id", None, Some("b")).unwrap().is_err());
-        assert!(patch.validate(&db, "main-id", None, Some("a")).unwrap().is_ok());
+        assert!(patch.validate(&db, "main-id", None, Some("b"), &[]).unwrap().is_err());
+        assert!(patch.validate(&db, "main-id", None, Some("a"), &[]).unwrap().is_ok());
         fs::write(dir.path().join("runtime-catalog.json"), data).unwrap();
         assert!(Catalog::load(&dir.path().join("other")).supports_effort("fixture","b","persistent"));
     }

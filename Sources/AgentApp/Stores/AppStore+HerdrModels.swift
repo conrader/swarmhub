@@ -452,6 +452,25 @@ extension AppStore {
 }
 
 extension AppStore {
+    /// A chat may open before the first workspace poll has supplied the bot's effort.
+    func refreshChatModel(for bot: Bot) async {
+        guard let reading = await refreshHerdrAgentReading(for: bot),
+              reading.runtime?.modelAgent == "Codex", let server = reading.catalogServer,
+              herdrPolling.botBox(for: bot.id).codexEffort?.server != server else { return }
+        _ = try? await loadCodexEffort(for: bot, on: server)
+    }
+
+    func loadCodexEffort(for bot: Bot, on server: HerdrServer) async throws -> HerdrClient.BotAgentSettings {
+        let started = ContinuousClock.now
+        let result = try await herdrClient(for: server).botAgentSettings(for: bot.id)
+        try Task.checkCancellation()
+        guard herdrServer(for: bot) == server else { throw CancellationError() }
+        if result.supportsReasoningEffort == true {
+            herdrPolling.botBox(for: bot.id).recordCodexEffort(result.reasoningEffort, on: server, readStarted: started)
+        }
+        return result
+    }
+
     /// The bridge validates the effort against its registered model, so sync a recent model change first.
     func saveCodexEffort(_ value: String?, for bot: Bot, on server: HerdrServer) async throws {
         let box = herdrPolling.botBox(for: bot.id)
@@ -465,7 +484,8 @@ extension AppStore {
             throw BackendError.unavailable("The bot or model changed. Choose the effort again.")
         }
         let saved = try await herdrClient(for: server).setReasoningEffort(value, for: bot.id)
-        box.codexEffort = (server, saved.reasoningEffort)
+        guard herdrServer(for: bot) == server else { return }
+        box.recordCodexEffort(saved.reasoningEffort, on: server)
         if launchWorkEnabled { await herdrChoiceChanged(for: bot) }
     }
 }

@@ -184,6 +184,8 @@ struct HerdrClient: Sendable {
         var attachments: Bool? = nil
         var botSleep: Bool? = nil
         var taskStatuses: [TaskStatus]? = nil
+        /// Only overrides are listed. An absent map means this bridge didn't report effort.
+        var botReasoningEfforts: [String: String]? = nil
         var botMessageQueue: Bool? = nil
         var botChoiceReply: Bool? = nil
         var botWorkspaces: Bool? = nil

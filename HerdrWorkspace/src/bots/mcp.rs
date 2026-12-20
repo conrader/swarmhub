@@ -1674,7 +1674,7 @@ fn tool_definitions_for(
         },
         {
             "name": "bot_settings_set",
-            "description": "Update your own Codex reasoning_effort and helper_reasoning_effort. The main bot can update any setting for any bot. Omitted fields stay unchanged.",
+            "description": "Update your own Codex reasoning_effort and helper_reasoning_effort. The main bot can update any setting for any bot. Changing the template without specifying a model resets the model to its default. Other omitted fields stay unchanged.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -3657,7 +3657,7 @@ mod tests {
                             admin::rights_set(ctx, Some(actor), &provider, &bot, &access, account.as_deref(), allow_groups)
                         }
                         cli::Ask::SettingsShow { bot } => admin::settings_show(ctx, Some(actor), bot.as_deref()),
-                        cli::Ask::SettingsSet { bot, edit } => admin::settings_set(ctx, Some(actor), &bot, edit),
+                        cli::Ask::SettingsSet { bot, edit } => admin::settings_set(ctx, Some(actor), &bot, edit, &[]),
                         other => panic!("unexpected ask: {other:?}"),
                     })
                     .unwrap()
