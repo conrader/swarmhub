@@ -785,8 +785,8 @@ import AppKit
         persistenceEnabled = true; unreadableStoreSetAside = false
         if errorMessage?.hasPrefix("The saved store could not be decoded.") == true { errorMessage = nil }
     }
-    func addBot(name: String, persona: String, backend: BackendKind, avatarName: BotAvatarName?, avatar: AvatarChoice = .unpicked, template: String? = nil, model: String = HerdrModelChoice.recommended, mission: String? = nil, title: String = "", notificationsEnabled: Bool = true, main: Bool = false) {
-        guard storeRestoreOffer == nil else { return }
+    @discardableResult func addBot(name: String, persona: String, backend: BackendKind, avatarName: BotAvatarName?, avatar: AvatarChoice = .unpicked, template: String? = nil, model: String = HerdrModelChoice.recommended, mission: String? = nil, title: String = "", notificationsEnabled: Bool = true, main: Bool = false) -> Bot? {
+        guard storeRestoreOffer == nil else { return nil }
         let bot = Bot(name: name, title: title, persona: persona, backend: backend, avatarName: avatarName)
         bot.notificationsEnabled = notificationsEnabled
         avatar.apply(to: bot)
@@ -805,6 +805,7 @@ import AppKit
         selectedBot = bot
         rememberSelection(bot: bot)
         save()
+        return bot
     }
     /// A template becomes a Herdr bot on the first server: its name, title, description, instructions and avatar.
     @discardableResult func importTemplate(_ plan: TemplateImportPlan) -> Bot {

@@ -562,6 +562,10 @@ private struct HerdrAgentControlsBody: View {
     /// The template this bot would start from now: its own, else the one for new bots, else the first available.
     private var effective: HerdrClient.Template? { HerdrAgentReading.template(own: template, shared: shared, in: templates).template }
 
+    private var codexModel: HerdrClient.Template.Model? {
+        HerdrEffortOptions.selected(program: effective?.modelAgent, model: model, offered: models)
+    }
+
     /// What "no choice of its own" means here: the agent program new bots use, else the server's first.
     private var defaultTemplate: HerdrClient.Template? { HerdrAgentReading.template(own: nil, shared: shared, in: templates).template }
 
@@ -583,6 +587,11 @@ private struct HerdrAgentControlsBody: View {
                                      program: effective.modelAgent ?? effective.programName, models: models)
                         .tint(Color(nsColor: .secondaryLabelColor))
                         .disabled(switching)
+                    if effective.modelAgent == "Codex" {
+                        HerdrBotEffortPicker(store: store, bot: bot, server: server,
+                                             options: .init(models: [codexModel].compactMap { $0 }), preset: preset?.helper)
+                            .id("\(bot.id)-\(server.id)")
+                    }
                     if let modelListError {
                         Text(modelListError).font(.callout).foregroundStyle(.secondary)
                         Button("Reload models") { Task { await loadModels() } }
@@ -607,7 +616,7 @@ private struct HerdrAgentControlsBody: View {
             SummarizeBotButton(bot: bot, disabled: restarting || switching)
             if !bot.documentReadOnly {
                 Divider()
-                HerdrHelperModelSection(bot: bot, server: server, templates: templates, preset: preset?.helper)
+                HerdrHelperModelSection(bot: bot, server: server, templates: templates, preset: preset?.helper, botCodexModel: codexModel)
                     .id("\(bot.id)-\(server.id)")
             }
             Divider()

@@ -6,6 +6,7 @@ struct HerdrHelperModelSection: View {
     let templates: [HerdrClient.Template]
     var approvalsOnly = false
     var preset: HerdrClient.BotAgentSettings? = nil
+    var botCodexModel: HerdrClient.Template.Model? = nil
 
     struct CommandReviewerOption: Equatable, Identifiable, Sendable {
         let id: String
@@ -85,7 +86,7 @@ struct HerdrHelperModelSection: View {
 
     var body: some View {
         BotStoreAware(bot: bot) { relay in
-            HerdrHelperModelSectionBody(store: relay.store, bot: bot, server: server, templates: templates, approvalsOnly: approvalsOnly, preset: preset)
+            HerdrHelperModelSectionBody(store: relay.store, bot: bot, server: server, templates: templates, approvalsOnly: approvalsOnly, preset: preset, botCodexModel: botCodexModel)
         }
     }
 }
@@ -97,10 +98,13 @@ private struct HerdrHelperModelSectionBody: View {
     let templates: [HerdrClient.Template]
     var approvalsOnly = false
     var preset: HerdrClient.BotAgentSettings? = nil
+    var botCodexModel: HerdrClient.Template.Model? = nil
 
     @State private var saved: HerdrClient.BotAgentSettings?
     @State private var program = ""
     @State private var model = ""
+    @State private var helperEffort: String?
+    @State private var inheritedModels: [HerdrClient.Template.Model]?
     @State private var reviewProgram = ""
     @State private var reviewModel = ""
     @State private var reviewProblem = ""
@@ -158,12 +162,15 @@ private struct HerdrHelperModelSectionBody: View {
                 approvalSettings
             }
         }.task(id: "\(bot.id)-\(server.id)") { await load() }
+        .task(id: [program, String(saved?.supportsReasoningEffort == true)] + programs.map(\.name)) {
+            await loadInheritedModels()
+        }
     }
 
     private var helperModel: some View {
         SettingBlock(title: "Helper model", detail: "For new helpers started by \(bot.name).") {
             if let saved {
-                Picker("AI", selection: Binding(get: { program }, set: { program = $0; model = ""; problem = "" })) {
+                Picker("AI", selection: Binding(get: { program }, set: { program = $0; model = ""; helperEffort = nil; problem = "" })) {
                     Text("Server settings by difficulty").tag("")
                     if !program.isEmpty && !programs.contains(where: { $0.name == program }) { Text(program).tag(program) }
                     ForEach(programs, id: \.name) { item in
@@ -171,10 +178,20 @@ private struct HerdrHelperModelSectionBody: View {
                     }
                 }.accessibilityLabel("Helper AI").tint(Color(nsColor: .secondaryLabelColor)).disabled(saving)
                 if let template = programs.first(where: { $0.name == program }) {
-                    HelperModelPicker(server: server, template: template, model: $model, preset: preset == nil ? nil : (template.models ?? []))
+                    HelperModelPicker(server: server, template: template, model: Binding(
+                        get: { model }, set: { if model != $0 { model = $0; helperEffort = nil } }
+                    ), preset: preset == nil ? nil : (template.models ?? []),
+                    effort: saved.supportsReasoningEffort == true ? $helperEffort : nil)
                         .id("\(server.id)-\(program)").disabled(saving)
+                } else if program.isEmpty, saved.supportsReasoningEffort == true {
+                    let models = inheritedModels ?? [botCodexModel].compactMap { $0 }
+                    if !models.isEmpty || helperEffort != nil {
+                        HerdrEffortPicker(options: .init(models: models), effort: $helperEffort,
+                                          accessibilityName: "Helper reasoning effort").disabled(saving)
+                        Text("Overrides the server effort for this bot’s Codex helpers.").font(.caption).foregroundStyle(.secondary)
+                    }
                 }
-                if draft != saved.choice {
+                if draft != saved.choice || helperEffort != saved.helperReasoningEffort {
                     Button(saving ? "Saving…" : "Save helper model") { Task { await save() } }
                         .disabled(saving || (!program.isEmpty && model.isEmpty))
                 }
@@ -368,6 +385,7 @@ private struct HerdrHelperModelSectionBody: View {
             saved = result
             program = result.choice?.template ?? ""
             model = result.choice?.model ?? ""
+            helperEffort = result.helperReasoningEffort
             reviewProgram = result.reviewChoice?.template ?? ""
             reviewModel = result.reviewChoice?.model ?? ""
         } catch is CancellationError { return } catch HerdrClient.Failure.http(404, _) {
@@ -375,12 +393,41 @@ private struct HerdrHelperModelSectionBody: View {
         } catch { problem = error.localizedDescription }
     }
 
+    private func loadInheritedModels() async {
+        guard preset == nil, !approvalsOnly, program.isEmpty, saved?.supportsReasoningEffort == true else { return }
+        do {
+            let client = try store.herdrClient(for: server)
+            let policy = try await client.helperSettings().policy
+            var selected = [HerdrClient.Template.Model]()
+            var loaded = [String: [HerdrClient.Template.Model]]()
+            for difficulty in HerdrHelperNote.difficulties {
+                guard let tier = policy?.difficulties[difficulty],
+                      let template = programs.first(where: { $0.name == tier.template && $0.modelAgent == "Codex" }) else { continue }
+                if loaded[tier.template] == nil {
+                    loaded[tier.template] = (try? await client.models(for: template)) ?? template.models ?? []
+                }
+                let match = loaded[tier.template]?.first { $0.id == tier.model }
+                selected.append(match ?? .init(id: tier.model, label: nil))
+            }
+            try Task.checkCancellation()
+            inheritedModels = policy == nil ? nil : selected
+        } catch is CancellationError { return }
+        catch { if !Task.isCancelled { problem = error.localizedDescription } }
+    }
+
     private func save() async {
         guard !saving else { return }
         saving = true
         defer { saving = false }
         do {
-            saved = try await store.herdrClient(for: server).setHelperModel(draft, for: bot.id, existingAgents: store.herdrExistingAgentNames(for: bot))
+            let client = try store.herdrClient(for: server)
+            if draft == saved?.choice {
+                saved = try await client.setReasoningEffort(helperEffort, for: bot.id, helper: true)
+            } else {
+                saved = try await client.setHelperModel(draft, for: bot.id, existingAgents: store.herdrExistingAgentNames(for: bot),
+                                                        effort: helperEffort, sendEffort: saved?.supportsReasoningEffort == true)
+            }
+            helperEffort = saved?.helperReasoningEffort
             problem = ""
         } catch { problem = error.localizedDescription }
     }
@@ -468,10 +515,11 @@ private struct HelperModelPicker: View {
     var preset: [HerdrClient.Template.Model]? = nil
     var reviewer = false
     var accessibilityName = "Helper model"
+    var effort: Binding<String?>? = nil
 
     var body: some View {
         StoreAware { relay in
-            HelperModelPickerBody(store: relay.store, server: server, template: template, model: $model, preset: preset, reviewer: reviewer, accessibilityName: accessibilityName)
+            HelperModelPickerBody(store: relay.store, server: server, template: template, model: $model, preset: preset, reviewer: reviewer, accessibilityName: accessibilityName, effort: effort)
         }
     }
 }
@@ -484,6 +532,7 @@ private struct HelperModelPickerBody: View {
     var preset: [HerdrClient.Template.Model]? = nil
     let reviewer: Bool
     let accessibilityName: String
+    let effort: Binding<String?>?
     @State private var listedModels: [HerdrClient.Template.Model] = []
     @State private var problem = ""
 
@@ -496,6 +545,10 @@ private struct HelperModelPickerBody: View {
             ForEach(models, id: \.id) { Text(HerdrAgentReading.name($0)).tag($0.id) }
         }.accessibilityLabel(accessibilityName).tint(Color(nsColor: .secondaryLabelColor))
         .task(id: "\(server.id)-\(template.name)") { await load() }
+        if let effort, template.modelAgent == "Codex", !model.isEmpty {
+            HerdrEffortPicker(options: .init(models: models.filter { $0.id == model }), effort: effort,
+                              accessibilityName: "Helper reasoning effort")
+        }
         if !problem.isEmpty {
             Text(problem).font(.callout).foregroundStyle(.secondary)
             Button("Reload models") { Task { await load() } }

@@ -21,7 +21,12 @@ struct HerdrClient: Sendable {
             var managedAccountId: String? = nil
         }
         /// A model the template offers by name (the bridge's `runtime-catalog.json`).
-        struct Model: Decodable, Sendable, Equatable { let id: String; let label: String? }
+        struct Model: Decodable, Sendable, Equatable {
+            let id: String
+            let label: String?
+            var supportedEfforts: [String]? = nil
+            var defaultEffort: String? = nil
+        }
         let name: String; let description: String?; let error: String?; let runtime: Runtime?
         /// Set when the template can start its agent on a chosen model; `discoverModels` when the agent program can list them.
         var supportsToolReview: Bool? = nil
@@ -759,7 +764,17 @@ struct HerdrClient: Sendable {
         if template.discoverModels == true {
             struct Listed: Decodable { let models: [Template.Model] }
             let listed: Listed = try await post("/api/runtime-models/\(template.name)", [:])
-            found += listed.models.filter { model in !found.contains { $0.id == model.id } }
+            // Preserve preset labels and order, but use the installed CLI's current effort metadata.
+            for model in listed.models {
+                if let index = found.firstIndex(where: { $0.id == model.id }) {
+                    if model.supportedEfforts != nil || model.defaultEffort != nil {
+                        found[index].supportedEfforts = model.supportedEfforts
+                        found[index].defaultEffort = model.defaultEffort
+                    }
+                } else {
+                    found.append(model)
+                }
+            }
         }
         HerdrModelNames.remember(found)
         return found

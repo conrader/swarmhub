@@ -11,6 +11,7 @@ struct BotEditorView: View {
     @State private var programs: [HerdrProgram] = []
     @State private var template = ""
     @State private var model = HerdrModelChoice.recommended
+    @State private var effort: String?
     @State private var mission = ""
     @State private var avatarTouched = false
     @State private var newAvatarSeed = UUID().uuidString.lowercased()
@@ -52,11 +53,16 @@ struct BotEditorView: View {
                         Picker("Agent", selection: $template) {
                             ForEach(programs) { Text($0.name).tag($0.template) }
                         }
-                        .onChange(of: template) { _, _ in model = HerdrModelChoice.recommended }
+                        .onChange(of: template) { _, _ in model = HerdrModelChoice.recommended; effort = nil }
+                        .onChange(of: model) { _, _ in effort = nil }
                         HerdrProgramNote(note: programs.first(where: { $0.template == template })?.note)
                         if let program = programs.first(where: { $0.template == template }), program.takesModel {
                             SettingBlock(title: "Model") {
                                 HerdrModelPicker(model: $model, program: program.modelAgent ?? program.name, models: program.models)
+                                if let selected = HerdrEffortOptions.selected(program: program.modelAgent, model: model, offered: program.models),
+                                   selected.supportedEfforts?.isEmpty == false {
+                                    HerdrEffortPicker(options: .init(models: [selected]), effort: $effort)
+                                }
                             }
                         }
                     }
@@ -129,9 +135,20 @@ struct BotEditorView: View {
     private func save() {
         guard !saving else { return }
         guard let bot else {
-            store.addBot(name: fields.name, persona: fields.persona, backend: fields.backend, avatarName: nil, avatar: fields.avatar,
+            let created = store.addBot(name: fields.name, persona: fields.persona, backend: fields.backend, avatarName: nil, avatar: fields.avatar,
                          template: template.isEmpty ? nil : template, model: model, mission: mission, title: fields.title,
                          notificationsEnabled: fields.notifications, main: fields.canManage)
+            if let created, created.backend == .herdr, let effort {
+                let server = store.herdrServer(for: created)
+                saving = true
+                Task {
+                    do { try await store.saveCodexEffort(effort, for: created, on: server) }
+                    catch { store.errorMessage = "The bot was created, but its effort could not be saved. " + error.localizedDescription }
+                    saving = false
+                    dismiss()
+                }
+                return
+            }
             dismiss()
             return
         }

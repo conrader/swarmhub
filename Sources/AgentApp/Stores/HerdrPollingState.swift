@@ -22,6 +22,9 @@ import Observation
         var recoveringVaultSession = false
         /// Current runtime/model reading of this bot's agent.
         var reading: HerdrAgentReading?
+        /// Shared by the model inspector and chat menu, scoped to this bot on its current server.
+        var codexEffort: (server: HerdrServer, level: String?)?
+        var savingCodexEffort = false
         /// Incremented when any `herdrHelpers`, `herdrHelperReads`, or `helperGroupNames` entry
         /// belonging to this bot changes.
         var helpersRevision: UInt64 = 0

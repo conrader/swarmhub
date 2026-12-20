@@ -1144,6 +1144,7 @@ function openLaunch(profile = null, preferred = "") {
   $("launch-heading").textContent = profile ? (profile.sessions.length ? "Start a new session" : "Start first session") : "New agent";
   app.launchTemplates = app.templates;
   app.launchModelDiscovery = new Map();
+  $("launch-effort").value = "";
   $("collect-results").checked = Boolean(setup?.results_folder || setup?.collect_results);
   $("runtime-search").value = "";
   show("runtime-catalog-warning", app.catalogWarning);
@@ -1246,11 +1247,27 @@ $("load-launch-models").addEventListener("click", async () => {
   if (selectedTemplate()?.name === item.name) showRuntimeChoice($("launch-model").value, $("launch-model-id").value);
 });
 
+function showLaunchEffort(item, model) {
+  const menu = $("launch-effort");
+  const live = discoveryFor(item)?.models?.find(row => row.id === model?.id);
+  // A preset and a live result can name the same model. Keep the preset label and prefer live options.
+  const source = live?.supported_efforts ? live : model;
+  const levels = item?.model_agent === "Codex" ? source?.supported_efforts || [] : [];
+  const key = JSON.stringify([item?.name, model?.id]);
+  const keep = menu.dataset.model === key && levels.includes(menu.value) ? menu.value : "";
+  menu.dataset.model = key;
+  menu.replaceChildren(new Option("Default (Auto)", ""), ...levels.map(level => new Option(level, level)));
+  menu.value = keep;
+  $("launch-effort-field").hidden = !levels.length;
+  show("launch-effort-default", levels.length && source.default_effort ? `Codex default is ${source.default_effort}.` : "");
+}
+
 function showRuntimeLabels() {
   const item = selectedTemplate();
   const info = item?.runtime;
   const model = selectedModel();
   const discovered = selectedLiveModel();
+  showLaunchEffort(item, model || discovered);
   const manual = $("launch-model").value === customModelOption;
   $("launch-model-id-field").hidden = !manual;
   $("launch-model-id").required = manual;
@@ -1930,6 +1947,7 @@ $("launch-form").addEventListener("submit", async (event) => {
       expected_runtime: selectedTemplate()?.runtime,
       model_choice: selectedModel(),
       model_id: selectedModelId(),
+      reasoning_effort: $("launch-effort").value || undefined,
       collect_results: $("collect-results").checked,
       standing_instructions: initial || undefined,
       instructions_revision: useSaved?.revision,

@@ -117,6 +117,18 @@ struct HerdrHelperPolicySection: View {
                         difficulty.map { "Model for \($0) tasks: \(choice.name)" } ?? "Reviewer model: \(choice.name)"
                     }, select: { selectModel($0.id); note = "" }) { NameTile(name: $0.name) }
                 }
+                if draft.supportsReasoningEffort, !tier.model.isEmpty,
+                   templates.first(where: { $0.name == tier.template })?.modelAgent == "Codex" {
+                    let selected = offered.filter { $0.id == tier.model }
+                    HerdrEffortPicker(options: .init(models: selected), effort: Binding(
+                        get: { tier.reasoningEffort },
+                        set: { value in
+                            if let difficulty { draft.tiers[difficulty]?.reasoningEffort = value }
+                            else { draft.review?.reasoningEffort = value }
+                            note = ""
+                        }
+                    ), accessibilityName: "\(title) reasoning effort")
+                }
             }
         }
     }

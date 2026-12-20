@@ -318,7 +318,21 @@ enum HerdrHelperNote {
 /// helper may go without answering before it is stopped. A difficulty that is left out is refused. The server owns
 /// it; the app only edits it, with choices the server itself offers.
 struct HerdrHelperPolicy: Decodable, Sendable, Equatable {
-    struct Tier: Decodable, Sendable, Equatable { var template: String; var model: String }
+    struct Tier: Decodable, Sendable, Equatable {
+        var template: String
+        var model: String {
+            didSet { if oldValue != model { reasoningEffort = nil } }
+        }
+        var reasoningEffort: String? = nil
+
+        func body(sendEffort: Bool) -> [String: Any] {
+            var fields: [String: Any] = ["template": template, "model": model]
+            if sendEffort || reasoningEffort != nil {
+                fields["reasoning_effort"] = reasoningEffort as Any? ?? NSNull()
+            }
+            return fields
+        }
+    }
     var maxRunning: Int
     var stopAfterSeconds: Int
     /// nil from a server that does not have this setting yet; then it is not sent back either, because that server
@@ -327,6 +341,7 @@ struct HerdrHelperPolicy: Decodable, Sendable, Equatable {
     var difficulties: [String: Tier]
     var review: Tier? = nil
     var sendReview = false
+    var sendEffort = false
 
     private enum CodingKeys: String, CodingKey {
         case maxRunning, stopAfterSeconds, stopUnansweredAfterSeconds, difficulties, review
@@ -335,10 +350,10 @@ struct HerdrHelperPolicy: Decodable, Sendable, Equatable {
     /// The `POST` body, in the bridge's own field names.
     var body: [String: Any] {
         var body: [String: Any] = ["max_running": maxRunning, "stop_after_seconds": stopAfterSeconds,
-                                   "difficulties": difficulties.mapValues { ["template": $0.template, "model": $0.model] }]
+                                   "difficulties": difficulties.mapValues { $0.body(sendEffort: sendEffort) }]
         body["stop_unanswered_after_seconds"] = stopUnansweredAfterSeconds
         if let review {
-            body["review"] = ["template": review.template, "model": review.model]
+            body["review"] = review.body(sendEffort: sendEffort)
         } else if sendReview {
             body["review"] = NSNull()
         }
@@ -355,6 +370,7 @@ struct HerdrHelperSettings: Decodable, Sendable, Equatable {
     var problem: String? = nil
     var bounds: Bounds? = nil
     var supportsReview: Bool? = nil
+    var supportsReasoningEffort: Bool? = nil
 }
 
 extension HerdrClient {
@@ -372,6 +388,7 @@ struct HerdrHelperPolicyDraft: Equatable, Sendable {
     var tiers: [String: HerdrHelperPolicy.Tier] = [:]
     var review: HerdrHelperPolicy.Tier? = nil
     var supportsReview = false
+    var supportsReasoningEffort = false
     var maxRunning = 6
     var stopAfterSeconds = 60
     /// How long a helper may go without answering; nil when the server has no such setting (an older workspace).
@@ -385,6 +402,7 @@ struct HerdrHelperPolicyDraft: Equatable, Sendable {
     init(_ settings: HerdrHelperSettings) {
         review = settings.policy?.review
         supportsReview = settings.supportsReview == true || review != nil
+        supportsReasoningEffort = settings.supportsReasoningEffort == true
         if let range = settings.bounds?.maxRunning, range.min <= range.max { runningRange = range.min...range.max }
         if let range = settings.bounds?.stopAfterSeconds, range.min <= range.max { stopAfterRange = range.min...range.max }
         stopAfterSeconds = settings.policy?.stopAfterSeconds ?? settings.bounds?.stopAfterSeconds?.default ?? stopAfterSeconds
@@ -400,7 +418,7 @@ struct HerdrHelperPolicyDraft: Equatable, Sendable {
     var policy: HerdrHelperPolicy {
         HerdrHelperPolicy(maxRunning: maxRunning, stopAfterSeconds: stopAfterSeconds, stopUnansweredAfterSeconds: stopUnansweredSeconds,
                           difficulties: tiers.filter { !$0.value.template.isEmpty && !$0.value.model.isEmpty },
-                          review: review, sendReview: supportsReview)
+                          review: review, sendReview: supportsReview, sendEffort: supportsReasoningEffort)
     }
 
     /// A difficulty with a template but no model yet cannot be saved.
@@ -415,12 +433,14 @@ struct HerdrHelperPolicyDraft: Equatable, Sendable {
     /// offers for that template, unless the current one is offered too.
     mutating func setTemplate(_ template: String, for difficulty: String, offered: [HerdrClient.Template.Model]) {
         guard !template.isEmpty else { tiers[difficulty] = nil; return }
+        if let tier = tiers[difficulty], tier.template == template, !tier.model.isEmpty { return }
         let current = tiers[difficulty]?.model ?? ""
         tiers[difficulty] = .init(template: template, model: offered.contains { $0.id == current } ? current : offered.first?.id ?? "")
     }
 
     mutating func setReviewTemplate(_ template: String, offered: [HerdrClient.Template.Model]) {
         guard !template.isEmpty else { review = nil; return }
+        if let review, review.template == template, !review.model.isEmpty { return }
         let current = review?.model ?? ""
         review = .init(template: template, model: offered.contains { $0.id == current } ? current : offered.first?.id ?? "")
     }
@@ -465,6 +485,9 @@ extension HerdrClient {
         let autoMode: Bool
         var reviewChoice: HerdrHelperPolicy.Tier? = nil
         var supportsReviewChoice: Bool? = nil
+        var supportsReasoningEffort: Bool? = nil
+        var reasoningEffort: String? = nil
+        var helperReasoningEffort: String? = nil
         struct ReviewedRole: Codable, Hashable, Sendable {
             let bot, template, program, core, commandSha256: String
         }
@@ -506,9 +529,17 @@ extension HerdrClient {
         try await get("/api/bot-agent-settings/\(bot.uuidString.lowercased())")
     }
 
-    func setHelperModel(_ tier: HerdrHelperPolicy.Tier?, for bot: UUID, existingAgents: [String]) async throws -> BotAgentSettings {
+    func setReasoningEffort(_ effort: String?, for bot: UUID, helper: Bool = false) async throws -> BotAgentSettings {
+        let field = helper ? "helper_reasoning_effort" : "reasoning_effort"
+        return try await post("/api/bot-agent-settings/\(bot.uuidString.lowercased())", [field: effort as Any? ?? NSNull()])
+    }
+
+    func setHelperModel(_ tier: HerdrHelperPolicy.Tier?, for bot: UUID, existingAgents: [String],
+                        effort: String? = nil, sendEffort: Bool = false) async throws -> BotAgentSettings {
         let choice: Any = tier.map { ["template": $0.template, "model": $0.model] as Any } ?? NSNull()
-        return try await post("/api/bot-agent-settings/\(bot.uuidString.lowercased())", ["choice": choice, "existing_agents": existingAgents])
+        var body: [String: Any] = ["choice": choice, "existing_agents": existingAgents]
+        if sendEffort { body["helper_reasoning_effort"] = effort as Any? ?? NSNull() }
+        return try await post("/api/bot-agent-settings/\(bot.uuidString.lowercased())", body)
     }
     func setHelperReviewModel(_ tier: HerdrHelperPolicy.Tier?, for bot: UUID, existingAgents: [String]) async throws -> BotAgentSettings {
         let choice: Any = tier.map { ["template": $0.template, "model": $0.model] as Any } ?? NSNull()

@@ -450,3 +450,22 @@ extension AppStore {
         return result
     }
 }
+
+extension AppStore {
+    /// The bridge validates the effort against its registered model, so sync a recent model change first.
+    func saveCodexEffort(_ value: String?, for bot: Bot, on server: HerdrServer) async throws {
+        let box = herdrPolling.botBox(for: bot.id)
+        guard !box.savingCodexEffort else { return }
+        box.savingCodexEffort = true
+        defer { box.savingCodexEffort = false }
+        let template = herdrTemplate(for: bot), model = herdrModel(for: bot)
+        if launchWorkEnabled { _ = try await ensureTeam(server) }
+        guard bots.contains(where: { $0 === bot }), herdrServer(for: bot) == server,
+              template == herdrTemplate(for: bot), model == herdrModel(for: bot) else {
+            throw BackendError.unavailable("The bot or model changed. Choose the effort again.")
+        }
+        let saved = try await herdrClient(for: server).setReasoningEffort(value, for: bot.id)
+        box.codexEffort = (server, saved.reasoningEffort)
+        if launchWorkEnabled { await herdrChoiceChanged(for: bot) }
+    }
+}

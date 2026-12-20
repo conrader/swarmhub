@@ -47,12 +47,37 @@ struct ChatModelChoicesContent: View {
                 modelChoice(title, template: template, model: HerdrModelChoice.recommended)
             }
         }
+        if let reading, reading.catalogServer == store.herdrServer(for: bot),
+           reading.runtime?.modelAgent == "Codex", let model = reading.model,
+           let levels = model.supportedEfforts, !levels.isEmpty {
+            let box = store.herdrPolling.botBox(for: bot.id)
+            Menu("Effort for new sessions") {
+                effortChoice("Default (Auto)", value: nil, box: box)
+                ForEach(levels, id: \.self) { level in
+                    effortChoice(model.defaultEffort == level ? "\(level) (Codex default)" : level, value: level, box: box)
+                }
+            }.disabled(box.savingCodexEffort)
+        }
         Divider()
         if let settingsAccessibilityID {
             Button("Model settings…") { store.openInfoTab(.model) }
                 .accessibilityIdentifier(settingsAccessibilityID)
         } else {
             Button("Model settings…") { store.openInfoTab(.model) }
+        }
+    }
+
+    private func effortChoice(_ title: String, value: String?, box: HerdrPollingState.BotBox) -> some View {
+        let server = store.herdrServer(for: bot)
+        return Button {
+            Task {
+                do { try await store.saveCodexEffort(value, for: bot, on: server) }
+                catch { failure = error.localizedDescription }
+            }
+        } label: {
+            if let saved = box.codexEffort, saved.server == server, saved.level == value {
+                Label(title, systemImage: "checkmark")
+            } else { Text(title) }
         }
     }
 
