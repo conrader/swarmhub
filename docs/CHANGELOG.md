@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.8.248 (build 282)
+
+- Keeps live agents signed in to Vault across bridge restarts and upgrades by reusing the saved session signing key. If the key is temporarily unavailable, the bridge retries loading it.
+- Checks whether an independent P1.3 session holder is still running without blocking Tokio worker threads.
+- Retries connections when `vault.sock` briefly goes offline during a restart and reports invalid credentials separately.
+- Gives you up to four hours to answer a Vault access request. Waiting grants no access, and approval lifetimes stay the same.
+- Pairs with workspace server 0.2.153.
+
 ## 0.8.247 (build 281)
 
 - Keeps desktop and mobile chat history in sync by mirroring direct replies and reconciling bot messages on the Mac.
