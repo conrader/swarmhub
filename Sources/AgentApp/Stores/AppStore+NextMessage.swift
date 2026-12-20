@@ -20,6 +20,12 @@ struct QueuedNextMessage {
     }
 }
 
+struct PendingQueuedSendEdit: Equatable, Sendable {
+    let id = UUID()
+    let botID: UUID
+    let claimID: UUID
+}
+
 /// P32 item 9: a steer that was not delivered ("failed") offers "Send as next message". Its text goes out as a normal
 /// message in the same chat, thread or group: at once when nothing runs, else once the running turn or round ends.
 /// The original user row becomes the trigger for its own turn.
@@ -43,6 +49,11 @@ extension AppStore {
             && row.metadata[GoalKey.attempt] == nil && row.metadata[HerdrBotRelay.Key.kind] == nil
             && row.metadata[ChoiceReply.cardKey] == nil
             && !turns.nextMessages.contains { $0.conversation === claim.conversation && $0.predecessor == .message(row.id) }
+    }
+
+    func requestQueuedSendEdit(_ claim: QueuedNextMessage) {
+        guard editableQueuedSend(claim), let bot = claim.conversation as? Bot else { return }
+        pendingQueuedSendEdit = PendingQueuedSendEdit(botID: bot.id, claimID: claim.id)
     }
 
     func takeQueuedSendForEditing(_ claim: QueuedNextMessage) -> [ChatAttachment]? {

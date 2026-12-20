@@ -203,9 +203,14 @@ final class ChatMessage: ObservableObject, Identifiable, Codable {
     weak var workspaceQuestion: ChatMessage?
 
     func retireWorkspaceStatus() {
+        let changed = !workspaceRetired
         workspaceRetired = true
         workspaceStatus = nil
         if workspaceLine != nil { workspaceLine = nil }
+        if changed {
+            contentRevision &+= 1
+            objectWillChange.send()
+        }
     }
 
     let id: UUID; let role: MessageRole; @Published var content: String {

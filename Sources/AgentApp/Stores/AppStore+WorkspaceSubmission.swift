@@ -255,6 +255,22 @@ extension AppStore {
         if saveNow() == nil { sendQueuedNextMessage() }
     }
 
+    func canCancelSubmission(_ user: ChatMessage, in conversation: (any Conversation)? = nil) -> Bool {
+        guard user.role == .user,
+              HerdrMessageDelivery(user) == .queued,
+              user.metadata[Submission.server] != nil,
+              !user.workspaceRetired,
+              let bot = (conversation as? Bot) ?? (self.conversation(containing: user.id) as? Bot),
+              let receipt = bot.messages.first(where: { $0.metadata[TurnKey.forUser] == user.id.uuidString })?.deliveryReceipt,
+              receipt.taskID != nil, receipt.botID == bot.id,
+              receipt.server == herdrServer(for: bot).id else { return false }
+        return true
+    }
+
+    func serverQueuedCancelTarget(in messages: [ChatMessage], conversation: (any Conversation)? = nil) -> ChatMessage? {
+        messages.reversed().first { canCancelSubmission($0, in: conversation) }
+    }
+
     func cancelSubmission(_ user: ChatMessage) {
         guard let bot = conversation(containing: user.id) as? Bot,
               let receipt = bot.messages.first(where: { $0.metadata[TurnKey.forUser] == user.id.uuidString })?.deliveryReceipt,
@@ -269,7 +285,10 @@ extension AppStore {
                 }
                 let client = try herdrClient(for: server)
                 let result: HerdrClient.CancelResult = try await client.post("/api/bots/\(bot.id.uuidString.lowercased())/messages/\(task)/cancel", [:])
-                if result.cancelled { user.retireWorkspaceStatus() }
+                if result.cancelled {
+                    user.retireWorkspaceStatus()
+                    objectWillChange.send()
+                }
                 else { errorMessage = "The workspace could no longer cancel this message." }
             } catch { errorMessage = error.localizedDescription }
         }

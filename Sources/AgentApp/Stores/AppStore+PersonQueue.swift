@@ -164,7 +164,7 @@ extension AppStore {
         let showUnconfirmed = canDismissHerdrDeliveryNotice(for: bot)
         let offline = reply?.turnState != .finished && reply?.metadata[HerdrMessageDelivery.workspaceWarningKey] == "1"
             && (!uncertain || showUnconfirmed)
-        let latest: String? = switch state {
+        let deliveryNotice: String? = switch state {
         case .failed:
             state?.line
         case .unconfirmed, .unknown:
@@ -172,6 +172,7 @@ extension AppStore {
         case .acknowledged, .delivered, .queued, .sent, nil:
             nil
         }
+        let latest = deliveryNotice ?? delivery.flatMap(SteerCopy.failureNotice)
         let connection: String? = if workspaceReconnect {
             "Reconnecting to the workspace. Provider connection status is unknown."
         } else if offline {

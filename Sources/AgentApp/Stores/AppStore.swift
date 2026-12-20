@@ -500,6 +500,8 @@ import AppKit
     @Published var pendingComposerAttachment: PendingComposerAttachment?
     /// A todo `#` mention handed from the right-panel Todos tab into the active chat's composer.
     @Published var pendingComposerInsertion: PendingComposerInsertion?
+    /// A waiting user bubble handed from its context menu back into the bot's composer for editing.
+    @Published var pendingQueuedSendEdit: PendingQueuedSendEdit?
     /// The one-time caption under the composer after the first steer.
     @Published var steerHint: String?
     /// Group chats; `selectedGroup` wins over `selectedBot` in the detail column.

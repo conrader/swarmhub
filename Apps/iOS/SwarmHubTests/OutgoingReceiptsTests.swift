@@ -447,11 +447,21 @@ private final class ReceiptSessionURLProtocol: URLProtocol, @unchecked Sendable 
 }
 
 @MainActor @Test func lineViewEquatableTracksInlineCancelQueued() {
-    let line = ChatLine(id: "q1", role: .person, text: "Queued message", atMs: 1_000, pending: false)
-    let withoutCancel = LineView(line: line, time: "14:05", cancelQueued: nil, receiptStatus: .sent, choose: { _, _ in true })
-    let withCancel = LineView(line: line, time: "14:05", cancelQueued: {}, receiptStatus: .sent, choose: { _, _ in true })
-    let withCancel2 = LineView(line: line, time: "14:05", cancelQueued: {}, receiptStatus: .sent, choose: { _, _ in true })
+    let line = ChatLine(id: "q1", role: .person, text: "First\nSecond", atMs: 1_000, pending: false)
+    let withoutCancel = LineView(line: line, time: "14:05", cancelQueuedID: nil, cancelQueued: nil,
+                                 coalescedTexts: ["First", "Second"], receiptStatus: .sent, choose: { _, _ in true })
+    let withoutHandler = LineView(line: line, time: "14:05", cancelQueuedID: "local-1", cancelQueued: nil,
+                                  coalescedTexts: ["First", "Second"], receiptStatus: .sent, choose: { _, _ in true })
+    let withCancelFirst = LineView(line: line, time: "14:05", cancelQueuedID: "local-1", cancelQueued: { _ in },
+                                   coalescedTexts: ["First", "Second"], receiptStatus: .sent, choose: { _, _ in true })
+    let withCancelFirstDuplicate = LineView(line: line, time: "14:05", cancelQueuedID: "local-1", cancelQueued: { _ in },
+                                            coalescedTexts: ["First", "Second"], receiptStatus: .sent, choose: { _, _ in true })
+    let withCancelSecond = LineView(line: line, time: "14:05", cancelQueuedID: "local-2", cancelQueued: { _ in },
+                                    coalescedTexts: ["First", "Second"], receiptStatus: .sent, choose: { _, _ in true })
 
-    #expect(withoutCancel != withCancel)
-    #expect(withCancel == withCancel2)
+    #expect(withoutCancel == withoutHandler)
+    #expect(withoutCancel != withCancelFirst)
+    #expect(withCancelFirst == withCancelFirstDuplicate)
+    #expect(withCancelFirst != withCancelSecond,
+            "coalesced entry must re-render when the cancellable queued outbox item ID changes")
 }

@@ -610,6 +610,7 @@ private struct ChatComposerHost: View {
             }
             takePendingAttachment()
             takePendingInsertion()
+            takePendingQueuedEdit()
         }
         .onChange(of: draft) { _, value in
             guard activeBotID == bot.id else { return }
@@ -635,9 +636,11 @@ private struct ChatComposerHost: View {
         }
         .onChange(of: store.pendingComposerAttachment) { _, _ in takePendingAttachment() }
         .onChange(of: store.pendingComposerInsertion) { _, _ in takePendingInsertion() }
+        .onChange(of: store.pendingQueuedSendEdit) { _, _ in takePendingQueuedEdit() }
         .onAppear {
             takePendingAttachment()
             takePendingInsertion()
+            takePendingQueuedEdit()
             if store.composerFocusSignal.target == bot.id {
                 wantsFocus = true
                 focusRequestID &+= 1
@@ -772,6 +775,24 @@ private struct ChatComposerHost: View {
                                         action: { Task { await store.viewHerdrTerminal(for: bot) } })
         }
         return nil
+    }
+
+    private var canUseQueuedDraft: Bool {
+        draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && intake.items.isEmpty
+            && !intake.isReading && store.draftReplyIDs[bot.id] == nil
+    }
+
+    private func takePendingQueuedEdit() {
+        guard let pending = store.pendingQueuedSendEdit, pending.botID == bot.id else { return }
+        store.pendingQueuedSendEdit = nil
+        guard canUseQueuedDraft,
+              let claim = store.turns.nextMessages.first(where: { $0.id == pending.claimID && $0.conversation === bot }),
+              let items = store.takeQueuedSendForEditing(claim) else { return }
+        intake.items = items
+        store.draftReplyIDs[bot.id] = claim.bubble.replyToID
+        store.drafts.set(claim.bubble.content, for: bot.id)
+        draft = claim.bubble.content
+        store.composerFocus = bot.id
     }
 
     /// Media tab -> Attach puts a saved document into this chat's composer.

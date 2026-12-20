@@ -478,15 +478,21 @@ struct MessageRowView: View, @MainActor Equatable {
     }
 
     @ViewBuilder private var rowCommands: some View {
-        if let claim = allOutgoingMessages.reversed().compactMap({ storeRef?.store.waitingDirectClaim(for: $0) }).first {
-            if storeRef?.store.queuedSteerTarget(for: claim) != nil {
-                Button("Send now") { storeRef?.store.steerQueuedSend(claim) }
+        if message.role == .user {
+            if let claim = allOutgoingMessages.reversed().compactMap({ storeRef?.store.waitingDirectClaim(for: $0) }).first {
+                if storeRef?.store.queuedSteerTarget(for: claim) != nil {
+                    Button("Send now") { storeRef?.store.steerQueuedSend(claim) }
+                }
+                if storeRef?.store.editableQueuedSend(claim) == true,
+                   let bot = claim.conversation as? Bot,
+                   storeRef?.store.drafts.text(for: bot.id).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == true,
+                   storeRef?.store.draftReplyIDs[bot.id] == nil {
+                    Button("Edit queued send") { storeRef?.store.requestQueuedSendEdit(claim) }
+                }
+                Button("Cancel queued send") { storeRef?.store.cancelQueuedSend(claim) }
+            } else if let serverQueued = storeRef?.store.serverQueuedCancelTarget(in: allOutgoingMessages) {
+                Button("Cancel queued send") { storeRef?.store.cancelSubmission(serverQueued) }
             }
-            Button("Cancel queued send") { storeRef?.store.cancelQueuedSend(claim) }
-        } else if let serverQueued = allOutgoingMessages.reversed().first(where: {
-            HerdrMessageDelivery($0) == .queued && $0.metadata[AppStore.Submission.server] != nil
-        }) {
-            Button("Cancel queued send") { storeRef?.store.cancelSubmission(serverQueued) }
         }
         if offersActions && !message.isQueuedUserMessage && !message.isHeldForBurst {
             if message.role == .assistant && message.presentation == .text {
@@ -725,9 +731,7 @@ private struct MessageLiveStatusSectionBody: View {
             : nil
         let canSteerWaiting = waitingClaim.map { store.queuedSteerTarget(for: $0) != nil } ?? false
         let serverQueuedTarget: ChatMessage? = (heldBurstBot == nil && waitingClaim == nil)
-            ? allOutgoingMessages.reversed().first {
-                HerdrMessageDelivery($0) == .queued && $0.metadata[AppStore.Submission.server] != nil
-            }
+            ? store.serverQueuedCancelTarget(in: allOutgoingMessages, conversation: knownConversation)
             : nil
         let retryRow = allOutgoingMessages.reversed().compactMap { store.idempotentRetryRow(for: $0, in: knownConversation) }.first
         let sendAsNextTarget = allOutgoingMessages.reversed().first { store.canSendAsNextMessage($0, in: knownConversation) }

@@ -42,6 +42,17 @@ enum SteerCopy {
         default: return "Delivery unconfirmed"
         }
     }
+
+    /// Steer failure or unconfirmed notice for the composer banner; ordinary in-flight, queued, delivered, and returned states stay silent.
+    static func failureNotice(_ message: ChatMessage) -> String? {
+        guard let steer = message.metadata[SteerKey.steer] else { return nil }
+        switch steer {
+        case "sent", "queued", "next", "delivered", "server", "sentNext", "goalContext", "draftReturned":
+            return nil
+        default:
+            return caption(message)
+        }
+    }
 }
 
 /// Receipts for one specific running reply, including independently steered group members.

@@ -1,3 +1,4 @@
+import Foundation
 import Testing
 @testable import AgentApp
 
@@ -54,6 +55,85 @@ import Testing
         #expect(store.herdrComposerNotice(for: bot) == HerdrMessageDelivery.failed.line)
         store.updateHerdrDelivery(.unconfirmed, for: reply, in: bot)
         #expect(store.herdrComposerNotice(for: bot) == HerdrMessageDelivery.unconfirmed.line)
+
+        // Ordinary steer states do not open the composer notice, while steer failures/unconfirmed states still surface.
+        let steerBubble = ChatMessage(role: .user, content: "Follow-up steer")
+        bot.messages.append(steerBubble)
+        for normalSteer in ["sent", "queued", "next", "delivered", "server", "sentNext", "goalContext", "draftReturned"] {
+            steerBubble.metadata[SteerKey.steer] = normalSteer
+            #expect(store.herdrComposerNotice(for: bot) == nil, "normal steer state '\(normalSteer)' must not pop open composer notice")
+        }
+        steerBubble.metadata[SteerKey.steer] = "failed"
+        #expect(store.herdrComposerNotice(for: bot) == SteerCopy.notDelivered)
+        steerBubble.metadata[SteerKey.steer] = "uncertain"
+        #expect(store.herdrComposerNotice(for: bot) == SteerCopy.caption(steerBubble))
+    }
+
+    @Test @MainActor func serverQueuedCancelResolvesRealUploadSubmissionMetadataAndRetiresOnCancel() async throws {
+        let defaults = isolatedDefaults()
+        let bot = Bot(name: "Fixture", backend: .herdr)
+        let id = bot.id.uuidString.lowercased()
+        let cancels = AwaitableLog<String>()
+        let http = MockHTTPProtocol.serve { request in
+            switch request.url?.path {
+            case "/api/bots/\(id)/messages":
+                return (202, ["queued": true, "task_id": 41])
+            case "/api/bots/\(id)/messages/41":
+                return (200, ["id": 41, "kind": "task", "state": "pending", "text": "Queued on server"])
+            case "/api/bots/\(id)/messages/41/cancel":
+                cancels.append(request.url?.path ?? "")
+                return (200, ["cancelled": true])
+            default:
+                return (404, [:])
+            }
+        }
+        let store = AppStore(storeURL: temporaryStore(), autoStart: false, keyStore: InMemoryKeyStore(), defaults: defaults)
+        let server = HerdrServer(id: HerdrServer.defaultID, name: "Fixture", kind: .address, address: "http://\(http.host)")
+        store.saveHerdrServer(server, token: "fixture")
+        store.herdrClientSetup = { $0.session = http.session }
+        store.bots = [bot]
+        store.botQueueCores[server] = "core1"
+        defaults.set([id], forKey: "herdrTeamMembers.\(server.id)")
+
+        let earlier = ChatMessage(role: .user, content: "Earlier")
+        let user = ChatMessage(role: .user, content: "Queued on server")
+        bot.messages = [earlier, user]
+        try #require(store.waitForTurn(user, in: bot, reason: "waiting", predecessor: .independent))
+        store.sendQueuedNextMessage()
+
+        try await waitUntil {
+            HerdrMessageDelivery(user) == .queued
+                && user.metadata[AppStore.Submission.server] == server.id
+                && bot.messages.contains { $0.role == .assistant && $0.metadata[TurnKey.forUser] == user.id.uuidString && $0.deliveryReceipt?.taskID == 41 }
+        }
+        let placeholder = try #require(bot.messages.first { $0.role == .assistant && $0.metadata[TurnKey.forUser] == user.id.uuidString })
+
+        // User bubble resolves for cancellation (both standalone and in a coalesced burst); assistant placeholder never does.
+        #expect(store.canCancelSubmission(user, in: bot))
+        #expect(store.serverQueuedCancelTarget(in: [user], conversation: bot) === user)
+        #expect(store.serverQueuedCancelTarget(in: [earlier, user], conversation: bot) === user)
+        #expect(!store.canCancelSubmission(placeholder, in: bot))
+        #expect(store.serverQueuedCancelTarget(in: [placeholder], conversation: bot) == nil)
+
+        // Cancelling the server-queued submission retires its workspace status and immediately drops the cancel target.
+        store.cancelSubmission(user)
+        try await waitUntil { !cancels.all.isEmpty && user.workspaceRetired }
+        #expect(!store.canCancelSubmission(user, in: bot))
+        #expect(store.serverQueuedCancelTarget(in: [earlier, user], conversation: bot) == nil)
+    }
+
+    @Test @MainActor func requestQueuedSendEditPublishesPendingEditForWaitingBubble() throws {
+        let backend = ScriptedTurnBackend()
+        let (store, bot) = steerStore(backend)
+        let waiting = ChatMessage(role: .user, content: "Edit me later")
+        bot.messages = [waiting]
+        try #require(store.waitForTurn(waiting, in: bot, reason: "waiting", predecessor: .independent))
+        let claim = try #require(store.waitingDirectClaim(for: waiting))
+
+        #expect(store.editableQueuedSend(claim))
+        store.requestQueuedSendEdit(claim)
+        #expect(store.pendingQueuedSendEdit?.botID == bot.id)
+        #expect(store.pendingQueuedSendEdit?.claimID == claim.id)
     }
 
     @Test func composerDeliveryRoutesReturnAndCommandReturn() {
