@@ -198,7 +198,8 @@ impl Action {
                 && metadata(label, 120) && metadata(description, 500),
             Self::Propose { name, source } => env_name(name) && metadata(name, 80) && match source {
                 Source::Chat(id) => id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()),
-                Source::Stdin(value) => super::validate_value(value).is_ok() && !name.contains(value),
+                Source::Stdin(value) => super::validate_value(value).is_ok()
+                    && (value.len() < 4 || !name.to_ascii_lowercase().contains(&value.to_ascii_lowercase())),
             },
             Self::Status { name } => env_name(name),
             Self::Exec { names } => {
@@ -334,6 +335,20 @@ pub(crate) fn cli() -> Result<(), Box<dyn std::error::Error>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stdin_proposals_allow_short_overlaps_but_reject_embedded_values_regardless_of_case() {
+        let valid = |name: &str, value: &str| Action::Propose {
+            name: name.into(),
+            source: Source::Stdin(value.into()),
+        }.valid();
+        assert!(valid("PIN_1", "1"));
+        assert!(valid("PIN_12", "12"));
+        assert!(valid("API_KEY", "KEY"));
+        assert!(!valid("PIN_AbCd", "aBcD"));
+        assert!(!valid("TOKEN_ABC123", "abc123"));
+        assert!(valid("TOKEN_ABC123", "abc124"));
+    }
 
     #[test]
     fn proposals_never_take_a_value_argument_or_echo_invalid_input() {

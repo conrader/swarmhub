@@ -324,9 +324,10 @@ impl Desk {
             if matches!(action, Action::AllowPermanently) && current.name != record.request.bot {
                 return Err(STALE);
             }
-            // Only a pending record can reach this point. Queue the notice
-            // under the same lock and transaction as the decision.
-            wake(&tx, bot, id, &name, &action, at)?;
+            // Proposals queue their saved notice after creating the entry.
+            if !matches!(action, Action::AcceptProposal) {
+                wake(&tx, bot, id, &name, &action, at)?;
+            }
         }
         let limits = match action {
             Action::Cancel if value.is_none() => {
@@ -342,6 +343,7 @@ impl Desk {
                 let stored = version(&tx, &created.id, created.revision)?;
                 if let Some(bot) = owner {
                     crate::bots::playbooks::seed_vault_reference(&tx, bot, &name).map_err(StoreError::from)?;
+                    wake(&tx, bot, id, &name, &action, at)?;
                 }
                 tx.commit().map_err(StoreError::from)?;
                 sealed.commit();
@@ -1123,6 +1125,7 @@ mod tests {
     #[tokio::test]
     async fn every_decision_queues_one_immediate_metadata_only_wake_for_its_owner() {
         for (action, outcome) in [
+            (Action::AcceptProposal, "saved in Vault without granting access"),
             (Action::Save, "approved (one command within 5 minutes)"),
             (Action::AllowRepeated, "approved (up to 10 commands within 30 minutes)"),
             (Action::AllowPermanently, "approved (permanent access for this bot until revoked)"),
@@ -1135,9 +1138,10 @@ mod tests {
             let mut workspace = crate::steer_turn_tests::test_workspace(dir.path().join("unused.sock"), history.clone());
             workspace.vault = Some(vault.clone());
             let at = now();
-            desk.request(&history.db().unwrap(), &vault, &owner, NAME, VALUE, VALUE, at).unwrap();
+            let proposal = matches!(action, Action::AcceptProposal).then(|| Proposal::seal(VALUE).unwrap());
+            desk.enqueue(&history.db().unwrap(), &vault, &owner, NAME, VALUE, VALUE, proposal, at).unwrap();
             let pending = desk.list(at).unwrap().pop().unwrap();
-            let value = (!matches!(action, Action::Cancel)).then(|| VALUE.into());
+            let value = (!matches!(action, Action::Cancel | Action::AcceptProposal)).then(|| VALUE.into());
             let before = crate::bots::desk::kick_count();
             let path = Path(pending.id.clone());
             let Json(response) = decide(State(workspace.clone()), path, Ok(Json(Decision { action, value })))

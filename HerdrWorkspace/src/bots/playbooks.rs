@@ -426,8 +426,15 @@ pub(crate) fn seed_vault_reference(db: &Connection, bot: &str, name: &str) -> ru
     )? {
         return Ok(());
     }
-    let mut slug = format!("vault-{}", name.to_ascii_lowercase().replace('_', "-"));
+    let mut slug = String::from("vault");
+    for part in name.split('_').filter(|part| !part.is_empty()) {
+        slug.push('-');
+        slug.push_str(&part.to_ascii_lowercase());
+    }
     slug.truncate(64); // Vault environment names are ASCII.
+    if slug.ends_with('-') {
+        slug.pop();
+    }
     let mut keywords = vec![name.to_owned()];
     if let Some((service, _)) = name.split_once('_') && service.len() >= 3 {
         keywords.push(service.to_owned());
@@ -586,6 +593,27 @@ fn seeds() -> [Draft; 3] {
 mod tests {
     use super::*;
     use crate::bots::{testing, write};
+
+    #[test]
+    fn vault_reference_slugs_collapse_separators_and_trim_after_truncation() {
+        let (_scratch, history) = testing::journal(&["Research"]);
+        let bot = testing::bot(&history, "Research");
+        let db = history.db().unwrap();
+        let prefix = "A".repeat(57); // The next separator lands at byte 64 after "vault-".
+        for (name, slug) in [
+            ("__", "vault"),
+            ("API__KEY", "vault-api-key"),
+            ("_SERVICE_TOKEN_", "vault-service-token"),
+            (&format!("{prefix}_PIN"), &format!("vault-{}", prefix.to_ascii_lowercase())),
+        ] {
+            seed_vault_reference(&db, &bot.id, name).unwrap();
+            let body: String = db.query_row(
+                "SELECT body_md FROM bot_playbooks WHERE bot_id=?1 AND slug=?2",
+                params![bot.id, slug], |row| row.get(0),
+            ).unwrap();
+            assert!(body.contains(&format!("`{name}`")));
+        }
+    }
 
     #[test]
     fn disabled_bot_playbook_shadows_enabled_fleet_playbook() {
