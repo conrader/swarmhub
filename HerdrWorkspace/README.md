@@ -1605,6 +1605,8 @@ The first launch stops at Codex’s **Hooks need review** prompt and holds the t
 
 `run-codex` adds a session-only [Codex Stop hook](https://learn.chatgpt.com/docs/hooks#stop). It does not edit user or project hooks, bypass hook trust, change the sandbox, or handle credentials. The workspace records a reply once per Codex turn when a turn ID is present. A terminal remains available if the hook isn't trusted, doesn't run, or doesn't return text.
 
+To avoid starting extra browser processes for each bot and helper, `run-codex` disables global npm or npx MCP entries for `@agentdeskai/browser-tools-mcp` and `@playwright/mcp` for that session. It reads `config.toml` in `CODEX_HOME` (by default `~/.codex`) without editing it. Launches granted Browser Box access still get `swarmhub_browser`.
+
 ### The reply as Codex writes it
 
 Codex has no hook for unfinished text. Its app server does send the text a message gains to every client of a conversation, and its terminal UI can run against an app server (`codex --remote`). A template command that ends in `run-codex`, with nothing after it but `--workspace-approvals`, therefore starts three processes in the terminal:

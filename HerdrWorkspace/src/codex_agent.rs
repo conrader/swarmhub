@@ -7,6 +7,7 @@ use serde_json::json;
 use std::{env, os::unix::process::CommandExt, path::Path, process::Command};
 
 mod assignments;
+mod browser_mcp;
 mod models;
 mod prefetch;
 mod quota_probe;
@@ -136,6 +137,11 @@ pub fn launch() -> Result<(), Box<dyn std::error::Error>> {
     let mut server_configs = hooks;
     server_configs.extend(remote_configs.iter().cloned());
     server_configs.extend(server_only_configs);
+    // Browser access goes through the Browser Box grant below. Even the holder's
+    // coding helpers would otherwise start separate global browser processes.
+    if let Some(home) = assignments::home() {
+        server_configs.extend(browser_mcp::overrides(&home));
+    }
     if env::var("SWARMHUB_DISABLE_MCP").as_deref() != Ok("1") {
         server_configs.push(mcp_config(path));
         if crate::browser_box::browser_for(&journal, &key) {
