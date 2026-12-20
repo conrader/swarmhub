@@ -300,7 +300,7 @@ struct WorkspaceTerminals: View {
             }
         }
         .frame(minWidth: docked ? ChromeMetrics.infoWidth.min : 540,
-               idealWidth: docked ? ChromeMetrics.infoWidth.ideal : 740,
+               idealWidth: docked ? nil : 740,
                minHeight: docked ? 180 : 320)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier(docked ? "inspector.terminal" : "workspace.terminals")

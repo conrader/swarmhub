@@ -55,7 +55,7 @@ struct GroupInfoPanel: View {
                     }
                 }.padding(14).frame(maxWidth: .infinity, alignment: .leading)
             }
-        }.frame(minWidth: ChromeMetrics.infoWidth.min, idealWidth: ChromeMetrics.infoWidth.ideal, maxWidth: .infinity).background(AppColor.panel)
+        }.frame(minWidth: ChromeMetrics.infoWidth.min, maxWidth: .infinity).background(AppColor.panel)
             .onAppear { name = group.name }.onChange(of: group.id) { _, _ in name = group.name }
     }
 

@@ -60,6 +60,8 @@ enum PanelWidth: CaseIterable {
     private weak var observedWindow: NSWindow?
     private var mouseMonitor: Any?
     private var dragStart: (width: CGFloat, total: CGFloat)?
+    /// Set when a divider drag ends, so a resize delivered after mouse-up is still saved.
+    private var commitDrag: (width: CGFloat, total: CGFloat)?
     private var lastAvailable: CGFloat?
     private var layoutScheduled = false
     private var reopen = false
@@ -135,7 +137,19 @@ enum PanelWidth: CaseIterable {
     }
 
     private func mouseEvent(_ event: NSEvent) {
-        if event.type == .leftMouseUp { scheduleLayout() }
+        if event.type == .leftMouseUp {
+            if let dragStart, let (split, pane) = enclosingSplit(),
+               !split.isSubviewCollapsed(pane), split.bounds.width == dragStart.total {
+                if abs(pane.frame.width - dragStart.width) > 0.5 {
+                    panel.saveDrag(width: pane.frame.width, available: available(in: split), in: defaults)
+                }
+                commitDrag = dragStart
+            }
+            dragStart = nil
+            scheduleLayout()
+            return
+        }
+        commitDrag = nil
         dragStart = nil
         guard event.type == .leftMouseDown, event.window === window,
               let (split, pane) = enclosingSplit(), !split.isSubviewCollapsed(pane) else { return }
@@ -157,6 +171,12 @@ enum PanelWidth: CaseIterable {
            abs(pane.frame.width - dragStart.width) > 0.5 {
             panel.saveDrag(width: pane.frame.width, available: available(in: split), in: defaults)
             self.dragStart?.width = pane.frame.width
+        } else if let commitDrag, window?.inLiveResize == false,
+                  let (split, pane) = enclosingSplit(), !split.isSubviewCollapsed(pane),
+                  split.bounds.width == commitDrag.total,
+                  abs(pane.frame.width - commitDrag.width) > 0.5 {
+            panel.saveDrag(width: pane.frame.width, available: available(in: split), in: defaults)
+            self.commitDrag = nil
         }
         scheduleLayout()
     }
@@ -174,7 +194,10 @@ enum PanelWidth: CaseIterable {
     }
 
     private func applyLayout() {
-        guard window != nil, let (split, pane) = enclosingSplit() else { return }
+        guard window != nil, let (split, pane) = enclosingSplit() else {
+            commitDrag = nil
+            return
+        }
         observe(split)
         if panel == .sidebar, let item = (split.delegate as? NSSplitViewController)?.splitViewItems.first {
             let limits = panel.range
@@ -198,5 +221,6 @@ enum PanelWidth: CaseIterable {
             lastAvailable = nil
         }
         paneDidLayout(width: pane.frame.width, collapsed: split.isSubviewCollapsed(pane) || pane.frame.width <= 1)
+        commitDrag = nil
     }
 }
