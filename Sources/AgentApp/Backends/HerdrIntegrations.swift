@@ -1,7 +1,7 @@
 import Foundation
 
 enum IntegrationProvider: String, CaseIterable, Identifiable, Sendable {
-    case gmail, drive, calendar, whatsapp, telegram, line, wechat
+    case gmail, drive, calendar, whatsapp, telegram, line, wechat, messenger
 
     var id: Self { self }
 
@@ -14,6 +14,7 @@ enum IntegrationProvider: String, CaseIterable, Identifiable, Sendable {
         case .telegram: "Telegram"
         case .line: "LINE"
         case .wechat: "WeChat"
+        case .messenger: "Facebook Messenger"
         }
     }
 
@@ -26,6 +27,7 @@ enum IntegrationProvider: String, CaseIterable, Identifiable, Sendable {
         case .telegram: "Connect bots or personal accounts"
         case .line: "Connect Official API or personal accounts"
         case .wechat: "Connect WeCom, Official, or personal accounts"
+        case .messenger: "Personal chats via Browser Box"
         }
     }
 
@@ -33,7 +35,7 @@ enum IntegrationProvider: String, CaseIterable, Identifiable, Sendable {
         switch self {
         case .gmail: .readDraft
         case .drive, .calendar: .readWrite
-        case .whatsapp, .telegram, .line, .wechat: .readSend
+        case .whatsapp, .telegram, .line, .wechat, .messenger: .readSend
         }
     }
 
@@ -50,7 +52,7 @@ enum IntegrationProvider: String, CaseIterable, Identifiable, Sendable {
             return choices
         case .drive, .calendar:
             return account.elevatedAccess || current == elevatedAccess ? [.none, .read, elevatedAccess] : [.none, .read]
-        case .whatsapp, .telegram, .line, .wechat:
+        case .whatsapp, .telegram, .line, .wechat, .messenger:
             return [.none, .read, .readDraft, .readSend, .sendOnly]
         }
     }
@@ -98,6 +100,9 @@ enum IntegrationAccess: String, Identifiable, Sendable {
         if provider == .wechat, let wechat = HerdrWeChat.AccessLevel(integrationAccess: self) {
             return wechat.title
         }
+        if provider == .messenger, let messenger = HerdrMessenger.AccessLevel(integrationAccess: self) {
+            return messenger.title
+        }
         return title
     }
 }
@@ -113,17 +118,21 @@ struct IntegrationAccount: Identifiable, Sendable {
     var telegram: HerdrTelegram.Account? = nil
     var line: HerdrLine.Account? = nil
     var wechat: HerdrWeChat.Account? = nil
+    var messenger: HerdrMessenger.Account? = nil
     var defaults: IntegrationDefaults?
 
     var lastError: String?
     var scopeBadge: String? = nil
 
     var connectionIssue: String? {
-        guard let lastError, !lastError.isEmpty else { return nil }
-        return lastError
+        if let lastError, !lastError.isEmpty { return lastError }
+        if let messenger, messenger.requiresTakeControl {
+            return messenger.takeControlHint
+        }
+        return nil
     }
 
-    var isConnected: Bool { whatsapp?.isConnected ?? telegram?.isConnected ?? line?.isConnected ?? wechat?.isConnected ?? (connectionIssue == nil) }
+    var isConnected: Bool { whatsapp?.isConnected ?? telegram?.isConnected ?? line?.isConnected ?? wechat?.isConnected ?? messenger?.isConnected ?? (connectionIssue == nil) }
 
     func access(for bot: String) -> IntegrationAccess {
         grants.first { $0.key.caseInsensitiveCompare(bot) == .orderedSame }?.value ?? .none
@@ -134,6 +143,7 @@ struct IntegrationAccount: Identifiable, Sendable {
             || telegram?.ingestGroups == true
             || line?.ingestGroups == true
             || wechat?.ingestGroups == true
+            || messenger?.ingestGroups == true
     }
 
     func allowGroups(for bot: String) -> Bool {
@@ -141,6 +151,7 @@ struct IntegrationAccount: Identifiable, Sendable {
             ?? telegram?.grant(for: bot).allowGroups
             ?? line?.grant(for: bot).allowGroups
             ?? wechat?.grant(for: bot).allowGroups
+            ?? messenger?.grant(for: bot).allowGroups
             ?? false
     }
 
@@ -153,6 +164,9 @@ struct IntegrationAccount: Identifiable, Sendable {
             return list.isEmpty ? nil : list
         } ?? wechat.flatMap { wechat in
             let list = wechat.grant(for: bot).chatAllowlist
+            return list.isEmpty ? nil : list
+        } ?? messenger.flatMap { messenger in
+            let list = messenger.grant(for: bot).chatAllowlist
             return list.isEmpty ? nil : list
         }
     }
@@ -259,6 +273,14 @@ extension IntegrationAccount {
             grants[grant.botName] = grant.access.integrationAccess
         }, wechat: account, lastError: account.lastError)
     }
+
+    init(messenger account: HerdrMessenger.Account) {
+        self.init(id: account.id, name: account.resolvedName, enabled: account.enabled,
+                  updatedMs: account.updatedMs, elevatedAccess: true,
+                  grants: account.grants.reduce(into: [:]) { grants, grant in
+            grants[grant.botName] = grant.access.integrationAccess
+        }, messenger: account, lastError: account.lastError)
+    }
 }
 
 enum IntegrationDefaults: Equatable, Sendable {
@@ -340,6 +362,7 @@ struct IntegrationListing: Sendable {
     var wechatWecomReady = true
     var wechatOfficialAccountReady = true
     var wechatBridgeReady = false
+    var messengerBridgeReady = false
 
     var resumableWhatsAppAccount: HerdrWhatsApp.Account? {
         accounts.lazy.compactMap(\.whatsapp).first { !$0.isLoggedOut && !$0.isConnected }
@@ -417,6 +440,13 @@ extension HerdrClient {
                                       wechatWecomReady: listing.wecomReady,
                                       wechatOfficialAccountReady: listing.officialAccountReady,
                                       wechatBridgeReady: listing.bridgeReady)
+        case .messenger:
+            let listing = try await messengerAccounts()
+            return IntegrationListing(ready: listing.bridgeReady,
+                                      bridgeHint: listing.bridgeHint,
+                                      bots: listing.bots,
+                                      accounts: listing.accounts.map(IntegrationAccount.init(messenger:)),
+                                      messengerBridgeReady: listing.bridgeReady)
         }
     }
 
@@ -450,7 +480,7 @@ extension HerdrClient {
             address = try await gdriveOAuthStart(label: "", write: elevated, rootFolderId: driveFolderID).url
         case .calendar:
             address = try await gcalStartOAuth(label: "", write: elevated).url
-        case .whatsapp, .telegram, .line, .wechat:
+        case .whatsapp, .telegram, .line, .wechat, .messenger:
             throw Failure.invalidURL
         }
         guard let url = URL(string: address) else { throw Failure.invalidURL }
@@ -538,6 +568,28 @@ extension HerdrClient {
         catch { return (decision, .failure(error)) }
     }
 
+    func decideMessengerDraft(_ draftID: String, action: HerdrMessenger.DraftAction) async -> (
+        decision: Result<HerdrMessenger.OutboundDraft, Error>,
+        listing: Result<IntegrationListing, Error>
+    ) {
+        let decision: Result<HerdrMessenger.OutboundDraft, Error>
+        do {
+            switch action {
+            case .approve:
+                decision = .success(try await messengerApproveDraft(draftId: draftID))
+            case .reject:
+                decision = .success(try await messengerRejectDraft(draftId: draftID))
+            case .dismiss:
+                decision = .success(try await messengerDismissDraft(draftId: draftID))
+            }
+        } catch {
+            decision = .failure(error)
+        }
+
+        do { return (decision, .success(try await integrationAccounts(.messenger))) }
+        catch { return (decision, .failure(error)) }
+    }
+
     func setIntegrationDefaults(_ defaults: IntegrationDefaults, id: String) async throws {
         switch defaults {
         case .calendar(let calendarID, let timezone):
@@ -556,6 +608,7 @@ extension HerdrClient {
         case .telegram: _ = try await telegramUpdateAccount(accountId: id, .init(enabled: enabled))
         case .line: _ = try await lineUpdateAccount(accountId: id, .init(enabled: enabled))
         case .wechat: _ = try await wechatUpdateAccount(accountId: id, .init(enabled: enabled))
+        case .messenger: _ = try await messengerUpdateAccount(accountId: id, .init(enabled: enabled))
         }
     }
 
@@ -597,6 +650,15 @@ extension HerdrClient {
         case .wechat:
             guard let access = HerdrWeChat.AccessLevel(integrationAccess: access) else { return }
             _ = try await wechatSetGrant(
+                accountId: id,
+                botName: bot,
+                access: access,
+                allowGroups: allowGroups,
+                chatAllowlist: chatAllowlist
+            )
+        case .messenger:
+            guard let access = HerdrMessenger.AccessLevel(integrationAccess: access) else { return }
+            _ = try await messengerSetGrant(
                 accountId: id,
                 botName: bot,
                 access: access,
@@ -694,6 +756,21 @@ extension HerdrClient {
             }
             _ = try await wechatUpdateGrants(accountId: id, grants: payload)
             return IntegrationBulkGrantResult(updated: payload.count, failedBots: [], firstError: nil)
+        case .messenger:
+            let payload: [HerdrMessenger.GrantUpdate] = updates.compactMap { update in
+                guard let access = HerdrMessenger.AccessLevel(integrationAccess: update.access) else { return nil }
+                return HerdrMessenger.GrantUpdate(
+                    botName: update.bot,
+                    access: access,
+                    allowGroups: update.allowGroups,
+                    chatAllowlist: update.chatAllowlist
+                )
+            }
+            guard !payload.isEmpty else {
+                return IntegrationBulkGrantResult(updated: 0, failedBots: [], firstError: nil)
+            }
+            _ = try await messengerUpdateGrants(accountId: id, grants: payload)
+            return IntegrationBulkGrantResult(updated: payload.count, failedBots: [], firstError: nil)
         case .whatsapp:
             let valid: [(bot: String, access: HerdrWhatsApp.Access, allowGroups: Bool)] = updates.compactMap { update in
                 guard let access = HerdrWhatsApp.Access(rawValue: update.access.rawValue) else { return nil }
@@ -787,6 +864,9 @@ extension HerdrClient {
         case .wechat:
             let result = try await wechatTestAccount(accountId: id)
             return result.summaryMessage
+        case .messenger:
+            let account = try await messengerStatus(accountId: id, refresh: true)
+            return account.statusSummaryMessage
         }
     }
 
@@ -799,6 +879,7 @@ extension HerdrClient {
         case .telegram: _ = try await telegramDisconnect(accountId: id)
         case .line: _ = try await lineDisconnect(accountId: id)
         case .wechat: _ = try await wechatDisconnect(accountId: id)
+        case .messenger: _ = try await messengerDisconnect(accountId: id)
         }
     }
 }

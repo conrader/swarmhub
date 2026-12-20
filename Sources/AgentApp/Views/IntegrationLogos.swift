@@ -16,6 +16,7 @@ struct IntegrationLogo: View {
             case .telegram: telegram(in: context)
             case .line: line(in: context)
             case .wechat: wechat(in: context)
+            case .messenger: messenger(in: context)
             }
         }
         .frame(width: size, height: size)
@@ -150,5 +151,38 @@ struct IntegrationLogo: View {
         fill(context, wechatGreen, [(31, 35.5), (38, 39.5), (36.5, 33.5)])
         context.fill(Path(ellipseIn: CGRect(x: 25.5, y: 26.2, width: 2.3, height: 2.3)), with: .color(.white))
         context.fill(Path(ellipseIn: CGRect(x: 32.2, y: 26.2, width: 2.3, height: 2.3)), with: .color(.white))
+    }
+
+    private func messenger(in context: GraphicsContext) {
+        let gradient = Gradient(colors: [
+            Color(red: 0.0 / 255, green: 153.0 / 255, blue: 255.0 / 255),
+            Color(red: 160.0 / 255, green: 51.0 / 255, blue: 255.0 / 255),
+            Color(red: 255.0 / 255, green: 82.0 / 255, blue: 128.0 / 255),
+        ])
+        let shading = GraphicsContext.Shading.linearGradient(
+            gradient,
+            startPoint: CGPoint(x: 10, y: 38),
+            endPoint: CGPoint(x: 38, y: 10)
+        )
+        let bubble = Path { path in
+            path.addEllipse(in: CGRect(x: 8, y: 8, width: 32, height: 30))
+        }
+        let tail = Path { path in
+            path.move(to: CGPoint(x: 13.5, y: 33.5))
+            path.addLine(to: CGPoint(x: 12.2, y: 40.5))
+            path.addLine(to: CGPoint(x: 20.5, y: 36.8))
+            path.closeSubpath()
+        }
+        context.fill(bubble, with: shading)
+        context.fill(tail, with: shading)
+        // Messenger lightning/chat bolt inside the bubble
+        fill(context, .white, [
+            (14.8, 26.2),
+            (21.4, 18.4),
+            (25.1, 21.8),
+            (32.8, 17.8),
+            (26.4, 25.8),
+            (22.7, 22.3),
+        ])
     }
 }

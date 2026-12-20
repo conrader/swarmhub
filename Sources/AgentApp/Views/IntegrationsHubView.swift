@@ -13,6 +13,7 @@ struct IntegrationsHubView: View {
         if account?.telegram != nil { return "Remove Telegram account?" }
         if account?.line != nil { return "Remove LINE account?" }
         if account?.wechat != nil { return "Remove WeChat account?" }
+        if account?.messenger != nil { return "Remove Messenger account?" }
         guard let whatsapp = account?.whatsapp else { return "Disconnect account?" }
         return whatsapp.canPause ? "Disconnect account?" : "Log out WhatsApp account?"
     }
@@ -26,6 +27,13 @@ struct IntegrationsHubView: View {
                 let expires = account.qrExpiresMs.map(String.init) ?? ""
                 return "\(account.id):\(qr):\(expires)"
             }
+    }
+
+    nonisolated static func messengerAttentionPollKey(for accounts: [IntegrationAccount]) -> [String] {
+        accounts
+            .compactMap(\.messenger)
+            .filter(\.requiresTakeControl)
+            .map { "\($0.id):\($0.status):\($0.needsTakeControl)" }
     }
 }
 
@@ -76,6 +84,7 @@ private struct IntegrationsHubContent: View {
 
     @EnvironmentObject private var store: AppStore
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.openWindow) private var openWindow
     @State private var selected: IntegrationProvider?
     @State private var listings: [IntegrationProvider: IntegrationListing] = [:]
     @State private var loadIssues: [IntegrationProvider: String] = [:]
@@ -90,6 +99,7 @@ private struct IntegrationsHubContent: View {
     @State private var showTelegramConnect = false
     @State private var showLineConnect = false
     @State private var showWeChatConnect = false
+    @State private var showMessengerConnect = false
     @State private var disconnectCandidate: IntegrationAccount?
     @State private var defaultsAccount: IntegrationAccount?
     @State private var draftDecisions = IntegrationDraftDecisions()
@@ -121,6 +131,53 @@ private struct IntegrationsHubContent: View {
         IntegrationsHubView.wechatPairingPollKey(for: listings[.wechat]?.accounts ?? [])
     }
 
+    private var messengerAttentionPollKey: [String] {
+        IntegrationsHubView.messengerAttentionPollKey(for: listings[.messenger]?.accounts ?? [])
+    }
+
+    private var availableBrowserBots: [Bot] {
+        guard let server else { return [] }
+        return store.herdrBots(on: server)
+            .filter { $0.sampleProfile == nil && !$0.isReadOnlyArchive && !$0.isDemo }
+            .sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+    }
+
+    private var currentBrowserBoxHolder: BrowserBoxHolderTarget? {
+        guard let server else { return nil }
+        return BrowserBoxHolderTarget.resolve(
+            holder: store.browserBoxBots[server.id],
+            bots: store.herdrBots(on: server),
+            isMain: { store.createsHerdrBots($0) }
+        )
+    }
+
+    private func browserBoxTarget(for browserBotId: String?) -> BrowserBoxHolderTarget? {
+        if let raw = browserBotId?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty {
+            let lowered = raw.lowercased()
+            if let matched = availableBrowserBots.first(where: { $0.id.uuidString.lowercased() == lowered }) {
+                return BrowserBoxHolderTarget(botID: matched.id, botName: matched.name)
+            }
+            if let uuid = UUID(uuidString: raw) {
+                return BrowserBoxHolderTarget(botID: uuid, botName: "Browser Box")
+            }
+        }
+        return currentBrowserBoxHolder
+    }
+
+    private func browserBoxBotLabel(for browserBotId: String?) -> String {
+        if let raw = browserBotId?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty {
+            let lowered = raw.lowercased()
+            if let matched = availableBrowserBots.first(where: { $0.id.uuidString.lowercased() == lowered }) {
+                return matched.name
+            }
+            return raw
+        }
+        if let holder = currentBrowserBoxHolder {
+            return "\(holder.botName) (Browser Box holder)"
+        }
+        return "Auto (Browser Box holder)"
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             header.padding(.horizontal, 28).padding(.vertical, 22)
@@ -135,7 +192,12 @@ private struct IntegrationsHubContent: View {
             }
         }
         .frame(width: 700, height: 560)
-        .task { await refresh() }
+        .task {
+            await refresh()
+            if let server {
+                await store.refreshBrowserBoxHolder(on: server)
+            }
+        }
         .onDisappear {
             connectTask?.cancel()
             if case .pairing(let accountID) = flow,
@@ -157,6 +219,20 @@ private struct IntegrationsHubContent: View {
                 if let listing = try? await api.integrationAccounts(.wechat), isCurrentServer {
                     record(listing, for: .wechat)
                     if !listing.accounts.contains(where: { $0.wechat?.isPairing == true }) {
+                        return
+                    }
+                }
+            }
+        }
+        .task(id: messengerAttentionPollKey) {
+            guard !messengerAttentionPollKey.isEmpty else { return }
+            let deadline = ContinuousClock.now + .seconds(300)
+            while ContinuousClock.now < deadline {
+                do { try await Task.sleep(for: .seconds(3)) } catch { return }
+                guard !Task.isCancelled, isCurrentServer, let api = try? client() else { return }
+                if let listing = try? await api.integrationAccounts(.messenger), isCurrentServer {
+                    record(listing, for: .messenger)
+                    if !listing.accounts.contains(where: { $0.messenger?.requiresTakeControl == true }) {
                         return
                     }
                 }
@@ -233,6 +309,33 @@ private struct IntegrationsHubContent: View {
                 selected = .wechat
             }
         }
+        .sheet(isPresented: $showMessengerConnect) {
+            let listing = listings[.messenger]
+            let holder = currentBrowserBoxHolder
+            let botChoices = availableBrowserBots.map { bot in
+                MessengerConnectSheet.BotChoice(
+                    id: bot.id.uuidString.lowercased(),
+                    name: bot.name,
+                    isHolder: holder?.botID == bot.id
+                )
+            }
+            MessengerConnectSheet(
+                bridgeReady: listing?.messengerBridgeReady ?? false,
+                bridgeHint: listing?.bridgeHint,
+                browserBots: botChoices,
+                defaultBrowserBotId: holder?.botID.uuidString.lowercased()
+            ) { payload in
+                let api = try client()
+                let created = try await api.messengerCreateAccount(payload)
+                let connectOutcome = try? await api.messengerConnect(accountId: created.id)
+                let refreshed = try await api.integrationAccounts(.messenger)
+                guard isCurrentServer else { return }
+                record(refreshed, for: .messenger)
+                accountFeedback[created.id] = connectOutcome?.summaryMessage
+                notices[.messenger] = nil
+                selected = .messenger
+            }
+        }
         .confirmationDialog(
             IntegrationsHubView.disconnectDialogTitle(for: disconnectCandidate),
             isPresented: Binding(
@@ -263,6 +366,13 @@ private struct IntegrationsHubContent: View {
                         accountFeedback[wechat.id] = nil
                     }
                 }
+            } else if let messenger = account.messenger {
+                Button("Remove", role: .destructive) {
+                    perform(.messenger) { client in
+                        _ = try await client.messengerDeleteAccount(accountId: messenger.id)
+                        accountFeedback[messenger.id] = nil
+                    }
+                }
             } else if let whatsapp = account.whatsapp {
                 if whatsapp.canPause {
                     Button("Pause") {
@@ -290,6 +400,8 @@ private struct IntegrationsHubContent: View {
             } else if account.line != nil {
                 Text("Bots will lose access to \(account.name), and its stored credentials and synced messages will be removed from SwarmHub.")
             } else if account.wechat != nil {
+                Text("Bots will lose access to \(account.name), and its stored credentials and synced messages will be removed from SwarmHub.")
+            } else if account.messenger != nil {
                 Text("Bots will lose access to \(account.name), and its stored credentials and synced messages will be removed from SwarmHub.")
             } else if let whatsapp = account.whatsapp {
                 if whatsapp.canPause {
@@ -495,6 +607,11 @@ private struct IntegrationsHubContent: View {
                                 .font(.caption2.weight(.semibold))
                                 .padding(.horizontal, 7).padding(.vertical, 2)
                                 .background(.primary.opacity(0.08), in: Capsule())
+                        } else if let messenger = account.messenger {
+                            Text(messenger.modeBadge)
+                                .font(.caption2.weight(.semibold))
+                                .padding(.horizontal, 7).padding(.vertical, 2)
+                                .background(.primary.opacity(0.08), in: Capsule())
                         }
                     }
                     if let telegram = account.telegram {
@@ -601,6 +718,37 @@ private struct IntegrationsHubContent: View {
                             }
                         }
                         if let error = wechat.lastError, !error.isEmpty {
+                            Text(error)
+                                .font(.caption)
+                                .foregroundStyle(.orange)
+                                .fixedSize(horizontal: false, vertical: true)
+                                .textSelection(.enabled)
+                        }
+                    } else if let messenger = account.messenger {
+                        HStack(spacing: 10) {
+                            status(messenger.statusLabel, color: messengerStatusColor(messenger))
+                            if let handle = messenger.handle {
+                                Text(handle)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .textSelection(.enabled)
+                            }
+                            Text(messenger.statsSummary)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        if messenger.isBrowserBridge {
+                            Text("Browser Box: \(browserBoxBotLabel(for: messenger.browserBotId))")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            if let bridge = messenger.bridgeUrl, !bridge.isEmpty {
+                                Text("Bridge: \(bridge)")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .textSelection(.enabled)
+                            }
+                        }
+                        if let error = messenger.lastError, !error.isEmpty {
                             Text(error)
                                 .font(.caption)
                                 .foregroundStyle(.orange)
@@ -716,6 +864,47 @@ private struct IntegrationsHubContent: View {
                     .background(.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 10))
                 }
                 wechatSettings(wechat)
+                    .disabled(working)
+            }
+
+            if let messenger = account.messenger {
+                if messenger.requiresTakeControl {
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack(spacing: 8) {
+                            Image(systemName: messenger.isNeedsPin ? "lock.shield" : "hand.raised.fill")
+                                .foregroundStyle(.orange)
+                            Text(messenger.isNeedsPin ? "Enter Messenger E2EE PIN" : "Sign in via Browser Box")
+                                .font(.subheadline.weight(.semibold))
+                            Spacer()
+                            if let server, let target = browserBoxTarget(for: messenger.browserBotId) {
+                                Button("Open Browser Box") {
+                                    openWindow(value: BrowserBoxWindowRequest(
+                                        server: server,
+                                        bot: target.botID,
+                                        botName: target.botName
+                                    ))
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .controlSize(.small)
+                            }
+                            Button("Check Status") {
+                                perform(.messenger) { client in
+                                    accountFeedback[account.id] = try await client.testIntegration(.messenger, id: account.id)
+                                }
+                            }
+                            .controlSize(.small)
+                            .disabled(working)
+                        }
+                        Text(messenger.takeControlHint)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .padding(12)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(.orange.opacity(0.08), in: RoundedRectangle(cornerRadius: 10))
+                }
+                messengerSettings(messenger)
                     .disabled(working)
             }
 
@@ -835,6 +1024,10 @@ private struct IntegrationsHubContent: View {
                     Text("No bots registered on this server yet.").font(.callout).foregroundStyle(.secondary)
                 } else if visibleNames.isEmpty {
                     Text("No bots match “\(trimmedQuery)”.").font(.callout).foregroundStyle(.secondary)
+                } else if provider == .messenger && account.grants.isEmpty {
+                    Text("Recommended: grant bots Read & Draft so replies are queued for your approval before sending.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                 }
                 ForEach(visibleNames, id: \.self) { bot in
                     botRow(bot, account: account, provider: provider)
@@ -882,6 +1075,17 @@ private struct IntegrationsHubContent: View {
                     Text("WeChat drafts").font(.subheadline.weight(.semibold))
                     ForEach(pending) { draft in
                         wechatDraftRow(draft, sender: wechat.handle ?? wechat.resolvedName)
+                    }
+                }
+            }
+
+            if let messenger = account.messenger {
+                let pending = messenger.pendingDrafts.filter { !draftDecisions.isCompleted($0.id) }
+                if !pending.isEmpty {
+                    Divider()
+                    Text("Messenger drafts").font(.subheadline.weight(.semibold))
+                    ForEach(pending) { draft in
+                        messengerDraftRow(draft, sender: messenger.handle ?? messenger.resolvedName)
                     }
                 }
             }
@@ -977,6 +1181,35 @@ private struct IntegrationsHubContent: View {
                             }
                         }
                     }
+                } else if let messenger = account.messenger {
+                    Button("Check Status") {
+                        perform(.messenger) { client in
+                            accountFeedback[account.id] = try await client.testIntegration(.messenger, id: account.id)
+                        }
+                    }
+                    if messenger.canSync {
+                        Button("Sync Now") {
+                            perform(.messenger) { client in
+                                let result = try await client.messengerSyncAccount(accountId: messenger.id)
+                                accountFeedback[account.id] = result.summaryMessage
+                            }
+                        }
+                    }
+                    if messenger.isConnected || messenger.requiresTakeControl {
+                        Button("Disconnect") {
+                            perform(.messenger) { client in
+                                _ = try await client.messengerDisconnect(accountId: messenger.id)
+                                accountFeedback[account.id] = nil
+                            }
+                        }
+                    } else {
+                        Button("Connect") {
+                            perform(.messenger) { client in
+                                let result = try await client.messengerConnect(accountId: messenger.id)
+                                accountFeedback[account.id] = result.summaryMessage
+                            }
+                        }
+                    }
                 } else if let whatsapp = account.whatsapp, whatsapp.isLoggedOut {
                     Text("Local session cleanup failed. Retry logout to remove this session.").font(.caption)
                     if whatsapp.cleanupFailed ?? (whatsapp.lastError != nil) {
@@ -996,14 +1229,14 @@ private struct IntegrationsHubContent: View {
                 if account.defaults != nil {
                     Button("Edit defaults…") { defaultsAccount = account }
                 }
-                if account.whatsapp == nil && account.telegram == nil && account.line == nil && account.wechat == nil && !account.elevatedAccess {
+                if account.whatsapp == nil && account.telegram == nil && account.line == nil && account.wechat == nil && account.messenger == nil && !account.elevatedAccess {
                     Button(provider == .gmail ? "Authorize sending…" : "Authorize write access…") {
                         connect(provider, upgrading: account.id)
                     }
                     .help("Choose \(account.name) when Google asks which account to authorize.")
                 }
                 Spacer()
-                if account.telegram != nil || account.line != nil || account.wechat != nil {
+                if account.telegram != nil || account.line != nil || account.wechat != nil || account.messenger != nil {
                     Button("Remove", role: .destructive) { disconnectCandidate = account }
                 } else if let whatsapp = account.whatsapp {
                     if !whatsapp.isLoggedOut {
@@ -1073,6 +1306,22 @@ private struct IntegrationsHubContent: View {
             Toggle("Ingest group chats", isOn: Binding(get: { account.ingestGroups }, set: { enabled in
                 perform(.wechat) {
                     _ = try await $0.wechatUpdateAccount(accountId: account.id, .init(ingestGroups: enabled))
+                }
+            }))
+        }
+    }
+
+    private func messengerStatusColor(_ account: HerdrMessenger.Account) -> Color {
+        if account.isConnected { return .green }
+        if account.requiresTakeControl || account.isError || (account.lastError?.isEmpty == false) { return .orange }
+        return .secondary
+    }
+
+    private func messengerSettings(_ account: HerdrMessenger.Account) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Toggle("Ingest group chats", isOn: Binding(get: { account.ingestGroups }, set: { enabled in
+                perform(.messenger) {
+                    _ = try await $0.messengerUpdateAccount(accountId: account.id, .init(ingestGroups: enabled))
                 }
             }))
         }
@@ -1233,6 +1482,39 @@ private struct IntegrationsHubContent: View {
         .background(.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 8))
     }
 
+    private func messengerDraftRow(_ draft: HerdrMessenger.OutboundDraft, sender: String?) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text("From \(sender ?? "Messenger account")").textSelection(.enabled)
+            Text("To \(draft.recipientLabel)").font(.callout.weight(.semibold))
+                .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
+            Text("Draft by \(draft.botName)").font(.caption)
+            if !draft.recipientName.isEmpty && draft.recipientName != draft.chatId {
+                Text("Label \(draft.recipientName)").font(.caption).foregroundStyle(.secondary)
+            }
+            Text(draft.body).font(.callout).textSelection(.enabled)
+            if draft.canApprove {
+                HStack {
+                    Button("Approve & Send") { decideMessengerDraft(draft.id, action: .approve) }
+                        .buttonStyle(.borderedProminent)
+                    Button("Reject", role: .destructive) { decideMessengerDraft(draft.id, action: .reject) }
+                }
+                .disabled(working || !draftDecisions.canDecide(draft.id))
+            } else if draft.canDismiss {
+                Text("Delivery unconfirmed. Check Messenger before sending another message.")
+                    .foregroundStyle(.orange)
+                Button("Dismiss") { decideMessengerDraft(draft.id, action: .dismiss) }
+                    .disabled(working || !draftDecisions.canDecide(draft.id))
+            } else if draft.isInFlight {
+                Text("Sending…")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(10)
+        .background(.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 8))
+    }
+
     private func draftRow(_ draft: HerdrWhatsApp.OutboundDraft, sender: String?) -> some View {
         VStack(alignment: .leading, spacing: 6) {
             Text("From \(sender ?? "Unknown account")").textSelection(.enabled)
@@ -1335,7 +1617,7 @@ private struct IntegrationsHubContent: View {
     private func record(_ listing: IntegrationListing, for provider: IntegrationProvider) {
         listings[provider] = listing
         loadIssues[provider] = nil
-        if provider == .whatsapp || provider == .telegram || provider == .line || provider == .wechat { draftDecisions.reconcile() }
+        if provider == .whatsapp || provider == .telegram || provider == .line || provider == .wechat || provider == .messenger { draftDecisions.reconcile() }
         if let server, !listing.connectedAccounts.isEmpty {
             store.integrationStatusServer = server
         } else if listings.count == IntegrationProvider.allCases.count,
@@ -1359,6 +1641,11 @@ private struct IntegrationsHubContent: View {
         if provider == .wechat {
             notices[.wechat] = nil
             showWeChatConnect = true
+            return
+        }
+        if provider == .messenger {
+            notices[.messenger] = nil
+            showMessengerConnect = true
             return
         }
         busy = true
@@ -1631,6 +1918,31 @@ private struct IntegrationsHubContent: View {
                 record(listing, for: .wechat)
             case .failure:
                 loadIssues[.wechat] = "Couldn’t refresh pending drafts. Choose Refresh to check their status."
+            }
+        }
+    }
+
+    private func decideMessengerDraft(_ draftID: String, action: HerdrMessenger.DraftAction) {
+        guard !working, draftDecisions.canDecide(draftID) else { return }
+        busy = true
+        notices[.messenger] = nil
+        Task {
+            defer { busy = false }
+            guard let client = try? client() else { return }
+            let result = await client.decideMessengerDraft(draftID, action: action)
+            guard isCurrentServer else { return }
+            switch result.decision {
+            case .success:
+                draftDecisions.recordResult(for: draftID, succeeded: true)
+            case .failure(let error):
+                draftDecisions.recordResult(for: draftID, succeeded: false)
+                notices[.messenger] = error.localizedDescription
+            }
+            switch result.listing {
+            case .success(let listing):
+                record(listing, for: .messenger)
+            case .failure:
+                loadIssues[.messenger] = "Couldn’t refresh pending drafts. Choose Refresh to check their status."
             }
         }
     }
@@ -1993,6 +2305,7 @@ private struct TelegramConnectSheet: View {
     }
 }
 
+
 private struct LineConnectSheet: View {
     let vaultReady: Bool
     let messagingApiReady: Bool
@@ -2141,6 +2454,7 @@ private struct LineConnectSheet: View {
         }
     }
 }
+
 
 private struct WeChatConnectSheet: View {
     let vaultReady: Bool
@@ -2365,6 +2679,138 @@ private struct WeChatConnectSheet: View {
                 ingestGroups: ingestGroups
             )
         }
+        Task {
+            defer { saving = false }
+            do {
+                try await connect(payload)
+                dismiss()
+            } catch {
+                self.error = error.localizedDescription
+            }
+        }
+    }
+}
+
+private struct MessengerConnectSheet: View {
+    struct BotChoice: Identifiable, Equatable {
+        let id: String
+        let name: String
+        let isHolder: Bool
+    }
+
+    let bridgeReady: Bool
+    let bridgeHint: String?
+    let browserBots: [BotChoice]
+    let defaultBrowserBotId: String?
+    let connect: (HerdrMessenger.CreateRequest) async throws -> Void
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var label = "Messenger Personal"
+    @State private var selectedBrowserBotId = ""
+    @State private var bridgeUrl = ""
+    @State private var cdpUrl = ""
+    @State private var bridgeToken = ""
+    @State private var ingestGroups = true
+    @State private var showAdvancedBridge = false
+    @State private var saving = false
+    @State private var error: String?
+
+    private var readiness: HerdrMessenger.ConnectReadiness {
+        HerdrMessenger.ConnectReadiness.evaluate(
+            bridgeReady: bridgeReady,
+            bridgeHint: bridgeHint,
+            bridgeUrl: bridgeUrl,
+            cdpUrl: cdpUrl,
+            saving: saving
+        )
+    }
+
+    private var canSubmit: Bool { readiness.canSubmit }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("Connect Facebook Messenger").font(.title2.weight(.semibold))
+            Text("Connects via Browser Box Chrome at facebook.com/messages. Sign in and enter your Messenger E2EE PIN once via Take Control; SwarmHub never stores your Facebook password.")
+                .font(.callout)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            if readiness.showsBridgeHint, let hint = bridgeHint, !hint.isEmpty {
+                Text(hint)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(10)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 8))
+                    .textSelection(.enabled)
+            }
+
+            TextField("Label", text: $label)
+
+            Picker("Browser Box bot", selection: $selectedBrowserBotId) {
+                Text("Auto (current Browser Box holder)").tag("")
+                ForEach(browserBots) { bot in
+                    Text(bot.isHolder ? "\(bot.name) (Browser Box)" : bot.name).tag(bot.id)
+                }
+            }
+
+            Toggle("Ingest group chats", isOn: $ingestGroups)
+
+            DisclosureGroup("Advanced (external bridge)", isExpanded: $showAdvancedBridge) {
+                VStack(alignment: .leading, spacing: 10) {
+                    TextField("External bridge URL (optional, e.g. http://127.0.0.1:8793)", text: $bridgeUrl)
+                    TextField("CDP URL override (optional, e.g. http://127.0.0.1:9222)", text: $cdpUrl)
+                    SecureField("Bridge token (optional)", text: $bridgeToken)
+                }
+                .padding(.top, 6)
+            }
+            .font(.callout)
+
+            if let error {
+                Text(error)
+                    .font(.callout)
+                    .foregroundStyle(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            HStack {
+                Spacer()
+                Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
+                Button("Connect") { submit() }
+                    .buttonStyle(.borderedProminent)
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(!canSubmit)
+            }
+        }
+        .onAppear {
+            if selectedBrowserBotId.isEmpty, let defaultBrowserBotId,
+               browserBots.contains(where: { $0.id == defaultBrowserBotId }) {
+                selectedBrowserBotId = defaultBrowserBotId
+            }
+            if !bridgeReady {
+                showAdvancedBridge = true
+            }
+        }
+        .textFieldStyle(.roundedBorder)
+        .disabled(saving)
+        .interactiveDismissDisabled(saving)
+        .padding(24)
+        .frame(width: 500)
+    }
+
+    private func submit() {
+        guard canSubmit else { return }
+        saving = true
+        error = nil
+        let payload = HerdrMessenger.CreateRequest.browserBridge(
+            label: label,
+            browserBotId: selectedBrowserBotId.isEmpty ? nil : selectedBrowserBotId,
+            bridgeUrl: bridgeUrl,
+            cdpUrl: cdpUrl,
+            bridgeToken: bridgeToken,
+            ingestGroups: ingestGroups
+        )
         Task {
             defer { saving = false }
             do {
