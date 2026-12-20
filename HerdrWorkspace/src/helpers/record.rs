@@ -1123,6 +1123,43 @@ mod tests {
     }
 
     #[test]
+    fn cold_roster_links_live_helpers_independently_of_archived_listings() {
+        let scratch = tempfile::tempdir().unwrap();
+        let history = History::open_at(&scratch.path().join("workspace")).unwrap();
+        let policy = Policy::parse(POLICY.as_bytes()).unwrap();
+        let mut live = Vec::new();
+        for (address, state) in [("old", "finished"), ("p", "live")] {
+            let (id, key) = history.start_launch("core", "lead", "Lead", None, "{}", "").unwrap().unwrap();
+            let owner = terminal(address, &key, state, None);
+            history.finish(id, DeliveryState::Sent, None, Some(&owner)).unwrap();
+            let child = admit(&mut history.db().unwrap(), &policy, &HashSet::new(), &wanted(&key, None))
+                .unwrap().unwrap();
+            let worker = terminal(&format!("h-{address}"), &child.key, state, Some("working"));
+            history.finish(child.record, DeliveryState::Sent, None, Some(&worker)).unwrap();
+            if state == "live" {
+                live.extend([owner, worker]);
+            }
+        }
+
+        // A fresh client can fetch the live listing using just the roster's parent reference.
+        let links = parents(&history, "core", &live).unwrap();
+        let owner = serde_json::json!({"address": "p", "created_ms": 42});
+        assert_eq!(serde_json::json!(links[live[1].launch_key().unwrap()]), owner);
+        assert_eq!(serde_json::json!(session_parents(&history, "core", &live).unwrap()), serde_json::json!([owner]));
+        let archives = archived_parents(&history, "core", &live).unwrap();
+        assert_eq!(archives.len(), 1);
+        assert_eq!(archives[0].session.address, "old");
+        let listing = views(&history, "core", live[0].launch_key().unwrap(), &live, 50, 0).unwrap();
+        let rows = serde_json::json!(listing);
+        assert_eq!(rows[0]["address"], "h-p");
+        assert_eq!(rows[0]["created_ms"], 42);
+        assert_eq!(rows[0]["state"], "live");
+        assert_eq!(rows[0]["status"]["state"], "working");
+        assert_eq!(rows[0]["answered"], false);
+        assert!(rows[0]["reply"].is_null());
+    }
+
+    #[test]
     fn the_workspace_counts_running_helpers_per_parent_and_records_each_one() {
         let scratch = tempfile::tempdir().unwrap();
         let history = History::open_at(&scratch.path().join("workspace")).unwrap();

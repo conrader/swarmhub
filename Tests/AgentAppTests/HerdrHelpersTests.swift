@@ -397,7 +397,7 @@ private let listingJSON = """
     store.bots = [remote, peer, local]
     for bot in [remote, peer] { store.setHerdrServer(server.id, for: bot) }
     store.herdrClientSetup = { client in
-        client.prepare = { throw HerdrTunnel.Failure.ended("Permission denied (publickey,password).") }
+        client.prepareTransport = { throw HerdrTunnel.Failure.ended("Permission denied (publickey,password).") }
     }
     await store.refreshHerdrHelpers(on: server.id)
     store.selectedBot = local
@@ -407,7 +407,7 @@ private let listingJSON = """
     store.selectedGroup = GroupChat(name: "Shared", memberIDs: [local.id, remote.id, peer.id])
     #expect(store.chatSSHLoginRequests == [server])
     store.herdrClientSetup = { client in
-        client.prepare = { throw HerdrTunnel.Failure.ended("Permission denied (publickey).") }
+        client.prepareTransport = { throw HerdrTunnel.Failure.ended("Permission denied (publickey).") }
     }
     await store.refreshHerdrHelpers(on: server.id)
     #expect(store.chatSSHLoginRequests.isEmpty)
