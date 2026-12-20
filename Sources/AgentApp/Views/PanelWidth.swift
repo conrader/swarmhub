@@ -130,6 +130,7 @@ enum PanelWidth: CaseIterable {
         observedSplit = split
         lastAvailable = nil
         dragStart = nil
+        commitDrag = nil
         if let split {
             NotificationCenter.default.addObserver(self, selector: #selector(splitResized(_:)),
                                                   name: NSSplitView.didResizeSubviewsNotification, object: split)
@@ -138,12 +139,14 @@ enum PanelWidth: CaseIterable {
 
     private func mouseEvent(_ event: NSEvent) {
         if event.type == .leftMouseUp {
-            if let dragStart, let (split, pane) = enclosingSplit(),
+            if let dragStart, window?.inLiveResize == false, let (split, pane) = enclosingSplit(),
                !split.isSubviewCollapsed(pane), split.bounds.width == dragStart.total {
+                var committedWidth = dragStart.width
                 if abs(pane.frame.width - dragStart.width) > 0.5 {
                     panel.saveDrag(width: pane.frame.width, available: available(in: split), in: defaults)
+                    committedWidth = pane.frame.width
                 }
-                commitDrag = dragStart
+                commitDrag = (committedWidth, dragStart.total)
             }
             dragStart = nil
             scheduleLayout()
@@ -194,10 +197,8 @@ enum PanelWidth: CaseIterable {
     }
 
     private func applyLayout() {
-        guard window != nil, let (split, pane) = enclosingSplit() else {
-            commitDrag = nil
-            return
-        }
+        commitDrag = nil
+        guard window != nil, let (split, pane) = enclosingSplit() else { return }
         observe(split)
         if panel == .sidebar, let item = (split.delegate as? NSSplitViewController)?.splitViewItems.first {
             let limits = panel.range
@@ -221,6 +222,5 @@ enum PanelWidth: CaseIterable {
             lastAvailable = nil
         }
         paneDidLayout(width: pane.frame.width, collapsed: split.isSubviewCollapsed(pane) || pane.frame.width <= 1)
-        commitDrag = nil
     }
 }
