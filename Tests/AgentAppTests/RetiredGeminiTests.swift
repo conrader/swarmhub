@@ -39,6 +39,9 @@ private let workspaceJSON = #"""
     #expect(why == .retired)
     #expect(HerdrModelRefusal.retired.text == HerdrRetiredProgram.refusal && HerdrRetiredProgram.refusal.contains("Antigravity"))
     #expect(!HerdrModelRefusal.retired.isTemporary)
+    let unread = HerdrModelRefusal.unreadable("Not signed in")
+    #expect(unread.miss == .tellAndKeep(unread.text))
+    #expect(HerdrModelRefusal.retired.miss == .tellAndFinish(HerdrModelRefusal.retired.text))
 }
 
 @MainActor @Test func theMainBotIsToldPlainlyThatNoGeminiCLIBotIsCreated() throws {
