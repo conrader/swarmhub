@@ -580,8 +580,8 @@ pub(crate) fn parse_login_poll_response(body: &str) -> LoginPollResult {
 pub(crate) fn format_tencent_error(code: i64, raw_message: &str) -> String {
     let msg = raw_message.trim();
     let lower = msg.to_ascii_lowercase();
-    let mentions_unavailable = lower.contains("service is unavailable")
-        || lower.contains("unavailable for your account")
+    let mentions_unavailable = lower.contains("unavailable for your account")
+        || lower.contains("service is unavailable for your account")
         || msg.contains("暂不对");
     if mentions_unavailable {
         return format!(
@@ -635,8 +635,8 @@ pub(crate) fn parse_newloginpage_xml(body: &str) -> Result<LoginCredentials, Str
         let lower = trimmed.to_ascii_lowercase();
         if trimmed.contains("不能登录网页微信")
             || lower.contains("log in on")
-            || lower.contains("service is unavailable")
             || lower.contains("unavailable for your account")
+            || lower.contains("service is unavailable for your account")
             || trimmed.contains("暂不对")
         {
             format_tencent_error(1205, trimmed)
@@ -675,8 +675,8 @@ pub(crate) fn parse_newloginpage_xml(body: &str) -> Result<LoginCredentials, Str
         let lower = body_text.to_ascii_lowercase();
         if body_text.contains("不能登录网页微信")
             || lower.contains("log in on")
-            || lower.contains("service is unavailable")
             || lower.contains("unavailable for your account")
+            || lower.contains("service is unavailable for your account")
             || body_text.contains("暂不对")
         {
             format_tencent_error(1205, &body_text)
@@ -2292,6 +2292,36 @@ mod tests {
         let plain_zh = "网页版微信暂不对该账号开放";
         let err_plain_zh = parse_newloginpage_xml(plain_zh).unwrap_err();
         assert!(err_plain_zh.contains("WeCom"), "unexpected error: {err_plain_zh}");
+    }
+
+    #[test]
+    fn generic_503_service_unavailable_not_misclassified_as_account_block() {
+        let generic_503 = format_tencent_error(503, "503 Service is unavailable");
+        assert!(
+            !generic_503.contains("unavailable for your account"),
+            "generic 503 should not be misclassified as account block: {generic_503}"
+        );
+        assert!(
+            !generic_503.contains("WeCom"),
+            "generic 503 should not point to WeCom: {generic_503}"
+        );
+
+        let generic_html = "<html><body><h1>503 Service is unavailable</h1></body></html>";
+        let html_err = parse_newloginpage_xml(generic_html).unwrap_err();
+        assert!(
+            !html_err.contains("unavailable for your account"),
+            "generic 503 HTML should not be misclassified: {html_err}"
+        );
+
+        let account_block = format_tencent_error(1203, "The service is unavailable for your account");
+        assert!(
+            account_block.contains("unavailable for your account"),
+            "account block should be matched: {account_block}"
+        );
+        assert!(
+            account_block.contains("WeCom"),
+            "account block should point to WeCom: {account_block}"
+        );
     }
 
     #[test]
