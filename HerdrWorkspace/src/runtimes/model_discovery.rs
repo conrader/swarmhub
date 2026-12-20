@@ -1,4 +1,4 @@
-use super::{Catalog, ModelAgent, ModelTarget, assignment, command_words};
+use super::{Catalog, EffortOptions, Entry, ModelAgent, ModelTarget, assignment, command_words};
 use crate::{
     ApiError, Workspace,
     core::{Template, valid_name},
@@ -21,10 +21,10 @@ use tokio::sync::broadcast;
 const MAX_OUTPUT: usize = 256 * 1024;
 const MAX_MODELS: usize = 512;
 const CACHE_TTL: Duration = Duration::from_secs(30);
-static DISCOVERY: Mutex<Discovery> = Mutex::new(Discovery { cached: None, active: None });
+static DISCOVERY: Mutex<Discovery> = Mutex::new(Discovery { cached: Vec::new(), active: None });
 
 struct Discovery {
-    cached: Option<Cached>,
+    cached: Vec<Cached>,
     active: Option<(ProbeKey, broadcast::WeakSender<ProbeResult>)>,
 }
 
@@ -32,6 +32,7 @@ type ProbeResult = Result<Models, &'static str>;
 
 #[derive(Clone, PartialEq, Eq)]
 struct ProbeKey {
+    journal: std::path::PathBuf,
     core: String,
     template: String,
     command: [u8; 32],
@@ -89,12 +90,45 @@ struct Model {
     provider: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     label: Option<String>,
+    #[serde(flatten)]
+    effort: EffortOptions,
 }
 
 struct Cached {
     key: ProbeKey,
     expires: Instant,
     models: Models,
+}
+
+impl Discovery {
+    fn remember(&mut self, key: ProbeKey, models: Models) {
+        self.cached.retain(|c| c.key.journal != key.journal || c.key.template != key.template);
+        if self.cached.len() == 32 {
+            self.cached.remove(0);
+        }
+        self.cached.push(Cached { key, expires: Instant::now() + CACHE_TTL, models });
+    }
+}
+
+/// Keep the last successful per-template metadata for synchronous settings and launches.
+/// The short HTTP cache TTL still controls when the next picker request probes Codex again.
+pub(super) fn apply_cached_efforts(journal: &std::path::Path, entries: &mut BTreeMap<String, Entry>) {
+    let journal = journal.canonicalize().unwrap_or_else(|_| journal.into());
+    let Ok(state) = DISCOVERY.lock() else { return };
+    for cached in state.cached.iter().filter(|c| c.key.journal == journal) {
+        let Some(entry) = entries.get_mut(&cached.key.template) else { continue };
+        if !entry.discover_models { continue }
+        for model in &cached.models.models {
+            if model.effort != EffortOptions::default() {
+                entry.discovered_efforts.insert(model.id.clone(), model.effort.clone());
+            }
+        }
+        for preset in &mut entry.models {
+            if let Some(options) = entry.discovered_efforts.get(&preset.id) {
+                preset.effort = options.clone();
+            }
+        }
+    }
 }
 
 fn failed(agent: ModelAgent) -> &'static str {
@@ -147,14 +181,14 @@ async fn discover(
         ));
     }
     let key = ProbeKey {
+        journal: w.history.file().canonicalize().unwrap_or_else(|_| w.history.file().into()),
         core: core.core.id,
         template: template.name.clone(),
         command: Sha256::digest(&template.command).into(),
     };
     let mut receiver = {
         let mut state = DISCOVERY.lock().map_err(|_| ApiError::Conflict(failed(agent)))?;
-        if let Some(cached) = &state.cached
-            && cached.key == key && cached.expires > Instant::now() {
+        if let Some(cached) = state.cached.iter().find(|c| c.key == key && c.expires > Instant::now()) {
             return Ok(Json(cached.models.clone()));
         }
         if let Some((active_key, sender)) = &state.active
@@ -171,7 +205,7 @@ async fn discover(
                 let result = run_probe(&w, &catalog, &template, agent).await;
                 let mut state = DISCOVERY.lock().unwrap_or_else(|error| error.into_inner());
                 if let Ok(models) = &result {
-                    state.cached = Some(Cached { key, expires: Instant::now() + CACHE_TTL, models: models.clone() });
+                    state.remember(key, models.clone());
                 }
                 let _ = sender.send(result);
                 state.active = None;
@@ -212,14 +246,13 @@ pub(crate) async fn discovered_model_ids(
         return None;
     }
     let key = ProbeKey {
+        journal: w.history.file().canonicalize().unwrap_or_else(|_| w.history.file().into()),
         core: core.core.id,
         template: template.name.clone(),
         command: Sha256::digest(&template.command).into(),
     };
     if let Ok(state) = DISCOVERY.lock()
-        && let Some(cached) = &state.cached
-        && cached.key == key
-        && cached.expires > Instant::now()
+        && let Some(cached) = state.cached.iter().find(|c| c.key == key && c.expires > Instant::now())
     {
         return Some(cached.models.models.iter().map(|m| m.id.clone()).collect());
     }
@@ -231,11 +264,7 @@ pub(crate) async fn discovered_model_ids(
     .ok()?
     .ok()?;
     if let Ok(mut state) = DISCOVERY.lock() {
-        state.cached = Some(Cached {
-            key,
-            expires: Instant::now() + CACHE_TTL,
-            models: result.clone(),
-        });
+        state.remember(key, result.clone());
     }
     Some(result.models.into_iter().map(|m| m.id).collect())
 }
@@ -253,7 +282,7 @@ fn parse(agent: ModelAgent, output: &str, truncated: bool) -> Option<Models> {
         return None;
     }
     if let ModelAgent::Codex = agent {
-        let catalog: crate::codex_agent::ModelCatalog = serde_json::from_slice(&bytes).ok()?;
+        let mut catalog: crate::codex_agent::ModelCatalog = serde_json::from_slice(&bytes).ok()?;
         if catalog.ids.len() > MAX_MODELS {
             return None;
         }
@@ -263,7 +292,8 @@ fn parse(agent: ModelAgent, output: &str, truncated: bool) -> Option<Models> {
             if !launchable_model(agent, &id) || !seen.insert(id.clone()) {
                 return None;
             }
-            models.push(Model { id, provider: None, label: None });
+            let effort = catalog.efforts.remove(&id).unwrap_or_default();
+            models.push(Model { id, provider: None, label: None, effort });
         }
         return Some(Models {
             models,
@@ -279,7 +309,7 @@ fn parse(agent: ModelAgent, output: &str, truncated: bool) -> Option<Models> {
             if label.is_empty() || label.len() > 160 || label.chars().any(char::is_control) { return None; }
             if !agent.accepts(id) { return None; }
             if seen.insert(id) && models.len() < MAX_MODELS {
-                models.push(Model { id: id.to_owned(), label: Some(label.to_owned()), provider: None });
+                models.push(Model { id: id.to_owned(), label: Some(label.to_owned()), provider: None, effort: Default::default() });
             }
         }
         return Some(Models { models, truncated: seen.len() > MAX_MODELS });
@@ -302,6 +332,7 @@ fn parse(agent: ModelAgent, output: &str, truncated: bool) -> Option<Models> {
                     id: id.to_owned(),
                     provider: Some(provider.to_owned()),
                     label: None,
+                    effort: Default::default(),
                 })
             })
             .collect(),
@@ -436,6 +467,40 @@ mod tests {
         let models = parse(ModelAgent::OpenCode, &STANDARD.encode(many), false).unwrap();
         assert_eq!(models.models.len(), MAX_MODELS);
         assert!(models.truncated);
+    }
+
+    #[test]
+    fn codex_effort_discovery_enriches_only_the_matching_workspace_and_model() {
+        use serde_json::json;
+        let (dir, history) = crate::bots::testing::journal(&["Main"]);
+        let journal = history.file();
+        let data = r#"{"fixture":{"harness":"Codex","discover_models":true,"models":[
+            {"id":"a","label":"A","provider":"OpenAI"},{"id":"b","label":"B","provider":"OpenAI"}]}}"#;
+        fs::write(journal.with_file_name("runtime-catalog.json"), data).unwrap();
+        let output = STANDARD.encode(r#"{"ids":["a","b"],"truncated":false,"efforts":{
+            "a":{"supported_efforts":["low","persistent"],"default_effort":"low"},
+            "b":{"supported_efforts":["high","future"],"default_effort":"future"}}}"#);
+        let models = parse(ModelAgent::Codex, &output, false).unwrap();
+        let api = serde_json::to_value(&models).unwrap();
+        assert_eq!(api["models"][0]["supported_efforts"], json!(["low","persistent"]));
+        assert_eq!(api["models"][1]["default_effort"], "future");
+        DISCOVERY.lock().unwrap().remember(ProbeKey {
+            journal: journal.canonicalize().unwrap(), core: "core".into(),
+            template: "fixture".into(), command: [1; 32],
+        }, models);
+        let catalog = Catalog::load(journal);
+        assert!(catalog.supports_effort("fixture","a","persistent"));
+        assert!(!catalog.supports_effort("fixture","b","persistent"));
+        assert!(catalog.supports_effort("fixture","unknown","persistent"));
+        let preset = &catalog.entries["fixture"].models[0];
+        assert_eq!(serde_json::to_value(preset).unwrap()["default_effort"], "low");
+        let patch: crate::bot_agent_settings::EffortPatch =
+            serde_json::from_value(json!({"reasoning_effort":"persistent"})).unwrap();
+        let db = history.db().unwrap();
+        assert!(patch.validate(&db, "main-id", None, Some("b")).unwrap().is_err());
+        assert!(patch.validate(&db, "main-id", None, Some("a")).unwrap().is_ok());
+        fs::write(dir.path().join("runtime-catalog.json"), data).unwrap();
+        assert!(Catalog::load(&dir.path().join("other")).supports_effort("fixture","b","persistent"));
     }
 
     #[test]

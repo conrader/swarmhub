@@ -502,6 +502,22 @@ A helper is an ordinary session: its replies, tool activity, terminal and histor
 - `supports_review: true` on the GET and POST responses advertises the optional `review` tier. Send a `{ "template": "...", "model": "..." }` object to pin a reviewer, send `null` for automatic cross-AI selection, or omit `review` to keep the current value. Claude Opus and banned models are rejected.
 - `/api/bot-agent-settings/{bot}` advertises `supports_review_choice: true` and accepts an optional reviewer override as `review_choice`, with the same tier shape. Send `review_choice: null` to inherit the server policy. Explicit and chained reviews use the bot override first, then the server pin when there is no override, then automatic cross-AI selection when neither is set.
 
+### Codex reasoning effort
+
+`POST /api/runtime-models/{template}` lists the selected Codex installation’s models. For each model, use `supported_efforts` in the order returned and `default_effort` for the provider default. These optional fields also work on model entries in `runtime-catalog.json`. The workspace caches the latest successful discovery per template. Older installations without effort metadata accept tokens of up to 64 ASCII letters, digits, dots, underscores or dashes, starting with a letter or digit.
+
+`GET /api/bot-agent-settings/{bot}` and `GET /api/helper-policy` advertise `supports_reasoning_effort`. To set independent overrides, post either or both fields to the bot endpoint. For example, `{"reasoning_effort":"high","helper_reasoning_effort":"medium"}` takes effect on the next Codex launch and the next ordinary Codex helper respectively. An omitted field stays unchanged. Send JSON `null` to clear it. The literal token `none` selects that effort when supported. A launch via `POST /api/agents` can set `reasoning_effort` for the selected Codex model for just that session, overriding the saved preference.
+
+Bots can use `bot_settings_show` and `bot_settings_set` with these same fields or run
+
+```sh
+swarmhub-herdr bot settings show Builder
+swarmhub-herdr bot settings set Builder --reasoning-effort high --helper-reasoning-effort medium
+swarmhub-herdr bot settings set Builder --reasoning-effort inherit --helper-reasoning-effort inherit
+```
+
+A bot may edit its own two effort settings. The main bot can edit any bot’s settings. The main session uses its override before adaptive effort. For global helper defaults, add `reasoning_effort` to individual Codex difficulty tiers in `helper-policy.json` or the policy posted to `/api/helper-policy`. For example, set `difficulties.hard` to `{"template":"swarmhub-codex","model":"gpt-6.3-astra","reasoning_effort":"high"}`. Send `null` to clear it. Ordinary helpers, including `--worktree` helpers, use the parent bot’s helper override first, then the matching tier’s setting. A pinned Codex reviewer uses only its own optional `review.reasoning_effort` for direct and chained reviews. Other runtimes ignore Codex effort. If the selected model changes, the workspace skips incompatible overrides at launch.
+
 ## Bots on the server
 
 The Mac app registers its bots, reads durable team history and shows open work in Details. To watch a public pull request, use `swarmhub-herdr checkin ci https://github.com/OWNER/REPO/pull/123 "Ask Reviewer what broke and report whether it blocks release."` The bridge checks the current head’s GitHub Checks every five minutes. A failure wakes the bot once. A closed PR or a seven-day timeout ends the watch. No GitHub credentials are used.

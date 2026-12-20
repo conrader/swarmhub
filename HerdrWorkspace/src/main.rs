@@ -2184,6 +2184,7 @@ struct Launch {
     model_id: Option<String>,
     #[serde(default)]
     effort: Option<fast_desk::EffortHint>,
+    reasoning_effort: Option<runtimes::CodexEffort>,
     workspace_id: Option<String>,
     expected_session_cap_cents: Option<i64>,
     #[serde(default)]
@@ -2335,7 +2336,7 @@ async fn launch_agent(
     }
     let (runtime, model) = if let Some(choice) = body.model_choice {
         let (target, _) = catalog.models(&template)
-            .filter(|(_, models)| models.contains(&&choice))
+            .filter(|(_, models)| models.iter().any(|m| m.same_model(&choice)))
             .ok_or(ApiError::Conflict(
                 "This model choice is no longer available. Reopen the launch dialog and choose a model.",
             ))?;
@@ -2358,6 +2359,13 @@ async fn launch_agent(
     } else {
         (runtime, None)
     };
+    let selected_model = runtime.model_id.clone();
+    if let Some(level) = &body.reasoning_effort
+        && (catalog.kind(&template) != Some("codex")
+            || !selected_model.as_deref().is_some_and(|id| catalog.supports_effort(&template.name, id, level.as_str())))
+    {
+        return Err(Failure::Input("Choose a reasoning effort supported by the selected Codex model.").into());
+    }
     let runtime = serde_json::to_string(&runtime).map_err(|_| StoreError)?;
     let launch_projects = projects::wanted(&w.history, &body.projects)?
         .ok_or(Failure::Input(projects::LAUNCH_SHAPE))?;
@@ -2409,6 +2417,10 @@ async fn launch_agent(
             || named.as_ref().is_some_and(|bot| bot.id == *id));
         (owner, vault_owner, settings, effective_effort)
     };
+    // A bot pin wins over adaptive hints only on the actual Codex template (including fallback).
+    let launch_effort = body.reasoning_effort.as_ref().map(runtimes::CodexEffort::as_str)
+        .or_else(|| settings.launch_effort(&catalog, &template, selected_model.as_deref(), effective_effort))
+        .map(str::to_owned);
     let auto_mode = settings.auto_mode;
     let review_every_tool = settings.review_every_tool;
     if body.expected_session_cap_cents.is_some() && body.expected_session_cap_cents != settings.session_cap_cents {
@@ -2708,7 +2720,7 @@ async fn launch_agent(
             approval_socket: approval_socket.to_str().unwrap_or_default(),
             vault_session,
             model: model.as_ref(),
-            effort: effective_effort.map(fast_desk::EffortHint::as_str),
+            effort: launch_effort.as_deref(),
             results: results.as_deref().and_then(std::path::Path::to_str),
             opencode_first_task: prepared.as_ref().and_then(|task| task.path().to_str()),
             helper: None,

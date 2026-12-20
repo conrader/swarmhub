@@ -3007,6 +3007,7 @@ async fn start_configured(w: &Workspace, bot: &Bot, fixture_core: Option<String>
         expected_reviewed_role: reviewed.is_some(),
         model_choice: None,
         model_id,
+        reasoning_effort: None,
         effort,
         expected_core: reviewed.as_ref().map(|role| role.core.clone()),
         workspace_id: (bot.id.len() == 36).then(|| bot.id.clone()),

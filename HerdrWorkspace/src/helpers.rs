@@ -1160,6 +1160,28 @@ fn is_antigravity_template(
         })
 }
 
+/// Resolve once before dispatch so a different helper checkout cannot change the selection.
+fn helper_effort(
+    catalog: &crate::runtimes::Catalog, target: crate::runtimes::ModelTarget,
+    settings: &crate::bot_agent_settings::Settings, policy: &Policy, difficulty: Difficulty,
+    tier: &Tier, review: bool,
+) -> Option<String> {
+    use crate::runtimes::{ModelAgent, ModelTarget};
+    if !matches!(target, ModelTarget::Builtin(ModelAgent::Codex)) {
+        return None;
+    }
+    // Reviewers only inherit the matching review pin, never a coding helper override.
+    let (bot, global) = if review {
+        (None, policy.review_effort(tier))
+    } else {
+        (settings.helper_reasoning_effort.as_ref(), policy.effort(difficulty, tier))
+    };
+    bot.into_iter().chain(global)
+        .map(|level| level.as_str())
+        .find(|level| catalog.supports_effort(&tier.template, &tier.model, level))
+        .map(str::to_owned)
+}
+
 /// Picks a fallback helper template + model when no `helper-policy.json` exists yet:
 /// prefers the bot's saved helper choice, then the bot's own template/model (or Settings/catalog default),
 /// then the first usable installed template and its Settings/catalog default model.
@@ -1776,7 +1798,7 @@ async fn resolve_review_tier(
         model: m.model.clone(),
     }));
     let bot_pin = settings.review_choice.as_ref();
-    let policy_pin = loaded_policy.and_then(|p| p.review.as_ref());
+    let policy_pin = loaded_policy.and_then(Policy::review_tier);
     let needs_on_demand_ag = loaded_policy.is_none()
         && bot_pin.is_none()
         && templates
@@ -2809,6 +2831,7 @@ async fn start(
         }
     }
     let template_name = template.name.clone();
+    let effort = helper_effort(&catalog, target, &settings, &policy, difficulty, tier, is_review);
     let codex_helper = matches!(target, crate::runtimes::ModelTarget::Builtin(crate::runtimes::ModelAgent::Codex));
     crate::gemini_agent::startup::watch(&w.core, w.history.file(), &helper_key, template);
     let stays = format!(
@@ -2862,7 +2885,7 @@ async fn start(
                     approval_socket: approval_socket.to_str().unwrap_or_default(),
                     vault_session,
                     model: Some(&model),
-                    effort: None,
+                    effort: effort.as_deref(),
                     results: None,
                     opencode_first_task: None,
                     workspace: None,
@@ -3292,6 +3315,7 @@ async fn spawn_one_chained_review(
     runtime.pin_review_model_id(&reviewer.model);
     let runtime = serde_json::to_string(&runtime).map_err(|_| STORAGE.to_owned())?;
     let model = target.selection(&reviewer.model);
+    let effort = helper_effort(&catalog, target, &settings, &policy, Difficulty::Easy, &reviewer, true);
     let invalid = "missing, stale or ambiguous chained review evidence";
     let input = chain_input(
         &*stored(w.history.db())?,
@@ -3416,7 +3440,7 @@ async fn spawn_one_chained_review(
                 approval_socket: approval_socket.to_str().unwrap_or_default(),
                 vault_session: None,
                 model: Some(&model),
-                effort: None,
+                effort: effort.as_deref(),
                 results: None,
                 opencode_first_task: None,
                 workspace: None,
@@ -3573,6 +3597,34 @@ pub(crate) async fn listing(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn codex_effort_overrides_each_global_tier_only_for_the_owning_bots_coding_helpers() {
+        use crate::{bot_agent_settings::for_launch, bots::testing, runtimes::{ModelAgent, ModelTarget}};
+        let (_scratch, history) = testing::journal(&["Main", "Other"]);
+        let (_, catalog) = testing::codex_catalog(&history);
+        let main = testing::session(&history, "Main", "t1");
+        let other = testing::session(&history, "Other", "t2");
+        let db = history.db().unwrap();
+        db.execute_batch("INSERT INTO bot_agent_settings(bot,reasoning_effort,helper_reasoning_effort)
+            VALUES('main-id','low','persistent')").unwrap();
+        let policy = Policy::parse(br#"{"max_running":4,"difficulties":{
+            "easy":{"template":"swarmhub-codex","model":"a","reasoning_effort":"minimal"},
+            "medium":{"template":"swarmhub-codex","model":"a","reasoning_effort":"future-v2"},
+            "hard":{"template":"swarmhub-codex","model":"b","reasoning_effort":"xhigh"}}}"#).unwrap();
+        for (difficulty, global) in [(Difficulty::Easy, "minimal"), (Difficulty::Medium, "future-v2"), (Difficulty::Hard, "xhigh")] {
+            let tier = policy.tier(difficulty).unwrap();
+            let resolve = |key, agent, review| helper_effort(&catalog, ModelTarget::Builtin(agent),
+                &for_launch(&db, key).unwrap(), &policy, difficulty, tier, review);
+            assert_eq!(resolve(&main, ModelAgent::Codex, false).as_deref(), Some("persistent"));
+            assert_eq!(resolve(&other, ModelAgent::Codex, false).as_deref(), Some(global));
+            assert_eq!(resolve(&main, ModelAgent::Codex, true), None);
+            for agent in [ModelAgent::Claude, ModelAgent::Antigravity] {
+                assert_eq!(resolve(&main, agent, false), None);
+                assert_eq!(resolve(&main, agent, true), None);
+            }
+        }
+    }
 
     #[test]
     fn helper_fallback_uses_the_fleet_default() {
@@ -4967,9 +5019,9 @@ mod tests {
                 pinned, Some("openai"), &allowed, &templates, &catalog, out, false, false, None,
             )
         };
-        assert_eq!(pick(policy.review.as_ref(), &[]).unwrap().model, "gpt-6.2-astra");
+        assert_eq!(pick(policy.review_tier(), &[]).unwrap().model, "gpt-6.2-astra");
         let out = [("Codex".into(), 1)];
-        let reason = pick(policy.review.as_ref(), &out).unwrap_err();
+        let reason = pick(policy.review_tier(), &out).unwrap_err();
         assert_eq!(
             reason,
             "No review helper was started: the provider for the pinned reviewer swarmhub-codex / gpt-6.2-astra is out of quota."
@@ -6009,6 +6061,11 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn codex_effort_reaches_worktree_helper_launch() {
+        check_review_fixture("codex", "gpt-5.4", None, None, None, false, false, None).await;
+    }
+
+    #[tokio::test]
     async fn disconnected_deferred_helper_keeps_saved_step_across_restart() {
         check_review_fixture("claude", "haiku", None, None, None, false, false, None).await;
     }
@@ -6135,9 +6192,9 @@ mod tests {
             },
         }))
         .unwrap();
-        policy.review = server_pin.map(|(template, model)| Tier {
-            template: template.into(),
-            model: model.into(),
+        policy.review = server_pin.map(|(template, model)| policy::PolicyTier {
+            tier: Tier { template: template.into(), model: model.into() },
+            reasoning_effort: (template == "codex").then(|| "review-depth".to_owned().try_into().unwrap()),
         });
         policy.save(history.file()).unwrap();
         {
@@ -6154,6 +6211,12 @@ mod tests {
                 ).unwrap();
             }
         }
+
+        history.db().unwrap().execute(
+            "INSERT INTO bot_agent_settings(bot,reasoning_effort,helper_reasoning_effort)
+             VALUES(?1,'low','persistent') ON CONFLICT(bot) DO UPDATE SET
+             reasoning_effort='low',helper_reasoning_effort='persistent'", [&bot.id],
+        ).unwrap();
 
         // Create a real temp repo with commits on the helper's branch and its worktree dir.
         let repo = scratch.path().join("repo");
@@ -6599,14 +6662,18 @@ mod tests {
         }
 
         let Some((expected_template, expected_model)) = expected else {
+            let worktree = author_template == "codex";
             let (_, deferred) = start(
-                &w, parent_key, ("medium", Some("audit".into()), "check docs".into(), None,
-                    None, Some("verify docs".into()), None), None, true, None,
+                &w, parent_key, ("medium", Some("audit".into()), "check docs".into(),
+                    worktree.then(|| repo.to_str().unwrap().into()), worktree.then(worktree::Wanted::default),
+                    Some("verify docs".into()), None), None, true, None,
             ).await.unwrap();
             let deferred = deferred.unwrap();
             let record = deferred.record;
             deferred.launch.await;
             server.abort();
+            assert_eq!(launches.lock().unwrap().last().unwrap()["env"]["SWARMHUB_EFFORT"], "persistent");
+            assert_eq!(worktree::remembered(&history.db().unwrap(), record).unwrap().is_some(), worktree);
             let key: String = history.db().unwrap().query_row(
                 "SELECT launch_key FROM journal WHERE id=?1 AND state='unconfirmed'",
                 [record], |r| r.get(0),
@@ -6631,7 +6698,7 @@ mod tests {
             let status: String = history.db().unwrap().query_row(
                 "SELECT status FROM bot_todos WHERE helper_launch=?1", [record], |r| r.get(0),
             ).unwrap();
-            assert_eq!(status, "done");
+            assert_eq!(status, if worktree { "in_review" } else { "done" });
             check(&history, "core", &[], snapshot.clone()).unwrap();
             check(&history, "core", &[], snapshot).unwrap();
             let (count, text): (i64, String) = history.db().unwrap().query_row(
@@ -6724,6 +6791,12 @@ mod tests {
         for (index, request) in launched.iter().enumerate() {
             assert_eq!(request["labels"]["swarmhub.review-template"], expected_template);
             assert_eq!(request["env"]["SWARMHUB_LAUNCH_MODEL"], expected_launch_model);
+            let review_effort = if server_pin == Some(("codex", expected_model)) && expected_template == "codex" {
+                "review-depth"
+            } else {
+                ""
+            };
+            assert_eq!(request["env"]["SWARMHUB_EFFORT"], review_effort);
             assert_ne!(request["env"]["SWARMHUB_LAUNCH_MODEL"], "codex:gpt-6.3-astra");
             assert!(!std::path::Path::new(request["argv"][0].as_str().unwrap()).exists());
             if lose_receipts {

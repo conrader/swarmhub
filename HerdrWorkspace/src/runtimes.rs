@@ -201,6 +201,46 @@ impl ModelTarget {
     }
 }
 
+/// A Codex model advertises its own effort tokens. Only literal tokens may reach -c.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "String")]
+pub(crate) struct CodexEffort(String);
+
+impl CodexEffort {
+    pub(crate) fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl TryFrom<String> for CodexEffort {
+    type Error = &'static str;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        if value.len() <= 64 && starts_alphanumeric(&value)
+            && value.bytes().all(|c| c.is_ascii_alphanumeric() || b"_.-".contains(&c))
+        {
+            Ok(Self(value))
+        } else {
+            Err("Use a Codex reasoning effort token of up to 64 ASCII letters, digits, dots, underscores or dashes.")
+        }
+    }
+}
+
+impl rusqlite::types::FromSql for CodexEffort {
+    fn column_result(value: rusqlite::types::ValueRef<'_>) -> rusqlite::types::FromSqlResult<Self> {
+        Self::try_from(value.as_str()?.to_owned()).map_err(|_| rusqlite::types::FromSqlError::InvalidType)
+    }
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub(crate) struct EffortOptions {
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub supported_efforts: Vec<CodexEffort>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub default_effort: Option<CodexEffort>,
+}
+
 /// Launch labels, not a provider connection or evidence of inference.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -234,6 +274,15 @@ pub struct ModelChoice {
     pub id: String,
     pub(crate) provider: String,
     label: String,
+    #[serde(flatten)]
+    effort: EffortOptions,
+}
+
+impl ModelChoice {
+    // Older clients omit effort metadata. It describes the picker, not the model identity.
+    pub(crate) fn same_model(&self, other: &Self) -> bool {
+        self.id == other.id && self.provider == other.provider && self.label == other.label
+    }
 }
 
 #[derive(Deserialize)]
@@ -247,6 +296,8 @@ struct Entry {
     managed_account_id: Option<String>,
     #[serde(default)]
     models: Vec<ModelChoice>,
+    #[serde(skip)]
+    discovered_efforts: BTreeMap<String, EffortOptions>,
     model_transport: Option<ModelTransport>,
     #[serde(default)]
     discover_models: bool,
@@ -320,10 +371,10 @@ impl Catalog {
                 .then_some(entries)
         });
         match entries {
-            Some(entries) => Self {
-                entries,
-                warning: None,
-            },
+            Some(mut entries) => {
+                model_discovery::apply_cached_efforts(journal, &mut entries);
+                Self { entries, warning: None }
+            }
             None => Self {
                 warning: Some(
                     "SwarmHub couldn't read runtime-catalog.json. Herdr templates are still available.",
@@ -331,6 +382,20 @@ impl Catalog {
                 ..Self::default()
             },
         }
+    }
+
+    /// Absent metadata (including older bridges) permits any safe token.
+    pub(crate) fn supports_effort(&self, template: &str, model: &str, effort: &str) -> bool {
+        let Some(entry) = self.entries.get(template) else { return true };
+        let options = entry.discovered_efforts.get(model)
+            .or_else(|| entry.models.iter().find(|m| m.id == model).map(|m| &m.effort));
+        options.is_none_or(|o| {
+            o.supported_efforts.is_empty() || o.supported_efforts.iter().any(|e| e.as_str() == effort)
+        })
+    }
+
+    pub(crate) fn codex_default_model(&self, template: &str) -> Option<&str> {
+        self.entries.get(template)?.models.first().map(|m| m.id.as_str())
     }
 
     pub fn runtime(&self, template: &Template) -> Runtime {

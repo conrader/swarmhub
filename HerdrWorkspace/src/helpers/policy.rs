@@ -4,7 +4,7 @@
 //! only the difficulty; the template, the model, the number of helpers one agent may have running and how long an
 //! answered helper stays come from here and are read again for every request.
 
-use crate::core::valid_name;
+use crate::{core::valid_name, runtimes::CodexEffort};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -103,6 +103,16 @@ pub(crate) struct Tier {
     pub model: String,
 }
 
+/// Keep effort on policy tiers only. A bot’s model choice has its own independent override.
+#[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PolicyTier {
+    #[serde(flatten)]
+    pub(super) tier: Tier,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) reasoning_effort: Option<CodexEffort>,
+}
+
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Policy {
@@ -120,8 +130,8 @@ pub(crate) struct Policy {
     pub stop_unanswered_hard_after_seconds: Option<u64>,
     /// Optional pinned tier for `--review` helpers; when set, overrides cross-provider selection.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub review: Option<Tier>,
-    difficulties: BTreeMap<Difficulty, Tier>,
+    pub review: Option<PolicyTier>,
+    difficulties: BTreeMap<Difficulty, PolicyTier>,
 }
 
 /// Default concurrent helpers per agent when spawning on demand without a saved `helper-policy.json`.
@@ -135,10 +145,7 @@ impl Policy {
         for level in [Difficulty::Easy, Difficulty::Medium, Difficulty::Hard] {
             difficulties.insert(
                 level,
-                Tier {
-                    template: tier.template.clone(),
-                    model: tier.model.clone(),
-                },
+                PolicyTier { tier: tier.clone(), reasoning_effort: None },
             );
         }
         Self {
@@ -233,7 +240,34 @@ impl Policy {
     }
 
     pub(crate) fn tiers(&self) -> impl Iterator<Item = (Difficulty, &Tier)> {
-        self.difficulties.iter().map(|(level, tier)| (*level, tier))
+        self.difficulties.iter().map(|(level, tier)| (*level, &tier.tier))
+    }
+
+    pub(crate) fn effort(&self, difficulty: Difficulty, selected: &Tier) -> Option<&CodexEffort> {
+        let saved = self.difficulties.get(&difficulty)?;
+        if &saved.tier != selected { return None }
+        saved.reasoning_effort.as_ref()
+    }
+
+    pub(crate) fn review_tier(&self) -> Option<&Tier> {
+        self.review.as_ref().map(|r| &r.tier)
+    }
+
+    pub(super) fn review_effort(&self, selected: &Tier) -> Option<&CodexEffort> {
+        self.review.as_ref().filter(|r| &r.tier == selected)?.reasoning_effort.as_ref()
+    }
+
+    pub(super) fn preserve_efforts(&mut self, saved: &Policy, body: &serde_json::Value) {
+        if let Some(review) = &mut self.review
+            && body["review"].get("reasoning_effort").is_none()
+        {
+            review.reasoning_effort = saved.review_effort(&review.tier).cloned();
+        }
+        for (difficulty, current) in &mut self.difficulties {
+            if body["difficulties"][difficulty.name()].get("reasoning_effort").is_none() {
+                current.reasoning_effort = saved.effort(*difficulty, &current.tier).cloned();
+            }
+        }
     }
 
     pub(crate) fn parse(bytes: &[u8]) -> Option<Self> {
@@ -249,13 +283,13 @@ impl Policy {
             && policy
                 .stop_unanswered_hard_after_seconds
                 .is_none_or(|seconds| STOP_UNANSWERED_AFTER_RANGE.contains(&seconds))
-            && policy.difficulties.values().all(valid_tier)
-            && policy.review.as_ref().is_none_or(valid_tier))
+            && policy.difficulties.values().all(|d| valid_tier(&d.tier))
+            && policy.review_tier().is_none_or(valid_tier))
         .then_some(policy)
     }
 
     pub(crate) fn tier(&self, difficulty: Difficulty) -> Result<&Tier, String> {
-        self.difficulties.get(&difficulty).ok_or_else(|| {
+        self.difficulties.get(&difficulty).map(|d| &d.tier).ok_or_else(|| {
             let allowed: Vec<_> = self.difficulties.keys().map(|level| level.name()).collect();
             if allowed.is_empty() {
                 "The workspace's helper policy does not allow any helpers.".to_owned()
@@ -470,7 +504,7 @@ mod tests {
         let with_review = br#"{"max_running":3,"review":{"template":"swarmhub-antigravity","model":"gemini-4-neon-medium"},"difficulties":{"easy":{"template":"swarmhub-claude","model":"sonnet"}}}"#;
         let policy = Policy::parse(with_review).unwrap();
         assert_eq!(
-            policy.review,
+            policy.review_tier().cloned(),
             Some(Tier {
                 template: "swarmhub-antigravity".into(),
                 model: "gemini-4-neon-medium".into()

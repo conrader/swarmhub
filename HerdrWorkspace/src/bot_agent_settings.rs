@@ -7,7 +7,7 @@ use crate::{
     core::{Failure, valid_name},
     helpers::{self, policy::Tier},
     history::StoreError,
-    runtimes::Catalog,
+    runtimes::{Catalog, CodexEffort},
 };
 use axum::{
     Json, Router,
@@ -18,11 +18,97 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+/// The outer option distinguishes omitted fields from an explicit reset (JSON null).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub(crate) struct EffortPatch {
+    #[serde(deserialize_with = "effort_field", skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<Option<CodexEffort>>,
+    #[serde(deserialize_with = "effort_field", skip_serializing_if = "Option::is_none")]
+    pub helper_reasoning_effort: Option<Option<CodexEffort>>,
+}
+
+fn effort_field<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Option<CodexEffort>>, D::Error> {
+    Option::<String>::deserialize(d)?
+        .map_or(Ok(None), |value| EffortPatch::level(&value))
+        .map(Some)
+        .map_err(serde::de::Error::custom)
+}
+
+impl EffortPatch {
+    pub(crate) fn level(value: &str) -> Result<Option<CodexEffort>, String> {
+        match value {
+            "inherit" | "default" => Ok(None),
+            _ => CodexEffort::try_from(value.to_owned()).map(Some).map_err(str::to_owned),
+        }
+    }
+
+    /// Validate before any bot row mutations, including a model change in the same patch.
+    pub(crate) fn validate(
+        &self, db: &Connection, bot: &str, template: Option<&str>, model: Option<&str>,
+    ) -> rusqlite::Result<Result<(), &'static str>> {
+        if !matches!(self.reasoning_effort, Some(Some(_)))
+            && !matches!(self.helper_reasoning_effort, Some(Some(_)))
+        {
+            return Ok(Ok(()));
+        }
+        let Some(path) = db.path().filter(|p| !p.is_empty()).map(std::path::Path::new) else {
+            return Ok(Ok(()));
+        };
+        let catalog = Catalog::load(path);
+        let target = bots::one(db, bot)?;
+        let template = template.or_else(|| target.as_ref().map(|b| b.template.as_str()))
+            .unwrap_or("").trim();
+        let defaults = bots::Settings::load(db)?.default_models;
+        let model = model.or_else(|| target.as_ref().map(|b| b.model.as_str()))
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+            .or_else(|| defaults.get("codex").map(String::as_str))
+            .or_else(|| catalog.codex_default_model(template))
+            .unwrap_or("");
+        if let Some(Some(level)) = &self.reasoning_effort
+            && !catalog.supports_effort(template, model, level.as_str())
+        {
+            return Ok(Err("Choose a reasoning effort supported by this bot's Codex model."));
+        }
+        if let Some(Some(level)) = &self.helper_reasoning_effort {
+            let supports = |tier: &Tier| catalog.supports_effort(&tier.template, &tier.model, level.as_str());
+            let valid = if let Some(choice) = for_bot(db, bot)?.choice {
+                supports(&choice)
+            } else if let Ok(policy) = helpers::policy::Policy::load(path) {
+                policy.tiers().all(|(_, tier)| supports(tier))
+            } else {
+                catalog.supports_effort(template, model, level.as_str())
+            };
+            if !valid {
+                return Ok(Err("Choose a reasoning effort supported by the selected Codex helper models."));
+            }
+        }
+        Ok(Ok(()))
+    }
+
+    pub(crate) fn save(&self, db: &Connection, bot: &str) -> rusqlite::Result<usize> {
+        db.execute(
+            "INSERT INTO bot_agent_settings(bot,auto_mode,reasoning_effort,helper_reasoning_effort)
+             VALUES(?1,1,?2,?3)
+             ON CONFLICT(bot) DO UPDATE SET
+               reasoning_effort=CASE WHEN ?4 THEN excluded.reasoning_effort ELSE reasoning_effort END,
+               helper_reasoning_effort=CASE WHEN ?5 THEN excluded.helper_reasoning_effort ELSE helper_reasoning_effort END",
+            params![bot, self.reasoning_effort.as_ref().and_then(Option::as_ref).map(CodexEffort::as_str),
+                self.helper_reasoning_effort.as_ref().and_then(Option::as_ref).map(CodexEffort::as_str),
+                self.reasoning_effort.is_some(), self.helper_reasoning_effort.is_some()],
+        )
+    }
+}
+
 #[derive(Serialize)]
 pub(crate) struct Settings {
+    pub reasoning_effort: Option<CodexEffort>,
+    pub helper_reasoning_effort: Option<CodexEffort>,
     pub choice: Option<Tier>,
     pub review_choice: Option<Tier>,
     pub supports_review_choice: bool,
+    pub supports_reasoning_effort: bool,
     pub auto_mode: bool,
     pub session_cap_cents: Option<i64>,
     pub document_read_only: bool,
@@ -245,6 +331,18 @@ async fn save_policy(
 }
 
 impl Settings {
+    pub(crate) fn launch_effort<'a>(
+        &'a self, catalog: &Catalog, template: &crate::core::Template, model: Option<&str>,
+        adaptive: Option<crate::fast_desk::EffortHint>,
+    ) -> Option<&'a str> {
+        let adaptive = adaptive.map(crate::fast_desk::EffortHint::as_str);
+        if catalog.kind(template) != Some("codex") {
+            return adaptive;
+        }
+        self.reasoning_effort.iter().map(CodexEffort::as_str).chain(adaptive)
+            .find(|level| catalog.supports_effort(&template.name, model.unwrap_or(""), level))
+    }
+
     /// The level in force: what the person chose, else what Auto mode stands for.
     pub(crate) fn effective_autonomy(&self) -> Autonomy {
         self.autonomy.unwrap_or(if self.auto_mode { Autonomy::Balanced } else { Autonomy::Careful })
@@ -254,9 +352,12 @@ impl Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
+            reasoning_effort: None,
+            helper_reasoning_effort: None,
             choice: None,
             review_choice: None,
             supports_review_choice: true,
+            supports_reasoning_effort: true,
             auto_mode: true,
             session_cap_cents: None,
             document_read_only: false,
@@ -287,6 +388,7 @@ enum Edit {
     Reviewer(ReviewerEdit),
     BotReviewer(BotReviewerEdit),
     ContextRotation(ContextRotationEdit),
+    Effort(EffortPatch),
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -313,6 +415,8 @@ enum AutonomyChange {
 #[serde(deny_unknown_fields)]
 struct ModelEdit {
     choice: serde_json::Value,
+    #[serde(default, deserialize_with = "effort_field")]
+    helper_reasoning_effort: Option<Option<CodexEffort>>,
     #[serde(default)]
     existing_agents: Vec<String>,
 }
@@ -444,7 +548,7 @@ pub(crate) fn routes() -> Router<Workspace> {
 pub(crate) fn for_bot(db: &Connection, id: &str) -> rusqlite::Result<Settings> {
     let mut settings = db
         .query_row(
-            "SELECT helper_template,helper_model,auto_mode,auto_changed_ms,command_reviewer,reviewer_bot_id,review_every_tool,session_cap_cents,document_read_only,autonomy,context_rotation_tokens,helper_review_template,helper_review_model FROM bot_agent_settings WHERE bot=?1",
+            "SELECT helper_template,helper_model,auto_mode,auto_changed_ms,command_reviewer,reviewer_bot_id,review_every_tool,session_cap_cents,document_read_only,autonomy,context_rotation_tokens,helper_review_template,helper_review_model,reasoning_effort,helper_reasoning_effort FROM bot_agent_settings WHERE bot=?1",
             [id],
             |r| {
                 let template: Option<String> = r.get(0)?;
@@ -455,8 +559,11 @@ pub(crate) fn for_bot(db: &Connection, id: &str) -> rusqlite::Result<Settings> {
                     _ => return Err(rusqlite::Error::InvalidQuery),
                 };
                 Ok(Settings {
+                    reasoning_effort: r.get(13)?,
+                    helper_reasoning_effort: r.get(14)?,
                     review_choice,
                     supports_review_choice: true,
+                    supports_reasoning_effort: true,
                     guarded_autonomy: true,
                     autonomy: Autonomy::stored(r.get::<_, Option<String>>(9)?.as_deref()),
                     context_rotation_tokens: r.get(10)?,
@@ -600,6 +707,10 @@ async fn save(
         | Edit::Autonomy(_)
         | Edit::GuardedAutonomy(_)
         | Edit::ContextRotation(_) => &[],
+        Edit::Effort(edit) if *edit == EffortPatch::default() => {
+            return Err(Failure::Input("Provide a setting to update.").into());
+        }
+        Edit::Effort(_) => &[],
         Edit::Model(e) => &e.existing_agents,
         Edit::ReviewChoice(e) => &e.existing_agents,
         Edit::Auto(e) => &e.existing_agents,
@@ -682,6 +793,10 @@ async fn save(
             }
         }
         match &body {
+            Edit::Effort(edit) => {
+                edit.validate(&tx, &bot, None, None).map_err(StoreError::from)?.map_err(Failure::Input)?;
+                edit.save(&tx, &bot)
+            }
             Edit::GuardedAutonomy(edit) => {
                 let current = for_bot(&tx, &bot).map_err(StoreError::from)?;
                 if current.autonomy != edit.expected_autonomy {
@@ -768,6 +883,15 @@ async fn save(
                 )
             }
         }.map_err(StoreError::from)?;
+        // Validate against the newly selected model. A failed patch rolls the choice back too.
+        if let Edit::Model(edit) = &body && edit.helper_reasoning_effort.is_some() {
+            let patch = EffortPatch {
+                helper_reasoning_effort: edit.helper_reasoning_effort.clone(),
+                ..Default::default()
+            };
+            patch.validate(&tx, &bot, None, None).map_err(StoreError::from)?.map_err(Failure::Input)?;
+            patch.save(&tx, &bot).map_err(StoreError::from)?;
+        }
         for agent in existing {
             tx.execute(
                 "UPDATE journal SET parent_bot_id=?1 WHERE parent_bot_id IS NULL
@@ -1104,6 +1228,51 @@ mod tests {
     }
 
     #[test]
+    fn codex_effort_migration_preserves_rows_and_replays_safely() {
+        let db = Connection::open_in_memory().unwrap();
+        for script in crate::history::migrations().iter().take(173) {
+            db.execute_batch(script).unwrap();
+        }
+        db.execute_batch("INSERT INTO bot_agent_settings(bot,auto_mode,helper_template,helper_model)
+            VALUES('old',0,'codex','model')").unwrap();
+        crate::history::migrate(&db, Some("UTC")).unwrap();
+        let original = for_bot(&db, "old").unwrap();
+        assert!(original.reasoning_effort.is_none() && original.helper_reasoning_effort.is_none());
+        for column in ["reasoning_effort", "helper_reasoning_effort"] {
+            for bad in ["", "-x", "a b", "a=b", "high\"", "🦀", &"x".repeat(65)] {
+                assert!(db.execute(&format!("UPDATE bot_agent_settings SET {column}=?1"), [bad]).is_err());
+            }
+        }
+        db.execute_batch("UPDATE bot_agent_settings SET reasoning_effort='future-v2',helper_reasoning_effort='none';
+            PRAGMA user_version=173;").unwrap();
+        crate::history::migrate(&db, Some("UTC")).unwrap();
+        let updated = for_bot(&db, "old").unwrap();
+        assert!(!updated.auto_mode);
+        assert_eq!(updated.choice, original.choice);
+        assert_eq!(updated.reasoning_effort.unwrap().as_str(), "future-v2");
+        assert_eq!(updated.helper_reasoning_effort.unwrap().as_str(), "none");
+    }
+
+    #[test]
+    fn codex_effort_is_scoped_to_the_launch_owner_and_runtime() {
+        let (_dir, history) = bots::testing::journal(&["Main", "Other"]);
+        let main = bots::testing::session(&history, "Main", "t1");
+        let other = bots::testing::session(&history, "Other", "t2");
+        let (mut template, catalog) = bots::testing::codex_catalog(&history);
+        let db = history.db().unwrap();
+        db.execute_batch("INSERT INTO bot_agent_settings(bot,reasoning_effort,helper_reasoning_effort)
+            VALUES('main-id','persistent','minimal')").unwrap();
+        let saved = for_launch(&db, &main).unwrap();
+        let adaptive = Some(crate::fast_desk::EffortHint::Low);
+        assert_eq!(saved.launch_effort(&catalog, &template, None, adaptive), Some("persistent"));
+        assert_eq!(for_launch(&db, &other).unwrap().launch_effort(&catalog, &template, None, adaptive), Some("low"));
+        for command in ["run-antigravity", "run-claude", "run-opencode mini"] {
+            template.command = format!("/usr/bin/swarmhub-herdr {command}");
+            assert_eq!(saved.launch_effort(&catalog, &template, None, None), None);
+        }
+    }
+
+    #[test]
     fn reviewer_migration_preserves_existing_helper_settings_and_requires_a_pair() {
         let db = Connection::open_in_memory().unwrap();
         for script in crate::history::migrations().iter().take(136) {
@@ -1163,8 +1332,6 @@ mod tests {
         // Default is None (inherit workspace default).
         assert_eq!(for_bot(&history.db().unwrap(), &bot_id).unwrap().context_rotation_tokens, None);
         assert_eq!(Settings::default().context_rotation_tokens, None);
-        // Empty JSON object must not match Edit::ContextRotation.
-        assert!(serde_json::from_str::<Edit>("{}").is_err());
 
         // DB CHECK constraint enforces >= 10000 when non-NULL.
         assert!(
@@ -1188,7 +1355,8 @@ mod tests {
                 assert_eq!(call["method"], "templates.list");
                 let response = json!({
                     "jsonrpc": "2.0", "id": call["id"],
-                    "result": {"templates": [{"name": "claude", "description": "Claude", "command": "/usr/bin/swarmhub-herdr run-claude"}]}
+                    "result": {"templates": [{"name": "claude", "description": "Claude", "command": "/usr/bin/swarmhub-herdr run-claude"},
+                        {"name":"codex","description":"Codex","command":"/usr/bin/swarmhub-herdr run-codex"}]}
                 });
                 stream.write_all(format!("{response}\n").as_bytes()).await.unwrap();
             }
@@ -1244,6 +1412,41 @@ mod tests {
         let initial = parse_json(client.get(&url).send().await.unwrap()).await;
         assert_eq!(initial["context_rotation_tokens"], serde_json::Value::Null);
 
+        assert_eq!(initial["supports_reasoning_effort"], true);
+        assert_eq!(initial.get("reasoning_effort"), Some(&json!(null)));
+        std::fs::write(history.file().with_file_name("runtime-catalog.json"), r#"{
+            "codex":{"harness":"Codex","models":[
+                {"id":"a","label":"A","provider":"OpenAI","supported_efforts":["low","persistent"],"default_effort":"low"},
+                {"id":"b","label":"B","provider":"OpenAI","supported_efforts":["low","ultra"]}]}
+        }"#).unwrap();
+        history.db().unwrap().execute("UPDATE bots SET template='codex',model='a' WHERE id=?1", [&bot_id]).unwrap();
+        let saved = post_json(&client, &url, json!({"reasoning_effort":"persistent","helper_reasoning_effort":"low"})).await;
+        assert_eq!(saved.status(), reqwest::StatusCode::OK);
+        let saved = parse_json(saved).await;
+        assert_eq!(saved["reasoning_effort"], "persistent");
+        assert_eq!(saved["helper_reasoning_effort"], "low");
+        for bad in [json!({}), json!({"unknown":null}), json!({"reasoning_effort":"ultra"}),
+                    json!({"reasoning_effort":"low","helper_reasoning_effort":"a b"}),
+                    json!({"reasoning_effort":true})] {
+            assert_eq!(post_json(&client, &url, bad.clone()).await.status(),
+                reqwest::StatusCode::UNPROCESSABLE_ENTITY, "{bad}");
+        }
+        let saved = parse_json(client.get(&url).send().await.unwrap()).await;
+        assert_eq!(saved["reasoning_effort"], "persistent");
+        let cleared = parse_json(post_json(&client, &url, json!({"reasoning_effort":null})).await).await;
+        assert!(cleared["reasoning_effort"].is_null());
+        assert_eq!(cleared["helper_reasoning_effort"], "low");
+        assert!(parse_json(post_json(&client, &url, json!({"helper_reasoning_effort":null})).await).await["helper_reasoning_effort"].is_null());
+
+        let choose = |model: &str| json!({"choice":{"template":"codex","model":model},"helper_reasoning_effort":"ultra"});
+        let saved = parse_json(post_json(&client, &url, choose("b")).await).await;
+        assert_eq!(saved["helper_reasoning_effort"], "ultra");
+        assert_eq!(post_json(&client, &url, choose("a")).await.status(), reqwest::StatusCode::UNPROCESSABLE_ENTITY);
+        let saved = parse_json(client.get(&url).send().await.unwrap()).await;
+        assert_eq!(saved["choice"]["model"], "b");
+        let reset = parse_json(post_json(&client, &url, json!({"choice":null,"helper_reasoning_effort":null})).await).await;
+        assert!(reset["choice"].is_null() && reset["helper_reasoning_effort"].is_null());
+
         // Invalid bounds are rejected with 422 (Failure::Input) and leave DB untouched.
         for bad in [0_i64, -1, 9_999, 150_001, 200_000] {
             let res = post_json(&client, &url, serde_json::json!({ "context_rotation_tokens": bad })).await;
@@ -1285,6 +1488,34 @@ mod tests {
             Some(Tier { template: "claude".into(), model: "haiku".into() }));
 
         let policy_url = "http://localhost/api/helper-policy";
+        let tier_policy = |level: serde_json::Value| json!({"max_running":4,"difficulties":{
+            "easy":{"template":"codex","model":"b","reasoning_effort":level}
+        }});
+        for bad in [tier_policy(json!("persistent")), tier_policy(json!("in valid")),
+            json!({"max_running":4,"difficulties":{"medium":{"template":"claude","model":"haiku","reasoning_effort":"low"}}})]
+        {
+            assert_eq!(post_json(&client, policy_url, bad).await.status(), reqwest::StatusCode::UNPROCESSABLE_ENTITY);
+        }
+        let response = post_json(&client, policy_url, tier_policy(json!("ultra"))).await;
+        assert_eq!(response.status(), reqwest::StatusCode::OK);
+        let mut legacy = tier_policy(json!(null));
+        legacy["difficulties"]["easy"].as_object_mut().unwrap().remove("reasoning_effort");
+        let kept = parse_json(post_json(&client, policy_url, legacy).await).await;
+        assert_eq!(kept["policy"]["difficulties"]["easy"]["reasoning_effort"], "ultra");
+        let cleared = parse_json(post_json(&client, policy_url, tier_policy(json!(null))).await).await;
+        assert!(cleared["policy"]["difficulties"]["easy"]["reasoning_effort"].is_null());
+        let reviewer = |level: &str| json!({"max_running":4,"difficulties":{},
+            "review":{"template":"codex","model":"a","reasoning_effort":level}});
+        assert_eq!(post_json(&client, policy_url, reviewer("ultra")).await.status(), reqwest::StatusCode::UNPROCESSABLE_ENTITY);
+        let saved = parse_json(post_json(&client, policy_url, reviewer("persistent")).await).await;
+        assert_eq!(saved["policy"]["review"]["reasoning_effort"], "persistent");
+        let mut legacy = reviewer("persistent");
+        legacy["review"].as_object_mut().unwrap().remove("reasoning_effort");
+        let kept = parse_json(post_json(&client, policy_url, legacy.clone()).await).await;
+        assert_eq!(kept["policy"]["review"]["reasoning_effort"], "persistent");
+        legacy["review"]["reasoning_effort"] = json!(null);
+        let reset = parse_json(post_json(&client, policy_url, legacy).await).await;
+        assert!(reset["policy"]["review"]["reasoning_effort"].is_null());
         let initial_policy = parse_json(client.get(policy_url).send().await.unwrap()).await;
         assert_eq!(initial_policy["supports_review"], true);
         let res = post_json(&client, policy_url, json!({"max_running": 4, "difficulties": {}, "review": tier})).await;

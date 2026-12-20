@@ -123,7 +123,10 @@ pub fn launch() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(trusted) = trust::flag(&journal, executable(), &hooks, &commands) {
         hooks.push(trusted);
     }
-    if plain && let Some(effort) = crate::runtimes::ModelAgent::env_effort() {
+    // Keep exact model-specific tokens. EffortHint would fold minimal/xhigh into low/high.
+    if plain && let Ok(raw) = env::var(crate::runtimes::EFFORT_ENV)
+        && let Ok(effort) = crate::runtimes::CodexEffort::try_from(raw)
+    {
         remote_configs.push(format!("model_reasoning_effort=\"{}\"", effort.as_str()));
     }
     // Shared by the app server and the direct CLI fallback. Never edit user config.

@@ -20,7 +20,7 @@ use axum::{
 use serde::Serialize;
 use serde_json::{Value, json};
 
-const SHAPE: &str = "Send max_running (0 to 16), stop_after_seconds (5 to 86400), stop_unanswered_after_seconds (60 to 604800), optionally stop_unanswered_hard_after_seconds (60 to 604800), optionally review (a template and a model) and difficulties: easy, medium or hard, each with a template and a model.";
+const SHAPE: &str = "Send max_running (0 to 16), stop_after_seconds (5 to 86400), stop_unanswered_after_seconds (60 to 604800), optionally stop_unanswered_hard_after_seconds (60 to 604800), optionally review (a template, model and optional Codex reasoning_effort) and difficulties: easy, medium or hard, each with a template, model and optional Codex reasoning_effort.";
 
 #[derive(Serialize)]
 struct Shown {
@@ -30,6 +30,7 @@ struct Shown {
     problem: Option<String>,
     bounds: Value,
     supports_review: bool,
+    supports_reasoning_effort: bool,
 }
 
 pub(super) fn routes() -> Router<Workspace> {
@@ -42,9 +43,15 @@ async fn unfit(w: &Workspace, policy: &Policy) -> Result<Option<String>, Failure
     let catalog = crate::runtimes::Catalog::load(w.history.file());
     Ok(policy
         .tiers()
-        .map(|(level, tier)| (level.name(), tier))
-        .chain(policy.review.as_ref().map(|tier| ("review", tier)))
-        .find_map(|(role, tier)| match fit(&templates, &catalog, tier) {
+        .map(|(level, tier)| (level.name(), tier, policy.effort(level, tier)))
+        .chain(policy.review_tier().map(|tier| ("review", tier, policy.review_effort(tier))))
+        .find_map(|(role, tier, effort)| match fit(&templates, &catalog, tier) {
+            Ok((_, target)) if effort.is_some_and(|level| {
+                !matches!(target, crate::runtimes::ModelTarget::Builtin(crate::runtimes::ModelAgent::Codex))
+                    || !catalog.supports_effort(&tier.template, &tier.model, level.as_str())
+            }) => Some(format!(
+                "Choose a supported Codex reasoning effort for {role} helpers on {}.", tier.model
+            )),
             Ok(_) => None,
             Err(Unfit::Template) => Some(format!(
                 "Herdr has no usable template named {} (chosen for {role} helpers).",
@@ -72,6 +79,7 @@ async fn shown(w: &Workspace) -> Shown {
         policy,
         problem,
         supports_review: true,
+        supports_reasoning_effort: true,
         bounds: json!({
             "max_running": {"min": 0, "max": MAX_RUNNING, "default": DEFAULT_ON_DEMAND_MAX_RUNNING},
             "stop_after_seconds": {
@@ -108,7 +116,8 @@ fn keep_unsent(body: &[u8], policy: &mut Policy, journal: &std::path::Path) {
     let sent_review = parsed
         .as_ref()
         .is_some_and(|body| body.get("review").is_some());
-    if (!sent_hard || !sent_review) && let Ok(saved) = Policy::load(journal) {
+    if let Some(parsed) = parsed && let Ok(saved) = Policy::load(journal) {
+        policy.preserve_efforts(&saved, &parsed);
         if !sent_hard {
             policy.stop_unanswered_hard_after_seconds = saved.stop_unanswered_hard_after_seconds;
         }
@@ -184,7 +193,7 @@ mod tests {
         keep_unsent(app, &mut policy, &journal);
         assert_eq!(policy.max_running, 4);
         assert_eq!(
-            policy.review,
+            policy.review_tier().cloned(),
             Some(crate::helpers::policy::Tier {
                 template: "swarmhub-antigravity".into(),
                 model: "gemini-4-neon-medium".into(),
@@ -196,7 +205,7 @@ mod tests {
         let mut policy = Policy::parse(updated).unwrap();
         keep_unsent(updated, &mut policy, &journal);
         assert_eq!(
-            policy.review,
+            policy.review_tier().cloned(),
             Some(crate::helpers::policy::Tier {
                 template: "swarmhub-codex".into(),
                 model: "gpt-5.4".into(),
@@ -213,6 +222,7 @@ mod tests {
             policy: Some(saved),
             problem: None,
             supports_review: true,
+            supports_reasoning_effort: true,
             bounds: json!({}),
         })
         .unwrap();

@@ -16,7 +16,8 @@ pub(crate) const USAGE: &str = "Bots (messages to the other bots of this server;
   swarmhub-herdr bot rights show [BOT]        show connected integration accounts and bot grants
   swarmhub-herdr bot rights set <gmail|gdrive|gcal|whatsapp|telegram|line|wechat|messenger> BOT ACCESS [--account EMAIL_OR_ID_OR_ALL] [--allow-groups BOOL]   main bot only: grant, update or revoke ('none') integration access
   swarmhub-herdr bot settings show [BOT]      show a bot's row settings, agent settings and effective policy
-  swarmhub-herdr bot settings set BOT [--template T] [--model M] [--instructions TEXT|-] [--autonomy careful|balanced|full|inherit] [--auto-mode BOOL] [--review-every-tool BOOL] [--document-read-only BOOL] [--context-rotation-tokens N|inherit] [--sleeping BOOL] [--takes-messages BOOL] [--may-message BOOL] [--takes-initiative BOOL] [--notifications BOOL] [--fallback BOOL]   main bot only: patch per-bot settings
+  swarmhub-herdr bot settings set BOT [--template T] [--model M] [--instructions TEXT|-] [--autonomy careful|balanced|full|inherit] [--auto-mode BOOL] [--review-every-tool BOOL] [--document-read-only BOOL] [--context-rotation-tokens N|inherit] [--reasoning-effort LEVEL] [--helper-reasoning-effort LEVEL] [--sleeping BOOL] [--takes-messages BOOL] [--may-message BOOL] [--takes-initiative BOOL] [--notifications BOOL] [--fallback BOOL]   patch per-bot settings (main bot only except your own Codex effort)
+      LEVEL = a reasoning effort supported by the selected Codex model, or inherit to reset
   swarmhub-herdr bot inbox list [--max-age-hours N] [--bot BOT]               main bot only: list pending Inbox items
   swarmhub-herdr bot inbox approve KIND ID [--revision N] [--account ID] [--reason TEXT]   main bot only: approve a pending Inbox item
   swarmhub-herdr bot inbox dismiss KIND ID [--revision N] [--reason TEXT]     main bot only: dismiss a pending Inbox item
@@ -704,6 +705,12 @@ fn parse(
                         }
                         "--document-read-only" if edit.document_read_only.is_none() => {
                             edit.document_read_only = Some(parse_bool(value, flag)?);
+                        }
+                        "--reasoning-effort" if edit.effort.reasoning_effort.is_none() => {
+                            edit.effort.reasoning_effort = Some(crate::bot_agent_settings::EffortPatch::level(value)?);
+                        }
+                        "--helper-reasoning-effort" if edit.effort.helper_reasoning_effort.is_none() => {
+                            edit.effort.helper_reasoning_effort = Some(crate::bot_agent_settings::EffortPatch::level(value)?);
                         }
                         "--context-rotation-tokens" if edit.context_rotation_tokens.is_none() => {
                             let parsed = if value.eq_ignore_ascii_case("inherit")
@@ -2013,6 +2020,42 @@ mod tests {
     }
 
     #[test]
+    fn codex_effort_cli_round_trips_partial_updates_and_resets() {
+        use crate::bots::{admin, testing, write};
+        use serde_json::{Value, json};
+        let (_dir, history) = testing::journal(&["Main", "Worker"]);
+        let worker = testing::bot(&history, "Worker");
+        let run = |line: &str| {
+            let cmd = ask("bot", line);
+            let wire = serde_json::to_value(&cmd).unwrap();
+            let decoded = serde_json::from_value::<Ask>(wire).unwrap();
+            assert_eq!(decoded, cmd);
+            let result = write(&history, |ctx| match decoded {
+                Ask::SettingsSet { bot, edit } => admin::settings_set(ctx, Some(&worker), &bot, edit),
+                Ask::SettingsShow { bot } => admin::settings_show(ctx, Some(&worker), bot.as_deref()),
+                _ => panic!(),
+            }).unwrap().unwrap();
+            serde_json::from_str::<Value>(&result).unwrap()["agent_settings"].clone()
+        };
+        run("settings set Worker --reasoning-effort=persistent --helper-reasoning-effort next-gen");
+        let view = run("settings show");
+        assert_eq!(view["reasoning_effort"], "persistent");
+        assert_eq!(view["helper_reasoning_effort"], "next-gen");
+        let view = run("settings set Worker --reasoning-effort inherit");
+        assert_eq!(view.get("reasoning_effort"), Some(&json!(null)));
+        assert_eq!(view["helper_reasoning_effort"], "next-gen");
+        let view = run("settings set Worker --reasoning-effort none --helper-reasoning-effort default");
+        assert_eq!(view["reasoning_effort"], "none");
+        assert_eq!(view.get("helper_reasoning_effort"), Some(&json!(null)));
+        for flags in ["--reasoning-effort=", "--helper-reasoning-effort hi=bad",
+            "--reasoning-effort low --reasoning-effort high", "--reasoning-effort -c"]
+        {
+            assert!(parsed("bot", &format!("settings set Worker {flags}")).is_err());
+        }
+        assert!(serde_json::from_value::<admin::BotSettingsEdit>(json!({"typo":"high"})).is_err());
+    }
+
+    #[test]
     fn parses_bot_rights_and_bot_settings_cli_commands() {
         assert_eq!(ask("bot", "rights show"), Ask::RightsShow { bot: None });
         assert_eq!(ask("bot", "rights show Shop"), Ask::RightsShow { bot: Some("Shop".into()) });
@@ -2081,6 +2124,7 @@ mod tests {
             Ask::SettingsSet {
                 bot: "Shop".into(),
                 edit: super::super::admin::BotSettingsEdit {
+                    effort: Default::default(),
                     template: Some("swarmhub-codex".into()),
                     model: Some("custom-model".into()),
                     instructions: None,

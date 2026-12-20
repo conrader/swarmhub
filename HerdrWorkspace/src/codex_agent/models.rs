@@ -1,8 +1,8 @@
-use crate::runtimes::ModelAgent;
+use crate::runtimes::{CodexEffort, EffortOptions, ModelAgent};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     io::{self, Read, Write},
     os::fd::AsRawFd,
     process::{Child, ChildStdin, ChildStdout, Command, Stdio},
@@ -19,6 +19,8 @@ const MAX_PAGES: usize = 8;
 #[derive(Deserialize, Serialize)]
 pub(crate) struct Catalog {
     pub ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub efforts: BTreeMap<String, EffortOptions>,
     pub truncated: bool,
 }
 
@@ -34,6 +36,28 @@ struct Row {
     // `model` is the CLI selection value; `id` and displayName may be aliases.
     model: String,
     hidden: bool,
+    #[serde(rename = "supportedReasoningEfforts", default)]
+    supported: Value,
+    #[serde(rename = "defaultReasoningEffort", default)]
+    default_effort: Value,
+}
+
+impl Row {
+    fn effort_options(&self) -> EffortOptions {
+        // Ignore malformed optional metadata without losing the model list from an older CLI.
+        let token = |value: &Value| CodexEffort::try_from(value.as_str()?.to_owned()).ok();
+        let mut supported_efforts = Vec::new();
+        for entry in self.supported.as_array().into_iter().flatten() {
+            if let Some(level) = token(entry.get("reasoningEffort").unwrap_or(entry))
+                && !supported_efforts.contains(&level)
+            {
+                supported_efforts.push(level);
+            }
+        }
+        let default_effort = token(&self.default_effort)
+            .filter(|level| supported_efforts.is_empty() || supported_efforts.contains(level));
+        EffortOptions { supported_efforts, default_effort }
+    }
 }
 
 pub(super) struct AppServer {
@@ -250,6 +274,7 @@ pub(super) fn account(command: Command) -> io::Result<crate::runtime_account::Ac
 pub(super) fn discover(command: Command) -> io::Result<Catalog> {
     let mut server = initialized(command)?;
     let mut ids = Vec::new();
+    let mut efforts = BTreeMap::new();
     let mut seen = BTreeSet::new();
     let mut cursors = BTreeSet::new();
     let mut cursor: Option<String> = None;
@@ -267,6 +292,10 @@ pub(super) fn discover(command: Command) -> io::Result<Catalog> {
                 && ModelAgent::Codex.accepts(&row.model)
                 && seen.insert(row.model.clone())
             {
+                let options = row.effort_options();
+                if options != EffortOptions::default() {
+                    efforts.insert(row.model.clone(), options);
+                }
                 ids.push(row.model);
             }
         }
@@ -274,6 +303,7 @@ pub(super) fn discover(command: Command) -> io::Result<Catalog> {
             None => {
                 return Ok(Catalog {
                     ids,
+                    efforts,
                     truncated: false,
                 });
             }
@@ -287,6 +317,27 @@ pub(super) fn discover(command: Command) -> io::Result<Catalog> {
     }
     Ok(Catalog {
         ids,
+        efforts,
         truncated: true,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn codex_effort_options_keep_model_order_and_safe_future_values() {
+        let page: Page = serde_json::from_value(json!({"data":[
+            {"model":"a","hidden":false,"defaultReasoningEffort":"medium","supportedReasoningEfforts":[
+                {"reasoningEffort":"medium","description":"Balanced"},
+                {"reasoningEffort":"persistent"},{"reasoningEffort":"future-v2"},
+                {"reasoningEffort":"medium"},{"reasoningEffort":"bad value"}]},
+            {"model":"b","hidden":false}
+        ]})).unwrap();
+        assert_eq!(serde_json::to_value(page.data[0].effort_options()).unwrap(), json!({
+            "supported_efforts":["medium","persistent","future-v2"], "default_effort":"medium"
+        }));
+        assert_eq!(page.data[1].effort_options(), EffortOptions::default());
+    }
 }

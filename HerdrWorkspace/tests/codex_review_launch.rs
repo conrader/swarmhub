@@ -14,6 +14,11 @@ fn review_exec_requires_exact_astra_selection_record_and_quota() {
            CREATE TABLE helpers(launch INTEGER, is_review INTEGER, template TEXT, model TEXT);
            CREATE TABLE bot_state(key TEXT, value TEXT);
            CREATE TABLE codex_quota(reading TEXT);
+           CREATE TABLE IF NOT EXISTS structured_launches(launch_key TEXT,turn_transport TEXT);
+           INSERT INTO bot_state VALUES
+             ('review_helper:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa','1'),
+             ('review_check:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa','fingerprint'),
+             ('review_dir:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa','/review');
            INSERT INTO journal VALUES(1,'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa','pending','codex',
              '{"harness":"Codex","model":"gpt-6.3-astra","model_id":"gpt-6.3-astra"}');
            INSERT INTO helpers VALUES(1,1,'codex','gpt-6.3-astra');"#;
@@ -29,6 +34,7 @@ fn review_exec_requires_exact_astra_selection_record_and_quota() {
             .env("PATH", "/usr/bin:/bin")
             .env("SWARMHUB_CODEX_BIN", &recorder)
             .env("SWARMHUB_CODEX_STREAM", "off")
+            .env("SWARMHUB_EFFORT", "persistent")
             .env("SWARMHUB_JOURNAL", &journal)
             .env("SWARMHUB_LAUNCH_KEY", "a".repeat(32))
             .arg("run-codex");
@@ -45,6 +51,8 @@ fn review_exec_requires_exact_astra_selection_record_and_quota() {
         if let Some(model) = expected {
             let recorded = fs::read_to_string(&args).unwrap();
             assert_eq!(recorded.lines().filter(|s| *s == "--model").count(), 1);
+            assert_eq!(recorded.matches("model_reasoning_effort=").count(), 1);
+            assert!(recorded.contains("-c\nmodel_reasoning_effort=\"persistent\"\n"));
             if model == "gpt-6.3-astra" {
                 assert!(recorded.contains(bridge.to_str().unwrap()), "{recorded}");
                 assert!(!recorded.contains(pinned.to_str().unwrap()));
@@ -69,6 +77,7 @@ fn review_exec_requires_exact_astra_selection_record_and_quota() {
     launch(astra, &["-m", "gpt-6.2-sol"], None);
     for change in [
         "INSERT INTO bot_state VALUES('quota_out:Codex','9999999999999')",
+        "DELETE FROM bot_state WHERE key LIKE 'review_%'",
         "UPDATE helpers SET model='gpt-6.2-sol'",
         "UPDATE journal SET launch_template='other'",
         "UPDATE journal SET launch_runtime=json_set(launch_runtime,'$.model_id','other')",
@@ -86,7 +95,10 @@ fn review_exec_requires_exact_astra_selection_record_and_quota() {
         .unwrap();
         db.execute_batch(fixture).unwrap();
     }
-    db.execute_batch("UPDATE helpers SET is_review=0,model='gpt-6.2-sol'")
+    db.execute_batch("DELETE FROM bot_state; UPDATE helpers SET is_review=0,model='gpt-6.2-sol'")
         .unwrap();
     launch(sol, &[], Some("gpt-6.2-sol"));
+    db.execute_batch("DELETE FROM helpers").unwrap();
+    launch(sol, &[], Some("gpt-6.2-sol"));
+    assert!(!root.path().join(".codex/config.toml").exists());
 }

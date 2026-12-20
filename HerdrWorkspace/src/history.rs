@@ -1918,6 +1918,7 @@ pub(crate) fn migrations() -> &'static [&'static str] {
         include_str!("migrate-dispatch-telemetry.sql"),
         include_str!("migrate-bot-episodic-memory.sql"),
         include_str!("migrate-messenger-integration.sql"),
+        include_str!("migrate-codex-reasoning-effort.sql"),
     ]
 }
 
@@ -2109,7 +2110,7 @@ pub(crate) fn migrate(
             } else {
                 db.execute_batch(script)?;
             }
-        } else if matches!(target, 139 | 140 | 148 | 149 | 151 | 169) {
+        } else if matches!(target, 139 | 140 | 148 | 149 | 151 | 169 | 174) {
             // A historical migration may be replayed and reset user_version while keeping newer columns.
             let mut sql = String::new();
             for line in script.lines() {

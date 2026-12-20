@@ -658,7 +658,17 @@ fn parse_tool_call(name: &str, args: &Value) -> Result<Action, String> {
                     Some(crate::bot_agent_settings::ContextRotationValue::Tokens(tokens))
                 }
             };
+            let effort = |key: &str| match args.get(key) {
+                None => Ok(None),
+                Some(Value::Null) => Ok(Some(None)),
+                Some(Value::String(level)) => crate::bot_agent_settings::EffortPatch::level(level).map(Some),
+                _ => Err(format!("Argument `{key}` must be a string or null.")),
+            };
             let edit = super::admin::BotSettingsEdit {
+                effort: crate::bot_agent_settings::EffortPatch {
+                    reasoning_effort: effort("reasoning_effort")?,
+                    helper_reasoning_effort: effort("helper_reasoning_effort")?,
+                },
                 template: opt_text("template")?,
                 model: opt_text("model")?,
                 instructions: opt_text("instructions")?,
@@ -1653,7 +1663,7 @@ fn tool_definitions_for(
         },
         {
             "name": "bot_settings_show",
-            "description": "Inspect a bot's row settings (template, model, sleeping, messaging, initiative, notifications, fallback), agent settings (autonomy, auto_mode, review_every_tool, document_read_only, context_rotation_tokens, helper_model, command_reviewer), and effective policy. Main bot can inspect any bot; non-main bots can only inspect themselves.",
+            "description": "Inspect a bot's row settings (template, model, sleeping, messaging, initiative, notifications, fallback), agent settings (autonomy, auto_mode, review_every_tool, document_read_only, context_rotation_tokens, reasoning_effort, helper_reasoning_effort, helper_model, command_reviewer), and effective policy. Main bot can inspect any bot; non-main bots can only inspect themselves.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1664,7 +1674,7 @@ fn tool_definitions_for(
         },
         {
             "name": "bot_settings_set",
-            "description": "Main bot only: update one or more per-bot settings without overwriting unspecified fields.",
+            "description": "Update your own Codex reasoning_effort and helper_reasoning_effort. The main bot can update any setting for any bot. Omitted fields stay unchanged.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1680,6 +1690,16 @@ fn tool_definitions_for(
                     "auto_mode": { "type": "boolean", "description": "Whether Auto mode is enabled." },
                     "review_every_tool": { "type": "boolean", "description": "Whether every tool call requires review." },
                     "document_read_only": { "type": "boolean", "description": "Lock bot to read-only document access (cannot be disabled once set)." },
+                    "reasoning_effort": {
+                        "type": ["string", "null"],
+                        "pattern": "^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}$",
+                        "description": "Codex effort on the next bot launch. Choose a supported effort for the model or null to reset."
+                    },
+                    "helper_reasoning_effort": {
+                        "type": ["string", "null"],
+                        "pattern": "^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}$",
+                        "description": "Codex effort for new non-review helpers of any difficulty, including worktrees. Choose a supported effort for the model or null to reset."
+                    },
                     "context_rotation_tokens": {
                         "type": ["integer", "string", "null"],
                         "description": "Context rotation ceiling between 10000 and 150000 tokens, or null/'inherit' to inherit workspace default."
@@ -3647,7 +3667,29 @@ mod tests {
                 .clone()
         };
 
-        // Non-main denied on mutating MCP tools.
+        let effort = |arguments| call(&shop, "bot_settings_set", arguments);
+        let self_view = || {
+            let response = call(&shop, "bot_settings_show", json!({}));
+            serde_json::from_str::<Value>(response["content"][0]["text"].as_str().unwrap()).unwrap()
+        };
+        assert_eq!(effort(json!({"bot":"Shop","reasoning_effort":"ultra","helper_reasoning_effort":"persistent"}))["isError"], false);
+        for bad in [
+            json!({"bot":"Jarvis","reasoning_effort":"low"}),
+            json!({"bot":"Shop","autonomy":"full","reasoning_effort":"low"}),
+            json!({"bot":"Shop","reasoning_effort":false}),
+            json!({"bot":"Shop","helper_reasoning_effort":"low -c x"}),
+        ] {
+            assert_eq!(effort(bad)["isError"], true);
+        }
+        let saved = self_view();
+        assert_eq!(saved["agent_settings"]["reasoning_effort"], "ultra");
+        assert_eq!(saved["agent_settings"]["helper_reasoning_effort"], "persistent");
+        assert_eq!(effort(json!({"bot":"Shop","helper_reasoning_effort":null}))["isError"], false);
+        let saved = self_view();
+        assert_eq!(saved["agent_settings"]["reasoning_effort"], "ultra");
+        assert!(saved["agent_settings"]["helper_reasoning_effort"].is_null());
+
+        // Other mutations are still main-only.
         let denied = call(
             &shop,
             "bot_rights_set",

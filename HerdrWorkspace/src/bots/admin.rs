@@ -1,13 +1,13 @@
 //! Main-bot administration for per-bot settings and integration access rights/grants
 //! (Gmail, Google Drive, Google Calendar, WhatsApp).
 //!
-//! All mutations are strictly restricted to the main bot (`actor.main == true`) or the operator
-//! (`actor == None`), reuse canonical per-module validators/setters, emit non-notifying audit rows
+//! Only the main bot or operator may administer settings and rights. A bot can also change
+//! its own Codex effort settings. Updates reuse canonical validators, emit non-notifying audit rows
 //! in `bot_history`, and trigger `History::notify_changed()` in `bots::desk`.
 
 use super::{Bot, Ctx, Registration, notes};
 use crate::bot_agent_settings::{
-    self, AgentSettingsPatch, ContextRotationValue, EffectivePolicy,
+    self, AgentSettingsPatch, ContextRotationValue, EffectivePolicy, EffortPatch,
 };
 use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 
 pub(crate) const RIGHTS_MAIN_ONLY: &str =
     "Only the main bot can update bot integration rights.";
-pub(crate) const SETTINGS_MAIN_ONLY: &str = "Only the main bot can update bot settings.";
+pub(crate) const SETTINGS_MAIN_ONLY: &str = "Only the main bot can change settings beyond your own Codex reasoning effort.";
 pub(crate) const RIGHTS_READ_MAIN_ONLY: &str =
     "Only the main bot can inspect another bot's integration rights.";
 pub(crate) const SETTINGS_READ_MAIN_ONLY: &str =
@@ -26,6 +26,8 @@ pub(crate) const SETTINGS_READ_MAIN_ONLY: &str =
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct BotSettingsEdit {
+    #[serde(flatten)]
+    pub effort: EffortPatch,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub template: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -80,6 +82,10 @@ impl BotSettingsEdit {
     }
 
     pub(crate) fn is_empty(&self) -> bool {
+        self.effort == EffortPatch::default() && self.only_effort()
+    }
+
+    fn only_effort(&self) -> bool {
         !self.has_bot_row_changes() && self.agent_patch().is_empty()
     }
 }
@@ -367,6 +373,8 @@ fn render_settings_view(db: &Connection, bot: &Bot) -> rusqlite::Result<Value> {
             "review_every_tool": agent.review_every_tool,
             "document_read_only": agent.document_read_only,
             "context_rotation_tokens": agent.context_rotation_tokens,
+            "reasoning_effort": agent.reasoning_effort,
+            "helper_reasoning_effort": agent.helper_reasoning_effort,
             "helper_template": agent.choice.as_ref().map(|t| &t.template),
             "helper_model": agent.choice.as_ref().map(|t| &t.model),
             "helper_models": {
@@ -407,16 +415,13 @@ pub(crate) fn settings_show(
 }
 
 /// Patches a bot's row settings (`bots`) and/or agent settings (`bot_agent_settings`) without
-/// clobbering unspecified fields. Main bot (or operator) only.
+/// clobbering unspecified fields. Self-service edits are restricted to Codex effort.
 pub(crate) fn settings_set(
     ctx: &Ctx<'_>,
     actor: Option<&Bot>,
     bot: &str,
     edit: BotSettingsEdit,
 ) -> rusqlite::Result<Result<String, String>> {
-    if actor.is_some_and(|caller| !caller.main) {
-        return Ok(Err(SETTINGS_MAIN_ONLY.into()));
-    }
     if edit.is_empty() {
         return Ok(Err("Provide at least one setting to update.".into()));
     }
@@ -424,7 +429,18 @@ pub(crate) fn settings_set(
         Ok(b) => b,
         Err(err) => return Ok(Err(err)),
     };
+    if let Some(caller) = actor
+        && !caller.main
+        && (caller.id != target.id || !edit.only_effort())
+    {
+        return Ok(Err(SETTINGS_MAIN_ONLY.into()));
+    }
     // Validate agent settings BEFORE any DB mutation so validation failures leave zero writes.
+    if edit.effort != EffortPatch::default()
+        && let Err(reason) = edit.effort.validate(ctx.db, &target.id, edit.template.as_deref(), edit.model.as_deref())?
+    {
+        return Ok(Err(reason.into()));
+    }
     let agent_patch = edit.agent_patch();
     let validated_agent =
         match bot_agent_settings::validate_settings_patch(ctx.db, &target.id, &agent_patch)? {
@@ -453,6 +469,9 @@ pub(crate) fn settings_set(
         target
     };
     bot_agent_settings::apply_validated_settings_patch(ctx, &updated_bot, &validated_agent)?;
+    if edit.effort != EffortPatch::default() {
+        edit.effort.save(ctx.db, &updated_bot.id)?;
+    }
     let summary = serde_json::to_string(&edit).unwrap_or_else(|_| "{}".into());
     let audit = format!(
         "{} updated settings for {}: {}",

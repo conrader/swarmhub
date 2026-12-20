@@ -1106,11 +1106,7 @@ fn saved_references(
                 references.push(format!("Helper policy {difficulty:?}"));
             }
         }
-        if policy
-            .review
-            .as_ref()
-            .is_some_and(|tier| tier.template == template)
-        {
+        if policy.review_tier().is_some_and(|tier| tier.template == template) {
             references.push("Helper review policy".into());
         }
     }
