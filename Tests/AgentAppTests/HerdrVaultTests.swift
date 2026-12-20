@@ -72,3 +72,130 @@ import Testing
         }
     }
 }
+
+@Test func vaultBrowserBoxOptionsAreOptInOnly() throws {
+    var options = VaultBrowserBoxOptions()
+    #expect(!options.alsoSaveToBrowserBox)
+    #expect(options.canSubmitBrowserBoxFields)
+    // Even if URL/username are populated, turning the toggle off never produces a Browser Box login.
+    options.websiteURL = "https://example.com"
+    options.username = "ada@example.com"
+    #expect(try options.browserBoxLogin(password: "secret") == nil)
+
+    options.alsoSaveToBrowserBox = true
+    let row = try #require(try options.browserBoxLogin(password: "secret"))
+    #expect(row == .init(url: "https://example.com", username: "ada@example.com", password: "secret"))
+
+    options.username = "   "
+    #expect(!options.canSubmitBrowserBoxFields)
+    #expect(throws: BrowserBoxPasswordEntry.ValidationError.emptyUsername) {
+        _ = try options.browserBoxLogin(password: "secret")
+    }
+}
+
+@Test func browserBoxHolderResolutionMatchesWorkspaceState() {
+    let mainBot = Bot(name: "Jarvis", backend: .herdr)
+    let shopBot = Bot(name: "Shop", backend: .herdr)
+    let demoBot = Bot(name: "Demo", backend: .herdr, isDemo: true)
+    let bots = [mainBot, shopBot, demoBot]
+
+    let explicit = BrowserBoxHolderTarget.resolve(
+        holder: .bot(shopBot.id.uuidString.lowercased()),
+        bots: bots,
+        isMain: { $0.id == mainBot.id }
+    )
+    #expect(explicit == BrowserBoxHolderTarget(botID: shopBot.id, botName: "Shop"))
+
+    let nobody = BrowserBoxHolderTarget.resolve(
+        holder: .bot(nil),
+        bots: bots,
+        isMain: { $0.id == mainBot.id }
+    )
+    #expect(nobody == nil)
+
+    let fallbackMain = BrowserBoxHolderTarget.resolve(
+        holder: nil,
+        bots: bots,
+        isMain: { $0.id == mainBot.id }
+    )
+    #expect(fallbackMain == BrowserBoxHolderTarget(botID: mainBot.id, botName: "Jarvis"))
+
+    let noMain = BrowserBoxHolderTarget.resolve(
+        holder: .everyBot,
+        bots: [demoBot],
+        isMain: { _ in true }
+    )
+    #expect(noMain == nil)
+}
+
+@MainActor
+@Test func vaultBrowserBoxBridgeHandlesOptOutSuccessValidationAndPartialFailure() async {
+    let holder = BrowserBoxHolderTarget(botID: UUID(), botName: "Jarvis")
+
+    // 1. Default opt-out never calls Browser Box.
+    var vaultCalls = 0
+    var browserBoxCalls = 0
+    let optOut = await VaultBrowserBoxBridge.commit(
+        name: "API_TOKEN",
+        value: "tok-123",
+        options: VaultBrowserBoxOptions(alsoSaveToBrowserBox: false, websiteURL: "https://example.com", username: "ada"),
+        browserBoxHolder: holder,
+        saveVault: { _, _ in vaultCalls += 1 },
+        saveBrowserBox: { _, _ in browserBoxCalls += 1; return 1 }
+    )
+    #expect(optOut == .saved)
+    #expect(vaultCalls == 1 && browserBoxCalls == 0)
+
+    // 2. Opt-in with invalid URL fails fast before touching Vault or Browser Box.
+    vaultCalls = 0; browserBoxCalls = 0
+    let invalid = await VaultBrowserBoxBridge.commit(
+        name: "SITE_PW",
+        value: "pw-123",
+        options: VaultBrowserBoxOptions(alsoSaveToBrowserBox: true, websiteURL: "ftp://bad.test", username: "ada"),
+        browserBoxHolder: holder,
+        saveVault: { _, _ in vaultCalls += 1 },
+        saveBrowserBox: { _, _ in browserBoxCalls += 1; return 1 }
+    )
+    #expect(invalid == .vaultFailed(BrowserBoxPasswordEntry.ValidationError.invalidURL.localizedDescription))
+    #expect(vaultCalls == 0 && browserBoxCalls == 0)
+
+    // 3. Opt-in happy path saves both Vault and Browser Box with normalized login.
+    var savedVaultPair: (String, String)?
+    var savedBoxPair: (UUID, ChromePasswordExport.Row)?
+    let bothOK = await VaultBrowserBoxBridge.commit(
+        name: "PORTAL_PW",
+        value: "pw-456",
+        options: VaultBrowserBoxOptions(alsoSaveToBrowserBox: true, websiteURL: "portal.example.com", username: " ada@example.com "),
+        browserBoxHolder: holder,
+        saveVault: { name, value in savedVaultPair = (name, value) },
+        saveBrowserBox: { botID, row in savedBoxPair = (botID, row); return 1 }
+    )
+    #expect(bothOK == .saved)
+    #expect(savedVaultPair?.0 == "PORTAL_PW" && savedVaultPair?.1 == "pw-456")
+    #expect(savedBoxPair?.0 == holder.botID)
+    #expect(savedBoxPair?.1 == .init(url: "https://portal.example.com", username: "ada@example.com", password: "pw-456"))
+
+    // 4. Vault failure stops before Browser Box save.
+    browserBoxCalls = 0
+    let vaultErr = await VaultBrowserBoxBridge.commit(
+        name: "PORTAL_PW",
+        value: "pw-456",
+        options: VaultBrowserBoxOptions(alsoSaveToBrowserBox: true, websiteURL: "https://portal.example.com", username: "ada"),
+        browserBoxHolder: holder,
+        saveVault: { _, _ in throw HerdrClient.Failure.http(500, "Vault unavailable") },
+        saveBrowserBox: { _, _ in browserBoxCalls += 1; return 1 }
+    )
+    #expect(vaultErr == .vaultFailed("Vault unavailable"))
+    #expect(browserBoxCalls == 0)
+
+    // 5. Partial failure: Vault succeeds, Browser Box fails -> surfaces partial failure clearly.
+    let partial = await VaultBrowserBoxBridge.commit(
+        name: "PORTAL_PW",
+        value: "pw-456",
+        options: VaultBrowserBoxOptions(alsoSaveToBrowserBox: true, websiteURL: "https://portal.example.com", username: "ada"),
+        browserBoxHolder: holder,
+        saveVault: { _, _ in },
+        saveBrowserBox: { _, _ in throw HerdrClient.Failure.http(409, "The browser box is off on this server.") }
+    )
+    #expect(partial == .browserBoxFailed(vaultSecretName: "PORTAL_PW", reason: "The browser box is off on this server."))
+}

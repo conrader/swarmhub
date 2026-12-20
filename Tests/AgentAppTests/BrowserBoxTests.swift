@@ -283,6 +283,77 @@ empty,https://empty.test/,someone,,
     #expect(rows.count == 1)
 }
 
+@Test func singlePasswordEntryValidatesAndNormalizesInputs() throws {
+    let exact = try BrowserBoxPasswordEntry.validatedRow(
+        url: "  https://app.example.com/login  ",
+        username: "  ada@example.com  ",
+        password: "  s3cret pw  "
+    )
+    #expect(exact == .init(url: "https://app.example.com/login", username: "ada@example.com", password: "  s3cret pw  "))
+
+    let bareHost = try BrowserBoxPasswordEntry.validatedRow(
+        url: "example.com/signin",
+        username: "ada",
+        password: "pw"
+    )
+    #expect(bareHost.url == "https://example.com/signin")
+
+    let local = try BrowserBoxPasswordEntry.validatedRow(
+        url: "http://localhost:3000/login",
+        username: "dev",
+        password: "pw"
+    )
+    #expect(local.url == "http://localhost:3000/login")
+
+    #expect(throws: BrowserBoxPasswordEntry.ValidationError.emptyURL) {
+        try BrowserBoxPasswordEntry.validatedRow(url: "   ", username: "ada", password: "pw")
+    }
+    for badURL in ["ftp://example.com/", "javascript:alert(1)", "mailto:a@example.com", "https://", "not a url", "localhost-only"] {
+        #expect(throws: BrowserBoxPasswordEntry.ValidationError.invalidURL) {
+            try BrowserBoxPasswordEntry.validatedRow(url: badURL, username: "ada", password: "pw")
+        }
+    }
+    #expect(throws: BrowserBoxPasswordEntry.ValidationError.emptyUsername) {
+        try BrowserBoxPasswordEntry.validatedRow(url: "https://example.com", username: " \n ", password: "pw")
+    }
+    #expect(throws: BrowserBoxPasswordEntry.ValidationError.emptyPassword) {
+        try BrowserBoxPasswordEntry.validatedRow(url: "https://example.com", username: "ada", password: "")
+    }
+    #expect(throws: BrowserBoxPasswordEntry.ValidationError.urlTooLong) {
+        try BrowserBoxPasswordEntry.validatedRow(url: "https://example.com/" + String(repeating: "a", count: 2048), username: "ada", password: "pw")
+    }
+    #expect(throws: BrowserBoxPasswordEntry.ValidationError.usernameTooLong) {
+        try BrowserBoxPasswordEntry.validatedRow(url: "https://example.com", username: String(repeating: "u", count: 1025), password: "pw")
+    }
+    #expect(throws: BrowserBoxPasswordEntry.ValidationError.passwordTooLong) {
+        try BrowserBoxPasswordEntry.validatedRow(url: "https://example.com", username: "ada", password: String(repeating: "p", count: 4097))
+    }
+}
+
+@Test func singlePasswordSaveEncodesExpectedPayloadAndHandlesRunningState() async throws {
+    let row = try BrowserBoxPasswordEntry.validatedRow(
+        url: "example.com",
+        username: "alice@example.com",
+        password: "S3cret-password!"
+    )
+    let encoded = try ChromePasswordExport.loginsRequestBody([row])
+    let parsed = try #require(JSONSerialization.jsonObject(with: encoded) as? [String: [[String: String]]])
+    #expect(parsed == ["logins": [["url": "https://example.com", "username": "alice@example.com", "password": "S3cret-password!"]]])
+
+    let (c, host) = client { request -> (Int, Any) in
+        if request.url?.path == botPath + "/passwords" {
+            return (200, ["imported": 1, "added": 1, "updated": 0, "state": "running"] as [String: Any])
+        }
+        return (404, Data())
+    }
+    #expect(try await c.importBrowserPasswords(bot: bot, logins: [row]) == 1)
+    let sent = try #require(MockHTTPProtocol.recorded(host).first)
+    #expect(sent.httpMethod == "POST")
+    #expect(sent.url?.path == botPath + "/passwords")
+    let logins = try #require(json(sent)["logins"] as? [[String: String]])
+    #expect(logins == [["url": "https://example.com", "username": "alice@example.com", "password": "S3cret-password!"]])
+}
+
 // MARK: Browser Box files
 
 @Test func browserBoxFilesClientRoundTripAndEncoding() async throws {

@@ -287,6 +287,94 @@ enum ChromePasswordExport {
     static func sendable(_ rows: [Row]) -> [Row] {
         rows.filter { $0.url.utf8.count <= 2048 && $0.username.utf8.count <= 1024 && (1...4096).contains($0.password.utf8.count) }
     }
+
+    /// Encodes `rows` into the JSON body expected by `POST /api/browser-boxes/{bot}/passwords`.
+    static func loginsRequestBody(_ rows: some Sequence<Row>) throws -> Data {
+        try JSONSerialization.data(withJSONObject: [
+            "logins": rows.map { ["url": $0.url, "username": $0.username, "password": $0.password] }
+        ])
+    }
+}
+
+/// Validation and payload construction for manually saving a single login into Browser Box Chrome.
+enum BrowserBoxPasswordEntry {
+    enum ValidationError: LocalizedError, Equatable {
+        case emptyURL
+        case invalidURL
+        case urlTooLong
+        case emptyUsername
+        case usernameTooLong
+        case emptyPassword
+        case passwordTooLong
+
+        var errorDescription: String? {
+            switch self {
+            case .emptyURL: "Enter a website URL (e.g. https://example.com)."
+            case .invalidURL: "Enter a valid http:// or https:// website URL."
+            case .urlTooLong: "Website URL is too long (max 2,048 bytes)."
+            case .emptyUsername: "Enter a username or email."
+            case .usernameTooLong: "Username is too long (max 1,024 bytes)."
+            case .emptyPassword: "Enter a password."
+            case .passwordTooLong: "Password is too long (max 4,096 bytes)."
+            }
+        }
+    }
+
+    /// Normalizes and validates a website URL for Chrome's `Login Data` (`http://` or `https://` with non-empty host).
+    static func normalizedURL(_ raw: String) throws -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { throw ValidationError.emptyURL }
+        guard trimmed.rangeOfCharacter(from: .whitespacesAndNewlines) == nil else {
+            throw ValidationError.invalidURL
+        }
+        let hasExplicitScheme = trimmed.contains("://")
+        let candidate: String
+        if hasExplicitScheme {
+            candidate = trimmed
+        } else if let colon = trimmed.firstIndex(of: ":"),
+                  !trimmed[..<colon].contains("."),
+                  !trimmed[..<colon].contains("/") {
+            // Reject non-authority schemes (e.g. "mailto:a@b", "javascript:...", "http:foo"),
+            // while still accepting "localhost:3000" / "localhost:3000/login".
+            let hostPart = trimmed[..<colon].lowercased()
+            let afterColon = trimmed[trimmed.index(after: colon)...]
+            let portDigits = afterColon.prefix(while: { $0.isNumber })
+            if hostPart == "localhost", !portDigits.isEmpty,
+               portDigits.endIndex == afterColon.endIndex || afterColon[portDigits.endIndex] == "/" {
+                candidate = "https://\(trimmed)"
+            } else {
+                throw ValidationError.invalidURL
+            }
+        } else {
+            candidate = "https://\(trimmed)"
+        }
+        guard let components = URLComponents(string: candidate),
+              let scheme = components.scheme?.lowercased(),
+              scheme == "http" || scheme == "https",
+              let host = components.host, !host.isEmpty else {
+            throw ValidationError.invalidURL
+        }
+        if !hasExplicitScheme {
+            let loweredHost = host.lowercased()
+            guard loweredHost == "localhost"
+                    || (loweredHost.contains(".") && !loweredHost.hasPrefix(".") && !loweredHost.hasSuffix(".")) else {
+                throw ValidationError.invalidURL
+            }
+        }
+        guard candidate.utf8.count <= 2048 else { throw ValidationError.urlTooLong }
+        return candidate
+    }
+
+    /// Validates a single website login entry before sending to `POST /api/browser-boxes/{bot}/passwords`.
+    static func validatedRow(url: String, username: String, password: String) throws -> ChromePasswordExport.Row {
+        let cleanURL = try normalizedURL(url)
+        let cleanUsername = username.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanUsername.isEmpty else { throw ValidationError.emptyUsername }
+        guard cleanUsername.utf8.count <= 1024 else { throw ValidationError.usernameTooLong }
+        guard !password.isEmpty else { throw ValidationError.emptyPassword }
+        guard password.utf8.count <= 4096 else { throw ValidationError.passwordTooLong }
+        return ChromePasswordExport.Row(url: cleanURL, username: cleanUsername, password: password)
+    }
 }
 
 extension HerdrClient {
@@ -343,15 +431,16 @@ extension HerdrClient {
         return BrowserBoxState(server: answer.state ?? "stopped")
     }
 
-    /// Writes the chosen logins into the box's Chrome. The server stops the box for it (starting it once first when
-    /// its profile is new), so this can take minutes. Sent in parts of at most `maxPerRequest`; returns how many it took.
+    /// Writes the chosen logins into the box's Chrome. The server stops the box briefly to write safely (starting it
+    /// once first when its profile is new, and restarting it afterwards if it was running), so this can take minutes.
+    /// Sent in parts of at most `maxPerRequest`; returns how many it took.
     func importBrowserPasswords(bot: UUID, logins: [ChromePasswordExport.Row]) async throws -> Int {
         struct Imported: Decodable { let imported: Int? }
         var total = 0
         let rows = ChromePasswordExport.sendable(logins)
         for start in stride(from: 0, to: rows.count, by: ChromePasswordExport.maxPerRequest) {
             let part = rows[start..<min(rows.count, start + ChromePasswordExport.maxPerRequest)]
-            let body = try JSONSerialization.data(withJSONObject: ["logins": part.map { ["url": $0.url, "username": $0.username, "password": $0.password] }])
+            let body = try ChromePasswordExport.loginsRequestBody(part)
             let answer: Imported = try await boxCall(request(boxPath(bot, "/passwords"), method: "POST", body: body, timeout: BrowserBox.startSeconds),
                                                      missing: .importUnsupported)
             total += answer.imported ?? part.count

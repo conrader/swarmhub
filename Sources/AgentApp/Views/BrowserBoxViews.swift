@@ -1789,6 +1789,7 @@ private struct BrowserBoxContentBody: View {
     private var chromeMode: Bool { model.chromeMode }
     @StateObject private var serverSwitch = BrowserBoxSwitch()
     @State private var importing: PasswordImport?
+    @State private var showAddPasswordSheet = false
     @State private var showKeysSheet = false
     @State private var showIPhoneSignInSheet = false
     @State private var importProblem: String?
@@ -1862,6 +1863,9 @@ private struct BrowserBoxContentBody: View {
         .onDisappear { model.detach() }
         .sheet(item: $importing) { job in
             PasswordImportSheet(job: job, botName: botName, model: model) { importing = nil }
+        }
+        .sheet(isPresented: $showAddPasswordSheet) {
+            BrowserBoxAddPasswordSheet(botName: botName, model: model) { showAddPasswordSheet = false }
         }
         .sheet(isPresented: $showKeysSheet) {
             BrowserBoxKeysSheet(botName: botName, model: model) { showKeysSheet = false }
@@ -1953,6 +1957,19 @@ private struct BrowserBoxContentBody: View {
                 }
                 HStack(spacing: 8) {
                     Button {
+                        showAddPasswordSheet = true
+                    } label: {
+                        Label("Add password…", systemImage: "plus.circle")
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.appleSecondary)
+                    .controlSize(.small)
+                    .disabled(state == nil || model.busy != nil)
+                    .help("Save a login directly into Browser Box Chrome")
+                    .accessibilityLabel("Add password…")
+                    .accessibilityIdentifier("browserBox.addPassword")
+
+                    Button {
                         choosePasswordsFile()
                     } label: {
                         Label("Import passwords…", systemImage: "key")
@@ -1963,7 +1980,8 @@ private struct BrowserBoxContentBody: View {
                     .disabled(state == nil || model.busy != nil)
                     .help("Import passwords from Chrome export…")
                     .accessibilityLabel("Import passwords from Chrome export…")
-
+                }
+                HStack(spacing: 8) {
                     Button {
                         showKeysSheet = true
                     } label: {
@@ -2026,6 +2044,18 @@ private struct BrowserBoxContentBody: View {
                         .help("Authenticate a passkey prompt in Browser Box using your iPhone over Bluetooth")
                         .accessibilityIdentifier("browserBox.signInWithIPhone")
                     }
+                    Button {
+                        showAddPasswordSheet = true
+                    } label: {
+                        Label("Add password…", systemImage: "plus.circle")
+                    }
+                    .buttonStyle(.appleSecondary)
+                    .controlSize(.small)
+                    .disabled(state == nil || model.busy != nil)
+                    .help("Save a login directly into Browser Box Chrome")
+                    .accessibilityLabel("Add password…")
+                    .accessibilityIdentifier("browserBox.addPassword")
+
                     Button {
                         choosePasswordsFile()
                     } label: {
@@ -2576,6 +2606,167 @@ struct PasswordImportSheet: View {
             defer { running = false }
             do { imported = try await model.importPasswords(rows) }
             catch { failure = error.localizedDescription }
+        }
+    }
+}
+
+// MARK: Add single password directly into Browser Box Chrome
+
+struct BrowserBoxAddPasswordSheet: View {
+    let botName: String
+    @ObservedObject var model: BrowserBoxModel
+    let close: () -> Void
+
+    @State private var url = ""
+    @State private var username = ""
+    @State private var password = ""
+    @State private var saving = false
+    @State private var saved = false
+    @State private var failure: String?
+    @FocusState private var focusedField: Field?
+
+    private enum Field { case url, username, password }
+
+    private var canSubmit: Bool {
+        !url.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && !username.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && !password.isEmpty
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("Add password to \(botName)’s browser").font(.headline)
+            if saved {
+                savedView
+            } else {
+                formView
+            }
+        }
+        .padding(20)
+        .frame(width: 440)
+        .fixedSize(horizontal: false, vertical: true)
+        .interactiveDismissDisabled(saving)
+        .onAppear { focusedField = .url }
+        .onDisappear { password = "" }
+    }
+
+    @ViewBuilder private var formView: some View {
+        Text("Saved directly into Browser Box Chrome’s profile and masked from bot output. If Chrome is running, Browser Box restarts briefly to write it safely.")
+            .font(.callout)
+            .foregroundStyle(.secondary)
+            .fixedSize(horizontal: false, vertical: true)
+
+        VStack(alignment: .leading, spacing: 10) {
+            VStack(alignment: .leading, spacing: 4) {
+                Text("Website URL").font(.caption.weight(.medium)).foregroundStyle(.secondary)
+                TextField("https://example.com", text: $url)
+                    .textFieldStyle(.roundedBorder)
+                    .focused($focusedField, equals: .url)
+                    .disabled(saving)
+            }
+            VStack(alignment: .leading, spacing: 4) {
+                Text("Username / Email").font(.caption.weight(.medium)).foregroundStyle(.secondary)
+                TextField("name@example.com", text: $username)
+                    .textFieldStyle(.roundedBorder)
+                    .focused($focusedField, equals: .username)
+                    .disabled(saving)
+            }
+            VStack(alignment: .leading, spacing: 4) {
+                Text("Password").font(.caption.weight(.medium)).foregroundStyle(.secondary)
+                SecureField("Password", text: $password)
+                    .textFieldStyle(.roundedBorder)
+                    .focused($focusedField, equals: .password)
+                    .disabled(saving)
+            }
+        }
+
+        if let failure {
+            Label(failure, systemImage: "exclamationmark.circle.fill")
+                .font(.caption)
+                .foregroundStyle(.red)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+
+        HStack(spacing: 8) {
+            if saving {
+                ProgressView().controlSize(.small)
+                Text("Saving password into Chrome…")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            Spacer()
+            Button("Cancel", role: .cancel) {
+                password = ""
+                close()
+            }
+            .buttonStyle(.appleSecondary)
+            .keyboardShortcut(.cancelAction)
+            .disabled(saving)
+
+            Button("Save password") {
+                submit()
+            }
+            .buttonStyle(.appleProminent)
+            .keyboardShortcut(.defaultAction)
+            .disabled(saving || !canSubmit)
+        }
+    }
+
+    @ViewBuilder private var savedView: some View {
+        HStack(alignment: .top, spacing: 10) {
+            Image(systemName: "checkmark.circle.fill")
+                .font(.title3)
+                .foregroundStyle(AppColor.good)
+            VStack(alignment: .leading, spacing: 4) {
+                Text("Password saved to Browser Box Chrome.")
+                    .font(.callout.weight(.medium))
+                Text("The login is stored directly in \(botName)’s Chrome profile and masked from bot output.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        HStack {
+            Spacer()
+            Button("Add another") {
+                url = ""
+                username = ""
+                password = ""
+                failure = nil
+                saved = false
+                focusedField = .url
+            }
+            .buttonStyle(.appleSecondary)
+
+            Button("Done") {
+                password = ""
+                close()
+            }
+            .buttonStyle(.appleProminent)
+            .keyboardShortcut(.defaultAction)
+        }
+    }
+
+    private func submit() {
+        guard !saving else { return }
+        let row: ChromePasswordExport.Row
+        do {
+            row = try BrowserBoxPasswordEntry.validatedRow(url: url, username: username, password: password)
+        } catch {
+            failure = error.localizedDescription
+            return
+        }
+        saving = true
+        failure = nil
+        Task {
+            defer { saving = false }
+            do {
+                _ = try await model.importPasswords([row])
+                password = ""
+                saved = true
+            } catch {
+                failure = error.localizedDescription
+            }
         }
     }
 }

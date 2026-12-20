@@ -1735,10 +1735,11 @@ impl Boxes {
         Ok((stdin, stdout, tool))
     }
 
-    /// Writes saved passwords into the bot's Chrome profile while its box is stopped: the box stops
-    /// first and stays stopped. A profile Chrome has never opened has no password database yet, so
-    /// the box is started once and stopped again first. The logins reach the one-off import container
-    /// on its stdin only; they are not logged, recorded or kept.
+    /// Writes saved passwords into the bot's Chrome profile while its box is stopped. If the box was
+    /// running before the import, it is cleanly started back up once the import succeeds; otherwise it
+    /// stays stopped. A profile Chrome has never opened has no password database yet, so the box is
+    /// started once and stopped again first. The logins reach the one-off import container on its
+    /// stdin only; they are not logged, recorded or kept.
     pub(crate) async fn import_logins(
         self: &Arc<Self>,
         data: &Path,
@@ -1751,15 +1752,19 @@ impl Boxes {
         }
         self.check_present(bot)?;
         let input = serde_json::to_vec(&serde_json::json!({ "logins": logins })).map_err(|e| e.to_string())?;
+        let mut was_running = false;
         for first in [true, false] {
             {
-                let _held = self.lock_lifecycle_and_bot(data, bot).await?;
+                let held = self.lock_lifecycle_and_bot(data, bot).await?;
                 if !enabled(data) {
                     return Err(OFF.into());
                 }
                 self.check_present(bot)?;
                 if self.active_handoff_or_release(data, bot)?.is_some() {
                     return Err("Hand Browser Box back before importing passwords. The import stops Chrome.".into());
+                }
+                if first {
+                    was_running = self.running.lock().unwrap().contains_key(bot);
                 }
                 self.stop_on_binding(data, bot, false, None).await?;
                 let runtime = configured_runtime(&self.folders(), &settings(data)).await?;
@@ -1774,8 +1779,19 @@ impl Boxes {
                             // From now on these passwords are masked in what the bot's browser tool answers.
                             secrets::remember(data, bot, logins.iter().map(|login| login.password.as_str()))
                                 .map_err(|why| format!("The passwords were written, but SwarmHub could not record them to keep them from the bot: {why}"))?;
-                            return serde_json::from_str(out.trim())
-                                .map_err(|_| "The password import gave no answer.".to_string());
+                            let imported: Imported = serde_json::from_str(out.trim())
+                                .map_err(|_| "The password import gave no answer.".to_string())?;
+                            if was_running {
+                                let (this, data, bot) = (self.clone(), data.to_path_buf(), bot.to_string());
+                                tokio::spawn(async move {
+                                    let _held = held;
+                                    this.start_locked(&data, &bot).await
+                                })
+                                .await
+                                .map_err(|_| "The passwords were saved, but Browser Box restart was interrupted.".to_string())?
+                                .map_err(|why| format!("The passwords were saved, but Browser Box could not restart: {why}"))?;
+                            }
+                            return Ok(imported);
                         }
                         Err(why) if why == "NO_PROFILE" => {}
                         Err(why) => return Err(why),
@@ -3586,7 +3602,7 @@ exec python3 -S '{fixture}' "$@"
     }
 
     #[tokio::test]
-    async fn import_stops_a_running_box_first() {
+    async fn import_stops_a_running_box_and_restarts_it_after_success() {
         let dir = tempfile::tempdir().unwrap();
         let f = fake(true, &import_answer(dir.path(), "printf '{\"added\":0,\"updated\":1}\\n'; exit 0")).await;
         f.boxes.ensure(&f.data(), "ana").await.unwrap();
@@ -3594,9 +3610,30 @@ exec python3 -S '{fixture}' "$@"
         let done = f.boxes.import_logins(&f.data(), "ana", &sample()).await.unwrap();
         assert_eq!(done, Imported { added: 0, updated: 1 });
         let log = f.log()[before..].to_vec();
+        let owner = f.owner("ana");
         let run = position(&log, "run --rm -i ");
         assert!(log[..run].iter().any(|l| l.starts_with("rm ") || l.starts_with("stop ")), "{log:#?}");
-        // Exactly one import and no second start.
+        // Because the box was running beforehand, it starts back up after the import succeeds.
+        assert!(
+            log[run + 1..].iter().any(|l| l.starts_with(&format!("create --name {} ", owner.box_name()))),
+            "{log:#?}"
+        );
+        assert_eq!(f.boxes.state(&f.data(), "ana"), "running");
+    }
+
+    #[tokio::test]
+    async fn import_keeps_a_stopped_box_stopped_when_profile_exists() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = fake(true, &import_answer(dir.path(), "printf '{\"added\":1,\"updated\":0}\\n'; exit 0")).await;
+        f.boxes.ensure(&f.data(), "ana").await.unwrap();
+        f.boxes.stop(&f.data(), "ana", false).await.unwrap();
+        assert_eq!(f.boxes.state(&f.data(), "ana"), "stopped");
+        let before = f.log().len();
+        let done = f.boxes.import_logins(&f.data(), "ana", &sample()).await.unwrap();
+        assert_eq!(done, Imported { added: 1, updated: 0 });
+        let log = f.log()[before..].to_vec();
+        assert!(log.iter().any(|l| l.starts_with("run --rm -i ")), "{log:#?}");
+        // Stopped beforehand: stays stopped (no restart).
         assert!(!log.iter().any(|l| l.starts_with("create --name")), "{log:#?}");
         assert_eq!(f.boxes.state(&f.data(), "ana"), "stopped");
     }
@@ -3608,6 +3645,7 @@ exec python3 -S '{fixture}' "$@"
         f.boxes.ensure(&f.data(), "ana").await.unwrap();
         let err = f.boxes.import_logins(&f.data(), "ana", &sample()).await.unwrap_err();
         assert_eq!(err, "Could not write the passwords: disk full");
+        assert_eq!(f.boxes.state(&f.data(), "ana"), "stopped");
         let off = fake(false, "").await;
         assert_eq!(off.boxes.import_logins(&off.data(), "ana", &sample()).await.unwrap_err(), OFF);
         assert!(off.log().is_empty());

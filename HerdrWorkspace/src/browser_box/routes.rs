@@ -373,7 +373,7 @@ async fn import_passwords(
             "imported": done.added + done.updated,
             "added": done.added,
             "updated": done.updated,
-            "state": "stopped",
+            "state": super::state(&w, &bot),
         }))
         .into_response(),
         Err(why) => (StatusCode::CONFLICT, Json(json!({"error":why}))).into_response(),

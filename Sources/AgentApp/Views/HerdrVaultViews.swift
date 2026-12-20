@@ -378,13 +378,28 @@ struct HerdrVaultSettings: View {
             error = nil
             grantQuery = ""
             bulkRevokeTarget = nil
-            if let server { await refresh(server) }
+            if let server {
+                async let vaultLoad: Void = refresh(server)
+                async let holderLoad: Void = store.refreshBrowserBoxHolder(on: server)
+                _ = await (vaultLoad, holderLoad)
+            }
         }
         .sheet(item: $edit) { edit in
             if let server {
                 switch edit {
                 case .add:
-                    HerdrVaultEntrySheet(title: "Add secret", action: "Save", name: "", enterValue: true) { name, value in
+                    HerdrVaultEntrySheet(
+                        title: "Add secret",
+                        action: "Save",
+                        name: "",
+                        enterValue: true,
+                        browserBoxHolder: browserBoxHolder(for: server),
+                        saveBrowserBox: { botID, login in
+                            guard self.server == server else { throw HerdrClient.Failure.invalidURL }
+                            let client = try store.herdrClient(for: server)
+                            return try await client.importBrowserPasswords(bot: botID, logins: [login])
+                        }
+                    ) { name, value in
                         try await mutate(server) { try await $0.vaultAdd(name: name, value: value) }
                     }
                 case .rename(let entry):
@@ -447,6 +462,119 @@ struct HerdrVaultSettings: View {
         try await action(store.herdrClient(for: workspace))
         await refresh(workspace)
     }
+
+    private func browserBoxHolder(for workspace: HerdrServer) -> BrowserBoxHolderTarget? {
+        BrowserBoxHolderTarget.resolve(
+            holder: store.browserBoxBots[workspace.id],
+            bots: store.herdrBots(on: workspace),
+            isMain: { store.createsHerdrBots($0) }
+        )
+    }
+}
+
+/// Identifies the bot holding a workspace's Browser Box so Vault secret entry can optionally bridge a login to it.
+struct BrowserBoxHolderTarget: Equatable, Sendable {
+    let botID: UUID
+    let botName: String
+
+    static func resolve(
+        holder: BrowserBoxHolder?,
+        bots: [Bot],
+        isMain: (Bot) -> Bool
+    ) -> BrowserBoxHolderTarget? {
+        let liveBots = bots.filter { $0.backend == .herdr && $0.sampleProfile == nil && !$0.isReadOnlyArchive && !$0.isDemo }
+        switch holder {
+        case .bot(let id?):
+            let lowered = id.lowercased()
+            if let matched = liveBots.first(where: { $0.id.uuidString.lowercased() == lowered }) {
+                return BrowserBoxHolderTarget(botID: matched.id, botName: matched.name)
+            }
+            if let uuid = UUID(uuidString: id) {
+                return BrowserBoxHolderTarget(botID: uuid, botName: "Browser Box")
+            }
+            return nil
+        case .bot(nil):
+            return nil
+        case .everyBot, nil:
+            if let main = liveBots.first(where: isMain) {
+                return BrowserBoxHolderTarget(botID: main.id, botName: main.name)
+            }
+            return nil
+        }
+    }
+}
+
+/// Opt-in state for additionally saving a Vault secret into Browser Box Chrome.
+struct VaultBrowserBoxOptions: Equatable, Sendable {
+    var alsoSaveToBrowserBox: Bool = false
+    var websiteURL: String = ""
+    var username: String = ""
+
+    /// Builds a single Browser Box login row only when explicitly opted in.
+    /// Returns `nil` when `alsoSaveToBrowserBox` is `false` (never auto-pushes generic Vault secrets).
+    func browserBoxLogin(password: String) throws -> ChromePasswordExport.Row? {
+        guard alsoSaveToBrowserBox else { return nil }
+        return try BrowserBoxPasswordEntry.validatedRow(
+            url: websiteURL,
+            username: username,
+            password: password
+        )
+    }
+
+    var canSubmitBrowserBoxFields: Bool {
+        guard alsoSaveToBrowserBox else { return true }
+        return !websiteURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && !username.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+}
+
+/// Outcome of committing a Vault secret with an optional Browser Box Chrome save.
+enum VaultBrowserBoxCommitResult: Equatable, Sendable {
+    case saved
+    case vaultFailed(String)
+    case browserBoxFailed(vaultSecretName: String, reason: String)
+}
+
+/// Coordinates saving to Vault first and then optionally pushing the single login to the Browser Box holder.
+@MainActor
+enum VaultBrowserBoxBridge {
+    static func commit(
+        name: String,
+        value: String,
+        options: VaultBrowserBoxOptions,
+        browserBoxHolder: BrowserBoxHolderTarget?,
+        saveVault: (String, String) async throws -> Void,
+        saveBrowserBox: (UUID, ChromePasswordExport.Row) async throws -> Int
+    ) async -> VaultBrowserBoxCommitResult {
+        let login: ChromePasswordExport.Row?
+        if browserBoxHolder != nil, options.alsoSaveToBrowserBox {
+            do {
+                login = try options.browserBoxLogin(password: value)
+            } catch {
+                return .vaultFailed(error.localizedDescription)
+            }
+        } else {
+            login = nil
+        }
+
+        do {
+            try await saveVault(name, value)
+        } catch let failure as HerdrClient.Failure {
+            return .vaultFailed(failure.localizedDescription)
+        } catch {
+            return .vaultFailed("Could not reach the workspace Vault.")
+        }
+
+        if let login, let holder = browserBoxHolder {
+            do {
+                _ = try await saveBrowserBox(holder.botID, login)
+            } catch {
+                return .browserBoxFailed(vaultSecretName: name, reason: error.localizedDescription)
+            }
+        }
+
+        return .saved
+    }
 }
 
 @MainActor
@@ -454,50 +582,128 @@ private struct HerdrVaultEntrySheet: View {
     @Environment(\.dismiss) private var dismiss
     @State var name: String
     @State private var value = ""
+    @State private var browserBoxOptions = VaultBrowserBoxOptions()
     @State private var busy = false
     @State private var error: String?
+    @State private var partialFailure: String?
     let title: String
     let action: String
     let enterValue: Bool
     let deleting: Bool
+    let browserBoxHolder: BrowserBoxHolderTarget?
+    let saveBrowserBox: ((UUID, ChromePasswordExport.Row) async throws -> Int)?
     let commit: (String, String) async throws -> Void
 
-    init(title: String, action: String, name: String, enterValue: Bool = false, deleting: Bool = false,
-         commit: @escaping (String, String) async throws -> Void) {
+    init(
+        title: String,
+        action: String,
+        name: String,
+        enterValue: Bool = false,
+        deleting: Bool = false,
+        browserBoxHolder: BrowserBoxHolderTarget? = nil,
+        saveBrowserBox: ((UUID, ChromePasswordExport.Row) async throws -> Int)? = nil,
+        commit: @escaping (String, String) async throws -> Void
+    ) {
         self.title = title
         self.action = action
         self._name = State(initialValue: name)
         self.enterValue = enterValue
         self.deleting = deleting
+        self.browserBoxHolder = browserBoxHolder
+        self.saveBrowserBox = saveBrowserBox
         self.commit = commit
+    }
+
+    private var canSave: Bool {
+        guard !name.trimmingCharacters(in: .whitespaces).isEmpty else { return false }
+        if enterValue {
+            guard !value.isEmpty else { return false }
+            if browserBoxHolder != nil, !browserBoxOptions.canSubmitBrowserBoxFields {
+                return false
+            }
+        }
+        return true
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             Text(title).font(.title2)
-            if deleting {
-                Text(verbatim: name)
-                Text("This removes the secret and revokes any unused approvals for it.")
-            } else {
-                TextField("Name", text: $name).disabled(busy)
-                if enterValue { SecureField("Secret value", text: $value).disabled(busy) }
-            }
-            if let error { Text(error).foregroundStyle(.secondary) }
-            HStack {
-                Spacer()
-                Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
-                if deleting {
-                    Button(action, role: .destructive) { save() }
-                } else {
-                    Button(action) { save() }
-                        .keyboardShortcut(.defaultAction)
-                        .disabled(name.trimmingCharacters(in: .whitespaces).isEmpty || (enterValue && value.isEmpty))
+            if let partialFailure {
+                HStack(alignment: .top, spacing: 10) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.orange)
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(partialFailure)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Text("The secret is saved in Vault. Once Browser Box is ready, you can add the login directly via Browser Box → Add password…")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
                 }
+                HStack {
+                    Spacer()
+                    Button("Done") { dismiss() }
+                        .keyboardShortcut(.defaultAction)
+                }
+            } else {
+                if deleting {
+                    Text(verbatim: name)
+                    Text("This removes the secret and revokes any unused approvals for it.")
+                } else {
+                    TextField("Name", text: $name).disabled(busy)
+                    if enterValue {
+                        SecureField("Secret value", text: $value).disabled(busy)
+                        if let holder = browserBoxHolder {
+                            Divider()
+                            Toggle("Also save into Browser Box Chrome", isOn: $browserBoxOptions.alsoSaveToBrowserBox)
+                                .disabled(busy)
+                            if browserBoxOptions.alsoSaveToBrowserBox {
+                                TextField("Website URL (e.g. https://example.com)", text: $browserBoxOptions.websiteURL)
+                                    .disabled(busy)
+                                TextField("Username / Email", text: $browserBoxOptions.username)
+                                    .disabled(busy)
+                                Text("Saves this login into \(holder.botName)’s Browser Box Chrome profile (masked from bot output).")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                        }
+                    }
+                }
+                if let error {
+                    Text(error)
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                HStack(spacing: 8) {
+                    if busy, enterValue, browserBoxHolder != nil, browserBoxOptions.alsoSaveToBrowserBox {
+                        ProgressView().controlSize(.small)
+                        Text("Saving to Vault & Browser Box…")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Button("Cancel") {
+                        value = ""
+                        dismiss()
+                    }
+                    .keyboardShortcut(.cancelAction)
+                    if deleting {
+                        Button(action, role: .destructive) { save() }
+                    } else {
+                        Button(action) { save() }
+                            .keyboardShortcut(.defaultAction)
+                            .disabled(!canSave)
+                    }
+                }
+                .disabled(busy)
             }
-            .disabled(busy)
         }
         .padding(24)
-        .frame(width: 400)
+        .frame(width: 440)
+        .fixedSize(horizontal: false, vertical: true)
         .interactiveDismissDisabled(busy)
         .onDisappear { value = "" }
     }
@@ -506,18 +712,42 @@ private struct HerdrVaultEntrySheet: View {
         guard !busy else { return }
         let submittedName = name
         let submittedValue = value
+        let submittedOptions = browserBoxOptions
+        let holder = enterValue ? browserBoxHolder : nil
+
+        if holder != nil, submittedOptions.alsoSaveToBrowserBox {
+            do {
+                _ = try submittedOptions.browserBoxLogin(password: submittedValue)
+            } catch {
+                self.error = error.localizedDescription
+                return
+            }
+        }
+
         value = ""
         busy = true
         error = nil
+        partialFailure = nil
         Task {
             defer { busy = false }
-            do {
-                try await commit(submittedName, submittedValue)
+            let result = await VaultBrowserBoxBridge.commit(
+                name: submittedName,
+                value: submittedValue,
+                options: submittedOptions,
+                browserBoxHolder: holder,
+                saveVault: commit,
+                saveBrowserBox: { botID, login in
+                    guard let saveBrowserBox else { return 0 }
+                    return try await saveBrowserBox(botID, login)
+                }
+            )
+            switch result {
+            case .saved:
                 dismiss()
-            } catch let failure as HerdrClient.Failure {
-                error = failure.localizedDescription
-            } catch {
-                self.error = "Could not reach the workspace Vault."
+            case .vaultFailed(let message):
+                error = message
+            case .browserBoxFailed(let secretName, let reason):
+                partialFailure = "Saved “\(secretName)” in Vault, but could not save into Browser Box Chrome: \(reason)"
             }
         }
     }
