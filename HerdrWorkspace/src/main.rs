@@ -69,6 +69,9 @@ mod line_runtime;
 mod wechat_bridge;
 mod wechat_integration;
 mod wechat_runtime;
+mod messenger_bridge;
+mod messenger_integration;
+mod messenger_runtime;
 mod history_http;
 mod job_reviews;
 mod job_worker;
@@ -456,6 +459,8 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
         .start_enabled_accounts(workspace.vault.clone());
     wechat_runtime::manager_for(&workspace.history)
         .start_enabled_accounts(workspace.vault.clone());
+    messenger_runtime::manager_for(&workspace.history)
+        .start_enabled_accounts(workspace.vault.clone());
     service::keep_core_running();
     workspace.history.watch_changes();
     let app = workspace_router(workspace);
@@ -597,6 +602,7 @@ fn workspace_router(workspace: Workspace) -> Router {
         .merge(telegram_integration::routes())
         .merge(line_integration::routes())
         .merge(wechat_integration::routes())
+        .merge(messenger_integration::routes())
         .route("/api/workspace", get(workspace_state))
         .route("/api/remote-hosts", post(add_remote_host))
         .route("/api/health", get(|| async { StatusCode::OK }))

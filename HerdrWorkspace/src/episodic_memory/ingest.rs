@@ -37,6 +37,7 @@ const IGNORED_REPLY_DETAILS: &[&str] = &[
     "telegram_draft",
     "line_draft",
     "wechat_draft",
+    "messenger_draft",
     "Email draft",
     "Skill proposal",
     "Memory suggestion",

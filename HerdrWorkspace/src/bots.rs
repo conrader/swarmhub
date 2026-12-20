@@ -849,6 +849,7 @@ const INTEGRATION_GRANT_TABLES: [(&str, GrantColumns); 7] = [
     ("telegram_grants", GrantColumns::WithGroupsAndAllowlist),
     ("line_bot_grants", GrantColumns::WithGroupsAndAllowlist),
     ("wechat_bot_grants", GrantColumns::WithGroupsAndAllowlist),
+    ("messenger_bot_grants", GrantColumns::WithGroupsAndAllowlist),
 ];
 
 /// Draft tables keyed by `bot_name` where active (`pending`/`approved`) rows trigger bot notifications.
@@ -857,6 +858,7 @@ const INTEGRATION_DRAFT_TABLES: [&str; 4] = [
     "telegram_drafts",
     "line_drafts",
     "wechat_drafts",
+    "messenger_drafts",
 ];
 
 #[derive(Clone, Debug)]
@@ -1257,6 +1259,18 @@ pub(crate) fn launch_dynamic_note(
             note.push('\n');
         }
         note.push_str(&wa_hint);
+    }
+    if let Some(fb_hint) = crate::messenger_integration::prompt_hint_for_bot(
+        &db,
+        &bot.name,
+        Some(&bot.id),
+        Some(&bot.agent_name),
+        &cmd,
+    )? {
+        if !note.is_empty() {
+            note.push('\n');
+        }
+        note.push_str(&fb_hint);
     }
     if let Some(ep_hint) = crate::episodic_memory::prompt_note_for_bot(&bot) {
         if !note.is_empty() {
@@ -1993,6 +2007,11 @@ mod tests {
              VALUES('wc1','wecom','WeCom Ops','ww_corp_1',1000002,'@swarm_wechat','WeCom Ops','connected',1,1,100,100)",
             [],
         ).unwrap();
+        db.execute(
+            "INSERT INTO messenger_accounts(id,mode,label,account_handle,display_name,status,enabled,ingest_groups,created_ms,updated_ms)
+             VALUES('fb1','browser_bridge','Personal FB','@konrad_fb','Konrad','connected',1,1,100,100)",
+            [],
+        ).unwrap();
     }
 
     fn seed_bot_grants_across_all_tables(db: &Connection, bot_name: &str, updated_ms: i64) {
@@ -2031,6 +2050,11 @@ mod tests {
              VALUES('wc1',?1,'read_only',0,'[\"wx-room\"]',?2)",
             params![bot_name, updated_ms],
         ).unwrap();
+        db.execute(
+            "INSERT INTO messenger_bot_grants(account_id,bot_name,access,allow_groups,chat_allowlist,updated_ms)
+             VALUES('fb1',?1,'read_draft',0,'[\"10001\"]',?2)",
+            params![bot_name, updated_ms],
+        ).unwrap();
     }
 
     #[test]
@@ -2063,6 +2087,11 @@ mod tests {
         db.execute(
             "INSERT INTO wechat_drafts(id,account_id,bot_name,chat_id,recipient_name,body,status,created_ms,updated_ms)
              VALUES('wc-p','wc1','Reactor','W1','Alice','hi','pending',100,100)",
+            [],
+        ).unwrap();
+        db.execute(
+            "INSERT INTO messenger_drafts(id,account_id,bot_name,chat_id,recipient_name,body,status,created_ms,updated_ms)
+             VALUES('fb-p','fb1','Reactor','10001','Alice','hi','pending',100,100)",
             [],
         ).unwrap();
         drop(db);
@@ -2143,6 +2172,7 @@ mod tests {
         assert_eq!(db.query_row::<String, _, _>("SELECT bot_name FROM telegram_drafts WHERE id='tg-o'", [], |r| r.get(0)).unwrap(), "Infra");
         assert_eq!(db.query_row::<String, _, _>("SELECT bot_name FROM line_drafts WHERE id='ln-p'", [], |r| r.get(0)).unwrap(), "Oskar");
         assert_eq!(db.query_row::<String, _, _>("SELECT bot_name FROM wechat_drafts WHERE id='wc-p'", [], |r| r.get(0)).unwrap(), "Oskar");
+        assert_eq!(db.query_row::<String, _, _>("SELECT bot_name FROM messenger_drafts WHERE id='fb-p'", [], |r| r.get(0)).unwrap(), "Oskar");
         drop(db);
 
         // Verify rights_show reports all 7 integrations for Oskar.
@@ -2151,7 +2181,7 @@ mod tests {
             .unwrap()
             .unwrap();
         let view: serde_json::Value = serde_json::from_str(&shown).unwrap();
-        for key in ["gmail", "gdrive", "gcal", "whatsapp", "telegram", "line", "wechat"] {
+        for key in ["gmail", "gdrive", "gcal", "whatsapp", "telegram", "line", "wechat", "messenger"] {
             assert_eq!(
                 view[key][0]["grants"][0]["bot_name"], "Oskar",
                 "rights_show missing migrated Oskar grant for {key}"

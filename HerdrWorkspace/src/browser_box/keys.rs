@@ -9,7 +9,6 @@
 
 use super::runtime::{self, Owner, Runtime};
 use base64::Engine as _;
-#[cfg(test)]
 use futures_util::{SinkExt, StreamExt};
 use ring::{
     aead, hmac,
@@ -32,7 +31,6 @@ use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
     sync::{mpsc, oneshot, watch},
 };
-#[cfg(test)]
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 
 const DIR: &str = "browser-keys";
@@ -3904,8 +3902,7 @@ impl Drop for ChildGuard {
 }
 
 /// Connects to Chrome's CDP inside a running Browser Box container via `docker exec -i <box> node -e <CDP_BRIDGE>`.
-#[allow(dead_code)]
-async fn connect_via_docker(runtime: &Runtime, box_name: &str) -> Result<CdpStream, String> {
+pub(crate) async fn connect_via_docker(runtime: &Runtime, box_name: &str) -> Result<CdpStream, String> {
     let mut runtime_child = runtime
         .spawn(vec![
             "exec".into(),
@@ -3981,8 +3978,7 @@ async fn connect_via_docker(runtime: &Runtime, box_name: &str) -> Result<CdpStre
     })
 }
 
-/// Connects directly over WebSocket to an HTTP CDP endpoint (e.g. `http://127.0.0.1:9222`), used by tests.
-#[cfg(test)]
+/// Connects directly over WebSocket to an HTTP CDP endpoint (e.g. `http://127.0.0.1:9222`).
 pub(crate) async fn connect_via_websocket(cdp_http_base: &str) -> Result<CdpStream, String> {
     let version_url = format!("{}/json/version", cdp_http_base.trim_end_matches('/'));
     let resp = reqwest::Client::builder()

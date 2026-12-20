@@ -2714,6 +2714,23 @@ pub(crate) fn state(w: &Workspace, bot: &str) -> &'static str {
     w.browser_boxes.state(data(w), bot)
 }
 
+/// Connects to Chrome's DevTools Protocol inside the given bot's running Browser Box container.
+/// Used by browser-bridged integrations (such as Personal Facebook Messenger) to inspect and
+/// drive tabs inside the user's Browser Box without storing plaintext credentials.
+pub(crate) async fn connect_cdp_for_bot(
+    data: &Path,
+    bot_id: &str,
+) -> Result<keys::CdpStream, String> {
+    if !enabled(data) {
+        return Err(OFF.into());
+    }
+    runtime::valid_bot(bot_id)?;
+    let set = settings(data);
+    let runtime = configured_runtime(&program_folders(), &set).await?;
+    let owner = runtime::Owner::existing(data, bot_id)?;
+    keys::connect_via_docker(&runtime, &owner.box_name()).await
+}
+
 /// Whether `bot` may have a box: it is registered and it is the bot that has the browser (`holder`).
 pub(crate) fn present(history: crate::history::History, folder: PathBuf) -> Present {
     Arc::new(move |bot| {

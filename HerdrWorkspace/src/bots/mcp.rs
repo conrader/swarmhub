@@ -1268,6 +1268,54 @@ fn parse_tool_call(name: &str, args: &Value) -> Result<Action, String> {
                 reply_to: optional_str(args, "reply_to"),
             },
         },
+        "messenger_chats" => cli::Ask::Messenger {
+            command: crate::messenger_integration::Command::Chats {
+                account_id: optional_str(args, "account_id"),
+                limit: args
+                    .get("limit")
+                    .and_then(Value::as_u64)
+                    .and_then(|n| usize::try_from(n).ok()),
+            },
+        },
+        "messenger_search" => cli::Ask::Messenger {
+            command: crate::messenger_integration::Command::Search {
+                account_id: optional_str(args, "account_id"),
+                query: required_str(args, "query")?.to_owned(),
+                chat_id: optional_str(args, "chat_id"),
+                limit: args
+                    .get("limit")
+                    .and_then(Value::as_u64)
+                    .and_then(|n| usize::try_from(n).ok()),
+            },
+        },
+        "messenger_read" => cli::Ask::Messenger {
+            command: crate::messenger_integration::Command::Read {
+                account_id: optional_str(args, "account_id"),
+                chat_id: required_str(args, "chat_id")?.to_owned(),
+                limit: args
+                    .get("limit")
+                    .and_then(Value::as_u64)
+                    .and_then(|n| usize::try_from(n).ok()),
+            },
+        },
+        "messenger_draft" => cli::Ask::Messenger {
+            command: crate::messenger_integration::Command::Draft {
+                account_id: optional_str(args, "account_id"),
+                chat_id: required_str(args, "chat_id")?.to_owned(),
+                recipient_name: optional_str(args, "recipient_name"),
+                body: required_str(args, "body")?.to_owned(),
+                reply_to: optional_str(args, "reply_to"),
+            },
+        },
+        "messenger_send" => cli::Ask::Messenger {
+            command: crate::messenger_integration::Command::Send {
+                account_id: optional_str(args, "account_id"),
+                chat_id: required_str(args, "chat_id")?.to_owned(),
+                recipient_name: optional_str(args, "recipient_name"),
+                body: required_str(args, "body")?.to_owned(),
+                reply_to: optional_str(args, "reply_to"),
+            },
+        },
         other => return Err(format!("Unknown SwarmHub tool `{other}`.")),
     };
     Ok(Action::Bot(ask))
@@ -1582,13 +1630,13 @@ fn tool_definitions_for(
                 "properties": {
                     "provider": {
                         "type": "string",
-                        "enum": ["gmail", "gdrive", "gcal", "whatsapp", "telegram", "line", "wechat"],
+                        "enum": ["gmail", "gdrive", "gcal", "whatsapp", "telegram", "line", "wechat", "messenger"],
                         "description": "Integration provider."
                     },
                     "bot": { "type": "string", "description": "Target bot name or id." },
                     "access": {
                         "type": "string",
-                        "description": "Access tier: 'none' to revoke, or a valid provider tier (gmail/whatsapp/telegram/line/wechat: 'read'/'read_only', 'read_draft', 'read_send', 'send_only', etc.; gdrive/gcal: 'read', 'read_write')."
+                        "description": "Access tier: 'none' to revoke, or a valid provider tier (gmail/whatsapp/telegram/line/wechat/messenger: 'read'/'read_only', 'read_draft', 'read_send', 'send_only', etc.; gdrive/gcal: 'read', 'read_write')."
                     },
                     "account": {
                         "type": "string",
@@ -2294,6 +2342,7 @@ fn tool_definitions_for(
     tools.as_array_mut().unwrap().extend(crate::telegram_integration::mcp_definitions());
     tools.as_array_mut().unwrap().extend(crate::line_integration::mcp_definitions());
     tools.as_array_mut().unwrap().extend(crate::wechat_integration::mcp_definitions());
+    tools.as_array_mut().unwrap().extend(crate::messenger_integration::mcp_definitions());
     tools
 }
 
@@ -2537,6 +2586,11 @@ mod tests {
             "wechat_read",
             "wechat_draft",
             "wechat_send",
+            "messenger_chats",
+            "messenger_search",
+            "messenger_read",
+            "messenger_draft",
+            "messenger_send",
             "note_search",
             "note_get",
             "note_propose",
@@ -3300,6 +3354,11 @@ mod tests {
         ));
         let send = parse_tool_call(
             "wechat_send",
+            "messenger_chats",
+            "messenger_search",
+            "messenger_read",
+            "messenger_draft",
+            "messenger_send",
             &json!({"chat_id": "wxid_alice01", "body": "Shipped", "account_id": "wc1"}),
         )
         .unwrap();
@@ -3310,6 +3369,58 @@ mod tests {
             }) if account_id.as_deref() == Some("wc1")
         ));
         assert!(parse_tool_call("wechat_approve", &json!({"draft_id": "abc"})).is_err());
+    }
+
+    #[test]
+    fn mcp_messenger_tools_parse_and_disallow_direct_approve() {
+        let chats = parse_tool_call("messenger_chats", &json!({"limit": 10})).unwrap();
+        assert!(matches!(
+            chats,
+            Action::Bot(cli::Ask::Messenger {
+                command: crate::messenger_integration::Command::Chats { limit: Some(10), .. }
+            })
+        ));
+        let search = parse_tool_call(
+            "messenger_search",
+            &json!({"query": "budget", "chat_id": "10001", "limit": 5}),
+        )
+        .unwrap();
+        assert!(matches!(
+            search,
+            Action::Bot(cli::Ask::Messenger {
+                command: crate::messenger_integration::Command::Search { ref query, limit: Some(5), .. }
+            }) if query == "budget"
+        ));
+        let read = parse_tool_call("messenger_read", &json!({"chat_id": "10001"})).unwrap();
+        assert!(matches!(
+            read,
+            Action::Bot(cli::Ask::Messenger {
+                command: crate::messenger_integration::Command::Read { ref chat_id, .. }
+            }) if chat_id == "10001"
+        ));
+        let draft = parse_tool_call(
+            "messenger_draft",
+            &json!({"chat_id": "10001", "body": "Hello", "recipient_name": "Alice"}),
+        )
+        .unwrap();
+        assert!(matches!(
+            draft,
+            Action::Bot(cli::Ask::Messenger {
+                command: crate::messenger_integration::Command::Draft { ref recipient_name, .. }
+            }) if recipient_name.as_deref() == Some("Alice")
+        ));
+        let send = parse_tool_call(
+            "messenger_send",
+            &json!({"chat_id": "10001", "body": "Shipped", "account_id": "fb1"}),
+        )
+        .unwrap();
+        assert!(matches!(
+            send,
+            Action::Bot(cli::Ask::Messenger {
+                command: crate::messenger_integration::Command::Send { ref account_id, .. }
+            }) if account_id.as_deref() == Some("fb1")
+        ));
+        assert!(parse_tool_call("messenger_approve", &json!({"draft_id": "abc"})).is_err());
     }
 
     #[test]

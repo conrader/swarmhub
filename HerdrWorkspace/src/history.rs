@@ -1917,6 +1917,7 @@ pub(crate) fn migrations() -> &'static [&'static str] {
         include_str!("migrate-note-fts-polish-frontmatter.sql"),
         include_str!("migrate-dispatch-telemetry.sql"),
         include_str!("migrate-bot-episodic-memory.sql"),
+        include_str!("migrate-messenger-integration.sql"),
     ]
 }
 
@@ -2340,6 +2341,7 @@ pub(crate) const NON_TURN_REPLY_DETAILS: &[&str] = &[
     "telegram_draft",
     "line_draft",
     "wechat_draft",
+    "messenger_draft",
     "Email draft",
     "Memory suggestion",
     "Routine proposal",
@@ -2393,7 +2395,7 @@ pub(crate) fn reconcile_stale_active_tasks(db: &Connection) -> rusqlite::Result<
                AND (r.answers_task IS NULL OR r.answers_task >= session_active_task.task_id)
                AND coalesce(r.detail, '') NOT IN (
                    'fast_desk', 'quota_choice',
-                   'whatsapp_draft', 'telegram_draft', 'line_draft', 'wechat_draft',
+                   'whatsapp_draft', 'telegram_draft', 'line_draft', 'wechat_draft', 'messenger_draft',
                    'Email draft', 'Memory suggestion', 'Routine proposal', 'Skill proposal'
                )
                AND NOT EXISTS (

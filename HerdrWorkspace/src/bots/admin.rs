@@ -176,6 +176,7 @@ pub(crate) fn rights_show(
     let mut telegram = crate::telegram_integration::list_rights(ctx.db, filter)?;
     let mut line = crate::line_integration::list_rights(ctx.db, filter)?;
     let mut wechat = crate::wechat_integration::list_rights(ctx.db, filter)?;
+    let mut messenger = crate::messenger_integration::list_rights(ctx.db, filter)?;
     if actor.is_some_and(|caller| !caller.main) {
         let has_grants = |account: &Value| {
             account
@@ -190,6 +191,7 @@ pub(crate) fn rights_show(
         telegram.retain(has_grants);
         line.retain(has_grants);
         wechat.retain(has_grants);
+        messenger.retain(has_grants);
     }
     let body = json!({
         "bot": target.as_ref().map(|b| json!({ "id": b.id, "name": b.name })),
@@ -200,6 +202,7 @@ pub(crate) fn rights_show(
         "telegram": telegram,
         "line": line,
         "wechat": wechat,
+        "messenger": messenger,
     });
     Ok(Ok(serde_json::to_string_pretty(&body)
         .expect("rights view serializes")))
@@ -221,15 +224,15 @@ pub(crate) fn rights_set(
     let provider = provider.trim().to_ascii_lowercase();
     if !matches!(
         provider.as_str(),
-        "gmail" | "gdrive" | "gcal" | "whatsapp" | "telegram" | "line" | "wechat"
+        "gmail" | "gdrive" | "gcal" | "whatsapp" | "telegram" | "line" | "wechat" | "messenger"
     ) {
         return Ok(Err(
-            "Provider must be one of: gmail, gdrive, gcal, whatsapp, telegram, line, wechat.".into(),
+            "Provider must be one of: gmail, gdrive, gcal, whatsapp, telegram, line, wechat, messenger.".into(),
         ));
     }
-    if !matches!(provider.as_str(), "whatsapp" | "telegram" | "line" | "wechat") && allow_groups.is_some() {
+    if !matches!(provider.as_str(), "whatsapp" | "telegram" | "line" | "wechat" | "messenger") && allow_groups.is_some() {
         return Ok(Err(
-            "`allow_groups` is only supported for the whatsapp, telegram, line, and wechat providers."
+            "`allow_groups` is only supported for the whatsapp, telegram, line, wechat, and messenger providers."
                 .into(),
         ));
     }
@@ -276,6 +279,14 @@ pub(crate) fn rights_set(
             ctx.now,
         )?,
         "wechat" => crate::wechat_integration::set_bot_grant(
+            ctx.db,
+            &target.name,
+            access,
+            account,
+            allow_groups,
+            ctx.now,
+        )?,
+        "messenger" => crate::messenger_integration::set_bot_grant(
             ctx.db,
             &target.name,
             access,

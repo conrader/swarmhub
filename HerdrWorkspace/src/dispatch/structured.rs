@@ -1625,7 +1625,7 @@ pub(crate) fn denies_readonly_core_files_frame(
 /// Explicitly EXCLUDES:
 /// - All shell / file-write / arbitrary execution tools
 /// - All external send or external mutating tools (`gmail_send`, `whatsapp_send`,
-///   `telegram_send`, `line_send`, `wechat_send`, `gcal_*`, `gdrive_*`, etc.)
+///   `telegram_send`, `line_send`, `wechat_send`, `messenger_send`, `gcal_*`, `gdrive_*`, etc.)
 /// - Admin / permission-changing tools (`bot_create`, `bot_rights_set`,
 ///   `bot_settings_set`, `inbox_approve`, `inbox_dismiss`)
 /// - Any unknown or third-party MCP server tools
@@ -5175,6 +5175,7 @@ mod tests {
             ("MCP Tool: telegram_send", Some("other"), json!({"body": "hi"})),
             ("MCP Tool: line_send", Some("other"), json!({"body": "hi"})),
             ("MCP Tool: wechat_send", Some("other"), json!({"body": "hi"})),
+            ("MCP Tool: messenger_send", Some("other"), json!({"body": "hi"})),
             ("MCP Tool: gcal_create_event", Some("other"), json!({})),
             ("MCP Tool: gdrive_create_file", Some("other"), json!({})),
             ("MCP Tool: bot_rights_set", Some("other"), json!({})),

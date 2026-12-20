@@ -202,6 +202,9 @@ pub(crate) async fn answer(
         Ask::Wechat { command } => {
             crate::wechat_integration::bot_command_async(w, key, command).await
         }
+        Ask::Messenger { command } => {
+            crate::messenger_integration::bot_command_async(w, key, command).await
+        }
         Ask::InboxList { .. } | Ask::InboxApprove { .. } | Ask::InboxDismiss { .. } => {
             super::inbox::handle(w, key, ask).await
         }
@@ -838,9 +841,10 @@ async fn tick(
             let tg_drafts = crate::telegram_integration::ready_approved_draft_ids(ctx.db)?;
             let ln_drafts = crate::line_integration::ready_approved_draft_ids(ctx.db)?;
             let wc_drafts = crate::wechat_integration::ready_approved_draft_ids(ctx.db)?;
-            Ok((wa_drafts, tg_drafts, ln_drafts, wc_drafts))
+            let fb_drafts = crate::messenger_integration::ready_approved_draft_ids(ctx.db)?;
+            Ok((wa_drafts, tg_drafts, ln_drafts, wc_drafts, fb_drafts))
         });
-        if let Ok((approved_wa_drafts, approved_tg_drafts, approved_ln_drafts, approved_wc_drafts)) = approved_wa_drafts {
+        if let Ok((approved_wa_drafts, approved_tg_drafts, approved_ln_drafts, approved_wc_drafts, approved_fb_drafts)) = approved_wa_drafts {
             if !approved_wa_drafts.is_empty() {
                 let history = w.history.clone();
                 let bridge = crate::whatsapp_bridge::manager_for(&w.history);
@@ -891,6 +895,20 @@ async fn tick(
                         vault,
                         &mgr,
                         approved_wc_drafts,
+                    )
+                    .await;
+                });
+            }
+            if !approved_fb_drafts.is_empty() {
+                let history = w.history.clone();
+                let vault = w.vault.clone();
+                let mgr = crate::messenger_runtime::manager_for(&w.history);
+                tokio::spawn(async move {
+                    crate::messenger_integration::dispatch_card_approved_drafts(
+                        &history,
+                        vault,
+                        &mgr,
+                        approved_fb_drafts,
                     )
                     .await;
                 });
@@ -1222,7 +1240,7 @@ pub(crate) fn maybe_nudge_unanswered(
     let finished_wakeup: bool = ctx.db.query_row(
         "SELECT EXISTS(
              SELECT 1 FROM journal r
-             WHERE r.reply_for = ?1 AND r.kind = 'reply' AND r.detail IS NOT 'fast_desk' AND r.detail IS NOT 'quota_choice' AND r.detail IS NOT 'whatsapp_draft' AND r.detail IS NOT 'telegram_draft' AND r.detail IS NOT 'line_draft' AND r.detail IS NOT 'wechat_draft'
+             WHERE r.reply_for = ?1 AND r.kind = 'reply' AND r.detail IS NOT 'fast_desk' AND r.detail IS NOT 'quota_choice' AND r.detail IS NOT 'whatsapp_draft' AND r.detail IS NOT 'telegram_draft' AND r.detail IS NOT 'line_draft' AND r.detail IS NOT 'wechat_draft' AND r.detail IS NOT 'messenger_draft'
                AND r.id > ?2 AND r.reply_to_id IS NULL AND r.answers_task IS NULL
          )",
         params![key, active_task_id],
@@ -1273,7 +1291,7 @@ pub(crate) fn latest_turn_replied(db: &rusqlite::Connection, key: &str) -> bool 
     db.query_row(
         "SELECT EXISTS(
              SELECT 1 FROM journal r
-             WHERE r.reply_for = ?1 AND r.kind = 'reply' AND r.detail IS NOT 'fast_desk' AND r.detail IS NOT 'quota_choice' AND r.detail IS NOT 'whatsapp_draft' AND r.detail IS NOT 'telegram_draft' AND r.detail IS NOT 'line_draft' AND r.detail IS NOT 'wechat_draft'
+             WHERE r.reply_for = ?1 AND r.kind = 'reply' AND r.detail IS NOT 'fast_desk' AND r.detail IS NOT 'quota_choice' AND r.detail IS NOT 'whatsapp_draft' AND r.detail IS NOT 'telegram_draft' AND r.detail IS NOT 'line_draft' AND r.detail IS NOT 'wechat_draft' AND r.detail IS NOT 'messenger_draft'
                AND r.id > coalesce((
                    SELECT max(t.id) FROM journal t
                    JOIN journal l ON l.launch_key = ?1
@@ -1538,7 +1556,7 @@ pub(crate) fn read_replies(w: &Workspace) -> Result<(), crate::history::StoreErr
             .prepare_cached(
                 "SELECT id,reply_for,text FROM journal
                  WHERE id>?1 AND kind='reply' AND reply_for IS NOT NULL AND answers_task IS NULL
-                   AND detail IS NOT 'fast_desk' AND detail IS NOT 'quota_choice' AND detail IS NOT 'whatsapp_draft' AND detail IS NOT 'telegram_draft' AND detail IS NOT 'line_draft' AND detail IS NOT 'wechat_draft'
+                   AND detail IS NOT 'fast_desk' AND detail IS NOT 'quota_choice' AND detail IS NOT 'whatsapp_draft' AND detail IS NOT 'telegram_draft' AND detail IS NOT 'line_draft' AND detail IS NOT 'wechat_draft' AND detail IS NOT 'messenger_draft'
                    AND NOT EXISTS(SELECT 1 FROM bot_history h WHERE h.journal=journal.id AND h.code='routine_result')
                  ORDER BY id LIMIT 50",
             )?
