@@ -431,15 +431,24 @@ impl HolderBackend {
                 .and_then(|id| registry.by_session_id.get(id))
                 .map(|handle| (handle.info.session_id.clone(), handle.info.created_ms))
         };
-        let (id, created) = cached.or_else(|| {
-            // The Vault socket can be ready before startup recovery completes.
-            let db = self.history.as_ref()?.reader().ok()?;
-            db.query_row(
-                "SELECT address, created_ms FROM session_launches
-                 WHERE backend='holder' AND workspace_id=?1 AND launch_key=?2",
-                rusqlite::params![self.workspace_id, key], |r| Ok((r.get(0)?, r.get(1)?)),
-            ).ok()
-        })?;
+        let (id, created) = match cached {
+            Some(launch) => launch,
+            None => {
+                // The Vault socket can be ready before startup recovery completes.
+                let history = self.history.clone()?;
+                let workspace_id = self.workspace_id.clone();
+                let key = key.to_owned();
+                tokio::task::spawn_blocking(move || {
+                    let db = history.reader()?;
+                    db.query_row(
+                        "SELECT address, created_ms FROM session_launches
+                         WHERE backend='holder' AND workspace_id=?1 AND launch_key=?2",
+                        params![workspace_id, key],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                }).await.ok()?.ok()?
+            }
+        };
         let mut client = self.connect_observer().await.ok()?;
         let info = client.get(&id).await.ok()?;
         (info.session_id == id && info.created_ms == created && info.launch_key == key

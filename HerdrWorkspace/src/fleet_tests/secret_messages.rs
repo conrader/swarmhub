@@ -201,3 +201,44 @@ async fn vault_socket_rebind_preserves_live_core_credentials_and_rechecks_livene
     core.agents(vec![]);
     assert_eq!(status().await, "Inactive");
 }
+
+#[tokio::test]
+async fn vault_outage_keeps_roster_boolean_and_recovery_retries_the_signer() {
+    use crate::vault::Vault;
+    use std::{fs, os::unix::fs::PermissionsExt};
+
+    let (tmp, history) = testing::journal(&["Infra"]);
+    let mut w = workspace(tmp.path(), history);
+    let core = FakeCore::start(&w.core.0);
+    let mut agent = session(&w.history, "infra-id", "t7", 42, "idle");
+    w.history.db().unwrap().execute(
+        "UPDATE journal SET parent_bot_id='infra-id' WHERE launch_key=?1",
+        [agent["labels"]["swarmhub.launch"].as_str().unwrap()],
+    ).unwrap();
+    agent["labels"]["swarmhub.vault_kid"] = json!("old-key");
+    core.agents(vec![agent]);
+
+    let key = tmp.path().join("vault-key");
+    fs::write(&key, "ab".repeat(32)).unwrap();
+    fs::set_permissions(&key, fs::Permissions::from_mode(0o600)).unwrap();
+    let original = Vault::from_file(&key, w.history.file()).unwrap();
+    let slot = tmp.path().join("vault-key.grants/session-signing-v1");
+    fs::set_permissions(&slot, fs::Permissions::from_mode(0o644)).unwrap();
+    w.vault = Some(Vault::from_file(&key, w.history.file()).unwrap());
+    let api = TestApi::start(tmp.path(), &w);
+    let roster = api.status("/api/workspace").await;
+    assert_eq!(roster["agents"][0]["vault_session_stale"], false);
+
+    let recover = || api.client.post(format!("{ORIGIN}/api/vault/recover-session"))
+        .bearer_auth(AUTH).header("origin", ORIGIN).header("content-type", "application/json")
+        .body(json!({
+            "core":"core", "bot":"infra-id", "target":{"address":"t7","created_ms":42}
+        }).to_string()).send();
+    assert_eq!(recover().await.unwrap().status(), reqwest::StatusCode::CONFLICT);
+    assert!(core.writes().is_empty());
+
+    fs::set_permissions(&slot, fs::Permissions::from_mode(0o600)).unwrap();
+    assert_eq!(recover().await.unwrap().status(), reqwest::StatusCode::OK);
+    assert_eq!(w.vault.as_ref().unwrap().session_key_id(), original.session_key_id());
+    assert_eq!(core.writes()[0]["method"], "terminal.kill");
+}

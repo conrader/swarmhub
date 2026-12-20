@@ -590,6 +590,7 @@ async fn recover_session(State(w): State<Workspace>, body: Result<Json<Recovery>
     }
     let agent = w.core.agent(&body.target.address,body.target.created_ms).await?;
     agent.require_live()?;
+    vault.ensure_session_signer(w.history.file()).await.map_err(ApiError::Conflict)?;
     if vault.session_credentials_stale(agent.created_ms, agent.vault_kid()) != Some(true)
         || !agent.status.as_ref().is_some_and(|s| matches!(s.state.as_str(),"idle"|"done"))
         || agent.first_message.as_ref().is_some_and(|f| !f.sent) { return Err(conflict()); }

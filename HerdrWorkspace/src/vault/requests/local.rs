@@ -84,7 +84,10 @@ fn socket_path(journal: &Path) -> PathBuf {
     if path.as_os_str().len() > 103
         && let Some(parent) = journal.parent().and_then(|dir| dir.canonicalize().ok())
     {
-        return parent.join("vault.sock");
+        let candidate = parent.join("vault.sock");
+        if candidate.as_os_str().len() < path.as_os_str().len() {
+            return candidate;
+        }
     }
     path
 }
@@ -379,6 +382,19 @@ pub(crate) fn cli() -> Result<(), Box<dyn std::error::Error>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn socket_path_never_lengthens_a_107_byte_linux_path() {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let target = dir.path().join("t".repeat(110));
+        fs::create_dir(&target).unwrap();
+        let alias_len = 107 - dir.path().as_os_str().len() - "//vault.sock".len();
+        let alias = dir.path().join("a".repeat(alias_len));
+        std::os::unix::fs::symlink(&target, &alias).unwrap();
+        let expected = alias.join("vault.sock");
+        assert_eq!(expected.as_os_str().len(), 107);
+        assert_eq!(socket_path(&alias.join("workspace.sqlite3")), expected);
+    }
 
     #[test]
     fn managed_home_alias_uses_the_same_short_socket_across_rebinds() {

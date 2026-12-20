@@ -1937,7 +1937,7 @@ struct AgentView<'a> {
     reply_arrives_whole: Option<String>,
     #[serde(flatten)]
     launch_status: codex_agent::stream::LaunchStatus,
-    vault_session_stale: Option<bool>,
+    vault_session_stale: bool,
     /// Set for a bot's own agent: the bot's id, whose browser box the Desktop button opens.
     #[serde(skip_serializing_if = "Option::is_none")]
     bot: Option<String>,
@@ -1960,8 +1960,8 @@ impl<'a> AgentView<'a> {
             terminal,
             vault_session_stale: match &w.vault {
                 Some(vault) if terminal.state == "live" && terminal.launch_key().is_some() =>
-                    vault.session_credentials_stale(terminal.created_ms, terminal.vault_kid()),
-                _ => Some(false),
+                    vault.session_credentials_stale(terminal.created_ms, terminal.vault_kid()).unwrap_or(false),
+                _ => false,
             },
             launch_status: codex_agent::stream::launch_status(history, terminal.launch_key()),
             reviewed_role: hello.supports_reviewed_role()
