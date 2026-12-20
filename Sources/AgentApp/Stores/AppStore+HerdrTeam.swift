@@ -129,12 +129,13 @@ extension AppStore {
             teamErrors[server.id] = nil
         }
         if historyError == nil {
-            let firstSync = journalReconciledOnStart.insert(server.id).inserted
-            if (firstSync || cursorReset),
+            let needsInitialReconcile = !journalReconciledOnStart.contains(server.id)
+            if (needsInitialReconcile || cursorReset),
                let active = selectedBot,
                active.backend == .herdr,
-               herdrServer(for: active) == server {
-                scheduleJournalReconcile(for: active, force: cursorReset)
+               herdrServer(for: active) == server,
+               scheduleJournalReconcile(for: active, force: cursorReset) {
+                journalReconciledOnStart.insert(server.id)
             }
         }
         await syncSidebarLayout(server)
@@ -562,6 +563,7 @@ extension AppStore {
         var cursor = defaults.integer(forKey: key)
         var selectedRead = cursor
         var attemptedServerBotImport = false
+        var serverBotImportSucceeded = false
         var attemptedCursorReset = false
         repeat {
             let revision = sleepRevision[server.id, default: 0]
@@ -578,7 +580,12 @@ extension AppStore {
                 teamLegacyServers.remove(server.id)
                 if !attemptedServerBotImport, hasUnknownServerBots(on: server, revisions: revisions) {
                     attemptedServerBotImport = true
-                    _ = try? await ensureTeam(server)
+                    do {
+                        _ = try await ensureTeam(server)
+                        serverBotImportSucceeded = true
+                    } catch {
+                        serverBotImportSucceeded = false
+                    }
                 }
             }
             if revision == sleepRevision[server.id, default: 0] { applySleepingBots(page.sleepingBots, on: server) }
@@ -615,21 +622,32 @@ extension AppStore {
                 if resolvedBot == nil {
                     let removedLocally = removedBots[server.id]?.contains(botKey) == true
                         || TeamSync.copies(in: defaults, server: server.id)[botKey]?.removed == true
-                    let knownActive = page.botRevisions ?? teamFeedRevisions[server.id]
+                    let knownActive = teamFeedRevisions[server.id] ?? page.botRevisions
                     let knownAbsentFromServer = knownActive != nil && knownActive?[botKey] == nil
                     if !removedLocally && !knownAbsentFromServer {
                         if !attemptedServerBotImport {
                             attemptedServerBotImport = true
-                            _ = try? await ensureTeam(server)
+                            do {
+                                _ = try await ensureTeam(server)
+                                serverBotImportSucceeded = true
+                            } catch {
+                                serverBotImportSucceeded = false
+                            }
                             rebuildServerBots()
                             resolvedBot = serverBots[botKey]
                         }
                         if resolvedBot == nil {
-                            let refreshedActive = page.botRevisions ?? teamFeedRevisions[server.id]
-                            let absentNow = refreshedActive != nil && refreshedActive?[botKey] == nil
-                            if !absentNow {
-                                // Do not advance the cursor past an active server bot that has not been
-                                // imported locally yet; retry after ensureTeam brings the bot in.
+                            let refreshedActive = teamFeedRevisions[server.id] ?? page.botRevisions
+                            if let refreshedActive {
+                                // Modern server with revisions: only hold if the refreshed revision map
+                                // still reports this bot as active on the server.
+                                if refreshedActive[botKey] != nil {
+                                    held = true
+                                    continue
+                                }
+                            } else if !serverBotImportSucceeded {
+                                // Legacy server without bot_revisions: hold if ensureTeam failed so we
+                                // retry later, but treat as absent once ensureTeam succeeded cleanly.
                                 held = true
                                 continue
                             }

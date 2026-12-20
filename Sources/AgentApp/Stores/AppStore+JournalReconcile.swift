@@ -7,23 +7,26 @@ extension AppStore {
     /// Schedules a non-blocking authoritative journal reconciliation for `bot`.
     /// Synchronous cost on the MainActor is O(1) and returns immediately when launch work / persistence
     /// are disabled (such as `BotSwitchBenchmarkTests`), ensuring zero warm-switch latency impact.
-    func scheduleJournalReconcile(for bot: Bot, force: Bool = false) {
+    /// Returns `true` only when a reconciliation task is actually scheduled.
+    @discardableResult
+    func scheduleJournalReconcile(for bot: Bot, force: Bool = false) -> Bool {
         guard launchWorkEnabled, persistenceEnabled,
               bot.backend == .herdr, !bot.isDemo, !bot.isReadOnlyArchive, bot.sampleProfile == nil else {
-            return
+            return false
         }
-        guard isIdle(bot) else { return }
+        guard isIdle(bot) else { return false }
         if !force, let last = journalReconciledAt[bot.id],
            now().timeIntervalSince(last) < Self.journalReconcileThrottleSeconds {
-            return
+            return false
         }
-        guard journalReconcileTasks[bot.id] == nil else { return }
+        guard journalReconcileTasks[bot.id] == nil else { return false }
         let botID = bot.id
         journalReconcileTasks[botID] = Task { [weak self, weak bot] in
             defer { self?.journalReconcileTasks.removeValue(forKey: botID) }
             guard let self, let bot else { return }
             await self.reconcileBotJournal(for: bot, force: force)
         }
+        return true
     }
 
     /// Fetches the bot's recent authoritative `journal` tail from its Herdr server and idempotently
@@ -76,8 +79,13 @@ extension AppStore {
                     botLatestSessions[bot.id] = session
                 }
                 return page
-            } catch HerdrClient.Failure.http(404, _) {
+            } catch HerdrClient.Failure.http(404, let reason) where reason == "The Herdr workspace answered HTTP 404." {
+                // Unrouted 404 (empty/non-JSON body from an older workspace without `/api/bots/{id}/journal`).
                 botJournalEndpointUnsupported.insert(server.id)
+            } catch HerdrClient.Failure.http(404, _) {
+                // Known-route 404 (e.g. server `unknown()` JSON error for this specific bot):
+                // never disable `/api/bots/{id}/journal` for other bots on the same server.
+                return nil
             } catch {
                 return nil
             }
@@ -135,7 +143,7 @@ extension AppStore {
                     continue
                 }
                 let taskKey = Self.herdrTaskIDValue(serverID: server.id, taskID: item.id)
-                let cleaned = Self.cleanJournalTaskText(item.text)
+                let cleaned = Self.cleanJournalTaskText(item.text, isUserMessage: item.isUserMessage)
                 let fileNames = (item.files ?? []).map(\.name).filter { !$0.isEmpty }
                 if let existing = rowIndex.existingPerson(in: bot, entry: nil, journal: taskKey, clientMessageId: item.clientMessageId)
                     ?? matchingUnstampedJournalUser(for: item, cleanedText: cleaned, fileNames: fileNames, in: bot) {
@@ -185,13 +193,17 @@ extension AppStore {
                       item.detail != "whatsapp_draft",
                       item.detail != "telegram_draft",
                       item.detail != "line_draft",
-                      item.detail != "wechat_draft" else {
+                      item.detail != "wechat_draft",
+                      item.detail != "messenger_draft" else {
                     continue
                 }
                 let trimmed = item.text.trimmingCharacters(in: .whitespacesAndNewlines)
-                if (trimmed.isEmpty || trimmed == "[SILENT]") && artifacts.isEmpty {
+                let isSilent = trimmed == "[SILENT]"
+                if (trimmed.isEmpty || isSilent) && artifacts.isEmpty {
                     continue
                 }
+                let visibleContent = isSilent ? "" : item.text
+                let visibleTrimmed = isSilent ? "" : trimmed
                 let journalKey = "\(server.id):\(item.id)"
                 let replyDate = item.atMs.map { Date(timeIntervalSince1970: Double($0) / 1000) } ?? now()
                 let replyToId = item.replyToId ?? item.replyToIds?.first
@@ -233,13 +245,18 @@ extension AppStore {
                         serverID: server.id,
                         journalCore: session.core
                     )
+                    if isSilent,
+                       let restored = bot.messages.first(where: { $0.metadata["herdrJournal"] == journalKey }),
+                       restored.content.trimmingCharacters(in: .whitespacesAndNewlines) == "[SILENT]" {
+                        restored.content = ""
+                    }
                     rowIndex.updated(placeholder, in: bot)
                     changed = true
                     continue
                 }
 
                 if let unstamped = matchingUnstampedLocalReply(
-                    trimmedText: trimmed,
+                    trimmedText: visibleTrimmed,
                     at: replyDate,
                     replyToId: replyToId,
                     serverID: server.id,
@@ -266,7 +283,7 @@ extension AppStore {
                 if !session.core.isEmpty { metadata[Submission.journalCore] = session.core }
                 let row = ChatMessage(
                     role: .assistant,
-                    content: item.text,
+                    content: visibleContent,
                     createdAt: replyDate,
                     metadata: metadata,
                     turnState: .finished
@@ -418,7 +435,9 @@ extension AppStore {
 
     /// Strips launch/workspace envelopes from a raw journal `task` text so user prompts backfilled from
     /// `journal` match clean user text, and returns `nil` for internal/background workspace tasks.
-    static func cleanJournalTaskText(_ raw: String) -> String? {
+    /// When `isUserMessage == true`, bracketed user-authored prefixes (e.g. `[Goal ...]`, `[Mission ...]`,
+    /// `[Check-in ...]`) are preserved rather than heuristically dropped as internal prompts.
+    static func cleanJournalTaskText(_ raw: String, isUserMessage: Bool? = nil) -> String? {
         var text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         if text.isEmpty { return nil }
         if text.hasPrefix("[SwarmHub message #"), let range = text.range(of: "]\n") {
@@ -450,6 +469,7 @@ extension AppStore {
             text = String(text[..<range.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
         }
         if text.isEmpty { return nil }
+        guard isUserMessage != true else { return text }
         let internalPrefixes = [
             "[SwarmHub] ",
             "[SwarmHub:",

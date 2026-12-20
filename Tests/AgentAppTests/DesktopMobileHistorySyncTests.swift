@@ -175,7 +175,23 @@ import Testing
                     ]
                 ]])
             case ("POST", "/api/bots"):
-                return (200, ["bots": []])
+                if !allowDirectoryImport.current {
+                    return (503, ["error": "transient unavailable"])
+                }
+                return (200, ["bots": [
+                    [
+                        "id": knownID, "name": "Jarvis", "agent_name": knownAgentName,
+                        "template": "t", "model": "m", "instructions": "", "projects": [],
+                        "main": true, "takes_messages": true, "takes_initiative": true,
+                        "notifications": true, "revision": 1
+                    ],
+                    [
+                        "id": missingID, "name": "NewMobileBot", "agent_name": "newmobilebot-123456",
+                        "template": "t", "model": "m", "instructions": "From mobile", "projects": [],
+                        "main": false, "takes_messages": true, "takes_initiative": true,
+                        "notifications": true, "revision": 1
+                    ]
+                ]])
             case ("GET", "/api/bots/history"):
                 let after = URLComponents(url: request.url!, resolvingAgainstBaseURL: false)?
                     .queryItems?.first(where: { $0.name == "after" })?.value.flatMap(Int.init) ?? 0
@@ -250,7 +266,7 @@ import Testing
             switch request.url?.path {
             case "/api/bots/\(botID)/journal":
                 if legacyMode.current {
-                    return (404, ["error": "not found"])
+                    return (404, [:])
                 }
                 return (200, [
                     "session": ["core": "core-m1", "address": "t7r2", "created_ms": 9000],
@@ -360,5 +376,281 @@ import Testing
         ])
         #expect(runStage.messages[3].publishedResults?.items.map(\.title) == ["Export Notes"])
         #expect(runStage.messages[3].publishedResults?.items.first?.pageID == 42)
+    }
+
+    @Test func perBotUnknown404DoesNotDisableBotJournalEndpointForOtherBotsOnSameServer() async throws {
+        let store = AppStore(storeURL: temporaryStore(), autoStart: false, keyStore: InMemoryKeyStore(), defaults: isolatedDefaults())
+        let missingBot = Bot(name: "Ghost", backend: .herdr)
+        let activeBot = Bot(name: "Ada", backend: .herdr)
+        let missingID = missingBot.id.uuidString.lowercased()
+        let activeID = activeBot.id.uuidString.lowercased()
+        let serverID = HerdrServer.defaultID
+
+        let activeJournalHits = LockedValue<Int>(0)
+        let http = MockHTTPProtocol.serve { request in
+            switch request.url?.path {
+            case "/api/bots/\(missingID)/journal":
+                // Known-route per-bot 404 (`routes.rs` `unknown()` JSON error).
+                return (404, [
+                    "error": "No bot with this id is registered on this server.",
+                    "kind": "bot_unknown"
+                ])
+            case "/api/bots/\(activeID)/journal":
+                _ = activeJournalHits.swap(activeJournalHits.current + 1)
+                return (200, [
+                    "session": ["core": "core-1", "address": "a1", "created_ms": 5000],
+                    "items": [
+                        [
+                            "id": 300, "kind": "task", "state": "sent",
+                            "text": "Ping from mobile", "at_ms": 1_700_002_000_000,
+                            "is_user_message": true
+                        ],
+                        [
+                            "id": 301, "kind": "reply", "state": "received",
+                            "text": "Pong from Ada.", "at_ms": 1_700_002_005_000,
+                            "reply_to_id": 300
+                        ]
+                    ],
+                    "before": NSNull(),
+                    "more": false
+                ])
+            default:
+                return (404, [:])
+            }
+        }
+        let server = HerdrServer(id: serverID, name: "MiniM1", kind: .address, address: "http://\(http.host)")
+        store.saveHerdrServer(server, token: "fixture")
+        store.herdrClientSetup = { $0.session = http.session }
+        store.bots = [missingBot, activeBot]
+
+        let missingChanged = await store.reconcileBotJournal(for: missingBot, force: true)
+        #expect(!missingChanged)
+        #expect(!store.botJournalEndpointUnsupported.contains(serverID), "per-bot 404 must not disable /api/bots/{id}/journal server-wide")
+
+        let activeChanged = await store.reconcileBotJournal(for: activeBot, force: true)
+        #expect(activeChanged)
+        #expect(activeJournalHits.current == 1)
+        #expect(activeBot.messages.map(\.content) == ["Ping from mobile", "Pong from Ada."])
+    }
+
+    @Test func legacyServerDeletedBotDoesNotWedgeCursorWhileFailedEnsureTeamHoldsAndRefreshedRevisionsWin() async throws {
+        // Part 1: Legacy server (no bot_revisions) — failed ensureTeam holds cursor, succeeding ensureTeam advances past deleted bot.
+        let legacyDefaults = isolatedDefaults()
+        let legacyStore = AppStore(storeURL: temporaryStore(), autoStart: false, keyStore: InMemoryKeyStore(), defaults: legacyDefaults)
+        let knownBot = Bot(name: "Jarvis", backend: .herdr)
+        let knownID = knownBot.id.uuidString.lowercased()
+        let knownAgentName = knownBot.herdrAgentName
+        let deletedID = UUID().uuidString.lowercased()
+        let serverID = HerdrServer.defaultID
+
+        let ensureTeamFails = LockedValue<Bool>(true)
+        let legacyHTTP = MockHTTPProtocol.serve { request in
+            switch (request.httpMethod, request.url?.path) {
+            case (_, "/api/workspace"):
+                return (200, ["core": "c1", "agents": [], "templates": []])
+            case ("GET", "/api/bots"):
+                if ensureTeamFails.current { return (503, ["error": "unavailable"]) }
+                // Legacy server omits revisions.
+                return (200, ["bots": [[
+                    "id": knownID, "name": "Jarvis", "agent_name": knownAgentName,
+                    "template": "t", "model": "m", "instructions": "", "projects": [],
+                    "main": true, "takes_messages": true, "takes_initiative": true, "notifications": true
+                ]]])
+            case ("POST", "/api/bots"):
+                if ensureTeamFails.current { return (503, ["error": "unavailable"]) }
+                return (200, [:])
+            case ("GET", "/api/bots/history"):
+                let after = URLComponents(url: request.url!, resolvingAgainstBaseURL: false)?
+                    .queryItems?.first(where: { $0.name == "after" })?.value.flatMap(Int.init) ?? 0
+                let entries: [[String: Any]] = [
+                    ["id": 10, "bot": deletedID, "kind": "said", "journal": 10, "text": "From deleted bot", "at_ms": 1_700_000_010_000, "unread": false, "notify": false],
+                    ["id": 20, "bot": knownID, "kind": "said", "code": "person_reply", "journal": 20, "text": "Legacy known reply", "at_ms": 1_700_000_020_000, "unread": true, "notify": false]
+                ]
+                return (200, ["items": entries.filter { ($0["id"] as? Int ?? 0) > after }, "more": false, "max_id": 20])
+            default:
+                return (404, [:])
+            }
+        }
+        let legacyServer = HerdrServer(id: serverID, name: "Legacy", kind: .address, address: "http://\(legacyHTTP.host)")
+        legacyStore.saveHerdrServer(legacyServer, token: "fixture")
+        legacyStore.herdrClientSetup = { $0.session = legacyHTTP.session }
+        legacyStore.bots = [knownBot]
+        legacyStore.selectedBot = nil
+
+        await legacyStore.syncTeam(legacyServer)
+        #expect(legacyStore.defaults.integer(forKey: "herdrTeamCursor.\(serverID)") == 0, "failed ensureTeam must hold cursor before unknown bot")
+        #expect(knownBot.messages.map(\.content) == ["Legacy known reply"])
+
+        _ = ensureTeamFails.swap(false)
+        await legacyStore.syncTeam(legacyServer)
+        #expect(legacyStore.defaults.integer(forKey: "herdrTeamCursor.\(serverID)") == 20, "clean ensureTeam on legacy server must not wedge cursor on absent bot")
+
+        // Part 2: Modern server — stale page.botRevisions still lists deletedID, but ensureTeam refreshes teamFeedRevisions without it.
+        let modernDefaults = isolatedDefaults()
+        let modernStore = AppStore(storeURL: temporaryStore(), autoStart: false, keyStore: InMemoryKeyStore(), defaults: modernDefaults)
+        let modernKnown = Bot(name: "Jarvis", backend: .herdr)
+        let modernKnownID = modernKnown.id.uuidString.lowercased()
+        let modernKnownAgentName = modernKnown.herdrAgentName
+        let staleDeletedID = UUID().uuidString.lowercased()
+
+        let modernHTTP = MockHTTPProtocol.serve { request in
+            switch (request.httpMethod, request.url?.path) {
+            case (_, "/api/workspace"):
+                return (200, ["core": "c1", "agents": [], "templates": []])
+            case ("GET", "/api/bots"), ("POST", "/api/bots"):
+                // Authoritative directory no longer contains staleDeletedID.
+                return (200, ["bots": [[
+                    "id": modernKnownID, "name": "Jarvis", "agent_name": modernKnownAgentName,
+                    "template": "t", "model": "m", "instructions": "", "projects": [],
+                    "main": true, "takes_messages": true, "takes_initiative": true,
+                    "notifications": true, "revision": 2
+                ]]])
+            case ("GET", "/api/bots/history"):
+                let after = URLComponents(url: request.url!, resolvingAgainstBaseURL: false)?
+                    .queryItems?.first(where: { $0.name == "after" })?.value.flatMap(Int.init) ?? 0
+                let entries: [[String: Any]] = [
+                    ["id": 30, "bot": staleDeletedID, "kind": "said", "journal": 30, "text": "Removed right after history query", "at_ms": 1_700_000_030_000, "unread": false, "notify": false],
+                    ["id": 40, "bot": modernKnownID, "kind": "said", "code": "person_reply", "journal": 40, "text": "Modern reply", "at_ms": 1_700_000_040_000, "unread": true, "notify": false]
+                ]
+                return (200, [
+                    "items": entries.filter { ($0["id"] as? Int ?? 0) > after },
+                    "more": false,
+                    "max_id": 40,
+                    "bot_revisions": [modernKnownID: 2, staleDeletedID: 1]
+                ])
+            default:
+                return (404, [:])
+            }
+        }
+        let modernServer = HerdrServer(id: serverID, name: "Modern", kind: .address, address: "http://\(modernHTTP.host)")
+        modernStore.saveHerdrServer(modernServer, token: "fixture")
+        modernStore.herdrClientSetup = { $0.session = modernHTTP.session }
+        modernStore.bots = [modernKnown]
+        modernStore.selectedBot = nil
+
+        await modernStore.syncTeam(modernServer)
+        #expect(modernStore.defaults.integer(forKey: "herdrTeamCursor.\(serverID)") == 40, "refreshed teamFeedRevisions must override stale page.botRevisions")
+        #expect(modernKnown.messages.map(\.content) == ["Modern reply"])
+    }
+
+    @Test func mergeJournalTailHandlesSilentArtifactReplyAndPreservesBracketedUserMessages() async throws {
+        let store = AppStore(storeURL: temporaryStore(), autoStart: false, keyStore: InMemoryKeyStore(), defaults: isolatedDefaults())
+        let bot = Bot(name: "Ada", backend: .herdr)
+        let server = HerdrServer(id: HerdrServer.defaultID, name: "MiniM1", kind: .address, address: "http://127.0.0.1:8787")
+        let session = HerdrClient.BotJournalSession(core: "core-1", address: "a1", createdMs: 1000)
+
+        let rawItems: [[String: Any]] = [
+            [
+                "id": 1, "kind": "task", "state": "sent",
+                "text": "[Goal 1] Ship v2 today", "at_ms": 1_700_003_000_000,
+                "is_user_message": true
+            ],
+            [
+                "id": 2, "kind": "artifact", "state": "saved",
+                "text": "", "detail": "release-checklist.pdf", "at_ms": 1_700_003_001_000
+            ],
+            [
+                "id": 3, "kind": "reply", "state": "received",
+                "text": "[SILENT]", "at_ms": 1_700_003_002_000,
+                "reply_to_id": 1
+            ],
+            [
+                "id": 4, "kind": "task", "state": "sent",
+                "text": "[Check-in] My manual status update", "at_ms": 1_700_003_010_000,
+                "is_user_message": true
+            ],
+            [
+                "id": 5, "kind": "task", "state": "sent",
+                "text": "[Mission Alpha] Review deployment", "at_ms": 1_700_003_015_000,
+                "is_user_message": true
+            ],
+            [
+                "id": 6, "kind": "reply", "state": "received",
+                "text": "[SILENT]", "at_ms": 1_700_003_016_000,
+                "reply_to_id": 5
+            ],
+            [
+                "id": 7, "kind": "task", "state": "sent",
+                "text": "[Goal 9] Automated background prompt", "at_ms": 1_700_003_020_000,
+                "is_user_message": false
+            ]
+        ]
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        let data = try JSONSerialization.data(withJSONObject: rawItems)
+        let items = try decoder.decode([HerdrClient.Item].self, from: data)
+
+        let changed = store.mergeJournalTail(items, session: session, reachesStart: true, into: bot, server: server)
+        #expect(changed)
+        #expect(bot.messages.map(\.role) == [.user, .assistant, .user, .user])
+        #expect(bot.messages.map(\.content) == [
+            "[Goal 1] Ship v2 today",
+            "",
+            "[Check-in] My manual status update",
+            "[Mission Alpha] Review deployment"
+        ])
+        #expect(bot.messages[1].publishedResults?.items.map(\.title) == ["release-checklist.pdf"])
+    }
+
+    @Test func coldStartJournalReconcileFlagWaitsUntilBotIsScheduled() async throws {
+        let store = AppStore(storeURL: temporaryStore(), autoStart: false, keyStore: InMemoryKeyStore(), defaults: isolatedDefaults())
+        store.launchWorkEnabled = true
+        let bot = Bot(name: "Ada", backend: .herdr)
+        let botID = bot.id.uuidString.lowercased()
+        let botAgentName = bot.herdrAgentName
+        let serverID = HerdrServer.defaultID
+
+        let journalHits = LockedValue<Int>(0)
+        let http = MockHTTPProtocol.serve { request in
+            switch request.url?.path {
+            case "/api/workspace":
+                return (200, ["core": "c1", "agents": [], "templates": []])
+            case "/api/bots":
+                return (200, ["bots": [[
+                    "id": botID, "name": "Ada", "agent_name": botAgentName,
+                    "template": "t", "model": "m", "instructions": "", "projects": [],
+                    "main": true, "takes_messages": true, "takes_initiative": true,
+                    "notifications": true, "revision": 1
+                ]]])
+            case "/api/bots/history":
+                return (200, ["items": [], "more": false, "max_id": 0, "bot_revisions": [botID: 1]])
+            case "/api/bots/\(botID)/journal":
+                _ = journalHits.swap(journalHits.current + 1)
+                return (200, [
+                    "session": ["core": "c1", "address": "a1", "created_ms": 1000],
+                    "items": [],
+                    "before": NSNull(),
+                    "more": false
+                ])
+            default:
+                return (404, [:])
+            }
+        }
+        let server = HerdrServer(id: serverID, name: "Fixture", kind: .address, address: "http://\(http.host)")
+        store.saveHerdrServer(server, token: "fixture")
+        store.herdrClientSetup = { $0.session = http.session }
+        store.bots = [bot]
+
+        // 1. No selectedBot -> must NOT mark server as cold-start reconciled.
+        store.selectedBot = nil
+        await store.syncTeam(server)
+        #expect(!store.journalReconciledOnStart.contains(serverID))
+        #expect(journalHits.current == 0)
+
+        // 2. Selected bot is busy -> scheduleJournalReconcile returns false, flag stays unset.
+        store.selectedBot = bot
+        store.beginTurn(in: bot, bot: bot, assistant: nil)
+        await store.syncTeam(server)
+        #expect(!store.journalReconciledOnStart.contains(serverID))
+        #expect(journalHits.current == 0)
+
+        // 3. Selected bot becomes idle -> schedules journal reconcile and sets the cold-start flag.
+        store.runningTurns.removeAll()
+        await store.syncTeam(server)
+        #expect(store.journalReconciledOnStart.contains(serverID))
+        if let task = store.journalReconcileTasks[bot.id] {
+            await task.value
+        }
+        #expect(journalHits.current == 1)
     }
 }

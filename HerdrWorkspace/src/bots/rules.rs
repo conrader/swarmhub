@@ -2986,6 +2986,10 @@ fn is_tracked_person_reply(
         "SELECT EXISTS(
              SELECT 1 FROM journal
              WHERE id=?1 AND kind='reply' AND answers_task IS NULL AND in_reply_to IS NULL
+               AND coalesce(detail, '') NOT IN (
+                   'fast_desk', 'quota_choice',
+                   'whatsapp_draft', 'telegram_draft', 'line_draft', 'wechat_draft', 'messenger_draft'
+               )
          ) AND NOT EXISTS(
              SELECT 1 FROM bot_history WHERE journal=?1 AND kind='said'
          )",
@@ -3188,54 +3192,122 @@ fn publications_for_reply(db: &Connection, journal_id: i64) -> rusqlite::Result<
     else {
         return Ok(Vec::new());
     };
-    let after_id: i64 = db
+    let map_publication = |row: &rusqlite::Row<'_>| {
+        Ok(Publication {
+            id: row.get(0)?,
+            kind: row.get(1)?,
+            title: row.get(2)?,
+            page_id: row.get(3)?,
+            revision: row.get(4)?,
+        })
+    };
+    if !core_id.is_empty()
+        && let (Some(addr), Some(created)) = (address.as_deref(), created_ms)
+    {
+        // Scope directly via composite `by_session (core_id, address, created_ms, id)` index
+        // so both the prior-turn boundary and artifact range avoid `OR` table scans.
+        let mut after_id: i64 = db
+            .prepare_cached(
+                "SELECT p.id
+                 FROM journal p
+                 WHERE p.core_id = ?1 AND p.address = ?2 AND p.created_ms = ?3 AND p.id < ?4
+                   AND ((p.kind = 'task' AND p.state != 'not_sent'
+                         AND coalesce(p.detail, '') NOT IN ('fast_desk_direct', 'fast_desk_action'))
+                        OR (p.kind = 'reply' AND p.answers_task IS NULL
+                            AND coalesce(p.detail, '') NOT IN (
+                                'fast_desk', 'quota_choice',
+                                'whatsapp_draft', 'telegram_draft', 'line_draft', 'wechat_draft', 'messenger_draft'
+                            )
+                            AND trim(p.text) != ''))
+                 ORDER BY p.id DESC
+                 LIMIT 1",
+            )?
+            .query_row(params![core_id, addr, created, journal_id], |row| row.get(0))
+            .optional()?
+            .unwrap_or(0);
+        if let Some(ref rf) = reply_for
+            && let Some(launch_id) = db
+                .prepare_cached(
+                    "SELECT id FROM journal
+                     WHERE launch_key = ?1 AND id < ?2 AND kind = 'task' AND state != 'not_sent'
+                       AND coalesce(detail, '') NOT IN ('fast_desk_direct', 'fast_desk_action')",
+                )?
+                .query_row(params![rf, journal_id], |row| row.get::<_, i64>(0))
+                .optional()?
+        {
+            after_id = after_id.max(launch_id);
+        }
+        let mut stmt = db.prepare_cached(
+            "SELECT a.id,
+                    CASE WHEN a.kind = 'page' OR a.page_id IS NOT NULL THEN 'page' ELSE 'file' END,
+                    CASE WHEN a.kind = 'page' OR a.page_id IS NOT NULL
+                         THEN coalesce(wp.title, NULLIF(a.detail, ''), 'Published Page')
+                         ELSE coalesce(NULLIF(a.detail, ''), 'Published file') END,
+                    a.page_id,
+                    CASE WHEN a.kind = 'page' OR a.page_id IS NOT NULL
+                         THEN coalesce(wp.revision, a.page_revision)
+                         ELSE a.page_revision END
+             FROM journal a
+             LEFT JOIN workspace_pages wp ON wp.id = a.page_id
+             WHERE a.core_id = ?1 AND a.address = ?2 AND a.created_ms = ?3
+               AND a.id > ?4 AND a.id < ?5
+               AND a.kind IN ('artifact', 'page')
+             ORDER BY a.id ASC",
+        )?;
+        let rows = stmt
+            .query_map(
+                params![core_id, addr, created, after_id, journal_id],
+                map_publication,
+            )?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        return Ok(rows);
+    }
+    let Some(ref rf) = reply_for else {
+        return Ok(Vec::new());
+    };
+    let launch_after: i64 = db
+        .prepare_cached(
+            "SELECT id FROM journal
+             WHERE launch_key = ?1 AND id < ?2 AND kind = 'task' AND state != 'not_sent'
+               AND coalesce(detail, '') NOT IN ('fast_desk_direct', 'fast_desk_action')",
+        )?
+        .query_row(params![rf, journal_id], |row| row.get(0))
+        .optional()?
+        .unwrap_or(0);
+    let reply_after: i64 = db
         .prepare_cached(
             "SELECT coalesce(max(p.id), 0)
              FROM journal p
-             WHERE p.id < ?1
-               AND ((?2 IS NOT NULL AND (p.launch_key = ?2 OR p.reply_for = ?2))
-                    OR (?3 != '' AND ?4 IS NOT NULL AND ?5 IS NOT NULL
-                        AND p.core_id = ?3 AND p.address = ?4 AND p.created_ms = ?5))
+             WHERE p.reply_for = ?1 AND p.id < ?2
                AND ((p.kind = 'task' AND p.state != 'not_sent'
-                     AND p.detail IS NOT 'fast_desk_direct' AND p.detail IS NOT 'fast_desk_action')
+                     AND coalesce(p.detail, '') NOT IN ('fast_desk_direct', 'fast_desk_action'))
                     OR (p.kind = 'reply' AND p.answers_task IS NULL
-                        AND p.detail IS NOT 'fast_desk' AND p.detail IS NOT 'quota_choice'
+                        AND coalesce(p.detail, '') NOT IN (
+                            'fast_desk', 'quota_choice',
+                            'whatsapp_draft', 'telegram_draft', 'line_draft', 'wechat_draft', 'messenger_draft'
+                        )
                         AND trim(p.text) != ''))",
         )?
-        .query_row(
-            params![journal_id, reply_for, core_id, address, created_ms],
-            |row| row.get(0),
-        )?;
+        .query_row(params![rf, journal_id], |row| row.get(0))?;
+    let after_id = launch_after.max(reply_after);
     let mut stmt = db.prepare_cached(
         "SELECT a.id,
-                CASE WHEN a.page_id IS NOT NULL THEN 'page' ELSE 'file' END,
-                CASE WHEN a.page_id IS NOT NULL THEN coalesce(wp.title, NULLIF(a.detail, ''), 'Published Page')
+                CASE WHEN a.kind = 'page' OR a.page_id IS NOT NULL THEN 'page' ELSE 'file' END,
+                CASE WHEN a.kind = 'page' OR a.page_id IS NOT NULL
+                     THEN coalesce(wp.title, NULLIF(a.detail, ''), 'Published Page')
                      ELSE coalesce(NULLIF(a.detail, ''), 'Published file') END,
                 a.page_id,
-                CASE WHEN a.page_id IS NOT NULL THEN coalesce(wp.revision, a.page_revision)
+                CASE WHEN a.kind = 'page' OR a.page_id IS NOT NULL
+                     THEN coalesce(wp.revision, a.page_revision)
                      ELSE a.page_revision END
          FROM journal a
          LEFT JOIN workspace_pages wp ON wp.id = a.page_id
-         WHERE a.id > ?1 AND a.id < ?2
-           AND a.kind = 'artifact'
-           AND ((?3 IS NOT NULL AND a.reply_for = ?3)
-                OR (?4 != '' AND ?5 IS NOT NULL AND ?6 IS NOT NULL
-                    AND a.core_id = ?4 AND a.address = ?5 AND a.created_ms = ?6))
+         WHERE a.reply_for = ?1 AND a.id > ?2 AND a.id < ?3
+           AND a.kind IN ('artifact', 'page')
          ORDER BY a.id ASC",
     )?;
     let rows = stmt
-        .query_map(
-            params![after_id, journal_id, reply_for, core_id, address, created_ms],
-            |row| {
-                Ok(Publication {
-                    id: row.get(0)?,
-                    kind: row.get(1)?,
-                    title: row.get(2)?,
-                    page_id: row.get(3)?,
-                    revision: row.get(4)?,
-                })
-            },
-        )?
+        .query_map(params![rf, after_id, journal_id], map_publication)?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     Ok(rows)
 }
@@ -3399,7 +3471,7 @@ pub(crate) fn entries(db: &Connection, lines: &Lines<'_>) -> rusqlite::Result<Ve
                 entry.message = Some(view(db, about));
             }
             if let Some(journal_id) = entry.journal {
-                let linked = db
+                let mut linked = db
                     .prepare_cached(
                         "SELECT j.reply_to_id, t.text
                          FROM journal j
@@ -3409,9 +3481,10 @@ pub(crate) fn entries(db: &Connection, lines: &Lines<'_>) -> rusqlite::Result<Ve
                     .query_row([journal_id], |row| {
                         Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
                     })
-                    .optional()?
-                    .or(
-                        db.prepare_cached(
+                    .optional()?;
+                if linked.is_none() {
+                    linked = db
+                        .prepare_cached(
                             "SELECT l.task_id, t.text
                              FROM journal_reply_links l
                              JOIN journal t ON t.id = l.task_id
@@ -3421,8 +3494,8 @@ pub(crate) fn entries(db: &Connection, lines: &Lines<'_>) -> rusqlite::Result<Ve
                         .query_row([journal_id], |row| {
                             Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
                         })
-                        .optional()?,
-                    );
+                        .optional()?;
+                }
                 if let Some((reply_to_id, task_text)) = linked {
                     entry.reply_to_id = Some(reply_to_id);
                     entry.reply_to_excerpt = Some(crate::history::preview_excerpt(&task_text, 180));

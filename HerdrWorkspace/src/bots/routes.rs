@@ -4909,4 +4909,239 @@ mod tests {
         assert!(j_items.iter().any(|i| i["id"] == artifact_id && i["kind"] == "artifact" && i["detail"] == "preview.mp4"));
         assert!(j_items.iter().any(|i| i["id"] == reply_id && i["kind"] == "reply" && i["reply_to_id"] == task_id));
     }
+
+    #[test]
+    fn page_publication_attached_to_mirrored_person_reply() {
+        let (scratch, history) = testing::journal(&["Ada"]);
+        let key = testing::session(&history, "Ada", "t8");
+        let ada = testing::bot(&history, "Ada");
+
+        let msg: crate::Message = serde_json::from_value(json!({
+            "text": "Publish the Q4 roadmap page",
+            "client_message_id": "ios-page-1"
+        }))
+        .unwrap();
+        let task_id = crate::bot_messages::admit(&history, &ada.id, msg, &[]).unwrap();
+
+        let (page_id, page_journal_id, reply_id): (i64, i64, i64) = {
+            let db = history.db().unwrap();
+            db.execute(
+                "UPDATE journal SET core_id='core', address='t8', created_ms=42, state='sent' WHERE id=?1",
+                [task_id],
+            )
+            .unwrap();
+            db.execute(
+                "UPDATE person_pending SET state='delivered', address='t8', created_ms=42 WHERE task=?1",
+                [task_id],
+            )
+            .unwrap();
+            let page_id: i64 = db
+                .query_row(
+                    "INSERT INTO workspace_pages (owner_launch, title, markdown, revision, updated_ms)
+                     VALUES (?1, 'Q4 Roadmap', '# Q4 Plan', 3, 12100) RETURNING id",
+                    [&key],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            // Matches `pages.rs` publish-page insertion (`kind = 'artifact'` with `page_id IS NOT NULL`).
+            let page_journal_id: i64 = db
+                .query_row(
+                    "INSERT INTO journal (reply_for, core_id, address, created_ms, agent, kind, state, text, detail, at_ms, page_id)
+                     SELECT launch_key, core_id, address, created_ms, agent, 'artifact', 'saved', '', 'Q4 Roadmap', 12100, ?2
+                     FROM journal WHERE launch_key=?1 RETURNING id",
+                    params![&key, page_id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            crate::history::publish_reply_on(&db, &key, "Agent", "Published the Q4 roadmap.", None)
+                .unwrap();
+            let reply_id: i64 = db
+                .query_row(
+                    "SELECT max(id) FROM journal WHERE reply_for=?1 AND kind='reply'",
+                    [&key],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            db.execute(
+                "UPDATE journal SET reply_to_id=?1 WHERE id=?2",
+                params![task_id, reply_id],
+            )
+            .unwrap();
+            (page_id, page_journal_id, reply_id)
+        };
+
+        let workspace = crate::steer_turn_tests::test_workspace(
+            scratch.path().join("core.sock"),
+            history.clone(),
+        );
+        desk::read_replies(&workspace).unwrap();
+
+        let db = history.reader().unwrap();
+        let hist = history_payload(
+            &db,
+            &HistoryQuery {
+                bot: Some(ada.id),
+                kind: None,
+                after: Some(0),
+                before: None,
+                limit: Some(50),
+                include_person: Some("1".into()),
+                compact: None,
+            },
+        )
+        .unwrap();
+        let items = hist["items"].as_array().unwrap();
+        assert_eq!(items.len(), 2, "got {items:?}");
+        assert_eq!(items[1]["kind"], "said");
+        assert_eq!(items[1]["journal"], reply_id);
+        let pubs = items[1]["publications"].as_array().unwrap();
+        assert_eq!(pubs.len(), 1);
+        assert_eq!(pubs[0]["id"], page_journal_id);
+        assert_eq!(pubs[0]["kind"], "page");
+        assert_eq!(pubs[0]["title"], "Q4 Roadmap");
+        assert_eq!(pubs[0]["page_id"], page_id);
+        assert_eq!(pubs[0]["revision"], 3);
+    }
+
+    #[test]
+    fn synthetic_and_draft_replies_are_not_mirrored_as_person_reply() {
+        let (scratch, history) = testing::journal(&["Ada"]);
+        let key = testing::session(&history, "Ada", "t9");
+        let ada = testing::bot(&history, "Ada");
+
+        let details = [
+            "fast_desk",
+            "quota_choice",
+            "whatsapp_draft",
+            "telegram_draft",
+            "line_draft",
+            "wechat_draft",
+            "messenger_draft",
+        ];
+        for (idx, detail) in details.iter().enumerate() {
+            let msg: crate::Message = serde_json::from_value(json!({
+                "text": format!("Prompt {idx} for {detail}"),
+                "client_message_id": format!("ios-draft-{idx}")
+            }))
+            .unwrap();
+            let task_id = crate::bot_messages::admit(&history, &ada.id, msg, &[]).unwrap();
+
+            let db = history.db().unwrap();
+            db.execute(
+                "UPDATE journal SET core_id='core', address='t9', created_ms=42, state='sent' WHERE id=?1",
+                [task_id],
+            )
+            .unwrap();
+            db.execute(
+                "UPDATE person_pending SET state='delivered', address='t9', created_ms=42 WHERE task=?1",
+                [task_id],
+            )
+            .unwrap();
+            let synth_id: i64 = db
+                .query_row(
+                    "INSERT INTO journal (reply_for, core_id, address, created_ms, agent, kind, state, text, detail, at_ms, reply_to_id)
+                     SELECT launch_key, core_id, address, created_ms, agent, 'reply', 'received', ?2, ?3, 13100, ?4
+                     FROM journal WHERE launch_key=?1 RETURNING id",
+                    params![&key, format!("Synthetic {detail}"), detail, task_id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert!(synth_id > 0);
+        }
+
+        let workspace = crate::steer_turn_tests::test_workspace(
+            scratch.path().join("core.sock"),
+            history.clone(),
+        );
+        desk::read_replies(&workspace).unwrap();
+
+        {
+            let db = history.reader().unwrap();
+            let hist_before = history_payload(
+                &db,
+                &HistoryQuery {
+                    bot: Some(ada.id.clone()),
+                    kind: None,
+                    after: Some(0),
+                    before: None,
+                    limit: Some(50),
+                    include_person: Some("1".into()),
+                    compact: None,
+                },
+            )
+            .unwrap();
+            let before_items = hist_before["items"].as_array().unwrap();
+            assert_eq!(
+                before_items.len(),
+                details.len(),
+                "synthetic/draft replies must not mirror as person_reply: {before_items:?}"
+            );
+            assert!(
+                before_items.iter().all(|item| item["kind"] == "person"),
+                "expected only person messages before genuine reply: {before_items:?}"
+            );
+        }
+
+        // Now admit a fresh task and publish a genuine agent reply: it MUST mirror as person_reply.
+        let real_msg: crate::Message = serde_json::from_value(json!({
+            "text": "Confirm ready to send",
+            "client_message_id": "ios-draft-real"
+        }))
+        .unwrap();
+        let real_task_id = crate::bot_messages::admit(&history, &ada.id, real_msg, &[]).unwrap();
+        let real_reply_id: i64 = {
+            let db = history.db().unwrap();
+            db.execute(
+                "UPDATE journal SET core_id='core', address='t9', created_ms=42, state='sent' WHERE id=?1",
+                [real_task_id],
+            )
+            .unwrap();
+            db.execute(
+                "UPDATE person_pending SET state='delivered', address='t9', created_ms=42 WHERE task=?1",
+                [real_task_id],
+            )
+            .unwrap();
+            crate::history::publish_reply_on(&db, &key, "Agent", "Draft ready for review.", None)
+                .unwrap();
+            let real_id: i64 = db
+                .query_row(
+                    "SELECT max(id) FROM journal WHERE reply_for=?1 AND kind='reply'",
+                    [&key],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            db.execute(
+                "UPDATE journal SET reply_to_id=?1 WHERE id=?2",
+                params![real_task_id, real_id],
+            )
+            .unwrap();
+            real_id
+        };
+
+        desk::read_replies(&workspace).unwrap();
+
+        let db = history.reader().unwrap();
+        let hist_after = history_payload(
+            &db,
+            &HistoryQuery {
+                bot: Some(ada.id),
+                kind: None,
+                after: Some(0),
+                before: None,
+                limit: Some(50),
+                include_person: Some("1".into()),
+                compact: None,
+            },
+        )
+        .unwrap();
+        let after_items = hist_after["items"].as_array().unwrap();
+        let said: Vec<_> = after_items
+            .iter()
+            .filter(|item| item["kind"] == "said")
+            .collect();
+        assert_eq!(said.len(), 1, "got {said:?}");
+        assert_eq!(said[0]["code"], "person_reply");
+        assert_eq!(said[0]["journal"], real_reply_id);
+        assert_eq!(said[0]["text"], "Draft ready for review.");
+    }
 }
