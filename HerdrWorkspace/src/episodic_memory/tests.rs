@@ -774,26 +774,95 @@ async fn caller_scoped_memory_search_isolation_fts_fallback_and_hybrid_mock_embe
 }
 
 #[test]
-fn backfill_14_days_idempotency_and_4_pilot_bot_prompt_gating() {
+fn operator_live_hooks_ingest_replies_and_rotations_by_default() {
+    let (_dir, history) = temp_history();
+    let db = history.db().unwrap();
+    insert_bot(&db, "id-operator", "Operator", "ops-agent");
+    let (launch, reply) = seed_operator_turn_and_rotation(&db, 1_750_000_000_000);
+
+    assert!(mcp_enabled_for_launch(&db, "lk-operator"));
+    assert!(!is_pilot_bot_with_config(
+        "id-operator",
+        "Operator",
+        "ops-agent",
+        Some("Oskar,Leon"),
+    ));
+
+    let turn = ingest::ingest_journal_reply_by_id(&db, reply)
+        .unwrap()
+        .unwrap();
+    let rotation = ingest::ingest_rotation_by_launch_key(&db, "lk-operator")
+        .unwrap()
+        .unwrap();
+    for (episode, source, kind) in [
+        (turn, reply, "turn_pair"),
+        (rotation, launch, "rotation_summary"),
+    ] {
+        let matches: bool = db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM bot_episodes WHERE id = ?1 AND bot_id = 'id-operator'
+                 AND source_journal_id = ?2 AND kind = ?3)",
+                params![episode, source, kind],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(matches);
+    }
+}
+
+fn seed_operator_turn_and_rotation(db: &Connection, at_ms: i64) -> (i64, i64) {
+    let launch = insert_launch(
+        db,
+        "lk-operator",
+        "c",
+        "ops",
+        4,
+        "ops-agent",
+        "Check the daily queue",
+        at_ms,
+    );
+    let reply = insert_reply(
+        db,
+        "lk-operator",
+        "c",
+        "ops",
+        4,
+        "ops-agent",
+        "Completed the daily queue review and resolved pending items.",
+        at_ms + 500,
+        Some(launch),
+    );
+    db.execute(
+        "INSERT INTO bot_context_rotations (launch, bot, handoff, at_ms)
+         VALUES (?1, 'id-operator', 'Daily queue review complete. Follow up tomorrow.', ?2)",
+        params![launch, at_ms + 1_000],
+    )
+    .unwrap();
+    (launch, reply)
+}
+
+#[test]
+fn backfill_14_days_idempotency_and_default_pilot_prompt_gating() {
     let (_dir, history) = temp_history();
     let db = history.db().unwrap();
     let now_ms = 1_750_000_000_000_i64;
 
-    // Register all 4 pilot bots + 2 non-pilot control bots.
+    // Register the default pilots and two non-pilot controls.
     insert_bot(&db, "id-oskar", "Oskar", "reactor-c6a4a9");
     insert_bot(&db, "id-leon", "Leon", "dmt-801d2d");
     insert_bot(&db, "id-swarmhub", "SwarmHub", "swarmhub-a65582");
     insert_bot(&db, "id-runstage", "RunStage", "deapi-studio-542eaa");
     insert_bot(&db, "id-infra", "Infra", "infra-111111");
     insert_bot(&db, "id-jarvis", "Jarvis", "jarvis-222222");
+    insert_bot(&db, "id-operator", "Operator", "ops-agent");
 
-    // 1. Verify default 4-pilot-bot prompt note & MCP gating.
-    for name in ["Oskar", "Leon", "SwarmHub", "RunStage"] {
+    // 1. Verify default pilot prompt note & MCP gating.
+    for name in ["Oskar", "Leon", "SwarmHub", "RunStage", "Operator"] {
         let bot = fake_bot(&format!("id-{}", name.to_lowercase()), name, name);
         assert!(is_pilot_bot_with_config(&bot.id, &bot.name, &bot.agent_name, None));
         assert!(prompt_note_for_bot(&bot).is_some());
     }
-    for non_pilot in ["Infra", "Jarvis", "Operator"] {
+    for non_pilot in ["Infra", "Jarvis"] {
         let bot = fake_bot(&format!("id-{}", non_pilot.to_lowercase()), non_pilot, non_pilot);
         assert!(!is_pilot_bot_with_config(&bot.id, &bot.name, &bot.agent_name, None));
         assert!(prompt_note_for_bot(&bot).is_none());
@@ -807,6 +876,7 @@ fn backfill_14_days_idempotency_and_4_pilot_bot_prompt_gating() {
     let recent_ms = now_ms - 3 * 86_400_000;
     let old_ms = now_ms - 25 * 86_400_000;
 
+    seed_operator_turn_and_rotation(&db, recent_ms);
     let l_oskar_recent = insert_launch(&db, "lk-bf-oskar-1", "c", "t1", 1, "reactor-c6a4a9", "Recent Oskar task about budget", recent_ms);
     insert_reply(&db, "lk-bf-oskar-1", "c", "t1", 1, "reactor-c6a4a9", "Recent Oskar reply confirming Q4 budget allocation.", recent_ms + 500, Some(l_oskar_recent));
     db.execute(
@@ -827,12 +897,12 @@ fn backfill_14_days_idempotency_and_4_pilot_bot_prompt_gating() {
     assert!(mcp_enabled_for_launch(&db, "lk-bf-oskar-1"));
     assert!(!mcp_enabled_for_launch(&db, "lk-bf-infra-1"));
 
-    // 3. First backfill inserts Oskar's recent turn_pair + rotation_summary only.
+    // 3. First backfill inserts recent turns and rotations for Oskar and Operator.
     let r1 = ingest::backfill_recent_days(&db, now_ms, 14, None, false, DEFAULT_MAX_BOT_STORAGE_BYTES)
         .unwrap();
-    assert_eq!(r1.bots_scanned, 4);
-    assert_eq!(r1.turn_pairs_inserted, 1);
-    assert_eq!(r1.rotations_inserted, 1);
+    assert_eq!(r1.bots_scanned, 5);
+    assert_eq!(r1.turn_pairs_inserted, 2);
+    assert_eq!(r1.rotations_inserted, 2);
 
     // 4. Second backfill is 100% idempotent (0 new inserts).
     let r2 = ingest::backfill_recent_days(&db, now_ms, 14, None, false, DEFAULT_MAX_BOT_STORAGE_BYTES)

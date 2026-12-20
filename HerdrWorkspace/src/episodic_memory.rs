@@ -22,7 +22,7 @@ use std::{
 };
 
 /// Default Phase 0/1 pilot cohort (existing `500k/300k/10m` rotation thresholds unchanged).
-pub(crate) const DEFAULT_PILOT_BOTS: &[&str] = &["Oskar", "Leon", "SwarmHub", "RunStage"];
+pub(crate) const DEFAULT_PILOT_BOTS: &[&str] = &["Oskar", "Leon", "SwarmHub", "RunStage", "Operator"];
 
 /// Per-bot SQLite storage cap (`<= 32 MiB/bot`), enforced via LRU eviction.
 pub(crate) const DEFAULT_MAX_BOT_STORAGE_BYTES: usize = 32 * 1024 * 1024;
