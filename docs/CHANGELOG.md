@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.8.247 (build 281)
+
+- Keeps desktop and mobile chat history in sync by mirroring direct replies and reconciling bot messages on the Mac.
+- Adds personal Facebook Messenger to the Integrations Hub through Browser Box. WeCom now accepts encrypted inbound callbacks, and setup explains the limits of legacy Web WeChat.
+- Includes Operator in the default episodic memory pilot so it can recall earlier work across sessions.
+- Lets you approve saving a credential from chat to Vault on Mac or web. Playbooks refer to the saved key, and bots still need permission to use it. Browser Box can save passwords directly, offers an optional Vault connection and restarts automatically.
+- Shows the reasoning levels each Codex model supports in the pickers for bots, helper tiers and web launches. Chat keeps the selected effort in sync and reports when a server could not apply a model change.
+- Fixes Codex trust prompts for review sessions in dotted paths such as `.local` and rechecks readiness when a helper stalls during startup. A failed first delivery no longer reports a live helper as closed.
+- Disables inherited AgentDesk and Playwright npm browser MCP servers for SwarmHub Codex sessions while preserving Browser Box access and your global settings.
+- Keeps sent and queued messages in place as chat bubbles, preserves the inspector width across tabs and gives unattended background turns more time before a reminder.
+- Pairs with workspace server 0.2.152.
+
 ## 0.8.246 (build 280)
 
 - Adds the upgrade-surviving session holder daemon and opt-in `HolderBackend` canary in the workspace server (`swarmhub-herdr`), keeping PTY sessions alive across server restarts and upgrades with authenticated Unix-socket control, ring-buffered terminal replay, WebSocket attach, local `ProjectTransport` parity, and a 20-upgrade/5-rollback soak test suite.
