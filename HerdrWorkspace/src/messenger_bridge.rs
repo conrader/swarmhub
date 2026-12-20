@@ -57,7 +57,12 @@ const BRIDGE_SESSIONS_DIR: &str = "bridge-sessions";
 pub(crate) const MESSENGER_HOME_URL: &str = "https://www.facebook.com/messages/";
 const CDP_CALL_TIMEOUT: Duration = Duration::from_secs(15);
 const SEND_SETTLE_DELAY: Duration = Duration::from_millis(350);
-const NAV_SETTLE_DELAY: Duration = Duration::from_millis(900);
+#[cfg(not(test))]
+const NAV_POLL_INTERVAL: Duration = Duration::from_millis(250);
+#[cfg(test)]
+const NAV_POLL_INTERVAL: Duration = Duration::from_millis(30);
+const NAV_POLL_ATTEMPTS: usize = 8;
+const COMPOSER_FOCUS_ATTEMPTS: usize = 3;
 const MAX_SYNC_CHATS: usize = 30;
 const MAX_SYNC_MESSAGES: usize = 50;
 
@@ -200,7 +205,7 @@ const SYNC_MESSAGES_JS: &str = r#"(function() {
     const isGroup =
       ariaCombined.includes('group') ||
       title.includes(', ') ||
-      !!row.querySelectorAll('img[alt]').length > 1;
+      row.querySelectorAll('img[alt]').length > 1;
 
     chats.push({
       chat_id: chatId,
@@ -322,6 +327,49 @@ pub(crate) fn normalize_thread_id(raw: &str) -> Result<String, String> {
         );
     }
     Ok(clean.to_owned())
+}
+
+/// Verifies that a Messenger page URL actually points to `chat_id` under either
+/// `/messages/t/{chat_id}` or `/messages/e2ee/t/{chat_id}` (rejecting query-param
+/// decoys, wrong threads, non-Facebook hosts, or extra path suffixes).
+pub(crate) fn thread_url_matches_chat_id(url: &str, chat_id: &str) -> bool {
+    let wanted = chat_id.trim();
+    if wanted.is_empty() {
+        return false;
+    }
+    let trimmed = url.trim();
+    let path = if let Ok(parsed) = reqwest::Url::parse(trimmed) {
+        let Some(host) = parsed.host_str() else {
+            return false;
+        };
+        let host_lower = host.to_ascii_lowercase();
+        let is_fb_host = host_lower == "facebook.com"
+            || host_lower.ends_with(".facebook.com")
+            || host_lower == "messenger.com"
+            || host_lower.ends_with(".messenger.com");
+        if !is_fb_host {
+            return false;
+        }
+        parsed.path().to_owned()
+    } else if trimmed.starts_with('/') {
+        trimmed.split(['?', '#']).next().unwrap_or("").to_owned()
+    } else {
+        return false;
+    };
+
+    let path_lower = path.to_ascii_lowercase();
+    let prefix_len = if path_lower.starts_with("/messages/e2ee/t/") {
+        "/messages/e2ee/t/".len()
+    } else if path_lower.starts_with("/messages/t/") {
+        "/messages/t/".len()
+    } else {
+        return false;
+    };
+    let rest = path[prefix_len..].trim_end_matches('/');
+    if rest.is_empty() || rest.contains('/') {
+        return false;
+    }
+    rest == wanted
 }
 
 pub(crate) fn deterministic_message_id(
@@ -833,12 +881,34 @@ fn bridge_error(status: StatusCode, code: &str, message: impl Into<String>) -> R
         .into_response()
 }
 
+fn deserialize_opt_field<'de, D>(deserializer: D) -> Result<Option<Option<String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Some(Option::<String>::deserialize(deserializer)?))
+}
+
+fn resolve_override_field(
+    req_field: Option<Option<String>>,
+    existing: Option<String>,
+    persisted: Option<String>,
+) -> Option<String> {
+    match req_field {
+        Some(opt) => opt
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned),
+        None => existing.or(persisted),
+    }
+}
+
 #[derive(Deserialize, Default)]
 struct StartSessionBody {
-    #[serde(default)]
-    browser_bot_id: Option<String>,
-    #[serde(default)]
-    cdp_url: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_opt_field")]
+    browser_bot_id: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_opt_field")]
+    cdp_url: Option<Option<String>>,
     #[serde(default)]
     #[allow(dead_code)]
     session_mode: Option<String>,
@@ -944,26 +1014,34 @@ async fn start_session_http(
         .get(&id)
         .cloned();
 
-    let browser_bot_id = req
-        .browser_bot_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
-        .or_else(|| existing.as_ref().and_then(|e| e.browser_bot_id.clone()))
-        .or_else(|| persisted.as_ref().and_then(|p| p.browser_bot_id.clone()));
-    let cdp_url = req
-        .cdp_url
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
-        .or_else(|| existing.as_ref().and_then(|e| e.cdp_url.clone()))
-        .or_else(|| persisted.as_ref().and_then(|p| p.cdp_url.clone()));
-    let preferred_target = existing
+    let prev_bot_id = existing
         .as_ref()
-        .and_then(|e| e.target_id.clone())
-        .or_else(|| persisted.as_ref().and_then(|p| p.target_id.clone()));
+        .and_then(|e| e.browser_bot_id.clone())
+        .or_else(|| persisted.as_ref().and_then(|p| p.browser_bot_id.clone()));
+    let prev_cdp_url = existing
+        .as_ref()
+        .and_then(|e| e.cdp_url.clone())
+        .or_else(|| persisted.as_ref().and_then(|p| p.cdp_url.clone()));
+
+    let browser_bot_id = resolve_override_field(
+        req.browser_bot_id,
+        existing.as_ref().and_then(|e| e.browser_bot_id.clone()),
+        persisted.as_ref().and_then(|p| p.browser_bot_id.clone()),
+    );
+    let cdp_url = resolve_override_field(
+        req.cdp_url,
+        existing.as_ref().and_then(|e| e.cdp_url.clone()),
+        persisted.as_ref().and_then(|p| p.cdp_url.clone()),
+    );
+    let endpoint_changed = browser_bot_id != prev_bot_id || cdp_url != prev_cdp_url;
+    let preferred_target = if endpoint_changed {
+        None
+    } else {
+        existing
+            .as_ref()
+            .and_then(|e| e.target_id.clone())
+            .or_else(|| persisted.as_ref().and_then(|p| p.target_id.clone()))
+    };
 
     let generation = state.next_generation();
     match probe_session_over_cdp(
@@ -1013,15 +1091,30 @@ async fn start_session_http(
         Err(err) => {
             let rec = SessionRecord {
                 generation,
-                browser_bot_id,
-                cdp_url,
-                target_id: preferred_target,
+                browser_bot_id: browser_bot_id.clone(),
+                cdp_url: cdp_url.clone(),
+                target_id: preferred_target.clone(),
                 status: "error".to_owned(),
                 display_name: existing.as_ref().and_then(|e| e.display_name.clone()),
                 account_handle: existing.as_ref().and_then(|e| e.account_handle.clone()),
                 message: Some(err.clone()),
                 last_error: Some(err.clone()),
             };
+            if persisted.is_some() || endpoint_changed {
+                let _ = save_persisted_session(
+                    &state.secrets_dir,
+                    &id,
+                    &PersistedSessionMeta {
+                        browser_bot_id: rec.browser_bot_id.clone(),
+                        cdp_url: rec.cdp_url.clone(),
+                        target_id: rec.target_id.clone(),
+                        display_name: rec.display_name.clone(),
+                        account_handle: rec.account_handle.clone(),
+                        last_state: rec.status.clone(),
+                        updated_ms: now(),
+                    },
+                );
+            }
             state
                 .sessions
                 .lock()
@@ -1349,28 +1442,71 @@ fn build_open_thread_js(chat_id: &str) -> String {
     )
 }
 
+const READ_LOCATION_JS: &str = r#"(function() {
+  return { href: String(window.location.href || '') };
+})()"#;
+
 const FOCUS_COMPOSER_JS: &str = r#"(function() {
+  const href = String(window.location.href || '');
   const composer =
     document.querySelector('[role="main"] [role="textbox"][contenteditable="true"]') ||
     document.querySelector('[role="textbox"][aria-label*="Message" i][contenteditable="true"]') ||
     document.querySelector('[role="textbox"][contenteditable="true"]');
   if (!composer) {
-    return { found: false };
+    return { found: false, href };
   }
   composer.focus();
-  return { found: true };
+  return { found: true, href };
+})()"#;
+
+const CHECK_COMPOSER_TEXT_JS: &str = r#"(function() {
+  const composer =
+    document.querySelector('[role="main"] [role="textbox"][contenteditable="true"]') ||
+    document.querySelector('[role="textbox"][aria-label*="Message" i][contenteditable="true"]') ||
+    document.querySelector('[role="textbox"][contenteditable="true"]');
+  if (!composer) {
+    return { has_text: false, text_len: 0 };
+  }
+  const txt = String(composer.innerText || composer.textContent || '')
+    .replace(/\u200b/g, '')
+    .trim();
+  return { has_text: txt.length > 0, text_len: txt.length };
 })()"#;
 
 const CLICK_SEND_FALLBACK_JS: &str = r#"(function() {
-  const btn =
-    document.querySelector('[role="main"] [role="button"][aria-label*="Press enter to send" i]') ||
-    document.querySelector('[role="main"] [role="button"][aria-label*="Send" i]') ||
-    document.querySelector('button[aria-label*="Send" i]');
-  if (btn) {
-    btn.click();
-    return { clicked: true };
+  const composer =
+    document.querySelector('[role="main"] [role="textbox"][contenteditable="true"]') ||
+    document.querySelector('[role="textbox"][aria-label*="Message" i][contenteditable="true"]') ||
+    document.querySelector('[role="textbox"][contenteditable="true"]');
+  const unsent = composer
+    ? String(composer.innerText || composer.textContent || '').replace(/\u200b/g, '').trim()
+    : '';
+  if (!unsent) {
+    return { clicked: false, reason: 'composer_empty' };
   }
-  return { clicked: false };
+  const candidates = document.querySelectorAll(
+    '[role="main"] [role="button"][aria-label], [role="main"] button[aria-label], button[aria-label]'
+  );
+  for (const btn of candidates) {
+    const label = String(btn.getAttribute('aria-label') || '').trim().toLowerCase();
+    if (!label) continue;
+    if (
+      label.includes('like') ||
+      label.includes('react') ||
+      label.includes('thumb') ||
+      label.includes('emoji') ||
+      label.includes('voice') ||
+      label.includes('sticker') ||
+      label.includes('gif')
+    ) {
+      continue;
+    }
+    if (label === 'press enter to send' || label === 'send' || label === 'send message') {
+      btn.click();
+      return { clicked: true, label };
+    }
+  }
+  return { clicked: false, reason: 'no_send_button' };
 })()"#;
 
 async fn send_session_http(
@@ -1475,7 +1611,18 @@ async fn send_session_http(
     };
     let already_open = open_res["already_open"].as_bool().unwrap_or(false);
     let clicked = open_res["clicked"].as_bool().unwrap_or(false);
-    if !already_open {
+    let mut last_href = open_res["href"].as_str().unwrap_or("").to_owned();
+    if already_open {
+        if !thread_url_matches_chat_id(&last_href, &chat_id) {
+            return bridge_error(
+                StatusCode::CONFLICT,
+                "thread_url_mismatch",
+                format!(
+                    "Refusing to send: active Messenger URL `{last_href}` does not match thread `{chat_id}`."
+                ),
+            );
+        }
+    } else {
         if !clicked {
             let thread_url = format!("https://www.facebook.com/messages/t/{chat_id}");
             if let Err(err) = cdp
@@ -1485,15 +1632,58 @@ async fn send_session_http(
                 return bridge_error(StatusCode::BAD_GATEWAY, "navigate_failed", err);
             }
         }
-        tokio::time::sleep(NAV_SETTLE_DELAY).await;
+        let mut matched_url = false;
+        for _ in 0..NAV_POLL_ATTEMPTS {
+            tokio::time::sleep(NAV_POLL_INTERVAL).await;
+            let loc_val = match cdp.eval_value(&session_id, READ_LOCATION_JS).await {
+                Ok(v) => v,
+                Err(err) => {
+                    return bridge_error(StatusCode::BAD_GATEWAY, "thread_verify_failed", err);
+                }
+            };
+            last_href = loc_val["href"].as_str().unwrap_or("").to_owned();
+            if thread_url_matches_chat_id(&last_href, &chat_id) {
+                matched_url = true;
+                break;
+            }
+        }
+        if !matched_url {
+            return bridge_error(
+                StatusCode::CONFLICT,
+                "thread_url_mismatch",
+                format!(
+                    "Refusing to send: Messenger navigated to `{last_href}` instead of thread `{chat_id}`. Verify the thread ID or open the conversation in Browser Box."
+                ),
+            );
+        }
     }
 
-    // 3. Focus composer (if missing, thread wasn't found or unavailable)
-    let focus_res = match cdp.eval_value(&session_id, FOCUS_COMPOSER_JS).await {
-        Ok(v) => v,
-        Err(err) => return bridge_error(StatusCode::BAD_GATEWAY, "composer_probe_failed", err),
-    };
-    if !focus_res["found"].as_bool().unwrap_or(false) {
+    // 3. Focus composer while re-verifying the active URL still matches chat_id
+    let mut composer_found = false;
+    for attempt in 0..COMPOSER_FOCUS_ATTEMPTS {
+        let focus_res = match cdp.eval_value(&session_id, FOCUS_COMPOSER_JS).await {
+            Ok(v) => v,
+            Err(err) => return bridge_error(StatusCode::BAD_GATEWAY, "composer_probe_failed", err),
+        };
+        let focus_href = focus_res["href"].as_str().unwrap_or(&last_href).to_owned();
+        if !thread_url_matches_chat_id(&focus_href, &chat_id) {
+            return bridge_error(
+                StatusCode::CONFLICT,
+                "thread_url_mismatch",
+                format!(
+                    "Refusing to send: Messenger redirected to `{focus_href}` instead of thread `{chat_id}` before typing."
+                ),
+            );
+        }
+        if focus_res["found"].as_bool().unwrap_or(false) {
+            composer_found = true;
+            break;
+        }
+        if attempt + 1 < COMPOSER_FOCUS_ATTEMPTS {
+            tokio::time::sleep(NAV_POLL_INTERVAL).await;
+        }
+    }
+    if !composer_found {
         return bridge_error(
             StatusCode::NOT_FOUND,
             "thread_not_found",
@@ -1510,7 +1700,7 @@ async fn send_session_http(
     }
     tokio::time::sleep(SEND_SETTLE_DELAY).await;
 
-    // 5. Submit with Enter key (and optional Send button fallback if Enter doesn't trigger)
+    // 5. Submit with Enter key; only invoke Send-button fallback if composer still holds unsent text
     if let Err(err) = cdp
         .call(
             Some(&session_id),
@@ -1540,7 +1730,16 @@ async fn send_session_http(
             }),
         )
         .await;
-    let _ = cdp.eval_value(&session_id, CLICK_SEND_FALLBACK_JS).await;
+    tokio::time::sleep(SEND_SETTLE_DELAY).await;
+    let still_unsent = cdp
+        .eval_value(&session_id, CHECK_COMPOSER_TEXT_JS)
+        .await
+        .ok()
+        .and_then(|v| v["has_text"].as_bool())
+        .unwrap_or(false);
+    if still_unsent {
+        let _ = cdp.eval_value(&session_id, CLICK_SEND_FALLBACK_JS).await;
+    }
 
     let msg_id = format!("fbm_out_{}_{}", now(), &random_hex_id()[..8]);
     (
@@ -1602,6 +1801,10 @@ mod tests {
         probe_state: String,
         display_name: Option<String>,
         composer_found: bool,
+        current_url: String,
+        redirect_url: Option<String>,
+        composer_has_text_after_enter: bool,
+        send_fallback_calls: usize,
         chats: Vec<Value>,
         messages: Vec<Value>,
         inserted_texts: Vec<String>,
@@ -1614,6 +1817,10 @@ mod tests {
                 probe_state: "connected".to_owned(),
                 display_name: Some("Konrad S.".to_owned()),
                 composer_found: true,
+                current_url: "https://www.facebook.com/messages/t/1000012345".to_owned(),
+                redirect_url: None,
+                composer_has_text_after_enter: false,
+                send_fallback_calls: 0,
                 chats: vec![json!({
                     "chat_id": "1000012345",
                     "title": "Alice Mercer",
@@ -1692,14 +1899,19 @@ mod tests {
                                         "targetInfos": [{
                                             "targetId": "target-fb-1",
                                             "type": "page",
-                                            "url": "https://www.facebook.com/messages/t/1000012345"
+                                            "url": behavior.lock().unwrap().current_url.clone()
                                         }]
                                     }),
                                     "Target.createTarget" => json!({ "targetId": "target-fb-1" }),
                                     "Target.attachToTarget" => json!({ "sessionId": "cdp-sess-1" }),
                                     "Page.navigate" => {
                                         if let Some(u) = params["url"].as_str() {
-                                            behavior.lock().unwrap().navigated_urls.push(u.to_owned());
+                                            let mut b = behavior.lock().unwrap();
+                                            b.navigated_urls.push(u.to_owned());
+                                            b.current_url = b
+                                                .redirect_url
+                                                .clone()
+                                                .unwrap_or_else(|| u.to_owned());
                                         }
                                         json!({ "frameId": "frame-1" })
                                     }
@@ -1712,27 +1924,37 @@ mod tests {
                                     "Input.dispatchKeyEvent" => json!({}),
                                     "Runtime.evaluate" => {
                                         let expr = params["expression"].as_str().unwrap_or("");
-                                        let b = behavior.lock().unwrap();
+                                        let mut b = behavior.lock().unwrap();
                                         let val = if expr.contains("needs_pin") && expr.contains("needs_login") {
                                             json!({
                                                 "state": b.probe_state,
-                                                "url": "https://www.facebook.com/messages/t/1000012345",
+                                                "url": b.current_url,
                                                 "display_name": b.display_name,
                                                 "account_handle": null,
                                                 "message": format!("State is {}", b.probe_state),
                                             })
                                         } else if expr.contains("MAX_CHATS") {
                                             json!({
-                                                "url": "https://www.facebook.com/messages/t/1000012345",
+                                                "url": b.current_url,
                                                 "chats": b.chats,
                                                 "messages": b.messages,
                                             })
                                         } else if expr.contains("already_open") {
                                             json!({ "already_open": false, "clicked": false, "href": null })
                                         } else if expr.contains("composer.focus") {
-                                            json!({ "found": b.composer_found })
+                                            json!({ "found": b.composer_found, "href": b.current_url })
+                                        } else if expr.contains("has_text") {
+                                            json!({
+                                                "has_text": b.composer_has_text_after_enter,
+                                                "text_len": if b.composer_has_text_after_enter { 5 } else { 0 }
+                                            })
+                                        } else if expr.contains("no_send_button") {
+                                            b.send_fallback_calls += 1;
+                                            json!({ "clicked": true, "label": "press enter to send" })
+                                        } else if expr.contains("window.location.href") {
+                                            json!({ "href": b.current_url })
                                         } else {
-                                            json!({ "clicked": true })
+                                            json!({})
                                         };
                                         json!({ "result": { "type": "object", "value": val } })
                                     }
@@ -1750,6 +1972,98 @@ mod tests {
         });
 
         (format!("http://127.0.0.1:{port}"), stop_tx)
+    }
+
+    #[test]
+    fn thread_url_matching_accepts_regular_and_e2ee_and_rejects_mismatches() {
+        assert!(thread_url_matches_chat_id(
+            "https://www.facebook.com/messages/t/1000012345",
+            "1000012345"
+        ));
+        assert!(thread_url_matches_chat_id(
+            "https://www.facebook.com/messages/t/1000012345/?foo=bar#top",
+            "1000012345"
+        ));
+        assert!(thread_url_matches_chat_id(
+            "https://www.facebook.com/messages/e2ee/t/99887766/",
+            "99887766"
+        ));
+        assert!(thread_url_matches_chat_id(
+            "/messages/e2ee/t/99887766?ref=nav",
+            "99887766"
+        ));
+
+        // Mismatches, prefix collisions, login redirects with query decoys, and wrong hosts
+        assert!(!thread_url_matches_chat_id(
+            "https://www.facebook.com/messages/t/9999999",
+            "1000012345"
+        ));
+        assert!(!thread_url_matches_chat_id(
+            "https://www.facebook.com/messages/t/10000123459",
+            "1000012345"
+        ));
+        assert!(!thread_url_matches_chat_id(
+            "https://www.facebook.com/messages/",
+            "1000012345"
+        ));
+        assert!(!thread_url_matches_chat_id(
+            "https://www.facebook.com/login/?next=https://www.facebook.com/messages/t/1000012345",
+            "1000012345"
+        ));
+        assert!(!thread_url_matches_chat_id(
+            "https://evil.example/messages/t/1000012345",
+            "1000012345"
+        ));
+        assert!(!thread_url_matches_chat_id(
+            "https://www.facebook.com/messages/t/1000012345/settings",
+            "1000012345"
+        ));
+    }
+
+    #[test]
+    fn send_fallback_js_excludes_like_reaction_and_sync_js_fixes_group_precedence() {
+        // Concern 2: CLICK_SEND_FALLBACK_JS must NOT use broad [aria-label*="Send"]
+        // and must explicitly exclude "Send a like" / reactions / thumbs / emoji / voice.
+        assert!(
+            !CLICK_SEND_FALLBACK_JS.contains(r#"aria-label*="Send""#),
+            "must not match arbitrary aria-label containing 'Send' such as 'Send a like'"
+        );
+        for blocked in ["'like'", "'react'", "'thumb'", "'emoji'", "'voice'"] {
+            assert!(
+                CLICK_SEND_FALLBACK_JS.contains(blocked),
+                "CLICK_SEND_FALLBACK_JS should explicitly reject {blocked}"
+            );
+        }
+        assert!(CLICK_SEND_FALLBACK_JS.contains("'press enter to send'"));
+        assert!(CLICK_SEND_FALLBACK_JS.contains("label === 'send'"));
+
+        // Verify the exact JS exclusion predicate logic rejects "Send a like" and accepts "Send" / "Press enter to send"
+        let js_like_check = |raw: &str| -> bool {
+            let label = raw.trim().to_ascii_lowercase();
+            if label.is_empty()
+                || label.contains("like")
+                || label.contains("react")
+                || label.contains("thumb")
+                || label.contains("emoji")
+                || label.contains("voice")
+                || label.contains("sticker")
+                || label.contains("gif")
+            {
+                return false;
+            }
+            label == "press enter to send" || label == "send" || label == "send message"
+        };
+        assert!(!js_like_check("Send a like"));
+        assert!(!js_like_check("Send a 👍"));
+        assert!(!js_like_check("Send a voice clip"));
+        assert!(!js_like_check("Send emoji"));
+        assert!(js_like_check("Press enter to send"));
+        assert!(js_like_check("Send"));
+        assert!(js_like_check("Send message"));
+
+        // Concern 3: SYNC_MESSAGES_JS must not negate length before comparing > 1.
+        assert!(SYNC_MESSAGES_JS.contains("row.querySelectorAll('img[alt]').length > 1"));
+        assert!(!SYNC_MESSAGES_JS.contains("!!row.querySelectorAll('img[alt]').length > 1"));
     }
 
     #[test]
@@ -1926,6 +2240,167 @@ mod tests {
             .unwrap();
         let st_after: Value = read_json(st_after_resp).await;
         assert_eq!(st_after["status"], "disconnected");
+
+        bridge.shutdown();
+        let _ = stop_cdp.send(true);
+    }
+
+    #[tokio::test]
+    async fn send_refuses_wrong_thread_redirect_and_only_clicks_fallback_when_composer_unsent() {
+        let tmp = tempfile::tempdir().unwrap();
+        let behavior = Arc::new(Mutex::new(MockCdpBehavior {
+            probe_state: "connected".to_owned(),
+            redirect_url: Some("https://www.facebook.com/messages/t/wrong_thread_999".to_owned()),
+            ..Default::default()
+        }));
+        let (cdp_url, stop_cdp) = spawn_mock_cdp_server(Arc::clone(&behavior)).await;
+
+        let bridge = BuiltInMessengerBridge::start(
+            tmp.path().join("messenger-secrets"),
+            MessengerBridgeConfig::for_cdp_url(tmp.path().to_path_buf(), cdp_url),
+        )
+        .await
+        .unwrap();
+
+        let http = reqwest::Client::new();
+        let start_resp = http
+            .post(format!("{}/sessions/fb_guard/start", bridge.base_url()))
+            .bearer_auth(bridge.bearer_token())
+            .header("content-type", "application/json")
+            .body(serde_json::to_vec(&json!({ "browser_bot_id": "bot-1" })).unwrap())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(start_resp.status(), StatusCode::OK);
+
+        // 1. Wrong-thread redirect MUST abort before typing/sending.
+        let mismatch = http
+            .post(format!("{}/sessions/fb_guard/send", bridge.base_url()))
+            .bearer_auth(bridge.bearer_token())
+            .header("content-type", "application/json")
+            .body(serde_json::to_vec(&json!({ "chat_id": "1000012345", "text": "Confidential" })).unwrap())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(mismatch.status(), StatusCode::CONFLICT);
+        let mismatch_json: Value = serde_json::from_slice(&mismatch.bytes().await.unwrap()).unwrap();
+        assert_eq!(mismatch_json["code"], "thread_url_mismatch");
+        assert!(
+            behavior.lock().unwrap().inserted_texts.is_empty(),
+            "must never type text when navigated URL mismatches target thread"
+        );
+
+        // 2. E2EE redirect to /messages/e2ee/t/{chat_id} succeeds, and empty composer after Enter skips fallback click.
+        {
+            let mut b = behavior.lock().unwrap();
+            b.redirect_url = Some("https://www.facebook.com/messages/e2ee/t/1000012345/".to_owned());
+            b.composer_has_text_after_enter = false;
+            b.send_fallback_calls = 0;
+        }
+        let e2ee_ok = http
+            .post(format!("{}/sessions/fb_guard/send", bridge.base_url()))
+            .bearer_auth(bridge.bearer_token())
+            .header("content-type", "application/json")
+            .body(serde_json::to_vec(&json!({ "chat_id": "1000012345", "text": "Hello E2EE" })).unwrap())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(e2ee_ok.status(), StatusCode::OK);
+        assert_eq!(behavior.lock().unwrap().inserted_texts, vec!["Hello E2EE"]);
+        assert_eq!(
+            behavior.lock().unwrap().send_fallback_calls,
+            0,
+            "fallback send click must be skipped when composer is empty after Enter"
+        );
+
+        // 3. When composer still has unsent text after Enter, fallback send click runs once.
+        behavior.lock().unwrap().composer_has_text_after_enter = true;
+        let fallback_ok = http
+            .post(format!("{}/sessions/fb_guard/send", bridge.base_url()))
+            .bearer_auth(bridge.bearer_token())
+            .header("content-type", "application/json")
+            .body(serde_json::to_vec(&json!({ "chat_id": "1000012345", "text": "Needs fallback" })).unwrap())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(fallback_ok.status(), StatusCode::OK);
+        assert_eq!(behavior.lock().unwrap().send_fallback_calls, 1);
+
+        bridge.shutdown();
+        let _ = stop_cdp.send(true);
+    }
+
+    #[tokio::test]
+    async fn start_session_explicit_empty_or_null_overrides_clear_stale_config() {
+        let tmp = tempfile::tempdir().unwrap();
+        let behavior = Arc::new(Mutex::new(MockCdpBehavior::default()));
+        let (cdp_url, stop_cdp) = spawn_mock_cdp_server(Arc::clone(&behavior)).await;
+
+        let bridge = BuiltInMessengerBridge::start(
+            tmp.path().join("messenger-secrets"),
+            MessengerBridgeConfig::for_cdp_url(tmp.path().to_path_buf(), cdp_url.clone()),
+        )
+        .await
+        .unwrap();
+
+        let http = reqwest::Client::new();
+        // Seed session with explicit browser_bot_id and cdp_url.
+        let r1 = http
+            .post(format!("{}/sessions/fb_cfg/start", bridge.base_url()))
+            .bearer_auth(bridge.bearer_token())
+            .header("content-type", "application/json")
+            .body(
+                serde_json::to_vec(&json!({
+                    "browser_bot_id": "bot-old",
+                    "cdp_url": cdp_url,
+                }))
+                .unwrap(),
+            )
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r1.status(), StatusCode::OK);
+        let j1: Value = serde_json::from_slice(&r1.bytes().await.unwrap()).unwrap();
+        assert_eq!(j1["browser_bot_id"], "bot-old");
+
+        // Omitting fields preserves cached values.
+        let r2 = http
+            .post(format!("{}/sessions/fb_cfg/start", bridge.base_url()))
+            .bearer_auth(bridge.bearer_token())
+            .header("content-type", "application/json")
+            .body(b"{}".to_vec())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r2.status(), StatusCode::OK);
+        let j2: Value = serde_json::from_slice(&r2.bytes().await.unwrap()).unwrap();
+        assert_eq!(j2["browser_bot_id"], "bot-old");
+
+        // Explicit null / empty string clears stale browser_bot_id & cdp_url instead of falling back.
+        let r3 = http
+            .post(format!("{}/sessions/fb_cfg/start", bridge.base_url()))
+            .bearer_auth(bridge.bearer_token())
+            .header("content-type", "application/json")
+            .body(
+                serde_json::to_vec(&json!({
+                    "browser_bot_id": null,
+                    "cdp_url": "",
+                }))
+                .unwrap(),
+            )
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r3.status(), StatusCode::OK);
+        let j3: Value = serde_json::from_slice(&r3.bytes().await.unwrap()).unwrap();
+        assert!(
+            j3["browser_bot_id"].is_null(),
+            "explicit null must clear stale browser_bot_id, got {j3}"
+        );
+        let persisted =
+            load_persisted_session(&tmp.path().join("messenger-secrets"), "fb_cfg").unwrap();
+        assert_eq!(persisted.browser_bot_id, None);
+        assert_eq!(persisted.cdp_url, None);
 
         bridge.shutdown();
         let _ = stop_cdp.send(true);

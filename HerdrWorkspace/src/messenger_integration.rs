@@ -15,7 +15,7 @@ use crate::{
     messenger_bridge::normalize_thread_id,
     messenger_runtime::{
         AccountSecret, BROWSER_BRIDGE_HINT, BridgeConfig, DEFAULT_BRIDGE_POLL_INTERVAL_SECS,
-        IngestMessage, MAX_BRIDGE_POLL_INTERVAL_SECS, MIN_BRIDGE_POLL_INTERVAL_SECS,
+        IngestMessage, LiveState, MAX_BRIDGE_POLL_INTERVAL_SECS, MIN_BRIDGE_POLL_INTERVAL_SECS,
         MessengerManager, SendError, delete_account_secret, load_account_secret, manager_for,
         random_hex_id, save_account_secret, upsert_message_row, vault_key_for_account,
     },
@@ -553,7 +553,7 @@ fn load_pending_drafts(db: &Connection, account_id: &str) -> rusqlite::Result<Ve
         "SELECT id, account_id, bot_name, chat_id, recipient_name, body, reply_to,
                 status, card_id, provider_msg_id, decided_by, sent_ms, error, created_ms, updated_ms
          FROM messenger_drafts
-         WHERE account_id = ?1 AND status = 'pending'
+         WHERE account_id = ?1 AND status IN ('pending', 'approved')
          ORDER BY created_ms DESC
          LIMIT 50",
     )?;
@@ -928,29 +928,38 @@ async fn patch_account_http(
                 );
             }
         };
-        db.query_row(
-            "SELECT mode, label, account_handle, display_name, browser_bot_id, bridge_url,
-                    bridge_config_json, vault_token_key, enabled, ingest_groups
-             FROM messenger_accounts WHERE id = ?1",
-            [&id],
-            |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, Option<String>>(2)?,
-                    r.get::<_, Option<String>>(3)?,
-                    r.get::<_, Option<String>>(4)?,
-                    r.get::<_, Option<String>>(5)?,
-                    r.get::<_, Option<String>>(6)?,
-                    r.get::<_, Option<String>>(7)?,
-                    r.get::<_, i64>(8)? != 0,
-                    r.get::<_, i64>(9)? != 0,
-                ))
-            },
-        )
-        .optional()
-        .ok()
-        .flatten()
+        match db
+            .query_row(
+                "SELECT mode, label, account_handle, display_name, browser_bot_id, bridge_url,
+                        bridge_config_json, vault_token_key, status, enabled, ingest_groups
+                 FROM messenger_accounts WHERE id = ?1",
+                [&id],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, Option<String>>(2)?,
+                        r.get::<_, Option<String>>(3)?,
+                        r.get::<_, Option<String>>(4)?,
+                        r.get::<_, Option<String>>(5)?,
+                        r.get::<_, Option<String>>(6)?,
+                        r.get::<_, Option<String>>(7)?,
+                        r.get::<_, String>(8)?,
+                        r.get::<_, i64>(9)? != 0,
+                        r.get::<_, i64>(10)? != 0,
+                    ))
+                },
+            )
+            .optional()
+        {
+            Ok(row) => row,
+            Err(_) => {
+                return json_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Could not load Messenger account.",
+                );
+            }
+        }
     };
     let Some((
         mode,
@@ -961,12 +970,21 @@ async fn patch_account_http(
         cur_bridge_url,
         cur_cfg_json,
         vault_key,
+        cur_status,
         cur_enabled,
         cur_ingest_groups,
     )) = existing
     else {
         return json_error(StatusCode::NOT_FOUND, "Messenger account not found.");
     };
+
+    let mut cfg: BridgeConfig = cur_cfg_json
+        .as_deref()
+        .and_then(|s| serde_json::from_str(s).ok())
+        .unwrap_or_default();
+    let prev_bot_id = cur_bot_id.clone().or_else(|| cfg.browser_bot_id.clone());
+    let prev_bridge_url = cur_bridge_url.clone().or_else(|| cfg.bridge_url.clone());
+    let prev_cdp_url = cfg.cdp_url.clone();
 
     let next_label = match body.label {
         Some(raw) => match validate_label(&raw) {
@@ -985,7 +1003,7 @@ async fn patch_account_http(
     };
     let next_bot_id = match body.browser_bot_id {
         Some(raw) => Some(raw.trim().to_owned()).filter(|s| !s.is_empty()),
-        None => cur_bot_id,
+        None => prev_bot_id.clone(),
     };
     let next_bridge_url = match body.bridge_url {
         Some(raw) if raw.trim().is_empty() => None,
@@ -993,12 +1011,8 @@ async fn patch_account_http(
             Ok(v) => Some(v),
             Err(err) => return json_error(StatusCode::BAD_REQUEST, err),
         },
-        None => cur_bridge_url,
+        None => prev_bridge_url.clone(),
     };
-    let mut cfg: BridgeConfig = cur_cfg_json
-        .as_deref()
-        .and_then(|s| serde_json::from_str(s).ok())
-        .unwrap_or_default();
     cfg.bridge_url = next_bridge_url.clone();
     cfg.browser_bot_id = next_bot_id.clone();
     if let Some(raw_cdp) = body.cdp_url {
@@ -1016,6 +1030,7 @@ async fn patch_account_http(
             secs.clamp(MIN_BRIDGE_POLL_INTERVAL_SECS, MAX_BRIDGE_POLL_INTERVAL_SECS);
     }
 
+    let mut updated_bridge_token: Option<Option<String>> = None;
     if let Some(ref key) = vault_key {
         if mode == "browser_bridge" && body.bridge_token.is_some() {
             let new_tok = body
@@ -1024,22 +1039,25 @@ async fn patch_account_http(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned);
-            let cur_session_tok = load_account_secret(&w.history, w.vault.as_ref(), key)
-                .ok()
-                .flatten()
-                .and_then(|s| match s {
+            let cur_session_tok = match load_account_secret(&w.history, w.vault.as_ref(), key) {
+                Ok(existing_secret) => existing_secret.and_then(|s| match s {
                     AccountSecret::BrowserBridge { session_token, .. } => session_token,
                     _ => None,
-                });
-            let _ = save_account_secret(
+                }),
+                Err(err) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, err),
+            };
+            if let Err(err) = save_account_secret(
                 &w.history,
                 w.vault.as_ref(),
                 key,
                 &AccountSecret::BrowserBridge {
-                    bridge_token: new_tok,
+                    bridge_token: new_tok.clone(),
                     session_token: cur_session_tok,
                 },
-            );
+            ) {
+                return json_error(StatusCode::INTERNAL_SERVER_ERROR, err);
+            }
+            updated_bridge_token = Some(new_tok);
         } else if mode == "page_api"
             && let Some(new_pat) = body
                 .page_access_token
@@ -1047,14 +1065,14 @@ async fn patch_account_http(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
         {
-            let cur_app_secret = load_account_secret(&w.history, w.vault.as_ref(), key)
-                .ok()
-                .flatten()
-                .and_then(|s| match s {
+            let cur_app_secret = match load_account_secret(&w.history, w.vault.as_ref(), key) {
+                Ok(existing_secret) => existing_secret.and_then(|s| match s {
                     AccountSecret::PageApi { app_secret, .. } => app_secret,
                     _ => None,
-                });
-            let _ = save_account_secret(
+                }),
+                Err(err) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, err),
+            };
+            if let Err(err) = save_account_secret(
                 &w.history,
                 w.vault.as_ref(),
                 key,
@@ -1062,17 +1080,20 @@ async fn patch_account_http(
                     page_access_token: new_pat.to_owned(),
                     app_secret: cur_app_secret,
                 },
-            );
+            ) {
+                return json_error(StatusCode::INTERNAL_SERVER_ERROR, err);
+            }
         }
     }
 
     let next_enabled = body.enabled.unwrap_or(cur_enabled);
     let next_ingest_groups = body.ingest_groups.unwrap_or(cur_ingest_groups);
-    if !next_enabled {
-        mgr.stop_poller(&id);
-    }
+    let bridge_endpoint_changed = prev_bot_id != next_bot_id
+        || prev_cdp_url != cfg.cdp_url
+        || prev_bridge_url != next_bridge_url
+        || updated_bridge_token.is_some();
 
-    let summary = {
+    {
         let db = match w.history.db() {
             Ok(db) => db,
             Err(_) => {
@@ -1082,8 +1103,16 @@ async fn patch_account_http(
                 );
             }
         };
-        let cfg_json = serde_json::to_string(&cfg).ok();
-        let _ = db.execute(
+        let cfg_json = match serde_json::to_string(&cfg) {
+            Ok(s) => s,
+            Err(_) => {
+                return json_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Could not serialize Messenger bridge config.",
+                );
+            }
+        };
+        if let Err(err) = db.execute(
             "UPDATE messenger_accounts
              SET label = ?2, account_handle = ?3, display_name = ?4, browser_bot_id = ?5,
                  bridge_url = ?6, bridge_config_json = ?7, enabled = ?8, ingest_groups = ?9,
@@ -1101,8 +1130,108 @@ async fn patch_account_http(
                 if next_ingest_groups { 1 } else { 0 },
                 ts,
             ],
-        );
-        load_account_summary(&db, &mgr, &id).ok().flatten()
+        ) {
+            return json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Could not update Messenger account: {err}"),
+            );
+        }
+    }
+
+    if !next_enabled {
+        mgr.stop_poller(&id);
+    } else if mode == "browser_bridge" {
+        let session_active = cur_status != "disconnected"
+            || mgr.live_state(&id).is_some()
+            || mgr.has_poller(&id);
+        if bridge_endpoint_changed && session_active {
+            let token = match updated_bridge_token {
+                Some(tok) => tok,
+                None => match vault_key.as_deref() {
+                    Some(k) => load_account_secret(&w.history, w.vault.as_ref(), k)
+                        .ok()
+                        .flatten()
+                        .and_then(|sec| match sec {
+                            AccountSecret::BrowserBridge { bridge_token, .. } => bridge_token,
+                            _ => None,
+                        }),
+                    None => None,
+                },
+            };
+            let refresh_ts = now();
+            match mgr.bridge_start(&id, &cfg, token.as_deref()).await {
+                Ok(outcome) => {
+                    if let Ok(db) = w.history.db() {
+                        if let Err(err) = db.execute(
+                            "UPDATE messenger_accounts
+                             SET status = ?2,
+                                 display_name = COALESCE(?3, display_name),
+                                 account_handle = COALESCE(?4, account_handle),
+                                 last_connected_ms = CASE WHEN ?2 = 'connected' THEN ?5 ELSE last_connected_ms END,
+                                 last_error = ?6,
+                                 updated_ms = ?5
+                             WHERE id = ?1",
+                            params![
+                                id,
+                                outcome.status,
+                                outcome.display_name,
+                                outcome.account_handle,
+                                refresh_ts,
+                                outcome.last_error,
+                            ],
+                        ) {
+                            return json_error(
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                format!("Could not update Messenger session status: {err}"),
+                            );
+                        }
+                    }
+                }
+                Err(err) => {
+                    mgr.set_live_state(
+                        &id,
+                        LiveState {
+                            status: "error".into(),
+                            last_error: Some(err.clone()),
+                            needs_take_control: false,
+                            message: Some(err.clone()),
+                        },
+                    );
+                    if let Ok(db) = w.history.db() {
+                        let _ = db.execute(
+                            "UPDATE messenger_accounts
+                             SET status = 'error', last_error = ?2, updated_ms = ?3
+                             WHERE id = ?1",
+                            params![id, err, refresh_ts],
+                        );
+                    }
+                }
+            }
+        }
+        if (!cur_enabled && next_enabled) || (bridge_endpoint_changed && session_active) {
+            mgr.start_poller(&id, w.vault.clone());
+        }
+    }
+
+    let summary = {
+        let db = match w.history.db() {
+            Ok(db) => db,
+            Err(_) => {
+                return json_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Could not open workspace history.",
+                );
+            }
+        };
+        match load_account_summary(&db, &mgr, &id) {
+            Ok(acc) => acc,
+            Err(_) => {
+                return json_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Could not reload Messenger account.",
+                );
+            }
+        }
     };
 
     w.history.notify_changed();
@@ -1114,8 +1243,6 @@ async fn patch_account_http(
 
 async fn delete_account_http(State(w): State<Workspace>, Path(id): Path<String>) -> Response {
     let mgr = manager_for(&w.history);
-    mgr.stop_poller(&id);
-    mgr.clear_live_state(&id);
 
     let meta = {
         let db = match w.history.db() {
@@ -1127,27 +1254,38 @@ async fn delete_account_http(State(w): State<Workspace>, Path(id): Path<String>)
                 );
             }
         };
-        db.query_row(
-            "SELECT mode, vault_token_key, bridge_url, browser_bot_id, bridge_config_json
-             FROM messenger_accounts WHERE id = ?1",
-            [&id],
-            |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, Option<String>>(1)?,
-                    r.get::<_, Option<String>>(2)?,
-                    r.get::<_, Option<String>>(3)?,
-                    r.get::<_, Option<String>>(4)?,
-                ))
-            },
-        )
-        .optional()
-        .ok()
-        .flatten()
+        match db
+            .query_row(
+                "SELECT mode, vault_token_key, bridge_url, browser_bot_id, bridge_config_json
+                 FROM messenger_accounts WHERE id = ?1",
+                [&id],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, Option<String>>(1)?,
+                        r.get::<_, Option<String>>(2)?,
+                        r.get::<_, Option<String>>(3)?,
+                        r.get::<_, Option<String>>(4)?,
+                    ))
+                },
+            )
+            .optional()
+        {
+            Ok(row) => row,
+            Err(_) => {
+                return json_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Could not load Messenger account.",
+                );
+            }
+        }
     };
     let Some((mode, vault_key, burl, bbot, bjson)) = meta else {
         return json_error(StatusCode::NOT_FOUND, "Messenger account not found.");
     };
+
+    mgr.stop_poller(&id);
+    mgr.clear_live_state(&id);
 
     if mode == "browser_bridge" {
         let mut cfg: BridgeConfig = bjson
@@ -1172,12 +1310,26 @@ async fn delete_account_http(State(w): State<Workspace>, Path(id): Path<String>)
         mgr.bridge_logout_remote(&id, &cfg, token.as_deref()).await;
     }
 
-    if let Some(ref key) = vault_key {
-        let _ = delete_account_secret(&w.history, w.vault.as_ref(), key);
+    if let Some(ref key) = vault_key
+        && let Err(err) = delete_account_secret(&w.history, w.vault.as_ref(), key)
+    {
+        return json_error(StatusCode::INTERNAL_SERVER_ERROR, err);
     }
 
-    if let Ok(db) = w.history.db() {
-        let _ = db.execute("DELETE FROM messenger_accounts WHERE id = ?1", [&id]);
+    let db = match w.history.db() {
+        Ok(db) => db,
+        Err(_) => {
+            return json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Could not open workspace history.",
+            );
+        }
+    };
+    if let Err(err) = db.execute("DELETE FROM messenger_accounts WHERE id = ?1", [&id]) {
+        return json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("Could not delete Messenger account: {err}"),
+        );
     }
     w.history.notify_changed();
     (StatusCode::OK, Json(json!({ "ok": true, "deleted_id": id }))).into_response()
@@ -1494,14 +1646,20 @@ async fn put_grants_http(
             );
         }
     };
-    let exists: bool = tx
+    let exists: bool = match tx
         .query_row("SELECT 1 FROM messenger_accounts WHERE id = ?1", [&id], |_| {
             Ok(())
         })
         .optional()
-        .ok()
-        .flatten()
-        .is_some();
+    {
+        Ok(opt) => opt.is_some(),
+        Err(_) => {
+            return json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Could not verify Messenger account.",
+            );
+        }
+    };
     if !exists {
         return json_error(StatusCode::NOT_FOUND, "Messenger account not found.");
     }
@@ -1524,17 +1682,27 @@ async fn put_grants_http(
         };
         let allow_groups = entry.allow_groups.unwrap_or(false);
         if access == "none" {
-            let _ = tx.execute(
+            if let Err(err) = tx.execute(
                 "DELETE FROM messenger_bot_grants WHERE account_id = ?1 AND lower(bot_name) = lower(?2)",
                 params![id, bot_name],
-            );
+            ) {
+                return json_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("Could not remove Messenger grant: {err}"),
+                );
+            }
         } else {
             let allowlist_json = serialize_allowlist_json(&allowlist);
-            let _ = tx.execute(
+            if let Err(err) = tx.execute(
                 "DELETE FROM messenger_bot_grants WHERE account_id = ?1 AND lower(bot_name) = lower(?2) AND bot_name != ?2",
                 params![id, bot_name],
-            );
-            let _ = tx.execute(
+            ) {
+                return json_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("Could not normalize Messenger grant: {err}"),
+                );
+            }
+            if let Err(err) = tx.execute(
                 "INSERT INTO messenger_bot_grants (account_id, bot_name, access, allow_groups, chat_allowlist, updated_ms)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6)
                  ON CONFLICT(account_id, bot_name) DO UPDATE SET
@@ -1550,7 +1718,12 @@ async fn put_grants_http(
                     allowlist_json,
                     ts,
                 ],
-            );
+            ) {
+                return json_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("Could not save Messenger grant: {err}"),
+                );
+            }
         }
     }
     if tx.commit().is_err() {
@@ -1560,7 +1733,15 @@ async fn put_grants_http(
         );
     }
     w.history.notify_changed();
-    let grants = load_account_grants(&db, &id).unwrap_or_default();
+    let grants = match load_account_grants(&db, &id) {
+        Ok(g) => g,
+        Err(_) => {
+            return json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Could not reload Messenger grants.",
+            );
+        }
+    };
     (StatusCode::OK, Json(json!({ "grants": grants }))).into_response()
 }
 
@@ -1958,7 +2139,7 @@ async fn execute_claimed_draft(
     close_card: bool,
     claim_mode: DraftClaimMode,
 ) -> Result<OutboundDraft, (StatusCode, String)> {
-    let _dispatch_guard = DraftDispatchGuard::acquire(draft_id).ok_or_else(|| {
+    let dispatch_guard = DraftDispatchGuard::acquire(draft_id).ok_or_else(|| {
         (
             StatusCode::CONFLICT,
             "Messenger draft is already being dispatched.".to_owned(),
@@ -2070,6 +2251,17 @@ async fn execute_claimed_draft(
         draft
     };
 
+    dispatch_claimed_draft(dispatch_guard, history, vault, mgr, draft, close_card).await
+}
+
+async fn dispatch_claimed_draft(
+    _dispatch_guard: DraftDispatchGuard,
+    history: &History,
+    vault: Option<&Vault>,
+    mgr: &Arc<MessengerManager>,
+    draft: OutboundDraft,
+    close_card: bool,
+) -> Result<OutboundDraft, (StatusCode, String)> {
     let send_res = mgr
         .send_message_for_account(
             &draft.account_id,
@@ -3122,8 +3314,11 @@ pub(crate) async fn execute_bot_command_for_launch(
             };
             let ts = now();
             let draft_id = format!("fbs_{}", &random_hex_id()[..16]);
+            let decided_by = format!("bot:{}", bot.name);
+            let dispatch_guard = DraftDispatchGuard::acquire(&draft_id)
+                .ok_or_else(|| "Messenger draft is already being dispatched.".to_owned())?;
 
-            let (grant, resolved_recipient) = {
+            let (grant, resolved_recipient, draft) = {
                 let mut db = history
                     .db()
                     .map_err(|_| "Could not open workspace history.".to_owned())?;
@@ -3165,8 +3360,8 @@ pub(crate) async fn execute_bot_command_for_launch(
                 tx.execute(
                     "INSERT INTO messenger_drafts
                         (id, account_id, bot_name, chat_id, recipient_name, body, reply_to,
-                         status, decided_by, created_ms, updated_ms)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'approved', ?8, ?9, ?9)",
+                         status, decided_by, error, created_ms, updated_ms)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'approved', ?8, ?9, ?10, ?10)",
                     params![
                         draft_id,
                         grant.account_id,
@@ -3175,24 +3370,33 @@ pub(crate) async fn execute_bot_command_for_launch(
                         resolved_recipient,
                         body,
                         reply_to,
-                        format!("bot:{}", bot.name),
+                        decided_by,
+                        IN_FLIGHT_ERROR,
                         ts,
                     ],
                 )
                 .map_err(|_| "Could not record Messenger direct send audit row.".to_owned())?;
+                let draft = tx
+                    .query_row(
+                        "SELECT id, account_id, bot_name, chat_id, recipient_name, body, reply_to,
+                                status, card_id, provider_msg_id, decided_by, sent_ms, error, created_ms, updated_ms
+                         FROM messenger_drafts WHERE id = ?1",
+                        [&draft_id],
+                        load_draft_row,
+                    )
+                    .map_err(|_| "Could not reload Messenger direct send audit row.".to_owned())?;
                 tx.commit()
                     .map_err(|_| "Could not commit Messenger direct send audit row.".to_owned())?;
-                (grant, resolved_recipient)
+                (grant, resolved_recipient, draft)
             };
 
-            let sent = execute_claimed_draft(
+            let sent = dispatch_claimed_draft(
+                dispatch_guard,
                 history,
                 vault,
                 mgr,
-                &draft_id,
-                &format!("bot:{}", bot.name),
+                draft,
                 false,
-                DraftClaimMode::StagedApproved,
             )
             .await
             .map_err(|(_, msg)| msg)?;
@@ -4329,5 +4533,340 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(sh.contains("messenger_send"), "{sh}");
+    }
+
+    #[test]
+    fn load_pending_drafts_includes_approved_unconfirmed_and_inflight_drafts() {
+        let (_scratch, history) = testing::journal(&["Drafter"]);
+        seed_messenger_fixture(&history, "fb1", None);
+        let db = history.db().unwrap();
+        db.execute(
+            "INSERT INTO messenger_drafts
+                (id, account_id, bot_name, chat_id, recipient_name, body, status, error, created_ms, updated_ms)
+             VALUES
+                ('d_pending', 'fb1', 'Drafter', '10001', 'Alice', 'Pending msg', 'pending', NULL, 100, 100),
+                ('d_unconfirmed', 'fb1', 'Drafter', '10001', 'Alice', 'Unconfirmed msg', 'approved', ?1, 200, 200),
+                ('d_inflight', 'fb1', 'Drafter', '10001', 'Alice', 'In-flight msg', 'approved', ?2, 300, 300),
+                ('d_sent', 'fb1', 'Drafter', '10001', 'Alice', 'Sent msg', 'sent', NULL, 400, 400),
+                ('d_cancelled', 'fb1', 'Drafter', '10001', 'Alice', 'Cancelled msg', 'cancelled', NULL, 500, 500)",
+            params![UNCONFIRMED_ERROR, IN_FLIGHT_ERROR],
+        )
+        .unwrap();
+
+        let pending = load_pending_drafts(&db, "fb1").unwrap();
+        let ids: Vec<&str> = pending.iter().map(|d| d.id.as_str()).collect();
+        assert!(ids.contains(&"d_pending"), "missing pending draft: {ids:?}");
+        assert!(
+            ids.contains(&"d_unconfirmed"),
+            "approved unconfirmed draft must appear in load_pending_drafts: {ids:?}"
+        );
+        assert!(
+            ids.contains(&"d_inflight"),
+            "approved in-flight draft must appear in load_pending_drafts: {ids:?}"
+        );
+        assert!(!ids.contains(&"d_sent"));
+        assert!(!ids.contains(&"d_cancelled"));
+        drop(db);
+
+        // Operator can dismiss the unconfirmed approved draft, removing it from pending_drafts.
+        let dismissed = reject_draft(&history, "d_unconfirmed", Some("Verified sent manually"), true)
+            .unwrap();
+        assert_eq!(dismissed.status, "cancelled");
+        let after = load_pending_drafts(&history.db().unwrap(), "fb1").unwrap();
+        assert!(!after.iter().any(|d| d.id == "d_unconfirmed"));
+    }
+
+    #[tokio::test]
+    async fn command_send_holds_dispatch_guard_preventing_desk_tick_steal() {
+        let (_scratch, history) = testing::journal(&["Sender"]);
+        let send_count = Arc::new(Mutex::new(0usize));
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+
+        let count_c = Arc::clone(&send_count);
+        let entered_c = Arc::clone(&entered);
+        let release_c = Arc::clone(&release);
+        let app = Router::new().route(
+            "/sessions/{id}/send",
+            post(move |AxumPath(_id): AxumPath<String>, Json(_body): Json<Value>| {
+                let count = Arc::clone(&count_c);
+                let entered = Arc::clone(&entered_c);
+                let release = Arc::clone(&release_c);
+                async move {
+                    let n = {
+                        let mut g = count.lock().unwrap();
+                        *g += 1;
+                        *g
+                    };
+                    entered.notify_one();
+                    release.notified().await;
+                    (
+                        StatusCode::OK,
+                        Json(json!({ "ok": true, "message_id": format!("race_msg_{n}") })),
+                    )
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let bridge_url = format!("http://127.0.0.1:{port}");
+        seed_messenger_fixture(&history, "fb1", Some(&bridge_url));
+        history
+            .db()
+            .unwrap()
+            .execute(
+                "INSERT INTO messenger_bot_grants(account_id,bot_name,access,allow_groups,updated_ms)
+                 VALUES ('fb1','Sender','read_send',1,100)",
+                [],
+            )
+            .unwrap();
+
+        let mgr = MessengerManager::new(history.clone(), "http://127.0.0.1:1");
+        let sender = testing::bot(&history, "Sender");
+
+        let send_task = tokio::spawn({
+            let history = history.clone();
+            let mgr = Arc::clone(&mgr);
+            let sender = sender.clone();
+            async move {
+                execute_bot_command_for_launch(
+                    &history,
+                    None,
+                    &mgr,
+                    &sender,
+                    None,
+                    Command::Send {
+                        account_id: None,
+                        chat_id: "10001".into(),
+                        recipient_name: None,
+                        body: "No race here".into(),
+                        reply_to: None,
+                    },
+                )
+                .await
+            }
+        });
+
+        // Wait until Command::Send has committed its row and entered the bridge send call.
+        entered.notified().await;
+
+        // 1. ready_approved_draft_ids (used by bots::desk::tick) MUST NOT see this in-flight draft.
+        let ready = ready_approved_draft_ids(&history.db().unwrap()).unwrap();
+        assert!(
+            ready.is_empty(),
+            "bots::desk::tick must not see Command::Send's in-flight draft: {ready:?}"
+        );
+
+        // 2. Even if dispatch_card_approved_drafts is invoked directly with the draft ID,
+        //    DraftDispatchGuard prevents stealing or double-sending.
+        let in_flight_id: String = history
+            .db()
+            .unwrap()
+            .query_row("SELECT id FROM messenger_drafts LIMIT 1", [], |r| r.get(0))
+            .unwrap();
+        dispatch_card_approved_drafts(&history, None, &mgr, vec![in_flight_id]).await;
+        assert_eq!(*send_count.lock().unwrap(), 1);
+
+        // Release the bridge response and assert Command::Send succeeds without 409 Conflict.
+        release.notify_one();
+        let out_str = send_task.await.unwrap().unwrap();
+        let out: Value = serde_json::from_str(&out_str).unwrap();
+        assert_eq!(out["status"], "sent");
+        assert_eq!(out["provider_msg_id"], "race_msg_1");
+        assert_eq!(*send_count.lock().unwrap(), 1);
+    }
+
+    fn test_workspace(root: &std::path::Path, history: History) -> Workspace {
+        Workspace {
+            core: crate::Core(root.join("core.sock")),
+            history,
+            worker_core: None,
+            fleet_policy: Ok(None),
+            parks: crate::parks::Service::default(),
+            approvals: Default::default(),
+            drafts: Default::default(),
+            connected_files: None,
+            drive_access: Default::default(),
+            drive_files: None,
+            github_project: None,
+            vault: None,
+            slack: None,
+            browser_boxes: Default::default(),
+            port: 0,
+            token: "msg-test-token".to_owned(),
+        }
+    }
+
+    #[tokio::test]
+    async fn patch_account_restarts_poller_refreshes_bridge_and_propagates_errors() {
+        let (scratch, history) = testing::journal(&["Jarvis"]);
+        let start_payloads = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let starts_c = Arc::clone(&start_payloads);
+        let app = Router::new()
+            .route(
+                "/sessions/{id}/start",
+                post(move |AxumPath(_id): AxumPath<String>, Json(body): Json<Value>| {
+                    let starts = Arc::clone(&starts_c);
+                    async move {
+                        starts.lock().unwrap().push(body);
+                        (
+                            StatusCode::OK,
+                            Json(json!({
+                                "ok": true,
+                                "status": "connected",
+                                "display_name": "Konrad",
+                                "needs_take_control": false
+                            })),
+                        )
+                    }
+                }),
+            )
+            .route(
+                "/sessions/{id}/status",
+                get(|| async {
+                    (
+                        StatusCode::OK,
+                        Json(json!({ "ok": true, "status": "connected" })),
+                    )
+                }),
+            )
+            .route(
+                "/sessions/{id}/logout",
+                post(|| async {
+                    (
+                        StatusCode::OK,
+                        Json(json!({ "ok": true, "status": "disconnected" })),
+                    )
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let bridge_url = format!("http://127.0.0.1:{port}");
+        seed_messenger_fixture(&history, "fb_patch", Some(&bridge_url));
+        history
+            .db()
+            .unwrap()
+            .execute(
+                "UPDATE messenger_accounts SET vault_token_key = 'messenger_account_fb_patch', enabled = 0 WHERE id = 'fb_patch'",
+                [],
+            )
+            .unwrap();
+
+        let w = test_workspace(scratch.path(), history.clone());
+        let mgr = manager_for(&history);
+        assert!(!mgr.has_poller("fb_patch"));
+
+        // 1. Transition enabled false -> true restarts poller task.
+        let resp_enable = patch_account_http(
+            State(w.clone()),
+            Path("fb_patch".to_owned()),
+            Json(PatchAccountBody {
+                label: None,
+                account_handle: None,
+                display_name: None,
+                browser_bot_id: None,
+                bridge_url: None,
+                cdp_url: None,
+                bridge_token: None,
+                page_access_token: None,
+                poll_interval_secs: None,
+                enabled: Some(true),
+                ingest_groups: None,
+            }),
+        )
+        .await;
+        assert_eq!(resp_enable.status(), StatusCode::OK);
+        assert!(
+            mgr.has_poller("fb_patch"),
+            "enabled false -> true must restart poller task"
+        );
+
+        // 2. Changing browser_bot_id / cdp_url on an active bridge session refreshes the bridge session.
+        let resp_cfg = patch_account_http(
+            State(w.clone()),
+            Path("fb_patch".to_owned()),
+            Json(PatchAccountBody {
+                label: None,
+                account_handle: None,
+                display_name: None,
+                browser_bot_id: Some("bot-new".to_owned()),
+                bridge_url: None,
+                cdp_url: Some("http://127.0.0.1:9222".to_owned()),
+                bridge_token: None,
+                page_access_token: None,
+                poll_interval_secs: None,
+                enabled: None,
+                ingest_groups: None,
+            }),
+        )
+        .await;
+        assert_eq!(resp_cfg.status(), StatusCode::OK);
+        {
+            let calls = start_payloads.lock().unwrap();
+            assert_eq!(calls.len(), 1);
+            assert_eq!(calls[0]["browser_bot_id"], "bot-new");
+            assert_eq!(calls[0]["cdp_url"], "http://127.0.0.1:9222");
+        }
+
+        // 3. save_account_secret failure must propagate as 500 (not 200 OK).
+        let secrets_path = crate::messenger_runtime::secrets_dir(&history);
+        let _ = std::fs::remove_dir_all(&secrets_path);
+        std::fs::write(&secrets_path, b"not-a-directory").unwrap();
+        let resp_secret_err = patch_account_http(
+            State(w.clone()),
+            Path("fb_patch".to_owned()),
+            Json(PatchAccountBody {
+                label: None,
+                account_handle: None,
+                display_name: None,
+                browser_bot_id: None,
+                bridge_url: None,
+                cdp_url: None,
+                bridge_token: Some("new-secret-token".to_owned()),
+                page_access_token: None,
+                poll_interval_secs: None,
+                enabled: None,
+                ingest_groups: None,
+            }),
+        )
+        .await;
+        assert_eq!(resp_secret_err.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let _ = std::fs::remove_file(&secrets_path);
+
+        // 4. SQLite write failures in put_grants_http and delete_account_http propagate as 500.
+        history
+            .db()
+            .unwrap()
+            .execute_batch(
+                "CREATE TRIGGER fail_grant_insert BEFORE INSERT ON messenger_bot_grants
+                 BEGIN SELECT RAISE(ABORT, 'simulated grant write failure'); END;
+                 CREATE TRIGGER fail_acc_delete BEFORE DELETE ON messenger_accounts
+                 BEGIN SELECT RAISE(ABORT, 'simulated account delete failure'); END;",
+            )
+            .unwrap();
+
+        let grant_err = put_grants_http(
+            State(w.clone()),
+            Path("fb_patch".to_owned()),
+            Json(PutGrantsBody::Single(GrantEntryInput {
+                bot_name: "Jarvis".to_owned(),
+                access: "read_draft".to_owned(),
+                allow_groups: Some(false),
+                chat_allowlist: None,
+            })),
+        )
+        .await;
+        assert_eq!(grant_err.status(), StatusCode::INTERNAL_SERVER_ERROR);
+
+        let del_err = delete_account_http(State(w.clone()), Path("fb_patch".to_owned())).await;
+        assert_eq!(del_err.status(), StatusCode::INTERNAL_SERVER_ERROR);
+
+        mgr.stop_poller("fb_patch");
     }
 }

@@ -751,8 +751,8 @@ pub(crate) fn sanitize_api_error(raw: &str, secrets: &[&str]) -> String {
             cleaned = cleaned.replace(secret, "[redacted]");
         }
     }
-    if cleaned.len() > 400 {
-        cleaned.truncate(400);
+    if cleaned.chars().count() > 400 {
+        cleaned = cleaned.chars().take(400).collect();
         cleaned.push_str("...");
     }
     cleaned
@@ -1885,6 +1885,13 @@ impl MessengerManager {
         }
     }
 
+    pub(crate) fn has_poller(&self, account_id: &str) -> bool {
+        self.pollers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(account_id)
+    }
+
     pub(crate) fn start_enabled_accounts(self: &Arc<Self>, vault: Option<Vault>) {
         let accounts: Vec<String> = match self.history.db() {
             Ok(db) => db
@@ -2151,5 +2158,26 @@ mod tests {
         // Duplicate message ID is deduped by "messenger:fb1:m_dm_1".
         let fired2 = fire_inbound_triggers(&history, "fb1", &[dm_allowed]);
         assert_eq!(fired2, 0);
+    }
+
+    #[test]
+    fn sanitize_api_error_handles_multibyte_utf8_and_emoji_across_byte_400() {
+        // 399 ASCII bytes + 4-byte emoji spans byte 400 (bytes 399..403); previously panicked!
+        let boundary_input = format!("{}🚀extra-secret-tok🎉tail", "a".repeat(399));
+        let sanitized = sanitize_api_error(&boundary_input, &["extra-secret-tok"]);
+        assert!(!sanitized.contains("extra-secret-tok"));
+        assert!(sanitized.ends_with("..."));
+        assert_eq!(sanitized.chars().count(), 403); // 400 chars + "..."
+        assert_eq!(sanitized.chars().nth(399), Some('🚀'));
+
+        // Pure multi-byte string > 400 bytes but <= 400 chars should not truncate or panic.
+        let emoji_short = "🔥".repeat(150); // 600 bytes, 150 chars
+        assert_eq!(sanitize_api_error(&emoji_short, &[]), emoji_short);
+
+        // Pure multi-byte string > 400 chars truncates cleanly at char 400.
+        let emoji_long = "🚀".repeat(420);
+        let truncated = sanitize_api_error(&emoji_long, &[]);
+        assert_eq!(truncated.chars().count(), 403);
+        assert!(truncated.ends_with("..."));
     }
 }
