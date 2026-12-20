@@ -4,7 +4,10 @@
 -- when its helper ended or never ran; `shared` tells it when the earlier answer came after it was sent, so that
 -- answer may cover it too.
 , pending AS (
-  SELECT f.task,f.instruction,f.bot,f.launch,h.name,j.state,j.launch_key
+  -- With a terminal, the launch state describes only the first delivery. A resend
+  -- leaves that receipt unchanged. Only the Core snapshot can establish closure.
+  SELECT f.task,f.instruction,f.bot,f.launch,h.name,
+         j.address IS NULL AND j.state IN ('not_sent','start_not_observed') AS never_ran
   FROM helper_followups f JOIN helpers h ON h.launch=f.launch JOIN journal j ON j.id=f.launch
   WHERE f.cancelled=0 AND f.outbox IS NULL AND j.core_id=?1
 ), assignments AS (
@@ -33,6 +36,6 @@
   LEFT JOIN helper_replies prev ON prev.id=c.reply
 ) SELECT p.task,p.instruction,p.bot,p.name,substr(r.text,1,2000),r.id,r.detail,p.launch,c.shared
   FROM pending p JOIN chain c ON c.task=p.task LEFT JOIN journal r ON r.id=c.reply
-  WHERE r.id IS NOT NULL OR p.state IN ('not_sent','start_not_observed')
+  WHERE r.id IS NOT NULL OR p.never_ran
     OR p.task IN (SELECT value FROM json_each(?2))
   ORDER BY p.task LIMIT 50;

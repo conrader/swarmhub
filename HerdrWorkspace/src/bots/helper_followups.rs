@@ -756,16 +756,20 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_live_unanswered_followup_can_be_checked_while_another_connection_writes() {
-        let (_scratch, history) = pending_assignment();
-        let agents = [serde_json::from_value(serde_json::json!({
+    fn live_child() -> core::Terminal {
+        serde_json::from_value(serde_json::json!({
             "address": "t2",
             "state": "live",
             "created_ms": 2,
             "labels": {"swarmhub.launch": "child-key"},
         }))
-        .unwrap()];
+        .unwrap()
+    }
+
+    #[test]
+    fn a_live_unanswered_followup_can_be_checked_while_another_connection_writes() {
+        let (_scratch, history) = pending_assignment();
+        let agents = [live_child()];
         history
             .db()
             .unwrap()
@@ -790,6 +794,64 @@ mod tests {
         tx.commit().unwrap();
         check(&history, "core", &agents, snapshot).unwrap();
         assert!(pending(&history).unwrap().is_empty());
+    }
+
+    #[test]
+    fn failed_first_delivery_does_not_close_a_live_helper_or_its_resend() {
+        let (_scratch, history) = pending_assignment();
+        let live = [live_child()];
+        history.db().unwrap().execute("UPDATE journal SET state='not_sent' WHERE id=2", []).unwrap();
+        let initial = pending(&history).unwrap();
+        check(&history, "core", &live, initial.clone()).unwrap();
+        assert_eq!(pending(&history).unwrap(), initial);
+
+        // A resend adds a task to the same terminal. The launch keeps its original receipt.
+        history.db().unwrap().execute_batch(
+            "INSERT INTO journal(id,core_id,address,created_ms,agent,kind,state,text,at_ms)
+             VALUES(3,'core','t2',2,'helper','task','sent','try again',3);"
+        ).unwrap();
+        register(&history, "parent-key", "sampler", "verify retry").unwrap();
+        let both = pending(&history).unwrap();
+        assert_eq!(both.len(), 2);
+        assert!(!has_ready(&history, "core", "[]").unwrap());
+        check(&history, "core", &live, both.clone()).unwrap();
+        assert_eq!(pending(&history).unwrap(), both);
+
+        history.db().unwrap().execute_batch(
+            "INSERT INTO journal(core_id,reply_for,agent,kind,state,text,at_ms)
+             VALUES('core','child-key','helper','reply','received','DONE',4);"
+        ).unwrap();
+        check(&history, "core", &live, both.clone()).unwrap();
+        check(&history, "core", &live, both).unwrap();
+        assert_eq!(pending(&history).unwrap(), vec![(3, Some("child-key".into()))]);
+
+        // Only actual closure can settle the later hook without a separate answer.
+        check(&history, "core", &[], pending(&history).unwrap()).unwrap();
+        let texts = history.db().unwrap()
+            .prepare("SELECT text FROM bot_outbox WHERE bot='owner' ORDER BY id").unwrap()
+            .query_map([], |r| r.get::<_, String>(0)).unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>().unwrap();
+        assert_eq!(texts.len(), 2);
+        assert!(texts[0].contains("DONE") && texts[0].contains("verify first"));
+        assert!(texts[1].contains("without a separate answer") && texts[1].contains("verify retry"));
+    }
+
+    #[test]
+    fn terminal_acquired_during_sweep_waits_for_a_fresh_snapshot_before_closure() {
+        for state in [crate::history::State::NotSent, crate::history::State::StartNotObserved] {
+            let (_scratch, history) = pending_assignment();
+            history.db().unwrap().execute(
+                "UPDATE journal SET state='pending',address=NULL,created_ms=NULL WHERE id=2", [],
+            ).unwrap();
+            let early = pending(&history).unwrap();
+            assert_eq!(early, vec![(2, None)]);
+            history.finish(2, state, None, Some(&live_child())).unwrap();
+            check(&history, "core", &[], early).unwrap();
+            let fresh = pending(&history).unwrap();
+            assert_eq!(fresh, vec![(2, Some("child-key".into()))]);
+            check(&history, "core", &[], fresh).unwrap();
+            assert!(pending(&history).unwrap().is_empty());
+        }
     }
 
     #[test]
