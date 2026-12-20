@@ -272,7 +272,10 @@ fn trust_project_config(cwd: &Path) -> Option<String> {
     let path = cwd
         .to_str()
         .filter(|path| !path.is_empty() && !path.chars().any(char::is_control))?;
-    Some(format!("projects.{}.trust_level=\"trusted\"", json!(path)))
+    // Codex splits -c keys on dots even inside quotes. Keep the path in the TOML
+    // value so it merges with the user's other projects as a single key.
+    let path = json!(path);
+    Some(format!(r#"projects={{{path}={{trust_level="trusted"}}}}"#))
 }
 
 /// Trusts the session's working directory for Codex's app server when it is a SwarmHub-managed
@@ -825,19 +828,29 @@ mod tests {
         let plain = scratch.path().join("unmanaged");
         std::fs::create_dir(&plain).unwrap();
         assert_eq!(super::subfolder_trust_config(&plain), None);
-        let managed = scratch.path().join("bot-folder");
-        std::fs::create_dir(&managed).unwrap();
+        let managed = scratch.path().join(".swarmhub-worktrees/bot-folder");
+        std::fs::create_dir_all(&managed).unwrap();
         std::fs::write(managed.join(".swarmhub-workspace"), b"").unwrap();
         let flag = super::subfolder_trust_config(&managed).unwrap();
-        assert!(flag.starts_with("projects."));
-        assert!(flag.ends_with(".trust_level=\"trusted\""));
-        assert!(flag.contains(managed.to_str().unwrap()));
+        assert_eq!(
+            flag,
+            format!(r#"projects={{{managed:?}={{trust_level="trusted"}}}}"#)
+        );
+    }
+
+    #[test]
+    fn project_trust_escapes_the_entire_path_as_one_toml_key() {
+        let cwd = std::path::Path::new(r#"/repo.v2/a="quoted"\folder"#);
+        assert_eq!(
+            super::trust_project_config(cwd).as_deref(),
+            Some(r#"projects={"/repo.v2/a=\"quoted\"\\folder"={trust_level="trusted"}}"#)
+        );
     }
 
     #[test]
     fn review_helper_uses_read_only_never_approval_no_permission_hook_and_trusted_review_cwd() {
         let scratch = tempfile::tempdir().unwrap();
-        let ws = scratch.path().join("workspace");
+        let ws = scratch.path().join(".local/state/swarmhub-herdr");
         let history = crate::history::History::open_at(&ws).unwrap();
         let reviews_dir = crate::helpers::cli::reviews_dir(history.file());
         let review_cwd = reviews_dir.join("review-deadbeef");
@@ -882,9 +895,10 @@ mod tests {
             ]
         );
         assert!(server_only.is_empty());
-        let trusted = trusted_dir.unwrap();
-        assert!(trusted.starts_with("projects.") && trusted.ends_with(".trust_level=\"trusted\""));
-        assert!(trusted.contains(review_cwd.to_str().unwrap()));
+        assert_eq!(
+            trusted_dir.unwrap(),
+            format!(r#"projects={{{review_cwd:?}={{trust_level="trusted"}}}}"#)
+        );
 
         // Review trust refuses the reviews root itself, outside directories, and symlinks escaping reviews_dir.
         assert_eq!(super::review_trust_config(&reviews_dir, &reviews_dir), None);
