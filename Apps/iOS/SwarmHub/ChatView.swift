@@ -243,6 +243,9 @@ struct ChatView: View {
                                        },
                                        allowAnotherSend: { store.allowAnotherSend($0, for: bot, in: connection) },
                                        dismissSendFailure: { store.dismissSendFailure($0, for: bot, in: connection) },
+                                       cancelQueued: { item in
+                                           Task { await store.cancelQueuedMessage(item, for: bot, in: connection) }
+                                       },
                                        sendHeldNow: { store.flushHeldBurst(for: bot.id) },
                                        cancelHeld: {
                                            guard let cancelled = store.cancelHeldBurstWithAttachments(for: bot.id) else { return }
@@ -424,14 +427,6 @@ struct ChatView: View {
             if let problem = chat.problem, !chat.lines.isEmpty {
                 Label(problem, systemImage: "exclamationmark.triangle").font(.footnote).foregroundStyle(.orange)
                     .frame(maxWidth: .infinity, alignment: .leading)
-            }
-            ForEach(chat.outbox.filter { $0.session?.core == "" && $0.delivery == .queued }, id: \.id) { item in
-                Button {
-                    Task { await store.cancelQueuedMessage(item, for: bot, in: connection) }
-                } label: {
-                    Text("Cancel queued message · \(item.text.isEmpty ? item.attachments.first?.name ?? "Attachment" : item.text)")
-                        .lineLimit(1)
-                }.font(.footnote)
             }
             if let photoProblem {
                 Label(photoProblem, systemImage: "exclamationmark.triangle")
@@ -624,7 +619,7 @@ struct HeldBurstView: View, Equatable {
                 }
                 if let cancel {
                     Button("Cancel", action: cancel)
-                        .font(.caption)
+                        .font(.caption.weight(.medium))
                         .buttonStyle(.plain)
                         .foregroundStyle(.secondary)
                         .accessibilityIdentifier("chat.heldCancel")
@@ -690,6 +685,8 @@ struct LineView: View, Equatable {
     let review: (() -> Void)?
     let canDismissFailure: Bool
     let dismissFailure: ((String) -> Void)?
+    let canCancelQueued: Bool
+    let cancelQueued: (() -> Void)?
     let isHighlighted: Bool
     let isAwaitingAnswer: Bool
     let choiceState: MobileStore.Chat.ChoiceState
@@ -710,6 +707,7 @@ struct LineView: View, Equatable {
     init(line: ChatLine, time: String = "", restoreText: String? = nil, restoreAttachments: [TaskAttachment] = [],
          restore: ((String, [TaskAttachment]) -> Void)? = nil,
          reviewed: Bool = false, review: (() -> Void)? = nil, dismissFailure: ((String) -> Void)? = nil,
+         cancelQueued: (() -> Void)? = nil,
          isHighlighted: Bool = false, isAwaitingAnswer: Bool = false,
          choiceState: MobileStore.Chat.ChoiceState = .open(),
          onJump: ((Int) -> Void)? = nil,
@@ -729,6 +727,8 @@ struct LineView: View, Equatable {
         self.review = review
         self.canDismissFailure = dismissFailure != nil
         self.dismissFailure = dismissFailure
+        self.canCancelQueued = cancelQueued != nil
+        self.cancelQueued = cancelQueued
         self.isHighlighted = isHighlighted
         self.isAwaitingAnswer = isAwaitingAnswer
         self.choiceState = choiceState
@@ -754,6 +754,7 @@ struct LineView: View, Equatable {
             && lhs.reviewed == rhs.reviewed
             && lhs.canReview == rhs.canReview
             && lhs.canDismissFailure == rhs.canDismissFailure
+            && lhs.canCancelQueued == rhs.canCancelQueued
             && lhs.isHighlighted == rhs.isHighlighted
             && lhs.isAwaitingAnswer == rhs.isAwaitingAnswer
             && lhs.choiceState == rhs.choiceState
@@ -912,8 +913,15 @@ struct LineView: View, Equatable {
                         .buttonStyle(.plain)
                         .accessibilityIdentifier("line.jumpToAnswer")
                     }
-                    if !time.isEmpty || receiptStatus != nil {
-                        HStack(spacing: 4) {
+                    if !time.isEmpty || receiptStatus != nil || cancelQueued != nil {
+                        HStack(spacing: 6) {
+                            if let cancelQueued {
+                                Button("Cancel", action: cancelQueued)
+                                    .font(.caption.weight(.medium))
+                                    .buttonStyle(.plain)
+                                    .foregroundStyle(.secondary)
+                                    .accessibilityIdentifier("line.cancelQueued")
+                            }
                             if !time.isEmpty { stamp }
                             if let receiptStatus {
                                 OutgoingReceiptTicksView(status: receiptStatus).equatable()

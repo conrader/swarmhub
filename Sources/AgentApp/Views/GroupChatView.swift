@@ -110,7 +110,6 @@ struct GroupChatView: View {
             VStack(spacing: 0) {
                 reviewTray(members)
                 if let guidance = store.helperSteeringDrafts[group.id] {
-                    ChatQueueSummary(queue: queue).id(group.id).frame(maxWidth: ReadingMetrics.width)
                     HelperSteeringComposer(draft: guidance, chatID: group.id, jump: jumpToLatest).id(ObjectIdentifier(guidance))
                 } else {
                     mentionFeedback.font(.callout).padding(.horizontal)
@@ -118,7 +117,7 @@ struct GroupChatView: View {
                      let reply = store.replyTo
                      ComposerView(text: $draft, attachments: attachments, jump: jumpToLatest, isStreaming: store.isStreaming(in: group), canStop: store.canStop(in: group), canSteer: store.canSteer(in: group), hint: store.steerHint,
                                  send: { send() }, stop: { store.stop(group) },
-                                 dock: ChatComposerDock(queue: queue, decision: nil, edit: nil),
+                                 dock: ChatComposerDock(queue: queue, decision: nil),
                                  replyPreview: reply.map { "Replying to \(authorName($0)): \(store.displayLine($0))" },
                                  clearReply: { store.replyTo = nil },
                                  hasQueuedChain: store.hasWaitingTurn(in: group),

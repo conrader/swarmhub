@@ -216,6 +216,7 @@ struct MessageRowView: View, @MainActor Equatable {
             || allOutgoingMessages.contains { msg in
                 msg.isQueuedUserMessage
                 || msg.isHeldForBurst
+                || (HerdrMessageDelivery(msg) == .queued && msg.metadata[AppStore.Submission.server] != nil)
                 || msg.failedSteerRecipient != nil
                 || msg.metadata[TurnKey.deliveryRetryTarget] != nil
                 || msg.metadata[SteerKey.steer] != nil
@@ -273,9 +274,6 @@ struct MessageRowView: View, @MainActor Equatable {
                         .accessibilityIdentifier("chat.message.workspaceStatus")
                 }
                 if let delivery = HerdrMessageDelivery(message) {
-                    if delivery == .queued, message.metadata[AppStore.Submission.server] != nil {
-                        Button("Cancel queued message") { storeRef?.store.cancelSubmission(message) }
-                    }
                     if message.workspaceStatusLine == nil || delivery == .failed || delivery == .unconfirmed {
                         // Only the server can say whether another turn blocks a durable message.
                         let legacy = message.metadata[AppStore.Submission.server] == nil
@@ -312,21 +310,6 @@ struct MessageRowView: View, @MainActor Equatable {
                 if !displayedAttachments.isEmpty { AttachmentThumbnails(attachments: displayedAttachments) }
                 if let exchange = BotExchangeInfo(message: message) {
                     BotExchangeCard(info: exchange)
-                } else if showsQueue {
-                    HStack(alignment: .center, spacing: 6) {
-                        Image(systemName: "clock").font(.caption2).foregroundStyle(.secondary)
-                            .accessibilityLabel("Queued")
-                        content
-                    }
-                    .contextMenu {
-                        if let claim = storeRef?.store.waitingDirectClaim(for: message) {
-                            Button("Cancel queued send") { storeRef?.store.cancelQueuedSend(claim) }
-                        }
-                        Button("Reply", action: reply)
-                        ForEach(MessageView.tapbacks, id: \.self) { emoji in
-                            Button(emoji) { storeRef?.store.toggleReaction(emoji, on: message) }
-                        }
-                    }
                 } else { content }
                 if mightHaveLiveUserStatus {
                     MessageLiveStatusSection(
@@ -384,8 +367,8 @@ struct MessageRowView: View, @MainActor Equatable {
                 if TurnStateFooter.isShown(for: message) { TurnStateFooter(message: message) }
             }
             .frame(maxWidth: .infinity, alignment: mine ? .trailing : .leading)
-            .padding(.top, showsQueue ? 3 : mine ? 14 : 9)
-            .padding(.bottom, (showsQueue && !mine) ? 3 : 24)
+            .padding(.top, mine ? 14 : 9)
+            .padding(.bottom, 24)
             .overlay(alignment: mine ? .bottomTrailing : .bottomLeading) {
                 if revealed && offersActions && !showsQueue && !message.isHeldForBurst {
                     actions.focused($actionsFocused)
@@ -495,6 +478,16 @@ struct MessageRowView: View, @MainActor Equatable {
     }
 
     @ViewBuilder private var rowCommands: some View {
+        if let claim = allOutgoingMessages.reversed().compactMap({ storeRef?.store.waitingDirectClaim(for: $0) }).first {
+            if storeRef?.store.queuedSteerTarget(for: claim) != nil {
+                Button("Send now") { storeRef?.store.steerQueuedSend(claim) }
+            }
+            Button("Cancel queued send") { storeRef?.store.cancelQueuedSend(claim) }
+        } else if let serverQueued = allOutgoingMessages.reversed().first(where: {
+            HerdrMessageDelivery($0) == .queued && $0.metadata[AppStore.Submission.server] != nil
+        }) {
+            Button("Cancel queued send") { storeRef?.store.cancelSubmission(serverQueued) }
+        }
         if offersActions && !message.isQueuedUserMessage && !message.isHeldForBurst {
             if message.role == .assistant && message.presentation == .text {
                 Button("Copy reply") {
@@ -727,9 +720,18 @@ private struct MessageLiveStatusSectionBody: View {
         }
         let showsLiveDelivery = liveDeliveryTarget != nil
         let heldBurstBot = allOutgoingMessages.reversed().compactMap { store.heldBurstBot(forLastRow: $0) }.first
+        let waitingClaim = heldBurstBot == nil
+            ? allOutgoingMessages.reversed().compactMap { store.waitingDirectClaim(for: $0) }.first
+            : nil
+        let canSteerWaiting = waitingClaim.map { store.queuedSteerTarget(for: $0) != nil } ?? false
+        let serverQueuedTarget: ChatMessage? = (heldBurstBot == nil && waitingClaim == nil)
+            ? allOutgoingMessages.reversed().first {
+                HerdrMessageDelivery($0) == .queued && $0.metadata[AppStore.Submission.server] != nil
+            }
+            : nil
         let retryRow = allOutgoingMessages.reversed().compactMap { store.idempotentRetryRow(for: $0, in: knownConversation) }.first
         let sendAsNextTarget = allOutgoingMessages.reversed().first { store.canSendAsNextMessage($0, in: knownConversation) }
-        if showsLiveDelivery || heldBurstBot != nil {
+        if showsLiveDelivery || heldBurstBot != nil || waitingClaim != nil || serverQueuedTarget != nil {
             HStack(spacing: 6) {
                 if let deliveryMessage = liveDeliveryTarget {
                     TimelineView(.periodic(from: .now, by: 1)) { context in
@@ -756,10 +758,46 @@ private struct MessageLiveStatusSectionBody: View {
                         store.cancelHeldBurst(for: bot)
                     }
                     .buttonStyle(.plain)
-                    .font(.caption2)
+                    .font(.caption2.weight(.medium))
                     .foregroundStyle(.secondary)
                     .help("Cancel sending and restore to the composer")
                     .accessibilityIdentifier("message.burst.cancel")
+                } else if let claim = waitingClaim {
+                    if showsLiveDelivery {
+                        Text("·").font(.caption2).foregroundStyle(.tertiary)
+                    }
+                    if canSteerWaiting {
+                        Button("Send now") {
+                            store.steerQueuedSend(claim)
+                        }
+                        .buttonStyle(.plain)
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(.secondary)
+                        .help("Send into the current answer")
+                        .accessibilityIdentifier("message.queued.sendNow")
+
+                        Text("·").font(.caption2).foregroundStyle(.tertiary)
+                    }
+                    Button("Cancel") {
+                        store.cancelQueuedSend(claim)
+                    }
+                    .buttonStyle(.plain)
+                    .font(.caption2.weight(.medium))
+                    .foregroundStyle(.secondary)
+                    .help("Cancel queued send")
+                    .accessibilityIdentifier("message.queued.cancel")
+                } else if let queued = serverQueuedTarget {
+                    if showsLiveDelivery {
+                        Text("·").font(.caption2).foregroundStyle(.tertiary)
+                    }
+                    Button("Cancel") {
+                        store.cancelSubmission(queued)
+                    }
+                    .buttonStyle(.plain)
+                    .font(.caption2.weight(.medium))
+                    .foregroundStyle(.secondary)
+                    .help("Cancel queued message")
+                    .accessibilityIdentifier("message.queued.cancel")
                 }
             }
         }

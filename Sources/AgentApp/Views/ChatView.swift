@@ -351,7 +351,6 @@ struct PooledChatView: View {
                 ChatSummaryFeedback(box: store.herdrPolling.botBox(for: bot.id))
                     .frame(maxWidth: 720)
                 if let guidance = store.helperSteeringDrafts[bot.id] {
-                    ChatQueueSummary(queue: queue).id(bot.id).frame(maxWidth: ReadingMetrics.width)
                     HelperSteeringComposer(draft: guidance, chatID: bot.id, jump: jumpToLatest).id(ObjectIdentifier(guidance))
                 } else {
                     ChatComposerHost(relay: relay, bot: bot, initialDraft: initialDraft, viewport: viewport,
@@ -650,13 +649,7 @@ private struct ChatComposerHost: View {
         let decision = pendingDecision
         let notice = store.herdrComposerNotice(for: bot)
         let reply = store.draftReplyIDs[bot.id].flatMap { queue.byID[$0] }
-        let edit: ((QueuedNextMessage) -> Void)?
-        if canUseQueuedDraft {
-            edit = { claim in editQueuedSend(claim) }
-        } else {
-            edit = nil
-        }
-        let dock = ChatComposerDock(queue: queue, decision: decision, edit: edit)
+        let dock = ChatComposerDock(queue: queue, decision: decision)
         let session = !store.isStreaming(in: bot) && store.usesWorkspaceQueue(bot) && !store.herdrWaits(bot).waits
             ? store.herdrPresence(for: bot)?.steerableSession : nil
         return ComposerView(text: $draft, attachments: attachments, jump: jump, isStreaming: store.isStreaming(in: bot) || session != nil, canStop: store.canStop(in: bot), isStopping: store.isStopping(bot), canSteer: store.canSteer(in: bot) || session != nil, awaitingSteer: store.turn(in: bot)?.awaitingSteerCapability == true, hint: store.steerHint ?? store.herdrFirstReplyHint(for: bot),
@@ -779,20 +772,6 @@ private struct ChatComposerHost: View {
                                         action: { Task { await store.viewHerdrTerminal(for: bot) } })
         }
         return nil
-    }
-
-    private var canUseQueuedDraft: Bool {
-        draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && intake.items.isEmpty
-            && !intake.isReading && store.draftReplyIDs[bot.id] == nil
-    }
-
-    private func editQueuedSend(_ claim: QueuedNextMessage) {
-        guard canUseQueuedDraft, claim.conversation === bot, let items = store.takeQueuedSendForEditing(claim) else { return }
-        intake.items = items
-        store.draftReplyIDs[bot.id] = claim.bubble.replyToID
-        store.drafts.set(claim.bubble.content, for: bot.id)
-        draft = claim.bubble.content
-        store.composerFocus = bot.id
     }
 
     /// Media tab -> Attach puts a saved document into this chat's composer.

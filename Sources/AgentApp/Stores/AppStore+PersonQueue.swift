@@ -164,8 +164,14 @@ extension AppStore {
         let showUnconfirmed = canDismissHerdrDeliveryNotice(for: bot)
         let offline = reply?.turnState != .finished && reply?.metadata[HerdrMessageDelivery.workspaceWarningKey] == "1"
             && (!uncertain || showUnconfirmed)
-        let latest = (uncertain && !showUnconfirmed ? nil : state?.line)
-            ?? delivery.flatMap { $0.isSteer ? SteerCopy.caption($0) : ($0.isQueuedUserMessage ? "Queued on this Mac" : nil) }
+        let latest: String? = switch state {
+        case .failed:
+            state?.line
+        case .unconfirmed, .unknown:
+            showUnconfirmed ? state?.line : nil
+        case .acknowledged, .delivered, .queued, .sent, nil:
+            nil
+        }
         let connection: String? = if workspaceReconnect {
             "Reconnecting to the workspace. Provider connection status is unknown."
         } else if offline {

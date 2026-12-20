@@ -445,3 +445,13 @@ private final class ReceiptSessionURLProtocol: URLProtocol, @unchecked Sendable 
     #expect(LineView.attachmentThumbnailOpacity(line: pendingLine, receiptStatus: .sent) == 1.0)
     #expect(LineView.attachmentChipOpacity(line: pendingLine, receiptStatus: .sent) == 0.78)
 }
+
+@MainActor @Test func lineViewEquatableTracksInlineCancelQueued() {
+    let line = ChatLine(id: "q1", role: .person, text: "Queued message", atMs: 1_000, pending: false)
+    let withoutCancel = LineView(line: line, time: "14:05", cancelQueued: nil, receiptStatus: .sent, choose: { _, _ in true })
+    let withCancel = LineView(line: line, time: "14:05", cancelQueued: {}, receiptStatus: .sent, choose: { _, _ in true })
+    let withCancel2 = LineView(line: line, time: "14:05", cancelQueued: {}, receiptStatus: .sent, choose: { _, _ in true })
+
+    #expect(withoutCancel != withCancel)
+    #expect(withCancel == withCancel2)
+}

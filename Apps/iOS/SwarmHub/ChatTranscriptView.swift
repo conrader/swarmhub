@@ -11,6 +11,7 @@ struct ChatTranscriptView: View {
     var restore: ((String, [TaskAttachment]) -> Void)? = nil
     var allowAnotherSend: ((String) -> Void)? = nil
     var dismissSendFailure: ((String) -> Void)? = nil
+    var cancelQueued: ((MobileStore.Chat.Outgoing) -> Void)? = nil
     var sendHeldNow: (() -> Void)? = nil
     var cancelHeld: (() -> Void)? = nil
     @Environment(MobileStore.self) private var store: MobileStore?
@@ -146,6 +147,9 @@ struct ChatTranscriptView: View {
                             DayLine(title: day).equatable()
                         } else if let line = entry.line {
                             let item = outboxByID[line.displayID]
+                            let queuedCancelItem = entry.displayIDs.reversed()
+                                .compactMap { outboxByID[$0] }
+                                .first { $0.session?.core == "" && $0.delivery == .queued }
                             let exchangeSender = line.exchange.flatMap { store?.partyLook(id: $0.fromID, name: $0.from) }
                             let exchangeReceiver = line.exchange.flatMap { store?.partyLook(id: $0.toID, name: $0.to) }
                             LineView(line: line, time: entry.time,
@@ -155,6 +159,9 @@ struct ChatTranscriptView: View {
                                      reviewed: item?.reviewed == true,
                                      review: item?.needsReview == true ? { allowAnotherSend?(line.displayID) } : nil,
                                      dismissFailure: chat.showsSendFailureBadge(for: line) ? dismissSendFailure : nil,
+                                     cancelQueued: queuedCancelItem.flatMap { queuedItem in
+                                         cancelQueued.map { fn in { fn(queuedItem) } }
+                                     },
                                      isHighlighted: highlightedEntryID == entry.id,
                                      isAwaitingAnswer: entry.displayIDs.contains(where: { awaitingAnswerIDs.contains($0) }),
                                      choiceState: line.choices != nil ? chat.choiceState(for: line.id) : .open(),

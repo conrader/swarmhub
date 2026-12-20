@@ -2,22 +2,58 @@ import Testing
 @testable import AgentApp
 
 @Suite struct ComposerDockTests {
-    @Test func dockJoinsOnlyWhenItHasContent() {
+    @Test func dockJoinsOnlyForDecisionsOrNoticesNotQueuedMessages() {
         let empty = ChatComposerDockState(waitingCount: 0, hasDecision: false, hasNotice: false)
         #expect(!empty.isJoined)
         #expect(empty.composerShape.cornerRadii.topLeading == 16)
         #expect(!empty.defaultQueueExpanded)
 
+        // Queued/sent messages remain in the transcript as bubbles and must never jump into the composer dock.
         let waiting = ChatComposerDockState(waitingCount: 2, hasDecision: false, hasNotice: false)
-        #expect(waiting.isJoined)
-        #expect(waiting.composerShape.cornerRadii.topLeading == 0)
+        #expect(!waiting.isJoined)
+        #expect(waiting.composerShape.cornerRadii.topLeading == 16)
         #expect(waiting.composerShape.cornerRadii.bottomTrailing == 16)
-        #expect(waiting.dockShape.cornerRadii.topTrailing == 16)
-        #expect(waiting.dockShape.cornerRadii.bottomLeading == 0)
-        #expect(waiting.defaultQueueExpanded)
+        #expect(!waiting.defaultQueueExpanded)
+        #expect(!ChatComposerDockState(waitingCount: 1, hasDecision: false, hasNotice: false).isJoined)
         #expect(!ChatComposerDockState(waitingCount: 3, hasDecision: false, hasNotice: false).defaultQueueExpanded)
-        #expect(ChatComposerDockState(waitingCount: 0, hasDecision: true, hasNotice: false).isJoined)
+
+        let withDecision = ChatComposerDockState(waitingCount: 0, hasDecision: true, hasNotice: false)
+        #expect(withDecision.isJoined)
+        #expect(withDecision.composerShape.cornerRadii.topLeading == 0)
+        #expect(withDecision.dockShape.cornerRadii.topTrailing == 16)
+        #expect(withDecision.dockShape.cornerRadii.bottomLeading == 0)
         #expect(ChatComposerDockState(waitingCount: 0, hasDecision: false, hasNotice: true).isJoined)
+    }
+
+    @Test @MainActor func normalQueuedAndSentMessagesDoNotOpenComposerNotice() {
+        let backend = ScriptedTurnBackend()
+        let (store, bot) = steerStore(backend)
+        let user = ChatMessage(role: .user, content: "Hello")
+        bot.messages = [user]
+
+        // Locally queued waiting for workspace confirmation / turn: stays a bubble, no composer notice.
+        user.metadata[TurnWaitCopy.key] = "waiting"
+        let projection = ChatQueuePresentation(bot.messages)
+        #expect(projection.transcript.map(\.id) == [user.id])
+        #expect(store.herdrComposerNotice(for: bot) == nil)
+        #expect(!ChatComposerDockState(waitingCount: projection.waiting.count,
+                                       hasDecision: false,
+                                       hasNotice: store.herdrComposerNotice(for: bot) != nil).isJoined)
+
+        // Workspace-acknowledged / queued / sent / delivered: still no composer notice.
+        user.metadata[TurnWaitCopy.key] = nil
+        let reply = ChatMessage(role: .assistant, content: "", metadata: [TurnKey.forUser: user.id.uuidString], turnState: .incomplete)
+        bot.messages.append(reply)
+        for normalState in [HerdrMessageDelivery.acknowledged, .queued, .sent, .delivered] {
+            store.updateHerdrDelivery(normalState, for: reply, in: bot)
+            #expect(store.herdrComposerNotice(for: bot) == nil)
+        }
+
+        // Actual failures and active unconfirmed notices still surface in the composer notice.
+        store.updateHerdrDelivery(.failed, for: reply, in: bot)
+        #expect(store.herdrComposerNotice(for: bot) == HerdrMessageDelivery.failed.line)
+        store.updateHerdrDelivery(.unconfirmed, for: reply, in: bot)
+        #expect(store.herdrComposerNotice(for: bot) == HerdrMessageDelivery.unconfirmed.line)
     }
 
     @Test func composerDeliveryRoutesReturnAndCommandReturn() {
