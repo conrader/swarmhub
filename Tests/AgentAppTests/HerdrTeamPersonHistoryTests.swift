@@ -40,7 +40,7 @@ import Testing
                         "reply_to_id": 40
                     ]
                 ]
-                let initial = request.url?.query?.hasPrefix("after=0&") == true
+                let initial = request.url.flatMap { URLComponents(url: $0, resolvingAgainstBaseURL: false) }?.queryItems?.first(where: { $0.name == "after" })?.value == "0"
                 return (200, ["items": initial ? entries : [], "more": false])
             default:
                 return (404, [:])
@@ -108,7 +108,7 @@ import Testing
                         "client_message_id": "ios-late-40"
                     ]
                 ]
-                let initial = request.url?.query?.hasPrefix("after=0&") == true
+                let initial = request.url.flatMap { URLComponents(url: $0, resolvingAgainstBaseURL: false) }?.queryItems?.first(where: { $0.name == "after" })?.value == "0"
                 return (200, ["items": initial ? entries : [], "more": false])
             default:
                 return (404, [:])
@@ -217,7 +217,7 @@ import Testing
                         "client_message_id": "ios-distinct-ok-uuid"
                     ]
                 ]
-                let initial = request.url?.query?.hasPrefix("after=0&") == true
+                let initial = request.url.flatMap { URLComponents(url: $0, resolvingAgainstBaseURL: false) }?.queryItems?.first(where: { $0.name == "after" })?.value == "0"
                 return (200, ["items": initial ? entries : [], "more": false])
             default:
                 return (404, [:])
@@ -284,7 +284,7 @@ import Testing
                         "client_message_id": "ios-file-only-90"
                     ]
                 ]
-                let initial = request.url?.query?.hasPrefix("after=0&") == true
+                let initial = request.url.flatMap { URLComponents(url: $0, resolvingAgainstBaseURL: false) }?.queryItems?.first(where: { $0.name == "after" })?.value == "0"
                 return (200, ["items": initial ? entries : [], "more": false])
             default:
                 return (404, [:])
@@ -364,7 +364,7 @@ import Testing
                         "notify": false
                     ]
                 ]
-                let initial = request.url?.query?.hasPrefix("after=0&") == true
+                let initial = request.url.flatMap { URLComponents(url: $0, resolvingAgainstBaseURL: false) }?.queryItems?.first(where: { $0.name == "after" })?.value == "0"
                 return (200, ["items": initial ? entries : [], "more": false])
             default:
                 return (404, [:])
@@ -461,7 +461,7 @@ import Testing
                         "notify": false
                     ]
                 ]
-                let initial = request.url?.query?.hasPrefix("after=0&") == true
+                let initial = request.url.flatMap { URLComponents(url: $0, resolvingAgainstBaseURL: false) }?.queryItems?.first(where: { $0.name == "after" })?.value == "0"
                 return (200, ["items": initial ? entries : [], "more": false])
             default:
                 return (404, [:])
