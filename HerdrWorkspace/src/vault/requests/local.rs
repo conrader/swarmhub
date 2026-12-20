@@ -26,7 +26,10 @@ use tokio::{
 
 pub(crate) const SESSION_ENV: &str = "SWARMHUB_VAULT_SESSION";
 const DENIED: &str = "An approved Vault request for this agent and name is required.";
-const UNAVAILABLE: &str = "Vault is unavailable in this agent session. After a workspace restart, open the bot’s Details and choose Recover Vault session.";
+const UNAVAILABLE: &str = "Cannot reach Vault. Check the workspace connection and local socket access, then retry.";
+const NO_SESSION: &str = "Run Vault from a SwarmHub agent with Vault credentials.";
+const INVALID_SESSION: &str = "Vault could not verify this credential. Check the bot’s Vault session status in Details.";
+const INACTIVE: &str = "Vault could not confirm a live agent. Check the workspace connection and retry.";
 pub(crate) const USAGE: &str = "Vault: swarmhub-herdr vault request --name NAME --label LABEL --description DESCRIPTION\n       swarmhub-herdr vault propose --name NAME (--from-chat REF | --stdin)\n       swarmhub-herdr vault status --name NAME\n       swarmhub-herdr vault exec --name NAME [--name NAME ...] -- COMMAND [ARG ...]";
 const IO_TIME: Duration = Duration::from_secs(5);
 // A 4096-byte single line may double in size through JSON escaping.
@@ -69,11 +72,21 @@ enum Reply {
     Status(String),
     Values(Vec<(String, String)>),
     Denied,
+    InvalidSession,
+    Inactive,
     Unavailable,
 }
 
 fn socket_path(journal: &Path) -> PathBuf {
-    journal.with_file_name("vault.sock")
+    let path = journal.with_file_name("vault.sock");
+    // A managed account may reach the same journal via a long HOME symlink.
+    // Shorten the parent only, never follow a symlink at the socket itself.
+    if path.as_os_str().len() > 103
+        && let Some(parent) = journal.parent().and_then(|dir| dir.canonicalize().ok())
+    {
+        return parent.join("vault.sock");
+    }
+    path
 }
 
 pub(crate) fn listen(w: Workspace) -> io::Result<()> {
@@ -114,26 +127,40 @@ async fn serve(w: Workspace, mut stream: UnixStream) -> io::Result<()> {
             .read_until(b'\n', &mut line),
     ).await??;
     let call: Call = decode(&line)?;
-    let session = w.vault.as_ref().and_then(|vault| vault.requests.authenticate(&call.session));
-    let reply = match session {
-        Some(session) if call.action.valid() && active(&w, &session).await => {
-            tokio::task::spawn_blocking(move || handle(w, session, call.action))
-                .await
-                .unwrap_or(Reply::Unavailable)
-        }
-        _ => Reply::Unavailable,
-    };
+    let reply = dispatch(w, call).await;
     let bytes = encode(&reply)?;
     timeout(IO_TIME, stream.write_all(&bytes)).await??;
     Ok(())
 }
 
-async fn active(w: &Workspace, session: &Session) -> bool {
-    w.core.agents().await.is_ok_and(|agents| {
+async fn dispatch(w: Workspace, call: Call) -> Reply {
+    let Some(vault) = &w.vault else { return Reply::Unavailable };
+    if !call.action.valid() || vault.ensure_session_signer(w.history.file()).await.is_err() {
+        return Reply::Unavailable;
+    }
+    let Some(session) = vault.requests.authenticate(&call.session) else {
+        return Reply::InvalidSession;
+    };
+    if !active(&w, &session, vault).await {
+        return Reply::Inactive;
+    }
+    tokio::task::spawn_blocking(move || handle(w, session, call.action))
+        .await
+        .unwrap_or(Reply::Unavailable)
+}
+
+async fn active(w: &Workspace, session: &Session, vault: &super::Vault) -> bool {
+    if w.core.agents().await.is_ok_and(|agents| {
         agents.iter().any(|agent| {
             agent.launch_key() == Some(session.launch.as_str()) && agent.require_live().is_ok()
+                && agent.vault_kid().is_none_or(|kid| Some(kid) == vault.session_key_id())
         })
-    })
+    }) {
+        return true;
+    }
+    let holder = crate::sessions::holder_for(&w.history);
+    matches!(timeout(IO_TIME, holder.live_launch(&session.launch)).await,
+        Ok(Some(agent)) if agent.vault_kid() == vault.session_key_id())
 }
 
 fn handle(w: Workspace, session: Session, action: Action) -> Reply {
@@ -224,14 +251,29 @@ fn decode<T: serde::de::DeserializeOwned>(line: &[u8]) -> io::Result<T> {
     serde_json::from_slice(line).map_err(|_| io::Error::other(UNAVAILABLE))
 }
 
+// A bridge upgrade can briefly leave a missing or unbound socket. Retry
+// connection only. A written request may already have consumed an approval.
+fn connect(path: &Path) -> io::Result<BlockingStream> {
+    let mut result = BlockingStream::connect(path);
+    for delay in [100, 250, 500, 1000, 2000] {
+        match &result {
+            Err(error) if matches!(error.kind(), io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused) => {}
+            _ => break,
+        }
+        std::thread::sleep(Duration::from_millis(delay));
+        result = BlockingStream::connect(path);
+    }
+    result
+}
+
 fn exchange(action: Action) -> Result<Reply, &'static str> {
     let journal = env::var_os("SWARMHUB_JOURNAL")
         .map(PathBuf::from)
         .filter(|path| path.is_absolute())
-        .ok_or(UNAVAILABLE)?;
-    let session = env::var(SESSION_ENV).map_err(|_| UNAVAILABLE)?;
+        .ok_or(NO_SESSION)?;
+    let session = env::var(SESSION_ENV).ok().filter(|s| !s.is_empty()).ok_or(NO_SESSION)?;
     let message = encode(&Call { session, action }).map_err(|_| UNAVAILABLE)?;
-    let mut stream = BlockingStream::connect(socket_path(&journal)).map_err(|_| UNAVAILABLE)?;
+    let mut stream = connect(&socket_path(&journal)).map_err(|_| UNAVAILABLE)?;
     stream.set_read_timeout(Some(Duration::from_secs(30))).map_err(|_| UNAVAILABLE)?;
     stream.set_write_timeout(Some(IO_TIME)).map_err(|_| UNAVAILABLE)?;
     stream.write_all(&message).map_err(|_| UNAVAILABLE)?;
@@ -327,6 +369,8 @@ pub(crate) fn cli() -> Result<(), Box<dyn std::error::Error>> {
             process::exit(exit);
         }
         (Reply::Denied, _) => return Err(DENIED.into()),
+        (Reply::InvalidSession, _) => return Err(INVALID_SESSION.into()),
+        (Reply::Inactive, _) => return Err(INACTIVE.into()),
         _ => return Err(UNAVAILABLE.into()),
     }
     Ok(())
@@ -335,6 +379,69 @@ pub(crate) fn cli() -> Result<(), Box<dyn std::error::Error>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn managed_home_alias_uses_the_same_short_socket_across_rebinds() {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let alias = dir.path().join("a".repeat(110));
+        std::os::unix::fs::symlink(dir.path(), &alias).unwrap();
+        let path = socket_path(&alias.join("workspace.sqlite3"));
+        assert_eq!(path, dir.path().canonicalize().unwrap().join("vault.sock"));
+        // Simulate the old process exiting before its replacement binds.
+        drop(std::os::unix::net::UnixListener::bind(&path).unwrap());
+        std::thread::scope(|scope| {
+            let client = scope.spawn(|| connect(&path));
+            std::thread::sleep(Duration::from_millis(40));
+            fs::remove_file(&path).unwrap();
+            let _listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+            client.join().unwrap().unwrap();
+        });
+    }
+
+    #[tokio::test]
+    async fn holder_survivor_authenticates_before_and_after_recovery_but_never_after_exit() {
+        use crate::{
+            holder::{auth::bind_private_socket, protocol::SessionMode, server::{HolderConfig, HolderServer}},
+            sessions::{SessionBackend, holder::{HolderBackend, set_holder_for_test}},
+        };
+        let short = tempfile::tempdir_in("/tmp").unwrap();
+        let socket = short.path().join("state/holder.sock");
+        let listener = bind_private_socket(&socket).unwrap();
+        let server = HolderServer::new(HolderConfig::default()).unwrap();
+        let (shutdown, rx) = tokio::sync::watch::channel(false);
+        let task = tokio::spawn(server.serve(listener, rx));
+        let (dir, history) = crate::bots::testing::journal(&["Research"]);
+        let launch = "vault-holder";
+        let vault = super::super::tests::file_vault(&dir);
+        let token = vault.bot_session(launch, "Research", Some("research-id")).unwrap();
+        let backend = HolderBackend::new(socket.clone(), 1, "holder", Some(history.clone()));
+        let terminal = backend.spawn_direct(
+            "Research".into(), launch.into(), "/bin/sleep".into(), vec!["30".into()], None,
+            [(SESSION_ENV.into(), token.clone())].into(), SessionMode::Pipe,
+            [("swarmhub.vault_kid".into(), vault.session_key_id().unwrap().into())].into(),
+        ).await.unwrap();
+        drop(backend);
+        drop(vault);
+
+        let recovered = HolderBackend::new(socket, 2, "holder", Some(history.clone()));
+        set_holder_for_test(&history, recovered.clone());
+        let mut w = crate::steer_turn_tests::test_workspace(short.path().join("no-core"), history);
+        w.vault = Some(super::super::tests::reload_file(&dir).unwrap());
+        let status = |session: String| Call { session, action: Action::Status { name: "REPORTS".into() } };
+        assert!(matches!(dispatch(w.clone(), status(launch.into())).await, Reply::InvalidSession));
+        assert!(matches!(dispatch(w.clone(), status(token.clone())).await, Reply::Status(s) if s == "unavailable"));
+        assert_eq!(recovered.recover_startup().await.unwrap().running_sessions, 1);
+        let request = Call { session: token.clone(), action: Action::Request {
+            name: "REPORTS".into(), label: "Reports".into(), description: "Read".into(),
+        }};
+        assert!(matches!(dispatch(w.clone(), request).await, Reply::Status(s) if s == "pending"));
+        let exec = Call { session: token.clone(), action: Action::Exec { names: vec!["REPORTS".into()] } };
+        assert!(matches!(dispatch(w.clone(), exec).await, Reply::Denied));
+        recovered.end_session(&terminal).await.unwrap();
+        assert!(matches!(dispatch(w, status(token)).await, Reply::Inactive));
+        shutdown.send(true).unwrap();
+        task.await.unwrap().unwrap();
+    }
 
     #[test]
     fn stdin_proposals_allow_short_overlaps_but_reject_embedded_values_regardless_of_case() {

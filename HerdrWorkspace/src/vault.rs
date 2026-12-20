@@ -66,16 +66,15 @@ impl Vault {
         let backend = Backend::File(Arc::new(aead::LessSafeKey::new(key)), grant_keys::Directory::fixture());
         let dir = tempfile::tempdir().unwrap();
         Self::new(backend, digest::digest(&digest::SHA256, &raw), &dir.path().join("workspace.sqlite3"))
-            .expect("fixture Vault requests")
     }
 
-    fn new(backend: Backend, fingerprint: digest::Digest, journal: &FilePath) -> Result<Self, &'static str> {
-        let requests = requests::Desk::new(&backend, journal, &fingerprint)?;
-        Ok(Self { backend, fingerprint, requests })
+    fn new(backend: Backend, fingerprint: digest::Digest, journal: &FilePath) -> Self {
+        let requests = requests::Desk::new(&backend, journal, &fingerprint);
+        Self { backend, fingerprint, requests }
     }
 
     #[cfg(any(target_os = "macos", test))]
-    fn from_keychain(chain: keychain::Keychain, journal: &FilePath) -> Result<Self, &'static str> {
+    fn from_keychain(chain: keychain::Keychain, journal: &FilePath) -> Self {
         let fingerprint = digest::digest(&digest::SHA256, chain.service().as_bytes());
         Self::new(Backend::Keychain(chain), fingerprint, journal)
     }
@@ -85,7 +84,7 @@ impl Vault {
             #[cfg(target_os = "macos")]
             {
                 let keychain = keychain::Keychain::for_workspace(journal);
-                return Ok(Some(Self::from_keychain(keychain, journal)?));
+                return Ok(Some(Self::from_keychain(keychain, journal)));
             }
             #[cfg(not(target_os = "macos"))]
             return Ok(None);
@@ -93,7 +92,7 @@ impl Vault {
         Self::from_file(FilePath::new(&path), journal).map(Some)
     }
 
-    fn from_file(path: &FilePath, journal: &FilePath) -> Result<Self, Box<dyn std::error::Error>> {
+    pub(crate) fn from_file(path: &FilePath, journal: &FilePath) -> Result<Self, Box<dyn std::error::Error>> {
         let file = OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
@@ -123,7 +122,7 @@ impl Vault {
         let fingerprint = digest::digest(&digest::SHA256, &raw);
         let key = aead::UnboundKey::new(&aead::AES_256_GCM, &raw).map_err(|_| MASTER_HINT)?;
         let backend = Backend::File(Arc::new(aead::LessSafeKey::new(key)), grant_keys::Directory::beside(path));
-        Ok(Self::new(backend, fingerprint, journal)?)
+        Ok(Self::new(backend, fingerprint, journal))
     }
 
     pub(crate) fn session(&self, launch: &str, bot: &str) -> Option<String> {
@@ -563,19 +562,6 @@ struct Recovery {
     target: crate::groups::Target,
 }
 
-impl Vault {
-    pub(crate) fn session_key_id(&self) -> &str {
-        &self.requests.kid
-    }
-
-    pub(crate) fn session_credentials_stale(&self, created_ms: u64, vault_kid: Option<&str>) -> bool {
-        match vault_kid {
-            Some(kid) => kid != self.session_key_id(),
-            None => created_ms < self.requests.started_ms.max(0) as u64,
-        }
-    }
-}
-
 fn recovery_owner(db: &Connection, key: &str, body: &Recovery) -> rusqlite::Result<bool> {
     db.query_row("SELECT EXISTS(SELECT 1 FROM journal j WHERE j.launch_key=?1 AND j.core_id=?2
         AND j.address=?3 AND j.created_ms=?4 AND j.parent_bot_id=?5
@@ -604,7 +590,7 @@ async fn recover_session(State(w): State<Workspace>, body: Result<Json<Recovery>
     }
     let agent = w.core.agent(&body.target.address,body.target.created_ms).await?;
     agent.require_live()?;
-    if !vault.session_credentials_stale(agent.created_ms, agent.vault_kid())
+    if vault.session_credentials_stale(agent.created_ms, agent.vault_kid()) != Some(true)
         || !agent.status.as_ref().is_some_and(|s| matches!(s.state.as_str(),"idle"|"done"))
         || agent.first_message.as_ref().is_some_and(|f| !f.sent) { return Err(conflict()); }
     {
@@ -869,7 +855,7 @@ mod tests {
         let history = History::open_at(dir.path()).unwrap();
         let keychain = keychain::Keychain::fixture(history.file());
         assert_ne!(keychain.service(), keychain::Keychain::for_workspace(&other.path().join("workspace.sqlite3")).service());
-        let vault = Vault::from_keychain(keychain.clone(), history.file()).unwrap();
+        let vault = Vault::from_keychain(keychain.clone(), history.file());
         let value = "synthetic-keychain-value";
         vault.put_connector(&history, "Example", value.into()).unwrap();
         let mut old = saved(&history.db().unwrap(), "Example").unwrap().unwrap();

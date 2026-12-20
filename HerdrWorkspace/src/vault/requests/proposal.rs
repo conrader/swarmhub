@@ -1,6 +1,6 @@
 //! A staged chat value can only become a save proposal, never a read capability.
 //! Keep it out of SQLite (including person_pending.prompt), the model and tool calls.
-use super::{Desk, PENDING_MS, Session, StoreError, Vault, now, validate_value};
+use super::{Desk, PROPOSAL_MS, Session, StoreError, Vault, now, validate_value};
 use ring::{aead, rand::{SecureRandom, SystemRandom}};
 use std::collections::HashMap;
 
@@ -45,7 +45,7 @@ impl Desk {
             return Err(StoreError);
         }
         let id = super::random_id()?;
-        staged.insert(id.clone(), (bot.into(), at + PENDING_MS, Proposal::seal(value)?));
+        staged.insert(id.clone(), (bot.into(), at + PROPOSAL_MS, Proposal::seal(value)?));
         Ok(id)
     }
 

@@ -1937,7 +1937,7 @@ struct AgentView<'a> {
     reply_arrives_whole: Option<String>,
     #[serde(flatten)]
     launch_status: codex_agent::stream::LaunchStatus,
-    vault_session_stale: bool,
+    vault_session_stale: Option<bool>,
     /// Set for a bot's own agent: the bot's id, whose browser box the Desktop button opens.
     #[serde(skip_serializing_if = "Option::is_none")]
     bot: Option<String>,
@@ -1958,8 +1958,11 @@ impl<'a> AgentView<'a> {
         let history = &w.history;
         Self {
             terminal,
-            vault_session_stale: terminal.state == "live" && terminal.launch_key().is_some()
-                && w.vault.as_ref().is_some_and(|v| v.session_credentials_stale(terminal.created_ms, terminal.vault_kid())),
+            vault_session_stale: match &w.vault {
+                Some(vault) if terminal.state == "live" && terminal.launch_key().is_some() =>
+                    vault.session_credentials_stale(terminal.created_ms, terminal.vault_kid()),
+                _ => Some(false),
+            },
             launch_status: codex_agent::stream::launch_status(history, terminal.launch_key()),
             reviewed_role: hello.supports_reviewed_role()
                 .then(|| bot_agent_settings::delivery(w, terminal, Some(&hello.core.id), None).ok().flatten())
@@ -2467,6 +2470,9 @@ async fn launch_agent(
     if review_every_tool && !runtimes::supports_tool_review(&template.command) {
         return Err(Failure::Input("This bot requires approval before each tool call. Choose a template that supports per-tool approval.").into());
     }
+    if let Some(vault) = &w.vault {
+        vault.ensure_session_signer(w.history.file()).await.map_err(ApiError::Conflict)?;
+    }
     // No awaits between checking the saved revision and recording the launch.
     let mut instructions = if let Some(own) = own_instructions {
         own
@@ -2687,7 +2693,7 @@ async fn launch_agent(
             None
         };
         let vault_session = w.vault.as_ref().and_then(|vault| {
-            vault.bot_session(&key, &body.name, vault_owner.as_deref()).map(|token| (token, vault.session_key_id()))
+            vault.bot_session(&key, &body.name, vault_owner.as_deref()).zip(vault.session_key_id())
         });
         let first = (transport.is_some() && !body.warm).then(|| message.clone());
         if !body.warm && transport.is_none() {

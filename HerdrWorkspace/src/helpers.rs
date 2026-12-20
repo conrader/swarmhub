@@ -2706,6 +2706,9 @@ async fn start(
     let message = build_helper_message(&task, None);
     core::validate_task(&message).map_err(explain)?;
 
+    if !is_review && let Some(vault) = &w.vault {
+        vault.ensure_session_signer(w.history.file()).await?;
+    }
     let (parent_gate, pending) = match fast_desk {
         Some((gate, pending)) => (Some(gate), Some(pending)),
         None => (None, None),
@@ -2860,7 +2863,7 @@ async fn start(
         let is_review_helper = review_file.is_some();
         let vault_session = (!is_review_helper)
             .then(|| w.vault.as_ref().and_then(|vault| {
-                vault.session(&helper_key, &terminal_name).map(|token| (token, vault.session_key_id()))
+                vault.session(&helper_key, &terminal_name).zip(vault.session_key_id())
             }))
             .flatten();
         let first = direct.then(|| message.clone());

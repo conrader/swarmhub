@@ -23,7 +23,7 @@ impl SigningKey {
         hash.finish().as_ref()[..8].iter().map(|b| format!("{b:02x}")).collect()
     }
 
-    pub(super) fn generate() -> Result<Self, StoreError> {
+    fn generate() -> Result<Self, StoreError> {
         let mut bytes = [0; 32];
         SystemRandom::new().fill(&mut bytes).map_err(|_| StoreError)?;
         Ok(Self { bytes, created_ms: now() })

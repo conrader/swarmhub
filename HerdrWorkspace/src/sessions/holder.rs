@@ -422,6 +422,30 @@ impl HolderBackend {
         })
     }
 
+    /// Look up the exact launch without acquiring a writer epoch. The registry
+    /// and journal are only routing hints. Neither is evidence of liveness.
+    pub(crate) async fn live_launch(&self, key: &str) -> Option<Terminal> {
+        let cached = {
+            let registry = self.registry.read().await;
+            registry.by_launch_key.get(key)
+                .and_then(|id| registry.by_session_id.get(id))
+                .map(|handle| (handle.info.session_id.clone(), handle.info.created_ms))
+        };
+        let (id, created) = cached.or_else(|| {
+            // The Vault socket can be ready before startup recovery completes.
+            let db = self.history.as_ref()?.reader().ok()?;
+            db.query_row(
+                "SELECT address, created_ms FROM session_launches
+                 WHERE backend='holder' AND workspace_id=?1 AND launch_key=?2",
+                rusqlite::params![self.workspace_id, key], |r| Ok((r.get(0)?, r.get(1)?)),
+            ).ok()
+        })?;
+        let mut client = self.connect_observer().await.ok()?;
+        let info = client.get(&id).await.ok()?;
+        (info.session_id == id && info.created_ms == created && info.launch_key == key
+            && info.state == SessionState::Running).then(|| session_info_to_terminal(&info))
+    }
+
     pub(crate) async fn has_cached_session(&self, id: &str, created: u64) -> bool {
         self.registry.read().await.matches_created(id, created)
     }

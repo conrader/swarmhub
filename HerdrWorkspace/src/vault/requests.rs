@@ -29,7 +29,10 @@ use proposal::Proposal;
 pub(super) use output::run_workload;
 pub(crate) use local::{SESSION_ENV, USAGE, cli, listen};
 
-const PENDING_MS: i64 = 15 * 60 * 1000;
+// Waiting for a person grants no authority. Keep hidden values short-lived
+// independently of the time allowed to answer a metadata-only request.
+const PENDING_MS: i64 = 4 * 60 * 60 * 1000;
+const PROPOSAL_MS: i64 = 15 * 60 * 1000;
 const ONCE_MS: i64 = 5 * 60 * 1000;
 const REUSABLE_MS: i64 = 30 * 60 * 1000;
 const REUSABLE_USES: u8 = 10;
@@ -38,7 +41,7 @@ pub(crate) const NOTE: &str = r#"[SwarmHub notes — Vault]
 When the person shares a credential, password, passcode, PIN or API key in chat or asks you to remember one, you MUST immediately do both, even if you have the value in context:
 1. With a hidden chat reference run "$SWARMHUB_PUBLISHER" vault propose --name NAME --from-chat REF. Otherwise (also if expired) run "$SWARMHUB_PUBLISHER" vault request --name NAME --label LABEL --description DESCRIPTION. Ask the person to save or approve in Vault. For an existing name with a new value ask them to replace it in Vault. Never ask for secrets in chat.
 2. Use playbook_upsert for a bot-local service checklist (slug vault-<lowercase-key-with-hyphens>) with only the Vault key name (e.g. REVOLUT_PASSCODE), service trigger and access steps. Use REF only with --from-chat. Keep values and hints out of playbooks, notes, files, chat, logs, commands and tool arguments. Never pipe a chat literal. Reserve --stdin for trusted non-logging producers.
-Report pending, denied or unavailable honestly. Never claim saved until confirmed. Saving a proposal grants no access. For use, request access, check vault status --name NAME and only when approved use vault exec --name NAME -- COMMAND."#;
+An unavailable status means no current approval for this name. It does not mean the session expired. Report pending, denied or unavailable honestly. Never claim saved until confirmed. Saving a proposal grants no access. For use, request access, check vault status --name NAME and only when approved use vault exec --name NAME -- COMMAND."#;
 
 #[derive(Serialize, Clone)]
 struct Request {
@@ -107,9 +110,7 @@ type SessionRequests = HashMap<(String, String), Record>;
 /// agent-writable journal holds neither of these authorities.
 #[derive(Clone)]
 pub(super) struct Desk {
-    pub(super) started_ms: i64,
-    pub(super) kid: String,
-    signing: Arc<hmac::Key>,
+    signing: Arc<tokio::sync::OnceCell<Signer>>,
     records: Arc<Mutex<SessionRequests>>,
     staged: Arc<Mutex<proposal::Staged>>,
 }
@@ -126,18 +127,64 @@ fn random_id() -> Result<String, StoreError> {
     Ok(id.iter().map(|byte| format!("{byte:02x}")).collect())
 }
 
-impl Desk {
-    pub(super) fn new(backend: &super::Backend, journal: &std::path::Path, fingerprint: &ring::digest::Digest) -> Result<Self, &'static str> {
-        let key = super::session_key::load_or_create(backend, journal, fingerprint)
-            .or_else(|_| super::session_key::SigningKey::generate())
-            .map_err(|_| "Could not initialize Vault session credentials.")?;
-        Ok(Self {
-            started_ms: key.created_ms,
+struct Signer {
+    created_ms: i64,
+    kid: String,
+    key: hmac::Key,
+}
+
+impl From<super::session_key::SigningKey> for Signer {
+    fn from(key: super::session_key::SigningKey) -> Self {
+        Self {
+            created_ms: key.created_ms,
             kid: key.id(),
-            signing: Arc::new(hmac::Key::new(hmac::HMAC_SHA256, &key.bytes)),
+            key: hmac::Key::new(hmac::HMAC_SHA256, &key.bytes),
+        }
+    }
+}
+
+impl Vault {
+    /// A locked Keychain or inaccessible signing slot at startup must never
+    /// replace the signing identity of agents that outlive the bridge.
+    pub(crate) async fn ensure_session_signer(&self, journal: &std::path::Path) -> Result<(), &'static str> {
+        self.requests.signing.get_or_try_init(|| {
+            let backend = self.backend.clone();
+            let fingerprint = self.fingerprint;
+            let journal = journal.to_owned();
+            async move {
+                tokio::task::spawn_blocking(move || {
+                    super::session_key::load_or_create(&backend, &journal, &fingerprint).map(Signer::from)
+                }).await.map_err(|_| StoreError)?
+            }
+        }).await.map(|_| ()).map_err(|_| {
+            "Cannot load the Vault session key. Check Keychain or the private Vault key directory on the host and retry."
+        })
+    }
+
+    pub(crate) fn session_key_id(&self) -> Option<&str> {
+        Some(&self.requests.signing.get()?.kid)
+    }
+
+    pub(crate) fn session_credentials_stale(&self, created_ms: u64, vault_kid: Option<&str>) -> Option<bool> {
+        let signer = self.requests.signing.get()?;
+        Some(match vault_kid {
+            Some(kid) => kid != signer.kid,
+            None => created_ms < signer.created_ms.max(0) as u64,
+        })
+    }
+}
+
+impl Desk {
+    pub(super) fn new(backend: &super::Backend, journal: &std::path::Path, fingerprint: &ring::digest::Digest) -> Self {
+        let signer = super::session_key::load_or_create(backend, journal, fingerprint).ok().map(Signer::from);
+        if signer.is_none() {
+            eprintln!("Vault session key unavailable at startup. Will retry on the next launch or Vault call.");
+        }
+        Self {
+            signing: Arc::new(tokio::sync::OnceCell::new_with(signer)),
             records: Arc::default(),
             staged: Arc::default(),
-        })
+        }
     }
 
     pub(super) fn issue(&self, launch: &str, bot: &str, owner: Option<&str>) -> Option<String> {
@@ -146,7 +193,7 @@ impl Desk {
             launch: launch.into(),
             bot: bot.into(),
         }).ok()?;
-        let tag = hmac::sign(&self.signing, &claims);
+        let tag = hmac::sign(&self.signing.get()?.key, &claims);
         Some(format!(
             "{}.{}",
             URL_SAFE_NO_PAD.encode(claims),
@@ -158,7 +205,7 @@ impl Desk {
         let (claims, tag) = token.split_once('.')?;
         let claims = URL_SAFE_NO_PAD.decode(claims).ok()?;
         let tag = URL_SAFE_NO_PAD.decode(tag).ok()?;
-        hmac::verify(&self.signing, &claims, &tag).ok()?;
+        hmac::verify(&self.signing.get()?.key, &claims, &tag).ok()?;
         serde_json::from_slice(&claims).ok()
     }
 
@@ -250,7 +297,7 @@ impl Desk {
                     can_allow_permanently: proposal.is_none() && owner.is_some(),
                 },
                 owner: owner.map(|bot| bot.id),
-                expires: at + PENDING_MS,
+                expires: at + if proposal.is_some() { PROPOSAL_MS } else { PENDING_MS },
                 grant: proposal.map_or(Grant::Pending(entry), |p| Grant::Proposal(Box::new(p))),
             },
         );
@@ -551,7 +598,7 @@ mod tests {
         ).unwrap();
         assert_eq!(propose(&db, AT), "pending");
         let expired = desk.list(AT).unwrap().pop().unwrap();
-        let later = AT + PENDING_MS;
+        let later = AT + PROPOSAL_MS;
         assert!(desk.resolve(&mut db, &vault, &expired.id, Action::AcceptProposal, None, later).is_err());
         assert_eq!(propose(&db, later), "pending");
         let cancelled = desk.list(later).unwrap().pop().unwrap();
@@ -583,7 +630,7 @@ mod tests {
         assert!(desk.claim(&owner, id, now()).is_none());
         let prompt = vault.chat_prompt("research-id", "Revolut PIN: 001234");
         let id = prompt.split_once("--from-chat ").unwrap().1.split_whitespace().next().unwrap();
-        assert!(desk.claim(&owner, id, now() + PENDING_MS).is_none());
+        assert!(desk.claim(&owner, id, now() + PROPOSAL_MS).is_none());
     }
 
     #[test]
@@ -678,6 +725,21 @@ mod tests {
     }
 
     #[test]
+    fn waiting_an_hour_preserves_the_prompt_but_never_extends_approval() {
+        let (_dir, history, vault, owner) = setup();
+        let desk = &vault.requests;
+        let mut db = history.db().unwrap();
+        let pending = request(&vault, &db, &owner, AT);
+        let later = AT + 60 * 60 * 1000;
+        assert_eq!(request(&vault, &db, &owner, later).id, pending.id);
+        assert!(desk.take(&mut db, &vault, &owner, &[NAME.into()], later).is_err());
+        desk.resolve(&mut db, &vault, &pending.id, Action::Save, Some(VALUE.into()), later).unwrap();
+        assert_eq!(desk.status(&db, &vault, &owner, NAME, later + ONCE_MS - 1).unwrap(), "approved");
+        assert!(desk.take(&mut db, &vault, &owner, &[NAME.into()], later + ONCE_MS).is_err());
+        assert_ne!(request(&vault, &db, &owner, later + ONCE_MS).id, pending.id);
+    }
+
+    #[test]
     fn pending_requests_expire_and_cancellation_never_grants_access() {
         let (_dir, history, vault, owner) = setup();
         let desk = &vault.requests;
@@ -698,11 +760,11 @@ mod tests {
         vault.requests.authenticate(&token).unwrap()
     }
 
-    fn reload_file(dir: &tempfile::TempDir) -> Result<Vault, Box<dyn std::error::Error>> {
+    pub(super) fn reload_file(dir: &tempfile::TempDir) -> Result<Vault, Box<dyn std::error::Error>> {
         Vault::from_file(&dir.path().join("vault-key"), &dir.path().join("workspace/workspace.sqlite3"))
     }
 
-    fn file_vault(dir: &tempfile::TempDir) -> Vault {
+    pub(super) fn file_vault(dir: &tempfile::TempDir) -> Vault {
         let path = dir.path().join("vault-key");
         std::fs::write(&path, "ab".repeat(32)).unwrap();
         std::fs::set_permissions(&path, Permissions::from_mode(0o600)).unwrap();
@@ -714,14 +776,14 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let vault = file_vault(&dir);
         let token = vault.session("launch", "Research").unwrap();
-        let created = vault.requests.started_ms as u64;
+        let created = vault.requests.signing.get().unwrap().created_ms as u64;
         drop(vault);
         std::thread::sleep(std::time::Duration::from_millis(5));
         let restored = reload_file(&dir).unwrap();
         assert_eq!(restored.requests.authenticate(&token).unwrap().launch, "launch");
-        assert!(restored.session_credentials_stale(created - 1, None));
-        assert!(!restored.session_credentials_stale(created, None));
-        assert!(!restored.session_credentials_stale(created + 1, None));
+        assert_eq!(restored.session_credentials_stale(created - 1, None), Some(true));
+        assert_eq!(restored.session_credentials_stale(created, None), Some(false));
+        assert_eq!(restored.session_credentials_stale(created + 1, None), Some(false));
     }
 
     #[test]
@@ -744,25 +806,64 @@ mod tests {
         assert!(reload_file(&dir).unwrap().requests.authenticate(&token).is_some());
     }
 
-    #[test]
-    fn restored_key_marks_newer_outage_sessions_stale() {
-        let dir = tempfile::tempdir().unwrap();
+    #[tokio::test]
+    async fn transient_slot_failure_retries_without_rotating_or_issuing_disposable_credentials() {
+        let (dir, history) = crate::bots::testing::journal(&["Research"]);
         let original = file_vault(&dir);
         let token = original.session("original", "Research").unwrap();
-        let later = original.requests.started_ms as u64 + 1;
+        let kid = original.session_key_id();
         let slot = dir.path().join("vault-key.grants/session-signing-v1");
         std::fs::set_permissions(&slot, Permissions::from_mode(0o644)).unwrap();
         let outage = reload_file(&dir).unwrap();
-        let temporary = outage.session("outage", "Research").unwrap();
-        assert!(outage.requests.authenticate(&temporary).is_some());
+        let clone = outage.clone();
+        assert!(outage.ensure_session_signer(history.file()).await.is_err());
+        assert!(outage.session("outage", "Research").is_none());
+        assert!(outage.requests.authenticate(&token).is_none());
+        assert_eq!(outage.session_credentials_stale(0, kid), None);
+        assert_eq!(outage.session_credentials_stale(0, None), None);
 
         std::fs::set_permissions(&slot, Permissions::from_mode(0o600)).unwrap();
+        tokio::try_join!(
+            outage.ensure_session_signer(history.file()),
+            clone.ensure_session_signer(history.file()),
+        ).unwrap();
+        assert_eq!(clone.session_key_id(), kid);
+        assert_eq!(clone.session_credentials_stale(0, kid), Some(false));
+        assert_eq!(outage.session_credentials_stale(u64::MAX, Some("other")), Some(true));
+        assert!(clone.requests.authenticate(&token).is_some());
+        let next = outage.session("after", "Research").unwrap();
         let restored = reload_file(&dir).unwrap();
-        assert!(restored.requests.authenticate(&temporary).is_none());
-        assert!(restored.session_credentials_stale(later, Some(outage.session_key_id())));
         assert!(restored.requests.authenticate(&token).is_some());
-        assert!(!restored.session_credentials_stale(later, Some(original.session_key_id())));
-        assert!(!restored.session_credentials_stale(0, Some(original.session_key_id())));
+        assert!(restored.requests.authenticate(&next).is_some());
+    }
+
+    #[tokio::test]
+    async fn keychain_recovery_reuses_the_original_slot_and_keeps_approval_gates() {
+        let (_dir, history) = crate::bots::testing::journal(&["Research"]);
+        let chain = super::super::keychain::Keychain::fixture(history.file());
+        let vault = Vault::from_keychain(chain.clone(), history.file());
+        let token = vault.bot_session("first", "Research", Some("research-id")).unwrap();
+        let session = vault.requests.authenticate(&token).unwrap();
+        {
+            let mut db = history.db().unwrap();
+            let pending = request(&vault, &db, &session, AT);
+            vault.requests.resolve(&mut db, &vault, &pending.id, Action::Save, Some(VALUE.into()), AT).unwrap();
+        }
+        let sessions = chain.sessions();
+        let slot = super::super::keychain::account("session-signing-v1", &[]);
+        let saved = sessions.read("session-signing-v1", &[]).unwrap();
+        sessions.replace(&slot, "unreadable").unwrap();
+        let restored = Vault::from_keychain(chain, history.file());
+        assert!(restored.ensure_session_signer(history.file()).await.is_err());
+        assert!(restored.requests.authenticate(&token).is_none());
+        sessions.replace(&slot, &saved).unwrap();
+        restored.ensure_session_signer(history.file()).await.unwrap();
+        let owner = restored.requests.authenticate(&token).unwrap();
+        assert_eq!(owner.owner.as_deref(), Some("research-id"));
+        assert_eq!(restored.session_key_id(), vault.session_key_id());
+        let mut db = history.db().unwrap();
+        assert!(restored.requests.take(&mut db, &restored, &owner, &[NAME.into()], AT+1).is_err());
+        assert!(!request(&restored, &db, &owner, AT+1).needs_value);
     }
 
     #[test]
@@ -776,10 +877,9 @@ mod tests {
         let wrong = reload_file(&dir).unwrap();
         assert!(wrong.check(&history.db().unwrap()).is_err());
         assert!(wrong.requests.authenticate(&token).is_none());
-        let other = wrong.session("launch", "Research").unwrap();
+        assert!(wrong.session("launch", "Research").is_none());
         let restored = file_vault(&dir);
         assert!(restored.requests.authenticate(&token).is_some());
-        assert!(restored.requests.authenticate(&other).is_none());
     }
 
     #[test]
@@ -806,9 +906,7 @@ mod tests {
         fs::write(&path, &bytes).unwrap();
         let fallback = reload();
         assert!(fallback.requests.authenticate(&token).is_none());
-        let temporary = fallback.session("launch", "Research").unwrap();
-        assert!(fallback.requests.authenticate(&temporary).is_some());
-        assert!(reload().requests.authenticate(&temporary).is_none());
+        assert!(fallback.session("launch", "Research").is_none());
         assert_eq!(fs::read(path).unwrap(), bytes);
     }
 
@@ -816,7 +914,7 @@ mod tests {
     fn keychain_session_keeps_permanent_access_after_reload() {
         let (_dir, history) = crate::bots::testing::journal(&["Research"]);
         let chain = super::super::keychain::Keychain::fixture(history.file());
-        let vault = Vault::from_keychain(chain.clone(), history.file()).unwrap();
+        let vault = Vault::from_keychain(chain.clone(), history.file());
         let token = vault.bot_session("first", "Research", Some("research-id")).unwrap();
         let owner = vault.requests.authenticate(&token).unwrap();
         let mut db = history.db().unwrap();
@@ -825,7 +923,7 @@ mod tests {
         drop(vault);
         assert!(chain.find("session-signing-v1", &[]).unwrap().is_none());
         assert!(chain.grants().find("session-signing-v1", &[]).unwrap().is_none());
-        let restored = Vault::from_keychain(chain, history.file()).unwrap();
+        let restored = Vault::from_keychain(chain, history.file());
         let desk = &restored.requests;
         let session = desk.authenticate(&token).unwrap();
         assert_eq!(desk.status(&db, &restored, &session, NAME, AT).unwrap(), "approved");
@@ -931,7 +1029,7 @@ mod tests {
             desk.revoke(&mut db, &vault, &grant.id).unwrap();
             db.execute_batch("INSERT INTO vault_bot_grants SELECT * FROM snapshot").unwrap();
             if keychain {
-                vault.requests = Desk::new(&vault.backend, history.file(), &vault.fingerprint).unwrap();
+                vault.requests = Desk::new(&vault.backend, history.file(), &vault.fingerprint);
             } else {
                 vault = reload_file(&dir).unwrap();
             }
