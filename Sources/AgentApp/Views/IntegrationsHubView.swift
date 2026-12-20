@@ -828,7 +828,7 @@ private struct IntegrationsHubContent: View {
                 if wechat.isPairing {
                     VStack(alignment: .leading, spacing: 8) {
                         HStack(spacing: 8) {
-                            Text("Scan with WeChat").font(.subheadline.weight(.semibold))
+                            Text("Scan with WeChat — Personal (Legacy Web WeChat)").font(.subheadline.weight(.semibold))
                             ProgressView().controlSize(.mini)
                             Spacer()
                             Button("Refresh QR") {
@@ -839,7 +839,7 @@ private struct IntegrationsHubContent: View {
                             .controlSize(.small)
                             .disabled(working)
                         }
-                        Text("Open WeChat on your phone, scan this QR code, and tap Confirm to connect your personal WeChat session.")
+                        Text("Mainland China / older personal accounts only. Open WeChat on your phone, scan this QR code, and tap Confirm.")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                             .fixedSize(horizontal: false, vertical: true)
@@ -859,6 +859,19 @@ private struct IntegrationsHubContent: View {
                             }
                             .padding(.vertical, 8)
                         }
+                        HStack(alignment: .top, spacing: 6) {
+                            Image(systemName: "exclamationmark.triangle")
+                                .font(.caption)
+                                .foregroundStyle(.orange)
+                                .padding(.top, 1)
+                            Text("Tencent blocks Web WeChat on most overseas and newer personal accounts. If your phone shows “Service is unavailable for your account”, use WeCom instead.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        .padding(8)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(.orange.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
                     }
                     .padding(12)
                     .background(.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 10))
@@ -2473,6 +2486,7 @@ private struct WeChatConnectSheet: View {
     @State private var appId = ""
     @State private var appSecret = ""
     @State private var callbackToken = ""
+    @State private var encodingAesKey = ""
     @State private var accountHandle = ""
     @State private var displayName = ""
     @State private var webhookUrl = ""
@@ -2513,7 +2527,7 @@ private struct WeChatConnectSheet: View {
             Text("Connect WeChat").font(.title2.weight(.semibold))
             Picker("Mode", selection: $mode) {
                 ForEach(HerdrWeChat.Mode.allCases) { item in
-                    Text(item.displayName).tag(item)
+                    Text(item.pickerTitle).tag(item)
                 }
             }
             .pickerStyle(.segmented)
@@ -2528,7 +2542,7 @@ private struct WeChatConnectSheet: View {
 
             switch mode {
             case .wecom:
-                Text("Connect a WeCom (Enterprise WeChat) application using its Corp ID, Agent ID, and Corp Secret.")
+                Text("Recommended for overseas and team accounts. Connect a WeCom (Enterprise WeChat) application using its Corp ID, Agent ID, and Corp Secret.")
                     .font(.callout)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -2542,6 +2556,11 @@ private struct WeChatConnectSheet: View {
                 TextField("Agent ID (e.g. 1000002)", text: $agentIdText)
                 SecureField("Corp secret", text: $corpSecret)
                 SecureField("Callback token (optional, for inbound webhooks)", text: $callbackToken)
+                SecureField("EncodingAESKey (optional, 43-char key for encrypted callbacks)", text: $encodingAesKey)
+                Text("For inbound WeCom messages, copy both Token and the 43-character EncodingAESKey from WeCom → App → Receive Messages → Set API Receive.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
                 TextField("Label (optional)", text: $label)
                 TextField("Public webhook URL (optional, https://…)", text: $webhookUrl)
             case .officialAccount:
@@ -2558,13 +2577,28 @@ private struct WeChatConnectSheet: View {
                 TextField("AppID (e.g. wx…)", text: $appId)
                 SecureField("AppSecret", text: $appSecret)
                 SecureField("Callback token (optional, for inbound webhooks)", text: $callbackToken)
+                SecureField("EncodingAESKey (optional, 43-char key for encrypted/compatible mode)", text: $encodingAesKey)
                 TextField("Label (optional)", text: $label)
                 TextField("Account handle (optional, e.g. gh_…)", text: $accountHandle)
                 TextField("Display name (optional)", text: $displayName)
                 TextField("Public webhook URL (optional, https://…)", text: $webhookUrl)
             case .browserBridge:
+                HStack(alignment: .top, spacing: 6) {
+                    Image(systemName: "exclamationmark.triangle")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                        .padding(.top, 1)
+                    Text("Mainland China / older personal accounts only. Tencent blocks Web WeChat on most overseas and newer personal accounts — if your phone shows “Service is unavailable for your account”, use WeCom instead.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .padding(8)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(.orange.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
+
                 if readiness.collapsesAdvancedBridge {
-                    Text("Connect your personal WeChat account with a QR code using SwarmHub’s built-in local bridge. Click Connect to generate a live QR code.")
+                    Text("Connect a Personal (Legacy Web WeChat) account via QR code using SwarmHub’s built-in local bridge. Click Connect to generate a live QR code.")
                         .font(.callout)
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
@@ -2574,7 +2608,7 @@ private struct WeChatConnectSheet: View {
                             TextField("Custom Bridge URL (optional, e.g. http://127.0.0.1:8792)", text: $bridgeUrl)
                             SecureField("Bridge token (optional)", text: $bridgeToken)
                             Picker("Session mode", selection: $sessionMode) {
-                                Text("Browser Box").tag("browser_box")
+                                Text("Legacy Web WeChat").tag("browser_box")
                                 Text("QR code").tag("qr")
                                 Text("Cookie").tag("cookie")
                                 Text("Auto").tag("auto")
@@ -2585,7 +2619,7 @@ private struct WeChatConnectSheet: View {
                     }
                     .font(.callout)
                 } else {
-                    Text("Connect a personal WeChat account through a Browser Box bridge service.")
+                    Text("Connect a Personal (Legacy Web WeChat) account through a custom bridge service.")
                         .font(.callout)
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
@@ -2603,7 +2637,7 @@ private struct WeChatConnectSheet: View {
                     TextField("Bridge URL (e.g. http://127.0.0.1:8792)", text: $bridgeUrl)
                     SecureField("Bridge token (optional)", text: $bridgeToken)
                     Picker("Session mode", selection: $sessionMode) {
-                        Text("Browser Box").tag("browser_box")
+                        Text("Legacy Web WeChat").tag("browser_box")
                         Text("QR code").tag("qr")
                         Text("Cookie").tag("cookie")
                         Text("Auto").tag("auto")
@@ -2634,7 +2668,7 @@ private struct WeChatConnectSheet: View {
         .disabled(saving)
         .interactiveDismissDisabled(saving)
         .padding(24)
-        .frame(width: 500)
+        .frame(width: 560)
     }
 
     private func submit() {
@@ -2654,6 +2688,7 @@ private struct WeChatConnectSheet: View {
                 agentId: agentId,
                 corpSecret: corpSecret,
                 callbackToken: callbackToken,
+                encodingAesKey: encodingAesKey,
                 label: label,
                 webhookUrl: webhookUrl,
                 ingestGroups: ingestGroups
@@ -2663,6 +2698,7 @@ private struct WeChatConnectSheet: View {
                 appId: appId,
                 appSecret: appSecret,
                 callbackToken: callbackToken,
+                encodingAesKey: encodingAesKey,
                 label: label,
                 accountHandle: accountHandle,
                 displayName: displayName,

@@ -11,7 +11,8 @@ use crate::{
     history::{History, now},
     vault::Vault,
     wechat_runtime::{
-        AccountSecret, BROWSER_BRIDGE_HINT, BridgeConfig, IngestMessage, SendError, WeChatManager,
+        AccountSecret, BROWSER_BRIDGE_HINT, BridgeConfig, DecryptCallbackError, IngestMessage,
+        SendError, WeChatManager, decode_encoding_aes_key, decrypt_wechat_callback,
         delete_account_secret, extract_encrypted_field, fire_inbound_triggers, load_account_secret,
         manager_for, parse_webhook_messages, random_hex_id, save_account_secret,
         upsert_message_row, vault_key_for_account, verify_callback_signature,
@@ -551,11 +552,10 @@ pub(crate) fn validate_callback_token(raw: &str) -> Result<String, String> {
     Ok(trimmed.to_owned())
 }
 
-pub(crate) fn validate_encoding_aes_key(_raw: &str) -> Result<String, String> {
-    Err(
-        "Encrypted callback mode (encoding_aes_key) is not yet supported; configure plaintext callback mode instead."
-            .into(),
-    )
+pub(crate) fn validate_encoding_aes_key(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    decode_encoding_aes_key(trimmed)?;
+    Ok(trimmed.to_owned())
 }
 
 pub(crate) fn validate_chat_id(raw: &str) -> Result<String, String> {
@@ -1380,11 +1380,18 @@ pub(crate) async fn delete_account(
 // Inbound webhook verification (GET echostr) & ingestion (POST SHA-1 verified)
 // ---------------------------------------------------------------------------
 
-fn load_webhook_account_and_token(
+struct WebhookAccountAuth {
+    ingest_groups: bool,
+    callback_token: String,
+    encoding_aes_key: Option<String>,
+    expected_receive_id: Option<String>,
+}
+
+fn load_webhook_account_auth(
     history: &History,
     vault: Option<&Vault>,
     account_id: &str,
-) -> Result<(bool, String), (StatusCode, String)> {
+) -> Result<WebhookAccountAuth, (StatusCode, String)> {
     let (mode, vault_key, enabled, ingest_groups) = {
         let db = history.db().map_err(|_| {
             (
@@ -1444,25 +1451,63 @@ fn load_webhook_account_and_token(
                 "WeChat credentials not found in secure storage.".to_owned(),
             )
         })?;
-    let callback_token = match secret {
-        AccountSecret::Wecom { callback_token, .. }
-        | AccountSecret::OfficialAccount { callback_token, .. } => callback_token,
+    let (callback_token, encoding_aes_key, expected_receive_id) = match secret {
+        AccountSecret::Wecom {
+            corp_id,
+            callback_token,
+            encoding_aes_key,
+            ..
+        } => (
+            callback_token,
+            encoding_aes_key,
+            (!corp_id.trim().is_empty()).then_some(corp_id),
+        ),
+        AccountSecret::OfficialAccount {
+            app_id,
+            callback_token,
+            encoding_aes_key,
+            ..
+        } => (
+            callback_token,
+            encoding_aes_key,
+            (!app_id.trim().is_empty()).then_some(app_id),
+        ),
         AccountSecret::BrowserBridge { .. } => {
             return Err((
                 StatusCode::BAD_REQUEST,
                 "WeChat account credentials do not match webhook mode.".to_owned(),
             ));
         }
-    }
-    .filter(|t| !t.trim().is_empty())
-    .ok_or_else(|| {
-        (
-            StatusCode::UNAUTHORIZED,
-            "WeChat account has no callback_token configured.".to_owned(),
-        )
-    })?;
+    };
+    let callback_token = callback_token
+        .map(|t| t.trim().to_owned())
+        .filter(|t| !t.is_empty())
+        .ok_or_else(|| {
+            (
+                StatusCode::UNAUTHORIZED,
+                "WeChat account has no callback_token configured.".to_owned(),
+            )
+        })?;
+    let encoding_aes_key = encoding_aes_key
+        .map(|k| k.trim().to_owned())
+        .filter(|k| !k.is_empty());
 
-    Ok((ingest_groups, callback_token))
+    Ok(WebhookAccountAuth {
+        ingest_groups,
+        callback_token,
+        encoding_aes_key,
+        expected_receive_id,
+    })
+}
+
+fn map_decrypt_callback_error(err: DecryptCallbackError) -> (StatusCode, String) {
+    match err {
+        DecryptCallbackError::ReceiveIdMismatch => (StatusCode::UNAUTHORIZED, err.to_string()),
+        DecryptCallbackError::InvalidKey(_) => (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
+        DecryptCallbackError::InvalidCiphertext(_)
+        | DecryptCallbackError::InvalidPadding(_)
+        | DecryptCallbackError::InvalidPayload(_) => (StatusCode::BAD_REQUEST, err.to_string()),
+    }
 }
 
 const WEBHOOK_MAX_CLOCK_SKEW_SECS: i64 = 300;
@@ -1490,8 +1535,7 @@ pub(crate) fn verify_webhook_challenge(
     account_id: &str,
     query: &WebhookQuery,
 ) -> Result<String, (StatusCode, String)> {
-    let (_ingest_groups, callback_token) =
-        load_webhook_account_and_token(history, vault, account_id)?;
+    let auth = load_webhook_account_auth(history, vault, account_id)?;
     let timestamp = query
         .timestamp
         .as_deref()
@@ -1511,34 +1555,50 @@ pub(crate) fn verify_webhook_challenge(
         .filter(|s| !s.is_empty())
         .ok_or_else(|| (StatusCode::BAD_REQUEST, "Missing echostr parameter.".to_owned()))?;
 
-    let verified = if let Some(msg_sig) = query
+    if let Some(msg_sig) = query
         .msg_signature
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        verify_callback_signature(&callback_token, timestamp, nonce, Some(echostr), msg_sig)
-    } else if let Some(sig) = query
+        if !verify_callback_signature(
+            &auth.callback_token,
+            timestamp,
+            nonce,
+            Some(echostr),
+            msg_sig,
+        ) {
+            return Err((
+                StatusCode::UNAUTHORIZED,
+                "Invalid WeChat webhook signature.".to_owned(),
+            ));
+        }
+        if let Some(aes_key) = auth.encoding_aes_key.as_deref() {
+            return decrypt_wechat_callback(aes_key, echostr, auth.expected_receive_id.as_deref())
+                .map_err(map_decrypt_callback_error);
+        }
+        return Ok(echostr.to_owned());
+    }
+
+    if let Some(sig) = query
         .signature
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        verify_callback_signature(&callback_token, timestamp, nonce, None, sig)
-    } else {
-        return Err((
-            StatusCode::UNAUTHORIZED,
-            "Missing signature or msg_signature parameter.".to_owned(),
-        ));
-    };
-
-    if !verified {
-        return Err((
-            StatusCode::UNAUTHORIZED,
-            "Invalid WeChat webhook signature.".to_owned(),
-        ));
+        if !verify_callback_signature(&auth.callback_token, timestamp, nonce, None, sig) {
+            return Err((
+                StatusCode::UNAUTHORIZED,
+                "Invalid WeChat webhook signature.".to_owned(),
+            ));
+        }
+        return Ok(echostr.to_owned());
     }
-    Ok(echostr.to_owned())
+
+    Err((
+        StatusCode::UNAUTHORIZED,
+        "Missing signature or msg_signature parameter.".to_owned(),
+    ))
 }
 
 pub(crate) fn ingest_webhook_payload(
@@ -1548,8 +1608,8 @@ pub(crate) fn ingest_webhook_payload(
     query: &WebhookQuery,
     raw_body: &[u8],
 ) -> Result<(usize, usize), (StatusCode, String)> {
-    let (ingest_groups, callback_token) =
-        load_webhook_account_and_token(history, vault, account_id)?;
+    let auth = load_webhook_account_auth(history, vault, account_id)?;
+    let ingest_groups = auth.ingest_groups;
     let timestamp = query
         .timestamp
         .as_deref()
@@ -1565,7 +1625,7 @@ pub(crate) fn ingest_webhook_payload(
         .ok_or_else(|| (StatusCode::UNAUTHORIZED, "Missing nonce parameter.".to_owned()))?;
 
     let encrypted_field = extract_encrypted_field(raw_body);
-    let verified = if let Some(msg_sig) = query
+    let batch = if let Some(msg_sig) = query
         .msg_signature
         .as_deref()
         .map(str::trim)
@@ -1577,40 +1637,55 @@ pub(crate) fn ingest_webhook_payload(
                 "msg_signature requires an Encrypt field in the webhook payload.".to_owned(),
             ));
         };
-        verify_callback_signature(&callback_token, timestamp, nonce, Some(enc), msg_sig)
+        if !verify_callback_signature(&auth.callback_token, timestamp, nonce, Some(enc), msg_sig) {
+            return Err((
+                StatusCode::UNAUTHORIZED,
+                "Invalid WeChat webhook signature.".to_owned(),
+            ));
+        }
+        if let Some(aes_key) = auth.encoding_aes_key.as_deref() {
+            let decrypted =
+                decrypt_wechat_callback(aes_key, enc, auth.expected_receive_id.as_deref())
+                    .map_err(map_decrypt_callback_error)?;
+            parse_webhook_messages(decrypted.as_bytes()).map_err(|e| (StatusCode::BAD_REQUEST, e))?
+        } else {
+            parse_webhook_messages(raw_body).map_err(|_| {
+                (
+                    StatusCode::BAD_REQUEST,
+                    "Encrypted WeChat callback received, but encoding_aes_key is not configured for this account."
+                        .to_owned(),
+                )
+            })?
+        }
     } else if let Some(sig) = query
         .signature
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        verify_callback_signature(&callback_token, timestamp, nonce, None, sig)
+        if !verify_callback_signature(&auth.callback_token, timestamp, nonce, None, sig) {
+            return Err((
+                StatusCode::UNAUTHORIZED,
+                "Invalid WeChat webhook signature.".to_owned(),
+            ));
+        }
+        parse_webhook_messages(raw_body).map_err(|e| {
+            if encrypted_field.is_some() {
+                (
+                    StatusCode::BAD_REQUEST,
+                    "Encrypted WeChat callback requires msg_signature and encoding_aes_key."
+                        .to_owned(),
+                )
+            } else {
+                (StatusCode::BAD_REQUEST, e)
+            }
+        })?
     } else {
         return Err((
             StatusCode::UNAUTHORIZED,
             "Missing signature or msg_signature parameter.".to_owned(),
         ));
     };
-
-    if !verified {
-        return Err((
-            StatusCode::UNAUTHORIZED,
-            "Invalid WeChat webhook signature.".to_owned(),
-        ));
-    }
-
-    let batch = parse_webhook_messages(raw_body).map_err(|e| {
-        if encrypted_field.is_some() {
-            (
-                StatusCode::NOT_IMPLEMENTED,
-                format!(
-                    "Encrypted WeChat callback envelopes are not yet supported; configure plaintext callback mode instead ({e})."
-                ),
-            )
-        } else {
-            (StatusCode::BAD_REQUEST, e)
-        }
-    })?;
     let ts = now();
     let mut stored_count = 0usize;
     let mut newly_inserted = Vec::new();
@@ -7392,7 +7467,7 @@ mod tests {
         register_manager_for_test(&history, Arc::clone(&mgr));
         let ts = now();
 
-        // 1) Setting non-empty encoding_aes_key is rejected with 400 on create & patch
+        // 1) Invalid encoding_aes_key is rejected with 400 on create & patch
         let wecom_err = connect_wecom_account(
             &history,
             None,
@@ -7401,7 +7476,7 @@ mod tests {
             1000002,
             "corp_secret_1234567890",
             Some("cb_tok_123"),
-            Some("ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789abcdefg"),
+            Some("too_short_invalid_key"),
             None,
             None,
             None,
@@ -7420,7 +7495,7 @@ mod tests {
             "wx1234567890abcdef",
             "app_secret_1234567890",
             Some("cb_tok_123"),
-            Some("ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789abcdefg"),
+            Some("ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789abcde!@"),
             None,
             None,
             None,
@@ -7458,7 +7533,7 @@ mod tests {
         }
 
         let mut p_aes = empty_patch();
-        p_aes.encoding_aes_key = Some("ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789abcdefg".into());
+        p_aes.encoding_aes_key = Some("invalid_aes_key".into());
         let resp_aes = patch_account_http(State(ws.clone()), Path(acct_id.into()), Json(p_aes)).await;
         assert_eq!(resp_aes.status(), StatusCode::BAD_REQUEST);
 
@@ -7528,7 +7603,7 @@ mod tests {
         .unwrap_err();
         assert_eq!(fallback_err.0, StatusCode::UNAUTHORIZED);
 
-        // 4) Encrypted-only envelope with valid msg_signature returns 501 NOT_IMPLEMENTED
+        // 4) Encrypted-only envelope when encoding_aes_key is not configured returns 400 BAD_REQUEST
         let enc_cipher = "BASE64CIPHERTEXTPAYLOAD==";
         let enc_xml = format!("<xml><Encrypt><![CDATA[{enc_cipher}]]></Encrypt></xml>");
         let msg_sig_enc = compute_callback_signature(cb_token, &fresh_ts, nonce, Some(enc_cipher));
@@ -7546,7 +7621,8 @@ mod tests {
             enc_xml.as_bytes(),
         )
         .unwrap_err();
-        assert_eq!(enc_err.0, StatusCode::NOT_IMPLEMENTED);
+        assert_eq!(enc_err.0, StatusCode::BAD_REQUEST);
+        assert!(enc_err.1.contains("encoding_aes_key"));
 
         // 5) webhook_http returns HTTP 200 text/plain; charset=utf-8 with body "success"
         let resp = webhook_http(
@@ -8137,5 +8213,366 @@ mod tests {
             .status(),
             StatusCode::INTERNAL_SERVER_ERROR
         );
+    }
+
+    #[test]
+    fn encoding_aes_key_validation_accepts_43_alnum_and_rejects_invalid() {
+        let tencent_doc_key = "jWmYm7qr5nMoAUwZRjGtBxmz3KA1tkAj3ykkR6q2B2C";
+        assert_eq!(
+            validate_encoding_aes_key(&format!("  {tencent_doc_key}\n")).unwrap(),
+            tencent_doc_key
+        );
+        let canonical_key = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789abcdefg";
+        assert_eq!(
+            validate_encoding_aes_key(canonical_key).unwrap(),
+            canonical_key
+        );
+
+        assert!(validate_encoding_aes_key("").is_err());
+        assert!(validate_encoding_aes_key(&"a".repeat(42)).is_err());
+        assert!(validate_encoding_aes_key(&"a".repeat(44)).is_err());
+        assert!(validate_encoding_aes_key(&format!("{}+", "A".repeat(42))).is_err());
+        assert!(validate_encoding_aes_key(&format!("{}/", "A".repeat(42))).is_err());
+        assert!(validate_encoding_aes_key(&format!("{}-", "A".repeat(42))).is_err());
+        assert!(validate_encoding_aes_key(&format!("{}_", "A".repeat(42))).is_err());
+        assert!(validate_encoding_aes_key(&format!("{}=", "A".repeat(42))).is_err());
+    }
+
+    #[tokio::test]
+    async fn wecom_encrypted_get_echostr_challenge_verification() {
+        use crate::wechat_runtime::{aes256_cbc_encrypt, encrypt_wechat_callback};
+        use base64::Engine as _;
+
+        let (_dir, history) = test_history();
+        let ws = test_workspace(&history);
+        let ts = now();
+        let acct_id = "wx_wecom_enc_get";
+        let corp_id = "ww_corp_enc_123456";
+        let cb_token = "wecom_cb_token_xyz";
+        let aes_key = "jWmYm7qr5nMoAUwZRjGtBxmz3KA1tkAj3ykkR6q2B2C";
+        let vk = vault_key_for_account(acct_id);
+
+        save_account_secret(
+            &history,
+            None,
+            &vk,
+            &AccountSecret::Wecom {
+                corp_id: corp_id.into(),
+                agent_id: 1000002,
+                corp_secret: "wecom_secret_1234567890".into(),
+                callback_token: Some(cb_token.into()),
+                encoding_aes_key: Some(aes_key.into()),
+            },
+        )
+        .unwrap();
+        {
+            let db = history.db().unwrap();
+            db.execute(
+                "INSERT INTO wechat_accounts (id, mode, label, corp_id, agent_id, vault_token_key, status, enabled, ingest_groups, created_ms, updated_ms)
+                 VALUES (?1, 'wecom', 'WeCom Encrypted', ?2, 1000002, ?3, 'connected', 1, 1, ?4, ?4)",
+                params![acct_id, corp_id, vk, ts],
+            )
+            .unwrap();
+        }
+
+        let now_secs = (now() / 1000).to_string();
+        let nonce = "nonce_enc_get_1";
+        let plain_echostr = "5845874298347598234";
+        let enc_echostr =
+            encrypt_wechat_callback(aes_key, plain_echostr, corp_id, *b"1234567890abcdef")
+                .unwrap();
+        let msg_sig = compute_callback_signature(cb_token, &now_secs, nonce, Some(&enc_echostr));
+
+        // 1) Happy path via HTTP handler returns decrypted echostr as text/plain
+        let resp = webhook_verify_http(
+            State(ws.clone()),
+            Path(acct_id.into()),
+            Query(WebhookQuery {
+                signature: None,
+                msg_signature: Some(msg_sig.clone()),
+                timestamp: Some(now_secs.clone()),
+                nonce: Some(nonce.into()),
+                echostr: Some(enc_echostr.clone()),
+            }),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(resp.into_body(), 1024).await.unwrap();
+        assert_eq!(std::str::from_utf8(&body).unwrap(), plain_echostr);
+
+        // 2) Wrong msg_signature rejected with 401
+        let bad_sig_err = verify_webhook_challenge(
+            &history,
+            None,
+            acct_id,
+            &WebhookQuery {
+                signature: None,
+                msg_signature: Some("f".repeat(40)),
+                timestamp: Some(now_secs.clone()),
+                nonce: Some(nonce.into()),
+                echostr: Some(enc_echostr),
+            },
+        )
+        .unwrap_err();
+        assert_eq!(bad_sig_err.0, StatusCode::UNAUTHORIZED);
+
+        // 3) Wrong corp_id / receive_id inside encrypted payload rejected with 401
+        let wrong_corp_enc = encrypt_wechat_callback(
+            aes_key,
+            plain_echostr,
+            "ww_wrong_corp_id",
+            *b"1234567890abcdef",
+        )
+        .unwrap();
+        let wrong_corp_sig =
+            compute_callback_signature(cb_token, &now_secs, nonce, Some(&wrong_corp_enc));
+        let wrong_corp_err = verify_webhook_challenge(
+            &history,
+            None,
+            acct_id,
+            &WebhookQuery {
+                signature: None,
+                msg_signature: Some(wrong_corp_sig),
+                timestamp: Some(now_secs.clone()),
+                nonce: Some(nonce.into()),
+                echostr: Some(wrong_corp_enc),
+            },
+        )
+        .unwrap_err();
+        assert_eq!(wrong_corp_err.0, StatusCode::UNAUTHORIZED);
+
+        // 4) Bad PKCS#7 padding inside encrypted payload rejected with 400
+        let raw_key = decode_encoding_aes_key(aes_key).unwrap();
+        let iv: [u8; 16] = raw_key[..16].try_into().unwrap();
+        let mut bad_pad_plain = vec![0x41u8; 32];
+        bad_pad_plain[30] = 0x01;
+        bad_pad_plain[31] = 0x05; // claims 5 bytes of 0x05, but byte 30 is 0x01
+        let bad_pad_b64 = base64::engine::general_purpose::STANDARD
+            .encode(aes256_cbc_encrypt(&raw_key, &iv, &bad_pad_plain));
+        let bad_pad_sig =
+            compute_callback_signature(cb_token, &now_secs, nonce, Some(&bad_pad_b64));
+        let bad_pad_err = verify_webhook_challenge(
+            &history,
+            None,
+            acct_id,
+            &WebhookQuery {
+                signature: None,
+                msg_signature: Some(bad_pad_sig),
+                timestamp: Some(now_secs),
+                nonce: Some(nonce.into()),
+                echostr: Some(bad_pad_b64),
+            },
+        )
+        .unwrap_err();
+        assert_eq!(bad_pad_err.0, StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn wecom_encrypted_post_xml_inbound_ingestion_into_sqlite() {
+        use crate::wechat_runtime::encrypt_wechat_callback;
+
+        let (_dir, history) = test_history();
+        let ws = test_workspace(&history);
+        let ts = now();
+        let acct_id = "wx_wecom_enc_post";
+        let corp_id = "ww_corp_inbound_99";
+        let cb_token = "wecom_post_token_42";
+        let aes_key = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789abcdefg";
+        let vk = vault_key_for_account(acct_id);
+
+        save_account_secret(
+            &history,
+            None,
+            &vk,
+            &AccountSecret::Wecom {
+                corp_id: corp_id.into(),
+                agent_id: 1000002,
+                corp_secret: "wecom_secret_1234567890".into(),
+                callback_token: Some(cb_token.into()),
+                encoding_aes_key: Some(aes_key.into()),
+            },
+        )
+        .unwrap();
+        {
+            let db = history.db().unwrap();
+            db.execute(
+                "INSERT INTO wechat_accounts (id, mode, label, corp_id, agent_id, vault_token_key, status, enabled, ingest_groups, created_ms, updated_ms)
+                 VALUES (?1, 'wecom', 'WeCom Encrypted POST', ?2, 1000002, ?3, 'connected', 1, 1, ?4, ?4)",
+                params![acct_id, corp_id, vk, ts],
+            )
+            .unwrap();
+        }
+
+        let now_secs = now() / 1000;
+        let ts_str = now_secs.to_string();
+        let nonce = "nonce_post_1";
+        let inner_xml = format!(
+            "<xml>\
+                <ToUserName><![CDATA[{corp_id}]]></ToUserName>\
+                <FromUserName><![CDATA[konrad_wecom]]></FromUserName>\
+                <CreateTime>{now_secs}</CreateTime>\
+                <MsgType><![CDATA[text]]></MsgType>\
+                <Content><![CDATA[Hello encrypted WeCom! 你好]]></Content>\
+                <MsgId>998877665544332211</MsgId>\
+                <AgentID>1000002</AgentID>\
+            </xml>"
+        );
+        let encrypted =
+            encrypt_wechat_callback(aes_key, &inner_xml, corp_id, *b"fedcba9876543210").unwrap();
+        let outer_xml = format!(
+            "<xml>\
+                <ToUserName><![CDATA[{corp_id}]]></ToUserName>\
+                <Encrypt><![CDATA[{encrypted}]]></Encrypt>\
+                <AgentID><![CDATA[1000002]]></AgentID>\
+            </xml>"
+        );
+        let msg_sig = compute_callback_signature(cb_token, &ts_str, nonce, Some(&encrypted));
+
+        let resp = webhook_http(
+            State(ws.clone()),
+            Path(acct_id.into()),
+            Query(WebhookQuery {
+                signature: None,
+                msg_signature: Some(msg_sig),
+                timestamp: Some(ts_str.clone()),
+                nonce: Some(nonce.into()),
+                echostr: None,
+            }),
+            Bytes::from(outer_xml),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(resp.into_body(), 1024).await.unwrap();
+        assert_eq!(&body[..], b"success");
+
+        // Verify decrypted message is stored cleanly in SQLite (drop db guard before next call)
+        {
+            let db = history.db().unwrap();
+            let (chat_id, sender_id, msg_body): (String, String, String) = db
+                .query_row(
+                    "SELECT chat_id, sender_id, body FROM wechat_messages WHERE account_id = ?1 AND id = ?2",
+                    params![acct_id, "998877665544332211"],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .unwrap();
+            assert_eq!(chat_id, "konrad_wecom");
+            assert_eq!(sender_id, "konrad_wecom");
+            assert_eq!(msg_body, "Hello encrypted WeCom! 你好");
+        }
+
+        // Wrong receive_id on POST is rejected with 401 and does not persist to SQLite
+        let forged_enc =
+            encrypt_wechat_callback(aes_key, &inner_xml, "ww_forged_corp", *b"fedcba9876543210")
+                .unwrap();
+        let forged_xml = format!("<xml><Encrypt><![CDATA[{forged_enc}]]></Encrypt></xml>");
+        let forged_sig = compute_callback_signature(cb_token, &ts_str, nonce, Some(&forged_enc));
+        let err = ingest_webhook_payload(
+            &history,
+            None,
+            acct_id,
+            &WebhookQuery {
+                signature: None,
+                msg_signature: Some(forged_sig),
+                timestamp: Some(ts_str),
+                nonce: Some(nonce.into()),
+                echostr: None,
+            },
+            forged_xml.as_bytes(),
+        )
+        .unwrap_err();
+        assert_eq!(err.0, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn plaintext_official_account_callback_regression() {
+        let (_dir, history) = test_history();
+        let ws = test_workspace(&history);
+        let ts = now();
+        let acct_id = "wx_oa_plain_reg";
+        let app_id = "wx1234567890plain";
+        let cb_token = "oa_plain_token_88";
+        let vk = vault_key_for_account(acct_id);
+
+        save_account_secret(
+            &history,
+            None,
+            &vk,
+            &AccountSecret::OfficialAccount {
+                app_id: app_id.into(),
+                app_secret: "oa_secret_1234567890".into(),
+                callback_token: Some(cb_token.into()),
+                encoding_aes_key: None,
+            },
+        )
+        .unwrap();
+        {
+            let db = history.db().unwrap();
+            db.execute(
+                "INSERT INTO wechat_accounts (id, mode, label, app_id, vault_token_key, status, enabled, ingest_groups, created_ms, updated_ms)
+                 VALUES (?1, 'official_account', 'OA Plaintext', ?2, ?3, 'connected', 1, 1, ?4, ?4)",
+                params![acct_id, app_id, vk, ts],
+            )
+            .unwrap();
+        }
+
+        let now_secs = now() / 1000;
+        let ts_str = now_secs.to_string();
+        let nonce = "oa_plain_nonce";
+        let sig = compute_callback_signature(cb_token, &ts_str, nonce, None);
+
+        // GET challenge works unchanged in plaintext mode
+        let get_resp = webhook_verify_http(
+            State(ws.clone()),
+            Path(acct_id.into()),
+            Query(WebhookQuery {
+                signature: Some(sig.clone()),
+                msg_signature: None,
+                timestamp: Some(ts_str.clone()),
+                nonce: Some(nonce.into()),
+                echostr: Some("plain_oa_echo_777".into()),
+            }),
+        )
+        .await;
+        assert_eq!(get_resp.status(), StatusCode::OK);
+        let get_body = axum::body::to_bytes(get_resp.into_body(), 1024)
+            .await
+            .unwrap();
+        assert_eq!(&get_body[..], b"plain_oa_echo_777");
+
+        // POST plaintext XML works unchanged
+        let plain_xml = format!(
+            "<xml>\
+                <ToUserName><![CDATA[gh_swarmhub_oa]]></ToUserName>\
+                <FromUserName><![CDATA[openid_alice_01]]></FromUserName>\
+                <CreateTime>{now_secs}</CreateTime>\
+                <MsgType><![CDATA[text]]></MsgType>\
+                <Content><![CDATA[Plaintext OA message still works]]></Content>\
+                <MsgId>55443322110099</MsgId>\
+            </xml>"
+        );
+        let post_resp = webhook_http(
+            State(ws),
+            Path(acct_id.into()),
+            Query(WebhookQuery {
+                signature: Some(sig),
+                msg_signature: None,
+                timestamp: Some(ts_str),
+                nonce: Some(nonce.into()),
+                echostr: None,
+            }),
+            Bytes::from(plain_xml),
+        )
+        .await;
+        assert_eq!(post_resp.status(), StatusCode::OK);
+
+        let db = history.db().unwrap();
+        let body: String = db
+            .query_row(
+                "SELECT body FROM wechat_messages WHERE account_id = ?1 AND id = ?2",
+                params![acct_id, "55443322110099"],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(body, "Plaintext OA message still works");
     }
 }

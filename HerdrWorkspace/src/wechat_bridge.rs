@@ -579,11 +579,20 @@ pub(crate) fn parse_login_poll_response(body: &str) -> LoginPollResult {
 
 pub(crate) fn format_tencent_error(code: i64, raw_message: &str) -> String {
     let msg = raw_message.trim();
+    let lower = msg.to_ascii_lowercase();
+    let mentions_unavailable = lower.contains("service is unavailable")
+        || lower.contains("unavailable for your account")
+        || msg.contains("暂不对");
+    if mentions_unavailable {
+        return format!(
+            "Web WeChat is unavailable for your account (Tencent code {code}: {msg}). Tencent blocks Legacy Web WeChat on most overseas and newer personal accounts — use WeCom (Enterprise WeChat) instead."
+        );
+    }
     let mentions_desktop_block = msg.contains("不能登录网页微信")
         || msg.contains("桌面")
-        || msg.to_ascii_lowercase().contains("desktop")
-        || msg.to_ascii_lowercase().contains("account security")
-        || msg.to_ascii_lowercase().contains("log in on");
+        || lower.contains("desktop")
+        || lower.contains("account security")
+        || lower.contains("log in on");
     match code {
         1203 | 1205 => {
             let detail = if msg.is_empty() {
@@ -623,8 +632,12 @@ pub(crate) fn format_tencent_error(code: i64, raw_message: &str) -> String {
 pub(crate) fn parse_newloginpage_xml(body: &str) -> Result<LoginCredentials, String> {
     let trimmed = body.trim();
     let doc = roxmltree::Document::parse(trimmed).map_err(|_| {
+        let lower = trimmed.to_ascii_lowercase();
         if trimmed.contains("不能登录网页微信")
-            || trimmed.to_ascii_lowercase().contains("log in on")
+            || lower.contains("log in on")
+            || lower.contains("service is unavailable")
+            || lower.contains("unavailable for your account")
+            || trimmed.contains("暂不对")
         {
             format_tencent_error(1205, trimmed)
         } else {
@@ -649,7 +662,24 @@ pub(crate) fn parse_newloginpage_xml(body: &str) -> Result<LoginCredentials, Str
     }
     let skey = child("skey").ok_or_else(|| {
         if !message.is_empty() {
-            format_tencent_error(1205, &message)
+            return format_tencent_error(1205, &message);
+        }
+        let body_text: String = root
+            .descendants()
+            .filter(|n| n.is_text())
+            .filter_map(|n| n.text())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ");
+        let lower = body_text.to_ascii_lowercase();
+        if body_text.contains("不能登录网页微信")
+            || lower.contains("log in on")
+            || lower.contains("service is unavailable")
+            || lower.contains("unavailable for your account")
+            || body_text.contains("暂不对")
+        {
+            format_tencent_error(1205, &body_text)
         } else {
             "WeChat login response did not include skey.".to_owned()
         }
@@ -2231,6 +2261,37 @@ mod tests {
         let err = parse_newloginpage_xml(blocked_1101).unwrap_err();
         assert!(err.contains("1101"));
         assert!(err.contains("Reconnect"));
+    }
+
+    #[test]
+    fn formats_service_unavailable_for_your_account_errors_pointing_to_wecom() {
+        let err_en = format_tencent_error(1203, "Service is unavailable for your account.");
+        assert!(err_en.contains("WeCom"), "unexpected error: {err_en}");
+        assert!(
+            err_en.contains("Service is unavailable for your account"),
+            "unexpected error: {err_en}"
+        );
+
+        let err_other_code = format_tencent_error(9999, "This feature is unavailable for your account");
+        assert!(err_other_code.contains("WeCom"), "unexpected error: {err_other_code}");
+
+        let err_zh = format_tencent_error(1205, "该功能暂不对当前账号开放");
+        assert!(err_zh.contains("WeCom"), "unexpected error: {err_zh}");
+        assert!(err_zh.contains("暂不对"), "unexpected error: {err_zh}");
+
+        let xml_unavailable =
+            r#"<error><ret>1203</ret><message>Service is unavailable for your account</message></error>"#;
+        let err_xml = parse_newloginpage_xml(xml_unavailable).unwrap_err();
+        assert!(err_xml.contains("WeCom"), "unexpected error: {err_xml}");
+        assert!(err_xml.contains("1203"), "unexpected error: {err_xml}");
+
+        let plain_html_unavailable = "<html><body>Service is unavailable for your account</body></html>";
+        let err_html = parse_newloginpage_xml(plain_html_unavailable).unwrap_err();
+        assert!(err_html.contains("WeCom"), "unexpected error: {err_html}");
+
+        let plain_zh = "网页版微信暂不对该账号开放";
+        let err_plain_zh = parse_newloginpage_xml(plain_zh).unwrap_err();
+        assert!(err_plain_zh.contains("WeCom"), "unexpected error: {err_plain_zh}");
     }
 
     #[test]

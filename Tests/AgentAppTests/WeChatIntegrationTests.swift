@@ -248,6 +248,7 @@ struct WeChatIntegrationTests {
             agentId: 1000002,
             corpSecret: " wecom_secret_abcdef ",
             callbackToken: "cb_tok_1",
+            encodingAesKey: " jWmYm7qr5nMoAUwZRjGtBxmz3KA1tkAj3ykkR6q2B2C ",
             label: "   ",
             webhookUrl: "https://hooks.example.test/wechat",
             ingestGroups: false
@@ -259,6 +260,7 @@ struct WeChatIntegrationTests {
         #expect(wecomJSON["agent_id"] as? Int == 1000002)
         #expect(wecomJSON["corp_secret"] as? String == "wecom_secret_abcdef")
         #expect(wecomJSON["callback_token"] as? String == "cb_tok_1")
+        #expect(wecomJSON["encoding_aes_key"] as? String == "jWmYm7qr5nMoAUwZRjGtBxmz3KA1tkAj3ykkR6q2B2C")
         #expect(wecomJSON["webhook_url"] as? String == "https://hooks.example.test/wechat")
         #expect(wecomJSON["ingest_groups"] as? Bool == false)
         #expect(wecomJSON["label"] == nil)
@@ -268,6 +270,7 @@ struct WeChatIntegrationTests {
             appId: " wx1234567890abcdef ",
             appSecret: " oa_secret_123456 ",
             callbackToken: "oa_cb_tok",
+            encodingAesKey: "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789abcdefg",
             label: "Support OA",
             accountHandle: "gh_support",
             displayName: "SwarmHub Support",
@@ -279,6 +282,7 @@ struct WeChatIntegrationTests {
         #expect(oaJSON["app_id"] as? String == "wx1234567890abcdef")
         #expect(oaJSON["app_secret"] as? String == "oa_secret_123456")
         #expect(oaJSON["callback_token"] as? String == "oa_cb_tok")
+        #expect(oaJSON["encoding_aes_key"] as? String == "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789abcdefg")
         #expect(oaJSON["account_handle"] as? String == "gh_support")
         #expect(oaJSON["display_name"] as? String == "SwarmHub Support")
 
@@ -301,12 +305,26 @@ struct WeChatIntegrationTests {
         #expect(bridgeJSON["ingest_groups"] as? Bool == true)
         #expect(bridgeJSON["corp_secret"] == nil)
 
-        let patch = HerdrWeChat.PatchRequest(enabled: false, ingestGroups: true)
+        let patch = HerdrWeChat.PatchRequest(
+            enabled: false,
+            ingestGroups: true,
+            encodingAesKey: "jWmYm7qr5nMoAUwZRjGtBxmz3KA1tkAj3ykkR6q2B2C"
+        )
         let patchData = try JSONEncoder().encode(patch)
         let patchJSON = try #require(try JSONSerialization.jsonObject(with: patchData) as? [String: Any])
-        #expect(patchJSON.count == 2)
+        #expect(patchJSON.count == 3)
         #expect(patchJSON["enabled"] as? Bool == false)
         #expect(patchJSON["ingest_groups"] as? Bool == true)
+        #expect(patchJSON["encoding_aes_key"] as? String == "jWmYm7qr5nMoAUwZRjGtBxmz3KA1tkAj3ykkR6q2B2C")
+    }
+
+    @Test("WeChat mode labels clearly mark Personal as Legacy Web WeChat and recommend WeCom")
+    func modeLabelsReflectLegacyPersonalAndRecommendedWeCom() {
+        #expect(HerdrWeChat.Mode.browserBridge.displayName == "Personal (Legacy Web WeChat)")
+        #expect(HerdrWeChat.Mode.browserBridge.pickerTitle == "Personal (Legacy Web WeChat)")
+        #expect(HerdrWeChat.Mode.wecom.displayName == "WeCom")
+        #expect(HerdrWeChat.Mode.wecom.pickerTitle == "WeCom (Recommended)")
+        #expect(HerdrWeChat.Mode.officialAccount.displayName == "Official Account")
     }
 
     @Test("Executes create, patch, test, sync, connect, disconnect, grants, chats, messages, drafts, and delete endpoints")

@@ -32,7 +32,15 @@ enum HerdrWeChat {
             switch self {
             case .wecom: "WeCom"
             case .officialAccount: "Official Account"
-            case .browserBridge: "Personal (Browser Box)"
+            case .browserBridge: "Personal (Legacy Web WeChat)"
+            }
+        }
+
+        var pickerTitle: String {
+            switch self {
+            case .wecom: "WeCom (Recommended)"
+            case .officialAccount: "Official Account"
+            case .browserBridge: "Personal (Legacy Web WeChat)"
             }
         }
     }
