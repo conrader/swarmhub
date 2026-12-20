@@ -4,6 +4,35 @@ import FoundationNetworking
 #endif
 
 enum HerdrVault {
+    // The Mac snapshots outgoing rows before sending them. Filter that copy
+    // and any handoff made from it, leaving the live submission intact.
+    private static let chatCode = try! NSRegularExpression(
+        pattern: #"(?i)\b((?:pin|pass[ ]?code|password)\b(?:[ \t]+(?:for|to|do)[ \t]+[\w.-]+)?[ \t]*(?:is\b|[:=–—-])?[ \t]*["'\x60]?)[0-9]{4,}(?=["'\x60]?[.,;!?)]?(?:\s|$))"#
+    )
+    private static let chatCredential = try! NSRegularExpression(
+        pattern: #"(?i)\b((?:passcode|password|api[ _-]?key)\b(?:[ \t]+(?:for|to)[ \t]+[\w.-]+)?[ \t]*(?:is\b|[:=–—-])[ \t]*)(?:"[^"\r\n]+"|'[^'\r\n]+'|\x60[^\x60\r\n]+\x60|(?-i:(?=\S*[0-9])|(?=\S*[a-z])(?=\S*[A-Z]))\S{6,})"#
+    )
+    private static let extraTokens = try! NSRegularExpression(
+        pattern: #"\b(?:glpat-[a-zA-Z0-9_-]{20,}|npm_[a-zA-Z0-9]{36,}|sbp_[a-zA-Z0-9]{20,}|rk_(?:live|test)_[a-zA-Z0-9]{16,})"#
+    )
+    private static let tokenPrefix = try! NSRegularExpression(
+        pattern: #"(?i)\b(?:gh[pousr]_|github_pat_|glpat-|sk[-_]|rk_|AIza|npm_|sbp_|xox[bpar]-|xapp-|AKIA|eyJ)|-----BEGIN "#
+    )
+
+    static func historyContent(_ text: String) -> String {
+        guard text.utf8.count >= 7 else { return text }
+        var masked = text
+        for expression in [chatCredential, chatCode] {
+            masked = expression.stringByReplacingMatches(
+                in: masked, range: NSRange(masked.startIndex..., in: masked), withTemplate: "$1[secret hidden]"
+            )
+        }
+        let range = NSRange(masked.startIndex..., in: masked)
+        guard tokenPrefix.firstMatch(in: masked, range: range) != nil else { return masked }
+        masked = extraTokens.stringByReplacingMatches(in: masked, range: range, withTemplate: "[secret hidden]")
+        return SecretFilter.redacted(masked, replacement: "[secret hidden]")
+    }
+
     struct Entry: Decodable, Equatable, Identifiable, Sendable {
         let id: String
         let name: String
@@ -51,13 +80,17 @@ enum HerdrVault {
         let description: String
         let needsValue: Bool
         var canAllowPermanently: Bool?
+        var proposal: Bool?
+        var isProposal: Bool { proposal == true }
 
         var accessOptions: [Access] {
-            canAllowPermanently == true ? [.once, .repeated, .permanent] : [.once, .repeated]
+            if isProposal { return [] }
+            return canAllowPermanently == true ? [.once, .repeated, .permanent] : [.once, .repeated]
         }
     }
 
     enum Decision: Sendable {
+        case acceptProposal
         case save(String?)
         case allowRepeated(String?)
         case allowPermanently(String?)
@@ -65,6 +98,7 @@ enum HerdrVault {
 
         var body: [String: Any] {
             switch self {
+            case .acceptProposal: ["action": "accept_proposal"]
             case .save(let value?): ["action": "save", "value": value]
             case .save(nil): ["action": "save"]
             case .allowRepeated(let value?): ["action": "allow_repeated", "value": value]

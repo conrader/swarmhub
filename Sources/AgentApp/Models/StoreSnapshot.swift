@@ -33,8 +33,15 @@ extension ChatMessage {
 
         init(_ m: ChatMessage) {
             snapshotID = messageSnapshotCounter.take()
-            id = m.id; role = m.role; content = m.content; createdAt = m.createdAt; presentation = m.presentation
-            continuedAt = m.continuedAt; metadata = m.metadata; reactions = m.reactions; replyToID = m.replyToID
+            id = m.id; role = m.role; createdAt = m.createdAt; presentation = m.presentation
+            content = m.role == .user ? HerdrVault.historyContent(m.content) : m.content
+            var fields = m.metadata
+            if m.role == .user {
+                for key in [ChoiceReply.quoteKey, GoalKey.request, QuickAckKey.sentence] {
+                    if let text = fields[key] { fields[key] = HerdrVault.historyContent(text) }
+                }
+            }
+            continuedAt = m.continuedAt; metadata = fields; reactions = m.reactions; replyToID = m.replyToID
             attachments = m.attachments; authorID = m.authorID; turnState = m.turnState; activity = m.activity
             commandReview = m.commandReview; deliveryReceipt = m.deliveryReceipt
             publishedResults = m.publishedResults; runSummary = m.runSummary

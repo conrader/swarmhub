@@ -1146,6 +1146,18 @@ swarmhub-herdr vault status --name GH_TOKEN
 swarmhub-herdr vault exec --name GH_TOKEN -- gh repo view
 ```
 
+### Remembering a credential
+
+Enter new secrets directly in Vault whenever possible. A chat client may retain the original message, and automatic detection cannot recognize every credential. When a person shares a credential or asks a bot to remember one, the bot must immediately open a Vault request or save proposal and upsert a bot-local playbook with the service trigger, Vault key name and access steps. Keep values, hints and temporary references out of that playbook. Confirm the outcome in Vault before reporting success.
+
+For recognized credentials in direct chats with registered bots, including labeled numeric PINs and familiar API token formats, the configured bridge replaces the value with a single-use reference before queuing the prompt. The Mac also masks recognized values in saved user messages and session handoffs. If the Mac quits before delivery, the original secret cannot be recovered from that snapshot. The receiving bot runs `swarmhub-herdr vault propose --name PORTAL_PASSCODE --from-chat REF` using the supplied reference. Only that bot can redeem it. If the reference expires or the format is unrecognized, use `vault request` and enter the value in Vault. Never reconstruct a chat value in a command, tool argument, here-document or file.
+
+For a trusted program that already produces a secret without logging it, pipe its output directly into `swarmhub-herdr vault propose --name NAME --stdin`. This accepts one UTF-8 line of 1–4096 bytes from non-terminal input and strips one optional LF or CRLF. The CLI sends it over the authenticated local Vault socket. The sheet distinguishes values supplied by the agent from values staged from chat.
+
+Choose **Save to Vault** or **Deny**. Saving creates a new entry and grants no access. A proposal cannot replace an existing entry. The bridge keeps staged values and proposals encrypted in memory. Each expires after 15 minutes or on restart. A successful decision reports `saved` and seeds a key-only playbook for a registered bot if it still needs one. To use the entry, request access separately. The authenticated request list identifies a proposal with `proposal: true`. The only decisions for it are `{"action":"accept_proposal"}` and `{"action":"cancel"}`, both without a value.
+
+### Approving access
+
 The request opens a sheet on Mac or a modal in the browser. It shows the requesting bot, name, label and purpose. Choose **Allow once**, or select **Allow up to 10 commands in 30 minutes**. Enter a value in the Vault prompt for a new name. A pending request expires after 15 minutes. A single-use approval expires after five minutes. Both choices end when the session exits or the bridge restarts.
 
 On Mac, choose **Allow permanently for this bot** to give a registered bot access to this secret across sessions and bridge restarts. Helpers and unregistered sessions have only the temporary choices. To end permanent access, open **Settings → Vault → Permanent access** and click **Revoke** beside the bot and secret. Renaming, replacing or deleting a secret invalidates all its approvals. Approving or cancelling a registered bot’s request queues a message for that bot with the name and decision, so you can leave the chat alone.

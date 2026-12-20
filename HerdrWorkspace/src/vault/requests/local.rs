@@ -1,13 +1,13 @@
 //! The bridge checks consent and opens values. Only the local CLI starts the
 //! command, so it retains the calling agent's sandbox.
-use super::{Session, Status};
+use super::{Proposal, Session, Status};
 use crate::{Workspace, history::now};
 use serde::{Deserialize, Serialize};
 use std::{
     env,
     ffi::OsString,
     fs,
-    io::{self, BufRead, BufReader, Read, Write},
+    io::{self, BufRead, BufReader, IsTerminal, Read, Write},
     os::unix::{
         fs::{FileTypeExt, PermissionsExt},
         net::UnixStream as BlockingStream,
@@ -27,9 +27,10 @@ use tokio::{
 pub(crate) const SESSION_ENV: &str = "SWARMHUB_VAULT_SESSION";
 const DENIED: &str = "An approved Vault request for this agent and name is required.";
 const UNAVAILABLE: &str = "Vault is unavailable in this agent session. After a workspace restart, open the bot’s Details and choose Recover Vault session.";
-pub(crate) const USAGE: &str = "Vault: swarmhub-herdr vault request --name NAME --label LABEL --description DESCRIPTION\n       swarmhub-herdr vault status --name NAME\n       swarmhub-herdr vault exec --name NAME [--name NAME ...] -- COMMAND [ARG ...]";
+pub(crate) const USAGE: &str = "Vault: swarmhub-herdr vault request --name NAME --label LABEL --description DESCRIPTION\n       swarmhub-herdr vault propose --name NAME (--from-chat REF | --stdin)\n       swarmhub-herdr vault status --name NAME\n       swarmhub-herdr vault exec --name NAME [--name NAME ...] -- COMMAND [ARG ...]";
 const IO_TIME: Duration = Duration::from_secs(5);
-const REQUEST_LIMIT: u64 = 8192;
+// A 4096-byte single line may double in size through JSON escaping.
+const REQUEST_LIMIT: u64 = 16 * 1024;
 const RESPONSE_LIMIT: u64 = 128 * 1024;
 
 #[derive(Deserialize, Serialize)]
@@ -45,12 +46,22 @@ enum Action {
         label: String,
         description: String,
     },
+    Propose {
+        name: String,
+        source: Source,
+    },
     Status {
         name: String,
     },
     Exec {
         names: Vec<String>,
     },
+}
+
+#[derive(Deserialize, Serialize)]
+enum Source {
+    Chat(String),
+    Stdin(String),
 }
 
 #[derive(Deserialize, Serialize)]
@@ -139,6 +150,23 @@ fn handle(w: Workspace, session: Session, action: Action) -> Reply {
             .ok()
             .and_then(|_| vault.requests.request(&db, &vault, &session, &name, &label, &description, at).ok())
             .map_or(Reply::Unavailable, |state| Reply::Status(state.into())),
+        Action::Propose { name, source } => {
+            if vault.check(&db).is_err() {
+                return Reply::Unavailable;
+            }
+            let (proposal, label) = match source {
+                Source::Chat(id) => (vault.requests.claim(&session, &id, at), "Value from your chat"),
+                Source::Stdin(value) => (Proposal::seal(&value).ok(), "Value supplied by the agent"),
+            };
+            let Some(proposal) = proposal else {
+                return Reply::Status("unavailable".into());
+            };
+            vault.requests.enqueue(
+                &db, &vault, &session, &name, label,
+                "Save this hidden value only if you recognize the source and key. Saving gives the agent no access.",
+                Some(proposal), at,
+            ).map_or(Reply::Unavailable, |state| Reply::Status(state.into()))
+        }
         Action::Status { name } => vault.requests
             .status(&db, &vault, &session, &name, at)
             .map_or(Reply::Unavailable, |state| Reply::Status(state.into())),
@@ -160,12 +188,18 @@ pub(super) fn env_name(name: &str) -> bool {
 
 fn metadata(text: &str, max: usize) -> bool {
     !text.trim().is_empty() && text.len() <= max && !text.chars().any(char::is_control)
+        && crate::secret_mask::mask(text) == text
 }
 
 impl Action {
     fn valid(&self) -> bool {
         match self {
-            Self::Request { name, label, description } => env_name(name) && metadata(label, 120) && metadata(description, 500),
+            Self::Request { name, label, description } => env_name(name) && metadata(name, 80)
+                && metadata(label, 120) && metadata(description, 500),
+            Self::Propose { name, source } => env_name(name) && metadata(name, 80) && match source {
+                Source::Chat(id) => id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()),
+                Source::Stdin(value) => super::validate_value(value).is_ok() && !name.contains(value),
+            },
             Self::Status { name } => env_name(name),
             Self::Exec { names } => {
                 (1..=8).contains(&names.len()) && names.iter().enumerate().all(|(index, name)| {
@@ -212,6 +246,31 @@ fn option(args: &mut impl Iterator<Item = OsString>, expected: &str) -> Result<S
     Err(USAGE)
 }
 
+fn read_value(input: impl Read) -> Result<String, &'static str> {
+    const INVALID: &str = "Pipe one secret line (1–4096 bytes) to Vault on stdin.";
+    let mut value = String::new();
+    input.take((super::super::SECRET_LIMIT + 3) as u64)
+        .read_to_string(&mut value).map_err(|_| INVALID)?;
+    if value.ends_with('\n') {
+        value.pop();
+        if value.ends_with('\r') { value.pop(); }
+    }
+    super::validate_value(&value).map_err(|_| INVALID)?;
+    Ok(value)
+}
+
+fn proposal_source(mut args: impl Iterator<Item = OsString>, input: impl Read, tty: bool) -> Result<Source, &'static str> {
+    match args.next().as_deref().and_then(|s| s.to_str()) {
+        Some("--stdin") if args.next().is_none() && !tty => read_value(input).map(Source::Stdin),
+        Some("--from-chat") => {
+            let id = args.next().and_then(|s| s.into_string().ok()).ok_or(USAGE)?;
+            if args.next().is_some() { return Err(USAGE); }
+            Ok(Source::Chat(id))
+        }
+        _ => Err(USAGE),
+    }
+}
+
 pub(crate) fn cli() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = env::args_os().skip(2).peekable();
     let command = args.next().ok_or(USAGE)?;
@@ -221,6 +280,10 @@ pub(crate) fn cli() -> Result<(), Box<dyn std::error::Error>> {
     }
     let mut exec = None;
     let action = match command.to_str() {
+        Some("propose") => Action::Propose {
+            name: name.clone(),
+            source: proposal_source(&mut args, io::stdin().lock(), io::stdin().is_terminal())?,
+        },
         Some("request") => {
             let label = option(&mut args, "--label")?;
             let description = option(&mut args, "--description")?;
@@ -266,4 +329,35 @@ pub(crate) fn cli() -> Result<(), Box<dyn std::error::Error>> {
         _ => return Err(UNAVAILABLE.into()),
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn proposals_never_take_a_value_argument_or_echo_invalid_input() {
+        let parse = |args: &[&str], tty| proposal_source(
+            args.iter().map(OsString::from), &b" 004912 \r\n"[..], tty,
+        );
+        assert!(matches!(parse(&["--stdin"], false), Ok(Source::Stdin(value)) if value == " 004912 "));
+        assert!(parse(&["--stdin"], true).is_err());
+        for args in [vec!["--value", "004912"], vec!["--stdin", "004912"], vec![], vec!["--from-chat"]] {
+            assert!(matches!(parse(&args, false), Err(USAGE)));
+        }
+        let huge = "z".repeat(4097);
+        for invalid in ["", "\n", "004912\n\n", "004912\r", "004912\nsecond", "004912\0", &huge] {
+            assert!(!read_value(invalid.as_bytes()).unwrap_err().contains("004912"));
+        }
+        assert!(read_value(&[0xff][..]).is_err());
+        assert_eq!(read_value("z".repeat(4096).as_bytes()).unwrap().len(), 4096);
+        for (name, source) in [
+            ("PATH", Source::Stdin("test".into())),
+            ("OK", Source::Chat("bad".into())),
+            ("OK", Source::Stdin("a\nb".into())),
+            ("VALUE_004912", Source::Stdin("004912".into())),
+        ] {
+            assert!(!Action::Propose { name: name.into(), source }.valid());
+        }
+    }
 }

@@ -13,6 +13,7 @@ import Testing
     #expect(request.bot == "Research")
     #expect(request.name == "FIXTURE_TOKEN")
     #expect(request.needsValue)
+    #expect(!request.isProposal)
     let path = try HerdrVault.path(request.id, under: "/api/vault/requests")
     #expect(path == "/api/vault/requests/00112233445566778899aabbccddeeff")
     #expect(throws: HerdrClient.Failure.invalidURL) {
@@ -205,4 +206,34 @@ import Testing
         saveBrowserBox: { _, _ in throw HerdrClient.Failure.http(409, "The browser box is off on this server.") }
     )
     #expect(partial == .browserBoxFailed(vaultSecretName: "PORTAL_PW", reason: "The browser box is off on this server."))
+}
+
+@Test func vaultProposalOffersOnlySaveWithoutAccessOrValue() throws {
+    let decoder = JSONDecoder()
+    decoder.keyDecodingStrategy = .convertFromSnakeCase
+    let json = """
+    {"id":"00112233445566778899aabbccddeeff","bot":"Research","proposal":true,
+     "name":"REPORTS_PIN","label":"Reports","description":"Save only","needs_value":false,
+     "can_allow_permanently":false}
+    """
+    let request = try decoder.decode(HerdrVault.Request.self, from: Data(json.utf8))
+    #expect(request.isProposal && !request.needsValue)
+    #expect(request.accessOptions.isEmpty)
+    let decision = HerdrVault.Decision.acceptProposal.body
+    #expect(decision.count == 1)
+    #expect(decision["action"] as? String == "accept_proposal")
+}
+
+@Test @MainActor func vaultChatSnapshotAndCarryOverMaskValuesWithoutChangingLiveSubmission() throws {
+    let (store, bot) = try handoffStore(HandoffBridge())
+    let token = "gh" + "p_" + String(repeating: "Ab2d", count: 9)
+    let text = "passcode for Revolut - 001234 remember this\nUse \(token)"
+    let message = ChatMessage(role: .user, content: text, metadata: [ChoiceReply.quoteKey: "PIN: 009977"])
+    bot.messages = [message, ChatMessage(role: .assistant, content: "Check Vault.")]
+    let encoded = String(decoding: try Bot.Saved(bot).encodedMessages(), as: UTF8.self)
+    #expect(!encoded.contains(token) && !encoded.contains("001234") && !encoded.contains("009977"))
+    let carried = try #require(store.herdrCarryLines(of: bot).first?.text)
+    #expect(carried.contains("Revolut") && !carried.contains("001234") && !carried.contains(token))
+    #expect(message.content == text && message.modelText.contains("009977"))
+    #expect(HerdrVault.historyContent("Use REVOLUT_PIN for issue 123456") == "Use REVOLUT_PIN for issue 123456")
 }

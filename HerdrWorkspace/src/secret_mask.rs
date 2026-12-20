@@ -1,22 +1,30 @@
-//! Hides secret-shaped text (tokens, keys) in what a person wrote, before it is saved.
-//!
-//! Only the saved copy is masked: the agent is still typed the person's real words for that one turn, so it can
-//! use a token it was handed. Saved history shows `[secret hidden: GitHub token …abcd]` instead.
+//! Hide recognized credentials in saved text. Registered bot chats can also
+//! replace them with short-lived Vault references before queuing the prompt.
 
-/// `text` with every secret-shaped part replaced by a short label and the secret's last four characters.
 pub(crate) fn mask(text: &str) -> String {
+    replace(text, |_, label, tail| match tail {
+        Some(tail) => format!("[secret hidden: {label} …{tail}]"),
+        None => format!("[secret hidden: {label}]"),
+    })
+}
+
+pub(crate) fn replace(text: &str, mut hide: impl FnMut(&str, &str, Option<&str>) -> String) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
     let mut before: Option<char> = None;
     while let Some(c) = rest.chars().next() {
         let boundary = before.is_none_or(|b| !(b.is_ascii_alphanumeric() || b == '_' || b == '-'));
         if boundary && let Some((len, label, tail)) = secret_at(rest) {
-            out.push_str(&match tail {
-                Some(tail) => format!("[secret hidden: {label} …{tail}]"),
-                None => format!("[secret hidden: {label}]"),
-            });
+            out.push_str(&hide(&rest[..len], label, tail));
             before = rest[..len].chars().next_back();
             rest = &rest[len..];
+            continue;
+        }
+        if boundary && let Some((value, label)) = labeled_value(rest) {
+            out.push_str(&rest[..value.start()]);
+            out.push_str(&hide(value.as_str(), label, None));
+            before = value.as_str().chars().next_back();
+            rest = &rest[value.end()..];
             continue;
         }
         out.push(c);
@@ -24,6 +32,31 @@ pub(crate) fn mask(text: &str) -> String {
         rest = &rest[c.len_utf8()..];
     }
     out
+}
+
+/// Require a label so task IDs, dates and ordinary numbers stay intact.
+/// Never expose even a suffix of a PIN. Preserve leading zeroes.
+fn labeled_value(text: &str) -> Option<(regex::Match<'_>, &'static str)> {
+    use std::sync::LazyLock;
+    static CODE: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(
+        r#"(?i)^(?:pin|passcode|pass[ ]code|password)\b(?:[ \t]+(?:for|to|do)[ \t]+[\w.-]+)?[ \t]*(?:is\b|[:=–—-])?[ \t]*["'\x60]?([0-9]{4,})(?:["'\x60]?[.,;!?)]?(?:\s|$))"#
+    ).unwrap());
+    static KEY: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(
+        r#"(?i)^(?:api[ _-]?key|password|passcode)\b(?:[ \t]+(?:for|to)[ \t]+[\w.-]+)?[ \t]*(?:is\b|[:=–—-])[ \t]*(?:"([^"\r\n]+)"|'([^'\r\n]+)'|\x60([^\x60\r\n]+)\x60|([^\s"'\x60]{6,})(?:\s|$))"#
+    ).unwrap());
+    if !matches!(text.as_bytes().first(), Some(b'p' | b'P' | b'a' | b'A')) {
+        return None;
+    }
+    if let Some(value) = CODE.captures(text).and_then(|c| c.get(1)) {
+        return Some((value, "passcode"));
+    }
+    let captures = KEY.captures(text)?;
+    let value = captures.iter().skip(1).flatten().next()?;
+    // Avoid turning ordinary prose like "password is required" into a proposal.
+    if captures.get(4).is_some() && !mixed(value.as_str()) {
+        return None;
+    }
+    Some((value, "credential"))
 }
 
 /// How many bytes of a token start `text`: its characters from `allowed`, at least `min` of them after `prefix`.
@@ -143,10 +176,32 @@ fn jwt(text: &str) -> Option<usize> {
 
 #[cfg(test)]
 mod tests {
-    use super::mask;
+    use super::{mask, replace};
 
     // Fixtures are built from pieces, so the release privacy gate does not take them for real secrets.
     const GITHUB: &str = concat!("gh", "p_", "R2d2C3poX9yZ8wV7uT6sR5qP4oN3mL2kJ1hG");
+
+    #[test]
+    fn labeled_credentials_have_no_visible_suffix_or_partial_value() {
+        for (text, value) in [
+            ("passcode for revolut - 001234 remember this", "001234"),
+            ("Revolut PIN: 0123.", "0123"),
+            ("The PIN is 009877", "009877"),
+            ("API key for reports = mixedExample1234", "mixedExample1234"),
+            ("password: 'fixture with spaces'", "fixture with spaces"),
+            ("password = 012345-abc#123!", "012345-abc#123!"),
+        ] {
+            let masked = mask(text);
+            assert!(masked.contains("[secret hidden:") && !masked.contains(value));
+            assert_eq!(mask(&masked), masked);
+            let mut found = vec![];
+            replace(text, |raw, _, _| { found.push(raw.to_owned()); String::new() });
+            assert_eq!(found, [value]);
+        }
+        for ordinary in ["issue 123456", "pin the task", "password is required", "vault key REVOLUT_PIN"] {
+            assert_eq!(mask(ordinary), ordinary);
+        }
+    }
 
     #[test]
     fn hides_common_token_shapes_and_keeps_their_last_four_characters() {

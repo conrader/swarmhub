@@ -252,6 +252,19 @@ import Testing
         }
     }
 
+    @Test func vaultProposalSheetOnlyOffersSaveOrDeny() async throws {
+        let fixture = offline()
+        let request = HerdrVault.Request(id: "fixture", bot: "Bot", name: "REPORTS_PIN", label: "Value from your chat",
+                                         description: "Save only", needsValue: false, canAllowPermanently: false, proposal: true)
+        try await withAccessibleBlock(HerdrVaultRequestSheet(server: fixture.server, request: request, done: {}), fixture: fixture) { host in
+            let text = try await mountedText(host)
+            #expect(text.contains("Save to Vault") && text.contains("Deny"))
+            #expect(text.contains("REPORTS_PIN") && text.contains("Value from your chat"))
+            #expect(!text.contains("Secret value") && !text.contains("Allow once"))
+            #expect(!text.contains("One command within 5 minutes"))
+        }
+    }
+
     @Test func vaultRepeatedGrantButton() async throws {
         let fixture = offline()
         for needsValue in [false, true] {

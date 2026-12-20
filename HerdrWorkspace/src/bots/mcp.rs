@@ -1352,7 +1352,7 @@ fn tool_definitions_for(
         },
         {
             "name": "playbook_upsert",
-            "description": "Save a secret-free Markdown playbook or Standing Rule for your bot (main bot may also set `fleet: true` or target another bot via `bot`). Set `always: true` for a Standing Rule injected on every turn in a dedicated budget (up to 3 rules / 3 KiB total, never evicted by keyword matches; freeform Markdown allowed). Conditional playbooks (`always: false`) inject up to 2 matches in the remaining 6 KiB budget and must use these H2 sections in order: Canonical State, Preflight (run before delegating or reporting a block), Steps, Known Error Recovery (begin Preflight and Steps with numbered lists).",
+            "description": "For a credential shared in chat or requested to be remembered, immediately request/propose in Vault and upsert a service playbook referencing only its Vault key name. Never include secret values or temporary IDs. Save a secret-free Markdown playbook or Standing Rule for your bot (main bot may also set `fleet: true` or target another bot via `bot`). Set `always: true` for a Standing Rule injected on every turn in a dedicated budget (up to 3 rules / 3 KiB total, never evicted by keyword matches; freeform Markdown allowed). Conditional playbooks (`always: false`) inject up to 2 matches in the remaining 6 KiB budget and must use these H2 sections in order: Canonical State, Preflight (run before delegating or reporting a block), Steps, Known Error Recovery (begin Preflight and Steps with numbered lists).",
             "inputSchema": {
                 "type": "object", "additionalProperties": false,
                 "properties": {

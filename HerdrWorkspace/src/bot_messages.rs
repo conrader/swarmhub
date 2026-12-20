@@ -263,9 +263,14 @@ fn commit(
             .filter(|ch| !ch.is_control() || matches!(ch, '\n' | '\t'))
             .collect();
         let trimmed = cleaned.trim();
-        (!trimmed.is_empty()).then(|| trimmed.to_owned())
+        (!trimmed.is_empty()).then(|| crate::secret_mask::mask(trimmed))
     });
-    let mut prompt = crate::runtime_task(&body.text, body.turn_reference.as_deref())?;
+    // The durable queue must never carry a recognized credential in cleartext.
+    let text = match coordinator.as_ref().and_then(|(w, _)| w.vault.as_ref()) {
+        Some(vault) => vault.chat_prompt(&bot.id, &body.text),
+        None => crate::secret_mask::mask(&body.text),
+    };
+    let mut prompt = crate::runtime_task(&text, body.turn_reference.as_deref())?;
     let quote = if let Some(target) = body.reply_to {
         let address = tx.query_row(
             "SELECT r.address,r.created_ms FROM journal r JOIN journal l ON l.launch_key=r.reply_for
@@ -294,7 +299,7 @@ fn commit(
     if let Some(q) = choice_quote.as_deref() {
         prompt = format!("In reply to “{q}”\n{prompt}");
         raw_journal_text = format!("In reply to “{q}”\n{}", body.text);
-        reply_excerpt = Some(crate::secret_mask::mask(q));
+        reply_excerpt = Some(q.to_owned());
     } else {
         raw_journal_text = body.text.clone();
         reply_excerpt = quote.as_ref().map(|(_, q)| q.text.clone());
@@ -356,7 +361,7 @@ fn commit(
             quote.as_ref().map(|(_, q)| q.id),
             choice.card,
             choice_quote.as_deref(),
-            &body.text,
+            &crate::secret_mask::mask(&body.text),
         )
         .map_err(StoreError::from)?;
     }
@@ -504,6 +509,24 @@ mod tests {
         serde_json::from_value(json!({"text":"fixture", "client_message_id":key,
             "requested_template":"fixture","requested_model":"gpt-6.1-sol"}))
         .unwrap()
+    }
+
+    #[tokio::test]
+    async fn remember_passcode_queues_only_a_vault_reference() {
+        let (dir, history) = journal(&["Alpha"]);
+        let mut w = crate::steer_turn_tests::test_workspace(dir.path().join("unused.sock"), history.clone());
+        w.vault = Some(crate::vault::Vault::fixture());
+        let mut message = body("remember");
+        message.text = "passcode for Revolut - 001234 remember this".into();
+        let task = commit(&history, "alpha-id", message, &[], Some((&w, tokio::time::Instant::now()))).unwrap();
+        let db = history.db().unwrap();
+        let (prompt, text): (String, String) = db.query_row(
+            "SELECT p.prompt,j.text FROM person_pending p JOIN journal j ON j.id=p.task WHERE p.task=?1",
+            [task], |r| Ok((r.get(0)?, r.get(1)?)),
+        ).unwrap();
+        assert!(prompt.contains("vault propose --name NAME --from-chat ") && prompt.contains("playbook_upsert"));
+        assert!(!prompt.contains("001234"));
+        assert_eq!(text, "passcode for Revolut - [secret hidden: passcode] remember this");
     }
 
     #[test]

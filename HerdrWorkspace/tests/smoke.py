@@ -3421,7 +3421,8 @@ def smoke(hc, bridge, chrome=None):
                     entries = request(requests)
                     assert len(entries) == 2
                     assert entries[0]["bot"] == "vault-requester" and entries[0]["needs_value"]
-                    assert all(set(entry) == {"id","bot","name","label","description","needs_value"} for entry in entries)
+                    assert all(set(entry) == {"id","bot","name","label","description","needs_value","can_allow_permanently","proposal"}
+                               and not entry["proposal"] for entry in entries)
                     decision = requests + "/" + entries[0]["id"]
                     request(decision, {"action":"save","value":synthetic}, status=401, authorized=False)
                     request(decision, {"action":"save","value":synthetic}, status=403, origin="https://outside.test")

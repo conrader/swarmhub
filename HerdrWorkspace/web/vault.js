@@ -162,7 +162,7 @@
       }
       if (!pending.length || document.querySelector("dialog[open]")) return;
       active = pending[0];
-      $("vault-request-bot").textContent = active.bot + " requests access.";
+      $("vault-request-bot").textContent = active.bot + (active.proposal ? " proposes saving a new secret." : " requests access.");
       $("vault-request-name").textContent = active.name;
       $("vault-request-label").textContent = active.label;
       $("vault-request-description").textContent = active.description;
@@ -170,6 +170,7 @@
       input.hidden = $("vault-request-value-label").hidden = !active.needs_value;
       input.required = active.needs_value;
       repeat.checked = false;
+      repeat.closest("label").hidden = !!active.proposal;
       updateSaveLabel();
       show("vault-request-status", "");
       dialog.showModal();
@@ -182,7 +183,7 @@
   }
 
   function updateSaveLabel() {
-    save.textContent = active?.needs_value ? "Save and allow" : repeat.checked ? "Allow repeated use" : "Allow once";
+    save.textContent = active?.proposal ? "Save to Vault" : active?.needs_value ? "Save and allow" : repeat.checked ? "Allow repeated use" : "Allow once";
   }
 
   async function decide(action) {
@@ -209,7 +210,7 @@
 
   $("vault-request-form").addEventListener("submit", (event) => {
     event.preventDefault();
-    void decide(repeat.checked ? "allow_repeated" : "save");
+    void decide(active?.proposal ? "accept_proposal" : repeat.checked ? "allow_repeated" : "save");
   });
   repeat.addEventListener("change", updateSaveLabel);
   cancel.addEventListener("click", () => void decide("cancel"));

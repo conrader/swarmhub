@@ -148,7 +148,7 @@ extension AppStore {
         while let last = rows.last, last.role == .user, last.metadata[PromotedHelper.rowKey] == nil { rows.removeLast() }
         var lines: [ArchivedMessage] = []
         for (index, message) in rows.enumerated() {
-            let text = message.role == .assistant ? SwarmhubBlock.visibleText(message.content) : message.content
+            let text = message.role == .assistant ? SwarmhubBlock.visibleText(message.content) : message.saved.content
             guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { continue }
             // A message the app passed on for another bot is not the person's: it reads as "Infra → Legal".
             let helperAssignment = message.role == .user && message.metadata[PromotedHelper.rowKey] != nil

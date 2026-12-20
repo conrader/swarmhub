@@ -1,4 +1,4 @@
-//! A token the person pastes into a chat reaches the agent for that turn, but its saved copy is masked.
+//! Legacy sessions mask saved tokens. Vault-enabled bot chats stage recognized credentials before delivery.
 
 use super::job_delivery::{AUTH, FakeCore, ORIGIN, TestApi, session, workspace};
 use crate::bots::testing;
@@ -79,4 +79,80 @@ async fn a_token_in_a_first_task_is_saved_masked() {
         .query_row("SELECT text FROM journal WHERE kind='task' AND agent='deploy-helper'", [], |row| row.get(0))
         .unwrap();
     assert_eq!(saved, "Deploy with [secret hidden: GitHub token …J1hG]");
+}
+
+#[tokio::test]
+async fn chat_passcode_to_vault_requires_person_save_and_separate_access() {
+    use crate::vault;
+    use serde_json::Value;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let (tmp, history) = testing::journal(&["Infra"]);
+    let mut w = workspace(tmp.path(), history);
+    let core = FakeCore::start(&w.core.0);
+    let agent = session(&w.history, "infra-id", "t7", 42, "idle");
+    let vault = vault::Vault::fixture();
+    let token = vault.bot_session(agent["labels"]["swarmhub.launch"].as_str().unwrap(), "Infra", Some("infra-id")).unwrap();
+    core.agents(vec![agent]);
+    w.vault = Some(vault);
+    vault::listen(w.clone()).unwrap();
+    let api = TestApi::start(tmp.path(), &w);
+    let post = |path: &str, body: Value| api.client.post(format!("{ORIGIN}{path}"))
+        .bearer_auth(AUTH).header("origin", ORIGIN).header("content-type", "application/json")
+        .body(body.to_string()).send();
+    let response = post("/api/agents/t7/42/messages", json!({
+        "text": "passcode for revolut - 004912 remember this"
+    })).await.unwrap();
+    assert!(response.status().is_success());
+    let writes = core.writes();
+    let prompt = writes[0]["text"].as_str().unwrap();
+    assert!(!prompt.contains("004912"));
+    let id = prompt.split_once("--from-chat ").unwrap().1.split_whitespace().next().unwrap();
+    let call = async |action: Value| {
+        let mut socket = BufReader::new(tokio::net::UnixStream::connect(
+            w.history.file().with_file_name("vault.sock")).await.unwrap());
+        let message = json!({"session":token,"action":action});
+        socket.get_mut().write_all(format!("{message}\n").as_bytes()).await.unwrap();
+        let mut reply = String::new();
+        socket.read_line(&mut reply).await.unwrap();
+        serde_json::from_str::<Value>(&reply).unwrap()
+    };
+    let name = "REVOLUT_PASSCODE";
+    let propose = json!({"Propose":{"name":name,"source":{"Chat":id}}});
+    assert_eq!(call(propose.clone()).await, json!({"Status":"pending"}));
+    assert_eq!(call(propose).await, json!({"Status":"unavailable"}));
+    let pending = api.status("/api/vault/requests").await;
+    assert_eq!(pending[0]["proposal"], true);
+    assert_eq!(pending[0]["needs_value"], false);
+    assert_eq!(pending[0]["can_allow_permanently"], false);
+    assert!(!pending.to_string().contains("004912"));
+    assert_eq!(api.status("/api/vault").await["entries"], json!([]));
+    let exec = json!({"Exec":{"names":[name]}});
+    assert_eq!(call(exec.clone()).await, "Denied");
+    let path = format!("/api/vault/requests/{}", pending[0]["id"].as_str().unwrap());
+    for bad in [json!({"action":"save"}), json!({"action":"allow_permanently"}),
+        json!({"action":"accept_proposal","value":"substitution"})] {
+        assert!(!post(&path, bad).await.unwrap().status().is_success());
+    }
+    assert!(post(&path, json!({"action":"accept_proposal"})).await.unwrap().status().is_success());
+    assert_eq!(api.status("/api/vault").await["entries"][0]["name"], name);
+    assert_eq!(call(json!({"Status":{"name":name}})).await, json!({"Status":"saved"}));
+    assert_eq!(call(exec).await, "Denied");
+    let vault = w.vault.as_ref().unwrap();
+    assert_eq!(vault.lookup(&w.history, name).unwrap().as_deref(), Some("004912"));
+    let stdin = json!({"Propose":{"name":"REPORTS_PIN","source":{"Stdin":"034985"}}});
+    assert_eq!(call(stdin).await, json!({"Status":"pending"}));
+    let pending = api.status("/api/vault/requests").await;
+    assert!(!pending.to_string().contains("034985"));
+    assert_eq!(pending[0]["label"], "Value supplied by the agent");
+    let path = format!("/api/vault/requests/{}", pending[0]["id"].as_str().unwrap());
+    assert!(post(&path, json!({"action":"cancel"})).await.unwrap().status().is_success());
+    assert!(vault.lookup(&w.history, "REPORTS_PIN").unwrap().is_none());
+    let db = w.history.db().unwrap();
+    let playbook = crate::bots::playbooks::match_turn(&db, "infra-id", "Login to Revolut", &[]).unwrap();
+    assert!(playbook.contains(name) && !playbook.contains(id) && !playbook.contains("004912"));
+    for table in ["journal", "bot_history", "bot_outbox"] {
+        let count: i64 = db.query_row(&format!("SELECT count(*) FROM {table} WHERE instr(text,'004912')>0 OR instr(text,?1)>0"), [id], |r| r.get(0)).unwrap();
+        assert_eq!(count, 0, "{table}");
+    }
 }

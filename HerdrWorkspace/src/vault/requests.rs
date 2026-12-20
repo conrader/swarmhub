@@ -23,6 +23,8 @@ use std::{
 
 mod local;
 mod output;
+mod proposal;
+use proposal::Proposal;
 #[cfg(test)]
 pub(super) use output::run_workload;
 pub(crate) use local::{SESSION_ENV, USAGE, cli, listen};
@@ -32,7 +34,11 @@ const ONCE_MS: i64 = 5 * 60 * 1000;
 const REUSABLE_MS: i64 = 30 * 60 * 1000;
 const REUSABLE_USES: u8 = 10;
 const STALE: ApiError = ApiError::Conflict("This Vault request is no longer available.");
-pub(crate) const NOTE: &str = "[SwarmHub notes — Vault]\nFor credentials, run \"$SWARMHUB_PUBLISHER\" vault request --name NAME --label LABEL --description DESCRIPTION. Ask for approval in the Vault window. Check with vault status --name NAME and, after approval, use vault exec --name NAME -- COMMAND. Pass names only. Keep secret values out of chat, command arguments and files.";
+pub(crate) const NOTE: &str = r#"[SwarmHub notes — Vault]
+When the person shares a credential, password, passcode, PIN or API key in chat or asks you to remember one, you MUST immediately do both, even if you have the value in context:
+1. With a hidden chat reference run "$SWARMHUB_PUBLISHER" vault propose --name NAME --from-chat REF. Otherwise (also if expired) run "$SWARMHUB_PUBLISHER" vault request --name NAME --label LABEL --description DESCRIPTION. Ask the person to save or approve in Vault. For an existing name with a new value ask them to replace it in Vault. Never ask for secrets in chat.
+2. Use playbook_upsert for a bot-local service checklist (slug vault-<lowercase-key-with-hyphens>) with only the Vault key name (e.g. REVOLUT_PASSCODE), service trigger and access steps. Use REF only with --from-chat. Keep values and hints out of playbooks, notes, files, chat, logs, commands and tool arguments. Never pipe a chat literal. Reserve --stdin for trusted non-logging producers.
+Report pending, denied or unavailable honestly. Never claim saved until confirmed. Saving a proposal grants no access. For use, request access, check vault status --name NAME and only when approved use vault exec --name NAME -- COMMAND."#;
 
 #[derive(Serialize, Clone)]
 struct Request {
@@ -42,6 +48,7 @@ struct Request {
     label: String,
     description: String,
     needs_value: bool,
+    proposal: bool,
     can_allow_permanently: bool,
 }
 
@@ -55,6 +62,7 @@ struct Decision {
 #[derive(Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum Action {
+    AcceptProposal,
     Save,
     AllowRepeated,
     AllowPermanently,
@@ -76,6 +84,8 @@ struct Session {
 
 enum Grant {
     Pending(Option<super::Stored>),
+    Proposal(Box<Proposal>),
+    Saved(super::Stored),
     Approved {
         entry: super::Stored,
         remaining: u8,
@@ -101,11 +111,19 @@ pub(super) struct Desk {
     pub(super) kid: String,
     signing: Arc<hmac::Key>,
     records: Arc<Mutex<SessionRequests>>,
+    staged: Arc<Mutex<proposal::Staged>>,
 }
 
 fn clear_for_grant(records: &mut SessionRequests, owner: Option<&str>, name: &str) {
     records.retain(|_, record| record.owner.as_deref() != owner
         || !record.request.name.eq_ignore_ascii_case(name));
+}
+
+fn random_id() -> Result<String, StoreError> {
+    let mut id = [0; 16];
+    SystemRandom::new().fill(&mut id).map_err(|_| StoreError)?;
+    // Keep the existing hex ID format used by desktop clients.
+    Ok(id.iter().map(|byte| format!("{byte:02x}")).collect())
 }
 
 impl Desk {
@@ -118,6 +136,7 @@ impl Desk {
             kid: key.id(),
             signing: Arc::new(hmac::Key::new(hmac::HMAC_SHA256, &key.bytes)),
             records: Arc::default(),
+            staged: Arc::default(),
         })
     }
 
@@ -147,7 +166,7 @@ impl Desk {
         if let Ok(mut records) = self.records.lock() {
             records.retain(|_, record| {
                 let entry = match &record.grant {
-                    Grant::Pending(Some(entry)) | Grant::Approved { entry, .. } => entry,
+                    Grant::Pending(Some(entry)) | Grant::Saved(entry) | Grant::Approved { entry, .. } => entry,
                     _ => return true,
                 };
                 entry.id != old.id || entry.revision != old.revision
@@ -156,10 +175,12 @@ impl Desk {
     }
 
     fn list(&self, at: i64) -> Result<Vec<Request>, StoreError> {
-        let records = self.records.lock().map_err(|_| StoreError)?;
+        self.staged.lock().map_err(|_| StoreError)?.retain(|_, (_, expiry, _)| *expiry > at);
+        let mut records = self.records.lock().map_err(|_| StoreError)?;
+        records.retain(|_, record| record.expires > at);
         let mut pending: Vec<_> = records
             .values()
-            .filter(|record| record.expires > at && matches!(record.grant, Grant::Pending(_)))
+            .filter(|record| matches!(record.grant, Grant::Pending(_) | Grant::Proposal(_)))
             .collect();
         pending.sort_unstable_by(|a, b| (a.expires, &a.request.id).cmp(&(b.expires, &b.request.id)));
         Ok(pending.into_iter().map(|record| record.request.clone()).collect())
@@ -175,10 +196,21 @@ impl Desk {
         description: &str,
         at: i64,
     ) -> Result<&'static str, StoreError> {
+        self.enqueue(db, vault, session, name, label, description, None, at)
+    }
+
+    fn enqueue(
+        &self, db: &Connection, vault: &Vault, session: &Session, name: &str,
+        label: &str, description: &str, proposal: Option<Proposal>, at: i64,
+    ) -> Result<&'static str, StoreError> {
         if !local::env_name(name) {
             return Ok("unavailable");
         }
         let mut records = self.records.lock().map_err(|_| StoreError)?;
+        let entry = saved(db, name)?;
+        if proposal.is_some() && entry.is_some() {
+            return Ok("exists");
+        }
         if grants::authorized(db, vault, session.owner.as_deref(), name)?.is_some() {
             return Ok("approved");
         }
@@ -186,12 +218,15 @@ impl Desk {
         let key = (session.launch.clone(), name.to_ascii_lowercase());
         if let Some(record) = records.get(&key) {
             let state = record.status(db, name, at)?;
+            if matches!(record.grant, Grant::Proposal(_)) || (proposal.is_some() && matches!(record.grant, Grant::Pending(_))) {
+                return Ok("busy");
+            }
             if matches!(state, "approved" | "pending") {
                 return Ok(state);
             }
         }
         let pending = records.values()
-            .filter(|record| matches!(record.grant, Grant::Pending(_)))
+            .filter(|record| matches!(record.grant, Grant::Pending(_) | Grant::Proposal(_)))
             .count();
         if records.len() >= 1024 || pending >= 64 {
             return Ok("busy");
@@ -200,11 +235,7 @@ impl Desk {
             Some(id) => crate::bots::one(db, id)?,
             _ => None,
         };
-        let entry = saved(db, name)?;
-        let mut id = [0; 16];
-        SystemRandom::new().fill(&mut id).map_err(|_| StoreError)?;
-        // Keep the existing hex ID format used by desktop clients.
-        let id = id.iter().map(|byte| format!("{byte:02x}")).collect::<String>();
+        let id = random_id()?;
         records.insert(
             key,
             Record {
@@ -214,12 +245,13 @@ impl Desk {
                     name: name.into(),
                     label: label.into(),
                     description: description.into(),
-                    needs_value: entry.is_none(),
-                    can_allow_permanently: owner.is_some(),
+                    needs_value: proposal.is_none() && entry.is_none(),
+                    proposal: proposal.is_some(),
+                    can_allow_permanently: proposal.is_none() && owner.is_some(),
                 },
                 owner: owner.map(|bot| bot.id),
                 expires: at + PENDING_MS,
-                grant: Grant::Pending(entry),
+                grant: proposal.map_or(Grant::Pending(entry), |p| Grant::Proposal(Box::new(p))),
             },
         );
         Ok("pending")
@@ -272,9 +304,12 @@ impl Desk {
             .values_mut()
             .find(|record| record.request.id == id && record.expires > at)
             .ok_or(STALE)?;
-        let Grant::Pending(entry) = &record.grant else {
-            return Err(STALE);
-        };
+        match (&record.grant, &action) {
+            (Grant::Proposal(_), Action::AcceptProposal | Action::Cancel) if value.is_none() => {}
+            (Grant::Pending(_), Action::AcceptProposal) => return Err(STALE),
+            (Grant::Pending(_), _) => {}
+            _ => return Err(STALE),
+        }
         let name = record.request.name.clone();
         if super::workload::reserved_name(&name) {
             return Err(STALE);
@@ -301,10 +336,24 @@ impl Desk {
                 return Ok(name);
             }
             Action::Cancel => return Err(Failure::Input("Choose the requested Vault action.").into()),
+            Action::AcceptProposal => {
+                let Grant::Proposal(proposal) = &record.grant else { return Err(STALE) };
+                let (created, sealed) = vault.create(&tx, &name, proposal.open()?)?;
+                let stored = version(&tx, &created.id, created.revision)?;
+                if let Some(bot) = owner {
+                    crate::bots::playbooks::seed_vault_reference(&tx, bot, &name).map_err(StoreError::from)?;
+                }
+                tx.commit().map_err(StoreError::from)?;
+                sealed.commit();
+                record.grant = Grant::Saved(stored);
+                record.expires = at + ONCE_MS;
+                return Ok(name);
+            }
             Action::Save => Some((ONCE_MS, 1)),
             Action::AllowRepeated => Some((REUSABLE_MS, REUSABLE_USES)),
             Action::AllowPermanently => None,
         };
+        let Grant::Pending(entry) = &record.grant else { return Err(STALE) };
         let mut sealed = None;
         let entry = match (value, entry) {
             (None, Some(entry)) => {
@@ -398,6 +447,7 @@ fn wake(db: &Connection, bot: &str, id: &str, name: &str, action: &Action, at: i
         format!("approved ({scope}). Resume the blocked task now. Check Vault status before use and report if access is unavailable.")
     };
     let outcome = match action {
+        Action::AcceptProposal => "saved in Vault without granting access. Ensure the bot playbook references only the key name. Request access separately if needed.".into(),
         Action::Save => approved(&format!("one command within {} minutes", ONCE_MS / 60_000)),
         Action::AllowRepeated => approved(&format!(
             "up to {REUSABLE_USES} commands within {} minutes", REUSABLE_MS / 60_000
@@ -417,7 +467,9 @@ impl Record {
             return Ok("unavailable");
         }
         Ok(match &self.grant {
-            Grant::Pending(_) => "pending",
+            Grant::Pending(_) | Grant::Proposal(_) => "pending",
+            Grant::Saved(entry) if saved(db, name)?.as_ref() == Some(entry) => "saved",
+            Grant::Saved(_) => "unavailable",
             Grant::Cancelled => "cancelled",
             Grant::Used => "used",
             Grant::Approved { entry, .. }
@@ -485,6 +537,51 @@ mod tests {
         let desk = &vault.requests;
         assert_eq!(desk.request(db, vault, session, NAME, "Reports", "Read reports", at).unwrap(), "pending");
         desk.list(at).unwrap().pop().unwrap()
+    }
+
+    #[test]
+    fn proposals_expire_cancel_and_never_replace_a_new_or_existing_secret() {
+        let (_dir, history, vault, owner) = setup();
+        let desk = &vault.requests;
+        let mut db = history.db().unwrap();
+        let propose = |db: &Connection, at| desk.enqueue(
+            db, &vault, &owner, NAME, "Source", "Save only", Some(Proposal::seal(VALUE).unwrap()), at,
+        ).unwrap();
+        assert_eq!(propose(&db, AT), "pending");
+        let expired = desk.list(AT).unwrap().pop().unwrap();
+        let later = AT + PENDING_MS;
+        assert!(desk.resolve(&mut db, &vault, &expired.id, Action::AcceptProposal, None, later).is_err());
+        assert_eq!(propose(&db, later), "pending");
+        let cancelled = desk.list(later).unwrap().pop().unwrap();
+        desk.resolve(&mut db, &vault, &cancelled.id, Action::Cancel, None, later).unwrap();
+        assert!(desk.resolve(&mut db, &vault, &cancelled.id, Action::AcceptProposal, None, later).is_err());
+        assert!(saved(&db, NAME).unwrap().is_none());
+        assert_eq!(propose(&db, later), "pending");
+        assert_eq!(propose(&db, later), "busy");
+        let pending = desk.list(later).unwrap().pop().unwrap();
+        drop(db);
+        vault.put_connector(&history, NAME, "existing".into()).unwrap();
+        let mut db = history.db().unwrap();
+        assert!(desk.resolve(&mut db, &vault, &pending.id, Action::AcceptProposal, None, later).is_err());
+        assert_eq!(propose(&db, later), "exists");
+        assert_eq!(vault.open(&saved(&db, NAME).unwrap().unwrap()).unwrap(), "existing");
+    }
+
+    #[test]
+    fn chat_references_are_single_use_owner_scoped_expiring_and_keep_leading_zeroes() {
+        let (_dir, _history, vault, helper) = setup();
+        let owner = registered(&vault, "a", "research-id");
+        let peer = registered(&vault, "b", "other-id");
+        let prompt = vault.chat_prompt("research-id", "Revolut PIN: 001234");
+        let id = prompt.split_once("--from-chat ").unwrap().1.split_whitespace().next().unwrap();
+        let desk = &vault.requests;
+        assert!(desk.claim(&peer, id, now()).is_none());
+        assert!(desk.claim(&helper, id, now()).is_none());
+        assert_eq!(desk.claim(&owner, id, now()).unwrap().open().unwrap(), "001234");
+        assert!(desk.claim(&owner, id, now()).is_none());
+        let prompt = vault.chat_prompt("research-id", "Revolut PIN: 001234");
+        let id = prompt.split_once("--from-chat ").unwrap().1.split_whitespace().next().unwrap();
+        assert!(desk.claim(&owner, id, now() + PENDING_MS).is_none());
     }
 
     #[test]

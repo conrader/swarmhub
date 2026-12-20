@@ -417,6 +417,40 @@ fn save(db: &Connection, bot: &str, draft: &Draft, seed: bool, reenable: bool) -
     Ok(())
 }
 
+/// Keep a key-only fallback if the bot rotated before it could finish its
+/// checklist. Never overwrite an authored or disabled playbook.
+pub(crate) fn seed_vault_reference(db: &Connection, bot: &str, name: &str) -> rusqlite::Result<()> {
+    if db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM bot_playbooks WHERE bot_id=?1 AND instr(body_md,?2)>0)",
+        params![bot, name], |row| row.get::<_, bool>(0),
+    )? {
+        return Ok(());
+    }
+    let mut slug = format!("vault-{}", name.to_ascii_lowercase().replace('_', "-"));
+    slug.truncate(64); // Vault environment names are ASCII.
+    let mut keywords = vec![name.to_owned()];
+    if let Some((service, _)) = name.split_once('_') && service.len() >= 3 {
+        keywords.push(service.to_owned());
+    }
+    let draft = Draft {
+        slug,
+        title: format!("Vault key {name}"),
+        triggers: Triggers { keywords, ..Default::default() },
+        priority: priority(),
+        stale_after_d: stale_after(),
+        body_md: format!(
+            "## Canonical State\nVault key `{name}`\n\
+             ## Preflight (run before delegating or reporting a block)\n1. Confirm the task requires this credential. Check `vault status --name {name}`.\n\
+             ## Steps\n1. Request Vault access if needed. Only after approval use `vault exec --name {name} -- COMMAND`.\n\
+             ## Known Error Recovery\nIf unavailable, report the block. Never ask for a value in chat."
+        ),
+    };
+    if validate(&draft, false).is_ok() {
+        save(db, bot, &draft, true, false)?;
+    }
+    Ok(())
+}
+
 pub(super) fn upsert(
     db: &Connection, bot_id: &str, draft: &Draft, person: bool,
 ) -> rusqlite::Result<Result<(), String>> {

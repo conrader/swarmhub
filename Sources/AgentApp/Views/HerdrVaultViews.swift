@@ -133,7 +133,9 @@ struct HerdrVaultRequestSheet: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             Text("Vault request").font(.title2)
-            Text(verbatim: "\(request.bot) requests access on \(server.name).")
+            Text(verbatim: request.isProposal
+                 ? "\(request.bot) proposes saving a new secret on \(server.name)."
+                 : "\(request.bot) requests access on \(server.name).")
             Text(verbatim: request.label).font(.headline)
             Text(verbatim: request.name).font(.system(.body, design: .monospaced))
             Text(verbatim: request.description).foregroundStyle(.secondary)
@@ -142,26 +144,32 @@ struct HerdrVaultRequestSheet: View {
                     .focused($focused)
                     .disabled(saving)
             }
-            Picker("Access", selection: $access) {
-                ForEach(request.accessOptions, id: \.self) { option in
-                    Text(verbatim: option.rawValue).tag(option)
+            if !request.isProposal {
+                Picker("Access", selection: $access) {
+                    ForEach(request.accessOptions, id: \.self) { option in
+                        Text(verbatim: option.rawValue).tag(option)
+                    }
                 }
-            }
-            .pickerStyle(.radioGroup)
-            .disabled(saving)
-            if request.canAllowPermanently == true {
-                Text("Approving or denying sends the bot a notice with the secret name and your decision.")
-                    .font(.callout).foregroundStyle(.secondary)
-            }
-            if access == .permanent {
-                Text("Applies to future sessions. Revoke anytime in Settings → Vault.")
-                    .font(.callout).foregroundStyle(.secondary)
+                .pickerStyle(.radioGroup)
+                .disabled(saving)
+                if request.canAllowPermanently == true {
+                    Text("Approving or denying sends the bot a notice with the secret name and your decision.")
+                        .font(.callout).foregroundStyle(.secondary)
+                }
+                if access == .permanent {
+                    Text("Applies to future sessions. Revoke anytime in Settings → Vault.")
+                        .font(.callout).foregroundStyle(.secondary)
+                }
             }
             if let error { Text(error).foregroundStyle(.secondary) }
             HStack {
                 Spacer()
                 Button("Deny") { decide(.cancel) }.keyboardShortcut(.cancelAction)
-                Button(approvalLabel) {
+                Button(request.isProposal ? "Save to Vault" : approvalLabel) {
+                    if request.isProposal {
+                        decide(.acceptProposal)
+                        return
+                    }
                     let secret = request.needsValue ? value : nil
                     switch access {
                     case .once: decide(.save(secret))

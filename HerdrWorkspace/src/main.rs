@@ -2497,7 +2497,11 @@ async fn launch_agent(
         let directory = folder.as_deref().ok_or(Failure::Input("This bot needs a workspace folder for attachments."))?;
         Some(task_files::stage_launch_files(directory, &files)?)
     };
-    let task = runtime_task(&body.task, body.turn_reference.as_deref())?;
+    let text = match (&w.vault, &vault_owner) {
+        (Some(vault), Some(bot)) if person_launch => vault.chat_prompt(bot, &body.task),
+        _ => body.task.clone(),
+    };
+    let task = runtime_task(&text, body.turn_reference.as_deref())?;
     let first_task = staged.as_ref().map(|(_, suffix)| format!("{task}{suffix}"));
     let dynamic_note = if body.warm {
         None
@@ -3082,6 +3086,16 @@ fn validate_turn_reference(reference: &str) -> Result<(), Failure> {
     }
 }
 
+fn chat_prompt(w: &Workspace, agent: &core::Terminal, text: &str) -> Result<String, ApiError> {
+    if let (Some(vault), Some(key)) = (&w.vault, agent.launch_key())
+        && secret_mask::mask(text) != text
+        && let bots::Who::Bot(bot) = bots::of_launch(&*w.history.db()?, key).map_err(StoreError::from)?
+    {
+        return Ok(vault.chat_prompt(&bot.id, text));
+    }
+    Ok(text.to_owned())
+}
+
 /// The provider must see the reference to match an in-progress turn. Keep the journal's task text verbatim.
 fn runtime_task(text: &str, reference: Option<&str>) -> Result<String, Failure> {
     match reference {
@@ -3339,7 +3353,8 @@ async fn steer_turn(w: Workspace, (address, created): (String, u64), body: Steer
     let key = agent.launch_key().ok_or(ApiError::Conflict("No steerable session."))?;
     validate_steer_target(&w, &agent, &hello.core.id, key, body.expected_human_task)?;
     let reviewed = bot_agent_settings::delivery(&w, &agent, Some(&hello.core.id), None)?;
-    let text = stage_message(&w, &agent, &hello.core.id, &body.text, &files).await?;
+    let text = chat_prompt(&w, &agent, &body.text)?;
+    let text = stage_message(&w, &agent, &hello.core.id, &text, &files).await?;
     core::validate_task(&text)?;
     let is_codex = if reviewed.is_none() {
         let templates = w.core.templates().await.unwrap_or_default();
@@ -3630,7 +3645,8 @@ async fn send_message_inner(
         None
     };
     bot_agent_settings::delivery(&w, &agent, Some(&hello.core.id), None)?;
-    let task = runtime_task(&body.text, body.turn_reference.as_deref())?;
+    let text = chat_prompt(&w, &agent, &body.text)?;
+    let task = runtime_task(&text, body.turn_reference.as_deref())?;
     const INTRO: &str = "The user is replying to this excerpt from your earlier message (a JSON string for context):";
     let base = quote
         .as_ref()
@@ -3647,7 +3663,7 @@ async fn send_message_inner(
         ))
         .filter(|instruction| base.len() + instruction.len() + 32 <= core::MAX_TASK_BYTES);
     core::validate_task(&base)?;
-    // A token the person pasted is typed to the agent for this turn, but kept out of the saved history.
+    // Keep both the raw value and any temporary Vault reference out of history.
     let attempt = w.history.start_message(
         &hello.core.id,
         &agent,
