@@ -45,6 +45,15 @@ pub enum Failure {
     Input(&'static str),
 }
 
+impl Failure {
+    /// Core checks for quiet PTY output before it starts typing. Other
+    /// "unavailable" errors can occur after input has already been written.
+    pub(crate) fn output_unsettled(&self) -> bool {
+        matches!(self, Self::Rejected(kind, message)
+            if kind == "unavailable" && message.ends_with("is still starting: its output has not settled"))
+    }
+}
+
 #[derive(Deserialize)]
 pub struct Identity {
     pub id: String,
@@ -842,16 +851,14 @@ impl Core {
             params["parent"] = helper.parent.into();
             params["no_notify"] = true.into();
         }
-        // Without a folder, Core starts the agent in its own working directory.
-        if let Some(cwd) = env
-            .helper
-            .as_ref()
-            .and_then(|helper| helper.cwd)
-            .or(env.workspace)
-        {
-            params["cwd"] = cwd.into();
-        } else if let Some(cwd) = agent_cwd().map_err(|_| Failure::Input(AGENT_CWD_ERROR))? {
-            params["cwd"] = cwd.into();
+        // Check the composer against the same directory we give Core, including
+        // the default for helpers launched without --here or a worktree.
+        let cwd = match env.helper.as_ref().and_then(|h| h.cwd).or(env.workspace) {
+            Some(path) => Some(path.to_owned()),
+            None => agent_cwd().map_err(|_| Failure::Input(AGENT_CWD_ERROR))?,
+        };
+        if let Some(path) = &cwd {
+            params["cwd"] = json!(path);
         }
         let method = if let Some(role) = &reviewed {
             if !env.review_every_tool || env.auto_mode {
@@ -899,7 +906,7 @@ impl Core {
             {
                 return Err(Failure::Uncertain);
             }
-            self.deliver_codex_helper(&mut terminal, &task, env.helper.as_ref().and_then(|h| h.cwd)).await;
+            self.deliver_codex_helper(&mut terminal, &task, cwd.as_deref()).await;
             return Ok(terminal);
         }
         // Pinned non-Codex review helpers (Antigravity, Claude) launch with a verified
@@ -1008,6 +1015,12 @@ impl Core {
             }
             if idle && let Some(welcome) = settled.take() {
                 let mut result = self.send_terminal(terminal, task, Some("idle")).await;
+                // Identical frames can hide ongoing PTY writes during startup.
+                // Core refused before typing, so collect two fresh frames and
+                // recheck the launch under the original readiness deadline.
+                if result.as_ref().is_err_and(Failure::output_unsettled) {
+                    continue;
+                }
                 // A disconnected RPC may still be in flight. Never replay a
                 // lost receipt or type through a blocked/auth dialog.
                 let retry = match &result {
@@ -2734,6 +2747,84 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn codex_helper_rechecks_startup_after_core_refuses_before_typing() {
+        let cwd = "/Users/example/swarmhub-agents";
+        let compact = CODEX_COMPACT.replace("/path/to/repo", cwd);
+        let welcome = CODEX_WELCOME
+            .replace(".local/state/swarmhub-herdr/reviews/review-1234", "swarmhub-agents\n  permissions: YOLO mode")
+            .replace(".local/state/swarmhub-herdr/reviews/review-\n  1234", "swarmhub-agents");
+        for mode in ["ready", "blocked", "replaced", "advanced", "timeout"] {
+            let mut initial = terminal("idle", 0);
+            initial["template"] = json!("swarmhub-codex");
+            initial["labels"][LAUNCH_LABEL] = json!("helper-key");
+            initial["status"]["app"] = json!("codex");
+            let mut agent: Terminal = serde_json::from_value(initial.clone()).unwrap();
+            let (connect, mut connections) = mpsc::unbounded_channel::<UnixStream>();
+            let (compact, welcome) = (compact.clone(), welcome.clone());
+            let server = tokio::spawn(async move {
+                let mut sends = 0;
+                let mut reads = 0;
+                while let Some(stream) = connections.recv().await {
+                    let mut stream = BufReader::new(stream);
+                    let mut line = String::new();
+                    stream.read_line(&mut line).await.unwrap();
+                    let call: Value = serde_json::from_str(&line).unwrap();
+                    let mut reply = json!({"jsonrpc":"2.0","id":1});
+                    match call["method"].as_str().unwrap() {
+                        "terminal.read" => {
+                            reads += 1;
+                            let text = if sends == 0 { &compact } else { &welcome };
+                            reply["result"] = json!({"text":text,"complete":true});
+                        }
+                        "terminal.get" => {
+                            if sends > 0 {
+                                match mode {
+                                    "blocked" => initial["status"]["state"] = json!("blocked"),
+                                    "replaced" => initial["labels"][LAUNCH_LABEL] = json!("other"),
+                                    "advanced" => initial["turn"] = json!(1),
+                                    _ => {}
+                                }
+                            }
+                            reply["result"] = initial.clone();
+                        }
+                        "terminal.send" => {
+                            assert_eq!(reads, 2, "each attempt needs two fresh frames");
+                            reads = 0;
+                            assert_eq!(call["params"], json!({"terminal":"t7","if":"idle","text":PROMPT}));
+                            sends += 1;
+                            assert!(sends <= 15, "startup deadline must not reset");
+                            if sends <= 2 || mode == "timeout" {
+                                sleep(Duration::from_secs(5)).await;
+                                reply["error"] = json!({
+                                    "message":"t7 is still starting: its output has not settled",
+                                    "data":{"kind":"unavailable"}
+                                });
+                            } else {
+                                reply["result"] = json!({"turn":0,"started":true});
+                            }
+                        }
+                        other => panic!("unexpected RPC {other}"),
+                    }
+                    stream.get_mut().write_all(format!("{reply}\n").as_bytes()).await.unwrap();
+                }
+                sends
+            });
+            CONNECTIONS.scope(connect, Core(PathBuf::new()).deliver_codex_helper(&mut agent, PROMPT, Some(cwd))).await;
+            let sends = server.await.unwrap();
+            match mode {
+                "ready" => assert_eq!(sends, 3),
+                "timeout" => assert!(sends > 2),
+                _ => assert_eq!(sends, 1),
+            }
+            assert_eq!(agent.first_message.map(|m| m.sent), match mode {
+                "ready" => Some(true),
+                "advanced" => None,
+                _ => Some(false),
+            }, "{mode}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn unavailable_initial_send_retries_untouched_yolo_welcome_and_leaves_changed_unconfirmed() {
         let cwd = "/Users/konradsierzputowski/swarmhub-agents/a655821c-871e-49ea-b5d4-436118da864f/swarmhub";
         let yolo_welcome = "
@@ -2804,6 +2895,7 @@ mod tests {
         let server = tokio::spawn(async move {
             let mut agent = terminal("idle", 0);
             agent["template"] = json!("swarmhub-codex");
+            let mut reads = 0;
             let mut sends = 0;
             while let Some(stream) = connections.recv().await {
                 let mut stream = BufReader::new(stream);
@@ -2813,15 +2905,25 @@ mod tests {
                 let result = match call["method"].as_str().unwrap() {
                     "terminal.run" => {
                         assert_eq!(call["params"]["argv"], json!(["swarmhub-codex"]));
+                        assert_eq!(call["params"]["cwd"], "/Users/example/project");
                         agent["labels"] = call["params"]["labels"].clone();
                         agent.clone()
                     }
                     "terminal.get" => agent.clone(),
-                    "terminal.read" => json!({"text": CODEX_WELCOME
-                        .replace(".local/state/swarmhub-herdr/reviews/review-1234", "project")
-                        .replace(".local/state/swarmhub-herdr/reviews/review-\n  1234", "project")
-                        .replace("GPT-6.3-Astra", "GPT-6.2-Sol"), "complete":true}),
+                    "terminal.read" => {
+                        reads += 1;
+                        let screen = match reads {
+                            1 | 2 => CODEX_EMPTY_PROMPT.to_owned(),
+                            3 | 4 => CODEX_COMPACT.to_owned(), // wrong directory
+                            _ => CODEX_WELCOME
+                                .replace(".local/state/swarmhub-herdr/reviews/review-1234", "project")
+                                .replace(".local/state/swarmhub-herdr/reviews/review-\n  1234", "project")
+                                .replace("GPT-6.3-Astra", "GPT-6.2-Sol"),
+                        };
+                        json!({"text":screen,"complete":true})
+                    }
                     "terminal.send" => {
+                        assert_eq!(reads, 6, "wait for the actual launch folder");
                         sends += 1;
                         assert_eq!(call["params"], json!({"terminal":"t7","if":"idle","text":PROMPT}));
                         json!({"started":true})
@@ -2839,8 +2941,8 @@ mod tests {
                 auto_mode: false, review_every_tool: false, key: "fixture", journal: "/fixture/journal",
                 approval_socket: "/fixture/socket", vault_session: None,
                 model: None, effort: None, results: None, opencode_first_task: None,
-                helper: Some(HelperOf { parent: "t1", cwd: Some("/Users/example/project") }),
-                workspace: None,
+                helper: Some(HelperOf { parent: "t1", cwd: None }),
+                workspace: Some("/Users/example/project"),
             })).await.unwrap();
         assert_eq!(server.await.unwrap(), 1);
         assert!(agent.first_message.unwrap().sent);

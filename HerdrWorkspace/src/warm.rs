@@ -131,8 +131,6 @@ const IDLE_MOST: u64 = 7 * 24 * 60;
 const SWEEP: Duration = Duration::from_secs(60);
 const LOOK: Duration = Duration::from_millis(200);
 pub(crate) const SLEEPING: &str = "This bot is sleeping until woken.";
-/// Core's answer while a young program's screen is still changing. Nothing was typed.
-const SETTLING: &str = "is still starting: its output has not settled";
 
 /// One warm delivery or one sweep per launch at a time: two first tasks must not both carry the instructions,
 /// and an agent must not be ended while its first task is on the way.
@@ -760,9 +758,8 @@ async fn send_prompt(
                 }
                 return outcome;
             }
-            Err(Failure::Rejected(kind, message))
-                if kind == "unavailable"
-                    && message.ends_with(SETTLING)
+            Err(error)
+                if error.output_unsettled()
                     && settling_until.is_some_and(|until| Instant::now() < until) =>
             {
                 sleep(LOOK).await;
