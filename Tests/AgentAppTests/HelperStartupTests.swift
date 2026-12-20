@@ -81,3 +81,116 @@ import Testing
     await history.value
     #expect(store.herdrHelpers[bot.id]?.inChat.count == 7)
 }
+
+@MainActor
+private struct ArchiveFixture {
+    let bot = Bot(name: "Ada", backend: .herdr)
+    let loader = AppStore.HelperArchiveLoader()
+    let hasArchive = LockedValue(true)
+    let server: HerdrServer
+    let http: (host: String, session: URLSession)
+
+    init(stallFirstRequest: Bool) {
+        let name = bot.herdrAgentName, hasArchive = hasArchive
+        let stall = LockedValue(stallFirstRequest)
+        http = MockHTTPProtocol.serve { request in
+            let parent: [String: Any] = ["address": "old", "created_ms": 1]
+            switch request.url?.path {
+            case "/api/workspace":
+                let archive: [String: Any] = ["agent": name, "core": "c", "session": parent, "revision": 42]
+                return (200, ["core": "c", "agents": [], "templates": [], "helper_session_parents": [],
+                              "archived_helper_parents": hasArchive.current ? [archive] : []] as [String: Any])
+            case "/api/agents/old/1/helpers":
+                if stall.swap(false) { return (200, MockHTTPProtocol.PendingResponse()) }
+                let body: [String: Any] = ["core": "c", "parent": parent, "helpers": [
+                    ["address": "h", "created_ms": 2, "name": "worker", "state": "finished", "answered": true]
+                ]]
+                return (200, MockHTTPProtocol.Later(until: ["/release"], status: 200, body: body))
+            case "/release": return (200, [:])
+            default: return (404, [:])
+            }
+        }
+        server = HerdrServer(id: "archive", name: "Archive", kind: .address, address: "http://\(http.host)")
+    }
+
+    func makeStore() -> AppStore {
+        let store = AppStore(storeURL: temporaryStore(), autoStart: false, keyStore: InMemoryKeyStore(), defaults: isolatedDefaults())
+        store.saveHerdrServer(server, token: "fixture")
+        store.herdrClientSetup = { [session = http.session] in $0.session = session }
+        store.bots = [bot]
+        store.setHerdrServer(server.id, for: bot)
+        return store
+    }
+
+    func waitForRequest(_ count: Int) async throws {
+        try await MockHTTPProtocol.log(http.host).wait { requests in
+            requests.filter { $0.url?.path == "/api/agents/old/1/helpers" }.count == count
+        }
+    }
+
+    func release() async throws {
+        _ = try await http.session.data(from: URL(string: server.address + "/release")!)
+    }
+}
+
+enum ArchiveChange: CaseIterable { case reconfigure, discard, empty }
+
+@MainActor
+@Test(arguments: ArchiveChange.allCases)
+func staleArchiveLoadCannotClearItsReplacement(change: ArchiveChange) async throws {
+    let fixture = ArchiveFixture(stallFirstRequest: true)
+    let store = fixture.makeStore(), loader = fixture.loader, server = fixture.server
+    defer { loader.cancel() }
+    await store.refreshHerdrHelpers(on: server.id, archives: loader)
+    let old = try #require(loader.task)
+    try await fixture.waitForRequest(1)
+
+    switch change {
+    case .reconfigure:
+        var moved = server
+        moved.address += ":8081"
+        store.saveHerdrServer(moved, token: "fixture")
+    case .discard:
+        store.setHerdrToken("", for: server)
+    case .empty:
+        _ = fixture.hasArchive.swap(false)
+    }
+    await store.refreshHerdrHelpers(on: server.id, archives: loader)
+    try #require(old.isCancelled)
+    if change != .reconfigure {
+        #expect(loader.task == nil)
+        #expect(loader.targets.isEmpty)
+        store.setHerdrToken("fixture", for: server)
+        _ = fixture.hasArchive.swap(true)
+        await store.refreshHerdrHelpers(on: server.id, archives: loader)
+    }
+
+    // The old task must finish its defer while the replacement still owns the same parent.
+    let replacement = try #require(loader.task)
+    await old.value
+    try await fixture.waitForRequest(2)
+    #expect(loader.task == replacement)
+    let parent = try #require(loader.targets.keys.first)
+    #expect(store.herdrHelperReads[parent] == nil)
+    try await fixture.release()
+    await replacement.value
+    #expect(store.herdrHelpers[parent]?.helpers.first?.name == "worker")
+    #expect(store.archivedHelperRevisions[parent] == 42)
+    #expect(loader.task == nil)
+}
+
+@MainActor
+@Test func pendingArchiveLoadReleasesStoreBeforeResponse() async throws {
+    let fixture = ArchiveFixture(stallFirstRequest: false)
+    var store: AppStore? = fixture.makeStore()
+    weak var owner = store
+    await store?.refreshHerdrHelpers(on: fixture.server.id, archives: fixture.loader)
+    let task = try #require(fixture.loader.task)
+    defer { task.cancel() }
+    try await fixture.waitForRequest(1)
+    store = nil
+    #expect(owner == nil)
+    try await fixture.release()
+    await task.value
+    #expect(fixture.loader.task == nil)
+}

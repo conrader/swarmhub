@@ -479,7 +479,7 @@ extension AppStore {
             var archives: [String: HelperArchiveLoader] = [:]
             defer {
                 for task in reading.values { task.cancel() }
-                for loader in archives.values { loader.task?.cancel() }
+                for loader in archives.values { loader.cancel() }
             }
             while !Task.isCancelled, let store = self {
                 let servers = store.herdrServers
@@ -487,7 +487,7 @@ extension AppStore {
                 store.expireHerdrHelperRosters(watching: watch, at: clock.now)
                 last = last.filter { watch[$0.key] != nil }
                 for id in archives.keys where watch[id] == nil && reading[id] == nil {
-                    archives.removeValue(forKey: id)?.task?.cancel()
+                    archives.removeValue(forKey: id)?.cancel()
                 }
                 // Who holds each server's browser, for the globe on its avatar (once a minute at most).
                 for server in watch.keys {
@@ -553,13 +553,44 @@ extension AppStore {
     /// The periodic poll owns one history fetch per server. Subsequent rosters can invalidate
     /// individual revisions without cancelling an entire cold-start backlog.
     @MainActor final class HelperArchiveLoader {
-        var task: Task<Void, Never>?
-        var targets: [HerdrHelperParent: HerdrClient.ArchivedHelperParent] = [:]
+        private(set) var task: Task<Void, Never>?
+        private(set) var targets: [HerdrHelperParent: HerdrClient.ArchivedHelperParent] = [:]
+        private(set) var generation: UInt64 = 0
+        private var runningServer: HerdrServer?
+
+        func cancel() {
+            task?.cancel()
+            task = nil
+            runningServer = nil
+            targets = [:]
+        }
+
+        func update(on server: HerdrServer, targets: [HerdrHelperParent: HerdrClient.ArchivedHelperParent], discard: Bool) {
+            if discard || targets.isEmpty || runningServer.map({ !server.matchesAfterAutoPopulate($0) }) == true {
+                cancel()
+            }
+            self.targets = targets
+        }
+
+        func start(on server: HerdrServer, load: @escaping @MainActor (UInt64) async -> Void) {
+            generation += 1
+            runningServer = server
+            task = Task(priority: .utility) { [weak self, generation] in
+                defer {
+                    // Cancellation can finish after a replacement has already started.
+                    if self?.generation == generation {
+                        self?.task = nil
+                        self?.runningServer = nil
+                    }
+                }
+                await load(generation)
+            }
+        }
     }
 
     /// One-off refreshes also await history. The periodic watch keeps polling live sessions independently.
     func refreshHerdrHelpers(on serverID: String, archives loader: HelperArchiveLoader? = nil) async {
-        guard let server = herdrServer(id: serverID) else { return }
+        guard let server = herdrServer(id: serverID) else { loader?.cancel(); return }
         let started = ContinuousClock.now
         let previousPresence = herdrAgentPresence, previousHelpers = herdrHelpers, previousReads = herdrHelperReads
         let client = try? herdrClient(for: server)
@@ -799,25 +830,26 @@ extension AppStore {
         // roster freshness behind those per-session requests.
         publishHelperResults(results, bound: bound, archiveTargets: archiveTargets, previousHelpers: previousHelpers,
                              previousReads: previousReads, found: found, reads: reads)
-        if workspace != nil || discard { loader?.targets = archiveTargets }
+        loader?.update(on: activeServer, targets: archiveTargets, discard: discard)
         if let workspace, let client, !archiveTargets.isEmpty, loader?.task == nil {
             let server = activeServer
             let targets = archiveTargets
-            let load = { @MainActor [self] in
-                let saved = await readArchivedHelpers(targets, previous: previousHelpers, workspace: workspace, client: client)
-                guard !Task.isCancelled, let latest = herdrServer(id: serverID), latest.matchesAfterAutoPopulate(server) else { return }
+            let revisions = archivedHelperRevisions
+            let load = { @MainActor [weak self, weak loader] (generation: UInt64?) in
+                guard self != nil, !Task.isCancelled else { return }
+                let saved = await Self.readArchivedHelpers(targets, previous: previousHelpers, revisions: revisions,
+                                                           workspace: workspace, client: client)
+                guard let self, !Task.isCancelled, loader?.generation == generation,
+                      let latest = herdrServer(id: serverID), latest.matchesAfterAutoPopulate(server) else { return }
                 let stillBound = Set(herdrBots(on: latest).filter { !$0.isReadOnlyArchive }.map(\.id))
                 let valid = saved.filter { loader == nil || loader?.targets[$0.key] == targets[$0.key] }
                 publishHelperResults(valid, bound: stillBound, archiveTargets: targets, previousHelpers: previousHelpers,
                                      previousReads: previousReads, found: herdrHelpers, reads: herdrHelperReads)
             }
             if let loader {
-                loader.task = Task(priority: .utility) {
-                    defer { loader.task = nil }
-                    await load()
-                }
+                loader.start(on: server) { await load($0) }
             } else {
-                await load()
+                await load(nil)
             }
         }
         if let workspace, let client { await collectPromotedReplies(on: activeServer, workspace: workspace, client: client) }
@@ -877,9 +909,10 @@ extension AppStore {
     }
 
     /// Share a few concurrent reads over the existing connection when a Mac first discovers old sessions.
-    private func readArchivedHelpers(_ targets: [HerdrHelperParent: HerdrClient.ArchivedHelperParent],
-                                     previous: [HerdrHelperParent: HerdrClient.Helpers],
-                                     workspace: HerdrClient.Workspace, client: HerdrClient) async -> [HerdrHelperParent: HelperPollResult] {
+    private static func readArchivedHelpers(_ targets: [HerdrHelperParent: HerdrClient.ArchivedHelperParent],
+                                            previous: [HerdrHelperParent: HerdrClient.Helpers],
+                                            revisions: [HerdrHelperParent: Int64],
+                                            workspace: HerdrClient.Workspace, client: HerdrClient) async -> [HerdrHelperParent: HelperPollResult] {
         let liveParents = Set(workspace.agents.filter(\.isLive).compactMap(\.parent))
         // Leave connection slots for the next roster and live listings on HTTP/1.1 tunnels.
         let concurrency = max(1, min(6, client.session.configuration.httpMaximumConnectionsPerHost - 2))
@@ -889,7 +922,7 @@ extension AppStore {
             for (parent, archive) in targets {
                 if Task.isCancelled { break }
                 let hasLiveChildren = archive.core == workspace.core && liveParents.contains(archive.session)
-                if !hasLiveChildren, archivedHelperRevisions[parent] == archive.revision {
+                if !hasLiveChildren, revisions[parent] == archive.revision {
                     if let cached = previous[parent] {
                         if !cached.helpers.contains(where: \.isLive) && !cached.nativeThreads.contains(where: \.isWorking) {
                             results[parent] = .success(cached)
