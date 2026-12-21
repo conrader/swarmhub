@@ -2231,9 +2231,9 @@ async fn deliver_person(w: &Workspace, item: &crate::history::PersonPending) -> 
     if !(durable.is_some() && item.core_id.is_empty()) && hello.core.id != item.core_id {
         return fail("Herdr Core changed before the queued message could be sent.");
     }
-    let agent = if let Some(request) = &durable {
+    let (agent, model_switch_deferred) = if let Some(request) = &durable {
         match request.resolve(w, &hello.core.id, item.task).await {
-            Ok(agent) => agent,
+            Ok(resolved) => (resolved.agent, resolved.model_switch_deferred),
             Err(person_message::Hold::Wait(reason)) => return waiting(&reason),
             Err(person_message::Hold::Failed(reason)) => return fail(reason),
         }
@@ -2241,15 +2241,16 @@ async fn deliver_person(w: &Workspace, item: &crate::history::PersonPending) -> 
         && (item.address.is_empty() || item.created_ms == 0)
     {
         match resolve_bot_agent_for_person(w, &hello.core.id, bot_id).await {
-            Ok(Some(agent)) => agent,
+            Ok(Some(agent)) => (agent, false),
             Ok(None) => return false,
             Err(why) => return fail(&why),
         }
     } else {
         match w.core.agent(&item.address, item.created_ms).await {
-            Ok(agent) if agent.require_live().is_ok() => {
-                crate::dispatch::structured::reconcile_terminal(&w.history, agent)
-            }
+            Ok(agent) if agent.require_live().is_ok() => (
+                crate::dispatch::structured::reconcile_terminal(&w.history, agent),
+                false,
+            ),
             Ok(_) | Err(Failure::Missing) => {
                 return fail("The agent ended before the queued message could be sent.");
             }
@@ -2269,7 +2270,7 @@ async fn deliver_person(w: &Workspace, item: &crate::history::PersonPending) -> 
         if launch.as_deref() != agent.launch_key() {
             return waiting("Waiting for the current bot session.");
         }
-        if let Err(reason) = request.ready(w, &hello.core.id, &agent, item.task).await {
+        if let Err(reason) = request.ready(w, &hello.core.id, &agent, item.task, model_switch_deferred).await {
             return waiting(reason);
         }
     } else if agent.require_live().is_err()
@@ -2309,7 +2310,7 @@ async fn deliver_person(w: &Workspace, item: &crate::history::PersonPending) -> 
         if current.launch_key() != agent.launch_key() {
             return waiting("Waiting for the current launch.");
         }
-        if let Err(reason) = request.ready(w, &hello.core.id, &current, item.task).await {
+        if let Err(reason) = request.ready(w, &hello.core.id, &current, item.task, model_switch_deferred).await {
             return waiting(reason);
         }
     }
@@ -9512,7 +9513,7 @@ Done — finished background check-in.\n\
                     )
                     .unwrap();
                 assert_eq!(
-                    req.ready(&w, "core", &raw_terminal, task).await,
+                    req.ready(&w, "core", &raw_terminal, task, false).await,
                     Err("Waiting for the current task to finish."),
                     "active_logical IS NOT NULL must hold ready() for {}",
                     protocol.name()
@@ -9539,7 +9540,7 @@ Done — finished background check-in.\n\
                     )
                     .unwrap();
                 assert_eq!(
-                    req.ready(&w, "core", &raw_terminal, task).await,
+                    req.ready(&w, "core", &raw_terminal, task, false).await,
                     Ok(()),
                     "idle structured launch with no prior reply must be ready for {}",
                     protocol.name()
@@ -10143,5 +10144,196 @@ Done — finished background check-in.\n\
         assert!(killed.lock().unwrap().is_empty());
 
         core_server.abort();
+    }
+
+    #[tokio::test]
+    async fn human_message_dispatches_immediately_when_model_switch_is_blocked_by_active_helper() {
+        use std::sync::{Arc, Mutex};
+        use serde_json::json;
+
+        let (scratch, history) = testing::journal(&["Alpha"]);
+        let bot = testing::bot(&history, "Alpha");
+        let parent_key = testing::session(&history, "Alpha", "t1");
+        let (helper_launch, helper_key) = history
+            .start_launch("core", "Long helper", "Helper task", None, "{}", "")
+            .unwrap()
+            .unwrap();
+        let helper_term: Terminal = serde_json::from_value(json!({
+            "address": "h1", "created_ms": 42, "name": "Long helper", "state": "live",
+            "template": "codex", "status": {"state": "working"},
+            "labels": {"swarmhub.workspace": "agent", "swarmhub.launch": helper_key}
+        }))
+        .unwrap();
+        history
+            .finish(helper_launch, crate::history::State::Sent, None, Some(&helper_term))
+            .unwrap();
+        {
+            let db = history.db().unwrap();
+            db.execute(
+                "INSERT INTO helpers(launch,parent_key,name,difficulty,template,model)
+                 VALUES(?1,?2,'Long helper','hard','codex','')",
+                params![helper_launch, parent_key],
+            )
+            .unwrap();
+        }
+        let terminals = Arc::new(Mutex::new(vec![
+            json!({
+                "address": "t1", "created_ms": 42, "name": bot.agent_name, "state": "live",
+                "template": "antigravity", "status": {"state": "idle"},
+                "labels": {"swarmhub.workspace": "agent", "swarmhub.launch": parent_key}
+            }),
+            json!({
+                "address": "h1", "created_ms": 42, "name": "Long helper", "state": "live",
+                "template": "codex", "status": {"state": "working"},
+                "labels": {"swarmhub.workspace": "agent", "swarmhub.launch": helper_key}
+            }),
+        ]));
+        let killed = Arc::new(Mutex::new(Vec::new()));
+        let sends = Arc::new(Mutex::new(Vec::new()));
+        let socket = scratch.path().join("human-first-helper-switch.sock");
+        let server = spawn_mock_error_core(socket.clone(), terminals.clone(), killed.clone(), sends.clone());
+        let w = test_workspace(&history, socket);
+
+        let submit = |id: &str| {
+            crate::bot_messages::admit(
+                &history,
+                &bot.id,
+                serde_json::from_value(json!({
+                    "text": id,
+                    "client_message_id": id,
+                    "requested_template": "codex",
+                    "requested_model": "@provider-default"
+                }))
+                .unwrap(),
+                &[],
+            )
+            .unwrap()
+        };
+        let head = || crate::History::pending_person_messages(&history.db().unwrap()).unwrap().remove(0);
+
+        // 1. Live parent is idle while a helper is working and a model switch to codex is pending.
+        //    Human-first: message MUST dispatch immediately on the live session instead of waiting on the helper.
+        let first = submit("first-while-helper-runs");
+        assert_eq!(head().task, first);
+        assert!(
+            deliver_person(&w, &head()).await,
+            "human message must not starve behind a model switch blocked by an active helper"
+        );
+        assert!(killed.lock().unwrap().is_empty(), "live session with active helper must not be killed");
+        {
+            let sent = sends.lock().unwrap();
+            assert_eq!(sent.len(), 1);
+            assert!(sent[0]["text"].as_str().unwrap().contains("first-while-helper-runs"));
+        }
+        assert!(crate::History::pending_person_messages(&history.db().unwrap()).unwrap().is_empty());
+
+        // 2. Once the helper finishes, the next human message cleanly retires t1 to complete the model switch.
+        terminals.lock().unwrap()[1]["status"]["state"] = json!("done");
+        let second = submit("second-after-helper-done");
+        assert_eq!(head().task, second);
+        assert!(!deliver_person(&w, &head()).await);
+        assert_eq!(*killed.lock().unwrap(), vec!["t1"]);
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn human_message_still_waits_for_approval_and_active_turn_during_model_switch_with_helper() {
+        use std::sync::{Arc, Mutex};
+        use serde_json::json;
+
+        let (scratch, history) = testing::journal(&["Alpha"]);
+        let bot = testing::bot(&history, "Alpha");
+        let parent_key = testing::session(&history, "Alpha", "t1");
+        let (helper_launch, helper_key) = history
+            .start_launch("core", "Long helper", "Helper task", None, "{}", "")
+            .unwrap()
+            .unwrap();
+        let helper_term: Terminal = serde_json::from_value(json!({
+            "address": "h1", "created_ms": 42, "name": "Long helper", "state": "live",
+            "template": "codex", "status": {"state": "working"},
+            "labels": {"swarmhub.workspace": "agent", "swarmhub.launch": helper_key}
+        }))
+        .unwrap();
+        history
+            .finish(helper_launch, crate::history::State::Sent, None, Some(&helper_term))
+            .unwrap();
+        {
+            let db = history.db().unwrap();
+            db.execute(
+                "INSERT INTO helpers(launch,parent_key,name,difficulty,template,model)
+                 VALUES(?1,?2,'Long helper','hard','codex','')",
+                params![helper_launch, parent_key],
+            )
+            .unwrap();
+        }
+        let terminals = Arc::new(Mutex::new(vec![
+            json!({
+                "address": "t1", "created_ms": 42, "name": bot.agent_name, "state": "live",
+                "template": "antigravity", "status": {"state": "blocked"},
+                "labels": {"swarmhub.workspace": "agent", "swarmhub.launch": parent_key}
+            }),
+            json!({
+                "address": "h1", "created_ms": 42, "name": "Long helper", "state": "live",
+                "template": "codex", "status": {"state": "working"},
+                "labels": {"swarmhub.workspace": "agent", "swarmhub.launch": helper_key}
+            }),
+        ]));
+        let killed = Arc::new(Mutex::new(Vec::new()));
+        let sends = Arc::new(Mutex::new(Vec::new()));
+        let socket = scratch.path().join("human-first-approval-and-turn.sock");
+        let server = spawn_mock_error_core(socket.clone(), terminals.clone(), killed.clone(), sends.clone());
+        let w = test_workspace(&history, socket);
+
+        let task = crate::bot_messages::admit(
+            &history,
+            &bot.id,
+            serde_json::from_value(json!({
+                "text": "urgent",
+                "client_message_id": "urgent-1",
+                "requested_template": "codex"
+            }))
+            .unwrap(),
+            &[],
+        )
+        .unwrap();
+        let head = || crate::History::pending_person_messages(&history.db().unwrap()).unwrap().remove(0);
+
+        // 1. Blocked on approval + busy helper: MUST wait for approval (never bypass approval).
+        assert!(!deliver_person(&w, &head()).await);
+        assert!(killed.lock().unwrap().is_empty());
+        assert!(sends.lock().unwrap().is_empty());
+        let detail: String = history
+            .db()
+            .unwrap()
+            .query_row("SELECT detail FROM journal WHERE id=?1", [task], |r| r.get(0))
+            .unwrap();
+        assert!(detail.contains("approval"), "expected approval wait, got: {detail}");
+
+        // 2. Actively working turn + busy helper: MUST wait for active turn to finish (and nudge it).
+        terminals.lock().unwrap()[0]["status"]["state"] = json!("working");
+        assert!(!deliver_person(&w, &head()).await);
+        assert!(killed.lock().unwrap().is_empty());
+        {
+            let mut sent = sends.lock().unwrap();
+            assert_eq!(sent.len(), 1);
+            assert_eq!(sent[0]["if"], "working");
+            sent.clear();
+        }
+        let detail: String = history
+            .db()
+            .unwrap()
+            .query_row("SELECT detail FROM journal WHERE id=?1", [task], |r| r.get(0))
+            .unwrap();
+        assert_eq!(detail, "Model switch waiting for the current turn to finish.");
+
+        // 3. Active turn finishes (idle) while helper is STILL working: MUST dispatch immediately!
+        terminals.lock().unwrap()[0]["status"]["state"] = json!("idle");
+        assert!(deliver_person(&w, &head()).await);
+        assert!(killed.lock().unwrap().is_empty());
+        assert_eq!(sends.lock().unwrap().len(), 1);
+        assert!(sends.lock().unwrap()[0]["text"].as_str().unwrap().contains("urgent"));
+
+        server.abort();
     }
 }

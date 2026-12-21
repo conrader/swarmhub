@@ -4452,22 +4452,55 @@ async fn rollover_idle(w: &Workspace, agent: &core::Terminal) -> bool {
     }
 }
 
-fn check_rollover(w: &Workspace, core: &str, agents: &[core::Terminal], agent: &core::Terminal, key: &str) -> Result<(), ApiError> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RolloverBlocker {
+    /// One or more live child helpers of this launch are still working/running.
+    HelpersBusy,
+    /// The launch itself has a pending approval waiting for a human decision.
+    ApprovalPending,
+    /// The launch itself has a pending task delivery in the journal.
+    DeliveryPending,
+}
+
+fn rollover_blocker(
+    w: &Workspace,
+    core: &str,
+    agents: &[core::Terminal],
+    agent: &core::Terminal,
+    key: &str,
+) -> Result<Option<RolloverBlocker>, ApiError> {
+    if w.approvals.waits_on(key)? {
+        return Ok(Some(RolloverBlocker::ApprovalPending));
+    }
+    let pending: bool = w.history.db()?.query_row(
+        "SELECT EXISTS(SELECT 1 FROM journal WHERE core_id=? AND address=? AND created_ms=? AND kind='task' AND state='pending')",
+        rusqlite::params![core, agent.address, agent.created_ms], |row| row.get(0)
+    ).map_err(StoreError::from)?;
+    if pending {
+        return Ok(Some(RolloverBlocker::DeliveryPending));
+    }
     let parents = helpers::parents(&w.history, core, agents)?;
     let helper_busy = agents.iter().filter(|a| a.state == "live").any(|a| {
         a.launch_key().and_then(|key| parents.get(key)).and_then(Option::as_ref)
             .is_some_and(|p| p.address == agent.address && p.created_ms == agent.created_ms)
             && !a.status.as_ref().is_some_and(|s| matches!(s.state.as_str(), "idle" | "done"))
     });
-    if helper_busy || w.approvals.waits_on(key)? {
-        return Err(ApiError::Conflict("The existing session is busy or waiting for a decision."));
+    if helper_busy {
+        return Ok(Some(RolloverBlocker::HelpersBusy));
     }
-    let pending: bool = w.history.db()?.query_row(
-        "SELECT EXISTS(SELECT 1 FROM journal WHERE core_id=? AND address=? AND created_ms=? AND kind='task' AND state='pending')",
-        rusqlite::params![core, agent.address, agent.created_ms], |row| row.get(0)
-    ).map_err(StoreError::from)?;
-    if pending { return Err(ApiError::Conflict("The existing session has a pending delivery.")); }
-    Ok(())
+    Ok(None)
+}
+
+fn check_rollover(w: &Workspace, core: &str, agents: &[core::Terminal], agent: &core::Terminal, key: &str) -> Result<(), ApiError> {
+    match rollover_blocker(w, core, agents, agent, key)? {
+        None => Ok(()),
+        Some(RolloverBlocker::ApprovalPending | RolloverBlocker::HelpersBusy) => {
+            Err(ApiError::Conflict("The existing session is busy or waiting for a decision."))
+        }
+        Some(RolloverBlocker::DeliveryPending) => {
+            Err(ApiError::Conflict("The existing session has a pending delivery."))
+        }
+    }
 }
 
 /// What `/end` was asked: `{"relaunch": true}` ends the session only to start a fresh one (the app's Restart).

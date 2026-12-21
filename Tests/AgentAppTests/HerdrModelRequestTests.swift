@@ -316,17 +316,12 @@ private final class ModelBridge: @unchecked Sendable {
 
         let client = try store.herdrClient(for: server)
         for bot in [jarvis, legal] {
-            await #expect(throws: HerdrClient.Failure.notDelivered("The existing session is busy. The saved choice will apply at a safe launch.")) {
-                _ = try await store.prepareDirectModel(bot: bot, server: server, template: codex.name, model: "gpt-6.2-sol", in: client.workspace())
-            }
-            do {
-                _ = try await HerdrClient.$queueWhenBusy.withValue(true) {
-                    try await store.prepareDirectModel(bot: bot, server: server, template: codex.name, model: "gpt-6.2-sol", in: client.workspace())
-                }
-                Issue.record("A direct message must wait for the helper before switching models")
-            } catch let busy as HerdrClient.BusySession {
-                #expect(busy.waitingForModelSwitch && busy.core == "c")
-                #expect(busy.ref == (bot === jarvis ? parent : legalParent))
+            // Human-first: an idle parent with active or unanswered helpers must NOT block direct
+            // human messages behind the pending model switch. The switch stays pending and the live
+            // session stays alive so helpers are not disrupted.
+            _ = try await store.prepareDirectModel(bot: bot, server: server, template: codex.name, model: "gpt-6.2-sol", in: client.workspace())
+            _ = try await HerdrClient.$queueWhenBusy.withValue(true) {
+                try await store.prepareDirectModel(bot: bot, server: server, template: codex.name, model: "gpt-6.2-sol", in: client.workspace())
             }
             #expect(store.modelSwitchPending(bot) && store.herdrCarryOver(for: bot)?.old != nil)
         }

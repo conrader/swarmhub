@@ -186,11 +186,19 @@ extension AppStore {
                             }
                             return HerdrClient.Failure.notDelivered(reason)
                         }
-                        guard try await readyForModelSwitch(bot, agent: active, workspace: live, client: client) else {
+                        guard active.isIdleForRollover else {
                             throw deferred("The existing session is busy. The saved choice will apply at a safe launch.")
                         }
                         guard try await client.approvals(for: name).isEmpty else {
                             throw deferred("Review the existing session’s approval before switching.")
+                        }
+                        guard try await readyForModelSwitch(bot, agent: active, workspace: live, client: client) else {
+                            // Human-first: the live session itself is idle with no pending approval,
+                            // and only background helpers prevent safe session retirement. Defer the
+                            // model switch (keeping modelSwitchPending and carry-over armed) so the
+                            // person's message dispatches immediately on the live session.
+                            try checkChoice()
+                            return [grokHandoffSource(for: bot), herdrCarrySource(for: bot)].compactMap { $0 }
                         }
                     }
                     try checkChoice()

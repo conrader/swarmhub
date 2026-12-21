@@ -16,6 +16,14 @@ pub(super) enum Hold {
     Failed(&'static str),
 }
 
+pub(super) struct Resolved {
+    pub(super) agent: Terminal,
+    /// True when a pending model/template switch was deferred because the live
+    /// session is idle and ready for a human turn while background helpers are
+    /// still running (human-first: never block human chat behind helper work).
+    pub(super) model_switch_deferred: bool,
+}
+
 fn hold(reason: &str) -> Hold {
     Hold::Wait(reason.to_owned())
 }
@@ -151,7 +159,7 @@ impl Request {
         w: &Workspace,
         core: &str,
         task: i64,
-    ) -> Result<Terminal, Hold> {
+    ) -> Result<Resolved, Hold> {
         let bot = self.current(w, task)?;
         let mut agents = w
             .core
@@ -165,9 +173,13 @@ impl Request {
             CompletionLaunch::Absent => {
                 let bot = self.current(w, task)?;
                 self.begin_effects(w, task)?;
-                start_configured(w, &bot, None, true)
+                let agent = start_configured(w, &bot, None, true)
                     .await
-                    .map_err(|e| hold(&format!("Waiting to start the bot. {e}")))
+                    .map_err(|e| hold(&format!("Waiting to start the bot. {e}")))?;
+                Ok(Resolved {
+                    agent,
+                    model_switch_deferred: false,
+                })
             }
             CompletionLaunch::Current(i) => {
                 let agent = crate::dispatch::structured::reconcile_terminal(
@@ -226,18 +238,30 @@ impl Request {
                             .as_deref()
                             .is_some_and(|actual| actual != effective_bot.template);
                     if !configured_mismatch {
-                        return Ok(agent);
+                        return Ok(Resolved {
+                            agent,
+                            model_switch_deferred: false,
+                        });
                     }
                     let Ok(templates) = w.core.templates().await else {
-                        return Ok(agent);
+                        return Ok(Resolved {
+                            agent,
+                            model_switch_deferred: false,
+                        });
                     };
                     let catalog = crate::runtimes::Catalog::load(w.history.file());
                     let Some(resolved) = super::bot_template(&effective_bot, &templates, &catalog)
                     else {
-                        return Ok(agent);
+                        return Ok(Resolved {
+                            agent,
+                            model_switch_deferred: false,
+                        });
                     };
                     if agent.template.as_deref() == Some(resolved.name.as_str()) {
-                        return Ok(agent);
+                        return Ok(Resolved {
+                            agent,
+                            model_switch_deferred: false,
+                        });
                     }
                     templates
                 } else {
@@ -285,13 +309,42 @@ impl Request {
                             .is_none_or(|actual| actual == target.name)
                 };
                 let live_matches = template_matches && self.matches_model(w, live)?;
-                if live_matches
-                    || !crate::rollover_idle(w, live).await
-                    || crate::check_rollover(w, core, &agents, live, key).is_err()
-                {
+                if live_matches {
+                    return Ok(Resolved {
+                        agent: live.clone(),
+                        model_switch_deferred: false,
+                    });
+                }
+                if !crate::rollover_idle(w, live).await {
                     return Err(hold(
-                        "Model switch waiting for work, helpers or approvals to finish.",
+                        "Model switch waiting for the current turn to finish.",
                     ));
+                }
+                match crate::rollover_blocker(w, core, &agents, live, key) {
+                    Ok(None) => {}
+                    Ok(Some(crate::RolloverBlocker::HelpersBusy)) if self.fallback.is_none() => {
+                        // Human-first: the live session itself is idle with no pending approval
+                        // or delivery. Defer the model switch instead of holding the human's
+                        // message behind long-running background helpers.
+                        return Ok(Resolved {
+                            agent: live.clone(),
+                            model_switch_deferred: true,
+                        });
+                    }
+                    Ok(Some(crate::RolloverBlocker::HelpersBusy)) => {
+                        return Err(hold("Model switch waiting for helpers to finish."));
+                    }
+                    Ok(Some(crate::RolloverBlocker::ApprovalPending)) => {
+                        return Err(hold("Waiting for approval or a terminal decision."));
+                    }
+                    Ok(Some(crate::RolloverBlocker::DeliveryPending)) => {
+                        return Err(hold("Model switch waiting for pending delivery to finish."));
+                    }
+                    Err(_) => {
+                        return Err(hold(
+                            "Model switch waiting for work or approvals to finish.",
+                        ));
+                    }
                 }
                 let current_bot = self.current(w, task)?;
                 self.begin_effects(w, task)?;
@@ -312,12 +365,13 @@ impl Request {
         _core: &str,
         agent: &Terminal,
         task: i64,
+        allow_model_mismatch: bool,
     ) -> Result<(), &'static str> {
         let reconciled = crate::dispatch::structured::reconcile_terminal(&w.history, agent.clone());
         let agent = &reconciled;
         self.current(w, task)
             .map_err(|_| "Waiting for the bot to be available.")?;
-        if !self.matches(w, agent).unwrap_or(false) {
+        if !allow_model_mismatch && !self.matches(w, agent).unwrap_or(false) {
             return Err("Waiting for the selected model.");
         }
         if agent.require_live().is_err() {
