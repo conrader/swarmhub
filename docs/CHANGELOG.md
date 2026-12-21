@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.8.251 (build 285)
+
+- Faster mobile and API responsiveness with change-gated shared `/api/bots/events` SSE snapshots, cached `agents_by_bot` lookups, batched `/api/bots/history` queries, a read-only chat SSE connect fast path, and gzip compression for JSON responses.
+- Fixes mid-turn steer messages hijacking reply links and receipts or triggering false unanswered-message reminders.
+- Shares the Browser Box H.264 stack via `SwarmHubCore` alongside iOS 0.8.251 (build 21, TestFlight) updates: Browser Box Watch & Take Over, tappable image, streaming video, and HTML file links, accurate transport error banners, stale-socket retry, and lower foreground request fan-out.
+- Pairs with workspace server 0.2.155.
+
 ## 0.8.250 (build 284)
 
 - Switches a bot's model immediately when you send a message even if background helpers are running, without interrupting those helpers.
