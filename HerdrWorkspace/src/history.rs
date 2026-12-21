@@ -10,7 +10,10 @@ use std::{
     fs::{self, DirBuilder, File, OpenOptions},
     os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicI64, Ordering},
+    },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -23,12 +26,15 @@ struct Store {
     // SQLite data_version values are comparable only on the same connection.
     revision_reader: Mutex<Connection>,
     helper_views: crate::helpers::ViewCache,
+    bots_cache: crate::bots::BotsCache,
     read_slots: Arc<tokio::sync::Semaphore>,
     admission_slots: Arc<tokio::sync::Semaphore>,
     file: PathBuf,
     _lock: File,
     /// Counts the times `watch_changes` saw the journal move, for the event streams (`events`).
     changed: tokio::sync::watch::Sender<u64>,
+    watching_changes: AtomicBool,
+    last_seen_sig: AtomicI64,
     note_vectors: crate::project_notes::VectorCache,
 }
 
@@ -352,16 +358,23 @@ impl History {
             "UPDATE approvals SET state='terminal',resolved_ms=?1 WHERE state='pending'",
             [now()],
         )?;
+        let revision_reader = open_reader(&file)?;
+        let initial_sig: i64 = revision_reader
+            .query_row("PRAGMA data_version", [], |row| row.get(0))
+            .unwrap_or(0);
         Ok(Self(Arc::new(Store {
             db: Mutex::new(db),
             readers: Mutex::default(),
-            revision_reader: Mutex::new(open_reader(&file)?),
+            revision_reader: Mutex::new(revision_reader),
             helper_views: Default::default(),
+            bots_cache: Default::default(),
             read_slots: Arc::new(tokio::sync::Semaphore::new(CACHED_READERS)),
             admission_slots: Arc::new(tokio::sync::Semaphore::new(2)),
             file,
             _lock: lock,
             changed: tokio::sync::watch::Sender::new(0),
+            watching_changes: AtomicBool::new(false),
+            last_seen_sig: AtomicI64::new(initial_sig),
             note_vectors: crate::project_notes::VectorCache::default(),
         })))
     }
@@ -375,8 +388,17 @@ impl History {
         &self.0.helper_views
     }
 
+    pub(crate) fn bots_cache(&self) -> &crate::bots::BotsCache {
+        &self.0.bots_cache
+    }
+
     /// Changes shortly after anything was written to the journal, once `watch_changes` runs.
     pub(crate) fn changes(&self) -> tokio::sync::watch::Receiver<u64> {
+        if self.0.changed.receiver_count() == 0
+            && let Ok(sig) = self.signature()
+        {
+            self.0.last_seen_sig.store(sig, Ordering::Release);
+        }
         self.0.changed.subscribe()
     }
 
@@ -387,31 +409,58 @@ impl History {
             .send_modify(|count| *count = count.wrapping_add(1));
     }
 
-    /// Tells `changes` when the journal moved. It reads two counters and no rows, and only while someone listens.
-    pub(crate) fn watch_changes(&self) {
-        pending_replies::start(self.file().to_owned());
-        let history = self.clone();
+    /// Starts the lightweight `PRAGMA data_version` watcher task at most once per `History`
+    /// (holding a weak reference so isolated test stores are not kept alive after drop).
+    pub(crate) fn ensure_watching_changes(&self) {
+        if tokio::runtime::Handle::try_current().is_err() {
+            return;
+        }
+        if self
+            .0
+            .watching_changes
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        if let Ok(sig) = self.signature() {
+            self.0.last_seen_sig.store(sig, Ordering::Release);
+        }
+        let weak = Arc::downgrade(&self.0);
         tokio::spawn(async move {
-            let mut seen = None;
             let mut tick = tokio::time::interval(WATCH_EVERY);
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
                 tick.tick().await;
-                if history.0.changed.receiver_count() == 0 {
-                    seen = None;
+                let Some(store) = weak.upgrade() else {
+                    break;
+                };
+                if store.changed.receiver_count() == 0 {
                     continue;
                 }
-                let Ok(now) = history.signature() else {
+                let Ok(now) = store
+                    .revision_reader
+                    .lock()
+                    .ok()
+                    .and_then(|db| db.query_row("PRAGMA data_version", [], |row| row.get::<_, i64>(0)).ok())
+                    .ok_or(())
+                else {
                     continue;
                 };
-                if seen.replace(now).is_some_and(|before| before != now) {
-                    history
-                        .0
+                let prev = store.last_seen_sig.swap(now, Ordering::AcqRel);
+                if prev != now {
+                    store
                         .changed
                         .send_modify(|count| *count = count.wrapping_add(1));
                 }
             }
         });
+    }
+
+    /// Tells `changes` when the journal moved. It reads two counters and no rows, and only while someone listens.
+    pub(crate) fn watch_changes(&self) {
+        pending_replies::start(self.file().to_owned());
+        self.ensure_watching_changes();
     }
 
     pub fn file(&self) -> &Path {
@@ -755,6 +804,40 @@ impl History {
             let _ = crate::bots::rules::delete_person_message(&db, id);
         }
         Ok(saved)
+    }
+
+    /// Read-only check via `reader()` whether `recover_launch` or `link_profile` needs to acquire
+    /// the global writer mutex for this session. Returns `(needs_recover, needs_link)`.
+    pub(crate) fn launch_bookkeeping_needed(
+        &self,
+        core_id: &str,
+        agent: &Terminal,
+    ) -> Result<(bool, bool), StoreError> {
+        let Some(key) = agent.launch_key() else {
+            return Ok((false, false));
+        };
+        let db = self.reader()?;
+        let row: Option<(Option<String>, Option<u64>, String, Option<String>)> = db
+            .prepare_cached(
+                "SELECT address, created_ms, state, launch_template
+                 FROM journal
+                 WHERE core_id=?1 AND launch_key=?2
+                 LIMIT 1",
+            )?
+            .query_row(params![core_id, key], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+            })
+            .optional()?;
+        let Some((address, created_ms, state, launch_template)) = row else {
+            return Ok((false, false));
+        };
+        let needs_recover = address.is_none() && state == "unconfirmed";
+        let needs_link = agent.template.is_some()
+            && launch_template.is_none()
+            && (needs_recover
+                || (address.as_deref() == Some(agent.address.as_str())
+                    && created_ms == Some(agent.created_ms)));
+        Ok((needs_recover, needs_link))
     }
 
     pub fn recover_launch(&self, core_id: &str, agent: &Terminal) -> Result<(), StoreError> {
@@ -2209,7 +2292,12 @@ pub(crate) fn migrate(
          END;
          CREATE INDEX IF NOT EXISTS journal_launch_by_agent ON journal(agent, id DESC) WHERE launch_key IS NOT NULL;
          CREATE INDEX IF NOT EXISTS journal_parent_bot ON journal(parent_bot_id, id) WHERE parent_bot_id IS NOT NULL;
-         CREATE INDEX IF NOT EXISTS journal_pending_by_profile ON journal(profile_id, core_id) WHERE state = 'pending';",
+         CREATE INDEX IF NOT EXISTS journal_parent_bot_agent ON journal(parent_bot_id, agent, id) WHERE parent_bot_id IS NOT NULL;
+         CREATE INDEX IF NOT EXISTS journal_session_artifacts ON journal(core_id, address, created_ms, id) WHERE kind IN ('artifact', 'page');
+         CREATE INDEX IF NOT EXISTS journal_pending_by_profile ON journal(profile_id, core_id) WHERE state = 'pending';
+         CREATE INDEX IF NOT EXISTS bot_history_unread ON bot_history(bot, id) WHERE unread = 1;
+         CREATE INDEX IF NOT EXISTS bot_history_by_message ON bot_history(message) WHERE message IS NOT NULL;
+         CREATE INDEX IF NOT EXISTS bot_outbox_by_message ON bot_outbox(message, id) WHERE message IS NOT NULL;",
     )?;
     Ok(())
 }
