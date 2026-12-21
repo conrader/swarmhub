@@ -7,79 +7,7 @@ import FoundationNetworking
 /// a person can watch and take over (`HerdrWorkspace/src/browser_box`). The app talks to it only through the bridge's
 /// authenticated routes; the screen itself is a WebSocket opened with a single-use ticket path, which is the only
 /// thing that ever reaches the viewer page (never the access token).
-enum BrowserBoxState: Equatable, Sendable {
-    case off, stopped, starting, running, stopping
-    /// A state a newer server sends that this app does not know.
-    case unknown(String)
-    /// The server has no Browser Box routes (an older SwarmHub): its 404 has no body.
-    case unavailable
-    /// The server has the routes but not this bot: its 404 carries the bridge's JSON error.
-    case unknownBot
-
-    init(server: String) {
-        switch server {
-        case "off": self = .off
-        case "stopped": self = .stopped
-        case "starting": self = .starting
-        case "running": self = .running
-        case "stopping": self = .stopping
-        default: self = .unknown(server)
-        }
-    }
-
-    var label: String {
-        switch self {
-        case .off: "Off on this server"
-        case .stopped: "Stopped"
-        case .starting: "Starting…"
-        case .running: "Running"
-        case .stopping: "Stopping…"
-        case .unknown(let state): state.capitalized
-        case .unavailable: "Browser Box isn’t available on this server."
-        case .unknownBot: "This bot isn’t set up on this server yet."
-        }
-    }
-
-    /// Whether a person can start the box (or watch it) from here.
-    var canOpen: Bool { [.stopped, .running, .starting].contains(self) }
-}
-
-/// The box's status returned by `GET /api/browser-boxes/{bot}`.
-struct BrowserBoxStatus: Equatable, Sendable, Decodable {
-    let state: BrowserBoxState
-    let note: String?
-    let canResume: Bool
-    /// Stream protocols advertised by the server (e.g. `["vnc", "h264"]`).
-    /// When omitted by older servers, treat as `["vnc"]`.
-    let streams: [String]?
-
-    private enum CodingKeys: String, CodingKey {
-        case state, note, canResume, streams
-    }
-
-    init(state: BrowserBoxState, note: String? = nil, canResume: Bool = false, streams: [String]? = nil) {
-        self.state = state
-        self.note = note
-        self.canResume = canResume
-        self.streams = streams
-    }
-
-    init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: CodingKeys.self)
-        let rawState = try c.decodeIfPresent(String.self, forKey: .state) ?? ""
-        state = BrowserBoxState(server: rawState)
-        note = try c.decodeIfPresent(String.self, forKey: .note)
-        canResume = (try c.decodeIfPresent(Bool.self, forKey: .canResume)) == true
-        streams = try c.decodeIfPresent([String].self, forKey: .streams)
-    }
-
-    /// Advertised stream protocols (`["vnc"]` when omitted by older servers).
-    var availableStreams: [String] { streams ?? ["vnc"] }
-
-    /// Whether the server advertises the native H.264 stream.
-    var supportsH264: Bool { streams?.contains("h264") == true }
-}
-
+/// (`BrowserBoxState`, `BrowserBoxStatus`, and `BrowserBoxURL` are provided by `SwarmHubCore`.)
 enum BrowserBox {
     enum Failure: LocalizedError, Equatable {
         case notOnServer, unknownBot, invalidTicket, importUnsupported, filesUnsupported, keysUnsupported, iphoneWebAuthnUnsupported
@@ -98,74 +26,33 @@ enum BrowserBox {
 
     /// How long a ticket request may take: it starts a stopped box, and a first start can pull the image and wait for
     /// Chrome (the bridge allows six minutes).
-    static let startSeconds: TimeInterval = 420
+    static let startSeconds: TimeInterval = BrowserBoxURL.startSeconds
 
     /// `/desktop/session/<43 URL-safe characters>`, exactly as the bridge issues it.
     static func validTicketPath(_ path: String) -> Bool {
-        let prefix = "/desktop/session/"
-        guard path.hasPrefix(prefix) else { return false }
-        let ticket = path.dropFirst(prefix.count)
-        return ticket.count == 43 && ticket.unicodeScalars.allSatisfy {
-            ("A"..."Z").contains($0) || ("a"..."z").contains($0) || ("0"..."9").contains($0) || $0 == "_" || $0 == "-"
-        }
+        BrowserBoxURL.validTicketPath(path)
     }
 
     /// The screen's WebSocket on the app's current connection: ws for http, wss for https.
     static func socketURL(path: String, base: URL) -> URL? {
-        guard validTicketPath(path), var parts = URLComponents(url: base, resolvingAgainstBaseURL: false) else { return nil }
-        parts.scheme = base.scheme == "https" ? "wss" : "ws"
-        parts.path = path
-        parts.query = nil; parts.fragment = nil
-        return parts.url
+        BrowserBoxURL.socketURL(path: path, base: base)
     }
 
     /// WebSocket upgrade request for `/desktop/session/<ticket>` with matching `Origin` and `Host` headers
     /// required by the bridge on loopback (direct or SSH forward) and direct HTTPS (e.g. Tailscale Serve).
     static func socketRequest(path: String, base: URL) -> URLRequest? {
-        guard let wsURL = socketURL(path: path, base: base),
-              let host = base.host, !host.isEmpty else { return nil }
-        let schemeLower = base.scheme?.lowercased() ?? "http"
-        let httpScheme = (schemeLower == "https" || schemeLower == "wss") ? "https" : "http"
-        let formattedHost: String
-        if host.contains(":"), !(host.hasPrefix("[") && host.hasSuffix("]")) {
-            formattedHost = "[\(host)]"
-        } else {
-            formattedHost = host
-        }
-        let portSuffix: String
-        if let port = base.port {
-            let isDefaultPort = (httpScheme == "https" && port == 443) || (httpScheme == "http" && port == 80)
-            portSuffix = isDefaultPort ? "" : ":\(port)"
-        } else {
-            portSuffix = ""
-        }
-        let authority = formattedHost + portSuffix
-        var request = URLRequest(url: wsURL)
-        request.setValue(authority, forHTTPHeaderField: "Host")
-        request.setValue("\(httpScheme)://\(authority)", forHTTPHeaderField: "Origin")
-        return request
+        BrowserBoxURL.socketRequest(path: path, base: base)
     }
 
     /// The bridge accepts the screen's WebSocket on its loopback address (directly or through the app's SSH
     /// forward) or over direct HTTPS (such as Tailscale Serve). Plain non-loopback HTTP is rejected.
     static func screenReachable(_ base: URL) -> Bool {
-        if ["127.0.0.1", "localhost"].contains(base.host?.lowercased() ?? "") { return true }
-        return base.scheme?.lowercased() == "https" && !(base.host ?? "").isEmpty
+        BrowserBoxURL.screenReachable(base)
     }
 
     /// The vendored noVNC bundle is one ES module whose only export is its last statement, `export { RFB as default };`.
-    /// The viewer injects it as a plain script, so it becomes an async function (the bundle awaits a codec check at its top
-    /// level) whose promise, `window.swarmRFB`, publishes `window.RFB`. nil for anything
-    /// else (another export, or any import), so a changed bundle fails loudly instead of loading half.
     static func classicScript(fromModule module: String) -> String? {
-        let trimmed = module.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let range = trimmed.range(of: "export {", options: .backwards) else { return nil }
-        let tail = trimmed[range.upperBound...].filter { !$0.isWhitespace }
-        guard tail == "RFBasdefault};" || tail == "RFBasdefault}" else { return nil }
-        let body = String(trimmed[..<range.lowerBound])
-        let lines = body.split(separator: "\n", omittingEmptySubsequences: false)
-        if lines.contains(where: { $0.hasPrefix("import ") || $0.hasPrefix("export ") }) || body.contains("import.meta") { return nil }
-        return "window.swarmRFB = (async function(){\"use strict\";\n" + body + "\nwindow.RFB = RFB;\nreturn RFB;\n})();\n"
+        BrowserBoxURL.classicScript(fromModule: module)
     }
 
     /// Shared by all viewer instances. Read and transform the bundle off the UI actor.

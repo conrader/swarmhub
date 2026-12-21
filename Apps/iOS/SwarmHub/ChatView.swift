@@ -11,6 +11,8 @@ struct ChatView: View {
     let connection: UUID
     @State private var showsMission = false
     @State private var showsRulesPlaybooks = false
+    @State private var showsBrowserBox = false
+    @State private var browserBoxWaiting: BrowserBoxWaitingForPerson?
     @State private var draft = ""
     @State private var lastSyncedDraft = ""
     @State private var draftSyncTask: Task<Void, Never>?
@@ -87,6 +89,16 @@ struct ChatView: View {
 
     private var isFleetSSEConnected: Bool {
         connection == store.connectionID && store.isFleetSSEConnected
+    }
+
+    private var isBrowserBot: Bool {
+        connection == store.connectionID && BotListModel.isBrowserBot(bot, holder: store.browserBot)
+    }
+
+    private struct BrowserBoxWaitPollKey: Equatable {
+        let active: Bool
+        let isBrowserBot: Bool
+        let connection: UUID
     }
 
     private struct NoticesFetchScope: Equatable {
@@ -329,15 +341,55 @@ struct ChatView: View {
             }
         }
         .safeAreaInset(edge: .top) {
-            if connection == store.connectionID, let mission = store.missions[bot.id], mission.state != "stopped" {
-                Button { showsMission = true } label: { MissionStrip(mission: mission) }
+            VStack(spacing: 0) {
+                if connection == store.connectionID, let mission = store.missions[bot.id], mission.state != "stopped" {
+                    Button { showsMission = true } label: { MissionStrip(mission: mission) }
+                        .buttonStyle(.plain)
+                }
+                if isBrowserBot, let wait = browserBoxWaiting {
+                    Button { showsBrowserBox = true } label: {
+                        HStack(spacing: 8) {
+                            Image(systemName: "globe")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(.orange)
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text("Browser waiting for you")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(.primary)
+                                if let reason = wait.reason, !reason.isEmpty {
+                                    Text(reason)
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                }
+                            }
+                            Spacer(minLength: 6)
+                            Text("Open")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.orange)
+                            Image(systemName: "chevron.right")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(.secondary)
+                        }
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 8)
+                        .background(.bar)
+                        .overlay(alignment: .bottom) { Divider() }
+                    }
                     .buttonStyle(.plain)
+                    .accessibilityIdentifier("chat.browserWaitingBanner")
+                }
             }
         }
         .navigationTitle(bot.name)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItemGroup(placement: .primaryAction) {
+                if isBrowserBot {
+                    Button { showsBrowserBox = true } label: { Image(systemName: "globe") }
+                        .accessibilityLabel("Browser Box")
+                        .accessibilityIdentifier("chat.browserBox")
+                }
                 Button { showsRulesPlaybooks = true } label: { Image(systemName: "pin") }
                     .accessibilityLabel("Rules & Playbooks")
                 Button { showsMission = true } label: { Image(systemName: "flag") }
@@ -346,6 +398,26 @@ struct ChatView: View {
         }
         .sheet(isPresented: $showsMission) { MissionView(bot: bot, connection: connection) }
         .sheet(isPresented: $showsRulesPlaybooks) { BotRulesPlaybooksSheet(bot: bot, connection: connection) }
+        .fullScreenCover(isPresented: $showsBrowserBox) {
+            if let api = store.api, connection == store.connectionID {
+                MobileBrowserBoxView(bot: bot, api: api, initialWaitingForPerson: browserBoxWaiting)
+            }
+        }
+        .task(id: BrowserBoxWaitPollKey(active: phase == .active, isBrowserBot: isBrowserBot, connection: connection)) {
+            guard phase == .active, isBrowserBot, let api = store.api, connection == store.connectionID else {
+                browserBoxWaiting = nil
+                return
+            }
+            while !Task.isCancelled {
+                if let server = try? await api.browserBoxServerStatus(),
+                   server.bot == nil || server.bot?.lowercased() == bot.id.lowercased() {
+                    browserBoxWaiting = server.waitingForPerson
+                } else {
+                    browserBoxWaiting = nil
+                }
+                try? await Task.sleep(for: .seconds(15))
+            }
+        }
         .task(id: ChatSSEKey(active: phase == .active, session: chat.session, connection: connection)) {
             guard phase == .active, let session = chat.session else { return }
             await store.runChatSSE(for: bot, session: session, in: connection)

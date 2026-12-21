@@ -36,6 +36,13 @@
 			);
 			target = A10000000000000000000010 /* SwarmHub */;
 		};
+		A1000000000000000000000B /* Exceptions for "BrowserBoxResources" folder in "SwarmHub" target */ = {
+			isa = PBXFileSystemSynchronizedBuildFileExceptionSet;
+			membershipExceptions = (
+				novnc,
+			);
+			target = A10000000000000000000010 /* SwarmHub */;
+		};
 /* End PBXFileSystemSynchronizedBuildFileExceptionSet section */
 
 /* Begin PBXFileSystemSynchronizedRootGroup section */
@@ -62,6 +69,15 @@
 			);
 			name = ClassicAvatars;
 			path = ../../Resources/Avatars;
+			sourceTree = "<group>";
+		};
+		A1000000000000000000000A /* BrowserBoxResources */ = {
+			isa = PBXFileSystemSynchronizedRootGroup;
+			exceptions = (
+				A1000000000000000000000B /* Exceptions for "BrowserBoxResources" folder in "SwarmHub" target */,
+			);
+			name = BrowserBoxResources;
+			path = ../../Resources/BrowserBox;
 			sourceTree = "<group>";
 		};
 		A10000000000000000000070 /* SwarmHubUITests */ = {isa = PBXFileSystemSynchronizedRootGroup; path = SwarmHubUITests; sourceTree = "<group>"; };
@@ -96,6 +112,7 @@
 				A10000000000000000000070 /* SwarmHubUITests */,
 				A10000000000000000000007 /* SharedAvatars */,
 				A10000000000000000000008 /* ClassicAvatars */,
+				A1000000000000000000000A /* BrowserBoxResources */,
 				A10000000000000000000005 /* Products */,
 			);
 			sourceTree = "<group>";
@@ -129,6 +146,7 @@
 				A10000000000000000000003 /* SwarmHub */,
 				A10000000000000000000007 /* SharedAvatars */,
 				A10000000000000000000008 /* ClassicAvatars */,
+				A1000000000000000000000A /* BrowserBoxResources */,
 			);
 			name = SwarmHub;
 			packageProductDependencies = (
