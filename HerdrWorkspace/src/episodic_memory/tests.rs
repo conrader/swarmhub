@@ -760,7 +760,7 @@ async fn caller_scoped_memory_search_isolation_fts_fallback_and_hybrid_mock_embe
             .meta
             .degraded
             .iter()
-            .any(|d| d == "embed_unavailable" || d == "embed_timeout"),
+            .any(|&d| d == "embed_unavailable" || d == "embed_timeout"),
         "expected degraded marker, got {:?}",
         degraded_resp.meta.degraded
     );
@@ -2011,5 +2011,180 @@ async fn drain_one_batch_enforces_storage_cap_per_bot_when_bot_a_finishes_before
             bytes_b <= tight_cap,
             "Bot B finished its last pending episode and must be capped: {bytes_b} > {tight_cap}"
         );
+    }
+}
+
+#[test]
+fn strips_launch_blocks_before_clipping_without_losing_the_reply() {
+    let rules = format!(
+        "Standing instructions for this whole conversation:\r\nBe brief.\r\n\r\n\
+         [SwarmHub notes for the bot \"Leon\"]\n[Effective Permissions (authoritative)]\n{}\n\n\
+         Choice cards for the person: instructions\n\n```choices\nExample\n```\n\n\
+         Drafts for approval: instructions\n\nDelegate a self-contained task in your shell\n\n\
+         SwarmHub team commands: example\n\n[SwarmHub person profile]\nZone\n[/SwarmHub person profile]",
+        "- Mode: example\n".repeat(200)
+    );
+    let task = "Ship the Łódź fix.\n\nRetain #32.";
+    assert_eq!(ingest::distill_task_text(&format!("{rules}\n\n{task}")), task);
+    assert_eq!(ingest::distill_task_text(&format!("{task}\n\n{rules}")), task);
+    let mut title = "[Effective Permissions (authoritative)]".to_owned();
+    let mut body = format!("Request:\n{}\n\nReply:\nVerified the Łódź deployment.", ingest::clip_chars(&rules, 1600));
+    ingest::clean_episode(&mut title, &mut body);
+    assert_eq!(title, "Verified the Łódź deployment.");
+    assert_eq!(body, title);
+}
+
+#[test]
+fn existing_episodes_survive_upgrade_and_open_handoffs_collapse_before_limit() {
+    let db = Connection::open_in_memory().unwrap();
+    for script in history::migrations().iter().take(174) {
+        db.execute_batch(script).unwrap();
+    }
+    insert_bot(&db, "legacy", "Oskar", "legacy");
+    let launch = insert_launch(&db, "legacy-key", "c", "a", 1, "legacy", "request", 10);
+    let seed = |at, title: &str, body: &str| {
+        let journal = insert_reply(&db, "legacy-key", "c", "a", 1, "legacy", body, at, Some(launch));
+        let id = ingest::insert_episode(&db, "legacy", "turn_pair", Some(journal), Some(launch),
+            Some("user"), at, None, title, body, DEFAULT_MAX_BOT_STORAGE_BYTES).unwrap().unwrap();
+        (id, journal)
+    };
+    let now = 5_000_000_000;
+    let (resolved, source) = seed(100, "Billing handoff #4291",
+        "Request:\n[Report from the bot Ops, passed on by SwarmHub] on your hand-off #4291\nBilling fixed. Verified the deployment.");
+    let dispatch = "[Open hand-off, from SwarmHub] You were working on hand-off #4291 from Ops: Billing migration";
+    seed(now, "Billing", dispatch);
+    seed(now - 1, "Billing", &format!("{dispatch}\n(Your session ended before you reported back.)"));
+    let first = "Open handoff: billing report for the finance team needs the annual summary by Friday";
+    seed(now - 2, "Billing", first);
+    seed(now - 3, "Billing", &format!("{first} again"));
+    let (other, _) = seed(now - 100, "[SwarmHub notes for the bot \"Oskar\"]",
+        "Request:\n[SwarmHub notes for the bot \"Oskar\"]\n[Effective Permissions]\n- Mode: full…\n\nReply:\nBilling refund approved.");
+    history::migrate(&db, None).unwrap();
+    history::migrate(&db, None).unwrap();
+    assert_eq!(db.query_row("SELECT count(*) FROM bot_episode_search_events", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+    let cmd = SearchCommand::parse_mcp(&json!({"query":"billing","limit":3})).unwrap();
+    let hits = search::search_sync_on_db(&db, "legacy", &cmd, None, now).unwrap();
+    assert_eq!(hits.len(), 3);
+    let winner = hits.iter().find(|h| h.episode_id == resolved).unwrap();
+    assert_eq!(winner.source_journal_id, Some(source));
+    assert_eq!(winner.created_at, "1970-01-01T00:00:00Z");
+    assert!(winner.snippet.contains("fixed"));
+    let clean = hits.iter().find(|h| h.episode_id == other).unwrap();
+    assert_eq!(clean.title, "Billing refund approved.");
+    assert_eq!(clean.snippet, clean.title);
+    assert_eq!(hits.iter().filter(|h| h.snippet.contains("annual summary")).count(), 1);
+    assert_eq!(db.query_row("SELECT count(*) FROM bot_episodes", [], |r| r.get::<_, i64>(0)).unwrap(), 6);
+}
+
+struct SearchEmbedder(Option<EmbedError>);
+
+impl Embedder for SearchEmbedder {
+    fn model(&self) -> &str { "fixture" }
+
+    fn embed_batch<'a>(&'a self, _: &'a [String], _: bool) -> EmbedFuture<'a> {
+        Box::pin(async move {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+            match &self.0 {
+                Some(e) => Err(e.clone()),
+                None => Ok(vec![vec![1.0, 0.0]]),
+            }
+        })
+    }
+}
+
+#[test]
+fn serialized_cli_and_mcp_events_match_the_wire_and_only_log_structured_facts() {
+    use crate::{bots::{cli::Ask, mcp}, helpers::Action};
+    let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+    let _serial = rt.block_on(embed_test_lock().lock());
+    let (_dir, history) = temp_history();
+    let now = history::now();
+    let main = "private-launch";
+    let helper = "private-helper";
+    let (main_id, helper_id) = {
+        let db = history.db().unwrap();
+        insert_bot(&db, "wire", "Leon", "wire");
+        let previous = insert_launch(&db, "older", "c", "a", 1, "wire", "task", now - 8000);
+        db.execute("INSERT INTO bot_context_rotations (launch,bot,at_ms) VALUES (?1,'wire',?2)",
+            params![previous, now - 5000]).unwrap();
+        let launch = insert_launch(&db, main, "c", "b", 2, "wire", "task", now - 3000);
+        let child = insert_launch(&db, helper, "c", "d", 3, "child", "task", now - 1000);
+        db.execute("INSERT INTO helpers (launch,parent_key,name,difficulty,template,model)
+            VALUES (?1,?2,'child','medium','claude','sonnet')", params![child, main]).unwrap();
+        for n in 0..12 {
+            let body = format!("needle private-snippet {n} {}", "🦀Ł中\n\t\"\\\u{0001}".repeat(350));
+            let id = ingest::insert_episode(&db, "wire", "turn_pair", None, None, Some("user"),
+                now - n, None, &format!("Escaped \"title\" \\ {n}"), &body, DEFAULT_MAX_BOT_STORAGE_BYTES)
+                .unwrap().unwrap();
+            db.execute("INSERT INTO bot_episode_chunks VALUES (?1,'wire',0,0,10,'h','fixture',2,?2)",
+                params![id, encode_f16_le(&[1.0, 0.0])]).unwrap();
+        }
+        db.execute("UPDATE bot_episodes SET embed_state='embedded'", []).unwrap();
+        (launch, child)
+    };
+    search::invalidate_bot_cache("wire");
+    let query = "needle private-query";
+    for (i, (mcp_path, error, reason)) in [
+        (false, None, None),
+        (true, None, None),
+        (false, Some(EmbedError::Timeout), Some("embed_timeout")),
+        (true, Some(EmbedError::Unavailable("private-error /tmp/private-path".into())), Some("embed_unavailable")),
+        (false, None, Some("fts_only")),
+    ].into_iter().enumerate() {
+        let embedder = SearchEmbedder(error);
+        let run = |cmd| rt.block_on(bot_command_async_with_embedder(
+            &history, if mcp_path { helper } else { main }, cmd,
+            (reason != Some("fts_only")).then_some(&embedder as &dyn Embedder),
+        ));
+        let (payload, chars) = if mcp_path {
+            let id = "rpc-🦀-\\\"".repeat(24);
+            let request = json!({"jsonrpc":"2.0","id":id,"method":"tools/call",
+                "params":{"name":"memory_search","arguments":{"query":query,"limit":12,"max_chars":100000}}});
+            let rpc = mcp::handle_message(&request, true, &|ask| {
+                let bytes = serde_json::to_vec(&ask).unwrap();
+                let Action::Bot(Ask::MemorySearch { command }) = serde_json::from_slice(&bytes).unwrap() else { panic!() };
+                run(command)
+            }).unwrap();
+            assert_eq!(rpc["id"], id);
+            assert_eq!(rpc["result"]["isError"], false);
+            let text = rpc["result"]["content"][0]["text"].as_str().unwrap();
+            (text.to_owned(), rpc.to_string().chars().count())
+        } else {
+            let cmd = parse_search_cli_args(["--query", query, "--max-chars", "999999", "--limit", "12"]
+                .into_iter().map(Into::into)).unwrap();
+            let text = run(cmd).unwrap();
+            let chars = text.chars().count();
+            (text, chars)
+        };
+        assert!(chars + 1 <= RESPONSE_CAP);
+        let result: Value = serde_json::from_str(&payload).unwrap();
+        assert_eq!(result["meta"]["conflict_rule"], CONFLICT_RULE);
+        let hits = result["hits"].as_array().unwrap();
+        assert!(!hits.is_empty() && hits.len() < 12);
+        assert!(hits[0]["snippet"].as_str().unwrap().contains('🦀'));
+        let ids: Vec<_> = hits.iter().map(|h| h["episode_id"].as_i64().unwrap()).collect();
+        let db = history.db().unwrap();
+        let mut stmt = db.prepare("SELECT * FROM bot_episode_search_events ORDER BY id DESC LIMIT 1").unwrap();
+        assert_eq!(stmt.column_count(), 16);
+        let mut rows = stmt.query([]).unwrap();
+        let event = rows.next().unwrap().unwrap();
+        assert_eq!(event.get::<_, usize>("id").unwrap(), i + 1);
+        assert_eq!(event.get::<_, String>("bot_id").unwrap(), "wire");
+        assert_eq!(event.get::<_, String>("role").unwrap(), if mcp_path { "helper" } else { "main" });
+        assert_eq!(event.get::<_, String>("transport").unwrap(), if mcp_path { "mcp" } else { "cli" });
+        assert_eq!(event.get::<_, i64>("launch_id").unwrap(), if mcp_path { helper_id } else { main_id });
+        assert_eq!(event.get::<_, i64>("turn").unwrap(), 1);
+        assert!(event.get::<_, i64>("ms_since_rotation").unwrap() >= 5000);
+        let embed = event.get::<_, i64>("embed_latency_ms").unwrap();
+        assert_eq!(embed > 0, reason != Some("fts_only"));
+        assert!(event.get::<_, i64>("total_latency_ms").unwrap() >= embed);
+        assert_eq!(event.get::<_, bool>("warm").unwrap(), i == 1);
+        assert_eq!(event.get::<_, usize>("hit_count").unwrap(), ids.len());
+        assert_eq!(event.get::<_, String>("hit_episode_ids").unwrap(), json!(ids).to_string());
+        assert_eq!(event.get::<_, usize>("response_chars").unwrap(), chars);
+        assert_eq!(event.get::<_, bool>("degraded").unwrap(), reason.is_some());
+        assert_eq!(event.get::<_, Option<String>>("fallback_reason").unwrap().as_deref(), reason);
+        assert!(!format!("{event:?}").contains("private-"));
+        eprintln!("mcp={mcp_path} reason={reason:?} hits={} chars={chars}", ids.len());
     }
 }

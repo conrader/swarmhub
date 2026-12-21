@@ -182,7 +182,7 @@ fn session_tool_caps(launch_key: Option<&str>) -> (bool, bool, bool) {
 
 /// Handles one parsed JSON-RPC 2.0 message. Returns `None` for notifications (no `id`).
 #[cfg(test)]
-pub(super) fn handle_message(
+pub(crate) fn handle_message(
     message: &Value,
     tools_enabled: bool,
     exec: &dyn Fn(Action) -> Result<String, String>,
@@ -269,7 +269,12 @@ fn handle_message_with_caps_resolver(
                 .cloned()
                 .unwrap_or_else(|| json!({}));
             match parse_tool_call(name, &args) {
-                Ok(ask) => {
+                Ok(mut ask) => {
+                    if let Action::Bot(cli::Ask::MemorySearch { command }) = &mut ask {
+                        // Count the real serialized id and wrapper, without sending the id to the desk.
+                        let frame = rpc_result(id.clone(), tool_ok(String::new())).to_string();
+                        command.mcp_frame_chars = Some(frame.chars().count());
+                    }
                     let advisory = match &ask {
                         Action::Bot(bot_ask) => cli::payload_advisory_for_ask(bot_ask),
                         _ => None,
@@ -290,6 +295,17 @@ fn handle_message_with_caps_resolver(
         }
         other => rpc_error(id, -32601, &format!("Method not found: {other}")),
     };
+    // A pathological id, validation error, or older desk may itself exceed the budget.
+    if method == "tools/call" && message["params"]["name"] == "memory_search"
+        && response.to_string().chars().count() >= crate::episodic_memory::RESPONSE_CAP
+    {
+        let error = rpc_error(response["id"].clone(), -32600, "Memory search response too large.");
+        return Some(if error.to_string().chars().count() < crate::episodic_memory::RESPONSE_CAP {
+            error
+        } else {
+            rpc_error(Value::Null, -32600, "Request id too large.")
+        });
+    }
     Some(response)
 }
 

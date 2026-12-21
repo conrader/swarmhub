@@ -4,7 +4,7 @@
 
 use super::{
     CONFLICT_RULE, DEFAULT_VECTOR_CACHE_MAX_BYTES, SearchCommand, embed::ForegroundQueryGuard,
-    ingest,
+    handoff::Handoff, ingest,
 };
 use crate::{
     history::History,
@@ -39,7 +39,11 @@ pub(crate) struct SearchMeta {
     pub(crate) authority: &'static str,
     pub(crate) conflict_rule: &'static str,
     pub(crate) bot_id: String,
-    pub(crate) degraded: Vec<String>,
+    pub(crate) degraded: Vec<&'static str>,
+    #[serde(skip)]
+    pub(crate) embed_latency_ms: u64,
+    #[serde(skip)]
+    pub(crate) warm: bool,
     pub(crate) vector_coverage: VectorCoverage,
     pub(crate) latency_ms: u64,
 }
@@ -296,10 +300,10 @@ fn get_or_load_bot_vectors(
     db: &Connection,
     bot_id: &str,
     expected_dim: usize,
-) -> rusqlite::Result<BotVectorIndex> {
+) -> rusqlite::Result<(BotVectorIndex, bool)> {
     let observed_gen = if let Ok(mut cache) = global_vector_cache().lock() {
         if let Some(hit) = cache.get_for_dim(bot_id, expected_dim) {
-            return Ok(hit);
+            return Ok((hit, true));
         }
         Some(cache.generation(bot_id))
     } else {
@@ -311,7 +315,7 @@ fn get_or_load_bot_vectors(
     {
         cache.put_if_generation(bot_id.to_owned(), generation, loaded.clone());
     }
-    Ok(loaded)
+    Ok((loaded, false))
 }
 
 /// Exact spec Section 1 recency decay factor: `0.35 + 0.65 * 2^(-delta_t / 14d)`.
@@ -518,7 +522,7 @@ fn format_age(now_ms: i64, created_ms: i64) -> String {
 }
 
 /// Extracts a compact, query-centered snippet within `max_chars` UTF-8 characters.
-fn extract_snippet(body: &str, tokens: &[String], max_chars: usize) -> String {
+pub(super) fn extract_snippet(body: &str, tokens: &[String], max_chars: usize) -> String {
     if max_chars == 0 {
         return String::new();
     }
@@ -609,52 +613,40 @@ pub(crate) async fn search_for_bot(
     .map_err(|_| "Episodic search coverage check failed.".to_owned())?
     .map_err(|_| "Could not read episodic memory coverage.".to_owned())?;
 
-    let mut degraded: Vec<String> = Vec::new();
-    let query_vec: Option<Vec<f32>> = if coverage.indexed == 0 {
-        None
-    } else if let Some(embedder) = emb {
+    let mut degraded = Vec::new();
+    let mut embed_latency_ms = 0;
+    let query_vec: Option<Vec<f32>> = if let Some(embedder) = emb.filter(|_| coverage.indexed > 0) {
         let q = vec![cmd.query.trim().to_owned()];
-        match embedder.embed_batch(&q, true).await {
-            Ok(mut vecs) if vecs.len() == 1 => Some(vecs.remove(0)),
+        let start = Instant::now();
+        let result = embedder.embed_batch(&q, true).await;
+        embed_latency_ms = start.elapsed().as_millis() as u64;
+        match result {
+            Ok(mut vecs) if vecs.len() == 1 && !vecs[0].is_empty() => Some(vecs.remove(0)),
             Ok(_) => {
-                degraded.push("embed_unavailable".to_owned());
+                degraded.push("embed_unavailable");
                 None
             }
             Err(err) => {
-                degraded.push(err.degraded_code().to_owned());
+                degraded.push(err.degraded_code());
                 None
             }
         }
     } else {
+        degraded.push("fts_only");
         None
     };
 
     let h_search = history.clone();
     let bot_owned = bot_id.to_owned();
     let cmd_clone = cmd.clone();
-    let hits = tokio::task::spawn_blocking(move || {
+    let (hits, warm) = tokio::task::spawn_blocking(move || {
         h_search.read_snapshot(|db| {
-            search_sync_on_db(db, &bot_owned, &cmd_clone, query_vec.as_deref(), now_ms)
+            rank_on_db(db, &bot_owned, &cmd_clone, query_vec.as_deref(), now_ms)
         })
     })
     .await
     .map_err(|_| "Episodic search task failed.".to_owned())?
-    .map_err(|e| format!("Episodic search failed: {e}"))?;
-
-    // Best-effort async LRU touch (never blocks search latency).
-    if !hits.is_empty() {
-        let h_touch = history.clone();
-        let bot_touch = bot_id.to_owned();
-        let hit_ids: Vec<i64> = hits.iter().map(|h| h.episode_id).collect();
-        tokio::spawn(async move {
-            let _ = tokio::task::spawn_blocking(move || {
-                if let Ok(db) = h_touch.db() {
-                    let _ = touch_accessed(&db, &bot_touch, &hit_ids, now_ms);
-                }
-            })
-            .await;
-        });
-    }
+    .map_err(|_| "Episodic search failed.".to_owned())?;
 
     Ok(SearchResponse {
         hits,
@@ -664,13 +656,15 @@ pub(crate) async fn search_for_bot(
             conflict_rule: CONFLICT_RULE,
             bot_id: bot_id.to_owned(),
             degraded,
+            warm,
+            embed_latency_ms,
             vector_coverage: coverage,
             latency_ms: started.elapsed().as_millis() as u64,
         },
     })
 }
 
-/// Core SQLite + hybrid RRF + recency-decay search scoped strictly to `bot_id`.
+#[cfg(test)]
 pub(crate) fn search_sync_on_db(
     db: &Connection,
     bot_id: &str,
@@ -678,6 +672,17 @@ pub(crate) fn search_sync_on_db(
     query_vec: Option<&[f32]>,
     now_ms: i64,
 ) -> rusqlite::Result<Vec<SearchHit>> {
+    rank_on_db(db, bot_id, cmd, query_vec, now_ms).map(|(hits, _)| hits)
+}
+
+/// Core SQLite + hybrid RRF + recency-decay search scoped strictly to `bot_id`.
+fn rank_on_db(
+    db: &Connection,
+    bot_id: &str,
+    cmd: &SearchCommand,
+    query_vec: Option<&[f32]>,
+    now_ms: i64,
+) -> rusqlite::Result<(Vec<SearchHit>, bool)> {
     let kind_sql = cmd.kind.as_sql_kind();
     let since_ms = cmd
         .since_days
@@ -687,8 +692,10 @@ pub(crate) fn search_sync_on_db(
 
     let fts_ids = lexical_candidates(db, bot_id, &tokens, kind_sql, since_ms, candidate_cap)?;
 
+    let mut warm = false;
     let vec_ids: Vec<i64> = if let Some(qv) = query_vec {
-        let index = get_or_load_bot_vectors(db, bot_id, qv.len())?;
+        let (index, cached) = get_or_load_bot_vectors(db, bot_id, qv.len())?;
+        warm = cached;
         index
             .cosine_scores(qv)
             .into_iter()
@@ -717,7 +724,7 @@ pub(crate) fn search_sync_on_db(
     all_ids.sort_unstable();
     all_ids.dedup();
     if all_ids.is_empty() {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), warm));
     }
 
     let records = load_episodes_for_bot(db, bot_id, &all_ids, kind_sql, since_ms)?;
@@ -743,23 +750,39 @@ pub(crate) fn search_sync_on_db(
             .then_with(|| b.0.created_ms.cmp(&a.0.created_ms))
             .then_with(|| b.0.id.cmp(&a.0.id))
     });
-    scored.truncate(cmd.limit);
-
-    if scored.is_empty() {
-        return Ok(Vec::new());
-    }
-
-    // Allocate snippet character budgets strictly within `cmd.max_chars`.
-    let total_hits = scored.len();
-    let per_hit_budget = (cmd.max_chars / total_hits).max(120);
-    let mut remaining = cmd.max_chars;
-    let mut hits = Vec::with_capacity(total_hits);
-    for (idx, (rec, score, evidence)) in scored.into_iter().enumerate() {
-        let slots_left = (total_hits - idx).max(1);
-        let budget = per_hit_budget.min(remaining / slots_left).max(80).min(remaining);
-        let snippet = extract_snippet(&rec.body, &tokens, budget);
-        remaining = remaining.saturating_sub(snippet.chars().count());
-        hits.push(SearchHit {
+    let mut hits = Vec::with_capacity(cmd.limit);
+    let mut groups: Vec<(Handoff, usize)> = Vec::new();
+    for (mut rec, score, evidence) in scored {
+        ingest::clean_episode(&mut rec.title, &mut rec.body);
+        if rec.body.is_empty() {
+            continue;
+        }
+        let mut slot = hits.len();
+        if slot == cmd.limit && groups.is_empty() {
+            break;
+        }
+        if rec.kind == "turn_pair"
+            && let Some(handoff) = Handoff::detect(&rec.title, &rec.body)
+        {
+            // The dispatch can be much longer than a snippet. Put a resolution
+            // first so it survives even when the query matches only the task.
+            if handoff.has_outcome() && let Some((request, reply)) = rec.body.split_once("\nReply:") {
+                rec.body = format!("Reply:{}\n\n{}", reply, request.trim());
+            }
+            if let Some((old, i)) = groups.iter_mut().find(|(old, _)| old.same(&handoff)) {
+                if old.has_outcome() || !handoff.has_outcome() {
+                    continue;
+                }
+                slot = *i;
+                *old = handoff;
+            } else if slot < cmd.limit {
+                groups.push((handoff, slot));
+            }
+        }
+        if slot >= cmd.limit {
+            continue;
+        }
+        let hit = SearchHit {
             episode_id: rec.id,
             kind: rec.kind,
             created_at: format_iso_utc(rec.created_ms),
@@ -767,15 +790,17 @@ pub(crate) fn search_sync_on_db(
             task_origin: rec.task_origin,
             source_journal_id: rec.source_journal_id,
             title: rec.title,
-            snippet,
+            snippet: rec.body,
             score: (score * 10_000.0).round() / 10_000.0,
             evidence,
-        });
-        if remaining == 0 {
-            break;
+        };
+        if slot == hits.len() {
+            hits.push(hit);
+        } else {
+            hits[slot] = hit;
         }
     }
-    Ok(hits)
+    Ok((hits, warm))
 }
 
 #[cfg(test)]

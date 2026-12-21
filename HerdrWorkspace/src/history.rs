@@ -1919,6 +1919,7 @@ pub(crate) fn migrations() -> &'static [&'static str] {
         include_str!("migrate-bot-episodic-memory.sql"),
         include_str!("migrate-messenger-integration.sql"),
         include_str!("migrate-codex-reasoning-effort.sql"),
+        include_str!("migrate-bot-episode-search-events.sql"),
     ]
 }
 

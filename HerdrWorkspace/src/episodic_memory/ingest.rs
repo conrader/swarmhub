@@ -109,9 +109,115 @@ pub(crate) fn clip_chars(s: &str, max_chars: usize) -> String {
     out
 }
 
+// A backfilled request can end mid-preamble at MAX_USER_CHARS. Always recognize
+// the following reply independently, even without a closing marker or blank line.
+fn launch_block(line: &str) -> bool {
+    [
+        crate::warm::NOTE_LEAD,
+        bots::notes::DYNAMIC_LEAD,
+        "[Effective Permissions",
+        "[SwarmHub person profile]",
+        "Standing instructions for ",
+        "Standing instructions:",
+        "Choice cards for ",
+        "Choice cards:",
+        "Drafts for approval:",
+        "Page drafts for review:",
+        "Delegate a self-contained task ",
+        "SwarmHub team commands:",
+        "Merging and releasing: before merging",
+        "[Bot Memory:",
+        bots::notes::TODO_LEAD,
+    ].iter().any(|prefix| line.starts_with(prefix))
+}
+
+pub(super) fn clean_launch(raw: &str) -> String {
+    let mut kept = Vec::new();
+    let mut block = false;
+    let mut fence = false;
+    let mut example = false;
+    for line in raw.lines() {
+        let t = line.trim();
+        if t == "Reply:" || t == "## reply" || t == "## task"
+            || t.starts_with(bots::notes::MESSAGE_LEAD)
+            || t.starts_with(bots::notes::REPORT_LEAD)
+            || t.starts_with(bots::notes::GIVEN_BACK_LEAD)
+            || t.starts_with(bots::notes::ANSWER_LEAD)
+            || t.starts_with("[From SwarmHub]")
+            || ["Task:", "Decision:", "Outcome:", "Result:", "Resolved:", "Verified:"]
+                .iter().any(|prefix| t.starts_with(prefix))
+        {
+            block = false;
+            fence = false;
+            example = false;
+        }
+        if fence {
+            fence = t != "```";
+            continue;
+        }
+        if launch_block(t) {
+            // Generated single-line tool hints often directly precede the task.
+            block = !t.ends_with("[/SwarmHub person profile]")
+                && !t.starts_with("Choice cards")
+                && !t.starts_with("Drafts for approval:")
+                && !t.starts_with("Page drafts for review:")
+                && !t.starts_with("Delegate a self-contained task ")
+                && !t.starts_with("SwarmHub team commands:");
+            example = t.starts_with("Choice cards") || t.starts_with("Drafts for approval:");
+            continue;
+        }
+        if example && (t.starts_with("```choices") || t.starts_with("```draft")) {
+            fence = true;
+            block = false;
+            example = false;
+            continue;
+        }
+        if t.is_empty() || t.ends_with("[/SwarmHub person profile]") {
+            block = false;
+            if !kept.is_empty() && kept.last() != Some(&"") {
+                kept.push("");
+            }
+            continue;
+        }
+        if block || t.starts_with("[SwarmHub handoff]")
+            || (t.starts_with("FIRST run: ") && t.contains(" bot accept "))
+            || t.starts_with("(Your session ended before you ")
+            || (t.starts_with('(') && t.contains(" asks you to take this work over."))
+            || t.starts_with("Before acting, recover the original user decision")
+            || (t.starts_with("Before finishing your turn,") && t.contains(" bot "))
+        {
+            continue;
+        }
+        example = false;
+        kept.push(line);
+    }
+    kept.join("\n").trim().to_owned()
+}
+
+pub(super) fn clean_episode(title: &mut String, body: &mut String) {
+    let (request, reply) = if let Some(reply) = body.strip_prefix("Reply:\n") {
+        ("", reply)
+    } else {
+        body.split_once("\nReply:").unwrap_or((body, ""))
+    };
+    let request = clean_launch(request.strip_prefix("Request:\n").unwrap_or(request));
+    let reply = clean_launch(reply);
+    *title = clean_launch(title);
+    if title.is_empty() {
+        *title = extract_title(&request, &reply);
+    }
+    *body = match (request.is_empty(), reply.is_empty()) {
+        (true, _) => reply,
+        (_, true) => request,
+        _ => format!("{request}\n\nReply:\n{reply}"),
+    };
+}
+
 /// Unwraps launch envelopes (`profiles::unwrap_launch_task`) and strips boilerplate headers/footers
 /// so `13 KiB` launch payloads distill down to the actual user/peer task.
 pub(crate) fn distill_task_text(raw: &str) -> String {
+    let raw = raw.strip_prefix("FIRST run: ").and_then(|s| s.split_once('\n'))
+        .filter(|(cmd, _)| cmd.contains(" bot accept ")).map_or(raw, |(_, task)| task);
     let mut text = profiles::unwrap_launch_task(raw.trim_start())
         .unwrap_or_else(|| raw.to_owned());
 
@@ -135,6 +241,8 @@ pub(crate) fn distill_task_text(raw: &str) -> String {
         }
     }
 
+    let text = clean_launch(&text);
+
     // Filter out boilerplate envelope header lines and raw tool-log fence noise.
     let mut cleaned_lines: Vec<&str> = Vec::new();
     let mut skipping_tool_block = false;
@@ -153,11 +261,6 @@ pub(crate) fn distill_task_text(raw: &str) -> String {
             if trimmed == "```" || trimmed == "</tool_output>" || trimmed == "[/RAW_TOOL_LOG]" {
                 skipping_tool_block = false;
             }
-            continue;
-        }
-        if trimmed.starts_with("[SwarmHub handoff]")
-            || trimmed.starts_with("Standing instructions for this whole conversation:")
-        {
             continue;
         }
         cleaned_lines.push(line);
@@ -187,7 +290,7 @@ pub(crate) fn distill_reply_text(raw: &str) -> String {
         }
         lines.push(line);
     }
-    clip_chars(&lines.join("\n"), MAX_REPLY_CHARS)
+    clip_chars(&clean_launch(&lines.join("\n")), MAX_REPLY_CHARS)
 }
 
 fn is_noisy_system_task(task_origin: Option<&str>, task_text: &str) -> bool {
@@ -661,7 +764,7 @@ pub(crate) fn ingest_rotation_row(
     if !ignore_pilot_gate && !is_pilot_bot(&bot) {
         return Ok(None);
     }
-    let body = clip_chars(handoff, MAX_ROTATION_CHARS);
+    let body = clip_chars(&clean_launch(handoff), MAX_ROTATION_CHARS);
     if body.chars().count() < MIN_REPLY_CHARS {
         return Ok(None);
     }

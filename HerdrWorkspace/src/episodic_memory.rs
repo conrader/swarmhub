@@ -5,8 +5,11 @@
 //! session rotations and past sessions without touching `500k/300k/10m` rotation thresholds.
 
 pub(crate) mod embed;
+mod handoff;
 pub(crate) mod ingest;
+mod response;
 pub(crate) mod search;
+mod telemetry;
 
 use crate::{
     Workspace,
@@ -218,14 +221,19 @@ pub(crate) struct SearchCommand {
     pub(crate) limit: usize,
     #[serde(default = "default_max_chars")]
     pub(crate) max_chars: usize,
+    // Internal road metadata. Never accept this from a tool argument or store the RPC id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) mcp_frame_chars: Option<usize>,
 }
 
 const fn default_limit() -> usize {
     5
 }
 
+pub(crate) const RESPONSE_CAP: usize = 4000;
+
 const fn default_max_chars() -> usize {
-    4000
+    RESPONSE_CAP
 }
 
 impl SearchCommand {
@@ -243,8 +251,8 @@ impl SearchCommand {
         if !(1..=12).contains(&self.limit) {
             return Err("Argument `limit` must be an integer between 1 and 12.".into());
         }
-        if !(500..=12_000).contains(&self.max_chars) {
-            return Err("Argument `max_chars` must be an integer between 500 and 12000.".into());
+        if self.max_chars < 500 {
+            return Err("Argument `max_chars` must be an integer of at least 500.".into());
         }
         Ok(())
     }
@@ -301,14 +309,15 @@ impl SearchCommand {
             Some(v) => v
                 .as_u64()
                 .and_then(|n| usize::try_from(n).ok())
-                .ok_or("Argument `max_chars` must be an integer between 500 and 12000.")?,
+                .ok_or("Argument `max_chars` must be an integer of at least 500.")?,
         };
         let cmd = Self {
             query,
             kind,
             since_days,
             limit,
-            max_chars,
+            max_chars: max_chars.min(default_max_chars()),
+            mcp_frame_chars: None,
         };
         cmd.validate()?;
         Ok(cmd)
@@ -349,8 +358,7 @@ pub(crate) fn mcp_definitions() -> Vec<Value> {
                 "max_chars": {
                     "type": "integer",
                     "minimum": 500,
-                    "maximum": 12000,
-                    "description": "Maximum total snippet character budget (default: 4000)."
+                    "description": "Total serialized response budget including metadata and framing (default and hard cap: 4000 characters)."
                 }
             },
             "required": ["query"],
@@ -363,11 +371,11 @@ pub(crate) fn mcp_definitions() -> Vec<Value> {
 pub(crate) fn resolve_caller_bot(
     db: &Connection,
     launch_key: &str,
-) -> rusqlite::Result<Result<Bot, String>> {
+) -> rusqlite::Result<Result<(Bot, &'static str), String>> {
     match bots::of_launch(db, launch_key)? {
-        Who::Bot(bot) => Ok(Ok(*bot)),
+        Who::Bot(bot) => Ok(Ok((*bot, "main"))),
         Who::Helper => match bots::helper_parent_bot(db, launch_key)? {
-            Some(parent) => Ok(Ok(parent)),
+            Some(parent) => Ok(Ok((parent, "helper"))),
             None => Ok(Err(UNKNOWN_BOT_ERR.to_owned())),
         },
         Who::Nobody => Ok(Err(UNKNOWN_BOT_ERR.to_owned())),
@@ -380,7 +388,7 @@ pub(crate) fn mcp_enabled_for_launch(db: &Connection, launch_key: &str) -> bool 
         return false;
     }
     match resolve_caller_bot(db, launch_key) {
-        Ok(Ok(bot)) => is_pilot_bot(&bot),
+        Ok(Ok((bot, _))) => is_pilot_bot(&bot),
         _ => false,
     }
 }
@@ -401,6 +409,8 @@ pub(crate) async fn bot_command_async_with_embedder(
     command: SearchCommand,
     emb: Option<&dyn crate::project_notes::embedder::Embedder>,
 ) -> Result<String, String> {
+    let started = std::time::Instant::now();
+    let ts_ms = history::now();
     if !is_feature_enabled() {
         return Err(DISABLED_ERR.to_owned());
     }
@@ -408,31 +418,42 @@ pub(crate) async fn bot_command_async_with_embedder(
 
     let history_clone = history.clone();
     let key_owned = key.to_owned();
-    let caller_bot = tokio::task::spawn_blocking(move || {
+    let (bot_id, role, context) = tokio::task::spawn_blocking(move || {
         history_clone.read_snapshot(|db| {
-            let bot = match resolve_caller_bot(db, &key_owned)? {
+            let (bot, role) = match resolve_caller_bot(db, &key_owned)? {
                 Ok(b) => b,
                 Err(msg) => return Ok(Err(msg)),
             };
             if !is_pilot_bot(&bot) {
                 return Ok(Err(NOT_PILOT_ERR.to_owned()));
             }
-            Ok(Ok(bot))
+            let context = telemetry::context(db, &key_owned, &bot.id, ts_ms).ok();
+            Ok(Ok((bot.id, role, context)))
         })
     })
     .await
     .map_err(|_| STORAGE_ERR.to_owned())?
     .map_err(|_| STORAGE_ERR.to_owned())??;
 
-    let response = search::search_for_bot(
-        history,
-        &caller_bot.id,
-        &command,
-        emb,
-        history::now(),
-    )
-    .await?;
-    serde_json::to_string_pretty(&response).map_err(|_| "Failed to serialize search response.".into())
+    let mut response = search::search_for_bot(history, &bot_id, &command, emb, ts_ms).await?;
+    let (text, response_chars) = response.serialize_bounded(&command)?;
+    telemetry::record(
+        history.clone(),
+        telemetry::Event {
+            ts_ms,
+            bot_id,
+            role,
+            context,
+            mcp: command.mcp_frame_chars.is_some(),
+            total_latency_ms: started.elapsed().as_millis() as u64,
+            embed_latency_ms: response.meta.embed_latency_ms,
+            warm: response.meta.warm,
+            hit_ids: response.hits.iter().map(|hit| hit.episode_id).collect(),
+            response_chars,
+            fallback_reason: response.meta.degraded.first().copied(),
+        },
+    ).await;
+    Ok(text)
 }
 
 /// Starts the background episodic memory backfill + async `bge-m3` embedding batcher + TTL prune loop.
@@ -507,7 +528,7 @@ fn parse_search_cli_args(
                 let raw = items.get(i).ok_or("Provide a number after --max-chars.")?;
                 max_chars = raw
                     .parse::<usize>()
-                    .map_err(|_| "Argument `--max-chars` must be an integer between 500 and 12000.")?;
+                    .map_err(|_| "Argument `--max-chars` must be an integer of at least 500.")?;
             }
             other if !other.starts_with('-') && query.is_none() => {
                 query = Some(other.to_owned());
@@ -525,7 +546,8 @@ fn parse_search_cli_args(
         kind,
         since_days,
         limit,
-        max_chars,
+        max_chars: max_chars.min(default_max_chars()),
+        mcp_frame_chars: None,
     };
     cmd.validate()?;
     Ok(cmd)
