@@ -107,6 +107,9 @@ struct WorkspaceAPI: Sendable {
     /// behind `tailscale serve` / DERP are replaced cleanly without touching active SSE streams.
     func resetConnections() async {
         await session.flush()
+        if session === Self.defaultSession {
+            await Self.mediaSession.flush()
+        }
     }
 
     /// `https://host:port` from what the person typed; plain `http` only for a loopback address.
@@ -278,9 +281,7 @@ struct WorkspaceAPI: Sendable {
         let endpoint: SwarmHubEndpoint
         do { endpoint = try .browserBoxStatus(botID: botID) } catch { throw Failure.badAddress }
         let req = request(endpoint.path, method: endpoint.method.rawValue, body: endpoint.body, timeout: endpoint.timeout ?? 20)
-        let (data, response): (Data, URLResponse)
-        do { (data, response) = try await session.data(for: req) }
-        catch { throw Failure.unreachable(error.localizedDescription) }
+        let (data, response) = try await data(for: req)
         guard let http = response as? HTTPURLResponse else { throw Failure.undecodable }
         switch http.statusCode {
         case 200..<300:

@@ -361,10 +361,11 @@ struct ProbedWorkspaceVideo: Equatable, Sendable {
 }
 
 extension WorkspaceAPI {
-    /// Dedicated media/file URLSession isolated from `URLSession.shared` so large transfers
+    /// Dedicated media/file URLSession isolated from `WorkspaceAPI.defaultSession` so large transfers
     /// never starve chat polling or SSE connections.
     static let mediaSession: URLSession = {
         let config = URLSessionConfiguration.default
+        config.waitsForConnectivity = false
         config.httpMaximumConnectionsPerHost = 6
         config.requestCachePolicy = .reloadIgnoringLocalCacheData
         config.urlCache = nil
@@ -375,7 +376,7 @@ extension WorkspaceAPI {
 
     /// Uses injected test `session` when non-default, otherwise the dedicated `mediaSession`.
     var effectiveMediaSession: URLSession {
-        session === URLSession.shared ? Self.mediaSession : session
+        (session === Self.defaultSession || session === URLSession.shared) ? Self.mediaSession : session
     }
 
     static let linkedFilesUnsupportedMessage =
@@ -483,7 +484,7 @@ extension WorkspaceAPI {
         do {
             (data, response) = try await effectiveMediaSession.data(for: req, delegate: NoRedirectDelegate())
         } catch {
-            throw Failure.unreachable(error.localizedDescription)
+            throw Self.classifyTransportError(error)
         }
         guard let http = response as? HTTPURLResponse else { throw Failure.undecodable }
         guard (200..<300).contains(http.statusCode) else {
@@ -509,7 +510,7 @@ extension WorkspaceAPI {
         do {
             (bytes, response) = try await effectiveMediaSession.bytes(for: req, delegate: NoRedirectDelegate())
         } catch {
-            throw Failure.unreachable(error.localizedDescription)
+            throw Self.classifyTransportError(error)
         }
         guard let http = response as? HTTPURLResponse,
               http.statusCode == 200 || http.statusCode == 206

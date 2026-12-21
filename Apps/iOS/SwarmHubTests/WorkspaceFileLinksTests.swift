@@ -447,4 +447,65 @@ private final class MediaLinkMockURLProtocol: URLProtocol, @unchecked Sendable {
         #expect(recorded[2].value(forHTTPHeaderField: "Range") == "bytes=131072-262143")
         #expect(recorded[3].value(forHTTPHeaderField: "Range") == "bytes=262144-307199")
     }
+
+    @Test func downloadVideoThrowsOnEmpty206ChunkInsteadOfLooping() async {
+        let mock = MediaLinkMockURLProtocol.serve { _ in
+            // Valid Content-Range with omitted Content-Length (expectedContentLength == -1) and empty body.
+            .init(
+                status: 206,
+                headers: [
+                    "Content-Type": "video/mp4",
+                    "Content-Range": "bytes 0-99/100",
+                    "ETag": "\"v1\"",
+                ],
+                body: Data()
+            )
+        }
+
+        let target = WorkspaceFileTarget.linkedBotFile(
+            botID: botID,
+            path: "/Users/konrad/swarmhub-agents/\(botID.lowercased())/empty-chunk.mp4"
+        )
+        let probed = ProbedWorkspaceVideo(
+            target: target,
+            filename: "empty-chunk.mp4",
+            length: 100,
+            etag: "\"v1\"",
+            contentType: "video/mp4",
+            nativelyPlayable: true
+        )
+
+        await #expect(throws: WorkspaceAPI.Failure.self) {
+            _ = try await mock.api.downloadVideoToTemporaryFile(probed, chunkSize: 100)
+        }
+        #expect(MediaLinkMockURLProtocol.recorded(mock.host).count == 1)
+    }
+
+    @Test func downloadVideoThrowsOnTruncated200Response() async {
+        let partialBody = Data(repeating: 0xAB, count: 40)
+        let mock = MediaLinkMockURLProtocol.serve { _ in
+            .init(
+                status: 200,
+                headers: [
+                    "Content-Type": "video/mp4",
+                ],
+                body: partialBody
+            )
+        }
+
+        let target = WorkspaceFileTarget.libraryFile(id: 99, filename: "truncated.mp4")
+        let probed = ProbedWorkspaceVideo(
+            target: target,
+            filename: "truncated.mp4",
+            length: 100,
+            etag: nil,
+            contentType: "video/mp4",
+            nativelyPlayable: true
+        )
+
+        await #expect(throws: WorkspaceAPI.Failure.self) {
+            _ = try await mock.api.downloadVideoToTemporaryFile(probed, chunkSize: 100)
+        }
+        #expect(MediaLinkMockURLProtocol.recorded(mock.host).count == 1)
+    }
 }

@@ -324,7 +324,7 @@
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 20;
+				CURRENT_PROJECT_VERSION = 21;
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_FILE = Info.plist;
 				INFOPLIST_KEY_CFBundleDisplayName = SwarmHub;
@@ -340,7 +340,7 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 0.8.244;
+				MARKETING_VERSION = 0.8.251;
 				PRODUCT_BUNDLE_IDENTIFIER = com.konrad.swarmhub.ios;
 				PRODUCT_NAME = SwarmHub;
 				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
@@ -356,7 +356,7 @@
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 20;
+				CURRENT_PROJECT_VERSION = 21;
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_FILE = Info.plist;
 				INFOPLIST_KEY_CFBundleDisplayName = SwarmHub;
@@ -372,7 +372,7 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 0.8.244;
+				MARKETING_VERSION = 0.8.251;
 				PRODUCT_BUNDLE_IDENTIFIER = com.konrad.swarmhub.ios;
 				PRODUCT_NAME = SwarmHub;
 				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
