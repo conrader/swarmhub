@@ -5,25 +5,108 @@ import SwarmHubCore
 /// server"). Every request carries the access token; the server lets a native client in on an address listed in
 /// `SWARMHUB_REMOTE_HOSTS`, such as a `tailscale serve` name.
 struct WorkspaceAPI: Sendable {
+    /// Dedicated `URLSession` for workspace HTTP calls so foreground connection resets and
+    /// mobile timeouts stay isolated from `URLSession.shared` and SSE streams.
+    static let defaultSession: URLSession = URLSession(configuration: makeSessionConfiguration())
+
+    static func makeSessionConfiguration(protocolClasses: [AnyClass]? = nil) -> URLSessionConfiguration {
+        let config = URLSessionConfiguration.default
+        config.waitsForConnectivity = false
+        config.timeoutIntervalForRequest = 30
+        config.timeoutIntervalForResource = 180
+        config.httpMaximumConnectionsPerHost = 6
+        if let protocolClasses {
+            config.protocolClasses = protocolClasses
+        }
+        return config
+    }
+
     let base: URL
     let token: String
-    var session: URLSession = .shared
+    var session: URLSession = WorkspaceAPI.defaultSession
     /// Optional override for SSE streaming (tests inject a URLProtocol-backed session here).
     var sseSession: URLSession? = nil
+    /// Delay before retrying an idempotent `GET` once after `URLError.networkConnectionLost`.
+    var staleSocketRetryDelay: Duration = .milliseconds(200)
 
     enum Failure: LocalizedError, Equatable {
-        case badAddress, unauthorized, forbidden, unreachable(String), http(Int, String), notSent(String, Int?), unconfirmed(String, Int?), undecodable
+        case badAddress, unauthorized, forbidden, timedOut, connectionLost, unreachable(String), http(Int, String), notSent(String, Int?), unconfirmed(String, Int?), undecodable
 
         var errorDescription: String? {
             switch self {
             case .badAddress: "Enter the server address, for example https://workstation.tail1234.ts.net:8444."
             case .unauthorized: "The access token was not accepted. Copy it again from the server."
             case .forbidden: "The server refused this address. Add it to SWARMHUB_REMOTE_HOSTS on the server and restart the workspace."
+            case .timedOut: "The server is taking too long to respond."
+            case .connectionLost: "Connection was interrupted while waiting."
             case .unreachable(let why): "The server could not be reached. Check that Tailscale is on. (\(why))"
             case .http(_, let reason), .notSent(let reason, _), .unconfirmed(let reason, _): reason
             case .undecodable: "The server answered in a way this app does not understand. Update the app or the server."
             }
         }
+    }
+
+    /// Maps `URLSession` transport errors to accurate user-facing failures without blaming Tailscale
+    /// for timeouts, dropped keep-alive sockets, or task cancellations.
+    static func classifyTransportError(_ error: Error) -> Error {
+        if error is CancellationError {
+            return error
+        }
+        if let urlError = error as? URLError {
+            switch urlError.code {
+            case .cancelled:
+                return CancellationError()
+            case .timedOut:
+                return Failure.timedOut
+            case .networkConnectionLost:
+                return Failure.connectionLost
+            case .cannotFindHost,
+                 .cannotConnectToHost,
+                 .dnsLookupFailed,
+                 .notConnectedToInternet,
+                 .internationalRoamingOff,
+                 .dataNotAllowed,
+                 .secureConnectionFailed,
+                 .serverCertificateHasBadDate,
+                 .serverCertificateUntrusted,
+                 .serverCertificateHasUnknownRoot,
+                 .serverCertificateNotYetValid,
+                 .clientCertificateRejected,
+                 .clientCertificateRequired,
+                 .cannotLoadFromNetwork:
+                return Failure.unreachable(urlError.localizedDescription)
+            default:
+                return Failure.unreachable(urlError.localizedDescription)
+            }
+        }
+        let nsError = error as NSError
+        if nsError.domain == NSURLErrorDomain {
+            switch nsError.code {
+            case NSURLErrorCancelled:
+                return CancellationError()
+            case NSURLErrorTimedOut:
+                return Failure.timedOut
+            case NSURLErrorNetworkConnectionLost:
+                return Failure.connectionLost
+            default:
+                return Failure.unreachable(error.localizedDescription)
+            }
+        }
+        return Failure.unreachable(error.localizedDescription)
+    }
+
+    private static func isNetworkConnectionLost(_ error: Error) -> Bool {
+        if let urlError = error as? URLError {
+            return urlError.code == .networkConnectionLost
+        }
+        let nsError = error as NSError
+        return nsError.domain == NSURLErrorDomain && nsError.code == NSURLErrorNetworkConnectionLost
+    }
+
+    /// Flushes idle pooled sockets on foreground resume so stale keep-alive connections
+    /// behind `tailscale serve` / DERP are replaced cleanly without touching active SSE streams.
+    func resetConnections() async {
+        await session.flush()
     }
 
     /// `https://host:port` from what the person typed; plain `http` only for a loopback address.
@@ -46,10 +129,27 @@ struct WorkspaceAPI: Sendable {
         return request
     }
 
+    private func data(for request: URLRequest) async throws -> (Data, URLResponse) {
+        let isIdempotentGet = (request.httpMethod ?? "GET").uppercased() == "GET"
+        do {
+            return try await session.data(for: request)
+        } catch {
+            if isIdempotentGet && Self.isNetworkConnectionLost(error) {
+                if staleSocketRetryDelay > .zero {
+                    try await Task.sleep(for: staleSocketRetryDelay)
+                }
+                do {
+                    return try await session.data(for: request)
+                } catch {
+                    throw Self.classifyTransportError(error)
+                }
+            }
+            throw Self.classifyTransportError(error)
+        }
+    }
+
     private func response(for request: URLRequest, sendingTask: Bool = false) async throws -> (Data, Int) {
-        let (data, response): (Data, URLResponse)
-        do { (data, response) = try await session.data(for: request) }
-        catch { throw Failure.unreachable(error.localizedDescription) }
+        let (data, response) = try await data(for: request)
         guard let http = response as? HTTPURLResponse else { throw Failure.undecodable }
         switch http.statusCode {
         case 200..<300: return (data, http.statusCode)
@@ -155,9 +255,7 @@ struct WorkspaceAPI: Sendable {
 
     /// The Mac's sidebar arrangement, or nil from a workspace that keeps none (an older one answers 404).
     func layout() async throws -> PhoneLayout? {
-        let (data, response): (Data, URLResponse)
-        do { (data, response) = try await session.data(for: request("/api/app/layout")) }
-        catch { throw Failure.unreachable(error.localizedDescription) }
+        let (data, response) = try await data(for: request("/api/app/layout"))
         guard let http = response as? HTTPURLResponse else { throw Failure.undecodable }
         if http.statusCode == 404 { return nil }
         guard http.statusCode == 200 else { throw Failure.http(http.statusCode, "The layout could not be read.") }

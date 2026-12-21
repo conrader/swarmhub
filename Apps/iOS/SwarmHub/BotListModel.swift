@@ -586,11 +586,14 @@ struct ChatTimeline {
     }
 }
 
-/// Whether to say the server can't be reached: only after two failed refreshes in a row, or once the server has
-/// gone ten seconds without answering a refresh, so one dropped request does not flash a banner. Hidden on the next
-/// success; until then it says when the data on screen is from.
+/// Whether to say the server is slow or can't be reached: an in-flight refresh with zero failures
+/// shows `.slow` after ten seconds instead of blaming Tailscale; `.unreachable` is reserved for
+/// two failed refreshes in a row or a failure that persists for ten seconds without recovery.
 struct ConnectionHealth: Equatable {
-    enum Banner: Equatable { case unreachable(updated: Date?) }
+    enum Banner: Equatable {
+        case slow(updated: Date?)
+        case unreachable(updated: Date?)
+    }
 
     private(set) var lastSuccess: Date?
     private(set) var failuresInARow = 0
@@ -612,9 +615,20 @@ struct ConnectionHealth: Equatable {
         if troubleSince == nil { troubleSince = date }
     }
 
+    mutating func cancelled() {
+        pending = false
+        if failuresInARow == 0 { troubleSince = nil }
+    }
+
     func banner(at now: Date) -> Banner? {
         guard failuresInARow > 0 || pending, let troubleSince else { return nil }
-        if failuresInARow >= 2 || now.timeIntervalSince(troubleSince) >= 10 { return .unreachable(updated: lastSuccess) }
+        if failuresInARow >= 2 { return .unreachable(updated: lastSuccess) }
+        if now.timeIntervalSince(troubleSince) >= 10 {
+            if pending && failuresInARow == 0 {
+                return .slow(updated: lastSuccess)
+            }
+            return .unreachable(updated: lastSuccess)
+        }
         return nil
     }
 

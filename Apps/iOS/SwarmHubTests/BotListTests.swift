@@ -99,7 +99,7 @@ private func ms(_ date: Date) -> Int64 { Int64(date.timeIntervalSince1970 * 1000
     #expect(entries[4].time == "14:50")
 }
 
-@Test func theBannerWaitsForTwoFailuresOrTenSecondsAndShowsWhenTheDataIsFrom() {
+@Test func theBannerDistinguishesSlowInFlightFromUnreachableFailures() {
     var health = ConnectionHealth()
     let start = now
     func at(_ seconds: TimeInterval) -> Date { start.addingTimeInterval(seconds) }
@@ -113,9 +113,12 @@ private func ms(_ date: Date) -> Int64 { Int64(date.timeIntervalSince1970 * 1000
     #expect(health.banner(at: at(25.1)) == nil, "hidden on success")
     health.began(at: at(40))
     #expect(health.banner(at: at(45)) == nil, "a refresh on its way")
-    #expect(health.banner(at: at(50.5)) == .unreachable(updated: at(25.1)), "ten seconds without an answer")
+    #expect(health.banner(at: at(50.5)) == .slow(updated: at(25.1)), "ten seconds in flight with 0 failures shows slow, not unreachable")
     health.failed(at: at(60))
-    #expect(health.banner(at: at(60)) == .unreachable(updated: at(25.1)))
+    #expect(health.banner(at: at(60)) == .unreachable(updated: at(25.1)), "actual failure past ten seconds shows unreachable")
+    health.began(at: at(70)); health.succeeded(at: at(70.1))
+    health.began(at: at(80)); health.cancelled()
+    #expect(health.banner(at: at(95)) == nil, "cancelled in-flight refresh clears pending state")
     var fresh = ConnectionHealth()
     fresh.began(at: start); fresh.failed(at: at(1))
     #expect(fresh.banner(at: at(5)) == nil && fresh.banner(at: at(11)) == .unreachable(updated: nil), "never reached")

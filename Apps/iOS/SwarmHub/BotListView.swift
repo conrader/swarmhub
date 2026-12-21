@@ -172,15 +172,26 @@ struct SectionHeader: View {
     }
 }
 
-/// "Can't reach …" once a refresh has failed twice or the server has not answered for ten seconds, with when the
-/// list was last updated; the Tailscale hint stays.
+/// Shows a calm "Taking longer than usual…" notice while a refresh is still in flight with zero failures,
+/// and "Can't reach … · Check that Tailscale is on." only after repeated or persistent failures.
 struct ConnectionBanner: View {
     @Environment(MobileStore.self) private var store
 
     var body: some View {
         if store.health.failuresInARow > 0 || store.health.pending {
             TimelineView(.periodic(from: .now, by: 1)) { context in
-                if case .unreachable(let updated) = store.health.banner(at: context.date) {
+                switch store.health.banner(at: context.date) {
+                case .slow(let updated):
+                    VStack(alignment: .leading, spacing: 2) {
+                        Label("Taking longer than usual to refresh…", systemImage: "clock").font(.footnote.weight(.semibold))
+                        if let updated {
+                            Text(ConnectionHealth.updatedText(updated))
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
+                    }
+                    .foregroundStyle(.secondary)
+                    .accessibilityElement(children: .combine)
+                case .unreachable(let updated):
                     VStack(alignment: .leading, spacing: 2) {
                         Label("Can't reach \(store.serverName)", systemImage: "wifi.exclamationmark").font(.footnote.weight(.semibold))
                         Text([updated.map { ConnectionHealth.updatedText($0) }, "Check that Tailscale is on."].compactMap { $0 }.joined(separator: " · "))
@@ -188,6 +199,8 @@ struct ConnectionBanner: View {
                     }
                     .foregroundStyle(.orange)
                     .accessibilityElement(children: .combine)
+                case nil:
+                    EmptyView()
                 }
             }
         }

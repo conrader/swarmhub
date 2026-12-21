@@ -105,6 +105,8 @@ import SwiftUI
 
     nonisolated static let initialVisibleMessageTarget = 60
     nonisolated static let initialBackfillMaxPages = 3
+    nonisolated static let initialNoticeLimit = 40
+    nonisolated static let maxConcurrentHelperRequests = 3
     nonisolated static let maxDeltaPendingLag = 25
     private static let profilesCacheTTL: TimeInterval = 60
 
@@ -446,6 +448,11 @@ import SwiftUI
         api = nil
     }
 
+    /// Flushes idle keep-alive sockets on foreground resume without interrupting active SSE streams.
+    func resetConnections() async {
+        await api?.resetConnections()
+    }
+
     // MARK: Reading
 
     enum PeriodicRefreshKind: Equatable, Sendable {
@@ -505,7 +512,12 @@ import SwiftUI
         let currentBots = bots
         let nextHelperLists: [String: HelperList]?
         if !isChatOpen {
-            nextHelperLists = await Self.helpers(of: currentBots, in: nextWorkspace, api: api)
+            nextHelperLists = await Self.helpers(
+                of: currentBots,
+                in: nextWorkspace,
+                api: api,
+                prioritizedBotIDs: activeChatBotIDs
+            )
         } else {
             nextHelperLists = nil
         }
@@ -618,6 +630,8 @@ import SwiftUI
             var nextApprovalsProblem: String?
             do {
                 nextApprovals = try await pending.pending
+            } catch is CancellationError {
+                nextApprovalsProblem = nil
             } catch {
                 nextApprovalsProblem = error.localizedDescription
             }
@@ -643,7 +657,12 @@ import SwiftUI
             let nextWorkspace = try? await agents
             let nextHelperLists: [String: HelperList]?
             if let nextWorkspace, !isChatOpen {
-                nextHelperLists = await Self.helpers(of: orderedBots, in: nextWorkspace, api: api)
+                nextHelperLists = await Self.helpers(
+                    of: orderedBots,
+                    in: nextWorkspace,
+                    api: api,
+                    prioritizedBotIDs: activeChatBotIDs
+                )
             } else {
                 nextHelperLists = nil
             }
@@ -682,7 +701,12 @@ import SwiftUI
             }
             invalidateStaleCachedSessions(in: connection)
             rebuildListSnapshot(now: .now)
-        } catch WorkspaceAPI.Failure.unreachable(_) {
+        } catch is CancellationError {
+            guard current() else { return }
+            var cancelledHealth = health
+            cancelledHealth.cancelled()
+            if health != cancelledHealth { health = cancelledHealth }
+        } catch WorkspaceAPI.Failure.unreachable(_), WorkspaceAPI.Failure.timedOut, WorkspaceAPI.Failure.connectionLost {
             guard current() else { return }
             // Shown by the banner only once it lasts (`ConnectionHealth`): one dropped request does not flash it.
             var failedHealth = health
@@ -707,6 +731,8 @@ import SwiftUI
         var nextApprovalsProblem: String?
         do {
             nextApprovals = try await approvalsTask.pending
+        } catch is CancellationError {
+            return
         } catch {
             nextApprovalsProblem = error.localizedDescription
         }
@@ -714,6 +740,8 @@ import SwiftUI
         var nextDraftsProblem: String?
         do {
             nextDrafts = try await draftsTask
+        } catch is CancellationError {
+            return
         } catch WorkspaceAPI.Failure.http(404, _) {
             nextDrafts = []
         } catch {
@@ -737,16 +765,50 @@ import SwiftUI
         if changed { rebuildListSnapshot(now: .now) }
     }
 
-    /// Each running bot's helpers, read side by side. A bot whose list can't be read shows none this time.
-    nonisolated static func helpers(of bots: [Bot], in workspace: Workspace, api: WorkspaceAPI) async -> [String: HelperList] {
+    /// Each running bot's helpers, fetched with bounded concurrency so sidebar refreshes do not
+    /// flood Tailscale/DERP with 14+ simultaneous requests. Prioritized bots (e.g. an open chat)
+    /// and actively working bots are scheduled ahead of idle sidebar bots.
+    nonisolated static func helpers(
+        of bots: [Bot],
+        in workspace: Workspace,
+        api: WorkspaceAPI,
+        prioritizedBotIDs: Set<String> = [],
+        maxConcurrency: Int = MobileStore.maxConcurrentHelperRequests
+    ) async -> [String: HelperList] {
         let index = BotListModel.AgentIndex(workspace: workspace)
-        return await withTaskGroup(of: (String, HelperList?).self) { group in
-            for bot in bots {
-                guard let agent = index.liveAgent(of: bot) else { continue }
-                group.addTask { (bot.id, try? await api.helpers(of: agent)) }
+        var prioritizedTargets: [(String, Agent)] = []
+        var workingTargets: [(String, Agent)] = []
+        var idleTargets: [(String, Agent)] = []
+        for bot in bots {
+            guard let agent = index.liveAgent(of: bot) else { continue }
+            if prioritizedBotIDs.contains(bot.id) {
+                prioritizedTargets.append((bot.id, agent))
+            } else if agent.status?.state == "working" || agent.status?.state == "running" {
+                workingTargets.append((bot.id, agent))
+            } else {
+                idleTargets.append((bot.id, agent))
             }
+        }
+        let targets = prioritizedTargets + workingTargets + idleTargets
+        guard !targets.isEmpty else { return [:] }
+        let limit = max(1, maxConcurrency)
+        return await withTaskGroup(of: (String, HelperList?).self) { group in
             var lists: [String: HelperList] = [:]
-            for await (id, list) in group { if let list { lists[id] = list } }
+            var nextIndex = 0
+            let initialBatch = min(limit, targets.count)
+            while nextIndex < initialBatch {
+                let (botID, agent) = targets[nextIndex]
+                nextIndex += 1
+                group.addTask { (botID, try? await api.helpers(of: agent)) }
+            }
+            for await (id, list) in group {
+                if let list { lists[id] = list }
+                if nextIndex < targets.count {
+                    let (botID, agent) = targets[nextIndex]
+                    nextIndex += 1
+                    group.addTask { (botID, try? await api.helpers(of: agent)) }
+                }
+            }
             return lists
         }
     }
@@ -1236,6 +1298,8 @@ import SwiftUI
                 save(chat, for: bot.id, immediately: false)
                 saveHistoryCache(chat, for: bot.id)
             }
+        } catch is CancellationError {
+            return
         } catch {
             guard current() else { return }
             chats[bot.id, default: Chat()].clearStopProblem()
@@ -1329,7 +1393,7 @@ import SwiftUI
         let read = UUID()
         noticeReads[bot.id] = read
         let afterCursor = chats[bot.id]?.lastNoticeID.map(Int64.init)
-        guard let feed = try? await api.botHistory(bot: bot.id, after: afterCursor, limit: 150, compact: true),
+        guard let feed = try? await api.botHistory(bot: bot.id, after: afterCursor, limit: Self.initialNoticeLimit, compact: true),
               !Task.isCancelled, noticeReads[bot.id] == read, var chat = chats[bot.id] else { return }
         chat.botName = bot.name
         chat.applyNotices(feed.items, cards: feed.cards, botID: bot.id)
@@ -1584,6 +1648,8 @@ import SwiftUI
             syncChatListState()
             save(updated, for: bot.id, immediately: false)
             saveHistoryCache(updated, for: bot.id)
+        } catch is CancellationError {
+            return
         } catch {
             if current(), !Task.isCancelled { chats[bot.id]?.problem = error.localizedDescription }
         }

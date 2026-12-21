@@ -447,3 +447,243 @@ private final class StaticPollProtocol: URLProtocol, @unchecked Sendable {
     let d = LineView(line: line, time: "14:05", restore: nil, choose: { _, _ in true })
     #expect(a != d)
 }
+
+// MARK: - 5. Transport error classification, stale-socket retry, notice limit, and bounded helper fan-out
+
+private final class TransportStubProtocol: URLProtocol, @unchecked Sendable {
+    private static let lock = NSLock()
+    nonisolated(unsafe) static var handlersByHost: [String: (URLRequest, Int) -> Result<(Int, Data), Error>] = [:]
+    nonisolated(unsafe) static var attemptsByHost: [String: [URLRequest]] = [:]
+
+    static func install(host: String, handler: @escaping (URLRequest, Int) -> Result<(Int, Data), Error>) {
+        lock.withLock {
+            handlersByHost[host] = handler
+            attemptsByHost[host] = []
+        }
+    }
+
+    static func attempts(host: String) -> [URLRequest] {
+        lock.withLock { attemptsByHost[host] ?? [] }
+    }
+
+    static func remove(host: String) {
+        lock.withLock {
+            handlersByHost.removeValue(forKey: host)
+            attemptsByHost.removeValue(forKey: host)
+        }
+    }
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func stopLoading() {}
+
+    override func startLoading() {
+        let host = request.url?.host ?? ""
+        let (handler, attempt): (((URLRequest, Int) -> Result<(Int, Data), Error>)?, Int) = Self.lock.withLock {
+            Self.attemptsByHost[host, default: []].append(request)
+            return (Self.handlersByHost[host], Self.attemptsByHost[host]?.count ?? 1)
+        }
+        guard let handler else {
+            client?.urlProtocol(self, didFailWithError: URLError(.cannotConnectToHost))
+            return
+        }
+        switch handler(request, attempt) {
+        case .success(let (status, data)):
+            let response = HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: nil, headerFields: nil)!
+            client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+            client?.urlProtocol(self, didLoad: data)
+            client?.urlProtocolDidFinishLoading(self)
+        case .failure(let error):
+            client?.urlProtocol(self, didFailWithError: error)
+        }
+    }
+}
+
+private final class HelperConcurrencyProtocol: URLProtocol, @unchecked Sendable {
+    private static let lock = NSLock()
+    nonisolated(unsafe) static var inFlightByHost: [String: Int] = [:]
+    nonisolated(unsafe) static var peakInFlightByHost: [String: Int] = [:]
+    nonisolated(unsafe) static var startOrderByHost: [String: [String]] = [:]
+
+    static func reset(host: String) {
+        lock.withLock {
+            inFlightByHost[host] = 0
+            peakInFlightByHost[host] = 0
+            startOrderByHost[host] = []
+        }
+    }
+
+    static func stats(host: String) -> (peak: Int, order: [String]) {
+        lock.withLock { (peakInFlightByHost[host] ?? 0, startOrderByHost[host] ?? []) }
+    }
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func stopLoading() {}
+
+    override func startLoading() {
+        let url = request.url!
+        let host = url.host ?? ""
+        Self.lock.withLock {
+            let current = (Self.inFlightByHost[host] ?? 0) + 1
+            Self.inFlightByHost[host] = current
+            Self.peakInFlightByHost[host] = max(Self.peakInFlightByHost[host] ?? 0, current)
+            Self.startOrderByHost[host, default: []].append(url.path)
+        }
+        DispatchQueue.global().asyncAfter(deadline: .now() + .milliseconds(25)) {
+            Self.lock.withLock {
+                Self.inFlightByHost[host] = max(0, (Self.inFlightByHost[host] ?? 1) - 1)
+            }
+            let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!
+            self.client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+            self.client?.urlProtocol(self, didLoad: Data(#"{"core":"c","parent":{"address":"p","created_ms":1},"helpers":[]}"#.utf8))
+            self.client?.urlProtocolDidFinishLoading(self)
+        }
+    }
+}
+
+@Test func workspaceAPIClassifiesTransportErrorsWithoutMisblamingTailscale() {
+    let timedOut = WorkspaceAPI.classifyTransportError(URLError(.timedOut))
+    #expect(timedOut as? WorkspaceAPI.Failure == .timedOut)
+    #expect(WorkspaceAPI.Failure.timedOut.errorDescription?.contains("Tailscale") == false)
+    #expect(WorkspaceAPI.Failure.timedOut.errorDescription?.contains("too long") == true)
+
+    let lost = WorkspaceAPI.classifyTransportError(URLError(.networkConnectionLost))
+    #expect(lost as? WorkspaceAPI.Failure == .connectionLost)
+    #expect(WorkspaceAPI.Failure.connectionLost.errorDescription?.contains("Tailscale") == false)
+    #expect(WorkspaceAPI.Failure.connectionLost.errorDescription?.contains("interrupted") == true)
+
+    let cancelled = WorkspaceAPI.classifyTransportError(URLError(.cancelled))
+    #expect(cancelled is CancellationError)
+
+    let cannotConnect = WorkspaceAPI.classifyTransportError(URLError(.cannotConnectToHost))
+    if case WorkspaceAPI.Failure.unreachable = cannotConnect {
+        #expect(cannotConnect.localizedDescription.contains("Tailscale"))
+    } else {
+        Issue.record("Expected .unreachable for .cannotConnectToHost, got \(cannotConnect)")
+    }
+
+    let offline = WorkspaceAPI.classifyTransportError(URLError(.notConnectedToInternet))
+    if case WorkspaceAPI.Failure.unreachable = offline {
+        #expect(offline.localizedDescription.contains("Tailscale"))
+    } else {
+        Issue.record("Expected .unreachable for .notConnectedToInternet, got \(offline)")
+    }
+
+    #expect(WorkspaceAPI.defaultSession !== URLSession.shared)
+}
+
+@Test func idempotentGetRetriesOnceOnNetworkConnectionLostAndPostDoesNot() async throws {
+    let getHost = "retry-get-\(UUID().uuidString.lowercased()).test"
+    defer { TransportStubProtocol.remove(host: getHost) }
+    TransportStubProtocol.install(host: getHost) { _, attempt in
+        if attempt == 1 {
+            return .failure(URLError(.networkConnectionLost))
+        }
+        return .success((200, Data(#"{"core":"c","agents":[],"templates":[]}"#.utf8)))
+    }
+    let config = WorkspaceAPI.makeSessionConfiguration(protocolClasses: [TransportStubProtocol.self])
+    var api = WorkspaceAPI(base: URL(string: "https://\(getHost)")!, token: String(repeating: "a", count: 64))
+    api.session = URLSession(configuration: config)
+    api.staleSocketRetryDelay = .zero
+
+    let ws = try await api.workspace()
+    #expect(ws.core == "c")
+    #expect(TransportStubProtocol.attempts(host: getHost).count == 2)
+
+    // Non-idempotent POST must NOT retry on networkConnectionLost.
+    let postHost = "retry-post-\(UUID().uuidString.lowercased()).test"
+    defer { TransportStubProtocol.remove(host: postHost) }
+    TransportStubProtocol.install(host: postHost) { _, _ in
+        .failure(URLError(.networkConnectionLost))
+    }
+    var postAPI = WorkspaceAPI(base: URL(string: "https://\(postHost)")!, token: String(repeating: "a", count: 64))
+    postAPI.session = URLSession(configuration: config)
+    postAPI.staleSocketRetryDelay = .zero
+
+    do {
+        let _: WorkspaceAPI.Empty = try await postAPI.post("/api/approvals/1", json: "approve")
+        Issue.record("Expected POST to fail with .connectionLost")
+    } catch let failure as WorkspaceAPI.Failure {
+        #expect(failure == .connectionLost)
+    }
+    #expect(TransportStubProtocol.attempts(host: postHost).count == 1)
+
+    await api.resetConnections()
+}
+
+@MainActor @Test func loadNoticesUsesReducedInitialLimitOf40() async {
+    let host = "notice-limit-\(UUID().uuidString.lowercased()).test"
+    defer { TransportStubProtocol.remove(host: host) }
+    TransportStubProtocol.install(host: host) { request, _ in
+        if request.url?.path == "/api/bots/history" {
+            return .success((200, Data(#"{"items":[],"more":false}"#.utf8)))
+        }
+        if request.url?.path == "/api/history/c1/a1/1" {
+            return .success((200, Data(#"{"items":[],"before":null}"#.utf8)))
+        }
+        return .success((200, Data(#"{"core":"c1","agents":[{"address":"a1","name":"alpha","state":"live","created_ms":1}],"templates":[]}"#.utf8)))
+    }
+    let config = WorkspaceAPI.makeSessionConfiguration(protocolClasses: [TransportStubProtocol.self])
+    var api = WorkspaceAPI(base: URL(string: "https://\(host)")!, token: String(repeating: "b", count: 64))
+    api.session = URLSession(configuration: config)
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent("notice-limit-\(UUID().uuidString)")
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let store = MobileStore(defaults: UserDefaults(suiteName: "notice-limit-\(UUID().uuidString)")!, api: api, journalDirectory: dir)
+    let bot = Bot(id: "b1", name: "Alpha", agentName: "alpha", main: false, template: "", model: "", instructions: "", latestSession: SessionRef(core: "c1", address: "a1", createdMs: 1))
+
+    await store.loadChat(bot, in: store.connectionID)
+    await store.loadNotices(bot, in: store.connectionID)
+
+    let noticeRequest = TransportStubProtocol.attempts(host: host).first { $0.url?.path == "/api/bots/history" }
+    #expect(noticeRequest?.url?.query?.contains("limit=40") == true)
+}
+
+@Test func helpersFanOutIsBoundedAndPrioritizesActiveChatBot() async throws {
+    let host = "helpers-fanout-\(UUID().uuidString.lowercased()).test"
+    HelperConcurrencyProtocol.reset(host: host)
+    let config = WorkspaceAPI.makeSessionConfiguration(protocolClasses: [HelperConcurrencyProtocol.self])
+    var api = WorkspaceAPI(base: URL(string: "https://\(host)")!, token: String(repeating: "d", count: 64))
+    api.session = URLSession(configuration: config)
+
+    let bots = (1...12).map { idx in
+        Bot(id: "bot-\(idx)", name: "Bot \(idx)", agentName: "agent-\(idx)", main: false, template: "", model: "", instructions: "")
+    }
+    let agentsJSON = (1...12).map { idx in
+        #"{"address":"addr-\#(idx)","name":"agent-\#(idx)","state":"live","created_ms":\#(idx)}"#
+    }.joined(separator: ",")
+    let workspace = try WorkspaceAPI.decoder.decode(
+        Workspace.self,
+        from: Data(#"{"core":"c","agents":[\#(agentsJSON)],"templates":[]}"#.utf8)
+    )
+
+    let lists = await MobileStore.helpers(
+        of: bots,
+        in: workspace,
+        api: api,
+        prioritizedBotIDs: ["bot-12"],
+        maxConcurrency: 3
+    )
+
+    #expect(lists.count == 12)
+    let stats = HelperConcurrencyProtocol.stats(host: host)
+    #expect(stats.peak <= 3, "Expected at most 3 concurrent /helpers requests, saw \(stats.peak)")
+    #expect(
+        stats.order.prefix(3).contains("/api/agents/addr-12/12/helpers"),
+        "Prioritized open chat bot should be dispatched in the initial batch (order: \(stats.order))"
+    )
+
+    // With serial concurrency, prioritized bot is strictly dispatched first.
+    HelperConcurrencyProtocol.reset(host: host)
+    let serialLists = await MobileStore.helpers(
+        of: bots,
+        in: workspace,
+        api: api,
+        prioritizedBotIDs: ["bot-12"],
+        maxConcurrency: 1
+    )
+    #expect(serialLists.count == 12)
+    let serialStats = HelperConcurrencyProtocol.stats(host: host)
+    #expect(serialStats.peak == 1)
+    #expect(serialStats.order.first == "/api/agents/addr-12/12/helpers")
+}

@@ -96,6 +96,9 @@ struct RootView: View {
             let chatOpen = store.isChatOpen
             var lastFullRefresh = ContinuousClock.now
             if needsForegroundRefresh || !chatOpen {
+                if needsForegroundRefresh {
+                    await store.resetConnections()
+                }
                 // Keep `isFleetSSEConnected` out of `.task(id:)` so SSE connecting never cancels
                 // an in-flight initial/foreground or post-ChatView refresh and drops straight into a long sleep.
                 await store.refresh(in: connection, lightweight: chatOpen)

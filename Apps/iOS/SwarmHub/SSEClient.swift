@@ -389,6 +389,7 @@ enum SSEClient {
             return (explicit, false)
         }
         if api.session !== URLSession.shared,
+           api.session !== WorkspaceAPI.defaultSession,
            let protocols = api.session.configuration.protocolClasses,
            !protocols.isEmpty {
             let config = makeSessionConfiguration(protocolClasses: protocols)
