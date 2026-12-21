@@ -128,7 +128,8 @@ enum MobileModelChoice {
         })
 
         // Prefer live session model if reported by the workspace for the bot's active template.
-        if let sessionModel = liveAgent?.codexSessionModel, !sessionModel.isEmpty {
+        if liveAgent?.template == bot.template,
+           let sessionModel = liveAgent?.codexSessionModel, !sessionModel.isEmpty {
             if let label = activeTemplate?.models?.first(where: { $0.id == sessionModel })?.displayLabel {
                 return label
             }
@@ -664,6 +665,12 @@ struct MobileModelPickerSheet: View {
         do {
             let saved = try await store.updateBotQuotaFallback(for: currentBot, enabled: enabled, in: connection)
             fallbackEnabled = saved
+            if var entry = fallbackEntry {
+                entry.fallback = saved
+                fallbackEntry = entry
+            } else {
+                fallbackEntry = BotFallbackDirectory.Entry(id: currentBot.id, fallback: saved, quotaFallback: nil)
+            }
         } catch {
             errorMessage = error.localizedDescription
             fallbackEnabled = fallbackEntry?.fallback ?? true

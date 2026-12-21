@@ -18,7 +18,7 @@ public enum VaultValidation {
     /// without leading/trailing whitespace.
     public static func isValidName(_ raw: String) -> Bool {
         let name = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !name.isEmpty, name.utf8.count <= maxNameBytes, name == raw.trimmingCharacters(in: .whitespaces) else {
+        guard !name.isEmpty, name.utf8.count <= maxNameBytes, name == raw else {
             return false
         }
         return name.utf8.allSatisfy { byte in

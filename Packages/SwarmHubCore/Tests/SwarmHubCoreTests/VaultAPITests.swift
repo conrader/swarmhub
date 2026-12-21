@@ -38,6 +38,9 @@ struct VaultAPITests {
         #expect(VaultValidation.isValidName("OPENAI_API_KEY"))
         #expect(VaultValidation.isValidName("My Key 1.2-beta_3"))
         #expect(!VaultValidation.isValidName(""))
+        #expect(!VaultValidation.isValidName(" LEADING"))
+        #expect(!VaultValidation.isValidName("TRAILING "))
+        #expect(!VaultValidation.isValidName("LINE\n"))
         #expect(!VaultValidation.isValidName("bad/name"))
         #expect(!VaultValidation.isValidName(String(repeating: "a", count: 81)))
 

@@ -226,6 +226,17 @@ struct MobileModelHelperMissionTests {
             instructions: ""
         )
         #expect(MobileModelChoice.pillLabel(bot: bot, workspace: workspace) == "Alpha One")
+
+        let switchedTemplateBot = Bot(
+            id: "bot-id-1",
+            name: "Planner",
+            agentName: "planner",
+            main: true,
+            template: "runtime-beta",
+            model: "",
+            instructions: ""
+        )
+        #expect(MobileModelChoice.pillLabel(bot: switchedTemplateBot, workspace: workspace) == "runtime-beta")
     }
 
     @Test func postsModelEffortAndQuotaFallbackUpdatesToServer() async throws {
