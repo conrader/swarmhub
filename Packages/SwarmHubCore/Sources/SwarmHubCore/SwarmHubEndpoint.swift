@@ -435,4 +435,43 @@ public struct SwarmHubEndpoint: Sendable, Equatable {
     public static func browserBoxBot() -> SwarmHubEndpoint {
         SwarmHubEndpoint(method: .get, path: "/api/browser-box/bot")
     }
+
+    // MARK: Browser Box
+
+    public static func browserBoxStatus(botID: String) throws -> SwarmHubEndpoint {
+        let bot = try SwarmHubWire.validatedPathSegment(botID)
+        return SwarmHubEndpoint(method: .get, path: "/api/browser-boxes/\(bot)")
+    }
+
+    public static func browserBoxTicket(
+        botID: String,
+        control: Bool,
+        existingOnly: Bool = false,
+        protocol streamProtocol: String? = nil
+    ) throws -> SwarmHubEndpoint {
+        let bot = try SwarmHubWire.validatedPathSegment(botID)
+        let body = try SwarmHubWire.makeEncoder().encode(
+            BrowserBoxTicketRequest(control: control, existingOnly: existingOnly, protocol: streamProtocol)
+        )
+        return SwarmHubEndpoint(
+            method: .post,
+            path: "/api/browser-boxes/\(bot)",
+            body: body,
+            timeout: BrowserBoxURL.startSeconds
+        )
+    }
+
+    public static func stopBrowserBox(botID: String) throws -> SwarmHubEndpoint {
+        let bot = try SwarmHubWire.validatedPathSegment(botID)
+        return SwarmHubEndpoint(
+            method: .post,
+            path: "/api/browser-boxes/\(bot)/stop",
+            body: Data("{}".utf8),
+            timeout: BrowserBoxURL.stopSeconds
+        )
+    }
+
+    public static func browserBoxServerStatus() -> SwarmHubEndpoint {
+        SwarmHubEndpoint(method: .get, path: "/api/browser-box")
+    }
 }

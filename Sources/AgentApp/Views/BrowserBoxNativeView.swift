@@ -3,76 +3,12 @@ import AppKit
 import CoreMedia
 import os
 import QuartzCore
+import SwarmHubCore
 
-// MARK: - Coordinate Mapping
-
-/// Pure, unit-testable coordinate mapper from AppKit view points to remote desktop pixels
-/// inside an aspect-fit (`AVLayerVideoGravity.resizeAspect`) video rect.
-enum VideoCoordinateMapper {
-    /// Computes the aspect-fit rectangle of `videoSize` centered inside `viewSize`.
-    static func aspectFitRect(viewSize: CGSize, videoSize: CGSize) -> CGRect {
-        guard viewSize.width > 0, viewSize.height > 0,
-              videoSize.width > 0, videoSize.height > 0 else {
-            return .zero
-        }
-        let scale = min(viewSize.width / videoSize.width, viewSize.height / videoSize.height)
-        let width = videoSize.width * scale
-        let height = videoSize.height * scale
-        let x = (viewSize.width - width) * 0.5
-        let y = (viewSize.height - height) * 0.5
-        return CGRect(x: x, y: y, width: width, height: height)
-    }
-
-    /// Maps a point in view coordinates (points, independent of Retina backing scale)
-    /// into clamped top-left remote pixel coordinates `(0..<videoWidth, 0..<videoHeight)`.
-    ///
-    /// - Parameters:
-    ///   - point: Point in the view's logical coordinate space (`bounds`).
-    ///   - viewSize: View bounds size in points.
-    ///   - videoSize: Remote video dimensions in pixels (e.g. `1280×800`).
-    ///   - isFlipped: `false` for standard AppKit bottom-left origin; `true` for top-left origin.
-    static func mapPoint(
-        _ point: CGPoint,
-        viewSize: CGSize,
-        videoSize: CGSize,
-        isFlipped: Bool = false
-    ) -> (x: UInt16, y: UInt16)? {
-        let fit = aspectFitRect(viewSize: viewSize, videoSize: videoSize)
-        guard fit.width > 0, fit.height > 0 else { return nil }
-
-        let nx = min(1.0, max(0.0, (point.x - fit.minX) / fit.width))
-        let rawNY = isFlipped
-            ? (point.y - fit.minY) / fit.height
-            : (fit.maxY - point.y) / fit.height
-        let ny = min(1.0, max(0.0, rawNY))
-
-        let maxX = max(0, Int(videoSize.width) - 1)
-        let maxY = max(0, Int(videoSize.height) - 1)
-        let px = min(maxX, max(0, Int((nx * Double(videoSize.width)).rounded(.down))))
-        let py = min(maxY, max(0, Int((ny * Double(videoSize.height)).rounded(.down))))
-
-        return (UInt16(clamping: px), UInt16(clamping: py))
-    }
-}
+// Platform-agnostic `VideoCoordinateMapper`, `BrowserBoxVideoRenderer`, `BrowserBoxEnqueueResult`,
+// and `BrowserBoxRendererBridge` live in `SwarmHubCore/BrowserBoxH264Core.swift`.
 
 // MARK: - Native VideoToolbox Display View
-
-/// Minimal abstraction over `AVSampleBufferVideoRenderer` so `RendererBridge` and
-/// `BrowserBoxNativeView` can be tested deterministically without real VideoToolbox side effects.
-protocol BrowserBoxVideoRenderer: AnyObject {
-    var status: AVQueuedSampleBufferRenderingStatus { get }
-    var requiresFlushToResumeDecoding: Bool { get }
-    var isReadyForMoreMediaData: Bool { get }
-    func enqueue(_ sampleBuffer: CMSampleBuffer)
-    func flush()
-    func flushRemovingDisplayedImage()
-}
-
-extension AVSampleBufferVideoRenderer: BrowserBoxVideoRenderer {
-    func flushRemovingDisplayedImage() {
-        flush(removingDisplayedImage: true, completionHandler: nil)
-    }
-}
 
 /// Native macOS hardware-decoded H.264 viewer hosting an `AVSampleBufferDisplayLayer` (VideoToolbox).
 /// Preserves all `BrowserBoxWebView` interaction semantics (first-mouse clicks, no window drag,
@@ -89,107 +25,8 @@ final class BrowserBoxNativeView: NSView, NSUserInterfaceValidations {
     private static let rightRippleStroke = CGColor(srgbRed: 245.0 / 255.0, green: 158.0 / 255.0, blue: 11.0 / 255.0, alpha: 1.0)
     private static let rightRippleFill = CGColor(srgbRed: 245.0 / 255.0, green: 158.0 / 255.0, blue: 11.0 / 255.0, alpha: 0.22)
 
-    enum EnqueueResult: Equatable, Sendable {
-        case enqueued(recovered: Bool)
-        case needsKeyframe
-        case droppedAwaitingKeyframe
-        case decodeFailed
-    }
-
-    /// Thread-safe bridge allowing the H.264 receive loop to enqueue `CMSampleBuffer`s straight
-    /// into `AVSampleBufferVideoRenderer` without hopping to the main thread per frame.
-    final class RendererBridge: @unchecked Sendable {
-        private struct State {
-            var awaitingKeyframe = false
-            var enqueuedCount: UInt64 = 0
-            var lastReportedFailureEnqueuedCount: UInt64?
-        }
-
-        private let renderer: any BrowserBoxVideoRenderer
-        private let stateLock = OSAllocatedUnfairLock(initialState: State())
-
-        init(renderer: any BrowserBoxVideoRenderer) {
-            self.renderer = renderer
-        }
-
-        var isAwaitingKeyframe: Bool {
-            stateLock.withLock { $0.awaitingKeyframe }
-        }
-
-        func enqueue(_ sample: BrowserBoxH264Sample) -> EnqueueResult {
-            stateLock.withLock { state in
-                if renderer.status == .failed {
-                    renderer.flush()
-                    state.awaitingKeyframe = true
-                    let isNewFailure = state.lastReportedFailureEnqueuedCount != state.enqueuedCount
-                    state.lastReportedFailureEnqueuedCount = state.enqueuedCount
-                    if isNewFailure {
-                        return .decodeFailed
-                    }
-                    if !sample.isKeyframe {
-                        return .droppedAwaitingKeyframe
-                    }
-                } else if renderer.requiresFlushToResumeDecoding {
-                    renderer.flush()
-                    state.awaitingKeyframe = true
-                    if !sample.isKeyframe {
-                        return .needsKeyframe
-                    }
-                }
-
-                let wasAwaitingKeyframe = state.awaitingKeyframe
-                if state.awaitingKeyframe {
-                    if !sample.isKeyframe {
-                        return .droppedAwaitingKeyframe
-                    }
-                    state.awaitingKeyframe = false
-                }
-
-                guard renderer.isReadyForMoreMediaData else {
-                    state.awaitingKeyframe = true
-                    return .needsKeyframe
-                }
-
-                state.enqueuedCount &+= 1
-                renderer.enqueue(sample.sampleBuffer)
-                if renderer.status == .failed {
-                    renderer.flush()
-                    state.awaitingKeyframe = true
-                    state.lastReportedFailureEnqueuedCount = state.enqueuedCount
-                    return .decodeFailed
-                }
-                return .enqueued(recovered: wasAwaitingKeyframe)
-            }
-        }
-
-        /// Flushes the renderer after `didFailToDecodeNotification` and returns `true` only if a failure
-        /// has not already been reported for the most recently enqueued frame.
-        func recordFailureNotification() -> Bool {
-            stateLock.withLock { state in
-                renderer.flush()
-                state.awaitingKeyframe = true
-                guard state.lastReportedFailureEnqueuedCount != state.enqueuedCount else {
-                    return false
-                }
-                state.lastReportedFailureEnqueuedCount = state.enqueuedCount
-                return true
-            }
-        }
-
-        func flush(removeImage: Bool, resetFailureTracking: Bool = false) {
-            stateLock.withLock { state in
-                if removeImage {
-                    renderer.flushRemovingDisplayedImage()
-                } else {
-                    renderer.flush()
-                }
-                state.awaitingKeyframe = true
-                if resetFailureTracking {
-                    state.lastReportedFailureEnqueuedCount = nil
-                }
-            }
-        }
-    }
+    typealias EnqueueResult = BrowserBoxEnqueueResult
+    typealias RendererBridge = BrowserBoxRendererBridge
 
     weak var viewer: BrowserBoxViewer?
     var onKeyframeRequired: ((_ isFailure: Bool) -> Void)?

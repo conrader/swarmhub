@@ -2,9 +2,10 @@
 <html>
 <head>
 <meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
 <style>
-html, body { margin: 0; height: 100%; background: #141416; overflow: hidden; }
-#screen { position: relative; width: 100%; height: 100%; }
+html, body { margin: 0; height: 100%; background: #141416; overflow: hidden; touch-action: none; -webkit-user-select: none; user-select: none; }
+#screen { position: relative; width: 100%; height: 100%; touch-action: none; -webkit-user-select: none; user-select: none; }
 #screen canvas { display: block; }
 #screen .previous-frame { position: absolute; inset: 0; width: 100% !important; height: 100% !important; object-fit: contain; pointer-events: none; }
 .click-ripple {

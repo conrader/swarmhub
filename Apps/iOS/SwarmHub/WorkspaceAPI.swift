@@ -173,6 +173,78 @@ struct WorkspaceAPI: Sendable {
     func mission(bot: String) async throws -> MissionPage { try await coreAPI.mission(botID: bot, limit: 60) }
     /// Which bot holds the server's Browser Box (`GET /api/browser-box/bot`); a server without the route has none.
     func browserBot() async throws -> BrowserHolder { try await coreAPI.browserBoxBot() }
+
+    /// Status of a bot's Browser Box (`GET /api/browser-boxes/{bot}`).
+    /// Maps an empty 404 to `.unavailable` and a JSON-error 404 to `.unknownBot`.
+    func browserBoxStatus(botID: String) async throws -> BrowserBoxStatus {
+        let endpoint: SwarmHubEndpoint
+        do { endpoint = try .browserBoxStatus(botID: botID) } catch { throw Failure.badAddress }
+        let req = request(endpoint.path, method: endpoint.method.rawValue, body: endpoint.body, timeout: endpoint.timeout ?? 20)
+        let (data, response): (Data, URLResponse)
+        do { (data, response) = try await session.data(for: req) }
+        catch { throw Failure.unreachable(error.localizedDescription) }
+        guard let http = response as? HTTPURLResponse else { throw Failure.undecodable }
+        switch http.statusCode {
+        case 200..<300:
+            return try decode(data, as: BrowserBoxStatus.self)
+        case 401:
+            throw Failure.unauthorized
+        case 403:
+            throw Failure.forbidden
+        case 404:
+            if (try? JSONDecoder().decode(ErrorBody.self, from: data)) != nil {
+                return BrowserBoxStatus(state: .unknownBot)
+            }
+            return BrowserBoxStatus(state: .unavailable)
+        default:
+            let reason = (try? JSONDecoder().decode(ErrorBody.self, from: data))?.error
+            throw Failure.http(http.statusCode, reason ?? "The server answered with status \(http.statusCode).")
+        }
+    }
+
+    /// Single-use screen WebSocket ticket (`POST /api/browser-boxes/{bot}`). Starts a stopped box if needed.
+    func browserBoxTicket(
+        botID: String,
+        control: Bool,
+        existingOnly: Bool = false,
+        protocol streamProtocol: String? = nil
+    ) async throws -> String {
+        let answer = try await coreAPI.browserBoxTicket(
+            botID: botID,
+            control: control,
+            existingOnly: existingOnly,
+            protocol: streamProtocol
+        )
+        guard let path = answer.path, BrowserBoxURL.validTicketPath(path) else {
+            throw Failure.undecodable
+        }
+        return path
+    }
+
+    /// Stops a running Browser Box container (`POST /api/browser-boxes/{bot}/stop`).
+    func stopBrowserBox(botID: String) async throws -> BrowserBoxState {
+        try await coreAPI.stopBrowserBox(botID: botID).resolvedState
+    }
+
+    /// Server-level Browser Box status (`GET /api/browser-box`, includes `waiting_for_person`); nil on older servers (404).
+    func browserBoxServerStatus() async throws -> BrowserBoxServerStatus? {
+        do {
+            return try await coreAPI.browserBoxServerStatus()
+        } catch Failure.http(404, _) {
+            return nil
+        }
+    }
+
+    /// Checks whether the holder bot is currently in Mac Chrome mode (`GET /api/browser-box/chrome`); nil on older servers.
+    func browserBoxChromeMode() async throws -> Bool {
+        struct ChromeStatus: Decodable { let mode: String? }
+        do {
+            let status: ChromeStatus = try await get("/api/browser-box/chrome", timeout: 10)
+            return status.mode == "chrome"
+        } catch Failure.http(404, _) {
+            return false
+        }
+    }
     func approvals() async throws -> Approvals { try await get("/api/approvals?pending_only=true") }
     func fleetTodos() async throws -> FleetTodosSnapshot { try await coreAPI.fleetTodos() }
 

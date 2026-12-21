@@ -381,4 +381,37 @@ public struct SwarmHubAPIClient<Transport: SwarmHubHTTPTransport>: Sendable {
     public func browserBoxBot() async throws -> BrowserBoxHolder {
         try await send(.browserBoxBot(), as: BrowserBoxHolder.self)
     }
+
+    // MARK: - Browser Box
+
+    public func browserBoxStatus(botID: String) async throws -> BrowserBoxStatus {
+        let endpoint = try build { try .browserBoxStatus(botID: botID) }
+        return try await send(endpoint, as: BrowserBoxStatus.self)
+    }
+
+    public func browserBoxTicket(
+        botID: String,
+        control: Bool,
+        existingOnly: Bool = false,
+        protocol streamProtocol: String? = nil
+    ) async throws -> BrowserBoxTicketResponse {
+        let endpoint = try build {
+            try .browserBoxTicket(
+                botID: botID,
+                control: control,
+                existingOnly: existingOnly,
+                protocol: streamProtocol
+            )
+        }
+        return try await send(endpoint, as: BrowserBoxTicketResponse.self)
+    }
+
+    public func stopBrowserBox(botID: String) async throws -> BrowserBoxStopResponse {
+        let endpoint = try build { try .stopBrowserBox(botID: botID) }
+        return try await send(endpoint, as: BrowserBoxStopResponse.self)
+    }
+
+    public func browserBoxServerStatus() async throws -> BrowserBoxServerStatus {
+        try await send(.browserBoxServerStatus(), as: BrowserBoxServerStatus.self)
+    }
 }
