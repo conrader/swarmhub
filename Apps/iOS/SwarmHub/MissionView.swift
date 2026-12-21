@@ -25,8 +25,17 @@ struct MissionView: View {
     let bot: Bot
     let connection: UUID
     @State private var page: MissionPage?
+    @State private var goal: ServerGoal?
     @State private var loaded = false
     @State private var problem: String?
+    @State private var noteDraft = ""
+    @State private var savingNote = false
+    @State private var showsMissionEditor = false
+    @State private var confirmingStopMission = false
+
+    private var liveMission: Mission? {
+        page?.mission.flatMap { $0.isLive ? $0 : nil }
+    }
 
     var body: some View {
         NavigationStack {
@@ -35,7 +44,13 @@ struct MissionView: View {
                     Section {
                         Text(mission.objective)
                         LabeledContent("State", value: MissionText.status(mission, now: .now))
+                        LabeledContent("Wake Mode", value: MissionPresentation.wakeMode(mission.effectiveWakeMode))
                         LabeledContent("Rhythm", value: MissionText.rhythm(mission))
+                        if let budget = mission.dailyBudgetUsd {
+                            let spent = MissionText.number(mission.spentTodayUsd)
+                            let limit = MissionText.number(budget)
+                            LabeledContent("Daily Budget", value: "$\(spent) / $\(limit) USD")
+                        }
                         if !mission.nextStep.isEmpty { LabeledContent("Next", value: mission.nextStep) }
                     } header: { Text("Mission") }
                     if let metrics = mission.metrics, !metrics.isEmpty {
@@ -45,8 +60,53 @@ struct MissionView: View {
                             }
                         }
                     }
-                    if let journal = page?.journal, !journal.isEmpty {
-                        Section("Journal") {
+                    if mission.state != "stopped" {
+                        Section {
+                            Button {
+                                showsMissionEditor = true
+                            } label: {
+                                Label("Edit Mission…", systemImage: "pencil")
+                            }
+                            .accessibilityIdentifier("mission.edit")
+                            if mission.isOverBudget || (mission.state == "paused" && mission.pause == "budget") {
+                                Text("Daily budget reached. Raise the budget in Edit Mission or wait until tomorrow UTC.")
+                                    .font(.footnote)
+                                    .foregroundStyle(.secondary)
+                            } else if mission.state == "paused" {
+                                Button("Resume") { act("resume") }
+                            } else {
+                                Button("Run a cycle now") { act("run") }.disabled(mission.running)
+                            }
+                            Button(role: .destructive) {
+                                confirmingStopMission = true
+                            } label: {
+                                Label("Stop Mission", systemImage: "stop.circle")
+                            }
+                            .accessibilityIdentifier("mission.stop")
+                        }
+                    } else {
+                        Section {
+                            Button {
+                                showsMissionEditor = true
+                            } label: {
+                                Label("Start New Mission…", systemImage: "flag.fill")
+                            }
+                            .accessibilityIdentifier("mission.start")
+                        }
+                    }
+                    Section("Journal") {
+                        if mission.isLive {
+                            HStack(spacing: 8) {
+                                TextField("Add a fact or decision to keep", text: $noteDraft)
+                                    .accessibilityIdentifier("mission.noteInput")
+                                Button(savingNote ? "Saving…" : "Keep") {
+                                    Task { await keepNote() }
+                                }
+                                .disabled(noteDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || savingNote)
+                                .accessibilityIdentifier("mission.noteSave")
+                            }
+                        }
+                        if let journal = page?.journal, !journal.isEmpty {
                             ForEach(journal.reversed()) { entry in
                                 VStack(alignment: .leading, spacing: 2) {
                                     Text("\(MissionText.kind(entry.kind)) · cycle \(entry.cycle) · \(Date(timeIntervalSince1970: Double(entry.atMs) / 1000).formatted(date: .abbreviated, time: .shortened))")
@@ -54,37 +114,86 @@ struct MissionView: View {
                                     Text(entry.text).font(.callout)
                                 }
                             }
+                        } else {
+                            Text("No journal entries yet.")
+                                .font(.footnote)
+                                .foregroundStyle(.secondary)
                         }
                     }
-                    if mission.state != "stopped" {
-                        Section {
-                            if mission.state == "paused" && mission.pause == "budget" {
-                                Text("It goes on by itself tomorrow, or when the daily budget is raised on the Mac.").font(.footnote).foregroundStyle(.secondary)
-                            } else if mission.state == "paused" {
-                                Button("Resume") { act("resume") }
-                            } else {
-                                Button("Run a cycle now") { act("run") }.disabled(mission.running)
-                                Button("Pause") { act("pause") }
-                            }
-                        } footer: { Text("Set or change a mission in SwarmHub for Mac, or with /mission in the bot's chat there.") }
-                    }
                 } else if loaded {
-                    EmptyDestination(title: "No mission", symbol: "flag", description: "\(bot.name) has no lasting direction yet. Set one in SwarmHub for Mac.")
+                    Section("Mission") {
+                        Text("\(bot.name) has no lasting direction yet.")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                        Button {
+                            showsMissionEditor = true
+                        } label: {
+                            Label("Start Mission…", systemImage: "flag.fill")
+                        }
+                        .accessibilityIdentifier("mission.start")
+                    }
                 }
+
+                MobileGoalSection(bot: bot, connection: connection, goal: goal) {
+                    Task { await reloadAll() }
+                }
+
                 if let problem { Label(problem, systemImage: "exclamationmark.triangle").foregroundStyle(.orange) }
             }
             .navigationTitle("\(bot.name)’s mission")
             .navigationBarTitleDisplayMode(.inline)
-            .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } } }
-            .task { page = await store.missionPage(bot, in: connection); loaded = true }
-            .refreshable { page = await store.missionPage(bot, in: connection) }
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button(liveMission != nil ? "Edit" : "Start") {
+                        showsMissionEditor = true
+                    }
+                    .accessibilityIdentifier("mission.toolbarEdit")
+                }
+                ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } }
+            }
+            .sheet(isPresented: $showsMissionEditor) {
+                MobileMissionEditorSheet(bot: bot, connection: connection, baseline: liveMission) {
+                    Task { await reloadAll() }
+                }
+            }
+            .confirmationDialog(
+                "Stop Mission?",
+                isPresented: $confirmingStopMission,
+                titleVisibility: .visible
+            ) {
+                Button("Stop Mission", role: .destructive) { act("stop") }
+                Button("Cancel", role: .cancel) {}
+            } message: {
+                Text("Stops recurring mission cycles for \(bot.name). Its journal stays available.")
+            }
+            .task { await reloadAll(); loaded = true }
+            .refreshable { await reloadAll() }
         }
+    }
+
+    private func reloadAll() async {
+        async let missionTask = store.missionPage(bot, in: connection)
+        async let goalTask = store.loadGoal(for: bot, in: connection)
+        page = await missionTask
+        goal = await goalTask
     }
 
     private func act(_ action: String) {
         Task {
             problem = await store.changeMission(bot, action, in: connection)
-            page = await store.missionPage(bot, in: connection)
+            await reloadAll()
+        }
+    }
+
+    private func keepNote() async {
+        let text = noteDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return }
+        savingNote = true
+        defer { savingNote = false }
+        problem = await store.noteMission(text, for: bot, in: connection)
+        if problem == nil {
+            noteDraft = ""
+            await reloadAll()
         }
     }
 }

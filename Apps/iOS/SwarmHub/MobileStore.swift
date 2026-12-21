@@ -328,7 +328,27 @@ import SwiftUI
         rebuildListSnapshot()
     }
 
-    private func rebuildListSnapshot(now: Date = .now) {
+    func applyBotModelUpdate(botID: String, template: String, model: String) {
+        guard let index = bots.firstIndex(where: { $0.id == botID }) else { return }
+        let existing = bots[index]
+        bots[index] = Bot(
+            id: existing.id,
+            name: existing.name,
+            agentName: existing.agentName,
+            main: existing.main,
+            template: template,
+            model: model,
+            instructions: existing.instructions,
+            projects: existing.projects,
+            unread: existing.unread,
+            readThrough: existing.readThrough,
+            last: existing.last,
+            latestSession: existing.latestSession
+        )
+        rebuildListSnapshot()
+    }
+
+    func rebuildListSnapshot(now: Date = .now) {
         let next = BotListModel.snapshot(
             bots: bots,
             mainBot: mainBot,
