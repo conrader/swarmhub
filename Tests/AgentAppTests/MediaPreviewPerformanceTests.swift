@@ -81,6 +81,161 @@ final class RangeMockURLProtocol: URLProtocol, @unchecked Sendable {
         #expect(injectedClient.effectiveMediaSession === customSession)
     }
 
+    @MainActor @Test func clickingRemoteVideoStreamsIntoTheResultSheetBeforeEOF() async throws {
+        // Generate a valid large movie by appending an MP4 free-space box to the tiny playable fixture.
+        // Leave long reads outstanding after the first chunk, so readiness requires progressive delivery.
+        let source = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+            .appending(path: "Fixtures/chat-media/clip.mp4")
+        let clip = try Data(contentsOf: source)
+        let prefix = clip + Data([0, 160, 0, 0]) + Data("free".utf8)
+        let total = clip.count + 10 * 1024 * 1024
+        let bot = Bot(name: "Remote", backend: .herdr)
+        let file = LinkedBotFile(serverID: "video-test", botID: bot.id,
+                                 path: "/remote/\(bot.id.uuidString.lowercased())/R&D 1.mp4")
+        let http = RangeMockURLProtocol.serve { request in
+            guard let header = request.value(forHTTPHeaderField: "Range") else {
+                return .init(status: 413, headers: [:], body: Data())
+            }
+            let bounds = header.dropFirst(6).split(separator: "-", omittingEmptySubsequences: false)
+            guard bounds.count == 2, let start = Int(bounds[0]), start >= 0, start < total else {
+                return .init(status: 416, headers: [:], body: Data())
+            }
+            let end = min(total - 1, Int(bounds[1]) ?? (total - 1))
+            let length = end - start + 1
+            var body = Data(count: min(length, 512 * 1024))
+            if start < prefix.count {
+                let count = min(body.count, prefix.count - start)
+                body.replaceSubrange(0..<count, with: prefix[start..<(start + count)])
+            }
+            return .init(status: 206, headers: [
+                "Content-Type": "video/mp4", "Content-Length": "\(length)", "ETag": "\"revision\"",
+                "Content-Range": "bytes \(start)-\(end)/\(total)",
+            ], body: body, finishes: body.count == length)
+        }
+        let store = AppStore(storeURL: temporaryStore(), autoStart: false, keyStore: InMemoryKeyStore(), defaults: isolatedDefaults())
+        let server = HerdrServer(id: file.serverID, name: "Remote", kind: .address, address: "http://\(http.host)")
+        store.saveHerdrServer(server, token: "fixture")
+        store.herdrClientSetup = { $0.session = http.session }
+        store.herdrWorkspaceRoots[server.id] = "/remote"
+        store.bots = [bot]
+        store.setHerdrServer(server.id, for: bot)
+        let message = ChatMessage(role: .assistant, content: "Watch [result](R%26D%201.mp4).")
+        bot.messages = [message]
+        let selection = MessageSelection()
+        selection.show(rows: [message], conversation: UUID(), body: store.transcriptBody) { store.copiedMessage($0, botName: bot.name) }
+        let host = NSHostingView(rootView: ScrollView {
+            MessageView(message: message, actionTarget: .bot(botID: bot.id))
+                .selectableMessage(message.id, in: selection).messageSelectionContent(selection)
+        }.environmentObject(store).defaultAppStorage(store.defaults))
+        let window = NSWindow(contentRect: NSRect(x: -10000, y: -10000, width: 720, height: 480),
+                              styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = host
+        window.orderFrontRegardless()
+        defer {
+            if let sheet = window.attachedSheet { window.endSheet(sheet) }
+            window.contentView = nil
+            window.close()
+        }
+        func find<T: NSView>(_ type: T.Type, in root: NSView?) -> T? {
+            guard let root else { return nil }
+            if let match = root as? T { return match }
+            for child in root.subviews { if let match = find(type, in: child) { return match } }
+            return nil
+        }
+        host.layoutSubtreeIfNeeded()
+        selection.hoverTranscript(true)
+        let view = try #require(find(TranscriptTextView.self, in: host))
+        #expect(RangeMockURLProtocol.recorded(http.host).isEmpty)
+        view.clicked(onLink: try #require(URL(string: "R%26D%201.mp4")), at: 0)
+        func linkedPlayer() -> AVPlayer? {
+            NSApp.windows.compactMap { find(AVPlayerView.self, in: $0.contentView)?.player }.first {
+                ($0.currentItem?.asset as? AVURLAsset)?.url.host == "linked"
+            }
+        }
+        do {
+            try await waitUntil(timeout: .seconds(12)) {
+                linkedPlayer()?.currentItem?.status == .readyToPlay
+            }
+        } catch {
+            let ranges = RangeMockURLProtocol.recorded(http.host).map { $0.value(forHTTPHeaderField: "Range") ?? "full" }
+            let status = linkedPlayer()?.currentItem?.status.rawValue ?? -1
+            Issue.record("Playback failed, sheet=\(window.attachedSheet != nil) status=\(status) ranges=\(ranges)")
+            return
+        }
+        let player = try #require(linkedPlayer())
+        let asset = try #require(player.currentItem?.asset as? AVURLAsset)
+        #expect(asset.url.scheme == HerdrVideoResourceLoader.scheme)
+        #expect(!asset.url.absoluteString.contains("fixture") && !asset.url.absoluteString.contains("remote"))
+        player.play()
+        try await waitUntil(timeout: .seconds(10)) { player.currentTime().seconds > 0 }
+        player.pause()
+        let requests = RangeMockURLProtocol.recorded(http.host)
+        #expect(requests.count > 1)
+        #expect(requests.first?.value(forHTTPHeaderField: "Range") == "bytes=0-1")
+        #expect(requests.allSatisfy {
+            $0.url?.absoluteString == "http://\(http.host)\(file.route)&inline=1" &&
+            $0.value(forHTTPHeaderField: "Range") != nil && $0.value(forHTTPHeaderField: "Authorization") == "Bearer fixture"
+        })
+    }
+
+    @MainActor @Test func linkedVideoRequiresCredentialsBeforeAnyRequest() async throws {
+        for name in ["clip.MP4", "clip.mov", "clip.m4v", "clip.webm", "clip.mkv", "clip.avi", "clip.ogv"] {
+            #expect(LinkedVideo.supports(name))
+        }
+        for name in ["index.ts", "notes.md", "audio.m4a", "still.png", "clip.mp4.txt"] {
+            #expect(!LinkedVideo.supports(name))
+        }
+        let http = RangeMockURLProtocol.serve { _ in .init(status: 401, headers: [:], body: Data()) }
+        let store = AppStore(storeURL: temporaryStore(), autoStart: false, keyStore: InMemoryKeyStore(), defaults: isolatedDefaults())
+        let server = HerdrServer(id: "no-credentials", name: "Remote", kind: .address, address: "http://\(http.host)")
+        store.saveHerdrServer(server, token: nil)
+        store.herdrClientSetup = { $0.session = http.session }
+        let file = LinkedBotFile(serverID: server.id, botID: UUID(), path: "video.mp4")
+        do {
+            _ = try await store.linkedVideo(file)
+            Issue.record("A missing credential must stop the probe")
+        } catch {
+            #expect(RangeMockURLProtocol.recorded(http.host).isEmpty)
+        }
+    }
+
+    @Test func linkedMovieSeeksBeyondTransferLimitAndRejectsChangedOrUnauthorizedBytes() async throws {
+        let total: Int64 = 10 * 1024 * 1024
+        let http = RangeMockURLProtocol.serve { request in
+            switch request.value(forHTTPHeaderField: "Range") {
+            case "bytes=\(total - 4)-":
+                return .init(status: 206, headers: ["Content-Range": "bytes \(total - 4)-\(total - 1)/\(total)",
+                                                    "Content-Length": "4", "ETag": "v1"], body: Data("tail".utf8))
+            case "bytes=0-1":
+                return .init(status: 401, headers: [:], body: Data("denied".utf8))
+            case "bytes=2-3":
+                return .init(status: 206, headers: ["Content-Range": "bytes 2-3/\(total)", "ETag": "v2"], body: Data([2, 3]))
+            case "bytes=4-5":
+                return .init(status: 206, headers: ["Content-Range": "bytes 0-1/\(total)", "ETag": "v1"], body: Data([0, 1]))
+            default:
+                return .init(status: 200, headers: ["Content-Type": "video/mp4", "Content-Length": "\(total)"],
+                             body: Data(count: 65536), finishes: false)
+            }
+        }
+        let client = HerdrClient(baseURL: URL(string: "http://\(http.host)")!, token: "fixture", session: http.session)
+        let file = LinkedBotFile(serverID: http.host, botID: UUID(), path: "/remote/clip.mov")
+        let loader = HerdrVideoResourceLoader(linked: .init(file: file, client: client, length: total, etag: "v1"))
+        let data = AwaitableLog<Data>()
+        try await loader.loadBytes(start: total - 4, end: nil, onInfo: { length, _ in
+            #expect(length == total)
+        }, onData: { data.append($0) })
+        for start: Int64 in [0, 2, 4, 6] {
+            await #expect(throws: HerdrClient.Failure.self) {
+                try await loader.loadBytes(start: start, end: start + 1, onInfo: { _, _ in
+                    Issue.record("Unexpected metadata")
+                }, onData: { data.append($0) })
+            }
+        }
+        #expect(data.all == [Data("tail".utf8)])
+        #expect(RangeMockURLProtocol.recorded(http.host).count == 5)
+    }
+
     @Test func openEndedVideoStreamsInOneRequestAndReplaysFromDisk() async throws {
         let payload = Data((0..<(HerdrVideoResourceLoader.chunkSize * 3)).map { UInt8($0 % 251) })
         let http = RangeMockURLProtocol.serve { _ in

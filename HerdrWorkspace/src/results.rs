@@ -50,8 +50,12 @@ pub fn enable(history: &History, record: i64) -> Result<PathBuf, Box<dyn std::er
     Ok(path(history, record))
 }
 
+pub(crate) fn single_regular_file(meta: &Metadata) -> bool {
+    meta.is_file() && meta.nlink() == 1
+}
+
 pub(crate) fn bounded_regular_artifact(meta: &Metadata, limit: usize) -> bool {
-    meta.is_file() && meta.nlink() == 1 && meta.len() <= limit as u64
+    single_regular_file(meta) && meta.len() <= limit as u64
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]

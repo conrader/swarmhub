@@ -326,6 +326,12 @@ struct HerdrResultSheet: View {
         return ChatMediaKind(filename: item.title)
     }
     private var file: URL? { (preview ?? downloaded)?.url }
+    private var canFetchOriginal: Bool {
+        if case .linked(let video) = videoSource {
+            return video.length <= HerdrClient.TaskFile.maxBytes
+        }
+        return file != nil || publishedKind == .video
+    }
     @State private var error: String?
 
     init(messageID: UUID, serverID: String, item: HerdrPublishedResult, preview: PublishedLocalFile?, imagePreview: URL? = nil) {
@@ -334,8 +340,9 @@ struct HerdrResultSheet: View {
         self.imagePreview = imagePreview
     }
 
-    init(linked: LinkedBotFile, preview: PublishedLocalFile?) {
+    init(linked: LinkedBotFile, preview: PublishedLocalFile?, video: LinkedVideo? = nil) {
         source = .linked(linked)
+        _videoSource = State(initialValue: video.map(ChatVideoSource.linked))
         self.preview = preview
         imagePreview = nil
     }
@@ -355,12 +362,12 @@ struct HerdrResultSheet: View {
                 if case .text(let content) = textPreview {
                     CopyButton(text: content.text, subject: title, iconOnly: false)
                 }
-                if file != nil || publishedKind == .video, PublishedFileOpening.canOpenExternally(filename: title) {
+                if canFetchOriginal, PublishedFileOpening.canOpenExternally(filename: title) {
                     Button("Open in Default App") { withOriginal(.open) }
                         .disabled(originalAction != nil)
                         .help("Opens a copy of \(title) in the app macOS uses for this kind of file")
                 }
-                if file != nil || publishedKind == .video {
+                if canFetchOriginal {
                     Button("Save a copy…") { withOriginal(.save) }.disabled(originalAction != nil)
                 }
                 Button("Done") { dismiss() }.keyboardShortcut(.cancelAction)
@@ -417,6 +424,7 @@ struct HerdrResultSheet: View {
     }
 
     private func loadPreview() async {
+        guard videoSource == nil else { return }
         guard file == nil, publishedKind == .video, case .published(_, let serverID, let item) = source else {
             await loadOriginal()
             return

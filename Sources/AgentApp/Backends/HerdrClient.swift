@@ -1936,9 +1936,39 @@ struct HerdrClient: Sendable {
         try await rawResponse(request, on: effectiveMediaSession)
     }
 
-    func publishedVideoBytes(id: Int, start: Int64, end: Int64?) async throws
+    static func checkedRange(_ response: HTTPURLResponse, start: Int64, end: Int64?) throws
+        -> (start: Int64, end: Int64, total: Int64) {
+        guard let range = parseContentRange(response.value(forHTTPHeaderField: "Content-Range")),
+              range.start == start, start >= 0, range.end < range.total,
+              range.end == min(end ?? (range.total - 1), range.total - 1),
+              response.expectedContentLength < 0 || response.expectedContentLength == range.end - start + 1 else {
+            throw Failure.http(206, "The server returned an invalid partial media response.")
+        }
+        return range
+    }
+
+    enum VideoResource {
+        case published(Int)
+        case linked(LinkedBotFile)
+
+        var route: String {
+            switch self {
+            case .published(let id): "/api/library/files/\(id)/download?inline=1"
+            case .linked(let file): file.route + "&inline=1"
+            }
+        }
+    }
+
+    private final class VideoNoRedirect: NSObject, URLSessionTaskDelegate, Sendable {
+        func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+                        newRequest request: URLRequest, completionHandler: @escaping @Sendable (URLRequest?) -> Void) {
+            completionHandler(nil)
+        }
+    }
+
+    func videoBytes(_ resource: VideoResource, start: Int64, end: Int64?) async throws
         -> (URLSession.AsyncBytes, HTTPURLResponse) {
-        var request = try request("/api/library/files/\(id)/download?inline=1", method: "GET", body: nil)
+        var request = try request(resource.route, method: "GET", body: nil)
         request.setValue("bytes=\(start)-\(end.map(String.init) ?? "")", forHTTPHeaderField: "Range")
         request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
         let (preparedRequest, route) = try await preparedWithRoute(request)
@@ -1947,7 +1977,7 @@ struct HerdrClient: Sendable {
         try Task.checkCancellation()
         let transfer: (URLSession.AsyncBytes, URLResponse)
         do {
-            transfer = try await effectiveMediaSession.bytes(for: request)
+            transfer = try await effectiveMediaSession.bytes(for: request, delegate: VideoNoRedirect())
         } catch where activeRoute != nil && transportFailed != nil {
             try Task.checkCancellation()
             guard let failedRoute = activeRoute, let transportFailed,
@@ -1956,7 +1986,7 @@ struct HerdrClient: Sendable {
             request = try retargeted(request, to: replacementRoute)
             request.setValue("close", forHTTPHeaderField: "Connection")
             try Task.checkCancellation()
-            transfer = try await effectiveMediaSession.bytes(for: request)
+            transfer = try await effectiveMediaSession.bytes(for: request, delegate: VideoNoRedirect())
         } catch where recover != nil && Self.isRetryableConnectionDrop(error) {
             try Task.checkCancellation()
             guard let recover else { throw error }
@@ -1965,12 +1995,22 @@ struct HerdrClient: Sendable {
             request = try retargeted(request, toPort: port)
             request.setValue("close", forHTTPHeaderField: "Connection")
             try Task.checkCancellation()
-            transfer = try await effectiveMediaSession.bytes(for: request)
+            transfer = try await effectiveMediaSession.bytes(for: request, delegate: VideoNoRedirect())
         }
         let (bytes, response) = transfer
         guard let http = response as? HTTPURLResponse, http.statusCode == 200 || http.statusCode == 206 else {
+            defer { bytes.task.cancel() }
+            let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+            if case .linked = resource {
+                var body = Data()
+                for try await byte in bytes.prefix(4096) { body.append(byte) }
+                throw Self.linkedFileFailure(status: status, body: body)
+            }
+            throw Self.failure(status: status, body: Data())
+        }
+        if case .linked = resource, http.statusCode != 206 {
             bytes.task.cancel()
-            throw Self.failure(status: (response as? HTTPURLResponse)?.statusCode ?? 0, body: Data())
+            throw Failure.http(http.statusCode, "Update SwarmHub on the bot’s server to stream this video.")
         }
         if let activeRoute { transportAnswered?(activeRoute) }
         return (bytes, http)

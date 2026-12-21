@@ -13,10 +13,25 @@ enum ChatMediaKind {
     }
 }
 
+/// The validated file revision from the opening range request. Linked files can change
+/// between seeks, so they never share the publication cache or spool.
+struct LinkedVideo: Sendable {
+    /// Match the bridge's video containers. A movie UTI alone also matches source files such as .ts.
+    static func supports(_ filename: String) -> Bool {
+        ["mp4", "m4v", "mov", "webm", "mkv", "avi", "ogv"].contains((filename as NSString).pathExtension.lowercased())
+    }
+
+    let file: LinkedBotFile
+    let client: HerdrClient
+    let length: Int64
+    let etag: String?
+}
+
 /// Stable source identity for `ChatVideo` so unrelated SwiftUI transcript re-renders never recreate
 /// `AVPlayer` or re-fetch video bytes.
 enum ChatVideoSource: Equatable {
     case url(URL)
+    case linked(LinkedVideo)
     case published(
         cacheKey: String,
         filename: String,
@@ -28,6 +43,7 @@ enum ChatVideoSource: Equatable {
 
     var identityKey: String {
         switch self {
+        case .linked(let video): "linked|\(video.file.id)|\(video.etag ?? "")"
         case .url(let url): "url|\(url.absoluteString)"
         case .published(let cacheKey, let filename, _, _, _, _): "published|\(cacheKey)|\(filename)"
         }
@@ -38,20 +54,18 @@ enum ChatVideoSource: Equatable {
     }
 }
 
-/// Streams a published Herdr video progressively into `AVURLAsset` via HTTP `Range` (`206 Partial Content`)
-/// over the dedicated media `URLSession`, falling back seamlessly to `200 OK` servers and persisting completed
-/// clips into `PublishedMediaCache` so subsequent opens play straight from disk.
+/// Streams authenticated video ranges into AVURLAsset. Only immutable publications support
+/// legacy 200 responses and replay from PublishedMediaCache.
 final class HerdrVideoResourceLoader: NSObject, AVAssetResourceLoaderDelegate, @unchecked Sendable {
     static let scheme = "swarmhub-video"
     static let chunkSize = 256 * 1024
 
     let queue = DispatchQueue(label: "swarmhub.chat-video-loader", qos: .userInitiated)
-    private let item: HerdrPublishedResult
-    private let filename: String
-    private let storeURL: URL
-    private let server: HerdrServer
+    private let publication: (item: HerdrPublishedResult, storeURL: URL, server: HerdrServer, cache: PublishedMediaCache)?
+    private let linked: LinkedVideo?
+    private let resource: HerdrClient.VideoResource
+    private let assetURL: URL
     private let client: HerdrClient
-    private let cache: PublishedMediaCache
     private let fallbackUTI: String
 
     // All mutable state below is accessed strictly on `queue`.
@@ -68,13 +82,24 @@ final class HerdrVideoResourceLoader: NSObject, AVAssetResourceLoaderDelegate, @
         client: HerdrClient,
         cache: PublishedMediaCache = .shared
     ) {
-        self.item = item
-        self.filename = filename
-        self.storeURL = storeURL
-        self.server = server
+        publication = (item, storeURL, server, cache)
+        linked = nil
+        resource = .published(item.id)
+        assetURL = Self.assetURL(serverID: server.id, itemID: item.id, filename: filename)
         self.client = client
-        self.cache = cache
         self.fallbackUTI = Self.uti(forFilename: filename)
+        super.init()
+    }
+
+    init(linked video: LinkedVideo) {
+        publication = nil
+        linked = video
+        resource = .linked(video.file)
+        client = video.client
+        // AVFoundation only sees an opaque identifier and extension, never the API URL or credentials.
+        let ext = (video.file.name as NSString).pathExtension
+        assetURL = URL(string: "\(Self.scheme)://linked/\(UUID().uuidString)")!.appendingPathExtension(ext)
+        fallbackUTI = Self.uti(forFilename: video.file.name)
         super.init()
     }
 
@@ -101,7 +126,7 @@ final class HerdrVideoResourceLoader: NSObject, AVAssetResourceLoaderDelegate, @
     }
 
     func makeAsset() -> AVURLAsset {
-        let asset = AVURLAsset(url: Self.assetURL(serverID: server.id, itemID: item.id, filename: filename))
+        let asset = AVURLAsset(url: assetURL)
         asset.resourceLoader.setDelegate(self, queue: queue)
         return asset
     }
@@ -181,7 +206,9 @@ final class HerdrVideoResourceLoader: NSObject, AVAssetResourceLoaderDelegate, @
         onInfo: (Int64, String?) -> Void,
         onData: (Data) -> Void
     ) async throws {
-        if let file = await cache.cachedFileURL(for: item, storeURL: storeURL, server: server, token: client.token),
+        if let publication,
+           let file = await publication.cache.cachedFileURL(for: publication.item, storeURL: publication.storeURL,
+                                                            server: publication.server, token: client.token),
            let handle = try? FileHandle(forReadingFrom: file) {
             defer { try? handle.close() }
             let length = Int64(try handle.seekToEnd())
@@ -202,7 +229,7 @@ final class HerdrVideoResourceLoader: NSObject, AVAssetResourceLoaderDelegate, @
             return
         }
 
-        let (bytes, response) = try await client.publishedVideoBytes(id: item.id, start: start, end: end)
+        let (bytes, response) = try await client.videoBytes(resource, start: start, end: end)
         let transfer = bytes.task
         defer { transfer.cancel() }
         try await withTaskCancellationHandler {
@@ -221,10 +248,9 @@ final class HerdrVideoResourceLoader: NSObject, AVAssetResourceLoaderDelegate, @
         let total: Int64?
         let expectedEnd: Int64?
         if partial {
-            guard let range = HerdrClient.parseContentRange(response.value(forHTTPHeaderField: "Content-Range")),
-                  range.start == start, range.end < range.total,
-                  range.end == min(end ?? (range.total - 1), range.total - 1) else {
-                throw HerdrClient.Failure.http(206, "The server returned an invalid partial media response.")
+            let range = try HerdrClient.checkedRange(response, start: start, end: end)
+            if let linked, range.total != linked.length || response.value(forHTTPHeaderField: "ETag") != linked.etag {
+                throw HerdrClient.Failure.http(206, "The video changed on the server. Reopen it to play the new version.")
             }
             total = range.total
             expectedEnd = range.end + 1
@@ -240,7 +266,7 @@ final class HerdrVideoResourceLoader: NSObject, AVAssetResourceLoaderDelegate, @
         if let total { queue.sync { onInfo(total, mime) } }
 
         let deliveryEnd = end.map { $0 == .max ? $0 : $0 + 1 } ?? .max
-        let cacheable = total.map { $0 <= VideoSpool.limit } ?? true
+        let cacheable = publication != nil && (total.map { $0 <= VideoSpool.limit } ?? true)
         var position = partial ? start : 0
         // For a large 200 fallback we can stop once the seek is satisfied.
         let stop = !partial && !cacheable ? min(deliveryEnd, expectedEnd ?? .max) : expectedEnd
@@ -280,9 +306,10 @@ final class HerdrVideoResourceLoader: NSObject, AVAssetResourceLoaderDelegate, @
         if let stop, position != stop { throw URLError(.cannotDecodeContentData) }
         let length = total ?? position
         if total == nil { queue.sync { onInfo(length, mime) } }
-        if cacheable, let file = queue.sync(execute: { spool.takeCompleted(length: length) }) {
+        if cacheable, let publication, let file = queue.sync(execute: { spool.takeCompleted(length: length) }) {
             defer { try? FileManager.default.removeItem(at: file) }
-            await cache.storeVideo(at: file, length: length, for: item, storeURL: storeURL, server: server, token: client.token)
+            await publication.cache.storeVideo(at: file, length: length, for: publication.item,
+                                               storeURL: publication.storeURL, server: publication.server, token: client.token)
         }
     }
 
@@ -536,26 +563,29 @@ private struct ChatVideoPlayer: NSViewRepresentable {
     }
 
     private func makePlayerItem(coordinator: Coordinator) -> AVPlayerItem {
+        let loader: HerdrVideoResourceLoader
         switch source {
         case .url(let url):
             return AVPlayerItem(url: url)
+        case .linked(let video):
+            loader = HerdrVideoResourceLoader(linked: video)
         case .published(_, let filename, let item, let storeURL, let server, let client):
-            let loader = HerdrVideoResourceLoader(
+            loader = HerdrVideoResourceLoader(
                 item: item,
                 filename: filename,
                 storeURL: storeURL,
                 server: server,
                 client: client
             )
-            let playerItem = AVPlayerItem(asset: loader.makeAsset())
-            playerItem.preferredForwardBufferDuration = 2.0
-            if let playback {
-                playback.loader = loader
-            } else {
-                coordinator.loader = loader
-            }
-            return playerItem
         }
+        let playerItem = AVPlayerItem(asset: loader.makeAsset())
+        playerItem.preferredForwardBufferDuration = 2.0
+        if let playback {
+            playback.loader = loader
+        } else {
+            coordinator.loader = loader
+        }
+        return playerItem
     }
 }
 
