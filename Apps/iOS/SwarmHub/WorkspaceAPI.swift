@@ -648,6 +648,7 @@ struct Workspace: Decodable, Sendable, Equatable {
         struct Model: Decodable, Sendable, Equatable { let id: String }
     }
     let core: String
+    var workspaceRoot: String? = nil
     var bridge: Bridge? = nil
     var agents: [Agent] = []
     var templates: [Template] = []

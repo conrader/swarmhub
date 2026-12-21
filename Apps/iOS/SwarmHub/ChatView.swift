@@ -403,6 +403,7 @@ struct ChatView: View {
                 MobileBrowserBoxView(bot: bot, api: api, initialWaitingForPerson: browserBoxWaiting)
             }
         }
+        .workspaceFileLinkHandler(bot: bot, connection: connection)
         .task(id: BrowserBoxWaitPollKey(active: phase == .active, isBrowserBot: isBrowserBot, connection: connection)) {
             guard phase == .active, isBrowserBot, let api = store.api, connection == store.connectionID else {
                 browserBoxWaiting = nil
