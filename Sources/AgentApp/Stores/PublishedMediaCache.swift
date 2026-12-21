@@ -527,6 +527,20 @@ extension AppStore {
     }
 
     func linkedBotFile(_ file: LinkedBotFile) async throws -> Data {
+        let (target, client) = try await linkedTarget(file)
+        return try await client.linkedFile(target)
+    }
+
+    /// Probe only the initial range so refusals still appear on click, before opening the sheet.
+    func linkedVideo(_ file: LinkedBotFile) async throws -> LinkedVideo {
+        let (target, client) = try await linkedTarget(file)
+        let (bytes, response) = try await client.videoBytes(.linked(target), start: 0, end: 1)
+        defer { bytes.task.cancel() }
+        let range = try HerdrClient.checkedRange(response, start: 0, end: 1)
+        return LinkedVideo(file: target, client: client, length: range.total, etag: response.value(forHTTPHeaderField: "ETag"))
+    }
+
+    private func linkedTarget(_ file: LinkedBotFile) async throws -> (LinkedBotFile, HerdrClient) {
         guard let server = herdrServer(id: file.serverID) else { throw BackendError.unavailable("The server this reply came from is no longer configured.") }
         let client = try herdrClient(for: server)
         var target = file
@@ -546,6 +560,6 @@ extension AppStore {
             }
             target = resolved
         }
-        return try await client.linkedFile(target)
+        return (target, client)
     }
 }

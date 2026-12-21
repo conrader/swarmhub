@@ -3,17 +3,18 @@
 //! open them, old replies included, without letting a link reach anything else on the server.
 //!
 //! Every path component is opened relative to the one before it without following symbolic links, `..` is
-//! refused, and the file must be one plain file (one hard link) no larger than a published file (`MAX_FILE`).
+//! refused, and the file must be one plain file (one hard link).
+//! Only inline video ranges and metadata probes may exceed the publication limit (`MAX_FILE`).
 
 use crate::{
     Workspace,
     core::{self, MAX_FILE},
-    results,
+    media_http, results,
 };
 use axum::{
     Json, Router,
     extract::{Path, Query},
-    http::{HeaderMap, Method, StatusCode},
+    http::{HeaderMap, Method, StatusCode, header},
     response::{IntoResponse, Response},
     routing::get,
 };
@@ -28,7 +29,10 @@ use std::{
     ffi::OsStr,
     fs::File,
     io::Read,
-    os::unix::{ffi::OsStrExt, fs::MetadataExt},
+    os::unix::{
+        ffi::OsStrExt,
+        fs::{FileExt, MetadataExt},
+    },
     path::{Component, Path as FilePath, PathBuf},
 };
 
@@ -133,14 +137,21 @@ async fn linked_file(
     headers: HeaderMap,
 ) -> Response {
     let inline = query.inline.unwrap_or(0) != 0;
+    let video_request = if !inline {
+        None
+    } else if method == Method::HEAD {
+        Some(VideoRequest::Head)
+    } else {
+        headers.get(header::RANGE).cloned().map(VideoRequest::Range)
+    };
     let opened = tokio::task::spawn_blocking(move || {
         let roots = roots().ok_or(Refusal::NoFolder)?;
-        open_verified(&roots, &bot, &query.path)
+        open_verified(&roots, &bot, &query.path, video_request)
     })
     .await;
     match opened {
         Ok(Ok((name, file, meta))) => {
-            crate::media_http::stream_disk_file(file, name, &meta, &headers, &method, inline).await
+            media_http::stream_disk_file(file, name, &meta, &headers, &method, inline).await
         }
         Ok(Err(refusal)) => refusal.into_response(),
         Err(_) => Refusal::Failed.into_response(),
@@ -175,11 +186,30 @@ fn roots() -> Option<Roots> {
     Some(Roots::new(canonical, configured))
 }
 
+enum VideoRequest {
+    Head,
+    Range(axum::http::HeaderValue),
+}
+
+impl VideoRequest {
+    fn can_stream(&self, length: u64) -> bool {
+        match self {
+            Self::Head => true,
+            // Unsupported and multi-range headers would fall back to a full 200. Unsatisfiable
+            // single ranges still go through to the normal 416 response.
+            Self::Range(value) => value.to_str().is_ok_and(|raw| {
+                media_http::parse_byte_range(raw, length) != Ok(None)
+            }),
+        }
+    }
+}
+
 /// Opens and verifies the linked file at `path` inside `bot`'s folder without buffering its bytes in RAM.
-pub(crate) fn open_verified(
+fn open_verified(
     roots: &Roots,
     bot: &str,
     path: &str,
+    video_request: Option<VideoRequest>,
 ) -> Result<(String, File, std::fs::Metadata), Refusal> {
     let folder = core::bot_folder_name(bot).ok_or(Refusal::Outside)?;
     let path = FilePath::new(path);
@@ -222,13 +252,22 @@ pub(crate) fn open_verified(
     if meta.dev() != before.st_dev as u64 || meta.ino() != before.st_ino as u64 {
         return Err(Refusal::Missing);
     }
-    if meta.is_file() && meta.len() > MAX_FILE as u64 {
+    if meta.len() > MAX_FILE as u64 && !video_request.is_some_and(|r| r.can_stream(meta.len())) {
         return Err(Refusal::TooLarge);
     }
-    if !results::bounded_regular_artifact(&meta, MAX_FILE) {
+    if !results::single_regular_file(&meta) {
         return Err(Refusal::NotPlain);
     }
-    Ok((name.to_string_lossy().into_owned(), file, meta))
+    let name = name.to_string_lossy().into_owned();
+    if meta.len() > MAX_FILE as u64 {
+        // Sniff the same verified descriptor we stream. Never reopen the path.
+        let mut head = [0; 64];
+        file.read_exact_at(&mut head, 0).map_err(|error| Refusal::from_io(&error))?;
+        if !media_http::is_linked_video(&name, &head) {
+            return Err(Refusal::TooLarge);
+        }
+    }
+    Ok((name, file, meta))
 }
 
 /// The linked file at `path` when it lies in the folder of the app's bot `bot`: its name and contents.
@@ -236,7 +275,7 @@ pub(crate) fn open_verified(
 /// canonical root, so a link or a renamed folder cannot move the walk elsewhere between check and open.
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn read(roots: &Roots, bot: &str, path: &str) -> Result<(String, Vec<u8>), Refusal> {
-    let (name, mut file, _meta) = open_verified(roots, bot, path)?;
+    let (name, mut file, _meta) = open_verified(roots, bot, path, None)?;
     let mut data = Vec::new();
     (&mut file)
         .take(MAX_FILE as u64 + 1)
@@ -394,6 +433,97 @@ mod tests {
         // A second name for a file elsewhere: refused like published files are.
         fs::hard_link(f.outside.join("secret.md"), folder.join("hard.md")).unwrap();
         assert_eq!(read(&f.roots(), BOT, &f.path("hard.md")), Err(Refusal::NotPlain));
+    }
+
+    #[tokio::test]
+    async fn linked_video_ranges_require_auth_and_stay_in_the_bot_folder() {
+        use axum::http::{StatusCode, header};
+        use std::{os::unix::fs::FileExt, process::Command};
+
+        // Set the workspace root in a child, never in the concurrent test runner.
+        const CHILD: &str = "SWARMHUB_LINKED_VIDEO_TEST";
+        if std::env::var_os(CHILD).is_none() {
+            let f = Fixture::new();
+            let folder = f.root.join(FOLDER);
+            let clip = fs::File::create(folder.join("clip & seek.MP4")).unwrap();
+            clip.write_all_at(b"\0\0\0\x18ftypisom\0\0\0\0isommp42", 0).unwrap();
+            clip.write_all_at(b"tail", MAX_FILE as u64 + 123).unwrap();
+            fs::copy(folder.join("clip & seek.MP4"), folder.join("large.bin")).unwrap();
+            fs::File::create(folder.join("fake.mp4")).unwrap().set_len(MAX_FILE as u64 + 1).unwrap();
+            symlink(folder.join("clip & seek.MP4"), folder.join("link.mp4")).unwrap();
+            fs::copy(folder.join("large.bin"), folder.join("hard.mp4")).unwrap();
+            fs::hard_link(folder.join("hard.mp4"), folder.join("second.mp4")).unwrap();
+            let status = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "linked_files::tests::linked_video_ranges_require_auth_and_stay_in_the_bot_folder", "--nocapture"])
+                .env(CHILD, "1")
+                .env("SWARMHUB_AGENT_CWD", &f.root)
+                .status().unwrap();
+            assert!(status.success());
+            return;
+        }
+
+        let (root, history) = crate::bots::testing::journal(&[]);
+        let mut workspace = crate::steer_turn_tests::test_workspace(root.path().join("core.sock"), history);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        workspace.port = addr.port();
+        let token = workspace.token.clone();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, crate::workspace_router(workspace)).await.unwrap();
+        });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let agents = std::env::var("SWARMHUB_AGENT_CWD").unwrap();
+        let url = format!("http://{addr}/api/bots/{BOT}/linked-file");
+        let get = |name: &str| client.get(&url).query(&[("path", format!("{agents}/{FOLDER}/{name}"))]);
+        let video = || get("clip & seek.MP4").query(&[("inline", "1")]);
+        let total = fs::metadata(format!("{agents}/{FOLDER}/clip & seek.MP4")).unwrap().len() as usize;
+        assert!(total > MAX_FILE);
+        for request in [video(), video().bearer_auth("wrong")] {
+            let denied = request.header(header::RANGE, "bytes=4-7").send().await.unwrap();
+            assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);
+            assert!(!denied.headers().contains_key(header::CONTENT_RANGE));
+            assert!(!denied.text().await.unwrap().contains("ftyp"));
+        }
+        let other = client.get(format!("http://{addr}/api/bots/{OTHER}/linked-file"))
+            .query(&[("path", format!("{agents}/{FOLDER}/clip & seek.MP4")), ("inline", "1".into())])
+            .header(header::RANGE, "bytes=4-7").bearer_auth(&token).send().await.unwrap();
+        assert_eq!(other.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        assert!(!other.text().await.unwrap().contains("ftyp"));
+        let head = client.head(video().build().unwrap().url().clone()).bearer_auth(&token).send().await.unwrap();
+        assert_eq!(head.status(), StatusCode::OK);
+        assert_eq!(head.headers()[header::CONTENT_LENGTH], total.to_string());
+        assert_eq!(head.headers()[header::ACCEPT_RANGES], "bytes");
+        assert_eq!(head.headers()[header::CONTENT_TYPE], "video/mp4");
+        for (range, start, body) in [
+            ("bytes=4-7".to_string(), 4, "ftyp"),
+            (format!("bytes={}-", total - 4), total - 4, "tail"),
+            ("bytes=-4".to_string(), total - 4, "tail"),
+        ] {
+            let response = video().bearer_auth(&token).header(header::RANGE, range).send().await.unwrap();
+            assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
+            assert_eq!(response.headers()[header::CONTENT_RANGE], format!("bytes {start}-{}/{total}", start + 3));
+            assert_eq!(response.headers()[header::CONTENT_LENGTH], "4");
+            assert_eq!(response.text().await.unwrap(), body);
+        }
+        let past = video().bearer_auth(&token).header(header::RANGE, format!("bytes={total}-")).send().await.unwrap();
+        assert_eq!(past.status(), StatusCode::RANGE_NOT_SATISFIABLE);
+        assert_eq!(past.headers()[header::CONTENT_RANGE], format!("bytes */{total}"));
+        for request in [
+            get("clip & seek.MP4"), video(), get("clip & seek.MP4").header(header::RANGE, "bytes=0-1"),
+            video().header(header::RANGE, "bytes=0-1,4-7"),
+        ] {
+            assert_eq!(request.bearer_auth(&token).send().await.unwrap().status(), StatusCode::PAYLOAD_TOO_LARGE);
+        }
+        for (name, status) in [
+            ("fake.mp4", 413), ("large.bin", 413), ("link.mp4", 422), ("hard.mp4", 422),
+            ("research/../clip & seek.MP4", 422), ("missing.mp4", 404),
+        ] {
+            let response = get(name).query(&[("inline", "1")]).bearer_auth(&token)
+                .header(header::RANGE, "bytes=4-7").send().await.unwrap();
+            assert_eq!(response.status().as_u16(), status, "{name}");
+            assert!(!response.text().await.unwrap().contains("ftyp"));
+        }
+        server.abort();
     }
 
     #[test]

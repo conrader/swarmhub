@@ -141,7 +141,7 @@ pub(crate) fn safe_media_content_type(name: &str, head: &[u8]) -> Option<&'stati
     }
     let ext = name.rsplit_once('.').map(|(_, e)| e).unwrap_or("");
     if head.get(4..8) == Some(b"ftyp") {
-        if ext.eq_ignore_ascii_case("mov") || is_quicktime_brand(head) {
+        if ext.eq_ignore_ascii_case("mov") || has_brand(head, |brand| brand == b"qt  ") {
             return Some("video/quicktime");
         }
         if ext.eq_ignore_ascii_case("m4a") {
@@ -175,7 +175,7 @@ pub(crate) fn safe_media_content_type(name: &str, head: &[u8]) -> Option<&'stati
     None
 }
 
-fn is_quicktime_brand(head: &[u8]) -> bool {
+fn has_brand(head: &[u8], matches: impl Fn(&[u8]) -> bool) -> bool {
     let Some(size) = head
         .get(..4)
         .and_then(|b| b.try_into().ok())
@@ -190,7 +190,7 @@ fn is_quicktime_brand(head: &[u8]) -> bool {
     brands
         .chunks_exact(4)
         .enumerate()
-        .any(|(i, brand)| i != 1 && brand == b"qt  ")
+        .any(|(i, brand)| i != 1 && matches(brand))
 }
 
 pub(crate) fn content_disposition(name: &str, inline: bool) -> String {
@@ -764,6 +764,24 @@ fn open_media_db(path: &Path) -> rusqlite::Result<Connection> {
     Ok(conn)
 }
 
+/// Require both a recognized video extension and its container signature before allowing
+/// an oversized linked file. Unlike poster generation, an extension alone is insufficient.
+pub(crate) fn is_linked_video(name: &str, head: &[u8]) -> bool {
+    match video_format(name, "") {
+        Some("mov") => {
+            // HEIF, AVIF and M4A also start with ftyp. Look for a movie brand inside the box.
+            head.get(4..8) == Some(b"ftyp") && has_brand(head, |brand| {
+                matches!(brand, b"isom" | b"iso2" | b"iso3" | b"iso4" | b"iso5" | b"iso6"
+                    | b"mp41" | b"mp42" | b"avc1" | b"qt  " | b"M4V " | b"M4VH" | b"M4VP" | b"dash")
+            })
+        },
+        Some("matroska") => safe_media_content_type(name, head) == Some("video/webm"),
+        Some("avi") => head.starts_with(b"RIFF") && head.get(8..12) == Some(b"AVI "),
+        Some("ogg") => head.starts_with(b"OggS"),
+        _ => false,
+    }
+}
+
 fn video_format(name: &str, mime: &str) -> Option<&'static str> {
     match mime {
         "video/mp4" | "video/quicktime" => Some("mov"),
@@ -1148,6 +1166,22 @@ mod tests {
 
         h.insert(header::IF_NONE_MATCH, "*".parse().unwrap());
         assert!(etag_matches(&h, "\"anything\""));
+    }
+
+    #[test]
+    fn large_linked_videos_need_matching_names_and_containers() {
+        let mp4 = b"\0\0\0\x18ftypisom\0\0\0\0isommp42";
+        for name in ["clip.MP4", "clip.m4v", "clip.mov"] {
+            assert!(is_linked_video(name, mp4));
+            assert!(!is_linked_video(name, b"not a video"));
+            assert!(!is_linked_video(name, b"\0\0\0\x14ftypavif\0\0\0\0avif"));
+        }
+        assert!(!is_linked_video("plain.bin", mp4));
+        assert!(is_linked_video("clip.mov", b"\0\0\0\x14ftypqt  \0\0\0\0qt  "));
+        assert!(is_linked_video("clip.webm", b"\x1a\x45\xdf\xa3"));
+        assert!(is_linked_video("clip.mkv", b"\x1a\x45\xdf\xa3"));
+        assert!(is_linked_video("clip.avi", b"RIFF\0\0\0\0AVI "));
+        assert!(is_linked_video("clip.ogv", b"OggS"));
     }
 
     #[test]

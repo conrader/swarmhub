@@ -306,8 +306,14 @@ struct ProseBlock: View {
                         }
                     } else {
                         ForEach(previews) { link in
-                            Label(link.title + " · Ask the bot to publish this file from its workspace.", systemImage: "paperclip")
-                                .font(.caption).foregroundStyle(.secondary)
+                            if LinkedVideo.supports(link.url.lastPathComponent),
+                               let linked = linkedFiles?.file(forLink: link.url) {
+                                Button { openLinked(linked) } label: { Label(link.title, systemImage: "play.rectangle") }
+                                    .buttonStyle(.link)
+                            } else {
+                                Label(link.title + " · Ask the bot to publish this file from its workspace.", systemImage: "paperclip")
+                                    .font(.caption).foregroundStyle(.secondary)
+                            }
                         }
                     }
                 }
@@ -338,7 +344,7 @@ struct ProseBlock: View {
             Text(serverOnlyFile?.reason ?? "This reply did not publish it to SwarmHub, so this Mac cannot open it. Ask the bot to publish the file.")
         }
         .sheet(item: $linkedFile) { shown in
-            HerdrResultSheet(linked: shown.file, preview: shown.local)
+            HerdrResultSheet(linked: shown.file, preview: shown.local, video: shown.video)
         }
         .sheet(item: $selectedMedia) { link in
             if let replyID, let file = attachment(for: link, replyID: replyID) {
@@ -425,7 +431,8 @@ extension ChatMessage {
 /// A linked file fetched from the bot's server, ready for the publication sheet.
 private struct LinkedFilePreview: Identifiable {
     let file: LinkedBotFile
-    let local: PublishedLocalFile
+    var local: PublishedLocalFile?
+    var video: LinkedVideo?
     var id: String { file.id }
 }
 
@@ -439,9 +446,15 @@ extension ProseBlock {
         openingTask = Task { @MainActor in
             do {
                 guard let store = storeRef?.store else { return }
-                let data = try await store.linkedBotFile(file)
-                try Task.checkCancellation()
-                linkedFile = LinkedFilePreview(file: file, local: try PublishedLocalFile(data: data, title: file.name))
+                if LinkedVideo.supports(file.name) {
+                    let video = try await store.linkedVideo(file)
+                    try Task.checkCancellation()
+                    linkedFile = LinkedFilePreview(file: file, video: video)
+                } else {
+                    let data = try await store.linkedBotFile(file)
+                    try Task.checkCancellation()
+                    linkedFile = LinkedFilePreview(file: file, local: try PublishedLocalFile(data: data, title: file.name))
+                }
             } catch {
                 if Task.isCancelled { return }
                 serverOnlyFile = (file.name, error.localizedDescription)
