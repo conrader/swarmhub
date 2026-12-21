@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.8.250 (build 284)
+
+- Switches a bot's model immediately when you send a message even if background helpers are running, without interrupting those helpers.
+- Streams remote videos larger than 8 MB directly in chat with seeking, while keeping the 8 MB download limit for other files.
+- Shows your connected server's one-minute load beside the composer quota bar.
+- Improves bot memory search with cleaner snippets, compact results, and better quota-fallback continuity.
+- Pairs with workspace server 0.2.154.
+
 ## 0.8.249 (build 283)
 
 - Shows live helpers in the sidebar as soon as SwarmHub finds them at startup, even when hundreds of archived parent sessions are still loading.
