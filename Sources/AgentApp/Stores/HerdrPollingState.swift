@@ -63,6 +63,23 @@ import Observation
     /// Scoped observable state for server-wide AI quotas (rendered in the sidebar quota footer).
     @Observable @MainActor final class QuotaBox {
         var quotasByServer: [String: [AIQuota.Row]] = [:]
+        // A bot can move before either server reports a different quota or presence.
+        var serverRevision: UInt64 = 0
+    }
+
+    /// The composer observes only its server's one-minute average. Other telemetry (e.g. RSS)
+    /// is sampled when opening the quota popover and must not redraw the composer on each poll.
+    @Observable @MainActor final class ServerLoadBox {
+        @ObservationIgnored private(set) var snapshot: ServerLoadSnapshot?
+        private(set) var average: Double?
+        private(set) var isLoading = true
+
+        func record(_ snapshot: ServerLoadSnapshot?) {
+            self.snapshot = snapshot
+            if isLoading { isLoading = false }
+            let next = snapshot?.oneMinuteLoadAverage
+            if average != next { average = next }
+        }
     }
 
     /// Scoped observable state for server helper rosters (workspace availability in overview/active helpers).
@@ -101,9 +118,16 @@ import Observation
     private(set) var helperReads: [HerdrHelperParent: HerdrHelperRead] = [:]
     private(set) var helperGroupNames: [HerdrHelperParent: String] = [:]
     private(set) var liveSteps: [UUID: [HerdrTodoStep]] = [:]
-    /// Latest server load snapshot per server ID from `/api/workspace`. Kept non-observable so periodic
-    /// load fluctuations never invalidate `ComposerModelQuotaBar` or `SidebarView`; popovers read and refresh it.
-    var serverLoadByServer: [String: ServerLoadSnapshot] = [:]
+
+    // An edited endpoint can keep its server ID. Never reuse the previous host's reading.
+    var serverLoads: [HerdrServer: ServerLoadBox] = [:]
+
+    func serverLoad(for server: HerdrServer) -> ServerLoadBox {
+        if let existing = serverLoads[server] { return existing }
+        let box = ServerLoadBox()
+        serverLoads[server] = box
+        return box
+    }
 
     let quotas = QuotaBox()
     let rosters = RosterBox()

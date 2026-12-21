@@ -335,7 +335,7 @@ private struct SidebarQuotaFooter: View {
                     selected: store.selectedBotQuota(in: quotas),
                     serverName: server.name,
                     initialServerLoad: { [store, server] in
-                        store.herdrPolling.serverLoadByServer[server.id]
+                        store.herdrPolling.serverLoad(for: server).snapshot
                     },
                     fallbackActivity: { [store, server] in
                         store.herdrPolling.rosters.rostersByServer[server.id]?.activity(for: server)

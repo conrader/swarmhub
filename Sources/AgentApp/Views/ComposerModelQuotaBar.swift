@@ -420,6 +420,7 @@ struct ComposerModelQuotaBar: View {
         let server = store.herdrServer(for: bot)
         let (serverQuotas, allQuotas): ([AIQuota.Row]?, [AIQuota.Row]) = {
             guard isHostActive else { return (nil, []) }
+            let _ = store.herdrPolling.quotas.serverRevision
             let box = store.herdrPolling.botBox(for: bot.id)
             let _ = (box.presenceRevision, box.reading)
             let quotasByServer = store.herdrPolling.quotas.quotasByServer
@@ -437,11 +438,16 @@ struct ComposerModelQuotaBar: View {
             all: allQuotas
         )
 
-        HStack(spacing: 8) {
+        HStack(spacing: 6) {
             modelControl(projection.model)
                 .chromeProbe("composer_model")
                 .layoutPriority(2)
-            Spacer(minLength: 6)
+            Spacer(minLength: 0)
+            if isHostActive, bot.backend == .herdr, !bot.isDemo, !bot.isReadOnlyArchive {
+                ComposerServerLoad(server: server, load: store.herdrPolling.serverLoad(for: server))
+                    .foregroundStyle(.secondary)
+                    .chromeProbe("composer_server_load")
+            }
             quotaControl(
                 projection.quota,
                 popoverQuotas: popoverQuotas,
@@ -454,6 +460,7 @@ struct ComposerModelQuotaBar: View {
         .font(.caption)
         .padding(.horizontal, 10)
         .frame(height: ComposerMetrics.statusBarHeight)
+        .onChange(of: server) { showingQuotaDetails = false }
         .onChange(of: isHostActive) { _, active in
             if !active { showingQuotaDetails = false }
         }
@@ -605,7 +612,7 @@ struct ComposerModelQuotaBar: View {
                         quotas: popoverQuotas,
                         activeRowID: activeRowID,
                         serverName: server.name,
-                        initialServerLoad: store.herdrPolling.serverLoadByServer[server.id],
+                        initialServerLoad: store.herdrPolling.serverLoad(for: server).snapshot,
                         fallbackActivity: store.herdrPolling.rosters.rostersByServer[server.id]?.activity(for: server),
                         refreshServerLoad: { [store, server] in
                             guard let client = await MainActor.run(body: { try? store.herdrClient(for: server) }) else { return nil }
@@ -694,5 +701,15 @@ struct ComposerModelQuotaBar: View {
                     .fixedSize()
             }
         }
+    }
+}
+
+private struct ComposerServerLoad: View {
+    let server: HerdrServer
+    let load: HerdrPollingState.ServerLoadBox
+
+    var body: some View {
+        ServerLoadLabel(server: server, average: load.average, isLoading: load.isLoading)
+            .accessibilityIdentifier("composer.serverLoad")
     }
 }

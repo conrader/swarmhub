@@ -52,8 +52,10 @@ extension AppStore {
 
     func saveHerdrServers(_ servers: [HerdrServer]) {
         legacyHelperParentServers.formIntersection(servers)
+        herdrPolling.serverLoads = herdrPolling.serverLoads.filter { servers.contains($0.key) }
         defaults.set(HerdrServerList.json(servers), forKey: HerdrServer.listKey)
         lookupCaches.forgetServers()
+        herdrPolling.quotas.serverRevision &+= 1
         objectWillChange.send()
     }
 
@@ -90,7 +92,10 @@ extension AppStore {
         if previous.id != next.id { setHerdrProjects([], for: bot) }
         defaults.set(next.id, forKey: HerdrServer.botKey(bot.id))
         lookupCaches.forgetServers()
-        if previous.id != next.id { forgetHerdrAgentState(for: bot) }
+        if previous.id != next.id {
+            forgetHerdrAgentState(for: bot)
+            herdrPolling.quotas.serverRevision &+= 1
+        }
         objectWillChange.send()
     }
 
@@ -153,6 +158,7 @@ extension AppStore {
     /// (such as auto-populating `directAddress` or renaming a server), preventing stale `==` mismatches.
     func migrateServerSnapshot(from old: HerdrServer, to updated: HerdrServer) {
         guard old != updated else { return }
+        if let load = herdrPolling.serverLoads.removeValue(forKey: old) { herdrPolling.serverLoads[updated] = load }
         if legacyHelperParentServers.remove(old) != nil { legacyHelperParentServers.insert(updated) }
         if let queueCore = botQueueCores.removeValue(forKey: old) { botQueueCores[updated] = queueCore }
         if botChoiceReplyServers.remove(old) != nil { botChoiceReplyServers.insert(updated) }

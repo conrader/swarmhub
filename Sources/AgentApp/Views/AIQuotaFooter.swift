@@ -1,5 +1,26 @@
 import SwiftUI
 
+struct ServerLoadLabel: View {
+    @Environment(\.locale) private var locale
+    let server: HerdrServer
+    let average: Double?
+    var isLoading = false
+
+    var body: some View {
+        let value = average?.formatted(.number.locale(locale).precision(.fractionLength(2)))
+        ViewThatFits(in: .horizontal) {
+            Text("1m load \(value ?? "—")").fixedSize()
+            Text("Load \(value ?? "—")").fixedSize()
+        }
+        .monospacedDigit()
+        .help("One-minute load average for \(server.name)")
+        .accessibilityElement(children: .ignore)
+        .accessibilityAddTraits(.isStaticText)
+        .accessibilityLabel("One-minute load average for \(server.name)")
+        .accessibilityValue(value.map { Text(verbatim: $0) } ?? (isLoading ? Text("Loading") : Text("Unavailable")))
+    }
+}
+
 struct QuotaServerLoad: View {
     @EnvironmentObject private var store: AppStore
     @State private var load: Double?
@@ -19,12 +40,7 @@ struct QuotaServerLoad: View {
         let activity = store.helperRosters[server.id]?.activity(for: server)
         HStack(spacing: 6) {
             if let load {
-                let value = load.formatted(.number.precision(.fractionLength(2)))
-                Text("1m load \(value)")
-                    .monospacedDigit().fixedSize()
-                    .help("One-minute load average for \(server.name)")
-                    .accessibilityLabel("One-minute load average for \(server.name)")
-                    .accessibilityValue(value)
+                ServerLoadLabel(server: server, average: load).fixedSize()
             }
             count(activity?.agents, short: "A", label: "agents")
             count(activity?.helpers, short: "H", label: "helpers")
