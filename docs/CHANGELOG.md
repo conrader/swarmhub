@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.8.249 (build 283)
+
+- Shows live helpers in the sidebar as soon as SwarmHub finds them at startup, even when hundreds of archived parent sessions are still loading.
+- Cancels obsolete archive requests and ignores stale results. Background reads use weak references so they don't keep the app's data store or archive loader alive.
+- Pairs with workspace server 0.2.153 (unchanged).
+
 ## 0.8.248 (build 282)
 
 - Keeps live agents signed in to Vault across bridge restarts and upgrades by reusing the saved session signing key. If the key is temporarily unavailable, the bridge retries loading it.
