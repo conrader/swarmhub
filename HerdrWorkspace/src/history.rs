@@ -2681,6 +2681,20 @@ fn stamp_reply_links(
             params![original, reply_id],
         )?;
         *dispatch = original;
+    } else {
+        // Never fall through and stamp an unresolved task_origin='system'
+        // dispatch (e.g. a captured or explicitly tagged quota replay whose
+        // binding became invalid before commit).
+        let mut is_system = db.prepare_cached(
+            "SELECT 1 FROM journal WHERE id=?1 AND task_origin='system'",
+        )?;
+        let mut kept = Vec::with_capacity(tasks.len());
+        for task in tasks {
+            if !is_system.exists([task])? {
+                kept.push(task);
+            }
+        }
+        tasks = kept;
     }
     if let Some(first) = tasks.first() {
         db.execute(
@@ -5107,5 +5121,91 @@ mod tests {
             evidence_stale.is_none(),
             "evidence must be None when a newer active task exists on the same launch"
         );
+    }
+
+    #[tokio::test]
+    async fn invalid_system_dispatch_never_leaks_into_reply_links() {
+        let dir = tempfile::tempdir().unwrap();
+        let history = History::open_at(&dir.path().join("journal.db")).unwrap();
+        let (launch, key) = history
+            .start_launch("core", "alpha-bot", "Boot", None, "{}", "")
+            .unwrap()
+            .unwrap();
+        let agent: Terminal = serde_json::from_value(serde_json::json!({
+            "state": "live", "address": "t1", "created_ms": 100, "name": "alpha-bot"
+        }))
+        .unwrap();
+        history.finish(launch, State::Sent, None, Some(&agent)).unwrap();
+
+        let MessageAdmission::New(sys_dispatch, _) = history
+            .start_message("core", &agent, "System replay dispatch", None, false, &[], None)
+            .await
+            .unwrap()
+            .unwrap()
+        else {
+            panic!("expected system dispatch task");
+        };
+        history.finish(sys_dispatch, State::Sent, None, None).unwrap();
+
+        let db = history.db().unwrap();
+        db.execute("UPDATE journal SET task_origin='system' WHERE id=?1", [sys_dispatch])
+            .unwrap();
+
+        // 1. Non-Live ReplyLinks::Captured whose quota_replay_original returns None at commit.
+        let (saved, _) = publish_recovered_hook_reply_on(
+            &db,
+            &key,
+            "Codex",
+            "Captured reply after invalidation.",
+            "codex:captured-invalid",
+            sys_dispatch,
+            None,
+        )
+        .unwrap();
+        assert!(saved);
+        let captured_reply_id: i64 = db
+            .query_row(
+                "SELECT id FROM journal WHERE event_key='codex:captured-invalid'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+
+        // 2. Explicit tag on ReplyLinks::Live whose quota_replay_original returns None at commit.
+        db.execute(
+            "INSERT INTO journal (core_id, address, created_ms, agent, kind, state, text, at_ms)
+             VALUES ('core', 't1', 100, 'alpha-bot', 'reply', 'received', 'Explicit reply', 999)",
+            [],
+        )
+        .unwrap();
+        let explicit_reply_id = db.last_insert_rowid();
+        stamp_reply_links(
+            &db,
+            &key,
+            explicit_reply_id,
+            "core",
+            Some("t1"),
+            Some(100),
+            &[sys_dispatch],
+            ReplyLinks::Live,
+            true,
+        )
+        .unwrap();
+
+        for reply_id in [captured_reply_id, explicit_reply_id] {
+            let reply_to_id: Option<i64> = db
+                .query_row("SELECT reply_to_id FROM journal WHERE id=?1", [reply_id], |r| r.get(0))
+                .unwrap();
+            assert_eq!(reply_to_id, None, "reply {reply_id} must remain unlinked");
+
+            let link_count: i64 = db
+                .query_row(
+                    "SELECT COUNT(*) FROM journal_reply_links WHERE reply_id=?1",
+                    [reply_id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(link_count, 0, "reply {reply_id} must have 0 journal_reply_links rows");
+        }
     }
 }

@@ -7394,8 +7394,12 @@ Started the background server.\n\
         };
         testing::at(&history, at+60_000, &set, |ctx|
             super::super::admin::settings_set(ctx, Some(&chief), "Alpha", edit, &[])).unwrap();
-        assert_eq!(testing::bot(&history, "Alpha").template, "swarmhub-antigravity");
-        assert_eq!(quota_fallback::launch_as(&history.db().unwrap(), &bot).template, "codex");
+        let updated_bot = testing::bot(&history, "Alpha");
+        assert_eq!(updated_bot.template, "swarmhub-antigravity");
+        assert_eq!(
+            quota_fallback::launch_as(&history.db().unwrap(), &updated_bot).template,
+            "codex"
+        );
         let next = ordinary("Next");
         let head = crate::History::pending_person_messages(&history.db().unwrap()).unwrap().remove(0);
         assert_eq!(head.task, next);
