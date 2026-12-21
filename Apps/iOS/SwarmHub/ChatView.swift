@@ -346,6 +346,7 @@ struct ChatView: View {
         }
         .sheet(isPresented: $showsMission) { MissionView(bot: bot, connection: connection) }
         .sheet(isPresented: $showsRulesPlaybooks) { BotRulesPlaybooksSheet(bot: bot, connection: connection) }
+        .workspaceFileLinkHandler(bot: bot, connection: connection)
         .task(id: ChatSSEKey(active: phase == .active, session: chat.session, connection: connection)) {
             guard phase == .active, let session = chat.session else { return }
             await store.runChatSSE(for: bot, session: session, in: connection)

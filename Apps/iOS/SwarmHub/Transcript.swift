@@ -1438,7 +1438,95 @@ final class TranscriptRenderCache: @unchecked Sendable {
     }
 
     static func inlineMarkdown(_ text: String) -> AttributedString {
-        (try? AttributedString(markdown: text, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace))) ?? AttributedString(text)
+        let normalized = normalizeBareFileLinksAndImages(text)
+        var attributed = (try? AttributedString(
+            markdown: normalized,
+            options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)
+        )) ?? AttributedString(text)
+        for run in attributed.runs {
+            if run.link == nil, let imageURL = run.imageURL {
+                attributed[run.range].link = imageURL
+            }
+        }
+        return attributed
+    }
+
+    /// Makes markdown images with empty alt text (`![](path.png)`) and bare `file:///...` URLs clickable links
+    /// without altering inline code spans or already-bracketed markdown links.
+    private static func normalizeBareFileLinksAndImages(_ text: String) -> String {
+        guard text.contains("![](") || text.contains("file://") else { return text }
+        var result = ""
+        result.reserveCapacity(text.count)
+        var i = text.startIndex
+        while i < text.endIndex {
+            // Preserve inline code spans verbatim.
+            if text[i] == "`" {
+                var endTicks = i
+                var count = 0
+                while endTicks < text.endIndex, text[endTicks] == "`" {
+                    count += 1
+                    endTicks = text.index(after: endTicks)
+                }
+                if let closing = findClosingInlineTicks(in: text, from: endTicks, count: count) {
+                    result.append(contentsOf: text[i..<closing])
+                    i = closing
+                    continue
+                }
+            }
+            // Convert `![](path/to/img.png)` into `[img.png](path/to/img.png)` so empty-alt images remain tappable.
+            if text[i...].hasPrefix("![]("),
+               let closeParen = text[text.index(i, offsetBy: 4)...].firstIndex(of: ")")
+            {
+                let dest = String(text[text.index(i, offsetBy: 4)..<closeParen]).trimmingCharacters(in: .whitespaces)
+                if !dest.isEmpty {
+                    let label = (dest as NSString).lastPathComponent
+                    result.append("[\(label.isEmpty ? dest : label)](\(dest))")
+                    i = text.index(after: closeParen)
+                    continue
+                }
+            }
+            // Auto-link bare `file:///...` outside markdown `(...)` or `<...>` destinations.
+            if text[i...].hasPrefix("file://") {
+                let prevChar: Character? = i > text.startIndex ? text[text.index(before: i)] : nil
+                if prevChar != "(" && prevChar != "<" && prevChar != "\"" && prevChar != "'" {
+                    var end = i
+                    while end < text.endIndex, !text[end].isWhitespace, !"<>\")]}".contains(text[end]) {
+                        end = text.index(after: end)
+                    }
+                    while end > i, ".,;:!?".contains(text[text.index(before: end)]) {
+                        end = text.index(before: end)
+                    }
+                    let rawURL = String(text[i..<end])
+                    if rawURL.count > "file://".count {
+                        result.append("<\(rawURL)>")
+                        i = end
+                        continue
+                    }
+                }
+            }
+            result.append(text[i])
+            i = text.index(after: i)
+        }
+        return result
+    }
+
+    private static func findClosingInlineTicks(in text: String, from start: String.Index, count: Int) -> String.Index? {
+        var i = start
+        while i < text.endIndex {
+            if text[i] == "`" {
+                var end = i
+                var ticks = 0
+                while end < text.endIndex, text[end] == "`" {
+                    ticks += 1
+                    end = text.index(after: end)
+                }
+                if ticks == count { return end }
+                i = end
+            } else {
+                i = text.index(after: i)
+            }
+        }
+        return nil
     }
 
     func removeAll() {
