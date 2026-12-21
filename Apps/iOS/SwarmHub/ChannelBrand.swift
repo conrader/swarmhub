@@ -7,6 +7,9 @@ enum ChannelBrand: String, CaseIterable, Equatable, Sendable {
     case gmail
     case email
     case telegram
+    case line
+    case messenger
+    case wechat
     case slack
     case discord
     case linkedin
@@ -20,6 +23,9 @@ enum ChannelBrand: String, CaseIterable, Equatable, Sendable {
         case .gmail: "Gmail"
         case .email: "Email"
         case .telegram: "Telegram"
+        case .line: "LINE"
+        case .messenger: "Messenger"
+        case .wechat: "WeChat"
         case .slack: "Slack"
         case .discord: "Discord"
         case .linkedin: "LinkedIn"
@@ -51,6 +57,9 @@ enum ChannelBrand: String, CaseIterable, Equatable, Sendable {
         case .gmail: Self.adaptive(light: 0xD93025, dark: 0xEA4335)
         case .email: Self.adaptive(light: 0x007AFF, dark: 0x0A84FF)
         case .telegram: Self.adaptive(light: 0x1682B8, dark: 0x29A9EB)
+        case .line: Self.adaptive(light: 0x00A63F, dark: 0x06C755)
+        case .messenger: Self.adaptive(light: 0x006AFF, dark: 0x338BFF)
+        case .wechat: Self.adaptive(light: 0x07A652, dark: 0x07C160)
         case .slack: Self.adaptive(light: 0x611F69, dark: 0xC47AC8)
         case .discord: Self.adaptive(light: 0x4E5AE0, dark: 0x7289DA)
         case .linkedin: Self.adaptive(light: 0x0A66C2, dark: 0x378FE9)
@@ -66,6 +75,9 @@ enum ChannelBrand: String, CaseIterable, Equatable, Sendable {
         case .gmail: .white
         case .email: Color(red: 0x0A / 255, green: 0x84 / 255, blue: 0xFF / 255)
         case .telegram: Color(red: 0x22 / 255, green: 0x9E / 255, blue: 0xD9 / 255)
+        case .line: Color(red: 0x06 / 255, green: 0xC7 / 255, blue: 0x55 / 255)
+        case .messenger: Color(red: 0x00 / 255, green: 0x84 / 255, blue: 0xFF / 255)
+        case .wechat: Color(red: 0x07 / 255, green: 0xC1 / 255, blue: 0x60 / 255)
         case .slack: Color(red: 0x4A / 255, green: 0x15 / 255, blue: 0x4B / 255)
         case .discord: Color(red: 0x58 / 255, green: 0x65 / 255, blue: 0xF2 / 255)
         case .linkedin: Color(red: 0x0A / 255, green: 0x66 / 255, blue: 0xC2 / 255)
@@ -112,9 +124,13 @@ enum ChannelBrand: String, CaseIterable, Equatable, Sendable {
         if value == "whatsapp" || value == "wa" || value.contains("whatsapp") { return .whatsapp }
         if value == "gmail" || value == "googlemail" || value == "google mail" || value.contains("gmail") { return .gmail }
         if value == "telegram" || value == "tg" || value.contains("telegram") { return .telegram }
+        if value == "wechat" || value == "wecom" || value == "weixin" || value.contains("wechat") || value.contains("wecom") { return .wechat }
+        if value == "messenger" || value == "fb" || value == "facebook" || value.contains("messenger") { return .messenger }
+        if value == "linkedin" || value.contains("linkedin") { return .linkedin }
+        if value == "line" || value == "line official" || value == "line personal"
+            || value.hasPrefix("line_") || value.hasPrefix("line-") || value.hasPrefix("line ") { return .line }
         if value == "slack" || value.contains("slack") { return .slack }
         if value == "discord" || value.contains("discord") { return .discord }
-        if value == "linkedin" || value.contains("linkedin") { return .linkedin }
         if value == "sms" || value == "imessage" || value == "text" || value == "messages"
             || value == "apple messages" || value.contains("imessage") { return .sms }
         if value == "x" || value == "twitter" || value == "x.com" || value.contains("twitter") { return .twitter }
@@ -127,9 +143,12 @@ enum ChannelBrand: String, CaseIterable, Equatable, Sendable {
         if hint.contains("whatsapp") { return .whatsapp }
         if hint.contains("gmail") || hint.contains("googlemail") { return .gmail }
         if hint.contains("telegram") { return .telegram }
+        if hint.contains("wechat") || hint.contains("wecom") { return .wechat }
+        if hint.contains("messenger") { return .messenger }
+        if hint.contains("linkedin") { return .linkedin }
+        if hint.contains("line_draft") || hint.contains("line_send") || hint.contains("line_chats") { return .line }
         if hint.contains("slack") { return .slack }
         if hint.contains("discord") { return .discord }
-        if hint.contains("linkedin") { return .linkedin }
         if hint.contains("imessage") { return .sms }
         if hint.contains("propose-email") || hint.contains("send_email") || hint.contains("email") { return .email }
         return nil
@@ -259,6 +278,18 @@ struct ChannelBadge: View {
                 .fill(.white)
                 .padding(size * 0.20)
                 .offset(x: -size * 0.02, y: size * 0.01)
+        case .line:
+            Image(systemName: "ellipsis.bubble.fill")
+                .font(.system(size: size * 0.48, weight: .semibold))
+                .foregroundStyle(.white)
+        case .messenger:
+            Image(systemName: "bolt.horizontal.fill")
+                .font(.system(size: size * 0.46, weight: .bold))
+                .foregroundStyle(.white)
+        case .wechat:
+            Image(systemName: "bubble.left.and.bubble.right.fill")
+                .font(.system(size: size * 0.44, weight: .semibold))
+                .foregroundStyle(.white)
         case .slack:
             SlackPinwheelView().padding(size * 0.19)
         case .discord:
@@ -307,8 +338,15 @@ struct ChannelBrandPill: View {
 
 struct ChannelDraftCardView: View {
     let draft: ChannelDraftCard
+    var connection: UUID? = nil
+    @Environment(MobileStore.self) private var store: MobileStore?
     @Environment(\.colorScheme) private var colorScheme
     @State private var copied = false
+
+    private var matchedPendingDraft: PendingChannelDraft? {
+        guard connection != nil else { return nil }
+        return store?.matchingPendingChannelDraft(for: draft)
+    }
 
     private var brand: ChannelBrand {
         ChannelBrand.detect(channel: draft.channel, from: draft.from, isEmail: draft.isEmail)
@@ -390,6 +428,11 @@ struct ChannelDraftCardView: View {
                 .textSelection(.enabled)
                 .padding(12)
                 .frame(maxWidth: .infinity, alignment: .leading)
+
+            if let pending = matchedPendingDraft, let connection {
+                Divider()
+                ChannelDraftInlineActionsView(draft: pending, connection: connection)
+            }
         }
         .background(Color(.secondarySystemGroupedBackground))
         .overlay(alignment: .leading) {

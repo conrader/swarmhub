@@ -15,7 +15,10 @@ import SwiftUI
     var approvals: [Approvals.Pending] = []
     var pendingEmailDrafts: [PendingEmailDraft] = []
     var vaultRequests: [VaultRequest] = []
-    var pendingApprovalsBadgeCount: Int { approvals.count + pendingEmailDrafts.count + vaultRequests.count }
+    var pendingChannelDrafts: [PendingChannelDraft] = []
+    var channelDraftActing: [ChannelDraftKey: ChannelDraftActionKind] = [:]
+    var channelDraftErrors: [ChannelDraftKey: String] = [:]
+    var pendingApprovalsBadgeCount: Int { approvals.count + pendingEmailDrafts.count + vaultRequests.count + pendingChannelDrafts.count }
     struct EmailDraftKey: Hashable, Sendable {
         let session: SessionRef
         let message: Int64
@@ -146,6 +149,9 @@ import SwiftUI
         approvals = []
         pendingEmailDrafts = []
         vaultRequests = []
+        pendingChannelDrafts = []
+        channelDraftActing = [:]
+        channelDraftErrors = [:]
         emailDraftSuggestions = [:]
         emailDraftErrors = [:]
         emailDraftLoading = []

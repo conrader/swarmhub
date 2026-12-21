@@ -1106,7 +1106,7 @@ struct LineView: View, Equatable {
                                         .padding(8).frame(maxWidth: .infinity, alignment: .leading)
                                         .background(.black.opacity(0.25), in: RoundedRectangle(cornerRadius: 8))
                                 case .draft(let draft):
-                                    ChannelDraftCardView(draft: draft)
+                                    ChannelDraftCardView(draft: draft, connection: emailDraftConnection)
                                 case .table(let table):
                                     MarkdownTableView(table: table)
                                 }

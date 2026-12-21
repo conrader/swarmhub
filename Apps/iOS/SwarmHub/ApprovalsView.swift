@@ -28,6 +28,19 @@ struct ApprovalsView: View {
                         }
                     }
                 }
+                if !store.pendingChannelDrafts.isEmpty {
+                    Section("Channel Drafts") {
+                        ForEach(store.pendingChannelDrafts) { draft in
+                            PendingChannelDraftCardView(
+                                draft: draft,
+                                connection: connection
+                            )
+                            .listRowInsets(EdgeInsets(top: 6, leading: 12, bottom: 6, trailing: 12))
+                            .listRowSeparator(.hidden)
+                            .listRowBackground(Color.clear)
+                        }
+                    }
+                }
                 if !store.pendingEmailDrafts.isEmpty {
                     Section("Email Drafts") {
                         ForEach(store.pendingEmailDrafts) { draft in
@@ -58,11 +71,15 @@ struct ApprovalsView: View {
                 }
             }
             .overlay {
-                if store.approvals.isEmpty && store.pendingEmailDrafts.isEmpty && store.vaultRequests.isEmpty && store.approvalsProblem == nil {
-                    EmptyDestination(title: "Nothing waiting", symbol: "checkmark.shield", description: "Tool approvals, Vault requests, and email drafts waiting for your review show here.")
+                if store.approvals.isEmpty && store.pendingEmailDrafts.isEmpty && store.vaultRequests.isEmpty && store.pendingChannelDrafts.isEmpty && store.approvalsProblem == nil {
+                    EmptyDestination(title: "Nothing waiting", symbol: "checkmark.shield", description: "Tool approvals, Vault requests, email drafts, and channel drafts waiting for your review show here.")
                 }
             }
-            .refreshable { await store.refreshApprovals(in: connection) }
+            .refreshable {
+                async let approvalsRefresh: Void = store.refreshApprovals(in: connection)
+                async let channelDraftsRefresh: Void = store.refreshChannelDrafts(in: connection)
+                _ = await (approvalsRefresh, channelDraftsRefresh)
+            }
             .navigationTitle("Approvals")
             .onChange(of: isActive) { _, active in
                 if !active { didInitialFetch = false }
@@ -72,14 +89,18 @@ struct ApprovalsView: View {
                 let sseLive = store.isFleetSSEConnected
                 if !didInitialFetch || !sseLive {
                     didInitialFetch = true
-                    await store.refreshApprovals(in: connection)
+                    async let approvalsRefresh: Void = store.refreshApprovals(in: connection)
+                    async let channelDraftsRefresh: Void = store.refreshChannelDrafts(in: connection)
+                    _ = await (approvalsRefresh, channelDraftsRefresh)
                 }
                 // Fleet SSE pushes approval updates immediately; keep only a 30s safety-net while connected,
                 // reverting to 5s polling whenever SSE drops.
                 while !Task.isCancelled {
                     try? await Task.sleep(for: .seconds(sseLive ? 30 : 5))
                     guard !Task.isCancelled else { break }
-                    await store.refreshApprovals(in: connection)
+                    async let approvalsRefresh: Void = store.refreshApprovals(in: connection)
+                    async let channelDraftsRefresh: Void = store.refreshChannelDrafts(in: connection)
+                    _ = await (approvalsRefresh, channelDraftsRefresh)
                 }
             }
         }
