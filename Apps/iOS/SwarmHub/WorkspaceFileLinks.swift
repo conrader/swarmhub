@@ -577,6 +577,7 @@ extension WorkspaceAPI {
         let total = video.length
         while offset < total {
             try Task.checkCancellation()
+            let chunkStart = offset
             let end = min(total - 1, offset + chunkSize - 1)
             let (bytes, response) = try await videoRangeBytes(for: video.target, start: offset, end: end)
             defer { bytes.task.cancel() }
@@ -605,7 +606,14 @@ extension WorkspaceAPI {
                 offset += Int64(chunk.count)
                 if total > 0 { onProgress?(min(1, Double(offset) / Double(total))) }
             }
+            let received = offset - chunkStart
+            if received <= 0 {
+                throw Failure.http(response.statusCode, "The server returned an empty video chunk before the download finished.")
+            }
             if response.statusCode == 200 { break }
+        }
+        guard offset == total else {
+            throw Failure.http(200, "The video download ended early (\(offset) of \(total) bytes).")
         }
         onProgress?(1)
         return tempFile
