@@ -14,6 +14,8 @@ struct ChatView: View {
     @State private var showsRulesPlaybooks = false
     @State private var showsBrowserBox = false
     @State private var showsVault = false
+    @State private var showsModelPicker = false
+    @State private var showsActiveHelpers = false
     @State private var browserBoxWaiting: BrowserBoxWaitingForPerson?
     @State private var draft = ""
     @State private var lastSyncedDraft = ""
@@ -75,6 +77,9 @@ struct ChatView: View {
         photoProblem = pendingPhotos.compactMap(\.failureMessage).first
     }
 
+    private var currentBot: Bot {
+        connection == store.connectionID ? (store.bots.first(where: { $0.id == bot.id }) ?? bot) : bot
+    }
     private var chat: MobileStore.Chat { connection == store.connectionID ? store.chats[bot.id] ?? .init() : .init() }
     private var heldBurst: MobileStore.HeldBurst? { connection == store.connectionID ? store.heldBursts[bot.id] : nil }
     private var shouldPollLiveSteps: Bool {
@@ -412,6 +417,14 @@ struct ChatView: View {
                     .buttonStyle(.plain)
                     .accessibilityIdentifier("chat.vaultStaleBanner")
                 }
+                if connection == store.connectionID {
+                    let activeHelpers = store.activeHelpers(for: bot, in: connection)
+                    if !activeHelpers.isEmpty {
+                        ChatActiveHelpersBanner(helpers: activeHelpers) {
+                            showsActiveHelpers = true
+                        }
+                    }
+                }
                 if isBrowserBot, let wait = browserBoxWaiting {
                     Button { showsBrowserBox = true } label: {
                         HStack(spacing: 8) {
@@ -465,6 +478,8 @@ struct ChatView: View {
         .sheet(isPresented: $showsMission) { MissionView(bot: bot, connection: connection) }
         .sheet(isPresented: $showsRulesPlaybooks) { BotRulesPlaybooksSheet(bot: bot, connection: connection) }
         .sheet(isPresented: $showsVault) { MobileVaultSheet(connection: connection) }
+        .sheet(isPresented: $showsModelPicker) { MobileModelPickerSheet(bot: currentBot, connection: connection) }
+        .sheet(isPresented: $showsActiveHelpers) { MobileActiveHelpersSheet(bot: currentBot, connection: connection) }
         .task(id: VaultPollKey(active: phase == .active, botID: bot.id, connection: connection)) {
             guard phase == .active, connection == store.connectionID else { return }
             while !Task.isCancelled {
@@ -585,6 +600,16 @@ struct ChatView: View {
             }
             if !pendingPhotos.isEmpty {
                 attachmentPreviewStrip
+            }
+            if connection == store.connectionID {
+                HStack(spacing: 8) {
+                    ChatModelPillButton(
+                        label: MobileModelChoice.pillLabel(bot: currentBot, workspace: store.workspace)
+                    ) {
+                        showsModelPicker = true
+                    }
+                    Spacer(minLength: 0)
+                }
             }
             HStack(alignment: .bottom, spacing: 8) {
                 let working = store.isBotWorking(bot, in: connection)

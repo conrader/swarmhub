@@ -459,7 +459,7 @@ struct PhoneClassicAvatar: View {
     func completed(_ botID: String, now: Date = .now) -> Bool { completions.completed(botID.lowercased(), now: now) }
 }
 
-/// What a helper was asked and answered, read-only.
+/// What a helper was asked and answered, with live steer / follow-up and stop controls.
 struct HelperTranscriptView: View {
     @Environment(MobileStore.self) private var store
     let session: SessionRef
@@ -468,29 +468,35 @@ struct HelperTranscriptView: View {
     @State private var lines: [ChatLine] = []
     @State private var problem: String?
     @State private var loaded = false
+    @State private var reloadRevision = 0
 
     var body: some View {
-        ScrollView {
-            LazyVStack(alignment: .leading, spacing: 10) {
-                if let problem {
-                    Label(problem, systemImage: "exclamationmark.triangle").font(.footnote).foregroundStyle(.orange)
-                }
-                if loaded && lines.isEmpty && problem == nil {
-                    EmptyDestination(title: "Nothing saved yet", symbol: "terminal", description: "The helper's task and answer appear here once the workspace has them.")
-                }
-                ForEach(ChatTimeline.entries(lines)) { entry in
-                    if let day = entry.dayTitle {
-                        DayLine(title: day).equatable()
-                    } else if let line = entry.line {
-                        LineView(line: line, time: entry.time, choiceState: .closed(reason: "Read-only")) { _, _ in false }.equatable()
+        VStack(spacing: 0) {
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 10) {
+                    if let problem {
+                        Label(problem, systemImage: "exclamationmark.triangle").font(.footnote).foregroundStyle(.orange)
+                    }
+                    if loaded && lines.isEmpty && problem == nil {
+                        EmptyDestination(title: "Nothing saved yet", symbol: "terminal", description: "The helper's task and answer appear here once the workspace has them.")
+                    }
+                    ForEach(ChatTimeline.entries(lines)) { entry in
+                        if let day = entry.dayTitle {
+                            DayLine(title: day).equatable()
+                        } else if let line = entry.line {
+                            LineView(line: line, time: entry.time, choiceState: .closed(reason: "Read-only")) { _, _ in false }.equatable()
+                        }
                     }
                 }
+                .padding(.horizontal, 14).padding(.vertical, 10)
             }
-            .padding(.horizontal, 14).padding(.vertical, 10)
+            MobileHelperControlBar(session: session, title: title, connection: connection) {
+                reloadRevision += 1
+            }
         }
         .navigationTitle(title)
         .navigationBarTitleDisplayMode(.inline)
-        .task(id: session) {
+        .task(id: "\(session.core)/\(session.address)/\(session.createdMs)#\(reloadRevision)") {
             while !Task.isCancelled {
                 do { lines = try await store.helperTranscript(session, in: connection); problem = nil } catch { problem = error.localizedDescription }
                 loaded = true

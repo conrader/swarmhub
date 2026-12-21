@@ -705,17 +705,60 @@ extension WorkspaceAPI: SwarmHubHTTPTransport {
 struct Workspace: Decodable, Sendable, Equatable {
     struct Bridge: Decodable, Sendable, Equatable { let version: String }
     struct Template: Decodable, Sendable, Equatable {
+        struct Runtime: Decodable, Sendable, Equatable {
+            var harness: String? = nil
+            var provider: String? = nil
+            var model: String? = nil
+            var modelId: String? = nil
+            var displayName: String? = nil
+            var managedAccountId: String? = nil
+        }
+        struct Model: Decodable, Sendable, Equatable {
+            let id: String
+            var label: String? = nil
+            var supportedEfforts: [String]? = nil
+            var defaultEffort: String? = nil
+
+            var displayLabel: String {
+                if let label, !label.isEmpty { return label }
+                return id
+            }
+        }
+
         let name: String
+        var description: String? = nil
         var error: String? = nil
+        var runtime: Runtime? = nil
         var modelAgent: String? = nil
         var models: [Model]? = nil
-        struct Model: Decodable, Sendable, Equatable { let id: String }
+        var discoverModels: Bool? = nil
+        var beta: Bool? = nil
+        var note: String? = nil
+
+        var takesModel: Bool { modelAgent != nil }
+
+        var displayLabel: String {
+            if let display = runtime?.displayName, !display.isEmpty { return display }
+            if let harness = runtime?.harness, !harness.isEmpty { return harness }
+            return name
+        }
+
+        var pickerLabel: String {
+            if runtime?.managedAccountId == nil,
+               let harness = runtime?.harness,
+               !harness.isEmpty,
+               harness.caseInsensitiveCompare(displayLabel) != .orderedSame {
+                return "\(displayLabel) · \(harness)"
+            }
+            return displayLabel
+        }
     }
     let core: String
     var workspaceRoot: String? = nil
     var bridge: Bridge? = nil
     var agents: [Agent] = []
     var templates: [Template] = []
+    var botReasoningEfforts: [String: String]? = nil
     var attachments: Bool? = nil
     var botMissions: Bool? = nil
     var botMessageQueue: Bool? = nil
@@ -768,6 +811,8 @@ struct Agent: Decodable, Sendable, Equatable {
     /// False while its program is not ready for a task yet.
     var ready: Bool? = nil
     var parent: Parent? = nil
+    var template: String? = nil
+    var codexSessionModel: String? = nil
     var activeHumanTask: Int? = nil
     var opencodeApi: Bool? = nil
     var bot: String? = nil
