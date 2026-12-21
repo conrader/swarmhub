@@ -609,6 +609,7 @@ extension AppStore {
             else { legacyHelperParentServers.remove(activeServer) }
         }
         let workspace = read?.workspace
+        herdrPolling.serverLoad(for: activeServer).record(workspace?.serverLoad)
         let request = needsLogin && !herdrTunnels.isOpen(serverID) ? activeServer : nil
         if sshLoginRequests[serverID] != request { sshLoginRequests[serverID] = request }
         if let workspace {
@@ -628,9 +629,6 @@ extension AppStore {
                 templates: workspace.templates
             )
             if herdrAIQuotas[activeServer.id] != rows { herdrAIQuotas[activeServer.id] = rows }
-            if let load = workspace.serverLoad {
-                herdrPolling.serverLoadByServer[activeServer.id] = load
-            }
         }
         let group = herdrBots(on: activeServer).filter { !$0.isReadOnlyArchive }
         var results: [HerdrHelperParent: HelperPollResult] = [:]

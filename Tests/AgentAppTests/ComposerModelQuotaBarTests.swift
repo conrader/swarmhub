@@ -668,6 +668,76 @@ import Testing
         #expect(nonHerdrStatic.model.helpText == "custom-model")
     }
 
+    @Test func composerLoadFollowsWorkspaceAndServerChangesWithMultilineDraft() async throws {
+        let fixture = ServerFixture { request in
+            guard let url = request.url, url.path == "/api/workspace", let host = url.host else { return (404, [:]) }
+            var body: [String: Any] = [
+                "agents": [], "templates": [], "helper_session_parents": [], "archived_helper_parents": []
+            ]
+            switch MockHTTPProtocol.recorded(host).filter({ $0.url?.path == url.path }).count {
+            case 1: body["server_load"] = ["one_minute_load_average": 0.0]
+            case 2: body["server_load"] = ["one_minute_load_average": 12.75]
+            case 3: break // Older bridge with no telemetry.
+            case 4: body["server_load"] = ["one_minute_load_average": 1.5]
+            default: return (503, [:])
+            }
+            return (200, body)
+        }
+        let store = fixture.store
+        store.launchWorkEnabled = false
+        let server = fixture.server
+        let other = HerdrServer(id: "other", name: "Studio", kind: .address, address: "http://studio.test")
+        store.saveHerdrServers([server, other])
+        store.herdrPolling.serverLoad(for: other).record(.init(oneMinuteLoadAverage: 4.25))
+        let bot = Bot(name: "Composer", backend: .herdr)
+        store.bots = [bot]
+        let view = ComposerView(
+            text: .constant("First line\nSecond line\nThird line"), attachments: .constant([]),
+            isStreaming: false, send: {}, stop: {},
+            statusBar: AnyView(ComposerModelQuotaBar(store: store, bot: bot))
+        ).environment(\.locale, Locale(identifier: "en_US"))
+
+        let app = NSApplication.shared
+        let enhanced = NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface")
+        let originalEnhanced = app.accessibilityAttributeValue(enhanced)
+        app.accessibilitySetValue(true, forAttribute: enhanced)
+        defer { app.accessibilitySetValue(originalEnhanced ?? false, forAttribute: enhanced) }
+
+        try await withMountedBlock(view, fixture: fixture, size: .init(width: 320, height: 240)) { host in
+            @MainActor func checkLoad(_ value: String, on server: HerdrServer) async throws {
+                let text = try await mountedText(host)
+                let load = try #require(accessibilityElement("composer.serverLoad", in: host))
+                #expect(load.accessibilityLabel?() == "One-minute load average for \(server.name)")
+                #expect((load.accessibilityValue?() as String?) == value, "Rendered: \(text)")
+                let frames = probeFrames(in: host)
+                let input = try #require(frames["composer_input"])
+                let bar = try #require(frames["composer_status_bar"])
+                let model = try #require(frames["composer_model"])
+                let reading = try #require(frames["composer_server_load"])
+                let quota = try #require(frames["composer_quota"])
+                #expect(input.height > ComposerMetrics.minInput && input.maxY <= bar.minY)
+                #expect(model.maxX < reading.minX && reading.maxX < quota.minX)
+                #expect(bar.contains(reading) && bar.contains(quota))
+            }
+
+            try await checkLoad("Loading", on: server)
+            for value in ["0.00", "12.75", "Unavailable", "1.50", "Unavailable"] {
+                await store.refreshHerdrHelpers(on: server.id)
+                try await checkLoad(value, on: server)
+            }
+            #expect(!fixture.paths.contains("/api/server-load"))
+
+            store.setHerdrServer(other.id, for: bot)
+            try await checkLoad("4.25", on: other)
+            var replacement = other
+            replacement.address = "http://replacement.test"
+            store.saveHerdrServers([server, replacement])
+            try await checkLoad("Loading", on: replacement)
+            store.herdrPolling.serverLoad(for: replacement).record(.init(oneMinuteLoadAverage: 2.5))
+            try await checkLoad("2.50", on: replacement)
+        }
+    }
+
     @Test func permanentStatusBarFitsNarrowWidthWithoutOverlapOrHeightJump() async throws {
         let fixture = ServerFixture { _ in (404, [:]) }
         let store = fixture.store
@@ -744,6 +814,7 @@ import Testing
                     updatedMs: 100
                 )
             ], server: server, core: "core")
+            store.herdrPolling.serverLoad(for: server).record(.init(oneMinuteLoadAverage: 12.75))
             let liveText = try await mountedText(host)
             let liveFrames = probeFrames(in: host)
             #expect(!liveText.contains("Quota"), "Expected Quota placeholder to clear after 36% snapshot, got: \(liveText)")
@@ -778,6 +849,9 @@ import Testing
             let barExhausted = try #require(exhaustedFrames["composer_status_bar"])
             let modelExhausted = try #require(exhaustedFrames["composer_model"])
             let quotaExhausted = try #require(exhaustedFrames["composer_quota"])
+            let loadExhausted = try #require(exhaustedFrames["composer_server_load"])
+            #expect(modelExhausted.maxX < loadExhausted.minX && loadExhausted.maxX < quotaExhausted.minX)
+            #expect(barExhausted.contains(quotaExhausted))
             #expect(abs(barExhausted.height - barLoading.height) < 0.5)
             #expect(abs(barExhausted.minY - barLoading.minY) < 0.5)
             #expect(modelExhausted.maxX < quotaExhausted.minX)
