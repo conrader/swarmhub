@@ -679,12 +679,23 @@ impl History {
     ) -> Result<(), StoreError> {
         self.db()?.execute(
             "INSERT INTO session_active_task (launch_key, task_id, is_user, dispatched_ms)
-             SELECT ?1, id, CASE WHEN task_origin = 'user' THEN 1 ELSE 0 END, ?3
+             SELECT ?1, id, CASE WHEN task_origin = 'user' OR detail = 'steer' THEN 1 ELSE 0 END, ?3
              FROM journal WHERE id = ?2
              ON CONFLICT(launch_key) DO UPDATE SET
                task_id = excluded.task_id,
                is_user = excluded.is_user,
-               dispatched_ms = excluded.dispatched_ms",
+               dispatched_ms = excluded.dispatched_ms
+             WHERE NOT (
+               EXISTS (
+                 SELECT 1 FROM journal
+                 WHERE id = excluded.task_id AND detail = 'steer' AND task_origin IS NULL
+               )
+               AND session_active_task.is_user = 1
+               AND EXISTS (
+                 SELECT 1 FROM journal
+                 WHERE id = session_active_task.task_id AND task_origin = 'user'
+               )
+             )",
             params![launch_key, task_id, now()],
         )?;
         Ok(())
@@ -2697,11 +2708,19 @@ fn stamp_reply_links(
         }
         tasks = kept;
     }
-    if let Some(first) = tasks.first() {
+    if let Some(&first) = tasks.first() {
         db.execute(
             "UPDATE journal SET reply_to_id = ?1 WHERE id = ?2",
             params![first, reply_id],
         )?;
+        if final_answer {
+            db.execute(
+                "INSERT OR IGNORE INTO task_reply_receipts(task, reply)
+                 SELECT id, ?2 FROM journal
+                 WHERE id = ?1 AND kind = 'task' AND task_origin = 'user'",
+                params![first, reply_id],
+            )?;
+        }
         for task in tasks {
             link_reply_to_task(db, reply_id, task)?;
         }
@@ -2754,30 +2773,74 @@ fn implicit_reply_task(
         return Ok(None);
     }
 
-    // Tier 3: Restart fallback (only when session_active_task has no row).
-    // Stamp latest delivered task in the session ONLY if it is a user task (or pre-migration non-outbox task).
+    // Tier 3: Restart / post-completion fallback (only when session_active_task has no row).
+    // Stamp latest delivered non-steer task in the session ONLY if it is a user task
+    // (or pre-migration non-outbox task). Never let a mid-turn `detail='steer'` row
+    // hide the active user task or hijack a subsequent turn whose queued task has a lower id.
     if let (Some(addr), Some(created)) = (address, created_ms) {
-        let latest: Option<(i64, Option<String>, bool)> = db
+        let latest_non_steer: Option<(i64, Option<String>, bool, bool)> = db
             .query_row(
                 "SELECT t.id, t.task_origin,
-                        EXISTS(SELECT 1 FROM bot_outbox o WHERE o.task = t.id)
+                        EXISTS(SELECT 1 FROM bot_outbox o WHERE o.task = t.id),
+                        EXISTS(SELECT 1 FROM journal_reply_links rl WHERE rl.task_id = t.id)
+                          OR EXISTS(SELECT 1 FROM task_reply_receipts tr WHERE tr.task = t.id)
                  FROM journal t
                  WHERE t.core_id = ?1 AND t.address = ?2 AND t.created_ms = ?3
                    AND t.kind = 'task' AND t.state != 'not_sent' AND t.id < ?4
-                   AND t.detail IS NOT 'fast_desk_direct' AND t.detail IS NOT 'fast_desk_action'
+                   AND t.detail IS NOT 'fast_desk_direct'
+                   AND t.detail IS NOT 'fast_desk_action'
+                   AND t.detail IS NOT 'steer'
                    AND NOT EXISTS (SELECT 1 FROM person_pending p WHERE p.task=t.id AND p.state!='delivered')
                    AND t.id NOT IN (SELECT launch FROM warm_launches WHERE first_task_ms IS NULL)
                  ORDER BY t.id DESC LIMIT 1",
                 params![core_id, addr, created, reply_id],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
             )
             .optional()?;
-        if let Some((task_id, origin, in_outbox)) = latest {
+        let latest_non_steer_id = latest_non_steer.as_ref().map(|(id, _, _, _)| *id).unwrap_or(0);
+        let fresh_steer: Option<i64> = db
+            .query_row(
+                "SELECT t.id
+                 FROM journal t
+                 WHERE t.core_id = ?1 AND t.address = ?2 AND t.created_ms = ?3
+                   AND t.kind = 'task' AND t.state != 'not_sent'
+                   AND t.detail = 'steer'
+                   AND t.id > ?4 AND t.id < ?5
+                   AND NOT EXISTS (SELECT 1 FROM person_pending p WHERE p.task=t.id AND p.state!='delivered')
+                   AND NOT EXISTS (SELECT 1 FROM journal_reply_links rl WHERE rl.task_id = t.id)
+                   AND NOT EXISTS (SELECT 1 FROM task_reply_receipts tr WHERE tr.task = t.id)
+                   AND NOT EXISTS (
+                       SELECT 1 FROM journal r
+                       WHERE r.reply_for = ?6
+                         AND r.kind = 'reply' AND r.state = 'received'
+                         AND r.id > t.id AND r.id < ?5
+                         AND coalesce(r.detail, '') NOT IN (
+                             'fast_desk', 'quota_choice',
+                             'whatsapp_draft', 'telegram_draft', 'line_draft', 'wechat_draft', 'messenger_draft',
+                             'Email draft', 'Memory suggestion', 'Routine proposal', 'Skill proposal'
+                         )
+                   )
+                 ORDER BY t.id DESC LIMIT 1",
+                params![core_id, addr, created, latest_non_steer_id, reply_id, launch_key],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if let Some((task_id, origin, in_outbox, already_linked)) = latest_non_steer {
             let is_user = origin.as_deref() == Some("user")
                 || (origin.is_none() && !in_outbox);
             if is_user {
+                if (already_linked || origin.is_none()) && let Some(steer_id) = fresh_steer {
+                    return Ok(Some(steer_id));
+                }
                 return Ok(Some(task_id));
             }
+            if let Some(steer_id) = fresh_steer {
+                return Ok(Some(steer_id));
+            }
+            return Ok(None);
+        }
+        if let Some(steer_id) = fresh_steer {
+            return Ok(Some(steer_id));
         }
     }
     Ok(None)
@@ -5208,5 +5271,385 @@ mod tests {
                 .unwrap();
             assert_eq!(link_count, 0, "reply {reply_id} must have 0 journal_reply_links rows");
         }
+    }
+
+    fn insert_steer_row(db: &Connection, core_id: &str, agent: &Terminal, text: &str) -> i64 {
+        db.query_row(
+            "INSERT INTO journal (core_id, address, created_ms, agent, kind, state, text, detail, at_ms)
+             VALUES (?1, ?2, ?3, ?4, 'task', 'sent', ?5, 'steer', ?6)
+             RETURNING id",
+            params![core_id, agent.address, agent.created_ms, agent.display_name(), text, now()],
+            |r| r.get(0),
+        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn steer_mid_turn_preserves_user_task_reply_links_and_receipts() {
+        let dir = tempfile::tempdir().unwrap();
+        let history = History::open_at(&dir.path().join("journal.db")).unwrap();
+        let (launch, key) = history
+            .start_launch("core", "backlot", "Boot", None, "{}", "")
+            .unwrap()
+            .unwrap();
+        let agent: Terminal = serde_json::from_value(serde_json::json!({
+            "state": "live", "address": "t894", "created_ms": 100, "name": "backlot"
+        }))
+        .unwrap();
+        history.finish(launch, State::Sent, None, Some(&agent)).unwrap();
+
+        // Active user turn T1 + multiple mid-turn steers S1, S2.
+        let MessageAdmission::New(t1, _) = history
+            .start_message("core", &agent, "Is c++ more efficient than three.js ?", None, false, &[], None)
+            .await
+            .unwrap()
+            .unwrap()
+        else {
+            panic!("expected user task T1");
+        };
+        history.set_active_task_from_journal(&key, t1).unwrap();
+        history.finish(t1, State::Sent, None, None).unwrap();
+
+        let (s1, s2) = {
+            let db = history.db().unwrap();
+            (
+                insert_steer_row(&db, "core", &agent, "and ability to model faces"),
+                insert_steer_row(&db, "core", &agent, "also check shader latency"),
+            )
+        };
+        // Even if a steer delivery path calls set_active_task_from_journal, T1 must stay active.
+        history.set_active_task_from_journal(&key, s1).unwrap();
+        history.set_active_task_from_journal(&key, s2).unwrap();
+        let active: Option<(i64, i64)> = history
+            .db()
+            .unwrap()
+            .query_row(
+                "SELECT task_id, is_user FROM session_active_task WHERE launch_key=?1",
+                [&key],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .unwrap();
+        assert_eq!(active, Some((t1, 1)), "mid-turn steer must not overwrite active user task");
+
+        assert!(
+            publish_reply(
+                history.file(),
+                &key,
+                "Codex",
+                "C++ is the better foundation for facial modeling.",
+                Some("codex:r1"),
+            )
+            .unwrap()
+        );
+        let db = history.db().unwrap();
+        let (r1, reply_to): (i64, Option<i64>) = db
+            .query_row(
+                "SELECT id, reply_to_id FROM journal WHERE event_key='codex:r1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(reply_to, Some(t1));
+        let linked_tasks: Vec<i64> = db
+            .prepare("SELECT task_id FROM journal_reply_links WHERE reply_id=?1 ORDER BY task_id")
+            .unwrap()
+            .query_map([r1], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(linked_tasks, vec![t1]);
+        let receipt_reply: Option<i64> = db
+            .query_row("SELECT reply FROM task_reply_receipts WHERE task=?1", [t1], |r| r.get(0))
+            .optional()
+            .unwrap();
+        assert_eq!(receipt_reply, Some(r1));
+        assert!(unanswered_user_questions(&db, &key).unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn steer_never_hijacks_subsequent_person_pending_user_task_or_triggers_false_nags() {
+        let dir = tempfile::tempdir().unwrap();
+        let history = History::open_at(&dir.path().join("journal.db")).unwrap();
+        let (launch, key) = history
+            .start_launch("core", "backlot", "Boot", None, "{}", "")
+            .unwrap()
+            .unwrap();
+        let agent: Terminal = serde_json::from_value(serde_json::json!({
+            "state": "live", "address": "t894", "created_ms": 100, "name": "backlot"
+        }))
+        .unwrap();
+        history.finish(launch, State::Sent, None, Some(&agent)).unwrap();
+
+        // 1. T1 (task_origin='user') delivered and active.
+        let MessageAdmission::New(t1, _) = history
+            .start_message("core", &agent, "Is c++ more efficient than three.js ?", None, false, &[], None)
+            .await
+            .unwrap()
+            .unwrap()
+        else {
+            panic!("expected T1");
+        };
+        history.set_active_task_from_journal(&key, t1).unwrap();
+        history.finish(t1, State::Sent, None, None).unwrap();
+
+        // 2. T2 (task_origin='user') queued in person_pending BEFORE S1 arrives (so T2.id < S1.id).
+        let MessageAdmission::New(t2, _) = history
+            .start_message("core", &agent, "I'm talking about token usage", None, false, &[], None)
+            .await
+            .unwrap()
+            .unwrap()
+        else {
+            panic!("expected T2");
+        };
+        history
+            .enqueue_person_pending_with_triage(None, "core", &agent, t2, "I'm talking about token usage", false)
+            .unwrap();
+
+        // 3. S1 (detail='steer', task_origin=NULL) steered mid-turn into T1 (S1.id > T2.id).
+        let s1 = {
+            let db = history.db().unwrap();
+            let s1 = insert_steer_row(&db, "core", &agent, "and ability to model faces");
+            assert!(s1 > t2 && t2 > t1);
+            // Simulate Codex structured stream clearing session_active_task on turn/completed
+            // just before the Codex Stop hook runs publish_reply.
+            clear_active_task_up_to_on(&db, &key, t1).unwrap();
+            s1
+        };
+
+        // 4. R1 arrives for Turn 1 (T1 + S1): must link to T1 (never S1).
+        assert!(
+            publish_reply(
+                history.file(),
+                &key,
+                "Codex",
+                "C++ is the better foundation for Backlot's facial modeling engine.",
+                Some("codex:r1"),
+            )
+            .unwrap()
+        );
+        let r1: i64 = {
+            let db = history.db().unwrap();
+            let (r1, reply_to): (i64, Option<i64>) = db
+                .query_row("SELECT id, reply_to_id FROM journal WHERE event_key='codex:r1'", [], |r| {
+                    Ok((r.get(0)?, r.get(1)?))
+                })
+                .unwrap();
+            assert_eq!(reply_to, Some(t1), "R1 must attribute to T1, not S1");
+            let r1_links: Vec<i64> = db
+                .prepare("SELECT task_id FROM journal_reply_links WHERE reply_id=?1 ORDER BY task_id")
+                .unwrap()
+                .query_map([r1], |r| r.get(0))
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap();
+            assert_eq!(r1_links, vec![t1]);
+            let t1_receipt: Option<i64> = db
+                .query_row("SELECT reply FROM task_reply_receipts WHERE task=?1", [t1], |r| r.get(0))
+                .optional()
+                .unwrap();
+            assert_eq!(t1_receipt, Some(r1));
+            r1
+        };
+
+        // 5. Queued person_pending T2 is now delivered after R1, then turn/completed clears
+        // session_active_task before R2 arrives via Stop hook.
+        {
+            let db = history.db().unwrap();
+            db.execute("UPDATE person_pending SET state='delivered' WHERE task=?1", [t2])
+                .unwrap();
+        }
+        history.set_active_task_from_journal(&key, t2).unwrap();
+        history.finish(t2, State::Sent, None, None).unwrap();
+        clear_active_task_up_to_on(&history.db().unwrap(), &key, t2).unwrap();
+
+        // 6. R2 arrives for Turn 2 (T2): must link to T2, NEVER back to stale S1!
+        assert!(
+            publish_reply(
+                history.file(),
+                &key,
+                "Codex",
+                "For AI token usage, Three.js often requires less code.",
+                Some("codex:r2"),
+            )
+            .unwrap()
+        );
+        let db = history.db().unwrap();
+        let (r2, reply_to_2): (i64, Option<i64>) = db
+            .query_row("SELECT id, reply_to_id FROM journal WHERE event_key='codex:r2'", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .unwrap();
+        assert_eq!(reply_to_2, Some(t2), "R2 must attribute to T2, never stale S1");
+        let r2_links: Vec<i64> = db
+            .prepare("SELECT task_id FROM journal_reply_links WHERE reply_id=?1 ORDER BY task_id")
+            .unwrap()
+            .query_map([r2], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(r2_links, vec![t2]);
+        let t2_receipt: Option<i64> = db
+            .query_row("SELECT reply FROM task_reply_receipts WHERE task=?1", [t2], |r| r.get(0))
+            .optional()
+            .unwrap();
+        assert_eq!(t2_receipt, Some(r2));
+        let s1_links: i64 = db
+            .query_row("SELECT COUNT(*) FROM journal_reply_links WHERE task_id=?1", [s1], |r| r.get(0))
+            .unwrap();
+        assert_eq!(s1_links, 0, "stale steer S1 must not hijack R1 ({r1}) or R2 ({r2})");
+
+        // 7. Unanswered-message check produces zero false nags for T1 or T2.
+        let unanswered = unanswered_user_questions(&db, &key).unwrap();
+        assert!(unanswered.is_empty(), "expected zero unanswered user messages, got {unanswered:?}");
+        assert_eq!(crate::bots::desk::unanswered_rider(&unanswered), None);
+    }
+
+    #[tokio::test]
+    async fn unanswered_user_task_after_steer_with_no_reply_remains_detectable() {
+        let dir = tempfile::tempdir().unwrap();
+        let history = History::open_at(&dir.path().join("journal.db")).unwrap();
+        let (launch, key) = history
+            .start_launch("core", "backlot", "Boot", None, "{}", "")
+            .unwrap()
+            .unwrap();
+        let agent: Terminal = serde_json::from_value(serde_json::json!({
+            "state": "live", "address": "t894", "created_ms": 100, "name": "backlot"
+        }))
+        .unwrap();
+        history.finish(launch, State::Sent, None, Some(&agent)).unwrap();
+
+        let MessageAdmission::New(t1, _) = history
+            .start_message("core", &agent, "Did the migration succeed?", None, false, &[], None)
+            .await
+            .unwrap()
+            .unwrap()
+        else {
+            panic!("expected T1");
+        };
+        history.set_active_task_from_journal(&key, t1).unwrap();
+        history.finish(t1, State::Sent, None, None).unwrap();
+
+        let db = history.db().unwrap();
+        let _s1 = insert_steer_row(&db, "core", &agent, "check production logs too");
+
+        // No reply arrived: T1 must remain unlinked and detectable.
+        let link_count: i64 = db
+            .query_row("SELECT COUNT(*) FROM journal_reply_links WHERE task_id=?1", [t1], |r| r.get(0))
+            .unwrap();
+        let receipt_count: i64 = db
+            .query_row("SELECT COUNT(*) FROM task_reply_receipts WHERE task=?1", [t1], |r| r.get(0))
+            .unwrap();
+        assert_eq!(link_count, 0);
+        assert_eq!(receipt_count, 0);
+
+        let unanswered = unanswered_user_questions(&db, &key).unwrap();
+        assert_eq!(unanswered.len(), 1);
+        assert_eq!(unanswered[0].id, t1);
+        let rider = crate::bots::desk::unanswered_rider(&unanswered).unwrap();
+        assert!(rider.contains(&format!("#{t1}")), "expected rider to reference #{t1}: {rider}");
+    }
+
+    #[tokio::test]
+    async fn steer_explicit_reply_to_and_standalone_steer_without_user_task() {
+        let dir = tempfile::tempdir().unwrap();
+        let history = History::open_at(&dir.path().join("journal.db")).unwrap();
+        let (launch, key) = history
+            .start_launch("core", "backlot", "Boot", None, "{}", "")
+            .unwrap()
+            .unwrap();
+        let agent: Terminal = serde_json::from_value(serde_json::json!({
+            "state": "live", "address": "t894", "created_ms": 100, "name": "backlot"
+        }))
+        .unwrap();
+        history.finish(launch, State::Sent, None, Some(&agent)).unwrap();
+        // Mark the boot launch row as a system launch (no user task yet).
+        history
+            .db()
+            .unwrap()
+            .execute("UPDATE journal SET task_origin='system' WHERE id=?1", [launch])
+            .unwrap();
+
+        // 1. Standalone steer on a fresh session (no prior user task) links cleanly via Tier 3.
+        let s_fresh = insert_steer_row(&history.db().unwrap(), "core", &agent, "Quick standalone nudge");
+        assert!(publish_reply(history.file(), &key, "Codex", "Handled nudge.", Some("codex:sf")).unwrap());
+        let db = history.db().unwrap();
+        let sf_reply_to: Option<i64> = db
+            .query_row("SELECT reply_to_id FROM journal WHERE event_key='codex:sf'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(sf_reply_to, Some(s_fresh));
+
+        // 2. A subsequent unsolicited reply must NOT re-link back to the already-answered steer.
+        drop(db);
+        assert!(publish_reply(history.file(), &key, "Codex", "Extra note.", Some("codex:sf2")).unwrap());
+        let db = history.db().unwrap();
+        let sf2_reply_to: Option<i64> = db
+            .query_row("SELECT reply_to_id FROM journal WHERE event_key='codex:sf2'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(sf2_reply_to, None);
+
+        // 3. Standalone steer after an already-answered user task T0 links to S_after (not T0).
+        drop(db);
+        let MessageAdmission::New(t0, _) = history
+            .start_message("core", &agent, "Initial check", None, false, &[], None)
+            .await
+            .unwrap()
+            .unwrap()
+        else {
+            panic!("expected T0");
+        };
+        history.set_active_task_from_journal(&key, t0).unwrap();
+        history.finish(t0, State::Sent, None, None).unwrap();
+        assert!(publish_reply(history.file(), &key, "Codex", "Initial ok.", Some("codex:t0")).unwrap());
+        let s_after = insert_steer_row(&history.db().unwrap(), "core", &agent, "Follow-up on idle");
+        assert!(publish_reply(history.file(), &key, "Codex", "Follow-up ok.", Some("codex:sa")).unwrap());
+        let sa_reply_to: Option<i64> = history
+            .db()
+            .unwrap()
+            .query_row("SELECT reply_to_id FROM journal WHERE event_key='codex:sa'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(sa_reply_to, Some(s_after));
+
+        // 4. Explicit [reply-to:ID] overrides implicit attribution cleanly.
+        let MessageAdmission::New(t1, _) = history
+            .start_message("core", &agent, "First question", None, false, &[], None)
+            .await
+            .unwrap()
+            .unwrap()
+        else {
+            panic!("expected T1");
+        };
+        history.finish(t1, State::Sent, None, None).unwrap();
+        let MessageAdmission::New(t2, _) = history
+            .start_message("core", &agent, "Second question", None, false, &[], None)
+            .await
+            .unwrap()
+            .unwrap()
+        else {
+            panic!("expected T2");
+        };
+        history.set_active_task_from_journal(&key, t2).unwrap();
+        history.finish(t2, State::Sent, None, None).unwrap();
+        let _s_mid = insert_steer_row(&history.db().unwrap(), "core", &agent, "steer during T2");
+
+        assert!(
+            publish_reply(
+                history.file(),
+                &key,
+                "Codex",
+                &format!("[reply-to:{t1}] Answering first question."),
+                Some("codex:exp"),
+            )
+            .unwrap()
+        );
+        let db = history.db().unwrap();
+        let exp_reply_to: Option<i64> = db
+            .query_row("SELECT reply_to_id FROM journal WHERE event_key='codex:exp'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(exp_reply_to, Some(t1));
+        // T2 remains unanswered until answered.
+        let remaining = unanswered_user_questions(&db, &key).unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].id, t2);
     }
 }
