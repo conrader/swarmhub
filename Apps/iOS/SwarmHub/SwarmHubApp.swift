@@ -102,6 +102,9 @@ struct RootView: View {
                 // Keep `isFleetSSEConnected` out of `.task(id:)` so SSE connecting never cancels
                 // an in-flight initial/foreground or post-ChatView refresh and drops straight into a long sleep.
                 await store.refresh(in: connection, lightweight: chatOpen)
+                if !chatOpen {
+                    await store.refreshChannelDrafts(in: connection)
+                }
                 guard !Task.isCancelled else { return }
                 needsForegroundRefresh = false
                 if !chatOpen && store.health.failuresInARow == 0 { lastFullRefresh = ContinuousClock.now }
@@ -143,6 +146,9 @@ struct RootView: View {
                     case .full:
                         let isOpen = store.isChatOpen
                         await store.refresh(in: connection, lightweight: isOpen)
+                        if !isOpen {
+                            await store.refreshChannelDrafts(in: connection)
+                        }
                         if !isOpen && store.health.failuresInARow == 0 { lastFullRefresh = ContinuousClock.now }
                     }
                 }
