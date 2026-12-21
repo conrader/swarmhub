@@ -192,14 +192,9 @@ extension AppStore {
                         guard try await client.approvals(for: name).isEmpty else {
                             throw deferred("Review the existing session’s approval before switching.")
                         }
-                        guard try await readyForModelSwitch(bot, agent: active, workspace: live, client: client) else {
-                            // Human-first: the live session itself is idle with no pending approval,
-                            // and only background helpers prevent safe session retirement. Defer the
-                            // model switch (keeping modelSwitchPending and carry-over armed) so the
-                            // person's message dispatches immediately on the live session.
-                            try checkChoice()
-                            return [grokHandoffSource(for: bot), herdrCarrySource(for: bot)].compactMap { $0 }
-                        }
+                        // Human-first model switch: helpers run in independent terminals and survive
+                        // parent rollover undisturbed. Proceed to retire the idle parent immediately
+                        // so the person's message runs on the newly requested model/provider.
                     }
                     try checkChoice()
                     // Auto mode is set in the process environment at launch, so OpenCode cannot apply it in place.
@@ -221,7 +216,7 @@ extension AppStore {
                     try checkChoice()
                     if active != nil {
                         guard let core = current.core else { throw HerdrClient.Failure.noTemplate }
-                        do { try await client.endIfIdle(agent, core: core, workspace: live) }
+                        do { try await client.endIfIdle(agent, core: core, workspace: live, allowBusyHelpers: true) }
                         catch {
                             let latest = try await client.workspace()
                             let remaining = client.liveAgent(named: name, in: latest)
