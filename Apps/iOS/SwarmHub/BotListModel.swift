@@ -1,4 +1,5 @@
 import Foundation
+import SwarmHubCore
 
 /// The Mac's sidebar arrangement as the workspace keeps it (`GET /api/app/layout`): pins, sections, folds and each
 /// bot's look, keyed by the server's bot ids. The phone reads it and never writes it.
@@ -328,6 +329,7 @@ enum BotListModel {
     static func snapshot(bots: [Bot], mainBot: String?, browserBot: String?, missions: [String: Mission],
                          layout: PhoneLayout?, folds: [String: Bool], workspace: Workspace?,
                          helperLists: [String: HelperList], approvals: [Approvals.Pending],
+                         vaultRequests: [VaultRequest] = [],
                          failedSendBots: Set<String>, localActivity: [String: LocalActivity] = [:],
                          avatarProvider: (Bot) -> Avatar,
                          now: Date = .now, calendar: Calendar = .current) -> Snapshot {
@@ -335,6 +337,7 @@ enum BotListModel {
         let sections = Self.sections(bots, layout: layout, folds: folds, localLatestAtMs: localLatestAtMs)
         let agentIndex = AgentIndex(workspace: workspace)
         let approvalAgents = Set(approvals.map(\.agent))
+        let vaultRequestBots = Set(vaultRequests.map { $0.bot.lowercased() })
 
         var rowsByBot: [String: Row] = Dictionary(minimumCapacity: bots.count)
         var activitiesByBot: [String: BotActivity] = Dictionary(minimumCapacity: bots.count)
@@ -345,7 +348,8 @@ enum BotListModel {
         for bot in bots {
             if bot.unread > 0 { hasUnread = true }
             let helperList = helperLists[bot.id]
-            let activity = Self.activity(bot, agentIndex: agentIndex, helpers: helperList, approvalAgents: approvalAgents)
+            let activity = Self.activity(bot, agentIndex: agentIndex, helpers: helperList,
+                                         approvalAgents: approvalAgents, vaultRequestBots: vaultRequestBots)
             activitiesByBot[bot.id] = activity
             if let helperList {
                 let rows = Self.helperRows(helperList, now: now)
@@ -384,14 +388,21 @@ enum BotListModel {
     /// From the same signals the Mac reads (`isWorking`, `hasActiveCodingAgent`): the agent's status on the server
     /// (working, or starting; blocked is waiting at a question), a tool action waiting for approval, helpers that are
     /// working or owe an answer, and the bot's code jobs that are working.
-    static func activity(_ bot: Bot, workspace: Workspace?, helpers: HelperList?, approvals: [Approvals.Pending]) -> BotActivity {
-        activity(bot, agentIndex: AgentIndex(workspace: workspace), helpers: helpers, approvalAgents: Set(approvals.map(\.agent)))
+    static func activity(_ bot: Bot, workspace: Workspace?, helpers: HelperList?, approvals: [Approvals.Pending],
+                         vaultRequests: [VaultRequest] = []) -> BotActivity {
+        activity(bot, agentIndex: AgentIndex(workspace: workspace), helpers: helpers,
+                 approvalAgents: Set(approvals.map(\.agent)),
+                 vaultRequestBots: Set(vaultRequests.map { $0.bot.lowercased() }))
     }
 
-    static func activity(_ bot: Bot, agentIndex: AgentIndex, helpers: HelperList?, approvalAgents: Set<String>) -> BotActivity {
+    static func activity(_ bot: Bot, agentIndex: AgentIndex, helpers: HelperList?, approvalAgents: Set<String>,
+                         vaultRequestBots: Set<String> = []) -> BotActivity {
         let agent = agentIndex.liveAgent(of: bot)
         if agent?.status?.state == "blocked" { return .waiting }
         if let agent, approvalAgents.contains(agent.name) { return .waiting }
+        if vaultRequestBots.contains(bot.name.lowercased()) || vaultRequestBots.contains(bot.agentName.lowercased()) {
+            return .waiting
+        }
         if agent?.status?.state == "working" || (agent?.ready == false) { return .working }
         if let helpers, helpers.helpers.contains(where: { $0.isWorking || ($0.isLive && $0.answered != true) })
             || helpers.threads.contains(where: { $0.state == "working" }) { return .working }

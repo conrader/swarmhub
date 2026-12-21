@@ -132,17 +132,18 @@ struct WorkspaceAPI: Sendable {
         return request
     }
 
-    private func data(for request: URLRequest) async throws -> (Data, URLResponse) {
+    private func data(for request: URLRequest, noRedirect: Bool = false) async throws -> (Data, URLResponse) {
         let isIdempotentGet = (request.httpMethod ?? "GET").uppercased() == "GET"
+        let delegate: URLSessionTaskDelegate? = noRedirect ? VaultNoRedirectDelegate.shared : nil
         do {
-            return try await session.data(for: request)
+            return try await session.data(for: request, delegate: delegate)
         } catch {
             if isIdempotentGet && Self.isNetworkConnectionLost(error) {
                 if staleSocketRetryDelay > .zero {
                     try await Task.sleep(for: staleSocketRetryDelay)
                 }
                 do {
-                    return try await session.data(for: request)
+                    return try await session.data(for: request, delegate: delegate)
                 } catch {
                     throw Self.classifyTransportError(error)
                 }
@@ -151,8 +152,8 @@ struct WorkspaceAPI: Sendable {
         }
     }
 
-    private func response(for request: URLRequest, sendingTask: Bool = false) async throws -> (Data, Int) {
-        let (data, response) = try await data(for: request)
+    private func response(for request: URLRequest, sendingTask: Bool = false, noRedirect: Bool = false) async throws -> (Data, Int) {
+        let (data, response) = try await data(for: request, noRedirect: noRedirect)
         guard let http = response as? HTTPURLResponse else { throw Failure.undecodable }
         switch http.statusCode {
         case 200..<300: return (data, http.statusCode)
@@ -346,6 +347,61 @@ struct WorkspaceAPI: Sendable {
     }
     func approvals() async throws -> Approvals { try await get("/api/approvals?pending_only=true") }
     func fleetTodos() async throws -> FleetTodosSnapshot { try await coreAPI.fleetTodos() }
+
+    // MARK: Vault
+
+    var supportsVaultTransport: Bool {
+        let scheme = base.scheme?.lowercased()
+        let host = base.host?.lowercased() ?? ""
+        return scheme == "https" || host == "127.0.0.1" || host == "localhost"
+    }
+
+    func vaultListing() async throws -> VaultListing {
+        try await coreAPI.vaultListing()
+    }
+
+    @discardableResult
+    func vaultCreate(name: String, value: String) async throws -> VaultEntry {
+        try await coreAPI.vaultCreate(name: name, value: value)
+    }
+
+    @discardableResult
+    func vaultReplace(id: String, revision: Int64, value: String) async throws -> VaultEntry {
+        try await coreAPI.vaultReplace(id: id, revision: revision, value: value)
+    }
+
+    @discardableResult
+    func vaultRename(id: String, revision: Int64, name: String) async throws -> VaultEntry {
+        try await coreAPI.vaultRename(id: id, revision: revision, name: name)
+    }
+
+    func vaultRemove(id: String, revision: Int64) async throws {
+        _ = try await coreAPI.vaultRemove(id: id, revision: revision)
+    }
+
+    func vaultRequests() async throws -> [VaultRequest] {
+        do {
+            return try await coreAPI.vaultRequests()
+        } catch Failure.http(404, _) {
+            return []
+        }
+    }
+
+    @discardableResult
+    func vaultDecide(_ pending: VaultRequest, _ decision: VaultDecision) async throws -> VaultDecisionResponse {
+        if case .allowPermanently = decision, !pending.accessOptions.contains(.permanent) {
+            throw Failure.http(0, "Permanent access is unavailable for this request.")
+        }
+        return try await coreAPI.vaultDecide(id: pending.id, decision: decision)
+    }
+
+    func vaultRevokeGrant(id: String) async throws {
+        try await coreAPI.vaultRevokeGrant(id: id)
+    }
+
+    func vaultRecoverSession(core: String, botID: String, address: String, createdMs: Int64) async throws {
+        _ = try await coreAPI.vaultRecoverSession(core: core, botID: botID, address: address, createdMs: createdMs)
+    }
 
     // MARK: Email Drafts
 
@@ -618,13 +674,20 @@ extension WorkspaceAPI: SwarmHubHTTPTransport {
     }
 
     func execute(_ endpoint: SwarmHubEndpoint) async throws -> SwarmHubHTTPResponse {
-        let req = request(
+        let isVault = endpoint.path.hasPrefix("/api/vault")
+        if isVault && endpoint.method != .get && !supportsVaultTransport {
+            throw Failure.http(0, "Open this workspace over HTTPS or a local connection to use the Vault.")
+        }
+        var req = request(
             endpoint.path,
             method: endpoint.method.rawValue,
             body: endpoint.body,
             timeout: endpoint.timeout ?? 20
         )
-        let (data, status) = try await response(for: req)
+        if isVault {
+            req.cachePolicy = .reloadIgnoringLocalCacheData
+        }
+        let (data, status) = try await response(for: req, noRedirect: isVault)
         return SwarmHubHTTPResponse(data: data, statusCode: status)
     }
 
@@ -680,8 +743,23 @@ struct Workspace: Decodable, Sendable, Equatable {
     }
 }
 
+private final class VaultNoRedirectDelegate: NSObject, URLSessionTaskDelegate, Sendable {
+    static let shared = VaultNoRedirectDelegate()
+
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping @Sendable (URLRequest?) -> Void
+    ) {
+        completionHandler(nil)
+    }
+}
+
 struct Agent: Decodable, Sendable, Equatable {
     struct Status: Decodable, Sendable, Equatable { let state: String }
+    struct FirstMessage: Decodable, Sendable, Equatable { let sent: Bool }
     let address: String
     let name: String
     let state: String
@@ -692,7 +770,13 @@ struct Agent: Decodable, Sendable, Equatable {
     var parent: Parent? = nil
     var activeHumanTask: Int? = nil
     var opencodeApi: Bool? = nil
-    struct Parent: Decodable, Sendable, Equatable {}
+    var bot: String? = nil
+    var vaultSessionStale: Bool? = nil
+    var firstMessage: FirstMessage? = nil
+    struct Parent: Decodable, Sendable, Equatable {
+        var address: String? = nil
+        var createdMs: Int64? = nil
+    }
 
     /// Live, non-OpenCode agent currently executing a turn (human, routine, outbox, or mission)
     /// that can receive a mid-turn `/steer`.
@@ -700,6 +784,15 @@ struct Agent: Decodable, Sendable, Equatable {
         state == "live"
             && opencodeApi != true
             && (status?.state == "working" || status?.state == "running")
+    }
+
+    /// Whether this live top-level agent is idle enough for `POST /api/vault/recover-session`.
+    var isIdleForVaultRecovery: Bool {
+        state == "live"
+            && parent == nil
+            && vaultSessionStale == true
+            && ["idle", "done"].contains(status?.state ?? "")
+            && firstMessage?.sent != false
     }
 }
 

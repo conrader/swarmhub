@@ -21,6 +21,7 @@ struct BotListView: View {
     @State private var search = ""
     @State private var path: [BotRoute] = []
     @State private var showsMeetingRecorder = false
+    @State private var showsVault = false
 
     private var sections: [BotListSection] {
         let query = search.trimmingCharacters(in: .whitespaces)
@@ -69,7 +70,17 @@ struct BotListView: View {
                     MeetingRecorderToolbarButton(recorder: store.meetingRecorder) {
                         showsMeetingRecorder = true
                     }
+                    Button {
+                        showsVault = true
+                    } label: {
+                        Image(systemName: store.vaultRequests.isEmpty ? "lock.shield" : "lock.shield.fill")
+                    }
+                    .accessibilityLabel(store.vaultRequests.isEmpty ? "Vault" : "Vault, \(store.vaultRequests.count) pending")
+                    .accessibilityIdentifier("botList.vault")
                     Menu("More", systemImage: "ellipsis.circle") {
+                        Button("Vault", systemImage: "lock.shield") {
+                            showsVault = true
+                        }
                         Button("Meeting Recorder", systemImage: "waveform.circle") {
                             showsMeetingRecorder = true
                         }
@@ -80,6 +91,9 @@ struct BotListView: View {
             }
             .sheet(isPresented: $showsMeetingRecorder) {
                 MeetingRecorderSheet(connection: connection)
+            }
+            .sheet(isPresented: $showsVault) {
+                MobileVaultSheet(connection: connection)
             }
             .onChange(of: path.isEmpty, initial: true) { _, isEmpty in
                 PhoneAvatarActivity.shared.update(botsListAtRoot: isEmpty)

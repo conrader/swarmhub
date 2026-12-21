@@ -18,6 +18,16 @@ struct ApprovalsView: View {
                 if let problem = store.approvalsProblem {
                     Label(problem, systemImage: "exclamationmark.triangle").font(.footnote).foregroundStyle(.orange)
                 }
+                if !store.vaultRequests.isEmpty {
+                    Section("Vault Requests") {
+                        ForEach(store.vaultRequests) { request in
+                            VaultRequestCardView(request: request, connection: connection)
+                                .listRowInsets(EdgeInsets(top: 6, leading: 12, bottom: 6, trailing: 12))
+                                .listRowSeparator(.hidden)
+                                .listRowBackground(Color.clear)
+                        }
+                    }
+                }
                 if !store.pendingEmailDrafts.isEmpty {
                     Section("Email Drafts") {
                         ForEach(store.pendingEmailDrafts) { draft in
@@ -48,8 +58,8 @@ struct ApprovalsView: View {
                 }
             }
             .overlay {
-                if store.approvals.isEmpty && store.pendingEmailDrafts.isEmpty && store.approvalsProblem == nil {
-                    EmptyDestination(title: "Nothing waiting", symbol: "checkmark.shield", description: "Tool approvals and email drafts waiting for your review show here.")
+                if store.approvals.isEmpty && store.pendingEmailDrafts.isEmpty && store.vaultRequests.isEmpty && store.approvalsProblem == nil {
+                    EmptyDestination(title: "Nothing waiting", symbol: "checkmark.shield", description: "Tool approvals, Vault requests, and email drafts waiting for your review show here.")
                 }
             }
             .refreshable { await store.refreshApprovals(in: connection) }

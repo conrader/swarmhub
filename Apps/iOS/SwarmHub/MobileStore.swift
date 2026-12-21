@@ -1,5 +1,6 @@
 import Foundation
 import Observation
+import SwarmHubCore
 import SwiftUI
 
 /// The phone's view of one workspace server: its bots, their chats, missions and the approvals waiting.
@@ -13,7 +14,8 @@ import SwiftUI
     var missions: [String: Mission] = [:]
     var approvals: [Approvals.Pending] = []
     var pendingEmailDrafts: [PendingEmailDraft] = []
-    var pendingApprovalsBadgeCount: Int { approvals.count + pendingEmailDrafts.count }
+    var vaultRequests: [VaultRequest] = []
+    var pendingApprovalsBadgeCount: Int { approvals.count + pendingEmailDrafts.count + vaultRequests.count }
     struct EmailDraftKey: Hashable, Sendable {
         let session: SessionRef
         let message: Int64
@@ -143,6 +145,7 @@ import SwiftUI
         missions = [:]
         approvals = []
         pendingEmailDrafts = []
+        vaultRequests = []
         emailDraftSuggestions = [:]
         emailDraftErrors = [:]
         emailDraftLoading = []
@@ -339,6 +342,7 @@ import SwiftUI
             workspace: workspace,
             helperLists: helperLists,
             approvals: approvals,
+            vaultRequests: vaultRequests,
             failedSendBots: failedSendBots,
             localActivity: localActivityByBot,
             avatarProvider: { [self] in self.avatar(of: $0) },
@@ -600,6 +604,7 @@ import SwiftUI
             async let directory = api.bots()
             async let pending = api.approvals()
             async let pendingDrafts = api.pendingEmailDrafts()
+            async let pendingVault = api.vaultRequests()
             async let feed = api.botHistory(bot: "", after: nil, limit: 1, compact: false)
             let wsGeneration = workspaceGeneration
             async let agents = api.workspace(codejobs: true)
@@ -636,6 +641,7 @@ import SwiftUI
                 nextApprovalsProblem = error.localizedDescription
             }
             let nextPendingEmailDrafts = try? await pendingDrafts
+            let nextVaultRequests = try? await pendingVault
 
             let nextMissions: [String: Mission]? = (try? await feed)?.missions.map {
                 Dictionary($0.map { ($0.bot, $0) }, uniquingKeysWith: { $1 })
@@ -683,6 +689,9 @@ import SwiftUI
                     pendingEmailDrafts = mergedDrafts
                 }
             }
+            if let nextVaultRequests, vaultRequests != nextVaultRequests {
+                vaultRequests = nextVaultRequests
+            }
             if let nextMissions, missions != nextMissions { missions = nextMissions }
             if layoutUpdated, layout != nextLayout { layout = nextLayout }
             if browserBot != nextBrowserBot { browserBot = nextBrowserBot }
@@ -727,6 +736,7 @@ import SwiftUI
         guard !Task.isCancelled, let api = api(for: connection) else { return }
         async let approvalsTask = api.approvals()
         async let draftsTask = api.pendingEmailDrafts()
+        async let vaultTask = api.vaultRequests()
         var nextApprovals: [Approvals.Pending]?
         var nextApprovalsProblem: String?
         do {
@@ -747,6 +757,17 @@ import SwiftUI
         } catch {
             nextDraftsProblem = error.localizedDescription
         }
+        var nextVaultRequests: [VaultRequest]?
+        var nextVaultProblem: String?
+        do {
+            nextVaultRequests = try await vaultTask
+        } catch is CancellationError {
+            return
+        } catch WorkspaceAPI.Failure.http(404, _) {
+            nextVaultRequests = []
+        } catch {
+            nextVaultProblem = error.localizedDescription
+        }
         guard !Task.isCancelled, connection == connectionID else { return }
         var changed = false
         if let nextApprovals {
@@ -758,11 +779,29 @@ import SwiftUI
                 pendingEmailDrafts = mergedDrafts
             }
         }
-        let combinedProblem = nextApprovalsProblem ?? nextDraftsProblem
+        if let nextVaultRequests {
+            if vaultRequests != nextVaultRequests { vaultRequests = nextVaultRequests; changed = true }
+        }
+        let combinedProblem = nextApprovalsProblem ?? nextDraftsProblem ?? nextVaultProblem
         if approvalsProblem != combinedProblem {
             approvalsProblem = combinedProblem
         }
         if changed { rebuildListSnapshot(now: .now) }
+    }
+
+    /// Refreshes only pending Vault requests (`GET /api/vault/requests`).
+    func refreshVaultRequests(in connection: UUID) async {
+        guard !Task.isCancelled, let api = api(for: connection) else { return }
+        do {
+            let next = try await api.vaultRequests()
+            guard !Task.isCancelled, connection == connectionID else { return }
+            if vaultRequests != next {
+                vaultRequests = next
+                rebuildListSnapshot(now: .now)
+            }
+        } catch {
+            // Keep last known requests on transient poll errors.
+        }
     }
 
     /// Each running bot's helpers, fetched with bounded concurrency so sidebar refreshes do not
@@ -817,7 +856,7 @@ import SwiftUI
 
     func activity(of bot: Bot) -> BotActivity {
         listSnapshot.activitiesByBot[bot.id]
-            ?? BotListModel.activity(bot, workspace: workspace, helpers: helperLists[bot.id], approvals: approvals)
+            ?? BotListModel.activity(bot, workspace: workspace, helpers: helperLists[bot.id], approvals: approvals, vaultRequests: vaultRequests)
     }
 
     func helperRows(of bot: Bot) -> [HelperRow] {
@@ -2318,6 +2357,105 @@ import SwiftUI
                     rebuildListSnapshot()
                 }
             }
+        }
+    }
+
+    // MARK: Vault
+
+    struct StaleVaultSession: Identifiable, Equatable, Sendable {
+        let bot: Bot
+        let core: String
+        let address: String
+        let createdMs: Int64
+        let isBusy: Bool
+        var id: String { bot.id }
+    }
+
+    static func matchesVaultRequest(_ request: VaultRequest, bot: Bot) -> Bool {
+        request.bot.caseInsensitiveCompare(bot.name) == .orderedSame
+            || request.bot.caseInsensitiveCompare(bot.agentName) == .orderedSame
+    }
+
+    func vaultRequests(for bot: Bot) -> [VaultRequest] {
+        vaultRequests.filter { Self.matchesVaultRequest($0, bot: bot) }
+    }
+
+    func decideVaultRequest(_ request: VaultRequest, decision: VaultDecision, in connection: UUID) async throws {
+        guard let api = api(for: connection) else {
+            throw WorkspaceAPI.Failure.unreachable("Not connected to a workspace.")
+        }
+        _ = try await api.vaultDecide(request, decision)
+        guard connection == connectionID else { return }
+        vaultRequests.removeAll { $0.id == request.id }
+        rebuildListSnapshot()
+        if let fresh = try? await api.vaultRequests(), connection == connectionID, vaultRequests != fresh {
+            vaultRequests = fresh
+            rebuildListSnapshot()
+        }
+    }
+
+    func staleVaultSession(for bot: Bot) -> StaleVaultSession? {
+        guard let workspace, !workspace.core.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return nil
+        }
+        let index = BotListModel.AgentIndex(workspace: workspace)
+        guard let agent = index.liveAgent(of: bot), agent.vaultSessionStale == true else {
+            return nil
+        }
+        let hasLiveHelper = workspace.agents.contains { candidate in
+            candidate.state == "live"
+                && candidate.parent?.address == agent.address
+                && candidate.parent?.createdMs == agent.createdMs
+        }
+        let busy = hasLiveHelper || !agent.isIdleForVaultRecovery
+        return StaleVaultSession(
+            bot: bot,
+            core: workspace.core,
+            address: agent.address,
+            createdMs: agent.createdMs,
+            isBusy: busy
+        )
+    }
+
+    func staleVaultSessions() -> [StaleVaultSession] {
+        bots.compactMap { staleVaultSession(for: $0) }
+    }
+
+    func recoverVaultSession(for bot: Bot, in connection: UUID) async throws {
+        guard let api = api(for: connection) else {
+            throw WorkspaceAPI.Failure.unreachable("Not connected to a workspace.")
+        }
+        let freshWorkspace = try await api.workspace(codejobs: false)
+        guard connection == connectionID else { return }
+        let index = BotListModel.AgentIndex(workspace: freshWorkspace)
+        guard let agent = index.liveAgent(of: bot), agent.vaultSessionStale == true else {
+            workspaceGeneration &+= 1
+            workspace = freshWorkspace
+            rebuildListSnapshot()
+            return
+        }
+        let hasLiveHelper = freshWorkspace.agents.contains { candidate in
+            candidate.state == "live"
+                && candidate.parent?.address == agent.address
+                && candidate.parent?.createdMs == agent.createdMs
+        }
+        guard !hasLiveHelper, agent.isIdleForVaultRecovery else {
+            throw WorkspaceAPI.Failure.http(
+                409,
+                "This bot or its helpers are still busy. Wait for them to finish, then try again."
+            )
+        }
+        try await api.vaultRecoverSession(
+            core: freshWorkspace.core,
+            botID: bot.id,
+            address: agent.address,
+            createdMs: agent.createdMs
+        )
+        guard connection == connectionID else { return }
+        if let refreshed = try? await api.workspace(codejobs: true), connection == connectionID {
+            workspaceGeneration &+= 1
+            workspace = refreshed
+            rebuildListSnapshot()
         }
     }
 

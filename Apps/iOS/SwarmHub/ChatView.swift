@@ -1,4 +1,5 @@
 import PhotosUI
+import SwarmHubCore
 import SwiftUI
 import UIKit
 
@@ -12,6 +13,7 @@ struct ChatView: View {
     @State private var showsMission = false
     @State private var showsRulesPlaybooks = false
     @State private var showsBrowserBox = false
+    @State private var showsVault = false
     @State private var browserBoxWaiting: BrowserBoxWaitingForPerson?
     @State private var draft = ""
     @State private var lastSyncedDraft = ""
@@ -93,6 +95,20 @@ struct ChatView: View {
 
     private var isBrowserBot: Bool {
         connection == store.connectionID && BotListModel.isBrowserBot(bot, holder: store.browserBot)
+    }
+
+    private var botVaultRequests: [VaultRequest] {
+        connection == store.connectionID ? store.vaultRequests(for: bot) : []
+    }
+
+    private var botStaleVaultSession: MobileStore.StaleVaultSession? {
+        connection == store.connectionID ? store.staleVaultSession(for: bot) : nil
+    }
+
+    private struct VaultPollKey: Equatable {
+        let active: Bool
+        let botID: String
+        let connection: UUID
     }
 
     private struct BrowserBoxWaitPollKey: Equatable {
@@ -284,6 +300,23 @@ struct ChatView: View {
             if connection == store.connectionID, let steps = store.liveSteps[bot.id], !steps.isEmpty {
                 LiveChecklistView(steps: steps)
             }
+            if let nextVaultRequest = botVaultRequests.first {
+                VStack(alignment: .leading, spacing: 6) {
+                    if botVaultRequests.count > 1 {
+                        Text("\(botVaultRequests.count) Vault requests waiting")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                            .padding(.horizontal, 4)
+                    }
+                    VaultRequestCardView(request: nextVaultRequest, connection: connection, showBotName: false)
+                        .id(nextVaultRequest.id)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .background(.bar)
+                .overlay(alignment: .top) { Divider() }
+                .accessibilityIdentifier("chat.vaultRequestCard")
+            }
             composer
         }
         .onAppear {
@@ -346,6 +379,39 @@ struct ChatView: View {
                     Button { showsMission = true } label: { MissionStrip(mission: mission) }
                         .buttonStyle(.plain)
                 }
+                if let stale = botStaleVaultSession {
+                    Button { showsVault = true } label: {
+                        HStack(spacing: 8) {
+                            Image(systemName: "lock.trianglebadge.exclamationmark")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(.orange)
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text("Vault session expired")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(.primary)
+                                Text(stale.isBusy
+                                     ? "Wait for the bot to finish, then recover in Vault."
+                                     : "Open Vault to recover this bot's session.")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                            }
+                            Spacer(minLength: 6)
+                            Text("Vault")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.orange)
+                            Image(systemName: "chevron.right")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(.secondary)
+                        }
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 8)
+                        .background(.bar)
+                        .overlay(alignment: .bottom) { Divider() }
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("chat.vaultStaleBanner")
+                }
                 if isBrowserBot, let wait = browserBoxWaiting {
                     Button { showsBrowserBox = true } label: {
                         HStack(spacing: 8) {
@@ -398,6 +464,14 @@ struct ChatView: View {
         }
         .sheet(isPresented: $showsMission) { MissionView(bot: bot, connection: connection) }
         .sheet(isPresented: $showsRulesPlaybooks) { BotRulesPlaybooksSheet(bot: bot, connection: connection) }
+        .sheet(isPresented: $showsVault) { MobileVaultSheet(connection: connection) }
+        .task(id: VaultPollKey(active: phase == .active, botID: bot.id, connection: connection)) {
+            guard phase == .active, connection == store.connectionID else { return }
+            while !Task.isCancelled {
+                await store.refreshVaultRequests(in: connection)
+                try? await Task.sleep(for: .seconds(5))
+            }
+        }
         .fullScreenCover(isPresented: $showsBrowserBox) {
             if let api = store.api, connection == store.connectionID {
                 MobileBrowserBoxView(bot: bot, api: api, initialWaitingForPerson: browserBoxWaiting)

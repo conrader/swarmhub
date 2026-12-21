@@ -12,6 +12,25 @@ struct SettingsView: View {
                     if let version = store.serverVersion { LabeledContent("Workspace server", value: version) }
                     LabeledContent("Bots", value: "\(store.bots.count)")
                 }
+                Section("Security") {
+                    NavigationLink {
+                        MobileVaultView(connection: store.connectionID)
+                    } label: {
+                        HStack {
+                            Label("Vault", systemImage: "lock.shield")
+                            Spacer()
+                            if !store.vaultRequests.isEmpty {
+                                Text("\(store.vaultRequests.count)")
+                                    .font(.caption.bold())
+                                    .foregroundStyle(.white)
+                                    .padding(.horizontal, 7)
+                                    .padding(.vertical, 2)
+                                    .background(.tint, in: Capsule())
+                            }
+                        }
+                    }
+                    .accessibilityIdentifier("settings.vault")
+                }
                 Section {
                     Button("Disconnect", role: .destructive) { confirmsDisconnect = true }
                 } footer: { Text("Removes the address and the access token from this iPhone. Nothing changes on the server.") }

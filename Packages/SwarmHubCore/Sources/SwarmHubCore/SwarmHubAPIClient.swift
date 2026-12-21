@@ -414,4 +414,69 @@ public struct SwarmHubAPIClient<Transport: SwarmHubHTTPTransport>: Sendable {
     public func browserBoxServerStatus() async throws -> BrowserBoxServerStatus {
         try await send(.browserBoxServerStatus(), as: BrowserBoxServerStatus.self)
     }
+
+    // MARK: - Vault
+
+    public func vaultListing(timeout: TimeInterval? = 10) async throws -> VaultListing {
+        try await send(.vaultListing(timeout: timeout), as: VaultListing.self, allowEmptyObject: false)
+    }
+
+    @discardableResult
+    public func vaultCreate(name: String, value: String, timeout: TimeInterval? = 15) async throws -> VaultEntry {
+        let endpoint = try build { try .vaultCreate(name: name, value: value, timeout: timeout) }
+        return try await send(endpoint, as: VaultEntry.self, allowEmptyObject: false)
+    }
+
+    @discardableResult
+    public func vaultReplace(id: String, revision: Int64, value: String, timeout: TimeInterval? = 15) async throws -> VaultEntry {
+        let endpoint = try build { try .vaultReplace(id: id, revision: revision, value: value, timeout: timeout) }
+        return try await send(endpoint, as: VaultEntry.self, allowEmptyObject: false)
+    }
+
+    @discardableResult
+    public func vaultRename(id: String, revision: Int64, name: String, timeout: TimeInterval? = 15) async throws -> VaultEntry {
+        let endpoint = try build { try .vaultRename(id: id, revision: revision, name: name, timeout: timeout) }
+        return try await send(endpoint, as: VaultEntry.self, allowEmptyObject: false)
+    }
+
+    @discardableResult
+    public func vaultRemove(id: String, revision: Int64, timeout: TimeInterval? = 15) async throws -> VaultRemoveResponse {
+        let endpoint = try build { try .vaultRemove(id: id, revision: revision, timeout: timeout) }
+        return try await send(endpoint, as: VaultRemoveResponse.self, allowEmptyObject: false)
+    }
+
+    public func vaultRequests(timeout: TimeInterval? = 8) async throws -> [VaultRequest] {
+        try await send(.vaultRequests(timeout: timeout), as: [VaultRequest].self, allowEmptyObject: false)
+    }
+
+    @discardableResult
+    public func vaultDecide(id: String, decision: VaultDecision, timeout: TimeInterval? = 15) async throws -> VaultDecisionResponse {
+        let endpoint = try build { try .vaultDecide(id: id, decision: decision, timeout: timeout) }
+        return try await send(endpoint, as: VaultDecisionResponse.self, allowEmptyObject: false)
+    }
+
+    public func vaultRevokeGrant(id: String, timeout: TimeInterval? = 15) async throws {
+        let endpoint = try build { try .vaultRevokeGrant(id: id, timeout: timeout) }
+        _ = try await transport.execute(endpoint)
+    }
+
+    @discardableResult
+    public func vaultRecoverSession(
+        core: String,
+        botID: String,
+        address: String,
+        createdMs: Int64,
+        timeout: TimeInterval? = 15
+    ) async throws -> VaultRecoverSessionResponse {
+        let endpoint = try build {
+            try .vaultRecoverSession(
+                core: core,
+                botID: botID,
+                address: address,
+                createdMs: createdMs,
+                timeout: timeout
+            )
+        }
+        return try await send(endpoint, as: VaultRecoverSessionResponse.self, allowEmptyObject: false)
+    }
 }

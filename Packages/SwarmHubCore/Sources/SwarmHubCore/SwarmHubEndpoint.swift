@@ -38,6 +38,14 @@ public extension SwarmHubWire {
         }
         return encoded
     }
+
+    /// Validates a 32-character lowercase hexadecimal Vault identifier (entry, request, or grant ID).
+    static func validatedVaultID(_ value: String) throws -> String {
+        guard VaultValidation.isValidHexID(value) else {
+            throw SwarmHubEndpointError.invalidPathComponent(value)
+        }
+        return value
+    }
 }
 
 // MARK: - Canonical Wire Request Bodies
@@ -473,5 +481,62 @@ public struct SwarmHubEndpoint: Sendable, Equatable {
 
     public static func browserBoxServerStatus() -> SwarmHubEndpoint {
         SwarmHubEndpoint(method: .get, path: "/api/browser-box")
+    }
+
+    // MARK: Vault
+
+    public static func vaultListing(timeout: TimeInterval? = 10) -> SwarmHubEndpoint {
+        SwarmHubEndpoint(method: .get, path: "/api/vault", timeout: timeout)
+    }
+
+    public static func vaultCreate(name: String, value: String, timeout: TimeInterval? = 15) throws -> SwarmHubEndpoint {
+        let data = try SwarmHubWire.makeEncoder().encode(VaultCreateRequest(name: name, value: value))
+        return SwarmHubEndpoint(method: .post, path: "/api/vault", body: data, timeout: timeout)
+    }
+
+    public static func vaultReplace(id: String, revision: Int64, value: String, timeout: TimeInterval? = 15) throws -> SwarmHubEndpoint {
+        let validID = try SwarmHubWire.validatedVaultID(id)
+        let data = try SwarmHubWire.makeEncoder().encode(VaultReplaceRequest(value: value, revision: revision))
+        return SwarmHubEndpoint(method: .post, path: "/api/vault/\(validID)/replace", body: data, timeout: timeout)
+    }
+
+    public static func vaultRename(id: String, revision: Int64, name: String, timeout: TimeInterval? = 15) throws -> SwarmHubEndpoint {
+        let validID = try SwarmHubWire.validatedVaultID(id)
+        let data = try SwarmHubWire.makeEncoder().encode(VaultRenameRequest(name: name, revision: revision))
+        return SwarmHubEndpoint(method: .post, path: "/api/vault/\(validID)/rename", body: data, timeout: timeout)
+    }
+
+    public static func vaultRemove(id: String, revision: Int64, timeout: TimeInterval? = 15) throws -> SwarmHubEndpoint {
+        let validID = try SwarmHubWire.validatedVaultID(id)
+        let data = try SwarmHubWire.makeEncoder().encode(VaultRemoveRequest(revision: revision))
+        return SwarmHubEndpoint(method: .post, path: "/api/vault/\(validID)/remove", body: data, timeout: timeout)
+    }
+
+    public static func vaultRequests(timeout: TimeInterval? = 8) -> SwarmHubEndpoint {
+        SwarmHubEndpoint(method: .get, path: "/api/vault/requests", timeout: timeout)
+    }
+
+    public static func vaultDecide(id: String, decision: VaultDecision, timeout: TimeInterval? = 15) throws -> SwarmHubEndpoint {
+        let validID = try SwarmHubWire.validatedVaultID(id)
+        let data = try SwarmHubWire.makeEncoder().encode(VaultDecisionPayload(decision))
+        return SwarmHubEndpoint(method: .post, path: "/api/vault/requests/\(validID)", body: data, timeout: timeout)
+    }
+
+    public static func vaultRevokeGrant(id: String, timeout: TimeInterval? = 15) throws -> SwarmHubEndpoint {
+        let validID = try SwarmHubWire.validatedVaultID(id)
+        return SwarmHubEndpoint(method: .post, path: "/api/vault/grants/\(validID)/revoke", body: Data("{}".utf8), timeout: timeout)
+    }
+
+    public static func vaultRecoverSession(
+        core: String,
+        botID: String,
+        address: String,
+        createdMs: Int64,
+        timeout: TimeInterval? = 15
+    ) throws -> SwarmHubEndpoint {
+        let data = try SwarmHubWire.makeEncoder().encode(
+            VaultRecoverSessionRequest(core: core, bot: botID, address: address, createdMs: createdMs)
+        )
+        return SwarmHubEndpoint(method: .post, path: "/api/vault/recover-session", body: data, timeout: timeout)
     }
 }
