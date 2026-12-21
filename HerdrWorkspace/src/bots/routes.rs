@@ -2740,6 +2740,56 @@ mod tests {
     }
 
     #[test]
+    fn codex_default_and_quota_fallback_are_independent_saved_choices() {
+        use crate::bots::{self, quota_fallback};
+        let (_scratch, history) = testing::journal(&["Main", "First", "Second"]);
+        let (codex, catalog) = testing::codex_catalog(&history);
+        let templates = [codex];
+        let agy = "swarmhub-agy-123456abcdef";
+        history.db().unwrap().execute(
+            "UPDATE bots SET template=?1, model='gemini-4-neon-medium' WHERE main=0", [agy],
+        ).unwrap();
+        let launch = |bot: &Bot| {
+            let db = history.db().unwrap();
+            let defaults = Settings::load(&db).unwrap().default_models;
+            let (template, model) = desk::launch_template_model(&db, bot, &templates, &catalog, &defaults).unwrap();
+            assert_eq!(template.name, "swarmhub-codex");
+            model
+        };
+        let switch = |bot: &Bot| {
+            let decision = bots::write(&history, |ctx| {
+                let event = quota_fallback::quota_event(agy, "RESOURCE_EXHAUSTED", ctx.now).unwrap();
+                quota_fallback::on_quota(ctx, bot, None, &event, "quota")
+            }).unwrap();
+            assert!(matches!(decision, quota_fallback::Decision::Switched(_)));
+        };
+
+        // A persisted fallback survives a change to the default model alone.
+        save_settings(&history, br#"{"fallback_models":[{"template":"swarmhub-codex","model":"gpt-6.2-sol"}]}"#).unwrap();
+        save_settings(&history, br#"{"default_models":{"codex":"gpt-6.3-astra"}}"#).unwrap();
+        let mut main = testing::bot(&history, "Main");
+        main.template = "swarmhub-codex".into();
+        assert_eq!(launch(&main).as_deref(), Some("gpt-6.3-astra"));
+        main.model = "gpt-6.2-sol".into();
+        assert_eq!(launch(&main).as_deref(), Some("gpt-6.2-sol"));
+        main.model = "@provider-default".into();
+        assert_eq!(launch(&main), None);
+
+        let first = testing::bot(&history, "First");
+        switch(&first);
+        assert_eq!(launch(&first).as_deref(), Some("gpt-6.2-sol"));
+        save_settings(&history, br#"{"fallback_models":[{"template":"swarmhub-codex","model":"gpt-6.3-astra"}]}"#).unwrap();
+        let second = testing::bot(&history, "Second");
+        switch(&second);
+        assert_eq!(launch(&second).as_deref(), Some("gpt-6.3-astra"));
+        assert_eq!(launch(&first).as_deref(), Some("gpt-6.2-sol"), "existing switches retain their target");
+        for name in ["First", "Second"] {
+            let saved = testing::bot(&history, name);
+            assert_eq!((saved.template.as_str(), saved.model.as_str()), (agy, "gemini-4-neon-medium"));
+        }
+    }
+
+    #[test]
     fn saving_default_models_stamps_the_change_once() {
         let (_scratch, history) = crate::bots::testing::journal(&["Main"]);
         let stamp = || -> Option<i64> {

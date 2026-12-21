@@ -403,6 +403,21 @@ For an OpenCode V2 template, set `"discover_models": true` in its catalog entry 
 
 Set the same catalog flag on a literal `swarmhub-herdr run-codex` template (optionally with `--workspace-approvals`) to show **Load Codex models**. SwarmHub asks Codex’s [app server for its model catalog](https://developers.openai.com/siwc/token-sharing-open-source/codex-app-server) and uses each model’s exact launch ID. Codex can return a bundled or cached catalog, so a listed model does not confirm access for the current account or provider. SwarmHub does not request account data or run inference to populate the picker. The default and manual ID options remain available.
 
+### Codex defaults and quota fallback
+
+The Mac app uses the first offered model for a blank choice. Template presets come first. Among discovered Codex models, SwarmHub puts the visible model from the active Codex profile or the account’s `config.toml` first. Otherwise it prefers the visible model marked `isDefault` by Codex and keeps the remaining order. An unpinned server launch with no fleet default or template preset leaves model selection to Codex.
+
+In **Settings → Servers → Helpers**, save **Default models → Codex** for bots without a model of their own. Separately, edit the Codex row under **Fallback when a provider is out of quota**. A saved fallback names an explicit model. Changing the Codex default or helper policy leaves that row in place. New quota switches use the updated list. Active switches keep their recorded target until the bot switches again or returns to its primary account.
+
+For example, to use Astra for both choices in a workspace with no other defaults or fallbacks, send this body to `POST /api/bots/settings`. Each supplied field replaces its entire map or list, so preserve any other entries from `GET /api/bots/settings`.
+
+```json
+{
+  "default_models": {"codex": "gpt-6.3-astra"},
+  "fallback_models": [{"template": "swarmhub-codex", "model": "gpt-6.3-astra"}]
+}
+```
+
 ## Let an agent start helpers
 
 A running agent can hand one task to another agent: a helper. The agent says how hard the task is; you decide what each difficulty runs on. Helpers stay off until the workspace has a helper policy: a `helper-policy.json` file next to `workspace.sqlite3`. Write it by hand, or save it through `/api/helper-policy` ([For apps](#for-apps)):

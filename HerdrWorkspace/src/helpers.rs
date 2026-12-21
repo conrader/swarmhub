@@ -3751,6 +3751,42 @@ mod tests {
     }
 
     #[test]
+    fn codex_fleet_choices_preserve_helper_and_reviewer_pins() {
+        let (_scratch, history) = crate::bots::testing::journal(&["Main"]);
+        let (codex, catalog) = crate::bots::testing::codex_catalog(&history);
+        let agy = serde_json::from_value(serde_json::json!({
+            "name":"swarmhub-antigravity", "description":"", "command":"/usr/bin/swarmhub-herdr run-antigravity"
+        })).unwrap();
+        let templates = [codex, agy];
+        let db = history.db().unwrap();
+        let set = crate::bots::Settings {
+            default_models: [("codex".into(), "gpt-6.3-astra".into())].into(),
+            fallback_models: vec![crate::bots::FallbackModel {
+                template: "swarmhub-codex".into(), model: "gpt-6.3-astra".into(),
+            }],
+            ..Default::default()
+        };
+        set.save(&db).unwrap();
+        let policy = Policy::parse(br#"{
+            "max_running": 2,
+            "review": {"template":"swarmhub-antigravity","model":"gemini-4-neon-high"},
+            "difficulties": {
+                "easy": {"template":"swarmhub-codex","model":"gpt-6.2-sol"},
+                "medium": {"template":"swarmhub-codex","model":"gpt-6.3-astra"},
+                "hard": {"template":"swarmhub-codex","model":"gpt-6.3-astra"}
+            }
+        }"#).unwrap();
+        let easy = policy.tier(Difficulty::Easy).unwrap();
+        assert_eq!(with_quota(&db, easy, &policy, &templates, &catalog).model, "gpt-6.2-sol");
+        let allowed = with_quota_fallbacks(&[], &set);
+        let reviewer = |bot_pin| review_tier_with_pins(
+            bot_pin, policy.review_tier(), Some("openai"), &allowed, &templates, &catalog, &[], false, false, None,
+        ).unwrap();
+        assert_eq!(reviewer(None).model, "gemini-4-neon-high");
+        assert_eq!(reviewer(Some(easy)), *easy);
+    }
+
+    #[test]
     fn helpers_skip_a_provider_out_of_quota() {
         let (_scratch, history) = crate::bots::testing::journal(&["Main"]);
         let (codex, catalog) = crate::bots::testing::codex_catalog(&history);
