@@ -4401,6 +4401,8 @@ async fn interrupt(
 struct IdleRollover {
     expected_core: String,
     unused_only: bool,
+    #[serde(default)]
+    allow_busy_helpers: bool,
 }
 
 /// Serialize a model/Auto rollover with bot messages, check-ins and direct tasks.
@@ -4423,7 +4425,11 @@ async fn end_if_idle(
     if !idle || (request.unused_only && !unused) {
         return Err(ApiError::Conflict("The existing session is busy or waiting for a decision."));
     }
-    check_rollover(&w, &hello.core.id, &agents, agent, key)?;
+    if request.allow_busy_helpers {
+        check_human_rollover(&w, &hello.core.id, agent, key)?;
+    } else {
+        check_rollover(&w, &hello.core.id, &agents, agent, key)?;
+    }
     let ended = w.core.end_session(agent).await?;
     w.drafts.clear_steps(key);
     Ok(Json(ended))
@@ -4452,21 +4458,33 @@ async fn rollover_idle(w: &Workspace, agent: &core::Terminal) -> bool {
     }
 }
 
-fn check_rollover(w: &Workspace, core: &str, agents: &[core::Terminal], agent: &core::Terminal, key: &str) -> Result<(), ApiError> {
-    let parents = helpers::parents(&w.history, core, agents)?;
-    let helper_busy = agents.iter().filter(|a| a.state == "live").any(|a| {
-        a.launch_key().and_then(|key| parents.get(key)).and_then(Option::as_ref)
-            .is_some_and(|p| p.address == agent.address && p.created_ms == agent.created_ms)
-            && !a.status.as_ref().is_some_and(|s| matches!(s.state.as_str(), "idle" | "done"))
-    });
-    if helper_busy || w.approvals.waits_on(key)? {
+/// Checks parent-level rollover preconditions (no pending approval or task delivery)
+/// without blocking on independent background helper terminals.
+fn check_human_rollover(w: &Workspace, core: &str, agent: &core::Terminal, key: &str) -> Result<(), ApiError> {
+    if w.approvals.waits_on(key)? {
         return Err(ApiError::Conflict("The existing session is busy or waiting for a decision."));
     }
     let pending: bool = w.history.db()?.query_row(
         "SELECT EXISTS(SELECT 1 FROM journal WHERE core_id=? AND address=? AND created_ms=? AND kind='task' AND state='pending')",
         rusqlite::params![core, agent.address, agent.created_ms], |row| row.get(0)
     ).map_err(StoreError::from)?;
-    if pending { return Err(ApiError::Conflict("The existing session has a pending delivery.")); }
+    if pending {
+        return Err(ApiError::Conflict("The existing session has a pending delivery."));
+    }
+    Ok(())
+}
+
+fn check_rollover(w: &Workspace, core: &str, agents: &[core::Terminal], agent: &core::Terminal, key: &str) -> Result<(), ApiError> {
+    check_human_rollover(w, core, agent, key)?;
+    let parents = helpers::parents(&w.history, core, agents)?;
+    let helper_busy = agents.iter().filter(|a| a.state == "live").any(|a| {
+        a.launch_key().and_then(|key| parents.get(key)).and_then(Option::as_ref)
+            .is_some_and(|p| p.address == agent.address && p.created_ms == agent.created_ms)
+            && !a.status.as_ref().is_some_and(|s| matches!(s.state.as_str(), "idle" | "done"))
+    });
+    if helper_busy {
+        return Err(ApiError::Conflict("The existing session is busy or waiting for a decision."));
+    }
     Ok(())
 }
 

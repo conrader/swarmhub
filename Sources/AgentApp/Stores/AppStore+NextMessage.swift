@@ -323,7 +323,7 @@ extension AppStore {
                 return
             }
             if let agent, next.bubble.metadata[TurnWaitCopy.modelSwitch] == "1" {
-                guard (try? await readyForModelSwitch(bot, agent: agent, workspace: workspace, client: client)) == true,
+                guard agent.isIdleForRollover,
                       (try? await client.approvals(for: name).isEmpty) == true,
                       herdrServer(for: bot) == server, turns.nextMessages.contains(where: { $0.id == next.id }) else { return }
             } else if let agent {

@@ -296,13 +296,32 @@ impl Request {
                             .is_none_or(|actual| actual == target.name)
                 };
                 let live_matches = template_matches && self.matches_model(w, live)?;
-                if live_matches
-                    || !crate::rollover_idle(w, live).await
-                    || crate::check_rollover(w, core, &agents, live, key).is_err()
-                {
+                if live_matches {
+                    return Ok(live.clone());
+                }
+                if !crate::rollover_idle(w, live).await {
                     return Err(hold(
-                        "Model switch waiting for work, helpers or approvals to finish.",
+                        "Model switch waiting for the current turn to finish.",
                     ));
+                }
+                // Human-first model switch: helpers run in independent terminals and
+                // survive parent session rollover undisturbed, so once the parent itself
+                // is idle with no pending approvals or deliveries, retire it immediately
+                // and launch the requested model/provider instead of starving or
+                // delivering to the wrong model.
+                match crate::check_human_rollover(w, core, live, key) {
+                    Ok(()) => {}
+                    Err(crate::ApiError::Conflict(detail)) if detail.contains("pending delivery") => {
+                        return Err(hold("Model switch waiting for pending delivery to finish."));
+                    }
+                    Err(crate::ApiError::Conflict(_)) => {
+                        return Err(hold("Waiting for approval or a terminal decision."));
+                    }
+                    Err(_) => {
+                        return Err(hold(
+                            "Model switch waiting for work or approvals to finish.",
+                        ));
+                    }
                 }
                 let current_bot = self.current(w, task)?;
                 self.begin_effects(w, task)?;

@@ -186,12 +186,15 @@ extension AppStore {
                             }
                             return HerdrClient.Failure.notDelivered(reason)
                         }
-                        guard try await readyForModelSwitch(bot, agent: active, workspace: live, client: client) else {
+                        guard active.isIdleForRollover else {
                             throw deferred("The existing session is busy. The saved choice will apply at a safe launch.")
                         }
                         guard try await client.approvals(for: name).isEmpty else {
                             throw deferred("Review the existing session’s approval before switching.")
                         }
+                        // Human-first model switch: helpers run in independent terminals and survive
+                        // parent rollover undisturbed. Proceed to retire the idle parent immediately
+                        // so the person's message runs on the newly requested model/provider.
                     }
                     try checkChoice()
                     // Auto mode is set in the process environment at launch, so OpenCode cannot apply it in place.
@@ -213,7 +216,7 @@ extension AppStore {
                     try checkChoice()
                     if active != nil {
                         guard let core = current.core else { throw HerdrClient.Failure.noTemplate }
-                        do { try await client.endIfIdle(agent, core: core, workspace: live) }
+                        do { try await client.endIfIdle(agent, core: core, workspace: live, allowBusyHelpers: true) }
                         catch {
                             let latest = try await client.workspace()
                             let remaining = client.liveAgent(named: name, in: latest)

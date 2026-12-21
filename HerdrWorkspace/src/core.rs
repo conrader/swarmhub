@@ -845,10 +845,12 @@ impl Core {
             None
         };
         if let Some(helper) = &env.helper {
-            // Core ends a child when its parent's program ends. Core's own notes stay off: they would be typed
-            // into the parent as if a person had written them.
-            params["no_parent"] = false.into();
-            params["parent"] = helper.parent.into();
+            // Keep `no_parent: true` (set above) so parent session rollovers (such as
+            // human-triggered model/provider switches) do not cascade-kill running
+            // helpers in Core. SwarmHub tracks helper ownership in the `helpers` table
+            // and reaps finished helpers via `stop_after_seconds`. Core's own notes stay
+            // off: they would be typed into the parent as if a person had written them.
+            let _ = helper.parent;
             params["no_notify"] = true.into();
         }
         // Check the composer against the same directory we give Core, including

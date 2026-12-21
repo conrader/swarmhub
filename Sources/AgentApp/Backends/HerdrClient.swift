@@ -796,7 +796,7 @@ struct HerdrClient: Sendable {
         let _: Ended = try await post("/api/agents/\(agent.address)/\(agent.createdMs)/end", relaunch ? ["relaunch": true] : [:])
     }
 
-    func endIfIdle(_ agent: Agent, core: String, workspace: Workspace, unusedOnly: Bool = false) async throws {
+    func endIfIdle(_ agent: Agent, core: String, workspace: Workspace, unusedOnly: Bool = false, allowBusyHelpers: Bool = false) async throws {
         if workspace.endIfIdle != true {
             // Older bridges only expose the exact-session end route. Recheck the
             // launch, its helpers and any outstanding review before using it.
@@ -808,15 +808,16 @@ struct HerdrClient: Sendable {
             guard live.core == core, let current = liveAgent(named: agent.name, in: live),
                   current.ref == agent.ref, current.isIdleForRollover,
                   !unusedOnly || current.warm == true,
-                  !live.agents.contains(where: { $0.isLive && $0.parent == agent.ref }) else {
+                  allowBusyHelpers || !live.agents.contains(where: { $0.isLive && $0.parent == agent.ref }) else {
                 throw Failure.notDelivered("The existing session changed or is busy.")
             }
             try await end(current)
             return
         }
         struct Ended: Decodable {}
-        let _: Ended = try await post("/api/agents/\(agent.address)/\(agent.createdMs)/end-if-idle",
-                                      ["expected_core": core, "unused_only": unusedOnly])
+        var body: [String: Any] = ["expected_core": core, "unused_only": unusedOnly]
+        if allowBusyHelpers { body["allow_busy_helpers"] = true }
+        let _: Ended = try await post("/api/agents/\(agent.address)/\(agent.createdMs)/end-if-idle", body)
     }
 
     /// Types `text` into the agent. True when the bridge kept it instead, for an agent that was started ahead of

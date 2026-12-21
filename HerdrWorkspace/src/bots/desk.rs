@@ -10222,4 +10222,361 @@ Done — finished background check-in.\n\
 
         core_server.abort();
     }
+
+    #[tokio::test]
+    async fn human_message_rolls_over_idle_parent_immediately_with_busy_or_unknown_helpers() {
+        use std::sync::{Arc, Mutex};
+        use serde_json::json;
+        use tokio::{
+            io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+            net::UnixListener,
+        };
+
+        let (scratch, history) = testing::journal(&["Alpha"]);
+        let bot = testing::bot(&history, "Alpha");
+        let parent_key = testing::session(&history, "Alpha", "t1");
+        let add_helper = |addr: &str, name: &str, status: serde_json::Value| -> serde_json::Value {
+            let (launch, key) = history
+                .start_launch("core", name, "Helper task", None, "{}", "")
+                .unwrap()
+                .unwrap();
+            let term_json = json!({
+                "address": addr, "created_ms": 42, "name": name, "state": "live",
+                "template": "codex", "status": status,
+                "labels": {"swarmhub.workspace": "agent", "swarmhub.launch": key}
+            });
+            let term: Terminal = serde_json::from_value(term_json.clone()).unwrap();
+            history
+                .finish(launch, crate::history::State::Sent, None, Some(&term))
+                .unwrap();
+            history
+                .db()
+                .unwrap()
+                .execute(
+                    "INSERT INTO helpers(launch,parent_key,name,difficulty,template,model)
+                     VALUES(?1,?2,?3,'hard','codex','')",
+                    params![launch, parent_key, name],
+                )
+                .unwrap();
+            term_json
+        };
+        let helper_working = add_helper("h1", "Busy helper", json!({"state": "working"}));
+        let helper_unknown = add_helper("h2", "Unknown helper", serde_json::Value::Null);
+
+        let terminals = Arc::new(Mutex::new(vec![
+            json!({
+                "address": "t1", "created_ms": 42, "name": bot.agent_name, "state": "live",
+                "template": "antigravity", "status": {"state": "idle"},
+                "labels": {"swarmhub.workspace": "agent", "swarmhub.launch": parent_key}
+            }),
+            helper_working,
+            helper_unknown,
+        ]));
+        let killed = Arc::new(Mutex::new(Vec::<String>::new()));
+        let launched = Arc::new(Mutex::new(Vec::<serde_json::Value>::new()));
+        let sends = Arc::new(Mutex::new(Vec::<serde_json::Value>::new()));
+
+        let socket = scratch.path().join("human-first-rollover-helpers.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let terminals_srv = terminals.clone();
+        let killed_srv = killed.clone();
+        let launched_srv = launched.clone();
+        let sends_srv = sends.clone();
+        let server = tokio::spawn(async move {
+            let mut next_id = 2u64;
+            while let Ok((stream, _)) = listener.accept().await {
+                let terminals = terminals_srv.clone();
+                let killed = killed_srv.clone();
+                let launched = launched_srv.clone();
+                let sends = sends_srv.clone();
+                tokio::spawn(async move {
+                    let (reader, mut writer) = stream.into_split();
+                    let mut lines = BufReader::new(reader).lines();
+                    while let Ok(Some(line)) = lines.next_line().await {
+                        let req: serde_json::Value = serde_json::from_str(&line).unwrap();
+                        let id = req["id"].clone();
+                        let method = req["method"].as_str().unwrap_or("");
+                        let result = match method {
+                            "hello" => json!({
+                                "generation": 1,
+                                "version": "test",
+                                "core": {"id": "core"},
+                                "methods": [
+                                    "templates.list", "terminal.get", "terminal.list",
+                                    "terminal.run", "terminal.read", "terminal.send",
+                                    "terminal.interrupt", "terminal.kill", "terminal.keys", "terminal.put"
+                                ]
+                            }),
+                            "terminal.list" => json!({"terminals": terminals.lock().unwrap().clone()}),
+                            "terminal.get" => {
+                                let addr = req["params"]["terminal"].as_str().unwrap_or("");
+                                terminals
+                                    .lock()
+                                    .unwrap()
+                                    .iter()
+                                    .find(|t| t["address"].as_str() == Some(addr))
+                                    .cloned()
+                                    .unwrap_or_else(|| json!({"address": addr, "state": "ended"}))
+                            }
+                            "terminal.kill" => {
+                                let addr = req["params"]["terminal"].as_str().unwrap_or("").to_owned();
+                                killed.lock().unwrap().push(addr.clone());
+                                let mut list = terminals.lock().unwrap();
+                                let mut ended = list
+                                    .iter()
+                                    .find(|t| t["address"].as_str() == Some(&addr))
+                                    .cloned()
+                                    .unwrap_or_else(|| json!({"address": addr, "name": addr, "created_ms": 42}));
+                                ended["state"] = json!("ended");
+                                list.retain(|t| t["address"].as_str() != Some(&addr));
+                                ended
+                            }
+                            "terminal.run" => {
+                                let addr = format!("t{next_id}");
+                                next_id += 1;
+                                let tmpl = req["params"]["argv"][0]
+                                    .as_str()
+                                    .or_else(|| req["params"]["labels"]["swarmhub.template"].as_str())
+                                    .unwrap_or("codex");
+                                let term = json!({
+                                    "address": addr,
+                                    "created_ms": 100 + next_id,
+                                    "name": req["params"]["name"],
+                                    "state": "live",
+                                    "template": tmpl,
+                                    "status": {"state": "idle"},
+                                    "labels": req["params"]["labels"]
+                                });
+                                launched.lock().unwrap().push(term.clone());
+                                terminals.lock().unwrap().push(term.clone());
+                                term
+                            }
+                            "templates.list" => json!({"templates": [
+                                {"name": "antigravity", "description": "test"},
+                                {"name": "codex", "description": "test"}
+                            ]}),
+                            "terminal.read" => json!({"text": ">\n", "complete": true}),
+                            "terminal.put" => json!({"bytes": 0, "path": ""}),
+                            "terminal.send" => {
+                                sends.lock().unwrap().push(req["params"].clone());
+                                json!({"status": "working", "started": true, "turn": 1})
+                            }
+                            other => panic!("unexpected mock core method: {other}"),
+                        };
+                        let resp = json!({"jsonrpc": "2.0", "id": id, "result": result}).to_string();
+                        let _ = writer.write_all(resp.as_bytes()).await;
+                        let _ = writer.write_all(b"\n").await;
+                    }
+                });
+            }
+        });
+        let w = test_workspace(&history, socket);
+
+        let task = crate::bot_messages::admit(
+            &history,
+            &bot.id,
+            serde_json::from_value(json!({
+                "text": "switch to codex now",
+                "client_message_id": "switch-now-1",
+                "requested_template": "codex",
+                "requested_model": "@provider-default"
+            }))
+            .unwrap(),
+            &[],
+        )
+        .unwrap();
+        let head = || crate::History::pending_person_messages(&history.db().unwrap()).unwrap().remove(0);
+
+        // 1. Live parent t1 (antigravity) is idle while h1 is working and h2 has missing status.
+        //    Human-first rollover MUST retire t1 immediately (never deliver to antigravity)
+        //    and leave both helpers live and untouched.
+        assert_eq!(head().task, task);
+        assert!(!deliver_person(&w, &head()).await);
+        assert_eq!(*killed.lock().unwrap(), vec!["t1"]);
+        assert!(sends.lock().unwrap().is_empty(), "must NEVER send codex request to old antigravity session");
+        let detail: String = history
+            .db()
+            .unwrap()
+            .query_row("SELECT detail FROM journal WHERE id=?1", [task], |r| r.get(0))
+            .unwrap();
+        assert_eq!(detail, "Starting the selected model.");
+        {
+            let live_addrs: Vec<String> = terminals
+                .lock()
+                .unwrap()
+                .iter()
+                .filter_map(|t| t["address"].as_str().map(str::to_owned))
+                .collect();
+            assert_eq!(live_addrs, vec!["h1", "h2"], "running helpers must survive parent rollover untouched");
+        }
+
+        // 2. Next delivery pass launches the NEW codex session and delivers the human message there,
+        //    while both helpers remain live and untouched.
+        let delivered = deliver_person(&w, &head()).await;
+        let detail_after: Option<String> = history
+            .db()
+            .unwrap()
+            .query_row("SELECT detail FROM journal WHERE id=?1", [task], |r| r.get(0))
+            .unwrap();
+        assert!(
+            delivered,
+            "expected delivery on new codex session, detail={detail_after:?}, launched={:?}",
+            launched.lock().unwrap()
+        );
+        assert_eq!(launched.lock().unwrap().len(), 1);
+        assert_eq!(launched.lock().unwrap()[0]["template"], "codex");
+        let new_addr = launched.lock().unwrap()[0]["address"].as_str().unwrap().to_owned();
+        {
+            let sent = sends.lock().unwrap();
+            assert_eq!(sent.len(), 1);
+            assert_eq!(sent[0]["terminal"].as_str(), Some(new_addr.as_str()));
+            assert!(sent[0]["text"].as_str().unwrap().contains("switch to codex now"));
+        }
+        assert!(crate::History::pending_person_messages(&history.db().unwrap()).unwrap().is_empty());
+        {
+            let live_addrs: Vec<String> = terminals
+                .lock()
+                .unwrap()
+                .iter()
+                .filter_map(|t| t["address"].as_str().map(str::to_owned))
+                .collect();
+            assert!(live_addrs.contains(&"h1".to_owned()) && live_addrs.contains(&"h2".to_owned()));
+        }
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn human_message_still_waits_for_approval_delivery_and_active_turn_during_model_switch_with_helper() {
+        use std::sync::{Arc, Mutex};
+        use serde_json::json;
+
+        let (scratch, history) = testing::journal(&["Alpha"]);
+        let bot = testing::bot(&history, "Alpha");
+        let parent_key = testing::session(&history, "Alpha", "t1");
+        let (helper_launch, helper_key) = history
+            .start_launch("core", "Long helper", "Helper task", None, "{}", "")
+            .unwrap()
+            .unwrap();
+        let helper_term: Terminal = serde_json::from_value(json!({
+            "address": "h1", "created_ms": 42, "name": "Long helper", "state": "live",
+            "template": "codex", "status": {"state": "working"},
+            "labels": {"swarmhub.workspace": "agent", "swarmhub.launch": helper_key}
+        }))
+        .unwrap();
+        history
+            .finish(helper_launch, crate::history::State::Sent, None, Some(&helper_term))
+            .unwrap();
+        {
+            let db = history.db().unwrap();
+            db.execute(
+                "INSERT INTO helpers(launch,parent_key,name,difficulty,template,model)
+                 VALUES(?1,?2,'Long helper','hard','codex','')",
+                params![helper_launch, parent_key],
+            )
+            .unwrap();
+        }
+        let terminals = Arc::new(Mutex::new(vec![
+            json!({
+                "address": "t1", "created_ms": 42, "name": bot.agent_name, "state": "live",
+                "template": "antigravity", "status": {"state": "blocked"},
+                "labels": {"swarmhub.workspace": "agent", "swarmhub.launch": parent_key}
+            }),
+            json!({
+                "address": "h1", "created_ms": 42, "name": "Long helper", "state": "live",
+                "template": "codex", "status": {"state": "working"},
+                "labels": {"swarmhub.workspace": "agent", "swarmhub.launch": helper_key}
+            }),
+        ]));
+        let killed = Arc::new(Mutex::new(Vec::new()));
+        let sends = Arc::new(Mutex::new(Vec::new()));
+        let socket = scratch.path().join("human-first-approval-and-turn.sock");
+        let server = spawn_mock_error_core(socket.clone(), terminals.clone(), killed.clone(), sends.clone());
+        let w = test_workspace(&history, socket);
+
+        let task = crate::bot_messages::admit(
+            &history,
+            &bot.id,
+            serde_json::from_value(json!({
+                "text": "urgent",
+                "client_message_id": "urgent-1",
+                "requested_template": "codex"
+            }))
+            .unwrap(),
+            &[],
+        )
+        .unwrap();
+        let head = || crate::History::pending_person_messages(&history.db().unwrap()).unwrap().remove(0);
+
+        // 1. Blocked on approval + busy helper: MUST wait for approval (never kill or send).
+        assert!(!deliver_person(&w, &head()).await);
+        assert!(killed.lock().unwrap().is_empty());
+        assert!(sends.lock().unwrap().is_empty());
+        let detail: String = history
+            .db()
+            .unwrap()
+            .query_row("SELECT detail FROM journal WHERE id=?1", [task], |r| r.get(0))
+            .unwrap();
+        assert!(detail.contains("approval"), "expected approval wait, got: {detail}");
+
+        // 2. Actively working turn + busy helper: MUST wait for active turn to finish (and nudge it).
+        terminals.lock().unwrap()[0]["status"]["state"] = json!("working");
+        assert!(!deliver_person(&w, &head()).await);
+        assert!(killed.lock().unwrap().is_empty());
+        {
+            let mut sent = sends.lock().unwrap();
+            assert_eq!(sent.len(), 1);
+            assert_eq!(sent[0]["if"], "working");
+            sent.clear();
+        }
+        let detail: String = history
+            .db()
+            .unwrap()
+            .query_row("SELECT detail FROM journal WHERE id=?1", [task], |r| r.get(0))
+            .unwrap();
+        assert_eq!(detail, "Model switch waiting for the current turn to finish.");
+
+        // 3. Idle parent with a pending task delivery in journal + busy helper: MUST hold rollover.
+        terminals.lock().unwrap()[0]["status"]["state"] = json!("idle");
+        let pending_task_id: i64 = {
+            let db = history.db().unwrap();
+            db.execute(
+                "INSERT INTO journal(kind,core_id,address,created_ms,agent,text,state,at_ms)
+                 VALUES('task','core','t1',42,?1,'in-flight','pending',1)",
+                [&bot.agent_name],
+            )
+            .unwrap();
+            db.last_insert_rowid()
+        };
+        assert!(!deliver_person(&w, &head()).await);
+        assert!(killed.lock().unwrap().is_empty());
+        assert!(sends.lock().unwrap().is_empty());
+        let detail: String = history
+            .db()
+            .unwrap()
+            .query_row("SELECT detail FROM journal WHERE id=?1", [task], |r| r.get(0))
+            .unwrap();
+        assert_eq!(detail, "Model switch waiting for pending delivery to finish.");
+
+        // 4. Once pending delivery clears while helper is STILL working: MUST retire t1 immediately
+        //    (never send to old antigravity session) and keep helper h1 live!
+        history
+            .db()
+            .unwrap()
+            .execute("UPDATE journal SET state='sent' WHERE id=?1", [pending_task_id])
+            .unwrap();
+        assert!(!deliver_person(&w, &head()).await);
+        assert_eq!(*killed.lock().unwrap(), vec!["t1"]);
+        assert!(sends.lock().unwrap().is_empty());
+        let detail: String = history
+            .db()
+            .unwrap()
+            .query_row("SELECT detail FROM journal WHERE id=?1", [task], |r| r.get(0))
+            .unwrap();
+        assert_eq!(detail, "Starting the selected model.");
+        assert_eq!(terminals.lock().unwrap().len(), 1);
+        assert_eq!(terminals.lock().unwrap()[0]["address"], "h1");
+
+        server.abort();
+    }
 }

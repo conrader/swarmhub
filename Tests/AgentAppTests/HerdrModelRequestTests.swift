@@ -114,11 +114,13 @@ private struct ScriptedBackend: AgentBackend {
 /// The server as the app reads it: two programs with their models, the agents that run, and which were ended.
 private final class ModelBridge: @unchecked Sendable {
     private let lock = NSLock()
-    private var agents: [[String: Any]] = [], endedNames: [String] = []
+    private var agents: [[String: Any]] = [], endedNames: [String] = [], allowBusyHelperEnds: [String] = []
     private var workspaceRequests = 0
     private var helperModels: [String: [String: String]] = [:]
     private var autoMode: [String: Bool] = [:]
     var ended: [String] { lock.withLock { endedNames } }
+    var allowBusyHelperEnded: [String] { lock.withLock { allowBusyHelperEnds } }
+    var liveNames: [String] { lock.withLock { agents.filter { ($0["state"] as? String) == "live" }.compactMap { $0["name"] as? String } } }
     var workspaceReads: Int { lock.withLock { workspaceRequests } }
 
     @discardableResult func run(_ name: String, state: String? = "idle", warm: Bool = false,
@@ -170,6 +172,11 @@ private final class ModelBridge: @unchecked Sendable {
             if request.httpMethod == "GET", path == "/api/approvals" { return (200, ["pending": []]) }
             if request.httpMethod == "POST", path.hasSuffix("/end-if-idle") || path.hasSuffix("/end") {
                 let address = String(path.split(separator: "/")[2])
+                if let data = request.bodyData,
+                   let body = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                   body["allow_busy_helpers"] as? Bool == true {
+                    allowBusyHelperEnds += agents.filter { $0["address"] as? String == address }.compactMap { $0["name"] as? String }
+                }
                 endedNames += agents.filter { $0["address"] as? String == address }.compactMap { $0["name"] as? String }
                 agents.removeAll { $0["address"] as? String == address }
                 return (200, [String: Any]())
@@ -316,26 +323,16 @@ private final class ModelBridge: @unchecked Sendable {
 
         let client = try store.herdrClient(for: server)
         for bot in [jarvis, legal] {
-            await #expect(throws: HerdrClient.Failure.notDelivered("The existing session is busy. The saved choice will apply at a safe launch.")) {
-                _ = try await store.prepareDirectModel(bot: bot, server: server, template: codex.name, model: "gpt-6.2-sol", in: client.workspace())
-            }
-            do {
-                _ = try await HerdrClient.$queueWhenBusy.withValue(true) {
-                    try await store.prepareDirectModel(bot: bot, server: server, template: codex.name, model: "gpt-6.2-sol", in: client.workspace())
-                }
-                Issue.record("A direct message must wait for the helper before switching models")
-            } catch let busy as HerdrClient.BusySession {
-                #expect(busy.waitingForModelSwitch && busy.core == "c")
-                #expect(busy.ref == (bot === jarvis ? parent : legalParent))
-            }
-            #expect(store.modelSwitchPending(bot) && store.herdrCarryOver(for: bot)?.old != nil)
+            // Human-first rollover: an idle parent with active or unanswered helpers MUST roll over
+            // immediately on a direct human message so the message runs on the newly requested
+            // model/provider, while background helpers remain live and untouched.
+            let sources = try await store.prepareDirectModel(bot: bot, server: server, template: codex.name, model: "gpt-6.2-sol", in: client.workspace())
+            #expect(sources.count == 1)
+            #expect(!store.modelSwitchPending(bot))
         }
-        #expect(bridge.ended == [infraName])
-        bridge.stop("Working helper")
-        let sources = try await store.prepareDirectModel(bot: jarvis, server: server, template: codex.name, model: "gpt-6.2-sol", in: client.workspace())
-        #expect(sources.count == 1)
-        #expect(bridge.ended == [infraName, jarvisName])
-        #expect(!store.modelSwitchPending(jarvis))
+        #expect(bridge.ended == [infraName, jarvisName, legalName])
+        #expect(bridge.allowBusyHelperEnded == [jarvisName, legalName])
+        #expect(bridge.liveNames.contains("Working helper"))
     }
 
     @Test func bulkApplyAndUndoReadTheWorkspaceOnceEach() async throws {
