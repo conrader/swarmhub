@@ -2163,7 +2163,11 @@ pub(crate) fn migrate(
     db.execute_batch(include_str!("history/task-status.sql"))?;
     // Idempotent burst membership schema and hot-path indexes.
     db.execute_batch(
-        "CREATE TABLE IF NOT EXISTS person_turn_members (
+        "CREATE TABLE IF NOT EXISTS quota_replays (
+             outbox INTEGER PRIMARY KEY REFERENCES bot_outbox(id) ON DELETE CASCADE,
+             original_task INTEGER NOT NULL REFERENCES journal(id) ON DELETE CASCADE
+         );
+         CREATE TABLE IF NOT EXISTS person_turn_members (
              task INTEGER PRIMARY KEY REFERENCES journal(id) ON DELETE CASCADE,
              lead INTEGER NOT NULL REFERENCES journal(id) ON DELETE CASCADE
          );
@@ -2590,6 +2594,28 @@ fn explicit_reply_tasks(
     Ok(valid)
 }
 
+/// Resolve only the exact system dispatch carried by this launch. Keep the
+/// dispatch ID through Codex WAL capture and recheck the binding at commit.
+fn quota_replay_original(db: &Connection, key: &str, task: i64) -> rusqlite::Result<Option<i64>> {
+    db.prepare_cached(
+        "SELECT u.id FROM bot_outbox o JOIN quota_replays q ON q.outbox=o.id
+         JOIN journal u ON u.id=q.original_task JOIN journal t ON t.id=o.task
+         JOIN journal l ON l.launch_key=?1
+         WHERE o.task=?2 AND o.state IN ('typing','typed') AND o.cause='notice'
+           AND t.kind='task' AND t.task_origin='system' AND t.state!='not_sent'
+           AND (t.launch_key=?1 OR (t.launch_key IS NULL AND t.core_id=l.core_id
+                AND t.address=l.address AND t.created_ms=l.created_ms))
+           AND t.id>coalesce((SELECT CAST(value AS INTEGER) FROM bot_state WHERE key='floor:'||?1),0)
+           AND EXISTS(SELECT 1 FROM bots b WHERE b.id=o.bot AND b.removed_ms IS NULL
+               AND (l.parent_bot_id=b.id OR (l.parent_bot_id IS NULL AND b.agent_name=l.agent)))
+           AND NOT EXISTS(SELECT 1 FROM helpers WHERE launch=l.id)
+           AND u.kind='task' AND u.task_origin='user' AND u.state!='not_sent' AND u.detail IS NOT 'quota_choice'
+           AND NOT EXISTS(SELECT 1 FROM person_pending WHERE task=u.id AND state!='delivered')
+           AND NOT EXISTS(SELECT 1 FROM journal_reply_links WHERE task_id=u.id)
+           AND NOT EXISTS(SELECT 1 FROM task_reply_receipts WHERE task=u.id)",
+    )?.query_row(params![key, task], |row| row.get(0)).optional()
+}
+
 fn stamp_reply_links(
     db: &Connection,
     launch_key: &str,
@@ -2599,6 +2625,7 @@ fn stamp_reply_links(
     created_ms: Option<i64>,
     explicit_ids: &[i64],
     links: ReplyLinks,
+    final_answer: bool,
 ) -> rusqlite::Result<()> {
     let live = matches!(links, ReplyLinks::Live);
     let mut tasks = match links {
@@ -2634,6 +2661,26 @@ fn stamp_reply_links(
     };
     if tasks.is_empty() && live {
         tasks.extend(implicit_reply_task(db, launch_key, reply_id, core_id, address, created_ms)?);
+    }
+    if let [dispatch] = tasks.as_mut_slice()
+        && let Some(original) = quota_replay_original(db, launch_key, *dispatch)?
+    {
+        // An explicit tag alone must not revive an old system dispatch.
+        if !final_answer || (!explicit_ids.is_empty() && !explicit_ids.contains(dispatch)
+            && !explicit_ids.contains(&original))
+            || (explicit_ids.contains(dispatch) && !db.prepare_cached(
+                "SELECT 1 FROM session_active_task WHERE launch_key=?1 AND task_id=?2",
+            )?.exists(params![launch_key, *dispatch])?)
+        {
+            return Ok(());
+        }
+        // Receipts are one-to-one. The answered task is the original user
+        // message, while reply_for remains the fallback launch.
+        db.execute(
+            "INSERT INTO task_reply_receipts(task,reply) VALUES(?1,?2)",
+            params![original, reply_id],
+        )?;
+        *dispatch = original;
     }
     if let Some(first) = tasks.first() {
         db.execute(
@@ -2683,6 +2730,9 @@ fn implicit_reply_task(
             if valid_task {
                 return Ok(Some(task_id));
             }
+        }
+        if is_user == 0 && task_id < reply_id && quota_replay_original(db, launch_key, task_id)?.is_some() {
+            return Ok(Some(task_id));
         }
         // When is_user == 0 (helper wakeup / desk task), intentionally leave reply_to_id = NULL
         // and do NOT fall through to Tier 3 so a helper wakeup never consumes an unanswered user question.
@@ -2894,6 +2944,8 @@ fn publish_reply_with_links(
             created_ms,
             &explicit_ids,
             links,
+            !clean_text.trim().is_empty() && matches!(source,
+                "Codex" | "Claude Code" | "Antigravity CLI" | "OpenCode" | "Agent" | crate::runtimes::GEMINI),
         )?;
         // Unconditionally clear any active task at or before this reply boundary so
         // no launch stays wedged after replying (even when answers_task/reply_to_id is NULL).

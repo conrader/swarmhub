@@ -415,10 +415,22 @@ pub(crate) fn forget(db: &Connection, bot: &str) -> rusqlite::Result<()> {
     Ok(())
 }
 
-/// Clears any active/held quota fallback when a bot's configured template is explicitly changed,
-/// while preserving the bot's `bot_fallback_off` preference.
-pub(crate) fn clear_active_for_template_change(db: &Connection, bot: &str) -> rusqlite::Result<()> {
-    db.execute("DELETE FROM bot_state WHERE key IN (?1,?2)", params![key(bot), seen_key(bot)])?;
+/// A fleet admin can move a managed account back to its stock template
+/// while the person is working on fallback. Save that default for reset
+/// without undoing Continue. Direct edits and distinct targets still switch.
+pub(super) fn template_changed(
+    ctx: &Ctx<'_>, old: &Bot, bot: &Bot, actor: Option<&Bot>,
+) -> rusqlite::Result<()> {
+    if actor.is_some_and(|b| b.main) && bot.fallback && old.model == bot.model
+        && crate::ai_accounts::stock_template(&old.template) == Some(bot.template.as_str())
+        && let Some(mut record) = load(ctx.db, &bot.id)?
+        && record.preference == Some(Preference::Continue) && record.to.is_some()
+        && record.back_ms.is_none() && record.until_ms > ctx.now && record.provider == old.template
+    {
+        record.from = Target { template: bot.template.clone(), model: bot.model.clone() };
+        return store(ctx.db, &bot.id, &record);
+    }
+    ctx.db.execute("DELETE FROM bot_state WHERE key IN (?1,?2)", params![key(&bot.id), seen_key(&bot.id)])?;
     Ok(())
 }
 
@@ -834,7 +846,7 @@ fn requeue_failed(ctx: &Ctx<'_>, bot: &Bot, launch: Option<&str>) -> rusqlite::R
         let already = load(ctx.db, &bot.id)?.is_some_and(|record| record.failed_task == Some(task));
         let text: String = ctx.db.query_row("SELECT text FROM journal WHERE id=?1", [task], |row| row.get(0))?;
         if !already && !text.trim().is_empty() {
-            rules::post(
+            let outbox = rules::post(
                 ctx,
                 rules::Post {
                     bot: &bot.id,
@@ -842,6 +854,17 @@ fn requeue_failed(ctx: &Ctx<'_>, bot: &Bot, launch: Option<&str>) -> rusqlite::R
                     cause: "notice",
                     ..rules::Post::default()
                 },
+            )?;
+            // The notice owns one dispatch at a time. Requeueing it unsets
+            // bot_outbox.task, so a late reply on a retired attempt cannot win.
+            ctx.db.execute(
+                "INSERT INTO quota_replays(outbox,original_task)
+                 SELECT ?1,t.id FROM journal t JOIN journal l ON l.launch_key=?3
+                 WHERE t.id=?2 AND t.task_origin='user' AND t.kind='task'
+                   AND (t.parent_bot_id=?4 OR (t.parent_bot_id IS NULL AND t.agent=l.agent))
+                   AND (l.parent_bot_id=?4 OR (l.parent_bot_id IS NULL AND l.agent=?5))
+                   AND NOT EXISTS(SELECT 1 FROM person_pending p WHERE p.task=t.id AND p.bot IS NOT NULL AND p.bot!=?4)",
+                params![outbox, task, launch, bot.id, bot.agent_name],
             )?;
         }
     }
@@ -1423,6 +1446,122 @@ mod tests {
             assert_eq!(queue[0].task, first);
             assert!(f.bot().fallback);
         }
+    }
+
+    impl Fixture {
+        fn failed_user(&self) -> (i64, i64) {
+            let db = self.db();
+            let bot = self.bot();
+            let task = crate::bot_messages::admit(&self.history, &bot.id, serde_json::from_value(
+                serde_json::json!({"client_message_id":"original","text":"Which checks passed?"})
+            ).unwrap(), &[]).unwrap();
+            db.execute("UPDATE person_pending SET state='delivered' WHERE task=?1", [task]).unwrap();
+            db.execute("UPDATE journal SET state='sent',core_id='core',address='t7',created_ms=42 WHERE id=?1", [task]).unwrap();
+            assert!(matches!(self.quota(NOW, &bot.template), Decision::Switched(_)));
+            let outbox = db.query_row("SELECT id FROM bot_outbox WHERE cause='notice' AND state='pending'",
+                [], |r| r.get(0)).unwrap();
+            (task, outbox)
+        }
+
+        // A warm first send reuses the launch row. A subsequent send has a
+        // separate task on the same terminal incarnation.
+        fn dispatch_replay(&self, outbox: i64, address: &str, warm: bool) -> (String, i64) {
+            let key = testing::session(&self.history, "Gem", address);
+            let db = self.db();
+            let dispatch: i64 = if warm {
+                db.query_row("UPDATE journal SET task_origin='system',text=(SELECT text FROM bot_outbox WHERE id=?2)
+                    WHERE launch_key=?1 RETURNING id", params![key, outbox], |r| r.get(0)).unwrap()
+            } else {
+                db.query_row("INSERT INTO journal(core_id,address,created_ms,agent,kind,state,text,at_ms,task_origin)
+                    SELECT core_id,address,created_ms,agent,'task','sent',(SELECT text FROM bot_outbox WHERE id=?2),?3,'system'
+                    FROM journal WHERE launch_key=?1 RETURNING id", params![key, outbox, NOW+1], |r| r.get(0)).unwrap()
+            };
+            assert_eq!(db.execute("UPDATE bot_outbox SET state='typed',task=?1 WHERE id=?2 AND state='pending'",
+                params![dispatch, outbox]).unwrap(), 1);
+            self.history.set_active_task_from_journal(&key, dispatch).unwrap();
+            (key, dispatch)
+        }
+
+        fn attribution(&self, task: i64) -> (Vec<i64>, Vec<i64>) {
+            let db = self.db();
+            let ids = |sql| db.prepare(sql).unwrap().query_map([task], |r| r.get(0)).unwrap()
+                .collect::<rusqlite::Result<Vec<i64>>>().unwrap();
+            (ids("SELECT reply_id FROM journal_reply_links WHERE task_id=?1"),
+             ids("SELECT reply FROM task_reply_receipts WHERE task=?1"))
+        }
+    }
+
+    #[test]
+    fn quota_replay_links_only_the_codex_answer_on_either_dispatch_shape() {
+        for warm in [true, false] {
+            let f = Fixture::new();
+            let (original, outbox) = f.failed_user();
+            let (key, dispatch) = f.dispatch_replay(outbox, if warm { "t820" } else { "t826" }, warm);
+            let card = f.cards()[0]["journal"].as_i64().unwrap();
+            let choice = crate::bot_messages::admit(&f.history, &f.bot().id, serde_json::from_value(
+                serde_json::json!({"client_message_id":"choice","text":CONTINUE,"reply_to":{"core":"core","id":card}})
+            ).unwrap(), &[]).unwrap();
+            assert_eq!(f.attribution(original), (vec![], vec![]));
+            // Exercise the keyed Stop path, including WAL capture and duplicate delivery.
+            for _ in 0..2 {
+                crate::history::publish_reply(f.history.file(), &key, "Codex", "Checks passed.", Some("codex:answer")).unwrap();
+            }
+            let reply: i64 = f.db().query_row("SELECT id FROM journal WHERE reply_for=?1 AND reply_to_id=?2
+                AND event_key='codex:answer'", params![key, original], |r| r.get(0)).unwrap();
+            assert_eq!(f.attribution(original), (vec![reply], vec![reply]));
+            assert_eq!(f.attribution(choice), (vec![], vec![]));
+            assert_eq!(f.attribution(dispatch), (vec![], vec![]));
+        }
+    }
+
+    #[test]
+    fn quota_replay_failure_retry_and_cancellation_never_infer_an_answer() {
+        let f = Fixture::new();
+        let bot = f.bot();
+        let (original, outbox) = f.failed_user();
+        let (key, _) = f.dispatch_replay(outbox, "t820", true);
+        let db = f.db();
+        let publish = |launch, source, text| {
+            crate::history::publish_reply(f.history.file(), launch, source, text, None).unwrap();
+            assert_eq!(f.attribution(original), (vec![], vec![]));
+        };
+        publish(&key, "quota_choice", "Keep working?");
+        f.at(NOW+2, |ctx| requeue_outbox_task(ctx, &bot, &key)).unwrap();
+        let (retry, dispatch) = f.dispatch_replay(outbox, "t826", false);
+        publish(&key, "Codex", "Late on retired attempt");
+        for (source, text) in [("fast_desk","Working"), ("Codex","  "), (crate::helpers::STOPPED_SOURCE,"Partial"),
+            (crate::helpers::CLOSED_SOURCE,"Closed"), ("Codex","[reply-to:99999] Other task")]
+        {
+            f.history.set_active_task_from_journal(&retry, dispatch).unwrap();
+            publish(&retry, source, text);
+        }
+        // Neither the old dispatch tag nor a failed send authorizes a receipt.
+        let old_tag = format!("[reply-to:{dispatch}] Different turn");
+        crate::history::publish_reply(f.history.file(), &retry, "Codex", &old_tag, Some("codex:later")).unwrap();
+        assert_eq!(f.attribution(original), (vec![], vec![]));
+        f.history.set_active_task_from_journal(&retry, dispatch).unwrap();
+        db.execute("UPDATE bot_outbox SET state='failed' WHERE id=?1", [outbox]).unwrap();
+        publish(&retry, "Codex", "Late after failure");
+        db.execute("UPDATE bot_outbox SET state='typed' WHERE id=?1", [outbox]).unwrap();
+        f.history.set_active_task_from_journal(&retry, dispatch).unwrap();
+        f.at(NOW+3, |ctx| rules::floor(ctx, &retry));
+        publish(&retry, "Codex", "Late after stop");
+        let unrelated = testing::session(&f.history, "Gem", "t999");
+        publish(&unrelated, "Codex", "Another turn");
+    }
+
+    #[test]
+    fn quota_replay_success_after_retry_keeps_the_original_user_identity() {
+        let f = Fixture::new();
+        let bot = f.bot();
+        let (original, outbox) = f.failed_user();
+        let (key, _) = f.dispatch_replay(outbox, "t820", true);
+        f.at(NOW+2, |ctx| requeue_outbox_task(ctx, &bot, &key)).unwrap();
+        let (retry, _) = f.dispatch_replay(outbox, "t826", false);
+        assert_eq!(f.attribution(original), (vec![], vec![]));
+        crate::history::publish_reply(f.history.file(), &retry, "Codex", "Done", None).unwrap();
+        let reply = f.db().query_row("SELECT id FROM journal WHERE reply_for=?1", [retry], |r| r.get::<_,i64>(0)).unwrap();
+        assert_eq!(f.attribution(original), (vec![reply], vec![reply]));
     }
 
     #[test]

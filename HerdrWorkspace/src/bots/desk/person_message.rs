@@ -58,10 +58,21 @@ impl Request {
             && record.preference == Some(bots::quota_fallback::Preference::Continue)
             && let Some(target) = record.to
         {
-            if req.template.as_ref().is_none_or(|t| t == &record.from.template)
+            let usual = req.template.as_ref().is_none_or(|t| t == &record.from.template)
                 && req.model.as_ref().is_none_or(|m| m == &record.from.model
-                    || (m == "@provider-default" && record.from.model.is_empty()))
-            {
+                    || (m == "@provider-default" && record.from.model.is_empty()));
+            // The desktop queue can pin a managed account different from the
+            // directory template. Continue covers that exact failed selection,
+            // never a sibling account or another model on the same account.
+            let repeated = !usual && req.template.as_ref() == Some(&record.provider)
+                && record.failed_task.is_some() && db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM person_pending p JOIN journal j ON j.id=p.task
+                     WHERE p.task=?1 AND p.bot=?2 AND p.bot_message=1 AND p.state='delivered'
+                       AND j.task_origin='user' AND j.detail IS NOT 'quota_choice'
+                       AND p.requested_template=?3 AND p.requested_model IS ?4)",
+                    params![record.failed_task, req.owner, req.template, req.model], |r| r.get::<_, bool>(0),
+                )?;
+            if usual || repeated {
                 req.template = Some(target.template.clone());
                 // An empty fallback model clears the primary override on a fresh launch.
                 req.model = Some(target.model.clone());
