@@ -3164,7 +3164,7 @@ pub(crate) fn delete_person_message(db: &Connection, task_id: i64) -> rusqlite::
 }
 
 /// A published file or workspace page artifact produced in the same turn as a `said` reply.
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 pub(crate) struct Publication {
     pub id: i64,
     pub kind: String,
@@ -3366,9 +3366,215 @@ pub(crate) struct Lines<'a> {
     pub include_person: bool,
 }
 
+fn sql_placeholders(n: usize) -> String {
+    let mut s = String::with_capacity(n.saturating_mul(2));
+    for i in 0..n {
+        if i > 0 {
+            s.push(',');
+        }
+        s.push('?');
+    }
+    s
+}
+
+struct JournalReplyMeta {
+    kind: String,
+    reply_for: Option<String>,
+    core_id: String,
+    address: Option<String>,
+    created_ms: Option<i64>,
+}
+
+/// Bulk-resolves same-turn published file/page artifacts for a page of `said` replies.
+/// Uses the partial index `journal_session_artifacts(core_id, address, created_ms, id)` so sessions
+/// without any artifacts skip all per-reply boundary queries, and sessions with artifacts issue at
+/// most one boundary lookup per distinct artifact turn rather than one per reply.
+fn publications_for_replies(
+    db: &Connection,
+    said_replies: &[(i64, &JournalReplyMeta)],
+) -> rusqlite::Result<std::collections::HashMap<i64, Vec<Publication>>> {
+    use std::collections::{HashMap, HashSet};
+
+    let mut out: HashMap<i64, Vec<Publication>> = HashMap::new();
+    if said_replies.is_empty() {
+        return Ok(out);
+    }
+
+    let mut by_session: HashMap<(String, String, i64), Vec<(i64, Option<String>)>> = HashMap::new();
+    let mut by_reply_for: HashMap<String, Vec<i64>> = HashMap::new();
+    for &(reply_id, meta) in said_replies {
+        if meta.kind != "reply" {
+            continue;
+        }
+        if !meta.core_id.is_empty()
+            && let (Some(addr), Some(created)) = (meta.address.as_deref(), meta.created_ms)
+        {
+            by_session
+                .entry((meta.core_id.clone(), addr.to_owned(), created))
+                .or_default()
+                .push((reply_id, meta.reply_for.clone()));
+        } else if let Some(ref rf) = meta.reply_for {
+            by_reply_for.entry(rf.clone()).or_default().push(reply_id);
+        }
+    }
+
+    let map_publication = |row: &rusqlite::Row<'_>| {
+        Ok(Publication {
+            id: row.get(0)?,
+            kind: row.get(1)?,
+            title: row.get(2)?,
+            page_id: row.get(3)?,
+            revision: row.get(4)?,
+        })
+    };
+
+    // Pending (reply_id, reply_for, publication) pairs that still need launch_id lower-bound check.
+    let mut candidates: Vec<(i64, Option<String>, Publication)> = Vec::new();
+    let mut launch_keys_needed: HashSet<String> = HashSet::new();
+
+    if !by_session.is_empty() {
+        let mut artifacts_stmt = db.prepare_cached(
+            "SELECT a.id,
+                    CASE WHEN a.kind = 'page' OR a.page_id IS NOT NULL THEN 'page' ELSE 'file' END,
+                    CASE WHEN a.kind = 'page' OR a.page_id IS NOT NULL
+                         THEN coalesce(wp.title, NULLIF(a.detail, ''), 'Published Page')
+                         ELSE coalesce(NULLIF(a.detail, ''), 'Published file') END,
+                    a.page_id,
+                    CASE WHEN a.kind = 'page' OR a.page_id IS NOT NULL
+                         THEN coalesce(wp.revision, a.page_revision)
+                         ELSE a.page_revision END
+             FROM journal a
+             LEFT JOIN workspace_pages wp ON wp.id = a.page_id
+             WHERE a.core_id = ?1 AND a.address = ?2 AND a.created_ms = ?3
+               AND a.id < ?4
+               AND a.kind IN ('artifact', 'page')
+             ORDER BY a.id ASC",
+        )?;
+        let mut next_boundary_stmt = db.prepare_cached(
+            "SELECT p.id
+             FROM journal p
+             WHERE p.core_id = ?1 AND p.address = ?2 AND p.created_ms = ?3 AND p.id > ?4
+               AND ((p.kind = 'task' AND p.state != 'not_sent'
+                     AND coalesce(p.detail, '') NOT IN ('fast_desk_direct', 'fast_desk_action'))
+                    OR (p.kind = 'reply' AND p.answers_task IS NULL
+                        AND coalesce(p.detail, '') NOT IN (
+                            'fast_desk', 'quota_choice',
+                            'whatsapp_draft', 'telegram_draft', 'line_draft', 'wechat_draft', 'messenger_draft'
+                        )
+                        AND trim(p.text) != ''))
+             ORDER BY p.id ASC
+             LIMIT 1",
+        )?;
+
+        for ((core_id, addr, created), mut replies) in by_session {
+            replies.sort_unstable_by_key(|(rid, _)| *rid);
+            replies.dedup_by_key(|(rid, _)| *rid);
+            let Some(&(max_reply_id, _)) = replies.last() else {
+                continue;
+            };
+            let artifacts: Vec<Publication> = artifacts_stmt
+                .query_map(params![&core_id, &addr, created, max_reply_id], map_publication)?
+                .collect::<rusqlite::Result<_>>()?;
+            if artifacts.is_empty() {
+                continue;
+            }
+            let mut cached_next_boundary: Option<i64> = None;
+            for artifact in artifacts {
+                let nb = match cached_next_boundary {
+                    Some(nb) if artifact.id < nb => nb,
+                    _ => {
+                        let nb = next_boundary_stmt
+                            .query_row(params![&core_id, &addr, created, artifact.id], |row| {
+                                row.get::<_, i64>(0)
+                            })
+                            .optional()?
+                            .unwrap_or(i64::MAX);
+                        cached_next_boundary = Some(nb);
+                        nb
+                    }
+                };
+                // Artifact `a` belongs to reply `r` iff `a < r <= nb` (no turn boundary in `(a, r)`),
+                // subject to the optional `launch_id` lower bound checked below.
+                let start = replies.partition_point(|(rid, _)| *rid <= artifact.id);
+                for (rid, rf) in &replies[start..] {
+                    if *rid > nb {
+                        break;
+                    }
+                    if let Some(ref key) = *rf {
+                        launch_keys_needed.insert(key.clone());
+                    }
+                    candidates.push((*rid, rf.clone(), artifact.clone()));
+                }
+            }
+        }
+    }
+
+    if !candidates.is_empty() {
+        let mut launch_ids: HashMap<String, i64> = HashMap::new();
+        if !launch_keys_needed.is_empty() {
+            let keys: Vec<String> = launch_keys_needed.into_iter().collect();
+            let sql = format!(
+                "SELECT launch_key, id FROM journal
+                 WHERE launch_key IN ({}) AND kind = 'task' AND state != 'not_sent'
+                   AND coalesce(detail, '') NOT IN ('fast_desk_direct', 'fast_desk_action')",
+                sql_placeholders(keys.len())
+            );
+            let mut stmt = db.prepare(&sql)?;
+            for row in stmt.query_map(rusqlite::params_from_iter(keys.iter()), |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+            })? {
+                let (key, id) = row?;
+                launch_ids.insert(key, id);
+            }
+        }
+        for (rid, rf, pub_item) in candidates {
+            if let Some(key) = rf.as_deref()
+                && let Some(&launch_id) = launch_ids.get(key)
+                && launch_id < rid
+                && pub_item.id <= launch_id
+            {
+                continue;
+            }
+            out.entry(rid).or_default().push(pub_item);
+        }
+        for pubs in out.values_mut() {
+            pubs.sort_unstable_by_key(|p| p.id);
+        }
+    }
+
+    // Rare fallback for replies missing session tuple `(core_id, address, created_ms)`.
+    if !by_reply_for.is_empty() {
+        let mut has_artifact_stmt = db.prepare_cached(
+            "SELECT 1 FROM journal
+             WHERE reply_for = ?1 AND id < ?2 AND kind IN ('artifact', 'page')
+             LIMIT 1",
+        )?;
+        for (rf, mut reply_ids) in by_reply_for {
+            reply_ids.sort_unstable();
+            reply_ids.dedup();
+            let Some(&max_reply_id) = reply_ids.last() else {
+                continue;
+            };
+            if !has_artifact_stmt.exists(params![&rf, max_reply_id])? {
+                continue;
+            }
+            for rid in reply_ids {
+                let pubs = publications_for_reply(db, rid)?;
+                if !pubs.is_empty() {
+                    out.insert(rid, pubs);
+                }
+            }
+        }
+    }
+
+    Ok(out)
+}
+
 /// History lines, oldest first: with `after` the first `limit` after it, otherwise the last `limit` (before
 /// `before`, when that is given).
 pub(crate) fn entries(db: &Connection, lines: &Lines<'_>) -> rusqlite::Result<Vec<Entry>> {
+    use std::collections::{HashMap, HashSet};
+
     let newest_first = lines.after.is_none() || lines.before.is_some();
     // Avoid scanning the entire workspace history to fill a quiet bot's page.
     let scope = if lines.bot.is_some() { "bot=?3" } else { "?3 IS NULL" };
@@ -3386,7 +3592,7 @@ pub(crate) fn entries(db: &Connection, lines: &Lines<'_>) -> rusqlite::Result<Ve
             None => "coalesce(code,'')!='person_message'",
         }
     };
-    let mut rows: Vec<Entry> = db
+    let raw_rows: Vec<(Entry, Option<i64>)> = db
         .prepare_cached(&format!(
             "SELECT id,bot,kind,text,at_ms,unread,notify,code,journal,checkin,promise,message,final_status_work,final_status_by FROM bot_history
              WHERE id>?1 AND id<?2 AND {scope} AND {kind_filter}
@@ -3430,86 +3636,335 @@ pub(crate) fn entries(db: &Connection, lines: &Lines<'_>) -> rusqlite::Result<Ve
                 ))
             },
         )?
-        .collect::<Result<Vec<_>, _>>()?
-        .into_iter()
-        .map(|(mut entry, about)| {
-            if entry.code.as_deref() == Some(PERSON_MESSAGE_CODE) {
-                entry.kind = "person".to_owned();
-                if let Some(journal_id) = entry.journal {
-                    entry.client_message_id = db
-                        .prepare_cached(
-                            "SELECT coalesce(
-                                NULLIF(j.client_message_id, ''),
-                                (SELECT NULLIF(p.client_id, '') FROM person_pending p WHERE p.task = j.id LIMIT 1),
-                                (SELECT NULLIF(ts.client_id, '') FROM task_status ts WHERE ts.task = j.id LIMIT 1),
-                                (SELECT NULLIF(l.client_id, '') FROM legacy_message_keys l WHERE l.task = j.id LIMIT 1)
-                             )
-                             FROM journal j WHERE j.id = ?1",
-                        )?
-                        .query_row([journal_id], |row| row.get::<_, Option<String>>(0))
-                        .optional()?
-                        .flatten();
-                    let names: Vec<String> = db
-                        .prepare_cached(
-                            "SELECT name FROM direct_task_files WHERE task_id = ?1 ORDER BY id",
-                        )?
-                        .query_map([journal_id], |row| row.get(0))?
-                        .collect::<rusqlite::Result<_>>()?;
-                    if !names.is_empty() {
-                        entry.files = Some(names);
+        .collect::<Result<Vec<_>, _>>()?;
+    if raw_rows.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    // Collect distinct IDs across the page to eliminate per-row N+1 queries.
+    let mut person_journal_ids: Vec<i64> = Vec::new();
+    let mut about_ids: Vec<i64> = Vec::new();
+    let mut non_person_journal_ids: Vec<i64> = Vec::new();
+    let mut routine_result_ids: Vec<i64> = Vec::new();
+    for (entry, about) in &raw_rows {
+        if entry.code.as_deref() == Some(PERSON_MESSAGE_CODE) {
+            if let Some(jid) = entry.journal {
+                person_journal_ids.push(jid);
+            }
+            continue;
+        }
+        if entry.code.as_deref() == Some("routine_result")
+            && let Some(result) = entry.journal
+        {
+            routine_result_ids.push(result);
+        }
+        if let Some(id) = *about {
+            about_ids.push(id);
+        }
+        if let Some(jid) = entry.journal {
+            non_person_journal_ids.push(jid);
+        }
+    }
+    person_journal_ids.sort_unstable();
+    person_journal_ids.dedup();
+    about_ids.sort_unstable();
+    about_ids.dedup();
+    non_person_journal_ids.sort_unstable();
+    non_person_journal_ids.dedup();
+    routine_result_ids.sort_unstable();
+    routine_result_ids.dedup();
+
+    // 1. Bulk-load person message client IDs and attached filenames.
+    let mut person_client_ids: HashMap<i64, String> = HashMap::new();
+    let mut person_files: HashMap<i64, Vec<String>> = HashMap::new();
+    if !person_journal_ids.is_empty() {
+        let ph = sql_placeholders(person_journal_ids.len());
+        let sql = format!(
+            "SELECT j.id, coalesce(
+                NULLIF(j.client_message_id, ''),
+                (SELECT NULLIF(p.client_id, '') FROM person_pending p WHERE p.task = j.id LIMIT 1),
+                (SELECT NULLIF(ts.client_id, '') FROM task_status ts WHERE ts.task = j.id LIMIT 1),
+                (SELECT NULLIF(l.client_id, '') FROM legacy_message_keys l WHERE l.task = j.id LIMIT 1)
+             )
+             FROM journal j WHERE j.id IN ({ph})"
+        );
+        let mut stmt = db.prepare(&sql)?;
+        for row in stmt.query_map(rusqlite::params_from_iter(person_journal_ids.iter()), |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, Option<String>>(1)?))
+        })? {
+            let (jid, cid) = row?;
+            if let Some(cid) = cid {
+                person_client_ids.insert(jid, cid);
+            }
+        }
+
+        let files_sql = format!(
+            "SELECT task_id, name FROM direct_task_files WHERE task_id IN ({ph}) ORDER BY task_id ASC, id ASC"
+        );
+        let mut files_stmt = db.prepare(&files_sql)?;
+        for row in files_stmt.query_map(
+            rusqlite::params_from_iter(person_journal_ids.iter()),
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
+        )? {
+            let (task_id, name) = row?;
+            person_files.entry(task_id).or_default().push(name);
+        }
+    }
+
+    // 2. Bulk-load routine result pages if any.
+    let mut routine_pages: HashMap<i64, crate::routines::ResultPage> = HashMap::new();
+    for result_id in routine_result_ids {
+        if let Some(page) = crate::routines::result_page(db, result_id)? {
+            routine_pages.insert(result_id, page);
+        }
+    }
+
+    // 3. Bulk-load `bot_messages`, `wakes_receiver` state (`bot_outbox` + `tell` fallback), and bot names.
+    let mut messages_map: HashMap<i64, Message> = HashMap::new();
+    let mut outbox_wakes: HashMap<i64, bool> = HashMap::new();
+    let mut tell_notified: HashSet<(i64, String)> = HashSet::new();
+    let mut bot_names: HashMap<String, String> = HashMap::new();
+    if !about_ids.is_empty() {
+        let ph = sql_placeholders(about_ids.len());
+        let msg_sql = format!("SELECT {MESSAGE} FROM bot_messages WHERE id IN ({ph})");
+        let mut msg_stmt = db.prepare(&msg_sql)?;
+        for row in msg_stmt.query_map(rusqlite::params_from_iter(about_ids.iter()), read_message)? {
+            let msg = row?;
+            messages_map.insert(msg.id, msg);
+        }
+        if !messages_map.is_empty() {
+            let mut wake_check_ids: Vec<i64> = Vec::new();
+            let mut party_ids: Vec<String> = Vec::new();
+            for msg in messages_map.values() {
+                if msg.kind != "accept" {
+                    wake_check_ids.push(msg.id);
+                }
+                party_ids.push(msg.sender.clone());
+                party_ids.push(msg.receiver.clone());
+            }
+            wake_check_ids.sort_unstable();
+            wake_check_ids.dedup();
+            party_ids.sort_unstable();
+            party_ids.dedup();
+
+            if !wake_check_ids.is_empty() {
+                let wph = sql_placeholders(wake_check_ids.len());
+                let outbox_sql = format!(
+                    "SELECT o.message, o.state, EXISTS(SELECT 1 FROM bot_outbox_rides r WHERE r.outbox = o.id)
+                     FROM bot_outbox o
+                     WHERE o.message IN ({wph}) AND o.cause IN ('message', 'outcome') AND o.state != 'dropped'
+                     ORDER BY o.message ASC, o.id ASC"
+                );
+                if let Ok(mut stmt) = db.prepare(&outbox_sql)
+                    && let Ok(rows) = stmt.query_map(
+                        rusqlite::params_from_iter(wake_check_ids.iter()),
+                        |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?, row.get::<_, bool>(2)?)),
+                    )
+                {
+                    for row in rows.flatten() {
+                        let (msg_id, state, rode) = row;
+                        outbox_wakes
+                            .entry(msg_id)
+                            .or_insert_with(|| state != "deferred" && !rode);
                     }
                 }
-                return Ok(entry);
-            }
-            if entry.code.as_deref() == Some("routine_result") && let Some(result) = entry.journal {
-                entry.page = crate::routines::result_page(db, result)?;
-            }
-            if let Some(about) = about.and_then(|id| message(db, id).ok().flatten()) {
-                if entry.kind == "message" {
-                    entry.direction = Some(if about.sender == entry.bot { "out" } else { "in" });
-                }
-                entry.message = Some(view(db, about));
-            }
-            if let Some(journal_id) = entry.journal {
-                let mut linked = db
-                    .prepare_cached(
-                        "SELECT j.reply_to_id, t.text
-                         FROM journal j
-                         JOIN journal t ON t.id = j.reply_to_id
-                         WHERE j.id = ?1 AND j.reply_to_id IS NOT NULL",
-                    )?
-                    .query_row([journal_id], |row| {
-                        Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+                let tell_fallback_ids: Vec<i64> = wake_check_ids
+                    .iter()
+                    .copied()
+                    .filter(|id| {
+                        !outbox_wakes.contains_key(id)
+                            && messages_map.get(id).is_some_and(|m| m.kind == "tell")
                     })
-                    .optional()?;
-                if linked.is_none() {
-                    linked = db
-                        .prepare_cached(
-                            "SELECT l.task_id, t.text
-                             FROM journal_reply_links l
-                             JOIN journal t ON t.id = l.task_id
-                             WHERE l.reply_id = ?1
-                             ORDER BY l.task_id ASC LIMIT 1",
-                        )?
-                        .query_row([journal_id], |row| {
-                            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
-                        })
-                        .optional()?;
-                }
-                if let Some((reply_to_id, task_text)) = linked {
-                    entry.reply_to_id = Some(reply_to_id);
-                    entry.reply_to_excerpt = Some(crate::history::preview_excerpt(&task_text, 180));
-                }
-                if entry.kind == "said" {
-                    let pubs = publications_for_reply(db, journal_id)?;
-                    if !pubs.is_empty() {
-                        entry.publications = Some(pubs);
+                    .collect();
+                if !tell_fallback_ids.is_empty() {
+                    let tph = sql_placeholders(tell_fallback_ids.len());
+                    let tell_sql = format!(
+                        "SELECT DISTINCT message, bot FROM bot_history
+                         WHERE message IN ({tph}) AND kind = 'message' AND notify = 1"
+                    );
+                    if let Ok(mut stmt) = db.prepare(&tell_sql)
+                        && let Ok(rows) = stmt.query_map(
+                            rusqlite::params_from_iter(tell_fallback_ids.iter()),
+                            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
+                        )
+                    {
+                        for row in rows.flatten() {
+                            tell_notified.insert(row);
+                        }
                     }
                 }
             }
-            Ok(entry)
+
+            if !party_ids.is_empty() {
+                let pph = sql_placeholders(party_ids.len());
+                let names_sql = format!("SELECT id, name FROM bots WHERE id IN ({pph})");
+                if let Ok(mut stmt) = db.prepare(&names_sql)
+                    && let Ok(rows) = stmt.query_map(
+                        rusqlite::params_from_iter(party_ids.iter()),
+                        |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+                    )
+                {
+                    for row in rows.flatten() {
+                        bot_names.insert(row.0, row.1);
+                    }
+                }
+            }
+        }
+    }
+
+    // 4. Bulk-load journal metadata, reply_to links, and same-turn publications.
+    let mut journal_meta: HashMap<i64, JournalReplyMeta> = HashMap::new();
+    let mut reply_links: HashMap<i64, (i64, String)> = HashMap::new();
+    if !non_person_journal_ids.is_empty() {
+        let ph = sql_placeholders(non_person_journal_ids.len());
+        let j_sql = format!(
+            "SELECT j.id, j.kind, j.reply_for, j.core_id, j.address, j.created_ms, j.reply_to_id, t.text
+             FROM journal j
+             LEFT JOIN journal t ON t.id = j.reply_to_id
+             WHERE j.id IN ({ph})"
+        );
+        let mut j_stmt = db.prepare(&j_sql)?;
+        for row in j_stmt.query_map(
+            rusqlite::params_from_iter(non_person_journal_ids.iter()),
+            |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    JournalReplyMeta {
+                        kind: row.get(1)?,
+                        reply_for: row.get(2)?,
+                        core_id: row.get(3)?,
+                        address: row.get(4)?,
+                        created_ms: row.get(5)?,
+                    },
+                    row.get::<_, Option<i64>>(6)?,
+                    row.get::<_, Option<String>>(7)?,
+                ))
+            },
+        )? {
+            let (jid, meta, reply_to_id, task_text) = row?;
+            journal_meta.insert(jid, meta);
+            if let (Some(rid), Some(text)) = (reply_to_id, task_text) {
+                reply_links.insert(jid, (rid, text));
+            }
+        }
+
+        let fallback_link_ids: Vec<i64> = non_person_journal_ids
+            .iter()
+            .copied()
+            .filter(|jid| !reply_links.contains_key(jid))
+            .collect();
+        if !fallback_link_ids.is_empty() {
+            let lph = sql_placeholders(fallback_link_ids.len());
+            let links_sql = format!(
+                "SELECT l.reply_id, l.task_id, t.text
+                 FROM journal_reply_links l
+                 JOIN journal t ON t.id = l.task_id
+                 WHERE l.reply_id IN ({lph})
+                 ORDER BY l.reply_id ASC, l.task_id ASC"
+            );
+            let mut links_stmt = db.prepare(&links_sql)?;
+            for row in links_stmt.query_map(
+                rusqlite::params_from_iter(fallback_link_ids.iter()),
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?, row.get::<_, String>(2)?)),
+            )? {
+                let (reply_id, task_id, task_text) = row?;
+                reply_links.entry(reply_id).or_insert((task_id, task_text));
+            }
+        }
+    }
+
+    let said_replies: Vec<(i64, &JournalReplyMeta)> = raw_rows
+        .iter()
+        .filter(|(entry, _)| {
+            entry.code.as_deref() != Some(PERSON_MESSAGE_CODE) && entry.kind == "said"
         })
-        .collect::<rusqlite::Result<Vec<_>>>()?;
+        .filter_map(|(entry, _)| {
+            let jid = entry.journal?;
+            let meta = journal_meta.get(&jid)?;
+            Some((jid, meta))
+        })
+        .collect();
+    let publications_map = publications_for_replies(db, &said_replies)?;
+
+    // Assemble final entries in order with exact parity to the per-row implementation.
+    let mut rows: Vec<Entry> = Vec::with_capacity(raw_rows.len());
+    for (mut entry, about) in raw_rows {
+        if entry.code.as_deref() == Some(PERSON_MESSAGE_CODE) {
+            entry.kind = "person".to_owned();
+            if let Some(journal_id) = entry.journal {
+                entry.client_message_id = person_client_ids.get(&journal_id).cloned();
+                if let Some(names) = person_files.get(&journal_id)
+                    && !names.is_empty()
+                {
+                    entry.files = Some(names.clone());
+                }
+            }
+            rows.push(entry);
+            continue;
+        }
+        if entry.code.as_deref() == Some("routine_result")
+            && let Some(result) = entry.journal
+        {
+            entry.page = routine_pages.remove(&result);
+        }
+        if let Some(msg) = about.and_then(|id| messages_map.get(&id)) {
+            if entry.kind == "message" {
+                entry.direction = Some(if msg.sender == entry.bot { "out" } else { "in" });
+            }
+            let wakes = if msg.kind == "accept" {
+                false
+            } else if let Some(&w) = outbox_wakes.get(&msg.id) {
+                w
+            } else {
+                match msg.kind.as_str() {
+                    "ask" | "handoff" | "reply" | "decline" => true,
+                    "tell" => tell_notified.contains(&(msg.id, msg.receiver.clone())),
+                    _ => false,
+                }
+            };
+            entry.message = Some(MessageView {
+                from: Party {
+                    name: bot_names
+                        .get(&msg.sender)
+                        .cloned()
+                        .unwrap_or_else(|| "a bot that was removed".to_owned()),
+                    id: msg.sender.clone(),
+                },
+                to: Party {
+                    name: bot_names
+                        .get(&msg.receiver)
+                        .cloned()
+                        .unwrap_or_else(|| "a bot that was removed".to_owned()),
+                    id: msg.receiver.clone(),
+                },
+                id: msg.id,
+                work: msg.work,
+                kind: msg.kind.clone(),
+                text: msg.text.clone(),
+                about: msg.about,
+                state: msg.state.clone(),
+                via: msg.via.clone(),
+                sent_ms: msg.sent_ms,
+                delivered_ms: msg.delivered_ms,
+                deadline_ms: msg.deadline_ms,
+                ended_ms: msg.ended_ms,
+                wakes,
+            });
+        }
+        if let Some(journal_id) = entry.journal {
+            if let Some((reply_to_id, task_text)) = reply_links.get(&journal_id) {
+                entry.reply_to_id = Some(*reply_to_id);
+                entry.reply_to_excerpt = Some(crate::history::preview_excerpt(task_text, 180));
+            }
+            if entry.kind == "said"
+                && let Some(pubs) = publications_map.get(&journal_id)
+                && !pubs.is_empty()
+            {
+                entry.publications = Some(pubs.clone());
+            }
+        }
+        rows.push(entry);
+    }
     if newest_first {
         rows.reverse();
     }
@@ -7643,5 +8098,193 @@ mod tests {
             });
             assert_eq!(state(&history, id), "expired");
         }
+    }
+
+    #[test]
+    fn batched_entries_matches_reply_excerpts_publications_messages_and_person_fields() {
+        let (_dir, history) = testing::journal(&["Alpha", "Beta"]);
+        let db = history.db().unwrap();
+        let alpha = testing::id_of("Alpha");
+        let beta = testing::id_of("Beta");
+
+        // Turn 1: person task + file + page publication + said reply with direct reply_to_id.
+        let t1: i64 = db
+            .query_row(
+                "INSERT INTO journal (launch_key,core_id,address,created_ms,agent,kind,state,text,at_ms,client_message_id)
+                 VALUES ('lk-alpha','c','t1',100,'alpha-agent','task','sent','First question about latency',1000,'cid-1') RETURNING id",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let page_id: i64 = db
+            .query_row(
+                "INSERT INTO workspace_pages (owner_launch, title, markdown, revision, updated_ms)
+                 VALUES ('lk-alpha', 'Perf Report', '# Metrics', 3, 1000) RETURNING id",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        db.execute(
+            "INSERT INTO direct_task_files (task_id,name,data) VALUES (?1,'trace.json',X'7B7D')",
+            [t1],
+        )
+        .unwrap();
+        let art1: i64 = db
+            .query_row(
+                "INSERT INTO journal (reply_for,core_id,address,created_ms,agent,kind,state,text,detail,at_ms,page_id,page_revision)
+                 VALUES ('lk-alpha','c','t1',100,'alpha-agent','artifact','received','','Perf Report',1100,?1,3) RETURNING id",
+                [page_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let r1: i64 = db
+            .query_row(
+                "INSERT INTO journal (reply_for,core_id,address,created_ms,agent,kind,state,text,at_ms,reply_to_id)
+                 VALUES ('lk-alpha','c','t1',100,'alpha-agent','reply','received','See report',1200,?1) RETURNING id",
+                [t1],
+                |row| row.get(0),
+            )
+            .unwrap();
+
+        // Turn 2: task + reply linked ONLY via journal_reply_links (no artifacts in turn 2).
+        let t2: i64 = db
+            .query_row(
+                "INSERT INTO journal (core_id,address,created_ms,agent,kind,state,text,at_ms)
+                 VALUES ('c','t1',100,'alpha-agent','task','sent','Follow-up check',2000) RETURNING id",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let r2: i64 = db
+            .query_row(
+                "INSERT INTO journal (reply_for,core_id,address,created_ms,agent,kind,state,text,at_ms)
+                 VALUES ('lk-alpha','c','t1',100,'alpha-agent','reply','received','All clean',2100) RETURNING id",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        db.execute(
+            "INSERT INTO journal_reply_links (reply_id, task_id) VALUES (?1, ?2)",
+            params![r2, t2],
+        )
+        .unwrap();
+
+        // Inter-bot message row + outbox wake state.
+        let work_id: i64 = db
+            .query_row(
+                "INSERT INTO bot_work (started_by,owner,origin,chain,state,started_ms)
+                 VALUES (?1,?1,'bot','[]','open',3000) RETURNING id",
+                [&alpha],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let msg_id: i64 = db
+            .query_row(
+                "INSERT INTO bot_messages (work,kind,sender,receiver,text,state,sent_ms)
+                 VALUES (?1,'ask',?2,?3,'Need review','open',3000) RETURNING id",
+                params![work_id, &alpha, &beta],
+                |row| row.get(0),
+            )
+            .unwrap();
+        db.execute(
+            "INSERT INTO bot_outbox (bot,text,cause,message,state,created_ms,give_up_ms)
+             VALUES (?1,'Need review','message',?2,'deferred',3000,9999)",
+            params![&beta, msg_id],
+        )
+        .unwrap();
+
+        // Mirror entries into bot_history.
+        db.execute(
+            "INSERT INTO bot_history (bot,kind,text,at_ms,unread,notify,code,journal)
+             VALUES (?1,'notice','First question about latency',1000,0,0,?2,?3)",
+            params![&alpha, PERSON_MESSAGE_CODE, t1],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO bot_history (bot,kind,text,at_ms,unread,notify,code,journal)
+             VALUES (?1,'said','See report',1200,1,1,?2,?3)",
+            params![&alpha, PERSON_REPLY_CODE, r1],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO bot_history (bot,kind,text,at_ms,unread,notify,code,journal)
+             VALUES (?1,'said','All clean',2100,1,1,?2,?3)",
+            params![&alpha, PERSON_REPLY_CODE, r2],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO bot_history (bot,kind,text,at_ms,unread,notify,message)
+             VALUES (?1,'message','Need review',3000,0,0,?2)",
+            params![&alpha, msg_id],
+        )
+        .unwrap();
+
+        let with_person = entries(
+            &db,
+            &Lines {
+                bot: Some(&alpha),
+                limit: 50,
+                include_person: true,
+                ..Lines::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(with_person.len(), 4);
+
+        // 0: mirrored person message
+        assert_eq!(with_person[0].kind, "person");
+        assert_eq!(with_person[0].client_message_id.as_deref(), Some("cid-1"));
+        assert_eq!(with_person[0].files.as_deref(), Some(&["trace.json".to_owned()][..]));
+
+        // 1: first reply has reply_to_excerpt AND turn-1 page publication matching single-row helper
+        assert_eq!(with_person[1].reply_to_id, Some(t1));
+        assert_eq!(
+            with_person[1].reply_to_excerpt.as_deref(),
+            Some("First question about latency")
+        );
+        let pubs1 = with_person[1].publications.as_ref().unwrap();
+        assert_eq!(pubs1.len(), 1);
+        assert_eq!(pubs1[0].id, art1);
+        assert_eq!(pubs1[0].kind, "page");
+        assert_eq!(pubs1[0].title, "Perf Report");
+        assert_eq!(pubs1[0].page_id, Some(page_id));
+        assert_eq!(pubs1[0].revision, Some(3));
+        assert_eq!(
+            serde_json::to_value(pubs1).unwrap(),
+            serde_json::to_value(publications_for_reply(&db, r1).unwrap()).unwrap()
+        );
+
+        // 2: second reply uses journal_reply_links fallback and must NOT inherit turn-1 artifact
+        assert_eq!(with_person[2].reply_to_id, Some(t2));
+        assert_eq!(with_person[2].reply_to_excerpt.as_deref(), Some("Follow-up check"));
+        assert!(with_person[2].publications.is_none());
+        assert!(publications_for_reply(&db, r2).unwrap().is_empty());
+
+        // 3: inter-bot message matches view() including deferred outbox -> wakes=false
+        assert_eq!(with_person[3].direction, Some("out"));
+        let mv = with_person[3].message.as_ref().unwrap();
+        assert_eq!(mv.from.name, "Alpha");
+        assert_eq!(mv.to.name, "Beta");
+        assert!(!mv.wakes, "deferred outbox must yield wakes=false");
+        assert_eq!(
+            serde_json::to_value(mv).unwrap(),
+            serde_json::to_value(view(&db, message(&db, msg_id).unwrap().unwrap())).unwrap()
+        );
+
+        // Without include_person, person_message is excluded while all other rows stay identical.
+        let without_person = entries(
+            &db,
+            &Lines {
+                bot: Some(&alpha),
+                limit: 50,
+                include_person: false,
+                ..Lines::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(without_person.len(), 3);
+        assert_eq!(without_person[0].journal, Some(r1));
+        assert_eq!(without_person[1].journal, Some(r2));
+        assert_eq!(without_person[2].kind, "message");
     }
 }

@@ -34,10 +34,21 @@ const MAX_MESSAGE: usize = 48 * 1024;
 const MAX_PENDING: usize = 24;
 const WAIT: Duration = Duration::from_secs(45);
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct Desk {
     pending: Arc<Mutex<BTreeMap<i64, Pending>>>,
     rules: Arc<Mutex<Rules>>,
+    changed: Arc<tokio::sync::watch::Sender<u64>>,
+}
+
+impl Default for Desk {
+    fn default() -> Self {
+        Self {
+            pending: Arc::default(),
+            rules: Arc::default(),
+            changed: Arc::new(tokio::sync::watch::Sender::new(0)),
+        }
+    }
 }
 
 struct Pending {
@@ -71,6 +82,26 @@ pub(crate) struct ApprovalSummary {
 pub(crate) struct TestApprovalHold(#[allow(dead_code)] oneshot::Receiver<Decision>);
 
 impl Desk {
+    pub(crate) fn changes(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.changed.subscribe()
+    }
+
+    pub(crate) fn notify_changed(&self) {
+        self.changed
+            .send_modify(|rev| *rev = rev.wrapping_add(1));
+    }
+
+    /// Soonest expiration instant among currently active pending approvals, if any.
+    pub(crate) fn next_expiry(&self) -> Option<Instant> {
+        let guard = self.pending.lock().ok()?;
+        let now = Instant::now();
+        guard
+            .values()
+            .filter(|item| item.answer.is_some() && now < item.until)
+            .map(|item| item.until)
+            .min()
+    }
+
     pub(crate) fn pending_values(&self) -> Vec<serde_json::Value> {
         let Ok(guard) = self.pending.lock() else {
             return Vec::new();
@@ -115,12 +146,14 @@ impl Desk {
                 answer: Some(tx),
             },
         );
+        self.notify_changed();
         TestApprovalHold(rx)
     }
 
     #[cfg(test)]
     pub(crate) fn clear_test_pending(&self, id: i64) {
         self.pending.lock().unwrap().remove(&id);
+        self.notify_changed();
     }
 
     pub(crate) fn waits_on(&self, key: &str) -> Result<bool, StoreError> {
@@ -281,6 +314,7 @@ impl Desk {
         let Some(sender) = answer else {
             return Err("This approval request is no longer waiting for a decision.".into());
         };
+        self.notify_changed();
         let verb = if approve { "Approved" } else { "Denied" };
         let assessment = match reason.map(str::trim).filter(|s| !s.is_empty()) {
             Some(note) => format!("{verb} by parent bot {bot_name}: {note}"),
@@ -298,6 +332,7 @@ impl Desk {
                     && item.answer.is_none()
                 {
                     item.answer = Some(sender);
+                    self.notify_changed();
                 }
                 return Err("The workspace could not record this approval decision.".to_owned());
             }
@@ -693,6 +728,7 @@ async fn decide(
         pending.answer.take()
     });
     if answer.is_some_and(|sender| sender.send(decision).is_ok()) {
+        w.approvals.notify_changed();
         (StatusCode::ACCEPTED, Json(json!({"id":id})))
     } else {
         (
@@ -842,6 +878,7 @@ async fn serve_hook(w: Workspace, mut stream: UnixStream) {
                             params![id,review.bot_id,review.bot_name,review.model,review.assessment]);
                     }
                     *advice = review;
+                    w.approvals.notify_changed();
                 }
             }
             std::future::pending::<Decision>().await
@@ -857,8 +894,10 @@ async fn serve_hook(w: Workspace, mut stream: UnixStream) {
             },
             result = review => result,
         };
-        if let Ok(mut map) = w.approvals.pending.lock() {
-            map.remove(&id);
+        if let Ok(mut map) = w.approvals.pending.lock()
+            && map.remove(&id).is_some()
+        {
+            w.approvals.notify_changed();
         }
         result
     } else {
@@ -1061,6 +1100,8 @@ fn register(
             answer: Some(send),
         },
     );
+    drop(pending);
+    w.approvals.notify_changed();
     Ok(Some(Registered {
         id,
         agent,

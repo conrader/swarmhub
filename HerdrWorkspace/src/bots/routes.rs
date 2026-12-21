@@ -17,18 +17,32 @@ use axum::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
+    collections::HashMap,
     convert::Infallible,
     hash::{DefaultHasher, Hash, Hasher},
-    time::Duration,
+    sync::Arc,
+    time::{Duration, Instant},
 };
 use tokio::sync::{Semaphore, mpsc};
 
 /// Open event streams. An app holds one.
 static OPEN: Semaphore = Semaphore::const_new(16);
-const LOOK: Duration = Duration::from_secs(1);
+/// Fallback tick for time-dependent fleet fields (stall warnings, card expiry) when idle.
+const FALLBACK_LOOK: Duration = Duration::from_secs(20);
+/// Maximum age of a shared `/api/bots/events` DB snapshot before a fallback tick refreshes it.
+const SNAPSHOT_TTL: Duration = Duration::from_secs(15);
 const HEARTBEAT: Duration = Duration::from_secs(15);
 const STALLED: Duration = Duration::from_secs(60);
 const PAGE: usize = 200;
+
+/// Shared per-`History` caches for bot agent mapping and `/api/bots/events` fleet snapshots.
+#[derive(Default)]
+pub(crate) struct BotsCache {
+    agents: std::sync::Mutex<Option<(i64, Arc<HashMap<String, Vec<String>>>)>>,
+    fleet: tokio::sync::Mutex<Option<Arc<FleetDbSnapshot>>>,
+    #[cfg(test)]
+    fleet_recomputes: std::sync::atomic::AtomicU64,
+}
 
 pub(crate) fn routes() -> Router<Workspace> {
     Router::new()
@@ -246,20 +260,77 @@ async fn set_turn_transport(
 
 /// The directory as the app reads it: every bot with its counts, the main bot, the settings.
 fn directory(db: &rusqlite::Connection) -> rusqlite::Result<Value> {
+    directory_inner(db, None)
+}
+
+fn directory_inner(
+    db: &rusqlite::Connection,
+    cache: Option<(&BotsCache, i64)>,
+) -> rusqlite::Result<Value> {
     let bots = super::all(db)?;
     let settings = Settings::load(db)?;
     let warnings = super::stalls::warnings(db, crate::history::now(), &settings, None)?;
-    let bot_agents = agents_by_bot(db, &bots)?;
+    let bot_agents = match cache {
+        Some((bots_cache, data_version)) => {
+            agents_by_bot_cached(db, &bots, bots_cache, data_version)?
+        }
+        None => Arc::new(agents_by_bot(db, &bots)?),
+    };
+    let mut unread_counts: HashMap<String, i64> = HashMap::new();
+    let mut planned_counts: HashMap<String, i64> = HashMap::new();
+    let mut promised_counts: HashMap<String, i64> = HashMap::new();
+    let mut waiting_counts: HashMap<String, i64> = HashMap::new();
+    if !bots.is_empty() {
+        for row in db
+            .prepare_cached(
+                "SELECT bh.bot, count(*)
+                 FROM bot_history bh
+                 JOIN bots b ON b.id = bh.bot
+                 WHERE b.removed_ms IS NULL AND bh.unread = 1 AND bh.id > b.read_through
+                 GROUP BY bh.bot",
+            )?
+            .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)))?
+        {
+            let (bot_id, count) = row?;
+            unread_counts.insert(bot_id, count);
+        }
+        for row in db
+            .prepare_cached(
+                "SELECT bot, count(*) FROM bot_checkins WHERE state='planned' GROUP BY bot",
+            )?
+            .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)))?
+        {
+            let (bot_id, count) = row?;
+            planned_counts.insert(bot_id, count);
+        }
+        for row in db
+            .prepare_cached(
+                "SELECT bot, count(*) FROM bot_promises WHERE state IN ('open','raised','overdue') GROUP BY bot",
+            )?
+            .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)))?
+        {
+            let (bot_id, count) = row?;
+            promised_counts.insert(bot_id, count);
+        }
+        for row in db
+            .prepare_cached(
+                "SELECT sender, receiver FROM bot_messages WHERE state IN ('open','accepted')",
+            )?
+            .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?
+        {
+            let (sender, receiver) = row?;
+            *waiting_counts.entry(sender.clone()).or_default() += 1;
+            if receiver != sender {
+                *waiting_counts.entry(receiver).or_default() += 1;
+            }
+        }
+    }
     let mut listed = Vec::with_capacity(bots.len());
     for bot in &bots {
-        let (unread, planned, promised, waiting): (i64, i64, i64, i64) = db.query_row(
-            "SELECT (SELECT count(*) FROM bot_history WHERE bot=?1 AND unread=1 AND id>?2),
-                    (SELECT count(*) FROM bot_checkins WHERE bot=?1 AND state='planned'),
-                    (SELECT count(*) FROM bot_promises WHERE bot=?1 AND state IN ('open','raised','overdue')),
-                    (SELECT count(*) FROM bot_messages WHERE (sender=?1 OR receiver=?1) AND state IN ('open','accepted'))",
-            rusqlite::params![bot.id, bot.read_through],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-        )?;
+        let unread = unread_counts.get(&bot.id).copied().unwrap_or(0);
+        let planned = planned_counts.get(&bot.id).copied().unwrap_or(0);
+        let promised = promised_counts.get(&bot.id).copied().unwrap_or(0);
+        let waiting = waiting_counts.get(&bot.id).copied().unwrap_or(0);
         let mut view = serde_json::to_value(bot).unwrap_or(Value::Null);
         view["unread"] = unread.into();
         view["checkins"] = planned.into();
@@ -285,6 +356,28 @@ fn directory(db: &rusqlite::Connection) -> rusqlite::Result<Value> {
     }))
 }
 
+fn agents_by_bot_cached(
+    db: &rusqlite::Connection,
+    bots: &[Bot],
+    cache: &BotsCache,
+    data_version: i64,
+) -> rusqlite::Result<Arc<HashMap<String, Vec<String>>>> {
+    if let Ok(guard) = cache.agents.lock()
+        && let Some((cached_ver, map)) = guard.as_ref()
+        && *cached_ver == data_version
+    {
+        return Ok(Arc::clone(map));
+    }
+    let map = Arc::new(agents_by_bot(db, bots)?);
+    if let Ok(mut guard) = cache.agents.lock() {
+        let replace = guard.as_ref().is_none_or(|(ver, _)| data_version >= *ver);
+        if replace {
+            *guard = Some((data_version, Arc::clone(&map)));
+        }
+    }
+    Ok(map)
+}
+
 /// A conversation line kept for the list is cut to this many characters.
 const LAST_CHARS: usize = 600;
 
@@ -304,6 +397,12 @@ const DISTINCT_CONVERSATION_AGENTS_SQL: &str = "WITH RECURSIVE agents(agent) AS 
             WHERE agents.agent IS NOT NULL
         )
         SELECT agent FROM agents WHERE agent IS NOT NULL";
+
+/// Covering-index scan over `journal_parent_bot_agent(parent_bot_id, agent, id) WHERE parent_bot_id IS NOT NULL`
+/// so collecting `(parent_bot_id, agent)` pairs never touches the `journal` heap.
+const PARENT_BOT_AGENTS_SQL: &str = "SELECT DISTINCT j.parent_bot_id, j.agent FROM journal j
+         WHERE j.parent_bot_id IS NOT NULL
+           AND NOT EXISTS (SELECT 1 FROM helpers h WHERE h.launch = j.id)";
 
 /// Maps each registered bot id to all `journal.agent` names that can carry its conversation:
 /// its current `agent_name`, any earlier name sharing its `-<id-prefix>` suffix after a rename
@@ -341,12 +440,8 @@ fn agents_by_bot(
             }
         }
     }
-    // Single indexed scan over `journal_parent_bot` for all non-helper rows with an explicit `parent_bot_id`.
-    let mut by_parent_stmt = db.prepare_cached(
-        "SELECT DISTINCT j.parent_bot_id, j.agent FROM journal j
-         WHERE j.parent_bot_id IS NOT NULL
-           AND NOT EXISTS (SELECT 1 FROM helpers h WHERE h.launch = j.id)",
-    )?;
+    // Covering index scan over `journal_parent_bot_agent` for all non-helper rows with an explicit `parent_bot_id`.
+    let mut by_parent_stmt = db.prepare_cached(PARENT_BOT_AGENTS_SQL)?;
     let mut non_helper_parents_by_agent: std::collections::HashMap<String, std::collections::HashSet<String>> =
         std::collections::HashMap::new();
     let parent_rows = by_parent_stmt.query_map([], |row| {
@@ -368,11 +463,15 @@ fn agents_by_bot(
         }
     }
 
-    // Track agents that have helper launches so pure-helper agents are excluded before `last_line`.
-    let helper_agents: std::collections::HashSet<String> = db
-        .prepare_cached("SELECT DISTINCT j.agent FROM helpers h JOIN journal j ON j.id = h.launch")?
-        .query_map([], |row| row.get(0))?
-        .collect::<Result<_, _>>()?;
+    // Check helper-only status lazily via covering index `journal_launch_by_agent` only for the
+    // handful of suffix-matched candidates, instead of joining every helper against `journal`.
+    let mut has_helper_launch_stmt = db.prepare_cached(
+        "SELECT 1 FROM journal l
+         WHERE l.agent = ?1
+           AND l.launch_key IS NOT NULL
+           AND EXISTS (SELECT 1 FROM helpers h WHERE h.launch = l.id)
+         LIMIT 1",
+    )?;
     let mut has_non_helper_launch_stmt = db.prepare_cached(
         "SELECT 1 FROM journal l
          WHERE l.agent = ?1
@@ -411,7 +510,9 @@ fn agents_by_bot(
             {
                 continue;
             }
-            if helper_agents.contains(&agent) && !has_non_helper_launch_stmt.exists([&agent])? {
+            if has_helper_launch_stmt.exists([&agent])?
+                && !has_non_helper_launch_stmt.exists([&agent])?
+            {
                 continue;
             }
             map.entry(bot.id.clone()).or_default().push(agent);
@@ -645,9 +746,14 @@ fn without_notes(text: &str) -> &str {
 }
 
 async fn list(State(w): State<Workspace>) -> Response {
-    crate::history_http::read(&w.history, directory).await
-        .map(|body| Json(body).into_response())
-        .unwrap_or_else(IntoResponse::into_response)
+    let history = w.history.clone();
+    let sig = history.signature().ok();
+    crate::history_http::read(&w.history, move |db| {
+        directory_inner(db, sig.map(|v| (history.bots_cache(), v)))
+    })
+    .await
+    .map(|body| Json(body).into_response())
+    .unwrap_or_else(IntoResponse::into_response)
 }
 
 #[derive(Default, Deserialize)]
@@ -1871,46 +1977,162 @@ struct Resume {
     after: Option<i64>,
 }
 
-fn hashed(value: &Value) -> u64 {
+fn hash_str(text: &str) -> u64 {
     let mut hasher = DefaultHasher::new();
-    value.to_string().hash(&mut hasher);
+    text.hash(&mut hasher);
     hasher.finish()
 }
 
-/// What a stream sends whole whenever it changes.
-struct Now {
-    bots: Value,
-    checkins: Value,
-    promises: Value,
-    settings: Value,
-    approvals: Value,
-    cards: Value,
+struct CachedSection {
+    json: String,
+    hash: u64,
 }
 
-fn read_now(db: &rusqlite::Connection) -> rusqlite::Result<Now> {
-    let mut directory = directory(db)?;
-    let settings = directory
+impl CachedSection {
+    fn from_value(value: &Value) -> Self {
+        let json = value.to_string();
+        let hash = hash_str(&json);
+        Self { json, hash }
+    }
+
+    fn from_json(json: String) -> Self {
+        let hash = hash_str(&json);
+        Self { json, hash }
+    }
+}
+
+/// Shared serialized DB fleet snapshot reused across all `/api/bots/events` clients until
+/// `PRAGMA data_version` advances or `SNAPSHOT_TTL` elapses.
+struct FleetDbSnapshot {
+    data_version: i64,
+    computed_at: Instant,
+    bots: CachedSection,
+    checkins: CachedSection,
+    promises: CachedSection,
+    settings: CachedSection,
+    cards: CachedSection,
+    /// Pre-serialized `{bots,main,command,settings,checkins,promises,cards` without the closing `}`.
+    snapshot_prefix: String,
+}
+
+fn read_db_snapshot(
+    db: &rusqlite::Connection,
+    cache: Option<(&BotsCache, i64)>,
+    data_version: i64,
+) -> rusqlite::Result<FleetDbSnapshot> {
+    let mut dir = directory_inner(db, cache)?;
+    let settings_val = dir
         .as_object_mut()
         .and_then(|directory| directory.remove("settings"))
         .unwrap_or(Value::Null);
-    Ok(Now {
-        settings: json!({"settings":settings}),
-        bots: directory,
-        checkins: json!({"checkins":plans::checkins(db, None, false)?}),
-        promises: json!({"promises":plans::promises(db, None, false)?}),
-        approvals: json!({"approvals":[]}),
-        cards: json!({"cards":super::card_life::feed(db, crate::history::now())?}),
+    let checkins_val = json!(plans::checkins(db, None, false)?);
+    let promises_val = json!(plans::promises(db, None, false)?);
+    let cards_val = json!(super::card_life::feed(db, crate::history::now())?);
+
+    let bots = CachedSection::from_value(&dir);
+    let settings = CachedSection::from_value(&json!({"settings": &settings_val}));
+    let checkins = CachedSection::from_value(&json!({"checkins": &checkins_val}));
+    let promises = CachedSection::from_value(&json!({"promises": &promises_val}));
+    let cards = CachedSection::from_value(&json!({"cards": &cards_val}));
+
+    let mut base = dir;
+    base["settings"] = settings_val;
+    base["checkins"] = checkins_val;
+    base["promises"] = promises_val;
+    base["cards"] = cards_val;
+    let mut snapshot_prefix = base.to_string();
+    if snapshot_prefix.ends_with('}') {
+        snapshot_prefix.pop();
+    }
+
+    Ok(FleetDbSnapshot {
+        data_version,
+        computed_at: Instant::now(),
+        bots,
+        checkins,
+        promises,
+        settings,
+        cards,
+        snapshot_prefix,
     })
 }
 
-async fn read_stream_now(w: &Workspace) -> Option<Now> {
-    let mut now = crate::history_http::read(&w.history, read_now).await.ok()?;
-    now.approvals = json!({"approvals": w.approvals.pending_values()});
-    Some(now)
+async fn read_stream_db_snapshot(w: &Workspace) -> Option<Arc<FleetDbSnapshot>> {
+    let mut guard = w.history.bots_cache().fleet.lock().await;
+    let sig_before = w.history.signature().ok()?;
+    if let Some(cached) = guard.as_ref()
+        && cached.data_version == sig_before
+        && cached.computed_at.elapsed() < SNAPSHOT_TTL
+    {
+        return Some(Arc::clone(cached));
+    }
+    let history = w.history.clone();
+    let built = crate::history_http::read(&w.history, move |db| {
+        read_db_snapshot(db, Some((history.bots_cache(), sig_before)), sig_before)
+    })
+    .await
+    .ok()?;
+    #[cfg(test)]
+    w.history
+        .bots_cache()
+        .fleet_recomputes
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let snap = Arc::new(built);
+    *guard = Some(Arc::clone(&snap));
+    Some(snap)
 }
 
-fn event(name: &str, data: &Value) -> Event {
-    Event::default().event(name).data(data.to_string())
+fn approvals_section(desk: &crate::approvals::Desk) -> (CachedSection, String) {
+    let items_json = serde_json::to_string(&desk.pending_values()).unwrap_or_else(|_| "[]".into());
+    let wrapped = format!(r#"{{"approvals":{items_json}}}"#);
+    (CachedSection::from_json(wrapped), items_json)
+}
+
+fn event_json(name: &str, json: &str) -> Event {
+    Event::default().event(name).data(json)
+}
+
+async fn newest_history_id(w: &Workspace) -> i64 {
+    let history = w.history.clone();
+    tokio::task::spawn_blocking(move || {
+        history
+            .reader()
+            .ok()
+            .and_then(|db| {
+                db.query_row(
+                    "SELECT coalesce(max(id),0) FROM bot_history WHERE coalesce(code,'')!='person_message'",
+                    [],
+                    |row| row.get(0),
+                )
+                .ok()
+            })
+            .unwrap_or(0)
+    })
+    .await
+    .unwrap_or(0)
+}
+
+async fn history_lines_after(w: &Workspace, after: i64) -> Vec<rules::Entry> {
+    let history = w.history.clone();
+    tokio::task::spawn_blocking(move || {
+        history
+            .reader()
+            .ok()
+            .and_then(|db| {
+                rules::entries(
+                    &db,
+                    &rules::Lines {
+                        after: Some(after),
+                        limit: PAGE,
+                        ..rules::Lines::default()
+                    },
+                )
+                .ok()
+            })
+            .unwrap_or_default()
+    })
+    .await
+    .unwrap_or_default()
 }
 
 async fn events(State(w): State<Workspace>, Query(resume): Query<Resume>) -> Response {
@@ -1922,6 +2144,7 @@ async fn events(State(w): State<Workspace>, Query(resume): Query<Resume>) -> Res
         )
         .into_response();
     };
+    w.history.ensure_watching_changes();
     let (queue, reader) = mpsc::channel::<Event>(32);
     tokio::spawn(async move {
         let _permit = permit;
@@ -1934,41 +2157,20 @@ async fn events(State(w): State<Workspace>, Query(resume): Query<Resume>) -> Res
                 )
             }
         };
-        let newest = |w: &Workspace| -> i64 {
-            w.history
-                .reader()
-                .ok()
-                .and_then(|db| {
-                    db.query_row("SELECT coalesce(max(id),0) FROM bot_history WHERE coalesce(code,'')!='person_message'", [], |row| {
-                        row.get(0)
-                    })
-                    .ok()
-                })
-                .unwrap_or(0)
-        };
-        let lines = |w: &Workspace, after: i64| -> Vec<rules::Entry> {
-            w.history
-                .reader()
-                .ok()
-                .and_then(|db| {
-                    rules::entries(
-                        &db,
-                        &rules::Lines {
-                            after: Some(after),
-                            limit: PAGE,
-                            ..rules::Lines::default()
-                        },
-                    )
-                    .ok()
-                })
-                .unwrap_or_default()
-        };
-        let Some(now) = read_stream_now(&w).await else {
+        // Subscribe before reading the initial snapshot so changes during startup are never missed.
+        let mut db_changes = w.history.changes();
+        let mut approval_changes = w.approvals.changes();
+
+        let Some(db_snap) = read_stream_db_snapshot(&w).await else {
             return;
         };
-        let mut last = resume.after.unwrap_or_else(|| newest(&w));
+        let (approvals, approvals_items_json) = approvals_section(&w.approvals);
+        let mut last = match resume.after {
+            Some(after) => after,
+            None => newest_history_id(&w).await,
+        };
         let missed = if resume.after.is_some() {
-            lines(&w, last)
+            history_lines_after(&w, last).await
         } else {
             Vec::new()
         };
@@ -1976,57 +2178,97 @@ async fn events(State(w): State<Workspace>, Query(resume): Query<Resume>) -> Res
         if let Some(entry) = missed.last() {
             last = entry.id;
         }
-        let mut snapshot = now.bots.clone();
-        snapshot["settings"] = now.settings["settings"].clone();
-        snapshot["checkins"] = now.checkins["checkins"].clone();
-        snapshot["promises"] = now.promises["promises"].clone();
-        snapshot["approvals"] = now.approvals["approvals"].clone();
-        snapshot["cards"] = now.cards["cards"].clone();
-        snapshot["history"] = json!({"items":missed,"more":more});
-        snapshot["last"] = last.into();
-        if !send(event("snapshot", &snapshot)).await {
+        let history_json = json!({"items": missed, "more": more}).to_string();
+        let snapshot_json = format!(
+            r#"{},"approvals":{},"history":{},"last":{}}}"#,
+            db_snap.snapshot_prefix, approvals_items_json, history_json, last
+        );
+        if !send(event_json("snapshot", &snapshot_json)).await {
             return;
         }
         let mut sent = [
-            hashed(&now.bots),
-            hashed(&now.checkins),
-            hashed(&now.promises),
-            hashed(&now.settings),
-            hashed(&now.approvals),
-            hashed(&now.cards),
+            db_snap.bots.hash,
+            db_snap.checkins.hash,
+            db_snap.promises.hash,
+            db_snap.settings.hash,
+            approvals.hash,
+            db_snap.cards.hash,
         ];
+        let mut last_db_version = db_snap.data_version;
+
         loop {
+            let wake_delay = match w.approvals.next_expiry() {
+                Some(until) => {
+                    let until_delay = until
+                        .saturating_duration_since(Instant::now())
+                        .saturating_add(Duration::from_millis(50));
+                    FALLBACK_LOOK.min(until_delay)
+                }
+                None => FALLBACK_LOOK,
+            };
+            let (mut db_dirty, mut approvals_dirty, mut fallback_tick) = (false, false, false);
             tokio::select! {
                 () = queue.closed() => return,
-                () = tokio::time::sleep(LOOK) => {}
-            }
-            if newest(&w) > last {
-                for entry in lines(&w, last) {
-                    last = entry.id;
-                    let data = serde_json::to_value(&entry).unwrap_or(Value::Null);
-                    if !send(event("entry", &data)).await {
+                changed = db_changes.changed() => {
+                    if changed.is_err() {
                         return;
+                    }
+                    db_dirty = true;
+                }
+                changed = approval_changes.changed() => {
+                    if changed.is_err() {
+                        return;
+                    }
+                    approvals_dirty = true;
+                }
+                () = tokio::time::sleep(wake_delay) => {
+                    fallback_tick = true;
+                }
+            }
+            // Drain any simultaneous notifications so a combined DB+approval change sends together.
+            if db_changes.has_changed().unwrap_or(false) {
+                let _ = db_changes.borrow_and_update();
+                db_dirty = true;
+            }
+            if approval_changes.has_changed().unwrap_or(false) {
+                let _ = approval_changes.borrow_and_update();
+                approvals_dirty = true;
+            }
+
+            if db_dirty || fallback_tick {
+                let current_sig = w.history.signature().ok();
+                if current_sig != Some(last_db_version) && newest_history_id(&w).await > last {
+                    for entry in history_lines_after(&w, last).await {
+                        last = entry.id;
+                        let data = serde_json::to_string(&entry).unwrap_or_else(|_| "null".into());
+                        if !send(event_json("entry", &data)).await {
+                            return;
+                        }
+                    }
+                }
+                if let Some(db_snap) = read_stream_db_snapshot(&w).await {
+                    last_db_version = db_snap.data_version;
+                    for (index, name, section) in [
+                        (0usize, "bots", &db_snap.bots),
+                        (1usize, "checkins", &db_snap.checkins),
+                        (2usize, "promises", &db_snap.promises),
+                        (3usize, "settings", &db_snap.settings),
+                        (5usize, "cards", &db_snap.cards),
+                    ] {
+                        if section.hash != sent[index] {
+                            sent[index] = section.hash;
+                            if !send(event_json(name, &section.json)).await {
+                                return;
+                            }
+                        }
                     }
                 }
             }
-            let Some(now) = read_stream_now(&w).await else {
-                continue;
-            };
-            for (index, (name, value)) in [
-                ("bots", &now.bots),
-                ("checkins", &now.checkins),
-                ("promises", &now.promises),
-                ("settings", &now.settings),
-                ("approvals", &now.approvals),
-                ("cards", &now.cards),
-            ]
-            .into_iter()
-            .enumerate()
-            {
-                let hash = hashed(value);
-                if hash != sent[index] {
-                    sent[index] = hash;
-                    if !send(event(name, value)).await {
+            if approvals_dirty || fallback_tick {
+                let (approvals, _) = approvals_section(&w.approvals);
+                if approvals.hash != sent[4] {
+                    sent[4] = approvals.hash;
+                    if !send(event_json("approvals", &approvals.json)).await {
                         return;
                     }
                 }
@@ -5149,5 +5391,200 @@ mod tests {
         assert_eq!(said[0]["code"], "person_reply");
         assert_eq!(said[0]["journal"], real_reply_id);
         assert_eq!(said[0]["text"], "Draft ready for review.");
+    }
+
+    #[test]
+    fn parent_bot_agents_query_uses_covering_index_and_caches_per_data_version() {
+        let (_scratch, history) = testing::journal(&["Alpha", "Beta"]);
+        let alpha = testing::id_of("Alpha");
+        let beta = testing::id_of("Beta");
+        {
+            let db = history.db().unwrap();
+            let plan: Vec<String> = db
+                .prepare(&format!("EXPLAIN QUERY PLAN {PARENT_BOT_AGENTS_SQL}"))
+                .unwrap()
+                .query_map([], |row| row.get::<_, String>(3))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap();
+            assert!(
+                plan.iter()
+                    .any(|step| step.contains("USING COVERING INDEX journal_parent_bot_agent")),
+                "expected covering index journal_parent_bot_agent, got {plan:?}"
+            );
+
+            // Non-helper launch bound to Alpha via parent_bot_id.
+            db.execute(
+                "INSERT INTO journal (launch_key,core_id,address,created_ms,agent,kind,state,text,at_ms,parent_bot_id)
+                 VALUES ('alpha-old','core','t1',10,'legacy-alpha','task','sent','hi',1000,?1)",
+                [&alpha],
+            )
+            .unwrap();
+            // Pure-helper launch sharing Alpha's suffix (must be excluded).
+            let alpha_agent = super::super::one(&db, &alpha).unwrap().unwrap().agent_name;
+            let suffix = super::super::suffix(&alpha_agent);
+            let helper_agent = format!("helper-{suffix}");
+            let helper_id: i64 = db
+                .query_row(
+                    "INSERT INTO journal (launch_key,core_id,address,created_ms,agent,kind,state,text,at_ms,parent_bot_id)
+                     VALUES ('alpha-helper','core','t2',20,?1,'task','sent','work',2000,?2) RETURNING id",
+                    params![&helper_agent, &alpha],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            db.execute(
+                "INSERT INTO helpers (launch,parent_key,name,difficulty,template,model)
+                 VALUES (?1,'alpha-old','helper','easy','codex','gpt-5')",
+                [helper_id],
+            )
+            .unwrap();
+            // Mixed agent (both a helper launch and a non-helper launch) sharing Beta's suffix (must be kept for Beta).
+            let beta_agent = super::super::one(&db, &beta).unwrap().unwrap().agent_name;
+            let beta_suffix = super::super::suffix(&beta_agent);
+            let mixed_agent = format!("mixed-{beta_suffix}");
+            let mixed_helper_id: i64 = db
+                .query_row(
+                    "INSERT INTO journal (launch_key,core_id,address,created_ms,agent,kind,state,text,at_ms)
+                     VALUES ('beta-helper','core','t3',30,?1,'task','sent','h',3000) RETURNING id",
+                    [&mixed_agent],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            db.execute(
+                "INSERT INTO helpers (launch,parent_key,name,difficulty,template,model)
+                 VALUES (?1,'alpha-old','mixed','easy','codex','gpt-5')",
+                [mixed_helper_id],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO journal (launch_key,core_id,address,created_ms,agent,kind,state,text,at_ms)
+                 VALUES ('beta-real','core','t4',40,?1,'task','sent','real',4000)",
+                [&mixed_agent],
+            )
+            .unwrap();
+        }
+
+        let sig1 = history.signature().unwrap();
+        let db = history.reader().unwrap();
+        let bots = super::super::all(&db).unwrap();
+        let cached1 = agents_by_bot_cached(&db, &bots, history.bots_cache(), sig1).unwrap();
+        assert!(cached1[&alpha].contains(&"legacy-alpha".to_owned()));
+        assert!(!cached1[&alpha].iter().any(|a| a.starts_with("helper-")));
+        assert!(cached1[&beta].iter().any(|a| a.starts_with("mixed-")));
+        let cached1_again = agents_by_bot_cached(&db, &bots, history.bots_cache(), sig1).unwrap();
+        assert!(Arc::ptr_eq(&cached1, &cached1_again), "same data_version must reuse Arc");
+        drop(db);
+
+        // Mutating the DB advances PRAGMA data_version and invalidates the cache.
+        {
+            let db = history.db().unwrap();
+            db.execute(
+                "INSERT INTO journal (launch_key,core_id,address,created_ms,agent,kind,state,text,at_ms,parent_bot_id)
+                 VALUES ('alpha-new','core','t5',50,'renamed-alpha','task','sent','hi2',5000,?1)",
+                [&alpha],
+            )
+            .unwrap();
+        }
+        let sig2 = history.signature().unwrap();
+        assert_ne!(sig1, sig2);
+        let db = history.reader().unwrap();
+        let cached2 = agents_by_bot_cached(&db, &bots, history.bots_cache(), sig2).unwrap();
+        assert!(!Arc::ptr_eq(&cached1, &cached2));
+        assert!(cached2[&alpha].contains(&"renamed-alpha".to_owned()));
+    }
+
+    #[tokio::test]
+    async fn bots_events_shares_cached_snapshot_and_invalidates_on_db_and_approval_change() {
+        use futures_util::StreamExt;
+        use std::sync::atomic::Ordering;
+        use tokio::time::timeout;
+
+        let (scratch, history) = testing::journal(&["Jarvis"]);
+        let jarvis = testing::id_of("Jarvis");
+        let workspace = crate::steer_turn_tests::test_workspace(
+            scratch.path().join("core.sock"),
+            history.clone(),
+        );
+
+        let mut s1 = events(State(workspace.clone()), Query(Resume { after: None }))
+            .await
+            .into_body()
+            .into_data_stream();
+        let mut s2 = events(State(workspace.clone()), Query(Resume { after: None }))
+            .await
+            .into_body()
+            .into_data_stream();
+
+        for stream in [&mut s1, &mut s2] {
+            let first = timeout(Duration::from_secs(3), stream.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            let text = String::from_utf8_lossy(&first);
+            assert!(text.contains("event: snapshot"), "{text}");
+            let data = text.lines().find_map(|l| l.strip_prefix("data: ")).unwrap();
+            let parsed: Value = serde_json::from_str(data).unwrap();
+            assert!(parsed["bots"].is_array());
+            assert!(parsed["approvals"].is_array());
+        }
+        assert_eq!(
+            history.bots_cache().fleet_recomputes.load(Ordering::Relaxed),
+            1,
+            "two SSE clients on the same data_version must share a single fleet snapshot recompute"
+        );
+
+        // Approval-only change wakes both streams immediately without recomputing the SQLite fleet snapshot.
+        let _hold = workspace
+            .approvals
+            .push_test_pending(777, "jarvis-1", "Bash", r#"{"command":"pwd"}"#);
+        for stream in [&mut s1, &mut s2] {
+            let chunk = timeout(Duration::from_secs(2), stream.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            let text = String::from_utf8_lossy(&chunk);
+            assert!(text.contains("event: approvals"), "{text}");
+            assert!(text.contains("777"), "{text}");
+        }
+        assert_eq!(
+            history.bots_cache().fleet_recomputes.load(Ordering::Relaxed),
+            1,
+            "approval-only change must not recompute SQLite fleet snapshot"
+        );
+
+        // DB change invalidates cache once across both streams and pushes fresh data immediately.
+        {
+            let db = history.db().unwrap();
+            db.execute(
+                "INSERT INTO bot_history (bot,kind,text,at_ms,unread,notify) VALUES (?1,'notice','Fresh update',9999,1,1)",
+                [&jarvis],
+            )
+            .unwrap();
+        }
+        for stream in [&mut s1, &mut s2] {
+            let mut saw_bots = false;
+            for _ in 0..4 {
+                let chunk = timeout(Duration::from_secs(3), stream.next())
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .unwrap();
+                let text = String::from_utf8_lossy(&chunk);
+                if text.contains("event: bots") {
+                    assert!(text.contains("Fresh update"), "{text}");
+                    saw_bots = true;
+                    break;
+                }
+            }
+            assert!(saw_bots, "expected updated bots event after DB write");
+        }
+        assert_eq!(
+            history.bots_cache().fleet_recomputes.load(Ordering::Relaxed),
+            2,
+            "both SSE clients must share the single post-invalidation fleet snapshot recompute"
+        );
+        workspace.approvals.clear_test_pending(777);
     }
 }

@@ -668,11 +668,122 @@ fn workspace_router(workspace: Workspace) -> Router {
         .route("/api/agents/{id}/{created}/end", post(end))
         .route("/api/agents/{id}/{created}/end-if-idle", post(end_if_idle))
         .layer(DefaultBodyLimit::max(128 * 1024))
+        .layer(middleware::from_fn(compress_json_response))
         .layer(middleware::from_fn_with_state(
             workspace.clone(),
             local_browser,
         ))
         .with_state(workspace)
+}
+
+const GZIP_MIN_BYTES: usize = 1024;
+const GZIP_MAX_BODY_BYTES: usize = 32 * 1024 * 1024;
+
+fn accepts_gzip(headers: &axum::http::HeaderMap) -> bool {
+    headers
+        .get_all(header::ACCEPT_ENCODING)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|s| s.split(','))
+        .any(|token| {
+            let mut parts = token.split(';').map(str::trim);
+            let Some(encoding) = parts.next() else {
+                return false;
+            };
+            if !encoding.eq_ignore_ascii_case("gzip") {
+                return false;
+            }
+            !parts.any(|param| {
+                param
+                    .strip_prefix("q=")
+                    .or_else(|| param.strip_prefix("Q="))
+                    .and_then(|q| q.trim().parse::<f32>().ok())
+                    .is_some_and(|q| q <= 0.0)
+            })
+        })
+}
+
+fn is_compressible_content_type(headers: &axum::http::HeaderMap) -> bool {
+    let Some(ct) = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+    else {
+        return false;
+    };
+    let mime = ct.split(';').next().unwrap_or("").trim();
+    if mime.eq_ignore_ascii_case("text/event-stream") {
+        return false;
+    }
+    mime.eq_ignore_ascii_case("application/json")
+        || mime.eq_ignore_ascii_case("text/plain")
+        || mime.eq_ignore_ascii_case("text/css")
+        || mime.eq_ignore_ascii_case("text/javascript")
+        || mime.eq_ignore_ascii_case("application/javascript")
+        || mime.eq_ignore_ascii_case("text/html")
+}
+
+/// Gzip-compresses large JSON/text responses when the client sends `Accept-Encoding: gzip`.
+/// Never buffers or compresses `text/event-stream` (SSE) or already-encoded responses.
+async fn compress_json_response(request: Request, next: Next) -> Response {
+    let is_head = request.method() == axum::http::Method::HEAD;
+    let client_accepts_gzip = !is_head && accepts_gzip(request.headers());
+    let response = next.run(request).await;
+    if !client_accepts_gzip
+        || response.headers().contains_key(header::CONTENT_ENCODING)
+        || !is_compressible_content_type(response.headers())
+    {
+        return response;
+    }
+    if let Some(len) = response
+        .headers()
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse::<usize>().ok())
+        && (len < GZIP_MIN_BYTES || len > GZIP_MAX_BODY_BYTES)
+    {
+        return response;
+    }
+    let (mut parts, body) = response.into_parts();
+    let Ok(bytes) = axum::body::to_bytes(body, GZIP_MAX_BODY_BYTES).await else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+    if bytes.len() < GZIP_MIN_BYTES {
+        return Response::from_parts(parts, axum::body::Body::from(bytes));
+    }
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    if std::io::Write::write_all(&mut encoder, &bytes).is_err() {
+        return Response::from_parts(parts, axum::body::Body::from(bytes));
+    }
+    let Ok(compressed) = encoder.finish() else {
+        return Response::from_parts(parts, axum::body::Body::from(bytes));
+    };
+    if compressed.len() >= bytes.len() {
+        return Response::from_parts(parts, axum::body::Body::from(bytes));
+    }
+    parts.headers.insert(
+        header::CONTENT_ENCODING,
+        axum::http::HeaderValue::from_static("gzip"),
+    );
+    parts.headers.insert(
+        header::CONTENT_LENGTH,
+        axum::http::HeaderValue::from(compressed.len()),
+    );
+    let has_vary_ae = parts
+        .headers
+        .get_all(header::VARY)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .any(|v| {
+            v.split(',')
+                .any(|tok| tok.trim().eq_ignore_ascii_case("accept-encoding"))
+        });
+    if !has_vary_ae {
+        parts.headers.append(
+            header::VARY,
+            axum::http::HeaderValue::from_static("accept-encoding"),
+        );
+    }
+    Response::from_parts(parts, axum::body::Body::from(compressed))
 }
 
 #[derive(Deserialize)]

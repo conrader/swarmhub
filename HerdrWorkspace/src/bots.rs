@@ -55,7 +55,7 @@ pub(crate) mod turn_guard;
 pub(crate) use cli::Ask;
 pub(crate) use desk::{answer, ended_at_prompt, session_ended, start_serving, stopped_agent};
 pub(crate) use plans::rezone as rezone_plans;
-pub(crate) use routes::routes;
+pub(crate) use routes::{BotsCache, routes};
 
 /// How an agent's shell reaches the commands: the workspace's own program, so an agent started by another
 /// build of it still talks to this one.

@@ -81,9 +81,31 @@ async fn follow(
     })?;
     let hello = w.core.identify().await?;
     let agent = w.core.agent(&address, created).await?;
-    // The same bookkeeping `/api/workspace` does, for a reader that only follows this stream.
-    w.history.recover_launch(&hello.core.id, &agent)?;
-    w.history.link_profile(&hello.core.id, &agent)?;
+    // Fast read-only check via `reader()`: when the launch is already recovered and linked
+    // (the 99.9% hot path), skip the global SQLite writer mutex completely. If recovery or
+    // linking is actually needed, run it in the background so SSE headers flush immediately.
+    let (needs_recover, needs_link) = {
+        let history = w.history.clone();
+        let core_id = hello.core.id.clone();
+        let agent_check = agent.clone();
+        tokio::task::spawn_blocking(move || history.launch_bookkeeping_needed(&core_id, &agent_check))
+            .await
+            .map_err(|_| StoreError)??
+    };
+    if needs_recover || needs_link {
+        let history = w.history.clone();
+        let core_id = hello.core.id.clone();
+        let agent_fix = agent.clone();
+        tokio::task::spawn_blocking(move || {
+            if needs_recover {
+                let _ = history.recover_launch(&core_id, &agent_fix);
+            }
+            if needs_link {
+                let _ = history.link_profile(&core_id, &agent_fix);
+            }
+            history.notify_changed();
+        });
+    }
     let (queue, events) = mpsc::channel(QUEUE);
     let stream = Stream {
         core_events: hello.supports("events.subscribe"),
@@ -618,6 +640,67 @@ mod tests {
         assert_eq!(
             draft_change(&draft("a", "One"), &None),
             Some(("draft", Value::Null))
+        );
+    }
+
+    #[test]
+    fn launch_bookkeeping_fast_path_skips_writer_lock_and_detects_missing_recovery() {
+        let scratch = tempfile::tempdir().unwrap();
+        let history = crate::history::History::open_at(&scratch.path().join("workspace")).unwrap();
+        let make_terminal = |key: &str, address: &str, created_ms: u64| -> core::Terminal {
+            serde_json::from_value(json!({
+                "address": address,
+                "created_ms": created_ms,
+                "name": "alpha",
+                "state": "live",
+                "template": "codex-default",
+                "labels": { "swarmhub.launch": key }
+            }))
+            .unwrap()
+        };
+
+        // Case 1: Already recovered and profile-linked launch.
+        {
+            let db = history.db().unwrap();
+            db.execute(
+                "INSERT INTO journal (launch_key,core_id,address,created_ms,agent,kind,state,text,at_ms,launch_template)
+                 VALUES ('lk-ready','core-1','t-ready',100,'alpha','task','sent','hi',1000,'codex-default')",
+                [],
+            )
+            .unwrap();
+        }
+        let ready = make_terminal("lk-ready", "t-ready", 100);
+        // Hold the global SQLite writer mutex: the read-only fast path must NOT deadlock or block!
+        let _writer_guard = history.db().unwrap();
+        assert_eq!(
+            history.launch_bookkeeping_needed("core-1", &ready).unwrap(),
+            (false, false),
+            "already-recovered and linked launch must skip writer mutex completely"
+        );
+        drop(_writer_guard);
+
+        // Case 2: Unconfirmed launch missing address/created_ms and launch_template.
+        {
+            let db = history.db().unwrap();
+            db.execute(
+                "INSERT INTO journal (launch_key,core_id,agent,kind,state,text,at_ms)
+                 VALUES ('lk-unconfirmed','core-1','alpha','task','unconfirmed','hi',2000)",
+                [],
+            )
+            .unwrap();
+        }
+        let unconfirmed = make_terminal("lk-unconfirmed", "t-new", 200);
+        assert_eq!(
+            history.launch_bookkeeping_needed("core-1", &unconfirmed).unwrap(),
+            (true, true),
+            "unconfirmed launch with template must trigger background recovery and profile linking"
+        );
+        history.recover_launch("core-1", &unconfirmed).unwrap();
+        history.link_profile("core-1", &unconfirmed).unwrap();
+        assert_eq!(
+            history.launch_bookkeeping_needed("core-1", &unconfirmed).unwrap(),
+            (false, false),
+            "once recovered and linked, subsequent SSE connects must hit the fast path"
         );
     }
 }
