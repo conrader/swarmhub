@@ -2782,8 +2782,15 @@ fn implicit_reply_task(
             .query_row(
                 "SELECT t.id, t.task_origin,
                         EXISTS(SELECT 1 FROM bot_outbox o WHERE o.task = t.id),
-                        EXISTS(SELECT 1 FROM journal_reply_links rl WHERE rl.task_id = t.id)
-                          OR EXISTS(SELECT 1 FROM task_reply_receipts tr WHERE tr.task = t.id)
+                        EXISTS(SELECT 1 FROM task_reply_receipts tr WHERE tr.task = t.id)
+                          OR EXISTS(
+                              SELECT 1 FROM journal_reply_links rl
+                              JOIN journal r ON r.id = rl.reply_id
+                              WHERE rl.task_id = t.id
+                                AND r.kind = 'reply' AND r.state = 'received'
+                                AND trim(coalesce(r.text, '')) != ''
+                                AND r.detail IN ('Codex', 'Claude Code', 'Antigravity CLI', 'OpenCode', 'Agent', 'Gemini CLI')
+                          )
                  FROM journal t
                  WHERE t.core_id = ?1 AND t.address = ?2 AND t.created_ms = ?3
                    AND t.kind = 'task' AND t.state != 'not_sent' AND t.id < ?4
@@ -2798,48 +2805,50 @@ fn implicit_reply_task(
             )
             .optional()?;
         let latest_non_steer_id = latest_non_steer.as_ref().map(|(id, _, _, _)| *id).unwrap_or(0);
-        let fresh_steer: Option<i64> = db
+        let latest_steer: Option<(i64, bool)> = db
             .query_row(
-                "SELECT t.id
+                "SELECT t.id,
+                        NOT EXISTS (SELECT 1 FROM journal_reply_links rl WHERE rl.task_id = t.id)
+                          AND NOT EXISTS (SELECT 1 FROM task_reply_receipts tr WHERE tr.task = t.id)
+                          AND NOT EXISTS (
+                              SELECT 1 FROM journal r
+                              WHERE r.reply_for = ?6
+                                AND r.kind = 'reply' AND r.state = 'received'
+                                AND r.id > t.id AND r.id < ?5
+                                AND coalesce(r.detail, '') NOT IN (
+                                    'fast_desk', 'quota_choice',
+                                    'whatsapp_draft', 'telegram_draft', 'line_draft', 'wechat_draft', 'messenger_draft',
+                                    'Email draft', 'Memory suggestion', 'Routine proposal', 'Skill proposal'
+                                )
+                          )
                  FROM journal t
                  WHERE t.core_id = ?1 AND t.address = ?2 AND t.created_ms = ?3
                    AND t.kind = 'task' AND t.state != 'not_sent'
                    AND t.detail = 'steer'
                    AND t.id > ?4 AND t.id < ?5
                    AND NOT EXISTS (SELECT 1 FROM person_pending p WHERE p.task=t.id AND p.state!='delivered')
-                   AND NOT EXISTS (SELECT 1 FROM journal_reply_links rl WHERE rl.task_id = t.id)
-                   AND NOT EXISTS (SELECT 1 FROM task_reply_receipts tr WHERE tr.task = t.id)
-                   AND NOT EXISTS (
-                       SELECT 1 FROM journal r
-                       WHERE r.reply_for = ?6
-                         AND r.kind = 'reply' AND r.state = 'received'
-                         AND r.id > t.id AND r.id < ?5
-                         AND coalesce(r.detail, '') NOT IN (
-                             'fast_desk', 'quota_choice',
-                             'whatsapp_draft', 'telegram_draft', 'line_draft', 'wechat_draft', 'messenger_draft',
-                             'Email draft', 'Memory suggestion', 'Routine proposal', 'Skill proposal'
-                         )
-                   )
                  ORDER BY t.id DESC LIMIT 1",
                 params![core_id, addr, created, latest_non_steer_id, reply_id, launch_key],
-                |row| row.get(0),
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()?;
-        if let Some((task_id, origin, in_outbox, already_linked)) = latest_non_steer {
+        if let Some((task_id, origin, in_outbox, already_answered)) = latest_non_steer {
             let is_user = origin.as_deref() == Some("user")
                 || (origin.is_none() && !in_outbox);
             if is_user {
-                if (already_linked || origin.is_none()) && let Some(steer_id) = fresh_steer {
-                    return Ok(Some(steer_id));
+                if already_answered || origin.is_none() {
+                    if let Some((steer_id, steer_is_fresh)) = latest_steer {
+                        return Ok(steer_is_fresh.then_some(steer_id));
+                    }
                 }
                 return Ok(Some(task_id));
             }
-            if let Some(steer_id) = fresh_steer {
+            if let Some((steer_id, true)) = latest_steer {
                 return Ok(Some(steer_id));
             }
             return Ok(None);
         }
-        if let Some(steer_id) = fresh_steer {
+        if let Some((steer_id, true)) = latest_steer {
             return Ok(Some(steer_id));
         }
     }
@@ -5610,6 +5619,28 @@ mod tests {
             .unwrap();
         assert_eq!(sa_reply_to, Some(s_after));
 
+        // 3b. A subsequent unsolicited reply after the answered standalone steer must remain
+        // unlinked rather than falling back to the older answered user task T0.
+        assert!(publish_reply(history.file(), &key, "Codex", "Unsolicited note.", Some("codex:sa2")).unwrap());
+        let db = history.db().unwrap();
+        let (sa2_id, sa2_reply_to): (i64, Option<i64>) = db
+            .query_row(
+                "SELECT id, reply_to_id FROM journal WHERE event_key='codex:sa2'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(sa2_reply_to, None);
+        let sa2_links: i64 = db
+            .query_row(
+                "SELECT COUNT(*) FROM journal_reply_links WHERE reply_id=?1",
+                [sa2_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(sa2_links, 0);
+        drop(db);
+
         // 4. Explicit [reply-to:ID] overrides implicit attribution cleanly.
         let MessageAdmission::New(t1, _) = history
             .start_message("core", &agent, "First question", None, false, &[], None)
@@ -5651,5 +5682,82 @@ mod tests {
         let remaining = unanswered_user_questions(&db, &key).unwrap();
         assert_eq!(remaining.len(), 1);
         assert_eq!(remaining[0].id, t2);
+    }
+
+    #[tokio::test]
+    async fn steer_after_non_final_progress_reply_preserves_user_task_receipt() {
+        let dir = tempfile::tempdir().unwrap();
+        let history = History::open_at(&dir.path().join("journal.db")).unwrap();
+        let (launch, key) = history
+            .start_launch("core", "backlot", "Boot", None, "{}", "")
+            .unwrap()
+            .unwrap();
+        let agent: Terminal = serde_json::from_value(serde_json::json!({
+            "state": "live", "address": "t895", "created_ms": 100, "name": "backlot"
+        }))
+        .unwrap();
+        history.finish(launch, State::Sent, None, Some(&agent)).unwrap();
+
+        // Active user task T1.
+        let MessageAdmission::New(t1, _) = history
+            .start_message("core", &agent, "Run full verification", None, false, &[], None)
+            .await
+            .unwrap()
+            .unwrap()
+        else {
+            panic!("expected T1");
+        };
+        history.set_active_task_from_journal(&key, t1).unwrap();
+        history.finish(t1, State::Sent, None, None).unwrap();
+
+        // Non-final progress reply (final_answer=false) links in journal_reply_links
+        // but does NOT write a task_reply_receipts row.
+        assert!(publish_reply(history.file(), &key, "Progress", "Running checks...", Some("prog:1")).unwrap());
+        {
+            let db = history.db().unwrap();
+            let prog_id: i64 = db
+                .query_row("SELECT id FROM journal WHERE event_key='prog:1'", [], |r| r.get(0))
+                .unwrap();
+            let prog_links: i64 = db
+                .query_row(
+                    "SELECT COUNT(*) FROM journal_reply_links WHERE reply_id=?1 AND task_id=?2",
+                    params![prog_id, t1],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(prog_links, 1);
+            let receipts_before: i64 = db
+                .query_row("SELECT COUNT(*) FROM task_reply_receipts WHERE task=?1", [t1], |r| r.get(0))
+                .unwrap();
+            assert_eq!(receipts_before, 0);
+        }
+
+        // Mid-turn steer S1 arrives and session_active_task is cleared before the final reply.
+        let s1 = insert_steer_row(&history.db().unwrap(), "core", &agent, "Also check release build");
+        history
+            .db()
+            .unwrap()
+            .execute("DELETE FROM session_active_task WHERE launch_key=?1", [&key])
+            .unwrap();
+
+        // Final reply R1 (final_answer=true) must still link to T1 and write task_reply_receipts(T1, R1).
+        assert!(publish_reply(history.file(), &key, "Codex", "Verification passed.", Some("codex:r1")).unwrap());
+        let db = history.db().unwrap();
+        let (r1_id, r1_reply_to): (i64, Option<i64>) = db
+            .query_row(
+                "SELECT id, reply_to_id FROM journal WHERE event_key='codex:r1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(r1_reply_to, Some(t1));
+        let receipt_reply: i64 = db
+            .query_row("SELECT reply FROM task_reply_receipts WHERE task=?1", [t1], |r| r.get(0))
+            .unwrap();
+        assert_eq!(receipt_reply, r1_id);
+        let steer_links: i64 = db
+            .query_row("SELECT COUNT(*) FROM journal_reply_links WHERE task_id=?1", [s1], |r| r.get(0))
+            .unwrap();
+        assert_eq!(steer_links, 0);
     }
 }
