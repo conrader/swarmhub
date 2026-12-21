@@ -7340,6 +7340,84 @@ Started the background server.\n\
     }
 
     #[tokio::test]
+    async fn quota_fallback_continue_follows_the_exhausted_managed_account_on_the_next_turn() {
+        use super::super::quota_fallback;
+        use serde_json::json;
+        use std::sync::{Arc, Mutex};
+
+        let (scratch, history) = testing::journal(&["Chief", "Alpha"]);
+        let primary = testing::session(&history, "Alpha", "t813");
+        let account = "swarmhub-agy-123456abcdef";
+        let chief = testing::bot(&history, "Chief");
+        let model = "gemini-4-neon-high";
+        history.db().unwrap().execute("UPDATE bots SET template=?1,model=?2 WHERE id='alpha-id'",
+            params![account, model]).unwrap();
+        let bot = testing::bot(&history, "Alpha");
+        let submit = |body| crate::bot_messages::admit(&history, &bot.id,
+            serde_json::from_value(body).unwrap(), &[]).unwrap();
+        let ordinary = |id| submit(json!({"text":id,"client_message_id":id,"requested_template":account,"requested_model":model}));
+        let first = ordinary("Original");
+        {
+            let db = history.db().unwrap();
+            db.execute("UPDATE person_pending SET state='delivered' WHERE task=?1", [first]).unwrap();
+            db.execute("UPDATE journal SET state='sent',core_id='core',address='t813',created_ms=42 WHERE id=?1", [first]).unwrap();
+        }
+        let mut set = Settings::default();
+        set.fallback_models = vec![super::super::FallbackModel { template: "codex".into(), model: String::new() }];
+        let at = now();
+        let event = quota_fallback::quota_event(account, "RESOURCE_EXHAUSTED", at).unwrap();
+        testing::at(&history, at, &set, |ctx| quota_fallback::on_quota(ctx, &bot, Some(&primary), &event, "quota"));
+        let key = testing::session(&history, "Alpha", "t820");
+        let terminals = Arc::new(Mutex::new(vec![json!({
+            "address":"t820","created_ms":42,"name":bot.agent_name,"state":"live","template":"codex",
+            "status":{"state":"idle"},"labels":{"swarmhub.workspace":"agent","swarmhub.launch":key}
+        })]));
+        let socket = scratch.path().join("quota-next.sock");
+        let sends = Arc::new(Mutex::new(Vec::new()));
+        let killed = Arc::new(Mutex::new(Vec::new()));
+        let server = spawn_mock_error_core(socket.clone(), terminals, killed.clone(), sends.clone());
+        let w = test_workspace(&history, socket);
+        let replay = ready_outbox(&history.db().unwrap()).remove(0);
+        assert!(matches!(deliver(&w, &replay).await, Outcome::Typed));
+        let card = quota_fallback::active(&history.db().unwrap(), &bot.id).unwrap().card_reply.unwrap();
+        submit(json!({"text":"Continue on fallback","client_message_id":"click",
+            "reply_to":{"core":"core","id":card}}));
+        crate::history::publish_reply(history.file(), &key, "Codex", "Done", Some("codex:done")).unwrap();
+        assert!(history.db().unwrap().query_row(
+            "SELECT EXISTS(SELECT 1 FROM journal_reply_links l JOIN task_reply_receipts r
+             ON r.task=l.task_id AND r.reply=l.reply_id WHERE l.task_id=?1)", [first], |r| r.get::<_,bool>(0),
+        ).unwrap());
+
+        // The fleet switches to stock while the desktop still pins the old account.
+        let edit = super::super::admin::BotSettingsEdit {
+            template: Some("swarmhub-antigravity".into()), model: Some(model.into()), ..Default::default()
+        };
+        testing::at(&history, at+60_000, &set, |ctx|
+            super::super::admin::settings_set(ctx, Some(&chief), "Alpha", edit, &[])).unwrap();
+        let updated_bot = testing::bot(&history, "Alpha");
+        assert_eq!(updated_bot.template, "swarmhub-antigravity");
+        assert_eq!(
+            quota_fallback::launch_as(&history.db().unwrap(), &updated_bot).template,
+            "codex"
+        );
+        let next = ordinary("Next");
+        let head = crate::History::pending_person_messages(&history.db().unwrap()).unwrap().remove(0);
+        assert_eq!(head.task, next);
+        assert!(deliver_person(&w, &head).await);
+        assert!(killed.lock().unwrap().is_empty());
+        assert_eq!(sends.lock().unwrap().len(), 2);
+        assert!(sends.lock().unwrap()[1].to_string().contains("Next"));
+        // A direct template selection still ends the fallback immediately.
+        let direct = super::super::admin::BotSettingsEdit {
+            template: Some("claude".into()), ..Default::default()
+        };
+        testing::at(&history, at+61_000, &set, |ctx|
+            super::super::admin::settings_set(ctx, None, "Alpha", direct, &[])).unwrap();
+        assert!(quota_fallback::active(&history.db().unwrap(), &bot.id).is_none());
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn quota_fallback_continue_delivers_independent_pin_before_ordinary_message() {
         use super::super::quota_fallback;
         use serde_json::json;

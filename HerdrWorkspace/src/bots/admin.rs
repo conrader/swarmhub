@@ -466,7 +466,7 @@ pub(crate) fn settings_set(
             fallback: edit.fallback,
             ..Registration::default()
         };
-        match super::routes::save(ctx, &wanted)? {
+        match super::routes::save_as(ctx, &wanted, actor)? {
             Ok(saved) => saved,
             Err(refused) => return Ok(Err(refused.to_string())),
         }

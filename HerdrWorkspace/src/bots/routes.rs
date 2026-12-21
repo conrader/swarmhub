@@ -804,6 +804,12 @@ async fn set_fleet_note(State(w): State<Workspace>, bytes: Bytes) -> Response {
 
 /// Saves a bot and ends what the change ends.
 pub(super) fn save(ctx: &super::Ctx<'_>, wanted: &Registration) -> rusqlite::Result<Result<Bot, Refused>> {
+    save_as(ctx, wanted, None)
+}
+
+pub(super) fn save_as(
+    ctx: &super::Ctx<'_>, wanted: &Registration, actor: Option<&Bot>,
+) -> rusqlite::Result<Result<Bot, Refused>> {
     if let Some(template) = wanted.template.as_deref()
         && !crate::ai_accounts::template_registered(ctx.db, template.trim())?
     {
@@ -814,8 +820,8 @@ pub(super) fn save(ctx: &super::Ctx<'_>, wanted: &Registration) -> rusqlite::Res
     let browser = super::browser::holder_id(ctx)?;
     Ok(match super::register(ctx.db, wanted, ctx.now)? {
         Ok((bot, change)) => {
-            if before.as_ref().is_some_and(|old| old.template != bot.template) {
-                super::quota_fallback::clear_active_for_template_change(ctx.db, &bot.id)?;
+            if let Some(old) = &before && old.template != bot.template {
+                super::quota_fallback::template_changed(ctx, old, &bot, actor)?;
             }
             // A new main bot has the browser when nobody was given it.
             super::browser::moved(ctx, browser.as_deref())?;
