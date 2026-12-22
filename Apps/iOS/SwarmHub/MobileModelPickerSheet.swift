@@ -92,7 +92,7 @@ enum MobileModelChoice {
                     merged[index].supportedEfforts = item.supportedEfforts
                     merged[index].defaultEffort = item.defaultEffort
                 }
-                if (merged[index].label ?? "").isEmpty, let label = item.label, !label.isEmpty {
+                if let label = item.label, !label.isEmpty {
                     merged[index].label = label
                 }
             } else {

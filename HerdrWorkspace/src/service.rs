@@ -181,17 +181,18 @@ fn retired(program: &Program) -> bool {
     program.id == "gemini"
 }
 
-/// The model list a fresh install starts with (`runtime-catalog.json`, which the person may edit): Codex is asked
-/// for its own models; Claude Code has no way to ask, so its model names are listed. Gemini CLI's are its own
-/// short names for "the current one of this kind", so the list does not go stale with each model.
+/// The model list a fresh install starts with (`runtime-catalog.json`, which the person may edit): Codex, Claude Code,
+/// Antigravity, and OpenCode are asked for their live models; Claude Code also keeps its standard aliases as fallback
+/// presets. Gemini CLI's are its own short names for "the current one of this kind".
 pub(crate) const STARTER_CATALOG: &str = r#"{
   "swarmhub-claude": {
     "harness": "Claude Code",
     "provider": "Anthropic",
+    "discover_models": true,
     "models": [
-      {"id": "sonnet", "label": "Sonnet 5.5", "provider": "Anthropic"},
+      {"id": "opus", "label": "Opus 5.6", "provider": "Anthropic"},
+      {"id": "sonnet", "label": "Sonnet 5.6", "provider": "Anthropic"},
       {"id": "fable", "label": "Fable 5.2", "provider": "Anthropic"},
-      {"id": "opus", "label": "Opus 5.5", "provider": "Anthropic"},
       {"id": "haiku", "label": "Haiku 5.5", "provider": "Anthropic"}
     ]
   },

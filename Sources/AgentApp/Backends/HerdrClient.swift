@@ -23,7 +23,7 @@ struct HerdrClient: Sendable {
         /// A model the template offers by name (the bridge's `runtime-catalog.json`).
         struct Model: Decodable, Sendable, Equatable {
             let id: String
-            let label: String?
+            var label: String?
             var supportedEfforts: [String]? = nil
             var defaultEffort: String? = nil
         }
@@ -766,9 +766,12 @@ struct HerdrClient: Sendable {
         if template.discoverModels == true {
             struct Listed: Decodable { let models: [Template.Model] }
             let listed: Listed = try await post("/api/runtime-models/\(template.name)", [:])
-            // Preserve preset labels and order, but use the installed CLI's current effort metadata.
+            // Keep preset order, but prefer the installed CLI's live labels and effort metadata.
             for model in listed.models {
                 if let index = found.firstIndex(where: { $0.id == model.id }) {
+                    if let label = model.label, !label.isEmpty {
+                        found[index].label = label
+                    }
                     if model.supportedEfforts != nil || model.defaultEffort != nil {
                         found[index].supportedEfforts = model.supportedEfforts
                         found[index].defaultEffort = model.defaultEffort

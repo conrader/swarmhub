@@ -300,7 +300,13 @@ struct Entry {
     discovered_efforts: BTreeMap<String, EffortOptions>,
     model_transport: Option<ModelTransport>,
     #[serde(default)]
-    discover_models: bool,
+    discover_models: Option<bool>,
+}
+
+impl Entry {
+    pub(crate) fn discovers_models(&self, agent: ModelAgent) -> bool {
+        self.discover_models.unwrap_or(matches!(agent, ModelAgent::Claude))
+    }
 }
 
 #[derive(Default)]

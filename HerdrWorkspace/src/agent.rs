@@ -39,6 +39,87 @@ struct ClaudeEvent {
     session_id: Option<String>,
 }
 
+const CLAUDE_MODELS_REQUEST: &str =
+    "{\"type\":\"control_request\",\"request_id\":\"models\",\"request\":{\"subtype\":\"initialize\"}}\n";
+const MAX_CLAUDE_MODELS_BYTES: usize = 512 * 1024;
+
+fn parse_claude_initialize_models(line: &str) -> Option<Vec<(String, String)>> {
+    let value: serde_json::Value = serde_json::from_str(line).ok()?;
+    if value.get("type")?.as_str()? != "control_response" {
+        return None;
+    }
+    let response = value.get("response")?;
+    if response.get("subtype")?.as_str()? != "success"
+        || response.get("request_id")?.as_str()? != "models"
+    {
+        return None;
+    }
+    let items = response.get("response")?.get("models")?.as_array()?;
+    let mut seen = std::collections::BTreeSet::new();
+    let mut models = Vec::new();
+    for item in items {
+        let Some(id) = item.get("value").and_then(serde_json::Value::as_str) else {
+            continue;
+        };
+        if id == "default" || !crate::runtimes::ModelAgent::Claude.accepts(id) {
+            continue;
+        }
+        let label = item
+            .get("displayName")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|label| !label.is_empty() && label.len() <= 160 && !label.chars().any(char::is_control))
+            .unwrap_or(id);
+        if seen.insert(id.to_owned()) {
+            models.push((id.to_owned(), label.to_owned()));
+        }
+    }
+    Some(models)
+}
+
+fn claude_models() -> Result<(), Box<dyn std::error::Error>> {
+    use std::io::{BufRead, BufReader, Read, Write};
+    if env::args_os().nth(2).is_some() {
+        return Err("Model discovery does not take arguments.".into());
+    }
+    let mut child = crate::service::agent_command("claude", "SWARMHUB_CLAUDE_BIN")
+        .args([
+            "--print",
+            "--input-format",
+            "stream-json",
+            "--output-format",
+            "stream-json",
+            "--verbose",
+            "--no-session-persistence",
+        ])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()?;
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(CLAUDE_MODELS_REQUEST.as_bytes());
+        let _ = stdin.flush();
+    }
+    let stdout = child.stdout.take().ok_or("Claude Code did not expose stdout.")?;
+    let mut reader = BufReader::new(stdout.take(MAX_CLAUDE_MODELS_BYTES as u64));
+    let mut line = String::new();
+    let mut found = None;
+    while reader.read_line(&mut line)? > 0 {
+        if let Some(models) = parse_claude_initialize_models(&line) {
+            found = Some(models);
+            break;
+        }
+        line.clear();
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    let models = found.ok_or("Claude Code did not return a model list.")?;
+    for (id, label) in models {
+        println!("{id}\t{label}");
+    }
+    Ok(())
+}
+
 pub fn run(command: &OsStr) -> Result<(), Box<dyn std::error::Error>> {
     match command.to_str() {
         Some("run-claude") => launch_claude(),
@@ -54,6 +135,7 @@ pub fn run(command: &OsStr) -> Result<(), Box<dyn std::error::Error>> {
             Ok(())
         }
         Some("antigravity-models") => crate::antigravity_agent::models(),
+        Some("claude-models") => claude_models(),
         Some("opencode-models") => crate::opencode_agent::models(),
         Some("codex-models") => crate::codex_agent::models(),
         Some("run-desktop") => crate::desktop::run(),

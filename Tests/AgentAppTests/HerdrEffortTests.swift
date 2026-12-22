@@ -17,6 +17,29 @@ private func effortBody(_ request: URLRequest) -> [String: Any] {
     return (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] ?? [:]
 }
 
+@Test func claudeDiscoveryRefreshesStalePresetLabelsForOpus56() async throws {
+    let (host, session) = MockHTTPProtocol.serve { request in
+        guard request.url?.path == "/api/runtime-models/swarmhub-claude", request.httpMethod == "POST" else { return (404, [:]) }
+        return (200, ["models": [
+            ["id": "opus", "label": "Opus 5.6", "provider": "Anthropic"],
+            ["id": "claude-opus-5-5", "label": "Opus 5.5", "provider": "Anthropic"],
+            ["id": "sonnet", "label": "Sonnet 5.6", "provider": "Anthropic"]
+        ]])
+    }
+    let client = HerdrClient(baseURL: try #require(URL(string: "http://\(host)")), token: "test", session: session)
+    let decoder = JSONDecoder()
+    decoder.keyDecodingStrategy = .convertFromSnakeCase
+    let template = try decoder.decode(HerdrClient.Template.self, from: Data(#"""
+    {"name":"swarmhub-claude","model_agent":"Claude Code","discover_models":true,"models":[
+        {"id":"sonnet","label":"Sonnet 5.5","provider":"Anthropic"},
+        {"id":"opus","label":"Opus 5.5","provider":"Anthropic"}]}
+    """#.utf8))
+    let models = try await client.models(for: template)
+    #expect(models.first(where: { $0.id == "opus" })?.label == "Opus 5.6")
+    #expect(models.first(where: { $0.id == "sonnet" })?.label == "Sonnet 5.6")
+    #expect(models.first(where: { $0.id == "claude-opus-5-5" })?.label == "Opus 5.5")
+}
+
 @Test func codexEffortFollowsLiveCatalogAndSelectedModel() async throws {
     let (host, session) = MockHTTPProtocol.serve { request in
         guard request.url?.path == "/api/runtime-models/personal", request.httpMethod == "POST" else { return (404, [:]) }

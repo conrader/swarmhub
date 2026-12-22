@@ -46,14 +46,18 @@ pub(crate) struct Probe<'a> {
 
 impl<'a> Probe<'a> {
     pub(super) fn for_template(catalog: &Catalog, template: &'a Template) -> Option<Self> {
-        if !valid_name(&template.name) || !catalog.entries.get(&template.name)?.discover_models {
+        if !valid_name(&template.name) {
             return None;
         }
-        let Some(ModelTarget::Builtin(agent @ (ModelAgent::OpenCode | ModelAgent::Codex | ModelAgent::Antigravity))) =
-            catalog.model_target(template)
+        let Some(ModelTarget::Builtin(
+            agent @ (ModelAgent::OpenCode | ModelAgent::Codex | ModelAgent::Antigravity | ModelAgent::Claude),
+        )) = catalog.model_target(template)
         else {
             return None;
         };
+        if !catalog.entries.get(&template.name)?.discovers_models(agent) {
+            return None;
+        }
         Self::literal(template, agent)
     }
 
@@ -117,7 +121,7 @@ pub(super) fn apply_cached_efforts(journal: &std::path::Path, entries: &mut BTre
     let Ok(state) = DISCOVERY.lock() else { return };
     for cached in state.cached.iter().filter(|c| c.key.journal == journal) {
         let Some(entry) = entries.get_mut(&cached.key.template) else { continue };
-        if !entry.discover_models { continue }
+        if entry.discover_models == Some(false) { continue }
         for model in &cached.models.models {
             if model.effort != EffortOptions::default() {
                 entry.discovered_efforts.insert(model.id.clone(), model.effort.clone());
@@ -127,6 +131,16 @@ pub(super) fn apply_cached_efforts(journal: &std::path::Path, entries: &mut BTre
             if let Some(options) = entry.discovered_efforts.get(&preset.id) {
                 preset.effort = options.clone();
             }
+            if let Some(label) = cached
+                .models
+                .models
+                .iter()
+                .find(|m| m.id == preset.id)
+                .and_then(|m| m.label.as_deref())
+                .filter(|label| !label.is_empty())
+            {
+                preset.label = label.to_owned();
+            }
         }
     }
 }
@@ -134,6 +148,7 @@ pub(super) fn apply_cached_efforts(journal: &std::path::Path, entries: &mut BTre
 fn failed(agent: ModelAgent) -> &'static str {
     match agent {
         ModelAgent::Antigravity => "Antigravity could not list models. Open agy on this Mac and check that you are signed in.",
+        ModelAgent::Claude => "Claude Code could not list models. Open claude on this Mac and check that you are signed in.",
         ModelAgent::Codex => {
             "Codex couldn't list models. Check its configuration on Herdr, or enter a model ID."
         }
@@ -160,7 +175,7 @@ async fn discover(
     if !catalog
         .entries
         .get(&template)
-        .is_some_and(|entry| entry.discover_models)
+        .is_some_and(|entry| entry.discover_models != Some(false))
     {
         return Err(DISABLED);
     }
@@ -301,15 +316,21 @@ fn parse(agent: ModelAgent, output: &str, truncated: bool) -> Option<Models> {
         });
     }
     let stdout = std::str::from_utf8(&bytes).ok()?;
-    if let ModelAgent::Antigravity = agent {
+    if matches!(agent, ModelAgent::Antigravity | ModelAgent::Claude) {
         let mut seen = BTreeSet::new();
         let mut models = Vec::new();
+        let provider = matches!(agent, ModelAgent::Claude).then(|| "Anthropic".to_owned());
         for line in stdout.lines().filter(|line| !line.is_empty()) {
-            let (id,label) = line.split_once('\t')?;
+            let (id, label) = line.split_once('\t')?;
             if label.is_empty() || label.len() > 160 || label.chars().any(char::is_control) { return None; }
             if !agent.accepts(id) { return None; }
             if seen.insert(id) && models.len() < MAX_MODELS {
-                models.push(Model { id: id.to_owned(), label: Some(label.to_owned()), provider: None, effort: Default::default() });
+                models.push(Model {
+                    id: id.to_owned(),
+                    label: Some(label.to_owned()),
+                    provider: provider.clone(),
+                    effort: Default::default(),
+                });
             }
         }
         return Some(Models { models, truncated: seen.len() > MAX_MODELS });
@@ -398,7 +419,7 @@ mod tests {
         template.name = "open".into();
         for command in [
             "opencode mini",
-            "/usr/bin/swarmhub-herdr run-claude",
+            "/usr/bin/swarmhub-herdr run-gemini",
             "/usr/bin/swarmhub-herdr run-opencode mini --model foo/bar",
             "OPENCODE_CONFIG=$HOME/test /usr/bin/swarmhub-herdr run-opencode mini",
             "~/bin/swarmhub-herdr run-opencode mini",
@@ -501,6 +522,66 @@ mod tests {
         assert!(patch.validate(&db, "main-id", None, Some("a"), &[]).unwrap().is_ok());
         fs::write(dir.path().join("runtime-catalog.json"), data).unwrap();
         assert!(Catalog::load(&dir.path().join("other")).supports_effort("fixture","b","persistent"));
+    }
+
+    #[test]
+    fn claude_discovery_defaults_on_refreshes_stale_labels_and_respects_opt_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let journal = dir.path().join("workspace.sqlite3");
+        fs::write(
+            dir.path().join("runtime-catalog.json"),
+            r#"{
+                "swarmhub-claude": {
+                    "harness": "Claude Code",
+                    "provider": "Anthropic",
+                    "models": [
+                        {"id": "opus", "label": "Opus 5.5", "provider": "Anthropic"},
+                        {"id": "sonnet", "label": "Sonnet 5.5", "provider": "Anthropic"}
+                    ]
+                },
+                "claude-static": {
+                    "harness": "Claude Code",
+                    "provider": "Anthropic",
+                    "discover_models": false
+                }
+            }"#,
+        )
+        .unwrap();
+        let catalog = Catalog::load(&journal);
+        let template = Template {
+            name: "swarmhub-claude".into(),
+            description: String::new(),
+            error: None,
+            command: "/usr/bin/swarmhub-herdr run-claude --workspace-approvals".into(),
+        };
+        let probe = Probe::for_template(&catalog, &template).unwrap();
+        assert!(matches!(probe.agent, ModelAgent::Claude));
+        let static_template = Template {
+            name: "claude-static".into(),
+            ..template.clone()
+        };
+        assert!(Probe::for_template(&catalog, &static_template).is_none());
+
+        let stdout = STANDARD.encode("opus\tOpus 5.6\nclaude-opus-5-5\tOpus 5.5\nsonnet\tSonnet 5.6\n");
+        let models = parse(ModelAgent::Claude, &stdout, false).unwrap();
+        assert_eq!(models.models.len(), 3);
+        assert_eq!(models.models[0].id, "opus");
+        assert_eq!(models.models[0].label.as_deref(), Some("Opus 5.6"));
+        assert_eq!(models.models[0].provider.as_deref(), Some("Anthropic"));
+        assert_eq!(models.models[1].id, "claude-opus-5-5");
+
+        DISCOVERY.lock().unwrap().remember(
+            ProbeKey {
+                journal: journal.canonicalize().unwrap_or_else(|_| journal.clone()),
+                core: "core".into(),
+                template: "swarmhub-claude".into(),
+                command: [2; 32],
+            },
+            models,
+        );
+        let refreshed = Catalog::load(&journal);
+        assert_eq!(refreshed.model_label("swarmhub-claude", "opus").as_deref(), Some("Opus 5.6"));
+        assert_eq!(refreshed.model_label("swarmhub-claude", "sonnet").as_deref(), Some("Sonnet 5.6"));
     }
 
     #[test]
