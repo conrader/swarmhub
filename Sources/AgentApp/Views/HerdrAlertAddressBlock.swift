@@ -28,20 +28,32 @@ struct HerdrAlertAddressBlock: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             if supported {
-                SettingBlock(title: "Alerts when SwarmHub is closed",
-                             detail: "The server posts a short line here when a bot finishes a goal, needs your answer or misses a check-in. Use an address only you read, such as an ntfy topic or a Slack incoming webhook: the bot's name and the start of its message are sent to it.") {
-                    VStack(alignment: .leading, spacing: 8) {
+                SettingsSectionCard(
+                    title: "Alerts when SwarmHub is closed",
+                    subtitle: "The server posts a short line here when a bot finishes a goal, needs your answer or misses a check-in. Use an address only you read, such as an ntfy topic or a Slack incoming webhook: the bot's name and the start of its message are sent to it."
+                ) {
+                    VStack(alignment: .leading, spacing: 10) {
                         TextField("https://ntfy.sh/your-topic", text: $address)
-                            .textFieldStyle(.roundedBorder).disabled(working)
-                            .accessibilityLabel("Alert address").accessibilityIdentifier("server.alertAddress")
+                            .textFieldStyle(.roundedBorder)
+                            .disabled(working)
+                            .accessibilityLabel("Alert address")
+                            .accessibilityIdentifier("server.alertAddress")
                         HStack(spacing: 10) {
-                            Button(address.trimmingCharacters(in: .whitespaces).isEmpty ? "Turn off" : "Save and send a test") { Task { await save() } }
+                            let turningOff = address.trimmingCharacters(in: .whitespaces).isEmpty
+                            Button(turningOff ? "Turn off" : "Save and send a test") { Task { await save() } }
+                                .buttonStyle(.appleSecondary)
+                                .controlSize(.small)
                                 .disabled(working || (address == saved && address.isEmpty))
-                            if !note.isEmpty { Text(note).font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true) }
+                            if !note.isEmpty {
+                                Text(note)
+                                    .font(.callout)
+                                    .foregroundStyle(AppColor.secondaryText)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
                         }
                     }
                 }
-                .padding(.top, AppleMetrics.groupSpacing)
+                .padding(.top, SettingsMetrics.sectionSpacing)
             }
         }
         .task(id: server.id) {

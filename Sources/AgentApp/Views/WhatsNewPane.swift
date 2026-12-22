@@ -29,28 +29,69 @@ struct ReleaseNote: Identifiable {
 struct WhatsNewPane: View {
     @State private var expanded = Set(ReleaseNote.bundled.prefix(1).map(\.id))
     private let installed = SemanticVersion(AppBuildInfo.current().version)
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        Form {
-            if ReleaseNote.bundled.isEmpty { Text("Release notes are unavailable in this build.") }
-            ForEach(ReleaseNote.bundled) { note in
-                DisclosureGroup(isExpanded: Binding(get: { expanded.contains(note.id) }, set: { open in
-                    if open { expanded.insert(note.id) } else { expanded.remove(note.id) }
-                })) {
-                    VStack(alignment: .leading, spacing: 7) {
-                        ForEach(Array(note.body.components(separatedBy: "\n").filter { !$0.isEmpty }.enumerated()), id: \.offset) { _, line in
-                            Text((try? AttributedString(markdown: line.hasPrefix("- ") ? "• " + line.dropFirst(2) : line,
-                                                        options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace))) ?? AttributedString(line))
-                                .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
+        SettingsPageContainer(
+            title: SettingsLayout.Pane.whatsNew.rawValue,
+            subtitle: "Release history and highlights included in this build.",
+            symbol: SettingsLayout.Pane.whatsNew.icon,
+            colour: SettingsLayout.Pane.whatsNew.colour
+        ) {
+            if ReleaseNote.bundled.isEmpty {
+                SettingsSectionCard {
+                    EmptyNote(
+                        symbol: "newspaper",
+                        title: "Release notes are unavailable in this build.",
+                        colour: AppColor.clay
+                    )
+                }
+            } else {
+                VStack(alignment: .leading, spacing: 12) {
+                    ForEach(ReleaseNote.bundled) { note in
+                        let isOpen = expanded.contains(note.id)
+                        SettingsSectionCard {
+                            VStack(alignment: .leading, spacing: 0) {
+                                Button {
+                                    withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.16)) {
+                                        if isOpen { expanded.remove(note.id) } else { expanded.insert(note.id) }
+                                    }
+                                } label: {
+                                    HStack(spacing: 10) {
+                                        Image(systemName: "chevron.right")
+                                            .font(.system(size: 11, weight: .semibold))
+                                            .foregroundStyle(.secondary)
+                                            .rotationEffect(.degrees(isOpen ? 90 : 0))
+                                            .frame(width: 12)
+                                            .accessibilityHidden(true)
+                                        Text("Version \(note.id)")
+                                            .font(.headline)
+                                        if installed == note.version {
+                                            FactChip(text: "Installed", tone: .good)
+                                        }
+                                        Spacer(minLength: 0)
+                                    }
+                                    .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+
+                                if isOpen {
+                                    SettingsRowDivider()
+                                    VStack(alignment: .leading, spacing: 8) {
+                                        ForEach(Array(note.body.components(separatedBy: "\n").filter { !$0.isEmpty }.enumerated()), id: \.offset) { _, line in
+                                            Text((try? AttributedString(markdown: line.hasPrefix("- ") ? "• " + line.dropFirst(2) : line,
+                                                                        options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace))) ?? AttributedString(line))
+                                                .font(.callout)
+                                                .fixedSize(horizontal: false, vertical: true)
+                                                .textSelection(.enabled)
+                                        }
+                                    }
+                                }
+                            }
                         }
-                    }.padding(.vertical, 6)
-                } label: {
-                    HStack {
-                        Text("Version \(note.id)").font(.headline)
-                        if installed == note.version { Text("Installed").font(.caption).foregroundStyle(.secondary) }
                     }
                 }
             }
-        }.formStyle(.grouped)
+        }
     }
 }

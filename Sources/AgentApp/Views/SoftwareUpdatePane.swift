@@ -80,22 +80,43 @@ struct SoftwareUpdatePane: View {
                 }
             }.frame(maxWidth: .infinity)
 
-            VStack(alignment: .leading, spacing: 12) {
-                GroupHeading(title: "This Mac")
-                appCard(app, locked: summary.isWorking)
-                if app.unavailable == nil {
-                    SettingSwitch(title: "Check for updates automatically", detail: "Once a day, in the background. Nothing opens over your work: an update shows as a line in the sidebar and here.",
-                                  symbol: "clock.arrow.circlepath", colour: AppColor.sky, isOn: Binding(get: { app.checksAutomatically }, set: { updater.setAutomaticallyChecksForUpdates($0) }))
-                    SettingSwitch(title: "Install updates automatically", detail: "A new version downloads in the background and installs when you quit \(AppConstants.name). Every update is checked against \(AppConstants.name)’s signing key before it is opened.",
-                                  symbol: "arrow.down.circle.fill", colour: AppColor.sage, isOn: Binding(get: { app.installsAutomatically }, set: { updater.setAutomaticallyDownloadsUpdates($0) }))
+            SettingsSectionCard(title: "This Mac") {
+                VStack(alignment: .leading, spacing: 0) {
+                    appRow(app, locked: summary.isWorking)
+                    if app.unavailable == nil {
+                        SettingsRowDivider()
+                        SettingSwitch(
+                            title: "Check for updates automatically",
+                            detail: "Once a day, in the background. Nothing opens over your work: an update shows as a line in the sidebar and here.",
+                            symbol: "clock.arrow.circlepath",
+                            colour: AppColor.sky,
+                            isOn: Binding(get: { app.checksAutomatically }, set: { updater.setAutomaticallyChecksForUpdates($0) })
+                        )
+                        SettingsRowDivider()
+                        SettingSwitch(
+                            title: "Install updates automatically",
+                            detail: "A new version downloads in the background and installs when you quit \(AppConstants.name). Every update is checked against \(AppConstants.name)’s signing key before it is opened.",
+                            symbol: "arrow.down.circle.fill",
+                            colour: AppColor.sage,
+                            isOn: Binding(get: { app.installsAutomatically }, set: { updater.setAutomaticallyDownloadsUpdates($0) })
+                        )
                         .disabled(!app.mayInstallAutomatically)
+                    }
                 }
             }
 
             if !servers.isEmpty {
-                VStack(alignment: .leading, spacing: 12) {
-                    GroupHeading(title: servers.count == 1 ? "Your server" : "Your servers",
-                                 detail: "A server runs the \(AppConstants.name) workspace beside Herdr Core. Updating the workspace restarts only the workspace: your agents keep running.")
+                VStack(alignment: .leading, spacing: 10) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(servers.count == 1 ? "Your server" : "Your servers")
+                            .font(.subheadline.weight(.semibold))
+                            .accessibilityAddTraits(.isHeader)
+                        Text("A server runs the \(AppConstants.name) workspace beside Herdr Core. Updating the workspace restarts only the workspace: your agents keep running.")
+                            .font(.callout)
+                            .foregroundStyle(AppColor.secondaryText)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .padding(.horizontal, 2)
                     ForEach(servers) { server in
                         ServerUpdateCard(server: server, state: model.state(for: server), stale: model.staleMachines[server.id] ?? [], canGoBack: model.canGoBack[server.id] ?? false,
                                          locked: summary.isWorking,
@@ -138,21 +159,24 @@ struct SoftwareUpdatePane: View {
     }
 
 
-    private func appCard(_ app: AppLine, locked: Bool) -> some View {
+    private func appRow(_ app: AppLine, locked: Bool) -> some View {
         HStack(alignment: .center, spacing: 12) {
             AppIconMark(size: 40) { SymbolTile(symbol: "arrow.down.app.fill", colour: AppColor.sky, size: 36) }
             VStack(alignment: .leading, spacing: 3) {
                 Text("\(AppConstants.name) \(app.version)").font(.headline)
-                Text(app.sentence).font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
+                Text(app.sentence).font(.callout).foregroundStyle(AppColor.secondaryText).fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
                 if let release {
-                    Text(release.message).font(.callout).foregroundStyle(.secondary)
+                    Text(release.message).font(.callout).foregroundStyle(AppColor.secondaryText)
                     if case .newer(let found) = release, let page = found.pageURL { Link(SimpleCopy.openRelease(found.name ?? found.tag), destination: page).font(.callout) }
                 }
             }.frame(maxWidth: .infinity, alignment: .leading)
             if app.isInstalling || app.checking { ProgressView().controlSize(.small) }
             else if case .available = app.state { Button("Update") { installAppUpdate() }.buttonStyle(.appleProminent).disabled(locked) }
-            else if app.state == .upToDate { Image(systemName: "checkmark.circle.fill").font(.system(size: 20)).foregroundStyle(AppColor.good).accessibilityLabel("Up to date") }
-        }.appleCard(padding: 12)
+            else if app.state == .upToDate {
+                FactChip(text: "Up to date", symbol: "checkmark.circle.fill", tone: .good)
+                    .accessibilityLabel("Up to date")
+            }
+        }
     }
 
     private func run(_ work: @escaping @MainActor (SoftwareUpdateModel) async -> Void) {
@@ -214,41 +238,45 @@ private struct ServerUpdateCard: View {
     let update: () -> Void, check: () -> Void, updateCore: () -> Void, goBack: () -> Void
 
     var body: some View {
-        HStack(alignment: .top, spacing: 12) {
-            SymbolTile(symbol: server.kind.mark.symbol, colour: server.kind.mark.colour, size: 36)
-            VStack(alignment: .leading, spacing: 3) {
-                Text(server.name).font(.headline)
-                if let versions = Self.versions(state) { Text(versions).font(.callout).foregroundStyle(.secondary).textSelection(.enabled) }
-                if !state.line.isEmpty {
-                    Text(state.line).font(.callout).foregroundStyle(warns ? AnyShapeStyle(.primary) : AnyShapeStyle(.secondary))
-                        .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
-                }
-                if let note = state.coreNote { Text(note).font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true).textSelection(.enabled) }
-                if !stale.isEmpty {
-                    HStack(spacing: 8) {
-                        Text("Herdr on \(stale.joined(separator: ", ")) needs an update.").font(.callout).fixedSize(horizontal: false, vertical: true)
-                        Button("Update Herdr", action: updateCore).buttonStyle(.appleSecondary).controlSize(.small).disabled(state.isBusy || locked)
+        SettingsSectionCard {
+            HStack(alignment: .top, spacing: 12) {
+                SymbolTile(symbol: server.kind.mark.symbol, colour: server.kind.mark.colour, size: 36)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(server.name).font(.headline)
+                    if let versions = Self.versions(state) { Text(versions).font(.callout).foregroundStyle(AppColor.secondaryText).textSelection(.enabled) }
+                    if !state.line.isEmpty {
+                        Text(state.line).font(.callout).foregroundStyle(warns ? AnyShapeStyle(.primary) : AnyShapeStyle(AppColor.secondaryText))
+                            .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
                     }
-                }
-            }.frame(maxWidth: .infinity, alignment: .leading)
-            HStack(spacing: 8) {
-                if state.isBusy { ProgressView().controlSize(.small) }
-                else if state.installable != nil { Button("Update", action: update).buttonStyle(.appleProminent).disabled(locked) }
-                else if good { Image(systemName: "checkmark.circle.fill").font(.system(size: 20)).foregroundStyle(AppColor.good).accessibilityLabel("Up to date") }
-                else if warns {
-                    Button("Retry", action: check).buttonStyle(.appleSecondary).controlSize(.small).disabled(locked)
-                    Image(systemName: "exclamationmark.triangle.fill").font(.system(size: 17)).foregroundStyle(AppColor.caution).accessibilityLabel("Needs attention")
-                }
-                Menu {
-                    Button("Check Again", action: check)
-                    if state.reached {
-                        Button("Update Herdr Core", action: updateCore)
-                        if canGoBack, let from = state.bridge?.version { Button("Go Back from Workspace \(from)", action: goBack) }
+                    if let note = state.coreNote { Text(note).font(.callout).foregroundStyle(AppColor.secondaryText).fixedSize(horizontal: false, vertical: true).textSelection(.enabled) }
+                    if !stale.isEmpty {
+                        HStack(spacing: 8) {
+                            Text("Herdr on \(stale.joined(separator: ", ")) needs an update.").font(.callout).fixedSize(horizontal: false, vertical: true)
+                            Button("Update Herdr", action: updateCore).buttonStyle(.appleSecondary).controlSize(.small).disabled(state.isBusy || locked)
+                        }
                     }
-                } label: { Image(systemName: "ellipsis.circle").font(.system(size: 16)) }
-                    .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().disabled(state.isBusy || locked).accessibilityLabel("More for \(server.name)")
+                }.frame(maxWidth: .infinity, alignment: .leading)
+                HStack(spacing: 8) {
+                    if state.isBusy { ProgressView().controlSize(.small) }
+                    else if state.installable != nil { Button("Update", action: update).buttonStyle(.appleProminent).disabled(locked) }
+                    else if good {
+                        FactChip(text: "Up to date", symbol: "checkmark.circle.fill", tone: .good)
+                            .accessibilityLabel("Up to date")
+                    } else if warns {
+                        Button("Retry", action: check).buttonStyle(.appleSecondary).controlSize(.small).disabled(locked)
+                        Image(systemName: "exclamationmark.triangle.fill").font(.system(size: 17)).foregroundStyle(AppColor.caution).accessibilityLabel("Needs attention")
+                    }
+                    Menu {
+                        Button("Check Again", action: check)
+                        if state.reached {
+                            Button("Update Herdr Core", action: updateCore)
+                            if canGoBack, let from = state.bridge?.version { Button("Go Back from Workspace \(from)", action: goBack) }
+                        }
+                    } label: { Image(systemName: "ellipsis.circle").font(.system(size: 16)) }
+                        .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().disabled(state.isBusy || locked).accessibilityLabel("More for \(server.name)")
+                }
             }
-        }.appleCard(padding: 12)
+        }
     }
 
     private var good: Bool {

@@ -7,33 +7,54 @@ struct SettingsView: View {
     @State private var pane = SettingsLayout.Pane.general
     @State private var serverAIsRequest: HerdrServer?
     @AppStorage("accent") private var accent = AppTheme.defaultAccent
+    @ObservedObject private var updateNotice = UpdateNotice.shared
+
+    private static let sidebarGroups: [(title: String?, panes: [SettingsLayout.Pane])] = [
+        (nil, [.general]),
+        ("Workspace", [.servers, .fleetNotes, .vault]),
+        ("Application", [.updates, .whatsNew, .about])
+    ]
+
     var body: some View {
         Group {
             if store.isSetupPreview {
                 WorkspaceStatus(title: SimpleCopy.previewOff, symbol: "gearshape").padding().frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 NavigationSplitView {
-                    List(SettingsLayout.Pane.allCases, selection: $pane) { item in
-                        Label(item.rawValue, systemImage: item.icon)
-                            .font(WorkspaceType.detail.weight(pane == item ? .semibold : .regular))
-                            .padding(.vertical, 5)
-                            .tag(item)
+                    List(selection: $pane) {
+                        ForEach(Array(Self.sidebarGroups.enumerated()), id: \.offset) { _, group in
+                            if let title = group.title {
+                                Section {
+                                    ForEach(group.panes) { item in sidebarRow(item) }
+                                } header: {
+                                    Text(title)
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(AppColor.secondaryText)
+                                }
+                            } else {
+                                ForEach(group.panes) { item in sidebarRow(item) }
+                            }
+                        }
                     }
                     .listStyle(.sidebar)
                     .scrollContentBackground(.hidden)
                     .background(AppColor.sidebar)
-                    .navigationSplitViewColumnWidth(180)
+                    .navigationSplitViewColumnWidth(min: 196, ideal: 208, max: 236)
                 } detail: {
-                    // General, Servers and Software Update lay their own groups out; About is a grouped form.
                     Group {
                         switch pane {
-                        case .general: SettingsSimplePane()
+                        case .general:
+                            SettingsSimplePane()
                         case .servers:
                             ScrollViewReader { proxy in
                                 ScrollView {
-                                    SettingsAccountPane(serverAIsRequest: $serverAIsRequest)
-                                        .padding(24).frame(maxWidth: ReadingMetrics.width, alignment: .leading)
-                                        .id(SettingsLayout.Pane.servers)
+                                    VStack(alignment: .leading, spacing: SettingsMetrics.sectionSpacing) {
+                                        SettingsAccountPane(serverAIsRequest: $serverAIsRequest)
+                                    }
+                                    .padding(SettingsMetrics.pagePadding)
+                                    .frame(maxWidth: SettingsMetrics.maxContentWidth, alignment: .leading)
+                                    .frame(maxWidth: .infinity, alignment: .center)
+                                    .id(SettingsLayout.Pane.servers)
                                 }
                                 .onChange(of: serverAIsRequest, initial: true) { _, request in
                                     if request != nil { proxy.scrollTo(SettingsLayout.Pane.servers, anchor: .top) }
@@ -41,16 +62,39 @@ struct SettingsView: View {
                             }
                         case .fleetNotes:
                             let server = store.theHerdrServer
-                            ScrollView {
+                            SettingsPageContainer(
+                                title: SettingsLayout.Pane.fleetNotes.rawValue,
+                                subtitle: "Shared workspace notes visible to every bot on its next turn.",
+                                symbol: SettingsLayout.Pane.fleetNotes.icon,
+                                colour: SettingsLayout.Pane.fleetNotes.colour
+                            ) {
                                 HerdrFleetNotesSection(server: server)
                                     // A changed endpoint may keep the same server ID. Clear the editor in that case too.
                                     .id(server)
-                                    .padding(24).frame(maxWidth: ReadingMetrics.width, alignment: .leading)
                             }
-                        case .vault: HerdrVaultSettings()
-                        case .updates: ScrollView { SoftwareUpdatePane().padding(24).frame(maxWidth: ReadingMetrics.width, alignment: .leading) }
-                        case .whatsNew: WhatsNewPane()
-                        case .about: Form { Section { UpdateCheckRow() }; SettingsAboutPane() }.formStyle(.grouped)
+                        case .vault:
+                            HerdrVaultSettings()
+                        case .updates:
+                            ScrollView {
+                                SoftwareUpdatePane()
+                                    .padding(SettingsMetrics.pagePadding)
+                                    .frame(maxWidth: SettingsMetrics.maxContentWidth, alignment: .leading)
+                                    .frame(maxWidth: .infinity, alignment: .center)
+                            }
+                        case .whatsNew:
+                            WhatsNewPane()
+                        case .about:
+                            SettingsPageContainer(
+                                title: SettingsLayout.Pane.about.rawValue,
+                                subtitle: "Version, build details, diagnostics, and open-source licences.",
+                                symbol: SettingsLayout.Pane.about.icon,
+                                colour: SettingsLayout.Pane.about.colour
+                            ) {
+                                SettingsSectionCard {
+                                    UpdateCheckRow()
+                                }
+                                SettingsAboutPane()
+                            }
                         }
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -59,8 +103,28 @@ struct SettingsView: View {
                 }
             }
         }
-        .frame(minWidth: 760, idealWidth: 760, minHeight: 420, idealHeight: 560).background(AppColor.panel).tint(AppTheme.accentColor(for: accent))
+        .frame(minWidth: 760, idealWidth: 860, minHeight: 420, idealHeight: 640)
+        .background(AppColor.panel)
+        .tint(AppTheme.accentColor(for: accent))
         .onChange(of: store.settingsDestination, initial: true) { showRequestedDestination() }
+    }
+
+    private func sidebarRow(_ item: SettingsLayout.Pane) -> some View {
+        HStack(spacing: 9) {
+            SymbolTile(symbol: item.icon, colour: item.colour, size: 22)
+            Text(item.rawValue)
+                .font(.system(size: 13, weight: pane == item ? .semibold : .regular))
+                .lineLimit(1)
+            Spacer(minLength: 4)
+            if item == .updates, updateNotice.line != nil {
+                Circle()
+                    .fill(AppTheme.accentColor(for: accent))
+                    .frame(width: 7, height: 7)
+                    .accessibilityLabel("Update available")
+            }
+        }
+        .padding(.vertical, 3)
+        .tag(item)
     }
     private func showRequestedDestination() {
         guard let requested = store.settingsDestination else { return }

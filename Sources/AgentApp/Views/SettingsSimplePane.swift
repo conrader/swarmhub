@@ -17,73 +17,175 @@ struct SettingsSimplePane: View {
     @ObservedObject private var motion = AvatarMotionSettings.shared
 
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: AppleMetrics.groupSpacing) {
-                you
-                SettingsPersonSection()
-                appearanceGroup
-                SettingBlock(title: "Finished helpers", detail: "Choose which helper conversations stay in the sidebar. Their replies remain available in session history.") {
-                    VStack(alignment: .leading, spacing: 8) {
-                        Toggle("Automatically hide finished helpers", isOn: Binding(get: { store.autoHideFinishedHelpers }, set: store.setAutoHideFinishedHelpers))
-                        if store.autoHideFinishedHelpers {
-                            let mins = store.autoHideFinishedHelpersMinutes
+        SettingsPageContainer(
+            title: SettingsLayout.Pane.general.rawValue,
+            subtitle: "Your profile, appearance, notifications, and workspace preferences.",
+            symbol: SettingsLayout.Pane.general.icon,
+            colour: SettingsLayout.Pane.general.colour
+        ) {
+            you
+            SettingsPersonSection()
+            appearanceGroup
+            helpersAndConcurrencyCard
+            notificationsCard
+            privacyAndAlertsCard
+        }
+    }
+
+    private var helpersAndConcurrencyCard: some View {
+        let defaults = TurnLimits()
+        return SettingsSectionCard(
+            title: "Helpers & concurrency",
+            subtitle: "Control sidebar cleanup for finished helpers and how many replies run in parallel."
+        ) {
+            VStack(alignment: .leading, spacing: 0) {
+                SettingsControlRow(
+                    title: "Automatically hide finished helpers",
+                    detail: "Choose which helper conversations stay in the sidebar. Their replies remain available in session history."
+                ) {
+                    Toggle(
+                        "Automatically hide finished helpers",
+                        isOn: Binding(get: { store.autoHideFinishedHelpers }, set: store.setAutoHideFinishedHelpers)
+                    )
+                    .labelsHidden()
+                    .toggleStyle(.appleSwitch)
+                    .accessibilityLabel("Automatically hide finished helpers")
+                }
+
+                if store.autoHideFinishedHelpers {
+                    let mins = store.autoHideFinishedHelpersMinutes
+                    SettingsRowDivider()
+                    SettingsControlRow(title: "Hide after") {
+                        HStack(spacing: 10) {
+                            Text(mins == 0 ? "Immediately" : "\(mins) min")
+                                .font(.body.weight(.medium))
+                                .foregroundStyle(.secondary)
+                                .monospacedDigit()
                             Stepper(
+                                "",
                                 value: Binding(get: { store.autoHideFinishedHelpersMinutes }, set: store.setAutoHideFinishedHelpersMinutes),
                                 in: AppStore.autoHideFinishedHelpersMinutesRange
-                            ) {
-                                HStack {
-                                    Text("Hide after")
-                                    Spacer()
-                                    Text(mins == 0 ? "Immediately" : "\(mins) min").monospacedDigit()
-                                }
-                            }
-                            .frame(maxWidth: 360)
+                            )
+                            .labelsHidden()
                             .accessibilityLabel("Hide finished helpers after minutes")
                             .accessibilityValue(mins == 0 ? "Immediately" : "\(mins) minutes")
                         }
-                        if store.hasRemovedSidebarHelpers {
-                            Button("Restore manually removed helpers") { store.restoreSidebarHelpers() }
+                    }
+                }
+
+                if store.hasRemovedSidebarHelpers {
+                    HStack {
+                        Spacer()
+                        Button("Restore manually removed helpers") { store.restoreSidebarHelpers() }
+                            .buttonStyle(.appleSecondary)
+                            .controlSize(.small)
+                    }
+                    .padding(.top, 10)
+                }
+
+                SettingsRowDivider()
+
+                VStack(alignment: .leading, spacing: 10) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Concurrent replies")
+                            .font(.body.weight(.medium))
+                            .accessibilityAddTraits(.isHeader)
+                        Text("By default, up to \(defaults.perConnection) replies run per server and \(defaults.total) across all servers, with extra messages waiting in the queue.")
+                            .font(.callout)
+                            .foregroundStyle(AppColor.secondaryText)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    replyLimitStepper("Per server", limit: Binding(get: { store.turnLimits.perConnection }, set: store.setPerConnectionTurnLimit))
+                    replyLimitStepper("All servers combined", limit: Binding(get: { store.turnLimits.total }, set: store.setTotalTurnLimit))
+                }
+            }
+        }
+    }
+
+    private var notificationsCard: some View {
+        SettingsSectionCard(title: SimpleCopy.notifications) {
+            NotificationPreference(level: notificationLevelBinding)
+        }
+    }
+
+    private var privacyAndAlertsCard: some View {
+        SettingsSectionCard(title: "Privacy & alerts") {
+            VStack(alignment: .leading, spacing: 0) {
+                SettingsControlRow(
+                    title: "Share anonymous daily usage counts",
+                    detail: "Off by default. Sends one daily count with app version, macOS version, CPU architecture, and coarse provider buckets—never prompts, bot names, paths, IP addresses, or identifiers.",
+                    alignment: .top
+                ) {
+                    Toggle("Share anonymous daily usage counts", isOn: $anonymousUsageStats)
+                        .labelsHidden()
+                        .toggleStyle(.appleSwitch)
+                        .accessibilityLabel("Share anonymous daily usage counts")
+                        .onChange(of: anonymousUsageStats) { _, enabled in
+                            if enabled { AnonymousUsageStats.sendIfEnabled(store: store) }
                         }
-                    }
                 }
-                concurrentReplies
-                DisclosureGroup("Recent errors") {
-                    if store.recentErrors.isEmpty { WorkspaceStatus(title: "No dismissed alerts.", symbol: "bell") }
-                    ForEach(store.recentErrors) { entry in
-                        VStack(alignment: .leading, spacing: 3) {
-                            HStack {
-                                Text(entry.date.formatted(date: .abbreviated, time: .standard))
-                                if let id = entry.botID {
-                                    Text(store.bots.first { $0.id == id }?.name ?? "Removed bot")
+
+                DisclosureGroup("View exact data sent") {
+                    Text(AnonymousUsageStats.previewJSON(from: store))
+                        .font(.system(.caption, design: .monospaced))
+                        .textSelection(.enabled)
+                        .padding(10)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(AppColor.raised, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Color.primary.opacity(0.08), lineWidth: 1))
+                        .padding(.top, 6)
+                }
+                .font(.caption.weight(.medium))
+                .foregroundStyle(.secondary)
+                .padding(.top, 10)
+
+                SettingsRowDivider()
+
+                DisclosureGroup {
+                    if store.recentErrors.isEmpty {
+                        HStack(spacing: 8) {
+                            Image(systemName: "bell.slash")
+                                .foregroundStyle(.secondary)
+                                .accessibilityHidden(true)
+                            Text("No dismissed alerts.")
+                                .font(.callout)
+                                .foregroundStyle(AppColor.secondaryText)
+                        }
+                        .padding(.top, 8)
+                    } else {
+                        VStack(alignment: .leading, spacing: 8) {
+                            ForEach(store.recentErrors) { entry in
+                                VStack(alignment: .leading, spacing: 3) {
+                                    HStack(spacing: 6) {
+                                        Text(entry.date.formatted(date: .abbreviated, time: .standard))
+                                        if let id = entry.botID {
+                                            Text("·")
+                                            Text(store.bots.first { $0.id == id }?.name ?? "Removed bot")
+                                        }
+                                    }
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    Text(entry.reason.explanation)
+                                        .font(.callout)
+                                        .fixedSize(horizontal: false, vertical: true)
                                 }
-                            }.font(.caption).foregroundStyle(.secondary)
-                            Text(entry.reason.explanation)
-                        }.frame(maxWidth: .infinity, alignment: .leading)
-                    }
-                }
-                NotificationPreference(level: notificationLevelBinding)
-                SettingBlock(title: "Anonymous usage statistics",
-                             detail: "Off by default. When enabled, SwarmHub sends one daily count with app version, macOS version, CPU architecture, and coarse provider buckets—never prompts, bot names, paths, IP addresses, or identifiers.") {
-                    VStack(alignment: .leading, spacing: 8) {
-                        Toggle("Share anonymous daily usage counts", isOn: $anonymousUsageStats)
-                            .onChange(of: anonymousUsageStats) { _, enabled in
-                                if enabled { AnonymousUsageStats.sendIfEnabled(store: store) }
-                            }
-                        DisclosureGroup("View exact data sent") {
-                            Text(AnonymousUsageStats.previewJSON(from: store))
-                                .font(.system(.caption, design: .monospaced))
-                                .textSelection(.enabled)
                                 .padding(10)
                                 .frame(maxWidth: .infinity, alignment: .leading)
-                                .background(AppColor.raised, in: RoundedRectangle(cornerRadius: 8))
-                                .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Color.primary.opacity(0.08), lineWidth: 1))
+                                .background(AppColor.raised, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                            }
                         }
-                        .font(.caption)
+                        .padding(.top, 8)
+                    }
+                } label: {
+                    HStack(spacing: 8) {
+                        Text("Recent errors")
+                            .font(.body.weight(.medium))
+                        if !store.recentErrors.isEmpty {
+                            FactChip(text: "\(store.recentErrors.count)", tone: .caution)
+                        }
                     }
                 }
             }
-            .padding(24)
-            .frame(maxWidth: ReadingMetrics.width, alignment: .leading)
         }
     }
 
@@ -101,54 +203,93 @@ struct SettingsSimplePane: View {
         )
     }
 
-    private var concurrentReplies: some View {
-        let defaults = TurnLimits()
-        return SettingBlock(title: "Concurrent replies",
-                            detail: "By default, up to \(defaults.perConnection) replies run per server and \(defaults.total) across all servers, with extra messages waiting in the queue.") {
-            VStack(spacing: 8) {
-                replyLimitStepper("Per server", limit: Binding(get: { store.turnLimits.perConnection }, set: store.setPerConnectionTurnLimit))
-                replyLimitStepper("All servers combined", limit: Binding(get: { store.turnLimits.total }, set: store.setTotalTurnLimit))
-            }.frame(maxWidth: 360)
-        }
-    }
-
     private func replyLimitStepper(_ title: String, limit: Binding<Int>) -> some View {
-        Stepper(value: limit, in: TurnLimits.range) {
-            HStack {
-                Text(title)
-                Spacer()
-                Text("\(limit.wrappedValue)").monospacedDigit()
+        HStack {
+            Text(title)
+                .font(.callout)
+                .foregroundStyle(.secondary)
+            Spacer()
+            HStack(spacing: 10) {
+                Text("\(limit.wrappedValue)")
+                    .font(.body.weight(.medium))
+                    .monospacedDigit()
+                    .frame(minWidth: 24, alignment: .trailing)
+                Stepper("", value: limit, in: TurnLimits.range)
+                    .labelsHidden()
+                    .accessibilityLabel(title)
+                    .accessibilityValue("\(limit.wrappedValue)")
             }
         }
-        .accessibilityLabel(title)
-        .accessibilityValue("\(limit.wrappedValue)")
     }
 
     /// Your initial as the sidebar shows it, your name typed beside it, and "About you" beneath.
     private var you: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            HStack(alignment: .center, spacing: 14) {
-                Text(UserIdentity.initial(of: accountName)).font(.system(size: 24, weight: .bold)).foregroundStyle(AppColor.onAccent)
-                    .frame(width: 56, height: 56).background(Circle().fill(.tint)).accessibilityHidden(true)
-                VStack(alignment: .leading, spacing: 4) {
-                    TextField(SimpleCopy.yourName, text: $accountName, prompt: Text(UserIdentity.fallback()))
-                        .textFieldStyle(.plain).font(WorkspaceType.title).padding(.vertical, 6).padding(.horizontal, 10).frame(maxWidth: 300)
-                        .focused($focusedField, equals: .name)
-                        .background(AppColor.raised, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
-                        .editorOutline(focused: focusedField == .name, corner: 9).accessibilityLabel(SimpleCopy.yourName)
-                    Text(SimpleCopy.yourNameCaption).font(.callout).foregroundStyle(AppColor.secondaryText).padding(.leading, 2)
-                }
-            }
-            SettingBlock(title: AboutYouCopy.title, detail: AboutYouCopy.detail) {
-                TextEditor(text: Binding(get: { aboutYou }, set: { aboutYou = String($0.prefix(HerdrAboutYou.limit)) }))
-                    .focused($focusedField, equals: .about)
-                    .font(.system(size: ReadingMetrics.typeSize)).scrollContentBackground(.hidden).padding(8).frame(height: 96)
-                    .editorOutline(focused: focusedField == .about, corner: 10)
-                    .background(AppColor.raised, in: RoundedRectangle(cornerRadius: 10, style: .continuous)).accessibilityLabel(AboutYouCopy.title)
-                    .overlay(alignment: .topLeading) {
-                        if aboutYou.isEmpty { Text(AboutYouCopy.prompt).foregroundStyle(AppColor.mark).accessibilityHidden(true).padding(.horizontal, 13).padding(.vertical, 8).allowsHitTesting(false) }
+        SettingsSectionCard(title: "Profile") {
+            VStack(alignment: .leading, spacing: 0) {
+                HStack(alignment: .center, spacing: 14) {
+                    Text(UserIdentity.initial(of: accountName))
+                        .font(.system(size: 22, weight: .bold))
+                        .foregroundStyle(AppColor.onAccent)
+                        .frame(width: 52, height: 52)
+                        .background(Circle().fill(.tint))
+                        .accessibilityHidden(true)
+                    VStack(alignment: .leading, spacing: 4) {
+                        TextField(SimpleCopy.yourName, text: $accountName, prompt: Text(UserIdentity.fallback()))
+                            .textFieldStyle(.plain)
+                            .font(.title3.weight(.semibold))
+                            .padding(.vertical, 6)
+                            .padding(.horizontal, 10)
+                            .frame(maxWidth: 320)
+                            .focused($focusedField, equals: .name)
+                            .background(AppColor.raised, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                            .editorOutline(focused: focusedField == .name, corner: 8)
+                            .accessibilityLabel(SimpleCopy.yourName)
+                        Text(SimpleCopy.yourNameCaption)
+                            .font(.caption)
+                            .foregroundStyle(AppColor.secondaryText)
+                            .padding(.leading, 2)
                     }
-                Text(AboutYouCopy.count(aboutYou.count)).font(.caption).foregroundStyle(AppColor.secondaryText).monospacedDigit()
+                    Spacer(minLength: 0)
+                }
+
+                SettingsRowDivider()
+
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(alignment: .firstTextBaseline) {
+                        Text(AboutYouCopy.title)
+                            .font(.body.weight(.medium))
+                            .accessibilityAddTraits(.isHeader)
+                        Spacer()
+                        Text(AboutYouCopy.count(aboutYou.count))
+                            .font(.caption)
+                            .foregroundStyle(AppColor.secondaryText)
+                            .monospacedDigit()
+                    }
+                    Text(AboutYouCopy.detail)
+                        .font(.callout)
+                        .foregroundStyle(AppColor.secondaryText)
+                        .fixedSize(horizontal: false, vertical: true)
+                    TextEditor(text: Binding(get: { aboutYou }, set: { aboutYou = String($0.prefix(HerdrAboutYou.limit)) }))
+                        .focused($focusedField, equals: .about)
+                        .font(.system(size: 13.5))
+                        .scrollContentBackground(.hidden)
+                        .padding(8)
+                        .frame(height: 92)
+                        .editorOutline(focused: focusedField == .about, corner: 9)
+                        .background(AppColor.raised, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                        .accessibilityLabel(AboutYouCopy.title)
+                        .overlay(alignment: .topLeading) {
+                            if aboutYou.isEmpty {
+                                Text(AboutYouCopy.prompt)
+                                    .font(.system(size: 13.5))
+                                    .foregroundStyle(AppColor.mark)
+                                    .accessibilityHidden(true)
+                                    .padding(.horizontal, 13)
+                                    .padding(.vertical, 8)
+                                    .allowsHitTesting(false)
+                            }
+                        }
+                }
             }
         }
     }
@@ -156,41 +297,80 @@ struct SettingsSimplePane: View {
     /// The theme as three small windows to pick from, the app icon that goes with it, the accent as swatches, and how
     /// much the avatars move.
     private var appearanceGroup: some View {
-        VStack(alignment: .leading, spacing: 18) {
-            GroupHeading(title: SimpleCopy.appearance)
-            HStack(alignment: .top, spacing: 14) {
-                ForEach([("Light", SimpleCopy.light), ("Dark", SimpleCopy.dark), ("System", SimpleCopy.system)], id: \.0) { value, name in
-                    ThemeTile(value: value, name: name, selected: appearance == value) { appearance = value }
+        let selectedDockMode = DockIconMode.from(rawValue: dockIconModeRaw)
+        return SettingsSectionCard(title: SimpleCopy.appearance) {
+            VStack(alignment: .leading, spacing: 0) {
+                VStack(alignment: .leading, spacing: 10) {
+                    Text(SimpleCopy.theme)
+                        .font(.body.weight(.medium))
+                    HStack(alignment: .top, spacing: 16) {
+                        ForEach([("Light", SimpleCopy.light), ("Dark", SimpleCopy.dark), ("System", SimpleCopy.system)], id: \.0) { value, name in
+                            ThemeTile(value: value, name: name, selected: appearance == value) { appearance = value }
+                        }
+                    }
+                    .accessibilityElement(children: .contain)
+                    .accessibilityLabel(SimpleCopy.theme)
                 }
-            }.accessibilityElement(children: .contain).accessibilityLabel(SimpleCopy.theme)
-            SettingBlock(title: SimpleCopy.appIcon, detail: SimpleCopy.appIconCaption) {
-                SegmentedChoice(title: SimpleCopy.appIcon, options: [("Light", SimpleCopy.light), ("Dark", SimpleCopy.dark)], selection: $appIcon).frame(maxWidth: 220)
-            }
-            SettingBlock(title: SimpleCopy.accent, detail: SimpleCopy.accentCaption) {
-                HStack(spacing: 10) {
-                    ForEach(AppTheme.accentNames, id: \.self) { name in
-                        Button { accent = name } label: {
-                            Circle().fill(AppTheme.accentColor(for: name)).frame(width: 22, height: 22)
-                                .overlay { if accent == name { Image(systemName: "checkmark").font(.system(size: 11, weight: .heavy)).foregroundStyle(AppColor.onAccent) } }
-                                .padding(3).overlay { Circle().strokeBorder(accent == name ? AnyShapeStyle(AppTheme.accentColor(for: name)) : AnyShapeStyle(.clear), lineWidth: 2.5) }
-                        }.buttonStyle(.plain).help(name).accessibilityLabel(name).accessibilityAddTraits(accent == name ? .isSelected : [])
+
+                SettingsRowDivider()
+
+                SettingsControlRow(title: SimpleCopy.accent, detail: SimpleCopy.accentCaption) {
+                    HStack(spacing: 8) {
+                        ForEach(AppTheme.accentNames, id: \.self) { name in
+                            Button { accent = name } label: {
+                                Circle()
+                                    .fill(AppTheme.accentColor(for: name))
+                                    .frame(width: 20, height: 20)
+                                    .overlay {
+                                        if accent == name {
+                                            Image(systemName: "checkmark")
+                                                .font(.system(size: 10, weight: .heavy))
+                                                .foregroundStyle(AppColor.onAccent)
+                                        }
+                                    }
+                                    .padding(2.5)
+                                    .overlay {
+                                        Circle().strokeBorder(
+                                            accent == name ? AnyShapeStyle(AppTheme.accentColor(for: name)) : AnyShapeStyle(.clear),
+                                            lineWidth: 2
+                                        )
+                                    }
+                            }
+                            .buttonStyle(.plain)
+                            .help(name)
+                            .accessibilityLabel(name)
+                            .accessibilityAddTraits(accent == name ? .isSelected : [])
+                        }
                     }
                 }
-            }
-            SettingBlock(title: "Avatar motion", detail: motion.preference.caption) {
-                SegmentedChoice(title: "Avatar motion", options: AvatarMotionPreference.allCases.map { ($0, $0.title) }, selection: $motion.preference).frame(maxWidth: 320)
-            }
-            let selectedDockMode = DockIconMode.from(rawValue: dockIconModeRaw)
-            SettingBlock(title: "Dock icon", detail: selectedDockMode.detail) {
-                Picker("Dock icon", selection: $dockIconModeRaw) {
-                    ForEach(DockIconMode.allCases) { mode in
-                        Text(mode.label).tag(mode.rawValue)
-                    }
+
+                SettingsRowDivider()
+
+                SettingsControlRow(title: SimpleCopy.appIcon, detail: SimpleCopy.appIconCaption) {
+                    SegmentedChoice(title: SimpleCopy.appIcon, options: [("Light", SimpleCopy.light), ("Dark", SimpleCopy.dark)], selection: $appIcon)
+                        .frame(width: 170)
                 }
-                .labelsHidden()
-                .pickerStyle(.menu)
-                .frame(maxWidth: 320, alignment: .leading)
-                .accessibilityLabel("Dock icon")
+
+                SettingsRowDivider()
+
+                SettingsControlRow(title: "Avatar motion", detail: motion.preference.caption) {
+                    SegmentedChoice(title: "Avatar motion", options: AvatarMotionPreference.allCases.map { ($0, $0.title) }, selection: $motion.preference)
+                        .frame(width: 240)
+                }
+
+                SettingsRowDivider()
+
+                SettingsControlRow(title: "Dock icon", detail: selectedDockMode.detail) {
+                    Picker("Dock icon", selection: $dockIconModeRaw) {
+                        ForEach(DockIconMode.allCases) { mode in
+                            Text(mode.label).tag(mode.rawValue)
+                        }
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.menu)
+                    .frame(width: 200, alignment: .trailing)
+                    .accessibilityLabel("Dock icon")
+                }
             }
         }
     }
@@ -245,14 +425,18 @@ struct NotificationPreference: View {
     private var isEnabled: Bool { level != .off }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            SettingBlock(title: SimpleCopy.notifications, detail: available ? level.caption : SimpleCopy.notifyNeedsApp) {
+        VStack(alignment: .leading, spacing: 10) {
+            SettingsControlRow(
+                title: SimpleCopy.notifications,
+                detail: available ? level.caption : SimpleCopy.notifyNeedsApp,
+                alignment: .top
+            ) {
                 SegmentedChoice(
                     title: SimpleCopy.notifications,
                     options: NotificationLevel.allCases.map { ($0, $0.shortTitle) },
                     selection: $level
                 )
-                .frame(maxWidth: 360)
+                .frame(width: 260)
                 .disabled(requesting || !available)
                 .onChange(of: level) { oldValue, newValue in
                     guard newValue != .off, oldValue == .off, available else { return }
@@ -265,31 +449,40 @@ struct NotificationPreference: View {
                 }
             }
             if isEnabled, denied || problem != nil {
-                Text(problem ?? "macOS is blocking notifications. Allow notifications for SwarmHub in System Settings.")
-                    .font(.callout).foregroundStyle(.secondary)
-                HStack(spacing: 8) {
-                    if notDetermined {
-                        Button("Allow Notifications") {
-                            requesting = true
-                            Task {
-                                defer { requesting = false; revision += 1 }
-                                do {
-                                    let granted = try await request()
-                                    denied = !granted
-                                    notDetermined = false
-                                    problem = nil
-                                } catch {
-                                    problem = "Couldn’t request notification permission. " + error.localizedDescription
+                StatusCard(
+                    kind: .warning,
+                    title: problem ?? "macOS is blocking notifications.",
+                    detail: problem == nil ? "Allow notifications for SwarmHub in System Settings." : nil
+                ) {
+                    HStack(spacing: 8) {
+                        if notDetermined {
+                            Button("Allow Notifications") {
+                                requesting = true
+                                Task {
+                                    defer { requesting = false; revision += 1 }
+                                    do {
+                                        let granted = try await request()
+                                        denied = !granted
+                                        notDetermined = false
+                                        problem = nil
+                                    } catch {
+                                        problem = "Couldn’t request notification permission. " + error.localizedDescription
+                                    }
                                 }
                             }
+                            .buttonStyle(.appleProminent)
+                            .controlSize(.small)
+                            .disabled(requesting)
                         }
-                        .disabled(requesting)
-                    }
-                    Button("Open macOS Notification Settings") {
-                        if let url = URL(string: "x-apple.systempreferences:com.apple.Notifications-Settings.extension") {
-                            ExternalLink.open(url)
+                        Button("Open macOS Notification Settings") {
+                            if let url = URL(string: "x-apple.systempreferences:com.apple.Notifications-Settings.extension") {
+                                ExternalLink.open(url)
+                            }
                         }
+                        .buttonStyle(.appleSecondary)
+                        .controlSize(.small)
                     }
+                    .padding(.top, 4)
                 }
             }
         }
@@ -367,13 +560,32 @@ struct UpdateCheckRow: View {
     private let info = AppBuildInfo.current()
 
     var body: some View {
-        HStack(alignment: .center, spacing: 10) {
-            VStack(alignment: .leading, spacing: 2) {
-                Text("\(AppConstants.name) \(info.version)" + (info.build.map { " (\($0))" } ?? "")).accessibilityLabel("\(SimpleCopy.version) \(info.version)")
-                Text(notice.line ?? SimpleCopy.autoCheckCaption).font(.caption).foregroundStyle(.secondary)
+        HStack(alignment: .center, spacing: 14) {
+            AppIconMark(size: 46) {
+                SymbolTile(symbol: "app.fill", colour: AppColor.sky, size: 42)
             }
-            Spacer()
-            Button(notice.line == nil ? SimpleCopy.checkForUpdates : SimpleCopy.showUpdates) { store.settingsDestination = .pane(.updates) }
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 8) {
+                    Text("\(AppConstants.name) \(info.version)" + (info.build.map { " (\($0))" } ?? ""))
+                        .font(.headline)
+                        .accessibilityLabel("\(SimpleCopy.version) \(info.version)")
+                    if notice.line != nil {
+                        FactChip(text: "Update available", tone: .update)
+                    }
+                }
+                Text(notice.line ?? SimpleCopy.autoCheckCaption)
+                    .font(.callout)
+                    .foregroundStyle(AppColor.secondaryText)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer(minLength: 10)
+            if notice.line != nil {
+                Button(SimpleCopy.showUpdates) { store.settingsDestination = .pane(.updates) }
+                    .buttonStyle(.appleProminent)
+            } else {
+                Button(SimpleCopy.checkForUpdates) { store.settingsDestination = .pane(.updates) }
+                    .buttonStyle(.appleSecondary)
+            }
         }
     }
 }
