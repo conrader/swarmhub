@@ -38,17 +38,21 @@ struct SetupView: View {
     /// A render of a step that scrolls can ask for a taller window, so all of the step is in the picture.
     var presetHeight: CGFloat?
 
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     /// The size of the window, and of every render of it.
     static let size = CGSize(width: 620, height: 640)
 
     var body: some View {
         VStack(spacing: 0) {
+            SetupStepIndicator(flow: flow)
+            Divider()
             ScrollView {
                 Group {
                     switch flow.step {
                     case .welcome:
                         SetupHerdrWelcomeStep(flow: $flow, advance: pickPlace, saved: store.herdrConfigured ? store.herdrServers : [],
-                                              savedHostID: $savedHostID)
+                                              savedHostID: $savedHostID,
+                                              exploreSamples: (!store.hasRealBots && !store.herdrConfigured) ? exploreWithSamples : nil)
                     case .herdr:
                         VStack(spacing: 12) {
                             if flow.showsResumeHint {
@@ -62,9 +66,19 @@ struct SetupView: View {
                     case .moreBots: SetupMoreBotsStep(flow: $flow)
                     case .projects: if let model = presetProjects ?? projects { SetupProjectsStep(flow: $flow, model: model) }
                     }
-                }.frame(maxWidth: .infinity, alignment: .top).padding(.horizontal, 44).padding(.top, 34).padding(.bottom, 20)
-            }.scrollBounceBehavior(.basedOnSize).disabled(installingRemote)
-            if let failure { Text(failure).font(.callout).foregroundStyle(AppColor.caution).padding(.horizontal, 24).padding(.bottom, 8) }
+                }
+                .id(flow.step)
+                .transition(.opacity)
+                .frame(maxWidth: .infinity, alignment: .top)
+                .padding(.horizontal, 44).padding(.top, 26).padding(.bottom, 20)
+            }
+            .animation(reduceMotion ? nil : .easeInOut(duration: 0.18), value: flow.step)
+            .scrollBounceBehavior(.basedOnSize).disabled(installingRemote)
+            if let failure {
+                SetupInlineBanner(symbol: "exclamationmark.triangle.fill", text: failure, tone: .caution)
+                    .padding(.horizontal, 24)
+                    .padding(.bottom, 10)
+            }
             Divider()
             footer.padding(.horizontal, 20).padding(.vertical, 14).disabled(installingRemote)
         }
@@ -153,12 +167,23 @@ struct SetupView: View {
                             .disabled(testing || flow.herdr.problem != nil).keyboardShortcut(.defaultAction)
                     }
                 case .ais:
-                    Button("Import from Grok Bot", action: startGrokImport)
-                        .disabled(readingAIs || flow.grokDestination == nil)
-                        .keyboardShortcut(store.setupForGrok ? .defaultAction : nil)
-                    Button(WizardCopy.next) { failure = nil; flow.apply(.advance) }.buttonStyle(.appleProminent)
-                        .disabled(readingAIs || !flow.aisReady)
-                        .keyboardShortcut(store.setupForGrok ? nil : .defaultAction)
+                    if store.setupForGrok {
+                        Button("Import from Grok Bot", action: startGrokImport)
+                            .buttonStyle(.appleProminent)
+                            .disabled(readingAIs || flow.grokDestination == nil)
+                            .keyboardShortcut(.defaultAction)
+                        Button(WizardCopy.next) { failure = nil; flow.apply(.advance) }
+                            .disabled(readingAIs || !flow.aisReady)
+                    } else {
+                        Button("Import from Grok Bot", action: startGrokImport)
+                            .buttonStyle(.plain)
+                            .foregroundStyle(.secondary)
+                            .disabled(readingAIs || flow.grokDestination == nil)
+                            .padding(.trailing, 4)
+                        Button(WizardCopy.next) { failure = nil; flow.apply(.advance) }.buttonStyle(.appleProminent)
+                            .disabled(readingAIs || !flow.aisReady)
+                            .keyboardShortcut(.defaultAction)
+                    }
                 case .mainBot:
                     if !flow.isLastWizardStep && flow.herdrOffer != nil {
                         Button("More options") { failure = nil; flow.apply(.advance) }.disabled(!flow.mainBotReady)
@@ -166,6 +191,9 @@ struct SetupView: View {
                     Button(failure == nil ? finishTitle : "Retry saving bot", action: leaveMainBot).buttonStyle(.appleProminent)
                         .disabled(!flow.mainBotReady).keyboardShortcut(.defaultAction)
                 case .moreBots:
+                    if !flow.isLastWizardStep && flow.moreChosen.isEmpty {
+                        Button(WizardCopy.skipForNow) { failure = nil; flow.skipOptionalStep() }
+                    }
                     Button(flow.isLastWizardStep ? (failure == nil ? finishTitle : "Retry saving bot") : WizardCopy.next) {
                         if flow.isLastWizardStep { finishWizard() } else { failure = nil; flow.apply(.advance) }
                     }
@@ -207,6 +235,15 @@ struct SetupView: View {
     }
 
     private func cancel() { cancelLocalDownload(); FirstRun.dismissed(store.defaults, hasBots: FirstRun.hasRealAgents(store.bots)); abandonHerdr(); dismiss() }
+
+    private func exploreWithSamples() {
+        cancelLocalDownload()
+        FirstRun.dismissed(store.defaults, hasBots: FirstRun.hasRealAgents(store.bots))
+        abandonHerdr()
+        store.loadSamples()
+        showMainWindow()
+        closeWindow()
+    }
 
     private func back() {
         cancelLocalDownload()
@@ -568,8 +605,20 @@ struct SetupAISignIn: Identifiable {
 
 struct SetupResumeHint: View {
     var body: some View {
-        Text(WizardCopy.resume).foregroundStyle(.secondary)
-            .lineLimit(nil).multilineTextAlignment(.center)
-            .fixedSize(horizontal: false, vertical: true)
+        HStack(alignment: .top, spacing: 8) {
+            Image(systemName: "arrow.counterclockwise.circle.fill")
+                .foregroundStyle(.tint)
+                .accessibilityHidden(true)
+            Text(WizardCopy.resume).foregroundStyle(.secondary)
+                .lineLimit(nil).multilineTextAlignment(.leading)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .background(AppColor.raised, in: RoundedRectangle(cornerRadius: AppleMetrics.tileCorner, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: AppleMetrics.tileCorner, style: .continuous)
+                .strokeBorder(Color.primary.opacity(0.07), lineWidth: 1)
+        }
     }
 }

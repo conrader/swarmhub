@@ -44,6 +44,7 @@ struct FirstTaskChoices: View {
     @ObservedObject var entry: ComposerDrafts.Entry
     @ObservedObject var intake: AttachmentIntake
     let server: HerdrServer
+    var openIntegrations: (() -> Void)? = nil
     let choose: (FirstTask) -> Void
 
     private var destination: String {
@@ -51,12 +52,27 @@ struct FirstTaskChoices: View {
     }
 
     var body: some View {
-        VStack(spacing: 12) {
+        VStack(spacing: 14) {
             if entry.text.isEmpty && intake.items.isEmpty && !intake.isReading {
                 ViewThatFits(in: .horizontal) {
                     HStack { choices }
                     VStack { choices }
                 }
+            }
+            if let openIntegrations {
+                HStack(spacing: 10) {
+                    SymbolTile(symbol: "app.connected.to.app.below.fill", colour: AppColor.sky, size: 28)
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(WizardCopy.integrationsDiscoveryTitle).font(.callout.weight(.semibold))
+                        Text(WizardCopy.integrationsDiscoveryDetail).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    }
+                    Spacer(minLength: 8)
+                    Button(WizardCopy.integrationsDiscoveryAction, action: openIntegrations)
+                        .buttonStyle(.appleSecondary)
+                        .controlSize(.small)
+                }
+                .appleCard(padding: 12)
+                .frame(maxWidth: AppleMetrics.column)
             }
             Text("\(destination) Your AI provider may receive your message and any attachments.")
                 .font(.callout).foregroundStyle(.secondary).multilineTextAlignment(.center)

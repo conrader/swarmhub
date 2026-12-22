@@ -35,8 +35,9 @@ struct SetupAIsStep: View {
                 if let rows = flow.aiRows?.map({ $0.blocking(unavailableMutations) }) {
                     if !rows.isEmpty {
                         let guidance = Self.guidance(for: flow, reading: reading)
-                        Text(guidance).font(.callout.weight(.medium))
-                            .fixedSize(horizontal: false, vertical: true)
+                        let tone: SetupInlineBanner.Tone = flow.aiOfferNeedsRefresh ? .caution : (flow.aisReady ? .good : .neutral)
+                        let symbol = flow.aiOfferNeedsRefresh ? "exclamationmark.triangle.fill" : (flow.aisReady ? "checkmark.circle.fill" : "sparkles")
+                        SetupInlineBanner(symbol: symbol, text: guidance, tone: tone)
                             .onChange(of: guidance, initial: true) { _, value in AccessibilityNotification.Announcement(value).post() }
                     }
                     if rows.isEmpty { StatusCard(kind: .warning, title: WizardCopy.noAIsTitle, detail: WizardCopy.noAIsDetail) }
@@ -51,6 +52,11 @@ struct SetupAIsStep: View {
                             .disabled(flow.aiOfferNeedsRefresh || flow.aiMutationWorking)
                     }
                     HStack(spacing: 8) {
+                        if flow.aisReady {
+                            Text(WizardCopy.aiReadyNote)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
                         Spacer()
                         if let checkUpdates, rows.contains(where: { $0.canUpdate || $0.installedVersion != nil }) {
                             Button(WizardCopy.aiCheckUpdates, action: checkUpdates).controlSize(.small)
@@ -165,6 +171,13 @@ struct SetupAIRowView: View {
             Button(title) { add(row) }.accessibilityLabel(title + " " + row.name)
         case .signedOut(canSignIn: true), .unknown(canSignIn: true):
             Button(WizardCopy.aiSignIn) { signIn(row) }.accessibilityLabel(WizardCopy.aiSignIn + " " + row.name)
+        case .signedIn where !row.needsPreparationRetry && !row.preparationUnverified && !row.isUpdating:
+            Text(WizardCopy.aiStatusReady)
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(AppColor.good)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 3)
+                .background(Capsule().fill(AppColor.good.opacity(0.14)))
         default: EmptyView()
         }
     }

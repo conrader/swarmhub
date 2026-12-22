@@ -41,11 +41,17 @@ enum WizardCopy {
     }
 
     static let next = "Continue"
+    static let skipForNow = "Skip for now"
+    static let optionalBadge = "Optional"
+    static let trySamplesInstead = "Or look around with sample bots first"
     static let allowHelpers = "Give this bot instructions for starting helpers"
+    static let allowHelpersDetail = "Lets this bot start helper sessions for longer or parallel tasks."
 
     // 1 Where bots run. The four places keep the titles Settings uses for them (`SetupCopy.herdrLocalTitle` and the rest).
     static var welcomeTitle: String { "Welcome to \(AppConstants.name)" }
     static let welcomeIntro = "Connect an AI you use, create a bot, then try a short task in chat."
+    static let welcomeSavedTitle = "Set up a bot"
+    static let welcomeSavedIntro = "Choose your server to check its AIs and set up or switch your main bot."
     static let privacy = "Even on this Mac, your AI provider may receive messages and files you share. Its usage limits and charges may apply."
     static let resumeTitle = "Resume setup"
     static let resume = "Test again to resume setup. Only your choice of computer was remembered."
@@ -71,6 +77,9 @@ enum WizardCopy {
     static let copy = "Copy"
     static let copied = "Copied"
     static func canRun(_ names: String, count: Int) -> String { "Your bots can run on \(names)." }
+    static let connectNextHint = "Continue to check your AIs and sign-ins."
+    static let connectDetailsHint = "Need a custom port, SSH key, or access key? Open Connection details below."
+    static let localDownloadRecovery = "Check your internet connection and retry, or go back to choose another server."
     /// Connected to a server that has no AI for bots yet: the next step gets one.
     static let noAIsYet = "Next, add an AI for your bots."
     static func nothingHere(port: Int) -> String { "This Mac is not set up to run bots yet" }
@@ -124,6 +133,7 @@ enum WizardCopy {
     static let aiRefreshFailed = "Couldn’t confirm the connection. Check again before continuing."
     static let aiMissing = "Choose an AI to install, add or sign in. If you already did, choose Check Again."
     static let aiReadyNote = "You can add or sign in to more AIs later."
+    static let aiStatusReady = "Ready"
     static let aiNeedOne = "Sign in to one AI to continue."
     static let noAIsTitle = "This server lists no AIs"
     static let noAIsDetail = "Update the server in Settings → Software Update, then check again."
@@ -156,6 +166,7 @@ enum WizardCopy {
     static let defaultNote = "Default"
     static let name = "Name"
     static let instructions = "Instructions"
+    static let instructionsFold = "Instructions (optional)"
     static let instructionsPrompt = "Optional: what it should know or do"
     static let avatar = "Avatar"
     static let avatarHelp = "Choose its avatar"
@@ -203,21 +214,35 @@ enum WizardCopy {
 
     // After the wizard: under the composer of the chat it ends in.
     static func firstReply(_ name: String) -> String { "\(name) starts with your first message, so the first reply takes a little longer." }
+    static let integrationsDiscoveryTitle = "Connect your tools"
+    static let integrationsDiscoveryDetail = "Link Gmail, Google Calendar, Drive, or messaging apps whenever you’re ready."
+    static let integrationsDiscoveryAction = "Integrations…"
+
+    static func moreSummary(main: String, extraCount: Int) -> String {
+        if extraCount == 0 { return "Ready to finish with \(main). Select any extra AI below if you want another bot now." }
+        return extraCount == 1
+            ? "Creating \(main) plus 1 extra bot."
+            : "Creating \(main) plus \(extraCount) extra bots."
+    }
 
     /// Static strings plus the functions with sample arguments; checked by the tests.
     static var all: [String] {
-        steps + [stepLabel(0), next, welcomeTitle, welcomeIntro, whereTitle, localDetail, sshDetail, addressDetail, otherWays,
+        steps + [stepLabel(0), next, skipForNow, optionalBadge, trySamplesInstead, allowHelpers, allowHelpersDetail,
+                 welcomeTitle, welcomeIntro, welcomeSavedTitle, welcomeSavedIntro, whereTitle, localDetail, sshDetail, addressDetail, otherWays,
                  localHeader, sshHeader, addressHeader, localIntro, localSetupIntro, sshIntro, addressIntro, details, connected("This Mac"), canRun("One", count: 1), canRun("One and Two", count: 2),
+                 connectNextHint, connectDetailsHint, localDownloadRecovery,
                  nothingHere(port: 8787), nothingElse, setUpTitle, serviceItem, serviceDetail, coreItem, coreDetail, coreThere, folderItem, folderDetail, answersItem, answersDetail, whatWasDone, setUpNote,
                  setUp, settingUp, fetching, fetchingDetail, installing, installingDetail, setUpFailed, portBusy(8787), portMoved(from: 8787, to: 8788), aiTitle, aiIntro("This Mac"), aiChecking,
                  aiAgain, aiInstall, aiAdd, aiRetryPreparation, aiSignIn, aiUpdate, aiUpdating, aiCheckUpdates,
                  aiVersion("1.6.1"), aiUpdateAvailable(from: "1.5.25", to: "1.6.1"), aiUpdateAccessibility("One", to: "1.6.1"), aiUpdated("One"),
-                 aiReadyNote, aiNeedOne, noAIsYet, noAIsTitle, noAIsDetail, aiState(.notInstalled(canInstall: false, how: "Install One.")),
+                 aiReadyNote, aiStatusReady, aiNeedOne, noAIsYet, noAIsTitle, noAIsDetail, aiState(.notInstalled(canInstall: false, how: "Install One.")),
                  aiState(.notAdded), aiState(.signedOut(canSignIn: false)), aiState(.signedIn), aiState(.unknown(canSignIn: false)), mainTitle, mainIntro, reading("This Mac"), mainChoice, mainNew, mainExisting("Ada", isMain: true),
-                 mainExisting("Ada", isMain: false), name, instructions, instructionsPrompt, avatar, avatarHelp, program, model, defaultModel("One"), runsOn("This Mac"),
+                 mainExisting("Ada", isMain: false), name, instructions, instructionsFold, instructionsPrompt, avatar, avatarHelp, program, model, defaultModel("One"), runsOn("This Mac"),
                  keeps("Ada", server: "This Mac", isMain: true), keeps("Ada", server: "This Mac", isMain: false), nameMissing, nameTaken("Ada"), programMissing, suggestedName,
-                 moreTitle, moreIntro(server: "This Mac", main: "Ada"), moreDetail("One", model: "First"), moreDetail("One", model: nil), create("Ada"), createMain, createBots(2),
-                 addBots(1), addBots(2), finish, firstReply("Ada"), avatarHint, notConnected, notReady, copy, copied, mainNow, defaultNote,
+                 moreTitle, moreIntro(server: "This Mac", main: "Ada"), moreDetail("One", model: "First"), moreDetail("One", model: nil), moreSummary(main: "Ada", extraCount: 0), moreSummary(main: "Ada", extraCount: 2),
+                 create("Ada"), createMain, createBots(2),
+                 addBots(1), addBots(2), finish, firstReply("Ada"), integrationsDiscoveryTitle, integrationsDiscoveryDetail, integrationsDiscoveryAction,
+                 avatarHint, notConnected, notReady, copy, copied, mainNow, defaultNote,
                  projectsStep, stepLabel(4, of: 5, name: projectsStep), projectsTitle, projectsIntro(server: "This Mac", main: "Ada"), projectsSkip, projectsReading, projectsUnavailable,
                  projectsFirst, projectsFor("Ada"), projectsMayUse("Ada", "shop"), projectsAnother]
     }

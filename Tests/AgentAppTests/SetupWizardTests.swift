@@ -411,3 +411,75 @@ private func throughAIs(_ flow: inout SetupFlow) {
     flow.apply(.aiOfferRefreshFailed)
     #expect(SetupAIsStep.guidance(for: flow, reading: false) == WizardCopy.aiRefreshFailed)
 }
+
+@Test func stepProgressStatesAndOptionalSkipFlow() {
+    var flow = SetupFlow()
+    #expect(flow.progressState(for: .welcome) == .current)
+    #expect(flow.progressState(for: .herdr) == .upcoming)
+    #expect(flow.progressState(for: .ais) == .upcoming)
+    #expect(flow.progressState(for: .mainBot) == .upcoming)
+    #expect(!flow.canSkipStep)
+
+    flow.apply(.pickHerdr(.ssh))
+    #expect(flow.progressState(for: .welcome) == .completed)
+    #expect(flow.progressState(for: .herdr) == .current)
+    #expect(!flow.canSkipStep)
+
+    var offerWithProjects = serverOffer
+    offerWithProjects.projectServers = true
+    flow.herdr.sshDestination = "box.example.com"
+    flow.apply(.herdrTest(.connected(server: boxServer, key: "k", offer: offerWithProjects)))
+    flow.apply(.advance)
+    #expect(flow.progressState(for: .herdr) == .completed)
+    #expect(flow.progressState(for: .ais) == .current)
+    #expect(flow.readyAICount == 0 && flow.signedInAICount == 0)
+
+    var unknownAI = readyWizardAIs[0]
+    unknownAI.state = .unknown(canSignIn: false)
+    flow.apply(.aiRows([unknownAI, readyWizardAIs[1]]))
+    #expect(flow.readyAICount == 2 && flow.signedInAICount == 1)
+
+    flow.apply(.advance)
+    #expect(flow.step == .mainBot && flow.progressState(for: .ais) == .completed && flow.progressState(for: .mainBot) == .current)
+    flow.mainBot.name = "Ada"
+    flow.mainBot.instructions = "Keep answers crisp."
+    flow.apply(.advance)
+    #expect(flow.step == .moreBots && flow.canSkipStep)
+    #expect(SetupFlow.Step.coreSteps.allSatisfy { flow.progressState(for: $0) == .completed })
+
+    flow.moreBots = ["two"]
+    flow.skipOptionalStep()
+    #expect(flow.step == .projects && flow.moreBots.isEmpty && flow.canSkipStep)
+    #expect(SetupFlow.Step.coreSteps.allSatisfy { flow.progressState(for: $0) == .completed })
+
+    flow.mainProjects = [HerdrBotProject(id: 1, name: "Shop", machine: "box")]
+    flow.skipOptionalStep()
+    #expect(flow.step == .projects && flow.mainProjects.isEmpty)
+}
+
+@Test func inlineConnectHintGuidesMalformedInputWithoutNaggingBlankFields() {
+    var flow = SetupFlow()
+    flow.apply(.pickHerdr(.ssh))
+    #expect(flow.inlineConnectHint == nil, "blank SSH field stays quiet")
+
+    flow.herdr.sshDestination = "   "
+    #expect(flow.inlineConnectHint == nil, "whitespace-only SSH field stays quiet")
+
+    flow.herdr.sshDestination = "box.example.com"
+    #expect(flow.inlineConnectHint == nil, "valid SSH destination has no hint")
+
+    flow.herdr.port = "not-a-port"
+    #expect(flow.inlineConnectHint != nil, "invalid port shows inline hint")
+
+    flow.apply(.herdrTest(.failed("Connection refused")))
+    #expect(flow.inlineConnectHint == nil, "explicit connection failure suppresses inline hint")
+
+    var addressFlow = SetupFlow()
+    addressFlow.apply(.pickHerdr(.address))
+    #expect(addressFlow.inlineConnectHint == nil, "default address field does not nag immediately")
+    addressFlow.herdr.address = "not a url"
+    #expect(addressFlow.inlineConnectHint != nil, "malformed address surfaces inline hint")
+    addressFlow.herdr.address = "http://127.0.0.1:8787"
+    addressFlow.herdr.key = "secret"
+    #expect(addressFlow.inlineConnectHint == nil, "valid address with key clears inline hint")
+}

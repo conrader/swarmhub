@@ -430,7 +430,8 @@ private struct ChatTranscriptRows: View {
             if bot.messages.isEmpty && bot.grokHistoryCount == 0 { ChatWelcome(bot: bot) }
             if bot.showsReleaseNotesExample && !bot.isDemo && bot.backend == .herdr {
                 FirstTaskChoices(entry: store.drafts.entry(for: bot.id), intake: store.attachmentIntake(for: bot.id),
-                                 server: store.herdrServer(for: bot)) { store.draftFirstTask($0, for: bot) }
+                                 server: store.herdrServer(for: bot),
+                                 openIntegrations: { store.showingIntegrations = true }) { store.draftFirstTask($0, for: bot) }
             } else if bot.showsReleaseNotesExample {
                 ReleaseNotesExampleButton(entry: store.drafts.entry(for: bot.id)) {
                     store.drafts.set(ReleaseNotesExample.prompt, for: bot.id)

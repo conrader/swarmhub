@@ -30,10 +30,10 @@ struct SetupLocalOffer: View {
                 StatusCard(kind: .working, title: "Checking the SwarmHub service release…", detail: WizardCopy.fetchingDetail)
             case .fetching(let download):
                 StatusCard(kind: .info, title: WizardCopy.fetching) {
-                    ProgressView(value: Double(download.received), total: Double(download.total)) {
+                    ProgressView(value: Double(download.received), total: Double(max(download.total, 1))) {
                         Text(download.attempt > 1 ? "Attempt \(download.attempt) of 3" : "SwarmHub service")
                     } currentValueLabel: {
-                        Text("\(download.received.formatted()) of \(download.total.formatted()) bytes")
+                        Text("\(ByteCountFormatter.string(fromByteCount: Int64(download.received), countStyle: .file)) of \(ByteCountFormatter.string(fromByteCount: Int64(download.total), countStyle: .file))")
                             .monospacedDigit()
                     }
                 }
@@ -45,7 +45,12 @@ struct SetupLocalOffer: View {
                 StatusCard(kind: .working, title: "Checking the connection…")
             }
         case .failed(let line), .failedDownload(let line):
-            StatusCard(kind: .warning, title: WizardCopy.setUpFailed, detail: line)
+            StatusCard(kind: .warning, title: WizardCopy.setUpFailed, detail: line) {
+                Text(WizardCopy.localDownloadRecovery)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
         }
     }
 

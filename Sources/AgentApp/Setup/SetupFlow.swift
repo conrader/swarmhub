@@ -51,7 +51,20 @@ struct HerdrMainBotDraft: Equatable {
 /// creates everything at once (`AppStore.commitSetupWizard`) and the window closes on the main bot's chat, so closing
 /// it earlier leaves nothing behind. A server that was set up before starts at the main bot.
 struct SetupFlow: Equatable {
-    enum Step: String, CaseIterable, Equatable { case welcome, herdr, ais, mainBot, moreBots, projects }
+    enum Step: String, CaseIterable, Equatable {
+        case welcome, herdr, ais, mainBot, moreBots, projects
+
+        /// The four core steps shown in the top step indicator.
+        static let coreSteps: [Step] = [.welcome, .herdr, .ais, .mainBot]
+
+        /// Whether this step can be skipped without blocking setup completion.
+        var isOptional: Bool { self == .moreBots || self == .projects }
+    }
+
+    enum StepProgressState: Equatable {
+        case completed, current, upcoming
+    }
+
     enum Action: Equatable {
         /// Where it runs was chosen on Welcome; Connect's Test finished (`bots`: the bots already on that server);
         /// Continue was pressed on Connect or on the main bot.
@@ -239,6 +252,55 @@ struct SetupFlow: Equatable {
         case .mainBot: 3
         case .moreBots: 4
         case .projects: stepCount - 1
+        }
+    }
+
+    /// Progress state for each of the four core steps in the wizard's top step bar.
+    func progressState(for candidate: Step) -> StepProgressState {
+        guard let candidateIndex = Step.coreSteps.firstIndex(of: candidate) else {
+            return step == candidate ? .current : .upcoming
+        }
+        if step.isOptional { return .completed }
+        if candidateIndex < stepIndex { return .completed }
+        if candidateIndex == stepIndex { return .current }
+        return .upcoming
+    }
+
+    /// Whether the current step is optional and can be skipped cleanly.
+    var canSkipStep: Bool { step.isOptional }
+
+    /// Number of AIs currently usable for a bot, and how many of those have verified sign-in.
+    var readyAICount: Int { assignmentAIRows.count }
+    var signedInAICount: Int { assignmentAIRows.filter { $0.state == .signedIn }.count }
+
+    /// Calm inline validation hint for Connect when the person has typed something incomplete or invalid,
+    /// without nagging on an untouched blank field.
+    var inlineConnectHint: String? {
+        guard step == .herdr, !herdrReady, herdrFailure == nil, herdrNothingHere == nil, localSetup == nil else { return nil }
+        guard let problem = herdr.problem else { return nil }
+        switch herdr.kind {
+        case .local:
+            return problem
+        case .ssh:
+            let typed = herdr.sshDestination.trimmingCharacters(in: .whitespacesAndNewlines)
+            return typed.isEmpty ? nil : problem
+        case .address:
+            let typed = herdr.address.trimmingCharacters(in: .whitespacesAndNewlines)
+            let defaultAddress = HerdrServerDraft(kind: .address).address
+            return (typed.isEmpty || typed == defaultAddress) ? nil : problem
+        }
+    }
+
+    /// Skips an optional step (clearing any unsubmitted optional choices on that step) and advances if another step follows.
+    mutating func skipOptionalStep() {
+        switch step {
+        case .moreBots:
+            moreBots = []
+            if offersProjects { go(.projects) }
+        case .projects:
+            mainProjects = []
+        default:
+            break
         }
     }
 

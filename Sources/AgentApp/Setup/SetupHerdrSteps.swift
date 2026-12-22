@@ -37,10 +37,12 @@ struct SetupHerdrWelcomeStep: View {
     let advance: () -> Void
     var saved: [HerdrServer] = []
     @Binding var savedHostID: String?
+    var exploreSamples: (() -> Void)? = nil
     @State private var showOther = false
     var body: some View {
         VStack(spacing: 22) {
-            HeroHeader(title: WizardCopy.welcomeTitle, detail: WizardCopy.welcomeIntro) { SetupAppMark() }
+            HeroHeader(title: saved.isEmpty ? WizardCopy.welcomeTitle : WizardCopy.welcomeSavedTitle,
+                       detail: saved.isEmpty ? WizardCopy.welcomeIntro : WizardCopy.welcomeSavedIntro) { SetupAppMark() }
             VStack(alignment: .leading, spacing: 8) {
                 Text(WizardCopy.whereTitle).font(.headline).padding(.bottom, 2).accessibilityAddTraits(.isHeader)
                 ForEach(saved) { server in
@@ -56,9 +58,19 @@ struct SetupHerdrWelcomeStep: View {
                         place(.address, SetupCopy.herdrAddressTitle, WizardCopy.addressDetail)
                     }.padding(.top, 6)
                 }
-                Label(WizardCopy.privacy, systemImage: "hand.raised")
-                    .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                SetupInlineBanner(symbol: "hand.raised.fill", text: WizardCopy.privacy)
+                    .padding(.top, 8)
+                if let exploreSamples, saved.isEmpty {
+                    HStack {
+                        Spacer()
+                        Button(WizardCopy.trySamplesInstead, action: exploreSamples)
+                            .buttonStyle(.plain)
+                            .font(.callout)
+                            .foregroundStyle(.tint)
+                        Spacer()
+                    }
                     .padding(.top, 6)
+                }
             }.frame(maxWidth: AppleMetrics.column + 40)
         }
     }
@@ -130,6 +142,9 @@ struct SetupHerdrStep: View {
             VStack(alignment: .leading, spacing: 18) {
                 result.animation(reduceMotion ? nil : .easeInOut(duration: 0.25), value: resultKind)
                 if flow.herdr.kind != .local { fields(.main) }
+                if let hint = flow.inlineConnectHint {
+                    SetupInlineBanner(symbol: "info.circle.fill", text: hint, tone: .caution)
+                }
                 QuietFold(title: WizardCopy.details, isOpen: Binding(get: { showDetails || asksForKey }, set: { showDetails = $0 })) { fields(.details) }
             }.frame(maxWidth: AppleMetrics.column)
         }
@@ -155,10 +170,16 @@ struct SetupHerdrStep: View {
             StatusCard(kind: .info, title: WizardCopy.serverSetupTitle(server.sshHost),
                        detail: WizardCopy.serverSetupDetail(port: server.port))
         } else if let failure = flow.herdrFailure {
-            StatusCard(kind: .warning, title: WizardCopy.notConnected, detail: failure).transition(.opacity)
+            StatusCard(kind: .warning, title: WizardCopy.notConnected, detail: failure) {
+                if !showDetails && !asksForKey {
+                    Text(WizardCopy.connectDetailsHint).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                }
+            }.transition(.opacity)
         } else if flow.herdrReady, let server = flow.herdrServer, let offer = flow.herdrOffer {
             StatusCard(kind: .good, title: WizardCopy.connected(server.name),
-                       detail: offer.programs.isEmpty ? WizardCopy.noAIsYet : WizardCopy.canRun(offer.names, count: Set(offer.programs.map(\.name)).count)).transition(.opacity)
+                       detail: offer.programs.isEmpty ? WizardCopy.noAIsYet : WizardCopy.canRun(offer.names, count: Set(offer.programs.map(\.name)).count)) {
+                Text(WizardCopy.connectNextHint).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            }.transition(.opacity)
             // What setting this Mac up did, in the service's own sentences, for whoever wants to read it.
             if let did = flow.localReport?.did, !did.isEmpty {
                 QuietFold(title: WizardCopy.whatWasDone, isOpen: $showDone) {
@@ -178,6 +199,7 @@ struct SetupMainBotStep: View {
     @Binding var flow: SetupFlow
     let submit: () -> Void
     @State private var pickingAvatar = false
+    @State private var showInstructions = false
     @FocusState private var nameFocused: Bool
 
     var body: some View {
@@ -188,7 +210,22 @@ struct SetupMainBotStep: View {
                     if !flow.herdrBots.isEmpty { who }
                     if flow.keptMainBot == nil || flow.keptMainBot?.needsFirstConnection == true {
                         runsOn(offer)
-                        Toggle(WizardCopy.allowHelpers, isOn: $flow.mainBot.allowHelpers)
+                        if flow.keptMainBot == nil {
+                            QuietFold(title: WizardCopy.instructionsFold, isOpen: Binding(get: { showInstructions || !flow.mainBot.instructions.isEmpty }, set: { showInstructions = $0 })) {
+                                TextField(WizardCopy.instructions, text: $flow.mainBot.instructions, prompt: Text(WizardCopy.instructionsPrompt), axis: .vertical)
+                                    .textFieldStyle(.plain)
+                                    .lineLimit(2...5)
+                                    .padding(10)
+                                    .background(AppColor.raised, in: RoundedRectangle(cornerRadius: AppleMetrics.tileCorner, style: .continuous))
+                                    .overlay {
+                                        RoundedRectangle(cornerRadius: AppleMetrics.tileCorner, style: .continuous)
+                                            .strokeBorder(AppColor.outline, lineWidth: 1)
+                                    }
+                                    .accessibilityLabel(WizardCopy.instructions)
+                            }
+                        }
+                        SettingSwitch(title: WizardCopy.allowHelpers, detail: WizardCopy.allowHelpersDetail, symbol: "person.2.wave.2.fill", colour: AppColor.sage, isOn: $flow.mainBot.allowHelpers)
+                            .appleCard(padding: 12)
                         Text(WizardCopy.runsOn(server.name)).font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                     }
                 }.frame(maxWidth: AppleMetrics.column)
@@ -221,6 +258,7 @@ struct SetupMainBotStep: View {
                     .textFieldStyle(.plain).font(.system(size: 24, weight: .bold)).multilineTextAlignment(.center)
                     .padding(.vertical, 6).padding(.horizontal, 14).frame(width: 300)
                     .background(AppColor.raised, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .editorOutline(focused: nameFocused, corner: 10)
                     .focused($nameFocused).onSubmit(submit).accessibilityLabel(WizardCopy.name)
                     .onAppear { nameFocused = true }
                 if let problem = flow.mainBotProblem {
@@ -293,6 +331,10 @@ struct SetupMoreBotsStep: View {
                 SymbolTile(symbol: "person.2.fill", colour: AppColor.sage, size: 60)
             }
             VStack(alignment: .leading, spacing: 8) {
+                SetupInlineBanner(symbol: flow.moreChosen.isEmpty ? "checkmark.circle.fill" : "person.2.fill",
+                                  text: WizardCopy.moreSummary(main: flow.mainBotName, extraCount: flow.moreChosen.count),
+                                  tone: flow.moreChosen.isEmpty ? .neutral : .good)
+                    .padding(.bottom, 4)
                 ForEach(flow.moreChoices) { program in
                     let chosen = flow.moreBots.contains(program.template)
                     // A program in beta adds the server's sentence on what it cannot do yet.
