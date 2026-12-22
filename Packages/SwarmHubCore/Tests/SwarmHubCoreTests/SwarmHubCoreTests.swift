@@ -349,15 +349,20 @@ struct SwarmHubCoreTests {
 
         let taggedCleanup = "[From SwarmHub] Daily Todo cleanup: audit todo_list against verified reality (repo, commits, live state)."
         #expect(TodoNudgePrompt.systemLabel(for: taggedCleanup) == "Daily Todo cleanup")
+        #expect(TodoNudgePrompt.isDailyCleanupParagraph(taggedCleanup))
 
         let legacyCleanup = "Daily Todo cleanup: audit todo_list against verified reality (repo, commits, live state)."
         #expect(TodoNudgePrompt.systemLabel(for: legacyCleanup) == "Daily Todo cleanup")
+        #expect(TodoNudgePrompt.isDailyCleanupParagraph(legacyCleanup))
 
         let taggedCombined = "\(taggedCleanup)\n\nContinue #todo-4992 [in_progress] Fix CarMemory sync\nCheck todo_list."
         #expect(TodoNudgePrompt.systemLabel(for: taggedCombined) == "Daily Todo cleanup · #todo-4992 Fix CarMemory sync")
+        #expect(!TodoNudgePrompt.isDailyCleanupParagraph(taggedCombined))
+        #expect(!TodoNudgePrompt.isDailyCleanupParagraph(taggedCombined.replacingOccurrences(of: "\n", with: "\r\n")))
 
         let legacyCombined = "\(legacyCleanup)\n\nContinue #todo-4992 [queued] Verify iOS build\nCheck todo_list."
         #expect(TodoNudgePrompt.systemLabel(for: legacyCombined) == "Daily Todo cleanup · #todo-4992 Verify iOS build")
+        #expect(!TodoNudgePrompt.isDailyCleanupParagraph(legacyCombined))
 
         // Real user messages mentioning #todo- or cleanup must NOT be classified as automated nudges.
         for userMessage in [

@@ -551,9 +551,12 @@ public enum TodoNudgePrompt {
         return ParsedContinue(id: String(digits), status: status, title: title)
     }
 
-    /// Returns true when `text` is a standalone Daily Todo cleanup paragraph (tagged or legacy).
+    /// Returns true when `text` is a standalone Daily Todo cleanup paragraph (tagged or legacy)
+    /// without any subsequent paragraph (such as an already-attached `Continue #todo-...` block).
     public static func isDailyCleanupParagraph(_ text: String) -> Bool {
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let normalized = text.contains("\r") ? text.replacingOccurrences(of: "\r\n", with: "\n") : text
+        let trimmed = normalized.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.contains("\n\n") else { return false }
         if trimmed.hasPrefix(serverLead) {
             let rest = trimmed.dropFirst(serverLead.count).trimmingCharacters(in: .whitespacesAndNewlines)
             return rest.hasPrefix(cleanupLead)
