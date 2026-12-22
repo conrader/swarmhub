@@ -46,35 +46,12 @@ struct SetupView: View {
         VStack(spacing: 0) {
             SetupStepIndicator(flow: flow)
             Divider()
-            ScrollView {
-                Group {
-                    switch flow.step {
-                    case .welcome:
-                        SetupHerdrWelcomeStep(flow: $flow, advance: pickPlace, saved: store.herdrConfigured ? store.herdrServers : [],
-                                              savedHostID: $savedHostID,
-                                              exploreSamples: (!store.hasRealBots && !store.herdrConfigured) ? exploreWithSamples : nil)
-                    case .herdr:
-                        if flow.managedCloudSelected, let cloudState = flow.managedCloudState {
-                            SetupManagedCloudStep(state: cloudState)
-                        } else {
-                            VStack(spacing: 12) {
-                                if flow.showsResumeHint {
-                                    SetupResumeHint().font(.callout)
-                                }
-                                SetupHerdrStep(flow: $flow, testing: testing, remoteProgress: remoteProgress, test: testHerdr)
-                            }
-                        }
-                    case .ais: SetupAIsStep(flow: $flow, reading: readingAIs, install: installAI, add: addAI, signIn: signInAI, again: { failure = nil; readAIs(refreshOffer: true, retryRoutes: true, refreshVersions: true) }, update: updateAI, checkUpdates: { failure = nil; readAIs(refreshOffer: false, retryRoutes: true, refreshVersions: true) }, unavailableMutations: unavailableAIMutations)
-                            .disabled(readingAIs)
-                    case .mainBot: SetupMainBotStep(flow: $flow, submit: leaveMainBot)
-                    case .moreBots: SetupMoreBotsStep(flow: $flow)
-                    case .projects: if let model = presetProjects ?? projects { SetupProjectsStep(flow: $flow, model: model) }
-                    }
-                }
-                .id(flow.step)
-                .transition(.opacity)
-                .frame(maxWidth: .infinity, alignment: .top)
-                .padding(.horizontal, 44).padding(.top, 26).padding(.bottom, 20)
+            ScrollView(.vertical) {
+                stepContent
+                    .id(flow.step)
+                    .transition(.opacity)
+                    .frame(maxWidth: .infinity, alignment: .top)
+                    .padding(.horizontal, 44).padding(.top, 26).padding(.bottom, 20)
             }
             .animation(reduceMotion ? nil : .easeInOut(duration: 0.18), value: flow.step)
             .scrollBounceBehavior(.basedOnSize).disabled(installingRemote)
@@ -115,6 +92,37 @@ struct SetupView: View {
         }
         .onAppear { closed = false }
         .onDisappear { closed = true; cancelLocalDownload(); if !unasked, !finished { FirstRun.dismissed(store.defaults, hasBots: FirstRun.hasRealAgents(store.bots)) }; abandonHerdr() }
+    }
+
+    @ViewBuilder private var stepContent: some View {
+        switch flow.step {
+        case .welcome:
+            SetupHerdrWelcomeStep(flow: $flow, advance: pickPlace, saved: store.herdrConfigured ? store.herdrServers : [],
+                                  savedHostID: $savedHostID,
+                                  exploreSamples: (!store.hasRealBots && !store.herdrConfigured) ? exploreWithSamples : nil)
+        case .herdr:
+            if flow.managedCloudSelected, let cloudState = flow.managedCloudState {
+                SetupManagedCloudStep(state: cloudState)
+            } else {
+                VStack(spacing: 12) {
+                    if flow.showsResumeHint {
+                        SetupResumeHint().font(.callout)
+                    }
+                    SetupHerdrStep(flow: $flow, testing: testing, remoteProgress: remoteProgress, test: testHerdr)
+                }
+            }
+        case .ais:
+            SetupAIsStep(flow: $flow, reading: readingAIs, install: installAI, add: addAI, signIn: signInAI, again: { failure = nil; readAIs(refreshOffer: true, retryRoutes: true, refreshVersions: true) }, update: updateAI, checkUpdates: { failure = nil; readAIs(refreshOffer: false, retryRoutes: true, refreshVersions: true) }, unavailableMutations: unavailableAIMutations)
+                .disabled(readingAIs)
+        case .mainBot:
+            SetupMainBotStep(flow: $flow, submit: leaveMainBot)
+        case .moreBots:
+            SetupMoreBotsStep(flow: $flow)
+        case .projects:
+            if let model = presetProjects ?? projects {
+                SetupProjectsStep(flow: $flow, model: model)
+            }
+        }
     }
 
     /// macOS brings back the windows that were open when an app was killed or the Mac restarted. Every way to this
