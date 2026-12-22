@@ -79,15 +79,15 @@ struct ComposerView: View {
     }
     var placeholder: String {
         if canSteer { return SteerCopy.placeholder }
-        if separatesFollowUps { return "Queue the next message…" }
-        if isStreaming && awaitingSteer { return "Add a follow-up…" }
-        if isStreaming && !isGroupChat { return "Queue the next message…" }
-        return "Message " + (recipient ?? AppConstants.name) + "…"
+        if separatesFollowUps { return L10n.tr("Queue the next message…") }
+        if isStreaming && awaitingSteer { return L10n.tr("Add a follow-up…") }
+        if isStreaming && !isGroupChat { return L10n.tr("Queue the next message…") }
+        return L10n.tr("Message %@…", recipient ?? AppConstants.name)
     }
     var followUpHelp: String {
-        if isGroupChat { return "Send follow-up to the selected group members" }
-        if awaitingSteer { return "Send follow-up when the bot starts" }
-        return canSteer ? "Send into the current answer" : "Queue as the next message"
+        if isGroupChat { return L10n.tr("Send follow-up to the selected group members") }
+        if awaitingSteer { return L10n.tr("Send follow-up when the bot starts") }
+        return canSteer ? L10n.tr("Send into the current answer") : L10n.tr("Queue as the next message")
     }
     var suggestions: [GroupRouting.Member] {
         guard !mentionMembers.isEmpty, mentionMenu.dismissed != text,

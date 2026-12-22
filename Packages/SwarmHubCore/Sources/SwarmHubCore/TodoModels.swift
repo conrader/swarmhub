@@ -31,11 +31,11 @@ public enum TodoStepStatus: String, Codable, Sendable, Equatable, Hashable {
 
     public var label: String {
         switch self {
-        case .pending: "Pending"
-        case .inProgress: "In progress"
-        case .done: "Done"
-        case .skipped: "Skipped"
-        case .failed: "Failed"
+        case .pending: SwarmHubL10n.tr("Pending")
+        case .inProgress: SwarmHubL10n.tr("In progress")
+        case .done: SwarmHubL10n.tr("Done")
+        case .skipped: SwarmHubL10n.tr("Skipped")
+        case .failed: SwarmHubL10n.tr("Failed")
         }
     }
 
@@ -79,7 +79,7 @@ public extension Array where Element == TodoStep {
             return "\(progress) · \(next.title)"
         }
         if !isEmpty {
-            return "\(progress) · All done"
+            return "\(progress) · \(SwarmHubL10n.tr("All done"))"
         }
         return progress
     }
@@ -215,12 +215,12 @@ public struct FleetBotTodo: Codable, Sendable, Equatable, Identifiable {
 
     public var statusLabel: String {
         switch parsedStatus {
-        case .failed: "Failed"
-        case .inReview: "In review"
-        case .inProgress: "In progress"
-        case .queued: "Queued"
-        case .done: "Done"
-        case .dismissed: "Dismissed"
+        case .failed: SwarmHubL10n.tr("Failed")
+        case .inReview: SwarmHubL10n.tr("In review")
+        case .inProgress: SwarmHubL10n.tr("In progress")
+        case .queued: SwarmHubL10n.tr("Queued")
+        case .done: SwarmHubL10n.tr("Done")
+        case .dismissed: SwarmHubL10n.tr("Dismissed")
         }
     }
 

@@ -121,23 +121,23 @@ struct MenuBarSummary: Equatable {
     var statusLine: String {
         var parts: [String] = []
         if activeBotsCount > 0 {
-            parts.append("\(activeBotsCount) \(activeBotsCount == 1 ? "bot" : "bots") active")
+            parts.append(activeBotsCount == 1 ? L10n.tr("1 bot active") : L10n.tr("%lld bots active", activeBotsCount))
         }
         if runningHelpersCount > 0 {
-            parts.append("\(runningHelpersCount) \(runningHelpersCount == 1 ? "helper" : "helpers") running")
+            parts.append(runningHelpersCount == 1 ? L10n.tr("1 helper running") : L10n.tr("%lld helpers running", runningHelpersCount))
         }
         if pendingApprovalsCount > 0 {
-            parts.append("\(pendingApprovalsCount) \(pendingApprovalsCount == 1 ? "approval" : "approvals") waiting")
+            parts.append(pendingApprovalsCount == 1 ? L10n.tr("1 approval waiting") : L10n.tr("%lld approvals waiting", pendingApprovalsCount))
         }
         if !parts.isEmpty { return parts.joined(separator: " · ") }
         if openChoiceCardsCount > 0 {
-            return "\(openChoiceCardsCount) \(openChoiceCardsCount == 1 ? "choice" : "choices") waiting"
+            return openChoiceCardsCount == 1 ? L10n.tr("1 choice waiting") : L10n.tr("%lld choices waiting", openChoiceCardsCount)
         }
         if unreadBotsCount > 0 {
-            return "\(unreadBotsCount) unread \(unreadBotsCount == 1 ? "bot" : "bots")"
+            return unreadBotsCount == 1 ? L10n.tr("1 unread bot") : L10n.tr("%lld unread bots", unreadBotsCount)
         }
-        if visibleBotsCount == 0 { return "No bots yet" }
-        return "All quiet · \(visibleBotsCount) \(visibleBotsCount == 1 ? "bot" : "bots")"
+        if visibleBotsCount == 0 { return L10n.tr("No bots yet") }
+        return visibleBotsCount == 1 ? L10n.tr("All quiet · 1 bot") : L10n.tr("All quiet · %lld bots", visibleBotsCount)
     }
 
     @MainActor static func build(from store: AppStore, inboxes: [String: WorkspaceApprovalInbox]? = nil) -> MenuBarSummary {
@@ -361,7 +361,7 @@ private struct MenuBarMenuContent: View {
         AttentionObserving(cache: store.attentionCache) {
             let _ = (store.herdrPolling.fleet.presenceRevision, store.herdrPolling.fleet.helpersRevision)
             let summary = MenuBarSummary.build(from: store)
-            Button("Open \(AppConstants.name)") {
+            Button(L10n.tr("Open %@", AppConstants.name)) {
                 openMainWindow()
             }
 
@@ -369,49 +369,49 @@ private struct MenuBarMenuContent: View {
 
             Divider()
 
-            Section("Meeting Recorder") {
+            Section(L10n.tr("Meeting Recorder")) {
                 if recorder.isRecording {
-                    Text("Recording · \(recorder.formattedElapsed) · \(recorder.mode.shortLabel)")
+                    Text(L10n.tr("Recording · %@ · %@", recorder.formattedElapsed, recorder.mode.shortLabel))
                     if let notice = recorder.fallbackNotice {
                         Text(notice)
                     }
-                    Button("Stop & Save Recording") {
+                    Button(L10n.tr("Stop & Save Recording")) {
                         Task { await recorder.stopRecording() }
                     }
-                    Button("Cancel Recording") {
+                    Button(L10n.tr("Cancel Recording")) {
                         Task { await recorder.cancelRecording() }
                     }
                 } else {
                     if case .processing(let stage) = recorder.state {
                         Text(stage.label)
                         if case .awaitingUploadConfirmation = stage {
-                            Button("Confirm deAPI Upload") {
+                            Button(L10n.tr("Confirm deAPI Upload")) {
                                 Task { await recorder.confirmStagedUpload() }
                             }
-                            Button("Switch to Local ($0)") {
+                            Button(L10n.tr("Switch to Local ($0)")) {
                                 Task { await recorder.switchStagedUploadToLocal() }
                             }
                         }
                     } else {
-                        Button("Start Recording (\(recorder.mode.shortLabel))") {
+                        Button(L10n.tr("Start Recording (%@)", recorder.mode.shortLabel)) {
                             Task { await recorder.startRecording() }
                         }
                     }
-                    Menu("Mode: \(recorder.mode.label)") {
+                    Menu(L10n.tr("Mode: %@", recorder.mode.label)) {
                         ForEach(MeetingCaptureMode.allCases) { item in
                             Button(recorder.mode == item ? "✓ \(item.label)" : item.label) {
                                 recorder.mode = item
                             }
                         }
                     }
-                    Menu("Visibility: \(recorder.visibility.detailLabel)") {
+                    Menu(L10n.tr("Visibility: %@", recorder.visibility.detailLabel)) {
                         ForEach(MeetingVisibility.allCases) { item in
                             Button(recorder.visibility == item ? "✓ \(item.detailLabel)" : item.detailLabel) {
                                 recorder.visibility = item
                             }
                         }
                     }
-                    Menu("Engine: \(recorder.engine.label)") {
+                    Menu(L10n.tr("Engine: %@", recorder.engine.label)) {
                         ForEach(MeetingTranscriptionEngine.allCases) { item in
                             Button(recorder.engine == item ? "✓ \(item.label)" : item.label) {
                                 recorder.engine = item
@@ -422,7 +422,7 @@ private struct MenuBarMenuContent: View {
                         Text(recorder.preUploadPriceText)
                     }
                     if !recorder.pendingUploads.isEmpty {
-                        Button("Retry Pending Upload (\(recorder.pendingUploads.count))") {
+                        Button(L10n.tr("Retry Pending Upload (%lld)", recorder.pendingUploads.count)) {
                             Task { await recorder.retryPendingUploads() }
                         }
                     }
@@ -431,7 +431,7 @@ private struct MenuBarMenuContent: View {
 
             if !summary.attentionBots.isEmpty {
                 Divider()
-                Section("Needs Attention") {
+                Section(L10n.tr("Needs Attention")) {
                     ForEach(summary.attentionBots.prefix(Self.maxQuickJumpBots)) { item in
                         Button("\(item.name) — \(item.reason)") {
                             if let bot = store.bots.first(where: { $0.id == item.botID }) {
@@ -445,12 +445,12 @@ private struct MenuBarMenuContent: View {
 
             Divider()
 
-            Button("Settings…") {
+            Button(L10n.tr("Settings…")) {
                 openSettings()
             }
 
-            Menu("Dock Icon") {
-                Picker("Dock Icon", selection: $dockIconModeRaw) {
+            Menu(L10n.tr("Dock Icon")) {
+                Picker(L10n.tr("Dock Icon"), selection: $dockIconModeRaw) {
                     ForEach(DockIconMode.allCases) { mode in
                         Text(mode.label).tag(mode.rawValue)
                     }
@@ -460,7 +460,7 @@ private struct MenuBarMenuContent: View {
 
             Divider()
 
-            Button("Quit \(AppConstants.name)") {
+            Button(L10n.tr("Quit %@", AppConstants.name)) {
                 NSApp.terminate(nil)
             }
         }

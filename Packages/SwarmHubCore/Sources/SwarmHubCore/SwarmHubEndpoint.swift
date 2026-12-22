@@ -19,9 +19,9 @@ public enum SwarmHubEndpointError: Error, LocalizedError, Equatable, Sendable {
     public var errorDescription: String? {
         switch self {
         case .invalidPathComponent(let component):
-            "Invalid path component: '\(component)'."
+            SwarmHubL10n.tr("Invalid path component: '%@'.", component)
         case .invalidURL(let path):
-            "Could not construct request URL for '\(path)'."
+            SwarmHubL10n.tr("Could not construct request URL for '%@'.", path)
         }
     }
 }

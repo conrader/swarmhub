@@ -36,9 +36,9 @@ public enum SwarmHubTransportError: Error, LocalizedError, Equatable, Sendable {
     public var errorDescription: String? {
         switch self {
         case .nonHTTPResponse:
-            "The server returned a non-HTTP response."
+            SwarmHubL10n.tr("The server returned a non-HTTP response.")
         case .httpStatus(let code, let message):
-            message ?? "HTTP \(code)"
+            message ?? SwarmHubL10n.tr("HTTP %lld", code)
         }
     }
 }

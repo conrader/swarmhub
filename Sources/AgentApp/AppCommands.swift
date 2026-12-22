@@ -21,30 +21,30 @@ enum AppCommand: String, CaseIterable, Identifiable {
     var id: Self { self }
     var title: String {
         switch self {
-        case .settings: "Settings…"
-        case .integrations: "Integrations…"
-        case .newAgent: "New Bot…"
-        case .newGroup: "New Group…"
-        case .importTemplate: "Import Template…"
-        case .quickSwitcher: "Quick Switcher…"
-        case .activity: "Activity"
-        case .toggleSidebar: "Show or Hide Sidebar"
-        case .toggleInfo: "Show or Hide Details"
-        case .hiddenChats: "Show or Hide Hidden Chats"
-        case .liveTerminals: "Live Terminals…"
-        case .overview: "Overview"
-        case .todos: "Todos"
-        case .media: "Media"
-        case .members: "Members"
-        case .team: "Team"
-        case .model: "Model"
-        case .routines: "Routines"
-        case .skills: "Skills"
-        case .previousChat: "Previous Chat"
-        case .nextChat: "Next Chat"
-        case .agentSettings: "Bot Settings…"
-        case .stopResponse: "Stop Answer"
-        case .keyboardShortcuts: "Keyboard Shortcuts…"
+        case .settings: L10n.tr("Settings…")
+        case .integrations: L10n.tr("Integrations…")
+        case .newAgent: L10n.tr("New Bot…")
+        case .newGroup: L10n.tr("New Group…")
+        case .importTemplate: L10n.tr("Import Template…")
+        case .quickSwitcher: L10n.tr("Quick Switcher…")
+        case .activity: L10n.tr("Activity")
+        case .toggleSidebar: L10n.tr("Show or Hide Sidebar")
+        case .toggleInfo: L10n.tr("Show or Hide Details")
+        case .hiddenChats: L10n.tr("Show or Hide Hidden Chats")
+        case .liveTerminals: L10n.tr("Live Terminals…")
+        case .overview: L10n.tr("Overview")
+        case .todos: L10n.tr("Todos")
+        case .media: L10n.tr("Media")
+        case .members: L10n.tr("Members")
+        case .team: L10n.tr("Team")
+        case .model: L10n.tr("Model")
+        case .routines: L10n.tr("Routines")
+        case .skills: L10n.tr("Skills")
+        case .previousChat: L10n.tr("Previous Chat")
+        case .nextChat: L10n.tr("Next Chat")
+        case .agentSettings: L10n.tr("Bot Settings…")
+        case .stopResponse: L10n.tr("Stop Answer")
+        case .keyboardShortcuts: L10n.tr("Keyboard Shortcuts…")
         }
     }
     var icon: String {
@@ -226,9 +226,9 @@ struct AppCommands: Commands {
         // The Settings scene supplies the native Settings… item and ⌘, binding.
         // About with the icon AppIconAppearance picks: the standard item shows the bundle's icon, which macOS redraws dark.
         CommandGroup(replacing: .appInfo) {
-            Button("About \(AppConstants.name)") { AppIconAppearance.showAboutPanel() }
+            Button(L10n.tr("About %@", AppConstants.name)) { AppIconAppearance.showAboutPanel() }
             // SwiftUI can keep the menu's initial state while Sparkle runs its startup check.
-            Button(updater.manualCheckQueued ? "Update Check Queued…" : "Check for Updates…", action: updater.checkForUpdates)
+            Button(updater.manualCheckQueued ? L10n.tr("Update Check Queued…") : L10n.tr("Check for Updates…"), action: updater.checkForUpdates)
                 .disabled(updater.unavailableReason != nil || updater.manualCheckQueued || updater.isInstalling)
         }
         // Replace the default New Window binding so ⌘N creates exactly one agent.
@@ -244,7 +244,7 @@ struct AppCommands: Commands {
             command(.hiddenChats)
             Divider()
             command(.liveTerminals)
-            Menu("Details") {
+            Menu(L10n.tr("Details")) {
                 command(.overview)
                 command(.todos)
                 command(.model)
@@ -258,14 +258,14 @@ struct AppCommands: Commands {
         CommandGroup(after: .appSettings) {
             command(.integrations)
         }
-        CommandMenu("Navigate") {
+        CommandMenu(L10n.tr("Navigate")) {
             command(.quickSwitcher)
             command(.activity)
             Divider()
             command(.previousChat)
             command(.nextChat)
         }
-        CommandMenu("Chat") {
+        CommandMenu(L10n.tr("Chat")) {
             command(.agentSettings)
             Divider()
             command(.stopResponse)
@@ -273,7 +273,7 @@ struct AppCommands: Commands {
         CommandGroup(replacing: .help) {
             command(.keyboardShortcuts)
             Divider()
-            Button("Reveal UI Diagnostics Log") {
+            Button(L10n.tr("Reveal UI Diagnostics Log")) {
                 UIClickDiagnostics.shared.revealLogInFinder()
             }
         }
@@ -291,7 +291,7 @@ struct KeyboardShortcutsView: View {
     var body: some View {
         Form {
             ForEach(["App", "File", "View", "Navigate", "Chat"], id: \.self) { section in
-                Section(section) {
+                Section(L10n.tr(section)) {
                     ForEach(AppCommand.allCases.filter { $0.section == section }) { command in
                         LabeledContent(command.title.replacingOccurrences(of: "…", with: "")) {
                             Text(command.shortcutText).monospaced().foregroundStyle(.secondary)
@@ -299,9 +299,9 @@ struct KeyboardShortcutsView: View {
                     }
                 }
             }
-            Section("Writing messages") {
-                LabeledContent("Send message", value: "Return")
-                LabeledContent("Insert a new line", value: "⇧Return")
+            Section(L10n.tr("Writing messages")) {
+                LabeledContent(L10n.tr("Send message"), value: L10n.tr("Return"))
+                LabeledContent(L10n.tr("Insert a new line"), value: L10n.tr("⇧Return"))
             }
         }.formStyle(.grouped).frame(width: 460, height: 650)
     }

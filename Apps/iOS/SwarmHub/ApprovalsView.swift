@@ -19,7 +19,7 @@ struct ApprovalsView: View {
                     Label(problem, systemImage: "exclamationmark.triangle").font(.footnote).foregroundStyle(.orange)
                 }
                 if !store.vaultRequests.isEmpty {
-                    Section("Vault Requests") {
+                    Section(L10n.tr("Vault Requests")) {
                         ForEach(store.vaultRequests) { request in
                             VaultRequestCardView(request: request, connection: connection)
                                 .listRowInsets(EdgeInsets(top: 6, leading: 12, bottom: 6, trailing: 12))
@@ -29,7 +29,7 @@ struct ApprovalsView: View {
                     }
                 }
                 if !store.pendingChannelDrafts.isEmpty {
-                    Section("Channel Drafts") {
+                    Section(L10n.tr("Channel Drafts")) {
                         ForEach(store.pendingChannelDrafts) { draft in
                             PendingChannelDraftCardView(
                                 draft: draft,
@@ -42,7 +42,7 @@ struct ApprovalsView: View {
                     }
                 }
                 if !store.pendingEmailDrafts.isEmpty {
-                    Section("Email Drafts") {
+                    Section(L10n.tr("Email Drafts")) {
                         ForEach(store.pendingEmailDrafts) { draft in
                             PendingEmailDraftCardView(
                                 draft: draft,
@@ -58,7 +58,7 @@ struct ApprovalsView: View {
                     }
                 }
                 if !store.approvals.isEmpty {
-                    Section("Tool Approvals") {
+                    Section(L10n.tr("Tool Approvals")) {
                         ForEach(store.approvals) { approval in
                             ApprovalRowView(
                                 approval: approval,
@@ -72,7 +72,7 @@ struct ApprovalsView: View {
             }
             .overlay {
                 if store.approvals.isEmpty && store.pendingEmailDrafts.isEmpty && store.vaultRequests.isEmpty && store.pendingChannelDrafts.isEmpty && store.approvalsProblem == nil {
-                    EmptyDestination(title: "Nothing waiting", symbol: "checkmark.shield", description: "Tool approvals, Vault requests, email drafts, and channel drafts waiting for your review show here.")
+                    EmptyDestination(title: L10n.tr("Nothing waiting"), symbol: "checkmark.shield", description: L10n.tr("Tool approvals, Vault requests, email drafts, and channel drafts waiting for your review show here."))
                 }
             }
             .refreshable {
@@ -80,7 +80,7 @@ struct ApprovalsView: View {
                 async let channelDraftsRefresh: Void = store.refreshChannelDrafts(in: connection)
                 _ = await (approvalsRefresh, channelDraftsRefresh)
             }
-            .navigationTitle("Approvals")
+            .navigationTitle(L10n.tr("Approvals"))
             .onChange(of: isActive) { _, active in
                 if !active { didInitialFetch = false }
             }
@@ -142,8 +142,8 @@ private struct ApprovalRowView: View, Equatable {
                 Text(cwd).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
             }
             HStack {
-                Button("Allow") { decide("approve") }.buttonStyle(.borderedProminent)
-                Button("Deny", role: .destructive) { decide("deny") }.buttonStyle(.bordered)
+                Button(L10n.tr("Allow")) { decide("approve") }.buttonStyle(.borderedProminent)
+                Button(L10n.tr("Deny"), role: .destructive) { decide("deny") }.buttonStyle(.bordered)
             }
         }
         .padding(.vertical, 4)

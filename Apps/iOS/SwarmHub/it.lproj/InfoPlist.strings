@@ -1,0 +1,4 @@
+/* SwarmHub localization (it) — InfoPlist.strings */
+
+"NSCameraUsageDescription" = "Scansiona il codice QR mostrato da SwarmHub per Mac per connetterti al tuo spazio di lavoro.";
+"NSMicrophoneUsageDescription" = "Registra note vocali e riunioni per trascriverle e salvarle nel tuo Second Brain.";

@@ -36,8 +36,8 @@ struct SetupView: View {
                 Section {
                     VStack(alignment: .leading, spacing: 10) {
                         AgentMark(color: "purple", size: 56)
-                        Text("Connect to your workspace").font(.title2.bold())
-                        Text("SwarmHub for iPhone connects to the same workspace as SwarmHub for Mac — your bots, chats, missions, and approvals stay in sync.")
+                        Text(L10n.tr("Connect to your workspace")).font(.title2.bold())
+                        Text(L10n.tr("SwarmHub on iPhone talks to the same workspace server as SwarmHub for Mac: your bots, their chats, missions and the approvals waiting for you."))
                             .font(.subheadline).foregroundStyle(.secondary)
                     }.padding(.vertical, 6)
                 }
@@ -48,7 +48,7 @@ struct SetupView: View {
                         scanning = true
                     } label: {
                         HStack {
-                            Label("Scan QR code from your Mac", systemImage: "qrcode.viewfinder")
+                            Label(L10n.tr("Scan the code from your Mac"), systemImage: "qrcode.viewfinder")
                                 .font(.headline)
                             Spacer()
                             if checking && !showManual { ProgressView() }
@@ -58,12 +58,10 @@ struct SetupView: View {
                     .disabled(checking)
                     .accessibilityIdentifier("setup.scan")
                 } header: {
-                    Text("Recommended")
+                    Text(L10n.tr("Recommended"))
                 } footer: {
                     VStack(alignment: .leading, spacing: 4) {
-                        Text("1. Open SwarmHub on your Mac.")
-                        Text("2. Go to Settings → Servers → Connect your iPhone.")
-                        Text("3. Choose Show QR code and scan it here.")
+                        Text(L10n.tr("In SwarmHub for Mac: Settings → Servers → Connect your iPhone → Show QR code."))
                     }
                 }
 
@@ -81,11 +79,11 @@ struct SetupView: View {
                 }
 
                 Section {
-                    DisclosureGroup("Connect manually", isExpanded: $showManual) {
+                    DisclosureGroup(L10n.tr("Or enter it yourself"), isExpanded: $showManual) {
                         TextField("https://server.tailnet.ts.net:8444", text: $address)
                             .textContentType(.URL).keyboardType(.URL).autocorrectionDisabled().textInputAutocapitalization(.never)
                             .accessibilityIdentifier("setup.address")
-                        SecureField("Access key", text: $token)
+                        SecureField(L10n.tr("Access token"), text: $token)
                             .textContentType(.password).autocorrectionDisabled().textInputAutocapitalization(.never)
                             .accessibilityIdentifier("setup.token")
                         if let hint = addressValidationHint {
@@ -97,7 +95,7 @@ struct SetupView: View {
                             connectManually()
                         } label: {
                             HStack {
-                                Text(checking ? "Connecting…" : "Connect")
+                                Text(checking ? L10n.tr("Checking…") : L10n.tr("Connect"))
                                 Spacer()
                                 if checking { ProgressView() }
                             }
@@ -108,13 +106,12 @@ struct SetupView: View {
                 } footer: {
                     if showManual {
                         VStack(alignment: .leading, spacing: 6) {
-                            Text("Enter your workspace’s HTTPS address (for example over Tailscale) and its access key.")
                             Button(showTailscaleHelp ? "Hide Tailscale setup tip" : "Show Tailscale setup tip") {
                                 showTailscaleHelp.toggle()
                             }
                             .font(.footnote)
                             if showTailscaleHelp {
-                                Text("On your server, expose the workspace with `tailscale serve --bg --https=8444 http://127.0.0.1:8787`, allow that host in SWARMHUB_REMOTE_HOSTS, and keep Tailscale enabled on this iPhone.")
+                                Text(L10n.tr("The server listens only on its own machine. Reach it through Tailscale: on the server run `tailscale serve --bg --https=8444 http://127.0.0.1:8787`, add that address to SWARMHUB_REMOTE_HOSTS, and keep Tailscale on on this iPhone. The token is SWARMHUB_ACCESS_TOKEN of the server."))
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
                             }

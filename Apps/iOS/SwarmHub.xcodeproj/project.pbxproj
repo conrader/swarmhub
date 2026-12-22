@@ -215,6 +215,17 @@
 			knownRegions = (
 				en,
 				Base,
+				pl,
+				de,
+				es,
+				fr,
+				it,
+				"pt-BR",
+				nl,
+				uk,
+				ja,
+				ko,
+				"zh-Hans",
 			);
 			packageReferences = (
 				A10000000000000000000060 /* XCLocalSwiftPackageReference "../../Vendor/BotAvatarsKit" */,

@@ -4,69 +4,71 @@ import Foundation
 /// Plain words only, and "bots", as everywhere else in the app.
 enum SimpleCopy {
     // Settings, simple page
-    static let connection = "Connection"
-    static let notConnected = "Not connected yet."
+    static var connection: String { L10n.tr("Connection") }
+    static var notConnected: String { L10n.tr("Not connected yet.") }
     static func connected(to place: String, agents count: Int) -> String {
-        "Connected to \(place) · \(count == 1 ? "1 bot" : "\(count) bots")"
+        count == 1 ? L10n.tr("Connected to %@ · 1 bot", place) : L10n.tr("Connected to %@ · %lld bots", place, count)
     }
-    static let testConnection = "Check connection"
-    static let testingConnection = "Checking…"
-    static let setUp = "Set up…"
+    static var testConnection: String { L10n.tr("Check connection") }
+    static var testingConnection: String { L10n.tr("Checking…") }
+    static var setUp: String { L10n.tr("Set up…") }
     static func connectedServers(_ servers: Int, agents count: Int) -> String {
-        "Connected to \(servers) servers · \(count == 1 ? "1 bot" : "\(count) bots")"
+        count == 1 ? L10n.tr("Connected to %lld servers · 1 bot", servers) : L10n.tr("Connected to %lld servers · %lld bots", servers, count)
     }
-    static let addServer = "Add a server…"
-    static let herdrCaption = "Where your bots run."
+    static var addServer: String { L10n.tr("Add a server…") }
+    static var herdrCaption: String { L10n.tr("Where your bots run.") }
     static func serverSaid(_ name: String, _ line: String) -> String { "\(name): \(line)" }
 
-    static let you = "You"
-    static let yourName = "Your name"
-    static let yourNameCaption = "What your bots and group chats call you."
+    static var you: String { L10n.tr("You") }
+    static var yourName: String { L10n.tr("Your name") }
+    static var yourNameCaption: String { L10n.tr("What your bots and group chats call you.") }
 
-    static let appearance = "Appearance"
-    static let theme = "Theme"
-    static let appIcon = "App icon"
-    static let dark = "Dark", light = "Light", system = "System"
-    static let accent = "Accent"
-    static let accentCaption = "The colour of buttons and selections."
-    static let appIconCaption = "Dark shows while the app itself is dark."
+    static var appearance: String { L10n.tr("Appearance") }
+    static var theme: String { L10n.tr("Theme") }
+    static var appIcon: String { L10n.tr("App icon") }
+    static var dark: String { L10n.tr("Dark") }
+    static var light: String { L10n.tr("Light") }
+    static var system: String { L10n.tr("System") }
+    static var accent: String { L10n.tr("Accent") }
+    static var accentCaption: String { L10n.tr("The colour of buttons and selections.") }
+    static var appIconCaption: String { L10n.tr("Dark shows while the app itself is dark.") }
 
-    static let notifications = "Notifications"
-    static let notifyMaster = "Notify about new messages"
-    static var notifyCaption: String { "When a reply arrives while \(AppConstants.name) is in the background." }
-    static var notifyNeedsApp: String { "Notifications need \(AppConstants.name) to run as an installed app." }
+    static var notifications: String { L10n.tr("Notifications") }
+    static var notifyMaster: String { L10n.tr("Notify about new messages") }
+    static var notifyCaption: String { L10n.tr("When a reply arrives while %@ is in the background.", AppConstants.name) }
+    static var notifyNeedsApp: String { L10n.tr("Notifications need %@ to run as an installed app.", AppConstants.name) }
 
-    static let about = "About"
-    static let version = "Version"
-    static let autoCheck = "Automatically check for updates"
-    static let checkForUpdates = "Check for Updates…"
-    static let checkNow = "Check for updates"
-    static let showUpdates = "Show Updates…"
-    static let autoCheckCaption = "Checked once a day, quietly. You can install an update now or when you quit."
-    static func openRelease(_ name: String) -> String { "Open \(name)" }
+    static var about: String { L10n.tr("About") }
+    static var version: String { L10n.tr("Version") }
+    static var autoCheck: String { L10n.tr("Automatically check for updates") }
+    static var checkForUpdates: String { L10n.tr("Check for Updates…") }
+    static var checkNow: String { L10n.tr("Check for updates") }
+    static var showUpdates: String { L10n.tr("Show Updates…") }
+    static var autoCheckCaption: String { L10n.tr("Checked once a day, quietly. You can install an update now or when you quit.") }
+    static func openRelease(_ name: String) -> String { L10n.tr("Open %@", name) }
 
-    static let previewOff = "Settings are off in preview."
+    static var previewOff: String { L10n.tr("Settings are off in preview.") }
 
     // Agent settings, simple part
-    static let newAgent = "New bot"
-    static let agentSettings = "Bot settings"
-    static let avatar = "Avatar"
-    static let name = "Name"
-    static let instructions = "Instructions"
-    static let herdrInstructionsCaption = "What it should know, and how it should work."
-    static let herdrEditorAdvancedCaption = "Its role, and what it may do with other bots, helpers and projects."
-    static let notifyAgent = "Notify me when it replies"
-    static let cancel = "Cancel"
-    static let save = "Save"
-    static let editorAdvanced = "Advanced"
+    static var newAgent: String { L10n.tr("New bot") }
+    static var agentSettings: String { L10n.tr("Bot settings") }
+    static var avatar: String { L10n.tr("Avatar") }
+    static var name: String { L10n.tr("Name") }
+    static var instructions: String { L10n.tr("Instructions") }
+    static var herdrInstructionsCaption: String { L10n.tr("What it should know, and how it should work.") }
+    static var herdrEditorAdvancedCaption: String { L10n.tr("Its role, and what it may do with other bots, helpers and projects.") }
+    static var notifyAgent: String { L10n.tr("Notify me when it replies") }
+    static var cancel: String { L10n.tr("Cancel") }
+    static var save: String { L10n.tr("Save") }
+    static var editorAdvanced: String { L10n.tr("Advanced") }
 
     // Empty state
-    static let emptyTitle = "Meet your first bot"
-    static let herdrEmptyDetail = "Set up takes a minute. Or look around with sample bots first."
-    static let emptySetUp = "Set up"
-    static let chooseTitle = "Who do you want to talk to?"
-    static let chooseDetail = "Pick a bot on the left."
-    static let sampleLabel = "Sample bot"
+    static var emptyTitle: String { L10n.tr("Meet your first bot") }
+    static var herdrEmptyDetail: String { L10n.tr("Set up takes a minute. Or look around with sample bots first.") }
+    static var emptySetUp: String { L10n.tr("Set up") }
+    static var chooseTitle: String { L10n.tr("Who do you want to talk to?") }
+    static var chooseDetail: String { L10n.tr("Pick a bot on the left.") }
+    static var sampleLabel: String { L10n.tr("Sample bot") }
 
     /// Static strings plus the functions with sample arguments; checked by the tests.
     static var all: [String] {

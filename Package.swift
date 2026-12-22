@@ -7,6 +7,7 @@ let otherDocs = (try? FileManager.default.contentsOfDirectory(atPath: docs.path)
 
 let package = Package(
     name: "AgentApp",
+    defaultLocalization: "en",
     platforms: [.macOS(.v14)],
     products: [.executable(name: "AgentApp", targets: ["AgentApp"])],
     dependencies: [
@@ -34,7 +35,7 @@ let package = Package(
             // (hidden .build* folders, incl. .build-release, are skipped by SwiftPM anyway). Guarded by PackageManifestTests.
             exclude: ["Tests", "scripts", "Vendor", "Packages", "dist", "Apps", "HerdrWorkspace", "README.md"] + otherDocs,
             sources: ["Sources/AgentApp"],
-            resources: [.copy("Resources/Avatars"), .copy("Resources/Samples"), .copy("Resources/BrowserBox"), .copy("Resources/ChromeExtension"), .copy("Resources/OperationalApprovals.txt"), .copy("Resources/AppIcon/ThemeIcons"), .copy("docs/releases")],
+            resources: [.process("Resources/Localization"), .copy("Resources/Avatars"), .copy("Resources/Samples"), .copy("Resources/BrowserBox"), .copy("Resources/ChromeExtension"), .copy("Resources/OperationalApprovals.txt"), .copy("Resources/AppIcon/ThemeIcons"), .copy("docs/releases")],
             linkerSettings: [.unsafeFlags(["-Xlinker", "-rpath", "-Xlinker", "@executable_path/../Frameworks",
                                           "-Xlinker", "-rpath", "-Xlinker", "@executable_path"])]
         ),

@@ -77,6 +77,15 @@ cp -R "$ROOT_DIR/Resources/Samples" "$APP_DIR/Contents/Resources/Samples"
 cp -R "$ROOT_DIR/Resources/BrowserBox" "$APP_DIR/Contents/Resources/BrowserBox"
 # The SwarmHub extension for Chrome, with its Apache-2.0 licence (Install in Chrome copies it to Application Support).
 cp -R "$ROOT_DIR/Resources/ChromeExtension" "$APP_DIR/Contents/Resources/ChromeExtension"
+# Localization catalogs: macOS app .lproj folders live directly in Contents/Resources/ so macOS and Bundle.main
+# resolve both Localizable.strings and InfoPlist.strings; SwarmHubCore .lproj folders live in SwarmHubCoreL10n/.
+for LPROJ in "$ROOT_DIR"/Resources/Localization/*.lproj; do
+  cp -R "$LPROJ" "$APP_DIR/Contents/Resources/"
+done
+mkdir -p "$APP_DIR/Contents/Resources/SwarmHubCoreL10n"
+for LPROJ in "$ROOT_DIR"/Packages/SwarmHubCore/Sources/SwarmHubCore/Resources/*.lproj; do
+  cp -R "$LPROJ" "$APP_DIR/Contents/Resources/SwarmHubCoreL10n/"
+done
 # The Icon Composer icon, as Assets.car (CFBundleIconName = AppIcon): macOS 26 and later draw the app's icon from it in
 # the Default, Dark, Clear and Tinted icon styles. Without it macOS darkens the icns itself on a Mac with dark icons.
 # actool also writes an AppIcon.icns of its own; the iconset's icns below replaces it.
@@ -157,6 +166,14 @@ for ICON in AppIcon-dark.icns ThemeIcons/SwarmHub-light.png ThemeIcons/SwarmHub-
     echo "ERROR: $APP_DIR lacks Contents/Resources/$ICON." >&2
     exit 1
   fi
+done
+for LOCALE in en pl de es fr it pt-BR nl uk ja ko zh-Hans; do
+  for STRINGS in "$LOCALE.lproj/Localizable.strings" "$LOCALE.lproj/InfoPlist.strings" "SwarmHubCoreL10n/$LOCALE.lproj/Localizable.strings"; do
+    if [[ ! -s "$APP_DIR/Contents/Resources/$STRINGS" ]]; then
+      echo "ERROR: $APP_DIR lacks Contents/Resources/$STRINGS." >&2
+      exit 1
+    fi
+  done
 done
 rm -f "$ZIP_PATH"
 /usr/bin/ditto -c -k --sequesterRsrc --keepParent "$APP_DIR" "$ZIP_PATH"

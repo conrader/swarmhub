@@ -78,16 +78,16 @@ public struct BotPlaybook: Codable, Sendable, Equatable, Identifiable {
     public var bodyByteCount: Int { bodyMd.utf8.count }
 
     public var statusLabel: String {
-        if !enabled { return "Disabled" }
-        if triggers.always { return "Always on" }
-        if isUnverified { return "Unverified" }
-        return stale ? "Stale" : "Verified"
+        if !enabled { return SwarmHubL10n.tr("Disabled") }
+        if triggers.always { return SwarmHubL10n.tr("Always on") }
+        if isUnverified { return SwarmHubL10n.tr("Unverified") }
+        return stale ? SwarmHubL10n.tr("Stale") : SwarmHubL10n.tr("Verified")
     }
 
     public var triggerSummary: String {
-        if triggers.always { return "Always included" }
+        if triggers.always { return SwarmHubL10n.tr("Always included") }
         let terms = triggers.keywords + triggers.errorCodes + triggers.regex.map { "/\($0)/" }
-        return terms.isEmpty ? "No triggers" : terms.joined(separator: ", ")
+        return terms.isEmpty ? SwarmHubL10n.tr("No triggers") : terms.joined(separator: ", ")
     }
 
     public enum CodingKeys: String, CodingKey {

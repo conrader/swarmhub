@@ -1,12 +1,14 @@
 import SwiftUI
 
 protocol InspectorTabItem: Hashable {
+    var stableKey: String { get }
     var title: String { get }
     var symbol: String { get }
 }
 
 extension AgentInfoTab: InspectorTabItem {
-    var title: String { rawValue }
+    var stableKey: String { rawValue.lowercased() }
+    var title: String { L10n.tr(rawValue) }
     var symbol: String {
         switch self {
         case .approvals: "checkmark.shield"
@@ -25,10 +27,12 @@ extension AgentInfoTab: InspectorTabItem {
 enum GroupInfoTab: String, CaseIterable, InspectorTabItem {
     case members, todos
 
+    var stableKey: String { rawValue.lowercased() }
+
     var title: String {
         switch self {
         case .members: InspectorCopy.members
-        case .todos: AgentInfoTab.todos.rawValue
+        case .todos: AgentInfoTab.todos.title
         }
     }
 
@@ -396,7 +400,7 @@ struct AdaptiveInfoTabBar<Tab: InspectorTabItem>: View {
                 .buttonStyle(.plain)
                 .accessibilityLabel(tab.title)
                 .accessibilityAddTraits(selected ? .isSelected : [])
-                .accessibilityIdentifier("inspector.tab.\(tab.title.lowercased())")
+                .accessibilityIdentifier("inspector.tab.\(tab.stableKey)")
             }
         }
         .padding(2)
@@ -453,7 +457,7 @@ struct MoreInfoSections<Tab: InspectorTabItem>: View {
                 } else {
                     Button { open.toggle() } label: {
                         HStack(spacing: 4) {
-                            Text("More")
+                            Text(L10n.tr("More"))
                             Image(systemName: "chevron.down")
                                 .font(.system(size: 9.5, weight: .semibold))
                                 .foregroundStyle(.secondary)
@@ -465,7 +469,7 @@ struct MoreInfoSections<Tab: InspectorTabItem>: View {
             }
             .fixedSize()
             .help(tabs.map(\.title).joined(separator: ", "))
-            .accessibilityLabel(isFullPicker ? "Details section" : "More Details sections")
+            .accessibilityLabel(isFullPicker ? L10n.tr("Details section") : L10n.tr("More Details sections"))
             .accessibilityAddTraits(isSelectedInOverflow ? .isSelected : [])
             .accessibilityValue(isSelectedInOverflow ? selection.title : "")
             .accessibilityIdentifier("inspector.tabs.more")

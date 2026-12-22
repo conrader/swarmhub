@@ -48,7 +48,7 @@ public enum SharedTodoPresentation {
 
     /// VoiceOver label for the 1-tap Approve button on approval-gate todos.
     public static func approvalAccessibilityLabel(for todo: FleetBotTodo, parent: FleetBotTodo? = nil) -> String {
-        "Approve \(todo.displayTitle(parent: parent))"
+        SwarmHubL10n.tr("Approve %@", todo.displayTitle(parent: parent))
     }
 
     /// Formatted ETA string shown for queued todos with a non-empty ETA.
@@ -58,7 +58,7 @@ public enum SharedTodoPresentation {
               !eta.isEmpty else {
             return nil
         }
-        return "ETA \(eta)"
+        return SwarmHubL10n.tr("ETA %@", eta)
     }
 
     /// Detail text shown inline on fleet todo rows (always for approval gates, optionally for failed todos).
@@ -83,7 +83,7 @@ public enum SharedTodoPresentation {
 
     /// VoiceOver value (`"X of Y steps done"`) for grouped todo tree parents.
     public static func treeProgressValue(done: Int, total: Int) -> String {
-        "\(done) of \(total) steps done"
+        SwarmHubL10n.tr("%lld of %lld steps done", done, total)
     }
 
     /// VoiceOver label for grouped todo tree parents, prefixing bot name when shown across bots.
@@ -345,7 +345,7 @@ public struct SharedTodoRowView: View {
 
     @ViewBuilder
     private func approveButton(action: @escaping () -> Void) -> some View {
-        let base = Button("Approve", systemImage: "checkmark", action: action)
+        let base = Button(SwarmHubL10n.tr("Approve"), systemImage: "checkmark", action: action)
             .controlSize(.small)
             .disabled(approving)
             .accessibilityLabel(SharedTodoPresentation.approvalAccessibilityLabel(for: todo, parent: parent))

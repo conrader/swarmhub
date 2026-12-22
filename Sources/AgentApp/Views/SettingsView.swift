@@ -63,7 +63,7 @@ struct SettingsView: View {
                         case .fleetNotes:
                             let server = store.theHerdrServer
                             SettingsPageContainer(
-                                title: SettingsLayout.Pane.fleetNotes.rawValue,
+                                title: SettingsLayout.Pane.fleetNotes.title,
                                 subtitle: "Shared workspace notes visible to every bot on its next turn.",
                                 symbol: SettingsLayout.Pane.fleetNotes.icon,
                                 colour: SettingsLayout.Pane.fleetNotes.colour
@@ -85,7 +85,7 @@ struct SettingsView: View {
                             WhatsNewPane()
                         case .about:
                             SettingsPageContainer(
-                                title: SettingsLayout.Pane.about.rawValue,
+                                title: SettingsLayout.Pane.about.title,
                                 subtitle: "Version, build details, diagnostics, and open-source licences.",
                                 symbol: SettingsLayout.Pane.about.icon,
                                 colour: SettingsLayout.Pane.about.colour
@@ -99,7 +99,7 @@ struct SettingsView: View {
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .background(AppColor.panel)
-                    .navigationTitle(pane.rawValue)
+                    .navigationTitle(pane.title)
                 }
             }
         }
@@ -112,7 +112,7 @@ struct SettingsView: View {
     private func sidebarRow(_ item: SettingsLayout.Pane) -> some View {
         HStack(spacing: 9) {
             SymbolTile(symbol: item.icon, colour: item.colour, size: 22)
-            Text(item.rawValue)
+            Text(item.title)
                 .font(.system(size: 13, weight: pane == item ? .semibold : .regular))
                 .lineLimit(1)
             Spacer(minLength: 4)

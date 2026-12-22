@@ -15,10 +15,10 @@ struct TurnStateFooter: View {
             if message.deliveryReceipt?.personQueued == true {
                 if let warning = message.metadata[HerdrMessageDelivery.runtimeWarningKey] { return warning }
                 if message.metadata[HerdrMessageDelivery.workspaceWarningKey] == "1" {
-                    return "Workspace connection was interrupted. Provider connection status is unknown."
+                    return L10n.tr("Workspace connection was interrupted. Provider connection status is unknown.")
                 }
             } else if message.checkingSavedReply {
-                return "Checking the workspace for your reply…"
+                return L10n.tr("Checking the workspace for your reply…")
             }
         }
         let empty = message.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -27,9 +27,9 @@ struct TurnStateFooter: View {
     }
 
     static func retryTitle(for message: ChatMessage) -> String {
-        if message.metadata[TurnKey.retry] == "confirm" { return "Send again (it may arrive twice)" }
-        if message.turnState == .incomplete { return "Send again" }
-        return "Retry"
+        if message.metadata[TurnKey.retry] == "confirm" { return L10n.tr("Send again (it may arrive twice)") }
+        if message.turnState == .incomplete { return L10n.tr("Send again") }
+        return L10n.tr("Retry")
     }
 
     var body: some View {
@@ -73,9 +73,9 @@ extension ChatMessage {
     /// How Needs Attention names a delivery or reply that needs the person.
     var turnAttentionDetail: String {
         if failedSteerRecipient != nil { return TurnKey.notSentLabel }
-        if stopUnconfirmed { return "Stop unconfirmed" }
-        if turnState == .notSent && metadata[TurnKey.ambiguous] == "1" { return "Delivery unconfirmed" }
-        return turnState == .notSent ? TurnKey.notSentLabel : "Reply is incomplete"
+        if stopUnconfirmed { return L10n.tr("Stop unconfirmed") }
+        if turnState == .notSent && metadata[TurnKey.ambiguous] == "1" { return L10n.tr("Delivery unconfirmed") }
+        return turnState == .notSent ? TurnKey.notSentLabel : L10n.tr("Reply is incomplete")
     }
 }
 
