@@ -356,9 +356,11 @@ struct SwarmHubCoreTests {
         #expect(TodoNudgePrompt.isDailyCleanupParagraph(legacyCleanup))
 
         let taggedCombined = "\(taggedCleanup)\n\nContinue #todo-4992 [in_progress] Fix CarMemory sync\nCheck todo_list."
+        let taggedCombinedCRLF = taggedCombined.replacingOccurrences(of: "\n", with: "\r\n")
         #expect(TodoNudgePrompt.systemLabel(for: taggedCombined) == "Daily Todo cleanup · #todo-4992 Fix CarMemory sync")
+        #expect(TodoNudgePrompt.systemLabel(for: taggedCombinedCRLF) == "Daily Todo cleanup · #todo-4992 Fix CarMemory sync")
         #expect(!TodoNudgePrompt.isDailyCleanupParagraph(taggedCombined))
-        #expect(!TodoNudgePrompt.isDailyCleanupParagraph(taggedCombined.replacingOccurrences(of: "\n", with: "\r\n")))
+        #expect(!TodoNudgePrompt.isDailyCleanupParagraph(taggedCombinedCRLF))
 
         let legacyCombined = "\(legacyCleanup)\n\nContinue #todo-4992 [queued] Verify iOS build\nCheck todo_list."
         #expect(TodoNudgePrompt.systemLabel(for: legacyCombined) == "Daily Todo cleanup · #todo-4992 Verify iOS build")

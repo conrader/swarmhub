@@ -551,11 +551,17 @@ public enum TodoNudgePrompt {
         return ParsedContinue(id: String(digits), status: status, title: title)
     }
 
+    private static func normalizeNewlines(_ text: String) -> String {
+        guard text.utf8.contains(UInt8(ascii: "\r")) else { return text }
+        return text
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+    }
+
     /// Returns true when `text` is a standalone Daily Todo cleanup paragraph (tagged or legacy)
     /// without any subsequent paragraph (such as an already-attached `Continue #todo-...` block).
     public static func isDailyCleanupParagraph(_ text: String) -> Bool {
-        let normalized = text.contains("\r") ? text.replacingOccurrences(of: "\r\n", with: "\n") : text
-        let trimmed = normalized.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmed = normalizeNewlines(text).trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.contains("\n\n") else { return false }
         if trimmed.hasPrefix(serverLead) {
             let rest = trimmed.dropFirst(serverLead.count).trimmingCharacters(in: .whitespacesAndNewlines)
@@ -577,8 +583,7 @@ public enum TodoNudgePrompt {
     /// Returns a concise system notice label for an automated Todo nudge or Daily Todo cleanup prompt,
     /// or `nil` if `text` is not an automated Todo prompt (preserving real user messages).
     public static func systemLabel(for raw: String, limit: Int = 140) -> String? {
-        let normalized = raw.contains("\r") ? raw.replacingOccurrences(of: "\r\n", with: "\n") : raw
-        let trimmed = normalized.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmed = normalizeNewlines(raw).trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
 
         let tagged: Bool
