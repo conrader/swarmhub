@@ -97,9 +97,10 @@ struct SetupView: View {
     @ViewBuilder private var stepContent: some View {
         switch flow.step {
         case .welcome:
+            let onExploreSamples: (() -> Void)? = (!store.hasRealBots && !store.herdrConfigured) ? { exploreWithSamples() } : nil
             SetupHerdrWelcomeStep(flow: $flow, advance: pickPlace, saved: store.herdrConfigured ? store.herdrServers : [],
                                   savedHostID: $savedHostID,
-                                  exploreSamples: (!store.hasRealBots && !store.herdrConfigured) ? exploreWithSamples : nil)
+                                  exploreSamples: onExploreSamples)
         case .herdr:
             if flow.managedCloudSelected, let cloudState = flow.managedCloudState {
                 SetupManagedCloudStep(state: cloudState)
