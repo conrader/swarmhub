@@ -211,6 +211,9 @@ fn list_inbox(
                 "message": draft.message,
                 "bot_id": draft.bot_id,
                 "bot_name": draft.bot_name,
+                "from": draft.from,
+                "preferred_from": draft.preferred_from,
+                "preferred_account_id": draft.preferred_account_id,
                 "to": draft.to,
                 "subject": draft.subject,
                 "body_preview": draft.body_preview,
@@ -2081,5 +2084,146 @@ mod tests {
             prepared_by_note_id.is_none(),
             "passing note_id instead of proposal_id on an edit proposal does NOT match current_project_notes"
         );
+    }
+
+    #[tokio::test]
+    async fn inbox_list_and_approve_prioritize_explicit_from_and_bot_grant() {
+        let (scratch, history) = testing::journal(&["Jarvis", "Apex"]);
+        let main_key = seed_launch(&history, "Jarvis", "main-launch-from");
+        let apex_key = seed_launch(&history, "Apex", "apex-launch-from");
+        let vault = Vault::fixture();
+
+        seed_gmail_account(&history, &vault, "acc_primary", "primary@example.com", true, true);
+        seed_gmail_account(
+            &history,
+            &vault,
+            "acc_apex",
+            "apexconsulting.bkk@gmail.com",
+            true,
+            true,
+        );
+
+        let (grant_default_id, explicit_from_id) = {
+            let mut db = history.db().unwrap();
+            db.execute("UPDATE gmail_accounts SET created_ms = 1000 WHERE id = 'acc_primary'", [])
+                .unwrap();
+            db.execute("UPDATE gmail_accounts SET created_ms = 2000 WHERE id = 'acc_apex'", [])
+                .unwrap();
+            let ts = now();
+            db.execute(
+                "INSERT INTO gmail_bot_grants (account_id, bot_name, access, updated_ms)
+                 VALUES ('acc_apex', 'Apex', 'send_only', ?1)",
+                [ts],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO gmail_bot_grants (account_id, bot_name, access, updated_ms)
+                 VALUES ('acc_primary', 'Apex', 'draft_only', ?1)",
+                [ts],
+            )
+            .unwrap();
+
+            assert!(
+                email_drafts::publish_for_launch(
+                    &mut db,
+                    &apex_key,
+                    r#"{"to":"lead@example.com","subject":"Bot default","body":"Hello"}"#,
+                )
+                .unwrap()
+            );
+            assert!(
+                email_drafts::publish_for_launch(
+                    &mut db,
+                    &apex_key,
+                    r#"{"to":"lead@example.com","subject":"Explicit primary","body":"Hello","from":"primary@example.com"}"#,
+                )
+                .unwrap()
+            );
+
+            let mut stmt = db
+                .prepare("SELECT message FROM email_drafts ORDER BY message ASC")
+                .unwrap();
+            let ids: Vec<i64> = stmt
+                .query_map([], |r| r.get(0))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap();
+            assert_eq!(ids.len(), 2);
+            (ids[0], ids[1])
+        };
+
+        let w = test_workspace(scratch.path(), history, Some(vault));
+        let (mock_api, sent_payloads, mock_task) = start_mock_gmail().await;
+
+        let list_raw = handle(
+            &w,
+            &main_key,
+            Ask::InboxList {
+                max_age_hours: None,
+                bot: None,
+            },
+        )
+        .await
+        .unwrap();
+        let list: Value = serde_json::from_str(&list_raw).unwrap();
+        let drafts = list["email_drafts"].as_array().unwrap();
+        assert_eq!(drafts.len(), 2);
+
+        let d_grant = drafts
+            .iter()
+            .find(|d| d["message"] == grant_default_id)
+            .unwrap();
+        assert!(d_grant["from"].is_null());
+        assert_eq!(d_grant["preferred_from"], "apexconsulting.bkk@gmail.com");
+        assert_eq!(d_grant["preferred_account_id"], "acc_apex");
+        assert_eq!(d_grant["gmail_accounts"][0]["id"], "acc_apex");
+
+        let d_explicit = drafts
+            .iter()
+            .find(|d| d["message"] == explicit_from_id)
+            .unwrap();
+        assert_eq!(d_explicit["from"], "primary@example.com");
+        assert_eq!(d_explicit["preferred_from"], "primary@example.com");
+        assert_eq!(d_explicit["preferred_account_id"], "acc_primary");
+        assert_eq!(d_explicit["gmail_accounts"][0]["id"], "acc_primary");
+
+        // inbox_approve without account_id uses bot grant default for grant_default_id...
+        let sent_grant_raw = handle_with_gmail_api(
+            &w,
+            &main_key,
+            Ask::InboxApprove {
+                kind: "email_draft".into(),
+                id: grant_default_id,
+                revision: Some(1),
+                account_id: None,
+                reason: None,
+            },
+            Arc::new(mock_api.clone()),
+        )
+        .await
+        .unwrap();
+        let sent_grant: Value = serde_json::from_str(&sent_grant_raw).unwrap();
+        assert_eq!(sent_grant["result"]["sent_account"], "apexconsulting.bkk@gmail.com");
+
+        // ...and explicit persisted 'from' for explicit_from_id.
+        let sent_explicit_raw = handle_with_gmail_api(
+            &w,
+            &main_key,
+            Ask::InboxApprove {
+                kind: "email_draft".into(),
+                id: explicit_from_id,
+                revision: Some(1),
+                account_id: None,
+                reason: None,
+            },
+            Arc::new(mock_api),
+        )
+        .await
+        .unwrap();
+        let sent_explicit: Value = serde_json::from_str(&sent_explicit_raw).unwrap();
+        assert_eq!(sent_explicit["result"]["sent_account"], "primary@example.com");
+        assert_eq!(sent_payloads.lock().unwrap().len(), 2);
+
+        mock_task.abort();
     }
 }

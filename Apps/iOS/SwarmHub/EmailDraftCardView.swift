@@ -53,6 +53,9 @@ struct EmailDraftCardView: View {
             hasDraftContent: suggestion?.draft != nil,
             isStaged: suggestion?.hasStaged == true,
             verifiedFrom: suggestion?.verifiedFrom,
+            preferredFrom: suggestion?.preferredFrom,
+            preferredAccountId: suggestion?.preferredAccountId,
+            draftFrom: suggestion?.draft?.from,
             sentAccount: suggestion?.sentAccount,
             sentAtMs: suggestion?.sentAtMs,
             gmailAccounts: suggestion?.gmailAccounts ?? [],
@@ -148,6 +151,9 @@ struct PendingEmailDraftCardView: View {
             hasDraftContent: !effectiveTo.isEmpty || !effectiveSubject.isEmpty || !effectiveBody.isEmpty,
             isStaged: suggestion?.hasStaged == true,
             verifiedFrom: suggestion?.verifiedFrom,
+            preferredFrom: suggestion?.preferredFrom ?? draft.preferredFrom,
+            preferredAccountId: suggestion?.preferredAccountId ?? draft.preferredAccountId,
+            draftFrom: suggestion?.draft?.from ?? draft.from,
             sentAccount: suggestion?.sentAccount,
             sentAtMs: suggestion?.sentAtMs,
             gmailAccounts: effectiveAccounts,
@@ -196,6 +202,9 @@ struct EmailDraftCardContent: View {
     let hasDraftContent: Bool
     let isStaged: Bool
     let verifiedFrom: String?
+    var preferredFrom: String? = nil
+    var preferredAccountId: String? = nil
+    var draftFrom: String? = nil
     let sentAccount: String?
     let sentAtMs: Int64?
     let gmailAccounts: [EmailDraftAccount]
@@ -218,7 +227,7 @@ struct EmailDraftCardContent: View {
     }
 
     private var brand: ChannelBrand {
-        let senderHint = sentAccount ?? selectedAccount?.email ?? verifiedFrom
+        let senderHint = sentAccount ?? selectedAccount?.email ?? preferredFrom ?? draftFrom ?? verifiedFrom
         if !gmailAccounts.isEmpty {
             return .gmail
         }
@@ -226,11 +235,12 @@ struct EmailDraftCardContent: View {
     }
 
     private var defaultAccountID: String? {
-        if let verifiedFrom = verifiedFrom?.trimmingCharacters(in: .whitespacesAndNewlines), !verifiedFrom.isEmpty,
-           let matched = gmailAccounts.first(where: { $0.email.caseInsensitiveCompare(verifiedFrom) == .orderedSame }) {
-            return matched.id
-        }
-        return gmailAccounts.first?.id
+        gmailAccounts.preferredAccountID(
+            preferredAccountId: preferredAccountId,
+            preferredFrom: preferredFrom,
+            draftFrom: draftFrom,
+            verifiedFrom: verifiedFrom
+        )
     }
 
     private var resolvedAccountID: String? {
@@ -271,7 +281,7 @@ struct EmailDraftCardContent: View {
 
     private var copyText: String {
         var parts: [String] = []
-        if let from = sentAccount ?? selectedAccount?.email ?? verifiedFrom {
+        if let from = sentAccount ?? selectedAccount?.email ?? preferredFrom ?? draftFrom ?? verifiedFrom {
             parts.append("From: \(from)")
         }
         if !toDisplay.isEmpty { parts.append("To: \(toDisplay)") }
@@ -441,8 +451,8 @@ struct EmailDraftCardContent: View {
             .accessibilityIdentifier("emailDraft.fromPicker")
         } else if let account = selectedAccount {
             fromPill(account.displayName, showChevron: false)
-        } else if let verifiedFrom, !verifiedFrom.isEmpty {
-            fromPill(verifiedFrom, showChevron: false)
+        } else if let fallbackFrom = preferredFrom ?? draftFrom ?? verifiedFrom, !fallbackFrom.isEmpty {
+            fromPill(fallbackFrom, showChevron: false)
         } else {
             Text("No Gmail account connected")
                 .foregroundStyle(.secondary)
