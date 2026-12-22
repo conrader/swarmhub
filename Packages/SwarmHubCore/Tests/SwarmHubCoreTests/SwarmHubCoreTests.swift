@@ -379,4 +379,49 @@ struct SwarmHubCoreTests {
             #expect(!TodoNudgePrompt.isAutomated(userMessage))
         }
     }
+
+    @Test func emailDraftAccountPreferredSelectionPrioritizesExplicitAndBotGrantDefaults() throws {
+        let accounts = [
+            EmailDraftAccount(id: "acc_primary", email: "primary@example.com", label: "Primary"),
+            EmailDraftAccount(id: "acc_apex", email: "apexconsulting.bkk@gmail.com", label: "Apex"),
+        ]
+
+        // 1. Explicit preferredAccountId wins over everything else.
+        #expect(
+            accounts.preferredAccountID(
+                preferredAccountId: "acc_apex",
+                preferredFrom: "primary@example.com",
+                draftFrom: "primary@example.com",
+                verifiedFrom: "primary@example.com"
+            ) == "acc_apex"
+        )
+        // 2. preferredFrom matches by email case-insensitively.
+        #expect(
+            accounts.preferredAccountID(
+                preferredFrom: "APEXCONSULTING.BKK@GMAIL.COM"
+            ) == "acc_apex"
+        )
+        // 3. draftFrom (persisted explicit 'from') matches when preferredFrom is absent.
+        #expect(
+            accounts.preferredAccountID(
+                draftFrom: "apexconsulting.bkk@gmail.com"
+            ) == "acc_apex"
+        )
+        // 4. verifiedFrom fallback, then first account.
+        #expect(accounts.preferredAccountID(verifiedFrom: "apexconsulting.bkk@gmail.com") == "acc_apex")
+        #expect(accounts.preferredAccountID() == "acc_primary")
+
+        // EmailDraftPayload decodes optional 'from' cleanly and stays backwards-compatible.
+        let withFrom = try JSONDecoder().decode(
+            EmailDraftPayload.self,
+            from: Data(#"{"to":"a@b.com","subject":"S","body":"B","from":"apexconsulting.bkk@gmail.com"}"#.utf8)
+        )
+        #expect(withFrom.from == "apexconsulting.bkk@gmail.com")
+
+        let withoutFrom = try JSONDecoder().decode(
+            EmailDraftPayload.self,
+            from: Data(#"{"to":"a@b.com","subject":"S","body":"B"}"#.utf8)
+        )
+        #expect(withoutFrom.from == nil)
+    }
 }

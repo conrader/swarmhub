@@ -1121,10 +1121,21 @@ struct EmailDraftSuggestion: Decodable, Sendable, Equatable {
     var staged: EmailDraftStagedVersion? = nil
     var comms: Bool? = nil
     var verifiedFrom: String? = nil
+    var preferredFrom: String? = nil
+    var preferredAccountId: String? = nil
     var sentAccount: String? = nil
     var sentAtMs: Int64? = nil
     var sentMessageId: String? = nil
     var gmailAccounts: [EmailDraftAccount] = []
+
+    var preferredAccountID: String? {
+        gmailAccounts.preferredAccountID(
+            preferredAccountId: preferredAccountId,
+            preferredFrom: preferredFrom,
+            draftFrom: draft?.from,
+            verifiedFrom: verifiedFrom
+        )
+    }
 
     var hasStaged: Bool {
         staged != nil
@@ -1151,6 +1162,8 @@ struct EmailDraftSuggestion: Decodable, Sendable, Equatable {
             staged: staged,
             comms: comms,
             verifiedFrom: verifiedFrom,
+            preferredFrom: preferredFrom,
+            preferredAccountId: preferredAccountId,
             sentAccount: sentAccount,
             sentAtMs: sentAtMs,
             sentMessageId: sentMessageId,
@@ -1159,7 +1172,7 @@ struct EmailDraftSuggestion: Decodable, Sendable, Equatable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case state, revision, draft, canStage, staged, comms, verifiedFrom, sentAccount, sentAtMs, sentMessageId, gmailAccounts
+        case state, revision, draft, canStage, staged, comms, verifiedFrom, preferredFrom, preferredAccountId, sentAccount, sentAtMs, sentMessageId, gmailAccounts
     }
 
     init(
@@ -1170,6 +1183,8 @@ struct EmailDraftSuggestion: Decodable, Sendable, Equatable {
         staged: EmailDraftStagedVersion? = nil,
         comms: Bool? = nil,
         verifiedFrom: String? = nil,
+        preferredFrom: String? = nil,
+        preferredAccountId: String? = nil,
         sentAccount: String? = nil,
         sentAtMs: Int64? = nil,
         sentMessageId: String? = nil,
@@ -1182,6 +1197,8 @@ struct EmailDraftSuggestion: Decodable, Sendable, Equatable {
         self.staged = staged
         self.comms = comms
         self.verifiedFrom = verifiedFrom
+        self.preferredFrom = preferredFrom
+        self.preferredAccountId = preferredAccountId
         self.sentAccount = sentAccount
         self.sentAtMs = sentAtMs
         self.sentMessageId = sentMessageId
@@ -1201,6 +1218,8 @@ struct EmailDraftSuggestion: Decodable, Sendable, Equatable {
         }
         comms = try c.decodeIfPresent(Bool.self, forKey: .comms)
         verifiedFrom = try c.decodeIfPresent(String.self, forKey: .verifiedFrom)
+        preferredFrom = try c.decodeIfPresent(String.self, forKey: .preferredFrom)
+        preferredAccountId = try c.decodeIfPresent(String.self, forKey: .preferredAccountId)
         sentAccount = try c.decodeIfPresent(String.self, forKey: .sentAccount)
         sentAtMs = try c.decodeIfPresent(Int64.self, forKey: .sentAtMs)
         sentMessageId = try c.decodeIfPresent(String.self, forKey: .sentMessageId)
@@ -1216,11 +1235,22 @@ struct PendingEmailDraft: Decodable, Sendable, Equatable, Identifiable {
     let state: String
     let revision: Int64
     let createdMs: Int64
+    var from: String? = nil
+    var preferredFrom: String? = nil
+    var preferredAccountId: String? = nil
     let to: [String]
     let subject: String
     let bodyPreview: String
     let body: String
     var gmailAccounts: [EmailDraftAccount] = []
+
+    var preferredAccountID: String? {
+        gmailAccounts.preferredAccountID(
+            preferredAccountId: preferredAccountId,
+            preferredFrom: preferredFrom,
+            draftFrom: from
+        )
+    }
 
     var id: String {
         "\(session.core):\(session.address):\(session.createdMs):\(message)"
@@ -1247,6 +1277,9 @@ struct PendingEmailDraft: Decodable, Sendable, Equatable, Identifiable {
             state: suggestion.state,
             revision: suggestion.revision,
             createdMs: createdMs,
+            from: suggestion.draft?.from ?? from,
+            preferredFrom: suggestion.preferredFrom ?? preferredFrom,
+            preferredAccountId: suggestion.preferredAccountId ?? preferredAccountId,
             to: nextTo,
             subject: nextSubject,
             bodyPreview: bodyPreview,
@@ -1264,6 +1297,9 @@ struct PendingEmailDraft: Decodable, Sendable, Equatable, Identifiable {
             state: nextState,
             revision: revision,
             createdMs: createdMs,
+            from: from,
+            preferredFrom: preferredFrom,
+            preferredAccountId: preferredAccountId,
             to: to,
             subject: subject,
             bodyPreview: bodyPreview,
@@ -1273,7 +1309,7 @@ struct PendingEmailDraft: Decodable, Sendable, Equatable, Identifiable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case message, botId, botName, session, state, revision, createdMs, to, subject, bodyPreview, body, gmailAccounts
+        case message, botId, botName, session, state, revision, createdMs, from, preferredFrom, preferredAccountId, to, subject, bodyPreview, body, gmailAccounts
     }
 
     init(
@@ -1284,6 +1320,9 @@ struct PendingEmailDraft: Decodable, Sendable, Equatable, Identifiable {
         state: String,
         revision: Int64,
         createdMs: Int64,
+        from: String? = nil,
+        preferredFrom: String? = nil,
+        preferredAccountId: String? = nil,
         to: [String],
         subject: String,
         bodyPreview: String,
@@ -1297,6 +1336,9 @@ struct PendingEmailDraft: Decodable, Sendable, Equatable, Identifiable {
         self.state = state
         self.revision = revision
         self.createdMs = createdMs
+        self.from = from
+        self.preferredFrom = preferredFrom
+        self.preferredAccountId = preferredAccountId
         self.to = to
         self.subject = subject
         self.bodyPreview = bodyPreview
@@ -1313,6 +1355,9 @@ struct PendingEmailDraft: Decodable, Sendable, Equatable, Identifiable {
         state = try c.decode(String.self, forKey: .state)
         revision = try c.decode(Int64.self, forKey: .revision)
         createdMs = try c.decode(Int64.self, forKey: .createdMs)
+        from = try c.decodeIfPresent(String.self, forKey: .from)
+        preferredFrom = try c.decodeIfPresent(String.self, forKey: .preferredFrom)
+        preferredAccountId = try c.decodeIfPresent(String.self, forKey: .preferredAccountId)
         to = try c.decodeIfPresent([String].self, forKey: .to) ?? []
         subject = try c.decodeIfPresent(String.self, forKey: .subject) ?? ""
         bodyPreview = try c.decodeIfPresent(String.self, forKey: .bodyPreview) ?? ""

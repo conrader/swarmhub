@@ -117,6 +117,8 @@ enum HerdrEmailDraft {
         let staged: Staged?
         let comms: Bool?
         let verifiedFrom: String?
+        let preferredFrom: String?
+        let preferredAccountId: String?
         let sentAccount: String?
         let sentAtMs: Int64?
         let sentMessageId: String?
@@ -130,6 +132,8 @@ enum HerdrEmailDraft {
             staged: Staged? = nil,
             comms: Bool? = nil,
             verifiedFrom: String? = nil,
+            preferredFrom: String? = nil,
+            preferredAccountId: String? = nil,
             sentAccount: String? = nil,
             sentAtMs: Int64? = nil,
             sentMessageId: String? = nil,
@@ -142,6 +146,8 @@ enum HerdrEmailDraft {
             self.staged = staged
             self.comms = comms
             self.verifiedFrom = verifiedFrom
+            self.preferredFrom = preferredFrom
+            self.preferredAccountId = preferredAccountId
             self.sentAccount = sentAccount
             self.sentAtMs = sentAtMs
             self.sentMessageId = sentMessageId
@@ -158,6 +164,10 @@ enum HerdrEmailDraft {
             case comms
             case verifiedFrom
             case verified_from
+            case preferredFrom
+            case preferred_from
+            case preferredAccountId
+            case preferred_account_id
             case sentAccount
             case sent_account
             case sentAtMs
@@ -179,6 +189,10 @@ enum HerdrEmailDraft {
             comms = try c.decodeIfPresent(Bool.self, forKey: .comms)
             verifiedFrom = try c.decodeIfPresent(String.self, forKey: .verifiedFrom)
                 ?? (try c.decodeIfPresent(String.self, forKey: .verified_from))
+            preferredFrom = try c.decodeIfPresent(String.self, forKey: .preferredFrom)
+                ?? (try c.decodeIfPresent(String.self, forKey: .preferred_from))
+            preferredAccountId = try c.decodeIfPresent(String.self, forKey: .preferredAccountId)
+                ?? (try c.decodeIfPresent(String.self, forKey: .preferred_account_id))
             sentAccount = try c.decodeIfPresent(String.self, forKey: .sentAccount)
                 ?? (try c.decodeIfPresent(String.self, forKey: .sent_account))
             sentAtMs = try c.decodeIfPresent(Int64.self, forKey: .sentAtMs)
@@ -198,11 +212,12 @@ enum HerdrEmailDraft {
         }
 
         var preferredAccountID: String? {
-            if let verifiedFrom,
-               let matched = gmailAccounts.first(where: { $0.email.caseInsensitiveCompare(verifiedFrom) == .orderedSame }) {
-                return matched.id
-            }
-            return gmailAccounts.first?.id
+            gmailAccounts.preferredAccountID(
+                preferredAccountId: preferredAccountId,
+                preferredFrom: preferredFrom,
+                draftFrom: draft?.from,
+                verifiedFrom: verifiedFrom
+            )
         }
 
         func validatedAccountID(_ candidate: String?) -> String? {
@@ -224,6 +239,9 @@ enum HerdrEmailDraft {
         let state: State
         let revision: Int64
         let createdMs: Int64
+        let from: String?
+        let preferredFrom: String?
+        let preferredAccountId: String?
         let to: [String]
         let subject: String
         let bodyPreview: String
@@ -234,11 +252,21 @@ enum HerdrEmailDraft {
 
         var toCSV: String { to.joined(separator: ", ") }
 
+        var preferredAccountID: String? {
+            gmailAccounts.preferredAccountID(
+                preferredAccountId: preferredAccountId,
+                preferredFrom: preferredFrom,
+                draftFrom: from
+            )
+        }
+
         var asSuggestion: Suggestion {
             Suggestion(
                 state: state,
                 revision: revision,
-                draft: Draft(to: toCSV, subject: subject, body: body),
+                draft: Draft(to: toCSV, subject: subject, body: body, from: from),
+                preferredFrom: preferredFrom,
+                preferredAccountId: preferredAccountId,
                 gmailAccounts: gmailAccounts
             )
         }
@@ -251,6 +279,9 @@ enum HerdrEmailDraft {
             state: State,
             revision: Int64,
             createdMs: Int64,
+            from: String? = nil,
+            preferredFrom: String? = nil,
+            preferredAccountId: String? = nil,
             to: [String],
             subject: String,
             bodyPreview: String,
@@ -264,6 +295,9 @@ enum HerdrEmailDraft {
             self.state = state
             self.revision = revision
             self.createdMs = createdMs
+            self.from = from
+            self.preferredFrom = preferredFrom
+            self.preferredAccountId = preferredAccountId
             self.to = to
             self.subject = subject
             self.bodyPreview = bodyPreview
@@ -282,6 +316,11 @@ enum HerdrEmailDraft {
             case revision
             case createdMs
             case created_ms
+            case from
+            case preferredFrom
+            case preferred_from
+            case preferredAccountId
+            case preferred_account_id
             case to
             case subject
             case bodyPreview
@@ -312,6 +351,11 @@ enum HerdrEmailDraft {
             } else {
                 createdMs = try c.decode(Int64.self, forKey: .created_ms)
             }
+            from = try c.decodeIfPresent(String.self, forKey: .from)
+            preferredFrom = try c.decodeIfPresent(String.self, forKey: .preferredFrom)
+                ?? (try c.decodeIfPresent(String.self, forKey: .preferred_from))
+            preferredAccountId = try c.decodeIfPresent(String.self, forKey: .preferredAccountId)
+                ?? (try c.decodeIfPresent(String.self, forKey: .preferred_account_id))
             to = try c.decodeIfPresent([String].self, forKey: .to) ?? []
             subject = try c.decodeIfPresent(String.self, forKey: .subject) ?? ""
             bodyPreview = try c.decodeIfPresent(String.self, forKey: .bodyPreview)

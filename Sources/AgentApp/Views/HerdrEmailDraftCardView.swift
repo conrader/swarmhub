@@ -543,6 +543,9 @@ struct HerdrEmailDraftEditSheet: View {
     @State private var currentState: HerdrEmailDraft.State
     @State private var accounts: [HerdrEmailDraft.Account]
     @State private var preferredFrom: String?
+    @State private var preferredAccountId: String?
+    @State private var draftFrom: String?
+    @State private var verifiedFrom: String?
     @State private var sending = false
     @State private var refreshing = false
     @State private var errorMessage: String?
@@ -573,7 +576,10 @@ struct HerdrEmailDraftEditSheet: View {
         _currentRevision = State(initialValue: suggestion.revision)
         _currentState = State(initialValue: suggestion.state)
         _accounts = State(initialValue: suggestion.gmailAccounts)
-        _preferredFrom = State(initialValue: suggestion.verifiedFrom)
+        _preferredFrom = State(initialValue: suggestion.preferredFrom)
+        _preferredAccountId = State(initialValue: suggestion.preferredAccountId)
+        _draftFrom = State(initialValue: suggestion.draft?.from)
+        _verifiedFrom = State(initialValue: suggestion.verifiedFrom)
     }
 
     private var recipients: [String] {
@@ -584,11 +590,12 @@ struct HerdrEmailDraftEditSheet: View {
         if !selectedAccountID.isEmpty, accounts.contains(where: { $0.id == selectedAccountID }) {
             return selectedAccountID
         }
-        if let preferredFrom,
-           let matched = accounts.first(where: { $0.email.caseInsensitiveCompare(preferredFrom) == .orderedSame }) {
-            return matched.id
-        }
-        return accounts.first?.id ?? ""
+        return accounts.preferredAccountID(
+            preferredAccountId: preferredAccountId,
+            preferredFrom: preferredFrom,
+            draftFrom: draftFrom,
+            verifiedFrom: verifiedFrom
+        ) ?? ""
     }
 
     private var inputsDisabled: Bool {
@@ -750,7 +757,10 @@ struct HerdrEmailDraftEditSheet: View {
         currentRevision = latest.revision
         currentState = latest.state
         accounts = latest.gmailAccounts
-        preferredFrom = latest.verifiedFrom
+        preferredFrom = latest.preferredFrom
+        preferredAccountId = latest.preferredAccountId
+        draftFrom = latest.draft?.from
+        verifiedFrom = latest.verifiedFrom
         if !accounts.contains(where: { $0.id == selectedAccountID }) {
             selectedAccountID = latest.preferredAccountID ?? ""
         }

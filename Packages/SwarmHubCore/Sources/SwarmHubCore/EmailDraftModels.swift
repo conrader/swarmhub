@@ -21,16 +21,45 @@ public struct EmailDraftAccount: Codable, Sendable, Equatable, Identifiable, Has
     }
 }
 
-/// Editable fields (`to`, `subject`, `body`) of an email draft suggestion.
+public extension Collection where Element == EmailDraftAccount {
+    /// Selects the default Gmail account ID to pre-select in the From picker:
+    /// explicit `preferredAccountId` -> `preferredFrom` -> `draftFrom` -> `verifiedFrom` -> first account.
+    func preferredAccountID(
+        preferredAccountId: String? = nil,
+        preferredFrom: String? = nil,
+        draftFrom: String? = nil,
+        verifiedFrom: String? = nil
+    ) -> String? {
+        if let id = preferredAccountId?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !id.isEmpty,
+           let matched = first(where: { $0.id == id }) {
+            return matched.id
+        }
+        for candidate in [preferredFrom, draftFrom, verifiedFrom] {
+            if let raw = candidate?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !raw.isEmpty,
+               let matched = first(where: {
+                   $0.id == raw || $0.email.caseInsensitiveCompare(raw) == .orderedSame
+               }) {
+                return matched.id
+            }
+        }
+        return first?.id
+    }
+}
+
+/// Editable fields (`to`, `subject`, `body`, and optional `from`) of an email draft suggestion.
 public struct EmailDraftPayload: Codable, Sendable, Equatable, Hashable {
     public let to: String
     public let subject: String
     public let body: String
+    public let from: String?
 
-    public init(to: String, subject: String, body: String) {
+    public init(to: String, subject: String, body: String, from: String? = nil) {
         self.to = to
         self.subject = subject
         self.body = body
+        self.from = from
     }
 
     public var recipients: [String] {

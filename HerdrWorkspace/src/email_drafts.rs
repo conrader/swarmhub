@@ -51,6 +51,20 @@ pub(crate) struct Draft {
     pub(crate) to: String,
     pub(crate) subject: String,
     pub(crate) body: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) from: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProposeDraft {
+    to: String,
+    subject: String,
+    body: String,
+    #[serde(default)]
+    from: Option<String>,
+    #[serde(default)]
+    account: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -109,6 +123,12 @@ pub(crate) struct PendingEmailDraft {
     pub(crate) state: String,
     pub(crate) revision: i64,
     pub(crate) created_ms: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) from: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) preferred_from: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) preferred_account_id: Option<String>,
     pub(crate) to: Vec<String>,
     pub(crate) subject: String,
     pub(crate) body_preview: String,
@@ -127,6 +147,10 @@ pub(crate) struct Suggestion {
     pub(crate) staged: Option<Version>,
     pub(crate) comms: bool,
     pub(crate) verified_from: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) preferred_from: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) preferred_account_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) sent_account: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -185,7 +209,7 @@ pub(crate) fn routes_with_gmail_api(api: GmailApi) -> Router<Workspace> {
 
 fn suggestion(db: &Connection, at: &Location) -> Result<Suggestion, ApiError> {
     db.query_row(
-        "SELECT d.state,d.revision,d.recipients,d.subject,d.body,d.sent_account,d.sent_at_ms,d.sent_message_id
+        "SELECT d.state,d.revision,d.recipients,d.subject,d.body,d.sent_account,d.sent_at_ms,d.sent_message_id,d.requested_from
          FROM email_drafts d
          JOIN journal j ON j.id=d.message
          WHERE j.id=?1 AND j.core_id=?2 AND j.address=?3 AND j.created_ms=?4",
@@ -196,6 +220,7 @@ fn suggestion(db: &Connection, at: &Location) -> Result<Suggestion, ApiError> {
                     to,
                     subject: row.get(3)?,
                     body: row.get(4)?,
+                    from: row.get(8)?,
                 })
             } else {
                 None
@@ -208,6 +233,8 @@ fn suggestion(db: &Connection, at: &Location) -> Result<Suggestion, ApiError> {
                 staged: None,
                 comms: false,
                 verified_from: None,
+                preferred_from: None,
+                preferred_account_id: None,
                 sent_account: row.get(5)?,
                 sent_at_ms: row.get(6)?,
                 sent_message_id: row.get(7)?,
@@ -218,6 +245,33 @@ fn suggestion(db: &Connection, at: &Location) -> Result<Suggestion, ApiError> {
     .optional()
     .map_err(StoreError::from)?
     .ok_or(ApiError::NotFound)
+}
+
+fn draft_bot_for_message(
+    db: &Connection,
+    message: i64,
+) -> Result<Option<(String, Option<String>)>, StoreError> {
+    let row: Option<(String, String)> = db
+        .query_row(
+            "SELECT d.launch, l.agent
+             FROM email_drafts d
+             JOIN journal l ON l.launch_key = d.launch
+             WHERE d.message = ?1",
+            [message],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    let Some((launch, agent)) = row else {
+        return Ok(None);
+    };
+    if let bots::Who::Bot(bot) = bots::of_launch(db, &launch)? {
+        return Ok(Some((bot.name, Some(bot.id))));
+    }
+    let active_bots = bots::all(db)?;
+    if let Some(bot) = resolve_bot_for_agent(&active_bots, &agent) {
+        return Ok(Some((bot.name.clone(), Some(bot.id.clone()))));
+    }
+    Ok(None)
 }
 
 fn populate_suggestion_context(
@@ -235,7 +289,23 @@ fn populate_suggestion_context(
             None => executor.resolve_sender(None),
         };
     }
-    result.gmail_accounts = gmail_integration::list_sendable_accounts(db)?;
+    let bot = draft_bot_for_message(db, message)?;
+    let bot_ref = bot
+        .as_ref()
+        .map(|(name, id)| (name.as_str(), id.as_deref()));
+    let requested_from = result.draft.as_ref().and_then(|d| d.from.as_deref());
+    let (accounts, preferred) = gmail_integration::list_sendable_accounts_for_draft(
+        db,
+        requested_from,
+        bot_ref,
+        result.verified_from.as_deref(),
+    )?;
+    result.preferred_account_id = preferred.as_ref().map(|acc| acc.id.clone());
+    result.preferred_from = preferred
+        .map(|acc| acc.email)
+        .or_else(|| requested_from.map(str::to_owned))
+        .or_else(|| result.verified_from.clone());
+    result.gmail_accounts = accounts;
     Ok(())
 }
 
@@ -356,10 +426,27 @@ impl Draft {
                 "Enter a plain-text email body up to 24 KiB.",
             ));
         }
+        let from = match self.from {
+            Some(raw) => {
+                if raw.len() > 254 || raw.chars().any(control) {
+                    return Err(Failure::Input(
+                        "Use a plain-text sender address up to 254 bytes.",
+                    ));
+                }
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(trimmed.to_owned())
+                }
+            }
+            None => None,
+        };
         Ok(Self {
             to: addresses.join(", "),
             subject: self.subject.trim().to_owned(),
             body,
+            from,
         })
     }
 }
@@ -375,6 +462,9 @@ pub(crate) fn address_header(message: &mut String, label: &str, addresses: &str)
 
 fn eml(draft: &Draft) -> Vec<u8> {
     let mut headers = String::from("X-Unsent: 1\r\n");
+    if let Some(from) = draft.from.as_deref().filter(|s| mailbox(s)) {
+        address_header(&mut headers, "From", from);
+    }
     address_header(&mut headers, "To", &draft.to);
     plain_eml(headers, &draft.subject, &draft.body)
 }
@@ -443,7 +533,10 @@ async fn download(
         }
         // A retry of the exact accepted contents always produces the same
         // file without changing the saved record, even with an older revision.
-        if current.state == "reviewed" && current.draft.as_ref() == Some(&draft) {
+        let same_content = current.draft.as_ref().is_some_and(|saved| {
+            saved.to == draft.to && saved.subject == draft.subject && saved.body == draft.body
+        });
+        if current.state == "reviewed" && same_content {
             current.revision
         } else {
             if current.revision != review.revision {
@@ -512,7 +605,7 @@ fn dismiss_loaded_in_tx(
             }
             let updated: Option<i64> = tx
                 .query_row(
-                    "UPDATE email_drafts SET recipients=NULL,subject=NULL,body=NULL,state='dismissed',revision=revision+1
+                    "UPDATE email_drafts SET recipients=NULL,subject=NULL,body=NULL,requested_from=NULL,state='dismissed',revision=revision+1
                      WHERE message=?1 AND revision=?2 AND state IN ('suggested','reviewed')
                      RETURNING revision",
                     params![message, current.revision],
@@ -595,20 +688,27 @@ pub(crate) fn publish_for_launch(
     launch: &str,
     input: &str,
 ) -> Result<bool, String> {
-    let draft: Draft =
-        serde_json::from_str(input).map_err(|_| "Use JSON with to, subject, and body.".to_owned())?;
-    let draft = draft
-        .normalize()
-        .map_err(|_| "Check the draft addresses, subject, and plain-text body.".to_owned())?;
-    let encoded = serde_json::to_vec(&draft).map_err(|_| "Could not encode email draft.".to_owned())?;
-    let fingerprint = digest(&SHA256, &encoded);
+    let raw: ProposeDraft = serde_json::from_str(input).map_err(|_| {
+        "Use JSON with to, subject, and body (optional from/account).".to_owned()
+    })?;
+    let mut draft = Draft {
+        to: raw.to,
+        subject: raw.subject,
+        body: raw.body,
+        from: None,
+    }
+    .normalize()
+    .map_err(|_| "Check the draft addresses, subject, and plain-text body.".to_owned())?;
     let tx = db
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|e| publish_error(e).to_owned())?;
-    match bots::of_launch(&tx, launch).map_err(|e| publish_error(e).to_owned())? {
-        bots::Who::Bot(bot) => {
-            crate::gmail_integration::ensure_bot_can_propose_email(&tx, &bot.name, Some(&bot.id))?;
-        }
+    let resolved_from = match bots::of_launch(&tx, launch).map_err(|e| publish_error(e).to_owned())? {
+        bots::Who::Bot(bot) => crate::gmail_integration::resolve_propose_email_sender(
+            &tx,
+            Some((&bot.name, Some(&bot.id))),
+            raw.from.as_deref(),
+            raw.account.as_deref(),
+        )?,
         bots::Who::Helper => {
             if crate::gmail_integration::has_enabled_gmail_accounts(&tx)
                 .map_err(|e| publish_error(e).to_owned())?
@@ -618,9 +718,24 @@ pub(crate) fn publish_for_launch(
                         .to_owned(),
                 );
             }
+            crate::gmail_integration::resolve_propose_email_sender(
+                &tx,
+                None,
+                raw.from.as_deref(),
+                raw.account.as_deref(),
+            )?
         }
-        bots::Who::Nobody => {}
-    }
+        bots::Who::Nobody => crate::gmail_integration::resolve_propose_email_sender(
+            &tx,
+            None,
+            raw.from.as_deref(),
+            raw.account.as_deref(),
+        )?,
+    };
+    draft.from = resolved_from;
+    let encoded =
+        serde_json::to_vec(&draft).map_err(|_| "Could not encode email draft.".to_owned())?;
+    let fingerprint = digest(&SHA256, &encoded);
     if tx
         .query_row(
             "SELECT EXISTS(SELECT 1 FROM email_drafts WHERE launch=?1 AND fingerprint=?2)",
@@ -654,8 +769,8 @@ pub(crate) fn publish_for_launch(
         .map_err(|e| publish_error(e).to_owned())?
         .ok_or_else(|| "The receiving agent session is unavailable.".to_owned())?;
     tx.execute(
-        "INSERT INTO email_drafts(message,launch,recipients,subject,body,fingerprint) VALUES(?1,?2,?3,?4,?5,?6)",
-        params![message, launch, draft.to, draft.subject, draft.body, fingerprint.as_ref()],
+        "INSERT INTO email_drafts(message,launch,recipients,subject,body,requested_from,fingerprint) VALUES(?1,?2,?3,?4,?5,?6,?7)",
+        params![message, launch, draft.to, draft.subject, draft.body, draft.from, fingerprint.as_ref()],
     )
     .map_err(|e| publish_error(e).to_owned())?;
     tx.commit().map_err(|e| publish_error(e).to_owned())?;
@@ -964,9 +1079,15 @@ async fn send_location_with_api(
             .outbound_executor()
             .filter(|executor| executor.is_comms())
             .and_then(|executor| executor.resolve_sender(None));
+        let bot = draft_bot_for_message(&tx, at.message)?;
+        let bot_ref = bot
+            .as_ref()
+            .map(|(name, id)| (name.as_str(), id.as_deref()));
         let account = gmail_integration::resolve_person_send_account(
             &tx,
             account_id.as_deref(),
+            stored.from.as_deref(),
+            bot_ref,
             preferred_from.as_deref(),
         )?;
 
@@ -1155,11 +1276,10 @@ pub(crate) fn list_pending_drafts(
         return Ok(Vec::new());
     }
     let cutoff_ms = pending_cutoff_ms(max_age_hours, now_ms);
-    let gmail_accounts = gmail_integration::list_sendable_accounts(db)?;
     let mut stmt = db
         .prepare(
             "SELECT d.message, l.agent, j.core_id, j.address, j.created_ms,
-                    d.state, d.revision, j.at_ms, d.recipients, d.subject, d.body
+                    d.state, d.revision, j.at_ms, d.recipients, d.subject, d.body, d.requested_from
              FROM email_drafts d
              JOIN journal j ON j.id = d.message
              JOIN journal l ON l.launch_key = d.launch
@@ -1193,6 +1313,18 @@ pub(crate) fn list_pending_drafts(
         let recipients: Option<String> = row.get(8).map_err(StoreError::from)?;
         let subject: Option<String> = row.get(9).map_err(StoreError::from)?;
         let body: Option<String> = row.get(10).map_err(StoreError::from)?;
+        let requested_from: Option<String> = row.get(11).map_err(StoreError::from)?;
+
+        let (gmail_accounts, preferred) = gmail_integration::list_sendable_accounts_for_draft(
+            db,
+            requested_from.as_deref(),
+            Some((&bot.name, Some(&bot.id))),
+            None,
+        )?;
+        let preferred_account_id = preferred.as_ref().map(|acc| acc.id.clone());
+        let preferred_from = preferred
+            .map(|acc| acc.email)
+            .or_else(|| requested_from.clone());
 
         let to = recipients
             .as_deref()
@@ -1212,11 +1344,14 @@ pub(crate) fn list_pending_drafts(
             state,
             revision,
             created_ms,
+            from: requested_from,
+            preferred_from,
+            preferred_account_id,
             to,
             subject,
             body_preview: body_preview(&body),
             body,
-            gmail_accounts: gmail_accounts.clone(),
+            gmail_accounts,
         });
         if drafts.len() >= PENDING_LIMIT {
             break;
@@ -2762,5 +2897,358 @@ mod tests {
             .map(|d| d["message"].as_i64().unwrap())
             .collect();
         assert_eq!(all_ids, vec![ancient_800h_id, stale_72h_id, fresh_id]);
+    }
+
+    #[tokio::test]
+    async fn propose_email_explicit_from_and_account_persist_expose_and_send() {
+        let temp = tempfile::tempdir().unwrap();
+        let history = History::open_at(&temp.path().join("workspace")).unwrap();
+        let vault = Vault::fixture();
+
+        seed_gmail_account(&history, &vault, "acc_primary", "primary@example.com", "Primary", true, true);
+        seed_gmail_account(&history, &vault, "acc_apex", "apexconsulting.bkk@gmail.com", "Apex", true, true);
+
+        let (msg_from_email, msg_from_id) = {
+            let mut db = history.db().unwrap();
+            db.execute("UPDATE gmail_accounts SET created_ms = 1000 WHERE id = 'acc_primary'", []).unwrap();
+            db.execute("UPDATE gmail_accounts SET created_ms = 2000 WHERE id = 'acc_apex'", []).unwrap();
+            seed_bot_launch(&db, "bot-apex", "Apex", "apex-agent", "launch-apex", "t-apex", 501, None);
+            let ts = now();
+            db.execute(
+                "INSERT INTO gmail_bot_grants (account_id, bot_name, access, updated_ms) VALUES ('acc_apex', 'Apex', 'read_send', ?1)",
+                [ts],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO gmail_bot_grants (account_id, bot_name, access, updated_ms) VALUES ('acc_primary', 'Apex', 'draft_only', ?1)",
+                [ts],
+            )
+            .unwrap();
+
+            // 1. Explicit 'from' by email address persists and resolves to acc_apex.
+            let created = publish_for_launch(
+                &mut db,
+                "launch-apex",
+                r#"{"to":"client@example.com","subject":"Proposal","body":"Hello from Apex.","from":"apexconsulting.bkk@gmail.com"}"#,
+            )
+            .unwrap();
+            assert!(created);
+
+            // Duplicate with matching 'from' + 'account' (same resolved account) deduplicates cleanly.
+            let dup = publish_for_launch(
+                &mut db,
+                "launch-apex",
+                r#"{"to":"client@example.com","subject":"Proposal","body":"Hello from Apex.","from":"apexconsulting.bkk@gmail.com","account":"acc_apex"}"#,
+            )
+            .unwrap();
+            assert!(!dup);
+
+            // 2. Same to/subject/body with explicit 'account' by account_id does NOT collide (different fingerprint).
+            let created_primary = publish_for_launch(
+                &mut db,
+                "launch-apex",
+                r#"{"to":"client@example.com","subject":"Proposal","body":"Hello from Apex.","account":"acc_primary"}"#,
+            )
+            .unwrap();
+            assert!(created_primary);
+
+            let mut stmt = db
+                .prepare("SELECT message, requested_from FROM email_drafts ORDER BY message ASC")
+                .unwrap();
+            let rows: Vec<(i64, Option<String>)> = stmt
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap();
+            assert_eq!(rows.len(), 2);
+            assert_eq!(rows[0].1.as_deref(), Some("apexconsulting.bkk@gmail.com"));
+            assert_eq!(rows[1].1.as_deref(), Some("primary@example.com"));
+            (rows[0].0, rows[1].0)
+        };
+
+        let (mock_api, sent_payloads, mock_task) = start_mock_gmail().await;
+        let server = start_workspace_server(temp.path(), history, Some(vault), mock_api).await;
+
+        // Verify Suggestion exposes draft.from, preferred_from, preferred_account_id, and ordered gmail_accounts.
+        let (status, sug_apex) = server
+            .get_auth(&format!("/api/history/local/t-apex/501/email-drafts/{msg_from_email}"))
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(sug_apex["draft"]["from"], "apexconsulting.bkk@gmail.com");
+        assert_eq!(sug_apex["preferred_from"], "apexconsulting.bkk@gmail.com");
+        assert_eq!(sug_apex["preferred_account_id"], "acc_apex");
+        assert_eq!(sug_apex["gmail_accounts"][0]["id"], "acc_apex");
+        assert_eq!(sug_apex["gmail_accounts"].as_array().unwrap().len(), 2);
+
+        // Verify /api/email-drafts/pending exposes explicit from & preferred account for each draft.
+        let (status, pending_json) = server.get_auth("/api/email-drafts/pending").await;
+        assert_eq!(status, StatusCode::OK);
+        let drafts = pending_json["drafts"].as_array().unwrap();
+        assert_eq!(drafts.len(), 2);
+        let d_primary = drafts.iter().find(|d| d["message"] == msg_from_id).unwrap();
+        assert_eq!(d_primary["from"], "primary@example.com");
+        assert_eq!(d_primary["preferred_from"], "primary@example.com");
+        assert_eq!(d_primary["preferred_account_id"], "acc_primary");
+        assert_eq!(d_primary["gmail_accounts"][0]["id"], "acc_primary");
+
+        let d_apex = drafts.iter().find(|d| d["message"] == msg_from_email).unwrap();
+        assert_eq!(d_apex["from"], "apexconsulting.bkk@gmail.com");
+        assert_eq!(d_apex["preferred_from"], "apexconsulting.bkk@gmail.com");
+        assert_eq!(d_apex["preferred_account_id"], "acc_apex");
+        assert_eq!(d_apex["gmail_accounts"][0]["id"], "acc_apex");
+
+        // Send without account_id uses persisted explicit 'from'.
+        let (status, sent_apex) = server
+            .post_json(
+                &format!("/api/history/local/t-apex/501/email-drafts/{msg_from_email}/send"),
+                &server.origin,
+                Some(TEST_TOKEN),
+                &json!({ "revision": 1 }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "body: {sent_apex}");
+        assert_eq!(sent_apex["sent_account"], "apexconsulting.bkk@gmail.com");
+
+        let (status, sent_primary) = server
+            .post_json(
+                &format!("/api/history/local/t-apex/501/email-drafts/{msg_from_id}/send"),
+                &server.origin,
+                Some(TEST_TOKEN),
+                &json!({ "revision": 1 }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "body: {sent_primary}");
+        assert_eq!(sent_primary["sent_account"], "primary@example.com");
+        assert_eq!(sent_payloads.lock().unwrap().len(), 2);
+
+        mock_task.abort();
+    }
+
+    #[tokio::test]
+    async fn propose_email_without_from_prioritizes_bot_grant_over_earlier_account() {
+        let temp = tempfile::tempdir().unwrap();
+        let history = History::open_at(&temp.path().join("workspace")).unwrap();
+        let vault = Vault::fixture();
+
+        seed_gmail_account(&history, &vault, "acc_primary", "primary@example.com", "Primary", true, true);
+        seed_gmail_account(&history, &vault, "acc_apex", "apexconsulting.bkk@gmail.com", "Apex", true, true);
+
+        let message_id = {
+            let mut db = history.db().unwrap();
+            db.execute("UPDATE gmail_accounts SET created_ms = 1000 WHERE id = 'acc_primary'", []).unwrap();
+            db.execute("UPDATE gmail_accounts SET created_ms = 2000 WHERE id = 'acc_apex'", []).unwrap();
+            seed_bot_launch(&db, "bot-apex", "Apex", "apex-agent", "launch-apex", "t-apex", 502, None);
+            db.execute(
+                "INSERT INTO gmail_bot_grants (account_id, bot_name, access, updated_ms)
+                 VALUES ('acc_apex', 'Apex', 'send_only', ?1)",
+                [now()],
+            )
+            .unwrap();
+
+            let created = publish_for_launch(
+                &mut db,
+                "launch-apex",
+                r#"{"to":"lead@example.com","subject":"Intro","body":"Hi from Apex."}"#,
+            )
+            .unwrap();
+            assert!(created);
+
+            db.query_row("SELECT message FROM email_drafts LIMIT 1", [], |r| r.get::<_, i64>(0))
+                .unwrap()
+        };
+
+        let (mock_api, sent_payloads, mock_task) = start_mock_gmail().await;
+        let server = start_workspace_server(temp.path(), history, Some(vault), mock_api).await;
+
+        // Suggestion prioritizes Apex's granted account while keeping both accounts selectable.
+        let (status, sug) = server
+            .get_auth(&format!("/api/history/local/t-apex/502/email-drafts/{message_id}"))
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(sug["draft"].get("from").is_none());
+        assert_eq!(sug["preferred_from"], "apexconsulting.bkk@gmail.com");
+        assert_eq!(sug["preferred_account_id"], "acc_apex");
+        assert_eq!(sug["gmail_accounts"][0]["id"], "acc_apex");
+        assert_eq!(sug["gmail_accounts"][1]["id"], "acc_primary");
+
+        // /api/email-drafts/pending also prioritizes Apex's granted account.
+        let (status, pending_json) = server.get_auth("/api/email-drafts/pending").await;
+        assert_eq!(status, StatusCode::OK);
+        let d = &pending_json["drafts"][0];
+        assert_eq!(d["preferred_from"], "apexconsulting.bkk@gmail.com");
+        assert_eq!(d["preferred_account_id"], "acc_apex");
+        assert_eq!(d["gmail_accounts"][0]["id"], "acc_apex");
+        assert_eq!(d["gmail_accounts"][1]["id"], "acc_primary");
+
+        // POST .../send without account_id sends from apexconsulting.bkk@gmail.com (not primary@example.com).
+        let (status, sent) = server
+            .post_json(
+                &format!("/api/history/local/t-apex/502/email-drafts/{message_id}/send"),
+                &server.origin,
+                Some(TEST_TOKEN),
+                &json!({ "revision": 1 }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "body: {sent}");
+        assert_eq!(sent["state"], "sent");
+        assert_eq!(sent["sent_account"], "apexconsulting.bkk@gmail.com");
+        assert_eq!(sent_payloads.lock().unwrap().len(), 1);
+
+        mock_task.abort();
+    }
+
+    #[test]
+    fn propose_email_from_validation_rejects_invalid_conflicting_ungranted_and_readonly() {
+        let temp = tempfile::tempdir().unwrap();
+        let history = History::open_at(&temp.path().join("workspace")).unwrap();
+        let vault = Vault::fixture();
+
+        // Legacy/no-Gmail setup: explicit from works, conflicting from+account rejected.
+        {
+            let mut db = history.db().unwrap();
+            seed_bot_launch(&db, "bot-apex", "Apex", "apex-agent", "launch-legacy", "t-leg", 600, None);
+            assert!(
+                publish_for_launch(
+                    &mut db,
+                    "launch-legacy",
+                    r#"{"to":"a@example.com","subject":"Legacy","body":"Hi","from":"ops@example.com"}"#,
+                )
+                .unwrap()
+            );
+            let err = publish_for_launch(
+                &mut db,
+                "launch-legacy",
+                r#"{"to":"a@example.com","subject":"Legacy","body":"Hi","from":"ops@example.com","account":"other@example.com"}"#,
+            )
+            .unwrap_err();
+            assert!(err.contains("Conflicting"), "{err}");
+        }
+
+        // Now connect Gmail accounts: sendable granted, sendable ungranted, read-only OAuth, read-grant.
+        seed_gmail_account(&history, &vault, "acc_apex", "apexconsulting.bkk@gmail.com", "Apex", true, true);
+        seed_gmail_account(&history, &vault, "acc_other", "other@example.com", "Other", true, true);
+        seed_gmail_account(&history, &vault, "acc_ro_scope", "ro-scope@example.com", "ROScope", false, true);
+        seed_gmail_account(&history, &vault, "acc_ro_grant", "ro-grant@example.com", "ROGrant", true, true);
+
+        let mut db = history.db().unwrap();
+        let ts = now();
+        db.execute(
+            "INSERT INTO gmail_bot_grants (account_id, bot_name, access, updated_ms) VALUES ('acc_apex', 'Apex', 'read_send', ?1)",
+            [ts],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO gmail_bot_grants (account_id, bot_name, access, updated_ms) VALUES ('acc_ro_scope', 'Apex', 'draft_only', ?1)",
+            [ts],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO gmail_bot_grants (account_id, bot_name, access, updated_ms) VALUES ('acc_ro_grant', 'Apex', 'read', ?1)",
+            [ts],
+        )
+        .unwrap();
+
+        // Control chars rejected.
+        let err = publish_for_launch(
+            &mut db,
+            "launch-legacy",
+            "{\"to\":\"a@example.com\",\"subject\":\"S\",\"body\":\"B\",\"from\":\"apexconsulting.bkk@gmail.com\\r\\nBcc: evil@example.com\"}",
+        )
+        .unwrap_err();
+        assert!(err.contains("Invalid `from`"), "{err}");
+
+        // Overly long (>254 bytes) rejected.
+        let long_from = format!("{}@example.com", "a".repeat(250));
+        let err = publish_for_launch(
+            &mut db,
+            "launch-legacy",
+            &json!({"to":"a@example.com","subject":"S","body":"B","from":long_from}).to_string(),
+        )
+        .unwrap_err();
+        assert!(err.contains("Invalid `from`"), "{err}");
+
+        // Ungranted account rejected.
+        let err = publish_for_launch(
+            &mut db,
+            "launch-legacy",
+            r#"{"to":"a@example.com","subject":"S","body":"B","from":"other@example.com"}"#,
+        )
+        .unwrap_err();
+        assert!(err.contains("not granted"), "{err}");
+
+        // Read-only grant rejected.
+        let err = publish_for_launch(
+            &mut db,
+            "launch-legacy",
+            r#"{"to":"a@example.com","subject":"S","body":"B","from":"ro-grant@example.com"}"#,
+        )
+        .unwrap_err();
+        assert!(err.contains("grant is `read`"), "{err}");
+
+        // Read-only OAuth scope account rejected.
+        let err = publish_for_launch(
+            &mut db,
+            "launch-legacy",
+            r#"{"to":"a@example.com","subject":"S","body":"B","from":"ro-scope@example.com"}"#,
+        )
+        .unwrap_err();
+        assert!(err.contains("read-only"), "{err}");
+
+        // Conflicting from + account rejected.
+        db.execute(
+            "INSERT INTO gmail_bot_grants (account_id, bot_name, access, updated_ms) VALUES ('acc_other', 'Apex', 'draft_only', ?1)",
+            [ts],
+        )
+        .unwrap();
+        let err = publish_for_launch(
+            &mut db,
+            "launch-legacy",
+            r#"{"to":"a@example.com","subject":"S","body":"B","from":"apexconsulting.bkk@gmail.com","account":"acc_other"}"#,
+        )
+        .unwrap_err();
+        assert!(err.contains("Conflicting"), "{err}");
+    }
+
+    #[test]
+    fn migration_176_adds_requested_from_and_dismiss_clears_it() {
+        let temp = tempfile::tempdir().unwrap();
+        let history = History::open_at(&temp.path().join("workspace")).unwrap();
+        let mut db = history.db().unwrap();
+        let version: usize = db
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert!(version >= 176, "expected user_version >= 176, got {version}");
+
+        seed_bot_launch(&db, "bot-apex", "Apex", "apex-agent", "launch-m176", "t-m176", 701, None);
+        assert!(
+            publish_for_launch(
+                &mut db,
+                "launch-m176",
+                r#"{"to":"a@example.com","subject":"Mig","body":"Body","from":"apexconsulting.bkk@gmail.com"}"#,
+            )
+            .unwrap()
+        );
+        let (msg, req_from): (i64, Option<String>) = db
+            .query_row(
+                "SELECT message, requested_from FROM email_drafts LIMIT 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(req_from.as_deref(), Some("apexconsulting.bkk@gmail.com"));
+
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate).unwrap();
+        dismiss_by_message_on(&tx, msg, Some(1)).unwrap();
+        tx.commit().unwrap();
+
+        let (state, req_from_after): (String, Option<String>) = db
+            .query_row(
+                "SELECT state, requested_from FROM email_drafts WHERE message = ?1",
+                [msg],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(state, "dismissed");
+        assert!(req_from_after.is_none());
     }
 }

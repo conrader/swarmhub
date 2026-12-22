@@ -52,11 +52,23 @@
   const fields = [to, subject, body, ...stageFields];
   const stageButton = $("email-draft-stage");
 
-  function showStageControls(enabled, comms = false) {
-    for (const name of ["sender", "cc", "bcc", "reply", "thread"]) {
-      $("email-draft-" + name).hidden = $("email-draft-" + name + "-label").hidden =
-        !enabled || (comms && name !== "sender");
+  function preferredFrom(result) {
+    const accounts = Array.isArray(result.gmail_accounts) ? result.gmail_accounts : [];
+    if (result.preferred_account_id) {
+      const match = accounts.find((acc) => acc.id === result.preferred_account_id);
+      if (match?.email) return match.email;
     }
+    return result.preferred_from || result.draft?.from || result.verified_from || accounts[0]?.email || "";
+  }
+
+  function showStageControls(enabled, comms = false, hasFrom = false) {
+    for (const name of ["sender", "cc", "bcc", "reply", "thread"]) {
+      const hidden = name === "sender"
+        ? (!enabled && !hasFrom)
+        : (!enabled || comms);
+      $("email-draft-" + name).hidden = $("email-draft-" + name + "-label").hidden = hidden;
+    }
+    sender.readOnly = !enabled;
     stageButton.hidden = $("email-draft-stage-help").hidden = !enabled;
     $("email-draft-download-help").hidden = enabled;
     $("email-draft-addresses").textContent = enabled ? "Separate email addresses with commas."
@@ -175,8 +187,9 @@
         return;
       }
       current = {path, revision: result.revision, staged: result.staged, canStage: result.can_stage === true, visible};
-      showStageControls(current.canStage, result.comms);
-      sender.value = result.verified_from ?? "";
+      const defaultFrom = preferredFrom(result);
+      showStageControls(current.canStage, result.comms, Boolean(defaultFrom));
+      sender.value = defaultFrom;
       $("email-draft-heading").textContent = result.state === "reviewed" ? "Email draft" : "Review email draft";
       to.value = result.draft.to;
       subject.value = result.draft.subject;
@@ -319,5 +332,5 @@
     }
   });
 
-  window.workspaceEmailDrafts = { label, lockIfNeeded, open };
+  window.workspaceEmailDrafts = { label, lockIfNeeded, open, preferredFrom };
 })();

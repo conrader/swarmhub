@@ -421,10 +421,131 @@ pub(crate) fn list_sendable_accounts(db: &Connection) -> Result<Vec<SendableAcco
         .collect())
 }
 
+fn bot_sendable_grant_tiers(
+    db: &Connection,
+    bot_name: &str,
+    bot_id: Option<&str>,
+) -> Result<std::collections::HashMap<String, u8>, StoreError> {
+    let grants = bot_enabled_grants(db, bot_name, bot_id)?;
+    let mut tiers = std::collections::HashMap::new();
+    for (acc, access) in grants {
+        if !gmail_oauth::scopes_allow_send(&acc.scopes) {
+            continue;
+        }
+        let tier = if access.can_send_direct() {
+            1u8
+        } else if access.can_draft() {
+            2u8
+        } else {
+            continue;
+        };
+        tiers
+            .entry(acc.id)
+            .and_modify(|existing: &mut u8| {
+                if tier < *existing {
+                    *existing = tier;
+                }
+            })
+            .or_insert(tier);
+    }
+    Ok(tiers)
+}
+
+pub(crate) fn bot_default_sendable_account(
+    db: &Connection,
+    bot_name: &str,
+    bot_id: Option<&str>,
+) -> Result<Option<SendableAccount>, StoreError> {
+    let tiers = bot_sendable_grant_tiers(db, bot_name, bot_id)?;
+    if tiers.is_empty() {
+        return Ok(None);
+    }
+    let all = list_sendable_accounts(db)?;
+    let mut best: Option<(u8, SendableAccount)> = None;
+    for acc in all {
+        if let Some(&tier) = tiers.get(&acc.id)
+            && best.as_ref().is_none_or(|(best_tier, _)| tier < *best_tier)
+        {
+            best = Some((tier, acc));
+        }
+    }
+    Ok(best.map(|(_, acc)| acc))
+}
+
+/// Orders all enabled sendable Gmail accounts for a specific email draft while computing
+/// the preferred/default From account:
+///   1. Explicit `requested_from` persisted on the draft (if sendable)
+///   2. Bot's send/draft-granted sendable account (preferring `send_only`/`read_send`, then `draft_only`/`read_draft`)
+///   3. Comms `comms_preferred_from` (if sendable)
+///
+/// All enabled sendable accounts remain in the returned list so the person can still override.
+pub(crate) fn list_sendable_accounts_for_draft(
+    db: &Connection,
+    requested_from: Option<&str>,
+    bot: Option<(&str, Option<&str>)>,
+    comms_preferred_from: Option<&str>,
+) -> Result<(Vec<SendableAccount>, Option<SendableAccount>), StoreError> {
+    let mut accounts = list_sendable_accounts(db)?;
+    if accounts.is_empty() {
+        return Ok((accounts, None));
+    }
+
+    let req = requested_from.map(str::trim).filter(|s| !s.is_empty());
+    let comms = comms_preferred_from.map(str::trim).filter(|s| !s.is_empty());
+    let bot_tiers = match bot {
+        Some((bot_name, bot_id)) => bot_sendable_grant_tiers(db, bot_name, bot_id)?,
+        None => std::collections::HashMap::new(),
+    };
+
+    let req_match = req.and_then(|r| {
+        accounts
+            .iter()
+            .find(|acc| acc.id == r || acc.email.eq_ignore_ascii_case(r))
+            .cloned()
+    });
+    let bot_match = if bot_tiers.is_empty() {
+        None
+    } else {
+        let mut best: Option<(u8, SendableAccount)> = None;
+        for acc in &accounts {
+            if let Some(&tier) = bot_tiers.get(&acc.id)
+                && best.as_ref().is_none_or(|(best_tier, _)| tier < *best_tier)
+            {
+                best = Some((tier, acc.clone()));
+            }
+        }
+        best.map(|(_, acc)| acc)
+    };
+    let comms_match = comms.and_then(|c| {
+        accounts
+            .iter()
+            .find(|acc| acc.email.eq_ignore_ascii_case(c))
+            .cloned()
+    });
+
+    let preferred = req_match.clone().or(bot_match).or(comms_match.clone());
+
+    accounts.sort_by_key(|acc| {
+        if req_match.as_ref().is_some_and(|m| m.id == acc.id) {
+            0u8
+        } else if let Some(&tier) = bot_tiers.get(&acc.id) {
+            tier // 1 for send_only/read_send, 2 for draft_only/read_draft
+        } else if comms_match.as_ref().is_some_and(|m| m.id == acc.id) {
+            3u8
+        } else {
+            4u8
+        }
+    });
+
+    Ok((accounts, preferred))
+}
+
 pub(crate) fn resolve_person_send_account(
     db: &Connection,
     requested: Option<&str>,
-    preferred_from: Option<&str>,
+    draft_from: Option<&str>,
+    bot: Option<(&str, Option<&str>)>,
+    comms_preferred_from: Option<&str>,
 ) -> Result<ResolvedSendAccount, PersonSendAccountError> {
     let mut stmt = db
         .prepare(
@@ -444,15 +565,16 @@ pub(crate) fn resolve_person_send_account(
         vault_token_key: acc.vault_token_key,
     };
 
-    if let Some(req) = requested.map(str::trim).filter(|s| !s.is_empty()) {
-        if req.len() > 254 || req.chars().any(crate::email_drafts::control) {
+    let resolve_explicit = |spec: &str, accounts: &[AccountRecord]| -> Result<ResolvedSendAccount, PersonSendAccountError> {
+        if spec.len() > 254 || spec.chars().any(crate::email_drafts::control) {
             return Err(PersonSendAccountError::BadRequest(
                 "Invalid Gmail account identifier.",
             ));
         }
-        let Some(matched) = all
-            .into_iter()
-            .find(|acc| acc.id == req || acc.email.eq_ignore_ascii_case(req))
+        let Some(matched) = accounts
+            .iter()
+            .find(|acc| acc.id == spec || acc.email.eq_ignore_ascii_case(spec))
+            .cloned()
         else {
             return Err(PersonSendAccountError::BadRequest(
                 "The selected Gmail account was not found.",
@@ -468,7 +590,15 @@ pub(crate) fn resolve_person_send_account(
                 "The selected Gmail account is read-only. Reconnect it with send permission enabled.",
             ));
         }
-        return Ok(to_resolved(matched));
+        Ok(to_resolved(matched))
+    };
+
+    if let Some(req) = requested.map(str::trim).filter(|s| !s.is_empty()) {
+        return resolve_explicit(req, &all);
+    }
+
+    if let Some(from) = draft_from.map(str::trim).filter(|s| !s.is_empty()) {
+        return resolve_explicit(from, &all);
     }
 
     let sendable: Vec<AccountRecord> = all
@@ -476,7 +606,18 @@ pub(crate) fn resolve_person_send_account(
         .filter(|acc| acc.enabled && gmail_oauth::scopes_allow_send(&acc.scopes))
         .collect();
 
-    if let Some(from) = preferred_from.map(str::trim).filter(|s| !s.is_empty())
+    if let Some((bot_name, bot_id)) = bot
+        && let Some(bot_acc) = bot_default_sendable_account(db, bot_name, bot_id)
+            .map_err(PersonSendAccountError::Store)?
+        && let Some(matched) = sendable
+            .iter()
+            .find(|acc| acc.id == bot_acc.id)
+            .cloned()
+    {
+        return Ok(to_resolved(matched));
+    }
+
+    if let Some(from) = comms_preferred_from.map(str::trim).filter(|s| !s.is_empty())
         && let Some(matched) = sendable
             .iter()
             .find(|acc| acc.email.eq_ignore_ascii_case(from))
@@ -777,6 +918,155 @@ pub(crate) fn ensure_bot_can_propose_email(
     Err(format!(
         "Gmail draft permission denied for bot `{bot_name}`: ask the operator to grant `draft_only`, `send_only`, `read_draft`, or `read_send` access in Settings → Integrations."
     ))
+}
+
+fn validate_propose_sender_spec(label: &str, raw: Option<&str>) -> Result<Option<String>, String> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    if raw.len() > 254 || raw.chars().any(crate::email_drafts::control) {
+        return Err(format!(
+            "Invalid `{label}` sender in email draft: must be plain text up to 254 bytes without control characters."
+        ));
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(trimmed.to_owned()))
+}
+
+/// Validates and resolves optional explicit `from` / `account` fields on `propose-email`.
+///
+/// - When enabled Gmail accounts exist:
+///   - For registered bots (`bot = Some((name, id))`), verifies the bot holds a draft-capable
+///     grant (`draft_only`, `send_only`, `read_draft`, or `read_send`) and that any explicitly
+///     requested account is enabled, send-capable (has `gmail.send` scope), and granted to the bot.
+///   - For non-bot sessions (`bot = None`), validates any explicitly requested account against
+///     enabled send-capable Gmail accounts.
+///   - Returns `Ok(Some(canonical_email))` when an explicit sender was specified, or `Ok(None)`
+///     when omitted (so downstream read/pending/send will prioritize the bot's granted default).
+/// - When no enabled Gmail accounts exist (legacy/no-Gmail setups):
+///   - Rejects conflicting `from` and `account` values and preserves the trimmed sender string.
+pub(crate) fn resolve_propose_email_sender(
+    db: &Connection,
+    bot: Option<(&str, Option<&str>)>,
+    requested_from: Option<&str>,
+    requested_account: Option<&str>,
+) -> Result<Option<String>, String> {
+    let req_from = validate_propose_sender_spec("from", requested_from)?;
+    let req_account = validate_propose_sender_spec("account", requested_account)?;
+
+    let has_accounts = has_enabled_gmail_accounts(db)
+        .map_err(|_| "Could not check Gmail permissions.".to_owned())?;
+    if !has_accounts {
+        if let (Some(f), Some(a)) = (&req_from, &req_account)
+            && !f.eq_ignore_ascii_case(a)
+        {
+            return Err("Conflicting `from` and `account` values in email draft.".to_owned());
+        }
+        return Ok(req_from.or(req_account));
+    }
+
+    if req_from.is_none() && req_account.is_none() {
+        if let Some((bot_name, bot_id)) = bot {
+            ensure_bot_can_propose_email(db, bot_name, bot_id)?;
+        }
+        return Ok(None);
+    }
+
+    if let Some((bot_name, bot_id)) = bot {
+        let grants = bot_enabled_grants(db, bot_name, bot_id)
+            .map_err(|_| "Could not check Gmail permissions.".to_owned())?;
+        let resolve_one = |spec: &str| -> Result<AccountRecord, String> {
+            let matching: Vec<&(AccountRecord, GrantAccess)> = grants
+                .iter()
+                .filter(|(acc, _)| acc.id == spec || acc.email.eq_ignore_ascii_case(spec))
+                .collect();
+            if matching.is_empty() {
+                return Err(format!(
+                    "Gmail draft permission denied: account `{spec}` is not connected, is disabled, or is not granted to `{bot_name}`."
+                ));
+            }
+            if let Some((acc, _)) = matching.iter().find(|(_, access)| access.can_draft()) {
+                if !gmail_oauth::scopes_allow_send(&acc.scopes) {
+                    return Err(format!(
+                        "Gmail draft account `{}` is read-only (missing gmail.send OAuth scope). Reconnect it with send permission enabled.",
+                        acc.email
+                    ));
+                }
+                return Ok(acc.clone());
+            }
+            let access = matching[0].1;
+            Err(format!(
+                "Gmail draft permission denied for bot `{bot_name}` on account `{spec}`: grant is `{}` (requires `draft_only`, `send_only`, `read_draft`, or `read_send` in Settings → Integrations).",
+                access.as_str()
+            ))
+        };
+
+        let resolved = match (&req_from, &req_account) {
+            (Some(f), Some(a)) => {
+                let acc_f = resolve_one(f)?;
+                let acc_a = resolve_one(a)?;
+                if acc_f.id != acc_a.id {
+                    return Err(
+                        "Conflicting `from` and `account` values in email draft.".to_owned(),
+                    );
+                }
+                acc_f
+            }
+            (Some(spec), None) | (None, Some(spec)) => resolve_one(spec)?,
+            (None, None) => unreachable!(),
+        };
+        return Ok(Some(resolved.email));
+    }
+
+    // Non-bot session with enabled Gmail accounts: validate against enabled sendable accounts.
+    let mut stmt = db
+        .prepare(
+            "SELECT id, email, label, scopes, enabled, vault_token_key, last_history_id, last_sync_ms, last_error, created_ms, updated_ms
+             FROM gmail_accounts
+             ORDER BY created_ms ASC, email COLLATE NOCASE",
+        )
+        .map_err(|_| "Could not check Gmail accounts.".to_owned())?;
+    let all = stmt
+        .query_map([], read_account_row)
+        .and_then(|rows| rows.collect::<Result<Vec<_>, _>>())
+        .map_err(|_| "Could not check Gmail accounts.".to_owned())?;
+
+    let resolve_one = |spec: &str| -> Result<AccountRecord, String> {
+        let Some(acc) = all
+            .iter()
+            .find(|acc| acc.id == spec || acc.email.eq_ignore_ascii_case(spec))
+            .cloned()
+        else {
+            return Err(format!("The requested Gmail account `{spec}` was not found."));
+        };
+        if !acc.enabled {
+            return Err(format!("The requested Gmail account `{}` is disabled.", acc.email));
+        }
+        if !gmail_oauth::scopes_allow_send(&acc.scopes) {
+            return Err(format!(
+                "Gmail draft account `{}` is read-only (missing gmail.send OAuth scope). Reconnect it with send permission enabled.",
+                acc.email
+            ));
+        }
+        Ok(acc)
+    };
+
+    let resolved = match (&req_from, &req_account) {
+        (Some(f), Some(a)) => {
+            let acc_f = resolve_one(f)?;
+            let acc_a = resolve_one(a)?;
+            if acc_f.id != acc_a.id {
+                return Err("Conflicting `from` and `account` values in email draft.".to_owned());
+            }
+            acc_f
+        }
+        (Some(spec), None) | (None, Some(spec)) => resolve_one(spec)?,
+        (None, None) => unreachable!(),
+    };
+    Ok(Some(resolved.email))
 }
 
 fn bot_can_draft_account(
@@ -7497,5 +7787,89 @@ mod tests {
             "ReaderAlias"
         )
         .unwrap());
+    }
+
+    #[test]
+    fn list_sendable_accounts_for_draft_prioritizes_explicit_then_send_then_draft_then_other() {
+        let (_scratch, history) = crate::bots::testing::journal(&["Apex"]);
+        let vault = Vault::fixture();
+        seed_account(
+            &history,
+            &vault,
+            "acc_primary",
+            "primary@example.com",
+            "Primary",
+            "read_send",
+            true,
+        );
+        seed_account(
+            &history,
+            &vault,
+            "acc_draft",
+            "draft@example.com",
+            "Draft",
+            "read_send",
+            true,
+        );
+        seed_account(
+            &history,
+            &vault,
+            "acc_apex",
+            "apexconsulting.bkk@gmail.com",
+            "Apex",
+            "read_send",
+            true,
+        );
+
+        {
+            let db = history.db().unwrap();
+            db.execute(
+                "UPDATE gmail_accounts SET created_ms = 1000 WHERE id = 'acc_primary'",
+                [],
+            )
+            .unwrap();
+            db.execute(
+                "UPDATE gmail_accounts SET created_ms = 2000 WHERE id = 'acc_draft'",
+                [],
+            )
+            .unwrap();
+            db.execute(
+                "UPDATE gmail_accounts SET created_ms = 3000 WHERE id = 'acc_apex'",
+                [],
+            )
+            .unwrap();
+        }
+
+        // Apex has read on primary, draft_only on acc_draft, and send_only on acc_apex (created last).
+        seed_grant(&history, "acc_primary", "Apex", "read");
+        seed_grant(&history, "acc_draft", "Apex", "draft_only");
+        seed_grant(&history, "acc_apex", "Apex", "send_only");
+
+        let db = history.db().unwrap();
+
+        let (ordered, preferred) =
+            list_sendable_accounts_for_draft(&db, None, Some(("Apex", None)), None).unwrap();
+        assert_eq!(
+            preferred.as_ref().map(|a| a.email.as_str()),
+            Some("apexconsulting.bkk@gmail.com")
+        );
+        let ids: Vec<&str> = ordered.iter().map(|a| a.id.as_str()).collect();
+        // send_only > draft_only > other sendable (read grant does not prioritize over send/draft)
+        assert_eq!(ids, vec!["acc_apex", "acc_draft", "acc_primary"]);
+
+        // Explicit requested_from overrides bot grant default while preserving all 3 accounts.
+        let (ordered_explicit, preferred_explicit) = list_sendable_accounts_for_draft(
+            &db,
+            Some("draft@example.com"),
+            Some(("Apex", None)),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            preferred_explicit.as_ref().map(|a| a.id.as_str()),
+            Some("acc_draft")
+        );
+        let ids_explicit: Vec<&str> = ordered_explicit.iter().map(|a| a.id.as_str()).collect();
+        assert_eq!(ids_explicit, vec!["acc_draft", "acc_apex", "acc_primary"]);
     }
 }
