@@ -135,17 +135,23 @@ struct PhonePairingBlock: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             if model.hosts != nil || model.loadProblem != nil {
-                SettingBlock(title: "Connect your iPhone",
-                             detail: "Scan this with the iPhone's Camera or in SwarmHub for iPhone. The phone reaches \(server.name) through Tailscale.") {
+                SettingsSectionCard(
+                    title: "Connect your iPhone",
+                    subtitle: "Scan this with the iPhone's Camera or in SwarmHub for iPhone. The phone reaches \(server.name) through Tailscale."
+                ) {
                     if let problem = model.loadProblem {
-                        Text(problem).font(.callout).foregroundStyle(.orange)
-                        Button("Retry") { Task { await model.load() } }
-                            .disabled(model.checking)
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text(problem).font(.callout).foregroundStyle(AppColor.caution)
+                            Button("Retry") { Task { await model.load() } }
+                                .buttonStyle(.appleSecondary)
+                                .controlSize(.small)
+                                .disabled(model.checking)
+                        }
                     } else if let hosts = model.hosts {
                         pairingControls(hosts)
                     }
                 }
-                .padding(.top, AppleMetrics.groupSpacing)
+                .padding(.top, SettingsMetrics.sectionSpacing)
             }
         }
         .task(id: server.id) {
@@ -204,6 +210,7 @@ struct PhonePairingBlock: View {
                         Button(model.checking ? "Checking…" : "Check again") {
                             Task { await model.load() }
                         }
+                        .buttonStyle(.appleSecondary)
                         .controlSize(.small)
                         .disabled(model.checking)
                         if model.checking {
@@ -214,23 +221,29 @@ struct PhonePairingBlock: View {
                 manualInstructionsDisclosure
             }
         } else {
-            if let note = model.setupNote {
-                Text(note).font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-            }
-            if hosts.count > 1 {
-                Picker("Address", selection: $model.selectedHost) { ForEach(hosts, id: \.self) { Text($0).tag($0) } }.fixedSize()
-            }
-            if model.shown {
-                VStack(alignment: .leading, spacing: 8) {
-                    qrCode(token: store.herdrToken(for: server))
-                    Button("Hide code") { model.shown = false }
+            VStack(alignment: .leading, spacing: 10) {
+                if let note = model.setupNote {
+                    Text(note).font(.callout).foregroundStyle(AppColor.secondaryText).fixedSize(horizontal: false, vertical: true)
                 }
-                .task {
-                    do { try await Task.sleep(for: .seconds(120)) } catch { return }
-                    model.shown = false
+                if hosts.count > 1 {
+                    Picker("Address", selection: $model.selectedHost) { ForEach(hosts, id: \.self) { Text($0).tag($0) } }.fixedSize()
                 }
-            } else {
-                Button("Show QR code") { model.shown = true }
+                if model.shown {
+                    VStack(alignment: .leading, spacing: 10) {
+                        qrCode(token: store.herdrToken(for: server))
+                        Button("Hide code") { model.shown = false }
+                            .buttonStyle(.appleSecondary)
+                            .controlSize(.small)
+                    }
+                    .task {
+                        do { try await Task.sleep(for: .seconds(120)) } catch { return }
+                        model.shown = false
+                    }
+                } else {
+                    Button("Show QR code") { model.shown = true }
+                        .buttonStyle(.appleSecondary)
+                        .controlSize(.small)
+                }
             }
         }
     }
@@ -256,11 +269,13 @@ struct PhonePairingBlock: View {
                         NSPasteboard.general.clearContents()
                         NSPasteboard.general.setString(command, forType: .string)
                     }
+                    .buttonStyle(.appleSecondary)
                     .controlSize(.small)
                     if PhonePairing.canAutoSetup(server) {
                         Button(model.checking ? "Checking…" : "Check again") {
                             Task { await model.load() }
                         }
+                        .buttonStyle(.appleSecondary)
                         .controlSize(.small)
                         .disabled(model.checking || model.settingUp)
                     }

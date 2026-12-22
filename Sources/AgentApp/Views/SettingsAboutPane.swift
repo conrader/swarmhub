@@ -8,17 +8,33 @@ struct SettingsAboutPane: View {
     @State private var copiedDiagnosticsPath = false
 
     var body: some View {
-        Section {
-            LabeledContent("Build", value: info.shortSHA.map { $0 + (info.dirty ? " (uncommitted changes)" : "") } ?? "not packaged")
-            Text("Releases: github.com/\(AppConstants.releasesRepo)").font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
+        SettingsSectionCard(title: "Build") {
+            VStack(alignment: .leading, spacing: 0) {
+                SettingsInfoRow(label: "Build") {
+                    Text(info.shortSHA.map { $0 + (info.dirty ? " (uncommitted changes)" : "") } ?? "not packaged")
+                        .font(.system(.callout, design: .monospaced))
+                        .textSelection(.enabled)
+                }
+                SettingsRowDivider()
+                SettingsInfoRow(label: "Releases") {
+                    Text("github.com/\(AppConstants.releasesRepo)")
+                        .font(.callout)
+                        .foregroundStyle(AppColor.secondaryText)
+                        .textSelection(.enabled)
+                }
+            }
         }
-        Section("Diagnostics") {
-            VStack(alignment: .leading, spacing: 8) {
-                Text("UI Click & Error Log").font(.callout.weight(.medium))
+        SettingsSectionCard(title: "Diagnostics") {
+            VStack(alignment: .leading, spacing: 10) {
+                Text("UI Click & Error Log")
+                    .font(.body.weight(.medium))
                 Text(UIClickDiagnostics.shared.resolvedLogURL.path)
                     .font(.caption.monospaced())
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(AppColor.secondaryText)
                     .textSelection(.enabled)
+                    .padding(10)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(AppColor.raised, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                 HStack(spacing: 8) {
                     Button("Reveal UI Diagnostics Log", systemImage: "folder") {
                         UIClickDiagnostics.shared.revealLogInFinder()
@@ -38,7 +54,6 @@ struct SettingsAboutPane: View {
                     .accessibilityIdentifier("settings.diagnostics.copyPath")
                 }
             }
-            .padding(.vertical, 2)
         }
         AcknowledgementsSection()
     }

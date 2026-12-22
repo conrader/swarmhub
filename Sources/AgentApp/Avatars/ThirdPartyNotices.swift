@@ -24,14 +24,31 @@ struct AcknowledgementsSection: View {
     private let notices = ThirdPartyNotices.text()
 
     var body: some View {
-        Section("Acknowledgements") {
-            Text(ThirdPartyNotices.credit)
-            if let notices {
-                DisclosureGroup("Licence", isExpanded: $expanded) {
-                    ScrollView { Text(notices).font(.system(size: 11, design: .monospaced)).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading) }.frame(height: 220)
+        SettingsSectionCard(title: "Acknowledgements") {
+            VStack(alignment: .leading, spacing: 10) {
+                Text(ThirdPartyNotices.credit)
+                    .font(.callout)
+                    .foregroundStyle(AppColor.secondaryText)
+                    .fixedSize(horizontal: false, vertical: true)
+                if let notices {
+                    DisclosureGroup("Licence", isExpanded: $expanded) {
+                        ScrollView {
+                            Text(notices)
+                                .font(.system(size: 11, design: .monospaced))
+                                .textSelection(.enabled)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                        .frame(height: 220)
+                        .padding(10)
+                        .background(AppColor.raised, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        .padding(.top, 6)
+                    }
+                    .font(.callout.weight(.medium))
+                } else {
+                    Text("\(ThirdPartyNotices.fileName) was not found in this build.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                 }
-            } else {
-                Text("\(ThirdPartyNotices.fileName) was not found in this build.").font(.caption).foregroundStyle(.secondary)
             }
         }
     }

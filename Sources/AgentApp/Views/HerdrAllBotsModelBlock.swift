@@ -205,7 +205,10 @@ struct HerdrAllBotsModelBlock: View {
         let bulkBots = store.herdrBulkTargetBots(on: server)
         VStack(alignment: .leading, spacing: 0) {
             if bulkBots.count > 1 || (count > 1 && !templates.isEmpty) {
-                SettingBlock(title: "All bots on \(server.name)", detail: "Apply one AI, model, or permission setting across all \(bulkBots.count) bots at once.") {
+                SettingsSectionCard(
+                    title: "All bots on \(server.name)",
+                    subtitle: "Apply one AI, model, or permission setting across all \(bulkBots.count) bots at once."
+                ) {
                     VStack(alignment: .leading, spacing: 10) {
                         if count > 1, !templates.isEmpty {
                             ForEach(records) { record in HerdrModelRecordRow(record: record, title: HerdrModelRecordRow.title(record, by: nil)) }
@@ -216,11 +219,17 @@ struct HerdrAllBotsModelBlock: View {
                                         HerdrModelPicker(model: $model, program: effective.modelAgent ?? effective.programName, models: models)
                                     }
                                     HStack(spacing: 10) {
-                                        Button("Set for all \(count) bots") { Task { await apply() } }.buttonStyle(.appleProminent).disabled(effective == nil || applying)
-                                        if !note.isEmpty { Text(note).font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true) }
+                                        Button("Set for all \(count) bots") { Task { await apply() } }
+                                            .buttonStyle(.appleProminent)
+                                            .controlSize(.small)
+                                            .disabled(effective == nil || applying)
+                                        if !note.isEmpty { Text(note).font(.callout).foregroundStyle(AppColor.secondaryText).fixedSize(horizontal: false, vertical: true) }
                                     }
-                                }.padding(.top, 6)
+                                }.padding(.top, 8)
                             }
+                        }
+                        if count > 1, !templates.isEmpty, bulkBots.count > 1 {
+                            SettingsRowDivider()
                         }
                         if bulkBots.count > 1 {
                             DisclosureGroup("Bulk permissions & settings (\(bulkBots.count) bots)", isExpanded: $bulkSettingsOpen) {
@@ -228,12 +237,12 @@ struct HerdrAllBotsModelBlock: View {
                                     ForEach(HerdrFleetBulkSetting.allCases) { setting in
                                         let counts = store.herdrFleetBulkCounts(for: setting, on: server)
                                         if counts.supported > 0 {
-                                            HStack(spacing: 10) {
+                                            HStack(spacing: 8) {
                                                 VStack(alignment: .leading, spacing: 1) {
                                                     Text(setting.title).font(.callout.weight(.medium))
                                                     Text("\(counts.enabled) of \(counts.supported) on")
                                                         .font(.caption.monospacedDigit())
-                                                        .foregroundStyle(.secondary)
+                                                        .foregroundStyle(AppColor.secondaryText)
                                                 }
                                                 Spacer()
                                                 if applyingBulkSetting == setting {
@@ -242,29 +251,32 @@ struct HerdrAllBotsModelBlock: View {
                                                 Button(setting.enableLabel) {
                                                     Task { await applyBulk(setting, enabled: true) }
                                                 }
+                                                .buttonStyle(.appleSecondary)
                                                 .controlSize(.small)
                                                 .disabled(applyingBulkSetting != nil || counts.enabled == counts.supported)
                                                 Button(setting.disableLabel) {
                                                     Task { await applyBulk(setting, enabled: false) }
                                                 }
+                                                .buttonStyle(.appleSecondary)
                                                 .controlSize(.small)
                                                 .disabled(applyingBulkSetting != nil || counts.enabled == 0)
                                             }
+                                            .padding(.vertical, 2)
                                         }
                                     }
                                     if !bulkNote.isEmpty {
                                         Text(bulkNote)
                                             .font(.caption)
-                                            .foregroundStyle(.secondary)
+                                            .foregroundStyle(AppColor.secondaryText)
                                             .fixedSize(horizontal: false, vertical: true)
                                     }
                                 }
-                                .padding(.top, 6)
+                                .padding(.top, 8)
                             }
                         }
                     }
                 }
-                .padding(.top, AppleMetrics.groupSpacing)
+                .padding(.top, SettingsMetrics.sectionSpacing)
             }
         }
         .task(id: server.id) {

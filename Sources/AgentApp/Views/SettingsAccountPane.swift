@@ -8,13 +8,22 @@ struct SettingsAccountPane: View {
     @Binding var serverAIsRequest: HerdrServer?
 
     var body: some View {
-        VStack(alignment: .leading, spacing: AppleMetrics.groupSpacing) {
+        VStack(alignment: .leading, spacing: SettingsMetrics.sectionSpacing) {
             HerdrSettingsSection(serverAIsRequest: $serverAIsRequest)
             SettingsGrokSection()
             if store.canReviewStoreBackups {
-                Button("Review saved backups") {
-                    openWindow(id: ContentView.windowID)
-                    store.reviewStoreBackups()
+                SettingsSectionCard(title: "Backups") {
+                    SettingsControlRow(
+                        title: "Saved store backups",
+                        detail: "Inspect or restore previous workspace snapshots."
+                    ) {
+                        Button("Review saved backups") {
+                            openWindow(id: ContentView.windowID)
+                            store.reviewStoreBackups()
+                        }
+                        .buttonStyle(.appleSecondary)
+                        .controlSize(.small)
+                    }
                 }
             }
         }

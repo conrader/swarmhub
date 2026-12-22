@@ -38,23 +38,35 @@ struct HerdrSettingsSection: View {
         let theServer = store.theHerdrServer, current: HerdrServer? = chosen == Self.addID ? nil : theServer
         // Optional blocks mount to load their capabilities. Only visible rows add group spacing.
         VStack(alignment: .leading, spacing: 0) {
-            VStack(alignment: .leading, spacing: 10) {
-                GroupHeading(title: "Server", detail: "Where your bots run. From there they reach your other machines over SSH.")
-                HStack(spacing: 10) {
-                    if current == nil {
-                        Button(addResult.isEmpty || addFailed ? "Cancel" : "Done") { chosen = nil; addResult = ""; addFailed = false }.disabled(adding)
-                    } else {
-                        Button("Change server…") { draft = HerdrServerDraft(kind: .ssh); addResult = ""; addFailed = false; chosen = Self.addID }
-                            .help("Use another machine as your server. Your bots move with it; there is still one server.")
-                    }
-                }.controlSize(.large)
+            HStack(alignment: .center, spacing: 12) {
+                SymbolTile(symbol: SettingsLayout.Pane.servers.icon, colour: SettingsLayout.Pane.servers.colour, size: 32)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Server")
+                        .font(.title2.weight(.semibold))
+                        .accessibilityAddTraits(.isHeader)
+                    Text("Where your bots run. From there they reach your other machines over SSH.")
+                        .font(.callout)
+                        .foregroundStyle(AppColor.secondaryText)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer(minLength: 10)
+                if current == nil {
+                    Button(addResult.isEmpty || addFailed ? "Cancel" : "Done") { chosen = nil; addResult = ""; addFailed = false }
+                        .buttonStyle(.appleSecondary)
+                        .disabled(adding)
+                } else {
+                    Button("Change server…") { draft = HerdrServerDraft(kind: .ssh); addResult = ""; addFailed = false; chosen = Self.addID }
+                        .buttonStyle(.appleSecondary)
+                        .help("Use another machine as your server. Your bots move with it; there is still one server.")
+                }
             }
-            .padding(.bottom, AppleMetrics.groupSpacing)
+            .padding(.bottom, SettingsMetrics.sectionSpacing)
             if let current {
-                VStack(alignment: .leading, spacing: 18) {
+                VStack(alignment: .leading, spacing: 16) {
                     // phase 2: remove — "Move bots to another server…" and the routine-move recovery are not offered with one server.
                     mainBotPicker(on: current)
-                    SegmentedChoice(title: "Part of \(current.name)", options: Part.allCases.map { ($0, $0.rawValue) }, selection: $part).frame(maxWidth: 480)
+                    SegmentedChoice(title: "Part of \(current.name)", options: Part.allCases.map { ($0, $0.rawValue) }, selection: $part)
+                        .frame(maxWidth: 500)
                     switch part {
                     case .connection:
                         VStack(alignment: .leading, spacing: 0) {
@@ -68,7 +80,7 @@ struct HerdrSettingsSection: View {
                     case .ais:
                         HerdrServerAIsBlock(server: current, openConnection: { part = .connection }).id(current)
                     case .helpers:
-                        VStack(alignment: .leading, spacing: 22) {
+                        VStack(alignment: .leading, spacing: SettingsMetrics.sectionSpacing) {
                             HerdrHelperPolicySection(server: current, named: false)
                             HerdrHelperDefaultsSection(server: current)
                         }.id(current.id)
@@ -79,17 +91,17 @@ struct HerdrSettingsSection: View {
             } else { addForm }
             // Known once a server was read (its Connection part does that when it shows, and on "Check connection").
             if let current, current == templatesServer, !templates.isEmpty {
-                SettingBlock(title: "New bots run on") {
+                SettingsSectionCard(title: "New bots run on") {
                     HerdrTemplatePicker(selection: $template, templates: templates, defaultName: templates.first?.name, defaultNote: "Default")
                 }
-                .padding(.top, AppleMetrics.groupSpacing)
+                .padding(.top, SettingsMetrics.sectionSpacing)
             }
             if let current { HerdrAllBotsModelBlock(server: current).id(current.id) }
             if let current { BrowserBoxServerBlock(server: current).id(current.id) }
             if let current { HerdrAlertAddressBlock(server: current).id(current.id) }
             // This Mac's own service is no longer used once THE server is elsewhere; it is never removed by itself.
             if theServer.kind != .local, store.localService.isPlaced || localRemoval {
-                LocalServiceRemoval(shown: $localRemoval).padding(.top, AppleMetrics.groupSpacing)
+                LocalServiceRemoval(shown: $localRemoval).padding(.top, SettingsMetrics.sectionSpacing)
             }
         }
         .onChange(of: serverAIsRequest, initial: true) { showRequestedAIs() }
@@ -120,14 +132,18 @@ struct HerdrSettingsSection: View {
                 for bot in bots where store.createsHerdrBots(bot) { store.setCanManageBots(bot, false) }
             }
         })
-        return SettingBlock(title: "Main bot") {
-            Picker("Main bot", selection: selection) {
-                Text("None").tag(nil as UUID?)
-                ForEach(bots) { bot in Text(bot.name).tag(Optional(bot.id)) }
+        return SettingsSectionCard {
+            SettingsControlRow(title: "Main bot", detail: "The bot that can create and manage other bots on \(server.name).") {
+                Picker("Main bot", selection: selection) {
+                    Text("None").tag(nil as UUID?)
+                    ForEach(bots) { bot in Text(bot.name).tag(Optional(bot.id)) }
+                }
+                .labelsHidden()
+                .pickerStyle(.menu)
+                .frame(maxWidth: 220, alignment: .trailing)
+                .disabled(bots.isEmpty)
+                .accessibilityLabel("Main bot")
             }
-            .labelsHidden()
-            .pickerStyle(.menu)
-            .disabled(bots.isEmpty)
         }
     }
 
@@ -239,94 +255,127 @@ struct HerdrServerSection: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 18) {
-            HStack(alignment: .center, spacing: 14) {
-                SymbolTile(symbol: server.kind.mark.symbol, colour: server.kind.mark.colour, size: 48)
-                VStack(alignment: .leading, spacing: 3) {
-                    TextField("Name", text: $name, prompt: Text("Name")).textFieldStyle(.plain).font(.title2.bold()).onSubmit(rename).accessibilityLabel("Server name")
-                        .padding(.vertical, 3).padding(.horizontal, 8).background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 8, style: .continuous)).frame(maxWidth: 320)
-                    if server.place != server.name { Text(server.place).font(.callout).foregroundStyle(.secondary).textSelection(.enabled).padding(.leading, 8) }
-                    if let badge = Self.transportBadge(active: activeTransport, server: server) {
-                        HStack(spacing: 6) {
-                            Circle()
-                                .fill(badge.isDirect ? AppColor.good : AppColor.caution)
-                                .frame(width: 7, height: 7)
-                            Text(badge.label)
-                                .font(.caption.weight(.medium))
-                                .foregroundStyle(.secondary)
+        SettingsSectionCard {
+            VStack(alignment: .leading, spacing: 14) {
+                HStack(alignment: .center, spacing: 14) {
+                    SymbolTile(symbol: server.kind.mark.symbol, colour: server.kind.mark.colour, size: 44)
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack(spacing: 8) {
+                            TextField("Name", text: $name, prompt: Text("Name"))
+                                .textFieldStyle(.plain)
+                                .font(.title3.weight(.semibold))
+                                .onSubmit(rename)
+                                .accessibilityLabel("Server name")
+                                .padding(.vertical, 4)
+                                .padding(.horizontal, 8)
+                                .background(AppColor.raised, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                                .overlay { RoundedRectangle(cornerRadius: 7, style: .continuous).strokeBorder(AppColor.outline.opacity(0.45), lineWidth: 1) }
+                                .frame(maxWidth: 280)
+                            if let badge = Self.transportBadge(active: activeTransport, server: server) {
+                                SettingsStatusPill(text: badge.label, dotColor: badge.isDirect ? AppColor.good : AppColor.caution)
+                            }
                         }
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 3)
-                        .background(Color.primary.opacity(0.05), in: Capsule())
-                        .padding(.leading, 8)
+                        if server.place != server.name {
+                            Text(server.place)
+                                .font(.callout)
+                                .foregroundStyle(AppColor.secondaryText)
+                                .textSelection(.enabled)
+                                .padding(.leading, 2)
+                        }
                     }
+                    Spacer(minLength: 0)
                 }
-            }
-            Text(caption).font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-            HStack(spacing: 10) {
-                Button("Check connection") { test() }.buttonStyle(.appleProminent).disabled(working)
-                Button("Add a bot for each AI") { addStarters() }.disabled(working).help("Adds one bot for each AI this server has that no bot here uses yet.")
-                if working { ProgressView().controlSize(.small) }
-                Spacer()
-                if canRemove { Button("Remove…", role: .destructive) { confirmRemove = true }.disabled(working) }
-            }.controlSize(.large)
-            if working { StatusCard(kind: .working, title: "Checking \(server.name)…") }
-            else if !result.isEmpty { StatusCard(kind: failed ? .warning : .good, title: result) }
-            // The access key is found without typing on this Mac and over SSH, so few people ever see this field.
-            QuietFold(title: "Advanced", isOpen: Binding(get: { showKey || keyMissing }, set: { showKey = $0 })) {
-                StandaloneField(title: SetupCopy.herdrAccessKeyLabel, text: Binding(get: { keyDraft.text }, set: { keyDraft.text = $0; result = "" }), prompt: tokenPrompt, secure: true)
-                    .frame(maxWidth: AppleMetrics.column).disabled(working)
-                HStack {
-                    Button("Test key") { test(staged: keyDraft.replacement) }
-                        .disabled(working || keyDraft.replacement == nil)
-                    Button("Save key") {
-                        keyDraft.apply(to: server, store: store)
-                        result = "Saved key."
-                        failed = false
-                    }.disabled(working || keyDraft.replacement == nil)
-                    if !store.keyStore.key(for: server.keyAccount).isEmpty {
-                        Button("Remove saved key…", role: .destructive) { confirmRemoveKey = true }.disabled(working)
-                            .confirmationDialog("Remove the saved key for \(server.name)?", isPresented: $confirmRemoveKey) {
-                                Button("Remove saved key", role: .destructive) {
-                                    store.setHerdrToken("", for: server)
-                                    keyDraft = ServerKeyDraft()
-                                    result = "Removed saved key."
-                                    failed = false
-                                }
-                            }
-                    }
-                }
-                if server.kind == .ssh {
-                    VStack(alignment: .leading, spacing: 12) {
-                        StandaloneField(title: "Direct HTTPS address",
-                                        text: $directAddress,
-                                        prompt: server.effectiveDirectURL?.absoluteString ?? "Optional, e.g. https://my-server.ts.net:8444",
-                                        note: "Leave blank to auto-detect from the server or .ts.net address.",
-                                        submit: saveTransport)
-                            .frame(maxWidth: AppleMetrics.column).disabled(working)
-                        VStack(alignment: .leading, spacing: 6) {
-                            Text("Transport").font(.callout.weight(.medium))
-                            Picker("Transport", selection: $transportMode) {
-                                ForEach(HerdrServer.TransportMode.allCases, id: \.self) { mode in
-                                    Text(mode.label).tag(mode)
-                                }
-                            }
-                            .labelsHidden()
-                            .pickerStyle(.menu)
+                Text(caption)
+                    .font(.callout)
+                    .foregroundStyle(AppColor.secondaryText)
+                    .fixedSize(horizontal: false, vertical: true)
+                HStack(spacing: 8) {
+                    Button("Check connection") { test() }
+                        .buttonStyle(.appleProminent)
+                        .disabled(working)
+                    Button("Add a bot for each AI") { addStarters() }
+                        .buttonStyle(.appleSecondary)
+                        .disabled(working)
+                        .help("Adds one bot for each AI this server has that no bot here uses yet.")
+                    if working { ProgressView().controlSize(.small) }
+                    Spacer()
+                    if canRemove {
+                        Button("Remove…", role: .destructive) { confirmRemove = true }
+                            .buttonStyle(.appleDestructive)
                             .disabled(working)
+                    }
+                }
+                if working { StatusCard(kind: .working, title: "Checking \(server.name)…") }
+                else if !result.isEmpty { StatusCard(kind: failed ? .warning : .good, title: result) }
+
+                SettingsRowDivider()
+
+                // The access key is found without typing on this Mac and over SSH, so few people ever see this field.
+                QuietFold(title: "Advanced", isOpen: Binding(get: { showKey || keyMissing }, set: { showKey = $0 })) {
+                    StandaloneField(title: SetupCopy.herdrAccessKeyLabel, text: Binding(get: { keyDraft.text }, set: { keyDraft.text = $0; result = "" }), prompt: tokenPrompt, secure: true)
+                        .frame(maxWidth: AppleMetrics.column).disabled(working)
+                    HStack(spacing: 8) {
+                        Button("Test key") { test(staged: keyDraft.replacement) }
+                            .buttonStyle(.appleSecondary)
+                            .controlSize(.small)
+                            .disabled(working || keyDraft.replacement == nil)
+                        Button("Save key") {
+                            keyDraft.apply(to: server, store: store)
+                            result = "Saved key."
+                            failed = false
                         }
-                        HStack(spacing: 10) {
-                            Button("Save transport", action: saveTransport)
-                                .disabled(working || !transportChanged || transportProblem != nil)
-                            if let transportProblem {
-                                Text(transportProblem).font(.callout).foregroundStyle(.secondary)
-                            }
+                        .buttonStyle(.appleProminent)
+                        .controlSize(.small)
+                        .disabled(working || keyDraft.replacement == nil)
+                        if !store.keyStore.key(for: server.keyAccount).isEmpty {
+                            Button("Remove saved key…", role: .destructive) { confirmRemoveKey = true }
+                                .buttonStyle(.appleDestructive)
+                                .controlSize(.small)
+                                .disabled(working)
+                                .confirmationDialog("Remove the saved key for \(server.name)?", isPresented: $confirmRemoveKey) {
+                                    Button("Remove saved key", role: .destructive) {
+                                        store.setHerdrToken("", for: server)
+                                        keyDraft = ServerKeyDraft()
+                                        result = "Removed saved key."
+                                        failed = false
+                                    }
+                                }
                         }
                     }
-                    .padding(.top, 8)
+                    if server.kind == .ssh {
+                        VStack(alignment: .leading, spacing: 12) {
+                            StandaloneField(title: "Direct HTTPS address",
+                                            text: $directAddress,
+                                            prompt: server.effectiveDirectURL?.absoluteString ?? "Optional, e.g. https://my-server.ts.net:8444",
+                                            note: "Leave blank to auto-detect from the server or .ts.net address.",
+                                            submit: saveTransport)
+                                .frame(maxWidth: AppleMetrics.column).disabled(working)
+                            VStack(alignment: .leading, spacing: 6) {
+                                Text("Transport").font(.callout.weight(.medium))
+                                Picker("Transport", selection: $transportMode) {
+                                    ForEach(HerdrServer.TransportMode.allCases, id: \.self) { mode in
+                                        Text(mode.label).tag(mode)
+                                    }
+                                }
+                                .labelsHidden()
+                                .pickerStyle(.menu)
+                                .disabled(working)
+                            }
+                            HStack(spacing: 10) {
+                                Button("Save transport", action: saveTransport)
+                                    .buttonStyle(.appleSecondary)
+                                    .controlSize(.small)
+                                    .disabled(working || !transportChanged || transportProblem != nil)
+                                if let transportProblem {
+                                    Text(transportProblem).font(.callout).foregroundStyle(.secondary)
+                                }
+                            }
+                        }
+                        .padding(.top, 8)
+                    }
+                    // What setting this Mac up installed can be taken away again here.
+                    if server.kind == .local, store.localService.isPlaced || localRemoval { LocalServiceRemoval(shown: $localRemoval).padding(.top, 8) }
                 }
-                // What setting this Mac up installed can be taken away again here.
-                if server.kind == .local, store.localService.isPlaced || localRemoval { LocalServiceRemoval(shown: $localRemoval).padding(.top, 8) }
             }
         }
         .onAppear { syncFields() }
@@ -460,7 +509,12 @@ struct LocalServiceRemoval: View {
     var body: some View {
         SettingBlock(title: SetupCopy.localServiceTitle, detail: SetupCopy.localServiceDetail) {
             VStack(alignment: .leading, spacing: 10) {
-                if (preset ?? removal) == nil { Button(SetupCopy.localRemove, role: .destructive) { confirm = true }.disabled(working) }
+                if (preset ?? removal) == nil {
+                    Button(SetupCopy.localRemove, role: .destructive) { confirm = true }
+                        .buttonStyle(.appleDestructive)
+                        .controlSize(.small)
+                        .disabled(working)
+                }
                 if working { StatusCard(kind: .working, title: SetupCopy.localRemoving) }
                 else if let removal = preset ?? removal {
                     StatusCard(kind: .good, title: SetupCopy.localRemoved, detail: (removal.did + removal.kept.map(SetupCopy.localKept)).joined(separator: "\n"))

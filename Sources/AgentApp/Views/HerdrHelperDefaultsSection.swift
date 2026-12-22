@@ -26,67 +26,114 @@ struct HerdrHelperDefaultsSection: View {
     }
 
     private var modelsBlock: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            GroupHeading(title: "Default models", detail: "The model a bot or helper of each program starts on when it has none of its own. Leave a row empty for the program’s own default.")
-            ForEach(HerdrDefaultModelsDraft.programs, id: \.kind) { program in
-                let text = Binding(get: { defaults?.model(for: program.kind) ?? "" }, set: { defaults?.set(program.kind, $0) })
-                HStack {
-                    Text(program.name).frame(width: 150, alignment: .leading)
-                    TextField("Model id", text: text).textFieldStyle(.roundedBorder).accessibilityLabel("Default model for \(program.name)")
+        SettingsSectionCard(
+            title: "Default models",
+            subtitle: "The model a bot or helper of each program starts on when it has none of its own. Leave a row empty for the program’s own default."
+        ) {
+            VStack(alignment: .leading, spacing: 10) {
+                ForEach(HerdrDefaultModelsDraft.programs, id: \.kind) { program in
+                    let text = Binding(get: { defaults?.model(for: program.kind) ?? "" }, set: { defaults?.set(program.kind, $0) })
+                    HStack(spacing: 10) {
+                        Text(program.name)
+                            .font(.body.weight(.medium))
+                            .frame(width: 140, alignment: .leading)
+                        TextField("Model id", text: text)
+                            .textFieldStyle(.roundedBorder)
+                            .accessibilityLabel("Default model for \(program.name)")
+                    }
                 }
+                let problem = HerdrDefaultModelsDraft.programs.compactMap { HerdrDefaultModelsDraft.validationMessage(program: $0.kind, model: defaults?.model(for: $0.kind) ?? "") }.first
+                HStack(spacing: 8) {
+                    Button("Save") { saveDefaults() }
+                        .buttonStyle(.appleProminent)
+                        .controlSize(.small)
+                        .disabled(busy || defaults == savedDefaults || problem != nil)
+                    if defaults != savedDefaults {
+                        Button("Revert") { defaults = savedDefaults; defaultsNote = "" }
+                            .buttonStyle(.appleSecondary)
+                            .controlSize(.small)
+                            .disabled(busy)
+                    }
+                    Text(problem ?? defaultsNote).font(.callout).foregroundStyle(AppColor.secondaryText)
+                }
+                .padding(.top, 4)
             }
-            let problem = HerdrDefaultModelsDraft.programs.compactMap { HerdrDefaultModelsDraft.validationMessage(program: $0.kind, model: defaults?.model(for: $0.kind) ?? "") }.first
-            HStack(spacing: 10) {
-                Button("Save") { saveDefaults() }.buttonStyle(.appleProminent).disabled(busy || defaults == savedDefaults || problem != nil)
-                if defaults != savedDefaults { Button("Revert") { defaults = savedDefaults; defaultsNote = "" }.disabled(busy) }
-                Text(problem ?? defaultsNote).font(.callout).foregroundStyle(.secondary)
-            }.controlSize(.large)
         }
     }
 
     private var fallbacksBlock: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            GroupHeading(title: "Fallback when a provider is out of quota",
-                         detail: "A bot whose provider says its quota is used up works on the first of these whose provider is not out too, until the quota resets. Its own model stays as set. Turn it off per bot in the bot’s settings.")
-            ForEach(Array((fallbacks?.entries ?? []).enumerated()), id: \.element.id) { index, entry in
-                let model = Binding(get: { fallbacks?.entry(at: index)?.model ?? "" }, set: { if fallbacks?.entries.indices.contains(index) == true { fallbacks?.entries[index].model = $0 } })
-                HStack {
-                    Text("\(index + 1).").monospacedDigit().foregroundStyle(.secondary).frame(width: 22, alignment: .trailing)
-                    templatePicker(index: index, current: entry.template).frame(width: 190)
-                    TextField("Model id", text: model).textFieldStyle(.roundedBorder).accessibilityLabel("Fallback \(index + 1) model")
-                    Button { fallbacks?.move(from: index, to: index - 1) } label: { Image(systemName: "arrow.up") }
-                        .buttonStyle(.borderless).disabled(index == 0).accessibilityLabel("Move fallback \(index + 1) up")
-                    Button { fallbacks?.move(from: index, to: index + 1) } label: { Image(systemName: "arrow.down") }
-                        .buttonStyle(.borderless).disabled(index == (fallbacks?.entries.count ?? 0) - 1).accessibilityLabel("Move fallback \(index + 1) down")
-                    Button(role: .destructive) { fallbacks?.remove(at: index) } label: { Image(systemName: "minus.circle") }
-                        .buttonStyle(.borderless).accessibilityLabel("Remove fallback \(index + 1)")
+        SettingsSectionCard(
+            title: "Fallback when a provider is out of quota",
+            subtitle: "A bot whose provider says its quota is used up works on the first of these whose provider is not out too, until the quota resets. Its own model stays as set. Turn it off per bot in the bot’s settings."
+        ) {
+            VStack(alignment: .leading, spacing: 10) {
+                ForEach(Array((fallbacks?.entries ?? []).enumerated()), id: \.element.id) { index, entry in
+                    let model = Binding(get: { fallbacks?.entry(at: index)?.model ?? "" }, set: { if fallbacks?.entries.indices.contains(index) == true { fallbacks?.entries[index].model = $0 } })
+                    HStack(spacing: 8) {
+                        Text("\(index + 1).").monospacedDigit().foregroundStyle(.secondary).frame(width: 20, alignment: .trailing)
+                        templatePicker(index: index, current: entry.template).frame(width: 185)
+                        TextField("Model id", text: model).textFieldStyle(.roundedBorder).accessibilityLabel("Fallback \(index + 1) model")
+                        Button { fallbacks?.move(from: index, to: index - 1) } label: { Image(systemName: "arrow.up") }
+                            .buttonStyle(.appleIcon).controlSize(.small).disabled(index == 0).accessibilityLabel("Move fallback \(index + 1) up")
+                        Button { fallbacks?.move(from: index, to: index + 1) } label: { Image(systemName: "arrow.down") }
+                            .buttonStyle(.appleIcon).controlSize(.small).disabled(index == (fallbacks?.entries.count ?? 0) - 1).accessibilityLabel("Move fallback \(index + 1) down")
+                        Button(role: .destructive) { fallbacks?.remove(at: index) } label: { Image(systemName: "minus.circle") }
+                            .buttonStyle(.appleIcon).controlSize(.small).accessibilityLabel("Remove fallback \(index + 1)")
+                    }
                 }
+                if fallbacks?.entries.isEmpty == true {
+                    Text("No fallback: a bot out of quota waits until its quota resets.")
+                        .font(.callout)
+                        .foregroundStyle(AppColor.secondaryText)
+                }
+                let problem = fallbacks?.validationMessage
+                HStack(spacing: 8) {
+                    Button("Add fallback") { fallbacks?.add(template: templates.first?.name ?? "swarmhub-codex") }
+                        .buttonStyle(.appleSecondary)
+                        .controlSize(.small)
+                        .disabled(busy || fallbacks?.canAdd != true)
+                    Button("Save") { saveFallbacks() }
+                        .buttonStyle(.appleProminent)
+                        .controlSize(.small)
+                        .disabled(busy || fallbacks == savedFallbacks || problem != nil)
+                    if fallbacks != savedFallbacks {
+                        Button("Revert") { fallbacks = savedFallbacks; fallbacksNote = "" }
+                            .buttonStyle(.appleSecondary)
+                            .controlSize(.small)
+                            .disabled(busy)
+                    }
+                    Text(problem ?? fallbacksNote).font(.callout).foregroundStyle(AppColor.secondaryText)
+                }
+                .padding(.top, 4)
             }
-            if fallbacks?.entries.isEmpty == true { Text("No fallback: a bot out of quota waits until its quota resets.").font(.callout).foregroundStyle(.secondary) }
-            let problem = fallbacks?.validationMessage
-            HStack(spacing: 10) {
-                Button("Add fallback") { fallbacks?.add(template: templates.first?.name ?? "swarmhub-codex") }.disabled(busy || fallbacks?.canAdd != true)
-                Button("Save") { saveFallbacks() }.buttonStyle(.appleProminent).disabled(busy || fallbacks == savedFallbacks || problem != nil)
-                if fallbacks != savedFallbacks { Button("Revert") { fallbacks = savedFallbacks; fallbacksNote = "" }.disabled(busy) }
-                Text(problem ?? fallbacksNote).font(.callout).foregroundStyle(.secondary)
-            }.controlSize(.large)
         }
     }
 
     private var quietBlock: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            GroupHeading(title: "Quiet period for chat messages",
-                         detail: "Chat messages that arrive through a webhook marked as quiet (WhatsApp and other communicators) wait until no new one came for this long, then wake their bot once with all of them" + (quietMax.map { ", or after \($0 / 60) minutes at most." } ?? ".") + " Email and urgent events do not wait. 0 turns it off.")
-            let text = Binding(get: { quiet ?? "" }, set: { quiet = $0 })
-            let problem = Self.quietValidationMessage(quiet ?? "")
-            HStack(spacing: 10) {
-                TextField("Seconds", text: text).textFieldStyle(.roundedBorder).frame(width: 90).accessibilityLabel("Quiet period in seconds")
-                Text("seconds").foregroundStyle(.secondary)
-                Button("Save") { saveQuiet() }.buttonStyle(.appleProminent).disabled(busy || quiet == savedQuiet || problem != nil)
-                if quiet != savedQuiet { Button("Revert") { quiet = savedQuiet; quietNote = "" }.disabled(busy) }
-                Text(problem ?? quietNote).font(.callout).foregroundStyle(.secondary)
-            }.controlSize(.large)
-            if let line = Self.quietChangedLine(quietChanged) { Text(line).font(.caption).foregroundStyle(.secondary) }
+        SettingsSectionCard(
+            title: "Quiet period for chat messages",
+            subtitle: "Chat messages that arrive through a webhook marked as quiet (WhatsApp and other communicators) wait until no new one came for this long, then wake their bot once with all of them" + (quietMax.map { ", or after \($0 / 60) minutes at most." } ?? ".") + " Email and urgent events do not wait. 0 turns it off."
+        ) {
+            VStack(alignment: .leading, spacing: 8) {
+                let text = Binding(get: { quiet ?? "" }, set: { quiet = $0 })
+                let problem = Self.quietValidationMessage(quiet ?? "")
+                HStack(spacing: 8) {
+                    TextField("Seconds", text: text).textFieldStyle(.roundedBorder).frame(width: 90).accessibilityLabel("Quiet period in seconds")
+                    Text("seconds").foregroundStyle(.secondary)
+                    Button("Save") { saveQuiet() }
+                        .buttonStyle(.appleProminent)
+                        .controlSize(.small)
+                        .disabled(busy || quiet == savedQuiet || problem != nil)
+                    if quiet != savedQuiet {
+                        Button("Revert") { quiet = savedQuiet; quietNote = "" }
+                            .buttonStyle(.appleSecondary)
+                            .controlSize(.small)
+                            .disabled(busy)
+                    }
+                    Text(problem ?? quietNote).font(.callout).foregroundStyle(AppColor.secondaryText)
+                }
+                if let line = Self.quietChangedLine(quietChanged) { Text(line).font(.caption).foregroundStyle(.secondary) }
+            }
         }
     }
 

@@ -227,11 +227,18 @@ struct HerdrVaultGrantRow: View {
     let revoke: () -> Void
 
     var body: some View {
-        HStack {
-            Text(verbatim: grant.bot)
-            Text(verbatim: grant.name).monospaced()
-            Spacer()
+        HStack(spacing: 10) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(verbatim: grant.bot)
+                    .font(.body.weight(.medium))
+                Text(verbatim: grant.name)
+                    .font(.system(.caption, design: .monospaced))
+                    .foregroundStyle(AppColor.secondaryText)
+            }
+            Spacer(minLength: 8)
             Button("Revoke", role: .destructive, action: revoke)
+                .buttonStyle(.appleDestructive)
+                .controlSize(.small)
         }
     }
 }
@@ -268,31 +275,71 @@ struct HerdrVaultSettings: View {
     private var server: HerdrServer? { store.theHerdrServer }
 
     var body: some View {
-        Form {
-            Section("Saved secrets") {
-                if let listing {
-                    if !listing.configured {
-                        Text("Configure a Vault key on this workspace host.").foregroundStyle(.secondary)
-                    } else {
-                        if listing.entries.isEmpty { Text("No secrets saved.").foregroundStyle(.secondary) }
-                        ForEach(listing.entries) { entry in
-                            HStack {
-                                Text(verbatim: entry.name)
-                                Spacer()
-                                Button("Rename") { edit = .rename(entry) }
-                                Button("Delete", role: .destructive) { edit = .remove(entry) }
+        SettingsPageContainer(
+            title: SettingsLayout.Pane.vault.rawValue,
+            subtitle: "Encrypted secrets stored on your workspace server and permanent bot access grants.",
+            symbol: SettingsLayout.Pane.vault.icon,
+            colour: SettingsLayout.Pane.vault.colour
+        ) {
+            SettingsSectionCard(title: "Saved secrets") {
+                HStack(spacing: 8) {
+                    if let listing, listing.configured {
+                        Button("Add secret") { edit = .add }
+                            .buttonStyle(.appleProminent)
+                            .controlSize(.small)
+                    }
+                    Button("Refresh") {
+                        if let server { Task { await refresh(server) } }
+                    }
+                    .buttonStyle(.appleSecondary)
+                    .controlSize(.small)
+                }
+            } content: {
+                VStack(alignment: .leading, spacing: 0) {
+                    if let listing {
+                        if !listing.configured {
+                            StatusCard(kind: .info, title: "Vault is not configured", detail: "Configure a Vault key on this workspace host.")
+                        } else if listing.entries.isEmpty {
+                            EmptyNote(
+                                symbol: "key.fill",
+                                title: "No secrets saved.",
+                                detail: "Add a secret to let bots request approved access without exposing values in chat.",
+                                colour: AppColor.sky
+                            )
+                        } else {
+                            ForEach(Array(listing.entries.enumerated()), id: \.element.id) { index, entry in
+                                if index > 0 { SettingsRowDivider() }
+                                HStack(spacing: 10) {
+                                    Image(systemName: "key.fill")
+                                        .font(.system(size: 13))
+                                        .foregroundStyle(AppColor.sky)
+                                        .frame(width: 22)
+                                        .accessibilityHidden(true)
+                                    Text(verbatim: entry.name)
+                                        .font(.system(.body, design: .monospaced).weight(.medium))
+                                        .textSelection(.enabled)
+                                    Spacer(minLength: 8)
+                                    HStack(spacing: 6) {
+                                        Button("Rename") { edit = .rename(entry) }
+                                            .buttonStyle(.appleSecondary)
+                                            .controlSize(.small)
+                                        Button("Delete", role: .destructive) { edit = .remove(entry) }
+                                            .buttonStyle(.appleDestructive)
+                                            .controlSize(.small)
+                                    }
+                                }
                             }
                         }
-                        Button("Add secret") { edit = .add }
+                    } else if error == nil {
+                        StatusCard(kind: .working, title: "Loading Vault…")
                     }
-                } else if error == nil {
-                    ProgressView()
-                }
-                if let error { Text(error).foregroundStyle(.secondary) }
-                Button("Refresh") {
-                    if let server { Task { await refresh(server) } }
+                    if let error {
+                        StatusCard(kind: .warning, title: "Vault notice", detail: error)
+                            .padding(.top, listing != nil ? 12 : 0)
+                    }
                 }
             }
+
             if let grants = listing?.grants, let server {
                 let trimmedQuery = grantQuery.trimmingCharacters(in: .whitespacesAndNewlines)
                 let visibleGrants = trimmedQuery.isEmpty ? grants : grants.filter {
@@ -302,47 +349,15 @@ struct HerdrVaultSettings: View {
                 let secretsWithMultiple = Dictionary(grouping: visibleGrants, by: \.name)
                     .filter { $0.value.count > 1 }
                     .sorted { $0.key.localizedCaseInsensitiveCompare($1.key) == .orderedAscending }
-                Section {
-                    if grants.count > 8 || !trimmedQuery.isEmpty {
-                        HStack(spacing: 6) {
-                            Image(systemName: "magnifyingglass").foregroundStyle(.secondary).accessibilityHidden(true)
-                            TextField("Filter \(grants.count) grants by bot or secret", text: $grantQuery)
-                                .textFieldStyle(.plain)
-                            if !trimmedQuery.isEmpty {
-                                Button { grantQuery = "" } label: {
-                                    Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
-                                }
-                                .buttonStyle(.plain)
-                                .accessibilityLabel("Clear grant filter")
-                            }
-                        }
-                    }
-                    if grants.isEmpty { Text("No permanent access granted.").foregroundStyle(.secondary) }
-                    else if visibleGrants.isEmpty { Text("No grants match “\(trimmedQuery)”.").foregroundStyle(.secondary) }
-                    ForEach(visibleGrants) { grant in
-                        HerdrVaultGrantRow(grant: grant) {
-                            revoking = true
-                            Task {
-                                defer { revoking = false }
-                                do {
-                                    try await mutate(server) { try await $0.vaultRevoke(grant) }
-                                } catch {
-                                    if self.server == server { self.error = error.localizedDescription }
-                                }
-                            }
-                        }
-                        .disabled(revoking)
-                    }
-                } header: {
+                SettingsSectionCard(title: "Permanent access") {
                     HStack(spacing: 8) {
-                        Text("Permanent access")
                         if !grants.isEmpty {
-                            Text(trimmedQuery.isEmpty ? "(\(grants.count))" : "(\(visibleGrants.count) of \(grants.count))")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
+                            FactChip(
+                                text: trimmedQuery.isEmpty ? "\(grants.count)" : "\(visibleGrants.count) of \(grants.count)",
+                                tone: .neutral
+                            )
                         }
                         if revoking { ProgressView().controlSize(.mini) }
-                        Spacer()
                         if visibleGrants.count > 1 {
                             Menu {
                                 Button(
@@ -377,10 +392,57 @@ struct HerdrVaultSettings: View {
                             .disabled(revoking)
                         }
                     }
+                } content: {
+                    VStack(alignment: .leading, spacing: 0) {
+                        if grants.count > 8 || !trimmedQuery.isEmpty {
+                            HStack(spacing: 6) {
+                                Image(systemName: "magnifyingglass").foregroundStyle(.secondary).accessibilityHidden(true)
+                                TextField("Filter \(grants.count) grants by bot or secret", text: $grantQuery)
+                                    .textFieldStyle(.plain)
+                                if !trimmedQuery.isEmpty {
+                                    Button { grantQuery = "" } label: {
+                                        Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
+                                    }
+                                    .buttonStyle(.plain)
+                                    .accessibilityLabel("Clear grant filter")
+                                }
+                            }
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 7)
+                            .background(AppColor.raised, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                            .overlay { RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(AppColor.outline.opacity(0.45), lineWidth: 1) }
+                            .padding(.bottom, 12)
+                        }
+                        if grants.isEmpty {
+                            EmptyNote(
+                                symbol: "checkmark.shield",
+                                title: "No permanent access granted.",
+                                detail: "When you permanently approve a bot's Vault request, it appears here for review or revocation.",
+                                colour: AppColor.sage
+                            )
+                        } else if visibleGrants.isEmpty {
+                            Text("No grants match “\(trimmedQuery)”.").font(.callout).foregroundStyle(AppColor.secondaryText)
+                        } else {
+                            ForEach(Array(visibleGrants.enumerated()), id: \.element.id) { index, grant in
+                                if index > 0 { SettingsRowDivider() }
+                                HerdrVaultGrantRow(grant: grant) {
+                                    revoking = true
+                                    Task {
+                                        defer { revoking = false }
+                                        do {
+                                            try await mutate(server) { try await $0.vaultRevoke(grant) }
+                                        } catch {
+                                            if self.server == server { self.error = error.localizedDescription }
+                                        }
+                                    }
+                                }
+                                .disabled(revoking)
+                            }
+                        }
+                    }
                 }
             }
         }
-        .formStyle(.grouped)
         .task(id: server) {
             listing = nil
             error = nil

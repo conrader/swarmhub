@@ -316,40 +316,49 @@ struct BrowserBoxServerBlock: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             if model.hidden {
-                SettingBlock(title: "Browser Box", detail: BrowserBoxSwitch.olderServer) { EmptyView() }
-                    .padding(.top, AppleMetrics.groupSpacing)
+                SettingsSectionCard(title: "Browser Box", subtitle: BrowserBoxSwitch.olderServer) { EmptyView() }
+                    .padding(.top, SettingsMetrics.sectionSpacing)
             } else if let status = model.status {
-                VStack(alignment: .leading, spacing: 6) {
-                    SettingSwitch(title: "Browser Box", detail: detail(status),
-                                  isOn: Binding(get: { status.enabled }, set: { on in Task { await model.turn(on: on) } }))
-                        .disabled(model.busy || model.checking || model.prepping || (!status.enabled && !status.canTurnOn))
-                    if BrowserBoxSwitch.showsDiagnostics(for: status) {
-                        diagnosticSection(status)
-                    }
-                    if let data = status.workspaceData, status.legacyRecovery {
-                        Text("Workspace data directory for recovery: \(data)")
-                            .font(.callout).fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
-                    }
-                    if let data = status.workspaceData, !status.enabled, !status.legacyRecovery {
-                        DisclosureGroup("Choose a Docker context on the server") {
-                            Text("As the account running this server, set SWARMHUB_DATA_DIR to \(data) and run swarmhub-herdr service browser enable --docker-context NAME. Then refresh this status.")
-                                .font(.callout).fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
-                            Button("Refresh Browser Box status") { Task { await model.load() } }
-                                .disabled(model.busy)
+                SettingsSectionCard(title: "Browser Box") {
+                    VStack(alignment: .leading, spacing: 10) {
+                        SettingSwitch(title: "Browser Box", detail: detail(status),
+                                      isOn: Binding(get: { status.enabled }, set: { on in Task { await model.turn(on: on) } }))
+                            .disabled(model.busy || model.checking || model.prepping || (!status.enabled && !status.canTurnOn))
+                        if BrowserBoxSwitch.showsDiagnostics(for: status) {
+                            diagnosticSection(status)
                         }
+                        if let data = status.workspaceData, status.legacyRecovery {
+                            Text("Workspace data directory for recovery: \(data)")
+                                .font(.callout).fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
+                        }
+                        if let data = status.workspaceData, !status.enabled, !status.legacyRecovery {
+                            DisclosureGroup("Choose a Docker context on the server") {
+                                VStack(alignment: .leading, spacing: 8) {
+                                    Text("As the account running this server, set SWARMHUB_DATA_DIR to \(data) and run swarmhub-herdr service browser enable --docker-context NAME. Then refresh this status.")
+                                        .font(.callout).fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
+                                    Button("Refresh Browser Box status") { Task { await model.load() } }
+                                        .buttonStyle(.appleSecondary)
+                                        .controlSize(.small)
+                                        .disabled(model.busy)
+                                }
+                                .padding(.top, 6)
+                            }
+                        }
+                        BrowserBotPicker(server: server, model: model)
+                        BrowserBoxSwitchNotes(model: model)
                     }
-                    BrowserBotPicker(server: server, model: model)
-                    BrowserBoxSwitchNotes(model: model)
                 }
-                .padding(.top, AppleMetrics.groupSpacing)
+                .padding(.top, SettingsMetrics.sectionSpacing)
             } else if let problem = model.problem {
-                SettingBlock(title: "Browser Box") {
-                    Text(problem).font(.callout).foregroundStyle(.orange)
-                    Button("Retry") { Task { await model.load() } }
-                        .buttonStyle(.appleSecondary)
-                        .controlSize(.small)
+                SettingsSectionCard(title: "Browser Box") {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text(problem).font(.callout).foregroundStyle(AppColor.caution)
+                        Button("Retry") { Task { await model.load() } }
+                            .buttonStyle(.appleSecondary)
+                            .controlSize(.small)
+                    }
                 }
-                .padding(.top, AppleMetrics.groupSpacing)
+                .padding(.top, SettingsMetrics.sectionSpacing)
             }
         }
         .browserBoxRootfulQuestion(model)
