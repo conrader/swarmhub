@@ -29,10 +29,10 @@ struct RootView: View {
         Group {
             if store.connected {
                 TabView(selection: $selectedTab) {
-                    Tab("Bots", systemImage: "bubble.left.and.bubble.right", value: RootTab.bots) {
+                    Tab(L10n.tr("Bots"), systemImage: "bubble.left.and.bubble.right", value: RootTab.bots) {
                         BotListView(connection: connection)
                     }
-                    Tab("Todos", systemImage: "checklist", value: RootTab.todos) {
+                    Tab(L10n.tr("Todos"), systemImage: "checklist", value: RootTab.todos) {
                         FleetTodosView(
                             connection: connection,
                             isActive: phase == .active && selectedTab == .todos,
@@ -43,11 +43,11 @@ struct RootView: View {
                         )
                     }
                     .badge(store.fleetTodos.openBadgeCount)
-                    Tab("Approvals", systemImage: "checkmark.shield", value: RootTab.approvals) {
+                    Tab(L10n.tr("Approvals"), systemImage: "checkmark.shield", value: RootTab.approvals) {
                         ApprovalsView(connection: connection, isActive: phase == .active && selectedTab == .approvals)
                     }
                     .badge(store.pendingApprovalsBadgeCount)
-                    Tab("Settings", systemImage: "gearshape", value: RootTab.settings) {
+                    Tab(L10n.tr("Settings"), systemImage: "gearshape", value: RootTab.settings) {
                         SettingsView()
                     }
                 }
@@ -73,16 +73,16 @@ struct RootView: View {
         .onChange(of: selectedTab, initial: true) { _, next in
             PhoneAvatarActivity.shared.update(botsTabSelected: next == .bots)
         }
-        .alert("Switch to a different server?", isPresented: Binding(get: { store.connected && store.pendingPairing != nil }, set: { if !$0 { store.pendingPairing = nil } })) {
-            Button("Connect") {
+        .alert(L10n.tr("Switch to a different server?"), isPresented: Binding(get: { store.connected && store.pendingPairing != nil }, set: { if !$0 { store.pendingPairing = nil } })) {
+            Button(L10n.tr("Connect")) {
                 if let pairing = store.pendingPairing {
                     store.pendingPairing = nil
                     Task { _ = await store.connect(address: pairing.address.absoluteString, token: pairing.token) }
                 }
             }
-            Button("Cancel", role: .cancel) { store.pendingPairing = nil }
+            Button(L10n.tr("Cancel"), role: .cancel) { store.pendingPairing = nil }
         } message: {
-            Text("This replaces the server this iPhone is connected to with \(store.pendingPairing?.address.host ?? "the one in the code").")
+            Text(L10n.tr("This replaces the server this iPhone is connected to with %@.", store.pendingPairing?.address.host ?? L10n.tr("the one in the code")))
         }
         .task(id: FleetSSEKey(active: phase == .active && store.connected, connection: connection)) {
             guard phase == .active, store.connected else { return }

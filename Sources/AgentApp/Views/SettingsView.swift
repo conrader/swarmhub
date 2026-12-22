@@ -14,7 +14,7 @@ struct SettingsView: View {
             } else {
                 NavigationSplitView {
                     List(SettingsLayout.Pane.allCases, selection: $pane) { item in
-                        Label(item.rawValue, systemImage: item.icon)
+                        Label(item.title, systemImage: item.icon)
                             .font(WorkspaceType.detail.weight(pane == item ? .semibold : .regular))
                             .padding(.vertical, 5)
                             .tag(item)
@@ -55,7 +55,7 @@ struct SettingsView: View {
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .background(AppColor.panel)
-                    .navigationTitle(pane.rawValue)
+                    .navigationTitle(pane.title)
                 }
             }
         }

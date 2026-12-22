@@ -18,15 +18,15 @@ struct SidebarView: View {
 
     private var newMenu: some View {
         Menu {
-            Button("New Bot", systemImage: "plus") { store.showingNewBot = true }
-            Button("New Group", systemImage: "person.3") { store.showingNewGroup = true }
-            Button("New Section…", systemImage: "folder.badge.plus") { sectionPrompt = .new(nil) }
+            Button(L10n.tr("New Bot"), systemImage: "plus") { store.showingNewBot = true }
+            Button(L10n.tr("New Group"), systemImage: "person.3") { store.showingNewGroup = true }
+            Button(L10n.tr("New Section…"), systemImage: "folder.badge.plus") { sectionPrompt = .new(nil) }
             if store.grokBotPresent {
-                Button("Import from Grok Bot…", systemImage: "tray.and.arrow.down") { store.openSetup(openWindow: openWindow, forGrok: true) }
+                Button(L10n.tr("Import from Grok Bot…"), systemImage: "tray.and.arrow.down") { store.openSetup(openWindow: openWindow, forGrok: true) }
             }
         } label: { RoundSidebarLabel(symbol: "plus") }
             .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden).fixedSize()
-            .help("New bot or group (\(AppCommand.newAgent.shortcutText))").accessibilityLabel("New").chromeProbe("new_bot")
+            .help(L10n.tr("New bot or group (%@)", AppCommand.newAgent.shortcutText)).accessibilityLabel(L10n.tr("New")).chromeProbe("new_bot")
     }
 
     private var search: some View {
@@ -36,12 +36,12 @@ struct SidebarView: View {
         } label: {
             HStack {
                 Image(systemName: "magnifyingglass")
-                Text("Search")
+                Text(L10n.tr("Search"))
                 Spacer()
                 Text(AppCommand.quickSwitcher.shortcutText).font(.caption.monospaced())
             }.font(.callout).foregroundStyle(.secondary).padding(.horizontal, 9).frame(height: 28)
                 .contentShape(Rectangle())
-        }.buttonStyle(.plain).accessibilityLabel("Search").chromeProbe("search")
+        }.buttonStyle(.plain).accessibilityLabel(L10n.tr("Search")).chromeProbe("search")
     }
 
     var body: some View {
@@ -111,7 +111,7 @@ struct SidebarView: View {
                         } label: {
                             HStack(spacing: 6) {
                                 Image(systemName: store.showingHiddenBots ? "chevron.down" : "chevron.right").font(.system(size: 9, weight: .semibold))
-                                Text("Hidden chats").font(.system(size: 12))
+                                Text(L10n.tr("Hidden chats")).font(.system(size: 12))
                             }.foregroundStyle(.tertiary).padding(.horizontal, SidebarMetrics.rowPadding).frame(height: SidebarMetrics.sectionHeader).contentShape(Rectangle())
                         }.buttonStyle(.plain).padding(.top, 6)
                     }
@@ -124,14 +124,14 @@ struct SidebarView: View {
             bottomBar.layoutPriority(1)
         }.background(AppColor.sidebar)
         .modifier(SidebarSectionPrompts(prompt: $sectionPrompt, sectionToDelete: $sectionToDelete))
-        .alert(BotRemovalCopy.title(botToDelete?.name ?? "bot"), isPresented: Binding(get: { botToDelete != nil }, set: { if !$0 { botToDelete = nil } })) {
-            Button("Cancel", role: .cancel) { botToDelete = nil }
-            Button("Delete", role: .destructive) { if let botToDelete { store.delete(botToDelete) }; botToDelete = nil }
+        .alert(BotRemovalCopy.title(botToDelete?.name ?? L10n.tr("bot")), isPresented: Binding(get: { botToDelete != nil }, set: { if !$0 { botToDelete = nil } })) {
+            Button(L10n.tr("Cancel"), role: .cancel) { botToDelete = nil }
+            Button(L10n.tr("Delete"), role: .destructive) { if let botToDelete { store.delete(botToDelete) }; botToDelete = nil }
         } message: { Text(BotRemovalCopy.message(server: botToDelete.flatMap(store.herdrEndingPlace(for:)))) }
-        .alert("Delete group \(groupToDelete?.name ?? "")?", isPresented: Binding(get: { groupToDelete != nil }, set: { if !$0 { groupToDelete = nil } })) {
-            Button("Cancel", role: .cancel) { groupToDelete = nil }
-            Button("Delete", role: .destructive) { if let groupToDelete { store.deleteGroup(groupToDelete) }; groupToDelete = nil }
-        } message: { Text("The group chat is removed from this Mac. Its bots and their own chats stay.") }
+        .alert(L10n.tr("Delete group %@?", groupToDelete?.name ?? ""), isPresented: Binding(get: { groupToDelete != nil }, set: { if !$0 { groupToDelete = nil } })) {
+            Button(L10n.tr("Cancel"), role: .cancel) { groupToDelete = nil }
+            Button(L10n.tr("Delete"), role: .destructive) { if let groupToDelete { store.deleteGroup(groupToDelete) }; groupToDelete = nil }
+        } message: { Text(L10n.tr("The group chat is removed from this Mac. Its bots and their own chats stay.")) }
     }
 
     /// Opens the delete confirmation for a chat from a pinned tile.
@@ -148,21 +148,21 @@ struct SidebarView: View {
 
     private var bottomBar: some View {
         Menu {
-            SettingsLink { Label("Settings…", systemImage: "gearshape") }
+            SettingsLink { Label(L10n.tr("Settings…"), systemImage: "gearshape") }
             SidebarIntegrationsButton(store: store)
-            Button("Activity", systemImage: AppCommand.activity.icon) {
+            Button(L10n.tr("Activity"), systemImage: AppCommand.activity.icon) {
                 AppCommand.activity.performWorkspaceAction(in: store)
             }
-            Button("Usage", systemImage: "chart.bar") { popover = .usage }
-            Button("Meeting & Recordings…", systemImage: "waveform") { popover = .recordings }
+            Button(L10n.tr("Usage"), systemImage: "chart.bar") { popover = .usage }
+            Button(L10n.tr("Meeting & Recordings…"), systemImage: "waveform") { popover = .recordings }
                 .accessibilityIdentifier("meeting.recorder.button")
-            Button("Updates…", systemImage: "arrow.down.to.line") {
+            Button(L10n.tr("Updates…"), systemImage: "arrow.down.to.line") {
                 store.settingsDestination = .pane(.updates)
                 openSettings()
             }
         } label: {
             HStack {
-                Label("Workspace", systemImage: "square.grid.2x2")
+                Label(L10n.tr("Workspace"), systemImage: "square.grid.2x2")
                 Spacer()
                 Image(systemName: "chevron.down").font(.caption)
             }
@@ -171,7 +171,7 @@ struct SidebarView: View {
             .contentShape(Rectangle())
         }
         .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden)
-        .accessibilityLabel("Workspace")
+        .accessibilityLabel(L10n.tr("Workspace"))
         .accessibilityIdentifier("sidebar.workspace")
         .chromeProbe("sidebar_workspace")
         .padding(.horizontal, SidebarMetrics.listInset).frame(height: SidebarMetrics.bottomBar)

@@ -33,19 +33,19 @@ struct SidebarSectionHeader: View {
                 }
             }.foregroundStyle(.secondary).padding(.horizontal, SidebarMetrics.rowPadding).frame(height: SidebarMetrics.sectionHeader).contentShape(Rectangle())
         }.buttonStyle(.plain)
-            .help(bucket.isCollapsed ? "Show \(bucket.name)" : "Hide \(bucket.name)")
-            .accessibilityLabel("\(bucket.name), \(count) \(count == 1 ? "chat" : "chats")")
+            .help(bucket.isCollapsed ? L10n.tr("Show %@", bucket.name) : L10n.tr("Hide %@", bucket.name))
+            .accessibilityLabel(count == 1 ? L10n.tr("%@, 1 chat", bucket.name) : L10n.tr("%@, %lld chats", bucket.name, count))
             .accessibilityValue(bucket.isCollapsed ? Text(verbatim: "folded") : Text(verbatim: "open"))
             .accessibilityAddTraits(.isHeader)
             .contextMenu {
                 if let id = bucket.id {
                     let index: Int? = store.sidebar.sections.firstIndex { $0.id == id }
-                    Button("Rename…", systemImage: "pencil") { askRename(id) }
-                    Button("Move Up", systemImage: "arrow.up") { store.moveSidebarSection(id, by: -1) }.disabled(index == nil || index == 0)
-                    Button("Move Down", systemImage: "arrow.down") { store.moveSidebarSection(id, by: 1) }
+                    Button(L10n.tr("Rename…"), systemImage: "pencil") { askRename(id) }
+                    Button(L10n.tr("Move Up"), systemImage: "arrow.up") { store.moveSidebarSection(id, by: -1) }.disabled(index == nil || index == 0)
+                    Button(L10n.tr("Move Down"), systemImage: "arrow.down") { store.moveSidebarSection(id, by: 1) }
                         .disabled(index == nil || index == store.sidebar.sections.count - 1)
                     Divider()
-                    Button("Delete Section…", systemImage: "trash", role: .destructive) { askDelete(id) }
+                    Button(L10n.tr("Delete Section…"), systemImage: "trash", role: .destructive) { askDelete(id) }
                 }
             }
     }
@@ -54,7 +54,7 @@ struct SidebarSectionHeader: View {
 /// The quiet line under a header whose section holds no chats yet.
 struct SidebarEmptySectionLine: View {
     var body: some View {
-        Text("No chats yet").font(.system(size: 12)).foregroundStyle(.tertiary)
+        Text(L10n.tr("No chats yet")).font(.system(size: 12)).foregroundStyle(.tertiary)
             .padding(.horizontal, SidebarMetrics.rowPadding).frame(height: 24, alignment: .leading)
     }
 }
@@ -67,8 +67,8 @@ struct SidebarSectionPrompts: ViewModifier {
     @State private var text = ""
 
     private var title: String {
-        if case .rename? = prompt { return "Rename section" }
-        return "New section"
+        if case .rename? = prompt { return L10n.tr("Rename section") }
+        return L10n.tr("New section")
     }
 
     private func commit() {
@@ -95,14 +95,14 @@ struct SidebarSectionPrompts: ViewModifier {
                 }
             }
             .alert(title, isPresented: Binding(get: { prompt != nil }, set: { if !$0 { prompt = nil } })) {
-                TextField("Name", text: $text)
-                Button("Cancel", role: .cancel) { prompt = nil }
-                Button(title == "New section" ? "Create" : "Rename") { commit(); prompt = nil }.disabled(!nameIsValid)
-            } message: { Text("Up to 48 characters. \"Pinned\" and \"Unsectioned\" are taken.") }
-            .alert("Delete section \(sectionToDelete.flatMap { store.sidebar.section($0)?.name } ?? "")?",
+                TextField(L10n.tr("Name"), text: $text)
+                Button(L10n.tr("Cancel"), role: .cancel) { prompt = nil }
+                Button({ if case .rename? = prompt { return L10n.tr("Rename") }; return L10n.tr("Create") }()) { commit(); prompt = nil }.disabled(!nameIsValid)
+            } message: { Text(L10n.tr("Up to 48 characters. \"Pinned\" and \"Unsectioned\" are taken.")) }
+            .alert(L10n.tr("Delete section %@?", sectionToDelete.flatMap { store.sidebar.section($0)?.name } ?? ""),
                    isPresented: Binding(get: { sectionToDelete != nil }, set: { if !$0 { sectionToDelete = nil } })) {
-                Button("Cancel", role: .cancel) { sectionToDelete = nil }
-                Button("Delete Section", role: .destructive) { if let sectionToDelete { store.deleteSidebarSection(sectionToDelete) }; sectionToDelete = nil }
-            } message: { Text("Its chats move to Unsectioned. No chat is deleted.") }
+                Button(L10n.tr("Cancel"), role: .cancel) { sectionToDelete = nil }
+                Button(L10n.tr("Delete Section"), role: .destructive) { if let sectionToDelete { store.deleteSidebarSection(sectionToDelete) }; sectionToDelete = nil }
+            } message: { Text(L10n.tr("Its chats move to Unsectioned. No chat is deleted.")) }
     }
 }

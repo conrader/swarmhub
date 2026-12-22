@@ -3,6 +3,7 @@ import PackageDescription
 
 let package = Package(
     name: "SwarmHubCore",
+    defaultLocalization: "en",
     platforms: [
         .iOS(.v18),
         .macOS(.v14),
@@ -15,7 +16,10 @@ let package = Package(
     ],
     targets: [
         .target(
-            name: "SwarmHubCore"
+            name: "SwarmHubCore",
+            resources: [
+                .process("Resources"),
+            ]
         ),
         .testTarget(
             name: "SwarmHubCoreTests",

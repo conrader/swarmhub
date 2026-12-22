@@ -14,6 +14,7 @@ enum SettingsLayout {
         case whatsNew = "What’s New"
         case about = "About"
         var id: String { rawValue }
+        var title: String { L10n.tr(rawValue) }
         var icon: String {
             switch self {
             case .general: "gearshape.fill"
@@ -46,7 +47,7 @@ enum SettingsLayout {
 
     /// The words for where something is, e.g. "Settings → Servers → Projects".
     static func path(_ pane: Pane, _ section: String? = nil) -> String {
-        (["Settings", pane.rawValue] + (section.map { [$0] } ?? [])).joined(separator: " → ")
+        ([L10n.tr("Settings"), pane.title] + (section.map { [L10n.tr($0)] } ?? [])).joined(separator: " → ")
     }
 
     static let entries: [(id: String, home: Pane)] = [

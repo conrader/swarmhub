@@ -1,0 +1,8 @@
+/* SwarmHub localization (nl) — InfoPlist.strings */
+
+"NSMicrophoneUsageDescription" = "SwarmHub neemt je microfoon tijdens vergaderingen en spraaknotities alleen op wanneer je zelf een opname start.";
+"NSAudioCaptureUsageDescription" = "SwarmHub legt tijdens gesprekken systeemaudio vast via CoreAudio Process Tap zonder schermopname, alleen wanneer je zelf een opname start.";
+"NSBluetoothAlwaysUsageDescription" = "SwarmHub gebruikt Bluetooth voor FIDO2-nabijheidsverificatie van passkeys met ‘Log in met iPhone’ in Browser Box.";
+"NSLocalNetworkUsageDescription" = "SwarmHub maakt alleen verbinding met een Herdr-server op je lokale netwerk wanneer je er een toevoegt in Instellingen.";
+"NSLocationUsageDescription" = "SwarmHub gebruikt een geschatte locatie om de stad en het land te vinden die je met de bots van je werkruimte wilt delen.";
+"NSLocationWhenInUseUsageDescription" = "SwarmHub gebruikt een geschatte locatie om de stad en het land te vinden die je met de bots van je werkruimte wilt delen.";

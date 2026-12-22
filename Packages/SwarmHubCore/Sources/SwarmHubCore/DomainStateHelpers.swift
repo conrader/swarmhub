@@ -51,7 +51,7 @@ public extension FleetBotTodo {
     var blockedReferencesText: String? {
         guard isBlocked else { return nil }
         let references = blockedBy.map { "#todo-\($0)" }.joined(separator: ", ")
-        return "Blocked · After \(references)"
+        return SwarmHubL10n.tr("Blocked · After %@", references)
     }
 
     /// Matches a todo's `botID` / `botName` against a target bot ID & display name.
@@ -117,7 +117,7 @@ public struct BotPlaybookPartition: Sendable, Equatable {
 
     /// e.g. `"2/3 active · 1.2 / 3.0 KiB"`.
     public var budgetSummary: String {
-        "\(activeStandingRules.count)/\(BotPlaybookDraft.standingRuleMaxCount) active · \(budgetRatioText)"
+        SwarmHubL10n.tr("%lld/%lld active · %@", activeStandingRules.count, BotPlaybookDraft.standingRuleMaxCount, budgetRatioText)
     }
 
     /// Pure reducer applying an upserted or updated playbook into an existing list by `id`.
@@ -143,47 +143,51 @@ public enum MissionPresentation {
 
     public static func span(_ seconds: Int, clampSubMinuteToOneMinute: Bool = false) -> String {
         if seconds >= 86_400, seconds % 86_400 == 0 {
-            return seconds == 86_400 ? "day" : "\(seconds / 86_400) days"
+            let days = seconds / 86_400
+            return days == 1 ? SwarmHubL10n.tr("day") : SwarmHubL10n.tr("%lld days", days)
         }
         if seconds >= 3_600, seconds % 3_600 == 0 {
-            return seconds == 3_600 ? "hour" : "\(seconds / 3_600) hours"
+            let hours = seconds / 3_600
+            return hours == 1 ? SwarmHubL10n.tr("hour") : SwarmHubL10n.tr("%lld hours", hours)
         }
         if clampSubMinuteToOneMinute {
-            return "\(max(1, seconds / 60)) minutes"
+            return SwarmHubL10n.tr("%lld minutes", max(1, seconds / 60))
         }
-        return seconds >= 60 ? "\(seconds / 60) minutes" : "\(seconds) seconds"
+        return seconds >= 60 ? SwarmHubL10n.tr("%lld minutes", seconds / 60) : SwarmHubL10n.tr("%lld seconds", seconds)
     }
 
     public static func rhythm(_ seconds: Int) -> String {
-        "Every " + span(seconds)
+        SwarmHubL10n.tr("Every %@", span(seconds))
     }
 
     public static func rhythm(_ mission: WorkspaceMission) -> String {
-        mission.isMainDirected ? "Main-directed" : "Every " + span(mission.intervalSeconds, clampSubMinuteToOneMinute: true)
+        mission.isMainDirected
+            ? SwarmHubL10n.tr("Main-directed")
+            : SwarmHubL10n.tr("Every %@", span(mission.intervalSeconds, clampSubMinuteToOneMinute: true))
     }
 
     /// `"in 2 h"`, `"in 25 min"`, `"now"`.
     public static func until(_ nextMs: Int64, now: Date) -> String {
         let seconds = Int(Double(nextMs) / 1000 - now.timeIntervalSince1970)
-        if seconds < 60 { return "now" }
-        if seconds < 3_600 { return "in \(seconds / 60) min" }
-        if seconds < 86_400 { return "in \((seconds + 1_800) / 3_600) h" }
-        return "in \((seconds + 43_200) / 86_400) d"
+        if seconds < 60 { return SwarmHubL10n.tr("now") }
+        if seconds < 3_600 { return SwarmHubL10n.tr("in %lld min", seconds / 60) }
+        if seconds < 86_400 { return SwarmHubL10n.tr("in %lld h", (seconds + 1_800) / 3_600) }
+        return SwarmHubL10n.tr("in %lld d", (seconds + 43_200) / 86_400)
     }
 
     public static func wakeMode(_ mode: String) -> String {
         switch mode {
-        case "main_directed": "Main-directed"
-        case "self_timer": "Self-timer"
+        case "main_directed": SwarmHubL10n.tr("Main-directed")
+        case "self_timer": SwarmHubL10n.tr("Self-timer")
         default: mode.replacingOccurrences(of: "_", with: " ").capitalized
         }
     }
 
     public static func cycleValue(_ value: String) -> String {
         switch value {
-        case "productive": "Productive"
-        case "blocked": "Blocked"
-        case "no_op": "No-op"
+        case "productive": SwarmHubL10n.tr("Productive")
+        case "blocked": SwarmHubL10n.tr("Blocked")
+        case "no_op": SwarmHubL10n.tr("No-op")
         default: value.replacingOccurrences(of: "_", with: " ").capitalized
         }
     }
@@ -192,9 +196,9 @@ public enum MissionPresentation {
         guard mission.isBackedOff(now: now), let untilMs = mission.backoffUntilMs else { return nil }
         let count = mission.consecutiveLowValue ?? 0
         if count > 1 {
-            return "Backoff \(until(untilMs, now: now)) (\(count)× low-value)"
+            return SwarmHubL10n.tr("Backoff %@ (%lld× low-value)", until(untilMs, now: now), count)
         }
-        return "Backoff \(until(untilMs, now: now))"
+        return SwarmHubL10n.tr("Backoff %@", until(untilMs, now: now))
     }
 
     public static func cadenceSummary(_ mission: WorkspaceMission, now: Date) -> String? {
@@ -203,10 +207,10 @@ public enum MissionPresentation {
             parts.append(wakeMode(mode))
         }
         if let value = mission.lastCycleValue {
-            parts.append("Last: \(cycleValue(value))")
+            parts.append(SwarmHubL10n.tr("Last: %@", cycleValue(value)))
         }
         if mission.isOverBudget {
-            parts.append("Daily budget reached")
+            parts.append(SwarmHubL10n.tr("Daily budget reached"))
         }
         if let backoff = backoffSummary(mission, now: now) {
             parts.append(backoff)
@@ -225,9 +229,9 @@ public enum MissionPresentation {
         let unit = metric.unit.isEmpty ? "" : " " + metric.unit
         let before: String
         if let weekAgo = metric.weekAgo {
-            before = " (\(number(weekAgo)) a week ago)"
+            before = " " + SwarmHubL10n.tr("(%@ a week ago)", number(weekAgo))
         } else if includeStartFallback, metric.readings > 1, metric.first != metric.latest {
-            before = " (\(number(metric.first)) at the start)"
+            before = " " + SwarmHubL10n.tr("(%@ at the start)", number(metric.first))
         } else {
             before = ""
         }
@@ -241,14 +245,14 @@ public enum MissionPresentation {
 
     public static func kind(_ kind: String) -> String {
         switch kind {
-        case "did": "Did"
-        case "learned": "Learned"
-        case "note": "Note"
-        case "question": "Question"
-        case "missed": "Missed"
-        case "signal": "Arrived"
-        case "changed": "Changed"
-        case "skipped_all_quiet": "Skipped (quiet)"
+        case "did": SwarmHubL10n.tr("Did")
+        case "learned": SwarmHubL10n.tr("Learned")
+        case "note": SwarmHubL10n.tr("Note")
+        case "question": SwarmHubL10n.tr("Question")
+        case "missed": SwarmHubL10n.tr("Missed")
+        case "signal": SwarmHubL10n.tr("Arrived")
+        case "changed": SwarmHubL10n.tr("Changed")
+        case "skipped_all_quiet": SwarmHubL10n.tr("Skipped (quiet)")
         default: kind.capitalized
         }
     }

@@ -37,15 +37,15 @@ public enum SharedPlaybookPresentation {
     }
 
     public static func standingRuleCountLabel(_ count: Int) -> String {
-        "\(count) \(count == 1 ? "rule" : "rules")"
+        count == 1 ? SwarmHubL10n.tr("1 rule") : SwarmHubL10n.tr("%lld rules", count)
     }
 
     public static func bodySectionTitle(for playbook: BotPlaybook) -> String {
-        playbook.isStandingRule ? "Rule text" : "Steps"
+        playbook.isStandingRule ? SwarmHubL10n.tr("Rule text") : SwarmHubL10n.tr("Steps")
     }
 
     public static func standingRulesBudgetHelp() -> String {
-        "Up to \(BotPlaybookDraft.standingRuleMaxCount) active Standing Rules / 3.0 KiB total are always injected on every turn."
+        SwarmHubL10n.tr("Up to %lld active Standing Rules / 3.0 KiB total are always injected on every turn.", BotPlaybookDraft.standingRuleMaxCount)
     }
 
     public static func standingRulesHeaderRatio(for partition: BotPlaybookPartition) -> String {
@@ -79,7 +79,7 @@ public struct SharedPlaybookStatusBadge: View {
                 )
             }
             if playbook.isFleet {
-                SharedPillBadge("Fleet", color: .accentColor, backgroundOpacity: 0.14)
+                SharedPillBadge(SwarmHubL10n.tr("Fleet"), color: .accentColor, backgroundOpacity: 0.14)
             }
             if showByteCount && playbook.isStandingRule {
                 SharedPillBadge(
@@ -151,7 +151,7 @@ public struct SharedPlaybookSectionHeader: View {
         switch kind {
         case .standingRules(let partition, let compactBudget):
             HStack(spacing: 6) {
-                Label("Standing Rules", systemImage: "pin.fill")
+                Label(SwarmHubL10n.tr("Standing Rules"), systemImage: "pin.fill")
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(.secondary)
                 Spacer(minLength: 4)
@@ -171,7 +171,7 @@ public struct SharedPlaybookSectionHeader: View {
             }
         case .playbooks(let count):
             HStack(spacing: 6) {
-                Label("Playbooks", systemImage: "book.closed")
+                Label(SwarmHubL10n.tr("Playbooks"), systemImage: "book.closed")
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(.secondary)
                 if let count {

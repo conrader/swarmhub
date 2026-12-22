@@ -163,17 +163,17 @@ public enum VaultAccessScope: String, Sendable, Equatable, Hashable, CaseIterabl
 
     public var title: String {
         switch self {
-        case .once: "Allow once"
-        case .repeated: "Allow repeated"
-        case .permanent: "Allow permanently"
+        case .once: SwarmHubL10n.tr("Allow once")
+        case .repeated: SwarmHubL10n.tr("Allow repeated")
+        case .permanent: SwarmHubL10n.tr("Allow permanently")
         }
     }
 
     public var detail: String {
         switch self {
-        case .once: "One command within 5 minutes"
-        case .repeated: "Up to 10 commands in 30 minutes"
-        case .permanent: "Permanent access for this bot until revoked"
+        case .once: SwarmHubL10n.tr("One command within 5 minutes")
+        case .repeated: SwarmHubL10n.tr("Up to 10 commands in 30 minutes")
+        case .permanent: SwarmHubL10n.tr("Permanent access for this bot until revoked")
         }
     }
 }

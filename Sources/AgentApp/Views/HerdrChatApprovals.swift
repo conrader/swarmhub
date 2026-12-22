@@ -37,8 +37,8 @@ private struct HerdrChatApprovalsBody: View {
         .onChange(of: inboxes[server.id]) { previous, current in
             let names = store.approvalAgentNames(for: bot, in: group)
             if current?.unavailable == true, let previous, names.contains(where: { previous.requests[$0]?.isEmpty == false }) {
-                error = "The approval could not be refreshed."
-            } else if current?.unavailable == false && error == "The approval could not be refreshed." {
+                error = L10n.tr("The approval could not be refreshed.")
+            } else if current?.unavailable == false && error == L10n.tr("The approval could not be refreshed.") {
                 error = nil
             }
         }
@@ -97,17 +97,17 @@ private struct HerdrApprovalReviewBody: View {
                         Text("\(request.provider) · \(tool)").font(.caption).foregroundStyle(.secondary)
                         Image(systemName: "chevron.right").font(.caption).foregroundStyle(.secondary)
                     }.contentShape(Rectangle())
-                }.buttonStyle(.plain).accessibilityLabel("Open " + (inboxChatName ?? bot.name) + " chat")
+                }.buttonStyle(.plain).accessibilityLabel(L10n.tr("Open %@ chat", inboxChatName ?? bot.name))
             } else {
                 HStack(spacing: 8) {
                     if channelBrand.isKnownIntegration {
                         ChannelBadge(brand: channelBrand, size: 20)
                     }
-                    Text((group == nil ? "" : bot.name + " · ") + "\(request.provider) requests \(tool)").font(.headline)
+                    Text((group == nil ? "" : bot.name + " · ") + L10n.tr("%@ requests %@", request.provider, tool)).font(.headline)
                 }
             }
             if inspect == nil, let address = request.address, let created = request.createdMs {
-                Text("\(request.launchModel ?? "Model unreported") · \(address)/\(String(created))").font(.caption)
+                Text("\(request.launchModel ?? L10n.tr("Model unreported")) · \(address)/\(String(created))").font(.caption)
             }
             Text(folder).font(.caption).textSelection(.enabled)
             ScrollView {
@@ -115,36 +115,36 @@ private struct HerdrApprovalReviewBody: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
             }.frame(maxHeight: 140).fixedSize(horizontal: false, vertical: true)
             if let inspect {
-                Button("Inspect \(tool) request", action: inspect)
+                Button(L10n.tr("Inspect %@ request", tool), action: inspect)
                     .buttonStyle(.appleSecondary)
                     .controlSize(.small)
-                    .help("Show full arguments and enable decision shortcuts for this request.")
+                    .help(L10n.tr("Show full arguments and enable decision shortcuts for this request."))
             }
             if let reviewer = request.reviewer {
                 VStack(alignment: .leading, spacing: 3) {
                     if inspect != nil, let name = reviewer.botName, reviewer.assessment != nil, reviewer.problem == nil {
-                        Text("Reviewed by " + HerdrClient.Approval.visible(name)).font(.subheadline.bold())
+                        Text(L10n.tr("Reviewed by %@", HerdrClient.Approval.visible(name))).font(.subheadline.bold())
                     } else {
                         Text(reviewer.title).font(.subheadline.bold())
                     }
-                    Text((reviewer.problem ?? reviewer.assessment).map(HerdrClient.Approval.visible) ?? "Reviewing command…")
+                    Text((reviewer.problem ?? reviewer.assessment).map(HerdrClient.Approval.visible) ?? L10n.tr("Reviewing command…"))
                         .font(.callout).textSelection(.enabled)
                 }.accessibilityIdentifier("approval.commandReview")
             }
             LibraryFlow {
                 if openInboxChat == nil { allowOnce.buttonStyle(.appleProminent) } else { deny }
                 if request.canRememberCommandHour == true {
-                    Button("Allow here for 1 hour") { respond(.rememberCommandHour) }
+                    Button(L10n.tr("Allow here for 1 hour")) { respond(.rememberCommandHour) }
                         .buttonStyle(.appleSecondary)
-                        .help("Allow this exact command for this bot and folder for one hour.")
+                        .help(L10n.tr("Allow this exact command for this bot and folder for one hour."))
                 }
                 if request.canRememberCommand == true {
-                    let label = openInboxChat != nil && !folder.isEmpty ? "Always allow in " + folder : "Always allow here"
+                    let label = openInboxChat != nil && !folder.isEmpty ? L10n.tr("Always allow in %@", folder) : L10n.tr("Always allow here")
                     Button { respond(.rememberCommand) } label: {
                         Text(verbatim: label).lineLimit(2).truncationMode(.middle)
                     }
                         .buttonStyle(.appleSecondary)
-                        .help("Save this exact command for this bot and folder. Revoke it in Details → Approvals.")
+                        .help(L10n.tr("Save this exact command for this bot and folder. Revoke it in Details → Approvals."))
                 }
                 if openInboxChat != nil {
                     allowOnce.buttonStyle(.appleProminent)
@@ -157,12 +157,12 @@ private struct HerdrApprovalReviewBody: View {
     }
 
     private var allowOnce: some View {
-        Button("Allow once") { respond(.approve) }
+        Button(L10n.tr("Allow once")) { respond(.approve) }
             .keyboardShortcut(keyboardDecisions ? KeyboardShortcut(.return, modifiers: .command) : nil)
     }
 
     private var deny: some View {
-        Button("Deny") { respond(.deny) }
+        Button(L10n.tr("Deny")) { respond(.deny) }
             .buttonStyle(.appleDestructive)
             .keyboardShortcut(keyboardDecisions ? KeyboardShortcut(.delete, modifiers: .command) : nil)
     }

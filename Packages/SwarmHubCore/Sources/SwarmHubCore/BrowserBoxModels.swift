@@ -26,14 +26,14 @@ public enum BrowserBoxState: Equatable, Sendable {
 
     public var label: String {
         switch self {
-        case .off: "Off on this server"
-        case .stopped: "Stopped"
-        case .starting: "Starting…"
-        case .running: "Running"
-        case .stopping: "Stopping…"
+        case .off: SwarmHubL10n.tr("Off on this server")
+        case .stopped: SwarmHubL10n.tr("Stopped")
+        case .starting: SwarmHubL10n.tr("Starting…")
+        case .running: SwarmHubL10n.tr("Running")
+        case .stopping: SwarmHubL10n.tr("Stopping…")
         case .unknown(let state): state.capitalized
-        case .unavailable: "Browser Box isn’t available on this server."
-        case .unknownBot: "This bot isn’t set up on this server yet."
+        case .unavailable: SwarmHubL10n.tr("Browser Box isn’t available on this server.")
+        case .unknownBot: SwarmHubL10n.tr("This bot isn’t set up on this server yet.")
         }
     }
 

@@ -107,19 +107,19 @@ public enum BotExchangePresentation {
 
     public static func displayKind(_ kind: String) -> String {
         switch kind.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
-        case "ask": "Ask"
-        case "handoff", "hand-off": "Hand-off"
-        case "reply": "Reply"
-        case "decline": "Decline"
-        case "accept": "Accept"
-        case "tell": "Tell"
+        case "ask": SwarmHubL10n.tr("Ask")
+        case "handoff", "hand-off": SwarmHubL10n.tr("Hand-off")
+        case "reply": SwarmHubL10n.tr("Reply")
+        case "decline": SwarmHubL10n.tr("Decline")
+        case "accept": SwarmHubL10n.tr("Accept")
+        case "tell": SwarmHubL10n.tr("Tell")
         case "": ""
         default: kind.capitalized
         }
     }
 
     public static func deliveryLabel(wakes: Bool) -> String {
-        wakes ? "Wakes bot" : "For bot info"
+        wakes ? SwarmHubL10n.tr("Wakes bot") : SwarmHubL10n.tr("For bot info")
     }
 
     public static func deliverySymbol(wakes: Bool) -> String {
@@ -130,12 +130,12 @@ public enum BotExchangePresentation {
         let target = recipient.trimmingCharacters(in: .whitespacesAndNewlines)
         if wakes {
             return target.isEmpty
-                ? "Wakes the receiving bot immediately to handle this"
-                : "Wakes \(target) immediately to handle this"
+                ? SwarmHubL10n.tr("Wakes the receiving bot immediately to handle this")
+                : SwarmHubL10n.tr("Wakes %@ immediately to handle this", target)
         } else {
             return target.isEmpty
-                ? "Shared for context — does not wake the receiving bot"
-                : "Shared for context — does not wake \(target)"
+                ? SwarmHubL10n.tr("Shared for context — does not wake the receiving bot")
+                : SwarmHubL10n.tr("Shared for context — does not wake %@", target)
         }
     }
 
@@ -179,7 +179,7 @@ public enum BotExchangePresentation {
         var parts: [String] = []
         let route = routeTitle(from: from, to: to)
         if !from.isEmpty && !to.isEmpty {
-            parts.append("\(from) to \(to)")
+            parts.append(SwarmHubL10n.tr("%@ to %@", from, to))
         } else if !route.isEmpty {
             parts.append(route)
         }

@@ -1,0 +1,8 @@
+/* SwarmHub localization (de) — InfoPlist.strings */
+
+"NSMicrophoneUsageDescription" = "SwarmHub nimmt dein Mikrofon bei Besprechungen und Sprachnotizen nur auf, wenn du eine Aufnahme ausdrücklich startest.";
+"NSAudioCaptureUsageDescription" = "SwarmHub erfasst Systemaudio während Anrufen über reines Audio-CoreAudio Process Tap (ohne Bildschirmaufnahme) nur, wenn du eine Anrufaufnahme ausdrücklich startest.";
+"NSBluetoothAlwaysUsageDescription" = "SwarmHub nutzt Bluetooth zur FIDO2-Näherungsprüfung für „Mit iPhone anmelden“-Passkeys in Browser Box.";
+"NSLocalNetworkUsageDescription" = "SwarmHub verbindet sich nur mit einem Herdr-Server in deinem lokalen Netzwerk, wenn du einen in den Einstellungen hinzufügst.";
+"NSLocationUsageDescription" = "SwarmHub verwendet einen ungefähren Standort, um Stadt und Land zu ermitteln, die du mit den Bots deines Arbeitsbereichs teilen möchtest.";
+"NSLocationWhenInUseUsageDescription" = "SwarmHub verwendet einen ungefähren Standort, um Stadt und Land zu ermitteln, die du mit den Bots deines Arbeitsbereichs teilen möchtest.";

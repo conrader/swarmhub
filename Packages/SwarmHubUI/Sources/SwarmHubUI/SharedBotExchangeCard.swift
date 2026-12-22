@@ -12,10 +12,10 @@ public enum SharedBotExchangeMetrics {
 
 /// Shared copy, accessibility strings, and inline-markdown formatting for bot exchange cards.
 public enum SharedBotExchangeCopy {
-    public static let unfold = "Show the whole message"
-    public static let fold = "Fold the message"
-    public static let folded = "Folded"
-    public static let unfolded = "Unfolded"
+    public static var unfold: String { SwarmHubL10n.tr("Show the whole message") }
+    public static var fold: String { SwarmHubL10n.tr("Fold the message") }
+    public static var folded: String { SwarmHubL10n.tr("Folded") }
+    public static var unfolded: String { SwarmHubL10n.tr("Unfolded") }
     public static let accessibilityIdentifier = "chat.bot_exchange"
 
     public static func accessibilityValue(isOpen: Bool) -> String {

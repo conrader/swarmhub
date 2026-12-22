@@ -84,6 +84,14 @@ else
   rm -rf "$BUILD_DIR/AgentApp.resources/ThemeIcons"
   cp -R Resources/AppIcon/ThemeIcons "$BUILD_DIR/AgentApp.resources/ThemeIcons"
   cp Resources/AppIcon/SwarmHub-dark.icns "$BUILD_DIR/AgentApp.resources/AppIcon-dark.icns"
+  rm -rf "$BUILD_DIR/AgentApp.resources"/*.lproj "$BUILD_DIR/AgentApp.resources/SwarmHubCoreL10n"
+  for LPROJ in Resources/Localization/*.lproj; do
+    cp -R "$LPROJ" "$BUILD_DIR/AgentApp.resources/"
+  done
+  mkdir -p "$BUILD_DIR/AgentApp.resources/SwarmHubCoreL10n"
+  for LPROJ in Packages/SwarmHubCore/Sources/SwarmHubCore/Resources/*.lproj; do
+    cp -R "$LPROJ" "$BUILD_DIR/AgentApp.resources/SwarmHubCoreL10n/"
+  done
 fi
 # Bare executable launches need the dynamic framework beside the binary too.
 if [[ "$SPARKLE_FRAMEWORK" != "$BUILD_DIR/Sparkle.framework" ]]; then
