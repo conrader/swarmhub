@@ -307,6 +307,11 @@ impl Entry {
     pub(crate) fn discovers_models(&self, agent: ModelAgent) -> bool {
         self.discover_models.unwrap_or(matches!(agent, ModelAgent::Claude))
     }
+
+    pub(crate) fn discovers_models_for_harness(&self) -> bool {
+        self.discover_models
+            .unwrap_or_else(|| self.harness.eq_ignore_ascii_case("Claude Code"))
+    }
 }
 
 #[derive(Default)]

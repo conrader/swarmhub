@@ -77,30 +77,41 @@ fn parse_claude_initialize_models(line: &str) -> Option<Vec<(String, String)>> {
     Some(models)
 }
 
+struct ChildGuard(std::process::Child);
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
 fn claude_models() -> Result<(), Box<dyn std::error::Error>> {
     use std::io::{BufRead, BufReader, Read, Write};
     if env::args_os().nth(2).is_some() {
         return Err("Model discovery does not take arguments.".into());
     }
-    let mut child = crate::service::agent_command("claude", "SWARMHUB_CLAUDE_BIN")
-        .args([
-            "--print",
-            "--input-format",
-            "stream-json",
-            "--output-format",
-            "stream-json",
-            "--verbose",
-            "--no-session-persistence",
-        ])
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .spawn()?;
-    if let Some(mut stdin) = child.stdin.take() {
+    let mut child = ChildGuard(
+        crate::service::agent_command("claude", "SWARMHUB_CLAUDE_BIN")
+            .args([
+                "--print",
+                "--input-format",
+                "stream-json",
+                "--output-format",
+                "stream-json",
+                "--verbose",
+                "--no-session-persistence",
+            ])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()?,
+    );
+    if let Some(mut stdin) = child.0.stdin.take() {
         let _ = stdin.write_all(CLAUDE_MODELS_REQUEST.as_bytes());
         let _ = stdin.flush();
     }
-    let stdout = child.stdout.take().ok_or("Claude Code did not expose stdout.")?;
+    let stdout = child.0.stdout.take().ok_or("Claude Code did not expose stdout.")?;
     let mut reader = BufReader::new(stdout.take(MAX_CLAUDE_MODELS_BYTES as u64));
     let mut line = String::new();
     let mut found = None;
@@ -111,8 +122,7 @@ fn claude_models() -> Result<(), Box<dyn std::error::Error>> {
         }
         line.clear();
     }
-    let _ = child.kill();
-    let _ = child.wait();
+    drop(child);
     let models = found.ok_or("Claude Code did not return a model list.")?;
     for (id, label) in models {
         println!("{id}\t{label}");

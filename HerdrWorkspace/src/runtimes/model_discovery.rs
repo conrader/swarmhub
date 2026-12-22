@@ -121,7 +121,7 @@ pub(super) fn apply_cached_efforts(journal: &std::path::Path, entries: &mut BTre
     let Ok(state) = DISCOVERY.lock() else { return };
     for cached in state.cached.iter().filter(|c| c.key.journal == journal) {
         let Some(entry) = entries.get_mut(&cached.key.template) else { continue };
-        if entry.discover_models == Some(false) { continue }
+        if !entry.discovers_models_for_harness() { continue }
         for model in &cached.models.models {
             if model.effort != EffortOptions::default() {
                 entry.discovered_efforts.insert(model.id.clone(), model.effort.clone());
@@ -175,7 +175,7 @@ async fn discover(
     if !catalog
         .entries
         .get(&template)
-        .is_some_and(|entry| entry.discover_models != Some(false))
+        .is_some_and(Entry::discovers_models_for_harness)
     {
         return Err(DISABLED);
     }
