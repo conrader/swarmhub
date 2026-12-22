@@ -49,3 +49,22 @@ import Testing
     #expect(lines(#"{"op":"something_new"}"#).isEmpty && lines("not json").isEmpty, "a block the app does not know gets no line")
     #expect(HerdrSkillsCopy.readable("code-review") == "Code review" && HerdrSkillsCopy.readable("brand") == "Brand")
 }
+
+@Test @MainActor func cleanJournalTaskTextExcludesTaggedAndLegacyTodoNudgesButKeepsUserTodoMessages() {
+    let legacyNudge = "Continue #todo-4992 [in_progress] Fix CarMemory sync\nCheck todo_list and execute the current ready leaf."
+    let taggedNudge = "[From SwarmHub] " + legacyNudge
+    let legacyCleanup = "Daily Todo cleanup: audit todo_list against verified reality (repo, commits, live state)."
+    let taggedCleanup = "[From SwarmHub] " + legacyCleanup
+    let combined = taggedCleanup + "\n\n" + legacyNudge
+
+    #expect(AppStore.cleanJournalTaskText(legacyNudge, isUserMessage: nil) == nil)
+    #expect(AppStore.cleanJournalTaskText(taggedNudge, isUserMessage: nil) == nil)
+    #expect(AppStore.cleanJournalTaskText(legacyCleanup, isUserMessage: nil) == nil)
+    #expect(AppStore.cleanJournalTaskText(taggedCleanup, isUserMessage: nil) == nil)
+    #expect(AppStore.cleanJournalTaskText(combined, isUserMessage: nil) == nil)
+
+    // Real user messages mentioning #todo- remain visible.
+    #expect(AppStore.cleanJournalTaskText("Please check #todo-4992", isUserMessage: nil) == "Please check #todo-4992")
+    #expect(AppStore.cleanJournalTaskText("Continue #todo-4992 please", isUserMessage: nil) == "Continue #todo-4992 please")
+    #expect(AppStore.cleanJournalTaskText("Daily Todo cleanup: can we disable it?", isUserMessage: nil) == "Daily Todo cleanup: can we disable it?")
+}

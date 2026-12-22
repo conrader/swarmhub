@@ -131,6 +131,11 @@ private func ms(_ date: Date) -> Int64 { Int64(date.timeIntervalSince1970 * 1000
     #expect(BotListModel.preview(last("reply", "Done.\n\n```choices\nShip it?\n- Yes\n- No\n```")) == "Done.")
     #expect(BotListModel.preview(last("reply", "```choices\nShip it?\n- Yes\n- No\n```")) == "Ship it?")
     #expect(BotListModel.preview(last("task", "[Mission cycle 4, from SwarmHub] Your standing mission: x")) == "Mission cycle 4")
+    #expect(BotListModel.preview(last("task", "Continue #todo-4992 [in_progress] Fix CarMemory sync\nCheck todo_list.")) == "Todo nudge · #todo-4992 Fix CarMemory sync")
+    #expect(BotListModel.preview(last("task", "[From SwarmHub] Continue #todo-4992 [queued] Verify build\nCheck todo_list.")) == "Todo nudge · #todo-4992 Verify build")
+    #expect(BotListModel.preview(last("task", "Daily Todo cleanup: audit todo_list against verified reality.")) == "Daily Todo cleanup")
+    #expect(BotListModel.preview(last("task", "[From SwarmHub] Daily Todo cleanup: audit todo_list against verified reality.\n\nContinue #todo-4992 [queued] Verify build")) == "Daily Todo cleanup · #todo-4992 Verify build")
+    #expect(BotListModel.preview(last("task", "Please check #todo-4992")) == "You: Please check #todo-4992")
     #expect(BotListModel.preview(last("notice", "Goal completed.")) == "Goal completed.")
     #expect(BotListModel.preview(nil) == nil)
 }

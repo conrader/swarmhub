@@ -473,15 +473,17 @@ extension AppStore {
         let internalPrefixes = [
             "[SwarmHub] ",
             "[SwarmHub:",
+            "[From SwarmHub]",
             "[Message from the bot",
             "[Answer from the bot",
             "[Report from the bot",
             "[Check-in",
+            "[Planned check-in",
             "[Goal ",
             "[Mission ",
             "Standing instructions for this whole conversation:"
         ]
-        if internalPrefixes.contains(where: { text.hasPrefix($0) }) {
+        if internalPrefixes.contains(where: { text.hasPrefix($0) }) || TodoNudgePrompt.isAutomated(text) {
             return nil
         }
         if let firstLine = text.split(separator: "\n", maxSplits: 1).first,

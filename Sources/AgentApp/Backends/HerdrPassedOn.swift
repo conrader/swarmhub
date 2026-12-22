@@ -50,7 +50,7 @@ struct HerdrPassedOn: Equatable, Sendable {
             standingRulesLead,
             matchedPlaybookLead,
         ]
-        return prefixes.contains { paragraph.hasPrefix($0) }
+        return prefixes.contains { paragraph.hasPrefix($0) } || TodoNudgePrompt.isAutomated(paragraph)
     }
 
     private static func stripLeadingMatchedPlaybook(_ trimmed: String) -> String {

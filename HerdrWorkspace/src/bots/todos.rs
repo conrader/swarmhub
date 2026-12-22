@@ -12,7 +12,7 @@ pub(crate) const CLEANUP_INTERVAL_MS: i64 = 24 * 60 * 60 * 1_000;
 const CLEANUP_SETTLE_MS: i64 = 60_000;
 const CLEANUP_TODO_ID: i64 = 0;
 const CLEANUP_LEAD: &str = "Daily Todo cleanup:";
-const CLEANUP_PROMPT: &str = "Daily Todo cleanup: audit todo_list against verified reality (repo, commits, live state). Mark completed or shipped items todo_done, todo_dismiss superseded, duplicate, or obsolete items, and keep only genuinely active work.";
+const CLEANUP_PROMPT: &str = "[From SwarmHub] Daily Todo cleanup: audit todo_list against verified reality (repo, commits, live state). Mark completed or shipped items todo_done, todo_dismiss superseded, duplicate, or obsolete items, and keep only genuinely active work.";
 pub(crate) const DONE_PER_BOT_LIMIT: i64 = 50;
 const FLEET_LIMIT: i64 = 1000;
 const LIST_TEXT_LIMIT: i64 = 200;
@@ -2686,7 +2686,10 @@ fn cleanup_state_key(bot: &str) -> String {
 }
 
 fn is_cleanup_prompt(text: &str) -> bool {
-    text.starts_with(CLEANUP_LEAD)
+    let trimmed = text
+        .strip_prefix(super::notes::SERVER_LEAD)
+        .map_or(text, str::trim_start);
+    trimmed.starts_with(CLEANUP_LEAD)
 }
 
 fn last_cleanup_ms(db: &Connection, bot: &str) -> rusqlite::Result<i64> {
@@ -2712,7 +2715,13 @@ fn prompt(db: &Connection, todo: &BotTodo, include_cleanup: bool) -> rusqlite::R
             todo.id, todo.status, todo.title
         )
     } else {
-        format!("Continue #todo-{} [{}] {}", todo.id, todo.status, todo.title)
+        format!(
+            "{} Continue #todo-{} [{}] {}",
+            super::notes::SERVER_LEAD,
+            todo.id,
+            todo.status,
+            todo.title
+        )
     };
     if let Some(detail) = &todo.detail {
         text.push_str(&format!("\n{detail}"));
@@ -6086,5 +6095,64 @@ mod tests {
             .query_row("SELECT count(*) FROM bot_todos", [], |r| r.get(0))
             .unwrap();
         assert_eq!(count, 0);
+    }
+
+    #[test]
+    fn todo_nudges_and_cleanup_prompts_carry_swarmhub_system_prefix() {
+        let (_dir, history) = setup();
+        let db = history.db().unwrap();
+        let todo = create(&db, "alpha", "Fix CarMemory sync", "in_progress", "bot", None, 1_000)
+            .unwrap()
+            .unwrap();
+
+        let nudge = prompt(&db, &todo, false).unwrap();
+        assert!(nudge.starts_with("[From SwarmHub] Continue #todo-"));
+        assert!(nudge.contains(&format!("#todo-{} [in_progress] Fix CarMemory sync", todo.id)));
+        assert!(!is_cleanup_prompt(&nudge));
+
+        let combined = prompt(&db, &todo, true).unwrap();
+        assert!(combined.starts_with("[From SwarmHub] Daily Todo cleanup:"));
+        assert!(combined.contains(&format!("\n\nContinue #todo-{} [in_progress] Fix CarMemory sync", todo.id)));
+        assert!(is_cleanup_prompt(&combined));
+
+        assert!(CLEANUP_PROMPT.starts_with("[From SwarmHub] Daily Todo cleanup:"));
+        assert!(is_cleanup_prompt(CLEANUP_PROMPT));
+        // Legacy untagged cleanup prompts are still recognized by is_cleanup_prompt.
+        assert!(is_cleanup_prompt(
+            "Daily Todo cleanup: audit todo_list against verified reality (repo, commits, live state)."
+        ));
+        assert!(!is_cleanup_prompt("Continue #todo-42 [in_progress] Fix sync"));
+
+        // A stale pre-upgrade untagged pending nudge is dropped by delivery_ready_at so the
+        // next tick enqueues the [From SwarmHub]-tagged version.
+        db.execute(
+            "INSERT INTO bot_outbox(id, bot, cause, text, state, created_ms, give_up_ms)
+             VALUES(9001, 'alpha', 'notice', ?1, 'pending', 1000, 9999999999)",
+            params![format!("Continue #todo-{} [in_progress] Fix CarMemory sync", todo.id)],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO bot_todo_nudges(outbox, bot, todo_id, seen_updated_ms, last_nudged_ms, nudge_count)
+             VALUES(9001, 'alpha', ?1, ?2, 1000, 1)",
+            params![todo.id, todo.updated_ms],
+        )
+        .unwrap();
+        assert!(!delivery_ready_at(&db, 9001, 2_000).unwrap());
+
+        // Delivering an already in-flight legacy untagged cleanup still records todo_cleanup_ms.
+        db.execute(
+            "INSERT INTO bot_outbox(id, bot, cause, text, state, created_ms, typed_ms, give_up_ms)
+             VALUES(9002, 'alpha', 'notice', 'Daily Todo cleanup: audit todo_list', 'typed', 1000, 5000, 9999999999)",
+            [],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO bot_todo_nudges(outbox, bot, todo_id, seen_updated_ms, last_nudged_ms, nudge_count)
+             VALUES(9002, 'alpha', ?1, ?2, 1000, 1)",
+            params![todo.id, todo.updated_ms],
+        )
+        .unwrap();
+        delivered(&db, 9002).unwrap();
+        assert_eq!(last_cleanup_ms(&db, "alpha").unwrap(), 5_000);
     }
 }

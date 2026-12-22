@@ -328,4 +328,48 @@ struct SwarmHubCoreTests {
         #expect(SwarmHubWire.address("http://127.0.0.1:8444/")?.absoluteString == "http://127.0.0.1:8444")
         #expect(SwarmHubWire.address("http://example.com") == nil)
     }
+
+    // MARK: - Automated Todo Nudge & Cleanup Classification
+
+    @Test func todoNudgePromptClassifiesTaggedAndLegacyPromptsWithoutFalsePositives() {
+        let taggedNudge = """
+        [From SwarmHub] Continue #todo-4992 [in_progress] Fix CarMemory sync
+        Parent #todo-4990 Mobile polish
+        Check todo_list and execute the current ready leaf.
+        """
+        #expect(TodoNudgePrompt.systemLabel(for: taggedNudge) == "Todo nudge · #todo-4992 Fix CarMemory sync")
+        #expect(TodoNudgePrompt.isAutomated(taggedNudge))
+
+        let legacyNudge = """
+        Continue #todo-4992 [queued] Verify iOS build
+        Check todo_list and execute the current ready leaf.
+        """
+        #expect(TodoNudgePrompt.systemLabel(for: legacyNudge) == "Todo nudge · #todo-4992 Verify iOS build")
+        #expect(TodoNudgePrompt.isAutomated(legacyNudge))
+
+        let taggedCleanup = "[From SwarmHub] Daily Todo cleanup: audit todo_list against verified reality (repo, commits, live state)."
+        #expect(TodoNudgePrompt.systemLabel(for: taggedCleanup) == "Daily Todo cleanup")
+
+        let legacyCleanup = "Daily Todo cleanup: audit todo_list against verified reality (repo, commits, live state)."
+        #expect(TodoNudgePrompt.systemLabel(for: legacyCleanup) == "Daily Todo cleanup")
+
+        let taggedCombined = "\(taggedCleanup)\n\nContinue #todo-4992 [in_progress] Fix CarMemory sync\nCheck todo_list."
+        #expect(TodoNudgePrompt.systemLabel(for: taggedCombined) == "Daily Todo cleanup · #todo-4992 Fix CarMemory sync")
+
+        let legacyCombined = "\(legacyCleanup)\n\nContinue #todo-4992 [queued] Verify iOS build\nCheck todo_list."
+        #expect(TodoNudgePrompt.systemLabel(for: legacyCombined) == "Daily Todo cleanup · #todo-4992 Verify iOS build")
+
+        // Real user messages mentioning #todo- or cleanup must NOT be classified as automated nudges.
+        for userMessage in [
+            "Continue #todo-4992",
+            "Please continue #todo-4992 [in_progress] Fix CarMemory sync",
+            "Can you check #todo-4992 and report status?",
+            "Continue #todo-4992 [custom_tag] something",
+            "Daily Todo cleanup: can we change the interval to 48h?",
+            "#todo-4992 looks blocked",
+        ] {
+            #expect(TodoNudgePrompt.systemLabel(for: userMessage) == nil, "should not match user message: \(userMessage)")
+            #expect(!TodoNudgePrompt.isAutomated(userMessage))
+        }
+    }
 }

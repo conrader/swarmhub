@@ -727,6 +727,9 @@ enum Transcript {
 
     private static func isDeferredItemStart(_ text: String) -> Bool {
         let normalized = BotExchangeInfo.stripFirstRunPrefix(text)
+        if TodoNudgePrompt.isAutomated(normalized) {
+            return true
+        }
         let prefixes = [
             "[Message from the bot ",
             "[Answer from the bot ",
@@ -803,7 +806,9 @@ enum Transcript {
                 guard !paragraph.isEmpty else { continue }
             }
 
-            if isDeferredItemStart(paragraph) {
+            if isDeferredItemStart(paragraph),
+               !(TodoNudgePrompt.isContinuationParagraph(paragraph)
+                 && currentItem.map(TodoNudgePrompt.isDailyCleanupParagraph) == true) {
                 flush()
                 currentItem = paragraph
                 currentItemGroup = currentGroup
@@ -1216,6 +1221,9 @@ enum Transcript {
 
     /// "Mission cycle 4" for `[Mission cycle 4, from SwarmHub] …`; nil for text the person wrote.
     static func workspaceLead(_ text: String) -> String? {
+        if let todoLabel = TodoNudgePrompt.systemLabel(for: text) {
+            return todoLabel
+        }
         guard text.hasPrefix("["), let close = text.firstIndex(of: "]") else { return nil }
         let inside = text[text.index(after: text.startIndex)..<close]
         guard inside.contains("SwarmHub") || inside.hasPrefix("Message from the bot") else { return nil }

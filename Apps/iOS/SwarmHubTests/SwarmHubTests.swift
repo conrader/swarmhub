@@ -208,3 +208,50 @@ import Testing
     #expect(lines[3].journalID == 14 && lines[3].answerID == nil)
     #expect(lines[4].journalID == 15 && lines[4].replyToID == nil && lines[4].replyToExcerpt == nil)
 }
+
+@Test func automatedTodoNudgesAndCleanupsRenderAsConciseSystemLinesNeverPersonBubbles() {
+    let legacyNudge = """
+    Continue #todo-4992 [in_progress] Fix CarMemory sync
+    Parent #todo-4990 Mobile polish
+    Check todo_list and execute the current ready leaf. Use helpers for work over 30s.
+    """
+    let taggedNudge = "[From SwarmHub] " + legacyNudge
+    let legacyCleanup = "Daily Todo cleanup: audit todo_list against verified reality (repo, commits, live state). Mark completed or shipped items todo_done."
+    let taggedCleanup = "[From SwarmHub] " + legacyCleanup
+    let legacyCombined = legacyCleanup + "\n\n" + legacyNudge
+    let taggedCombined = taggedCleanup + "\n\n" + legacyNudge
+
+    #expect(Transcript.task(legacyNudge, id: "t1", at: 1, state: "sent")
+        == ChatLine(id: "t1", role: .system, text: "Todo nudge · #todo-4992 Fix CarMemory sync", atMs: 1))
+    #expect(Transcript.task(taggedNudge, id: "t2", at: 2, state: "sent")
+        == ChatLine(id: "t2", role: .system, text: "Todo nudge · #todo-4992 Fix CarMemory sync", atMs: 2))
+    #expect(Transcript.task(legacyCleanup, id: "t3", at: 3, state: "sent")
+        == ChatLine(id: "t3", role: .system, text: "Daily Todo cleanup", atMs: 3))
+    #expect(Transcript.task(taggedCleanup, id: "t4", at: 4, state: "sent")
+        == ChatLine(id: "t4", role: .system, text: "Daily Todo cleanup", atMs: 4))
+    #expect(Transcript.task(legacyCombined, id: "t5", at: 5, state: "sent")
+        == ChatLine(id: "t5", role: .system, text: "Daily Todo cleanup · #todo-4992 Fix CarMemory sync", atMs: 5))
+    #expect(Transcript.task(taggedCombined, id: "t6", at: 6, state: "sent")
+        == ChatLine(id: "t6", role: .system, text: "Daily Todo cleanup · #todo-4992 Fix CarMemory sync", atMs: 6))
+
+    // Deferred rider batch containing both a combined cleanup+continue and a standalone legacy nudge.
+    let deferred = """
+    SwarmHub notices (no reply needed):
+
+    \(taggedCombined)
+
+    \(legacyNudge)
+    """
+    let deferredLines = Transcript.tasks(deferred, id: "d1", at: 7, state: "sent")
+    #expect(deferredLines.count == 2)
+    #expect(deferredLines[0].role == .system && deferredLines[0].text == "Daily Todo cleanup · #todo-4992 Fix CarMemory sync")
+    #expect(deferredLines[1].role == .system && deferredLines[1].text == "Todo nudge · #todo-4992 Fix CarMemory sync")
+
+    // Real user messages mentioning #todo- stay .person blue bubbles.
+    let userMsg1 = Transcript.task("Please continue #todo-4992 and tell me once done", id: "u1", at: 8, state: "sent")
+    #expect(userMsg1?.role == .person && userMsg1?.text == "Please continue #todo-4992 and tell me once done")
+    let userMsg2 = Transcript.task("Continue #todo-4992 please", id: "u2", at: 9, state: "sent")
+    #expect(userMsg2?.role == .person && userMsg2?.text == "Continue #todo-4992 please")
+    let userMsg3 = Transcript.task("Daily Todo cleanup: can we disable this?", id: "u3", at: 10, state: "sent")
+    #expect(userMsg3?.role == .person && userMsg3?.text == "Daily Todo cleanup: can we disable this?")
+}
