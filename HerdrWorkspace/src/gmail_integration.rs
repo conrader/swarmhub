@@ -7821,18 +7821,31 @@ mod tests {
             true,
         );
 
-        let db = history.db().unwrap();
-        db.execute("UPDATE gmail_accounts SET created_ms = 1000 WHERE id = 'acc_primary'", [])
+        {
+            let db = history.db().unwrap();
+            db.execute(
+                "UPDATE gmail_accounts SET created_ms = 1000 WHERE id = 'acc_primary'",
+                [],
+            )
             .unwrap();
-        db.execute("UPDATE gmail_accounts SET created_ms = 2000 WHERE id = 'acc_draft'", [])
+            db.execute(
+                "UPDATE gmail_accounts SET created_ms = 2000 WHERE id = 'acc_draft'",
+                [],
+            )
             .unwrap();
-        db.execute("UPDATE gmail_accounts SET created_ms = 3000 WHERE id = 'acc_apex'", [])
+            db.execute(
+                "UPDATE gmail_accounts SET created_ms = 3000 WHERE id = 'acc_apex'",
+                [],
+            )
             .unwrap();
+        }
 
         // Apex has read on primary, draft_only on acc_draft, and send_only on acc_apex (created last).
         seed_grant(&history, "acc_primary", "Apex", "read");
         seed_grant(&history, "acc_draft", "Apex", "draft_only");
         seed_grant(&history, "acc_apex", "Apex", "send_only");
+
+        let db = history.db().unwrap();
 
         let (ordered, preferred) =
             list_sendable_accounts_for_draft(&db, None, Some(("Apex", None)), None).unwrap();
