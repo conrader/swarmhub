@@ -483,3 +483,38 @@ private func throughAIs(_ flow: inout SetupFlow) {
     addressFlow.herdr.key = "secret"
     #expect(addressFlow.inlineConnectHint == nil, "valid address with key clears inline hint")
 }
+
+@Test func managedCloudPathTransitionsCleanlyAndFallsBackToThisMacWithoutDeadEnds() {
+    var flow = SetupFlow()
+    #expect(!flow.managedCloudSelected && flow.managedCloudState == nil)
+
+    flow.apply(.pickManagedCloud)
+    #expect(flow.step == .herdr && flow.managedCloudSelected)
+    #expect(flow.managedCloudState == ManagedHosting.defaultProvisioningState)
+    #expect(flow.inlineConnectHint == nil, "managed cloud shows no manual server validation hint")
+    #expect(flow.progressState(for: .welcome) == .completed && flow.progressState(for: .herdr) == .current)
+
+    flow.apply(.managedCloud(.provisioning("Starting workspace…")))
+    #expect(flow.managedCloudState?.isWorking == true)
+
+    flow.apply(.managedCloud(.failed("Provisioning timed out.")))
+    #expect(flow.managedCloudState == .failed("Provisioning timed out."))
+
+    // One-click fallback to This Mac clears managed cloud state and stays on Connect ready to test/set up locally.
+    flow.apply(.switchManagedCloudToLocal)
+    #expect(flow.step == .herdr && !flow.managedCloudSelected && flow.managedCloudState == nil)
+    #expect(flow.place == .local && flow.herdr.kind == .local)
+
+    // Going back to Welcome resets managed cloud state cleanly.
+    flow.apply(.back)
+    #expect(flow.step == .welcome)
+    flow.apply(.pickManagedCloud)
+    flow.apply(.back)
+    #expect(flow.step == .welcome && flow.managedCloudState == nil)
+
+    // ManagedHosting copy stays plain and jargon-free.
+    let lower = ManagedHosting.all.map { $0.lowercased() }
+    for word in ["token", "mock", "keychain", "template", "terminal", "shell", "command line"] {
+        #expect(!lower.contains { $0.contains(word) }, "ManagedHosting says \(word)")
+    }
+}

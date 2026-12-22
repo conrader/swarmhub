@@ -54,11 +54,15 @@ struct SetupView: View {
                                               savedHostID: $savedHostID,
                                               exploreSamples: (!store.hasRealBots && !store.herdrConfigured) ? exploreWithSamples : nil)
                     case .herdr:
-                        VStack(spacing: 12) {
-                            if flow.showsResumeHint {
-                                SetupResumeHint().font(.callout)
+                        if flow.managedCloudSelected, let cloudState = flow.managedCloudState {
+                            SetupManagedCloudStep(state: cloudState)
+                        } else {
+                            VStack(spacing: 12) {
+                                if flow.showsResumeHint {
+                                    SetupResumeHint().font(.callout)
+                                }
+                                SetupHerdrStep(flow: $flow, testing: testing, remoteProgress: remoteProgress, test: testHerdr)
                             }
-                            SetupHerdrStep(flow: $flow, testing: testing, remoteProgress: remoteProgress, test: testHerdr)
                         }
                     case .ais: SetupAIsStep(flow: $flow, reading: readingAIs, install: installAI, add: addAI, signIn: signInAI, again: { failure = nil; readAIs(refreshOffer: true, retryRoutes: true, refreshVersions: true) }, update: updateAI, checkUpdates: { failure = nil; readAIs(refreshOffer: false, retryRoutes: true, refreshVersions: true) }, unavailableMutations: unavailableAIMutations)
                             .disabled(readingAIs)
@@ -149,7 +153,24 @@ struct SetupView: View {
                 case .welcome:
                     Button(WizardCopy.next, action: pickPlace).buttonStyle(.appleProminent).keyboardShortcut(.defaultAction)
                 case .herdr:
-                    if let setup = flow.localSetup {
+                    if flow.managedCloudSelected, let cloudState = flow.managedCloudState {
+                        switch cloudState {
+                        case .comingSoon:
+                            Button(ManagedHosting.cloudUseThisMacButton, action: switchManagedCloudToLocal)
+                                .buttonStyle(.appleProminent).keyboardShortcut(.defaultAction)
+                        case .readyToLaunch:
+                            Button(ManagedHosting.cloudUseThisMacButton, action: switchManagedCloudToLocal)
+                            Button(ManagedHosting.cloudLaunchButton, action: launchManagedCloud)
+                                .buttonStyle(.appleProminent).keyboardShortcut(.defaultAction)
+                        case .provisioning:
+                            Button(ManagedHosting.cloudLaunching, action: {})
+                                .buttonStyle(.appleProminent).disabled(true)
+                        case .failed:
+                            Button(ManagedHosting.cloudUseThisMacButton, action: switchManagedCloudToLocal)
+                            Button(ManagedHosting.cloudRetryButton, action: launchManagedCloud)
+                                .buttonStyle(.appleProminent).keyboardShortcut(.defaultAction)
+                        }
+                    } else if let setup = flow.localSetup {
                         if setup.canStopDownload {
                             Button("Stop", action: cancelLocalDownload)
                         } else {
@@ -269,12 +290,36 @@ struct SetupView: View {
             testHerdr()
         } else {
             guard !store.herdrConfigured else { restart(); return }
-            if preset == nil, !store.hasRealBots {
-                store.defaults.set(flow.place.rawValue, forKey: FirstRun.routeKey)
+            if flow.managedCloudSelected {
+                flow.apply(.pickManagedCloud)
+            } else {
+                if preset == nil, !store.hasRealBots {
+                    store.defaults.set(flow.place.rawValue, forKey: FirstRun.routeKey)
+                }
+                flow.apply(.pickHerdr(flow.place))
+                if flow.place == .local { testHerdr() }
             }
-            flow.apply(.pickHerdr(flow.place))
-            if flow.place == .local { testHerdr() }
         }
+    }
+
+    private func switchManagedCloudToLocal() {
+        failure = nil
+        if preset == nil, !store.hasRealBots {
+            store.defaults.set(HerdrServer.Kind.local.rawValue, forKey: FirstRun.routeKey)
+        }
+        flow.apply(.switchManagedCloudToLocal)
+        testHerdr()
+    }
+
+    private func launchManagedCloud() {
+        guard flow.managedCloudSelected else { return }
+        failure = nil
+        guard ManagedHosting.isAvailable else {
+            flow.apply(.managedCloud(.comingSoon))
+            return
+        }
+        // Provisioner hook connects here when ManagedHosting.isAvailable is enabled.
+        flow.apply(.managedCloud(.comingSoon))
     }
 
     /// Connect's Test, and the reading of a server that was set up before (the window then waits on the main bot).

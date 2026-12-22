@@ -53,10 +53,16 @@ struct SetupHerdrWelcomeStep: View {
                 // One server: with THE server saved there is no path to another one here (Settings → Server changes it).
                 if saved.isEmpty {
                     place(.local, SetupCopy.herdrLocalTitle, WizardCopy.localDetail)
+                    managedCloudCard
+                    Text(WizardCopy.existingServerHeader)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                        .padding(.top, 10)
+                        .accessibilityAddTraits(.isHeader)
                     place(.ssh, SetupCopy.herdrSSHTitle, WizardCopy.sshDetail)
-                    QuietFold(title: WizardCopy.otherWays, isOpen: Binding(get: { showOther || flow.place == .address }, set: { showOther = $0 })) {
+                    QuietFold(title: WizardCopy.otherWays, isOpen: Binding(get: { showOther || (!flow.managedCloudSelected && flow.place == .address) }, set: { showOther = $0 })) {
                         place(.address, SetupCopy.herdrAddressTitle, WizardCopy.addressDetail)
-                    }.padding(.top, 6)
+                    }.padding(.top, 4)
                 }
                 SetupInlineBanner(symbol: "hand.raised.fill", text: WizardCopy.privacy)
                     .padding(.top, 8)
@@ -76,8 +82,51 @@ struct SetupHerdrWelcomeStep: View {
     }
 
     private func place(_ kind: HerdrServer.Kind, _ title: String, _ detail: String) -> some View {
-        OptionCard(symbol: kind.mark.symbol, colour: kind.mark.colour, title: title, detail: detail, selected: savedHostID == nil && flow.place == kind,
-                   select: { savedHostID = nil; flow.place = kind }, open: { savedHostID = nil; flow.place = kind; advance() })
+        OptionCard(symbol: kind.mark.symbol, colour: kind.mark.colour, title: title, detail: detail,
+                   selected: savedHostID == nil && !flow.managedCloudSelected && flow.place == kind,
+                   select: { savedHostID = nil; flow.managedCloudSelected = false; flow.place = kind },
+                   open: { savedHostID = nil; flow.managedCloudSelected = false; flow.place = kind; advance() })
+    }
+
+    private var managedCloudCard: some View {
+        let selected = savedHostID == nil && flow.managedCloudSelected
+        let pill = ManagedHosting.isAvailable ? ManagedHosting.availableBadge : ManagedHosting.badge
+        return Button {
+            savedHostID = nil
+            flow.managedCloudSelected = true
+        } label: {
+            HStack(alignment: .center, spacing: 12) {
+                SymbolTile(symbol: "icloud.fill", colour: AppColor.sky, size: 36)
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 6) {
+                        Text(ManagedHosting.cloudTitle).font(.headline).foregroundStyle(.primary)
+                        Text(pill)
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(ManagedHosting.isAvailable ? AppColor.good : AppColor.secondaryText)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 2)
+                            .background(Capsule().fill(ManagedHosting.isAvailable ? AppColor.good.opacity(0.14) : Color.primary.opacity(0.07)))
+                    }
+                    Text(ManagedHosting.cloudDetail)
+                        .font(.callout)
+                        .foregroundStyle(AppColor.secondaryText)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .multilineTextAlignment(.leading)
+                }
+                Spacer(minLength: 8)
+                ChosenMark(selected: selected, multiple: false, size: 20)
+            }
+            .appleCard(padding: 12, selected: selected, choice: true)
+            .contentShape(RoundedRectangle(cornerRadius: AppleMetrics.corner, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .simultaneousGesture(TapGesture(count: 2).onEnded { _ in
+            savedHostID = nil
+            flow.managedCloudSelected = true
+            advance()
+        })
+        .accessibilityElement(children: .combine)
+        .accessibilityAddTraits(selected ? [.isSelected, .isButton] : .isButton)
     }
 }
 

@@ -68,10 +68,12 @@ struct SetupFlow: Equatable {
     enum Action: Equatable {
         /// Where it runs was chosen on Welcome; Connect's Test finished (`bots`: the bots already on that server);
         /// Continue was pressed on Connect or on the main bot.
-        case pickHerdr(HerdrServer.Kind), herdrTest(HerdrSetupOutcome, bots: [HerdrSetupBot] = []), advance
+        case pickHerdr(HerdrServer.Kind), pickManagedCloud, switchManagedCloudToLocal, herdrTest(HerdrSetupOutcome, bots: [HerdrSetupBot] = []), advance
         case back
         /// This Mac is being set up, or no longer (`nil`); what the service on this Mac says about it.
         case localSetup(HerdrLocalSetup?), localReport(HerdrLocalReport?)
+        /// Managed cloud 1-click provisioning phase (nil when not on the managed cloud path).
+        case managedCloud(ManagedHosting.ProvisioningState?)
         /// What "Your AIs" read from the server (`nil`: it reads again), or one row of it changing.
         case aiRows([HerdrAIRow]?), aiRow(HerdrAIRow), aiOfferRefreshFailed
     }
@@ -80,6 +82,10 @@ struct SetupFlow: Equatable {
     private(set) var history: [Step] = []
     /// Where bots run, as selected on Welcome (This Mac unless the person picks another).
     var place = HerdrServer.Kind.local
+    /// True when the person selected the 1-click Managed Cloud workspace path on Welcome.
+    var managedCloudSelected = false
+    /// Current provisioning state for the 1-click Managed Cloud path on Step 2.
+    private(set) var managedCloudState: ManagedHosting.ProvisioningState?
 
     mutating func loadedModels(_ models: [HerdrClient.Template.Model], for template: HerdrClient.Template) {
         guard case .connected(let server, let key, var offer) = herdrOutcome,
@@ -276,7 +282,7 @@ struct SetupFlow: Equatable {
     /// Calm inline validation hint for Connect when the person has typed something incomplete or invalid,
     /// without nagging on an untouched blank field.
     var inlineConnectHint: String? {
-        guard step == .herdr, !herdrReady, herdrFailure == nil, herdrNothingHere == nil, localSetup == nil else { return nil }
+        guard step == .herdr, !managedCloudSelected, !herdrReady, herdrFailure == nil, herdrNothingHere == nil, localSetup == nil else { return nil }
         guard let problem = herdr.problem else { return nil }
         switch herdr.kind {
         case .local:
@@ -307,9 +313,23 @@ struct SetupFlow: Equatable {
     mutating func apply(_ action: Action) {
         switch action {
         case .pickHerdr(let kind):
+            managedCloudSelected = false; managedCloudState = nil
             place = kind; herdr = HerdrServerDraft(kind: kind); herdrOutcome = nil; herdrTested = nil
             localSetup = nil; localReport = nil; resetAISession(); localMovedFrom = nil
             go(.herdr)
+        case .pickManagedCloud:
+            managedCloudSelected = true
+            managedCloudState = ManagedHosting.defaultProvisioningState
+            herdrOutcome = nil; herdrTested = nil
+            localSetup = nil; localReport = nil; resetAISession(); localMovedFrom = nil
+            go(.herdr)
+        case .switchManagedCloudToLocal:
+            managedCloudSelected = false; managedCloudState = nil
+            place = .local; herdr = HerdrServerDraft(kind: .local); herdrOutcome = nil; herdrTested = nil
+            localSetup = nil; localReport = nil; resetAISession(); localMovedFrom = nil
+            if step == .welcome { go(.herdr) }
+        case .managedCloud(let phase):
+            managedCloudState = phase
         case .herdrTest(let outcome, let bots):
             showsResumeHint = false
             if case .connected(let server, _, let offer) = outcome {
@@ -346,7 +366,10 @@ struct SetupFlow: Equatable {
             guard canGoBack, let previous = history.popLast() else { return }
             step = previous
             // Back to where bots run undoes Connect's Test.
-            if previous == .welcome { showsResumeHint = false; herdrOutcome = nil; herdrTested = nil; localSetup = nil; localReport = nil; resetAISession() }
+            if previous == .welcome {
+                showsResumeHint = false; managedCloudState = nil; herdrOutcome = nil; herdrTested = nil
+                localSetup = nil; localReport = nil; resetAISession()
+            }
         case .localSetup(let phase): localSetup = phase
         case .localReport(var report):
             if report?.port == localReport?.port {

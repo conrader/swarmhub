@@ -56,8 +56,9 @@ enum WizardCopy {
     static let resumeTitle = "Resume setup"
     static let resume = "Test again to resume setup. Only your choice of computer was remembered."
     static let whereTitle = "Where should your bots run?"
+    static let existingServerHeader = "Or connect an existing server"
     static let localDetail = "Run here while your Mac is awake. Start here if you’re unsure."
-    static var sshDetail: String { "Run on another computer over SSH. Your messages go to that server." }
+    static var sshDetail: String { "Connect to a server you already run over SSH or Tailscale." }
     static let addressDetail = "For a server whose port you already forwarded to this Mac."
     /// The fold on the first step that holds the way few people need.
     static let otherWays = "Advanced"
@@ -228,7 +229,7 @@ enum WizardCopy {
     /// Static strings plus the functions with sample arguments; checked by the tests.
     static var all: [String] {
         steps + [stepLabel(0), next, skipForNow, optionalBadge, trySamplesInstead, allowHelpers, allowHelpersDetail,
-                 welcomeTitle, welcomeIntro, welcomeSavedTitle, welcomeSavedIntro, whereTitle, localDetail, sshDetail, addressDetail, otherWays,
+                 welcomeTitle, welcomeIntro, welcomeSavedTitle, welcomeSavedIntro, whereTitle, existingServerHeader, localDetail, sshDetail, addressDetail, otherWays,
                  localHeader, sshHeader, addressHeader, localIntro, localSetupIntro, sshIntro, addressIntro, details, connected("This Mac"), canRun("One", count: 1), canRun("One and Two", count: 2),
                  connectNextHint, connectDetailsHint, localDownloadRecovery,
                  nothingHere(port: 8787), nothingElse, setUpTitle, serviceItem, serviceDetail, coreItem, coreDetail, coreThere, folderItem, folderDetail, answersItem, answersDetail, whatWasDone, setUpNote,

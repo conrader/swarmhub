@@ -69,3 +69,56 @@ struct SetupLocalOffer: View {
         }.accessibilityElement(children: .combine)
     }
 }
+
+/// Step 2 (Managed cloud path): effortless 1-click private cloud workspace.
+/// When `ManagedHosting.isAvailable` is false, shows what 1-click Managed cloud includes and lets
+/// the user jump straight into This Mac in one click (no dead end, nothing created or charged).
+struct SetupManagedCloudStep: View {
+    let state: ManagedHosting.ProvisioningState
+
+    var body: some View {
+        VStack(spacing: 22) {
+            HeroHeader(title: ManagedHosting.cloudHeader, detail: ManagedHosting.cloudIntro) {
+                SymbolTile(symbol: "icloud.fill", colour: AppColor.sky, size: 60)
+            }
+            VStack(alignment: .leading, spacing: 16) {
+                statusCard
+                VStack(alignment: .leading, spacing: 11) {
+                    benefit("bolt.fill", AppColor.clay, ManagedHosting.cloudAlwaysOnTitle, ManagedHosting.cloudAlwaysOnDetail)
+                    benefit("sparkles", AppColor.plum, ManagedHosting.cloudZeroSetupTitle, ManagedHosting.cloudZeroSetupDetail)
+                    benefit("iphone.and.arrow.forward", AppColor.sage, ManagedHosting.cloudSyncTitle, ManagedHosting.cloudSyncDetail)
+                }
+                .appleCard(padding: 14)
+                if case .comingSoon = state {
+                    SetupInlineBanner(symbol: "hand.raised.fill", text: ManagedHosting.cloudNotChargedNote)
+                }
+            }
+            .frame(maxWidth: AppleMetrics.column)
+        }
+    }
+
+    @ViewBuilder private var statusCard: some View {
+        switch state {
+        case .comingSoon:
+            StatusCard(kind: .info, title: ManagedHosting.title, detail: ManagedHosting.detail)
+        case .readyToLaunch:
+            StatusCard(kind: .good, title: ManagedHosting.cloudTitle, detail: ManagedHosting.cloudDetail)
+        case .provisioning(let progress):
+            StatusCard(kind: .working, title: ManagedHosting.cloudLaunching, detail: progress)
+        case .failed(let reason):
+            StatusCard(kind: .warning, title: ManagedHosting.cloudTitle, detail: reason)
+        }
+    }
+
+    private func benefit(_ symbol: String, _ colour: Color, _ title: String, _ detail: String) -> some View {
+        HStack(alignment: .top, spacing: 12) {
+            SymbolTile(symbol: symbol, colour: colour, size: 30)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title).font(.body.weight(.semibold))
+                Text(detail).font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer(minLength: 0)
+        }
+        .accessibilityElement(children: .combine)
+    }
+}

@@ -23,8 +23,9 @@ struct SetupEmptyState: View {
 
                 VStack(alignment: .leading, spacing: 10) {
                     featureRow(symbol: "laptopcomputer", colour: AppColor.clay, title: SetupCopy.herdrLocalTitle, detail: WizardCopy.localDetail)
+                    featureRow(symbol: "icloud.fill", colour: AppColor.sky, title: ManagedHosting.cloudTitle, detail: ManagedHosting.cloudDetail)
                     featureRow(symbol: "sparkles", colour: AppColor.plum, title: WizardCopy.aiTitle, detail: WizardCopy.aiReadyNote)
-                    featureRow(symbol: "app.connected.to.app.below.fill", colour: AppColor.sky, title: WizardCopy.integrationsDiscoveryTitle, detail: WizardCopy.integrationsDiscoveryDetail)
+                    featureRow(symbol: "app.connected.to.app.below.fill", colour: AppColor.sage, title: WizardCopy.integrationsDiscoveryTitle, detail: WizardCopy.integrationsDiscoveryDetail)
                 }
                 .appleCard(padding: 14)
                 .frame(maxWidth: 420)
