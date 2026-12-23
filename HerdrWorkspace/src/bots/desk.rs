@@ -2467,6 +2467,7 @@ async fn resolve_bot_agent_for_person(
     }
 }
 
+#[derive(Debug)]
 enum Outcome {
     Typed,
     /// Session rotated at a turn boundary before typing; wake immediately to launch fresh with handoff.
@@ -10839,13 +10840,13 @@ Done — finished background check-in.\n\
     async fn steer_trigger_steers_working_owner_immediately_without_double_delivery_and_preserves_turn_guard() {
         let (scratch, history) = testing::journal(&["Jarvis", "Comms"]);
         let bot = testing::bot(&history, "Comms");
-        let launch_key = testing::session(&history, "Comms", "t-comms");
+        let launch_key = testing::session(&history, "Comms", "t1");
         let now_ms = crate::history::now();
         {
             let db = history.db().unwrap();
             db.execute(
                 "INSERT INTO journal(core_id,address,created_ms,agent,kind,state,text,at_ms,task_origin)
-                 VALUES('core','t-comms',42,?1,'task','sent','Human working turn',?2,'user')",
+                 VALUES('core','t1',42,?1,'task','sent','Human working turn',?2,'user')",
                 params![&bot.agent_name, now_ms - 10_000],
             )
             .unwrap();
@@ -10856,12 +10857,12 @@ Done — finished background check-in.\n\
             .unwrap();
         }
         let terminals = std::sync::Arc::new(std::sync::Mutex::new(vec![serde_json::json!({
-            "address": "t-comms",
+            "address": "t1",
             "name": bot.agent_name,
             "state": "live",
             "created_ms": 42,
             "turn": 1,
-            "template": "codex",
+            "template": "fixture",
             "status": {"state": "working"},
             "labels": {"swarmhub.workspace": "agent", "swarmhub.launch": &launch_key},
             "test_screen": "Working on user task...\n"
@@ -10928,7 +10929,7 @@ Done — finished background check-in.\n\
 
         // Deliver while working -> must immediately steer via `send_if_working` (`if: "working"`).
         let outcome = deliver(&w, &ready[0]).await;
-        assert!(matches!(outcome, Outcome::Typed));
+        assert!(matches!(outcome, Outcome::Typed), "expected Outcome::Typed, got {outcome:?}");
         {
             let calls = sends.lock().unwrap();
             assert_eq!(calls.len(), 1);
@@ -10962,7 +10963,7 @@ Done — finished background check-in.\n\
             let (_, _, kind) = crate::bots::turn_guard::active_turn_kind(
                 &db,
                 "core",
-                "t-comms",
+                "t1",
                 42,
                 Some(&launch_key),
             )
@@ -10986,13 +10987,13 @@ Done — finished background check-in.\n\
     async fn steer_trigger_race_fallback_delivers_cleanly_on_idle_without_loss() {
         let (scratch, history) = testing::journal(&["Jarvis", "Comms"]);
         let bot = testing::bot(&history, "Comms");
-        let launch_key = testing::session(&history, "Comms", "t-race");
+        let launch_key = testing::session(&history, "Comms", "t2");
         let now_ms = crate::history::now();
         {
             let db = history.db().unwrap();
             db.execute(
                 "INSERT INTO journal(core_id,address,created_ms,agent,kind,state,text,at_ms,task_origin)
-                 VALUES('core','t-race',42,?1,'task','sent','Working turn',?2,'user')",
+                 VALUES('core','t2',42,?1,'task','sent','Working turn',?2,'user')",
                 params![&bot.agent_name, now_ms - 5_000],
             )
             .unwrap();
@@ -11005,12 +11006,12 @@ Done — finished background check-in.\n\
         // Start as `working` AND refuse the `if:"working"` send with `status_mismatch` to simulate
         // the exact race where the agent finished its turn right as `send_if_working` arrived.
         let terminals = std::sync::Arc::new(std::sync::Mutex::new(vec![serde_json::json!({
-            "address": "t-race",
+            "address": "t2",
             "name": bot.agent_name,
             "state": "live",
             "created_ms": 42,
             "turn": 1,
-            "template": "codex",
+            "template": "fixture",
             "status": {"state": "working"},
             "labels": {"swarmhub.workspace": "agent", "swarmhub.launch": &launch_key},
             "test_screen": "Working...\n",
@@ -11060,7 +11061,7 @@ Done — finished background check-in.\n\
 
         // Attempt 1: `send_if_working` gets `status_mismatch`. Outbox must return to `pending` (NOT typed, NOT lost).
         let first = deliver(&w, &ready[0]).await;
-        assert!(matches!(first, Outcome::Deferred | Outcome::Rotated));
+        assert!(matches!(first, Outcome::Deferred | Outcome::Rotated), "expected Deferred/Rotated, got {first:?}");
         assert!(sends.lock().unwrap().is_empty());
         {
             let db = history.db().unwrap();
@@ -11118,13 +11119,13 @@ Done — finished background check-in.\n\
     async fn steer_trigger_wakes_idle_owner_immediately_while_non_steer_queues_behind_working_turn() {
         let (scratch, history) = testing::journal(&["Jarvis", "Comms"]);
         let bot = testing::bot(&history, "Comms");
-        let launch_key = testing::session(&history, "Comms", "t-idle");
+        let launch_key = testing::session(&history, "Comms", "t3");
         let now_ms = crate::history::now();
         {
             let db = history.db().unwrap();
             db.execute(
                 "INSERT INTO journal(core_id,address,created_ms,agent,kind,state,text,at_ms,task_origin)
-                 VALUES('core','t-idle',42,?1,'task','sent','Prior turn',?2,'user')",
+                 VALUES('core','t3',42,?1,'task','sent','Prior turn',?2,'user')",
                 params![&bot.agent_name, now_ms - 5_000],
             )
             .unwrap();
@@ -11135,12 +11136,12 @@ Done — finished background check-in.\n\
             .unwrap();
         }
         let terminals = std::sync::Arc::new(std::sync::Mutex::new(vec![serde_json::json!({
-            "address": "t-idle",
+            "address": "t3",
             "name": bot.agent_name,
             "state": "live",
             "created_ms": 42,
             "turn": 1,
-            "template": "codex",
+            "template": "fixture",
             "status": {"state": "idle"},
             "labels": {"swarmhub.workspace": "agent", "swarmhub.launch": &launch_key},
             "test_screen": ">\n"
@@ -11182,7 +11183,8 @@ Done — finished background check-in.\n\
         });
         let ready = ready_outbox_at(&history.db().unwrap(), now_ms + 2);
         assert_eq!(ready.len(), 1);
-        assert!(matches!(deliver(&w, &ready[0]).await, Outcome::Typed));
+        let idle_out = deliver(&w, &ready[0]).await;
+        assert!(matches!(idle_out, Outcome::Typed), "expected Outcome::Typed on idle wake, got {idle_out:?}");
         assert_eq!(sends.lock().unwrap().len(), 1);
         assert!(sends.lock().unwrap()[0]["text"].as_str().unwrap().contains("Idle WA message"));
 
