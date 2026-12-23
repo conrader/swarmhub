@@ -113,6 +113,45 @@ pub(crate) fn preemption_steer_message(kind: ActiveTurnKind) -> Option<&'static 
     }
 }
 
+fn latest_active_turn_row(
+    db: &Connection,
+    core_id: &str,
+    address: &str,
+    created_ms: u64,
+    launch_key: Option<&str>,
+) -> rusqlite::Result<Option<(i64, i64, Option<String>, Option<String>, String)>> {
+    db.prepare_cached(
+        "SELECT id, at_ms, task_origin, detail, text FROM journal
+         WHERE kind='task' AND core_id=?1 AND address=?2 AND created_ms=?3 AND state!='not_sent' AND detail IS NOT 'fast_desk_direct' AND detail IS NOT 'fast_desk_action' AND detail IS NOT 'trigger_steer'
+           AND id NOT IN (SELECT launch FROM warm_launches WHERE first_task_ms IS NULL)
+           AND NOT EXISTS (SELECT 1 FROM person_pending p WHERE p.task=journal.id
+               AND p.state!='delivered'
+               AND (p.state!='delivering' OR NOT EXISTS (
+                   SELECT 1 FROM session_active_task a WHERE a.launch_key=?4 AND a.task_id=p.task)))
+           AND (task_origin IS NOT 'user' OR state NOT IN ('pending','sending') OR EXISTS (
+               SELECT 1 FROM session_active_task a WHERE a.launch_key=?4 AND a.task_id=journal.id))
+           AND NOT EXISTS (SELECT 1 FROM person_turn_members m WHERE m.task=journal.id AND m.lead!=m.task)
+         ORDER BY id DESC LIMIT 1",
+    )?
+    .query_row(params![core_id, address, created_ms as i64, launch_key], |row| {
+        Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?))
+    })
+    .optional()
+}
+
+/// Returns the latest active turn's `journal.id` for a bot's live session, sharing the exact
+/// filtering rules used by `active_turn_kind` (excluding `trigger_steer`, `fast_desk_direct`,
+/// `fast_desk_action`, unstarted `person_pending`, warm launches, etc.).
+pub(crate) fn active_turn_id(
+    db: &Connection,
+    core_id: &str,
+    address: &str,
+    created_ms: u64,
+    launch_key: Option<&str>,
+) -> rusqlite::Result<Option<i64>> {
+    Ok(latest_active_turn_row(db, core_id, address, created_ms, launch_key)?.map(|(id, ..)| id))
+}
+
 /// Determines the latest task ID, start timestamp, and `ActiveTurnKind` for a bot's live session.
 pub(crate) fn active_turn_kind(
     db: &Connection,
@@ -121,25 +160,9 @@ pub(crate) fn active_turn_kind(
     created_ms: u64,
     launch_key: Option<&str>,
 ) -> rusqlite::Result<(i64, i64, ActiveTurnKind)> {
-    let latest: Option<(i64, i64, Option<String>, Option<String>, String)> = db
-        .prepare_cached(
-            "SELECT id, at_ms, task_origin, detail, text FROM journal
-             WHERE kind='task' AND core_id=?1 AND address=?2 AND created_ms=?3 AND state!='not_sent' AND detail IS NOT 'fast_desk_direct' AND detail IS NOT 'fast_desk_action' AND detail IS NOT 'trigger_steer'
-               AND id NOT IN (SELECT launch FROM warm_launches WHERE first_task_ms IS NULL)
-               AND NOT EXISTS (SELECT 1 FROM person_pending p WHERE p.task=journal.id
-                   AND p.state!='delivered'
-                   AND (p.state!='delivering' OR NOT EXISTS (
-                       SELECT 1 FROM session_active_task a WHERE a.launch_key=?4 AND a.task_id=p.task)))
-               AND (task_origin IS NOT 'user' OR state NOT IN ('pending','sending') OR EXISTS (
-                   SELECT 1 FROM session_active_task a WHERE a.launch_key=?4 AND a.task_id=journal.id))
-               AND NOT EXISTS (SELECT 1 FROM person_turn_members m WHERE m.task=journal.id AND m.lead!=m.task)
-             ORDER BY id DESC LIMIT 1",
-        )?
-        .query_row(params![core_id, address, created_ms as i64, launch_key], |row| {
-            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?))
-        })
-        .optional()?;
-    let Some((turn_id, started_ms, task_origin, detail, text)) = latest else {
+    let Some((turn_id, started_ms, task_origin, detail, text)) =
+        latest_active_turn_row(db, core_id, address, created_ms, launch_key)?
+    else {
         return Ok((0, 0, ActiveTurnKind::Human));
     };
     if task_origin.as_deref() == Some("user") || detail.as_deref() == Some("steer") {

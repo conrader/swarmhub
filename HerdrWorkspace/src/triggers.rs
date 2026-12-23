@@ -35,6 +35,7 @@ use ring::rand::{SecureRandom, SystemRandom};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 const POLL_TICK: Duration = Duration::from_secs(10);
@@ -220,6 +221,72 @@ pub(crate) fn payload_steers(payload: &Value) -> bool {
 /// Whether a trigger event is a steer event (either trigger config or payload has `"steer": true`).
 pub(crate) fn event_steers(config: &Value, payload: &Value) -> bool {
     config_steers(config) || payload_steers(payload)
+}
+
+/// Top-level payload fields checked in priority order to identify a trigger event's chat/channel scope.
+const CHAT_KEY_FIELDS: [&str; 6] = [
+    "chatId",
+    "chat_jid",
+    "chat_id",
+    "chatJid",
+    "channel_id",
+    "channelId",
+];
+
+/// Canonical chat/channel scope key extracted from a trigger event payload.
+/// Checks top-level string fields in order (`chatId`, `chat_jid`, `chat_id`, `chatJid`,
+/// `channel_id`, `channelId`), trimming whitespace, ignoring empty values, and lowercasing.
+pub(crate) fn payload_chat_key(payload: &Value) -> Option<String> {
+    let obj = payload.as_object()?;
+    for field in CHAT_KEY_FIELDS {
+        if let Some(raw) = obj.get(field).and_then(Value::as_str) {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_lowercase());
+            }
+        }
+    }
+    None
+}
+
+fn payload_json_chat_key(payload_json: &str) -> Option<String> {
+    serde_json::from_str::<Value>(payload_json)
+        .ok()
+        .and_then(|v| payload_chat_key(&v))
+}
+
+/// Scope that identifies whether an incoming steer trigger batch targets the same trigger and
+/// chat/channel as an active trigger-started turn.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) struct SteerScope {
+    pub trigger_id: i64,
+    pub chat_key: Option<String>,
+}
+
+/// Returns the distinct `(trigger_id, chat_key)` scopes carried by trigger outbox batch `outbox_id`
+/// (whether pending or already delivered). Empty if `outbox_id` is not a trigger batch.
+pub(crate) fn batch_steer_scopes(
+    db: &Connection,
+    outbox_id: i64,
+) -> rusqlite::Result<BTreeSet<SteerScope>> {
+    let mut stmt = db.prepare_cached(
+        "SELECT e.trigger_id, e.payload_json
+         FROM trigger_event_batches b
+         JOIN trigger_events e ON e.id = b.event
+         WHERE b.batch = ?1",
+    )?;
+    let mut scopes = BTreeSet::new();
+    let rows = stmt.query_map([outbox_id], |row| {
+        Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+    })?;
+    for row in rows {
+        let (trigger_id, payload_json) = row?;
+        scopes.insert(SteerScope {
+            trigger_id,
+            chat_key: payload_json_chat_key(&payload_json),
+        });
+    }
+    Ok(scopes)
 }
 
 /// SQL predicate over `bot_outbox` alias `alias`: true when the outbox row is a pending/active
@@ -679,18 +746,46 @@ fn turns_reserved(ctx: &Ctx<'_>, trigger_id: i64, joining: Option<i64>) -> rusql
     )
 }
 
-/// The owner's wake that has not been typed yet, if any.
-fn waiting_wake(ctx: &Ctx<'_>, owner: &str) -> rusqlite::Result<Option<i64>> {
+/// The owner's pending non-steer trigger wake that has not been typed yet, if any.
+fn waiting_normal_wake(ctx: &Ctx<'_>, owner: &str) -> rusqlite::Result<Option<i64>> {
+    let steer_o = steer_batch_sql("o");
     ctx.db
         .query_row(
-            "SELECT o.id FROM bot_outbox o WHERE o.bot=?1 AND o.state='pending'
-               AND EXISTS (SELECT 1 FROM trigger_event_batches b WHERE b.batch=o.id)
-               AND NOT EXISTS (SELECT 1 FROM trigger_event_batches b JOIN trigger_codejob_events j ON j.event=b.event
-                               WHERE b.batch=o.id AND j.window_delivery) ORDER BY o.id DESC LIMIT 1",
+            &format!(
+                "SELECT o.id FROM bot_outbox o WHERE o.bot=?1 AND o.state='pending'
+                   AND EXISTS (SELECT 1 FROM trigger_event_batches b WHERE b.batch=o.id)
+                   AND NOT ({steer_o})
+                   AND NOT EXISTS (SELECT 1 FROM trigger_event_batches b JOIN trigger_codejob_events j ON j.event=b.event
+                                   WHERE b.batch=o.id AND j.window_delivery)
+                 ORDER BY o.id DESC LIMIT 1"
+            ),
             [owner],
             |row| row.get(0),
         )
         .optional()
+}
+
+/// All pending steer trigger wakes for `owner` (excluding codejob digest windows), paired with
+/// their distinct `(trigger_id, chat_key)` scopes.
+fn waiting_steer_wakes(ctx: &Ctx<'_>, owner: &str) -> rusqlite::Result<Vec<(i64, BTreeSet<SteerScope>)>> {
+    let steer_o = steer_batch_sql("o");
+    let ids: Vec<i64> = ctx
+        .db
+        .prepare_cached(&format!(
+            "SELECT o.id FROM bot_outbox o WHERE o.bot=?1 AND o.state='pending'
+               AND ({steer_o})
+               AND NOT EXISTS (SELECT 1 FROM trigger_event_batches b JOIN trigger_codejob_events j ON j.event=b.event
+                               WHERE b.batch=o.id AND j.window_delivery)
+             ORDER BY o.id DESC"
+        ))?
+        .query_map([owner], |row| row.get(0))?
+        .collect::<Result<_, _>>()?;
+    let mut wakes = Vec::with_capacity(ids.len());
+    for id in ids {
+        let scopes = batch_steer_scopes(ctx.db, id)?;
+        wakes.push((id, scopes));
+    }
+    Ok(wakes)
 }
 
 /// Over `trigger_events e` joined to `trigger_event_batches b`: the owner's (`?1`) waiting events that no live wake
@@ -748,30 +843,121 @@ fn in_quiet_window(ctx: &Ctx<'_>, quiet: &Quiet, owner: &str, trigger: i64) -> r
     Ok(newest.zip(oldest).is_some_and(|(newest, oldest)| newest > ctx.now - quiet_ms && oldest > ctx.now - max_ms))
 }
 
-/// Puts the loose waiting events of `owner` into its waiting wake, or into a new one, and writes the wake's
-/// text. Only the events of triggers under their daily turn cap join: a capped trigger's events wait, and never
-/// ride in a wake that another trigger started. A trigger's quiet events in their quiet window wait too, and join
-/// no wake, not even one already waiting; its other events go on. Returns the wake, or `None` when every loose
-/// event waits and no wake waits.
-fn wake_owner(ctx: &Ctx<'_>, owner: &str) -> rusqlite::Result<Option<i64>> {
-    let triggers: Vec<(i64, i64)> = ctx
+/// Puts the loose waiting events of `owner` into pending wakes and writes their text.
+///
+/// - **Steer events** (config `"steer": true` or payload `"steer": true`) are strictly partitioned
+///   by `(trigger_id, chat_key)` so distinct chats/channels never share a pending `bot_outbox`
+///   batch (preventing cross-chat leaks when one chat steers mid-turn while another queues).
+///   Multiple steer events for the SAME `(trigger_id, chat_key)` coalesce into that scope's
+///   pending wake. Steer events never wait for the quiet period.
+/// - **Non-steer events** preserve exact existing per-owner batching: everything under its
+///   trigger's daily turn cap and outside its quiet window joins the owner's single pending
+///   non-steer wake.
+///
+/// Returns the number of newly created `bot_outbox` wakes.
+fn wake_owner(ctx: &Ctx<'_>, owner: &str) -> rusqlite::Result<usize> {
+    let loose_events: Vec<(i64, i64, i64, String, String)> = ctx
         .db
         .prepare_cached(&format!(
-            "SELECT DISTINCT t.id,t.daily_action_cap FROM trigger_events e JOIN trigger_event_batches b ON b.event=e.id JOIN triggers t ON t.id=e.trigger_id
-             WHERE {LOOSE} ORDER BY t.id"
+            "SELECT e.id, e.trigger_id, t.daily_action_cap, t.config_json, e.payload_json
+             FROM trigger_events e
+             JOIN trigger_event_batches b ON b.event=e.id
+             JOIN triggers t ON t.id=e.trigger_id
+             WHERE {LOOSE}
+             ORDER BY e.id"
         ))?
-        .query_map([owner], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .query_map([owner], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?))
+        })?
         .collect::<Result<_, _>>()?;
+
+    let mut steer_groups: BTreeMap<SteerScope, (i64, Vec<i64>)> = BTreeMap::new();
+    let mut normal_triggers: BTreeMap<i64, i64> = BTreeMap::new();
+    for (event_id, trigger_id, cap, config_raw, payload_raw) in loose_events {
+        let config = serde_json::from_str::<Value>(&config_raw).unwrap_or_else(|_| json!({}));
+        let payload = serde_json::from_str::<Value>(&payload_raw).unwrap_or_else(|_| json!({}));
+        if event_steers(&config, &payload) {
+            let scope = SteerScope {
+                trigger_id,
+                chat_key: payload_chat_key(&payload),
+            };
+            steer_groups
+                .entry(scope)
+                .or_insert_with(|| (cap, Vec::new()))
+                .1
+                .push(event_id);
+        } else {
+            normal_triggers.entry(trigger_id).or_insert(cap);
+        }
+    }
+
+    let mut new_wakes = 0usize;
+
+    // 1. Steer events: one pending batch per distinct `(trigger_id, chat_key)` scope.
+    let existing_steer_wakes = waiting_steer_wakes(ctx, owner)?;
+    let mut refreshed_steer_rows = BTreeSet::new();
+    for (scope, (cap, event_ids)) in steer_groups {
+        let existing = existing_steer_wakes
+            .iter()
+            .find(|(_, scopes)| scopes.len() == 1 && scopes.contains(&scope))
+            .map(|(id, _)| *id);
+        if turns_reserved(ctx, scope.trigger_id, existing)? >= cap {
+            continue;
+        }
+        let row = match existing {
+            Some(row) => row,
+            None => {
+                new_wakes += 1;
+                new_batch(ctx, owner)?
+            }
+        };
+        for event_id in &event_ids {
+            ctx.db.execute(
+                "UPDATE trigger_event_batches SET batch=?2 WHERE event=?1 AND delivered_ms IS NULL",
+                params![event_id, row],
+            )?;
+        }
+        ctx.db.execute(
+            &format!(
+                "UPDATE trigger_events SET outcome_summary='' WHERE (substr(outcome_summary,1,{})=?2 OR outcome_summary=?3)
+                 AND id IN (SELECT event FROM trigger_event_batches WHERE batch=?1)",
+                HELD.len()
+            ),
+            params![row, HELD, CAPPED],
+        )?;
+        write_batch(ctx, row, false)?;
+        // Fresh arrival for this steer scope: clear retry/coalesce backoffs and mark any prior
+        // busy deferral `ready` (preserving `original_deadline_ms`) so the desk re-evaluates once
+        // immediately in case the active turn now matches or finished.
+        ctx.db.execute(
+            "UPDATE bot_outbox SET retry_after_ms=0,coalesce_hold_until_ms=0 WHERE id=?1 AND state='pending'",
+            [row],
+        )?;
+        ctx.db.execute(
+            "UPDATE bot_outbox_busy SET reason='ready',last_live_ms=?2 WHERE outbox=?1",
+            params![row, ctx.now],
+        )?;
+        refreshed_steer_rows.insert(row);
+    }
+    for (row, _) in &existing_steer_wakes {
+        if !refreshed_steer_rows.contains(row) {
+            write_batch(ctx, *row, false)?;
+        }
+    }
+
+    // 2. Non-steer events: preserve exact existing per-owner batching & quiet-period behavior.
+    let non_steer_sql = "json_type(e.payload_json,'$.steer') IS NOT 'true' \
+        AND NOT EXISTS (SELECT 1 FROM triggers st WHERE st.id=e.trigger_id AND json_type(st.config_json,'$.steer') IS 'true')";
     let quiet = Quiet::load(ctx.db)?;
-    let waiting = waiting_wake(ctx, owner)?;
+    let waiting = waiting_normal_wake(ctx, owner)?;
     let mut open = Vec::new();
-    for (id, cap) in triggers {
+    for (id, cap) in normal_triggers {
         let held = in_quiet_window(ctx, &quiet, owner, id)?;
         let joinable = !held
             || ctx.db.query_row(
                 &format!(
                     "SELECT EXISTS(SELECT 1 FROM trigger_events e JOIN trigger_event_batches b ON b.event=e.id
-                     WHERE {LOOSE} AND e.trigger_id=?2 AND NOT ({QUIET_EVENT}))"
+                     WHERE {LOOSE} AND e.trigger_id=?2 AND NOT ({QUIET_EVENT}) AND {non_steer_sql})"
                 ),
                 params![owner, id],
                 |row| row.get(0),
@@ -791,40 +977,39 @@ fn wake_owner(ctx: &Ctx<'_>, owner: &str) -> rusqlite::Result<Option<i64>> {
             )?;
         }
     }
-    let row = match waiting {
-        Some(row) => row,
-        None if open.is_empty() => return Ok(None),
+    let normal_row = match waiting {
+        Some(row) => Some(row),
+        None if open.is_empty() => None,
         // An outcome without a message waits for a turn of its own: it is not typed into a working agent.
-        None => new_batch(ctx, owner)?,
+        None => {
+            new_wakes += 1;
+            Some(new_batch(ctx, owner)?)
+        }
     };
-    for (trigger, held) in open {
+    if let Some(row) = normal_row {
+        for (trigger, held) in open {
+            ctx.db.execute(
+                &format!(
+                    "UPDATE trigger_event_batches AS b SET batch=?2 FROM trigger_events AS e
+                     WHERE e.id=b.event AND e.trigger_id=?3 AND {LOOSE} AND NOT (?4 AND {QUIET_EVENT})
+                       AND {non_steer_sql}"
+                ),
+                params![owner, row, trigger, held],
+            )?;
+        }
+        // Released events are no longer held.
         ctx.db.execute(
             &format!(
-                "UPDATE trigger_event_batches AS b SET batch=?2 FROM trigger_events AS e
-                 WHERE e.id=b.event AND e.trigger_id=?3 AND {LOOSE} AND NOT (?4 AND {QUIET_EVENT})"
+                "UPDATE trigger_events SET outcome_summary='' WHERE (substr(outcome_summary,1,{})=?2 OR outcome_summary=?3)
+                 AND id IN (SELECT event FROM trigger_event_batches WHERE batch=?1)",
+                HELD.len()
             ),
-            params![owner, row, trigger, held],
+            params![row, HELD, CAPPED],
         )?;
+        write_batch(ctx, row, false)?;
     }
-    // Released events are no longer held.
-    ctx.db.execute(
-        &format!(
-            "UPDATE trigger_events SET outcome_summary='' WHERE (substr(outcome_summary,1,{})=?2 OR outcome_summary=?3)
-             AND id IN (SELECT event FROM trigger_event_batches WHERE batch=?1)",
-            HELD.len()
-        ),
-        params![row, HELD, CAPPED],
-    )?;
-    write_batch(ctx, row, false)?;
-    if is_steer_batch(ctx.db, row)? {
-        // Steer trigger batches bypass busy/coalesce backoffs and deliver immediately.
-        ctx.db.execute(
-            "UPDATE bot_outbox SET retry_after_ms=0,coalesce_hold_until_ms=0 WHERE id=?1 AND state='pending'",
-            [row],
-        )?;
-        ctx.db.execute("DELETE FROM bot_outbox_busy WHERE outbox=?1", [row])?;
-    }
-    Ok(Some(row))
+
+    Ok(new_wakes)
 }
 
 fn new_batch(ctx: &Ctx<'_>, owner: &str) -> rusqlite::Result<i64> {
@@ -866,10 +1051,7 @@ pub(crate) fn release_waiting(ctx: &Ctx<'_>) -> rusqlite::Result<usize> {
         }
     }
     for owner in owners {
-        let before = waiting_wake(ctx, &owner)?;
-        if wake_owner(ctx, &owner)?.is_some() && before.is_none() {
-            written += 1;
-        }
+        written += wake_owner(ctx, &owner)?;
     }
     Ok(written)
 }
@@ -3539,5 +3721,237 @@ mod tests {
         assert_eq!(replaced.config, json!({"accept_sources": ["whatsapp"], "steer": true}));
         assert_eq!(replaced.webhook_secret_hash, t34.webhook_secret_hash);
         assert!(set_steer(&db, 99_999, true, T0 + 60).unwrap().is_none());
+    }
+
+    #[test]
+    fn payload_chat_key_extracts_normalized_key_in_priority_order() {
+        // Live payload shapes (#31, #34, #36).
+        assert_eq!(
+            payload_chat_key(&json!({"chatId": "120363431537039611@g.us"})).as_deref(),
+            Some("120363431537039611@g.us")
+        );
+        assert_eq!(
+            payload_chat_key(&json!({"chat_jid": "82863693271116@lid"})).as_deref(),
+            Some("82863693271116@lid")
+        );
+        assert_eq!(
+            payload_chat_key(&json!({"chatId": "2646085754923@lid"})).as_deref(),
+            Some("2646085754923@lid")
+        );
+        // Priority order: chatId > chat_jid > chat_id > chatJid > channel_id > channelId.
+        assert_eq!(
+            payload_chat_key(&json!({
+                "chatId": "  Primary@G.US ",
+                "chat_jid": "secondary@lid",
+                "channel_id": "chan-1"
+            }))
+            .as_deref(),
+            Some("primary@g.us")
+        );
+        // Blank/whitespace higher-priority field falls through to next non-empty field.
+        assert_eq!(
+            payload_chat_key(&json!({"chatId": "   ", "chat_jid": "82863693271116@LID"})).as_deref(),
+            Some("82863693271116@lid")
+        );
+        assert_eq!(
+            payload_chat_key(&json!({"chat_id": "Chat_Three"})).as_deref(),
+            Some("chat_three")
+        );
+        assert_eq!(
+            payload_chat_key(&json!({"chatJid": "Chat_Four@lid"})).as_deref(),
+            Some("chat_four@lid")
+        );
+        assert_eq!(
+            payload_chat_key(&json!({"channel_id": "C012345"})).as_deref(),
+            Some("c012345")
+        );
+        assert_eq!(
+            payload_chat_key(&json!({"channelId": "C999999"})).as_deref(),
+            Some("c999999")
+        );
+        // Missing or non-string -> None.
+        assert_eq!(payload_chat_key(&json!({"chatId": 12345, "text": "hi"})), None);
+        assert_eq!(payload_chat_key(&json!({})), None);
+    }
+
+    #[test]
+    fn steer_batches_partition_by_trigger_and_chat_scope_without_mixing() {
+        let (_scratch, history) = testing::journal(&["Jarvis", "Comms"]);
+        let (wa1, _) = create(
+            &history.db().unwrap(),
+            &CreateTrigger {
+                name: "WA #31".into(),
+                owner_bot: "Comms".into(),
+                source_kind: "webhook".into(),
+                config_json: r#"{"steer":true}"#.into(),
+                remediation_scope: None,
+                poll_interval_secs: None,
+                cooldown_secs: Some(0),
+                max_consecutive_failures: None,
+                daily_action_cap: Some(10),
+                webhook_secret: None,
+            },
+            T0,
+        )
+        .unwrap()
+        .unwrap();
+        let (wa2, _) = create(
+            &history.db().unwrap(),
+            &CreateTrigger {
+                name: "WA #34".into(),
+                owner_bot: "Comms".into(),
+                source_kind: "webhook".into(),
+                config_json: r#"{"steer":true}"#.into(),
+                remediation_scope: None,
+                poll_interval_secs: None,
+                cooldown_secs: Some(0),
+                max_consecutive_failures: None,
+                daily_action_cap: Some(10),
+                webhook_secret: None,
+            },
+            T0,
+        )
+        .unwrap()
+        .unwrap();
+        let normal = webhook(&history, "Comms", "Normal Hook", None);
+
+        // Simultaneous events on chatA and chatB for the SAME steer trigger must get separate batches.
+        let ev_a1 = fire_with(
+            &history,
+            T0 + 1,
+            &wa1,
+            "a1",
+            "normal",
+            json!({"chatId": "120363431537039611@g.us", "quiet": true, "body": "chatA msg 1"}),
+        );
+        let ev_b1 = fire_with(
+            &history,
+            T0 + 2,
+            &wa1,
+            "b1",
+            "normal",
+            json!({"chatId": "82863693271116@lid", "quiet": true, "body": "chatB msg 1"}),
+        );
+        // Second event on chatA (with uppercase + whitespace) coalesces into chatA's existing batch!
+        let ev_a2 = fire_with(
+            &history,
+            T0 + 3,
+            &wa1,
+            "a2",
+            "normal",
+            json!({"chatId": "  120363431537039611@G.US ", "quiet": true, "body": "chatA msg 2"}),
+        );
+        // Same chat key on a DIFFERENT steer trigger (#34 with chat_jid) gets its own batch!
+        let ev_other_t = fire_with(
+            &history,
+            T0 + 4,
+            &wa2,
+            "t2-a1",
+            "normal",
+            json!({"chat_jid": "120363431537039611@g.us", "quiet": true, "body": "other trigger"}),
+        );
+        // Non-steer trigger stays in its own normal batch without mixing with any steer batch.
+        let ev_norm = fire_with(
+            &history,
+            T0 + 5,
+            &normal,
+            "n1",
+            "normal",
+            json!({"chatId": "120363431537039611@g.us", "body": "normal event"}),
+        );
+
+        let rows = wakes(&history, "comms-id");
+        assert_eq!(rows.len(), 4, "expected 3 distinct steer batches + 1 normal batch, got {rows:?}");
+        let db = crate::history::connection(history.file()).unwrap();
+        let batch_of = |ev: i64| -> i64 {
+            db.query_row("SELECT batch FROM trigger_event_batches WHERE event=?1", [ev], |r| r.get(0))
+                .unwrap()
+        };
+        let b_a = batch_of(ev_a1);
+        assert_eq!(batch_of(ev_a2), b_a, "same (trigger_id, chat_key) coalesces into one batch");
+        let b_b = batch_of(ev_b1);
+        let b_other_t = batch_of(ev_other_t);
+        let b_norm = batch_of(ev_norm);
+        assert_ne!(b_a, b_b, "chatA and chatB must NEVER share a pending batch");
+        assert_ne!(b_a, b_other_t, "different steer triggers must NEVER share a pending batch");
+        assert_ne!(b_a, b_norm, "steer and non-steer triggers must NEVER share a pending batch");
+        assert_ne!(b_b, b_norm);
+
+        // Verify batch_steer_scopes returns exact single scope per steer batch and survives batch_typed.
+        assert_eq!(
+            batch_steer_scopes(&db, b_a).unwrap(),
+            BTreeSet::from([SteerScope {
+                trigger_id: wa1.id,
+                chat_key: Some("120363431537039611@g.us".into()),
+            }])
+        );
+        assert_eq!(
+            batch_steer_scopes(&db, b_b).unwrap(),
+            BTreeSet::from([SteerScope {
+                trigger_id: wa1.id,
+                chat_key: Some("82863693271116@lid".into()),
+            }])
+        );
+        assert_eq!(
+            batch_steer_scopes(&db, b_other_t).unwrap(),
+            BTreeSet::from([SteerScope {
+                trigger_id: wa2.id,
+                chat_key: Some("120363431537039611@g.us".into()),
+            }])
+        );
+        assert!(is_steer_batch(&db, b_a).unwrap());
+        assert!(is_steer_batch(&db, b_b).unwrap());
+        assert!(!is_steer_batch(&db, b_norm).unwrap());
+
+        // Typing chatA batch marks only chatA delivered, keeps batch_steer_scopes readable for active-turn matching,
+        // and leaves chatB pending!
+        type_row(&history, T0 + 100, b_a);
+        assert_eq!(
+            batch_steer_scopes(&db, b_a).unwrap(),
+            BTreeSet::from([SteerScope {
+                trigger_id: wa1.id,
+                chat_key: Some("120363431537039611@g.us".into()),
+            }])
+        );
+        let b_b_delivered: Option<i64> = db
+            .query_row("SELECT delivered_ms FROM trigger_event_batches WHERE event=?1", [ev_b1], |r| r.get(0))
+            .unwrap();
+        assert!(b_b_delivered.is_none(), "typing chatA must leave chatB undelivered");
+
+        // Daily action cap across scope-separated steer batches: cap=1 allows chatA + coalescing into chatA,
+        // while capping distinct chatB until a turn frees up.
+        let (capped_t, _) = create(
+            &db,
+            &CreateTrigger {
+                name: "WA Cap 1".into(),
+                owner_bot: "Comms".into(),
+                source_kind: "webhook".into(),
+                config_json: r#"{"steer":true}"#.into(),
+                remediation_scope: None,
+                poll_interval_secs: None,
+                cooldown_secs: Some(0),
+                max_consecutive_failures: None,
+                daily_action_cap: Some(1),
+                webhook_secret: None,
+            },
+            T0 + 200,
+        )
+        .unwrap()
+        .unwrap();
+        let c_a1 = fire_with(&history, T0 + 201, &capped_t, "ca1", "normal", json!({"chatId": "cA@g.us"}));
+        let c_a2 = fire_with(&history, T0 + 202, &capped_t, "ca2", "normal", json!({"chatId": "cA@g.us"}));
+        let c_b1 = fire_with(&history, T0 + 203, &capped_t, "cb1", "normal", json!({"chatId": "cB@g.us"}));
+        let c_a_batch: Option<i64> = db
+            .query_row("SELECT batch FROM trigger_event_batches WHERE event=?1", [c_a1], |r| r.get(0))
+            .unwrap();
+        let c_a2_batch: Option<i64> = db
+            .query_row("SELECT batch FROM trigger_event_batches WHERE event=?1", [c_a2], |r| r.get(0))
+            .unwrap();
+        let c_b_batch: Option<i64> = db
+            .query_row("SELECT batch FROM trigger_event_batches WHERE event=?1", [c_b1], |r| r.get(0))
+            .unwrap();
+        assert!(c_a_batch.is_some());
+        assert_eq!(c_a2_batch, c_a_batch, "same chat coalesces within cap=1");
+        assert!(c_b_batch.is_none(), "second distinct chat is capped when daily_action_cap=1");
     }
 }

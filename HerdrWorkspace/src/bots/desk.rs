@@ -964,52 +964,51 @@ fn ready_after_busy(ctx: &super::Ctx<'_>, bot: &str, before: Option<i64>) -> rus
     Ok(())
 }
 
-/// An exchange reply, ask, hand-off, check-in, or steer trigger batch can join its caller's turn
-/// in its own lane. Only non-steer background outcomes (`cause='outcome' AND message IS NULL`) wait
-/// for a free turn in `bot_outbox_busy` so they never head-of-line block higher-priority lanes.
+/// An exchange reply, ask, hand-off, check-in, or un-deferred steer trigger batch can join its
+/// caller's turn in its own lane. Non-steer background outcomes (`cause='outcome' AND message IS NULL`)
+/// and steer trigger batches intentionally deferred for a different chat/channel wait for a free
+/// turn in `bot_outbox_busy` so they never head-of-line block higher-priority lanes.
 fn defer_busy(ctx: &super::Ctx<'_>, bot: &str) -> rusqlite::Result<()> {
     let steer_outbox = crate::triggers::steer_batch_sql("bot_outbox");
     let steer_o = crate::triggers::steer_batch_sql("o");
-    // Release any non-background rows (or steer trigger batches) that still carry a `bot_outbox_busy`
-    // entry, preserving any active sibling-coalesce hold for non-steer rows.
+    // Release any non-background rows that still carry a legacy `bot_outbox_busy` entry,
+    // preserving any active sibling-coalesce hold. Never clear `bot_outbox_busy` on a steer
+    // batch that was intentionally deferred with `reason!='ready'` for a different chat/channel.
     ctx.db.execute(
-        &format!(
-            "UPDATE bot_outbox
-             SET coalesce_hold_ms = CASE
-                     WHEN coalesce_hold_until_ms > 0 AND coalesce_hold_until_ms <= ?2 THEN max(
-                         coalesce_hold_ms,
-                         max(0, coalesce_hold_until_ms - coalesce(coalesce_started_ms, coalesce_hold_until_ms))
-                     )
-                     ELSE coalesce_hold_ms
-                 END,
-                 retry_after_ms = CASE
-                     WHEN coalesce_hold_until_ms > ?2 AND NOT ({steer_outbox}) THEN coalesce_hold_until_ms
-                     ELSE 0
-                 END,
-                 coalesce_hold_until_ms = CASE
-                     WHEN coalesce_hold_until_ms <= ?2 OR ({steer_outbox}) THEN 0
-                     ELSE coalesce_hold_until_ms
-                 END
-             WHERE bot=?1 AND state='pending'
-               AND (NOT (cause='outcome' AND message IS NULL) OR ({steer_outbox}))
-               AND retry_after_ms!=0
-               AND id IN (SELECT outbox FROM bot_outbox_busy WHERE reason!='ready')"
-        ),
+        "UPDATE bot_outbox
+         SET coalesce_hold_ms = CASE
+                 WHEN coalesce_hold_until_ms > 0 AND coalesce_hold_until_ms <= ?2 THEN max(
+                     coalesce_hold_ms,
+                     max(0, coalesce_hold_until_ms - coalesce(coalesce_started_ms, coalesce_hold_until_ms))
+                 )
+                 ELSE coalesce_hold_ms
+             END,
+             retry_after_ms = CASE
+                 WHEN coalesce_hold_until_ms > ?2 THEN coalesce_hold_until_ms
+                 ELSE 0
+             END,
+             coalesce_hold_until_ms = CASE
+                 WHEN coalesce_hold_until_ms <= ?2 THEN 0
+                 ELSE coalesce_hold_until_ms
+             END
+         WHERE bot=?1 AND state='pending'
+           AND NOT (cause='outcome' AND message IS NULL)
+           AND retry_after_ms!=0
+           AND id IN (SELECT outbox FROM bot_outbox_busy WHERE reason!='ready')",
         params![bot, ctx.now],
     )?;
     ctx.db.execute(
-        &format!(
-            "UPDATE bot_outbox_busy SET reason='ready',last_live_ms=?2 WHERE outbox IN
-               (SELECT id FROM bot_outbox WHERE bot=?1 AND state='pending'
-                 AND (NOT (cause='outcome' AND message IS NULL) OR ({steer_outbox})))"
-        ),
+        "UPDATE bot_outbox_busy SET reason='ready',last_live_ms=?2 WHERE outbox IN
+           (SELECT id FROM bot_outbox WHERE bot=?1 AND state='pending'
+             AND NOT (cause='outcome' AND message IS NULL))",
         params![bot, ctx.now],
     )?;
     let has_bg: bool = ctx.db.query_row(
         &format!(
             "SELECT EXISTS(SELECT 1 FROM bot_outbox o LEFT JOIN job_deliveries d ON d.outbox=o.id
              WHERE o.bot=?1 AND o.state='pending' AND o.cause='outcome' AND o.message IS NULL
-               AND NOT ({steer_o})
+               AND (NOT ({steer_o})
+                    OR EXISTS (SELECT 1 FROM bot_outbox_busy b WHERE b.outbox=o.id AND b.reason!='ready'))
                AND (d.outbox IS NULL OR (d.state='pending' AND d.blocker=?2)))"
         ),
         params![bot, Blocker::Busy.text()], |r| r.get(0),
@@ -1033,24 +1032,129 @@ fn defer_busy(ctx: &super::Ctx<'_>, bot: &str) -> rusqlite::Result<()> {
     )?;
     ctx.db.execute(
         &format!(
-            "UPDATE bot_outbox_busy SET reason='working',last_live_ms=?2 WHERE outbox IN
-             (SELECT id FROM bot_outbox WHERE bot=?1 AND state='pending'
-               AND cause='outcome' AND message IS NULL AND NOT ({steer_outbox}))"
+            "UPDATE bot_outbox_busy SET reason='working',last_live_ms=?2
+             WHERE (reason!='ready' OR outbox IN (
+                 SELECT id FROM bot_outbox WHERE bot=?1 AND state='pending'
+                   AND cause='outcome' AND message IS NULL AND NOT ({steer_outbox})
+             ))
+             AND outbox IN (
+                 SELECT id FROM bot_outbox WHERE bot=?1 AND state='pending'
+                   AND cause='outcome' AND message IS NULL
+             )"
         ),
         params![bot, ctx.now],
     )?;
     ctx.db.execute(
-        &format!(
-            "UPDATE bot_outbox AS o
-             SET give_up_ms=max(b.original_deadline_ms,o.created_ms+?3),
-                 retry_after_ms=max(o.retry_after_ms,max(o.coalesce_hold_until_ms,?2+5000))
-             FROM bot_outbox_busy b WHERE o.id=b.outbox AND o.bot=?1 AND o.state='pending'
-               AND o.cause='outcome' AND o.message IS NULL AND NOT ({steer_o})
-               AND (o.give_up_ms!=max(b.original_deadline_ms,o.created_ms+?3) OR o.retry_after_ms<=?2)"
-        ),
+        "UPDATE bot_outbox AS o
+         SET give_up_ms=max(b.original_deadline_ms,o.created_ms+?3),
+             retry_after_ms=max(o.retry_after_ms,max(o.coalesce_hold_until_ms,?2+5000))
+         FROM bot_outbox_busy b WHERE o.id=b.outbox AND o.bot=?1 AND o.state='pending'
+           AND o.cause='outcome' AND o.message IS NULL AND b.reason='working'
+           AND (o.give_up_ms!=max(b.original_deadline_ms,o.created_ms+?3) OR o.retry_after_ms<=?2)",
         params![bot, ctx.now, BUSY_WINDOW_MS],
     )?;
     Ok(())
+}
+
+/// Defers one pending background outbox row (e.g. a steer trigger batch for a different chat or
+/// channel than the owner's active turn) into `bot_outbox_busy` with `reason='working'` and a
+/// 5s retry backoff, extending `give_up_ms` up to `BUSY_WINDOW_MS` so it sits quietly in lane 5
+/// without head-of-line blocking lane-1 matching steers until the active turn ends.
+fn defer_busy_outbox(ctx: &super::Ctx<'_>, bot: &str, outbox_id: i64) -> rusqlite::Result<()> {
+    ctx.db.execute(
+        "INSERT OR IGNORE INTO bot_outbox_busy(outbox,original_deadline_ms,last_live_ms,reason)
+         SELECT id,give_up_ms,?2,'working' FROM bot_outbox
+         WHERE id=?1 AND bot=?3 AND state='pending'
+           AND NOT EXISTS (SELECT 1 FROM bots WHERE id=bot_outbox.bot AND sleeping)",
+        params![outbox_id, ctx.now, bot],
+    )?;
+    ctx.db.execute(
+        "UPDATE bot_outbox_busy SET reason='working',last_live_ms=?2
+         WHERE outbox=?1 AND outbox IN (SELECT id FROM bot_outbox WHERE id=?1 AND bot=?3 AND state='pending')",
+        params![outbox_id, ctx.now, bot],
+    )?;
+    ctx.db.execute(
+        "UPDATE bot_outbox AS o
+         SET give_up_ms=max(b.original_deadline_ms,o.created_ms+?3),
+             retry_after_ms=max(o.retry_after_ms,max(o.coalesce_hold_until_ms,?2+5000))
+         FROM bot_outbox_busy b
+         WHERE o.id=b.outbox AND o.id=?1 AND o.bot=?4 AND o.state='pending'",
+        params![outbox_id, ctx.now, BUSY_WINDOW_MS, bot],
+    )?;
+    Ok(())
+}
+
+/// Whether `bot` has another un-deferred steer trigger batch ready in lane 1 right now.
+fn has_ready_steer_for_bot(
+    db: &rusqlite::Connection,
+    bot: &str,
+    exclude_outbox: i64,
+    at: i64,
+) -> rusqlite::Result<bool> {
+    let steer_o = crate::triggers::steer_batch_sql("o");
+    db.prepare_cached(&format!(
+        "SELECT EXISTS(
+             SELECT 1 FROM bot_outbox o
+             WHERE o.bot=?1 AND o.id!=?2 AND o.state='pending'
+               AND o.cause='outcome' AND o.message IS NULL
+               AND o.give_up_ms>?3 AND o.retry_after_ms<=?3
+               AND ({steer_o})
+               AND NOT EXISTS (SELECT 1 FROM bot_outbox_busy b WHERE b.outbox=o.id AND b.reason!='ready')
+         )"
+    ))?
+    .query_row(params![bot, exclude_outbox, at], |row| row.get(0))
+}
+
+/// Returns true iff the bot's active turn was started by a trigger batch (NOT SwarmHub human
+/// chat, mission, check-in, helper wakeup, or inter-bot exchange) AND every `(trigger_id,
+/// chat_key)` scope in the incoming steer batch `outbox_id` matches a scope of that active turn.
+fn steer_matches_active_turn(
+    db: &rusqlite::Connection,
+    core_id: &str,
+    address: &str,
+    created_ms: u64,
+    launch_key: Option<&str>,
+    outbox_id: i64,
+) -> rusqlite::Result<bool> {
+    let Some(turn_id) =
+        super::turn_guard::active_turn_id(db, core_id, address, created_ms, launch_key)?
+    else {
+        return Ok(false);
+    };
+    let is_human: bool = db
+        .prepare_cached(
+            "SELECT EXISTS(
+                 SELECT 1 FROM journal
+                 WHERE id=?1 AND (task_origin='user' OR detail='steer')
+             )",
+        )?
+        .query_row([turn_id], |row| row.get(0))?;
+    if is_human {
+        return Ok(false);
+    }
+    let active_outbox_ids: Vec<i64> = db
+        .prepare_cached(
+            "SELECT id FROM bot_outbox
+             WHERE task=?1 AND cause='outcome' AND message IS NULL AND mission IS NULL
+             ORDER BY id DESC",
+        )?
+        .query_map([turn_id], |row| row.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    if active_outbox_ids.is_empty() {
+        return Ok(false);
+    }
+    let incoming_scopes = crate::triggers::batch_steer_scopes(db, outbox_id)?;
+    if incoming_scopes.is_empty() {
+        return Ok(false);
+    }
+    let mut active_scopes = BTreeSet::new();
+    for active_outbox in active_outbox_ids {
+        active_scopes.extend(crate::triggers::batch_steer_scopes(db, active_outbox)?);
+    }
+    if active_scopes.is_empty() {
+        return Ok(false);
+    }
+    Ok(incoming_scopes.is_subset(&active_scopes))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -2130,7 +2234,8 @@ pub(super) fn lane_sql(alias: &str) -> String {
     format!(
         "CASE \
             WHEN {alias}.cause='outcome' AND EXISTS (SELECT 1 FROM vault_wakes v WHERE v.outbox={alias}.id) THEN 0 \
-            WHEN {alias}.cause='outcome' AND {alias}.message IS NULL AND ({steer}) THEN 1 \
+            WHEN {alias}.cause='outcome' AND {alias}.message IS NULL AND ({steer}) \
+                 AND NOT EXISTS (SELECT 1 FROM bot_outbox_busy b WHERE b.outbox={alias}.id AND b.reason!='ready') THEN 1 \
             WHEN {alias}.cause='outcome' AND {alias}.message IS NOT NULL THEN 2 \
             WHEN {alias}.cause='message' AND EXISTS (SELECT 1 FROM bot_messages m WHERE m.id={alias}.message AND m.kind='ask') THEN 3 \
             WHEN {alias}.cause='message' AND EXISTS (SELECT 1 FROM bot_messages m WHERE m.id={alias}.message AND m.kind='handoff') THEN 4 \
@@ -3206,7 +3311,34 @@ async fn deliver(w: &Workspace, item: &Waiting) -> Outcome {
     let working = effectively_working(w, &agent).await;
     if item.todo && working { return Outcome::Deferred; }
     if item.trigger_steer && working {
-        return deliver_trigger_steer(w, &hello.core.id, &bot, &agent, launch, item).await;
+        let matches_active = w
+            .history
+            .db()
+            .ok()
+            .and_then(|db| {
+                steer_matches_active_turn(
+                    &db,
+                    &hello.core.id,
+                    &agent.address,
+                    agent.created_ms,
+                    Some(launch),
+                    item.id,
+                )
+                .ok()
+            })
+            .unwrap_or(false);
+        if matches_active {
+            return deliver_trigger_steer(w, &hello.core.id, &bot, &agent, launch, item).await;
+        }
+        let has_other_steer = super::write(&w.history, |ctx| {
+            defer_busy_outbox(ctx, &item.bot, item.id)?;
+            has_ready_steer_for_bot(ctx.db, &item.bot, item.id, ctx.now)
+        })
+        .unwrap_or(false);
+        if has_other_steer {
+            kick();
+        }
+        return Outcome::Deferred;
     }
     if item.background_outcome && working {
         let _ = super::write(&w.history, |ctx| defer_busy(ctx, &item.bot));
@@ -3593,6 +3725,35 @@ async fn deliver_trigger_steer(
     if !effectively_working(w, &current).await {
         return Outcome::Rotated;
     }
+    // Re-check scope after acquiring `_turn` and confirming `current` is still working so a turn
+    // rollover race never steers the wrong chat or channel.
+    let still_matches = w
+        .history
+        .db()
+        .ok()
+        .and_then(|db| {
+            steer_matches_active_turn(
+                &db,
+                core_id,
+                &current.address,
+                current.created_ms,
+                Some(launch),
+                item.id,
+            )
+            .ok()
+        })
+        .unwrap_or(false);
+    if !still_matches {
+        let has_other_steer = super::write(&w.history, |ctx| {
+            defer_busy_outbox(ctx, &item.bot, item.id)?;
+            has_ready_steer_for_bot(ctx.db, &item.bot, item.id, ctx.now)
+        })
+        .unwrap_or(false);
+        if has_other_steer {
+            kick();
+        }
+        return Outcome::Deferred;
+    }
     let reviewed = match crate::bot_agent_settings::delivery(w, &current, Some(core_id), Some(&bot.id)) {
         Ok(role) => role,
         Err(_) => return Outcome::Later,
@@ -3603,11 +3764,28 @@ async fn deliver_trigger_steer(
     else {
         return Outcome::Later;
     };
+    enum SteerClaim {
+        Claimed,
+        NotReady,
+        ScopeMismatch { has_other_steer: bool },
+    }
     let blocked = lane_blocked_sql("bot_outbox", "?3");
-    let claimed = super::write(&w.history, |ctx| {
+    let claim = super::write(&w.history, |ctx| {
         ctx.db.execute("UPDATE journal SET detail='trigger_steer' WHERE id=?1", [record])?;
+        if !steer_matches_active_turn(
+            ctx.db,
+            core_id,
+            &current.address,
+            current.created_ms,
+            Some(launch),
+            item.id,
+        )? {
+            defer_busy_outbox(ctx, &item.bot, item.id)?;
+            let has_other_steer = has_ready_steer_for_bot(ctx.db, &item.bot, item.id, ctx.now)?;
+            return Ok(SteerClaim::ScopeMismatch { has_other_steer });
+        }
         if rules::reconcile_pending(ctx, item.id)? {
-            return Ok(false);
+            return Ok(SteerClaim::NotReady);
         }
         let changed = ctx.db.execute(
             &format!(
@@ -3624,19 +3802,36 @@ async fn deliver_trigger_steer(
             super::coalesce::finalize_row(ctx.db, item.id, ctx.now)?;
             ctx.db.execute("DELETE FROM bot_state WHERE key='section:'||?1", [item.id])?;
             rules::begin_confirmation(ctx, item.id)?;
+            Ok(SteerClaim::Claimed)
+        } else {
+            Ok(SteerClaim::NotReady)
         }
-        Ok(changed == 1)
     })
-    .unwrap_or(false);
-    if !claimed {
-        let _ = w.history.finish(
-            record,
-            DeliveryState::NotSent,
-            Some("The queued steer trigger was no longer ready to send."),
-            None,
-        );
-        // Re-kick in case newer events updated `bot_outbox.text` while we prepared the steer.
-        return Outcome::Rotated;
+    .unwrap_or(SteerClaim::NotReady);
+    match claim {
+        SteerClaim::Claimed => {}
+        SteerClaim::ScopeMismatch { has_other_steer } => {
+            let _ = w.history.finish(
+                record,
+                DeliveryState::NotSent,
+                Some("Active turn switched to a different chat or channel."),
+                None,
+            );
+            if has_other_steer {
+                kick();
+            }
+            return Outcome::Deferred;
+        }
+        SteerClaim::NotReady => {
+            let _ = w.history.finish(
+                record,
+                DeliveryState::NotSent,
+                Some("The queued steer trigger was no longer ready to send."),
+                None,
+            );
+            // Re-kick in case newer events updated `bot_outbox.text` while we prepared the steer.
+            return Outcome::Rotated;
+        }
     }
 
     // No DB locks held across the async steer transport call.
@@ -10837,25 +11032,19 @@ Done — finished background check-in.\n\
     }
 
     #[tokio::test]
-    async fn steer_trigger_steers_working_owner_immediately_without_double_delivery_and_preserves_turn_guard() {
+    async fn steer_trigger_same_chat_steers_mid_turn_twice_without_double_delivery_and_preserves_turn_guard() {
         let (scratch, history) = testing::journal(&["Jarvis", "Comms"]);
         let bot = testing::bot(&history, "Comms");
         let launch_key = testing::session(&history, "Comms", "t1");
         let now_ms = crate::history::now();
-        {
-            let db = history.db().unwrap();
-            db.execute(
-                "INSERT INTO journal(core_id,address,created_ms,agent,kind,state,text,at_ms,task_origin)
-                 VALUES('core','t1',42,?1,'task','sent','Human working turn',?2,'user')",
-                params![&bot.agent_name, now_ms - 10_000],
-            )
-            .unwrap();
-            db.execute(
+        history
+            .db()
+            .unwrap()
+            .execute(
                 "UPDATE bots SET noted_launch=?1 WHERE id=?2",
                 params![&launch_key, &bot.id],
             )
             .unwrap();
-        }
         let terminals = std::sync::Arc::new(std::sync::Mutex::new(vec![serde_json::json!({
             "address": "t1",
             "name": bot.agent_name,
@@ -10863,9 +11052,9 @@ Done — finished background check-in.\n\
             "created_ms": 42,
             "turn": 1,
             "template": "fixture",
-            "status": {"state": "working"},
+            "status": {"state": "idle"},
             "labels": {"swarmhub.workspace": "agent", "swarmhub.launch": &launch_key},
-            "test_screen": "Working on user task...\n"
+            "test_screen": ">\n"
         })]));
         let killed = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let sends = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -10873,11 +11062,10 @@ Done — finished background check-in.\n\
         let server = spawn_mock_error_core(socket.clone(), terminals.clone(), killed, sends.clone());
         let w = test_workspace(&history, socket);
 
-        // Create a config-level steer trigger and fire an event with `quiet: true` while Comms is working.
         let (trigger, _) = crate::triggers::create(
             &history.db().unwrap(),
             &crate::triggers::CreateTrigger {
-                name: "WhatsApp Comms".into(),
+                name: "WhatsApp #31".into(),
                 owner_bot: "Comms".into(),
                 source_kind: "webhook".into(),
                 config_json: r#"{"steer":true}"#.into(),
@@ -10892,9 +11080,42 @@ Done — finished background check-in.\n\
         )
         .unwrap()
         .unwrap();
-        // Also queue an older non-steer background outcome in lane 5 to prove the steer trigger
-        // in lane 1 is NOT head-of-line blocked by a waiting background outcome!
-        let older_bg = testing::at(&history, now_ms, &Settings::default(), |ctx| {
+
+        // Start the active turn from a WA event on chatA while idle.
+        testing::at(&history, now_ms + 1, &Settings::default(), |ctx| {
+            crate::triggers::fire_event(
+                ctx,
+                trigger.id,
+                "wa-a-init",
+                "normal",
+                "WhatsApp chatA initial message",
+                &serde_json::json!({"chatId": "120363431537039611@g.us", "quiet": true}),
+            )
+        })
+        .unwrap();
+        let init_ready = ready_outbox_at(&history.db().unwrap(), now_ms + 2);
+        assert_eq!(init_ready.len(), 1);
+        assert!(matches!(deliver(&w, &init_ready[0]).await, Outcome::Typed));
+        assert_eq!(sends.lock().unwrap().len(), 1);
+        let active_turn = crate::bots::turn_guard::active_turn_id(
+            &history.db().unwrap(),
+            "core",
+            "t1",
+            42,
+            Some(&launch_key),
+        )
+        .unwrap()
+        .expect("initial WA turn recorded in journal");
+
+        // Owner is now actively working on chatA.
+        {
+            let mut list = terminals.lock().unwrap();
+            list[0]["status"] = serde_json::json!({"state": "working"});
+            list[0]["test_screen"] = serde_json::json!("Working on chatA...\n");
+        }
+
+        // Queue an older non-steer background outcome in lane 5 to prove lane-1 matching steer is not HOL-blocked.
+        let older_bg = testing::at(&history, now_ms + 3, &Settings::default(), |ctx| {
             rules::post(
                 ctx,
                 rules::Post {
@@ -10905,41 +11126,39 @@ Done — finished background check-in.\n\
                 },
             )
         });
-        let (ev_id, dispatched) = testing::at(&history, now_ms + 1, &Settings::default(), |ctx| {
+        let (ev_1, dispatched_1) = testing::at(&history, now_ms + 4, &Settings::default(), |ctx| {
             crate::triggers::fire_event(
                 ctx,
                 trigger.id,
-                "wa-msg-1",
+                "wa-a-steer-1",
                 "normal",
-                "WhatsApp from Konrad: call me now",
-                &serde_json::json!({"quiet": true, "from": "Konrad"}),
+                "WhatsApp chatA follow-up 1",
+                &serde_json::json!({"chatId": "  120363431537039611@G.US ", "quiet": true}),
             )
         })
         .unwrap();
-        assert!(dispatched);
+        assert!(dispatched_1);
 
-        // `defer_busy` must defer the older non-steer background outcome, NOT the steer trigger batch!
-        testing::at(&history, now_ms + 2, &Settings::default(), |ctx| {
+        // `defer_busy` must defer the older non-steer background outcome, NOT the fresh steer batch.
+        testing::at(&history, now_ms + 5, &Settings::default(), |ctx| {
             defer_busy(ctx, &bot.id)
         });
-        let ready = ready_outbox_at(&history.db().unwrap(), now_ms + 2);
-        assert_eq!(ready.len(), 1, "only steer trigger batch is ready while working");
+        let ready = ready_outbox_at(&history.db().unwrap(), now_ms + 5);
+        assert_eq!(ready.len(), 1, "only matching steer batch is ready while working");
         assert!(ready[0].trigger_steer);
         assert_ne!(ready[0].id, older_bg);
 
-        // Deliver while working -> must immediately steer via `send_if_working` (`if: "working"`).
-        let outcome = deliver(&w, &ready[0]).await;
-        assert!(matches!(outcome, Outcome::Typed), "expected Outcome::Typed, got {outcome:?}");
+        // First mid-turn steer on same chatId succeeds via `send_if_working`.
+        let out1 = deliver(&w, &ready[0]).await;
+        assert!(matches!(out1, Outcome::Typed), "expected Outcome::Typed, got {out1:?}");
         {
             let calls = sends.lock().unwrap();
-            assert_eq!(calls.len(), 1);
-            assert_eq!(calls[0]["if"], "working");
-            let text = calls[0]["text"].as_str().unwrap();
+            assert_eq!(calls.len(), 2);
+            assert_eq!(calls[1]["if"], "working");
+            let text = calls[1]["text"].as_str().unwrap();
             assert!(text.contains("URGENT STEER"), "{text}");
-            assert!(text.contains("WhatsApp from Konrad: call me now"), "{text}");
+            assert!(text.contains("WhatsApp chatA follow-up 1"), "{text}");
         }
-
-        // Verify outbox state, delivery_receipt, trigger_event_batches.delivered_ms, and turn_guard invariant!
         {
             let db = history.db().unwrap();
             let (state, receipt): (String, Option<String>) = db
@@ -10954,13 +11173,17 @@ Done — finished background check-in.\n\
             let delivered_ms: Option<i64> = db
                 .query_row(
                     "SELECT delivered_ms FROM trigger_event_batches WHERE event=?1",
-                    [ev_id],
+                    [ev_1],
                     |r| r.get(0),
                 )
                 .unwrap();
-            assert!(delivered_ms.is_some(), "batch_typed must record delivered_ms");
-            // turn_guard must STILL see the underlying Human turn, NOT downgrade it to HelperWakeup!
-            let (_, _, kind) = crate::bots::turn_guard::active_turn_kind(
+            assert!(delivered_ms.is_some());
+            // turn_guard must STILL see the original active turn ID and HelperWakeup kind!
+            assert_eq!(
+                crate::bots::turn_guard::active_turn_id(&db, "core", "t1", 42, Some(&launch_key)).unwrap(),
+                Some(active_turn)
+            );
+            let (turn_id, _, kind) = crate::bots::turn_guard::active_turn_kind(
                 &db,
                 "core",
                 "t1",
@@ -10968,17 +11191,454 @@ Done — finished background check-in.\n\
                 Some(&launch_key),
             )
             .unwrap();
-            assert_eq!(kind, crate::bots::turn_guard::ActiveTurnKind::Human);
+            assert_eq!(turn_id, active_turn);
+            assert_eq!(kind, crate::bots::turn_guard::ActiveTurnKind::HelperWakeup);
         }
 
-        // Owner later transitions to idle: steer event MUST NOT be double-delivered!
+        // Second mid-turn steer on the SAME chatId (using `chat_jid`) must ALSO steer mid-turn!
+        let (ev_2, dispatched_2) = testing::at(&history, now_ms + 6, &Settings::default(), |ctx| {
+            crate::triggers::fire_event(
+                ctx,
+                trigger.id,
+                "wa-a-steer-2",
+                "normal",
+                "WhatsApp chatA follow-up 2",
+                &serde_json::json!({"chat_jid": "120363431537039611@g.us", "quiet": true}),
+            )
+        })
+        .unwrap();
+        assert!(dispatched_2);
+        let ready2 = ready_outbox_at(&history.db().unwrap(), now_ms + 7);
+        assert_eq!(ready2.len(), 1);
+        assert!(matches!(deliver(&w, &ready2[0]).await, Outcome::Typed));
+        {
+            let calls = sends.lock().unwrap();
+            assert_eq!(calls.len(), 3);
+            assert_eq!(calls[2]["if"], "working");
+            assert!(calls[2]["text"].as_str().unwrap().contains("WhatsApp chatA follow-up 2"));
+        }
+        let delivered_2: Option<i64> = history
+            .db()
+            .unwrap()
+            .query_row(
+                "SELECT delivered_ms FROM trigger_event_batches WHERE event=?1",
+                [ev_2],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(delivered_2.is_some());
+
+        // Owner transitions to idle: neither already-steered batch may double-deliver!
         terminals.lock().unwrap()[0]["status"] = serde_json::json!({"state": "idle"});
         let remaining = ready_outbox_at(&history.db().unwrap(), now_ms + 10_000);
         assert!(
-            remaining.iter().all(|r| r.id != ready[0].id),
-            "already-steered batch must never re-enter ready_outbox when idle"
+            remaining.iter().all(|r| r.id != ready[0].id && r.id != ready2[0].id),
+            "already-steered batches must never re-enter ready_outbox when idle"
         );
+        assert_eq!(sends.lock().unwrap().len(), 3);
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn steer_trigger_different_chat_queues_without_hol_blocking_same_chat_and_delivers_on_idle() {
+        let (scratch, history) = testing::journal(&["Jarvis", "Comms"]);
+        let bot = testing::bot(&history, "Comms");
+        let launch_key = testing::session(&history, "Comms", "t4");
+        let now_ms = crate::history::now();
+        history
+            .db()
+            .unwrap()
+            .execute(
+                "UPDATE bots SET noted_launch=?1 WHERE id=?2",
+                params![&launch_key, &bot.id],
+            )
+            .unwrap();
+        let terminals = std::sync::Arc::new(std::sync::Mutex::new(vec![serde_json::json!({
+            "address": "t4",
+            "name": bot.agent_name,
+            "state": "live",
+            "created_ms": 42,
+            "turn": 1,
+            "template": "fixture",
+            "status": {"state": "idle"},
+            "labels": {"swarmhub.workspace": "agent", "swarmhub.launch": &launch_key},
+            "test_screen": ">\n"
+        })]));
+        let killed = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sends = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let socket = scratch.path().join("core-steer-diff-chat.sock");
+        let server = spawn_mock_error_core(socket.clone(), terminals.clone(), killed, sends.clone());
+        let w = test_workspace(&history, socket);
+
+        let (trigger, _) = crate::triggers::create(
+            &history.db().unwrap(),
+            &crate::triggers::CreateTrigger {
+                name: "WhatsApp #34".into(),
+                owner_bot: "Comms".into(),
+                source_kind: "webhook".into(),
+                config_json: r#"{"steer":true}"#.into(),
+                remediation_scope: None,
+                poll_interval_secs: None,
+                cooldown_secs: Some(0),
+                max_consecutive_failures: None,
+                daily_action_cap: None,
+                webhook_secret: None,
+            },
+            now_ms,
+        )
+        .unwrap()
+        .unwrap();
+
+        // Start active turn on chatA (`120363431537039611@g.us`).
+        testing::at(&history, now_ms + 1, &Settings::default(), |ctx| {
+            crate::triggers::fire_event(
+                ctx,
+                trigger.id,
+                "wa-a-start",
+                "normal",
+                "chatA turn start",
+                &serde_json::json!({"chatId": "120363431537039611@g.us", "quiet": true}),
+            )
+        })
+        .unwrap();
+        let init = ready_outbox_at(&history.db().unwrap(), now_ms + 2);
+        assert!(matches!(deliver(&w, &init[0]).await, Outcome::Typed));
         assert_eq!(sends.lock().unwrap().len(), 1);
+        {
+            let mut list = terminals.lock().unwrap();
+            list[0]["status"] = serde_json::json!({"state": "working"});
+            list[0]["test_screen"] = serde_json::json!("Working on chatA...\n");
+        }
+
+        // Incoming message on DIFFERENT chatB (`82863693271116@lid`) with `quiet: true`:
+        // must bypass quiet period, NOT steer mid-turn, and queue in `bot_outbox_busy` (`reason='working'`).
+        let (ev_b, _) = testing::at(&history, now_ms + 3, &Settings::default(), |ctx| {
+            crate::triggers::fire_event(
+                ctx,
+                trigger.id,
+                "wa-b-1",
+                "normal",
+                "chatB message while chatA active",
+                &serde_json::json!({"chat_jid": "82863693271116@lid", "quiet": true}),
+            )
+        })
+        .unwrap();
+        assert!(!crate::triggers::is_held(&history.db().unwrap(), ev_b).unwrap());
+        let ready_b = ready_outbox_at(&history.db().unwrap(), now_ms + 4);
+        assert_eq!(ready_b.len(), 1);
+        let batch_b = ready_b[0].id;
+        assert!(matches!(deliver(&w, &ready_b[0]).await, Outcome::Deferred));
+        assert_eq!(sends.lock().unwrap().len(), 1, "different chatId must NOT steer mid-turn");
+        {
+            let db = history.db().unwrap();
+            let reason: String = db
+                .query_row("SELECT reason FROM bot_outbox_busy WHERE outbox=?1", [batch_b], |r| r.get(0))
+                .unwrap();
+            assert_eq!(reason, "working");
+        }
+        // `defer_busy` must preserve `bot_outbox_busy.reason='working'` on deferred chatB (zero busy loop).
+        testing::at(&history, now_ms + 5, &Settings::default(), |ctx| {
+            defer_busy(ctx, &bot.id)
+        });
+        assert!(
+            ready_outbox_at(&history.db().unwrap(), now_ms + 5).is_empty(),
+            "deferred chatB must stay quietly deferred while chatA is working"
+        );
+
+        // Now a follow-up on chatA arrives while chatB is deferred:
+        // must get a SEPARATE batch (no cross-chat leak) and must NOT be HOL-blocked by chatB!
+        testing::at(&history, now_ms + 6, &Settings::default(), |ctx| {
+            crate::triggers::fire_event(
+                ctx,
+                trigger.id,
+                "wa-a-followup",
+                "normal",
+                "chatA urgent follow-up",
+                &serde_json::json!({"chatId": "120363431537039611@g.us", "quiet": true}),
+            )
+        })
+        .unwrap();
+        let ready_a = ready_outbox_at(&history.db().unwrap(), now_ms + 7);
+        assert_eq!(ready_a.len(), 1, "chatA must not be HOL-blocked by deferred chatB");
+        assert_ne!(ready_a[0].id, batch_b);
+        assert!(matches!(deliver(&w, &ready_a[0]).await, Outcome::Typed));
+        {
+            let calls = sends.lock().unwrap();
+            assert_eq!(calls.len(), 2);
+            assert_eq!(calls[1]["if"], "working");
+            let text = calls[1]["text"].as_str().unwrap();
+            assert!(text.contains("chatA urgent follow-up"), "{text}");
+            assert!(!text.contains("chatB message"), "chatB must NEVER leak into chatA steer: {text}");
+        }
+
+        // chatA turn finishes -> `observe_turns` sees Turn::Ready -> `ready_after_busy` wakes chatB immediately!
+        {
+            let mut list = terminals.lock().unwrap();
+            list[0]["status"] = serde_json::json!({"state": "idle"});
+            list[0]["test_screen"] = serde_json::json!(">\n");
+        }
+        let mut subs = BTreeMap::new();
+        observe_turns(&w, &mut subs).await.unwrap();
+        let ready_after = ready_outbox(&history.db().unwrap());
+        assert_eq!(ready_after.len(), 1);
+        assert_eq!(ready_after[0].id, batch_b);
+        assert!(matches!(deliver(&w, &ready_after[0]).await, Outcome::Typed));
+        {
+            let calls = sends.lock().unwrap();
+            assert_eq!(calls.len(), 3);
+            assert!(calls[2].get("if").is_none(), "idle delivery of queued chatB uses normal send");
+            assert!(calls[2]["text"].as_str().unwrap().contains("chatB message while chatA active"));
+        }
+
+        // Now chatB is the active working turn -> a follow-up on chatB steers mid-turn!
+        {
+            let mut list = terminals.lock().unwrap();
+            list[0]["status"] = serde_json::json!({"state": "working"});
+            list[0]["test_screen"] = serde_json::json!("Working on chatB...\n");
+        }
+        testing::at(&history, now_ms + 20, &Settings::default(), |ctx| {
+            crate::triggers::fire_event(
+                ctx,
+                trigger.id,
+                "wa-b-2",
+                "normal",
+                "chatB second message",
+                &serde_json::json!({"chat_jid": "82863693271116@LID", "quiet": true}),
+            )
+        })
+        .unwrap();
+        let ready_b2 = ready_outbox_at(&history.db().unwrap(), now_ms + 21);
+        assert_eq!(ready_b2.len(), 1);
+        assert!(matches!(deliver(&w, &ready_b2[0]).await, Outcome::Typed));
+        {
+            let calls = sends.lock().unwrap();
+            assert_eq!(calls.len(), 4);
+            assert_eq!(calls[3]["if"], "working");
+            assert!(calls[3]["text"].as_str().unwrap().contains("chatB second message"));
+        }
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn steer_trigger_different_channel_human_checkin_helper_mission_and_other_trigger_queue_until_idle() {
+        let (scratch, history) = testing::journal(&["Jarvis", "Comms"]);
+        let bot = testing::bot(&history, "Comms");
+        let launch_key = testing::session(&history, "Comms", "t5");
+        let now_ms = crate::history::now();
+        {
+            let db = history.db().unwrap();
+            // Active SwarmHub direct human chat turn (`task_origin='user'`).
+            db.execute(
+                "INSERT INTO journal(core_id,address,created_ms,agent,kind,state,text,at_ms,task_origin)
+                 VALUES('core','t5',42,?1,'task','sent','Direct human SwarmHub message',?2,'user')",
+                params![&bot.agent_name, now_ms - 5_000],
+            )
+            .unwrap();
+            db.execute(
+                "UPDATE bots SET noted_launch=?1 WHERE id=?2",
+                params![&launch_key, &bot.id],
+            )
+            .unwrap();
+        }
+        let terminals = std::sync::Arc::new(std::sync::Mutex::new(vec![serde_json::json!({
+            "address": "t5",
+            "name": bot.agent_name,
+            "state": "live",
+            "created_ms": 42,
+            "turn": 1,
+            "template": "fixture",
+            "status": {"state": "working"},
+            "labels": {"swarmhub.workspace": "agent", "swarmhub.launch": &launch_key},
+            "test_screen": "Working on SwarmHub human chat...\n"
+        })]));
+        let killed = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sends = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let socket = scratch.path().join("core-steer-diff-channel.sock");
+        let server = spawn_mock_error_core(socket.clone(), terminals.clone(), killed, sends.clone());
+        let w = test_workspace(&history, socket);
+
+        let (wa_trigger, _) = crate::triggers::create(
+            &history.db().unwrap(),
+            &crate::triggers::CreateTrigger {
+                name: "WA #36".into(),
+                owner_bot: "Comms".into(),
+                source_kind: "webhook".into(),
+                config_json: r#"{"steer":true}"#.into(),
+                remediation_scope: None,
+                poll_interval_secs: None,
+                cooldown_secs: Some(0),
+                max_consecutive_failures: None,
+                daily_action_cap: None,
+                webhook_secret: None,
+            },
+            now_ms,
+        )
+        .unwrap()
+        .unwrap();
+
+        // WA steer event with `quiet: true` arrives during active SwarmHub human turn:
+        // must bypass quiet period, QUEUE behind human turn (0 steers), and deliver when idle!
+        let (ev_id, _) = testing::at(&history, now_ms + 1, &Settings::default(), |ctx| {
+            crate::triggers::fire_event(
+                ctx,
+                wa_trigger.id,
+                "wa-during-human",
+                "normal",
+                "WA message during human SwarmHub turn",
+                &serde_json::json!({"chatId": "2646085754923@lid", "quiet": true}),
+            )
+        })
+        .unwrap();
+        assert!(!crate::triggers::is_held(&history.db().unwrap(), ev_id).unwrap());
+        let ready = ready_outbox_at(&history.db().unwrap(), now_ms + 2);
+        assert_eq!(ready.len(), 1);
+        let wa_outbox = ready[0].id;
+        assert!(matches!(deliver(&w, &ready[0]).await, Outcome::Deferred));
+        assert!(sends.lock().unwrap().is_empty(), "human SwarmHub turn must NOT be steered by WA trigger");
+        let busy_reason: String = history
+            .db()
+            .unwrap()
+            .query_row("SELECT reason FROM bot_outbox_busy WHERE outbox=?1", [wa_outbox], |r| r.get(0))
+            .unwrap();
+        assert_eq!(busy_reason, "working");
+
+        // Human turn finishes -> observe_turns releases busy hold -> WA trigger delivers immediately!
+        {
+            let mut list = terminals.lock().unwrap();
+            list[0]["status"] = serde_json::json!({"state": "idle"});
+            list[0]["test_screen"] = serde_json::json!(">\n");
+        }
+        let mut subs = BTreeMap::new();
+        observe_turns(&w, &mut subs).await.unwrap();
+        let ready_idle = ready_outbox(&history.db().unwrap());
+        assert_eq!(ready_idle.len(), 1);
+        assert_eq!(ready_idle[0].id, wa_outbox);
+        assert!(matches!(deliver(&w, &ready_idle[0]).await, Outcome::Typed));
+        assert_eq!(sends.lock().unwrap().len(), 1);
+        assert!(sends.lock().unwrap()[0].get("if").is_none());
+
+        // Directly verify `steer_matches_active_turn` across check-in, helper, mission, different trigger,
+        // and no-chatId vs chatId scope combinations.
+        let (other_trigger, _) = crate::triggers::create(
+            &history.db().unwrap(),
+            &crate::triggers::CreateTrigger {
+                name: "WA Other".into(),
+                owner_bot: "Comms".into(),
+                source_kind: "webhook".into(),
+                config_json: r#"{"steer":true}"#.into(),
+                remediation_scope: None,
+                poll_interval_secs: None,
+                cooldown_secs: Some(0),
+                max_consecutive_failures: None,
+                daily_action_cap: None,
+                webhook_secret: None,
+            },
+            now_ms + 10,
+        )
+        .unwrap()
+        .unwrap();
+        // Prepare incoming batches on `wa_trigger`: one with chatId, one without chatId.
+        let (inc_with_chat_ev, _) = testing::at(&history, now_ms + 11, &Settings::default(), |ctx| {
+            crate::triggers::fire_event(
+                ctx,
+                wa_trigger.id,
+                "inc-chat",
+                "normal",
+                "Incoming with chatId",
+                &serde_json::json!({"chatId": "2646085754923@lid"}),
+            )
+        })
+        .unwrap();
+        let (inc_no_chat_ev, _) = testing::at(&history, now_ms + 12, &Settings::default(), |ctx| {
+            crate::triggers::fire_event(
+                ctx,
+                wa_trigger.id,
+                "inc-no-chat",
+                "normal",
+                "Incoming without chatId",
+                &serde_json::json!({}),
+            )
+        })
+        .unwrap();
+        let db = history.db().unwrap();
+        let batch_of = |ev: i64| -> i64 {
+            db.query_row("SELECT batch FROM trigger_event_batches WHERE event=?1", [ev], |r| r.get(0))
+                .unwrap()
+        };
+        let inc_with_chat = batch_of(inc_with_chat_ev);
+        let inc_no_chat = batch_of(inc_no_chat_ev);
+
+        // Active turn is `wa_outbox` (wa_trigger + 2646085754923@lid):
+        assert!(steer_matches_active_turn(&db, "core", "t5", 42, Some(&launch_key), inc_with_chat).unwrap());
+        assert!(!steer_matches_active_turn(&db, "core", "t5", 42, Some(&launch_key), inc_no_chat).unwrap());
+
+        // Helper closure to advance latest active turn to a new journal task linked to an outbox row.
+        let set_active = |cause: &str, mission: Option<i64>, text: &str| -> i64 {
+            let task_id: i64 = db
+                .query_row(
+                    "INSERT INTO journal(core_id,address,created_ms,agent,kind,state,text,at_ms)
+                     VALUES('core','t5',42,?1,'task','sent',?2,?3) RETURNING id",
+                    params![&bot.agent_name, text, now_ms + 50],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            db.query_row(
+                "INSERT INTO bot_outbox(bot,cause,text,state,task,mission,created_ms,give_up_ms)
+                 VALUES(?1,?2,?3,'typed',?4,?5,?6,?7) RETURNING id",
+                params![&bot.id, cause, text, task_id, mission, now_ms + 50, now_ms + 600_000],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+
+        // Check-in turn -> NO MATCH.
+        set_active("checkin", None, "Scheduled check-in");
+        assert!(!steer_matches_active_turn(&db, "core", "t5", 42, Some(&launch_key), inc_with_chat).unwrap());
+
+        // Helper wakeup turn (outcome without trigger_event_batches) -> NO MATCH.
+        set_active("outcome", None, "Helper result");
+        assert!(!steer_matches_active_turn(&db, "core", "t5", 42, Some(&launch_key), inc_with_chat).unwrap());
+
+        // Mission turn -> NO MATCH.
+        set_active("outcome", Some(99), "Mission wake");
+        assert!(!steer_matches_active_turn(&db, "core", "t5", 42, Some(&launch_key), inc_with_chat).unwrap());
+
+        // Different trigger with the SAME chatId -> NO MATCH.
+        let other_outbox = set_active("outcome", None, "Other trigger wake");
+        let other_ev: i64 = db
+            .query_row(
+                "INSERT INTO trigger_events(trigger_id,dedupe_key,severity,summary,payload_json,state,created_ms,updated_ms)
+                 VALUES(?1,'other-1','normal','other',?2,'dispatched',?3,?3) RETURNING id",
+                params![other_trigger.id, r#"{"chatId":"2646085754923@lid"}"#, now_ms + 60],
+                |r| r.get(0),
+            )
+            .unwrap();
+        db.execute(
+            "INSERT INTO trigger_event_batches(event,batch,delivered_ms) VALUES(?1,?2,?3)",
+            params![other_ev, other_outbox, now_ms + 60],
+        )
+        .unwrap();
+        assert!(!steer_matches_active_turn(&db, "core", "t5", 42, Some(&launch_key), inc_with_chat).unwrap());
+
+        // Same trigger with NO chatId on both active turn and incoming -> MATCH (and incoming WITH chatId -> NO MATCH).
+        let no_chat_active = set_active("outcome", None, "Same trigger no chatId");
+        let no_chat_ev: i64 = db
+            .query_row(
+                "INSERT INTO trigger_events(trigger_id,dedupe_key,severity,summary,payload_json,state,created_ms,updated_ms)
+                 VALUES(?1,'same-no-chat','normal','same',?2,'dispatched',?3,?3) RETURNING id",
+                params![wa_trigger.id, "{}", now_ms + 70],
+                |r| r.get(0),
+            )
+            .unwrap();
+        db.execute(
+            "INSERT INTO trigger_event_batches(event,batch,delivered_ms) VALUES(?1,?2,?3)",
+            params![no_chat_ev, no_chat_active, now_ms + 70],
+        )
+        .unwrap();
+        assert!(steer_matches_active_turn(&db, "core", "t5", 42, Some(&launch_key), inc_no_chat).unwrap());
+        assert!(!steer_matches_active_turn(&db, "core", "t5", 42, Some(&launch_key), inc_with_chat).unwrap());
 
         server.abort();
     }
@@ -10989,22 +11649,14 @@ Done — finished background check-in.\n\
         let bot = testing::bot(&history, "Comms");
         let launch_key = testing::session(&history, "Comms", "t2");
         let now_ms = crate::history::now();
-        {
-            let db = history.db().unwrap();
-            db.execute(
-                "INSERT INTO journal(core_id,address,created_ms,agent,kind,state,text,at_ms,task_origin)
-                 VALUES('core','t2',42,?1,'task','sent','Working turn',?2,'user')",
-                params![&bot.agent_name, now_ms - 5_000],
-            )
-            .unwrap();
-            db.execute(
+        history
+            .db()
+            .unwrap()
+            .execute(
                 "UPDATE bots SET noted_launch=?1 WHERE id=?2",
                 params![&launch_key, &bot.id],
             )
             .unwrap();
-        }
-        // Start as `working` AND refuse the `if:"working"` send with `status_mismatch` to simulate
-        // the exact race where the agent finished its turn right as `send_if_working` arrived.
         let terminals = std::sync::Arc::new(std::sync::Mutex::new(vec![serde_json::json!({
             "address": "t2",
             "name": bot.agent_name,
@@ -11012,10 +11664,10 @@ Done — finished background check-in.\n\
             "created_ms": 42,
             "turn": 1,
             "template": "fixture",
-            "status": {"state": "working"},
+            "status": {"state": "idle"},
             "labels": {"swarmhub.workspace": "agent", "swarmhub.launch": &launch_key},
-            "test_screen": "Working...\n",
-            "test_refuse_send": true
+            "test_screen": ">\n",
+            "test_refuse_send": false
         })]));
         let killed = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let sends = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -11023,7 +11675,7 @@ Done — finished background check-in.\n\
         let server = spawn_mock_error_core(socket.clone(), terminals.clone(), killed, sends.clone());
         let w = test_workspace(&history, socket);
 
-        // Use a plain trigger + payload-level `"steer": true` to also exercise payload-steer delivery.
+        // Plain trigger + payload-level `"steer": true` on the same `chatId`.
         let (trigger, _) = crate::triggers::create(
             &history.db().unwrap(),
             &crate::triggers::CreateTrigger {
@@ -11042,6 +11694,32 @@ Done — finished background check-in.\n\
         )
         .unwrap()
         .unwrap();
+
+        // Start active turn on `chatId: "race@g.us"` while idle.
+        testing::at(&history, now_ms, &Settings::default(), |ctx| {
+            crate::triggers::fire_event(
+                ctx,
+                trigger.id,
+                "wa-race-init",
+                "normal",
+                "Initial race turn",
+                &serde_json::json!({"chatId": "race@g.us", "steer": true}),
+            )
+        })
+        .unwrap();
+        let init = ready_outbox_at(&history.db().unwrap(), now_ms);
+        assert!(matches!(deliver(&w, &init[0]).await, Outcome::Typed));
+        assert_eq!(sends.lock().unwrap().len(), 1);
+
+        // Now mark terminal as `working` AND refuse `if:"working"` with `status_mismatch` to simulate
+        // the exact race where the agent finished its turn right as `send_if_working` arrived.
+        {
+            let mut list = terminals.lock().unwrap();
+            list[0]["status"] = serde_json::json!({"state": "working"});
+            list[0]["test_screen"] = serde_json::json!("Working...\n");
+            list[0]["test_refuse_send"] = serde_json::json!(true);
+        }
+
         let (ev_id, dispatched) = testing::at(&history, now_ms + 1, &Settings::default(), |ctx| {
             crate::triggers::fire_event(
                 ctx,
@@ -11049,7 +11727,7 @@ Done — finished background check-in.\n\
                 "wa-race-1",
                 "normal",
                 "Payload steer race test",
-                &serde_json::json!({"quiet": true, "steer": true}),
+                &serde_json::json!({"chatId": "race@g.us", "quiet": true, "steer": true}),
             )
         })
         .unwrap();
@@ -11062,7 +11740,7 @@ Done — finished background check-in.\n\
         // Attempt 1: `send_if_working` gets `status_mismatch`. Outbox must return to `pending` (NOT typed, NOT lost).
         let first = deliver(&w, &ready[0]).await;
         assert!(matches!(first, Outcome::Deferred | Outcome::Rotated), "expected Deferred/Rotated, got {first:?}");
-        assert!(sends.lock().unwrap().is_empty());
+        assert_eq!(sends.lock().unwrap().len(), 1);
         {
             let db = history.db().unwrap();
             let (state, receipt): (String, Option<String>) = db
@@ -11103,9 +11781,9 @@ Done — finished background check-in.\n\
         assert!(matches!(second, Outcome::Typed));
         {
             let calls = sends.lock().unwrap();
-            assert_eq!(calls.len(), 1, "delivered exactly once on idle fallback");
-            assert!(calls[0].get("if").is_none(), "normal idle send without if:working");
-            assert!(calls[0]["text"].as_str().unwrap().contains("Payload steer race test"));
+            assert_eq!(calls.len(), 2, "delivered exactly once on idle fallback");
+            assert!(calls[1].get("if").is_none(), "normal idle send without if:working");
+            assert!(calls[1]["text"].as_str().unwrap().contains("Payload steer race test"));
         }
         let delivered_ms: Option<i64> = history
             .db()
@@ -11127,20 +11805,14 @@ Done — finished background check-in.\n\
         let bot = testing::bot(&history, "Comms");
         let launch_key = testing::session(&history, "Comms", "t3");
         let now_ms = crate::history::now();
-        {
-            let db = history.db().unwrap();
-            db.execute(
-                "INSERT INTO journal(core_id,address,created_ms,agent,kind,state,text,at_ms,task_origin)
-                 VALUES('core','t3',42,?1,'task','sent','Prior turn',?2,'user')",
-                params![&bot.agent_name, now_ms - 5_000],
-            )
-            .unwrap();
-            db.execute(
+        history
+            .db()
+            .unwrap()
+            .execute(
                 "UPDATE bots SET noted_launch=?1 WHERE id=?2",
                 params![&launch_key, &bot.id],
             )
             .unwrap();
-        }
         let terminals = std::sync::Arc::new(std::sync::Mutex::new(vec![serde_json::json!({
             "address": "t3",
             "name": bot.agent_name,
@@ -11158,7 +11830,7 @@ Done — finished background check-in.\n\
         let server = spawn_mock_error_core(socket.clone(), terminals.clone(), killed, sends.clone());
         let w = test_workspace(&history, socket);
 
-        // (e) Idle owner wakes immediately for steer trigger (even with `quiet: true`).
+        // (1) Idle owner wakes immediately for steer trigger (even with `quiet: true`).
         let (steer_t, _) = crate::triggers::create(
             &history.db().unwrap(),
             &crate::triggers::CreateTrigger {
@@ -11184,7 +11856,7 @@ Done — finished background check-in.\n\
                 "wa-idle-1",
                 "normal",
                 "Idle WA message",
-                &serde_json::json!({"quiet": true}),
+                &serde_json::json!({"chatId": "idle@g.us", "quiet": true}),
             )
         });
         let ready = ready_outbox_at(&history.db().unwrap(), now_ms + 2);
@@ -11194,7 +11866,7 @@ Done — finished background check-in.\n\
         assert_eq!(sends.lock().unwrap().len(), 1);
         assert!(sends.lock().unwrap()[0]["text"].as_str().unwrap().contains("Idle WA message"));
 
-        // (f) Non-steer trigger queues behind an actively working turn instead of steering!
+        // (7) Non-steer trigger queues behind an actively working turn instead of steering!
         {
             let mut list = terminals.lock().unwrap();
             list[0]["status"] = serde_json::json!({"state": "working"});
@@ -11225,7 +11897,7 @@ Done — finished background check-in.\n\
                 "normal-working-1",
                 "normal",
                 "Normal trigger while working",
-                &serde_json::json!({}),
+                &serde_json::json!({"chatId": "idle@g.us"}),
             )
         });
         let ready_norm = ready_outbox_at(&history.db().unwrap(), now_ms + 12);
