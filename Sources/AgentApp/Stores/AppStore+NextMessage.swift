@@ -372,8 +372,11 @@ extension AppStore {
         turns.inFlightSteers.insert(user.id)
         defer { turns.inFlightSteers.remove(user.id) }
         let outcome: String
+        let serverID = herdrServer(for: bot).id
         do {
-            try await client.steerCurrentTurn(of: agent, core: core, text: user.modelText.trimmingCharacters(in: .whitespacesAndNewlines), files: files)
+            if let task = try await client.steerCurrentTurn(of: agent, core: core, text: user.modelText.trimmingCharacters(in: .whitespacesAndNewlines), files: files) {
+                user.confirmWorkspaceTask(task, server: serverID)
+            }
             outcome = "server"
         } catch where steerDeliveryIsUncertain(error) {
             outcome = "uncertain"

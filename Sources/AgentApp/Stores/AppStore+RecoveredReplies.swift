@@ -303,23 +303,76 @@ extension AppStore {
                                                replyToExcerpt: reply.replyToExcerpt, serverID: serverID, in: conversation.messages)
             }
             conversation.messages.remove(at: index)
-            Self.repositionReplyAfterCoveredSteers(saved, replyID: reply.id, serverID: serverID, in: &conversation.messages)
+            let dedupReplyToIDs = sharedTasks.count > 1
+                ? sharedTasks
+                : (reply.replyToId ?? row.deliveryReceipt?.taskID).map { [$0] } ?? []
+            let dedupEnded = reply.atMs.map { Date(timeIntervalSince1970: Double($0) / 1000) }
+            Self.repositionReplyAfterCoveredSteers(
+                saved,
+                replyID: reply.id,
+                serverID: serverID,
+                replyToTaskIDs: dedupReplyToIDs,
+                replyDate: dedupEnded,
+                replyAtMs: reply.atMs,
+                in: &conversation.messages
+            )
             return
         }
         row.metadata[HerdrMessageDelivery.runtimeWarningKey] = nil
         let origin = row.metadata[TurnReplyText.origin] ?? row.id.uuidString
-        // Older receipts can predate explicit steer ownership. Only cross adjacent guidance
-        // and status rows; an independent question or another reply starts a new turn.
-        let following = conversation.messages.suffix(from: index + 1).prefix {
-            $0.role == .system || ($0.role == .user && $0.metadata[SteerKey.steer] != nil
-                && ($0.metadata[TurnReplyText.origin] ?? origin) == origin)
+        let replyToTaskIDs = sharedTasks.count > 1
+            ? sharedTasks
+            : (reply.replyToId ?? reply.answerTo?.id ?? reply.replyTo?.id ?? row.deliveryReceipt?.taskID).map { [$0] } ?? []
+        let allowUnnumberedDelivered = row.deliveryReceipt?.personQueued != true
+        let existingTrimmed = row.content.trimmingCharacters(in: .whitespacesAndNewlines)
+        let replyTrimmed = reply.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let alreadyHasCompleteReply = !existingTrimmed.isEmpty && existingTrimmed == replyTrimmed && results.isEmpty
+        // Cross adjacent system rows, steers owned by this turn, and (for journal-ordered
+        // workspace turns) any confirmed earlier user tasks preceding `reply.id` in the journal.
+        var following: [ChatMessage] = []
+        if !alreadyHasCompleteReply {
+            for candidate in conversation.messages.suffix(from: index + 1) {
+                if candidate.role == .system {
+                    following.append(candidate)
+                    continue
+                }
+                guard candidate.role == .user else { break }
+                if candidate.metadata[SteerKey.steer] != nil {
+                    guard (candidate.metadata[TurnReplyText.origin] ?? origin) == origin else { break }
+                    following.append(candidate)
+                } else if row.deliveryReceipt?.personQueued == true,
+                          let taskID = Self.confirmedUserTaskID(candidate, serverID: serverID),
+                          taskID < reply.id {
+                    following.append(candidate)
+                } else {
+                    break
+                }
+            }
+        }
+        func coversSteer(_ candidate: ChatMessage) -> Bool {
+            Self.steerCoveredByReply(
+                candidate,
+                replyID: reply.id,
+                serverID: serverID,
+                reply: row,
+                replyToTaskIDs: replyToTaskIDs,
+                replyAtMs: reply.atMs,
+                allowUnnumberedDelivered: allowUnnumberedDelivered
+            )
+        }
+        func precedesReplyInJournal(_ candidate: ChatMessage) -> Bool {
+            if coversSteer(candidate) { return true }
+            return row.deliveryReceipt?.personQueued == true
+                && candidate.role == .user
+                && candidate.metadata[SteerKey.steer] == nil
+                && (Self.confirmedUserTaskID(candidate, serverID: serverID).map { $0 < reply.id } ?? false)
         }
         let ended = reply.atMs.map { Date(timeIntervalSince1970: Double($0) / 1000) } ?? now()
         let answer: ChatMessage
-        if let anchor = following.last(where: { Self.steerCoveredByReply($0, replyID: reply.id, serverID: serverID) }),
+        if let anchor = following.last(where: precedesReplyInJournal),
            let anchorIndex = conversation.messages.firstIndex(where: { $0 === anchor }) {
             for steered in following {
-                if Self.steerCoveredByReply(steered, replyID: reply.id, serverID: serverID) {
+                if coversSteer(steered) {
                     steered.retireWorkspaceStatus()
                     steered.markReceiptRead()
                 }

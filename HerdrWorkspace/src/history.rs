@@ -2483,6 +2483,37 @@ pub(crate) fn clear_active_task_up_to_on(
     )
 }
 
+/// Retires accepted mid-turn steer status rows (`task_status.state = 'steer_accepted'`)
+/// for the same session (`core_id`, `address`, `created_ms`) up to `max_task_id` when a
+/// non-empty, real turn reply is published. Intentionally does NOT write
+/// `journal_reply_links` or `task_reply_receipts`.
+pub(crate) fn clear_steer_task_status_up_to_on(
+    db: &Connection,
+    core_id: &str,
+    address: Option<&str>,
+    created_ms: Option<i64>,
+    max_task_id: i64,
+) -> rusqlite::Result<usize> {
+    let (Some(address), Some(created_ms)) = (address, created_ms) else {
+        return Ok(0);
+    };
+    db.execute(
+        "DELETE FROM task_status
+         WHERE state = 'steer_accepted'
+           AND task <= ?4
+           AND EXISTS (
+               SELECT 1 FROM journal j
+               WHERE j.id = task_status.task
+                 AND j.kind = 'task'
+                 AND j.detail = 'steer'
+                 AND j.core_id = ?1
+                 AND j.address = ?2
+                 AND j.created_ms = ?3
+           )",
+        params![core_id, address, created_ms, max_task_id],
+    )
+}
+
 /// Clears `session_active_task` rows that are provably stale from durable journal state:
 /// 1. A non-synthetic reply (`kind='reply'`, `state='received'`, `id > task_id`) already exists
 ///    for `launch_key` (excluding delayed captured/salvaged replies whose boundary predates
@@ -3174,20 +3205,20 @@ fn publish_reply_with_links(
         let _ = crate::episodic_memory::ingest::ingest_journal_reply_by_id(db, reply_id);
         return Ok((true, Some(reply_id)));
     }
-    let replay: Option<(i64, Option<i64>)> = match event_key {
+    let replay: Option<(i64, Option<i64>, String, Option<String>, Option<i64>)> = match event_key {
         Some(key) => db
             .query_row(
-                "SELECT j.id, b.after_id
+                "SELECT j.id, b.after_id, j.core_id, j.address, j.created_ms
                  FROM journal j
                  LEFT JOIN journal_reply_boundaries b ON b.reply_id = j.id
                  WHERE j.reply_for = ?1 AND j.event_key = ?2",
                 params![launch_key, key],
-                |row| Ok((row.get(0)?, row.get(1)?)),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
             )
             .optional()?,
         None => None,
     };
-    if let Some((existing_reply_id, existing_after_id)) = replay
+    if let Some((existing_reply_id, existing_after_id, core_id, address, created_ms)) = replay
         && !is_non_turn_reply_detail(Some(source))
     {
         let bound = match links {
@@ -3199,6 +3230,17 @@ fn publish_reply_with_links(
         .map(|bound| existing_after_id.map_or(bound, |after_id| bound.min(after_id)));
         if let Some(bound) = bound {
             clear_active_task_up_to_on(db, launch_key, bound)?;
+            if !clean_text.trim().is_empty()
+                && !matches!(source, crate::helpers::STOPPED_SOURCE | crate::helpers::CLOSED_SOURCE)
+            {
+                clear_steer_task_status_up_to_on(
+                    db,
+                    &core_id,
+                    address.as_deref(),
+                    created_ms,
+                    bound,
+                )?;
+            }
         }
         if !clean_text.trim().is_empty()
             && !matches!(source, crate::helpers::STOPPED_SOURCE | crate::helpers::CLOSED_SOURCE)
@@ -5859,5 +5901,177 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM journal_reply_links WHERE task_id=?1", [s1], |r| r.get(0))
             .unwrap();
         assert_eq!(steer_links, 0);
+    }
+
+    fn insert_steer_status(db: &Connection, bot: &str, client_id: &str, task: i64, state: &str) {
+        db.execute(
+            "INSERT INTO task_status(bot, client_id, task, state) VALUES(?1, ?2, ?3, ?4)",
+            params![bot, client_id, task, state],
+        )
+        .unwrap();
+    }
+
+    fn has_task_status(db: &Connection, task: i64) -> bool {
+        db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM task_status WHERE task=?1)",
+            [task],
+            |r| r.get(0),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn real_reply_retires_back_to_back_steer_statuses_without_linking_steers() {
+        let dir = tempdir().unwrap();
+        let history = History::open(dir.path().join("h.db")).unwrap();
+        let agent = live_agent("term-steer-1", 100);
+        let key = "launch:steer-1";
+        history.record_launch("core", &agent, key, "start").unwrap();
+
+        let t1 = history.record_task("core", &agent, "Research topic").unwrap();
+        history.set_active_task_from_journal(key, t1).unwrap();
+        history.finish(t1, State::Sent, None, None).unwrap();
+
+        let s1 = insert_steer_row(&history.db().unwrap(), "core", &agent, "First steer");
+        let s2 = insert_steer_row(&history.db().unwrap(), "core", &agent, "Second steer");
+        {
+            let db = history.db().unwrap();
+            insert_steer_status(&db, "bot-1", "c-t1", t1, "working");
+            insert_steer_status(&db, "bot-1", "c-s1", s1, "steer_accepted");
+            insert_steer_status(&db, "bot-1", "c-s2", s2, "steer_accepted");
+        }
+
+        // One reply linked only to t1 must retire t1 AND both back-to-back accepted steers,
+        // without creating reply links or receipts for the steers.
+        assert!(publish_reply(history.file(), key, "Codex", "Answered all three.", Some("r:1")).unwrap());
+        let db = history.db().unwrap();
+        let reply_to: Option<i64> = db
+            .query_row("SELECT reply_to_id FROM journal WHERE event_key='r:1'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(reply_to, Some(t1));
+        assert!(!has_task_status(&db, t1));
+        assert!(!has_task_status(&db, s1));
+        assert!(!has_task_status(&db, s2));
+        for steer in [s1, s2] {
+            let links: i64 = db
+                .query_row("SELECT COUNT(*) FROM journal_reply_links WHERE task_id=?1", [steer], |r| r.get(0))
+                .unwrap();
+            let receipts: i64 = db
+                .query_row("SELECT COUNT(*) FROM task_reply_receipts WHERE task=?1", [steer], |r| r.get(0))
+                .unwrap();
+            assert_eq!(links, 0);
+            assert_eq!(receipts, 0);
+        }
+    }
+
+    #[test]
+    fn unlinked_reply_and_intervening_user_task_retire_steer_status_without_links() {
+        let dir = tempdir().unwrap();
+        let history = History::open(dir.path().join("h.db")).unwrap();
+        let agent = live_agent("term-steer-2", 200);
+        let key = "launch:steer-2";
+        history.record_launch("core", &agent, key, "start").unwrap();
+
+        // Case 1: unlinked reply (reply_to_id IS NULL because active task is non-user/system).
+        let sys = history.record_system_task("core", &agent, "Routine check").unwrap();
+        history.set_active_task_from_journal(key, sys).unwrap();
+        let s1 = insert_steer_row(&history.db().unwrap(), "core", &agent, "Steer during routine");
+        insert_steer_status(&history.db().unwrap(), "bot-1", "c-s1", s1, "steer_accepted");
+
+        assert!(publish_reply(history.file(), key, "Codex", "Routine reply.", Some("r:unlinked")).unwrap());
+        {
+            let db = history.db().unwrap();
+            let reply_to: Option<i64> = db
+                .query_row("SELECT reply_to_id FROM journal WHERE event_key='r:unlinked'", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(reply_to, None);
+            assert!(!has_task_status(&db, s1));
+            let links: i64 = db
+                .query_row("SELECT COUNT(*) FROM journal_reply_links WHERE task_id=?1", [s1], |r| r.get(0))
+                .unwrap();
+            assert_eq!(links, 0);
+        }
+
+        // Case 2: intervening non-steer user task between steer and next real reply in same session.
+        let s2 = insert_steer_row(&history.db().unwrap(), "core", &agent, "Steer before user2");
+        insert_steer_status(&history.db().unwrap(), "bot-1", "c-s2", s2, "steer_accepted");
+        let u2 = history.record_task("core", &agent, "Follow-up question").unwrap();
+        history.finish(u2, State::Sent, None, None).unwrap();
+        // Force reply_to_id NULL via non-user active task to match the real-world unlinked shape.
+        let sys2 = history.record_system_task("core", &agent, "Wake").unwrap();
+        history.set_active_task_from_journal(key, sys2).unwrap();
+
+        assert!(publish_reply(history.file(), key, "Codex", "Covers both.", Some("r:intervening")).unwrap());
+        {
+            let db = history.db().unwrap();
+            assert!(!has_task_status(&db, s2));
+            let links: i64 = db
+                .query_row("SELECT COUNT(*) FROM journal_reply_links WHERE task_id=?1", [s2], |r| r.get(0))
+                .unwrap();
+            let receipts: i64 = db
+                .query_row("SELECT COUNT(*) FROM task_reply_receipts WHERE task=?1", [s2], |r| r.get(0))
+                .unwrap();
+            assert_eq!(links, 0);
+            assert_eq!(receipts, 0);
+        }
+    }
+
+    #[test]
+    fn non_turn_stopped_empty_and_predating_replies_preserve_steer_status() {
+        let dir = tempdir().unwrap();
+        let history = History::open(dir.path().join("h.db")).unwrap();
+        let agent = live_agent("term-steer-3", 300);
+        let other_agent = live_agent("term-steer-other", 301);
+        let key = "launch:steer-3";
+        let other_key = "launch:steer-other";
+        history.record_launch("core", &agent, key, "start").unwrap();
+        history.record_launch("core", &other_agent, other_key, "start").unwrap();
+
+        let t1 = history.record_task("core", &agent, "Task 1").unwrap();
+        history.finish(t1, State::Sent, None, None).unwrap();
+        let s_accepted = insert_steer_row(&history.db().unwrap(), "core", &agent, "Accepted steer");
+        let s_requested = insert_steer_row(&history.db().unwrap(), "core", &agent, "Requested steer");
+        {
+            let db = history.db().unwrap();
+            insert_steer_status(&db, "bot-1", "c-acc", s_accepted, "steer_accepted");
+            insert_steer_status(&db, "bot-1", "c-req", s_requested, "steer_requested");
+        }
+
+        // Empty reply, stopped/closed notices, fast_desk, and another session must not clear s_accepted.
+        assert!(publish_reply(history.file(), key, "Codex", "   ", Some("r:empty")).unwrap());
+        assert!(publish_reply(history.file(), key, crate::helpers::STOPPED_SOURCE, "Stopped.", Some("r:stop")).unwrap());
+        assert!(publish_reply(history.file(), key, crate::helpers::CLOSED_SOURCE, "Closed.", Some("r:close")).unwrap());
+        assert!(publish_reply(history.file(), key, "fast_desk", "Quick ack.", Some("r:fd")).unwrap());
+        assert!(publish_reply(history.file(), other_key, "Codex", "Other session.", Some("r:other")).unwrap());
+        {
+            let db = history.db().unwrap();
+            assert!(has_task_status(&db, s_accepted));
+            assert!(has_task_status(&db, s_requested));
+        }
+
+        // A delayed/recovered reply whose boundary predates s_accepted (finished before steer)
+        // must not retire s_accepted either.
+        assert!(publish_recovered_reply_on(
+            &history.db().unwrap(),
+            key,
+            "Codex",
+            "Delayed answer to t1",
+            "r:delayed",
+            t1,
+        )
+        .unwrap());
+        {
+            let db = history.db().unwrap();
+            assert!(has_task_status(&db, s_accepted));
+            assert!(has_task_status(&db, s_requested));
+        }
+
+        // A live real reply clears s_accepted but leaves unaccepted s_requested untouched.
+        assert!(publish_reply(history.file(), key, "Codex", "Real answer.", Some("r:real")).unwrap());
+        {
+            let db = history.db().unwrap();
+            assert!(!has_task_status(&db, s_accepted));
+            assert!(has_task_status(&db, s_requested));
+        }
     }
 }

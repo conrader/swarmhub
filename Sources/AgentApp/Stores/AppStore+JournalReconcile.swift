@@ -121,6 +121,7 @@ extension AppStore {
         let emailSession = HerdrEmailDraft.Session(core: session.core, address: session.address, createdMs: session.createdMs)
         var rowIndex = TeamHistoryRows()
         var pendingResults: [HerdrPublishedResult] = []
+        var taskAtMs: [Int: Int64] = [:]
         var sawBoundary = reachesStart
         var changed = false
 
@@ -135,6 +136,9 @@ extension AppStore {
             if item.kind == "task" {
                 pendingResults = []
                 sawBoundary = true
+                if let atMs = item.atMs {
+                    taskAtMs[item.id] = atMs
+                }
                 guard !item.wasNotSent,
                       item.replyTo == nil,
                       item.detail != "fast_desk_direct",
@@ -178,6 +182,15 @@ extension AppStore {
                     journal: item.id,
                     receivedAt: now()
                 )
+                Self.retireCoveredSteersPreceding(
+                    row,
+                    replyID: item.id,
+                    serverID: server.id,
+                    replyToTaskIDs: replyToTaskIDs,
+                    replyAtMs: item.atMs,
+                    taskAtMs: taskAtMs,
+                    in: bot.messages
+                )
                 rowIndex.inserted(row, in: bot, revisionBefore: revisionBefore)
                 changed = true
                 continue
@@ -207,6 +220,7 @@ extension AppStore {
                 let journalKey = "\(server.id):\(item.id)"
                 let replyDate = item.atMs.map { Date(timeIntervalSince1970: Double($0) / 1000) } ?? now()
                 let replyToId = item.replyToId ?? item.replyToIds?.first
+                let replyToTaskIDs = item.replyToIds ?? (replyToId.map { [$0] } ?? [])
 
                 if let existing = rowIndex.existing(in: bot, entry: nil, journal: journalKey) {
                     if !artifacts.isEmpty, Self.mergePublishedResults(artifacts, serverID: server.id, onto: existing) {
@@ -228,7 +242,16 @@ extension AppStore {
                     if item.atMs != nil {
                         Self.recordHerdrReplyTimestamp(replyDate, on: existing, replyToId: replyToId, serverID: server.id, in: bot.messages)
                     }
-                    if Self.repositionReplyAfterCoveredSteers(existing, replyID: item.id, serverID: server.id, in: &bot.messages) {
+                    if Self.repositionReplyAfterCoveredSteers(
+                        existing,
+                        replyID: item.id,
+                        serverID: server.id,
+                        replyToTaskIDs: replyToTaskIDs,
+                        replyDate: replyDate,
+                        replyAtMs: item.atMs,
+                        taskAtMs: taskAtMs,
+                        in: &bot.messages
+                    ) {
                         rowIndex.updated(existing, in: bot)
                         changed = true
                     }
@@ -278,6 +301,16 @@ extension AppStore {
                         serverID: server.id,
                         in: bot.messages
                     )
+                    _ = Self.repositionReplyAfterCoveredSteers(
+                        unstamped,
+                        replyID: item.id,
+                        serverID: server.id,
+                        replyToTaskIDs: replyToTaskIDs,
+                        replyDate: replyDate,
+                        replyAtMs: item.atMs,
+                        taskAtMs: taskAtMs,
+                        in: &bot.messages
+                    )
                     rowIndex.updated(unstamped, in: bot)
                     changed = true
                     continue
@@ -322,6 +355,15 @@ extension AppStore {
                     followup: true,
                     journal: item.id,
                     receivedAt: now()
+                )
+                Self.retireCoveredSteersPreceding(
+                    row,
+                    replyID: item.id,
+                    serverID: server.id,
+                    replyToTaskIDs: replyToTaskIDs,
+                    replyAtMs: item.atMs,
+                    taskAtMs: taskAtMs,
+                    in: bot.messages
                 )
                 rowIndex.inserted(row, in: bot, revisionBefore: revisionBefore)
                 bot.recoverGoalResult(in: row)

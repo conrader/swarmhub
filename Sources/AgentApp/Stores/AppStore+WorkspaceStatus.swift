@@ -37,6 +37,11 @@ extension ChatMessage {
               status.taskId == task, !status.final, !status.revision.isEmpty,
               workspaceStatus.map({ $0.revision == status.revision && $0.taskId == task }) ?? true,
               !status.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        if status.state == "steer_accepted", metadata[OutgoingMessageReceipt.readKey] == "1" {
+            workspaceRead = started
+            retireWorkspaceStatus()
+            return
+        }
         workspaceRead = started
         // The first positive roster can confirm admission before the POST returns.
         if workspaceConfirmedAt == nil { workspaceConfirmedAt = .now }
@@ -110,17 +115,47 @@ extension AppStore {
         pinSubmission(user, bot: bot)
         user.metadata[SteerKey.steer] = "sent"
         stampOutgoingBubbleGroupIfUnread(user, in: bot)
-        let activeOrigin = steerOrigin(turn(in: bot))
+        let activeTurn = turn(in: bot)
+        let activeOrigin = steerOrigin(activeTurn)
+        let placeholder: ChatMessage? = activeOrigin == nil
+            ? session.task.flatMap { task in
+                bot.messages.last {
+                    $0.role == .assistant && $0.turnState == .incomplete
+                        && $0.deliveryReceipt?.server == server.id
+                        && $0.deliveryReceipt?.taskID == task
+                }
+            }
+            : nil
+        let turnOrigin = activeOrigin?.uuidString
+            ?? placeholder.map { $0.metadata[TurnReplyText.origin] ?? $0.id.uuidString }
+        if let turnOrigin {
+            user.metadata[TurnReplyText.origin] = turnOrigin
+        }
         if let activeOrigin {
-            user.metadata[TurnReplyText.origin] = activeOrigin.uuidString
             turns.steers[activeOrigin, default: PendingSteer(conversation: bot)].bubbles.append(user)
         }
-        bot.messages.append(user)
+        if let task = session.task {
+            user.metadata[SteerKey.targetTask] = Self.herdrTaskIDValue(serverID: server.id, taskID: task)
+        }
+        let insertionAnchor = activeTurn?.assistant ?? placeholder
+        if let insertionAnchor {
+            insertInActiveTurn(user, in: bot, after: insertionAnchor)
+        } else {
+            bot.messages.append(user)
+        }
+        if let preceding = Self.immediatelyPrecedingReply(before: user, in: bot.messages),
+           !preceding.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || preceding.turnState == .finished {
+            user.metadata[SteerKey.afterVisibleReply] = preceding.id.uuidString
+        }
         guard saveNow() == nil else {
             if let activeOrigin {
                 turns.steers[activeOrigin]?.bubbles.removeAll { $0 === user }
                 if turns.steers[activeOrigin]?.bubbles.isEmpty == true { turns.steers[activeOrigin] = nil }
             }
+            user.metadata[SteerKey.steer] = nil
+            user.metadata[TurnReplyText.origin] = nil
+            user.metadata[SteerKey.targetTask] = nil
+            user.metadata[SteerKey.afterVisibleReply] = nil
             bot.messages.removeAll { $0 === user }
             return false
         }
@@ -148,6 +183,20 @@ extension AppStore {
                 user.confirmWorkspaceTask(task, server: server.id)
                 user.metadata[SteerKey.steer] = "server"
                 if user.workspaceStatus == nil { user.workspaceLine = nil }
+                if let preceding = Self.immediatelyPrecedingReply(before: user, in: bot.messages),
+                   let journal = HerdrJournalReceipt(preceding), journal.serverID == server.id {
+                    let replyToTaskIDs = session.task.map { [$0] } ?? []
+                    if Self.repositionReplyAfterCoveredSteers(
+                        preceding,
+                        replyID: journal.id,
+                        serverID: server.id,
+                        replyToTaskIDs: replyToTaskIDs,
+                        in: &bot.messages
+                    ) {
+                        bot.objectWillChange.send()
+                        objectWillChange.send()
+                    }
+                }
                 save()
                 let started = ContinuousClock.now
                 if let result: HerdrClient.QueueStatus = try? await client.get("/api/bots/\(bot.id.uuidString.lowercased())/messages/\(task)"),
@@ -169,6 +218,10 @@ extension AppStore {
                    bot.messages.contains(where: { $0 === user }) {
                     user.metadata[SteerKey.steer] = nil
                     user.metadata[TurnReplyText.origin] = nil
+                    user.metadata[SteerKey.targetTask] = nil
+                    user.metadata[SteerKey.afterVisibleReply] = nil
+                    user.workspaceStatus = nil
+                    user.workspaceLine = nil
                     if waitForTurn(user, in: bot, reason: "Draft on this Mac · awaiting workspace confirmation",
                                    predecessor: .independent) {
                         armWorkspaceReceipt(user, bot: bot)
@@ -176,8 +229,14 @@ extension AppStore {
                         return
                     }
                 }
+                let uncertain = steerDeliveryIsUncertain(error)
                 user.retireWorkspaceStatus()
-                user.metadata[SteerKey.steer] = steerDeliveryIsUncertain(error) ? "uncertain" : "failed"
+                user.metadata[SteerKey.steer] = uncertain ? "uncertain" : "failed"
+                if !uncertain {
+                    user.metadata[TurnReplyText.origin] = nil
+                    user.metadata[SteerKey.targetTask] = nil
+                    user.metadata[SteerKey.afterVisibleReply] = nil
+                }
             }
             save()
         }

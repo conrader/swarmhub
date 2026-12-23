@@ -4,6 +4,10 @@ import Foundation
 enum SteerKey {
     static let steer = "steer", correction = "correction", explicitNext = "explicitNext"
     static let failedRecipient = "steerFailedRecipient"
+    /// Confirmed server task (`serverID:taskID`) that a workspace steer targeted.
+    static let targetTask = "steerTargetTask"
+    /// Assistant row ID that already showed visible text before this steer was sent.
+    static let afterVisibleReply = "steerAfterVisibleReply"
 }
 
 /// The plain words.
@@ -180,6 +184,10 @@ extension AppStore {
         let slot = slot ?? turn(in: conversation)
         if bubble == nil { insertInActiveTurn(message, in: conversation, after: slot?.assistant) }
         let recipient = slot?.botID
+        if let active = slot?.assistant,
+           !active.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || active.turnState == .finished {
+            message.metadata[SteerKey.afterVisibleReply] = active.id.uuidString
+        }
         if let origin = steerOrigin(slot) {
             message.metadata[TurnReplyText.origin] = origin.uuidString
             turns.steers[origin, default: PendingSteer(conversation: conversation)].bubbles.append(message)
@@ -225,13 +233,18 @@ extension AppStore {
                     bot.goal?.objective += "\nFollow-up: " + value + files.map { "\nAttached file: " + $0.name }.joined()
                 }
             } catch {
-                for key in turns.steers.keys { turns.steers[key]?.bubbles.removeAll { $0 === message } }
+                for key in turns.steers.keys {
+                    turns.steers[key]?.bubbles.removeAll { $0 === message }
+                    if turns.steers[key]?.bubbles.isEmpty == true { turns.steers[key] = nil }
+                }
                 if isTurnUnavailableSteerError(error),
                    let recipient,
                    canAutoPromoteSteer(message, recipient: recipient, in: conversation) {
                     message.discardQuickAcknowledgement()
                     message.metadata[SteerKey.failedRecipient] = nil
                     message.metadata[TurnReplyText.origin] = nil
+                    message.metadata[SteerKey.targetTask] = nil
+                    message.metadata[SteerKey.afterVisibleReply] = nil
                     message.metadata[SteerKey.steer] = "next"
                     if conversation is GroupChat, message.metadata[TurnWaitCopy.recipients] == nil {
                         message.metadata[TurnWaitCopy.recipients] = recipient.uuidString
@@ -288,6 +301,9 @@ extension AppStore {
         message.discardQuickAcknowledgement()
         message.metadata[SteerKey.failedRecipient] = recipient?.uuidString
         message.metadata[SteerKey.steer] = "failed"
+        message.metadata[TurnReplyText.origin] = nil
+        message.metadata[SteerKey.targetTask] = nil
+        message.metadata[SteerKey.afterVisibleReply] = nil
     }
 
     func steerDeliveryIsUncertain(_ error: Error) -> Bool {
@@ -345,7 +361,7 @@ extension AppStore {
     func steerHeldByTurn(_ bubble: ChatMessage) -> Bool { turns.steers.values.contains { $0.bubbles.contains { $0 === bubble } } }
 
     /// A queued one-to-one turn owns the rows below its waiting message, including its eventual reply.
-    private func insertInActiveTurn(_ message: ChatMessage, in conversation: any Conversation, after active: ChatMessage?, movingFrom index: Int? = nil) {
+    func insertInActiveTurn(_ message: ChatMessage, in conversation: any Conversation, after active: ChatMessage?, movingFrom index: Int? = nil) {
         var rows = conversation.messages
         let lower = active.flatMap { row in rows.firstIndex { $0 === row } }.map { $0 + 1 } ?? rows.endIndex
         let waiting = conversation is Bot ? rows[lower...].first { $0.metadata[TurnWaitCopy.key] == "waiting" } : nil
@@ -364,17 +380,233 @@ extension AppStore {
             || (state == "sent" && message.workspaceStatus?.state == "steer_accepted")
     }
 
-    /// Whether a steer bubble is covered by a saved workspace reply with journal id `replyID`.
-    /// Accepted steers whose confirmed server task id is strictly newer than `replyID` belong to a
-    /// later turn and must not pull an earlier reply below them.
-    nonisolated static func steerCoveredByReply(_ message: ChatMessage, replyID: Int, serverID: String) -> Bool {
-        guard isAcceptedSteer(message) else { return false }
+    /// Confirmed server journal task ID for a user/steer bubble on `serverID`.
+    /// Falls back to an active `steer_accepted` workspace status on the same server when the
+    /// roster poll beats the POST response. Returns `nil` when unconfirmed or on another server.
+    nonisolated static func confirmedUserTaskID(_ message: ChatMessage, serverID: String) -> Int? {
         let prefix = serverID + ":"
-        if let key = message.metadata[herdrTaskIDKey], key.hasPrefix(prefix),
-           let taskID = Int(key.dropFirst(prefix.count)) {
-            return taskID < replyID
+        if let key = message.metadata[herdrTaskIDKey] {
+            guard key.hasPrefix(prefix) else { return nil }
+            return Int(key.dropFirst(prefix.count))
+        }
+        if let status = message.workspaceStatus, status.state == "steer_accepted" {
+            if let pinned = message.metadata[Submission.server], pinned != serverID {
+                return nil
+            }
+            return status.taskId
+        }
+        return nil
+    }
+
+    /// Whether a steer bubble is covered by a saved workspace reply with journal ID `replyID`.
+    ///
+    /// Requires a confirmed server task ID `< replyID` on `serverID` (unless `allowUnnumberedDelivered`
+    /// is opted in for legacy direct-backend `"delivered"` steers that never receive server task IDs).
+    /// Rejects steers that belong to a different turn (`TurnReplyText.origin` or `SteerKey.targetTask`),
+    /// steers whose server timestamp is at or after the reply's server timestamp, and steers accepted
+    /// after an already-finished reply's text was shown.
+    nonisolated static func steerCoveredByReply(
+        _ message: ChatMessage,
+        replyID: Int,
+        serverID: String,
+        reply: ChatMessage? = nil,
+        replyToTaskIDs: [Int] = [],
+        replyAtMs: Int64? = nil,
+        steerAtMs: Int64? = nil,
+        allowUnnumberedDelivered: Bool = false
+    ) -> Bool {
+        guard isAcceptedSteer(message) else { return false }
+        if let taskID = confirmedUserTaskID(message, serverID: serverID) {
+            guard taskID < replyID else { return false }
+        } else {
+            guard allowUnnumberedDelivered,
+                  message.metadata[SteerKey.steer] == "delivered",
+                  message.metadata[herdrTaskIDKey] == nil,
+                  message.metadata[Submission.server] == nil else {
+                return false
+            }
+        }
+        if let replyAtMs, let steerAtMs, replyAtMs <= steerAtMs {
+            return false
+        }
+        if !replyToTaskIDs.isEmpty, let target = message.metadata[SteerKey.targetTask] {
+            let prefix = serverID + ":"
+            guard target.hasPrefix(prefix),
+                  let targetID = Int(target.dropFirst(prefix.count)),
+                  replyToTaskIDs.contains(targetID) else {
+                return false
+            }
+        }
+        if let reply {
+            let replyOrigin = reply.metadata[TurnReplyText.origin] ?? reply.id.uuidString
+            if let steerOrigin = message.metadata[TurnReplyText.origin], steerOrigin != replyOrigin {
+                return false
+            }
+            if reply.turnState == .finished {
+                if message.metadata[SteerKey.afterVisibleReply] == reply.id.uuidString {
+                    return false
+                }
+                if let lastText = reply.lastTextAt, lastText <= message.createdAt {
+                    return false
+                }
+            }
         }
         return true
+    }
+
+    /// True when `reply` already showed visible text before `user` was created on this Mac,
+    /// so `reply` must stay above `user` rather than moving below it.
+    nonisolated static func replyWasShownBefore(_ reply: ChatMessage, user: ChatMessage) -> Bool {
+        if user.metadata[SteerKey.afterVisibleReply] == reply.id.uuidString {
+            return true
+        }
+        if reply.turnState == .finished, let lastText = reply.lastTextAt, lastText <= user.createdAt {
+            return true
+        }
+        return false
+    }
+
+    /// Returns the immediately preceding assistant row before `user` (crossing only system rows
+    /// and steers), or `nil` if another non-steer user message comes first.
+    static func immediatelyPrecedingReply(before user: ChatMessage, in messages: [ChatMessage]) -> ChatMessage? {
+        guard let index = messages.firstIndex(where: { $0 === user }), index > 0 else { return nil }
+        for candidate in messages[..<index].reversed() {
+            if candidate.role == .assistant { return candidate }
+            if candidate.role == .user && !candidate.isSteer { return nil }
+        }
+        return nil
+    }
+
+    /// Moves a single unsplit reply row below any immediately following covered steers (and any
+    /// later non-steer user rows that precede `replyID` in the server journal), preserving journal
+    /// order between user messages. Retires workspace status and marks read ONLY on covered steers.
+    ///
+    /// Never moves a split reply part (`TurnKey.part != nil` or followed by another assistant row
+    /// with the same `TurnReplyText.origin`) or text already shown before the steer. Idempotent.
+    @discardableResult
+    static func repositionReplyAfterCoveredSteers(
+        _ reply: ChatMessage,
+        replyID: Int,
+        serverID: String,
+        replyToTaskIDs: [Int] = [],
+        replyDate: Date? = nil,
+        replyAtMs: Int64? = nil,
+        taskAtMs: [Int: Int64] = [:],
+        in messages: inout [ChatMessage]
+    ) -> Bool {
+        guard reply.role == .assistant,
+              reply.metadata[TurnKey.part] == nil,
+              let index = messages.firstIndex(where: { $0 === reply }) else {
+            return false
+        }
+        let origin = reply.metadata[TurnReplyText.origin] ?? reply.id.uuidString
+        if messages[(index + 1)...].contains(where: {
+            $0.role == .assistant && $0.metadata[TurnReplyText.origin] == origin
+        }) {
+            return false
+        }
+        var following: [ChatMessage] = []
+        for candidate in messages[(index + 1)...] {
+            if candidate.role == .system {
+                following.append(candidate)
+                continue
+            }
+            guard candidate.role == .user else { break }
+            if replyWasShownBefore(reply, user: candidate) { break }
+            if candidate.metadata[SteerKey.steer] != nil {
+                if let candidateOrigin = candidate.metadata[TurnReplyText.origin], candidateOrigin != origin {
+                    break
+                }
+                following.append(candidate)
+            } else if let taskID = confirmedUserTaskID(candidate, serverID: serverID), taskID < replyID {
+                // Keep journal order between user messages: a later user message that precedes
+                // this reply in the journal stays above the reply.
+                following.append(candidate)
+            } else {
+                break
+            }
+        }
+        func coversSteer(_ message: ChatMessage) -> Bool {
+            let steerAt = confirmedUserTaskID(message, serverID: serverID).flatMap { taskAtMs[$0] }
+            return steerCoveredByReply(
+                message,
+                replyID: replyID,
+                serverID: serverID,
+                reply: reply,
+                replyToTaskIDs: replyToTaskIDs,
+                replyAtMs: replyAtMs,
+                steerAtMs: steerAt
+            )
+        }
+        func precedesReplyInJournal(_ message: ChatMessage) -> Bool {
+            if coversSteer(message) { return true }
+            guard message.role == .user, message.metadata[SteerKey.steer] == nil,
+                  let taskID = confirmedUserTaskID(message, serverID: serverID), taskID < replyID else {
+                return false
+            }
+            if let replyAtMs, let userAt = taskAtMs[taskID], replyAtMs <= userAt {
+                return false
+            }
+            return true
+        }
+        guard let anchor = following.last(where: precedesReplyInJournal),
+              let anchorIndex = messages.firstIndex(where: { $0 === anchor }),
+              anchorIndex > index else {
+            return false
+        }
+        for candidate in following {
+            if coversSteer(candidate) {
+                candidate.retireWorkspaceStatus()
+                candidate.markReceiptRead()
+            }
+            if candidate === anchor { break }
+        }
+        let movedAt = max(replyDate ?? reply.transcriptDate, anchor.createdAt)
+        reply.continuedAt = max(reply.continuedAt ?? .distantPast, movedAt)
+        messages.remove(at: index)
+        messages.insert(reply, at: anchorIndex)
+        return true
+    }
+
+    /// Retires workspace status and marks read on covered steers immediately preceding a newly
+    /// inserted reply row (already positioned after them in journal order).
+    static func retireCoveredSteersPreceding(
+        _ reply: ChatMessage,
+        replyID: Int,
+        serverID: String,
+        replyToTaskIDs: [Int] = [],
+        replyAtMs: Int64? = nil,
+        taskAtMs: [Int: Int64] = [:],
+        in messages: [ChatMessage]
+    ) {
+        guard reply.role == .assistant,
+              let index = messages.firstIndex(where: { $0 === reply }),
+              index > 0 else {
+            return
+        }
+        for candidate in messages[..<index].reversed() {
+            if candidate.role == .system { continue }
+            guard candidate.role == .user else { break }
+            if candidate.metadata[SteerKey.steer] != nil {
+                let steerAt = confirmedUserTaskID(candidate, serverID: serverID).flatMap { taskAtMs[$0] }
+                if steerCoveredByReply(
+                    candidate,
+                    replyID: replyID,
+                    serverID: serverID,
+                    reply: reply,
+                    replyToTaskIDs: replyToTaskIDs,
+                    replyAtMs: replyAtMs,
+                    steerAtMs: steerAt
+                ) {
+                    candidate.retireWorkspaceStatus()
+                    candidate.markReceiptRead()
+                }
+            } else if let taskID = confirmedUserTaskID(candidate, serverID: serverID), taskID < replyID {
+                continue
+            } else {
+                break
+            }
+        }
     }
 
     /// Called on new visible output. A receipt alone (or a replay of the same snapshot)

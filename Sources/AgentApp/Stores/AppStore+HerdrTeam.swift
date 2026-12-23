@@ -695,8 +695,22 @@ extension AppStore {
                             changed = true
                         }
                         if item.kind == "said" {
-                            Self.recordHerdrReplyTimestamp(Date(timeIntervalSince1970: Double(item.atMs) / 1000),
+                            let replyDate = Date(timeIntervalSince1970: Double(item.atMs) / 1000)
+                            Self.recordHerdrReplyTimestamp(replyDate,
                                                            on: row, replyToId: item.replyToId, serverID: server.id, in: bot.messages)
+                            if let journalID = item.journal,
+                               Self.repositionReplyAfterCoveredSteers(
+                                   row,
+                                   replyID: journalID,
+                                   serverID: server.id,
+                                   replyToTaskIDs: item.replyToId.map { [$0] } ?? [],
+                                   replyDate: replyDate,
+                                   replyAtMs: item.atMs,
+                                   in: &bot.messages
+                               ) {
+                                rowIndex.updated(row, in: bot)
+                                changed = true
+                            }
                             if reconcileUncertainSteers(in: bot) { changed = true }
                         }
                     } else if item.kind == "said",
@@ -715,8 +729,20 @@ extension AppStore {
                             _ = Self.mergePublishedResults(itemPublications, serverID: server.id, onto: placeholder)
                         }
                         Self.applyHerdrReplyCorrelation(to: placeholder, replyToId: replyToId, replyToExcerpt: item.replyToExcerpt, serverID: server.id, in: bot.messages)
-                        Self.recordHerdrReplyTimestamp(Date(timeIntervalSince1970: Double(item.atMs) / 1000),
+                        let replyDate = Date(timeIntervalSince1970: Double(item.atMs) / 1000)
+                        Self.recordHerdrReplyTimestamp(replyDate,
                                                        on: placeholder, replyToId: replyToId, serverID: server.id, in: bot.messages)
+                        if let journalID = item.journal {
+                            Self.repositionReplyAfterCoveredSteers(
+                                placeholder,
+                                replyID: journalID,
+                                serverID: server.id,
+                                replyToTaskIDs: [replyToId],
+                                replyDate: replyDate,
+                                replyAtMs: item.atMs,
+                                in: &bot.messages
+                            )
+                        }
                         rowIndex.updated(placeholder, in: bot)
                         bot.recoverGoalResult(in: placeholder)
                         _ = reconcileUncertainSteers(in: bot)
@@ -745,6 +771,16 @@ extension AppStore {
                         let revisionBefore = bot.historyRevision
                         TranscriptHistory.insert(row, into: &bot.messages, server: server.id, entry: item.id,
                             followup: followup, journal: item.journal, receivedAt: now())
+                        if item.kind == "said", let journalID = item.journal {
+                            Self.retireCoveredSteersPreceding(
+                                row,
+                                replyID: journalID,
+                                serverID: server.id,
+                                replyToTaskIDs: item.replyToId.map { [$0] } ?? [],
+                                replyAtMs: item.atMs,
+                                in: bot.messages
+                            )
+                        }
                         rowIndex.inserted(row, in: bot, revisionBefore: revisionBefore)
                         bot.recoverGoalResult(in: row)
                         if let goal = bot.goal, goal.serverGoal == nil, goal.state == .queued, unconfirmedReply(in: bot) == nil,
