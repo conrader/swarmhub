@@ -279,7 +279,9 @@ import Testing
     #expect(fetchCount == 0)
     #expect(controller.copiedIDs.contains(entry.id))
 
-    try await Task.sleep(for: .milliseconds(120))
+    try await waitUntil {
+        controller.revealedValue(for: entry.id) == nil && !controller.copiedIDs.contains(entry.id)
+    }
     #expect(controller.revealedValue(for: entry.id) == nil)
     #expect(!controller.copiedIDs.contains(entry.id))
 
