@@ -218,12 +218,18 @@ async fn discover(
             // A disconnected inspector must not cancel the CLI or release its slot early.
             tokio::spawn(async move {
                 let result = run_probe(&w, &catalog, &template, agent).await;
-                let mut state = DISCOVERY.lock().unwrap_or_else(|error| error.into_inner());
-                if let Ok(models) = &result {
-                    state.remember(key, models.clone());
+                let discovered = result.as_ref().ok().cloned();
+                {
+                    let mut state = DISCOVERY.lock().unwrap_or_else(|error| error.into_inner());
+                    if let Ok(models) = &result {
+                        state.remember(key, models.clone());
+                    }
+                    let _ = sender.send(result);
+                    state.active = None;
                 }
-                let _ = sender.send(result);
-                state.active = None;
+                if let Some(models) = discovered {
+                    persist_discovered_labels(w.history.file(), &template.name, &models.models);
+                }
             });
             receiver
         }
@@ -281,6 +287,7 @@ pub(crate) async fn discovered_model_ids(
     if let Ok(mut state) = DISCOVERY.lock() {
         state.remember(key, result.clone());
     }
+    persist_discovered_labels(w.history.file(), &template.name, &result.models);
     Some(result.models.into_iter().map(|m| m.id).collect())
 }
 
@@ -559,6 +566,62 @@ fn normalize_discovered_models(agent: ModelAgent, models: &mut Vec<Model>) {
         {
             model.label = Some(format!("{display} · {}", model.id));
         }
+    }
+}
+
+/// Refreshes stale preset labels (e.g. `opus` / `sonnet` in `runtime-catalog.json`) on disk
+/// once live discovery confirms newer labels, so restarts and older clients don't regress to stale labels.
+fn persist_discovered_labels(journal: &std::path::Path, template: &str, models: &[Model]) {
+    let file = journal.with_file_name("runtime-catalog.json");
+    let Ok(meta) = std::fs::symlink_metadata(&file) else {
+        return;
+    };
+    if !meta.is_file() {
+        return;
+    }
+    let Ok(bytes) = std::fs::read(&file) else {
+        return;
+    };
+    let Ok(mut catalog) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+        return;
+    };
+    let Some(presets) = catalog
+        .as_object_mut()
+        .and_then(|root| root.get_mut(template))
+        .and_then(serde_json::Value::as_object_mut)
+        .and_then(|entry| entry.get_mut("models"))
+        .and_then(serde_json::Value::as_array_mut)
+    else {
+        return;
+    };
+    let mut changed = false;
+    for preset in presets {
+        let Some(obj) = preset.as_object_mut() else {
+            continue;
+        };
+        let Some(id) = obj.get("id").and_then(serde_json::Value::as_str) else {
+            continue;
+        };
+        let Some(fresh_label) = models
+            .iter()
+            .find(|m| m.id == id)
+            .and_then(|m| m.label.as_deref())
+            .filter(|label| !label.is_empty())
+        else {
+            continue;
+        };
+        if obj.get("label").and_then(serde_json::Value::as_str) != Some(fresh_label) {
+            obj.insert(
+                "label".to_owned(),
+                serde_json::Value::String(fresh_label.to_owned()),
+            );
+            changed = true;
+        }
+    }
+    if changed
+        && let Ok(text) = serde_json::to_string_pretty(&catalog)
+    {
+        let _ = crate::service::write_private(&file, &format!("{text}\n"), 0o600);
     }
 }
 
@@ -886,5 +949,46 @@ mod tests {
                 "Gemini Neon · gemini-4-neon-b",
             ]
         );
+    }
+
+    #[test]
+    fn persists_refreshed_claude_preset_labels_to_runtime_catalog_on_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let journal = dir.path().join("workspace.sqlite3");
+        let catalog_path = dir.path().join("runtime-catalog.json");
+        fs::write(
+            &catalog_path,
+            r#"{
+  "swarmhub-claude": {
+    "harness": "Claude Code",
+    "provider": "Anthropic",
+    "models": [
+      {"id": "sonnet", "label": "Sonnet 5.5", "provider": "Anthropic"},
+      {"id": "opus", "label": "Opus 5.5", "provider": "Anthropic"},
+      {"id": "haiku", "label": "Haiku 5.5", "provider": "Anthropic"}
+    ]
+  },
+  "swarmhub-codex": {
+    "harness": "Codex",
+    "discover_models": true
+  }
+}
+"#,
+        )
+        .unwrap();
+        let stdout = STANDARD.encode("opus\tOpus 5.6\nsonnet\tSonnet 5.6\nhaiku\tHaiku 5.5\n");
+        let models = parse(ModelAgent::Claude, &stdout, false).unwrap();
+        persist_discovered_labels(&journal, "swarmhub-claude", &models.models);
+
+        let updated: serde_json::Value =
+            serde_json::from_slice(&fs::read(&catalog_path).unwrap()).unwrap();
+        let claude_models = updated["swarmhub-claude"]["models"].as_array().unwrap();
+        assert_eq!(claude_models[0]["id"], "sonnet");
+        assert_eq!(claude_models[0]["label"], "Sonnet 5.6");
+        assert_eq!(claude_models[1]["id"], "opus");
+        assert_eq!(claude_models[1]["label"], "Opus 5.6");
+        assert_eq!(claude_models[2]["id"], "haiku");
+        assert_eq!(claude_models[2]["label"], "Haiku 5.5");
+        assert_eq!(updated["swarmhub-codex"]["discover_models"], true);
     }
 }
