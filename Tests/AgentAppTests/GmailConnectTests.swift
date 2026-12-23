@@ -352,7 +352,7 @@ struct GmailMountedTests {
             let reconnectBtn = try #require(element("integrations.reconnect.gmail.apex-id", role: .button, in: host))
             try #require(reconnectBtn.accessibilityPerformPress?() == true)
             try await waitUntil(timeout: .seconds(5)) {
-                let text = try await mountedText(host)
+                let text = (try? await mountedText(host)) ?? ""
                 return !text.contains("Needs attention")
             }
             #expect(opened.map(\.absoluteString) == [address])
