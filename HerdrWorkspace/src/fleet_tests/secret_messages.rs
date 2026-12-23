@@ -377,6 +377,6 @@ async fn vault_reveal_is_person_only_no_store_and_preserves_bot_masking() {
         .unwrap();
     let mut reply = String::new();
     socket.read_line(&mut reply).await.unwrap();
-    assert_eq!(serde_json::from_str::<Value>(&reply).unwrap(), "Denied");
+    assert_eq!(serde_json::from_str::<Value>(&reply).unwrap(), "Unavailable");
     assert!(!reply.contains(secret_value));
 }
