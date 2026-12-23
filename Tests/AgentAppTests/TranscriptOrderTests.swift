@@ -29,7 +29,9 @@ import Testing
                     ["id": 1, "bot": id, "kind": "said", "journal": 80, "text": "Yesterday", "at_ms": 1_000 + clockSkew, "unread": false, "notify": false],
                     ["id": 2, "bot": id, "kind": "message", "text": "FYI", "at_ms": 43_890_000 + clockSkew, "unread": false, "notify": false],
                     ["id": 3, "bot": id, "kind": "said", "code": "direct_followup", "journal": 90, "text": "Answer B", "at_ms": 43_920_000 + clockSkew, "unread": false, "notify": false]]
-                return (200, ["items": request.url?.query?.hasPrefix("after=0&") == true ? entries : [], "more": false])
+                let after = URLComponents(url: request.url!, resolvingAgainstBaseURL: false)?
+                    .queryItems?.first(where: { $0.name == "after" })?.value
+                return (200, ["items": after == "0" ? entries : [], "more": false])
             default: return (404, [:])
             }
         }
