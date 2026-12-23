@@ -1244,12 +1244,20 @@ impl Core {
         #[derive(Deserialize)]
         struct Accepted {
             accepted: bool,
+            #[serde(default)]
+            turn: Option<u64>,
             #[serde(flatten)]
             delivery: Delivery,
         }
         let reply: Accepted = self.rpc(REVIEWED_SEND, params, 135, true).await?;
         if !reply.accepted {
             return Err(Failure::Input(crate::bot_agent_settings::ROLE_UNAVAILABLE));
+        }
+        if state == Some("working")
+            && reply.delivery.started != Some(false)
+            && crate::antigravity_agent::working(agent)
+        {
+            self.flush_antigravity_queued_steer(agent, reply.turn).await;
         }
         Ok(reply.delivery)
     }
