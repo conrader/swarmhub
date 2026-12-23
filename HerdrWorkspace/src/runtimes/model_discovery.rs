@@ -333,7 +333,9 @@ fn parse(agent: ModelAgent, output: &str, truncated: bool) -> Option<Models> {
                 });
             }
         }
-        return Some(Models { models, truncated: seen.len() > MAX_MODELS });
+        let truncated = seen.len() > MAX_MODELS;
+        normalize_discovered_models(agent, &mut models);
+        return Some(Models { models, truncated });
     }
     let mut ids = BTreeSet::new();
     for id in stdout.lines().filter(|line| !line.is_empty()) {
@@ -358,6 +360,206 @@ fn parse(agent: ModelAgent, output: &str, truncated: bool) -> Option<Models> {
             })
             .collect(),
     })
+}
+
+fn split_bracket_variant(id: &str) -> (&str, Option<&str>) {
+    let Some(base_and_variant) = id.strip_suffix(']') else {
+        return (id, None);
+    };
+    let Some((base, variant)) = base_and_variant.rsplit_once('[') else {
+        return (id, None);
+    };
+    let variant = variant.trim();
+    if base.is_empty() || variant.is_empty() {
+        return (id, None);
+    }
+    (base, Some(variant))
+}
+
+fn format_variant_tag(variant: &str) -> String {
+    let bytes = variant.as_bytes();
+    let split = bytes.iter().take_while(|b| b.is_ascii_digit()).count();
+    if split > 0 && split < bytes.len() && bytes[split..].iter().all(u8::is_ascii_alphabetic) {
+        variant.to_ascii_uppercase()
+    } else {
+        variant.to_owned()
+    }
+}
+
+fn contains_token_case_insensitive(text: &str, token: &str) -> bool {
+    let lower_token = token.to_ascii_lowercase();
+    text.split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|part| !part.is_empty() && part.to_ascii_lowercase() == lower_token)
+}
+
+fn normalized_label_key(label: &str) -> String {
+    label
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase()
+}
+
+fn claude_family_rank(family: &str) -> u8 {
+    match family {
+        "opus" => 0,
+        "sonnet" => 1,
+        "haiku" => 2,
+        "fable" => 3,
+        "mythos" => 4,
+        _ => 5,
+    }
+}
+
+fn is_claude_alias(base_id: &str) -> bool {
+    !base_id.is_empty()
+        && !base_id.to_ascii_lowercase().starts_with("claude-")
+        && base_id.bytes().all(|b| b.is_ascii_alphabetic())
+}
+
+fn claude_pinned_parts(base_id: &str) -> Option<(String, u32, u32, Option<u32>)> {
+    let lower = base_id.to_ascii_lowercase();
+    let rest = lower.strip_prefix("claude-")?;
+    let mut parts = rest.split('-');
+    let family = parts.next()?.to_owned();
+    let mut version_nums = Vec::new();
+    let mut date = None;
+    for part in parts {
+        for sub in part.split('.') {
+            if let Ok(num) = sub.parse::<u32>() {
+                if sub.len() == 8 && num >= 20_000_101 {
+                    date = Some(num);
+                } else if num < 1000 && version_nums.len() < 2 {
+                    version_nums.push(num);
+                }
+            }
+        }
+    }
+    let major = version_nums.first().copied().unwrap_or(0);
+    let minor = version_nums.get(1).copied().unwrap_or(0);
+    Some((family, major, minor, date))
+}
+
+fn normalize_discovered_models(agent: ModelAgent, models: &mut Vec<Model>) {
+    // Annotate distinct bracketed variants (e.g. `[1m]`) when the CLI label omits them.
+    for model in models.iter_mut() {
+        let (_, variant) = split_bracket_variant(&model.id);
+        if let Some(variant) = variant
+            && let Some(label) = model.label.as_mut()
+            && !label.is_empty()
+            && !contains_token_case_insensitive(label, variant)
+        {
+            let tag = format_variant_tag(variant);
+            label.push_str(&format!(" ({tag})"));
+        }
+    }
+
+    if matches!(agent, ModelAgent::Claude) {
+        // Deduplicate pinned `claude-*` entries that resolve to the exact same underlying model
+        // and variant as a rolling alias (e.g. `opus` and `claude-opus-5-5` both labeled `Opus 5.5`).
+        let mut alias_keys: BTreeSet<(String, String)> = BTreeSet::new();
+        for model in models.iter() {
+            let (base, variant) = split_bracket_variant(&model.id);
+            if is_claude_alias(base) {
+                let label = model.label.as_deref().unwrap_or(&model.id);
+                alias_keys.insert((
+                    normalized_label_key(label),
+                    variant.unwrap_or("").to_ascii_lowercase(),
+                ));
+            }
+        }
+        models.retain(|model| {
+            let (base, variant) = split_bracket_variant(&model.id);
+            if claude_pinned_parts(base).is_some() {
+                let label = model.label.as_deref().unwrap_or(&model.id);
+                let key = (
+                    normalized_label_key(label),
+                    variant.unwrap_or("").to_ascii_lowercase(),
+                );
+                return !alias_keys.contains(&key);
+            }
+            true
+        });
+
+        // Order rolling aliases first in primary family order, then pinned versions newest-first.
+        let mut indexed: Vec<(usize, Model)> = models.drain(..).enumerate().collect();
+        indexed.sort_by(|(idx_a, a), (idx_b, b)| {
+            use std::cmp::Reverse;
+            let key = |idx: usize, m: &Model| {
+                let (base, variant) = split_bracket_variant(&m.id);
+                let variant_lower = variant.unwrap_or("").to_ascii_lowercase();
+                let has_variant = variant.is_some();
+                if is_claude_alias(base) {
+                    let family = base.to_ascii_lowercase();
+                    (
+                        0u8,
+                        Reverse(0u32),
+                        Reverse(0u32),
+                        claude_family_rank(&family),
+                        has_variant,
+                        variant_lower,
+                        false,
+                        Reverse(0u32),
+                        idx,
+                    )
+                } else if let Some((family, major, minor, date)) = claude_pinned_parts(base) {
+                    (
+                        1u8,
+                        Reverse(major),
+                        Reverse(minor),
+                        claude_family_rank(&family),
+                        has_variant,
+                        variant_lower,
+                        date.is_some(),
+                        Reverse(date.unwrap_or(0)),
+                        idx,
+                    )
+                } else {
+                    (
+                        2u8,
+                        Reverse(0u32),
+                        Reverse(0u32),
+                        5u8,
+                        has_variant,
+                        variant_lower,
+                        false,
+                        Reverse(0u32),
+                        idx,
+                    )
+                }
+            };
+            key(*idx_a, a).cmp(&key(*idx_b, b))
+        });
+        *models = indexed.into_iter().map(|(_, m)| m).collect();
+    }
+
+    // Disambiguate any remaining identical display labels so two picker rows never show the same text.
+    let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+    for model in models.iter() {
+        let display = model
+            .label
+            .as_deref()
+            .filter(|l| !l.is_empty())
+            .unwrap_or(&model.id);
+        *counts.entry(normalized_label_key(display)).or_insert(0) += 1;
+    }
+    for model in models.iter_mut() {
+        let display = model
+            .label
+            .as_deref()
+            .filter(|l| !l.is_empty())
+            .unwrap_or(&model.id)
+            .to_owned();
+        if counts
+            .get(&normalized_label_key(&display))
+            .copied()
+            .unwrap_or(0)
+            > 1
+            && !display.eq_ignore_ascii_case(&model.id)
+        {
+            model.label = Some(format!("{display} · {}", model.id));
+        }
+    }
 }
 
 #[cfg(test)]
@@ -568,7 +770,8 @@ mod tests {
         assert_eq!(models.models[0].id, "opus");
         assert_eq!(models.models[0].label.as_deref(), Some("Opus 5.6"));
         assert_eq!(models.models[0].provider.as_deref(), Some("Anthropic"));
-        assert_eq!(models.models[1].id, "claude-opus-5-5");
+        assert_eq!(models.models[1].id, "sonnet");
+        assert_eq!(models.models[2].id, "claude-opus-5-5");
 
         DISCOVERY.lock().unwrap().remember(
             ProbeKey {
@@ -603,5 +806,85 @@ mod tests {
         ] {
             assert!(parse(ModelAgent::Codex, &STANDARD.encode(invalid), false).is_none());
         }
+    }
+
+    #[test]
+    fn claude_deduplicates_aliases_orders_cleanly_and_labels_distinct_variants() {
+        // Reproduces the live duplicate-label bug when rolling aliases (`opus`, `sonnet`)
+        // resolve to the same versions as pinned IDs (`claude-opus-5-5`, `claude-sonnet-5-5`),
+        // alongside `[1m]` extended-context variants and unsorted historical versions.
+        let stdout = STANDARD.encode(
+            "sonnet\tSonnet 5.5\n\
+             fable\tFable 5.2\n\
+             opus\tOpus 5.5\n\
+             haiku\tHaiku 5.5\n\
+             claude-opus-5-5\tOpus 5.5\n\
+             claude-sonnet-5-5\tSonnet 5.5\n\
+             sonnet[1m]\tSonnet 5.5\n\
+             claude-sonnet-5-5[1m]\tSonnet 5.5\n\
+             claude-haiku-4-5-20251001\tHaiku 4.5\n\
+             claude-opus-4-6\tOpus 4.6\n\
+             claude-mythos-5-2\tMythos 5.2\n\
+             claude-opus-5\tOpus 5\n",
+        );
+        let models = parse(ModelAgent::Claude, &stdout, false).unwrap();
+        let rows: Vec<(&str, &str)> = models
+            .models
+            .iter()
+            .map(|m| (m.id.as_str(), m.label.as_deref().unwrap()))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                ("opus", "Opus 5.5"),
+                ("sonnet", "Sonnet 5.5"),
+                ("sonnet[1m]", "Sonnet 5.5 (1M)"),
+                ("haiku", "Haiku 5.5"),
+                ("fable", "Fable 5.2"),
+                ("claude-mythos-5-2", "Mythos 5.2"),
+                ("claude-opus-5", "Opus 5"),
+                ("claude-opus-4-6", "Opus 4.6"),
+                ("claude-haiku-4-5-20251001", "Haiku 4.5"),
+            ]
+        );
+    }
+
+    #[test]
+    fn disambiguates_remaining_duplicate_labels_across_runtimes() {
+        let claude_stdout = STANDARD.encode(
+            "claude-haiku-4-5\tHaiku 4.5\n\
+             claude-haiku-4-5-20251001\tHaiku 4.5\n",
+        );
+        let claude = parse(ModelAgent::Claude, &claude_stdout, false).unwrap();
+        let labels: Vec<&str> = claude
+            .models
+            .iter()
+            .map(|m| m.label.as_deref().unwrap())
+            .collect();
+        assert_eq!(
+            labels,
+            [
+                "Haiku 4.5 · claude-haiku-4-5",
+                "Haiku 4.5 · claude-haiku-4-5-20251001",
+            ]
+        );
+
+        let agy_stdout = STANDARD.encode(
+            "gemini-4-neon-a\tGemini Neon\n\
+             gemini-4-neon-b\tGemini Neon\n",
+        );
+        let agy = parse(ModelAgent::Antigravity, &agy_stdout, false).unwrap();
+        let agy_labels: Vec<&str> = agy
+            .models
+            .iter()
+            .map(|m| m.label.as_deref().unwrap())
+            .collect();
+        assert_eq!(
+            agy_labels,
+            [
+                "Gemini Neon · gemini-4-neon-a",
+                "Gemini Neon · gemini-4-neon-b",
+            ]
+        );
     }
 }

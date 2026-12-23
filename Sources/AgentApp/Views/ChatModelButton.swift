@@ -38,7 +38,8 @@ struct ChatModelChoicesContent: View {
             if template.takesModel {
                 Menu(title) {
                     modelChoice("Recommended", template: template, model: HerdrModelChoice.recommended)
-                    let models = template.name == reading?.runtime?.name ? reading?.offeredModels ?? [] : template.models ?? []
+                    let rawModels = template.name == reading?.runtime?.name ? reading?.offeredModels ?? [] : template.models ?? []
+                    let models = HerdrAgentReading.normalizedModels(rawModels, program: template.modelAgent ?? template.programName)
                     ForEach(models, id: \.id) { model in
                         modelChoice(HerdrAgentReading.name(model), template: template, model: model.id)
                     }

@@ -781,6 +781,7 @@ struct HerdrClient: Sendable {
                 }
             }
         }
+        found = HerdrAgentReading.normalizedModels(found, program: template.modelAgent ?? template.programName)
         HerdrModelNames.remember(found)
         return found
     }

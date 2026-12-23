@@ -88,7 +88,180 @@ struct HerdrAgentReading: Equatable, Sendable {
         running = .model(id: id, label: offered.first { $0.id == id }?.label ?? session.runtime?.model ?? id)
     }
 
-    static func name(_ model: HerdrClient.Template.Model) -> String { model.label ?? model.id }
+    static func name(_ model: HerdrClient.Template.Model) -> String {
+        if let label = model.label, !label.isEmpty { return label }
+        return model.id
+    }
+
+    /// Cleans up a server-offered model list for display in pickers:
+    /// - Annotates distinct bracketed variants (e.g. `sonnet[1m]` -> `Sonnet 5.5 (1M)`) when omitted by the label.
+    /// - For Claude, deduplicates pinned `claude-*` IDs that share the exact same model label and variant as a
+    ///   rolling alias (`opus`, `sonnet`, `haiku`, `fable`), and orders rolling aliases first followed by pinned
+    ///   versions newest-first.
+    /// - Disambiguates any remaining identical display labels with ` · <id>` so two picker rows never show identical text.
+    static func normalizedModels(_ models: [HerdrClient.Template.Model], program: String?) -> [HerdrClient.Template.Model] {
+        var seenIDs = Set<String>()
+        var result: [HerdrClient.Template.Model] = []
+        for var model in models where seenIDs.insert(model.id).inserted {
+            if let (_, variant) = splitBracketVariant(model.id),
+               let label = model.label, !label.isEmpty,
+               !containsTokenCaseInsensitive(label, token: variant) {
+                model.label = "\(label) (\(formatVariantTag(variant)))"
+            }
+            result.append(model)
+        }
+
+        let isClaude = HerdrProgramName.friendly(display: nil, program: program)?.lowercased() == "claude"
+            || program?.localizedCaseInsensitiveContains("claude") == true
+        if isClaude {
+            var aliasKeys = Set<String>()
+            for model in result {
+                let (base, variant) = splitBracketVariant(model.id)
+                if isClaudeAlias(base) {
+                    aliasKeys.insert(dedupeKey(label: name(model), variant: variant))
+                }
+            }
+            result.removeAll { model in
+                let (base, variant) = splitBracketVariant(model.id)
+                guard claudePinnedParts(base) != nil else { return false }
+                return aliasKeys.contains(dedupeKey(label: name(model), variant: variant))
+            }
+            result = result.enumerated().sorted { lhs, rhs in
+                claudeSortKey(lhs.element, index: lhs.offset) < claudeSortKey(rhs.element, index: rhs.offset)
+            }.map(\.element)
+        }
+
+        var labelCounts: [String: Int] = [:]
+        for model in result {
+            labelCounts[normalizedLabelKey(name(model)), default: 0] += 1
+        }
+        for idx in result.indices {
+            let display = name(result[idx])
+            if (labelCounts[normalizedLabelKey(display)] ?? 0) > 1,
+               display.caseInsensitiveCompare(result[idx].id) != .orderedSame {
+                result[idx].label = "\(display) · \(result[idx].id)"
+            }
+        }
+        return result
+    }
+
+    private struct ClaudeSortKey: Comparable {
+        let tier: Int
+        let majorDesc: Int
+        let minorDesc: Int
+        let familyRank: Int
+        let hasVariant: Int
+        let variant: String
+        let hasDate: Int
+        let dateDesc: Int
+        let index: Int
+
+        static func < (lhs: Self, rhs: Self) -> Bool {
+            (lhs.tier, lhs.majorDesc, lhs.minorDesc, lhs.familyRank, lhs.hasVariant, lhs.variant, lhs.hasDate, lhs.dateDesc, lhs.index)
+                < (rhs.tier, rhs.majorDesc, rhs.minorDesc, rhs.familyRank, rhs.hasVariant, rhs.variant, rhs.hasDate, rhs.dateDesc, rhs.index)
+        }
+    }
+
+    private static func splitBracketVariant(_ id: String) -> (String, String?) {
+        guard id.hasSuffix("]"), let open = id.lastIndex(of: "[") else { return (id, nil) }
+        let base = String(id[..<open])
+        let innerStart = id.index(after: open)
+        let innerEnd = id.index(before: id.endIndex)
+        let variant = id[innerStart..<innerEnd].trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !base.isEmpty, !variant.isEmpty else { return (id, nil) }
+        return (base, variant)
+    }
+
+    private static func formatVariantTag(_ variant: String) -> String {
+        let digitsPrefix = variant.prefix(while: \.isASCII).prefix(while: \.isNumber)
+        let rest = variant.dropFirst(digitsPrefix.count)
+        if !digitsPrefix.isEmpty, !rest.isEmpty, rest.allSatisfy({ $0.isASCII && $0.isLetter }) {
+            return variant.uppercased()
+        }
+        return variant
+    }
+
+    private static func containsTokenCaseInsensitive(_ text: String, token: String) -> Bool {
+        let needle = token.lowercased()
+        return text.lowercased()
+            .split(whereSeparator: { !$0.isASCII || (!$0.isLetter && !$0.isNumber) })
+            .contains(Substring(needle))
+    }
+
+    private static func normalizedLabelKey(_ label: String) -> String {
+        label.split(whereSeparator: \.isWhitespace).joined(separator: " ").lowercased()
+    }
+
+    private static func dedupeKey(label: String, variant: String?) -> String {
+        "\(normalizedLabelKey(label))\u{0}\((variant ?? "").lowercased())"
+    }
+
+    private static func isClaudeAlias(_ base: String) -> Bool {
+        !base.isEmpty
+            && !base.lowercased().hasPrefix("claude-")
+            && base.allSatisfy { $0.isASCII && $0.isLetter }
+    }
+
+    private static func claudeFamilyRank(_ family: String) -> Int {
+        switch family {
+        case "opus": 0
+        case "sonnet": 1
+        case "haiku": 2
+        case "fable": 3
+        case "mythos": 4
+        default: 5
+        }
+    }
+
+    private static func claudePinnedParts(_ base: String) -> (family: String, major: Int, minor: Int, date: Int?)? {
+        let lower = base.lowercased()
+        guard lower.hasPrefix("claude-") else { return nil }
+        let parts = lower.dropFirst("claude-".count).split(separator: "-")
+        guard let first = parts.first else { return nil }
+        let family = String(first)
+        var versionNums: [Int] = []
+        var date: Int?
+        for part in parts.dropFirst() {
+            for sub in part.split(separator: ".") {
+                if let num = Int(sub) {
+                    if sub.count == 8, num >= 20_000_101 {
+                        date = num
+                    } else if num < 1000, versionNums.count < 2 {
+                        versionNums.append(num)
+                    }
+                }
+            }
+        }
+        return (family, versionNums.first ?? 0, versionNums.count > 1 ? versionNums[1] : 0, date)
+    }
+
+    private static func claudeSortKey(_ model: HerdrClient.Template.Model, index: Int) -> ClaudeSortKey {
+        let (base, variant) = splitBracketVariant(model.id)
+        let variantLower = (variant ?? "").lowercased()
+        let hasVariant = variant == nil ? 0 : 1
+        if isClaudeAlias(base) {
+            return ClaudeSortKey(
+                tier: 0, majorDesc: 0, minorDesc: 0,
+                familyRank: claudeFamilyRank(base.lowercased()),
+                hasVariant: hasVariant, variant: variantLower,
+                hasDate: 0, dateDesc: 0, index: index
+            )
+        }
+        if let parts = claudePinnedParts(base) {
+            return ClaudeSortKey(
+                tier: 1, majorDesc: -parts.major, minorDesc: -parts.minor,
+                familyRank: claudeFamilyRank(parts.family),
+                hasVariant: hasVariant, variant: variantLower,
+                hasDate: parts.date == nil ? 0 : 1, dateDesc: -(parts.date ?? 0),
+                index: index
+            )
+        }
+        return ClaudeSortKey(
+            tier: 2, majorDesc: 0, minorDesc: 0, familyRank: 5,
+            hasVariant: hasVariant, variant: variantLower,
+            hasDate: 0, dateDesc: 0, index: index
+        )
+    }
 
     /// The agent program by its friendly name, with "(default)" when the bot did not choose it.
     var runtimeLine: String {

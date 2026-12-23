@@ -1011,17 +1011,18 @@ struct HerdrModelPicker: View {
     @State private var enteringID = false
 
     var body: some View {
-        let suggestion = HerdrModelChoice.suggested(program: program, offered: models)
+        let normalized = HerdrAgentReading.normalizedModels(models, program: program)
+        let suggestion = HerdrModelChoice.suggested(program: program, offered: normalized)
         let recommended = suggestion.map { "Recommended · " + HerdrAgentReading.name($0) } ?? "Recommended · agent default"
-        let visible = models.filter { query.isEmpty || $0.id.localizedCaseInsensitiveContains(query) || ($0.label ?? "").localizedCaseInsensitiveContains(query) || $0.id == model }
+        let visible = normalized.filter { query.isEmpty || $0.id.localizedCaseInsensitiveContains(query) || ($0.label ?? "").localizedCaseInsensitiveContains(query) || $0.id == model }
         VStack(alignment: .leading) {
-            if models.count > 12 {
+            if normalized.count > 12 {
                 TextField("Find a provider or model", text: $query)
             }
             Picker("Model", selection: $model) {
                 Text(recommended).tag(HerdrModelChoice.recommended)
                 if model.isEmpty { Text("Server default").tag("") }
-                if !model.isEmpty, model != HerdrModelChoice.recommended, !models.contains(where: { $0.id == model }) {
+                if !model.isEmpty, model != HerdrModelChoice.recommended, !normalized.contains(where: { $0.id == model }) {
                     Text(model + " · unlisted").tag(model)
                 }
                 ForEach(visible, id: \.id) { item in

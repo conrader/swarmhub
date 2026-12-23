@@ -51,10 +51,9 @@ struct HerdrHelperModelSection: View {
         var seen = Set<String>()
         var options: [CommandReviewerOption] = []
         if let offered = saved.commandReviewerModels, !offered.isEmpty {
-            for model in offered where isValidId(model.id) && seen.insert(model.id).inserted {
-                options.append(CommandReviewerOption(id: model.id, label: HerdrAgentReading.name(model)))
-            }
-            return options
+            let valid = offered.filter { isValidId($0.id) && seen.insert($0.id).inserted }
+            let normalized = HerdrAgentReading.normalizedModels(valid, program: selectedTemplate?.modelAgent ?? selectedTemplate?.programName)
+            return normalized.map { CommandReviewerOption(id: $0.id, label: HerdrAgentReading.name($0)) }
         }
         let usable = HerdrHelperPolicyDraft.templates(in: templates)
         var ordered: [HerdrClient.Template] = []
@@ -65,7 +64,8 @@ struct HerdrHelperModelSection: View {
             ordered.append(template)
         }
         let sources: [(template: HerdrClient.Template, models: [HerdrClient.Template.Model])] = ordered.compactMap { template in
-            let models = (discovered[template.name] ?? template.models ?? []).filter { isValidId($0.id) }
+            let raw = (discovered[template.name] ?? template.models ?? []).filter { isValidId($0.id) }
+            let models = HerdrAgentReading.normalizedModels(raw, program: template.modelAgent ?? template.programName)
             return models.isEmpty ? nil : (template, models)
         }
         let multipleRuntimes = sources.count > 1
@@ -81,7 +81,18 @@ struct HerdrHelperModelSection: View {
                 options.append(CommandReviewerOption(id: model.id, label: label))
             }
         }
-        return options
+        var labelCounts: [String: Int] = [:]
+        for option in options {
+            let key = option.label.split(whereSeparator: \.isWhitespace).joined(separator: " ").lowercased()
+            labelCounts[key, default: 0] += 1
+        }
+        return options.map { option in
+            let key = option.label.split(whereSeparator: \.isWhitespace).joined(separator: " ").lowercased()
+            if (labelCounts[key] ?? 0) > 1, option.label.caseInsensitiveCompare(option.id) != .orderedSame {
+                return CommandReviewerOption(id: option.id, label: "\(option.label) · \(option.id)")
+            }
+            return option
+        }
     }
 
     var body: some View {
@@ -536,7 +547,9 @@ private struct HelperModelPickerBody: View {
     @State private var listedModels: [HerdrClient.Template.Model] = []
     @State private var problem = ""
 
-    private var models: [HerdrClient.Template.Model] { listedModels }
+    private var models: [HerdrClient.Template.Model] {
+        HerdrAgentReading.normalizedModels(listedModels, program: template.modelAgent ?? template.programName)
+    }
 
     var body: some View {
         Picker("Model", selection: $model) {

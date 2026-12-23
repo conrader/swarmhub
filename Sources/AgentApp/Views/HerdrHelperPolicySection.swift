@@ -99,9 +99,13 @@ struct HerdrHelperPolicySection: View {
                 NameTile(name: choice.name, symbol: choice.id.isEmpty ? defaultSymbol : nil)
             }
             if let tier, !tier.template.isEmpty {
-                let offered = models[tier.template] ?? []
+                let selectedTemplate = templates.first(where: { $0.name == tier.template })
+                let offered = HerdrAgentReading.normalizedModels(
+                    models[tier.template] ?? [],
+                    program: selectedTemplate?.modelAgent ?? selectedTemplate?.programName
+                )
                 let extra = !tier.model.isEmpty && !offered.contains(where: { $0.id == tier.model }) ? [NamedChoice(id: tier.model, name: tier.model)] : []
-                let choices = offered.map { NamedChoice(id: $0.id, name: $0.label ?? $0.id) } + extra
+                let choices = offered.map { NamedChoice(id: $0.id, name: HerdrAgentReading.name($0)) } + extra
                 if loadingModels.contains(tier.template) {
                     ProgressView("Checking its models…").controlSize(.small)
                 } else if let why = modelErrors[tier.template] {

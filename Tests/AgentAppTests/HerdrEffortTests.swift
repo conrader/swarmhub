@@ -208,3 +208,100 @@ private func effortBody(_ request: URLRequest) -> [String: Any] {
     box.recordCodexEffort(nil, on: server, readStarted: stale)
     #expect(box.selectsCodexEffort("low", on: server))
 }
+
+@Test func claudeModelsDeduplicateAliasesOrderCleanlyAndLabelDistinctVariants() async throws {
+    let (host, session) = MockHTTPProtocol.serve { request in
+        guard request.url?.path == "/api/runtime-models/swarmhub-claude", request.httpMethod == "POST" else { return (404, [:]) }
+        return (200, ["models": [
+            ["id": "sonnet", "label": "Sonnet 5.5", "provider": "Anthropic"],
+            ["id": "fable", "label": "Fable 5.2", "provider": "Anthropic"],
+            ["id": "opus", "label": "Opus 5.5", "provider": "Anthropic"],
+            ["id": "haiku", "label": "Haiku 5.5", "provider": "Anthropic"],
+            ["id": "claude-opus-5-5", "label": "Opus 5.5", "provider": "Anthropic"],
+            ["id": "claude-sonnet-5-5", "label": "Sonnet 5.5", "provider": "Anthropic"],
+            ["id": "sonnet[1m]", "label": "Sonnet 5.5", "provider": "Anthropic"],
+            ["id": "claude-sonnet-5-5[1m]", "label": "Sonnet 5.5", "provider": "Anthropic"],
+            ["id": "claude-haiku-4-5-20251001", "label": "Haiku 4.5", "provider": "Anthropic"],
+            ["id": "claude-opus-4-6", "label": "Opus 4.6", "provider": "Anthropic"],
+            ["id": "claude-mythos-5-2", "label": "Mythos 5.2", "provider": "Anthropic"],
+            ["id": "claude-opus-5", "label": "Opus 5", "provider": "Anthropic"]
+        ]])
+    }
+    let client = HerdrClient(baseURL: try #require(URL(string: "http://\(host)")), token: "test", session: session)
+    let decoder = JSONDecoder()
+    decoder.keyDecodingStrategy = .convertFromSnakeCase
+    let template = try decoder.decode(HerdrClient.Template.self, from: Data(#"""
+    {"name":"swarmhub-claude","model_agent":"Claude Code","discover_models":true,"models":[
+        {"id":"sonnet","label":"Sonnet 5.5","provider":"Anthropic"},
+        {"id":"fable","label":"Fable 5.2","provider":"Anthropic"},
+        {"id":"opus","label":"Opus 5.5","provider":"Anthropic"},
+        {"id":"haiku","label":"Haiku 5.5","provider":"Anthropic"}]}
+    """#.utf8))
+    let models = try await client.models(for: template)
+    #expect(models.map(\.id) == [
+        "opus",
+        "sonnet",
+        "sonnet[1m]",
+        "haiku",
+        "fable",
+        "claude-mythos-5-2",
+        "claude-opus-5",
+        "claude-opus-4-6",
+        "claude-haiku-4-5-20251001"
+    ])
+    #expect(models.map { HerdrAgentReading.name($0) } == [
+        "Opus 5.5",
+        "Sonnet 5.5",
+        "Sonnet 5.5 (1M)",
+        "Haiku 5.5",
+        "Fable 5.2",
+        "Mythos 5.2",
+        "Opus 5",
+        "Opus 4.6",
+        "Haiku 4.5"
+    ])
+    // Every displayed label must be unique.
+    let labels = models.map { HerdrAgentReading.name($0).lowercased() }
+    #expect(Set(labels).count == labels.count)
+}
+
+@Test func duplicateLabelsAcrossDistinctIDsAreDisambiguatedInPickersAndReviewerOptions() throws {
+    let pinnedDupes = HerdrAgentReading.normalizedModels([
+        .init(id: "claude-haiku-4-5", label: "Haiku 4.5"),
+        .init(id: "claude-haiku-4-5-20251001", label: "Haiku 4.5")
+    ], program: "Claude Code")
+    #expect(pinnedDupes.map { HerdrAgentReading.name($0) } == [
+        "Haiku 4.5 · claude-haiku-4-5",
+        "Haiku 4.5 · claude-haiku-4-5-20251001"
+    ])
+
+    let agyDupes = HerdrAgentReading.normalizedModels([
+        .init(id: "gemini-4-neon-a", label: "Gemini Neon"),
+        .init(id: "gemini-4-neon-b", label: "Gemini Neon")
+    ], program: "Antigravity CLI")
+    #expect(agyDupes.map { HerdrAgentReading.name($0) } == [
+        "Gemini Neon · gemini-4-neon-a",
+        "Gemini Neon · gemini-4-neon-b"
+    ])
+
+    let decoder = JSONDecoder()
+    decoder.keyDecodingStrategy = .convertFromSnakeCase
+    let settings = try decoder.decode(HerdrClient.BotAgentSettings.self, from: Data(#"""
+    {"choice":null,"auto_mode":true,"command_reviewer":"off"}
+    """#.utf8))
+    let claudeTemplate = try decoder.decode(HerdrClient.Template.self, from: Data(#"""
+    {"name":"swarmhub-claude","model_agent":"Claude Code","runtime":{"harness":"Claude Code","display_name":"Claude"},"models":[
+        {"id":"sonnet","label":"Sonnet 5.5"},
+        {"id":"claude-sonnet-5-5","label":"Sonnet 5.5"},
+        {"id":"sonnet[1m]","label":"Sonnet 5.5"}]}
+    """#.utf8))
+    let options = HerdrHelperModelSection.commandReviewerOptions(
+        saved: settings,
+        templates: [claudeTemplate],
+        selectedTemplate: claudeTemplate
+    )
+    #expect(options == [
+        .init(id: "sonnet", label: "Sonnet 5.5"),
+        .init(id: "sonnet[1m]", label: "Sonnet 5.5 (1M)")
+    ])
+}
